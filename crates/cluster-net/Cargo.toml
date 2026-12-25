@@ -1,0 +1,38 @@
+[package]
+name = "relega-cluster-net"
+description = "Live Tokio TCP+mTLS peer driver, real-disk S6 log, SWIM/HRW R5 cluster, R6 handoff, and DM4 delivery for Relega"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+test-pki = ["dep:rcgen"]
+
+[dependencies]
+rcgen = { version = "0.14", optional = true }
+relega-cluster.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tracing.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+rcgen = "0.14"
+relega-core.workspace = true
+relega-room.workspace = true
+relega-sqlite = { path = "../sqlite" }
+relega-storage.workspace = true
+tempfile.workspace = true

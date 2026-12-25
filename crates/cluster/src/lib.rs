@@ -32,6 +32,7 @@
 extern crate alloc;
 
 mod chat;
+pub mod codec;
 mod protocol;
 mod replica;
 pub mod sim;

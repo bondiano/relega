@@ -117,7 +117,7 @@ The update closure may be retried on conflict. Sending messages or issuing invoi
 
 [Rollout order from on-disk format to three processes](cluster.md#disk)
 
-**Prototype exists · required for [R5](runtime.md#r5) · requires [B0](../roadmap.md#b0).** Move [replication tests](../../crates/cluster/tests/network.rs) from virtual disks to three independent processes with separate disks. Implement the [driver contract](../../crates/cluster/README.md#driver) with durable writes of promises, accepted values, and decisions. The [log protocol](../decisions/proposed/architecture/distributed-chats.md#agreement) defines command ordering. Single-key operations from [S1](#s1) are insufficient for atomic turn completion.
+**Implemented · required for [R5](runtime.md#r5) · requires [B0](../roadmap.md#b0).** Versioned CRC32 disk images (`crates/cluster/src/codec.rs`), atomic `fsync` + rename persistence (`crates/cluster-net/src/disk.rs`), and the live Tokio TCP+mTLS driver (`crates/cluster-net/src/node.rs`) verify all nine quorum pair recoveries, child-process crash boundaries, `EmptyDiskRejoin`/`ConfigMismatch` refusal, entity receipt reopen, and control headroom in [`s6_disk_and_quorum.rs`](../../crates/cluster-net/tests/s6_disk_and_quorum.rs).
 
 **AC**
 

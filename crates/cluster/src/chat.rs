@@ -43,6 +43,10 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    pub(crate) const fn from_parts(key: ChatKey, owner: Owner, seq: u64) -> Self {
+        Self { key, owner, seq }
+    }
+
     /// The chat whose turn this ticket completes.
     pub fn key(self) -> ChatKey {
         self.key
@@ -237,6 +241,9 @@ pub struct Chat {
     pub inbox: VecDeque<(i64, Vec<u8>)>,
     /// Committed effects awaiting external dispatch.
     pub outbox: Vec<Intent>,
+    /// Committed effects indexed by completed `seq`, retained even after `Ack` so
+    /// authorized clients can fetch committed replies by sequence (`AC-A4.4`).
+    pub committed: BTreeMap<u64, Vec<Vec<u8>>>,
 }
 
 impl Chat {
@@ -269,6 +276,7 @@ impl Chat {
                         index,
                         payload: payload.clone(),
                     }));
+                self.committed.insert(ticket.seq, intents.clone());
                 self.inbox.pop_front();
                 self.done = ticket.seq;
                 self.attempts = 0;
@@ -370,6 +378,11 @@ impl Machine {
     /// Inspect local state as of the most recently applied slot.
     pub fn chat(&self, key: ChatKey) -> Option<&Chat> {
         self.chats.get(&key)
+    }
+
+    /// Iterate over all chats currently tracked in this partition.
+    pub fn chats(&self) -> impl Iterator<Item = (&ChatKey, &Chat)> {
+        self.chats.iter()
     }
 
     /// Apply one chosen command in log order. No user code runs during replay.

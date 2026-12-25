@@ -39,10 +39,6 @@ impl Replica {
     }
 
     pub(super) fn check_owner(&mut self, command: Command, target: Worker, out: &mut Vec<Action>) {
-        if !self.disk.voters.contains(&target.node) {
-            out.push(Action::Retry(command));
-            return;
-        }
         let id = self.schedule(16, out);
         self.probes.candidate = Some(Attempt {
             id,
@@ -54,9 +50,7 @@ impl Replica {
 
     pub(super) fn on_probe(&mut self, from: NodeId, probe: Probe, out: &mut Vec<Action>) {
         match probe {
-            Probe::Check(attempt, target)
-                if attempt.0.node == from && self.disk.voters.contains(&target.node) =>
-            {
+            Probe::Check(attempt, target) if attempt.0.node == from => {
                 let ping = self.schedule(6, out);
                 self.probes.pings.insert(ping, (attempt, target));
                 out.push(send(target.node, Probe::Ping(ping, target)));

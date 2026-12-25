@@ -135,7 +135,7 @@ The [standalone Echo 00 consumer](../../tests/standalone/echo/) runs outside the
 
 [Work plan and prototype limits](cluster.md#owners) · [Polling and webhook ingress tests](cluster.md#telegram)
 
-**Simulated · first cluster milestone · requires [R1](#r1), [S6](storage.md#s6).** Attach a Tokio [TCP and mutual TLS driver](../decisions/proposed/architecture/distributed-chats.md#wire) to the [Sans-I/O core](../architecture.md#cluster). Replay the [network-partition tests](../../crates/cluster/tests/topology.rs) across separate processes. Submit application events directly using [stable actor keys](cluster.md#owners). Verify [peer discovery](../decisions/proposed/architecture/distributed-chats.md#discovery) and [owner placement](../decisions/proposed/architecture/distributed-chats.md#placement) separately.
+**Implemented · first cluster milestone · requires [R1](#r1), [S6](storage.md#s6).** Implemented in [`crates/cluster-net`](../../crates/cluster-net/src/lib.rs) (TCP+mTLS framing, SWIM peer discovery, SHA-256 HRW placement, non-voting workers, and quorum recovery) and verified in [`r5_r6_network_and_handoff.rs`](../../crates/cluster-net/tests/r5_r6_network_and_handoff.rs).
 
 **AC**
 
@@ -150,7 +150,7 @@ The [standalone Echo 00 consumer](../../tests/standalone/echo/) runs outside the
 
 [Simulator scenario](cluster.md) · [Failure points on three machines](cluster.md#handoff)
 
-**Handoff simulated · second cluster milestone · requires [R5](#r5), [S2](storage.md#s2).** Run the [stream and registration scenarios](cluster.md#handoff) and the [addressed room](domains.md#dm3) on three machines. Verify that pending intents can be acknowledged by the new owner and that a delayed acknowledgment from the previous owner is rejected. Trigger migration at a chosen turn boundary using the [handoff protocol](../decisions/proposed/architecture/distributed-chats.md#handoff). The [registration simulation](../../tests/distributed_chats/main.rs) also checks [send intents](../decisions/proposed/architecture/distributed-chats.md#effects).
+**Implemented · second cluster milestone · requires [R5](#r5), [S2](storage.md#s2).** Live `Drain`/`Activate`/`Abort`/`Recover` migration over TCP+mTLS voters (`ClusterNode::handoff` in [`node.rs`](../../crates/cluster-net/src/node.rs)), verified on `Profile::step` with sibling isolation, incompatible-schema `Abort`, `A -> B -> A` epoch fencing, `Fail`, real child-process crash on `Activate`, and both `Finish`-vs-`Recover` orderings in [`r5_r6_network_and_handoff.rs`](../../crates/cluster-net/tests/r5_r6_network_and_handoff.rs).
 
 **AC**
 

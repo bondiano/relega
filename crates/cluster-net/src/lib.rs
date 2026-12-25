@@ -1,0 +1,30 @@
+//! Live Tokio TCP + mutual TLS peer cluster driver (`S6`, `R5`, `R6`, `DM4`).
+//!
+//! Connects the `#![no_std]` Sans-I/O [`relega_cluster::Replica`] state machine to:
+//! - atomic `fsync`ed disk images ([`disk`]),
+//! - mutual TLS 1.3 length-bounded framing ([`tls`], [`wire`]),
+//! - deterministic SHA-256 HRW placement and SWIM peer membership ([`placement`]),
+//! - multi-process quorum execution and live handoff ([`node`]), and
+//! - external delivery with pre-send claims and `Unknown` reconciliation ([`delivery`]).
+
+pub mod delivery;
+pub mod disk;
+pub mod node;
+pub mod placement;
+pub mod tls;
+pub mod wire;
+
+pub use delivery::{
+    DeliveryError, DeliveryId, DeliveryOutcome, EffectReceiver, ExternalDeliveryWorker,
+    ReconcileRequest, Reconciliation, ReconciliationAuth,
+};
+pub use disk::{ClaimState, DiskClaimLog, DiskCrashPoint, DiskError, DiskReplicaStore};
+pub use node::{ClusterError, ClusterNode, NodeConfig};
+pub use placement::{
+    Membership, NodeRole, PeerRecord, PeerState, owner_score, rank_candidates, shard_for_key,
+};
+pub use tls::{NodeTlsMaterial, TlsError, build_client_config, build_server_config};
+pub use wire::{
+    DEFAULT_MAX_FRAME_BYTES, FRAME_MAGIC, RpcBody, RpcResult, WIRE_VERSION, WireChatView,
+    WireError, WireFrame,
+};

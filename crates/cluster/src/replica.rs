@@ -3,6 +3,7 @@
 use alloc::collections::{BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
+use crate::codec::is_worker_pong;
 use crate::{
     Action, Ballot, Command, Durable, Event, Machine, Message, NodeId, TimerId, Worker, WriteId,
 };
@@ -185,7 +186,9 @@ impl Replica {
                 self.probe_timeout(id, out);
                 self.timeout(id, out);
             }
-            Event::Received { from, message } if self.disk.voters.contains(&from) => {
+            Event::Received { from, message }
+                if self.disk.voters.contains(&from) || is_worker_pong(&message) =>
+            {
                 self.receive(from, message, out);
             }
             Event::Sync => self.broadcast(&Message::Sync { slot: self.slot() }, false, out),
@@ -412,7 +415,13 @@ impl Replica {
         let command = self.disk.log.last().expect("newly persisted slot").clone();
         let outcome = self.machine.apply(&command);
         let request = self.round.take().map(|r| r.original);
-        let local = learned_from.is_none() && request.as_ref() == Some(&command);
+        // A non-Barrier command adopted and learned from a peer has already committed
+        // with its exact outcome; re-proposing it would create a duplicate slot (and a
+        // spurious Stale rejection for non-idempotent transitions like Claim/Begin/Finish).
+        // Barrier still requires a local round so a lagging replica never finishes on a
+        // historical Barrier slot before catching up to newer committed entries.
+        let local = request.as_ref() == Some(&command)
+            && (learned_from.is_none() || !matches!(command, Command::Barrier));
         out.push(Action::Applied {
             slot,
             command: command.clone(),

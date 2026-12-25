@@ -64,6 +64,31 @@ impl Durable {
         }
     }
 
+    /// Voter node ID that owns this durable disk image.
+    pub const fn node(&self) -> NodeId {
+        self.node
+    }
+
+    /// Fixed voting trio for this partition.
+    pub const fn voters(&self) -> [NodeId; 3] {
+        self.voters
+    }
+
+    /// Configured per-chat inbox capacity.
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Configured retry budget per inbox head.
+    pub const fn max_attempts(&self) -> u32 {
+        self.max_attempts
+    }
+
+    /// Whether this partition uses entity-scoped command IDs.
+    pub const fn is_entity_scope(&self) -> bool {
+        matches!(self.scope, ReceiptScope::Entity)
+    }
+
     /// Contiguous learned prefix, excluding any unconfirmed vote.
     pub fn log(&self) -> &[Command] {
         &self.log

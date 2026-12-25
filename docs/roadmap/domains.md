@@ -51,7 +51,7 @@ Within a partition, the default constructors preserve Telegram's bot-wide `(bot,
 
 ## DM4. Deliver beyond the simulator
 
-**Planned · requires [DM3](#dm3), [S6](storage.md#s6) and [R5](runtime.md#r5).** [Watermill](https://watermill.io/) separates event publication from handling. Its [outbox](https://watermill.io/advanced/forwarder/) and [message acknowledgments](https://watermill.io/docs/message/) inform the boundary between committing an intent and confirming delivery. Relega currently has no broker or external delivery worker.
+**Implemented · requires [DM3](#dm3), [S6](storage.md#s6) and [R5](runtime.md#r5).** Real-disk pre-send claims (`DiskClaimLog`), permanent `DeliveryId(key, seq, index)` preservation across handoffs, deduplicating-receiver retry vs non-idempotent `Unknown` + authorized `reconcile_unknown`, two non-voting gateways over three live TCP+mTLS voters, and the `MSG3` `EffectivelyOnce` projection boundary live in [`crates/cluster-net/src/delivery.rs`](../../crates/cluster-net/src/delivery.rs) and [`dm4_external_delivery.rs`](../../crates/cluster-net/tests/dm4_external_delivery.rs).
 
 1. With real disks, crash after committing an intent and before sending. A fresh worker must find the same intent ID and payload. Interrupt acknowledgment and check the queue again after restart.
 2. Use a test receiver that records the stable delivery ID `(key, seq, index)`. An ownership change leaves this ID intact. Drop the response after acceptance, move ownership and retry only where the receiver can deduplicate. For an ambiguous non-idempotent send, record `Unknown` and reconcile before any manual resend.

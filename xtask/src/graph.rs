@@ -84,6 +84,7 @@ pub(super) fn check() -> Result<()> {
         ("relega-core", minimal, Build::Actors),
         ("relega-storage", &[], Build::Storage),
         ("relega-sqlite", &[], Build::Storage),
+        ("relega-cluster-net", &[], Build::ClusterNet),
         ("relega-room", minimal, Build::Actors),
         ("relega-tokio", minimal, Build::ActorRuntime),
         ("relega-webchat", &[], Build::WebChat),
@@ -122,6 +123,7 @@ pub(super) fn check() -> Result<()> {
 enum Build {
     Actors,
     Storage,
+    ClusterNet,
     ActorRuntime,
     WebChat,
     Portable,
@@ -137,14 +139,14 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
         .collect();
     if matches!(
         build,
-        Build::Actors | Build::Storage | Build::ActorRuntime | Build::WebChat
+        Build::Actors | Build::Storage | Build::ClusterNet | Build::ActorRuntime | Build::WebChat
     ) {
         for name in ["relega", "relega-client", "relega-types", "relega-testing"] {
             if names.contains(name) {
                 bail!("Telegram dependency in {build:?} build: {package} -> {name}");
             }
         }
-        if !matches!(build, Build::Storage) && !names.contains("relega-core") {
+        if !matches!(build, Build::Storage | Build::ClusterNet) && !names.contains("relega-core") {
             bail!("{package}: missing relega-core");
         }
     }
@@ -183,6 +185,17 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             "tokio-tungstenite",
             "relega-tokio",
             "tokio",
+        ],
+        Build::ClusterNet => &[
+            "relega-http",
+            "relega-ureq",
+            "ureq",
+            "relega-reqwest",
+            "reqwest",
+            "hyper",
+            "axum",
+            "tokio-tungstenite",
+            "rusqlite",
         ],
         Build::WebChat => &[
             "relega-http",
@@ -292,6 +305,32 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                     | "tokio"
             )
         )),
+        "relega-cluster-net" => Some(
+            matches!(
+                (kind, to),
+                (
+                    "normal",
+                    "relega-cluster"
+                        | "rustls"
+                        | "serde"
+                        | "serde_json"
+                        | "sha2"
+                        | "thiserror"
+                        | "tokio"
+                        | "tokio-rustls"
+                        | "tracing"
+                ) | (
+                    "dev",
+                    "pretty_assertions"
+                        | "rcgen"
+                        | "relega-core"
+                        | "relega-room"
+                        | "relega-sqlite"
+                        | "relega-storage"
+                        | "tempfile"
+                )
+            ) || (kind == "normal" && optional && to == "rcgen"),
+        ),
         "relega-room" => Some(matches!(
             (kind, to),
             ("normal", "relega-core") | ("dev", "relega-cluster")
@@ -383,8 +422,8 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
         // Allowed internal edges always point downwards, ruling out cycles by construction.
         let allowed_internal: &[&str] = match from {
             "relega-types" | "relega-macros" | "relega-tokio" | "relega-cluster"
-            | "relega-storage" | "relega-sqlite" | "xtask" | "relega-room" | "relega-webchat"
-            | "relega-webrooms" => &[],
+            | "relega-cluster-net" | "relega-storage" | "relega-sqlite" | "xtask"
+            | "relega-room" | "relega-webchat" | "relega-webrooms" => &[],
             "relega-core" | "relega-client" => &["relega-types"],
             "relega-http" => &["relega-client"],
             "relega-reqwest" | "relega-ureq" => &["relega-client", "relega-http"],

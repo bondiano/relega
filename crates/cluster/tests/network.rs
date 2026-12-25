@@ -512,3 +512,60 @@ fn only_the_current_owner_can_ack_the_head_and_replay_does_not_resurrect_it() {
     assert!(room.inbox.is_empty() && room.outbox.is_empty());
     assert_converged(&net);
 }
+
+#[test]
+fn adopted_non_barrier_command_learned_from_peer_is_not_reproposed_as_duplicate() {
+    let mut net = Network::for_entities(NODES, 8, 2);
+    let key = ChatKey::entity(30, 1);
+    let worker = Worker { node: 4, boot: 1 };
+    assert_eq!(
+        decide(&mut net, Command::enqueue(key, 1, b"/name".to_vec())),
+        Outcome::Admitted(1)
+    );
+    let Outcome::Owned(owner) = decide(&mut net, Command::Claim { key, worker }) else {
+        panic!("claim");
+    };
+
+    // Voter 2 proposes Begin; once voter 2 has accepted it, isolate voter 2 briefly from 1
+    // and let voter 3 propose Barrier so voter 3 adopts voter 2's Begin and broadcasts Learn!
+    let begin = Command::Begin { key, owner, seq: 1 };
+    net.propose(0, 2, begin.clone());
+    until(&mut net, |n| {
+        n.disk(0, 2)
+            .accepted()
+            .is_some_and(|(_, cmd)| cmd == &begin)
+    });
+    // Drop voter 2's own Accept to voter 1 & 3 so voter 3 adopts Begin via Prepare/Promise.
+    while net
+        .drop_next(|_, from, to, m| from == 2 && to != 2 && matches!(m, Message::Accept { .. }))
+    {
+    }
+    net.propose(0, 3, Command::Barrier);
+    assert!(net.run(512));
+    assert_converged(&net);
+
+    let local_on_2: Vec<_> = net
+        .take_observations()
+        .into_iter()
+        .filter_map(|(_, w, a)| match a {
+            Action::Applied {
+                local: true,
+                outcome,
+                ..
+            } if w.node == 2 => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(local_on_2.as_slice(), [Outcome::Begun(_)]),
+        "voter 2 must receive its exact Begun outcome once, got {local_on_2:?}"
+    );
+    // Log must contain Begin exactly once (not duplicated with a Stale rejection).
+    let begin_count = net
+        .disk(0, 2)
+        .log()
+        .iter()
+        .filter(|cmd| *cmd == &begin)
+        .count();
+    assert_eq!(begin_count, 1);
+}
