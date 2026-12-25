@@ -23,6 +23,16 @@ java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -workers auto -deadl
   -config specs/tla/RelegaOwnershipHandoff.cfg specs/tla/RelegaOwnershipHandoff.tla
 ```
 
+## Generating Process Diagrams from TLC
+
+Compact visualization configs ([`RelegaConsensusViz.cfg`](RelegaConsensusViz.cfg) and [`RelegaOwnershipHandoffViz.cfg`](RelegaOwnershipHandoffViz.cfg)) drive `tlc2.TLC -dump dot,actionlabels,colorize` via [`export_diagrams.py`](export_diagrams.py) to export quotient protocol state machines and concrete fault/fencing traces directly into [`docs/diagrams/tla/`](../../docs/diagrams/tla/):
+
+```bash
+TLA2TOOLS_JAR=/path/to/tla2tools.jar python3 specs/tla/export_diagrams.py
+```
+
+See [`docs/diagrams/README.md`](../../docs/diagrams/README.md) and [`docs/architecture.md`](../../docs/architecture.md#formal-tla-diagrams) for the rendered SVG/PNG diagrams.
+
 ## Complementary Executable Verification in Rust
 
 Formal TLA+ model checking proves protocol-level invariants; executable Rust suites verify the real code and runtime:

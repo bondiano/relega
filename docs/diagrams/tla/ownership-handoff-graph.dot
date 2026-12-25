@@ -1,0 +1,47 @@
+digraph RelegaOwnershipHandoffTLC {
+  graph [rankdir=TB, fontname="Helvetica", fontsize=11, pad=0.3, nodesep=0.45, ranksep=0.55, bgcolor="white",
+         label="RelegaOwnershipHandoff.tla -- TLC Quotient Process Graph\n(Extracted from 154 distinct TLC states, 439 transitions; full model: 12,403 states, 0 errors)", labelloc=t, fontsize=13];
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10, margin="0.14,0.08", penwidth=1.4];
+  edge [fontname="Helvetica", fontsize=9, color="#475569", fontcolor="#1e293b"];
+
+  Unowned [label="Unowned\n(owner = NONE)\n[2 TLC states]", fillcolor="#f1f5f9", color="#475569"];
+  OwnedIdle [label="Owned Idle\n(epoch >= 1, inbox = 0)\n[4 TLC states]", fillcolor="#dbeafe", color="#1d4ed8"];
+  OwnedReady [label="Owned Ready\n(admitted > done)\n[6 TLC states]", fillcolor="#bfdbfe", color="#1d4ed8"];
+  DrainingIdle [label="Draining (Idle)\n(drainingTo = target)\n[10 TLC states]", fillcolor="#fef3c7", color="#b45309"];
+  RunningTurn [label="Turn Running\n(running = ticket)\n[6 TLC states]", fillcolor="#e0e7ff", color="#4338ca"];
+  RunningDraining [label="Turn Running + Drain\n(finish before handoff)\n[6 TLC states]", fillcolor="#fde68a", color="#b45309"];
+  CommittedOutbox [label="Committed + Outbox\n(done = 1, claim = None)\n[24 TLC states]", fillcolor="#dcfce7", color="#15803d"];
+  OutboxClaimed [label="Effect Claimed\n(DiskClaimLog fsync)\n[48 TLC states]", fillcolor="#bbf7d0", color="#15803d"];
+  OutboxUnknown [label="Outbox Unknown\n(Blocks Tail Sends)\n[12 TLC states]", fillcolor="#fee2e2", color="#b91c1c"];
+  DeliveredDone [label="Delivered & Acked\n(outbox empty)\n[36 TLC states]", fillcolor="#d1fae5", color="#047857"];
+
+  Invariants [shape=note, style="filled", fillcolor="#f8fafc", color="#64748b", fontsize=9, label="TLC-Verified Safety Invariants (0 violations):\l• EpochMonotonic\l• NoDuplicateTurnCommit\l• DoneMatchesCommitted\l• InFlightMatchesCurrentOwner\l• OutboxStrictlyOrdered\l• NonIdempotentAtMostOnceAutoSend\l• UnknownHeadBlocksTail\l"];
+
+  CommittedOutbox -> CommittedOutbox [label="Recover (8)\nStaleFinishFenced (16)", color="#9333ea", fontcolor="#6b21a8", style=dashed];
+  CommittedOutbox -> OutboxClaimed [label="ClaimHeadEffect (24)"];
+  DeliveredDone -> DeliveredDone [label="Recover (12)\nStaleFinishFenced (24)", color="#9333ea", fontcolor="#6b21a8", style=dashed];
+  DrainingIdle -> DrainingIdle [label="Admit (4)\nStaleFinishFenced (4)", color="#9333ea", fontcolor="#6b21a8", style=dashed];
+  DrainingIdle -> OwnedIdle [label="AbortHandoff (2)\nActivate (2)\nRecover (2)", color="#d97706", fontcolor="#92400e", style=dashed];
+  DrainingIdle -> OwnedReady [label="AbortHandoff (2)\nActivate (2)\nRecover (2)", color="#d97706", fontcolor="#92400e", style=dashed];
+  OutboxClaimed -> DeliveredDone [label="DeliverAndAckHead (48)"];
+  OutboxClaimed -> OutboxClaimed [label="DeliverResponseLost (24)\nRecover (16)\nStaleFinishFenced (32)", color="#9333ea", fontcolor="#6b21a8", style=dashed];
+  OutboxClaimed -> OutboxUnknown [label="DeliverResponseLost (12)", color="#dc2626", fontcolor="#991b1b", penwidth=1.8];
+  OutboxUnknown -> DeliveredDone [label="ReconcileUnknownConfirmed (12)", color="#059669", fontcolor="#065f46", penwidth=1.8];
+  OutboxUnknown -> OutboxUnknown [label="Recover (4)\nStaleFinishFenced (8)", color="#9333ea", fontcolor="#6b21a8", style=dashed];
+  OwnedIdle -> DrainingIdle [label="Drain (4)"];
+  OwnedIdle -> OwnedIdle [label="Recover (2)", color="#d97706", fontcolor="#92400e", style=dashed];
+  OwnedIdle -> OwnedReady [label="Admit (4)"];
+  OwnedReady -> DrainingIdle [label="Drain (6)"];
+  OwnedReady -> OwnedReady [label="Recover (2)\nStaleFinishFenced (4)", color="#9333ea", fontcolor="#6b21a8", style=dashed];
+  OwnedReady -> RunningTurn [label="Begin (6)"];
+  RunningDraining -> CommittedOutbox [label="Finish (12)"];
+  RunningDraining -> OwnedReady [label="Fail (2)\nRecover (2)", color="#d97706", fontcolor="#92400e", style=dashed];
+  RunningDraining -> RunningDraining [label="StaleFinishFenced (4)", color="#9333ea", fontcolor="#6b21a8", style=dashed];
+  RunningTurn -> CommittedOutbox [label="Finish (12)"];
+  RunningTurn -> OwnedReady [label="Fail (2)\nRecover (2)", color="#d97706", fontcolor="#92400e", style=dashed];
+  RunningTurn -> RunningDraining [label="Drain (6)"];
+  RunningTurn -> RunningTurn [label="StaleFinishFenced (4)", color="#9333ea", fontcolor="#6b21a8", style=dashed];
+  Unowned -> OwnedIdle [label="Claim (2)"];
+  Unowned -> OwnedReady [label="Claim (2)"];
+  Unowned -> Unowned [label="Admit (1)"];
+}

@@ -1,0 +1,30 @@
+direction: down
+shape: sequence_diagram
+
+cpp_gw: "Gateway\n[HRW + SWIM]"
+cpp_quorum: "Voter Trio\n[relega-cluster]"
+cpp_w1: "Worker A\n[epoch e]"
+cpp_w2: "Worker B\n[epoch e+1]"
+db_claim: "DiskClaimLog\n[fsync]"
+ex_receiver: "External Receiver\n[DeliveryId]"
+
+cpp_gw -> cpp_quorum: "Command::Drain(to=B)"
+cpp_quorum -> cpp_w1: "drainingTo=B (finish active)"
+cpp_gw -> cpp_quorum: "Admit(new_event) during drain"
+cpp_w1 -> cpp_quorum: "Finish(seq, epoch e, intents)"
+cpp_quorum -> cpp_w2: "Activate(snapshot, epoch e+1)"
+
+cpp_w2 -> cpp_quorum: "schema mismatch: Abort"
+cpp_quorum -> cpp_w2: "or Recover(B, epoch e+1)"
+cpp_w1 -> cpp_quorum: "late Finish(epoch e)"
+cpp_quorum -> cpp_w1: "Rejected(Stale)"
+
+cpp_w2 -> cpp_quorum: "Begin(next_seq, epoch e+1)"
+cpp_w2 -> cpp_quorum: "Finish(next_seq, intents)"
+
+cpp_w2 -> db_claim: "persist Claim(DeliveryId)"
+db_claim -> cpp_w2: "fsync OK"
+cpp_w2 -> ex_receiver: "deliver(DeliveryId)"
+ex_receiver -> cpp_w2: "Ack (or response lost)"
+cpp_w2 -> cpp_quorum: "Command::Ack(seq, idx, e+1)"
+cpp_w2 -> db_claim: "or record Unknown (reconcile)"

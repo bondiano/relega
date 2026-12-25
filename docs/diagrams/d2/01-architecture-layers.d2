@@ -1,0 +1,41 @@
+direction: down
+
+ex_telegram: "Telegram Bot API\n[HTTPS, JSON]"
+mf_webrooms: "webrooms UI\n[HTML, WS v2]"
+ex_discord: "Discord API\n[Gateway, REST]"
+cpp_device: "device.rs\n[ESP32, no_std]"
+
+cpp_facade: "relega\n[Telegram, Facade]"
+cpp_webrooms: "relega-webrooms\n[Axum, WS v2]"
+cpp_discord: "relega-discord\n[Twilight 0.18]"
+cpp_room: "relega-room\n[RoomBot, GroupRoom]"
+
+cpp_tokio: "relega-tokio\n[Registry, Polling]"
+cpp_core: "relega-core\n[Actor, no_std]"
+cpp_cnet: "relega-cluster-net\n[TCP, mTLS, SWIM]"
+cpp_cluster: "relega-cluster\n[Paxos, Sans-I/O]"
+
+db_sqlite: "relega-sqlite\n[WAL, sync=FULL]"
+db_disk: "DiskReplicaStore\n[fsync, CRC32]"
+
+ex_telegram <-> cpp_facade: "Bot API 10.5\n[reqwest / ureq]"
+mf_webrooms <-> cpp_webrooms: "HTTP + WS v2"
+ex_discord <-> cpp_discord: "Gateway + REST"
+cpp_device -> cpp_room: "on_text / on_arrival"
+
+cpp_facade -> cpp_core: "Bot, Plugin"
+cpp_facade -> cpp_tokio: "Polling, Actors"
+cpp_webrooms -> cpp_room: "GroupRoom, Profile"
+cpp_webrooms -> cpp_tokio: "Registry::keyed"
+cpp_webrooms -> db_sqlite: "SqliteDurableHost"
+cpp_webrooms -> cpp_cnet: "ClusterNode (A4)"
+
+cpp_discord -> cpp_core: "Profile::step"
+cpp_discord -> cpp_tokio: "Registry::keyed"
+cpp_discord -> db_sqlite: "SqliteDurableHost"
+
+cpp_room -> cpp_core: "Aggregate, Scene"
+cpp_tokio -> cpp_core: "Actor::receive"
+db_sqlite -> cpp_core: "AckStatus, Gap"
+cpp_cnet -> cpp_cluster: "Replica::step"
+cpp_cnet -> db_disk: "persist_image"

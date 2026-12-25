@@ -1,0 +1,31 @@
+direction: down
+shape: sequence_diagram
+
+caller_user: "Adapter Caller\n[Poll / WS / Discord]"
+cpp_registry: "Actors::try_dispatch\n[relega-tokio]"
+qu_mailbox: "Per-Key FIFO\n[mpsc, Permit]"
+cpp_actor: "ActorTask\n[relega-core]"
+ops_telemetry: "TelemetrySink\n[relega.turn]"
+db_failure: "FailureLog\n[relega-sqlite S3]"
+
+caller_user -> cpp_registry: "try_dispatch(event)"
+cpp_registry -> cpp_registry: "key(event) +\nquarantine check"
+cpp_registry -> qu_mailbox: "acquire Permit + try_reserve"
+qu_mailbox -> caller_user: "Ticket (or Rejected)"
+
+qu_mailbox -> cpp_actor: "Command::Turn(event, permit)"
+cpp_actor -> ops_telemetry: "emit TurnStarted"
+cpp_actor -> cpp_actor: "Actor::receive\nto Change::Set"
+cpp_actor -> ops_telemetry: "emit TurnFinished"
+cpp_actor -> caller_user: "Outcome via Ticket"
+
+cpp_actor -> cpp_registry: "panic caught to RestartBudget"
+cpp_registry -> cpp_actor: "respawn Arc<S> or Quarantine"
+
+caller_user -> cpp_registry: "health(timeout)"
+cpp_registry -> caller_user: "Healthy / Overloaded / Draining"
+
+caller_user -> cpp_registry: "shutdown(grace)"
+cpp_registry -> qu_mailbox: "close intake + drain"
+cpp_registry -> db_failure: "on_unfinished to record(S3)"
+cpp_registry -> caller_user: "quiescence complete"

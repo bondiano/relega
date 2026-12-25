@@ -1,0 +1,30 @@
+digraph RelegaConsensusTLC {
+  graph [rankdir=TB, fontname="Helvetica", fontsize=11, pad=0.3, nodesep=0.45, ranksep=0.5, bgcolor="white",
+         label="RelegaConsensus.tla -- TLC Quotient Protocol Graph\n(Extracted from 11416 distinct TLC states, 61384 transitions; full TLC: 96.4M states, 0 errors)", labelloc=t, fontsize=13];
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10, margin="0.14,0.08", penwidth=1.4];
+  edge [fontname="Helvetica", fontsize=9, color="#475569", fontcolor="#1e293b"];
+
+  Init [label="Init (Slot 1)\ndiskLog = empty, NoBallot\n[8 TLC states]", fillcolor="#f1f5f9", color="#475569"];
+  PrepareSent [label="Phase 1a: Prepare Sent\ndiskPromised persisted (fsync)\n[344 TLC states]", fillcolor="#dbeafe", color="#1d4ed8"];
+  PromiseQuorum [label="Phase 1b: Promise Quorum (>=2)\nSafe ballot & prior votes\n[3408 TLC states]", fillcolor="#bfdbfe", color="#1d4ed8"];
+  AcceptProposed [label="Phase 2a: Accept Proposed\nSingleValuePerBallot\n[4920 TLC states]", fillcolor="#e0e7ff", color="#4338ca"];
+  AcceptedQuorum [label="Phase 2b: Accepted Quorum (>=2)\ndiskAccepted persisted (fsync)\n[1224 TLC states]", fillcolor="#fef3c7", color="#b45309"];
+  DecidedQuorum [label="Decided (1..2 Voters Logged)\nLearn broadcast to peers\n[1296 TLC states]", fillcolor="#dcfce7", color="#15803d"];
+  AllLearned [label="All 3 Voters Committed\nAgreement on slot 1\n[216 TLC states]", fillcolor="#d1fae5", color="#047857"];
+
+  Invariants [shape=note, style="filled", fillcolor="#f8fafc", color="#64748b", fontsize=9, label="TLC-Verified Safety Invariants (0 violations):\l• UniqueChosenPerSlot\l• Agreement (prefix equality)\l• LogMatchesChosen\l• SingleValuePerBallot\l• PersistBeforeReply (fsync)\l\lFault model active in EVERY phase:\l• Crash(v) / Restart(v) preserves diskLog,\l  diskPromised, diskAccepted\l"];
+
+  AcceptProposed -> AcceptProposed [label="SendPrepare (676)\nHandlePrepare (1780)\nHandleAccept (1848)\nCrash (7380)\nRestart (7380)", color="#94a3b8", fontcolor="#475569", style=dashed];
+  AcceptProposed -> AcceptedQuorum [label="HandleAccept (1728)", color="#1d4ed8", fontcolor="#1e3a8a", penwidth=1.6];
+  AcceptedQuorum -> AcceptedQuorum [label="SendPrepare (120)\nHandlePrepare (252)\nHandleAccept (216)\nCrash (1836)\nRestart (1836)", color="#94a3b8", fontcolor="#475569", style=dashed];
+  AcceptedQuorum -> DecidedQuorum [label="Decide (648)", color="#059669", fontcolor="#065f46", penwidth=1.8];
+  AllLearned -> AllLearned [label="Crash (324)\nRestart (324)", color="#94a3b8", fontcolor="#475569", style=dashed];
+  DecidedQuorum -> AllLearned [label="HandleLearn (972)", color="#059669", fontcolor="#065f46", penwidth=1.8];
+  DecidedQuorum -> DecidedQuorum [label="HandleLearn (1944)\nCrash (1944)\nRestart (1944)", color="#94a3b8", fontcolor="#475569", style=dashed];
+  Init -> Init [label="Crash (12)\nRestart (12)", color="#94a3b8", fontcolor="#475569", style=dashed];
+  Init -> PrepareSent [label="SendPrepare (12)", color="#1d4ed8", fontcolor="#1e3a8a", penwidth=1.6];
+  PrepareSent -> PrepareSent [label="SendPrepare (156)\nHandlePrepare (120)\nCrash (516)\nRestart (516)", color="#94a3b8", fontcolor="#475569", style=dashed];
+  PrepareSent -> PromiseQuorum [label="HandlePrepare (524)", color="#1d4ed8", fontcolor="#1e3a8a", penwidth=1.6];
+  PromiseQuorum -> AcceptProposed [label="SendAccept (1272)", color="#1d4ed8", fontcolor="#1e3a8a", penwidth=1.6];
+  PromiseQuorum -> PromiseQuorum [label="SendPrepare (404)\nHandlePrepare (2796)\nCrash (5112)\nRestart (5112)", color="#94a3b8", fontcolor="#475569", style=dashed];
+}

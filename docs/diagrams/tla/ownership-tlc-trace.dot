@@ -1,0 +1,30 @@
+digraph OwnershipTLCTrace {
+  graph [rankdir=TB, fontname="Helvetica", pad=0.25, ranksep=0.38, bgcolor="white",
+         label="Concrete TLC-Verified Fault & Fencing Trace (RelegaOwnershipHandoff.tla)\nReal reachable states extracted from TLC -dump dot", labelloc=t, fontsize=12];
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9, margin="0.12,0.06", penwidth=1.3];
+  edge [fontname="Helvetica", fontsize=9, color="#334155", fontcolor="#0f172a"];
+
+  S0 [label="S0: owner=NONE e=0 | drain=NONE\nadmitted=0 done=0 run=idle inFlight=0 | claim=None", fillcolor="#f8fafc", color="#475569"];
+  S1 [label="S1: owner=NONE e=0 | drain=NONE\nadmitted=1 done=0 run=idle inFlight=0 | claim=None", fillcolor="#f8fafc", color="#475569"];
+  S0 -> S1 [label="  Admit", color="#334155", fontcolor="#334155", penwidth=1.5];
+  S2 [label="S2: owner=A e=1 | drain=NONE\nadmitted=1 done=0 run=idle inFlight=0 | claim=None", fillcolor="#f8fafc", color="#475569"];
+  S1 -> S2 [label="  Claim", color="#334155", fontcolor="#334155", penwidth=1.5];
+  S3 [label="S3: owner=A e=1 | drain=NONE\nadmitted=1 done=0 run=active inFlight=1 | claim=None", fillcolor="#f8fafc", color="#475569"];
+  S2 -> S3 [label="  Begin", color="#334155", fontcolor="#334155", penwidth=1.5];
+  S4 [label="S4: owner=A e=1 | drain=B\nadmitted=1 done=0 run=active inFlight=1 | claim=None", fillcolor="#f8fafc", color="#475569"];
+  S3 -> S4 [label="  Drain", color="#334155", fontcolor="#334155", penwidth=1.5];
+  S5 [label="S5: owner=B e=2 | drain=NONE\nadmitted=1 done=0 run=idle inFlight=1 | claim=None", fillcolor="#fef3c7", color="#b45309"];
+  S4 -> S5 [label="  Recover", color="#334155", fontcolor="#334155", penwidth=1.5];
+  S6 [label="S6: owner=B e=2 | drain=NONE\nadmitted=1 done=0 run=idle inFlight=0 | claim=None", fillcolor="#f3e8ff", color="#7e22ce"];
+  S5 -> S6 [label="  StaleFinishFenced", color="#7e22ce", fontcolor="#7e22ce", penwidth=1.5];
+  S7 [label="S7: owner=B e=2 | drain=NONE\nadmitted=1 done=0 run=active inFlight=1 | claim=None", fillcolor="#f8fafc", color="#475569"];
+  S6 -> S7 [label="  Begin", color="#334155", fontcolor="#334155", penwidth=1.5];
+  S8 [label="S8: owner=B e=2 | drain=NONE\nadmitted=1 done=1 run=idle inFlight=0 | claim=None", fillcolor="#f8fafc", color="#475569"];
+  S7 -> S8 [label="  Finish", color="#334155", fontcolor="#334155", penwidth=1.5];
+  S9 [label="S9: owner=B e=2 | drain=NONE\nadmitted=1 done=1 run=idle inFlight=0 | claim=Claimed", fillcolor="#f8fafc", color="#475569"];
+  S8 -> S9 [label="  ClaimHeadEffect", color="#334155", fontcolor="#334155", penwidth=1.5];
+  S10 [label="S10: owner=B e=2 | drain=NONE\nadmitted=1 done=1 run=idle inFlight=0 | claim=Unknown", fillcolor="#fee2e2", color="#b91c1c"];
+  S9 -> S10 [label="  DeliverResponseLost", color="#dc2626", fontcolor="#dc2626", penwidth=1.5];
+  S11 [label="S11: owner=B e=2 | drain=NONE\nadmitted=1 done=1 run=idle inFlight=0 | claim=Delivered", fillcolor="#d1fae5", color="#047857"];
+  S10 -> S11 [label="  ReconcileUnknownConfirmed", color="#059669", fontcolor="#059669", penwidth=1.5];
+}

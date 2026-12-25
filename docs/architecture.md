@@ -1,6 +1,6 @@
 # Relega Architecture
 
-[Project root](../README.md) · [Messaging and recovery](messaging.md) · [Decisions](decisions/README.md) · [Development](dx.md) · [Roadmap](roadmap.md) · [Crate graph](#principles-and-workspace-layers)
+[Project root](../README.md) · [Process Diagrams (TLA+ & D2)](diagrams/README.md) · [Messaging and recovery](messaging.md) · [Decisions](decisions/README.md) · [Development](dx.md) · [Roadmap](roadmap.md) · [Crate graph](#principles-and-workspace-layers)
 
 The architecture separates **application decisions**, **state ownership** and **channel I/O**. The first is portable. The second determines which failures the application can recover from. The third translates between a typed event and a particular endpoint.
 
@@ -8,8 +8,8 @@ The architecture separates **application decisions**, **state ownership** and **
 | --- | --- | --- | --- |
 | A small sensor | [Room aggregate](../examples/room/src/lib.rs) | [Local entity](../crates/core/src/domain.rs), called synchronously | Latest receipt and one pending fact for the lifetime of the entity |
 | A text bot | [Registration scene](../examples/shared/profile.rs) and application plugins | A direct actor, or one actor per key in a [Tokio registry](../crates/tokio/README.md) | State outlives one input and can outlive a connection. A process restart loses it |
-| A failover test | Room or [registered chat](../tests/distributed_chats/main.rs) | Worker with a fenced ticket in the [simulated partition](#cluster) | Simulated snapshots, ordered inputs and pending intents across simulated failures |
-| A recoverable service **(proposed)** | A pure decision and deferred effects | [Transactional host](#durable-host) on a database or replicated partition | Accepted inputs, outcomes, state and unresolved effects within the declared policy |
+| A single-host durable service | Pure decision and deferred effects ([`S7`](roadmap/storage.md#s7), [`MSG2`–`MSG3`](roadmap/messaging.md)) | [`SqliteDurableHost`](../crates/sqlite/src/durable.rs) (WAL, `synchronous=FULL`) | Accepted inputs, receipts, versioned state, `MSG3` streams, and `Unknown` outbox effects across process crashes |
+| A replicated multi-process service | Room, webrooms (`A4`), or registered chat | [`relega-cluster-net`](../crates/cluster-net/src/lib.rs) (3 TCP+mTLS voters + `DiskReplicaStore` `fsync`) | Quorum-ordered inputs, snapshots, fenced epochs, live handoff (`R5`/`R6`), and `DM4` external delivery claims |
 
 The Rust call paths are separate. A local `Registry` does not transparently replicate its actors. A worker in a simulation explicitly loads a snapshot, runs application logic and proposes the result.
 
@@ -19,7 +19,10 @@ An agent is a program with state that outlives a single event. The application d
 
 **Local execution.** Applications can call `Actor::receive` directly, as in the [counter test](../crates/core/tests/agents.rs). For concurrent agents, [`Registry::keyed`](../crates/tokio/README.md#application-events) maps each event to a key, creates one owner per active key and feeds it from a bounded FIFO queue. The [ownership guarantee](decisions/accepted/architecture/session-actors.md) applies within that registry. Admission is in memory.
 
-**Distributed execution is the target architecture.** In the [proposed protocol](decisions/proposed/architecture/distributed-chats.md), a replicated log orders the inputs and records who can commit a turn. On [handoff](decisions/proposed/architecture/distributed-chats.md#handoff), a new worker takes over the same key, snapshot and pending inputs. The previous owner's epoch becomes stale. [`relega-cluster`](#cluster) simulates this protocol for [entity and chat partitions](../crates/cluster/README.md#entity-partitions-and-delivery). [Disk writes and inter-process networking](roadmap/cluster.md) are planned.
+**Distributed execution (`S6`, `R5`, `R6`, `DM4`).** In [`relega-cluster`](#cluster) and its live Tokio TCP+mTLS driver [`relega-cluster-net`](../crates/cluster-net/src/lib.rs), a 3-voter replicated log orders inputs on real `fsync` disks (`DiskReplicaStore`) and records who can commit a turn. On [handoff](decisions/proposed/architecture/distributed-chats.md#handoff), a new worker takes over the same key, snapshot and pending inputs while fencing the previous owner's epoch.
+
+![Actor Lifecycle, Admission and Supervision (D2)](diagrams/d2/02-actor-lifecycle-supervision.svg)
+*(Source: [`02-actor-lifecycle-supervision.d2`](diagrams/d2/02-actor-lifecycle-supervision.d2) · [PNG](diagrams/d2/02-actor-lifecycle-supervision.png))*
 
 ## Channel adapters
 
@@ -27,11 +30,18 @@ The key determines which events share state. The adapter determines how to read 
 
 | Adapter | Incoming event | State key | Reply target |
 | --- | --- | --- | --- |
-| [WebSocket example](../examples/webchat/src/main.rs) | Application-defined `Input` | Conversation ID, stable across reconnects | Current connection |
+| [WebSocket demo (`A2`)](../examples/webchat/src/main.rs) | Application-defined `Input` | Conversation ID, stable across reconnects | Current connection |
+| [WebRooms (`A3`/`A4`)](../examples/webrooms/README.md) | Versioned WS `v = 2` frames | `Address(1, room)` and `Address(2, (room, user))` | Bounded per-connection queue + `MSG3` cursor replay / `GET /rooms/{id}/events` |
 | [Device text](../examples/room/examples/device.rs) | Firmware-decoded text frame | Actor retained by the firmware | Nonblocking board queue |
 | [Device sensor](../examples/room/examples/device.rs) | `Visit` with a command ID | Explicit room address | A fact held until acknowledged |
 | [Telegram](../tests/scenes.rs) | Generated `Update` | [Chat and sender](roadmap/runtime.md#r1) by default | Message context |
-| [Discord](roadmap/agents.md#a5) **(planned)** | Channel message or interaction | Application choice, for example guild and member | Originating channel or interaction |
+| [Discord (`A5`)](../examples/discord/README.md) | `MESSAGE_CREATE` / `INTERACTION_CREATE` (`twilight-model`) | `(guild, channel, user)`, DM `(channel, user)`, or explicit `(guild, channel)` | Originating `ReplyTarget` (`ChannelMessage`, `InteractionCallback`, `ComponentUpdate`) |
+
+![Authenticated WebRooms & Recovery Flow (D2)](diagrams/d2/06-webrooms-a3-a4-flow.svg)
+*(Source: [`06-webrooms-a3-a4-flow.d2`](diagrams/d2/06-webrooms-a3-a4-flow.d2) · [PNG](diagrams/d2/06-webrooms-a3-a4-flow.png))*
+
+![Standalone Discord Adapter Flow (D2)](diagrams/d2/07-discord-adapter-a5-flow.svg)
+*(Source: [`07-discord-adapter-a5-flow.d2`](diagrams/d2/07-discord-adapter-a5-flow.d2) · [PNG](diagrams/d2/07-discord-adapter-a5-flow.png))*
 
 The [room plugin](../examples/room/src/lib.rs) is shared by the device text input and the WebSocket server. The Telegram test shares the registration rules through [`text_scene_with`](../src/text_scene.rs). Only the adapter needs an HTTP client or a socket. A direct sensor command needs neither. For the proposed HTTP, WSS, MQTT and peer profiles, see [transport choices](messaging.md#transports).
 
@@ -50,22 +60,12 @@ A local `Ticket` observes an admitted turn. An entity's receipt remembers its la
 
 <a id="durable-host"></a>
 
-## Recoverable execution (proposed)
+## Recoverable execution (`S7`, `MSG2`, `MSG3`)
 
-A host can restore a versioned form between turns without yet being able to recover a command acknowledged during a turn. The [durable turn proposal](decisions/proposed/architecture/durable-turns.md) closes that gap for applications that describe their effects as data.
+Implemented in [`relega-storage`](../crates/storage/src/durable.rs) and [`relega-sqlite`](../crates/sqlite/src/durable.rs) (SQLite WAL with verified `PRAGMA synchronous = FULL`), and exercised by real OS child-process crash matrices, durable Telegram polling (`R2`), [`examples/webrooms`](../examples/webrooms/README.md) (`A4`), and [`examples/discord`](../examples/discord/README.md) (`A5`):
 
-```mermaid
-flowchart TD
-    Input["Authenticated input with stable ID"] --> Intake["1 · Persist input, sequence and receipt"]
-    Intake --> Accept["Accepted at the declared storage level"]
-    Intake --> Decide["Read the head and evaluate the decision"]
-    Decide --> Finish["2 · Check owner, head and version, then commit"]
-    Finish --> Result["Saved state, outcome and completed sequence"]
-    Finish --> Outbox["Pending effects with stable IDs"]
-    Outbox --> Claim["Record attempt before sending"]
-    Claim --> Sink["Receiver"]
-    Sink --> Ack["Record acknowledgment or reconcile uncertainty"]
-```
+![Durable Two-Transaction Turns, Outbox Unknown and MSG3 Streams (D2)](diagrams/d2/03-durable-turn-outbox-msg3.svg)
+*(Source: [`03-durable-turn-outbox-msg3.d2`](diagrams/d2/03-durable-turn-outbox-msg3.d2) · [PNG](diagrams/d2/03-durable-turn-outbox-msg3.png))*
 
 The two outputs of completion belong to **one transaction**. A refusal keeps domain state unchanged and advances the input cursor. Optional event history and timer changes share the commit. The dispatcher sends only after completion. The [recovery tests](roadmap/storage.md#s7) cover both crash boundaries, including a lost send response.
 
@@ -83,85 +83,64 @@ Start with [SQLite on one host](roadmap/storage.md#backends). Certify PostgreSQL
 | --- | --- |
 | [`Replica`](../crates/cluster/src/replica.rs) per node, per partition | Paxos promises and votes, committed log prefix, round retries, owner liveness checks |
 | [`Machine`](../crates/cluster/src/chat.rs) inside a replica | Ordered command application, input queues, owner epochs, snapshots, cursors, and outbound intents |
-| Driver | Message delivery, persistence, timers, and process boot ID. Tests use [`sim::Network`](../crates/cluster/src/sim.rs). The first network driver is planned on the application's Tokio runtime |
+| Driver | Message delivery, persistence, timers, and process boot ID. Deterministic simulations use [`sim::Network`](../crates/cluster/src/sim.rs); live multi-process TCP+mTLS execution uses [`relega-cluster-net`](../crates/cluster-net/src/lib.rs) (`DiskReplicaStore` + `ClusterNode` + `ExternalDeliveryWorker`) |
 | Actor worker | After a committed `Begin`, reads the input and snapshot, runs the DSL transition, and proposes `Finish`. User code executes outside the replication loop |
 
-The driver must return `Persisted(id)` only after the write completes. The replica buffers dependent replies until then and halts on write failure. In simulation a restart restores the log, promises and votes from the virtual disk. During handoff, the new worker resumes from the committed snapshot and queue under a new owner epoch. Tokio tasks, in-flight `Future`s and open connections stay local.
+The driver must return `Persisted(id)` only after the write completes. The replica buffers dependent replies until then and halts on write failure. On restart, the replica restores the log, promises and votes from disk. During handoff, the new worker resumes from the committed snapshot and queue under a new owner epoch. Tokio tasks, in-flight `Future`s and open connections stay local.
 
-The proposed [TCP driver with mutual TLS](decisions/proposed/architecture/distributed-chats.md#wire) must satisfy the same [event-and-action contract](../crates/cluster/README.md#driver). Current `Polling` confirms intake into process memory. [Quorum-backed admission](decisions/proposed/architecture/distributed-chats.md#admission) would wait for two of three voters to durably order the command. The first [multi-process checks](roadmap/cluster.md#disk) exercise the driver independently of Telegram.
+![Multi-Slot Paxos Consensus and Real Disk fsync (D2)](diagrams/d2/04-paxos-consensus-s6.svg)
+*(Source: [`04-paxos-consensus-s6.d2`](diagrams/d2/04-paxos-consensus-s6.d2) · [PNG](diagrams/d2/04-paxos-consensus-s6.png))*
+
+![Live Handoff, Epoch Fencing and DM4 External Delivery (D2)](diagrams/d2/05-handoff-fencing-dm4.svg)
+*(Source: [`05-handoff-fencing-dm4.d2`](diagrams/d2/05-handoff-fencing-dm4.d2) · [PNG](diagrams/d2/05-handoff-fencing-dm4.png))*
+
+<a id="formal-tla-diagrams"></a>
+
+### Formal TLA+ / TLC process diagrams
+
+The consensus and ownership protocols are formally specified in [`specs/tla/`](../specs/tla/README.md) and exhaustively model-checked with TLC (`cargo relega tla`, 0 safety violations across >96.5M states). The state-machine and trace diagrams below are **extracted directly from TLC `-dump dot`** via [`specs/tla/export_diagrams.py`](../specs/tla/export_diagrams.py):
+
+![RelegaConsensus.tla TLC Quotient Protocol Graph](diagrams/tla/consensus-protocol-graph.svg)
+*(Source: [`RelegaConsensus.tla`](../specs/tla/RelegaConsensus.tla) · [`consensus-protocol-graph.dot`](diagrams/tla/consensus-protocol-graph.dot) · [PNG](diagrams/tla/consensus-protocol-graph.png))*
+
+![RelegaOwnershipHandoff.tla TLC Quotient Process Graph](diagrams/tla/ownership-handoff-graph.svg)
+*(Source: [`RelegaOwnershipHandoff.tla`](../specs/tla/RelegaOwnershipHandoff.tla) · [`ownership-handoff-graph.dot`](diagrams/tla/ownership-handoff-graph.dot) · [PNG](diagrams/tla/ownership-handoff-graph.png))*
+
+![Concrete TLC-Verified Fault and Fencing Trace](diagrams/tla/ownership-tlc-trace.svg)
+*(Source: [`RelegaOwnershipHandoff.tla`](../specs/tla/RelegaOwnershipHandoff.tla) · [`ownership-tlc-trace.dot`](diagrams/tla/ownership-tlc-trace.dot) · [PNG](diagrams/tla/ownership-tlc-trace.png))*
 
 ## Principles and workspace layers
 
 Relega is built as a strictly layered Rust workspace (`unsafe_code = "forbid"`, `edition = "2024"`, `resolver = "3"`). Dependencies point strictly downward across layers and are enforced automatically by `cargo relega graph` ([`xtask/src/graph.rs`](../xtask/src/graph.rs)).
 
-```mermaid
-flowchart TD
-    WebChat["relega-webchat (WebSocket example)"]
-    Room["relega-room (portable bot and aggregate)"]
-    Facade["relega (Telegram facade)"]
-    Core["relega-core (Actor, Aggregate, Entity, plugins, scenes)"]
-    Cluster["relega-cluster (Replica, Machine, sim)"]
-    Macros["relega-macros (derive Scene)"]
-    Client["relega-client (Request, Execute, Transport)"]
-    Types["relega-types (Telegram model, serde, method_info, update_info)"]
+![Workspace Layers and Channel Topology (D2)](diagrams/d2/01-architecture-layers.svg)
+*(Source: [`01-architecture-layers.d2`](diagrams/d2/01-architecture-layers.d2) · [PNG](diagrams/d2/01-architecture-layers.png) · [All diagrams](diagrams/README.md))*
 
-    Http["relega-http (shared rules)"]
-    Reqwest["relega-reqwest (HTTP, Tokio)"]
-    Ureq["relega-ureq (sync HTTP)"]
-    Runtime["relega-tokio (Registry, optional Polling)"]
-    Testing["relega-testing (conversation, factory, mock)"]
-
-    WebChat --> Room
-    Room --> Core
-    Room -. dev .-> Cluster
-    WebChat --> Core
-    WebChat --> Runtime
-    Facade --> Core
-    Facade --> Client
-    Facade --> Macros
-    Client --> Types
-    Facade --> Types
-    Core -. feature telegram .-> Types
-
-    Facade -. feature reqwest .-> Reqwest
-    Facade -. feature tokio .-> Runtime
-    Runtime --> Core
-    Runtime -. feature telegram .-> Client
-    Facade -. feature ureq .-> Ureq
-    Http --> Client
-    Reqwest --> Http
-    Reqwest --> Client
-    Ureq --> Http
-    Ureq --> Client
-    Runtime -. dev .-> Reqwest
-    Runtime -. dev .-> Testing
-    Facade -. dev .-> Testing
-    Facade -. dev .-> Cluster
-    Testing --> Core
-    Testing --> Client
-    Testing --> Types
-```
-
-Each arrow is a workspace dependency. Dashed edges are optional or development-only. The shared [profile source](../examples/shared/profile.rs) is included by the room and the Telegram test without adding a facade dependency on the example. The diagram shows current crates. Storage drivers and Telegram webhook intake are [planned](roadmap.md#tracks).
+Each arrow is a verified workspace or transport boundary. The shared [profile source](../examples/shared/profile.rs) is reused across Telegram, WebChat, WebRooms, and Discord without coupling neutral crates to Telegram.
 
 ### Current crates
 
 | Layer | Crate | Responsibility | Constraints |
 | --- | --- | --- | --- |
 | Layer 0 | [`relega-types`](../crates/types/README.md) | Telegram Bot API types, deterministic serde codecs, `method_info`, `update_info`, `ChatId`, `TaggedVariant` | Runtime deps limited to `serde` and `serde_json`; totality lint forbids `panic!`/`todo!`/`unimplemented!`/`unreachable!`/`.unwrap(`/`.expect(` |
-| Layer 0 | [`relega-cluster`](../crates/cluster/README.md) | Replication protocol, actor ownership and deterministic network simulation | `no_std` with `alloc`, zero dependencies; linked by facade for tests only |
+| Layer 0 | [`relega-cluster`](../crates/cluster/README.md) | Replication protocol, actor ownership, IEEE CRC32 codec, deterministic simulation, 64-seed DST, and BFS model checker | `no_std` with `alloc`, zero dependencies; linked by facade for tests only |
 | Layer 1 | [`relega-client`](../crates/client/README.md) | Typed Telegram requests, results, JSON, binary parts, and Bot API errors | Workspace dep limited to `relega-types`; transport has no HTTP library coupling |
-| Layer 1 | [`relega-core`](../crates/core/README.md) | Typed events, programs, actors, aggregates, routes and scenes | No runtime dependencies without default features. The `telegram` feature adds `relega-types` and optional utilities |
+| Layer 1 | [`relega-core`](../crates/core/README.md) | Typed events, programs, actors, aggregates, `MSG1` contracts, routes and scenes | No runtime dependencies without default features. The `telegram` feature adds `relega-types` and optional utilities |
+| Layer 2 | [`relega-storage`](../crates/storage/src/lib.rs) | Portable `S1`–`S3`/`S7`/`MSG2`/`MSG3` contracts, `MemoryStore`, `MemoryDurableHost`, epoch fencing | Depends only on `relega-core`; zero Tokio or Telegram deps |
+| Layer 2 | [`relega-sqlite`](../crates/sqlite/src/lib.rs) | File-backed SQLite WAL (`PRAGMA synchronous=FULL`) `SqliteStore` and `SqliteDurableHost` | Depends only on `relega-core`, `relega-storage`, `rusqlite`; zero Tokio or Telegram deps |
+| Layer 2 | [`relega-cluster-net`](../crates/cluster-net/src/lib.rs) | Live Tokio TCP+mTLS voters (`ClusterNode`), `DiskReplicaStore` (`fsync`), SWIM/HRW placement, `ExternalDeliveryWorker`, Jepsen linearizability | Depends only on `relega-cluster` at runtime; zero Telegram or SQLite deps |
 | Macros | [`relega-macros`](../crates/macros/README.md) | `#[derive(Scene)]` implementation | Standard `proc_macro` only |
 | HTTP | [`relega-http`](../crates/http/README.md) | Shared validation and adapter errors | No network I/O |
 | Adapter | [`relega-reqwest`](../crates/reqwest/README.md) | Async HTTP, TLS, and multipart | `relega-client` and `relega-http`; runs on the application's Tokio runtime |
 | Adapter | [`relega-ureq`](../crates/ureq/README.md) | Sync HTTP, TLS, and multipart | `relega-client` and `relega-http`; no Tokio |
-| Adapter | [`relega-tokio`](../crates/tokio/README.md) | Per-key queues, actor lifecycle and shutdown | Uses `relega-core`. Only the `telegram` feature needs `relega-client` |
-| Example | [`relega-room`](../examples/room/README.md) | Shared registration scene, counter and device adapter | Only core at runtime. Host tests use the cluster simulator |
-| Example | [`relega-webchat`](../examples/webchat/README.md) | WebSocket conversations | Builds with the `telegram` feature disabled on both core and registry |
+| Adapter | [`relega-tokio`](../crates/tokio/README.md) | Per-key queues, supervision (`R3`), telemetry, health probe, and optional Telegram polling (`R2`) | Uses `relega-core`. Only the `telegram` feature needs `relega-client` |
+| Example | [`relega-room`](../examples/room/README.md) | Shared registration scene, `GroupRoom`, visitor counter and ESP32 device adapter | Only core at runtime. Host tests use the cluster simulator |
+| Example | [`relega-webchat`](../examples/webchat/README.md) | Anonymous WebSocket demo (`A2`) | Builds with `telegram` disabled on both core and registry |
+| Example | [`relega-webrooms`](../examples/webrooms/README.md) | Authenticated rooms (`A3`) and v2 SQLite + live cluster recovery (`A4`) | Builds with zero Telegram dependencies (`cargo relega graph`) |
+| Example | [`relega-discord`](../examples/discord/README.md) | Standalone Discord adapter (`A5`) on `twilight` 0.18 + optional durable SQLite mode | Builds with zero Telegram dependencies (`cargo relega graph`) |
 | Facade | [`relega`](../src/lib.rs) | Actor APIs with Telegram bindings | `reqwest` enabled by default; `ureq` and `tokio` enabled independently |
-| Testing | [`relega-testing`](../crates/testing/README.md) | Scenario execution through `Program`, call log, and state assertions | Linked by facade for tests and examples only |
-| Harness | [`xtask`](../xtask/README.md) | `cargo relega`: graph, codegen, `api-check`, `style`, `lint`, `test`, `doc`, `check` | Internal dependencies `∅` |
+| Testing | [`relega-testing`](../crates/testing/README.md) | Scenario execution through `Program`, call log, state assertions, and concurrent `rig` | Linked by facade for tests and examples only |
+| Harness | [`xtask`](../xtask/README.md) | `cargo relega`: `graph`, `codegen`, `api-check`, `style`, `lint`, `test`, `tla`, `doc`, `check` | Internal dependencies `∅` |
 
 <a id="bot-api-104-model-without-invalid-states"></a>
 

@@ -1,0 +1,34 @@
+direction: down
+shape: sequence_diagram
+
+cpp_gw: "ClusterNode\n[Gateway / Client]"
+cpp_v1: "Voter 1\n[Proposer, mTLS]"
+db_d1: "DiskReplicaStore\n[Voter 1 fsync]"
+cpp_v2: "Voter 2\n[Acceptor, mTLS]"
+db_d2: "DiskReplicaStore\n[Voter 2 fsync]"
+cpp_v3: "Voter 3\n[Lagging, mTLS]"
+
+cpp_gw -> cpp_v1: "RpcRequest(Command::Admit)"
+cpp_v1 -> db_d1: "persist diskPromised (b)"
+db_d1 -> cpp_v1: "Persisted (fsync + rename)"
+cpp_v1 -> cpp_v2: "Prepare(slot, ballot b)"
+
+cpp_v2 -> db_d2: "persist diskPromised (b)"
+db_d2 -> cpp_v2: "Persisted (fsync + rename)"
+cpp_v2 -> cpp_v1: "Promise(slot, b, prior_acc)"
+
+cpp_v1 -> cpp_v1: "quorum Promises\npick safe value"
+cpp_v1 -> db_d1: "persist diskAccepted (b, cmd)"
+db_d1 -> cpp_v1: "Persisted"
+cpp_v1 -> cpp_v2: "Accept(slot, b, cmd)"
+
+cpp_v2 -> db_d2: "persist diskAccepted (b, cmd)"
+db_d2 -> cpp_v2: "Persisted"
+cpp_v2 -> cpp_v1: "Accepted(slot, b, cmd)"
+
+cpp_v1 -> db_d1: "append diskLog + clear slot"
+cpp_v1 -> cpp_v2: "Learn(slot, cmd)"
+cpp_v1 -> cpp_gw: "RpcResponse(Admitted(seq))"
+
+cpp_v3 -> cpp_v1: "BackgroundBarrier / Sync"
+cpp_v1 -> cpp_v3: "Learn(slot, cmd)"

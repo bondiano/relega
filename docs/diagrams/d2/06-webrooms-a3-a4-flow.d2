@@ -1,0 +1,34 @@
+direction: down
+shape: sequence_diagram
+
+browser_user: "Browser Client\n[WS v2, Cookie]"
+cpp_ws: "ws.rs / main.rs\n[Axum, Auth]"
+cpp_room: "RoomPlugin\n[Address(1, room)]"
+cpp_priv: "PrivatePlugin\n[Address(2, user)]"
+qu_out: "Outbound Queue\n[Bounded, Timeout]"
+db_store: "DurableStore\n[SQLite / Cluster]"
+
+browser_user -> cpp_ws: "POST /auth/login"
+cpp_ws -> browser_user: "200 Set-Cookie HttpOnly"
+
+browser_user -> cpp_ws: "WS /ws/rooms/id?last_cursor=N"
+cpp_ws -> cpp_room: "Subscribe(user, last_cursor)"
+cpp_room -> db_store: "plan_room_replay (MSG3)"
+db_store -> cpp_room: "missed events or Gap"
+cpp_room -> qu_out: "Joined + replay BEFORE live"
+qu_out -> browser_user: "ordered RoomEvent frames"
+
+browser_user -> cpp_ws: "Command(Room, cmd_id, text)"
+cpp_ws -> cpp_room: "decide + evolve + bot hook"
+cpp_room -> db_store: "persist snapshot + stream"
+cpp_room -> qu_out: "fan-out (slow: Close 4008)"
+cpp_room -> browser_user: "Receipt(Committed / Conflict)"
+
+browser_user -> cpp_ws: "Command(Private, cmd_id, /name)"
+cpp_ws -> cpp_priv: "Profile::step (isolated)"
+cpp_priv -> db_store: "SQLite S7 or ClusterNode DM3"
+cpp_priv -> browser_user: "Private prompt + Receipt"
+
+browser_user -> cpp_ws: "GET /rooms/id/events?from_seq=N"
+cpp_ws -> db_store: "check member + fetch committed"
+db_store -> browser_user: "200 JSON (or 403 revoked)"

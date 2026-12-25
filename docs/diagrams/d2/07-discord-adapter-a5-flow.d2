@@ -1,0 +1,28 @@
+direction: down
+shape: sequence_diagram
+
+ex_gw: "Discord Gateway\n[twilight-gateway]"
+cpp_map: "events.rs / key.rs\n[Mapper, Keys]"
+cpp_adapter: "DiscordAdapter\n[Tokio / Durable]"
+cpp_scene: "Profile::step\n[shared/profile.rs]"
+db_sqlite: "SqliteDurableHost\n[WAL, sync=FULL]"
+ex_rest: "Discord REST\n[twilight-http]"
+
+ex_gw -> cpp_map: "MESSAGE_CREATE / INTERACTION"
+cpp_map -> cpp_adapter: "DiscordEvent(input, ReplyTarget)"
+
+cpp_adapter -> db_sqlite: "admit(event_id) dedup"
+db_sqlite -> cpp_adapter: "Accepted(seq) or Replayed"
+
+cpp_adapter -> cpp_scene: "Profile::step(scene_input)"
+cpp_scene -> cpp_adapter: "Transition(Go / Stay, text)"
+
+cpp_adapter -> db_sqlite: "complete_turn + outbox(idemp=false)"
+cpp_adapter -> db_sqlite: "claim_next_effect(epoch)"
+
+cpp_adapter -> ex_rest: "create_message / create_response"
+ex_rest -> cpp_adapter: "200 OK (or ResponseLost)"
+
+cpp_adapter -> db_sqlite: "mark_effect_delivered"
+cpp_adapter -> db_sqlite: "or mark_effect_unknown"
+cpp_adapter -> db_sqlite: "BlockedByUnknown until reconcile"
