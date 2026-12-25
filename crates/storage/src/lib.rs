@@ -10,7 +10,9 @@ pub mod conformance;
 pub mod dedup;
 pub mod durable;
 pub mod kv;
+pub mod schedule;
 pub mod session;
+pub mod workflow;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use dedup::{
@@ -27,8 +29,17 @@ pub use kv::{
     MemoryStore, NamespacedStore, ScanPage, StorageError, StoredValue, Version,
     validate_table_name,
 };
+pub use schedule::{
+    AdmitDueReport, AdvancePlan, DueOccurrence, LatePolicy, MissedRunPolicy, Recurrence,
+    SCHEDULE_INBOX_CODEC, ScheduleOp, ScheduleRecord, ScheduleSpec, ScheduledCommandEnvelope,
+    compute_advance_plan, decode_missed_policy, encode_missed_policy, format_occurrence_id,
+};
 pub use session::{
     CodecError, CorruptDataPolicy, EvictStatus, OwnerEpoch, PersistPolicy, ReadFailurePolicy,
     SessionCodec, SessionError, SessionHandle, SessionScope, SharedStore, StoreKey,
     VersionedSessionStore,
+};
+pub use workflow::{
+    CompensationOutcome, CompensationRecord, ExternalSendRecord, ExternalSendStatus,
+    PendingCommand, WorkflowDecision, WorkflowMachine, WorkflowState, WorkflowStatus,
 };

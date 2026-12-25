@@ -49,20 +49,24 @@ pub enum Retry {
     Conflict,
 }
 
-/// Result of durably admitting one Telegram update before advancing the polling offset (`S7`).
+/// Result of durably admitting one Telegram update before confirming ingress (`S7`, `R4`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IngressAdmission {
     /// Newly recorded on disk; dispatch to the actor registry.
     Accepted,
     /// Matched an already persisted receipt; skip running a duplicate turn.
     Duplicate,
-    /// Durable inbox is full for this key; pause offset advancement at this update.
+    /// Matched an already persisted receipt with its original per-address sequence number.
+    DuplicateSeq(u64),
+    /// Durable inbox (or live admission capacity for a new event) is full.
     Full,
+    /// Write outcome could not be established; treat as unconfirmed (`503` on webhook).
+    Unknown,
 }
 
 /// Optional durable intake bridge for `S7` logged-mode Telegram polling (`AC-S7.1`, `AC-S7.4`).
 pub trait DurableIngress: Send + Sync + 'static {
-    /// Atomically persist `update` and its `(bot_id, update_id)` receipt before advancing `offset`.
+    /// Atomically persist `update` and its `(bot_id, update_id)` receipt before confirming ingress.
     fn admit(&self, update: &Update) -> Result<IngressAdmission, String>;
 
     /// Persist the confirmed contiguous next Telegram `offset`.
@@ -634,7 +638,7 @@ where
                     let id = update.update_id;
                     match ingress.admit(&update) {
                         Ok(IngressAdmission::Accepted) => {}
-                        Ok(IngressAdmission::Duplicate) => {
+                        Ok(IngressAdmission::Duplicate | IngressAdmission::DuplicateSeq(_)) => {
                             // Already durably admitted earlier: do not launch a second turn.
                             continue;
                         }
@@ -642,6 +646,13 @@ where
                             blocked.insert(key.clone());
                             *entry = Some((key, update));
                             continue;
+                        }
+                        Ok(IngressAdmission::Unknown) => {
+                            return Err(PollError::DurableIngress {
+                                index,
+                                id,
+                                detail: String::from("ambiguous durable ingress write outcome"),
+                            });
                         }
                         Err(detail) => {
                             return Err(PollError::DurableIngress { index, id, detail });

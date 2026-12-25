@@ -10,6 +10,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+cbor = ["relega-core/cbor"]
+cbor-fixtures = ["cbor", "relega-core/cbor-fixtures"]
+
 [dependencies]
 relega-core.workspace = true
 
@@ -17,6 +21,10 @@ relega-core.workspace = true
 name = "device"
 crate-type = ["rlib"]
 test = true
+
+[[test]]
+name = "cbor_device"
+required-features = ["cbor-fixtures"]
 
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 relega-cluster.workspace = true

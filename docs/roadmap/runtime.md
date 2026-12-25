@@ -109,7 +109,7 @@ The [standalone Echo 00 consumer](../../tests/standalone/echo/) runs outside the
 
 ## R4. Webhook and API calls in HTTP responses
 
-**Planned · M3 · requires [C2](client.md#c2), [C3](client.md#c3), [P4](plugins.md#p4), [R1](#r1), [R3](#r3).** Core intake and response decisions stay web-framework agnostic. The first Rust target is an Axum adapter plus an example inside an existing HTTP app, covering both [Wisp](https://github.com/bondiano/telega-gleam/tree/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/telega_wisp) and [Mist](https://github.com/bondiano/telega-gleam/tree/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/telega_mist). The core does not embed an HTTP server.
+**Implemented (explicit `allowed_updates` parity; automatic [P4](plugins.md#p4) narrowing follows P4) · M3 · requires [C2](client.md#c2), [C3](client.md#c3), [P4](plugins.md#p4), [R1](#r1), [R3](#r3).** Framework-agnostic webhook core lives in [`crates/tokio/src/webhook.rs`](../../crates/tokio/src/webhook.rs), the thin Axum 0.8 adapter lives in [`crates/axum`](../../crates/axum/src/lib.rs), and the embedded-app example lives in [`examples/webhook`](../../examples/webhook/src/main.rs), verified end-to-end (including all 29 `P1` variants, `C1` empty/ambiguous/unknown fixtures, real TCP HTTP, zero-byte `401`, chunked `413`, deadline race, `LoggedWebhookResponder` outbox path, and real child-process crash recovery) in [`r4_webhook.rs`](../../crates/axum/tests/r4_webhook.rs) and [`r4_webhook_durable.rs`](../../crates/sqlite/tests/r4_webhook_durable.rs). The core does not embed an HTTP server.
 
 **AC**
 

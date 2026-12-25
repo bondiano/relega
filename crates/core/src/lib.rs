@@ -18,6 +18,8 @@
 extern crate alloc;
 
 pub mod bot;
+#[cfg(feature = "cbor")]
+pub mod cbor;
 pub mod domain;
 pub mod messaging;
 pub mod router;

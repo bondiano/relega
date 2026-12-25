@@ -14,13 +14,16 @@ use std::time::Duration;
 
 use relega_core::messaging::{AckStatus, AdmissionLevel, DeliveryPolicy, GapReport};
 use relega_storage::{
-    AdmitOutcome, AdmitRequest, Clock, DurableActor, DurableEffectId, DurableError, DurableReceipt,
-    EffectStatus, InboxEntry, OutboxRecord, ReconcileAction, StorageError, StreamCheckpoint,
-    StreamEvent, SubscriptionPoll, SystemClock, TurnCommit, TurnCommitKind,
+    AdmitDueReport, AdmitOutcome, AdmitRequest, Clock, DueOccurrence, DurableActor,
+    DurableEffectId, DurableError, DurableReceipt, EffectStatus, InboxEntry, LatePolicy,
+    OutboxRecord, ReconcileAction, Recurrence, SCHEDULE_INBOX_CODEC, ScheduleOp, ScheduleRecord,
+    ScheduleSpec, ScheduledCommandEnvelope, StorageError, StreamCheckpoint, StreamEvent,
+    SubscriptionPoll, SystemClock, TurnCommit, TurnCommitKind, compute_advance_plan,
+    decode_missed_policy, encode_missed_policy,
 };
 use rusqlite::{
-    Connection, OptionalExtension, Result as SqlResult, Row, Transaction, TransactionBehavior,
-    params,
+    Connection, Error as SqlError, OptionalExtension, Result as SqlResult, Row, Transaction,
+    TransactionBehavior, params, types::Type as SqlType,
 };
 
 use crate::kv::{configure_connection, map_sqlite_err};
@@ -73,6 +76,12 @@ pub enum CrashPoint {
     AfterCompletionCommit,
     /// Hard-abort process immediately after persisting an outbox `Effect claim`, before sending.
     AfterEffectClaim,
+    /// Hard-abort process inside atomic `MSG5` schedule `admit+advance` immediately before `COMMIT`.
+    BeforeScheduleAdmitCommit,
+    /// Hard-abort process immediately after atomic `MSG5` schedule `admit+advance` commits.
+    AfterScheduleAdmitCommit,
+    /// Hard-abort process immediately after baseline `S4` CAS claim commits, before execution.
+    AfterS4ClaimBeforeExecute,
 }
 
 /// File-backed SQLite WAL host implementing `S7`, `MSG2`, and `MSG3`.
@@ -441,6 +450,16 @@ impl<C: Clock> SqliteDurableHost<C> {
     /// persist snapshot, optional domain operation key, facts, outbox intents,
     /// finalize receipt, and dequeue the inbox head (`AC-S7.2`).
     pub fn complete_turn(&self, commit: TurnCommit) -> Result<AckStatus, DurableError> {
+        self.complete_turn_with_schedules(commit, &[])
+    }
+
+    /// Transaction 2 (`Completion` + `MSG5` timers): atomically commit the turn
+    /// alongside schedule upserts/cancellations in one SQLite `BEGIN IMMEDIATE` transaction.
+    pub fn complete_turn_with_schedules(
+        &self,
+        commit: TurnCommit,
+        schedule_ops: &[ScheduleOp],
+    ) -> Result<AckStatus, DurableError> {
         let now = self.now_i64();
         let expires_at = commit.receipt_ttl.map(|ttl| {
             let add = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
@@ -494,6 +513,10 @@ impl<C: Clock> SqliteDurableHost<C> {
             now,
             commit.kind,
         )?;
+
+        for op in schedule_ops {
+            apply_schedule_op_tx(&tx, op)?;
+        }
 
         tx.execute(
             "DELETE FROM durable_inbox WHERE address = ?1 AND seq = ?2",
@@ -1267,6 +1290,249 @@ impl<C: Clock> SqliteDurableHost<C> {
         .map_err(map_sqlite_err)
         .map_err(DurableError::Storage)
     }
+
+    /// Insert or replace a schedule by `schedule_id`, incrementing `generation` (`S4`, `MSG5`).
+    pub fn upsert_schedule(&self, spec: &ScheduleSpec) -> Result<ScheduleRecord, DurableError> {
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        apply_schedule_op_tx(&tx, &ScheduleOp::Upsert(spec.clone()))?;
+        let rec = load_schedule_tx(&tx, &spec.schedule_id)?.ok_or(DurableError::NotFound)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(rec)
+    }
+
+    /// Cancel an active schedule so no pending or future occurrence fires.
+    pub fn cancel_schedule(&self, schedule_id: &str) -> Result<bool, DurableError> {
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        let changed = tx
+            .execute(
+                "UPDATE durable_timers SET active = 0 WHERE schedule_id = ?1 AND active = 1",
+                params![schedule_id],
+            )
+            .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(changed > 0)
+    }
+
+    /// Inspect a single persisted schedule record by ID.
+    pub fn schedule(&self, schedule_id: &str) -> Result<Option<ScheduleRecord>, DurableError> {
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        conn.query_row(
+            "SELECT schedule_id, generation, occurrence_seq, target_address, handler_name, codec,
+                    payload, next_run_ms, interval_ms, late_max_ms, missed_policy,
+                    inbox_capacity, active, unknown_preserved
+             FROM durable_timers WHERE schedule_id = ?1",
+            params![schedule_id],
+            row_to_schedule,
+        )
+        .optional()
+        .map_err(map_sqlite_err)
+        .map_err(DurableError::Storage)
+    }
+
+    /// List all active pending schedules ordered by `(next_run_ms, schedule_id)` (`AC-S4.1`).
+    pub fn list_pending_schedules(&self) -> Result<Vec<ScheduleRecord>, DurableError> {
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut stmt = conn
+            .prepare(
+                "SELECT schedule_id, generation, occurrence_seq, target_address, handler_name, codec,
+                        payload, next_run_ms, interval_ms, late_max_ms, missed_policy,
+                        inbox_capacity, active, unknown_preserved
+                 FROM durable_timers WHERE active = 1
+                 ORDER BY next_run_ms ASC, schedule_id ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map([], row_to_schedule)
+            .map_err(map_sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_err)?;
+        Ok(rows)
+    }
+
+    /// Baseline `S4` CAS claim: atomically claim one due schedule by verifying
+    /// `(generation, next_run_ms, active=1)` and advancing `next_run_ms` BEFORE execution
+    /// (`AC-S4.1`, `AC-S4.2`, `AC-S4.3`).
+    ///
+    /// Returns all due occurrences produced by the schedule's missed-run policy (never
+    /// dropping `CatchUpBounded` entries).
+    pub fn claim_due_s4(
+        &self,
+        schedule_id: &str,
+        expected_generation: u64,
+        expected_next_run_ms: u64,
+    ) -> Result<Vec<DueOccurrence>, DurableError> {
+        let now = self.clock.now_ms();
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        let Some(rec) = load_schedule_tx(&tx, schedule_id)? else {
+            return Ok(Vec::new());
+        };
+        if !rec.active
+            || rec.generation != expected_generation
+            || rec.next_run_ms != expected_next_run_ms
+            || now < rec.next_run_ms
+        {
+            return Ok(Vec::new());
+        }
+        let Some(plan) = compute_advance_plan(&rec, now) else {
+            return Ok(Vec::new());
+        };
+        let updated = tx
+            .execute(
+                "UPDATE durable_timers
+                 SET occurrence_seq = ?4, next_run_ms = ?5, active = ?6, unknown_preserved = 0
+                 WHERE schedule_id = ?1 AND generation = ?2 AND next_run_ms = ?3 AND active = 1",
+                params![
+                    schedule_id,
+                    u64_to_i64(expected_generation),
+                    u64_to_i64(expected_next_run_ms),
+                    u64_to_i64(plan.next_occurrence_seq),
+                    u64_to_i64(plan.next_run_ms),
+                    i64::from(plan.next_active),
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        if updated == 0 {
+            return Ok(Vec::new());
+        }
+        self.maybe_crash(CrashPoint::AfterS4ClaimBeforeExecute);
+        Ok(plan.occurrences)
+    }
+
+    /// Baseline `S4` poll: claim all currently due schedules whose `handler_name` is known,
+    /// preserving unknown handler records intact for a future compatible deploy (`AC-S4.2`).
+    pub fn claim_all_due_s4(
+        &self,
+        known_handlers: &BTreeSet<String>,
+    ) -> Result<Vec<DueOccurrence>, DurableError> {
+        let now = self.clock.now_ms();
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        let due = load_due_schedules_tx(&tx, now)?;
+        let mut claimed = Vec::new();
+        for rec in due {
+            if !known_handlers.contains(&rec.handler_name) {
+                tx.execute(
+                    "UPDATE durable_timers SET unknown_preserved = 1 WHERE schedule_id = ?1",
+                    params![rec.schedule_id],
+                )
+                .map_err(map_sqlite_err)?;
+                continue;
+            }
+            let Some(plan) = compute_advance_plan(&rec, now) else {
+                continue;
+            };
+            tx.execute(
+                "UPDATE durable_timers
+                 SET occurrence_seq = ?2, next_run_ms = ?3, active = ?4, unknown_preserved = 0
+                 WHERE schedule_id = ?1 AND generation = ?5 AND active = 1",
+                params![
+                    rec.schedule_id,
+                    u64_to_i64(plan.next_occurrence_seq),
+                    u64_to_i64(plan.next_run_ms),
+                    i64::from(plan.next_active),
+                    u64_to_i64(rec.generation),
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+            claimed.extend(plan.occurrences);
+        }
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(claimed)
+    }
+
+    /// Durable `MSG5` atomic `admit + advance` for one specific `(schedule_id, expected_generation)`.
+    ///
+    /// Races against cancellation or replacement safely: if `schedule_id` was cancelled or
+    /// replaced with a newer generation, returns `Ok(Vec::new())` without mutating state.
+    pub fn admit_schedule_msg5(
+        &self,
+        schedule_id: &str,
+        expected_generation: u64,
+        known_handlers: Option<&BTreeSet<String>>,
+    ) -> Result<Vec<DueOccurrence>, DurableError> {
+        let now = self.clock.now_ms();
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        let Some(rec) = load_schedule_tx(&tx, schedule_id)? else {
+            return Ok(Vec::new());
+        };
+        if !rec.active || rec.generation != expected_generation || now < rec.next_run_ms {
+            return Ok(Vec::new());
+        }
+        let admitted = admit_one_schedule_tx(&tx, &rec, now, known_handlers)?;
+        self.maybe_crash(CrashPoint::BeforeScheduleAdmitCommit);
+        tx.commit().map_err(map_sqlite_err)?;
+        self.maybe_crash(CrashPoint::AfterScheduleAdmitCommit);
+        Ok(admitted)
+    }
+
+    /// Durable `MSG5` atomic `admit + advance` across all currently due schedules (`AC-MSG5.1`, `AC-MSG5.2`).
+    ///
+    /// Runs one atomic `BEGIN IMMEDIATE` transaction **per due schedule** so a full or
+    /// paused target inbox (`DurableError::InboxFull`) leaves only that schedule deferred
+    /// for retry without rolling back or starving unrelated healthy addresses.
+    pub fn admit_due_msg5(
+        &self,
+        known_handlers: Option<&BTreeSet<String>>,
+    ) -> Result<AdmitDueReport, DurableError> {
+        let now = self.clock.now_ms();
+        let due_ids: Vec<String> = {
+            let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut stmt = conn
+                .prepare(
+                    "SELECT schedule_id FROM durable_timers
+                     WHERE active = 1 AND next_run_ms <= ?1
+                     ORDER BY next_run_ms ASC, schedule_id ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            stmt.query_map(params![u64_to_i64(now)], |r| r.get::<_, String>(0))
+                .map_err(map_sqlite_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sqlite_err)?
+        };
+
+        let mut report = AdmitDueReport::default();
+        for schedule_id in due_ids {
+            let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+            let Some(rec) = load_schedule_tx(&tx, &schedule_id)? else {
+                continue;
+            };
+            if !rec.active || now < rec.next_run_ms {
+                continue;
+            }
+            match admit_one_schedule_tx(&tx, &rec, now, known_handlers) {
+                Ok(batch) => {
+                    self.maybe_crash(CrashPoint::BeforeScheduleAdmitCommit);
+                    tx.commit().map_err(map_sqlite_err)?;
+                    self.maybe_crash(CrashPoint::AfterScheduleAdmitCommit);
+                    report.admitted.extend(batch);
+                }
+                Err(DurableError::InboxFull) => {
+                    drop(tx);
+                    report.deferred_full.push(schedule_id);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(report)
+    }
 }
 
 fn apply_turn_commit_tx(
@@ -1472,91 +1738,107 @@ fn decode_receipt_status(status: &str, seq: u64) -> AckStatus {
     }
 }
 
+const DURABLE_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS durable_actors (
+    address TEXT PRIMARY KEY NOT NULL,
+    schema_version INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    owner_id TEXT NOT NULL,
+    owner_epoch INTEGER NOT NULL,
+    snapshot BLOB NOT NULL,
+    completed_seq INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS durable_inbox (
+    address TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    receipt_key TEXT NOT NULL,
+    codec TEXT NOT NULL,
+    payload BLOB NOT NULL,
+    attempts INTEGER NOT NULL,
+    next_retry_ms INTEGER NOT NULL,
+    last_error TEXT,
+    exhausted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (address, seq)
+);
+CREATE TABLE IF NOT EXISTS durable_receipts (
+    receipt_key TEXT PRIMARY KEY NOT NULL,
+    address TEXT NOT NULL,
+    payload_bytes BLOB NOT NULL,
+    seq INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    cached_outcome BLOB,
+    source_stream TEXT,
+    source_id INTEGER,
+    completed_at_ms INTEGER,
+    expires_at_ms INTEGER
+);
+CREATE TABLE IF NOT EXISTS durable_outbox (
+    address TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    idx INTEGER NOT NULL,
+    target TEXT NOT NULL,
+    payload BLOB NOT NULL,
+    idempotent INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    claim_owner TEXT,
+    claim_epoch INTEGER NOT NULL,
+    attempts INTEGER NOT NULL,
+    next_retry_ms INTEGER NOT NULL,
+    last_error TEXT,
+    PRIMARY KEY (address, seq, idx)
+);
+CREATE TABLE IF NOT EXISTS durable_domain_ops (
+    op_key TEXT PRIMARY KEY NOT NULL,
+    result_bytes BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS durable_stream (
+    stream_id TEXT NOT NULL,
+    pos INTEGER NOT NULL,
+    address TEXT NOT NULL,
+    turn_seq INTEGER NOT NULL,
+    schema_version INTEGER NOT NULL,
+    fact_bytes BLOB NOT NULL,
+    PRIMARY KEY (stream_id, pos)
+);
+CREATE TABLE IF NOT EXISTS durable_stream_meta (
+    stream_id TEXT PRIMARY KEY NOT NULL,
+    earliest_pos INTEGER NOT NULL,
+    latest_pos INTEGER NOT NULL,
+    checkpoint_pos INTEGER,
+    checkpoint_schema INTEGER,
+    checkpoint_snapshot BLOB
+);
+CREATE TABLE IF NOT EXISTS durable_subscriptions (
+    subscription_id TEXT NOT NULL,
+    stream_id TEXT NOT NULL,
+    acked_pos INTEGER NOT NULL,
+    max_in_flight INTEGER NOT NULL,
+    PRIMARY KEY (subscription_id, stream_id)
+);
+CREATE TABLE IF NOT EXISTS durable_ingress_cursor (
+    source_stream TEXT PRIMARY KEY NOT NULL,
+    confirmed_offset INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS durable_timers (
+    schedule_id TEXT PRIMARY KEY NOT NULL,
+    generation INTEGER NOT NULL,
+    occurrence_seq INTEGER NOT NULL,
+    target_address TEXT NOT NULL,
+    handler_name TEXT NOT NULL,
+    codec TEXT NOT NULL,
+    payload BLOB NOT NULL,
+    next_run_ms INTEGER NOT NULL,
+    interval_ms INTEGER,
+    late_max_ms INTEGER,
+    missed_policy TEXT NOT NULL,
+    inbox_capacity INTEGER NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    unknown_preserved INTEGER NOT NULL DEFAULT 0
+);";
+
 fn migrate_durable_schema(conn: &Connection) -> Result<(), StorageError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS durable_actors (
-            address TEXT PRIMARY KEY NOT NULL,
-            schema_version INTEGER NOT NULL,
-            revision INTEGER NOT NULL,
-            owner_id TEXT NOT NULL,
-            owner_epoch INTEGER NOT NULL,
-            snapshot BLOB NOT NULL,
-            completed_seq INTEGER NOT NULL,
-            updated_at_ms INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS durable_inbox (
-            address TEXT NOT NULL,
-            seq INTEGER NOT NULL,
-            receipt_key TEXT NOT NULL,
-            codec TEXT NOT NULL,
-            payload BLOB NOT NULL,
-            attempts INTEGER NOT NULL,
-            next_retry_ms INTEGER NOT NULL,
-            last_error TEXT,
-            exhausted INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (address, seq)
-        );
-        CREATE TABLE IF NOT EXISTS durable_receipts (
-            receipt_key TEXT PRIMARY KEY NOT NULL,
-            address TEXT NOT NULL,
-            payload_bytes BLOB NOT NULL,
-            seq INTEGER NOT NULL,
-            status TEXT NOT NULL,
-            cached_outcome BLOB,
-            source_stream TEXT,
-            source_id INTEGER,
-            completed_at_ms INTEGER,
-            expires_at_ms INTEGER
-        );
-        CREATE TABLE IF NOT EXISTS durable_outbox (
-            address TEXT NOT NULL,
-            seq INTEGER NOT NULL,
-            idx INTEGER NOT NULL,
-            target TEXT NOT NULL,
-            payload BLOB NOT NULL,
-            idempotent INTEGER NOT NULL,
-            status TEXT NOT NULL,
-            claim_owner TEXT,
-            claim_epoch INTEGER NOT NULL,
-            attempts INTEGER NOT NULL,
-            next_retry_ms INTEGER NOT NULL,
-            last_error TEXT,
-            PRIMARY KEY (address, seq, idx)
-        );
-        CREATE TABLE IF NOT EXISTS durable_domain_ops (
-            op_key TEXT PRIMARY KEY NOT NULL,
-            result_bytes BLOB NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS durable_stream (
-            stream_id TEXT NOT NULL,
-            pos INTEGER NOT NULL,
-            address TEXT NOT NULL,
-            turn_seq INTEGER NOT NULL,
-            schema_version INTEGER NOT NULL,
-            fact_bytes BLOB NOT NULL,
-            PRIMARY KEY (stream_id, pos)
-        );
-        CREATE TABLE IF NOT EXISTS durable_stream_meta (
-            stream_id TEXT PRIMARY KEY NOT NULL,
-            earliest_pos INTEGER NOT NULL,
-            latest_pos INTEGER NOT NULL,
-            checkpoint_pos INTEGER,
-            checkpoint_schema INTEGER,
-            checkpoint_snapshot BLOB
-        );
-        CREATE TABLE IF NOT EXISTS durable_subscriptions (
-            subscription_id TEXT NOT NULL,
-            stream_id TEXT NOT NULL,
-            acked_pos INTEGER NOT NULL,
-            max_in_flight INTEGER NOT NULL,
-            PRIMARY KEY (subscription_id, stream_id)
-        );
-        CREATE TABLE IF NOT EXISTS durable_ingress_cursor (
-            source_stream TEXT PRIMARY KEY NOT NULL,
-            confirmed_offset INTEGER NOT NULL
-        );",
-    )
-    .map_err(map_sqlite_err)?;
+    conn.execute_batch(DURABLE_SCHEMA_SQL)
+        .map_err(map_sqlite_err)?;
     Ok(())
 }
 
@@ -1606,4 +1888,248 @@ fn i64_to_u64(val: i64) -> u64 {
 
 fn usize_to_i64(val: usize) -> i64 {
     i64::try_from(val).unwrap_or(i64::MAX)
+}
+
+fn apply_schedule_op_tx(tx: &Transaction<'_>, op: &ScheduleOp) -> Result<(), DurableError> {
+    match op {
+        ScheduleOp::Upsert(spec) => {
+            let prev_gen: Option<i64> = tx
+                .query_row(
+                    "SELECT generation FROM durable_timers WHERE schedule_id = ?1",
+                    params![spec.schedule_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            let next_gen = prev_gen.map_or(1, |g| g.saturating_add(1));
+            let interval_ms = match spec.recurrence {
+                Recurrence::OneShot => None,
+                Recurrence::Every { interval_ms } => Some(u64_to_i64(interval_ms.max(1))),
+            };
+            let late_max_ms = match spec.late_policy {
+                LatePolicy::FireImmediately => None,
+                LatePolicy::ExpireAfter { max_lateness_ms } => Some(u64_to_i64(max_lateness_ms)),
+            };
+            let missed = encode_missed_policy(spec.missed_policy);
+            tx.execute(
+                "INSERT INTO durable_timers
+                 (schedule_id, generation, occurrence_seq, target_address, handler_name, codec,
+                  payload, next_run_ms, interval_ms, late_max_ms, missed_policy,
+                  inbox_capacity, active, unknown_preserved)
+                 VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, 0)
+                 ON CONFLICT(schedule_id) DO UPDATE SET
+                   generation = excluded.generation,
+                   occurrence_seq = 0,
+                   target_address = excluded.target_address,
+                   handler_name = excluded.handler_name,
+                   codec = excluded.codec,
+                   payload = excluded.payload,
+                   next_run_ms = excluded.next_run_ms,
+                   interval_ms = excluded.interval_ms,
+                   late_max_ms = excluded.late_max_ms,
+                   missed_policy = excluded.missed_policy,
+                   inbox_capacity = excluded.inbox_capacity,
+                   active = 1,
+                   unknown_preserved = 0",
+                params![
+                    spec.schedule_id,
+                    next_gen,
+                    spec.target_address,
+                    spec.handler_name,
+                    spec.codec,
+                    spec.payload,
+                    u64_to_i64(spec.due_at_ms),
+                    interval_ms,
+                    late_max_ms,
+                    missed,
+                    usize_to_i64(spec.inbox_capacity.max(1)),
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        ScheduleOp::Cancel { schedule_id } => {
+            tx.execute(
+                "UPDATE durable_timers SET active = 0 WHERE schedule_id = ?1",
+                params![schedule_id],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+    }
+    Ok(())
+}
+
+fn load_schedule_tx(
+    tx: &Transaction<'_>,
+    schedule_id: &str,
+) -> Result<Option<ScheduleRecord>, DurableError> {
+    tx.query_row(
+        "SELECT schedule_id, generation, occurrence_seq, target_address, handler_name, codec,
+                payload, next_run_ms, interval_ms, late_max_ms, missed_policy,
+                inbox_capacity, active, unknown_preserved
+         FROM durable_timers WHERE schedule_id = ?1",
+        params![schedule_id],
+        row_to_schedule,
+    )
+    .optional()
+    .map_err(map_sqlite_err)
+    .map_err(DurableError::Storage)
+}
+
+fn load_due_schedules_tx(
+    tx: &Transaction<'_>,
+    now_ms: u64,
+) -> Result<Vec<ScheduleRecord>, DurableError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT schedule_id, generation, occurrence_seq, target_address, handler_name, codec,
+                    payload, next_run_ms, interval_ms, late_max_ms, missed_policy,
+                    inbox_capacity, active, unknown_preserved
+             FROM durable_timers
+             WHERE active = 1 AND next_run_ms <= ?1
+             ORDER BY next_run_ms ASC, schedule_id ASC",
+        )
+        .map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map(params![u64_to_i64(now_ms)], row_to_schedule)
+        .map_err(map_sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sqlite_err)?;
+    Ok(rows)
+}
+
+fn admit_one_schedule_tx(
+    tx: &Transaction<'_>,
+    rec: &ScheduleRecord,
+    now_ms: u64,
+    known_handlers: Option<&BTreeSet<String>>,
+) -> Result<Vec<DueOccurrence>, DurableError> {
+    if let Some(known) = known_handlers
+        && !known.contains(&rec.handler_name)
+    {
+        tx.execute(
+            "UPDATE durable_timers SET unknown_preserved = 1 WHERE schedule_id = ?1",
+            params![rec.schedule_id],
+        )
+        .map_err(map_sqlite_err)?;
+        return Ok(Vec::new());
+    }
+    let Some(plan) = compute_advance_plan(rec, now_ms) else {
+        return Ok(Vec::new());
+    };
+    let mut admitted = Vec::with_capacity(plan.occurrences.len());
+    for mut occ in plan.occurrences {
+        let existing_seq: Option<i64> = tx
+            .query_row(
+                "SELECT seq FROM durable_receipts WHERE receipt_key = ?1",
+                params![occ.occurrence_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+        if let Some(seq) = existing_seq {
+            occ.admitted_seq = Some(i64_to_u64(seq));
+            admitted.push(occ);
+            continue;
+        }
+        let queued_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM durable_inbox WHERE address = ?1",
+                params![occ.target_address],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_err)?;
+        if usize::try_from(queued_count).unwrap_or(usize::MAX) >= rec.inbox_capacity.max(1) {
+            return Err(DurableError::InboxFull);
+        }
+        let completed_seq: i64 = tx
+            .query_row(
+                "SELECT completed_seq FROM durable_actors WHERE address = ?1",
+                params![occ.target_address],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?
+            .unwrap_or(0);
+        let max_inbox_seq: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM durable_inbox WHERE address = ?1",
+                params![occ.target_address],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_err)?;
+        let next_seq = completed_seq.max(max_inbox_seq).saturating_add(1);
+        let envelope_bytes = ScheduledCommandEnvelope::from_occurrence(&occ).encode_bytes()?;
+        tx.execute(
+            "INSERT INTO durable_inbox
+             (address, seq, receipt_key, codec, payload, attempts, next_retry_ms, last_error, exhausted)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, NULL, 0)",
+            params![
+                occ.target_address,
+                next_seq,
+                occ.occurrence_id,
+                SCHEDULE_INBOX_CODEC,
+                envelope_bytes,
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.execute(
+            "INSERT INTO durable_receipts
+             (receipt_key, address, payload_bytes, seq, status, cached_outcome, source_stream, source_id, completed_at_ms, expires_at_ms)
+             VALUES (?1, ?2, ?3, ?4, 'accepted', NULL, NULL, NULL, NULL, NULL)",
+            params![occ.occurrence_id, occ.target_address, envelope_bytes, next_seq],
+        )
+        .map_err(map_sqlite_err)?;
+        occ.admitted_seq = Some(i64_to_u64(next_seq));
+        admitted.push(occ);
+    }
+    tx.execute(
+        "UPDATE durable_timers
+         SET occurrence_seq = ?2, next_run_ms = ?3, active = ?4, unknown_preserved = 0
+         WHERE schedule_id = ?1 AND generation = ?5",
+        params![
+            rec.schedule_id,
+            u64_to_i64(plan.next_occurrence_seq),
+            u64_to_i64(plan.next_run_ms),
+            i64::from(plan.next_active),
+            u64_to_i64(rec.generation),
+        ],
+    )
+    .map_err(map_sqlite_err)?;
+    Ok(admitted)
+}
+
+fn row_to_schedule(r: &Row<'_>) -> SqlResult<ScheduleRecord> {
+    let interval_opt: Option<i64> = r.get(8)?;
+    let late_opt: Option<i64> = r.get(9)?;
+    let missed_str: String = r.get(10)?;
+    let active_i64: i64 = r.get(12)?;
+    let unknown_i64: i64 = r.get(13)?;
+    let missed_policy = decode_missed_policy(&missed_str)
+        .map_err(|err| SqlError::FromSqlConversionFailure(10, SqlType::Text, Box::new(err)))?;
+    Ok(ScheduleRecord {
+        schedule_id: r.get(0)?,
+        generation: i64_to_u64(r.get(1)?),
+        occurrence_seq: i64_to_u64(r.get(2)?),
+        target_address: r.get(3)?,
+        handler_name: r.get(4)?,
+        codec: r.get(5)?,
+        payload: r.get(6)?,
+        next_run_ms: i64_to_u64(r.get(7)?),
+        recurrence: match interval_opt {
+            Some(ms) => Recurrence::Every {
+                interval_ms: i64_to_u64(ms).max(1),
+            },
+            None => Recurrence::OneShot,
+        },
+        late_policy: match late_opt {
+            Some(ms) => LatePolicy::ExpireAfter {
+                max_lateness_ms: i64_to_u64(ms),
+            },
+            None => LatePolicy::FireImmediately,
+        },
+        missed_policy,
+        inbox_capacity: usize::try_from(r.get::<_, i64>(11)?).unwrap_or(1).max(1),
+        active: active_i64 != 0,
+        unknown_handler_preserved: unknown_i64 != 0,
+    })
 }

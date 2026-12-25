@@ -1,0 +1,1319 @@
+//! Web-framework-agnostic Telegram webhook intake, `setWebhook` registration,
+//! atomic webhook-reply capture, and durable/logged acknowledgment boundaries (`R4`, `AC-MSG2.5`).
+//!
+//! This module contains zero HTTP server or web-framework dependencies. Concrete
+//! adapters (such as `relega-axum`) validate the secret header before reading the
+//! request body stream, enforce streaming body caps without `Content-Length`, and
+//! delegate parsed bodies and `/healthz` probes to [`WebhookHandle`].
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::fmt;
+use std::hash::Hash;
+use std::hint::black_box;
+use std::mem;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use relega_client::model::{BotFullInfo, Message, Update};
+use relega_client::requests::{
+    AnswerCallbackQuery, DeleteMessage, GetMe, SendChatAction, SendMessage, SetMessageReaction,
+    SetWebhook,
+};
+use relega_client::update_info::UpdateKind;
+use relega_client::{ClientError, Execute, InputFile, Request};
+use relega_core::bot::Program;
+use serde::Serialize;
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::select;
+use tokio::sync::oneshot;
+use tokio::task::spawn_blocking;
+use tokio::time::sleep;
+use tracing::warn;
+
+use crate::registry::IntakeCapacity;
+use crate::{
+    Actors, ConfigError, HealthStatus, IngressAdmission, Initialize, Registry, RejectReason,
+    RuntimeEvent,
+};
+
+/// Durable intake bridge dedicated to logged-mode Telegram webhooks (`AC-R4.2`, `AC-R4.5`, `AC-MSG2.5`).
+///
+/// Unlike polling [`crate::DurableIngress`], webhooks do not maintain an `offset` cursor
+/// and MUST make a capacity-aware, duplicate-first admission decision:
+/// - Confirmed duplicates MUST return `Duplicate` or `DuplicateSeq` even when `has_ram_capacity` is `false`.
+/// - New events MUST return `Full` without committing when `has_ram_capacity` is `false`.
+pub trait WebhookIngress: Send + Sync + 'static {
+    /// Atomically persist a new `update` (only when `has_ram_capacity` is `true`) or
+    /// confirm an existing receipt duplicate regardless of RAM queue pressure.
+    fn admit_webhook(
+        &self,
+        update: &Update,
+        has_ram_capacity: bool,
+    ) -> Result<IngressAdmission, String>;
+}
+
+/// Durable outbound intent-log sink used in logged webhook mode (`AC-R4.5`).
+///
+/// In logged mode, every outbound Bot API call is recorded exclusively through
+/// this sink (into `durable_outbox`) instead of using webhook reply or direct
+/// unlogged client execution during the turn.
+pub trait OutboundIntentSink: Send + Sync + 'static {
+    /// Record an intended Bot API call for `update_id` in the durable intent log.
+    fn record_intent(
+        &self,
+        update_id: i64,
+        method: &'static str,
+        payload_json: Vec<u8>,
+    ) -> Result<(), String>;
+}
+
+/// HTTP header name carrying Telegram's webhook secret token.
+pub const WEBHOOK_SECRET_HEADER: &str = "x-telegram-bot-api-secret-token";
+
+/// Default webhook body byte cap matching the Mist reference example (4,000,000 bytes).
+pub const DEFAULT_MAX_BODY_BYTES: usize = 4_000_000;
+
+/// Default maximum time to wait for a single webhook-reply capture before returning empty `200`.
+pub const DEFAULT_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default health probe timeout matching the `R3` baseline (1 s).
+pub const DEFAULT_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Validated Telegram webhook secret token (`[A-Za-z0-9_-]{1..=256}`) redacted from logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretToken(String);
+
+impl SecretToken {
+    /// Validate an explicit secret token per Telegram `setWebhook` rules.
+    pub fn try_new(token: impl Into<String>) -> Result<Self, ConfigError> {
+        let token = token.into();
+        if token.is_empty()
+            || token.len() > 256
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(ConfigError::InvalidWebhook(
+                "secret_token must be 1..=256 ASCII [A-Za-z0-9_-] characters",
+            ));
+        }
+        Ok(Self(token))
+    }
+
+    /// Generate a cryptographically random 64-character hex secret token using OS CSPRNG.
+    pub fn generate() -> Result<Self, ConfigError> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut raw = [0u8; 32];
+        getrandom::fill(&mut raw)
+            .map_err(|_| ConfigError::InvalidWebhook("CSPRNG failed to generate secret token"))?;
+        let mut out = String::with_capacity(64);
+        for byte in raw {
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0F)]));
+        }
+        Ok(Self(out))
+    }
+
+    /// Borrow the raw secret token (for configuring `setWebhook` or HTTP test headers).
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Compare `candidate` against this secret in constant time.
+    pub fn verify_constant_time(&self, candidate: &str) -> bool {
+        constant_time_eq(self.0.as_bytes(), candidate.as_bytes())
+    }
+}
+
+fn constant_time_eq(expected: &[u8], candidate: &[u8]) -> bool {
+    if expected.len() != candidate.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in expected.iter().zip(candidate.iter()) {
+        diff |= black_box(a ^ b);
+    }
+    black_box(diff) == 0
+}
+
+impl fmt::Debug for SecretToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretToken([REDACTED])")
+    }
+}
+
+impl fmt::Display for SecretToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Explicit acknowledgment boundary governing webhook HTTP `200` semantics (`AC-R4.5`).
+#[derive(Clone)]
+pub enum AckBoundary {
+    /// Local volatile actor queue (`200` means enqueued in RAM).
+    ///
+    /// Webhook reply optimization is opt-in and permitted ONLY in this mode.
+    InMemory {
+        /// Whether one eligible JSON POST API call may be returned in the HTTP `200` body.
+        allow_webhook_reply: bool,
+    },
+    /// Logged durable ingress (`200` is impossible before durable commit; webhook reply is forbidden).
+    Logged(Arc<dyn WebhookIngress>),
+}
+
+impl fmt::Debug for AckBoundary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InMemory {
+                allow_webhook_reply,
+            } => f
+                .debug_struct("AckBoundary::InMemory")
+                .field("allow_webhook_reply", allow_webhook_reply)
+                .finish(),
+            Self::Logged(_) => f.write_str("AckBoundary::Logged(..)"),
+        }
+    }
+}
+
+/// Configuration for registering and serving a Telegram webhook (`AC-R4.1`–`AC-R4.5`).
+pub struct WebhookConfig {
+    /// Public base URL (for example `"https://bot.example.com"`).
+    pub public_url: String,
+    /// Mount path for incoming Telegram updates (for example `"/telegram/webhook"`).
+    pub path: String,
+    /// Mount path for the `R3` health check endpoint (default `"/healthz"`).
+    pub health_path: String,
+    /// Explicit secret token (`None` generates a random CSPRNG secret on setup/build).
+    pub secret_token: Option<SecretToken>,
+    /// Optional fixed IP address sent to `setWebhook`.
+    pub ip_address: Option<String>,
+    /// Optional self-signed public certificate uploaded to `setWebhook`.
+    pub certificate: Option<InputFile>,
+    /// Optional maximum simultaneous HTTPS connections (`1..=100`).
+    pub max_connections: Option<i64>,
+    /// Explicit `allowed_updates` subscription list matching polling (`P4`).
+    pub allowed_updates: Option<Vec<UpdateKind>>,
+    /// Explicit opt-in to drop pending updates during `setWebhook` (default `false`).
+    pub drop_pending_updates: bool,
+    /// Maximum accepted HTTP request body size in bytes (default `4_000_000`).
+    pub max_body_bytes: usize,
+    /// Timeout for `GET /healthz` registry probes (default `1s`).
+    pub health_probe_timeout: Duration,
+    /// Deadline for capturing a webhook reply before returning empty `200` (default `5s`).
+    pub reply_timeout: Duration,
+    /// Explicit acknowledgment boundary (`None` defaults to safe `InMemory { allow_webhook_reply: false }`).
+    ///
+    /// Enabling webhook reply requires explicitly passing `AckBoundary::InMemory { allow_webhook_reply: true }`.
+    pub ack_boundary: Option<AckBoundary>,
+    /// Optional pre-constructed [`WebhookReplyHub`] shared with handlers before `Registry::start()`.
+    reply_hub: Option<WebhookReplyHub>,
+    /// Tracks whether an explicit `allow_webhook_reply: true` boundary was ever requested so
+    /// combining it with [`Self::durable_ingress`] always fails with [`ConfigError::WebhookReplyRequiresInMemory`].
+    webhook_reply_requested: bool,
+}
+
+impl fmt::Debug for WebhookConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookConfig")
+            .field("public_url", &self.public_url)
+            .field("path", &self.path)
+            .field("health_path", &self.health_path)
+            .field("secret_token", &"[REDACTED]")
+            .field("ip_address", &self.ip_address)
+            .field("has_certificate", &self.certificate.is_some())
+            .field("max_connections", &self.max_connections)
+            .field("allowed_updates", &self.allowed_updates)
+            .field("drop_pending_updates", &self.drop_pending_updates)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("health_probe_timeout", &self.health_probe_timeout)
+            .field("reply_timeout", &self.reply_timeout)
+            .field("ack_boundary", &self.ack_boundary)
+            .field("has_reply_hub", &self.reply_hub.is_some())
+            .field("webhook_reply_requested", &self.webhook_reply_requested)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WebhookConfig {
+    /// Start configuring a webhook for `public_url` and `path`.
+    ///
+    /// Webhook reply is disabled by default; enabling it requires explicitly choosing
+    /// [`AckBoundary::InMemory`] via [`Self::ack_boundary`] (`AC-R4.5`).
+    pub fn new(public_url: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            public_url: public_url.into(),
+            path: path.into(),
+            health_path: String::from("/healthz"),
+            secret_token: None,
+            ip_address: None,
+            certificate: None,
+            max_connections: None,
+            allowed_updates: None,
+            drop_pending_updates: false,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            health_probe_timeout: DEFAULT_HEALTH_PROBE_TIMEOUT,
+            reply_timeout: DEFAULT_REPLY_TIMEOUT,
+            ack_boundary: None,
+            reply_hub: None,
+            webhook_reply_requested: false,
+        }
+    }
+
+    /// Set a custom health probe path (default `"/healthz"`).
+    #[must_use]
+    pub fn health_path(mut self, path: impl Into<String>) -> Self {
+        self.health_path = path.into();
+        self
+    }
+
+    /// Supply an explicit validated [`SecretToken`].
+    #[must_use]
+    pub fn secret_token(mut self, secret: SecretToken) -> Self {
+        self.secret_token = Some(secret);
+        self
+    }
+
+    /// Set the fixed IP address passed to `setWebhook`.
+    #[must_use]
+    pub fn ip_address(mut self, ip: impl Into<String>) -> Self {
+        self.ip_address = Some(ip.into());
+        self
+    }
+
+    /// Attach a self-signed certificate uploaded to `setWebhook`.
+    #[must_use]
+    pub fn certificate(mut self, cert: InputFile) -> Self {
+        self.certificate = Some(cert);
+        self
+    }
+
+    /// Set `max_connections` (`1..=100`) passed to `setWebhook`.
+    #[must_use]
+    pub const fn max_connections(mut self, max: i64) -> Self {
+        self.max_connections = Some(max);
+        self
+    }
+
+    /// Restrict delivered update kinds identically to [`crate::Polling::allowed_updates`].
+    #[must_use]
+    pub fn allowed_updates(mut self, kinds: impl IntoIterator<Item = UpdateKind>) -> Self {
+        self.allowed_updates = Some(kinds.into_iter().collect());
+        self
+    }
+
+    /// Explicitly opt into dropping pending updates on `setWebhook`.
+    #[must_use]
+    pub const fn drop_pending_updates(mut self, drop: bool) -> Self {
+        self.drop_pending_updates = drop;
+        self
+    }
+
+    /// Override the maximum accepted webhook body size in bytes.
+    #[must_use]
+    pub const fn max_body_bytes(mut self, bytes: usize) -> Self {
+        self.max_body_bytes = bytes;
+        self
+    }
+
+    /// Override the health probe deadline.
+    #[must_use]
+    pub const fn health_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.health_probe_timeout = timeout;
+        self
+    }
+
+    /// Override the webhook reply capture deadline.
+    #[must_use]
+    pub const fn reply_timeout(mut self, timeout: Duration) -> Self {
+        self.reply_timeout = timeout;
+        self
+    }
+
+    /// Attach a pre-constructed [`WebhookReplyHub`] so plugins can be wired cleanly before `Registry::start()`.
+    #[must_use]
+    pub fn reply_hub(mut self, hub: WebhookReplyHub) -> Self {
+        self.reply_hub = Some(hub);
+        self
+    }
+
+    /// Explicitly select the acknowledgment boundary (`AC-R4.5`).
+    ///
+    /// Enabling webhook reply requires explicitly passing
+    /// `AckBoundary::InMemory { allow_webhook_reply: true }`.
+    #[must_use]
+    pub fn ack_boundary(mut self, boundary: AckBoundary) -> Self {
+        if let AckBoundary::InMemory {
+            allow_webhook_reply: true,
+        } = boundary
+        {
+            self.webhook_reply_requested = true;
+        }
+        self.ack_boundary = Some(boundary);
+        self
+    }
+
+    /// Enable logged durable ingress (`200` only after commit; webhook reply forbidden).
+    #[must_use]
+    pub fn durable_ingress(mut self, ingress: impl WebhookIngress) -> Self {
+        self.ack_boundary = Some(AckBoundary::Logged(Arc::new(ingress)));
+        self
+    }
+
+    fn validate_and_resolve(self) -> Result<ResolvedWebhookConfig, ConfigError> {
+        if self.max_body_bytes == 0 {
+            return Err(ConfigError::InvalidWebhook(
+                "max_body_bytes must be positive",
+            ));
+        }
+        if self.health_probe_timeout.is_zero() {
+            return Err(ConfigError::Timeout("health_probe_timeout"));
+        }
+        if self.reply_timeout.is_zero() {
+            return Err(ConfigError::Timeout("reply_timeout"));
+        }
+        if let Some(max) = self.max_connections
+            && !(1..=100).contains(&max)
+        {
+            return Err(ConfigError::InvalidWebhook(
+                "max_connections must be in 1..=100",
+            ));
+        }
+        let ack_boundary = self.ack_boundary.unwrap_or(AckBoundary::InMemory {
+            allow_webhook_reply: false,
+        });
+        if self.webhook_reply_requested && matches!(ack_boundary, AckBoundary::Logged(_)) {
+            return Err(ConfigError::WebhookReplyRequiresInMemory);
+        }
+        let path = normalize_route_path(&self.path)?;
+        let health_path = normalize_route_path(&self.health_path)?;
+        if path == health_path {
+            return Err(ConfigError::InvalidWebhook(
+                "webhook path and health_path must be distinct",
+            ));
+        }
+        let webhook_url = join_public_url(&self.public_url, &path)?;
+        let secret_token = match self.secret_token {
+            Some(secret) => secret,
+            None => SecretToken::generate()?,
+        };
+        let allowed_updates = self.allowed_updates.map(|kinds| {
+            let mut names: Vec<String> = kinds
+                .into_iter()
+                .map(|k| String::from(k.as_str()))
+                .collect();
+            names.sort();
+            names.dedup();
+            names
+        });
+        Ok(ResolvedWebhookConfig {
+            webhook_url,
+            path,
+            health_path,
+            secret_token,
+            ip_address: self.ip_address,
+            certificate: self.certificate,
+            max_connections: self.max_connections,
+            allowed_updates,
+            drop_pending_updates: self.drop_pending_updates,
+            max_body_bytes: self.max_body_bytes,
+            health_probe_timeout: self.health_probe_timeout,
+            reply_timeout: self.reply_timeout,
+            ack_boundary,
+            reply_hub: self.reply_hub.unwrap_or_default(),
+        })
+    }
+}
+
+struct ResolvedWebhookConfig {
+    webhook_url: String,
+    path: String,
+    health_path: String,
+    secret_token: SecretToken,
+    ip_address: Option<String>,
+    certificate: Option<InputFile>,
+    max_connections: Option<i64>,
+    allowed_updates: Option<Vec<String>>,
+    drop_pending_updates: bool,
+    max_body_bytes: usize,
+    health_probe_timeout: Duration,
+    reply_timeout: Duration,
+    ack_boundary: AckBoundary,
+    reply_hub: WebhookReplyHub,
+}
+
+/// Errors returned while registering and opening Telegram webhook intake (`AC-R4.1`).
+#[derive(Debug, Error)]
+pub enum WebhookSetupError<X> {
+    /// Configuration or registry-claim failure before calling Telegram.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// Telegram `getMe` or `setWebhook` API call failed.
+    #[error("Telegram webhook setup failed: {0}")]
+    Api(ClientError<X>),
+    /// Telegram `setWebhook` returned `false`.
+    #[error("setWebhook returned false")]
+    Rejected,
+}
+
+/// Framework-agnostic HTTP response produced by [`WebhookHandle`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebhookResponse {
+    /// HTTP status code (`200`, `400`, `401`, `413`, `503`).
+    pub status: u16,
+    /// Optional `Content-Type` header (`Some("application/json")` for JSON responses).
+    pub content_type: Option<&'static str>,
+    /// Raw HTTP response body bytes.
+    pub body: Vec<u8>,
+}
+
+impl WebhookResponse {
+    /// Build an empty HTTP response with `status`.
+    pub const fn empty(status: u16) -> Self {
+        Self {
+            status,
+            content_type: None,
+            body: Vec::new(),
+        }
+    }
+
+    /// Build a JSON HTTP response with `status` and serialized `body`.
+    pub const fn json(status: u16, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            content_type: Some("application/json"),
+            body,
+        }
+    }
+}
+
+/// Explicit outcome of a webhook-reply-eligible call (`AC-R4.3`, `AC-R4.4`).
+///
+/// Fire-and-forget webhook replies return [`Self::UnconfirmedInResponse`] rather
+/// than fabricating a fake `Message` with `message_id = -1`, making it impossible
+/// for an unconfirmed send to become a `D4` dialog window address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebhookSendOutcome<T> {
+    /// Captured atomically into the webhook HTTP `200` JSON response body.
+    /// No Bot API HTTP call was made and no Telegram confirmation (or `message_id`) exists.
+    UnconfirmedInResponse,
+    /// Executed through the regular Bot API client with a confirmed Telegram response.
+    Confirmed(T),
+}
+
+enum SlotState {
+    Open(oneshot::Sender<Vec<u8>>),
+    Captured,
+    Closed,
+}
+
+struct WebhookReplySlot {
+    state: Mutex<SlotState>,
+}
+
+impl WebhookReplySlot {
+    fn new() -> (Arc<Self>, oneshot::Receiver<Vec<u8>>) {
+        let (tx, rx) = oneshot::channel();
+        (
+            Arc::new(Self {
+                state: Mutex::new(SlotState::Open(tx)),
+            }),
+            rx,
+        )
+    }
+
+    /// Attempt to capture this slot atomically. Returns `true` iff this caller won the race.
+    fn try_capture(&self, payload: Vec<u8>) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = mem::replace(&mut *guard, SlotState::Captured);
+        match current {
+            SlotState::Open(tx) => {
+                if tx.send(payload).is_ok() {
+                    true
+                } else {
+                    *guard = SlotState::Closed;
+                    false
+                }
+            }
+            SlotState::Captured => {
+                *guard = SlotState::Captured;
+                false
+            }
+            SlotState::Closed => {
+                *guard = SlotState::Closed;
+                false
+            }
+        }
+    }
+
+    /// Close the slot on turn completion or deadline timeout.
+    /// Returns `true` iff this call closed an still-open slot (meaning no reply was captured).
+    fn close(&self) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*guard {
+            SlotState::Open(_) => {
+                *guard = SlotState::Closed;
+                true
+            }
+            SlotState::Captured | SlotState::Closed => false,
+        }
+    }
+}
+
+/// Shared per-update table of open single-use webhook-reply capture slots (`AC-R4.3`, `AC-R4.4`).
+#[derive(Clone, Default)]
+pub struct WebhookReplyHub {
+    slots: Arc<Mutex<HashMap<i64, Arc<WebhookReplySlot>>>>,
+}
+
+impl fmt::Debug for WebhookReplyHub {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookReplyHub").finish_non_exhaustive()
+    }
+}
+
+impl WebhookReplyHub {
+    /// Construct a new empty reply hub (can be passed into [`WebhookConfig::reply_hub`]
+    /// before `Registry::start()` to avoid cyclic initialization).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a single-use reply slot for `update_id` only if no slot is already
+    /// open for `update_id` (prevents concurrent duplicate HTTP POSTs from overwriting
+    /// and stealing an active request's response slot).
+    fn try_register(
+        &self,
+        update_id: i64,
+    ) -> Option<(Arc<WebhookReplySlot>, oneshot::Receiver<Vec<u8>>)> {
+        let mut map = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        match map.entry(update_id) {
+            Entry::Vacant(vacant) => {
+                let (slot, rx) = WebhookReplySlot::new();
+                vacant.insert(Arc::clone(&slot));
+                Some((slot, rx))
+            }
+            Entry::Occupied(_) => None,
+        }
+    }
+
+    fn remove_if_same(&self, update_id: i64, slot: &Arc<WebhookReplySlot>) {
+        let mut map = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = map.get(&update_id)
+            && Arc::ptr_eq(existing, slot)
+        {
+            map.remove(&update_id);
+        }
+    }
+
+    fn try_capture(&self, update_id: i64, json_body: Vec<u8>) -> bool {
+        let slot = {
+            let map = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            map.get(&update_id).cloned()
+        };
+        let Some(slot) = slot else {
+            return false;
+        };
+        let captured = slot.try_capture(json_body);
+        if captured {
+            self.remove_if_same(update_id, &slot);
+        }
+        captured
+    }
+}
+
+/// Logged-mode outbound responder that routes **every** Bot API call exclusively
+/// through an [`OutboundIntentSink`] (`AC-R4.5`), making direct unlogged HTTP calls
+/// and webhook-reply capture impossible during turn execution.
+#[derive(Clone)]
+pub struct LoggedWebhookResponder {
+    sink: Arc<dyn OutboundIntentSink>,
+}
+
+impl fmt::Debug for LoggedWebhookResponder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoggedWebhookResponder")
+            .finish_non_exhaustive()
+    }
+}
+
+impl LoggedWebhookResponder {
+    /// Wrap a durable [`OutboundIntentSink`] (for example backed by `SqliteDurableHost`).
+    pub fn new(sink: impl OutboundIntentSink) -> Self {
+        Self {
+            sink: Arc::new(sink),
+        }
+    }
+
+    /// Record any typed Bot API request strictly into the durable intent log (`durable_outbox`).
+    pub fn record_request<R: Request + Serialize>(
+        &self,
+        update_id: i64,
+        request: &R,
+    ) -> Result<(), String> {
+        let payload = serialize_webhook_reply(request)
+            .ok_or_else(|| String::from("failed to serialize outbound Bot API intent"))?;
+        self.sink.record_intent(update_id, R::METHOD, payload)
+    }
+}
+
+struct SlotCleanupGuard {
+    hub: WebhookReplyHub,
+    update_id: i64,
+    slot: Arc<WebhookReplySlot>,
+}
+
+impl Drop for SlotCleanupGuard {
+    fn drop(&mut self) {
+        self.slot.close();
+        self.hub.remove_if_same(self.update_id, &self.slot);
+    }
+}
+
+/// Typed outbound client wrapper supporting opt-in single-call webhook reply (`AC-R4.3`, `AC-R4.4`).
+///
+/// Regular [`Self::execute`] calls (including `SendMessage`, file uploads, and any call needing
+/// a confirmed result) ALWAYS go through the underlying Bot API client. Only the five explicit
+/// webhook-reply-eligible methods may capture the single HTTP `200` response slot.
+#[derive(Clone, Debug)]
+pub struct WebhookResponder<A> {
+    api: A,
+    hub: WebhookReplyHub,
+}
+
+impl<A> WebhookResponder<A> {
+    /// Pair a Bot API client `api` with the webhook's [`WebhookReplyHub`].
+    pub const fn new(api: A, hub: WebhookReplyHub) -> Self {
+        Self { api, hub }
+    }
+
+    /// Borrow the underlying Bot API client directly.
+    pub const fn client(&self) -> &A {
+        &self.api
+    }
+
+    /// Execute any Bot API request directly through the regular client (never uses webhook reply).
+    pub async fn execute<R: Request>(&self, request: R) -> Result<R::Output, A::Error>
+    where
+        A: Execute<R>,
+    {
+        self.api.execute(request).await
+    }
+
+    /// Eligible webhook-reply helper for `answerCallbackQuery`.
+    pub async fn answer_callback_query(
+        &self,
+        update_id: i64,
+        request: AnswerCallbackQuery,
+    ) -> Result<WebhookSendOutcome<bool>, A::Error>
+    where
+        A: Execute<AnswerCallbackQuery>,
+    {
+        self.try_webhook_or_client(update_id, request).await
+    }
+
+    /// Eligible webhook-reply helper for `deleteMessage`.
+    pub async fn delete_message(
+        &self,
+        update_id: i64,
+        request: DeleteMessage,
+    ) -> Result<WebhookSendOutcome<bool>, A::Error>
+    where
+        A: Execute<DeleteMessage>,
+    {
+        self.try_webhook_or_client(update_id, request).await
+    }
+
+    /// Eligible webhook-reply helper for `setMessageReaction`.
+    pub async fn set_message_reaction(
+        &self,
+        update_id: i64,
+        request: SetMessageReaction,
+    ) -> Result<WebhookSendOutcome<bool>, A::Error>
+    where
+        A: Execute<SetMessageReaction>,
+    {
+        self.try_webhook_or_client(update_id, request).await
+    }
+
+    /// Eligible webhook-reply helper for `sendChatAction`.
+    pub async fn send_chat_action(
+        &self,
+        update_id: i64,
+        request: SendChatAction,
+    ) -> Result<WebhookSendOutcome<bool>, A::Error>
+    where
+        A: Execute<SendChatAction>,
+    {
+        self.try_webhook_or_client(update_id, request).await
+    }
+
+    /// Explicit fire-and-forget text send eligible for webhook reply (`AC-R4.3`, `AC-R4.4`).
+    ///
+    /// Returns [`WebhookSendOutcome::UnconfirmedInResponse`] when captured into the
+    /// HTTP `200` body (never fabricating a fake `Message { message_id: -1 }`), or
+    /// [`WebhookSendOutcome::Confirmed`] if sent through the regular Bot API client.
+    pub async fn send_text_fire_and_forget(
+        &self,
+        update_id: i64,
+        request: SendMessage,
+    ) -> Result<WebhookSendOutcome<Message>, A::Error>
+    where
+        A: Execute<SendMessage>,
+    {
+        self.try_webhook_or_client(update_id, request).await
+    }
+
+    async fn try_webhook_or_client<R>(
+        &self,
+        update_id: i64,
+        request: R,
+    ) -> Result<WebhookSendOutcome<R::Output>, A::Error>
+    where
+        R: Request + Serialize,
+        A: Execute<R>,
+    {
+        if R::FILE_FIELDS.is_empty()
+            && request.validate().is_ok()
+            && let Some(json_body) = serialize_webhook_reply(&request)
+            && self.hub.try_capture(update_id, json_body)
+        {
+            return Ok(WebhookSendOutcome::UnconfirmedInResponse);
+        }
+        self.api
+            .execute(request)
+            .await
+            .map(WebhookSendOutcome::Confirmed)
+    }
+}
+
+fn serialize_webhook_reply<R: Request + Serialize>(request: &R) -> Option<Vec<u8>> {
+    let mut val = serde_json::to_value(request).ok()?;
+    let obj = val.as_object_mut()?;
+    obj.insert(
+        String::from("method"),
+        Value::String(String::from(R::METHOD)),
+    );
+    serde_json::to_vec(&val).ok()
+}
+
+/// Convenience alias for a Telegram `Update` actor registry handle.
+pub type TelegramActors<P, I, R, K, S, E, D> =
+    Actors<Registry<P, I, R, Update>, K, S, E, D, Update>;
+
+/// Framework-agnostic handle serving Telegram webhook intake and `/healthz` probes (`R4`).
+pub struct WebhookHandle<P, I, R, K, S, E, D>
+where
+    P: Program<S, E, D, Update> + 'static,
+    I: Initialize<K, S, E> + 'static,
+    R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
+    K: Clone + Eq + Hash + Send + 'static,
+    S: Send + Sync + 'static,
+    E: Send + 'static,
+    D: 'static,
+{
+    inner: Arc<WebhookInner<P, I, R, K, S, E, D>>,
+}
+
+impl<P, I, R, K, S, E, D> Clone for WebhookHandle<P, I, R, K, S, E, D>
+where
+    P: Program<S, E, D, Update> + 'static,
+    I: Initialize<K, S, E> + 'static,
+    R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
+    K: Clone + Eq + Hash + Send + 'static,
+    S: Send + Sync + 'static,
+    E: Send + 'static,
+    D: 'static,
+{
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<P, I, R, K, S, E, D> fmt::Debug for WebhookHandle<P, I, R, K, S, E, D>
+where
+    P: Program<S, E, D, Update> + 'static,
+    I: Initialize<K, S, E> + 'static,
+    R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
+    K: Clone + Eq + Hash + Send + 'static,
+    S: Send + Sync + 'static,
+    E: Send + 'static,
+    D: 'static,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookHandle")
+            .field("webhook_url", &self.inner.webhook_url)
+            .field("path", &self.inner.path)
+            .field("health_path", &self.inner.health_path)
+            .field("secret_token", &"[REDACTED]")
+            .field("max_body_bytes", &self.inner.max_body_bytes)
+            .field("ack_boundary", &self.inner.ack_boundary)
+            .finish_non_exhaustive()
+    }
+}
+
+struct WebhookInner<P, I, R, K, S, E, D>
+where
+    P: Program<S, E, D, Update> + 'static,
+    I: Initialize<K, S, E> + 'static,
+    R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
+    K: Clone + Eq + Hash + Send + 'static,
+    S: Send + Sync + 'static,
+    E: Send + 'static,
+    D: 'static,
+{
+    actors: Actors<Registry<P, I, R, Update>, K, S, E, D, Update>,
+    webhook_url: String,
+    path: String,
+    health_path: String,
+    secret_token: SecretToken,
+    max_body_bytes: usize,
+    health_probe_timeout: Duration,
+    reply_timeout: Duration,
+    ack_boundary: AckBoundary,
+    reply_hub: WebhookReplyHub,
+    bot_info: Option<BotFullInfo>,
+}
+
+impl<P, I, R, K, S, E, D> Drop for WebhookInner<P, I, R, K, S, E, D>
+where
+    P: Program<S, E, D, Update> + 'static,
+    I: Initialize<K, S, E> + 'static,
+    R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
+    K: Clone + Eq + Hash + Send + 'static,
+    S: Send + Sync + 'static,
+    E: Send + 'static,
+    D: 'static,
+{
+    fn drop(&mut self) {
+        self.actors.release_webhook();
+    }
+}
+
+struct WebhookClaimGuard<P, I, R, K, S, E, D>
+where
+    P: Program<S, E, D, Update> + 'static,
+    I: Initialize<K, S, E> + 'static,
+    R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
+    K: Clone + Eq + Hash + Send + 'static,
+    S: Send + Sync + 'static,
+    E: Send + 'static,
+    D: 'static,
+{
+    actors: Option<TelegramActors<P, I, R, K, S, E, D>>,
+}
+
+impl<P, I, R, K, S, E, D> WebhookClaimGuard<P, I, R, K, S, E, D>
+where
+    P: Program<S, E, D, Update> + 'static,
+    I: Initialize<K, S, E> + 'static,
+    R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
+    K: Clone + Eq + Hash + Send + 'static,
+    S: Send + Sync + 'static,
+    E: Send + 'static,
+    D: 'static,
+{
+    fn disarm(mut self) -> Actors<Registry<P, I, R, Update>, K, S, E, D, Update> {
+        self.actors
+            .take()
+            .expect("WebhookClaimGuard disarmed exactly once")
+    }
+}
+
+impl<P, I, R, K, S, E, D> Drop for WebhookClaimGuard<P, I, R, K, S, E, D>
+where
+    P: Program<S, E, D, Update> + 'static,
+    I: Initialize<K, S, E> + 'static,
+    R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
+    K: Clone + Eq + Hash + Send + 'static,
+    S: Send + Sync + 'static,
+    E: Send + 'static,
+    D: 'static,
+{
+    fn drop(&mut self) {
+        if let Some(actors) = self.actors.take() {
+            actors.release_webhook();
+        }
+    }
+}
+
+impl<P, I, R, K, S, E, D> WebhookHandle<P, I, R, K, S, E, D>
+where
+    P: Program<S, E, D, Update> + 'static,
+    I: Initialize<K, S, E> + 'static,
+    R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
+    K: Clone + Eq + Hash + Send + 'static,
+    S: Send + Sync + 'static,
+    E: Send + 'static,
+    D: 'static,
+{
+    /// Open unmanaged webhook intake on `actors` without calling Telegram `setWebhook`.
+    ///
+    /// Useful for tests, offline deployments, or externally registered webhooks.
+    /// Still validates config, claims exclusive intake on `actors`, and enforces all `R4` rules.
+    pub fn new(
+        actors: Actors<Registry<P, I, R, Update>, K, S, E, D, Update>,
+        config: WebhookConfig,
+    ) -> Result<Self, ConfigError> {
+        let resolved = config.validate_and_resolve()?;
+        actors.claim_webhook()?;
+        Ok(Self::from_resolved(actors, resolved, None))
+    }
+
+    /// Validate config, claim exclusive intake on `actors`, fetch bot info (`getMe`),
+    /// register `setWebhook` with Telegram, invoke `on_start`, and open webhook intake (`AC-R4.1`).
+    ///
+    /// Releases the intake claim automatically if any startup stage fails OR if the
+    /// returned future is dropped/cancelled mid-await.
+    pub async fn setup<A, X, OnStart, StartFut>(
+        api: &A,
+        actors: Actors<Registry<P, I, R, Update>, K, S, E, D, Update>,
+        config: WebhookConfig,
+        on_start: OnStart,
+    ) -> Result<Self, WebhookSetupError<X>>
+    where
+        A: Execute<GetMe, Error = ClientError<X>>
+            + Execute<SetWebhook, Error = ClientError<X>>
+            + Sync,
+        OnStart: FnOnce(&BotFullInfo) -> StartFut,
+        StartFut: Future<Output = ()>,
+    {
+        let resolved = config.validate_and_resolve()?;
+        actors.claim_webhook()?;
+        // RAII guard ensures cancellation (dropping this future during any `.await`)
+        // releases the registry intake claim automatically.
+        let guard = WebhookClaimGuard {
+            actors: Some(actors),
+        };
+
+        let me = api
+            .execute(GetMe::new())
+            .await
+            .map_err(WebhookSetupError::Api)?;
+        let mut req = SetWebhook::new(resolved.webhook_url.clone())
+            .secret_token(resolved.secret_token.as_str())
+            .drop_pending_updates(resolved.drop_pending_updates);
+        if let Some(ip) = &resolved.ip_address {
+            req = req.ip_address(ip.clone());
+        }
+        if let Some(cert) = &resolved.certificate {
+            req = req.certificate(cert.clone());
+        }
+        if let Some(max) = resolved.max_connections {
+            req = req.max_connections(max);
+        }
+        if let Some(allowed) = &resolved.allowed_updates {
+            req = req.allowed_updates(allowed.clone());
+        }
+        let ok = api.execute(req).await.map_err(WebhookSetupError::Api)?;
+        if !ok {
+            return Err(WebhookSetupError::Rejected);
+        }
+        on_start(&me).await;
+
+        let actors = guard.disarm();
+        Ok(Self::from_resolved(actors, resolved, Some(me)))
+    }
+
+    fn from_resolved(
+        actors: Actors<Registry<P, I, R, Update>, K, S, E, D, Update>,
+        resolved: ResolvedWebhookConfig,
+        bot_info: Option<BotFullInfo>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(WebhookInner {
+                actors,
+                webhook_url: resolved.webhook_url,
+                path: resolved.path,
+                health_path: resolved.health_path,
+                secret_token: resolved.secret_token,
+                max_body_bytes: resolved.max_body_bytes,
+                health_probe_timeout: resolved.health_probe_timeout,
+                reply_timeout: resolved.reply_timeout,
+                ack_boundary: resolved.ack_boundary,
+                reply_hub: resolved.reply_hub,
+                bot_info,
+            }),
+        }
+    }
+
+    /// Configured mount path for incoming webhook `POST` requests.
+    pub fn path(&self) -> &str {
+        &self.inner.path
+    }
+
+    /// Configured mount path for `GET` health probes.
+    pub fn health_path(&self) -> &str {
+        &self.inner.health_path
+    }
+
+    /// Fully joined public webhook URL passed to `setWebhook`.
+    pub fn webhook_url(&self) -> &str {
+        &self.inner.webhook_url
+    }
+
+    /// Maximum accepted HTTP request body size in bytes.
+    pub fn max_body_bytes(&self) -> usize {
+        self.inner.max_body_bytes
+    }
+
+    /// Active secret token (redacted from `Debug` and `Display`).
+    pub fn secret_token(&self) -> &SecretToken {
+        &self.inner.secret_token
+    }
+
+    /// Shared reply hub paired with [`WebhookResponder`] for opt-in webhook replies.
+    pub fn reply_hub(&self) -> WebhookReplyHub {
+        self.inner.reply_hub.clone()
+    }
+
+    /// Bot identity fetched by [`Self::setup`], if managed setup was used.
+    pub fn bot_info(&self) -> Option<&BotFullInfo> {
+        self.inner.bot_info.as_ref()
+    }
+
+    /// Underlying [`Actors`] registry handle.
+    pub fn actors(&self) -> &TelegramActors<P, I, R, K, S, E, D> {
+        &self.inner.actors
+    }
+
+    /// Verify Telegram's `X-Telegram-Bot-Api-Secret-Token` header in constant time
+    /// **before** reading any bytes from the request body stream (`AC-R4.1`, `AC-R4.2`).
+    pub fn verify_secret(&self, header_value: Option<&str>) -> bool {
+        header_value
+            .is_some_and(|candidate| self.inner.secret_token.verify_constant_time(candidate))
+    }
+
+    /// Produce the `R3` health check HTTP status code and JSON body (`AC-R4.2`).
+    pub async fn health(&self) -> WebhookResponse {
+        let report = self
+            .inner
+            .actors
+            .health(self.inner.health_probe_timeout)
+            .await;
+        let status_label = match report.status {
+            HealthStatus::Healthy => "healthy",
+            HealthStatus::Draining => "draining",
+            HealthStatus::Overloaded => "overloaded",
+            HealthStatus::Unavailable => "unavailable",
+        };
+        let payload = json!({
+            "status": status_label,
+            "sessions": report.sessions,
+            "in_flight": report.in_flight,
+            "limit": report.limit,
+        });
+        let body = serde_json::to_vec(&payload).unwrap_or_default();
+        WebhookResponse::json(report.http_status_code(), body)
+    }
+
+    /// Emit a low-cardinality [`RuntimeEvent::WebhookOutcome`] for early adapter
+    /// rejections (such as `401` invalid secret or `413` streaming body limit) (`R3`).
+    pub fn record_http_rejection(&self, status_code: u16) {
+        self.inner
+            .actors
+            .emit_telemetry(&RuntimeEvent::WebhookOutcome {
+                status_code,
+                duplicate: false,
+                used_reply: false,
+            });
+    }
+
+    /// Validate, normalize, admit, and produce the HTTP response for one webhook body.
+    ///
+    /// Callers MUST verify [`Self::verify_secret`] before reading the request body stream,
+    /// and enforce [`Self::max_body_bytes`] while streaming frames (`413`).
+    pub async fn handle_body(&self, raw_body: &[u8]) -> WebhookResponse {
+        if raw_body.len() > self.inner.max_body_bytes {
+            self.record_http_rejection(413);
+            return WebhookResponse::empty(413);
+        }
+        let Ok(update) = serde_json::from_slice::<Update>(raw_body) else {
+            self.record_http_rejection(400);
+            return WebhookResponse::empty(400);
+        };
+        // Apply identical C1/P1 normalization to polling: reject empty/ambiguous updates,
+        // accept all 29 known update kinds and unknown future event payloads.
+        if update.event().is_err() {
+            self.record_http_rejection(400);
+            return WebhookResponse::empty(400);
+        }
+        if self.inner.actors.is_closed() {
+            self.record_http_rejection(503);
+            return WebhookResponse::empty(503);
+        }
+
+        let (resp, duplicate) = match &self.inner.ack_boundary {
+            AckBoundary::Logged(ingress) => self.handle_logged(Arc::clone(ingress), update).await,
+            AckBoundary::InMemory {
+                allow_webhook_reply,
+            } => (
+                self.handle_in_memory(update, *allow_webhook_reply).await,
+                false,
+            ),
+        };
+        self.inner
+            .actors
+            .emit_telemetry(&RuntimeEvent::WebhookOutcome {
+                status_code: resp.status,
+                duplicate,
+                used_reply: resp.status == 200 && !resp.body.is_empty(),
+            });
+        resp
+    }
+
+    async fn handle_logged(
+        &self,
+        ingress: Arc<dyn WebhookIngress>,
+        update: Update,
+    ) -> (WebhookResponse, bool) {
+        let cap = self.inner.actors.intake_capacity_for(&update);
+        match cap {
+            IntakeCapacity::NoKey => return (WebhookResponse::empty(200), false),
+            IntakeCapacity::Closed => return (WebhookResponse::empty(503), false),
+            IntakeCapacity::Ready | IntakeCapacity::Full | IntakeCapacity::Quarantined => {}
+        }
+        let has_ram_capacity = matches!(cap, IntakeCapacity::Ready);
+        let update_for_log = update.clone();
+        let outcome =
+            spawn_blocking(move || ingress.admit_webhook(&update_for_log, has_ram_capacity)).await;
+
+        match outcome {
+            Ok(Ok(IngressAdmission::Duplicate | IngressAdmission::DuplicateSeq(_))) => {
+                // Confirmed duplicate while queue may be full: return 200 without starting a new turn.
+                (WebhookResponse::empty(200), true)
+            }
+            Ok(Ok(IngressAdmission::Accepted)) => {
+                // Durably committed: dispatch into actors (log a warning if RAM filled concurrently
+                // after disk commit so recovery/draining visibility is preserved).
+                if let Err(rejected) = self.inner.actors.try_dispatch(update) {
+                    warn!(
+                        reason = %rejected.reason,
+                        "durably admitted webhook update deferred for recovery because actor dispatch failed"
+                    );
+                }
+                (WebhookResponse::empty(200), false)
+            }
+            Ok(Ok(IngressAdmission::Full | IngressAdmission::Unknown) | Err(_)) | Err(_) => {
+                (WebhookResponse::empty(503), false)
+            }
+        }
+    }
+
+    async fn handle_in_memory(&self, update: Update, allow_webhook_reply: bool) -> WebhookResponse {
+        if !allow_webhook_reply {
+            return match self.inner.actors.try_dispatch(update) {
+                Ok(ticket) => {
+                    drop(ticket);
+                    WebhookResponse::empty(200)
+                }
+                Err(rejected) => match rejected.reason {
+                    RejectReason::NoKey => WebhookResponse::empty(200),
+                    RejectReason::Full
+                    | RejectReason::Capacity
+                    | RejectReason::ActorLimit
+                    | RejectReason::RestartLimit
+                    | RejectReason::Closed => WebhookResponse::empty(503),
+                },
+            };
+        }
+
+        let update_id = update.update_id;
+        let Some((slot, mut rx)) = self.inner.reply_hub.try_register(update_id) else {
+            // Another HTTP request for the exact same `update_id` already owns the reply slot;
+            // dispatch without clobbering the active slot and return empty 200 / 503.
+            return match self.inner.actors.try_dispatch(update) {
+                Ok(ticket) => {
+                    drop(ticket);
+                    WebhookResponse::empty(200)
+                }
+                Err(rejected) => match rejected.reason {
+                    RejectReason::NoKey => WebhookResponse::empty(200),
+                    RejectReason::Full
+                    | RejectReason::Capacity
+                    | RejectReason::ActorLimit
+                    | RejectReason::RestartLimit
+                    | RejectReason::Closed => WebhookResponse::empty(503),
+                },
+            };
+        };
+        let _guard = SlotCleanupGuard {
+            hub: self.inner.reply_hub.clone(),
+            update_id,
+            slot: Arc::clone(&slot),
+        };
+
+        let mut ticket = match self.inner.actors.try_dispatch(update) {
+            Ok(ticket) => ticket,
+            Err(rejected) => {
+                return match rejected.reason {
+                    RejectReason::NoKey => WebhookResponse::empty(200),
+                    RejectReason::Full
+                    | RejectReason::Capacity
+                    | RejectReason::ActorLimit
+                    | RejectReason::RestartLimit
+                    | RejectReason::Closed => WebhookResponse::empty(503),
+                };
+            }
+        };
+
+        select! {
+            res = &mut rx => {
+                match res {
+                    Ok(json_body) => WebhookResponse::json(200, json_body),
+                    Err(_) => WebhookResponse::empty(200),
+                }
+            }
+            _ = &mut ticket => {
+                if slot.close() {
+                    WebhookResponse::empty(200)
+                } else if let Ok(json_body) = rx.try_recv() {
+                    WebhookResponse::json(200, json_body)
+                } else {
+                    WebhookResponse::empty(200)
+                }
+            }
+            () = sleep(self.inner.reply_timeout) => {
+                if slot.close() {
+                    WebhookResponse::empty(200)
+                } else if let Ok(json_body) = rx.try_recv() {
+                    WebhookResponse::json(200, json_body)
+                } else {
+                    WebhookResponse::empty(200)
+                }
+            }
+        }
+    }
+}
+
+fn normalize_route_path(raw: &str) -> Result<String, ConfigError> {
+    if raw.is_empty()
+        || !raw.starts_with('/')
+        || raw.contains('?')
+        || raw.contains('#')
+        || raw.chars().any(char::is_whitespace)
+    {
+        return Err(ConfigError::InvalidWebhook(
+            "route path must start with '/' and contain no query, fragment, or whitespace",
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+fn join_public_url(base: &str, path: &str) -> Result<String, ConfigError> {
+    let trimmed = base.trim_end_matches('/');
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(ConfigError::InvalidWebhook(
+            "public_url must be a valid http(s) origin without query or whitespace",
+        ));
+    }
+    Ok(format!("{trimmed}{path}"))
+}

@@ -1,0 +1,28 @@
+[package]
+name = "relega-webhook-example"
+description = "Example 09: embedding Relega Telegram webhook inside an existing Axum HTTP app (R4)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "relega-webhook"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+relega = { path = "../..", default-features = false, features = ["axum"] }
+relega-client = { workspace = true, default-features = false }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal"] }
+
+[dev-dependencies]
+http = "1"
+http-body-util = "0.1"
+relega-testing.workspace = true
+serde_json.workspace = true
+tower = "0.5"

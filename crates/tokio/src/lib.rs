@@ -14,12 +14,15 @@
 
 #[cfg(feature = "telegram")]
 pub mod broadcast;
+pub mod jobs;
 #[cfg(feature = "telegram")]
 mod polling;
 #[cfg(feature = "telegram")]
 pub mod queue;
 mod registry;
 mod telemetry;
+#[cfg(feature = "telegram")]
+pub mod webhook;
 
 #[cfg(feature = "telegram")]
 use std::pin::Pin;
@@ -35,7 +38,20 @@ use tokio::time::sleep;
 pub use polling::{
     DurableIngress, IngressAdmission, PollError, Polling, Progress, Retry, Running, Source, Status,
 };
+#[cfg(feature = "telegram")]
+pub use webhook::{
+    AckBoundary, DEFAULT_HEALTH_PROBE_TIMEOUT, DEFAULT_MAX_BODY_BYTES, DEFAULT_REPLY_TIMEOUT,
+    LoggedWebhookResponder, OutboundIntentSink, SecretToken, WEBHOOK_SECRET_HEADER, WebhookConfig,
+    WebhookHandle, WebhookIngress, WebhookReplyHub, WebhookResponder, WebhookResponse,
+    WebhookSendOutcome, WebhookSetupError,
+};
 
+pub use jobs::{
+    BackgroundContext, BackgroundContextFactory, ContextCreateFuture, ContextRetryPolicy,
+    DEFAULT_CONTEXT_RETRY_ATTEMPTS, DEFAULT_CONTEXT_RETRY_DELAY, JobError, JobFuture, JobHandlerFn,
+    JobRunOutcome, JobRunner, OwnerDispatchFn, ScheduleBackend, ScheduledJob, Scheduler,
+    SchedulerShutdownReport,
+};
 pub use registry::{
     Actors, ConfigError, DEFAULT_MAX_RESTARTS, DEFAULT_RESTART_WINDOW, Initialize, Registry,
     RejectReason, Rejected, RestartBudget, Ticket, TurnError, Unfinished, UnfinishedReason,
@@ -47,8 +63,8 @@ pub use relega_core::session::{
     Sender as SessionSender, SessionKey, by_chat, by_chat_and_sender, by_user,
 };
 pub use telemetry::{
-    ActorExitReason, HealthReport, HealthStatus, RuntimeEvent, ShutdownPhase, SinkId,
-    TelemetrySink, TurnOutcomeKind,
+    ActorExitReason, HealthReport, HealthStatus, JobOutcomeKind, RuntimeEvent, ShutdownPhase,
+    SinkId, TelemetrySink, TurnOutcomeKind,
 };
 
 /// Async [`Sleeper`] backed by `tokio::time::sleep` (respects `tokio::time::pause`).

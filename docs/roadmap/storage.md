@@ -88,7 +88,7 @@ The update closure may be retried on conflict. Sending messages or issuing invoi
 
 ## S4. One-shot and recurring jobs
 
-**Planned · M3 · requires [S1](#s1), [S2](#s2), [R1](runtime.md#r1).** Port [`jobs`](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/jobs.gleam) and the background context. Closures are allowed in memory. Persisted jobs store handler name, target key, payload, due time, and optional interval.
+**Implemented · M3 · requires [S1](#s1), [S2](#s2), [R1](runtime.md#r1).** Implemented in [`crates/storage/src/schedule.rs`](../../crates/storage/src/schedule.rs), [`crates/sqlite/src/durable.rs`](../../crates/sqlite/src/durable.rs), and [`crates/tokio/src/jobs.rs`](../../crates/tokio/src/jobs.rs), verified in [`s4_msg5_schedules.rs`](../../crates/sqlite/tests/s4_msg5_schedules.rs). Persisted jobs store handler name, target key, payload, due time, and optional interval.
 
 **AC**
 

@@ -57,6 +57,18 @@ pub enum ConfigError {
     /// A single registry has one intake cursor.
     #[error("this registry already has a polling loop")]
     AlreadyPolling,
+    #[cfg(feature = "telegram")]
+    /// Polling and webhook intake cannot both run on one registry.
+    #[error("this registry already has a webhook handler")]
+    AlreadyWebhook,
+    #[cfg(feature = "telegram")]
+    /// Webhook configuration failed validation before touching Telegram.
+    #[error("invalid webhook configuration: {0}")]
+    InvalidWebhook(&'static str),
+    #[cfg(feature = "telegram")]
+    /// Enabling webhook reply requires an explicit in-memory acknowledgment boundary.
+    #[error("webhook reply cannot be enabled in logged/durable mode")]
+    WebhookReplyRequiresInMemory,
     /// Intake cannot be restarted after draining.
     #[error("the actor registry has been shut down")]
     Closed,
@@ -498,7 +510,7 @@ impl<P, I, R, M> Registry<P, I, R, M> {
                     closed: false,
                     phase: LifecyclePhase::Running,
                     #[cfg(feature = "telegram")]
-                    polling: false,
+                    intake: IntakeMode::None,
                 }),
                 permits: Arc::new(Semaphore::new(limits.in_flight)),
                 max_in_flight: limits.in_flight,
@@ -551,6 +563,25 @@ struct Shared<K, S, E, M> {
     telemetry: Arc<Telemetry>,
 }
 
+#[cfg(feature = "telegram")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IntakeCapacity {
+    Ready,
+    NoKey,
+    Full,
+    Quarantined,
+    Closed,
+}
+
+#[cfg(feature = "telegram")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum IntakeMode {
+    #[default]
+    None,
+    Polling,
+    Webhook,
+}
+
 struct Slots<K, S, E, M> {
     entries: HashMap<K, Entry<S, E, M>>,
     restarts: HashMap<K, VecDeque<Instant>>,
@@ -559,7 +590,7 @@ struct Slots<K, S, E, M> {
     closed: bool,
     phase: LifecyclePhase,
     #[cfg(feature = "telegram")]
-    polling: bool,
+    intake: IntakeMode,
 }
 
 impl<K, S, E, M> Shared<K, S, E, M> {
@@ -1002,11 +1033,75 @@ where
         if slots.closed {
             return Err(ConfigError::Closed);
         }
-        if slots.polling {
-            return Err(ConfigError::AlreadyPolling);
+        match slots.intake {
+            IntakeMode::None => {
+                slots.intake = IntakeMode::Polling;
+                Ok(())
+            }
+            IntakeMode::Polling => Err(ConfigError::AlreadyPolling),
+            IntakeMode::Webhook => Err(ConfigError::AlreadyWebhook),
         }
-        slots.polling = true;
-        Ok(())
+    }
+
+    #[cfg(feature = "telegram")]
+    pub(crate) fn claim_webhook(&self) -> Result<(), ConfigError> {
+        let mut slots = self.shared.lock();
+        if slots.closed {
+            return Err(ConfigError::Closed);
+        }
+        match slots.intake {
+            IntakeMode::None => {
+                slots.intake = IntakeMode::Webhook;
+                Ok(())
+            }
+            IntakeMode::Polling => Err(ConfigError::AlreadyPolling),
+            IntakeMode::Webhook => Err(ConfigError::AlreadyWebhook),
+        }
+    }
+
+    #[cfg(feature = "telegram")]
+    pub(crate) fn release_webhook(&self) {
+        let mut slots = self.shared.lock();
+        if slots.intake == IntakeMode::Webhook {
+            slots.intake = IntakeMode::None;
+        }
+    }
+
+    #[cfg(feature = "telegram")]
+    pub(crate) fn intake_capacity_for(&self, event: &M) -> IntakeCapacity {
+        let Some(key) = (self.config.route)(event) else {
+            return IntakeCapacity::NoKey;
+        };
+        let slots = self.shared.lock();
+        if slots.closed {
+            return IntakeCapacity::Closed;
+        }
+        if slots
+            .quarantined
+            .get(&key)
+            .is_some_and(|&until| Instant::now() < until)
+        {
+            return IntakeCapacity::Quarantined;
+        }
+        if self.shared.permits.available_permits() == 0 {
+            return IntakeCapacity::Full;
+        }
+        if let Some(entry) = slots.entries.get(&key) {
+            if !entry.sender.is_closed() && entry.sender.capacity() > 0 {
+                IntakeCapacity::Ready
+            } else {
+                IntakeCapacity::Full
+            }
+        } else if slots.entries.len() < self.config.limits.actors {
+            IntakeCapacity::Ready
+        } else {
+            IntakeCapacity::Full
+        }
+    }
+
+    #[cfg(feature = "telegram")]
+    pub(crate) fn emit_telemetry(&self, event: &RuntimeEvent) {
+        self.shared.telemetry.emit(event);
     }
 
     #[cfg(feature = "telegram")]

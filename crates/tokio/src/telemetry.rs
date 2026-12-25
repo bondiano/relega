@@ -159,6 +159,34 @@ impl ShutdownPhase {
     }
 }
 
+/// Classification of one completed or terminated background job (`S4`, `R3`).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobOutcomeKind {
+    /// Background handler finished without error.
+    Succeeded,
+    /// Background handler returned an application error.
+    HandlerFailed,
+    /// Background context creation failed across all retry attempts.
+    ContextCreationFailed,
+    /// Job was cancelled before or during execution (or aborted on shutdown timeout).
+    Cancelled,
+    /// Background handler panicked and was isolated.
+    Panicked,
+}
+
+impl JobOutcomeKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::HandlerFailed => "handler_failed",
+            Self::ContextCreationFailed => "context_creation_failed",
+            Self::Cancelled => "cancelled",
+            Self::Panicked => "panicked",
+        }
+    }
+}
+
 /// Low-cardinality structured lifecycle events emitted by the actor registry.
 ///
 /// Events never carry credentials, message bodies, raw URLs, or unbounded
@@ -230,6 +258,29 @@ pub enum RuntimeEvent {
         phase: ShutdownPhase,
         /// Admitted turns still in flight at this phase transition.
         remaining_in_flight: usize,
+    },
+    /// A background job started executing (`S4`, `R3`).
+    JobStarted {
+        /// Currently running background jobs after starting this job.
+        active_jobs: usize,
+    },
+    /// A background job finished, failed, cancelled, or panicked (`S4`, `R3`).
+    JobFinished {
+        /// Low-cardinality job outcome classification.
+        outcome: JobOutcomeKind,
+        /// Total context-creation attempts performed.
+        context_attempts: u32,
+        /// Elapsed wall/virtual execution duration.
+        duration: Duration,
+    },
+    /// One HTTP webhook request completed with a low-cardinality outcome (`R4`, `R3`).
+    WebhookOutcome {
+        /// HTTP status code returned (`200`, `400`, `401`, `413`, `503`).
+        status_code: u16,
+        /// Whether the update matched a previously confirmed durable receipt.
+        duplicate: bool,
+        /// Whether the HTTP `200` body carried a single webhook-reply API call.
+        used_reply: bool,
     },
 }
 
@@ -403,5 +454,38 @@ fn trace_event(event: &RuntimeEvent) {
                 "registry shutdown"
             );
         }
+        other => trace_subsystem_event(other),
+    }
+}
+
+fn trace_subsystem_event(event: &RuntimeEvent) {
+    match event {
+        RuntimeEvent::JobStarted { active_jobs } => {
+            debug!(event = "job_started", active_jobs, "background job started");
+        }
+        RuntimeEvent::JobFinished {
+            outcome,
+            context_attempts,
+            duration,
+        } => {
+            debug!(
+                event = "job_finished",
+                outcome = outcome.as_str(),
+                context_attempts,
+                duration_us = duration.as_micros(),
+                "background job finished"
+            );
+        }
+        RuntimeEvent::WebhookOutcome {
+            status_code,
+            duplicate,
+            used_reply,
+        } => {
+            debug!(
+                event = "webhook_outcome",
+                status_code, duplicate, used_reply, "webhook request completed"
+            );
+        }
+        _ => {}
     }
 }

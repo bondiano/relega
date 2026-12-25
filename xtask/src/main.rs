@@ -136,6 +136,26 @@ fn run(cli: Cli) -> Result<()> {
                 "test",
                 "--locked",
                 "-p",
+                "relega-core",
+                "--features",
+                "cbor-fixtures",
+                "--test",
+                "cbor_wire",
+            ])?;
+            cargo(&[
+                "test",
+                "--locked",
+                "-p",
+                "relega-room",
+                "--features",
+                "cbor-fixtures",
+                "--test",
+                "cbor_device",
+            ])?;
+            cargo(&[
+                "test",
+                "--locked",
+                "-p",
                 "relega-webrooms",
                 "-p",
                 "relega-discord",
@@ -243,6 +263,27 @@ fn run_agents_suite() -> Result<()> {
         "-p",
         "relega-cluster",
     ])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-core",
+        "--features",
+        "cbor-fixtures",
+        "--test",
+        "cbor_wire",
+    ])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-room",
+        "--features",
+        "cbor-fixtures",
+        "--test",
+        "cbor_device",
+    ])?;
+    cargo(&["test", "--locked", "-p", "relega-device"])?;
     cargo(&["test", "--locked", "-p", "relega-webchat"])?;
     cargo(&["test", "--locked", "-p", "relega-webrooms"])?;
     cargo(&[
@@ -283,7 +324,7 @@ fn lint() -> Result<()> {
     ] {
         cargo(&["check", "--locked", "-p", package, "--no-default-features"])?;
     }
-    for feature in ["tokio", "ureq"] {
+    for feature in ["tokio", "axum", "ureq"] {
         cargo(&[
             "check",
             "--locked",

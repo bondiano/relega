@@ -271,6 +271,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "cbor4ii"
+version = "1.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bdf8ceac45b2b267e889b7210129e47d3b82f3020877f24473ea0fc055488ffa"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "cc"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1434,6 +1443,7 @@ name = "relega"
 version = "0.1.0"
 dependencies = [
  "pretty_assertions",
+ "relega-axum",
  "relega-client",
  "relega-cluster",
  "relega-core",
@@ -1444,6 +1454,26 @@ dependencies = [
  "relega-types",
  "relega-ureq",
  "serde_json",
+]
+
+[[package]]
+name = "relega-axum"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "pretty_assertions",
+ "relega-client",
+ "relega-core",
+ "relega-storage",
+ "relega-testing",
+ "relega-tokio",
+ "serde_json",
+ "tokio",
+ "tower",
 ]
 
 [[package]]
@@ -1486,10 +1516,24 @@ dependencies = [
 name = "relega-core"
 version = "0.1.0"
 dependencies = [
+ "cbor4ii",
  "pretty_assertions",
  "relega-types",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "relega-device"
+version = "0.1.0"
+dependencies = [
+ "pretty_assertions",
+ "relega-cluster-net",
+ "relega-core",
+ "relega-room",
+ "relega-sqlite",
+ "relega-storage",
+ "tokio",
 ]
 
 [[package]]
@@ -1591,6 +1635,7 @@ dependencies = [
 name = "relega-tokio"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.4",
  "relega-client",
  "relega-core",
  "relega-reqwest",
@@ -1632,6 +1677,21 @@ dependencies = [
  "relega-tokio",
  "tokio",
  "tokio-tungstenite",
+]
+
+[[package]]
+name = "relega-webhook-example"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "http",
+ "http-body-util",
+ "relega",
+ "relega-client",
+ "relega-testing",
+ "serde_json",
+ "tokio",
+ "tower",
 ]
 
 [[package]]

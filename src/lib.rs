@@ -34,6 +34,8 @@ extern crate alloc;
 
 mod text_scene;
 
+#[cfg(feature = "axum")]
+pub use relega_axum as axum;
 pub use relega_client as client;
 pub use relega_core::scene::Scene;
 pub use relega_core::session;

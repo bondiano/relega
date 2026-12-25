@@ -11,6 +11,10 @@ use thiserror::Error;
 
 use crate::clock::{Clock, SystemClock};
 use crate::kv::StorageError;
+use crate::schedule::{
+    AdmitDueReport, DueOccurrence, SCHEDULE_INBOX_CODEC, ScheduleOp, ScheduleRecord, ScheduleSpec,
+    ScheduledCommandEnvelope, compute_advance_plan,
+};
 
 /// Permanent identifier of one committed outbound effect across retries and owner moves.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -343,6 +347,7 @@ struct MemState {
     streams: BTreeMap<String, MemStream>,
     subscriptions: BTreeMap<(String, String), MemSubscription>,
     source_offsets: BTreeMap<String, i64>,
+    schedules: BTreeMap<String, ScheduleRecord>,
 }
 
 struct MemReceipt {
@@ -498,6 +503,16 @@ impl<C: Clock> MemoryDurableHost<C> {
 
     /// Transaction 2 (in-memory): atomically commit decision, state, facts, and outbox.
     pub fn complete_turn(&self, commit: TurnCommit) -> Result<AckStatus, DurableError> {
+        self.complete_turn_with_schedules(commit, &[])
+    }
+
+    /// Transaction 2 (in-memory): atomically commit decision, state, facts, outbox, and
+    /// timer/schedule mutations (`MSG5`).
+    pub fn complete_turn_with_schedules(
+        &self,
+        commit: TurnCommit,
+        schedule_ops: &[ScheduleOp],
+    ) -> Result<AckStatus, DurableError> {
         let now = self.clock.now_ms();
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let actor = guard
@@ -527,6 +542,10 @@ impl<C: Clock> MemoryDurableHost<C> {
             commit.kind,
         )?;
 
+        for op in schedule_ops {
+            apply_mem_schedule_op(&mut guard, op);
+        }
+
         if let Some(inbox) = guard.inboxes.get_mut(&commit.address) {
             let _ = inbox.pop_front();
         }
@@ -538,6 +557,199 @@ impl<C: Clock> MemoryDurableHost<C> {
                 .map(|ttl| now.saturating_add(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX)));
         }
         Ok(status)
+    }
+
+    /// Insert or replace a schedule by ID, incrementing its generation (`S4`, `MSG5`).
+    pub fn upsert_schedule(&self, spec: &ScheduleSpec) -> ScheduleRecord {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        apply_mem_schedule_op(&mut guard, &ScheduleOp::Upsert(spec.clone()));
+        guard
+            .schedules
+            .get(&spec.schedule_id)
+            .cloned()
+            .expect("schedule inserted")
+    }
+
+    /// Cancel an active schedule by ID. Returns `true` if it was active.
+    pub fn cancel_schedule(&self, schedule_id: &str) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(rec) = guard.schedules.get_mut(schedule_id)
+            && rec.active
+        {
+            rec.active = false;
+            return true;
+        }
+        false
+    }
+
+    /// Inspect a persisted schedule record by ID.
+    pub fn schedule(&self, schedule_id: &str) -> Option<ScheduleRecord> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.schedules.get(schedule_id).cloned()
+    }
+
+    /// List all currently active schedules ordered by `(next_run_ms, schedule_id)`.
+    pub fn list_pending_schedules(&self) -> Vec<ScheduleRecord> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut list: Vec<ScheduleRecord> = guard
+            .schedules
+            .values()
+            .filter(|s| s.active)
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| {
+            a.next_run_ms
+                .cmp(&b.next_run_ms)
+                .then_with(|| a.schedule_id.cmp(&b.schedule_id))
+        });
+        list
+    }
+
+    /// Baseline `S4` CAS claim on the in-memory host, returning all due occurrences for
+    /// this schedule without dropping bounded catch-up entries.
+    pub fn claim_due_s4(
+        &self,
+        schedule_id: &str,
+        expected_generation: u64,
+        expected_next_run_ms: u64,
+    ) -> Vec<DueOccurrence> {
+        let now = self.clock.now_ms();
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(rec) = guard.schedules.get(schedule_id).cloned() else {
+            return Vec::new();
+        };
+        if !rec.active
+            || rec.generation != expected_generation
+            || rec.next_run_ms != expected_next_run_ms
+            || now < rec.next_run_ms
+        {
+            return Vec::new();
+        }
+        let Some(plan) = compute_advance_plan(&rec, now) else {
+            return Vec::new();
+        };
+        if let Some(slot) = guard.schedules.get_mut(schedule_id) {
+            slot.occurrence_seq = plan.next_occurrence_seq;
+            slot.next_run_ms = plan.next_run_ms;
+            slot.active = plan.next_active;
+            slot.unknown_handler_preserved = false;
+        }
+        plan.occurrences
+    }
+
+    /// Atomically admit due occurrences per schedule into the in-memory inbox + advance
+    /// schedules (`MSG5`).
+    ///
+    /// Deduplicates existing occurrence receipts, validates capacity before mutating
+    /// a schedule, and isolates `InboxFull` per schedule so unrelated addresses proceed.
+    pub fn admit_due_msg5(
+        &self,
+        known_handlers: Option<&BTreeSet<String>>,
+    ) -> Result<AdmitDueReport, DurableError> {
+        let now = self.clock.now_ms();
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut due_records: Vec<ScheduleRecord> = guard
+            .schedules
+            .values()
+            .filter(|s| s.active && s.next_run_ms <= now)
+            .cloned()
+            .collect();
+        due_records.sort_by(|a, b| {
+            a.next_run_ms
+                .cmp(&b.next_run_ms)
+                .then_with(|| a.schedule_id.cmp(&b.schedule_id))
+        });
+
+        let mut report = AdmitDueReport::default();
+        for rec in due_records {
+            let id = rec.schedule_id.clone();
+            if let Some(known) = known_handlers
+                && !known.contains(&rec.handler_name)
+            {
+                if let Some(slot) = guard.schedules.get_mut(&id) {
+                    slot.unknown_handler_preserved = true;
+                }
+                continue;
+            }
+            let Some(plan) = compute_advance_plan(&rec, now) else {
+                continue;
+            };
+
+            // Pre-check per-address capacity for all non-duplicate occurrences BEFORE mutating.
+            let new_count = plan
+                .occurrences
+                .iter()
+                .filter(|occ| !guard.receipts.contains_key(&occ.occurrence_id))
+                .count();
+            let current_queued = guard
+                .inboxes
+                .get(&rec.target_address)
+                .map_or(0, VecDeque::len);
+            if current_queued.saturating_add(new_count) > rec.inbox_capacity.max(1) {
+                report.deferred_full.push(id);
+                continue;
+            }
+
+            let mut encoded_envelopes = Vec::with_capacity(plan.occurrences.len());
+            for occ in &plan.occurrences {
+                let bytes = ScheduledCommandEnvelope::from_occurrence(occ).encode_bytes()?;
+                encoded_envelopes.push(bytes);
+            }
+
+            for (mut occ, envelope_bytes) in plan.occurrences.into_iter().zip(encoded_envelopes) {
+                if let Some(existing) = guard.receipts.get(&occ.occurrence_id) {
+                    occ.admitted_seq = Some(existing.record.seq);
+                    report.admitted.push(occ);
+                    continue;
+                }
+                let completed = guard
+                    .actors
+                    .get(&occ.target_address)
+                    .map_or(0, |a| a.completed_seq);
+                let inbox = guard.inboxes.entry(occ.target_address.clone()).or_default();
+                let max_q = inbox.back().map_or(0, |e| e.seq);
+                let seq = completed.max(max_q).saturating_add(1);
+                inbox.push_back(InboxEntry {
+                    address: occ.target_address.clone(),
+                    seq,
+                    receipt_key: occ.occurrence_id.clone(),
+                    codec: String::from(SCHEDULE_INBOX_CODEC),
+                    payload: envelope_bytes.clone(),
+                    attempts: 0,
+                    next_retry_ms: 0,
+                    last_error: None,
+                    exhausted: false,
+                });
+                guard.receipts.insert(
+                    occ.occurrence_id.clone(),
+                    MemReceipt {
+                        record: DurableReceipt {
+                            receipt_key: occ.occurrence_id.clone(),
+                            address: occ.target_address.clone(),
+                            seq,
+                            status: AckStatus::Accepted {
+                                level: AdmissionLevel::Memory,
+                                seq,
+                            },
+                            cached_outcome: None,
+                            source_id: None,
+                        },
+                        payload: envelope_bytes,
+                        source_stream: None,
+                        expires_at_ms: None,
+                    },
+                );
+                occ.admitted_seq = Some(seq);
+                report.admitted.push(occ);
+            }
+            if let Some(slot) = guard.schedules.get_mut(&id) {
+                slot.occurrence_seq = plan.next_occurrence_seq;
+                slot.next_run_ms = plan.next_run_ms;
+                slot.active = plan.next_active;
+                slot.unknown_handler_preserved = false;
+            }
+        }
+        Ok(report)
     }
 
     /// Inspect confirmed source offset for a source stream.
@@ -730,6 +942,41 @@ impl<C: Clock> MemoryDurableHost<C> {
             .cloned()
             .collect();
         Ok(SubscriptionPoll::Events(events))
+    }
+}
+
+fn apply_mem_schedule_op(guard: &mut MemState, op: &ScheduleOp) {
+    match op {
+        ScheduleOp::Upsert(spec) => {
+            let next_gen = guard
+                .schedules
+                .get(&spec.schedule_id)
+                .map_or(1, |prev| prev.generation.saturating_add(1));
+            guard.schedules.insert(
+                spec.schedule_id.clone(),
+                ScheduleRecord {
+                    schedule_id: spec.schedule_id.clone(),
+                    generation: next_gen,
+                    occurrence_seq: 0,
+                    target_address: spec.target_address.clone(),
+                    handler_name: spec.handler_name.clone(),
+                    codec: spec.codec.clone(),
+                    payload: spec.payload.clone(),
+                    next_run_ms: spec.due_at_ms,
+                    recurrence: spec.recurrence,
+                    late_policy: spec.late_policy,
+                    missed_policy: spec.missed_policy,
+                    inbox_capacity: spec.inbox_capacity.max(1),
+                    active: true,
+                    unknown_handler_preserved: false,
+                },
+            );
+        }
+        ScheduleOp::Cancel { schedule_id } => {
+            if let Some(rec) = guard.schedules.get_mut(schedule_id) {
+                rec.active = false;
+            }
+        }
     }
 }
 

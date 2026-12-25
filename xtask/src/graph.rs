@@ -46,6 +46,7 @@ const ALLOWED_CLIENT_RUNTIME_DEPS: &[&str] = &["serde", "serde_json", "thiserror
 
 /// Runtime external crates permitted inside `relega-core` (transport- and storage-agnostic core).
 const ALLOWED_CORE_RUNTIME_DEPS: &[&str] = &[
+    "cbor4ii",
     "dynosaur",
     "miette",
     "secrecy",
@@ -82,6 +83,7 @@ pub(super) fn check() -> Result<()> {
         ("relega-core", &[], Build::Portable),
         ("relega-testing", &[], Build::Portable),
         ("relega-core", minimal, Build::Actors),
+        ("relega-device", &[], Build::Actors),
         ("relega-storage", &[], Build::Storage),
         ("relega-sqlite", &[], Build::Storage),
         ("relega-cluster-net", &[], Build::ClusterNet),
@@ -93,6 +95,7 @@ pub(super) fn check() -> Result<()> {
         ("relega", &[], Build::DefaultFacade),
         ("relega", tokio_only, Build::Runtime),
         ("relega-tokio", &[], Build::Runtime),
+        ("relega-axum", &[], Build::Axum),
         ("relega", ureq_only, Build::Blocking),
         ("relega-ureq", &[], Build::Blocking),
     ] {
@@ -131,6 +134,7 @@ enum Build {
     Portable,
     DefaultFacade,
     Runtime,
+    Axum,
     Blocking,
 }
 
@@ -159,7 +163,7 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
     }
     if matches!(
         build,
-        Build::Runtime | Build::ActorRuntime | Build::WebChat | Build::Discord
+        Build::Runtime | Build::ActorRuntime | Build::WebChat | Build::Discord | Build::Axum
     ) && !names.contains("relega-tokio")
     {
         bail!("{package}: the tokio feature must enable relega-tokio");
@@ -241,18 +245,30 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
             "relega-reqwest",
             "reqwest",
             "hyper",
+            "axum",
+            "relega-axum",
+        ],
+        Build::Axum => &[
+            "relega-http",
+            "relega-ureq",
+            "ureq",
+            "relega-reqwest",
+            "reqwest",
+            "rusqlite",
+            "relega-sqlite",
         ],
         Build::Blocking => &[
             "relega-reqwest",
             "reqwest",
             "hyper",
             "axum",
+            "relega-axum",
             "tokio-tungstenite",
             "relega-tokio",
             "tokio",
         ],
-        // The default HTTP adapter uses Tokio, but the actor driver is opt-in.
-        Build::DefaultFacade => &["relega-tokio", "relega-ureq", "ureq"],
+        // The default HTTP adapter uses Tokio, but the actor driver and webhook adapter are opt-in.
+        Build::DefaultFacade => &["relega-tokio", "relega-axum", "axum", "relega-ureq", "ureq"],
     }
 }
 
@@ -262,6 +278,7 @@ fn check_binary_targets(from: &str, targets: &[Target], errors: &mut Vec<String>
         "relega-webchat" => &["relega-webchat"],
         "relega-webrooms" => &["relega-webrooms"],
         "relega-discord" => &["relega-discord"],
+        "relega-webhook-example" => &["relega-webhook"],
         _ => &[],
     };
     for target in targets {
@@ -287,19 +304,10 @@ fn is_forbidden_adapter_crate(name: &str) -> bool {
 }
 
 fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<bool> {
+    if let Some(allowed) = permitted_runtime_addon(from, to, kind, optional) {
+        return Some(allowed);
+    }
     match from {
-        "relega-tokio" => Some(
-            matches!(
-                (kind, to),
-                (
-                    "normal",
-                    "relega-core" | "relega-client" | "tokio" | "thiserror" | "tracing"
-                ) | (
-                    "dev",
-                    "relega-testing" | "relega-reqwest" | "serde_json" | "tokio"
-                )
-            ) || (kind == "normal" && optional && to == "serde"),
-        ),
         "relega-storage" => Some(matches!(
             (kind, to),
             (
@@ -360,6 +368,62 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
     }
 }
 
+fn permitted_runtime_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<bool> {
+    match from {
+        "relega-device" => Some(matches!(
+            (kind, to),
+            ("normal", "relega-core")
+                | (
+                    "dev",
+                    "pretty_assertions"
+                        | "relega-cluster-net"
+                        | "relega-core"
+                        | "relega-room"
+                        | "relega-sqlite"
+                        | "relega-storage"
+                        | "tokio"
+                )
+        )),
+        "relega-tokio" => Some(
+            matches!(
+                (kind, to),
+                (
+                    "normal",
+                    "relega-core" | "relega-client" | "tokio" | "thiserror" | "tracing"
+                ) | (
+                    "dev",
+                    "relega-testing" | "relega-reqwest" | "serde_json" | "tokio"
+                )
+            ) || (kind == "normal"
+                && optional
+                && matches!(to, "serde" | "serde_json" | "getrandom")),
+        ),
+        "relega-axum" => Some(matches!(
+            (kind, to),
+            (
+                "normal",
+                "axum"
+                    | "http"
+                    | "http-body-util"
+                    | "relega-client"
+                    | "relega-core"
+                    | "relega-tokio"
+            ) | (
+                "dev",
+                "bytes"
+                    | "http-body"
+                    | "pretty_assertions"
+                    | "relega-storage"
+                    | "relega-testing"
+                    | "serde_json"
+                    | "tokio"
+                    | "tower"
+            )
+        )),
+        _ => None,
+    }
+}
+
 fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option<bool> {
     match from {
         "relega-room" => Some(matches!(
@@ -415,6 +479,14 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                 && optional
                 && matches!(to, "relega-sqlite" | "relega-storage" | "serde_json")),
         ),
+        "relega-webhook-example" => Some(matches!(
+            (kind, to),
+            ("normal", "axum" | "relega" | "relega-client" | "tokio")
+                | (
+                    "dev",
+                    "http" | "http-body-util" | "relega-testing" | "serde_json" | "tower"
+                )
+        )),
         _ => None,
     }
 }
@@ -437,7 +509,10 @@ fn permitted(
                 && matches!(to, "relega-testing" | "relega-cluster")
                 && kind == "dev")
             || (from == "relega"
-                && matches!(to, "relega-reqwest" | "relega-ureq" | "relega-tokio")
+                && matches!(
+                    to,
+                    "relega-axum" | "relega-reqwest" | "relega-ureq" | "relega-tokio"
+                )
                 && kind == "normal"
                 && optional)
     } else {
@@ -479,9 +554,21 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
         let from = package.name.as_str();
         // Allowed internal edges always point downwards, ruling out cycles by construction.
         let allowed_internal: &[&str] = match from {
-            "relega-types" | "relega-macros" | "relega-tokio" | "relega-cluster"
-            | "relega-cluster-net" | "relega-storage" | "relega-sqlite" | "xtask"
-            | "relega-room" | "relega-webchat" | "relega-webrooms" | "relega-discord" => &[],
+            "relega-types"
+            | "relega-macros"
+            | "relega-tokio"
+            | "relega-axum"
+            | "relega-cluster"
+            | "relega-cluster-net"
+            | "relega-device"
+            | "relega-storage"
+            | "relega-sqlite"
+            | "xtask"
+            | "relega-room"
+            | "relega-webchat"
+            | "relega-webrooms"
+            | "relega-discord"
+            | "relega-webhook-example" => &[],
             "relega-core" | "relega-client" => &["relega-types"],
             "relega-http" => &["relega-client"],
             "relega-reqwest" | "relega-ureq" => &["relega-client", "relega-http"],

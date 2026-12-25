@@ -1451,3 +1451,59 @@ async fn ac_a4_4_browser_registration_survives_live_r5_r6_handoff_and_authorized
         node.shutdown().await;
     }
 }
+
+/// AC-MSG4.5: Unsupported JSON wire version (`v = 3`) sent over the real WebSocket
+/// entry path fails explicitly with `unsupported_version` before mutating room state.
+#[tokio::test]
+async fn ac_msg4_5_json_v3_rejected_before_room_mutation() {
+    let srv = TestServer::start(Config::default()).await;
+    let alice = srv.login("alice").await;
+    let mut ws = connect_ws(&srv.ws_url("lobby"), "authorization", &alice.bearer).await;
+
+    let ServerFrame::Joined {
+        seq: seq_before, ..
+    } = recv_frame(&mut ws).await
+    else {
+        panic!("expected Joined frame");
+    };
+
+    // Send an unsupported v=3 Command frame over the real WebSocket.
+    ws.send(Message::Text(
+        r#"{"v":3,"scope":"room","command_id":"cmd-v3","text":"should not commit"}"#.into(),
+    ))
+    .await
+    .expect("send v3 command");
+    assert!(matches!(
+        recv_frame(&mut ws).await,
+        ServerFrame::Error { ref code, .. } if code == "unsupported_version"
+    ));
+
+    // Send an unsupported v=3 AckCursor frame over the real WebSocket.
+    ws.send(Message::Text(r#"{"v":3,"ack_cursor":99}"#.into()))
+        .await
+        .expect("send v3 ack");
+    assert!(matches!(
+        recv_frame(&mut ws).await,
+        ServerFrame::Error { ref code, .. } if code == "unsupported_version"
+    ));
+
+    // Reconnect and verify room sequence and history were completely untouched.
+    drop(ws);
+    let mut ws_verify = connect_ws(&srv.ws_url("lobby"), "authorization", &alice.bearer).await;
+    let ServerFrame::Joined {
+        seq: seq_after,
+        history,
+        ..
+    } = recv_frame(&mut ws_verify).await
+    else {
+        panic!("expected Joined frame on verify");
+    };
+    assert_eq!(seq_after, seq_before);
+    assert!(
+        history
+            .iter()
+            .all(|e| !format!("{:?}", e.event).contains("should not commit")),
+        "v=3 frame must never mutate room history"
+    );
+    srv.shutdown().await;
+}

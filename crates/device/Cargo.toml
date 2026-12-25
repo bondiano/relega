@@ -1,0 +1,25 @@
+[package]
+name = "relega-device"
+description = "Portable no_std bounded two-slot flash recovery and Sans-I/O MQTT 5 QoS 1 session engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+relega-core = { workspace = true, features = ["cbor"] }
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+pretty_assertions.workspace = true
+relega-cluster-net.workspace = true
+relega-core = { workspace = true, features = ["cbor", "cbor-fixtures"] }
+relega-room.workspace = true
+relega-sqlite.workspace = true
+relega-storage.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt"] }

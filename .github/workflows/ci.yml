@@ -40,7 +40,7 @@ jobs:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Build the Telegram bot, portable room and cluster library for ESP32-C3 and ESP32-C6
+      - name: Build the Telegram bot, portable room, CBOR, device, and cluster library for ESP32-C3 and ESP32-C6
         run: |
           rustup target add riscv32imc-unknown-none-elf riscv32imac-unknown-none-elf
           cargo esp32c3
@@ -48,16 +48,21 @@ jobs:
           cargo room-c3
           cargo room-c6
           cargo build --locked --release -p relega-cluster --target riscv32imc-unknown-none-elf --target riscv32imac-unknown-none-elf
+          cargo build --locked --release -p relega-core --no-default-features --features cbor --target riscv32imc-unknown-none-elf --target riscv32imac-unknown-none-elf
+          cargo build --locked --release -p relega-device --target riscv32imc-unknown-none-elf --target riscv32imac-unknown-none-elf
+          cargo build --locked --release -p relega-room --features cbor --lib --example device --target riscv32imc-unknown-none-elf --target riscv32imac-unknown-none-elf
       - uses: taiki-e/install-action@v2
         with:
           tool: espup@0.19.0
-      - name: Build the Telegram bot, portable room and cluster library for ESP32 (Xtensa)
+      - name: Build the Telegram bot, portable room, device, and cluster library for ESP32 (Xtensa)
         run: |
           espup install --targets esp32 --toolchain-version 1.100.0.0 --skip-version-parse
           source "$HOME/export-esp.sh"
           cargo +esp esp32
           cargo +esp room-esp32
           cargo +esp build --locked --release -p relega-cluster --target xtensa-esp32-none-elf -Zbuild-std=core,alloc
+          cargo +esp build --locked --release -p relega-core --no-default-features --features cbor --target xtensa-esp32-none-elf -Zbuild-std=core,alloc
+          cargo +esp build --locked --release -p relega-device --target xtensa-esp32-none-elf -Zbuild-std=core,alloc
 
   verify:
     runs-on: ubuntu-latest
