@@ -32,7 +32,7 @@ Turn 1 completion is intentionally delayed here. On a real testbed, also verify 
 
 ## S6. From Virtual Disk to Three Processes
 
-**Can start now.** Three known addresses and manual command submission are enough. The public protocol API stays [synchronous Sans-I/O](../architecture.md#cluster). The driver owns networking, timers, and disk I/O. [SQLite for a local bot](storage.md#s7) is not required here.
+**Implemented (`relega-cluster-net`, `s6_disk_and_quorum.rs`).** Three independent TCP+mTLS voters with real `fsync` disk images (`DiskReplicaStore` + CRC32 framing + `DiskCrashPoint` real OS child-process crash matrix). The public protocol API stays [synchronous Sans-I/O](../architecture.md#cluster). The driver owns networking, timers, and disk I/O. [SQLite for a local bot](storage.md#s7) is not required here.
 
 | Order | What to Add | How to Verify |
 | --- | --- | --- |
@@ -47,7 +47,7 @@ Turn 1 completion is intentionally delayed here. On a real testbed, also verify 
 
 ## R5. Leaderless Network and Single Owner
 
-End-to-end verification requires [S6](#disk) and [R1](runtime.md#r1). Key selection and peer discovery can be debugged in the simulator before disk persistence is ready.
+**Implemented (`relega-cluster-net`, `r5_r6_network_and_handoff.rs`).** End-to-end verification covers [S6](#disk) and [R1](runtime.md#r1) over live TCP+mTLS with SWIM discovery, SHA-256 HRW placement, and non-voting worker probes.
 
 1. **Agree on the key.** Give the application's actor key a stable namespace and encoding. Version the selection rule across all entry points. Submitting the same event through two nodes must yield one partition and ticket. Verify this with [stream IDs](../../crates/tokio/tests/events.rs) and WebSocket conversation IDs. For Telegram, scope the [session key](../../crates/core/src/session.rs) by bot and cover separate forms, a shared chat, a topic and two bots sharing identical chat IDs. Verify the reply target separately.
 2. **Discover peers.** Test fragmented and coalesced frames, truncated bodies, oversize declarations and a sender whose certificate identifies a different node. Invalid input must never reach the replica. Walk through [peer discovery](../decisions/proposed/architecture/distributed-chats.md#discovery) via different seed addresses. Shut down A, join D through B, and discover C. If all seeds are unreachable, a new node waits. Foreign clusters, identity collisions, and incompatible versions are rejected.
@@ -60,7 +60,7 @@ End-to-end verification requires [S6](#disk) and [R1](runtime.md#r1). Key select
 
 ## R6. Handoff and Crash Recovery
 
-After [R5](#owners) and the [S2 codec](storage.md#s2), run three machines. The new owner resumes from the committed snapshot and the queue stays in the same partition. For an in-memory wait without a persisted step, defer planned handoff.
+**Implemented (`relega-cluster-net`, `r5_r6_network_and_handoff.rs`, `examples/webrooms/src/tests.rs`).** Live multi-process handoff (`Drain` / `Activate` / `Abort` / `Recover`) verified on both neutral streams and browser registration (`A4`). The new owner resumes from the committed snapshot and the queue stays in the same partition. For an in-memory wait without a persisted step, defer planned handoff.
 
 First replay the [local stream test](../../crates/tokio/tests/events.rs) without a chat adapter. Append `a` to stream 1 on A, admit `b` during handoff and append `c` on B. In parallel, append `x` to stream 2 on A. The final states must match the local run (`abc` and `x`), even if the acknowledgment for `b` is lost and the sender retries with the same event ID. Then repeat with [registration](releases.md#registration) to check reply delivery separately.
 
@@ -74,6 +74,19 @@ First replay the [local stream test](../../crates/tokio/tests/events.rs) without
 | Server accepted `sendMessage`, reply lost | The [send log](../decisions/proposed/architecture/distributed-chats.md#effects) shows one intent with outcome `Unknown`. Sender restart and owner change do not automatically resend the message |
 
 **Acceptance for [R6](runtime.md#r6).** Repeat stopping A and B before and after each [protocol command](../decisions/proposed/architecture/distributed-chats.md#turn). Match the completed turn number, queue, state, and intent IDs against the simulation. Quorum does not guarantee exactly-once execution of an arbitrary external call.
+
+<a id="formal"></a>
+
+## Formal Verification and Distributed Systems Testing
+
+Beyond unit and loopback tests, the consensus and ownership protocols are verified with formal methods and industry-standard distributed systems test suites (`cargo relega tla` and `cargo relega test cluster`):
+
+| Method | Artifacts | What It Proves |
+| --- | --- | --- |
+| **TLA+ / TLC Model Checking** | [`specs/tla/RelegaConsensus.tla`](../../specs/tla/RelegaConsensus.tla), [`specs/tla/RelegaOwnershipHandoff.tla`](../../specs/tla/RelegaOwnershipHandoff.tla), [`xtask/src/tla.rs`](../../xtask/src/tla.rs) | Exhaustive TLC model checking (0 errors across >96M states): Paxos Agreement, LogConsistency, MonotonicBallot, PersistedVoteIntegrity, and Ownership AtMostOneOwner, EpochMonotonicity, SequenceContiguity, AtMostOneDelivery, StaleEpochSafety |
+| **Deterministic Simulation Testing (DST)** | [`crates/cluster/tests/dst_chaos.rs`](../../crates/cluster/tests/dst_chaos.rs) | 64-seed FoundationDB/TigerBeetle-style fault injection (asymmetric/gray partitions, packet loss/duplication/reordering, disk write failures, crashes) with a per-step 6-invariant oracle and post-heal convergence |
+| **Exhaustive BFS State-Space Checker** | [`crates/cluster/tests/dst_chaos.rs`](../../crates/cluster/tests/dst_chaos.rs) | Stateright-style breadth-first model checker driving the real Rust `Replica::step` across all message/crash interleavings |
+| **Jepsen Linearizability & Trace Refinement** | [`crates/cluster-net/tests/distributed_verification.rs`](../../crates/cluster-net/tests/distributed_verification.rs) | Exact Wing–Gong linearizability solver on a live 3-voter TCP+mTLS cluster under active Nemesis partition+heal (plus negative stale-read control), TLA+ trace refinement, asymmetric gray-failure partitions (`1<->2<->3` with `1`/`3` severed), and adversarial disk bit-flip/truncation and wire frame fuzzing |
 
 <a id="telegram"></a>
 

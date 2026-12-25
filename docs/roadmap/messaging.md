@@ -28,7 +28,7 @@ The names below identify proposed capabilities. They are not exported Rust metho
 
 ## MSG2. Reliable commands and external delivery
 
-**Partial (memory/SQLite durable host, outbox `Unknown` + reconciliation, backoff/isolation, and durable Telegram polling implemented; pending [A4](agents.md#a4) browser and [R4](runtime.md#r4) webhook adapters) · requires [MSG1](#msg1), [S2](storage.md#s2), [S3](storage.md#s3) and [S7](storage.md#s7).** Implemented in [`crates/storage/src/durable.rs`](../../crates/storage/src/durable.rs) and [`crates/sqlite/src/durable.rs`](../../crates/sqlite/src/durable.rs), verified by real child-process crash tests in [`durable_s7_msg2_msg3.rs`](../../crates/sqlite/tests/durable_s7_msg2_msg3.rs).
+**Partial (memory/SQLite durable host, outbox `Unknown` + reconciliation, backoff/isolation, durable Telegram polling, and [A4](agents.md#a4) browser recovery implemented; pending [R4](runtime.md#r4) webhook adapter) · requires [MSG1](#msg1), [S2](storage.md#s2), [S3](storage.md#s3) and [S7](storage.md#s7).** Implemented in [`crates/storage/src/durable.rs`](../../crates/storage/src/durable.rs), [`crates/sqlite/src/durable.rs`](../../crates/sqlite/src/durable.rs), and [`examples/webrooms/src/persistence.rs`](../../examples/webrooms/src/persistence.rs), verified by real child-process crash tests in [`durable_s7_msg2_msg3.rs`](../../crates/sqlite/tests/durable_s7_msg2_msg3.rs) and [`examples/webrooms/src/tests.rs`](../../examples/webrooms/src/tests.rs).
 
 1. Run the same command against a memory host and a disk host. Refuse an unsupported [delivery policy](../messaging.md#delivery) explicitly. Keep `BestEffort` signals out of the durable backlog. Show where an `AtLeastOnce` consumer can observe duplicates.
 2. Kill the process before and after each commit. Repeat both valid and rejected commands during recovery. For `EffectivelyOnce`, verify one durable transition, the original sequence and the same result inside the promised window. Exercise expiry, source gaps, storage errors, a full inbox and an epoch change.
@@ -51,7 +51,7 @@ The names below identify proposed capabilities. They are not exported Rust metho
 
 ## MSG4. Transport and codec interoperability
 
-**Planned · requires [MSG1](#msg1) for the formats.** First specify versioned formats, resource limits and shared test vectors. These fixtures let an adapter start independently. The public protocol, peer protocol, storage format and domain schema evolve independently. Direct actors and aggregates continue to work without a transport.
+**Partial (JSON over HTTP/WS and Peer TCP+mTLS profiles certified) · requires [MSG1](#msg1) for the formats.** First specify versioned formats, resource limits and shared test vectors. These fixtures let an adapter start independently. The public protocol, peer protocol, storage format and domain schema evolve independently. Direct actors and aggregates continue to work without a transport.
 
 <a id="profiles"></a>
 
@@ -61,7 +61,7 @@ Run these checks per [transport profile](../messaging.md#transports) once its ad
 
 | Profile | Acceptance test |
 | --- | --- |
-| JSON over HTTP and WebSocket | Authenticate the producer, bound frame and message sizes, and test reconnect through a second gateway. Preserve large integer IDs across a browser round trip. A ping, successful write or HTTP upgrade cannot complete a command |
+| JSON over HTTP and WebSocket | **Certified** (`examples/webrooms/src/{protocol,ws,persistence,tests}.rs`): authenticated producer (`HttpOnly` cookie / `Bearer`), bounded frame/message sizes, reconnect across two gateways (`ac_a4_4`), large `>2^53` string IDs preserved verbatim (`9007199254740993`), and ping/socket write/HTTP upgrade never complete a command |
 | Bounded binary frames | Use shared CBOR fixtures for host and device. Check deterministic bytes where required, integer ranges, nesting limits, unknown versions and truncated frames. Reject oversize lengths before allocating the body |
 | [MQTT 5 QoS 1](esp32.md#h5) | Use the H5 hardware run. Lose a broker acknowledgment, then lose the application acknowledgment independently. Redeliver after a power cycle with the saved identity. The receiver records one visit |
 | [Peer TCP with mutual TLS](../decisions/proposed/architecture/distributed-chats.md#wire) | **Certified** (`crates/cluster-net/src/{wire,tls}.rs`, `r5_r6_network_and_handoff.rs`, `s6_disk_and_quorum.rs`): rejects foreign clusters, cert/ID spoofing, and incompatible versions; handles split, coalesced, truncated, and oversized frames before body allocation; minority cannot admit work |

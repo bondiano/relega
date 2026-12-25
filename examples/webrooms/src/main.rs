@@ -1,5 +1,6 @@
-//! Authenticated multi-user WebSocket rooms with a bot participant and isolated
-//! private forms.
+//! Authenticated multi-user WebSocket rooms (`A3` + `A4`, unified `v = 2`) with
+//! a bot participant, isolated private forms, durable SQLite `S7`/`MSG2`/`MSG3`
+//! recovery, and optional live cluster handoff (`R5`/`R6`/`DM3`).
 //!
 //! Runs on loopback without Telegram dependencies. Rooms own membership,
 //! monotonic ordering, bounded history, and visits; private bot dialogs live on
@@ -7,18 +8,21 @@
 
 mod auth;
 mod hub;
+mod persistence;
 mod protocol;
 mod ws;
 
+use std::env;
 use std::error::Error;
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::header::{CONTENT_TYPE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
@@ -31,7 +35,7 @@ use tokio::signal::ctrl_c;
 
 use auth::{clear_cookie_header, session_cookie_header, valid_id, verify_origin};
 use hub::{Config, RoomService, RoomTurnError};
-use protocol::{MAX_HTTP_BYTES, MAX_WS_BYTES};
+use protocol::{CommittedEventsResponse, MAX_HTTP_BYTES, MAX_WS_BYTES, Scope};
 
 type Failure = Box<dyn Error + Send + Sync>;
 
@@ -71,16 +75,37 @@ struct MemberRequest {
     user: String,
 }
 
+#[derive(Deserialize)]
+struct WsQuery {
+    #[serde(default)]
+    last_cursor: Option<u64>,
+    #[serde(default)]
+    sub: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    #[serde(default)]
+    from_seq: Option<u64>,
+    #[serde(default)]
+    scope: Option<Scope>,
+}
+
 #[derive(Serialize)]
 struct ErrorBody<'a> {
     error: &'a str,
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), Failure> {
+    let db_path = env::var_os("RELEGA_WEBROOMS_DB").map(PathBuf::from);
+    let config = Config {
+        db_path,
+        ..Config::default()
+    };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 3001)).await?;
     println!("Open http://{}/ in your browser", listener.local_addr()?);
-    run(listener, Config::default(), async {
+    run(listener, config, async {
         let _ = ctrl_c().await;
     })
     .await
@@ -125,6 +150,7 @@ fn router(state: AppState) -> Router {
         .route("/rooms", get(list_rooms).post(create_room))
         .route("/rooms/{room_id}/members", post(add_member))
         .route("/rooms/{room_id}/members/{member}", delete(revoke_member))
+        .route("/rooms/{room_id}/events", get(room_events))
         .route("/ws/rooms/{room_id}", get(ws_room))
         .with_state(state)
 }
@@ -274,9 +300,44 @@ async fn revoke_member(
     }
 }
 
+/// Authenticated sequence fetch for disconnected browsers (`AC-A4.4` & `AC-A4.3`).
+async fn room_events(
+    State(state): State<AppState>,
+    Path(room_id): Path<String>,
+    Query(query): Query<EventsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let user = match state.service.auth().authenticate(&headers) {
+        Ok(user) => user,
+        Err(code) => return json_error(code, "authentication required"),
+    };
+    if !valid_id(&room_id) || !state.service.room_exists(&room_id) {
+        return json_error(StatusCode::NOT_FOUND, "room not found");
+    }
+    let scope = query.scope.unwrap_or(Scope::Room);
+    let from_seq = query.from_seq.unwrap_or(1);
+    let room_key: Arc<str> = Arc::from(room_id.as_str());
+    match state
+        .service
+        .committed_events_for(&room_key, &user, scope, from_seq)
+        .await
+    {
+        Ok(events) => json_response(
+            StatusCode::OK,
+            &CommittedEventsResponse {
+                room_id,
+                scope,
+                events,
+            },
+        ),
+        Err(err) => map_room_error(&err),
+    }
+}
+
 async fn ws_room(
     State(state): State<AppState>,
     Path(room_id): Path<String>,
+    Query(query): Query<WsQuery>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -299,10 +360,17 @@ async fn ws_room(
         Ok(false) => return json_error(StatusCode::FORBIDDEN, "not a room member"),
         Err(err) => return map_room_error(&err),
     }
+    let sub_id = query
+        .sub
+        .filter(|s| valid_id(s))
+        .unwrap_or_else(|| format!("user-{user}"));
+    let last_cursor = query.last_cursor;
     let service = Arc::clone(&state.service);
     ws.max_message_size(MAX_WS_BYTES)
         .max_frame_size(MAX_WS_BYTES)
-        .on_upgrade(move |socket| ws::handle_socket(socket, service, room_key, user))
+        .on_upgrade(move |socket| {
+            ws::handle_socket(socket, service, room_key, user, sub_id, last_cursor)
+        })
 }
 
 fn parse_json<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, Response> {
@@ -332,7 +400,7 @@ fn map_room_error(err: &RoomTurnError) -> Response {
             json_error(StatusCode::NOT_FOUND, "member not in room")
         }
         RoomTurnError::Refusal(_) => json_error(StatusCode::BAD_REQUEST, "room refused command"),
-        RoomTurnError::Overloaded(_) | RoomTurnError::Stopped => {
+        RoomTurnError::Overloaded(_) | RoomTurnError::Stopped | RoomTurnError::Storage(_) => {
             json_error(StatusCode::SERVICE_UNAVAILABLE, "room unavailable")
         }
     }

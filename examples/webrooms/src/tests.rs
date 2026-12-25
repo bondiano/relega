@@ -1,28 +1,38 @@
 //! Real loopback HTTP + WebSocket tests covering AC-A3.1, AC-A3.2, AC-A3.3, and R3 health/shutdown.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::process::Command as OsCommand;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::HeaderName;
 use futures_util::{SinkExt, StreamExt};
+use relega_cluster::{Command as ClusterCommand, NodeId, Outcome, Owner, Worker};
+use relega_cluster_net::tls::test_pki::generate_cluster_pki;
+use relega_cluster_net::{ClusterNode, NodeConfig};
 use relega_room::group::{DEFAULT_BOT_ID, GroupRefusal};
 use relega_tokio::HealthStatus;
 use serde_json::Value;
+use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message, client::IntoClientRequest};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async, connect_async};
 
 use super::hub::{Config, RoomService, RoomTurnError};
+use super::persistence::ClusterPrivateBackend;
 use super::protocol::{
-    CLOSE_GOING_AWAY, CLOSE_REVOKED, CLOSE_SLOW_CONSUMER, ClientFrame, PROTOCOL_VERSION,
-    PrivateRole, Scope, ServerFrame, WireAuthor, WireEventKind, WireRoomEvent,
+    CLOSE_GOING_AWAY, CLOSE_REVOKED, CLOSE_SLOW_CONSUMER, ClientFrame, CommittedEventsResponse,
+    PROTOCOL_VERSION, PrivateRole, Scope, ServerFrame, WireAuthor, WireEventKind,
+    WireReceiptStatus, WireRoomEvent,
 };
 use super::{Failure, run_with_service};
 
@@ -178,9 +188,10 @@ async fn connect_ws_expect_status(url: &str, headers: &[(&str, &str)], expected_
 }
 
 async fn send_client(socket: &mut WsClient, scope: Scope, text: &str) {
-    let frame = ClientFrame {
+    let frame = ClientFrame::Command {
         v: PROTOCOL_VERSION,
         scope,
+        command_id: None,
         text: text.to_owned(),
     };
     let json = serde_json::to_string(&frame).expect("encode client frame");
@@ -188,6 +199,32 @@ async fn send_client(socket: &mut WsClient, scope: Scope, text: &str) {
         .send(Message::Text(json.into()))
         .await
         .expect("send ws text");
+}
+
+async fn send_client_with_id(socket: &mut WsClient, scope: Scope, command_id: &str, text: &str) {
+    let frame = ClientFrame::Command {
+        v: PROTOCOL_VERSION,
+        scope,
+        command_id: Some(command_id.to_owned()),
+        text: text.to_owned(),
+    };
+    let json = serde_json::to_string(&frame).expect("encode client frame");
+    socket
+        .send(Message::Text(json.into()))
+        .await
+        .expect("send ws text");
+}
+
+async fn send_ack_cursor(socket: &mut WsClient, cursor: u64) {
+    let frame = ClientFrame::AckCursor {
+        v: PROTOCOL_VERSION,
+        ack_cursor: cursor,
+    };
+    let json = serde_json::to_string(&frame).expect("encode ack");
+    socket
+        .send(Message::Text(json.into()))
+        .await
+        .expect("send ack");
 }
 
 async fn recv_frame(socket: &mut WsClient) -> ServerFrame {
@@ -325,7 +362,7 @@ async fn auth_and_revocation_terminate_both_tabs_and_block_reconnect_and_private
     // Bob's private bot dialog for this room is also blocked after revocation.
     let priv_err = server
         .service
-        .send_private_message(&Arc::from("lobby"), &Arc::from("bob"), "/name".into())
+        .send_private_message(&Arc::from("lobby"), &Arc::from("bob"), None, "/name".into())
         .await
         .expect_err("revoked member blocked from private dialog");
     assert_eq!(priv_err, RoomTurnError::Refusal(GroupRefusal::NotMember));
@@ -690,10 +727,10 @@ async fn room_http_lifecycle_logout_and_wire_frame_validation() {
     ));
     charlie_ws
         .send(Message::Text(
-            r#"{"v":2,"scope":"room","text":"hi"}"#.into(),
+            r#"{"v":1,"scope":"room","text":"hi"}"#.into(),
         ))
         .await
-        .expect("send v2");
+        .expect("send obsolete v1");
     assert!(matches!(
         recv_frame(&mut charlie_ws).await,
         ServerFrame::Error { ref code, .. } if code == "unsupported_version"
@@ -721,4 +758,687 @@ async fn room_http_lifecycle_logout_and_wire_frame_validation() {
 
     drop(charlie_ws);
     server.shutdown().await;
+}
+
+// ============================================================================
+// A4 Acceptance Tests (AC-A4.1 .. AC-A4.4 & AC-MSG4.1)
+// ============================================================================
+
+#[test]
+fn child_a4_restart_writer_helper() {
+    let Ok(db_str) = env::var("RELEGA_A4_CHILD_DB") else {
+        return;
+    };
+    let rt = Runtime::new().expect("rt");
+    rt.block_on(async move {
+        let server = TestServer::start(Config {
+            db_path: Some(PathBuf::from(db_str)),
+            ..Config::default()
+        })
+        .await;
+        let alice = server.login("alice").await;
+        let mut ws = connect_ws(&server.ws_url("lobby"), "authorization", &alice.bearer).await;
+        assert!(matches!(
+            recv_frame(&mut ws).await,
+            ServerFrame::Joined { .. }
+        ));
+
+        send_client_with_id(&mut ws, Scope::Private, "step-1", "/name").await;
+        // Private(User), Private(Bot), Receipt(Committed)
+        for _ in 0..3 {
+            let _ = recv_frame(&mut ws).await;
+        }
+        send_client_with_id(&mut ws, Scope::Private, "step-2", "Anya").await;
+        let mut saw_confirm = false;
+        for _ in 0..3 {
+            if let ServerFrame::Private {
+                role: PrivateRole::Bot,
+                text,
+                ..
+            } = recv_frame(&mut ws).await
+            {
+                assert_eq!(text, "Save name Anya?");
+                saw_confirm = true;
+            }
+        }
+        assert!(saw_confirm);
+        drop(ws);
+        server.shutdown().await;
+    });
+}
+
+#[tokio::test]
+async fn ac_a4_1_real_os_process_restart_restores_pending_name_without_persisting_sockets() {
+    let temp = TempDir::new().expect("tempdir");
+    let db_path = temp.path().join("webrooms_a4.sqlite");
+
+    // Process 1 (real OS child process with scrubbed env): enters /name -> Anya and exits.
+    let exe = env::current_exe().expect("test exe");
+    let db_arg = db_path.clone();
+    let status = spawn_blocking(move || {
+        let mut cmd = OsCommand::new(exe);
+        cmd.env_clear();
+        if let Ok(path) = env::var("PATH") {
+            cmd.env("PATH", path);
+        }
+        cmd.arg("--exact")
+            .arg("tests::child_a4_restart_writer_helper")
+            .arg("--nocapture")
+            .env("RELEGA_A4_CHILD_DB", &db_arg)
+            .status()
+    })
+    .await
+    .expect("join child")
+    .expect("spawn child");
+    assert!(status.success(), "child process 1 must succeed");
+
+    // Process 2: fresh server instance opens the EXACT same SQLite file!
+    let server = TestServer::start(Config {
+        db_path: Some(db_path.clone()),
+        ..Config::default()
+    })
+    .await;
+
+    // Verify persisted snapshot contains ONLY versioned domain state, ZERO socket handles.
+    let raw = server
+        .service
+        .durable()
+        .raw_private_snapshot_bytes("lobby", "alice")
+        .expect("read raw snapshot")
+        .expect("snapshot exists");
+    let raw_str = String::from_utf8(raw).expect("json snapshot");
+    assert!(raw_str.contains("\"schema_version\":1"), "{raw_str}");
+    assert!(raw_str.contains("\"Anya\""), "{raw_str}");
+    for forbidden in ["socket", "fd", "port", "tcp", "127.0.0.1", "conn_id"] {
+        assert!(
+            !raw_str.to_ascii_lowercase().contains(forbidden),
+            "socket handle leaked into snapshot: {raw_str}"
+        );
+    }
+
+    // Fresh login + fresh WebSocket connection resumes the pending confirmation seamlessly!
+    let alice = server.login("alice").await;
+    let mut ws = connect_ws(&server.ws_url("lobby"), "authorization", &alice.bearer).await;
+    let ServerFrame::Joined { private_prompt, .. } = recv_frame(&mut ws).await else {
+        panic!("expected Joined frame");
+    };
+    assert_eq!(private_prompt, "Save name Anya?");
+
+    send_client_with_id(&mut ws, Scope::Private, "step-3", "yes").await;
+    let mut saw_done = false;
+    let mut saw_receipt = false;
+    for _ in 0..3 {
+        match recv_frame(&mut ws).await {
+            ServerFrame::Private {
+                role: PrivateRole::Bot,
+                text,
+                ..
+            } => {
+                assert_eq!(text, "Done");
+                saw_done = true;
+            }
+            ServerFrame::Receipt {
+                status,
+                command_id,
+                reply,
+                ..
+            } => {
+                assert_eq!(command_id, "step-3");
+                assert_eq!(status, WireReceiptStatus::Committed);
+                assert_eq!(reply.as_deref(), Some("Done"));
+                saw_receipt = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_done && saw_receipt);
+    drop(ws);
+    server.shutdown().await;
+
+    // Process 3: verify saved profile ("Your name is Anya") persists across another restart.
+    let server3 = TestServer::start(Config {
+        db_path: Some(db_path),
+        ..Config::default()
+    })
+    .await;
+    let alice3 = server3.login("alice").await;
+    let mut ws3 = connect_ws(&server3.ws_url("lobby"), "authorization", &alice3.bearer).await;
+    let ServerFrame::Joined { private_prompt, .. } = recv_frame(&mut ws3).await else {
+        panic!("expected Joined");
+    };
+    assert_eq!(private_prompt, "Your name is Anya");
+    drop(ws3);
+    server3.shutdown().await;
+}
+
+async fn connect_joined_ws(url: &str, bearer: &str) -> WsClient {
+    let mut ws = connect_ws(url, "authorization", bearer).await;
+    assert!(matches!(
+        recv_frame(&mut ws).await,
+        ServerFrame::Joined { .. }
+    ));
+    ws
+}
+
+#[tokio::test]
+async fn ac_a4_2_retries_after_durable_admission_and_after_commit_conflict_and_isolated_scopes() {
+    let temp = TempDir::new().expect("tempdir");
+    let db_path = temp.path().join("webrooms_a4_2.sqlite");
+    let server = TestServer::start(Config {
+        db_path: Some(db_path),
+        ..Config::default()
+    })
+    .await;
+    let alice = server.login("alice").await;
+    let bob = server.login("bob").await;
+
+    // Arm pause hook strictly AFTER durable SQLite admission (before turn completion).
+    server.service.durable().set_pause_private_after_admit(true);
+
+    // Large >2^53 integer string ID exercises AC-MSG4.1 JS safe-integer preservation too.
+    let big_id = "9007199254740993";
+
+    // Socket 1 sends command and closes immediately after durable admission!
+    let mut ws1 = connect_joined_ws(&server.ws_url("lobby"), &alice.bearer).await;
+    let admit_waiter = server.service.durable().wait_private_admitted();
+    send_client_with_id(&mut ws1, Scope::Private, big_id, "/name").await;
+    timeout(WAIT, admit_waiter)
+        .await
+        .expect("durable admission committed");
+    drop(ws1);
+
+    // Retry #1 (while turn is still pending): joins the pending turn (status = Accepted)!
+    let mut ws2 = connect_joined_ws(&server.ws_url("lobby"), &alice.bearer).await;
+    send_client_with_id(&mut ws2, Scope::Private, big_id, "/name").await;
+    let pending = recv_frame(&mut ws2).await;
+    assert!(
+        matches!(
+            pending,
+            ServerFrame::Receipt {
+                status: WireReceiptStatus::Accepted,
+                seq: Some(1),
+                ref command_id,
+                ..
+            } if command_id == big_id
+        ),
+        "retry while pending must join pending turn, got {pending:?}"
+    );
+
+    // Release pause -> single pending turn finishes once and delivers to ws2!
+    server
+        .service
+        .durable()
+        .set_pause_private_after_admit(false);
+    let mut saw_bot_prompt = false;
+    for _ in 0..2 {
+        if let ServerFrame::Private {
+            role: PrivateRole::Bot,
+            text,
+            seq,
+            ..
+        } = recv_frame(&mut ws2).await
+        {
+            assert_eq!((text.as_str(), seq), ("What is your name?", 1));
+            saw_bot_prompt = true;
+        }
+    }
+    assert!(saw_bot_prompt);
+    drop(ws2);
+
+    // Retry #2 (after commit, fresh socket): returns saved Committed receipt without re-running!
+    let mut ws3 = connect_joined_ws(&server.ws_url("lobby"), &alice.bearer).await;
+    send_client_with_id(&mut ws3, Scope::Private, big_id, "/name").await;
+    let committed = recv_frame(&mut ws3).await;
+    assert!(
+        matches!(
+            committed,
+            ServerFrame::Receipt {
+                status: WireReceiptStatus::Committed,
+                seq: Some(1),
+                reply: Some(ref reply),
+                ..
+            } if reply == "What is your name?"
+        ),
+        "post-commit retry must return saved receipt, got {committed:?}"
+    );
+
+    // Mutated payload under the same command_id yields Conflict!
+    send_client_with_id(&mut ws3, Scope::Private, big_id, "/reset").await;
+    let conflict = recv_frame(&mut ws3).await;
+    assert!(
+        matches!(
+            conflict,
+            ServerFrame::Receipt {
+                status: WireReceiptStatus::Conflict,
+                ref command_id,
+                ..
+            } if command_id == big_id
+        ),
+        "mutated payload must yield conflict, got {conflict:?}"
+    );
+
+    // Separate conversation (Bob's private dialog) has an isolated command_id scope!
+    let mut bob_ws = connect_joined_ws(&server.ws_url("lobby"), &bob.bearer).await;
+    send_client_with_id(&mut bob_ws, Scope::Private, big_id, "/name").await;
+    let mut bob_committed = false;
+    for _ in 0..3 {
+        if let ServerFrame::Receipt {
+            status: WireReceiptStatus::Committed,
+            seq: Some(1),
+            reply: Some(ref reply),
+            ..
+        } = recv_frame(&mut bob_ws).await
+        {
+            assert_eq!(reply, "What is your name?");
+            bob_committed = true;
+        }
+    }
+    assert!(bob_committed, "Bob must have independent ID scope at seq=1");
+
+    drop((ws3, bob_ws));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end AC-A4.3 cursor replay, dropped ack dedup, compaction gap, and revocation check"
+)]
+async fn ac_a4_3_cursor_replay_before_live_dropped_ack_dedup_compaction_gap_and_revocation() {
+    let temp = TempDir::new().expect("tempdir");
+    let db_path = temp.path().join("webrooms_a4_3.sqlite");
+    let server = TestServer::start(Config {
+        db_path: Some(db_path),
+        ..Config::default()
+    })
+    .await;
+    let alice = server.login("alice").await;
+    let bob = server.login("bob").await;
+
+    let mut alice_ws = connect_ws(&server.ws_url("lobby"), "authorization", &alice.bearer).await;
+    assert!(matches!(
+        recv_frame(&mut alice_ws).await,
+        ServerFrame::Joined { .. }
+    ));
+
+    // Bob joins, records current stream_cursor, and disconnects.
+    let mut bob_ws = connect_ws(
+        &format!("{}?sub=bob_sub", server.ws_url("lobby")),
+        "authorization",
+        &bob.bearer,
+    )
+    .await;
+    let ServerFrame::Joined {
+        stream_cursor: bob_cursor_0,
+        ..
+    } = recv_frame(&mut bob_ws).await
+    else {
+        panic!("expected Joined");
+    };
+    drop(bob_ws);
+
+    // While Bob is offline, Alice posts 2 messages (4 committed stream events with bot replies).
+    for (cid, msg) in [("r-1", "missed-one"), ("r-2", "missed-two")] {
+        send_client_with_id(&mut alice_ws, Scope::Room, cid, msg).await;
+        // Wait until both human + bot events + receipt have been emitted.
+        let mut saw_bot = false;
+        let mut saw_receipt = false;
+        while !(saw_bot && saw_receipt) {
+            match recv_frame(&mut alice_ws).await {
+                ServerFrame::RoomEvent {
+                    entry:
+                        WireRoomEvent {
+                            author: WireAuthor::Bot { .. },
+                            ..
+                        },
+                    ..
+                } => saw_bot = true,
+                ServerFrame::Receipt { .. } => saw_receipt = true,
+                _ => {}
+            }
+        }
+    }
+
+    // Bob reconnects with ?last_cursor=bob_cursor_0&sub=bob_sub -> replays all 4 missed events
+    // strictly BEFORE switching to live mode!
+    let mut bob_re = connect_ws(
+        &format!(
+            "{}?last_cursor={bob_cursor_0}&sub=bob_sub",
+            server.ws_url("lobby")
+        ),
+        "authorization",
+        &bob.bearer,
+    )
+    .await;
+    assert!(matches!(
+        recv_frame(&mut bob_re).await,
+        ServerFrame::Joined { gap: None, .. }
+    ));
+    let mut bob_applied: BTreeSet<u64> = BTreeSet::new();
+    let mut last_replayed = bob_cursor_0;
+    for _ in 0..4 {
+        let ServerFrame::RoomEvent {
+            cursor, replayed, ..
+        } = recv_frame(&mut bob_re).await
+        else {
+            panic!("expected replayed RoomEvent");
+        };
+        assert!(
+            replayed,
+            "missed events must arrive as replayed=true before live"
+        );
+        assert!(cursor > last_replayed);
+        last_replayed = cursor;
+        bob_applied.insert(cursor);
+    }
+    // Ack only the first 2 replayed events, simulating a lost ack for the last 2!
+    let partial_ack = bob_cursor_0 + 2;
+    send_ack_cursor(&mut bob_re, partial_ack).await;
+
+    // Live event arrives strictly AFTER replay with replayed=false and higher cursor.
+    send_client_with_id(&mut alice_ws, Scope::Room, "r-3", "live-three").await;
+    let ServerFrame::RoomEvent {
+        cursor: live_cursor,
+        replayed,
+        ..
+    } = recv_frame(&mut bob_re).await
+    else {
+        panic!("expected live RoomEvent");
+    };
+    assert!(!replayed);
+    assert!(live_cursor > last_replayed);
+    bob_applied.insert(live_cursor);
+    drop(bob_re);
+
+    // Reconnect from partial_ack: client deduplicates replayed cursors -> zero client duplicates!
+    let mut bob_dedup = connect_ws(
+        &format!(
+            "{}?last_cursor={partial_ack}&sub=bob_sub",
+            server.ws_url("lobby")
+        ),
+        "authorization",
+        &bob.bearer,
+    )
+    .await;
+    let ServerFrame::Joined {
+        stream_cursor: head_cursor,
+        ..
+    } = recv_frame(&mut bob_dedup).await
+    else {
+        panic!("expected Joined");
+    };
+    let mut deduped_new = 0_usize;
+    loop {
+        let ServerFrame::RoomEvent { cursor, .. } = recv_frame(&mut bob_dedup).await else {
+            panic!("expected replay");
+        };
+        if bob_applied.insert(cursor) {
+            deduped_new += 1;
+        }
+        if cursor >= head_cursor {
+            break;
+        }
+    }
+    // Only the single bot reply to "live-three" was genuinely new; earlier cursors deduplicated cleanly!
+    assert_eq!(deduped_new, 1);
+    drop(bob_dedup);
+
+    // Compaction gap: compact stream strictly before head_cursor -> stale last_cursor=1 reports Gap!
+    server
+        .service
+        .compact_room_stream("lobby", head_cursor)
+        .await
+        .expect("compact stream");
+    let mut bob_gap = connect_ws(
+        &format!("{}?last_cursor=1&sub=bob_sub", server.ws_url("lobby")),
+        "authorization",
+        &bob.bearer,
+    )
+    .await;
+    let joined_gap = recv_frame(&mut bob_gap).await;
+    assert!(
+        matches!(
+            joined_gap,
+            ServerFrame::Joined {
+                history_gap: true,
+                gap: Some(ref g),
+                ..
+            } if g.resync_required && g.earliest_available >= head_cursor
+        ),
+        "stale cursor past retention must emit explicit Gap, got {joined_gap:?}"
+    );
+    drop(bob_gap);
+
+    // Revocation: Alice revokes Bob -> neither replay WS nor HTTP events disclose room/private data!
+    let revoked = server
+        .http(
+            "DELETE",
+            "/rooms/lobby/members/bob",
+            &[("authorization", &alice.bearer)],
+            None,
+        )
+        .await;
+    assert_eq!(revoked.status, 200);
+    connect_ws_expect_status(
+        &format!(
+            "{}?last_cursor={bob_cursor_0}&sub=bob_sub",
+            server.ws_url("lobby")
+        ),
+        &[("authorization", &bob.bearer)],
+        403,
+    )
+    .await;
+    let http_events = server
+        .http(
+            "GET",
+            "/rooms/lobby/events?from_seq=1&scope=private",
+            &[("authorization", &bob.bearer)],
+            None,
+        )
+        .await;
+    assert_eq!(http_events.status, 403);
+
+    drop(alice_ws);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end AC-A4.4 live 3-voter TCP+mTLS cluster handoff across two webrooms gateways"
+)]
+async fn ac_a4_4_browser_registration_survives_live_r5_r6_handoff_and_authorized_seq_fetch() {
+    const VOTERS: [NodeId; 3] = [1, 2, 3];
+    const CLUSTER_WAIT: Duration = Duration::from_secs(3);
+
+    let temp = TempDir::new().expect("tempdir");
+    let pki = generate_cluster_pki("webrooms-a4", &VOTERS);
+    let mut nodes = Vec::with_capacity(3);
+    for &id in &VOTERS {
+        let cfg = NodeConfig::voter(
+            "webrooms-a4",
+            id,
+            VOTERS,
+            temp.path().join(format!("v{id}")),
+            pki[&id].clone(),
+        );
+        nodes.push(ClusterNode::start(cfg).await.expect("start voter"));
+    }
+    let addrs: Vec<_> = nodes
+        .iter()
+        .map(|n| (n.node_id(), n.listen_addr()))
+        .collect();
+    for node in &nodes {
+        for &(peer_id, addr) in &addrs {
+            if peer_id != node.node_id() {
+                node.connect_peer(peer_id, addr).await.expect("connect");
+            }
+        }
+    }
+    let [n1, n2, n3]: [ClusterNode; 3] = nodes.try_into().expect("3 voters");
+
+    // Two webrooms HTTP/WS gateways backed by live voters n1 (Gateway A) and n2 (Gateway B).
+    let gw_a = TestServer::start(Config {
+        cluster_node: Some(n1.clone()),
+        ..Config::default()
+    })
+    .await;
+    let gw_b = TestServer::start(Config {
+        cluster_node: Some(n2.clone()),
+        ..Config::default()
+    })
+    .await;
+
+    let alice_a = gw_a.login("alice").await;
+    let alice_b = gw_b.login("alice").await;
+    let bob_b = gw_b.login("bob").await;
+
+    // Step 1: Browser connects to Gateway A and starts registration ("/name" -> "Anya").
+    let mut ws_a = connect_ws(&gw_a.ws_url("lobby"), "authorization", &alice_a.bearer).await;
+    assert!(matches!(
+        recv_frame(&mut ws_a).await,
+        ServerFrame::Joined { .. }
+    ));
+
+    send_client_with_id(&mut ws_a, Scope::Private, "1", "/name").await;
+    for _ in 0..3 {
+        let _ = recv_frame(&mut ws_a).await;
+    }
+    send_client_with_id(&mut ws_a, Scope::Private, "2", "Anya").await;
+    let mut saw_prompt = false;
+    for _ in 0..3 {
+        if let ServerFrame::Private {
+            role: PrivateRole::Bot,
+            text,
+            ..
+        } = recv_frame(&mut ws_a).await
+        {
+            assert_eq!(text, "Save name Anya?");
+            saw_prompt = true;
+        }
+    }
+    assert!(saw_prompt);
+
+    // Step 2: Initiate planned R6 handoff (Drain A -> B) while browser sends "yes" via Gateway A!
+    let key = ClusterPrivateBackend::chat_key("lobby", "alice");
+    let view_before = n1
+        .read_chat_quorum(0, key, CLUSTER_WAIT)
+        .await
+        .expect("read")
+        .expect("chat");
+    let (owner_node, owner_boot, owner_epoch) = view_before.owner.expect("owner on A");
+    assert_eq!(owner_node, 1);
+    let owner_a = Owner {
+        worker: Worker {
+            node: owner_node,
+            boot: owner_boot,
+        },
+        epoch: owner_epoch,
+    };
+    assert_eq!(
+        n1.propose(
+            0,
+            ClusterCommand::Drain {
+                key,
+                owner: owner_a,
+                to: n2.worker(),
+            },
+            CLUSTER_WAIT
+        )
+        .await
+        .expect("drain"),
+        Outcome::Draining
+    );
+
+    // Browser sends "yes" (command_id="3") during Drain -> durably queued at seq=3!
+    send_client_with_id(&mut ws_a, Scope::Private, "3", "yes").await;
+    let queued_receipt = recv_frame(&mut ws_a).await;
+    assert!(
+        matches!(
+            queued_receipt,
+            ServerFrame::Receipt {
+                status: WireReceiptStatus::Accepted,
+                seq: Some(3),
+                ..
+            }
+        ),
+        "event admitted during Drain must stay queued at seq=3, got {queued_receipt:?}"
+    );
+    drop(ws_a); // Browser disconnects before handoff completes!
+
+    // Step 3: Complete R6 Activate (A -> B) and let Gateway B execute the recovered queued event!
+    let Outcome::Owned(owner_b) = n2
+        .propose(
+            0,
+            ClusterCommand::Activate {
+                key,
+                owner: owner_a,
+                to: n2.worker(),
+                done: 2,
+            },
+            CLUSTER_WAIT,
+        )
+        .await
+        .expect("activate on B")
+    else {
+        panic!("expected Activate on B");
+    };
+    assert!(owner_b.epoch > owner_a.epoch);
+
+    let executed = gw_b
+        .service
+        .cluster()
+        .expect("cluster backend")
+        .execute_pending_turns("lobby", "alice")
+        .await
+        .expect("B runs queued seq=3");
+    assert_eq!(executed.len(), 1);
+    assert_eq!(executed[0].0, 3);
+    assert_eq!(executed[0].2, "Done");
+
+    // Step 4: Disconnected browser fetches committed replies by sequence via authenticated HTTP!
+    let fetched = gw_b
+        .http(
+            "GET",
+            "/rooms/lobby/events?scope=private&from_seq=1",
+            &[("authorization", &alice_b.bearer)],
+            None,
+        )
+        .await;
+    assert_eq!(fetched.status, 200, "{}", fetched.body);
+    let parsed: CommittedEventsResponse =
+        serde_json::from_str(&fetched.body).expect("committed events json");
+    assert_eq!(parsed.events.len(), 3);
+    assert_eq!(parsed.events[0].seq, 1);
+    assert_eq!(parsed.events[0].payloads, vec!["What is your name?"]);
+    assert_eq!(parsed.events[1].seq, 2);
+    assert_eq!(parsed.events[1].payloads, vec!["Save name Anya?"]);
+    assert_eq!(parsed.events[2].seq, 3);
+    assert_eq!(parsed.events[2].payloads, vec!["Done"]);
+
+    // Revoked user cannot fetch committed replies by sequence (403).
+    let revoke_bob = gw_b
+        .http(
+            "DELETE",
+            "/rooms/lobby/members/bob",
+            &[("authorization", &alice_b.bearer)],
+            None,
+        )
+        .await;
+    assert_eq!(revoke_bob.status, 200);
+    let denied = gw_b
+        .http(
+            "GET",
+            "/rooms/lobby/events?scope=private&from_seq=1",
+            &[("authorization", &bob_b.bearer)],
+            None,
+        )
+        .await;
+    assert_eq!(denied.status, 403);
+
+    gw_a.shutdown().await;
+    gw_b.shutdown().await;
+    for node in [n1, n2, n3] {
+        node.shutdown().await;
+    }
 }

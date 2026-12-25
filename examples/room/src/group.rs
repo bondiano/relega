@@ -182,6 +182,38 @@ impl GroupRoom {
         }
     }
 
+    /// Restore a [`GroupRoom`] from persisted domain snapshot fields without replaying side effects.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit domain snapshot fields keep no_std GroupRoom independent of serde"
+    )]
+    pub fn from_restored(
+        owner: String,
+        members: BTreeSet<String>,
+        bots: BTreeSet<String>,
+        visitors: u32,
+        seq: u64,
+        history_limit: usize,
+        history: VecDeque<RoomEvent>,
+        replied_seqs: VecDeque<u64>,
+    ) -> Self {
+        Self {
+            owner,
+            members,
+            bots,
+            visits: Room { visitors },
+            seq,
+            history_limit,
+            history,
+            replied_seqs,
+        }
+    }
+
+    /// Trigger sequences already answered by a bot participant.
+    pub const fn replied_seqs(&self) -> &VecDeque<u64> {
+        &self.replied_seqs
+    }
+
     /// Identifier of the room owner.
     pub fn owner(&self) -> &str {
         &self.owner
@@ -479,6 +511,11 @@ pub struct PrivateDialog {
 }
 
 impl PrivateDialog {
+    /// Restore a [`PrivateDialog`] from a persisted [`Profile`] state.
+    pub const fn from_profile(profile: Profile) -> Self {
+        Self { profile }
+    }
+
     /// Current underlying registration state.
     pub const fn profile(&self) -> &Profile {
         &self.profile

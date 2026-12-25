@@ -1,10 +1,12 @@
-//! Two-registry room orchestration: room actors (`room_id`), isolated private
-//! bot actors (`(room_id, user_id)`), bounded fan-out hub, and bot participant.
+//! Two-registry room orchestration (`A3` + `A4`): room actors (`room_id`), isolated
+//! private bot actors (`(room_id, user_id)`), bounded fan-out hub, durable SQLite
+//! persistence (`S7`/`MSG2`/`MSG3`), and optional live cluster gateway (`R5`/`R6`/`DM3`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
 use std::future::ready;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{
     Arc, Mutex, PoisonError,
@@ -12,15 +14,17 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use relega_cluster::Rejection;
+use relega_cluster_net::ClusterNode;
 use relega_core::bot::{Bot, Change, Context, Plugin, Program};
 use relega_core::domain::{Address, Aggregate};
 use relega_core::scene::Transition;
 use relega_room::group::{
-    BotReaction, DEFAULT_BOT_ID, DEFAULT_HISTORY_LIMIT, EventKind, GroupCommand, GroupFact,
+    Author, BotReaction, DEFAULT_BOT_ID, DEFAULT_HISTORY_LIMIT, EventKind, GroupCommand, GroupFact,
     GroupRefusal, GroupRoom, PrivateDialog, RoomEvent, react_as_bot,
 };
 use relega_tokio::{
-    Actors, Fresh, HealthReport, HealthStatus, Initialize, Loader, Registry, RejectReason, Ticket,
+    Actors, HealthReport, HealthStatus, Initialize, Loader, Registry, RejectReason, Ticket,
     TurnError,
 };
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -29,8 +33,12 @@ use tokio::time::{sleep, timeout};
 use tracing::warn;
 
 use crate::auth::AuthStore;
+use crate::persistence::{
+    ClusterPrivateBackend, DurableCommandAdmission, DurableStore, StreamReplayPlan,
+};
 use crate::protocol::{
-    CLOSE_GOING_AWAY, CLOSE_REVOKED, CLOSE_SLOW_CONSUMER, PrivateRole, RoomSummary, ServerFrame,
+    CLOSE_GOING_AWAY, CLOSE_REVOKED, CLOSE_SLOW_CONSUMER, CommittedReply, PrivateRole, RoomSummary,
+    Scope, ServerFrame, WireReceiptStatus,
 };
 
 const ROOM_NS: u64 = 1;
@@ -46,6 +54,10 @@ pub(crate) struct Config {
     pub(crate) room_mailbox_capacity: usize,
     pub(crate) max_in_flight: usize,
     pub(crate) shutdown_grace: Duration,
+    /// Optional SQLite database file path for restart recovery (`AC-A4.1..A4.3`).
+    pub(crate) db_path: Option<PathBuf>,
+    /// Optional live cluster node for multi-gateway handoff (`AC-A4.4`).
+    pub(crate) cluster_node: Option<ClusterNode>,
 }
 
 impl Default for Config {
@@ -57,6 +69,8 @@ impl Default for Config {
             room_mailbox_capacity: 64,
             max_in_flight: 256,
             shutdown_grace: Duration::from_secs(5),
+            db_path: None,
+            cluster_node: None,
         }
     }
 }
@@ -324,6 +338,23 @@ impl RoomDirectory {
         true
     }
 
+    fn insert_restored(&self, room_id: Arc<str>, room: &GroupRoom) {
+        let mut seeds = self.seeds.lock().unwrap_or_else(PoisonError::into_inner);
+        seeds.insert(
+            room_id,
+            RoomSeed {
+                owner: room.owner().to_owned(),
+                bot: room
+                    .bots()
+                    .iter()
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(|| DEFAULT_BOT_ID.to_owned()),
+                history_limit: room.history_limit(),
+            },
+        );
+    }
+
     fn exists(&self, room_id: &str) -> bool {
         self.seeds
             .lock()
@@ -331,7 +362,10 @@ impl RoomDirectory {
             .contains_key(room_id)
     }
 
-    fn load(&self, room_id: &str) -> Option<GroupRoom> {
+    fn load(&self, room_id: &str, durable: &DurableStore) -> Option<GroupRoom> {
+        if let Ok(Some(restored)) = durable.load_room(room_id) {
+            return Some(restored);
+        }
         let seed = self
             .seeds
             .lock()
@@ -357,6 +391,7 @@ pub(crate) enum RoomTurnError {
     Refusal(GroupRefusal),
     Overloaded(RejectReason),
     Stopped,
+    Storage(String),
 }
 
 impl fmt::Display for RoomTurnError {
@@ -366,14 +401,25 @@ impl fmt::Display for RoomTurnError {
             Self::Refusal(refusal) => write!(f, "room refused command: {refusal:?}"),
             Self::Overloaded(reason) => write!(f, "room overloaded: {reason}"),
             Self::Stopped => f.write_str("room actor stopped"),
+            Self::Storage(msg) => write!(f, "storage error: {msg}"),
         }
     }
 }
 
 impl Error for RoomTurnError {}
 
+/// Durable receipt returned by `RoomService` for caller-identified commands (`AC-A4.2`).
+#[derive(Clone, Debug)]
+pub(crate) struct CommandReceipt {
+    pub(crate) status: WireReceiptStatus,
+    pub(crate) seq: Option<u64>,
+    pub(crate) reply: Option<String>,
+    pub(crate) detail: Option<String>,
+}
+
 struct RoomDeps {
     hub: Arc<SubscriberHub>,
+    durable: Arc<DurableStore>,
     bot_tx: mpsc::Sender<(Arc<str>, RoomEvent)>,
 }
 
@@ -381,6 +427,9 @@ struct RoomInput {
     room_id: Arc<str>,
     action: RoomAction,
 }
+
+type RoomCommandReply =
+    Mutex<Option<oneshot::Sender<Result<(GroupFact, Option<CommandReceipt>), RoomTurnError>>>>;
 
 enum RoomAction {
     CheckMember {
@@ -390,15 +439,29 @@ enum RoomAction {
     Summary {
         reply: Mutex<Option<oneshot::Sender<RoomSummary>>>,
     },
+    #[cfg(test)]
+    Compact {
+        retain_from_pos: u64,
+        reply: Mutex<Option<oneshot::Sender<Result<(), RoomTurnError>>>>,
+    },
     Subscribe {
         subscriber: Mutex<Option<Subscriber>>,
         private_prompt: String,
+        sub_id: String,
+        last_cursor: Option<u64>,
         reply: Mutex<Option<oneshot::Sender<Result<(), RoomTurnError>>>>,
     },
     Command {
         command: GroupCommand,
-        reply: Mutex<Option<oneshot::Sender<Result<GroupFact, RoomTurnError>>>>,
+        command_id: Option<String>,
+        reply: RoomCommandReply,
     },
+}
+
+enum RoomReceiptDecision {
+    AlreadyHandled,
+    ProceedAuto,
+    ProceedAdmitted(u64),
 }
 
 struct RoomPlugin;
@@ -418,67 +481,267 @@ impl RoomPlugin {
                 }
                 Change::Handled
             }
-            RoomAction::Subscribe {
-                subscriber,
-                private_prompt,
+            #[cfg(test)]
+            RoomAction::Compact {
+                retain_from_pos,
                 reply,
             } => {
-                let Some(sub) = take_slot(subscriber) else {
-                    return Change::Handled;
-                };
-                if !ctx.session.is_member(&sub.user) {
-                    if let Some(tx) = take_slot(reply) {
-                        let _ = tx.send(Err(RoomTurnError::Refusal(GroupRefusal::NotMember)));
-                    }
-                    return Change::Handled;
-                }
-                let joined = ServerFrame::joined(
-                    &ctx.update.room_id,
-                    &sub.user,
-                    ctx.session,
-                    private_prompt.clone(),
-                );
-                if sub.tx.try_send(joined).is_err() {
-                    if let Some(tx) = take_slot(reply) {
-                        let _ = tx.send(Err(RoomTurnError::Overloaded(RejectReason::Full)));
-                    }
-                    return Change::Handled;
-                }
-                ctx.deps.hub.insert(&ctx.update.room_id, sub);
+                let res = ctx
+                    .deps
+                    .durable
+                    .compact_room_stream(&ctx.update.room_id, *retain_from_pos, ctx.session)
+                    .map_err(|e| RoomTurnError::Storage(e.to_string()));
                 if let Some(tx) = take_slot(reply) {
-                    let _ = tx.send(Ok(()));
+                    let _ = tx.send(res);
                 }
                 Change::Handled
             }
-            RoomAction::Command { command, reply } => match ctx.session.decide(command) {
-                Ok(fact) => {
-                    let next = ctx.session.evolve(&fact);
-                    if let EventKind::MemberRevoked { user } = &fact.event.kind {
-                        ctx.deps.hub.revoke_user(&ctx.update.room_id, user);
-                    }
-                    let frame = ServerFrame::room_event(&ctx.update.room_id, &fact.event);
-                    ctx.deps.hub.broadcast_room(&ctx.update.room_id, &frame);
-                    if ctx
-                        .deps
-                        .bot_tx
-                        .try_send((Arc::clone(&ctx.update.room_id), fact.event.clone()))
-                        .is_err()
-                    {
-                        warn!("bot participant event queue full or closed");
-                    }
-                    if let Some(tx) = take_slot(reply) {
-                        let _ = tx.send(Ok(fact));
-                    }
-                    Change::Set(next)
-                }
-                Err(refusal) => {
-                    if let Some(tx) = take_slot(reply) {
-                        let _ = tx.send(Err(RoomTurnError::Refusal(refusal)));
-                    }
-                    Change::Handled
-                }
-            },
+            RoomAction::Subscribe {
+                subscriber,
+                private_prompt,
+                sub_id,
+                last_cursor,
+                reply,
+            } => {
+                Self::handle_subscribe(ctx, subscriber, private_prompt, sub_id, *last_cursor, reply)
+            }
+            RoomAction::Command {
+                command,
+                command_id,
+                reply,
+            } => Self::handle_command(ctx, command, command_id.as_deref(), reply),
         }
+    }
+
+    fn handle_subscribe(
+        ctx: &Context<'_, GroupRoom, RoomDeps, RoomInput>,
+        subscriber: &Mutex<Option<Subscriber>>,
+        private_prompt: &str,
+        sub_id: &str,
+        last_cursor: Option<u64>,
+        reply: &Mutex<Option<oneshot::Sender<Result<(), RoomTurnError>>>>,
+    ) -> Change<GroupRoom> {
+        let Some(sub) = take_slot(subscriber) else {
+            return Change::Handled;
+        };
+        if !ctx.session.is_member(&sub.user) {
+            if let Some(tx) = take_slot(reply) {
+                let _ = tx.send(Err(RoomTurnError::Refusal(GroupRefusal::NotMember)));
+            }
+            return Change::Handled;
+        }
+        let plan = match ctx
+            .deps
+            .durable
+            .plan_room_replay(sub_id, &ctx.update.room_id, last_cursor)
+        {
+            Ok(plan) => plan,
+            Err(err) => {
+                if let Some(tx) = take_slot(reply) {
+                    let _ = tx.send(Err(RoomTurnError::Storage(err.to_string())));
+                }
+                return Change::Handled;
+            }
+        };
+        let (stream_cursor, gap, missed) = match plan {
+            StreamReplayPlan::LiveOnly { current_cursor } => (current_cursor, None, Vec::new()),
+            StreamReplayPlan::Gap {
+                gap,
+                current_cursor,
+            } => (current_cursor, Some(gap), Vec::new()),
+            StreamReplayPlan::Replay {
+                events,
+                current_cursor,
+            } => (current_cursor, None, events),
+        };
+        let joined = ServerFrame::joined(
+            &ctx.update.room_id,
+            &sub.user,
+            ctx.session,
+            private_prompt.to_owned(),
+            stream_cursor,
+            gap,
+        );
+        if sub.tx.try_send(joined).is_err() {
+            if let Some(tx) = take_slot(reply) {
+                let _ = tx.send(Err(RoomTurnError::Overloaded(RejectReason::Full)));
+            }
+            return Change::Handled;
+        }
+        // Replay missed MSG3 events strictly BEFORE subscribing to live fan-out (AC-A4.3).
+        for (pos, wire_ev) in missed {
+            let frame =
+                ServerFrame::room_event(&ctx.update.room_id, &wire_ev.to_domain(), pos, true);
+            if sub.tx.try_send(frame).is_err() {
+                if let Some(tx) = take_slot(reply) {
+                    let _ = tx.send(Err(RoomTurnError::Overloaded(RejectReason::Full)));
+                }
+                return Change::Handled;
+            }
+        }
+        ctx.deps.hub.insert(&ctx.update.room_id, sub);
+        if let Some(tx) = take_slot(reply) {
+            let _ = tx.send(Ok(()));
+        }
+        Change::Handled
+    }
+
+    fn resolve_room_receipt(
+        ctx: &Context<'_, GroupRoom, RoomDeps, RoomInput>,
+        command: &GroupCommand,
+        command_id: Option<&str>,
+        reply: &RoomCommandReply,
+    ) -> RoomReceiptDecision {
+        let (GroupCommand::SendMessage { sender, text }, Some(cid)) = (command, command_id) else {
+            return RoomReceiptDecision::ProceedAuto;
+        };
+        match ctx
+            .deps
+            .durable
+            .check_room_command_receipt(&ctx.update.room_id, sender, cid, text)
+        {
+            Ok(DurableCommandAdmission::Fresh { seq }) => RoomReceiptDecision::ProceedAdmitted(seq),
+            Ok(DurableCommandAdmission::Pending { seq }) => {
+                if let Some(tx) = take_slot(reply) {
+                    let _ = tx.send(Ok((
+                        placeholder_fact(ctx.session.seq()),
+                        Some(CommandReceipt {
+                            status: WireReceiptStatus::Accepted,
+                            seq: Some(seq),
+                            reply: None,
+                            detail: None,
+                        }),
+                    )));
+                }
+                RoomReceiptDecision::AlreadyHandled
+            }
+            Ok(DurableCommandAdmission::Committed { seq, reply: saved }) => {
+                if let Some(tx) = take_slot(reply) {
+                    let _ = tx.send(Ok((
+                        placeholder_fact(seq),
+                        Some(CommandReceipt {
+                            status: WireReceiptStatus::Committed,
+                            seq: Some(seq),
+                            reply: saved,
+                            detail: None,
+                        }),
+                    )));
+                }
+                RoomReceiptDecision::AlreadyHandled
+            }
+            Ok(DurableCommandAdmission::Conflict) => {
+                if let Some(tx) = take_slot(reply) {
+                    let _ = tx.send(Ok((
+                        placeholder_fact(ctx.session.seq()),
+                        Some(CommandReceipt {
+                            status: WireReceiptStatus::Conflict,
+                            seq: None,
+                            reply: None,
+                            detail: Some("mutated payload for existing command_id".into()),
+                        }),
+                    )));
+                }
+                RoomReceiptDecision::AlreadyHandled
+            }
+            Err(err) => {
+                if let Some(tx) = take_slot(reply) {
+                    let _ = tx.send(Err(RoomTurnError::Storage(err.to_string())));
+                }
+                RoomReceiptDecision::AlreadyHandled
+            }
+        }
+    }
+
+    fn handle_command(
+        ctx: &Context<'_, GroupRoom, RoomDeps, RoomInput>,
+        command: &GroupCommand,
+        command_id: Option<&str>,
+        reply: &RoomCommandReply,
+    ) -> Change<GroupRoom> {
+        let admitted_seq = match Self::resolve_room_receipt(ctx, command, command_id, reply) {
+            RoomReceiptDecision::AlreadyHandled => return Change::Handled,
+            RoomReceiptDecision::ProceedAuto => None,
+            RoomReceiptDecision::ProceedAdmitted(seq) => Some(seq),
+        };
+
+        match ctx.session.decide(command) {
+            Ok(fact) => {
+                let next = ctx.session.evolve(&fact);
+                let cursor_res = if let Some(expected_seq) = admitted_seq {
+                    ctx.deps.durable.complete_room_command(
+                        &ctx.update.room_id,
+                        expected_seq,
+                        &next,
+                        &fact.event,
+                    )
+                } else {
+                    let auto_id = ctx.deps.durable.next_auto_command_id("sys");
+                    ctx.deps
+                        .durable
+                        .persist_room_transition(
+                            &ctx.update.room_id,
+                            &auto_id,
+                            format!("{command:?}").as_bytes(),
+                            &next,
+                            Some(&fact.event),
+                        )
+                        .map(|(_, cursor)| cursor)
+                };
+                let cursor = match cursor_res {
+                    Ok(c) => c,
+                    Err(err) => {
+                        if let Some(tx) = take_slot(reply) {
+                            let _ = tx.send(Err(RoomTurnError::Storage(err.to_string())));
+                        }
+                        return Change::Handled;
+                    }
+                };
+                if let EventKind::MemberRevoked { user } = &fact.event.kind {
+                    ctx.deps.hub.revoke_user(&ctx.update.room_id, user);
+                }
+                let frame =
+                    ServerFrame::room_event(&ctx.update.room_id, &fact.event, cursor, false);
+                ctx.deps.hub.broadcast_room(&ctx.update.room_id, &frame);
+                if ctx
+                    .deps
+                    .bot_tx
+                    .try_send((Arc::clone(&ctx.update.room_id), fact.event.clone()))
+                    .is_err()
+                {
+                    warn!("bot participant event queue full or closed");
+                }
+                let receipt = command_id.map(|_| CommandReceipt {
+                    status: WireReceiptStatus::Committed,
+                    seq: Some(fact.event.seq),
+                    reply: None,
+                    detail: None,
+                });
+                if let Some(tx) = take_slot(reply) {
+                    let _ = tx.send(Ok((fact, receipt)));
+                }
+                Change::Set(next)
+            }
+            Err(refusal) => {
+                if let Some(tx) = take_slot(reply) {
+                    let _ = tx.send(Err(RoomTurnError::Refusal(refusal)));
+                }
+                Change::Handled
+            }
+        }
+    }
+}
+
+fn placeholder_fact(seq: u64) -> GroupFact {
+    GroupFact {
+        event: RoomEvent {
+            seq,
+            author: Author::System,
+            kind: EventKind::Message {
+                text: String::new(),
+                in_reply_to: None,
+            },
+        },
+        visited: None,
     }
 }
 
@@ -493,20 +756,24 @@ impl Plugin<GroupRoom, RoomTurnError, RoomDeps, RoomInput> for RoomPlugin {
 
 struct PrivateDeps {
     hub: Arc<SubscriberHub>,
+    durable: Arc<DurableStore>,
 }
 
 struct PrivateInput {
     room_id: Arc<str>,
     user: Arc<str>,
+    seq: u64,
+    command_id: Option<String>,
     text: String,
+    reply_tx: Mutex<Option<oneshot::Sender<Result<String, String>>>>,
 }
 
 #[derive(Clone, Debug)]
-struct PrivateTurnError;
+struct PrivateTurnError(String);
 
 impl fmt::Display for PrivateTurnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("private dialog turn failed")
+        f.write_str(&self.0)
     }
 }
 
@@ -515,41 +782,74 @@ impl Error for PrivateTurnError {}
 struct PrivatePlugin;
 
 impl Plugin<PrivateDialog, PrivateTurnError, PrivateDeps, PrivateInput> for PrivatePlugin {
-    fn handle(
+    async fn handle(
         &self,
         ctx: Context<'_, PrivateDialog, PrivateDeps, PrivateInput>,
-    ) -> impl Future<Output = Result<Change<PrivateDialog>, PrivateTurnError>> + Send {
+    ) -> Result<Change<PrivateDialog>, PrivateTurnError> {
+        // Optional test pause hook right AFTER durable admission (before completion) for AC-A4.2.
+        ctx.deps.durable.maybe_pause_after_admit().await;
+
         let trimmed = ctx.update.text.trim();
-        let (change, reply_text, next_prompt) = match ctx.session.step(trimmed) {
+        let (next_dialog, change, reply_text, next_prompt) = match ctx.session.step(trimmed) {
             Transition::Go(next, reply) => {
                 let prompt = next.prompt();
-                (Change::Set(next), reply, prompt)
+                (next.clone(), Change::Set(next), reply, prompt)
             }
-            Transition::Stay(reply) => (Change::Handled, reply, ctx.session.prompt()),
+            Transition::Stay(reply) => (
+                ctx.session.clone(),
+                Change::Handled,
+                reply,
+                ctx.session.prompt(),
+            ),
             Transition::Pass => (
+                ctx.session.clone(),
                 Change::Handled,
                 String::from("Send /name to get started or /help for commands."),
                 ctx.session.prompt(),
             ),
         };
+
+        if let Err(err) = ctx.deps.durable.complete_private_command(
+            &ctx.update.room_id,
+            &ctx.update.user,
+            ctx.update.seq,
+            &next_dialog,
+            trimmed,
+            &reply_text,
+        ) {
+            if let Some(tx) = take_slot(&ctx.update.reply_tx) {
+                let _ = tx.send(Err(err.to_string()));
+            }
+            return Err(PrivateTurnError(err.to_string()));
+        }
+
         let frames = [
             ServerFrame::private(
                 &ctx.update.room_id,
                 PrivateRole::User,
                 trimmed.to_owned(),
                 next_prompt.clone(),
+                ctx.update.seq,
+                ctx.update.command_id.clone(),
+                false,
             ),
             ServerFrame::private(
                 &ctx.update.room_id,
                 PrivateRole::Bot,
-                reply_text,
+                reply_text.clone(),
                 next_prompt,
+                ctx.update.seq,
+                ctx.update.command_id.clone(),
+                false,
             ),
         ];
         ctx.deps
             .hub
             .send_private(&ctx.update.room_id, &ctx.update.user, &frames);
-        ready(Ok(change))
+        if let Some(tx) = take_slot(&ctx.update.reply_tx) {
+            let _ = tx.send(Ok(reply_text));
+        }
+        Ok(change)
     }
 }
 
@@ -595,14 +895,38 @@ fn route_private(input: &PrivateInput) -> Option<PrivateKey> {
     })
 }
 
-struct RoomLoader(Arc<RoomDirectory>);
+struct RoomLoader {
+    directory: Arc<RoomDirectory>,
+    durable: Arc<DurableStore>,
+}
 
 impl Initialize<RoomKey, GroupRoom, RoomTurnError> for RoomLoader {
     fn initialize(
         &self,
         key: RoomKey,
     ) -> impl Future<Output = Result<GroupRoom, RoomTurnError>> + Send {
-        ready(self.0.load(&key.id).ok_or(RoomTurnError::NotFound))
+        ready(
+            self.directory
+                .load(&key.id, &self.durable)
+                .ok_or(RoomTurnError::NotFound),
+        )
+    }
+}
+
+struct PrivateLoader {
+    durable: Arc<DurableStore>,
+}
+
+impl Initialize<PrivateKey, PrivateDialog, PrivateTurnError> for PrivateLoader {
+    fn initialize(
+        &self,
+        key: PrivateKey,
+    ) -> impl Future<Output = Result<PrivateDialog, PrivateTurnError>> + Send {
+        ready(
+            self.durable
+                .load_private(&key.id.0, &key.id.1)
+                .map_err(|e| PrivateTurnError(e.to_string())),
+        )
     }
 }
 
@@ -616,7 +940,7 @@ type RoomActors<P> = Actors<
 >;
 
 type PrivateActors<P> = Actors<
-    Registry<P, Fresh<fn() -> PrivateDialog>, PrivateRoute, PrivateInput>,
+    Registry<P, Loader<PrivateLoadFn>, PrivateRoute, PrivateInput>,
     PrivateKey,
     PrivateDialog,
     PrivateTurnError,
@@ -627,13 +951,17 @@ type PrivateActors<P> = Actors<
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type BoxedFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 type RoomLoadFn = Box<dyn Fn(RoomKey) -> BoxFuture<Result<GroupRoom, RoomTurnError>> + Send + Sync>;
+type PrivateLoadFn =
+    Box<dyn Fn(PrivateKey) -> BoxFuture<Result<PrivateDialog, PrivateTurnError>> + Send + Sync>;
 
-/// Application service coordinating authentication, room actors, private bot
-/// actors, bounded subscriptions, and the bot participant worker.
+/// Application service coordinating authentication, durable SQLite/cluster persistence,
+/// room actors, private bot actors, bounded subscriptions, and the bot participant worker.
 pub(crate) struct RoomService {
     config: Config,
     auth: Arc<AuthStore>,
     directory: Arc<RoomDirectory>,
+    durable: Arc<DurableStore>,
+    cluster: Option<ClusterPrivateBackend>,
     hub: Arc<SubscriberHub>,
     rooms: RoomDispatch,
     private_dialogs: PrivateDispatch,
@@ -642,9 +970,6 @@ pub(crate) struct RoomService {
     bot_worker: Mutex<Option<JoinHandle<()>>>,
 }
 
-// Erase the opaque `impl Program` return type of `Bot::plugin` behind a thin
-// internal enum-free wrapper using `Box<dyn ...>`? Wait — we can store concrete
-// `Actors` via trait methods without touching any public API!
 struct RoomDispatch {
     inner: Arc<dyn RoomRuntime>,
 }
@@ -661,7 +986,6 @@ trait RoomRuntime: Send + Sync {
 
 trait PrivateRuntime: Send + Sync {
     fn dispatch_raw(&self, input: PrivateInput) -> Result<Ticket<PrivateTurnError>, RejectReason>;
-    fn session_prompt_box(&self, key: PrivateKey) -> BoxedFuture<'_, String>;
     fn health_box(&self, probe: Duration) -> BoxedFuture<'_, HealthReport>;
     fn shutdown_box(&self, grace: Duration) -> BoxedFuture<'_, bool>;
 }
@@ -691,15 +1015,6 @@ where
         self.try_dispatch(input).map_err(|rej| rej.reason)
     }
 
-    fn session_prompt_box(&self, key: PrivateKey) -> BoxedFuture<'_, String> {
-        Box::pin(async move {
-            match self.session(&key).await {
-                Ok(Some(dialog)) => dialog.prompt(),
-                _ => PrivateDialog::default().prompt(),
-            }
-        })
-    }
-
     fn health_box(&self, probe: Duration) -> BoxedFuture<'_, HealthReport> {
         Box::pin(self.health(probe))
     }
@@ -710,23 +1025,38 @@ where
 }
 
 impl RoomService {
-    /// Start both actor registries, the bot participant task, and seed demo users & room.
+    /// Start both actor registries, restore any persisted rooms/dialogs from SQLite,
+    /// start the bot participant task, and seed the default `"lobby"` room on first boot.
     pub(crate) async fn start(config: Config) -> Result<Arc<Self>, Box<dyn Error + Send + Sync>> {
         let auth = Arc::new(AuthStore::with_users(&["alice", "bob", "charlie"]));
         let directory = Arc::new(RoomDirectory::default());
+        let durable = DurableStore::open(config.db_path.as_deref())?;
+        let cluster = config.cluster_node.clone().map(ClusterPrivateBackend::new);
         let hub = Arc::new(SubscriberHub::default());
         let (bot_tx, bot_rx) = mpsc::channel(BOT_QUEUE_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        // Restore previously created rooms from durable storage across process restarts (AC-A4.1).
+        for room_id in durable.load_room_ids()? {
+            if let Some(restored) = durable.load_room(&room_id)? {
+                directory.insert_restored(Arc::from(room_id), &restored);
+            }
+        }
+
         let room_program = Bot::new(RoomDeps {
             hub: Arc::clone(&hub),
+            durable: Arc::clone(&durable),
             bot_tx,
         })
         .plugin(RoomPlugin);
 
         let loader_dir = Arc::clone(&directory);
+        let loader_durable = Arc::clone(&durable);
         let load_room: RoomLoadFn = Box::new(move |key: RoomKey| {
-            let loader = RoomLoader(Arc::clone(&loader_dir));
+            let loader = RoomLoader {
+                directory: Arc::clone(&loader_dir),
+                durable: Arc::clone(&loader_durable),
+            };
             Box::pin(async move { loader.initialize(key).await })
         });
         let room_actors =
@@ -739,11 +1069,19 @@ impl RoomService {
 
         let private_program = Bot::new(PrivateDeps {
             hub: Arc::clone(&hub),
+            durable: Arc::clone(&durable),
         })
         .plugin(PrivatePlugin);
-        let private_actors = Registry::keyed(
+        let priv_durable = Arc::clone(&durable);
+        let load_private: PrivateLoadFn = Box::new(move |key: PrivateKey| {
+            let loader = PrivateLoader {
+                durable: Arc::clone(&priv_durable),
+            };
+            Box::pin(async move { loader.initialize(key).await })
+        });
+        let private_actors = Registry::keyed_with_loader(
             private_program,
-            PrivateDialog::default as fn() -> PrivateDialog,
+            load_private,
             route_private as PrivateRoute,
         )
         .mailbox_capacity(32)
@@ -766,6 +1104,8 @@ impl RoomService {
             config,
             auth,
             directory,
+            durable,
+            cluster,
             hub,
             rooms,
             private_dialogs,
@@ -774,9 +1114,11 @@ impl RoomService {
             bot_worker: Mutex::new(Some(bot_worker)),
         });
 
-        // Pre-seed the default demo room ("lobby") owned by alice with bob already invited.
-        let _ = service.create_room("lobby", "alice").await?;
-        let _ = service.add_member("lobby", "alice", "bob").await?;
+        // Pre-seed "lobby" only on first boot (never overwrite restored state after restart!).
+        if !service.room_exists("lobby") {
+            let _ = service.create_room("lobby", "alice").await?;
+            let _ = service.add_member("lobby", "alice", "bob").await?;
+        }
 
         Ok(service)
     }
@@ -793,6 +1135,16 @@ impl RoomService {
         &self.hub
     }
 
+    #[cfg(test)]
+    pub(crate) fn durable(&self) -> &Arc<DurableStore> {
+        &self.durable
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cluster(&self) -> Option<&ClusterPrivateBackend> {
+        self.cluster.as_ref()
+    }
+
     pub(crate) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
         self.shutdown_tx.subscribe()
     }
@@ -805,7 +1157,7 @@ impl RoomService {
         self.directory.exists(room_id)
     }
 
-    /// Create a room owned by `owner` and initialize its room actor.
+    /// Create a room owned by `owner`, persist its initial snapshot, and initialize its actor.
     pub(crate) async fn create_room(
         &self,
         room_id: &str,
@@ -819,6 +1171,19 @@ impl RoomService {
         ) {
             return Err(RoomTurnError::Refusal(GroupRefusal::AlreadyMember));
         }
+        let initial = GroupRoom::new(
+            owner.to_owned(),
+            DEFAULT_BOT_ID.to_owned(),
+            self.config.history_limit,
+        );
+        self.durable
+            .register_room_id(room_id)
+            .map_err(|e| RoomTurnError::Storage(e.to_string()))?;
+        let init_id = self.durable.next_auto_command_id("create");
+        let _ = self
+            .durable
+            .persist_room_transition(room_id, &init_id, b"create", &initial, None)
+            .map_err(|e| RoomTurnError::Storage(e.to_string()))?;
         self.room_summary(&key).await
     }
 
@@ -886,19 +1251,13 @@ impl RoomService {
         &self,
         room_id: &Arc<str>,
         subscriber: Subscriber,
+        sub_id: String,
+        last_cursor: Option<u64>,
     ) -> Result<(), RoomTurnError> {
         if !self.directory.exists(room_id) {
             return Err(RoomTurnError::NotFound);
         }
-        let private_key = Address {
-            namespace: PRIVATE_NS,
-            id: (Arc::clone(room_id), Arc::clone(&subscriber.user)),
-        };
-        let private_prompt = self
-            .private_dialogs
-            .inner
-            .session_prompt_box(private_key)
-            .await;
+        let private_prompt = self.private_prompt(room_id, &subscriber.user).await;
         let (tx, rx) = oneshot::channel();
         let ticket = self
             .rooms
@@ -908,12 +1267,90 @@ impl RoomService {
                 action: RoomAction::Subscribe {
                     subscriber: Mutex::new(Some(subscriber)),
                     private_prompt,
+                    sub_id,
+                    last_cursor,
                     reply: Mutex::new(Some(tx)),
                 },
             })
             .map_err(RoomTurnError::Overloaded)?;
         await_room_ticket(ticket).await?;
         rx.await.map_err(|_| RoomTurnError::Stopped)?
+    }
+
+    async fn private_prompt(&self, room_id: &Arc<str>, user: &Arc<str>) -> String {
+        if let Some(cluster) = &self.cluster {
+            return cluster.prompt(room_id, user).await;
+        }
+        // Always read the committed durable snapshot directly so WebSocket reconnects
+        // never stall behind a currently executing or paused private actor turn (AC-A4.2).
+        self.durable
+            .load_private(room_id, user)
+            .map_or_else(|_| PrivateDialog::default().prompt(), |d| d.prompt())
+    }
+
+    pub(crate) fn ack_cursor(
+        &self,
+        sub_id: &str,
+        room_id: &str,
+        cursor: u64,
+    ) -> Result<u64, RoomTurnError> {
+        self.durable
+            .ack_room_cursor(sub_id, room_id, cursor)
+            .map_err(|e| RoomTurnError::Storage(e.to_string()))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn compact_room_stream(
+        &self,
+        room_id: &str,
+        retain_from_pos: u64,
+    ) -> Result<(), RoomTurnError> {
+        let key: Arc<str> = Arc::from(room_id);
+        let (tx, rx) = oneshot::channel();
+        let ticket = self
+            .rooms
+            .inner
+            .dispatch_raw(RoomInput {
+                room_id: key,
+                action: RoomAction::Compact {
+                    retain_from_pos,
+                    reply: Mutex::new(Some(tx)),
+                },
+            })
+            .map_err(RoomTurnError::Overloaded)?;
+        await_room_ticket(ticket).await?;
+        rx.await.map_err(|_| RoomTurnError::Stopped)?
+    }
+
+    /// Fetch committed events/replies for an authorized room member starting at `from_seq` (`AC-A4.4`).
+    pub(crate) async fn committed_events_for(
+        &self,
+        room_id: &Arc<str>,
+        user: &Arc<str>,
+        scope: Scope,
+        from_seq: u64,
+    ) -> Result<Vec<CommittedReply>, RoomTurnError> {
+        if !self.check_member(room_id, user).await? {
+            return Err(RoomTurnError::Refusal(GroupRefusal::NotMember));
+        }
+        match scope {
+            Scope::Room => self
+                .durable
+                .committed_room_events_from(room_id, from_seq)
+                .map_err(|e| RoomTurnError::Storage(e.to_string())),
+            Scope::Private => {
+                if let Some(cluster) = &self.cluster {
+                    cluster
+                        .committed_replies_from(room_id, user, from_seq)
+                        .await
+                        .map_err(|e| RoomTurnError::Storage(e.to_string()))
+                } else {
+                    self.durable
+                        .committed_private_replies_from(room_id, user, from_seq)
+                        .map_err(|e| RoomTurnError::Storage(e.to_string()))
+                }
+            }
+        }
     }
 
     pub(crate) async fn add_member(
@@ -928,8 +1365,10 @@ impl RoomService {
                 actor: actor.to_owned(),
                 member: member.to_owned(),
             },
+            None,
         )
         .await
+        .map(|(fact, _)| fact)
     }
 
     pub(crate) async fn revoke_member(
@@ -944,53 +1383,201 @@ impl RoomService {
                 actor: actor.to_owned(),
                 member: member.to_owned(),
             },
+            None,
         )
         .await
+        .map(|(fact, _)| fact)
     }
 
     pub(crate) async fn send_room_message(
         &self,
         room_id: &Arc<str>,
         sender: &Arc<str>,
+        command_id: Option<String>,
         text: String,
-    ) -> Result<GroupFact, RoomTurnError> {
+    ) -> Result<(GroupFact, Option<CommandReceipt>), RoomTurnError> {
         self.dispatch_room_command(
             room_id,
             GroupCommand::SendMessage {
                 sender: sender.to_string(),
                 text,
             },
+            command_id,
         )
         .await
     }
 
-    /// Authorize room membership before dispatching to the isolated `(room_id, user_id)` bot dialog.
+    /// Authorize room membership before admitting & executing on the isolated `(room_id, user_id)` dialog.
     pub(crate) async fn send_private_message(
         &self,
         room_id: &Arc<str>,
         user: &Arc<str>,
+        command_id: Option<String>,
         text: String,
-    ) -> Result<(), RoomTurnError> {
+    ) -> Result<Option<CommandReceipt>, RoomTurnError> {
         if !self.check_member(room_id, user).await? {
             return Err(RoomTurnError::Refusal(GroupRefusal::NotMember));
         }
-        let ticket = self
-            .private_dialogs
-            .inner
-            .dispatch_raw(PrivateInput {
-                room_id: Arc::clone(room_id),
-                user: Arc::clone(user),
-                text,
-            })
-            .map_err(RoomTurnError::Overloaded)?;
-        ticket.await.map(|_| ()).map_err(|_| RoomTurnError::Stopped)
+
+        // Multi-gateway cluster path (R5/R6/DM3) for AC-A4.4.
+        if let Some(cluster) = &self.cluster {
+            return self
+                .send_private_cluster(cluster, room_id, user, command_id, text)
+                .await;
+        }
+
+        // Single-node SQLite S7/MSG2 path (AC-A4.1 / AC-A4.2).
+        let explicit_id = command_id.is_some();
+        let effective_id = command_id
+            .clone()
+            .unwrap_or_else(|| self.durable.next_auto_command_id("priv"));
+
+        match self
+            .durable
+            .admit_private_command(room_id, user, &effective_id, &text)
+            .map_err(|e| RoomTurnError::Storage(e.to_string()))?
+        {
+            DurableCommandAdmission::Conflict => Ok(Some(CommandReceipt {
+                status: WireReceiptStatus::Conflict,
+                seq: None,
+                reply: None,
+                detail: Some("mutated payload for existing command_id".into()),
+            })),
+            DurableCommandAdmission::Pending { seq } => Ok(Some(CommandReceipt {
+                status: WireReceiptStatus::Accepted,
+                seq: Some(seq),
+                reply: None,
+                detail: Some("joined pending turn".into()),
+            })),
+            DurableCommandAdmission::Committed { seq, reply } => Ok(Some(CommandReceipt {
+                status: WireReceiptStatus::Committed,
+                seq: Some(seq),
+                reply,
+                detail: None,
+            })),
+            DurableCommandAdmission::Fresh { seq } => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let ticket = self
+                    .private_dialogs
+                    .inner
+                    .dispatch_raw(PrivateInput {
+                        room_id: Arc::clone(room_id),
+                        user: Arc::clone(user),
+                        seq,
+                        command_id,
+                        text,
+                        reply_tx: Mutex::new(Some(reply_tx)),
+                    })
+                    .map_err(RoomTurnError::Overloaded)?;
+                ticket.await.map_err(|_| RoomTurnError::Stopped)?;
+                let reply = reply_rx
+                    .await
+                    .map_err(|_| RoomTurnError::Stopped)?
+                    .map_err(RoomTurnError::Storage)?;
+                if explicit_id {
+                    Ok(Some(CommandReceipt {
+                        status: WireReceiptStatus::Committed,
+                        seq: Some(seq),
+                        reply: Some(reply),
+                        detail: None,
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    async fn send_private_cluster(
+        &self,
+        cluster: &ClusterPrivateBackend,
+        room_id: &Arc<str>,
+        user: &Arc<str>,
+        command_id: Option<String>,
+        text: String,
+    ) -> Result<Option<CommandReceipt>, RoomTurnError> {
+        let effective_id = command_id
+            .clone()
+            .unwrap_or_else(|| self.durable.next_auto_command_id("cpriv"));
+        let seq = match cluster
+            .admit(room_id, user, &effective_id, &text)
+            .await
+            .map_err(|e| RoomTurnError::Storage(e.to_string()))?
+        {
+            Ok(seq) => seq,
+            Err(Rejection::ConflictingUpdate) => {
+                return Ok(Some(CommandReceipt {
+                    status: WireReceiptStatus::Conflict,
+                    seq: None,
+                    reply: None,
+                    detail: Some("conflicting payload in DM3 entity receipt scope".into()),
+                }));
+            }
+            Err(other) => {
+                return Ok(Some(CommandReceipt {
+                    status: WireReceiptStatus::Rejected,
+                    seq: None,
+                    reply: None,
+                    detail: Some(format!("{other:?}")),
+                }));
+            }
+        };
+        let executed = cluster
+            .execute_pending_turns(room_id, user)
+            .await
+            .map_err(|e| RoomTurnError::Storage(e.to_string()))?;
+        let mut matched_reply = None;
+        for (turn_seq, user_text, bot_reply, prompt) in executed {
+            if turn_seq == seq {
+                matched_reply = Some(bot_reply.clone());
+            }
+            let frames = [
+                ServerFrame::private(
+                    room_id,
+                    PrivateRole::User,
+                    user_text,
+                    prompt.clone(),
+                    turn_seq,
+                    command_id.clone(),
+                    false,
+                ),
+                ServerFrame::private(
+                    room_id,
+                    PrivateRole::Bot,
+                    bot_reply,
+                    prompt,
+                    turn_seq,
+                    command_id.clone(),
+                    false,
+                ),
+            ];
+            self.hub.send_private(room_id, user, &frames);
+        }
+        if matched_reply.is_none()
+            && let Ok(committed) = cluster.committed_replies_from(room_id, user, seq).await
+            && let Some(found) = committed.into_iter().find(|c| c.seq == seq)
+        {
+            matched_reply = found.payloads.into_iter().next();
+        }
+        let status = if matched_reply.is_some() {
+            WireReceiptStatus::Committed
+        } else {
+            WireReceiptStatus::Accepted
+        };
+        Ok(command_id.map(|_| CommandReceipt {
+            status,
+            seq: Some(seq),
+            reply: matched_reply,
+            detail: None,
+        }))
     }
 
     async fn dispatch_room_command(
         &self,
         room_id: &Arc<str>,
         command: GroupCommand,
-    ) -> Result<GroupFact, RoomTurnError> {
+        command_id: Option<String>,
+    ) -> Result<(GroupFact, Option<CommandReceipt>), RoomTurnError> {
         if !self.directory.exists(room_id) {
             return Err(RoomTurnError::NotFound);
         }
@@ -1002,6 +1589,7 @@ impl RoomService {
                 room_id: Arc::clone(room_id),
                 action: RoomAction::Command {
                     command,
+                    command_id,
                     reply: Mutex::new(Some(tx)),
                 },
             })
@@ -1102,6 +1690,7 @@ async fn run_bot_participant(
                 room_id: Arc::clone(&room_id),
                 action: RoomAction::Command {
                     command: command.clone(),
+                    command_id: None,
                     reply: Mutex::new(None),
                 },
             };

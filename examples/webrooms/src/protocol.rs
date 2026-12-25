@@ -1,13 +1,13 @@
-//! Versioned JSON wire protocol (`v = 1`) and WebSocket close codes for A3 rooms.
+//! Versioned JSON wire protocol (`v = 2`) and WebSocket close codes for A3/A4 rooms.
 
 use relega_room::group::{Author, EventKind, GroupRoom, RoomEvent};
 use serde::{Deserialize, Serialize};
 
-/// Current wire protocol version.
-pub(crate) const PROTOCOL_VERSION: u8 = 1;
+/// Current wire protocol version (unified A3 + A4 recovery protocol).
+pub(crate) const PROTOCOL_VERSION: u8 = 2;
 
 /// Maximum UTF-8 WebSocket message/frame size accepted from a client.
-pub(crate) const MAX_WS_BYTES: usize = 2048;
+pub(crate) const MAX_WS_BYTES: usize = 4096;
 
 /// Maximum JSON HTTP body size accepted by control-plane endpoints.
 pub(crate) const MAX_HTTP_BYTES: usize = 4096;
@@ -29,12 +29,20 @@ pub(crate) enum Scope {
     Private,
 }
 
-/// Incoming client frame over `/ws/rooms/{room_id}`.
+/// Incoming client frame over `/ws/rooms/{room_id}` (`v = 2`).
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct ClientFrame {
-    pub(crate) v: u8,
-    pub(crate) scope: Scope,
-    pub(crate) text: String,
+#[serde(untagged)]
+pub(crate) enum ClientFrame {
+    /// Contiguous stream cursor acknowledgment (`MSG3`).
+    AckCursor { v: u8, ack_cursor: u64 },
+    /// Room or private command with optional caller-assigned stable `command_id` (`MSG2`).
+    Command {
+        v: u8,
+        scope: Scope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_id: Option<String>,
+        text: String,
+    },
 }
 
 /// Author descriptor in serialized room events.
@@ -71,6 +79,31 @@ pub(crate) struct WireRoomEvent {
     pub(crate) event: WireEventKind,
 }
 
+impl WireRoomEvent {
+    pub(crate) fn to_domain(&self) -> RoomEvent {
+        let author = match &self.author {
+            WireAuthor::User { id } => Author::User(id.clone()),
+            WireAuthor::Bot { id } => Author::Bot(id.clone()),
+            WireAuthor::System => Author::System,
+        };
+        let kind = match &self.event {
+            WireEventKind::Message { text, in_reply_to } => EventKind::Message {
+                text: text.clone(),
+                in_reply_to: *in_reply_to,
+            },
+            WireEventKind::MemberJoined { user } => EventKind::MemberJoined { user: user.clone() },
+            WireEventKind::MemberRevoked { user } => {
+                EventKind::MemberRevoked { user: user.clone() }
+            }
+        };
+        RoomEvent {
+            seq: self.seq,
+            author,
+            kind,
+        }
+    }
+}
+
 impl From<&RoomEvent> for WireRoomEvent {
     fn from(event: &RoomEvent) -> Self {
         let author = match &event.author {
@@ -96,6 +129,24 @@ impl From<&RoomEvent> for WireRoomEvent {
     }
 }
 
+/// Explicit retention gap signal requiring snapshot resynchronization (`AC-A4.3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct WireGap {
+    pub(crate) expected_next: u64,
+    pub(crate) earliest_available: u64,
+    pub(crate) resync_required: bool,
+}
+
+/// Durable command receipt status (`AC-A4.2`, `MSG2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WireReceiptStatus {
+    Accepted,
+    Committed,
+    Conflict,
+    Rejected,
+}
+
 /// Speaker role in an isolated private bot dialog frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -104,11 +155,11 @@ pub(crate) enum PrivateRole {
     Bot,
 }
 
-/// Outgoing server frame pushed over `/ws/rooms/{room_id}`.
+/// Outgoing server frame pushed over `/ws/rooms/{room_id}` (`v = 2`).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum ServerFrame {
-    /// Initial snapshot and retained public tail sent once upon authorized subscription.
+    /// Initial snapshot and stream metadata sent once upon authorized subscription.
     Joined {
         v: u8,
         room_id: String,
@@ -119,13 +170,18 @@ pub(crate) enum ServerFrame {
         members: Vec<String>,
         bots: Vec<String>,
         history_gap: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap: Option<WireGap>,
+        stream_cursor: u64,
         history: Vec<WireRoomEvent>,
         private_prompt: String,
     },
-    /// Live ordered public event committed by the room actor.
+    /// Ordered public event committed by the room actor (replayed before live switch).
     RoomEvent {
         v: u8,
         room_id: String,
+        cursor: u64,
+        replayed: bool,
         #[serde(flatten)]
         entry: WireRoomEvent,
     },
@@ -136,6 +192,24 @@ pub(crate) enum ServerFrame {
         role: PrivateRole,
         text: String,
         prompt: String,
+        seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_id: Option<String>,
+        replayed: bool,
+    },
+    /// Durable command receipt returned for caller-identified `v = 2` commands (`AC-A4.2`).
+    Receipt {
+        v: u8,
+        room_id: String,
+        scope: Scope,
+        command_id: String,
+        status: WireReceiptStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     /// Non-fatal structured error for the requesting socket.
     Error {
@@ -151,6 +225,8 @@ impl ServerFrame {
         user: &str,
         room: &GroupRoom,
         private_prompt: String,
+        stream_cursor: u64,
+        gap: Option<WireGap>,
     ) -> Self {
         Self::Joined {
             v: PROTOCOL_VERSION,
@@ -161,27 +237,68 @@ impl ServerFrame {
             visitors: room.visitors(),
             members: room.members().iter().cloned().collect(),
             bots: room.bots().iter().cloned().collect(),
-            history_gap: room.history_gap(),
+            history_gap: room.history_gap() || gap.is_some(),
+            gap,
+            stream_cursor,
             history: room.history().iter().map(WireRoomEvent::from).collect(),
             private_prompt,
         }
     }
 
-    pub(crate) fn room_event(room_id: &str, event: &RoomEvent) -> Self {
+    pub(crate) fn room_event(
+        room_id: &str,
+        event: &RoomEvent,
+        cursor: u64,
+        replayed: bool,
+    ) -> Self {
         Self::RoomEvent {
             v: PROTOCOL_VERSION,
             room_id: room_id.to_owned(),
+            cursor,
+            replayed,
             entry: WireRoomEvent::from(event),
         }
     }
 
-    pub(crate) fn private(room_id: &str, role: PrivateRole, text: String, prompt: String) -> Self {
+    pub(crate) fn private(
+        room_id: &str,
+        role: PrivateRole,
+        text: String,
+        prompt: String,
+        seq: u64,
+        command_id: Option<String>,
+        replayed: bool,
+    ) -> Self {
         Self::Private {
             v: PROTOCOL_VERSION,
             room_id: room_id.to_owned(),
             role,
             text,
             prompt,
+            seq,
+            command_id,
+            replayed,
+        }
+    }
+
+    pub(crate) fn receipt(
+        room_id: &str,
+        scope: Scope,
+        command_id: String,
+        status: WireReceiptStatus,
+        seq: Option<u64>,
+        reply: Option<String>,
+        detail: Option<String>,
+    ) -> Self {
+        Self::Receipt {
+            v: PROTOCOL_VERSION,
+            room_id: room_id.to_owned(),
+            scope,
+            command_id,
+            status,
+            seq,
+            reply,
+            detail,
         }
     }
 
@@ -203,4 +320,19 @@ pub(crate) struct RoomSummary {
     pub(crate) bots: Vec<String>,
     pub(crate) visitors: u32,
     pub(crate) seq: u64,
+}
+
+/// One committed reply item returned by `GET /rooms/{room_id}/events` (`AC-A4.4`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct CommittedReply {
+    pub(crate) seq: u64,
+    pub(crate) payloads: Vec<String>,
+}
+
+/// Response returned by `GET /rooms/{room_id}/events?from_seq=N&scope=room|private`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct CommittedEventsResponse {
+    pub(crate) room_id: String,
+    pub(crate) scope: Scope,
+    pub(crate) events: Vec<CommittedReply>,
 }

@@ -331,6 +331,12 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                 )
             ) || (kind == "normal" && optional && to == "rcgen"),
         ),
+        _ => permitted_example(from, to, kind),
+    }
+}
+
+fn permitted_example(from: &str, to: &str, kind: &str) -> Option<bool> {
+    match from {
         "relega-room" => Some(matches!(
             (kind, to),
             ("normal", "relega-core") | ("dev", "relega-cluster")
@@ -346,16 +352,23 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
             (kind, to),
             (
                 "normal",
-                "relega-core"
-                    | "relega-tokio"
+                "relega-cluster"
+                    | "relega-cluster-net"
+                    | "relega-core"
                     | "relega-room"
+                    | "relega-sqlite"
+                    | "relega-storage"
+                    | "relega-tokio"
                     | "tokio"
                     | "axum"
                     | "futures-util"
                     | "serde"
                     | "serde_json"
                     | "tracing"
-            ) | ("dev", "tokio-tungstenite")
+            ) | (
+                "dev",
+                "relega-cluster-net" | "tempfile" | "tokio-tungstenite"
+            )
         )),
         _ => None,
     }

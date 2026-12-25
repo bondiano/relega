@@ -11,15 +11,21 @@ publish = false
 workspace = true
 
 [dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["http1", "ws"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "query", "ws"] }
 futures-util = { version = "0.3", features = ["sink"] }
+relega-cluster.workspace = true
+relega-cluster-net.workspace = true
 relega-core.workspace = true
 relega-room.workspace = true
+relega-sqlite.workspace = true
+relega-storage.workspace = true
 relega-tokio = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
+relega-cluster-net = { workspace = true, features = ["test-pki"] }
+tempfile.workspace = true
 tokio-tungstenite = "0.29"

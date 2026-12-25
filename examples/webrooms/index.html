@@ -325,15 +325,24 @@
     }
   }
 
-  function connectRoom(roomId) {
+  let currentCursor = 0;
+  let nextCmdSeq = 1;
+
+  function connectRoom(roomId, resumeCursor) {
     closeSocket();
     currentRoom = roomId;
     $("room-title").textContent = `Room: ${roomId}`;
     $("room-banner").textContent = "";
-    $("room-log").replaceChildren();
-    $("private-log").replaceChildren();
+    if (!resumeCursor) {
+      currentCursor = 0;
+      $("room-log").replaceChildren();
+      $("private-log").replaceChildren();
+    }
     const url = new URL(`/ws/rooms/${encodeURIComponent(roomId)}`, location.href);
     url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    if (resumeCursor && currentCursor > 0) {
+      url.searchParams.set("last_cursor", String(currentCursor));
+    }
     $("ws-status").textContent = "connecting…";
     $("ws-status").className = "pill";
     socket = new WebSocket(url);
@@ -349,12 +358,22 @@
         roomOwner = msg.owner;
         currentMembers = msg.members;
         $("room-meta").textContent = `seq #${msg.seq} · visits: ${msg.visitors} · bot: ${msg.bots.join(", ")}`
-          + (msg.history_gap ? " · older history trimmed" : "");
+          + (msg.gap ? ` · resynced after gap (${msg.gap.earliest_available})` : (msg.history_gap ? " · older history trimmed" : ""));
         $("private-prompt").textContent = msg.private_prompt;
-        $("room-log").replaceChildren();
-        for (const h of msg.history) appendRoomEntry(h);
+        if (!resumeCursor || msg.gap) {
+          $("room-log").replaceChildren();
+          for (const h of msg.history) appendRoomEntry(h);
+          currentCursor = msg.stream_cursor || 0;
+        }
         renderMembers();
       } else if (msg.type === "room_event") {
+        if (msg.cursor && msg.cursor <= currentCursor) return;
+        if (msg.cursor) {
+          currentCursor = msg.cursor;
+          if (socket && socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ v: 2, ack_cursor: currentCursor }));
+          }
+        }
         appendRoomEntry(msg);
         if (msg.event.kind === "member_joined" && !currentMembers.includes(msg.event.user)) {
           currentMembers.push(msg.event.user);
@@ -365,6 +384,10 @@
         }
       } else if (msg.type === "private") {
         appendPrivate(msg.role, msg.text, msg.prompt);
+      } else if (msg.type === "receipt") {
+        if (msg.status === "conflict") {
+          $("room-banner").textContent = `conflict for ${msg.command_id}: ${msg.detail || ""}`;
+        }
       } else if (msg.type === "error") {
         $("room-banner").textContent = `${msg.code}: ${msg.message}`;
       }
@@ -381,7 +404,8 @@
 
   function sendFrame(scope, text) {
     if (!socket || socket.readyState !== WebSocket.OPEN || !text.trim()) return;
-    socket.send(JSON.stringify({ v: 1, scope, text }));
+    const command_id = `browser-${Date.now()}-${nextCmdSeq++}`;
+    socket.send(JSON.stringify({ v: 2, scope, command_id, text }));
   }
 
   $("login-btn").onclick = async () => {
@@ -457,7 +481,7 @@
   for (const b of document.querySelectorAll(".priv-quick")) {
     b.onclick = () => sendFrame("private", b.dataset.text);
   }
-  $("reconnect-btn").onclick = () => { if (currentRoom) connectRoom(currentRoom); };
+  $("reconnect-btn").onclick = () => { if (currentRoom) connectRoom(currentRoom, true); };
 
   setControls();
   refreshHealth();

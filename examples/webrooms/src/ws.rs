@@ -1,5 +1,6 @@
-//! Authenticated WebSocket upgrade, bounded writer task, slow-reader teardown,
-//! and guaranteed subscription cleanup.
+//! Authenticated WebSocket upgrade (`v = 2`), cursor replay before live mode,
+//! durable command receipts, bounded writer task, slow-reader teardown, and
+//! guaranteed subscription cleanup.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,12 +41,14 @@ struct WriterContext {
     write_timeout: Duration,
 }
 
-/// Drive one authenticated WebSocket connection for `user` in `room_id`.
+/// Drive one authenticated WebSocket connection (`v = 2`) for `user` in `room_id`.
 pub(crate) async fn handle_socket(
     socket: WebSocket,
     service: Arc<RoomService>,
     room_id: Arc<str>,
     user: Arc<str>,
+    sub_id: String,
+    last_cursor: Option<u64>,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let conn_id = service.hub().next_id();
@@ -60,8 +63,11 @@ pub(crate) async fn handle_socket(
         close_tx: close_tx.clone(),
     };
 
-    // Atomic subscribe inside the room actor closes any TOCTOU window after pre-upgrade check.
-    if let Err(err) = service.subscribe_socket(&room_id, subscriber).await {
+    // Atomic authorize + cursor replay + live subscribe inside the room actor (AC-A3.1 & AC-A4.3).
+    if let Err(err) = service
+        .subscribe_socket(&room_id, subscriber, sub_id.clone(), last_cursor)
+        .await
+    {
         let reason = match err {
             RoomTurnError::Refusal(GroupRefusal::NotMember) => CloseReason::Revoked,
             _ => CloseReason::Shutdown,
@@ -88,6 +94,7 @@ pub(crate) async fn handle_socket(
         write_timeout: service.config().write_timeout,
     }));
 
+    let mut writer_done = false;
     let mut reader_close_rx = close_tx.subscribe();
     loop {
         if reader_close_rx.borrow().is_some() || *shutdown_rx.borrow() {
@@ -95,7 +102,10 @@ pub(crate) async fn handle_socket(
         }
         let next = tokio::select! {
             biased;
-            _ = &mut writer => break,
+            _ = &mut writer => {
+                writer_done = true;
+                break;
+            }
             _ = reader_close_rx.changed() => {
                 if reader_close_rx.borrow().is_some() {
                     break;
@@ -119,14 +129,20 @@ pub(crate) async fn handle_socket(
             Message::Ping(_) | Message::Pong(_) => continue,
             Message::Binary(_) | Message::Close(_) => break,
         };
-        if !handle_client_text(&service, &room_id, &user, &text, &out_tx, &close_tx).await {
+        if !handle_client_text(
+            &service, &room_id, &user, &sub_id, &text, &out_tx, &close_tx,
+        )
+        .await
+        {
             break;
         }
     }
 
     drop(out_tx);
-    let _ = timeout(CLOSE_FLUSH_TIMEOUT * 2, &mut writer).await;
-    writer.abort();
+    if !writer_done {
+        let _ = timeout(CLOSE_FLUSH_TIMEOUT * 2, &mut writer).await;
+        writer.abort();
+    }
 }
 
 async fn run_writer(mut ctx: WriterContext) {
@@ -192,7 +208,6 @@ async fn write_or_evict(ctx: &mut WriterContext, frame: &ServerFrame) -> bool {
         Ok(Ok(())) => true,
         Ok(Err(_)) => false,
         Err(_) => {
-            // Stalled TCP write exceeded per-frame write timeout.
             ctx.hub.remove(&ctx.room_id, ctx.conn_id);
             ctx.close_tx.send_replace(Some(CloseReason::SlowConsumer));
             send_close_frame(&mut ctx.ws_tx, CloseReason::SlowConsumer).await;
@@ -205,6 +220,7 @@ async fn handle_client_text(
     service: &RoomService,
     room_id: &Arc<str>,
     user: &Arc<str>,
+    sub_id: &str,
     raw: &str,
     out_tx: &mpsc::Sender<ServerFrame>,
     close_tx: &watch::Sender<Option<CloseReason>>,
@@ -219,33 +235,99 @@ async fn handle_client_text(
             );
         }
     };
-    if parsed.v != PROTOCOL_VERSION {
+    match parsed {
+        ClientFrame::AckCursor { v, ack_cursor } => {
+            if v != PROTOCOL_VERSION {
+                return enqueue_or_kick(
+                    out_tx,
+                    close_tx,
+                    ServerFrame::error("unsupported_version", "only protocol v=2 is supported"),
+                );
+            }
+            if let Err(err) = service.ack_cursor(sub_id, room_id, ack_cursor) {
+                return enqueue_or_kick(
+                    out_tx,
+                    close_tx,
+                    ServerFrame::error("ack_failed", err.to_string()),
+                );
+            }
+            true
+        }
+        ClientFrame::Command {
+            v,
+            scope,
+            command_id,
+            text,
+        } => {
+            handle_client_command(
+                service, room_id, user, v, scope, command_id, text, out_tx, close_tx,
+            )
+            .await
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-frame WS command dispatch helper keeps handle_client_text compact"
+)]
+async fn handle_client_command(
+    service: &RoomService,
+    room_id: &Arc<str>,
+    user: &Arc<str>,
+    version: u8,
+    scope: Scope,
+    command_id: Option<String>,
+    text: String,
+    out_tx: &mpsc::Sender<ServerFrame>,
+    close_tx: &watch::Sender<Option<CloseReason>>,
+) -> bool {
+    if version != PROTOCOL_VERSION {
         return enqueue_or_kick(
             out_tx,
             close_tx,
-            ServerFrame::error("unsupported_version", "only protocol v=1 is supported"),
+            ServerFrame::error("unsupported_version", "only protocol v=2 is supported"),
         );
     }
-    if parsed.text.trim().is_empty() {
+    if text.trim().is_empty() {
         return enqueue_or_kick(
             out_tx,
             close_tx,
             ServerFrame::error("empty_message", "message text cannot be empty"),
         );
     }
-    let result = match parsed.scope {
+    let result = match scope {
         Scope::Room => service
-            .send_room_message(room_id, user, parsed.text)
+            .send_room_message(room_id, user, command_id.clone(), text)
             .await
-            .map(|_| ()),
+            .map(|(_, receipt)| receipt),
         Scope::Private => {
             service
-                .send_private_message(room_id, user, parsed.text)
+                .send_private_message(room_id, user, command_id.clone(), text)
                 .await
         }
     };
     match result {
-        Ok(()) => true,
+        Ok(Some(receipt)) => {
+            if let Some(cid) = command_id {
+                enqueue_or_kick(
+                    out_tx,
+                    close_tx,
+                    ServerFrame::receipt(
+                        room_id,
+                        scope,
+                        cid,
+                        receipt.status,
+                        receipt.seq,
+                        receipt.reply,
+                        receipt.detail,
+                    ),
+                )
+            } else {
+                true
+            }
+        }
+        Ok(None) => true,
         Err(RoomTurnError::Refusal(GroupRefusal::NotMember)) => {
             close_tx.send_replace(Some(CloseReason::Revoked));
             false
@@ -260,6 +342,9 @@ async fn handle_client_text(
             close_tx,
             ServerFrame::error("overloaded", reason.to_string()),
         ),
+        Err(RoomTurnError::Storage(msg)) => {
+            enqueue_or_kick(out_tx, close_tx, ServerFrame::error("storage", msg))
+        }
         Err(RoomTurnError::NotFound | RoomTurnError::Stopped) => {
             close_tx.send_replace(Some(CloseReason::Shutdown));
             false
