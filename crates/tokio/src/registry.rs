@@ -462,6 +462,7 @@ impl<K: Eq + Hash, S, E, M> Lease<K, S, E, M> {
                 return false;
             }
             slots.entries.remove(&self.key);
+            while slots.workers.try_join_next().is_some() {}
             shared.changed.send_replace(());
         }
         true
@@ -493,6 +494,15 @@ where
     /// Whether there are no live owners.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Number of background actor tasks still tracked by the registry.
+    ///
+    /// Reaps any already-completed tasks before returning the live count.
+    pub fn worker_tasks(&self) -> usize {
+        let mut slots = self.shared.lock();
+        while slots.workers.try_join_next().is_some() {}
+        slots.workers.len()
     }
 
     /// Total admitted events, including queued turns and those awaiting initialization.

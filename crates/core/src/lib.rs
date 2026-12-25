@@ -23,6 +23,8 @@ pub mod router;
 pub mod scene;
 #[cfg(feature = "telegram")]
 pub mod session;
+#[cfg(feature = "telegram")]
+pub mod update;
 
 #[cfg(feature = "telegram")]
 mod telegram;

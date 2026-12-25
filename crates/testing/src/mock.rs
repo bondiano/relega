@@ -1,10 +1,15 @@
 //! Deterministic JSON transports for the real Telegram client, with a shared call log.
 
+use std::error::Error as StdError;
+use std::fmt;
 use std::future::ready;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use relega_client::{Client, Transport};
+use relega_client::{Client, Multipart, Request, Transport, TransportErrorKind};
 use serde_json::{Error, Value, json};
+
+use crate::Gate;
 
 /// One outbound Bot API request. No endpoint or credentials are recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,6 +185,280 @@ pub fn routed_client(
             .find(|(method, _)| *method == call.method)
             .map_or_else(|| message_response(call, index), |(_, body)| body.clone())
     })
+}
+
+/// Transport-level failure simulated by [`StubTransport`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum MockTransportError {
+    /// Request parameters were not valid JSON.
+    Json(Error),
+    /// The server received the request and dropped the connection before responding.
+    /// Non-idempotent requests such as `sendMessage` classify this as `Outcome::Unknown`.
+    ConnectionDropped,
+    /// Simulated HTTP 5xx server error without a Telegram JSON envelope.
+    ServerStatus {
+        /// HTTP status code (e.g. 502 or 503).
+        status: u16,
+        /// Safe diagnostic body.
+        body: String,
+    },
+    /// Permanent non-retryable transport failure.
+    Permanent(String),
+}
+
+impl fmt::Display for MockTransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Json(err) => write!(f, "mock JSON error: {err}"),
+            Self::ConnectionDropped => f.write_str("connection dropped after request was sent"),
+            Self::ServerStatus { status, body } => write!(f, "HTTP {status}: {body}"),
+            Self::Permanent(message) => f.write_str(message),
+        }
+    }
+}
+
+impl StdError for MockTransportError {}
+
+/// Outcome produced by a matching rule in [`StubBuilder`].
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum StubAction {
+    /// Return an immediate Bot API JSON envelope.
+    Respond(Value),
+    /// Record the call, then simulate a dropped connection before the response arrives.
+    DropConnection,
+    /// Record the call, then return a transient HTTP 5xx transport error.
+    ServerError {
+        /// HTTP status code.
+        status: u16,
+        /// Safe diagnostic text.
+        body: String,
+    },
+    /// Record the call, then return a permanent transport error.
+    PermanentError(String),
+    /// Pause on `gate` before performing `then` (deterministic delayed response).
+    Delayed {
+        /// Barrier that suspends this response until released.
+        gate: Gate,
+        /// Action executed after the gate releases.
+        then: Box<StubAction>,
+    },
+}
+
+impl StubAction {
+    /// Return an immediate JSON envelope.
+    pub const fn respond(value: Value) -> Self {
+        Self::Respond(value)
+    }
+
+    /// Delay this action until `gate` is released.
+    #[must_use]
+    pub fn delayed(self, gate: Gate) -> Self {
+        Self::Delayed {
+            gate,
+            then: Box::new(self),
+        }
+    }
+}
+
+type MatchFn = Box<dyn Fn(&Call) -> bool + Send + Sync>;
+type FallbackFn = Box<dyn Fn(&Call, usize) -> StubAction + Send + Sync>;
+
+struct StubRule {
+    matches: MatchFn,
+    action: StubAction,
+}
+
+struct StubInner {
+    rules: Vec<StubRule>,
+    fallback: FallbackFn,
+}
+
+/// Configurable recording transport supporting method+body matching, delayed
+/// responses via [`Gate`], dropped connections, and reusable [`Calls`] logs.
+#[derive(Clone)]
+pub struct StubTransport {
+    calls: Calls,
+    inner: Arc<StubInner>,
+}
+
+/// Client backed by [`StubTransport`].
+pub type StubClient = Client<StubTransport>;
+
+/// Builder for [`StubClient`] rules. First matching rule wins.
+pub struct StubBuilder {
+    calls: Calls,
+    rules: Vec<StubRule>,
+    fallback: FallbackFn,
+}
+
+/// Start configuring a [`StubClient`] with method+body matching, delays, and fault injection.
+pub fn stub() -> StubBuilder {
+    StubBuilder {
+        calls: Calls::default(),
+        rules: Vec::new(),
+        fallback: Box::new(|call, index| StubAction::Respond(message_response(call, index))),
+    }
+}
+
+impl StubBuilder {
+    /// Reuse an existing [`Calls`] journal instead of creating a new one.
+    #[must_use]
+    pub fn with_calls(mut self, calls: Calls) -> Self {
+        self.calls = calls;
+        self
+    }
+
+    /// Match requests by exact Bot API method name.
+    #[must_use]
+    pub fn on_method(self, method: &'static str, action: StubAction) -> Self {
+        self.on_match(move |call| call.method == method, action)
+    }
+
+    /// Match requests using an arbitrary predicate over both method and JSON body.
+    #[must_use]
+    pub fn on_match(
+        mut self,
+        predicate: impl Fn(&Call) -> bool + Send + Sync + 'static,
+        action: StubAction,
+    ) -> Self {
+        self.rules.push(StubRule {
+            matches: Box::new(predicate),
+            action,
+        });
+        self
+    }
+
+    /// Match a specific typed [`Request`] by exact method name and serialized JSON body.
+    #[must_use]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "ergonomic builder call site: on_request(SendMessage::new(...), action)"
+    )]
+    pub fn on_request<R: Request>(self, request: R, action: StubAction) -> Self {
+        let body = serde_json::to_value(&request).expect("valid stub request");
+        self.on_match(
+            move |call| call.method == R::METHOD && call.body == body,
+            action,
+        )
+    }
+
+    /// Override the fallback action used when no rule matches.
+    #[must_use]
+    pub fn fallback(
+        mut self,
+        handler: impl Fn(&Call, usize) -> StubAction + Send + Sync + 'static,
+    ) -> Self {
+        self.fallback = Box::new(handler);
+        self
+    }
+
+    /// Build the [`StubClient`] and return its shared [`Calls`] log.
+    pub fn build(self) -> (StubClient, Calls) {
+        let calls = self.calls.clone();
+        let transport = StubTransport {
+            calls: self.calls,
+            inner: Arc::new(StubInner {
+                rules: self.rules,
+                fallback: self.fallback,
+            }),
+        };
+        (Client::new(transport), calls)
+    }
+}
+
+fn execute_action(
+    action: StubAction,
+) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, MockTransportError>> + Send>> {
+    Box::pin(async move {
+        let mut current = action;
+        loop {
+            match current {
+                StubAction::Delayed { gate, then } => {
+                    gate.pause().await;
+                    current = *then;
+                }
+                StubAction::Respond(value) => {
+                    return serde_json::to_vec(&value).map_err(MockTransportError::Json);
+                }
+                StubAction::DropConnection => {
+                    return Err(MockTransportError::ConnectionDropped);
+                }
+                StubAction::ServerError { status, body } => {
+                    return Err(MockTransportError::ServerStatus { status, body });
+                }
+                StubAction::PermanentError(message) => {
+                    return Err(MockTransportError::Permanent(message));
+                }
+            }
+        }
+    })
+}
+
+impl StubTransport {
+    fn resolve(
+        &self,
+        method: &'static str,
+        bytes: &[u8],
+    ) -> Result<StubAction, MockTransportError> {
+        let body: Value = serde_json::from_slice(bytes).map_err(MockTransportError::Json)?;
+        let call = Call { method, body };
+        let index = self.calls.push(call.clone());
+        let action = self
+            .inner
+            .rules
+            .iter()
+            .find(|rule| (rule.matches)(&call))
+            .map_or_else(
+                || (self.inner.fallback)(&call, index),
+                |rule| rule.action.clone(),
+            );
+        Ok(action)
+    }
+}
+
+impl Transport for StubTransport {
+    type Error = MockTransportError;
+
+    fn error_message(cause: &Self::Error) -> String {
+        cause.to_string()
+    }
+
+    fn is_transient(cause: &Self::Error) -> bool {
+        matches!(
+            cause,
+            MockTransportError::ConnectionDropped | MockTransportError::ServerStatus { .. }
+        )
+    }
+
+    fn error_kind(cause: &Self::Error) -> TransportErrorKind {
+        match cause {
+            MockTransportError::ConnectionDropped => TransportErrorKind::Network,
+            MockTransportError::ServerStatus { .. } => TransportErrorKind::ServerError,
+            MockTransportError::Json(_) | MockTransportError::Permanent(_) => {
+                TransportErrorKind::Permanent
+            }
+        }
+    }
+
+    fn post_json(
+        &self,
+        method: &'static str,
+        body: Vec<u8>,
+    ) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send {
+        let resolved = self.resolve(method, &body);
+        async move { execute_action(resolved?).await }
+    }
+
+    fn post_multipart(
+        &self,
+        method: &'static str,
+        form: Multipart,
+    ) -> Option<impl Future<Output = Result<Vec<u8>, Self::Error>> + Send> {
+        let resolved = self.resolve(method, &form.parameters);
+        Some(async move { execute_action(resolved?).await })
+    }
 }
 
 #[cfg(test)]

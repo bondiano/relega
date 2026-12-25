@@ -1,0 +1,338 @@
+//! Verify compiler diagnostic spans and custom hints at the registration site (T1 AC 4).
+//!
+//! Uses `cargo check --offline --message-format=json` against a tiny temporary crate
+//! with a dedicated cache under `target/compile-fail-cache` so diagnostics are verified
+//! without pinning full rustc prose or contending on the main workspace lock.
+
+use std::env;
+use std::fs;
+use std::future::ready;
+use std::path::PathBuf;
+use std::process::{self, Command};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use relega::bot::{Bot, Change, Context, Plugin, Program, Provides};
+use relega::router::{Command as RouterCommand, Router, command};
+use serde_json::Value;
+
+struct RegistrationDeps {
+    prefix: &'static str,
+}
+
+impl Provides<&'static str> for RegistrationDeps {
+    fn provide(&self) -> &&'static str {
+        &self.prefix
+    }
+}
+
+fn registration() -> impl Plugin<(), (), RegistrationDeps> {
+    Router::new().on(command("start"), |_: RouterCommand| async {
+        Ok(Change::Handled)
+    })
+}
+
+struct Help;
+
+impl Plugin<(), (), RegistrationDeps> for Help {
+    fn handle(
+        &self,
+        _: Context<'_, (), RegistrationDeps>,
+    ) -> impl Future<Output = Result<Change<()>, ()>> {
+        ready(Ok(Change::Pass))
+    }
+}
+
+#[test]
+fn tuple_composition_infers_types_without_spelling_chain_types() {
+    let deps = RegistrationDeps { prefix: "demo" };
+    let _bot = Bot::new(deps).plugin((registration(), Help));
+}
+
+struct Diagnostic {
+    message: String,
+    rendered: String,
+    primary_lines: Vec<u64>,
+}
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!(
+            "relega-compile-fail-{}-{}-{id}",
+            process::id(),
+            label
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn compile_case(name: &str, code: &str) -> Vec<Diagnostic> {
+    let root = workspace_root();
+    let temp = TempDir::new(name);
+    let target_dir = root.join("target/compile-fail-cache");
+    let manifest = format!(
+        r#"[package]
+name = "compile_fail_{name}"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+relega = {{ path = {root:?}, default-features = false }}
+"#
+    );
+    fs::write(temp.path().join("Cargo.toml"), manifest).expect("write manifest");
+    let lock = root.join("Cargo.lock");
+    if lock.exists() {
+        let _ = fs::copy(&lock, temp.path().join("Cargo.lock"));
+    }
+    fs::create_dir_all(temp.path().join("src")).expect("create src");
+    fs::write(temp.path().join("src/lib.rs"), code).expect("write lib.rs");
+
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
+        .args([
+            "check",
+            "--offline",
+            "--message-format=json",
+            "--manifest-path",
+        ])
+        .arg(temp.path().join("Cargo.toml"))
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .output()
+        .expect("run cargo check");
+
+    assert!(
+        !output.status.success(),
+        "case `{name}` unexpectedly compiled!\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut errors = Vec::new();
+    for line in stdout.lines() {
+        let Ok(msg) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if msg["reason"] != "compiler-message" {
+            continue;
+        }
+        let diag = &msg["message"];
+        if diag["level"] != "error" {
+            continue;
+        }
+        let primary_lines = diag["spans"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|span| span["is_primary"] == true)
+            .filter_map(|span| span["line_start"].as_u64())
+            .collect();
+        errors.push(Diagnostic {
+            message: diag["message"].as_str().unwrap_or_default().to_owned(),
+            rendered: diag["rendered"].as_str().unwrap_or_default().to_owned(),
+            primary_lines,
+        });
+    }
+    assert!(
+        !errors.is_empty(),
+        "case `{name}` failed without structured rustc errors:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    errors
+}
+
+fn line_of(code: &str, marker: &str) -> u64 {
+    let idx = code
+        .lines()
+        .position(|line| line.contains(marker))
+        .unwrap_or_else(|| panic!("marker `{marker}` not found in snippet"));
+    u64::try_from(idx + 1).expect("line number fits in u64")
+}
+
+fn assert_diagnostic(name: &str, code: &str, expected_marker: &str, expected_hints: &[&str]) {
+    let expected_line = line_of(code, expected_marker);
+    let errors = compile_case(name, code);
+    let combined: String = errors
+        .iter()
+        .map(|d| format!("{}\n{}", d.message, d.rendered))
+        .collect::<Vec<_>>()
+        .join("\n---\n");
+
+    let has_line = errors
+        .iter()
+        .any(|d| d.primary_lines.contains(&expected_line));
+    assert!(
+        has_line,
+        "case `{name}`: expected primary diagnostic on line {expected_line} (`{expected_marker}`), got lines {:?}\n{combined}",
+        errors.iter().map(|d| &d.primary_lines).collect::<Vec<_>>()
+    );
+    for hint in expected_hints {
+        assert!(
+            combined.contains(hint),
+            "case `{name}`: expected diagnostic containing `{hint}`, got:\n{combined}"
+        );
+    }
+}
+
+#[test]
+fn registration_compile_fail_diagnostics_point_to_call_site() {
+    // 1. Missing service (`Provides<T>`).
+    assert_diagnostic(
+        "missing_service",
+        r"
+use relega::bot::{Bot, Change, Context, Plugin, Program, Provides};
+struct Config;
+struct Feature;
+impl<D: Provides<Config> + Sync> Plugin<(), (), D> for Feature {
+    async fn handle(&self, _: Context<'_, (), D>) -> Result<Change<()>, ()> {
+        Ok(Change::Pass)
+    }
+}
+pub fn build() {
+    let _ = Bot::<(), (), _>::new(()).plugin(Feature); // REGISTER_HERE
+}
+",
+        "REGISTER_HERE",
+        &["do not provide", "Provides<Config>"],
+    );
+
+    // 2. `Grant<G>` handler without `.authorize(...)`.
+    assert_diagnostic(
+        "missing_grant",
+        r#"
+use relega::bot::{Change, Plugin};
+use relega::router::{Command, Grant, Router, command};
+struct Admin;
+async fn clear(_: Command, _: Grant<Admin>) -> Result<Change<()>, ()> {
+    Ok(Change::Handled)
+}
+pub fn build() -> impl Plugin<(), (), ()> {
+    Router::new().on(command("clear"), clear) // REGISTER_HERE
+}
+"#,
+        "REGISTER_HERE",
+        &["Grant", "authorize"],
+    );
+
+    // 3. Photo handler registered on a text matcher.
+    assert_diagnostic(
+        "photo_instead_of_text",
+        r"
+use relega::bot::{Change, Plugin};
+use relega::router::{Photo, Router, text};
+async fn save_photo(_: Photo) -> Result<Change<()>, ()> {
+    Ok(Change::Handled)
+}
+pub fn build() -> impl Plugin<(), (), ()> {
+    Router::new().on(text, save_photo) // REGISTER_HERE
+}
+",
+        "REGISTER_HERE",
+        &["invalid handler for event"],
+    );
+
+    // 4. Mismatched error type at plugin registration.
+    assert_diagnostic(
+        "mismatched_error",
+        r"
+use relega::bot::{Bot, Change, Context, Plugin, Program};
+pub struct ErrA;
+pub struct ErrB;
+struct Feature;
+impl Plugin<(), ErrA, ()> for Feature {
+    async fn handle(&self, _: Context<'_, (), ()>) -> Result<Change<()>, ErrA> {
+        Ok(Change::Pass)
+    }
+}
+pub fn build() {
+    let _ = Bot::<(), ErrB, _>::new(()).plugin(Feature); // REGISTER_HERE
+}
+",
+        "REGISTER_HERE",
+        &["cannot install", "ErrB"],
+    );
+
+    // 5. Wrong event type when mixing Telegram plugin into a custom-event bot.
+    assert_diagnostic(
+        "wrong_event_type",
+        r"
+use relega::bot::{Bot, Change, Context, Plugin, Program};
+struct CustomEvent;
+struct TelegramOnly;
+impl Plugin<(), (), ()> for TelegramOnly {
+    async fn handle(&self, _: Context<'_, (), ()>) -> Result<Change<()>, ()> {
+        Ok(Change::Pass)
+    }
+}
+pub fn build() {
+    let _ = Bot::<(), (), (), CustomEvent>::new(()).plugin(TelegramOnly); // REGISTER_HERE
+}
+",
+        "REGISTER_HERE",
+        &["cannot install"],
+    );
+}
+
+#[test]
+fn scene_compile_fail_diagnostics_point_to_invalid_stage_and_variant_data() {
+    // 1. Unknown stage in `impl_scene!`.
+    assert_diagnostic(
+        "unknown_stage",
+        r"
+use relega::bot::Change;
+use relega::router::{Text, text};
+use relega::{Scene, impl_scene};
+#[derive(Scene)]
+pub enum Form { Idle }
+async fn on_text(_: Text) -> Result<Change<Form>, ()> { Ok(Change::Handled) }
+pub fn build() {
+    let _ = impl_scene! {
+        Form {
+            Idel => { text => on_text } // BAD_STAGE
+        }
+    };
+}
+",
+        "BAD_STAGE",
+        &["Idel"],
+    );
+
+    // 2. Wrong variant data in pure `impl_scene!`.
+    assert_diagnostic(
+        "wrong_variant_data",
+        r#"
+use relega::impl_scene;
+use relega::scene::Transition::Stay;
+pub enum Form { Idle, Confirm { name: String } }
+impl_scene! {
+    Form on &str => &'static str {
+        Confirm { wrong_field } => { // BAD_VARIANT_DATA
+            "yes" => Stay("ok"),
+        },
+    }
+}
+"#,
+        "BAD_VARIANT_DATA",
+        &["wrong_field"],
+    );
+}

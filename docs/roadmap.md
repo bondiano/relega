@@ -41,7 +41,7 @@ This is the recommended sequence for the next end-to-end checks. Keep [no-Telegr
 ### Channel and platform checks
 
 - **WebSocket.** Keep [A2](roadmap/agents.md#a2) runnable without accounts. Add authenticated multi-user rooms in [A3](roadmap/agents.md#a3). In [A4](roadmap/agents.md#a4) verify reconnect, process restart, redelivery and live handoff as distinct cases.
-- **Telegram.** Complete [M1b](roadmap/releases.md#m1b) with the pinned Bot API schema, a standalone consumer, exact requests and shutdown under load. Keep the existing tokenless tests.
+- **Telegram.** [M1b](roadmap/releases.md#m1b) is verified on Bot API 10.5 with a standalone consumer in CI, exact request assertions, P1 target separation, and concurrent key-owner tests. Next Telegram milestones are [M2](roadmap/releases.md#m2) (admin button flows) and persistence ([S1–S2](roadmap/storage.md#s1)).
 - **Discord.** [A5](roadmap/agents.md#a5) is a proposed adapter. Reuse the registration scene, isolate two guild members and route replies to the originating channel or interaction.
 - **ESP32.** [Standalone, Edge and Remote](roadmap/esp32.md#roles) describe who owns each decision. Keep a server-owned desired configuration separate from device-owned observations. Running a voter on the board is unnecessary.
 
@@ -55,7 +55,7 @@ The [release scenarios](roadmap/releases.md) measure the Telegram adapter agains
 | --- | --- | --- |
 | [M0 · Prototype](#b0) · done | Local routing, scenes and admin flow | Two independent users, access denial and unchanged state on rejection |
 | [M1a · Generated API](roadmap/client.md#c4) · implemented | [C1](roadmap/client.md#c1), [C4](roadmap/client.md#c4) | Reproduce Bot API 10.5, 194 methods, 997 parameter occurrences and all 29 update kinds |
-| [M1b · Echo](roadmap/releases.md#m1b) · in progress | [C2](roadmap/client.md#c2), [C7](roadmap/client.md#c7), [P1](roadmap/plugins.md#p1), [R1–R2](roadmap/runtime.md#r1), [T1](roadmap/testing.md#t1), early C5 and T2 checks | Run one app offline and in a standalone process. Catch wrong recipients, indeterminate sends, queue overload and shutdown hangs |
+| [M1b · Echo](roadmap/releases.md#m1b) · implemented | [C2](roadmap/client.md#c2), [C7](roadmap/client.md#c7), [P1](roadmap/plugins.md#p1), [R1–R2](roadmap/runtime.md#r1), [T1](roadmap/testing.md#t1), early C5 and T2 checks | One `app(api)` runs offline and in a standalone process in CI on Bot API 10.5, catching wrong recipients, indeterminate sends, queue overload, and shutdown hangs |
 | [M2 · Admin](roadmap/releases.md#m2) · prototype | [C3](roadmap/client.md#c3), [C5](roadmap/client.md#c5), [P2–P7](roadmap/plugins.md#p2), [D1](roadmap/dialogs.md#d1) | Send an album, revoke a grant and reject a stale or repeated purge |
 | [M3 · Operations](roadmap/releases.md#m3) · planned | [C6](roadmap/client.md#c6), [R3–R4](roadmap/runtime.md#r3), [S1–S4](roadmap/storage.md#s1), [S7](roadmap/storage.md#s7), [T2](roadmap/testing.md#t2) | Recover an acknowledged registration after a crash. Exercise examples 08 and 09 under load, failed writes and shutdown |
 | [M4 · Booking](roadmap/releases.md#m4) · planned | [D2–D5](roadmap/dialogs.md#d2), [E3](roadmap/ecosystem.md#e3), [T3](roadmap/testing.md#t3) | Resume restaurant 06 after restart. A repeated confirmation creates one booking |
@@ -147,7 +147,8 @@ Run the [development checks](dx.md#behavior) from the repository root. The follo
 | `cargo relega test cluster` | [Network faults](../crates/cluster/tests/network.rs) and [chat handoff](../tests/distributed_chats/main.rs) | Virtual disks and packets, with no live quorum or external receiver |
 | `cargo relega test runtime` | [Polling and local HTTP](../crates/tokio/tests/poll_http.rs), [keys](../crates/tokio/tests/session_keys.rs), partial admission and shutdown | In-memory queues, no restart recovery |
 | `cargo relega test client` and `cargo relega test http` | [Typed requests](../crates/client/README.md), [reqwest](../crates/reqwest/README.md) and [ureq](../crates/ureq/README.md) with multipart, downloads and error handling | Mock and loopback endpoints. [Retry and broadcast](../crates/client/README.md#outbound) state is local |
-| `cargo relega test testing` | [Admin](../examples/admin_feature/admin.rs), registration and [conversation assertions](../crates/testing/README.md) | State and outgoing requests in one process |
+| `cargo relega test testing` | [Admin](../examples/admin_feature/admin.rs), registration, [P1 updates](../tests/p1_updates.rs), [compile-fail diagnostics](../tests/compile_fail.rs), [conversation assertions](../crates/testing/README.md), and the [concurrent key-owner rig](../crates/testing/tests/rig.rs) | State and outgoing requests in one process |
+| `cargo relega test consumer` | [Standalone Echo 00](../tests/standalone/echo/) built outside the workspace against Bot API 10.5 with local HTTP polling and `SIGINT` shutdown | Loopback Bot API server, no real token |
 | `cargo room-c3` and `cargo room-c6` | [Device adapter](../examples/room/examples/device.rs) and portable room | Requires the target toolchains. See [H0](roadmap/esp32.md#h0) for Xtensa and the Telegram builds |
 | `cargo relega check` | [Graph](../xtask/src/graph.rs), generated files, lint, workspace tests and strict Rustdoc | Separate checks cover cross-builds and standalone consumers |
 

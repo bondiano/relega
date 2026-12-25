@@ -6,6 +6,7 @@ use std::fmt::{self, Debug};
 use std::hash::Hash;
 use std::panic::Location;
 
+use relega_client::Request;
 use relega_core::bot::{ChatActor, Outcome, Program};
 use relega_core::session::{SessionKey, by_chat_and_sender};
 use relega_types::ChatId;
@@ -204,6 +205,28 @@ impl<S, R> Conversation<S, R> {
     #[track_caller]
     pub fn expect_api_call(self, method: impl Into<String>, body: impl Into<String>) -> Self {
         self.expect(Expected::ApiCall(method.into(), body.into()))
+    }
+
+    /// Consume the next call matching `Req::METHOD` and assert exact JSON object equality.
+    ///
+    /// Unlike [`Self::expect_api_call`], this rejects mismatched methods (such as
+    /// `sendMessageDraft` instead of `sendMessage`), swapped recipients, extra or
+    /// missing fields, and substring matches inside unrelated fields like `callback_data`.
+    #[track_caller]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "ergonomic builder call site: expect_request(SendMessage::new(...))"
+    )]
+    pub fn expect_request<Req: Request>(self, request: Req) -> Self {
+        request
+            .validate()
+            .unwrap_or_else(|why| panic!("invalid expected request `{}`: {why}", Req::METHOD));
+        let body = serde_json::to_value(&request)
+            .unwrap_or_else(|e| panic!("failed to serialize expected `{}`: {e}", Req::METHOD));
+        self.expect(Expected::Request {
+            method: Req::METHOD,
+            body,
+        })
     }
 
     /// Count all API calls in this turn, including previously matched ones.

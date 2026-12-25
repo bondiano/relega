@@ -80,6 +80,7 @@ pub(super) fn check() -> Result<()> {
         ("relega-client", &[], Build::Portable),
         ("relega-cluster", &[], Build::Portable),
         ("relega-core", &[], Build::Portable),
+        ("relega-testing", &[], Build::Portable),
         ("relega-core", minimal, Build::Actors),
         ("relega-room", minimal, Build::Actors),
         ("relega-tokio", minimal, Build::ActorRuntime),
@@ -260,6 +261,7 @@ fn permitted(
         )
     } else if internal {
         allowed_internal.contains(&to)
+            || (from == "relega-testing" && to == "relega-tokio" && kind == "normal" && optional)
             || (from == "relega"
                 && matches!(to, "relega-testing" | "relega-cluster")
                 && kind == "dev")
@@ -278,7 +280,9 @@ fn permitted(
                 };
                 !is_forbidden_adapter_crate(to) && (kind == "dev" || allowed.contains(&to))
             }
-            "relega-testing" => to == "serde_json",
+            "relega-testing" => {
+                to == "serde_json" || (to == "tokio" && (optional || kind == "dev"))
+            }
             "relega-http" => matches!(to, "url" | "serde_json" | "thiserror"),
             "relega-ureq" => {
                 matches!((kind, to), ("normal", "ureq") | ("dev", "serde_json"))
@@ -599,17 +603,21 @@ mod tests {
     fn testing_is_a_dev_dependency_of_the_facade_only() {
         let mut data: Metadata = serde_json::from_str(
             r#"{"packages":[
-            {"name":"relega-testing","dependencies":[{"name":"relega-core"},{"name":"serde_json"}]},
+            {"name":"relega-testing","dependencies":[{"name":"relega-core"},{"name":"serde_json"},{"name":"relega-tokio","optional":true},{"name":"tokio","optional":true}]},
             {"name":"relega-core","dependencies":[]},
+            {"name":"relega-tokio","dependencies":[]},
             {"name":"relega","dependencies":[{"name":"relega-testing","kind":"dev"}]}
         ]}"#,
         )
         .expect("testing graph");
         let graph = inspect(&data).expect("testing dependencies");
         assert!(graph.contains("relega -> relega-testing [dev]"));
-        data.packages[2].dependencies[0].kind = None;
+        assert!(graph.contains("relega-testing -> relega-core, relega-tokio [optional]"));
+        data.packages[3].dependencies[0].kind = None;
+        data.packages[0].dependencies[2].optional = false;
         let error = inspect(&data).expect_err("no runtime edge").to_string();
         assert!(error.contains("relega -> relega-testing (normal)"));
+        assert!(error.contains("relega-testing -> relega-tokio (normal)"));
     }
 
     #[test]

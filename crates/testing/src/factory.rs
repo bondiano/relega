@@ -1,7 +1,9 @@
 //! Deterministic Telegram updates with the same default identities as Telega.
 //! The caller supplies the update id. Generated messages reuse it as their id.
 
-use relega_types::model::{Audio, Message, PhotoSize, Update, Video, Voice};
+use relega_types::model::{
+    Audio, BotFullInfo, Chat, Message, PhotoSize, Update, User, Video, Voice,
+};
 use serde_json::{Value, from_value, json};
 
 /// Sender, conversation and timestamp shared by the generated fixtures.
@@ -68,10 +70,72 @@ impl Factory {
         update(id, self.message(id, text))
     }
 
+    /// Send a leading command (adding `/` automatically if omitted).
+    pub fn command(&self, id: i64, command: impl Into<String>) -> Update {
+        let command = command.into();
+        let text = if command.starts_with('/') {
+            command
+        } else {
+            format!("/{command}")
+        };
+        self.text(id, text)
+    }
+
+    /// Send a forum topic message (`is_topic_message = true`, `message_thread_id = Some(thread_id)`).
+    pub fn forum_text(&self, id: i64, thread_id: i64, text: impl Into<String>) -> Update {
+        let mut msg = self.message(id, text);
+        msg.is_topic_message = Some(true);
+        msg.message_thread_id = Some(thread_id);
+        update(id, msg)
+    }
+
+    /// Send a `business_message` update carrying `business_connection_id`.
+    pub fn business_text(
+        &self,
+        id: i64,
+        connection_id: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Update {
+        let mut msg = self.message(id, text);
+        msg.business_connection_id = Some(connection_id.into());
+        let mut event: Update = from_value(json!({"update_id": id})).expect("valid update id");
+        event.business_message = Some(Box::new(msg));
+        event
+    }
+
+    /// Send an `edited_message` update.
+    pub fn edited_text(&self, id: i64, text: impl Into<String>) -> Update {
+        let mut event: Update = from_value(json!({"update_id": id})).expect("valid update id");
+        event.edited_message = Some(Box::new(self.message(id, text)));
+        event
+    }
+
+    /// Send a `channel_post` update without a `from` user.
+    pub fn channel_post(&self, id: i64, text: impl Into<String>) -> Update {
+        let mut msg = self.message(id, text);
+        msg.from = None;
+        let mut event: Update = from_value(json!({"update_id": id})).expect("valid update id");
+        event.channel_post = Some(Box::new(msg));
+        event
+    }
+
     /// Send a photo with the supplied sizes in their original order.
     pub fn photo(&self, id: i64, photos: Vec<PhotoSize>) -> Update {
         let mut msg = self.envelope(id);
         msg.photo = Some(photos);
+        update(id, msg)
+    }
+
+    /// Send a photo with a media caption (leaving `text` unset).
+    pub fn caption_photo(
+        &self,
+        id: i64,
+        photos: Vec<PhotoSize>,
+        caption: impl Into<String>,
+    ) -> Update {
+        let mut msg = self.envelope(id);
+        msg.photo = Some(photos);
+        msg.caption = Some(caption.into());
         update(id, msg)
     }
 
@@ -109,6 +173,25 @@ impl Factory {
         .expect("valid callback query fixture")
     }
 
+    /// Press a callback button attached to an inline message (no `chat` or `message`).
+    pub fn inline_callback(
+        &self,
+        id: i64,
+        inline_message_id: impl Into<String>,
+        data: impl Into<String>,
+    ) -> Update {
+        from_value(json!({
+            "update_id": id,
+            "callback_query": {
+                "id": format!("test_callback_query_{id}"), "from": self.sender(),
+                "inline_message_id": inline_message_id.into(),
+                "chat_instance": "test_chat_instance",
+                "data": data.into()
+            }
+        }))
+        .expect("valid inline callback query fixture")
+    }
+
     /// Create an inline query, which has a sender but no chat.
     pub fn inline_query(&self, id: i64, query: impl Into<String>) -> Update {
         from_value(json!({
@@ -127,6 +210,58 @@ pub fn update(id: i64, message: Message) -> Update {
     let mut event: Update = from_value(json!({"update_id": id})).expect("valid update id");
     event.message = Some(Box::new(message));
     event
+}
+
+/// Build a raw [`Update`] from a JSON object, overriding `update_id` with `id`.
+pub fn raw_update(id: i64, mut payload: Value) -> Update {
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("update_id".into(), json!(id));
+    }
+    from_value(payload).expect("valid raw update JSON")
+}
+
+/// Build a deterministic Telegram [`User`] fixture.
+pub fn user(id: i64) -> User {
+    from_value(json!({
+        "id": id,
+        "is_bot": false,
+        "first_name": format!("User{id}"),
+        "username": format!("user_{id}")
+    }))
+    .expect("valid user fixture")
+}
+
+/// Build a deterministic Bot API 10.5 [`BotFullInfo`] fixture for `getMe` stubs.
+pub fn bot(id: i64) -> BotFullInfo {
+    from_value(json!({
+        "id": id,
+        "is_bot": true,
+        "first_name": format!("Bot{id}"),
+        "username": format!("bot_{id}"),
+        "can_join_groups": true,
+        "can_read_all_group_messages": false,
+        "supports_guest_queries": false,
+        "supports_inline_queries": false,
+        "needs_inline_query_location": false,
+        "can_connect_to_business": false,
+        "has_main_web_app": false,
+        "has_topics_enabled": false,
+        "allows_users_to_create_topics": false,
+        "has_topic_sidebar": false,
+        "can_manage_bots": false,
+        "supports_join_request_queries": false
+    }))
+    .expect("valid bot info fixture")
+}
+
+/// Build a deterministic Telegram [`Chat`] fixture.
+pub fn chat(id: i64, kind: impl Into<String>) -> Chat {
+    from_value(json!({
+        "id": id,
+        "type": kind.into(),
+        "title": format!("Chat{id}")
+    }))
+    .expect("valid chat fixture")
 }
 
 /// A 640×480 photo size with an identifier chosen by the test.

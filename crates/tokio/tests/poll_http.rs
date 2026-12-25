@@ -1,12 +1,17 @@
 //! Exercise long polling, dispatch and typed replies against a loopback Bot API.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[path = "../examples/echo/app.rs"]
 mod app;
 
 use app::app;
-use relega_reqwest::{ReqwestTransport, Telegram};
+use relega_client::requests::{AnswerCallbackQuery, EditMessageText, SendMessage};
+use relega_client::{ClientError, Execute};
+use relega_core::bot::{Bot, Change, Context, Plugin, Program};
+use relega_core::update::{MissingChatTarget, ReplyTarget, UpdateView};
+use relega_reqwest::{ReqwestTransport, Telegram, TransportError};
 use relega_testing::conversation;
 use relega_testing::factory::Factory;
 use relega_tokio::{Polling, Registry, SessionKey, Status};
@@ -280,4 +285,164 @@ async fn overloaded_group(with_tail: bool) {
     running.wait().await.expect("all turns drained");
     assert_eq!(actors.in_flight(), 0);
     assert_eq!(pending.read(&mut [0]).await.expect("EOF"), 0);
+}
+
+struct P1PollBot {
+    api: Telegram,
+    seen_unknown: Arc<Mutex<Vec<i64>>>,
+}
+
+impl Plugin<(), ClientError<TransportError>, P1PollBot> for P1PollBot {
+    async fn handle(
+        &self,
+        ctx: Context<'_, (), P1PollBot>,
+    ) -> Result<Change<()>, ClientError<TransportError>> {
+        let view = UpdateView::parse(ctx.update).expect("valid polled update");
+        match view.reply_target() {
+            ReplyTarget::Chat(chat) => {
+                ctx.deps
+                    .api
+                    .execute(SendMessage::to_target(&chat, "ack"))
+                    .await?;
+            }
+            ReplyTarget::Callback(cb) => {
+                assert_eq!(
+                    SendMessage::try_reply(&view.reply_target(), "forbidden"),
+                    Err(MissingChatTarget)
+                );
+                ctx.deps
+                    .api
+                    .execute(AnswerCallbackQuery::for_target(&cb).text("ok"))
+                    .await?;
+                if let Some(edit) = cb.edit() {
+                    ctx.deps
+                        .api
+                        .execute(EditMessageText::for_target(edit, "inline-updated"))
+                        .await?;
+                }
+            }
+            ReplyTarget::None => {
+                if let Some(future_x) = view
+                    .raw()
+                    .extra
+                    .get("future_event")
+                    .and_then(|v| v.get("x"))
+                    .and_then(Value::as_i64)
+                {
+                    ctx.deps.seen_unknown.lock().expect("seen").push(future_x);
+                }
+            }
+            _ => {}
+        }
+        Ok(Change::Handled)
+    }
+}
+
+#[tokio::test]
+async fn polling_normalizes_forum_business_inline_callback_and_unknown_updates() {
+    timeout(Duration::from_secs(8), exercise_p1_polling())
+        .await
+        .expect("P1 polling verification");
+}
+
+async fn exercise_p1_polling() {
+    let (listener, api) = server().await;
+    let seen_unknown = Arc::new(Mutex::new(Vec::new()));
+    let bot = Bot::new(P1PollBot {
+        api: api.clone(),
+        seen_unknown: seen_unknown.clone(),
+    })
+    .plugin(P1PollBot {
+        api: api.clone(),
+        seen_unknown: seen_unknown.clone(),
+    });
+    let actors = Registry::new(bot, || ()).start().expect("registry");
+    let mut running = Polling::new(api, actors.clone()).start().expect("poller");
+    let (stream, _params) = startup(&listener).await;
+
+    respond(
+        stream,
+        json!([
+            {
+                "update_id": 10,
+                "message": {
+                    "message_id": 1, "date": 100,
+                    "chat": {"id": -55, "type": "supergroup"},
+                    "from": {"id": 1, "is_bot": false, "first_name": "A"},
+                    "is_topic_message": true,
+                    "message_thread_id": 33,
+                    "text": "topic"
+                }
+            },
+            {
+                "update_id": 11,
+                "business_message": {
+                    "message_id": 2, "date": 100,
+                    "chat": {"id": 77, "type": "private"},
+                    "from": {"id": 2, "is_bot": false, "first_name": "B"},
+                    "business_connection_id": "biz-9",
+                    "text": "biz"
+                }
+            },
+            {
+                "update_id": 12,
+                "callback_query": {
+                    "id": "cb-in",
+                    "from": {"id": 3, "is_bot": false, "first_name": "C"},
+                    "chat_instance": "ci",
+                    "inline_message_id": "im-77",
+                    "data": "go"
+                }
+            },
+            {
+                "update_id": 13,
+                "future_event": {"x": 7}
+            }
+        ]),
+    )
+    .await;
+
+    let mut flags = (false, false, false, false);
+    let mut next_poll = None;
+    while !(flags == (true, true, true, true) && next_poll.is_some()) {
+        let (stream, method, params) = request(&listener).await;
+        match method.as_str() {
+            "sendMessage" => {
+                if params["chat_id"] == -55 {
+                    assert_eq!(params["message_thread_id"], 33);
+                    flags.0 = true;
+                } else {
+                    assert_eq!(params["chat_id"], 77);
+                    assert_eq!(params["business_connection_id"], "biz-9");
+                    flags.1 = true;
+                }
+                respond(
+                    stream,
+                    json!({"message_id": 101, "date": 100, "chat": {"id": params["chat_id"], "type": "private"}, "text": "ack"}),
+                )
+                .await;
+            }
+            "answerCallbackQuery" => {
+                assert_eq!(params["callback_query_id"], "cb-in");
+                flags.2 = true;
+                respond(stream, json!(true)).await;
+            }
+            "editMessageText" => {
+                assert_eq!(params["inline_message_id"], "im-77");
+                assert!(params.get("chat_id").is_none());
+                flags.3 = true;
+                respond(stream, json!(true)).await;
+            }
+            "getUpdates" => {
+                assert_eq!(params["offset"], 14);
+                next_poll = Some(stream);
+            }
+            _ => panic!("unexpected method {method}: {params}"),
+        }
+    }
+
+    running.stop();
+    running.wait().await.expect("stopped");
+    assert_eq!(*seen_unknown.lock().expect("seen"), vec![7]);
+    assert!(next_poll.is_some());
 }

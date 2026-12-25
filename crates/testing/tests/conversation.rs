@@ -376,3 +376,191 @@ fn malformed_updates_explain_the_missing_key() {
         assert!(error.contains(file!()));
     }
 }
+
+#[test]
+fn expect_request_verifies_exact_method_and_fields() {
+    use relega_client::requests::SendMessageDraft;
+    use relega_types::model::{InlineKeyboardButton, InlineKeyboardMarkup};
+
+    struct DraftOrReply;
+
+    impl Plugin<(), Failure, MockClient> for DraftOrReply {
+        async fn handle(&self, ctx: Context<'_, (), MockClient>) -> Result<Change<()>, Failure> {
+            let Some(msg) = ctx.update.message.as_deref() else {
+                return Ok(Change::Pass);
+            };
+            match msg.text.as_deref() {
+                Some("/yes") => {
+                    ctx.deps.execute(SendMessage::new(12, "Yes")).await?;
+                }
+                Some("/wrong_chat") => {
+                    ctx.deps.execute(SendMessage::new(123, "Yes")).await?;
+                }
+                Some("/draft") => {
+                    let _ = ctx
+                        .deps
+                        .execute(SendMessageDraft::new(12, 1).text("Yes"))
+                        .await;
+                }
+                Some("/callback_only") => {
+                    let markup = InlineKeyboardMarkup::new(vec![vec![
+                        InlineKeyboardButton::new("Confirm").callback_data("Yes"),
+                    ]]);
+                    ctx.deps
+                        .execute(SendMessage::new(12, "Pick").keyboard(markup))
+                        .await?;
+                }
+                _ => return Ok(Change::Pass),
+            }
+            Ok(Change::Handled)
+        }
+    }
+
+    let build = |api: MockClient| Bot::new(api).plugin(DraftOrReply);
+
+    // Exact method and fields match.
+    conversation()
+        .send("/yes")
+        .expect_request(SendMessage::new(12, "Yes"))
+        .run(build, || ());
+
+    // Fails when recipient differs and reports exact differing field.
+    let (api, calls) = mock::message_client();
+    let err = complete(
+        conversation()
+            .send("/wrong_chat")
+            .expect_request(SendMessage::new(12, "Yes"))
+            .try_run_with(&build(api), || (), &calls),
+    )
+    .expect_err("wrong chat_id")
+    .to_string();
+    assert!(err.contains("chat_id: expected 12, got 123"), "{err}");
+
+    // Fails when method differs (sendMessageDraft instead of sendMessage).
+    let (api, calls) = mock::message_client();
+    let err = complete(
+        conversation()
+            .send("/draft")
+            .expect_request(SendMessage::new(12, "Yes"))
+            .try_run_with(&build(api), || (), &calls),
+    )
+    .expect_err("wrong method")
+    .to_string();
+    assert!(err.contains("expected request `sendMessage`"), "{err}");
+    assert!(err.contains("sendMessageDraft"), "{err}");
+
+    // Fails when "Yes" appears only inside callback_data.
+    let (api, calls) = mock::message_client();
+    let err = complete(
+        conversation()
+            .send("/callback_only")
+            .expect_request(SendMessage::new(12, "Yes"))
+            .try_run_with(&build(api), || (), &calls),
+    )
+    .expect_err("text mismatch")
+    .to_string();
+    assert!(
+        err.contains("text: expected \"Yes\", got \"Pick\""),
+        "{err}"
+    );
+
+    // Cannot match a call from an earlier turn.
+    let (api, calls) = mock::message_client();
+    let err = complete(
+        conversation()
+            .send("/yes")
+            .send("ignored")
+            .expect_request(SendMessage::new(12, "Yes"))
+            .try_run_with(&build(api), || (), &calls),
+    )
+    .expect_err("earlier turn call")
+    .to_string();
+    assert!(err.contains("turn 2"), "{err}");
+    assert!(err.contains("no API calls"), "{err}");
+}
+
+#[test]
+fn isolated_plugin_and_stub_client_cover_body_matching_delays_and_drops() {
+    use relega_client::Outcome as ClientOutcome;
+    use relega_client::requests::GetUpdates;
+    use relega_testing::{Gate, mock::StubAction, mock::stub, run_plugin};
+
+    // 1. Isolated plugin without dependencies or Bot wrapper.
+    struct EchoCount;
+    impl Plugin<u32, (), ()> for EchoCount {
+        fn handle(
+            &self,
+            ctx: Context<'_, u32, ()>,
+        ) -> impl Future<Output = Result<Change<u32>, ()>> {
+            let outcome = match ctx
+                .update
+                .message
+                .as_deref()
+                .and_then(|m| m.text.as_deref())
+            {
+                Some("/inc") => Change::Set(ctx.session + 1),
+                _ => Change::Pass,
+            };
+            ready(Ok(outcome))
+        }
+    }
+    let f = Factory::default();
+    assert_eq!(
+        run_plugin(&EchoCount, &4, &(), &f.command(1, "inc")),
+        Ok(Change::Set(5))
+    );
+    assert_eq!(
+        run_plugin(&EchoCount, &4, &(), &f.text(2, "noop")),
+        Ok(Change::Pass)
+    );
+
+    // 2. Stub client matching by method+body, delayed response via Gate, dropped connection,
+    // and reusable Calls journal.
+    let shared_calls = Calls::default();
+    let gate = Gate::new();
+    let (client, calls) = stub()
+        .with_calls(shared_calls.clone())
+        .on_request(SendMessage::new(7, "drop"), StubAction::DropConnection)
+        .on_match(
+            |call| call.method == "sendMessage" && call.body["text"] == "slow",
+            StubAction::respond(mock::ok_response(json!({
+                "message_id": 50, "date": 1,
+                "chat": {"id": 7, "type": "private"},
+                "text": "slow"
+            })))
+            .delayed(gate.clone()),
+        )
+        .on_method("getUpdates", StubAction::DropConnection)
+        .build();
+
+    // Dropped sendMessage -> Outcome::Unknown after recording the attempt.
+    let err = complete(client.execute(SendMessage::new(7, "drop"))).expect_err("dropped");
+    assert_eq!(err.outcome(), ClientOutcome::Unknown);
+
+    // Dropped getUpdates -> Outcome::Transient.
+    let err = complete(client.execute(GetUpdates::new())).expect_err("dropped poll");
+    assert_eq!(err.outcome(), ClientOutcome::Transient);
+
+    // Delayed response suspends until Gate releases.
+    let mut delayed = pin!(client.execute(SendMessage::new(7, "slow")));
+    let mut cx = TaskContext::from_waker(Waker::noop());
+    assert!(delayed.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(gate.entered_count(), 1);
+    gate.release();
+    let msg = match delayed.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(msg)) => msg,
+        other => panic!("expected delayed response after release, got {other:?}"),
+    };
+    assert_eq!(msg.message_id, 50);
+
+    // Reusable Calls journal captured all three attempts in order.
+    assert_eq!(shared_calls.len(), 3);
+    assert_eq!(calls.len(), 3);
+    assert!(factory::bot(1).is_bot);
+    assert_eq!(factory::user(9).id, 9);
+    assert_eq!(factory::chat(-10, "supergroup").id, -10);
+    assert_eq!(
+        factory::raw_update(77, json!({"future_event": {"x": 7}})).update_id,
+        77
+    );
+}

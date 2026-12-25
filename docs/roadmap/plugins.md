@@ -51,7 +51,7 @@ The final branch matches only its own prefix when a click reaches it. It sits ou
 
 ## P1. All update kinds and reply target
 
-**Partial · M1b · requires [C4](client.md#c4).** [`UpdateKind` and `Update::event()`](../../crates/types/src/generated/update_info.rs), [session key selection](../../crates/core/src/session.rs), and [tests across all event kinds](../../crates/tokio/tests/session_keys.rs) are in place. [Matchers](../../crates/core/src/router/message.rs) currently receive a message. Add a Telegram-specific view on top of raw `Update`. Keep the view and its matchers out of the contract for other event types. Separate **who initiated the event**, **which session owns it**, and **where replies may be sent**.
+**Implemented · M1b · requires [C4](client.md#c4).** [`UpdateKind` and `Update::event()`](../../crates/types/src/generated/update_info.rs), [session key selection](../../crates/core/src/session.rs), [normalized targets](../../crates/types/src/target.rs) (`ChatTarget`, `MessageBinding`, `EditTarget`, `CallbackTarget`, `ReplyTarget`), and the Telegram-only [`UpdateView`](../../crates/core/src/update.rs) (separating `Initiator`, `SessionKey`, and `ReplyTarget`, with UTF-16 `parse_command` and separate `caption` matching) are wired into [`relega-client`](../../crates/client/src/lib.rs) and the facade. Verified across all 29 update variants in [P1 integration tests](../../tests/p1_updates.rs), [session key tests](../../crates/tokio/tests/session_keys.rs), and [local HTTP polling](../../crates/tokio/tests/poll_http.rs). Repeat ingress normalization on [R4](runtime.md#r4) webhooks at M3.
 
 **AC**
 

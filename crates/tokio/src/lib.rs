@@ -34,6 +34,8 @@ pub use polling::{PollError, Polling, Progress, Retry, Running, Source, Status};
 pub use registry::{
     Actors, ConfigError, Initialize, Registry, RejectReason, Rejected, Ticket, TurnError,
 };
+#[doc(hidden)]
+pub use registry::{Fresh, Loader};
 #[cfg(feature = "telegram")]
 pub use relega_core::session::{
     Sender as SessionSender, SessionKey, by_chat, by_chat_and_sender, by_user,

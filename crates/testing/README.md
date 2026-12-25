@@ -40,7 +40,7 @@ Sources: [Telega testing docs](https://github.com/bondiano/telega-gleam/blob/f29
 | `send_message`, `send_callback` | `send_message(msg)`, `send_callback("yes")`. Also `send_inline_query(query)` and `send_update(update)` |
 | `expect_reply`, `expect_reply_containing` | Exact match or substring. `expect_reply_in(chat, text)` also checks the target chat |
 | `expect_keyboard`, `expect_reply_with_keyboard` | `expect_keyboard(["Yes", "No"])` checks button labels. `expect_reply_with_keyboard("Continue", ["Yes"])` checks text and buttons in a single reply |
-| `expect_api_call` | `expect_api_call("copyMessage", "@log")` matches a substring in the method name, then in compact JSON |
+| `expect_api_call` | `expect_api_call("copyMessage", "@log")` matches a substring in the method name, then in compact JSON. For strict method and field checks, use `expect_request(SendMessage::new(12, "Yes"))` |
 | `run_with_dependencies`, `run_with_mock` and their combinations | `run_with(&bot, init, &calls)`; services already live inside `bot` |
 | `mock.get_calls`, `render.calls_transcript` | `report.calls` and `report.transcript()`. Reading preserves history |
 
@@ -86,7 +86,26 @@ let error = result.expect_err("Telegram rejected the send");
 assert!(error.to_string().contains("Telegram error 429"));
 ```
 
-The [mock](src/mock.rs) swaps out `Transport`; the regular `Client` still serializes requests and decodes responses. `message_client()` handles `sendMessage` and `copyMessage`, using synthetic chat ID `-1` for channel usernames. Unknown methods return a Telegram 404 error. `routed_client` picks the first exact match on method name. `stateful_client(|call, index| ...)` receives each request and its zero-based index. For a custom `Execute` implementation, record calls via `Calls::record`.
+The [mock](src/mock.rs) swaps out `Transport`; the regular `Client` still serializes requests and decodes responses. `message_client()` handles `sendMessage` and `copyMessage`, using synthetic chat ID `-1` for channel usernames. Unknown methods return a Telegram 404 error. `routed_client` picks the first exact match on method name. `stateful_client(|call, index| ...)` receives each request and its zero-based index. Use `mock::stub()` (`StubBuilder` + `StubAction`) for method+body matching (`on_match` / `on_request`), `Gate`-delayed responses, dropped connections (`Outcome::Unknown` / `Transient`), and reusing an existing `Calls` journal. For a custom `Execute` implementation, record calls via `Calls::record`.
+
+## Concurrent key-owner rig (`tokio` feature)
+
+Enable `features = ["tokio"]` on `relega-testing` to test real per-key Tokio actors, barriers, shared vs per-member key selectors, idle eviction, and scripted polling next to `conversation()`:
+
+```rust,ignore
+use relega_testing::{Gate, factory::Factory, rig};
+
+let gate = Gate::new();
+let harness = rig(|api| app(api, gate.clone()), Session::default).start()?;
+let a1 = harness.submit(user_a.text(1, "/slow"))?;
+gate.wait_until_entered().await;
+let b1 = harness.submit(user_b.text(2, "/help"))?;
+b1.await?.expect_reply("Commands");
+gate.release();
+a1.await?.expect_outcome(Outcome::Handled);
+```
+
+See [rig tests](tests/rig.rs) for polling with `start_polling`, key-selector parity against `conversation()`, and delayed old-owner teardown.
 
 `run` and `run_with` assume immediately ready futures. For async services, use `try_run_with(&bot, init, &calls).await` inside your runtime. Assertion failures include the step number, update ID, assertion file and line, and the step's call log; regular messages also show the chat and user. Each test must use its own call log. Calls made from background tasks that outlive a handler return cannot be reliably attributed to a step.
 
@@ -94,7 +113,7 @@ The [mock](src/mock.rs) swaps out `Transport`; the regular `Client` still serial
 
 - The [button conversation](tests/conversation.rs) uses `SendMessage::keyboard` and handles callbacks in a plain `Plugin`. The Telegram `Router` currently matches `Update.message` only. For a custom event, drive [the actor directly](../core/tests/agents.rs) or use a [loopback client](../../examples/webchat/src/tests.rs).
 - The mock logs attempts before choosing a response. An observed request may have failed. Assert the error or outcome and the session separately. Recovery and delivery require checks at the [store and receiver](../../docs/roadmap/testing.md#t2).
-- For an isolated handler, build a `Context` with [`Factory`](src/factory.rs), pass it to `Plugin::handle`, and inspect `Change` and the call log. For pure transitions, call `Profile::step` directly.
-- Conversations drive actors sequentially in memory. Mailboxes and actor lifecycles are verified in [Tokio tests](../tokio/tests/actors.rs).
+- For an isolated plugin, call `run_plugin(&plugin, &session, &deps, &update)` (or async `call_plugin`) with [`Factory`](src/factory.rs) and inspect `Change` and the call log. For pure transitions, call `Profile::step` directly.
+- Conversations drive actors sequentially in memory. Enable `features = ["tokio"]` for concurrent [`rig`](src/rig.rs) tests (mailboxes, barriers, and idle eviction).
 
 Run from the repository root with `cargo relega test testing`.

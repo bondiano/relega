@@ -74,6 +74,10 @@ jobs:
           tool: just@1.59.0,cargo-nextest@0.9.152
       - name: Test independent actor and Telegram feature selections
         run: cargo relega test agents
+      - name: Run concurrent key-owner rig tests
+        run: cargo test --locked -p relega-testing --features tokio
+      - name: Run standalone Bot API 10.5 echo consumer outside the workspace
+        run: cargo relega test consumer
       - name: Run workspace tests
         run: just nextest --profile ci
       - name: Build documentation
@@ -83,3 +87,18 @@ jobs:
         with:
           name: junit-${{ github.job }}
           path: target/nextest/ci/junit.xml
+
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install MSRV toolchain (1.100.0)
+        run: rustup toolchain install 1.100.0 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - name: Fetch locked dependencies
+        run: RUSTUP_TOOLCHAIN=1.100.0 cargo fetch --locked
+      - name: Verify standalone consumer on MSRV
+        run: RUSTUP_TOOLCHAIN=1.100.0 cargo relega test consumer

@@ -41,12 +41,13 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --no-default-features -p
 | `cargo relega api-watch` | Contact upstream sources to check for drift. Run separately from the offline schema checks |
 | `cargo relega style` | Check immediately invoked closures, totality in `crates/types/src/` and CI workflow invariants |
 | `cargo relega lint` | Run `graph`, `api-check`, `codegen --check`, `style`, `rustfmt --check`, independent minimal builds of the facade, core, registry and web chat, isolated facade builds with `tokio` and `ureq`, `clippy --all-targets --all-features -- -D warnings`, `cargo machete`, and `cargo deny check` |
-| `cargo relega test [types\|client\|http\|agents\|runtime\|cluster\|core\|testing\|xtask]` | Run tests for the selected layer or the entire workspace (`--locked`) |
+| `cargo relega test [types\|client\|http\|agents\|runtime\|cluster\|core\|testing\|consumer\|xtask]` | Run tests for the selected layer or the entire workspace (`--locked`) |
 | `cargo relega test agents` | Check [application events](roadmap/agents.md#a1), keyed queues, [local and replicated rooms](../examples/room/README.md), WebSocket reconnects and Telegram compatibility |
 | `cargo relega test http` | Test shared HTTP rules, reqwest, and ureq over loopback with no Telegram token |
 | `cargo relega test runtime` | Test the [registry and polling](../crates/tokio/README.md), session keys, overload handling, and shutdown, including echo against a local server |
 | `cargo relega test cluster` | Simulate the network and replica crashes in [`relega-cluster`](../crates/cluster/README.md), then run [chat migration with the DSL](../tests/distributed_chats/main.rs) without default facade features |
-| `cargo relega test testing` | Test the [testing DSL](../crates/testing/README.md), plus admin and registration scenarios |
+| `cargo relega test testing` | Test the [testing DSL](../crates/testing/README.md) (default and `tokio` rig), P1 updates, compile-fail diagnostics, dispatch smoke, and admin/registration scenarios |
+| `cargo relega test consumer` | Copy [tests/standalone/echo](../tests/standalone/echo/) outside the repository and run offline conversation + live local-HTTP polling with `SIGINT` shutdown |
 | `cargo relega doc` | Build `cargo doc --workspace --no-deps --locked` with `RUSTDOCFLAGS="-D warnings"` |
 | `cargo relega check` | Run `lint`, locked workspace tests with normal feature selection and strict Rustdoc |
 
@@ -66,7 +67,7 @@ New crates and binaries in the workspace require an explicit rule in [`xtask/src
 - `relega-types`: internal dependencies `∅`; only `serde` and `serde_json` are allowed at runtime.
 - `relega-core` builds with no runtime dependencies when default features are disabled. The `telegram` feature adds `relega-types`. The graph enforces `ALLOWED_CORE_RUNTIME_DEPS` and forbids HTTP clients, web frameworks and DB drivers in every dependency section.
 - `relega-client`: allowed `relega-types` and crates in `ALLOWED_CLIENT_RUNTIME_DEPS`. Dependencies between client and core are forbidden in both directions.
-- `relega-testing`: depends on core, client, types, and `serde_json`. The facade may depend on it only in `dev-dependencies`.
+- `relega-testing`: depends on core, client, types, and `serde_json`, with an optional `tokio` feature enabling `relega-tokio` and `tokio` for the concurrent key-owner rig (`cargo relega graph` verifies default builds remain Tokio-free). The facade may depend on it only in `dev-dependencies`.
 - `relega-cluster`: builds with zero dependencies, including tests and the simulator. `graph` verifies its dependency tree separately. The facade depends on it only in `dev-dependencies`.
 - Procedural macro crate `relega-macros` uses standard `proc_macro` only and has no crate dependencies.
 - [Shared HTTP logic](../crates/http/README.md) depends on `relega-client`, `url`, `serde_json`, and `thiserror`. Both the [reqwest](../crates/reqwest/README.md) and [ureq](../crates/ureq/README.md) adapters depend on it. On Linux, building either requires system OpenSSL development headers.

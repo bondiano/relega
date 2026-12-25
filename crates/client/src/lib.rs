@@ -60,12 +60,18 @@ pub use files::{
 #[cfg(feature = "std")]
 pub use files::{ByteStream, OnceStream};
 pub use independent::{LocalTransport, SyncTransport};
-pub use relega_types::{ChatId, model, update_info};
+pub use relega_types::{ChatId, model, target, update_info};
 
 #[cfg(feature = "std")]
 use middleware::{DefaultParseMode, GetMeCache, Next, ParseMode, Payload, RawRequest, Transformer};
 use relega_types::model::{InlineKeyboardMarkup, Message, ResponseParameters};
-use requests::{GetUpdates, SendMessage};
+use relega_types::target::{
+    CallbackTarget, ChatTarget, EditTarget, MissingChatTarget, ReplyTarget,
+};
+use requests::{
+    AnswerCallbackQuery, EditMessageCaption, EditMessageReplyMarkup, EditMessageText, GetUpdates,
+    SendChatAction, SendMediaGroup, SendMessage, SendPhoto,
+};
 #[cfg(feature = "std")]
 use retry::{Jitter, Pipeline, RetryPolicy, Sleeper, run_with_retry, unbox_error};
 use serde::de::{DeserializeOwned, Error as _};
@@ -566,19 +572,168 @@ impl SendMessage {
         self.reply_markup(markup)
     }
 
+    /// Address a normalized [`ChatTarget`], propagating forum topics, direct-messages
+    /// topics, and business connections.
+    pub fn to_target(target: &ChatTarget, text: impl Into<String>) -> Self {
+        Self {
+            message_thread_id: target.message_thread_id,
+            direct_messages_topic_id: target.direct_messages_topic_id,
+            business_connection_id: target.business_connection_id.clone(),
+            ..Self::new(target.chat_id.clone(), text)
+        }
+    }
+
+    /// Address a [`ReplyTarget`] only if it permits sending to a chat.
+    ///
+    /// Returns [`MissingChatTarget`] before any transport call for chatless events
+    /// such as inline-only callbacks or inline queries.
+    pub fn try_reply(
+        target: &ReplyTarget,
+        text: impl Into<String>,
+    ) -> Result<Self, MissingChatTarget> {
+        Ok(Self::to_target(target.require_chat()?, text))
+    }
+
     /// Send to the same destination as an incoming message, without quoting it.
     /// Ordinary reply threads outside a forum are not valid forum destinations.
     pub fn in_context(message: &Message, text: impl Into<String>) -> Self {
+        Self::to_target(&ChatTarget::from_message(message), text)
+    }
+}
+
+impl SendPhoto {
+    /// Address a normalized [`ChatTarget`], propagating topic and business fields.
+    pub fn to_target(target: &ChatTarget, photo: impl Into<FileSource>) -> Self {
         Self {
-            message_thread_id: message
-                .message_thread_id
-                .filter(|_| message.is_topic_message == Some(true)),
-            direct_messages_topic_id: message
-                .direct_messages_topic
-                .as_ref()
-                .map(|topic| topic.topic_id),
-            business_connection_id: message.business_connection_id.clone(),
-            ..Self::new(message.chat.id, text)
+            message_thread_id: target.message_thread_id,
+            direct_messages_topic_id: target.direct_messages_topic_id,
+            business_connection_id: target.business_connection_id.clone(),
+            ..Self::new(target.chat_id.clone(), photo)
         }
+    }
+
+    /// Address a [`ReplyTarget`] only if it permits sending to a chat.
+    pub fn try_reply(
+        target: &ReplyTarget,
+        photo: impl Into<FileSource>,
+    ) -> Result<Self, MissingChatTarget> {
+        Ok(Self::to_target(target.require_chat()?, photo))
+    }
+}
+
+impl SendMediaGroup {
+    /// Address a normalized [`ChatTarget`], propagating topic and business fields.
+    pub fn to_target(target: &ChatTarget, media: impl Into<AlbumInput>) -> Self {
+        Self {
+            message_thread_id: target.message_thread_id,
+            direct_messages_topic_id: target.direct_messages_topic_id,
+            business_connection_id: target.business_connection_id.clone(),
+            ..Self::new(target.chat_id.clone(), media)
+        }
+    }
+
+    /// Address a [`ReplyTarget`] only if it permits sending to a chat.
+    pub fn try_reply(
+        target: &ReplyTarget,
+        media: impl Into<AlbumInput>,
+    ) -> Result<Self, MissingChatTarget> {
+        Ok(Self::to_target(target.require_chat()?, media))
+    }
+}
+
+impl SendChatAction {
+    /// Address a normalized [`ChatTarget`], propagating forum topic and business fields.
+    pub fn to_target(target: &ChatTarget, action: impl Into<String>) -> Self {
+        Self {
+            message_thread_id: target.message_thread_id,
+            business_connection_id: target.business_connection_id.clone(),
+            ..Self::new(target.chat_id.clone(), action)
+        }
+    }
+
+    /// Address a [`ReplyTarget`] only if it permits sending to a chat.
+    pub fn try_reply(
+        target: &ReplyTarget,
+        action: impl Into<String>,
+    ) -> Result<Self, MissingChatTarget> {
+        Ok(Self::to_target(target.require_chat()?, action))
+    }
+}
+
+impl EditMessageText {
+    /// Edit a chat message or an inline message from a normalized [`EditTarget`].
+    pub fn for_target(target: &EditTarget, text: impl Into<String>) -> Self {
+        match target {
+            EditTarget::ChatMessage(binding) => Self {
+                chat_id: Some(binding.chat.chat_id.clone()),
+                message_id: Some(binding.message_id),
+                business_connection_id: binding.chat.business_connection_id.clone(),
+                text: Some(text.into()),
+                ..Self::new()
+            },
+            EditTarget::Inline {
+                inline_message_id,
+                business_connection_id,
+            } => Self {
+                inline_message_id: Some(inline_message_id.clone()),
+                business_connection_id: business_connection_id.clone(),
+                text: Some(text.into()),
+                ..Self::new()
+            },
+            _ => Self::new().text(text),
+        }
+    }
+}
+
+impl EditMessageCaption {
+    /// Edit the caption of a chat message or an inline message from a normalized [`EditTarget`].
+    pub fn for_target(target: &EditTarget) -> Self {
+        match target {
+            EditTarget::ChatMessage(binding) => Self {
+                chat_id: Some(binding.chat.chat_id.clone()),
+                message_id: Some(binding.message_id),
+                business_connection_id: binding.chat.business_connection_id.clone(),
+                ..Self::new()
+            },
+            EditTarget::Inline {
+                inline_message_id,
+                business_connection_id,
+            } => Self {
+                inline_message_id: Some(inline_message_id.clone()),
+                business_connection_id: business_connection_id.clone(),
+                ..Self::new()
+            },
+            _ => Self::new(),
+        }
+    }
+}
+
+impl EditMessageReplyMarkup {
+    /// Edit the inline keyboard of a chat message or inline message from an [`EditTarget`].
+    pub fn for_target(target: &EditTarget) -> Self {
+        match target {
+            EditTarget::ChatMessage(binding) => Self {
+                chat_id: Some(binding.chat.chat_id.clone()),
+                message_id: Some(binding.message_id),
+                business_connection_id: binding.chat.business_connection_id.clone(),
+                ..Self::new()
+            },
+            EditTarget::Inline {
+                inline_message_id,
+                business_connection_id,
+            } => Self {
+                inline_message_id: Some(inline_message_id.clone()),
+                business_connection_id: business_connection_id.clone(),
+                ..Self::new()
+            },
+            _ => Self::new(),
+        }
+    }
+}
+
+impl AnswerCallbackQuery {
+    /// Answer the callback query referenced by a [`CallbackTarget`].
+    pub fn for_target(target: &CallbackTarget) -> Self {
+        Self::new(target.callback_query_id.clone())
     }
 }

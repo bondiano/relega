@@ -10,7 +10,7 @@ Run `cargo relega test agents` for the [portable core and WebSocket example](age
 
 ## T1. Conversation, isolated handler, and type inference
 
-**Partial · M1b · requires [B0](../roadmap.md#b0); [R2](runtime.md#r2) for network checks.** Keep the concise `send → expect → run` chain. Add isolated handler testing with user dependencies, a mock context, and a single inbound factory. The same module must pass all tiers below.
+**Implemented · M1b · requires [B0](../roadmap.md#b0); [R2](runtime.md#r2) for network checks.** [`relega-testing`](../../crates/testing/README.md) provides `conversation()` with exact typed [`expect_request`](../../crates/testing/src/check.rs), isolated [`run_plugin` / `call_plugin`](../../crates/testing/src/lib.rs), deterministic [`Factory`](../../crates/testing/src/factory.rs) helpers (including Bot API 10.5 `BotFullInfo`), and [`mock::stub()`](../../crates/testing/src/mock.rs) with method+body matching, `Gate`-delayed responses, and dropped connections. Verified by [conversation tests](../../crates/testing/tests/conversation.rs), [compile-fail span/hint checks](../../tests/compile_fail.rs), [routed dispatch benchmarks](../../tests/dispatch_cost.rs), and the [standalone Echo 00 consumer](../../tests/standalone/echo/) (`cargo relega test consumer` in [CI](../../.github/workflows/ci.yml)).
 
 | Tier | Example | What it must catch |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ With [P6](plugins.md#p6), add a step like `click("Yes")` to `conversation()`. Pu
 
 ## T2. Runtime and adapter harness
 
-**Partial · M3 · starts alongside [R1](runtime.md#r1) and [S1](storage.md#s1).** The [actor](../../crates/tokio/tests/actors.rs) and [polling](../../crates/tokio/tests/admission.rs) tests already use barriers and Tokio controlled time. Expose these capabilities to bot authors next to `conversation()`: session settings, update source, clocks, crash points, and fault injection on a chosen call. `Message.date` timestamps and timer clocks must be controllable independently.
+**Partial · M3 (M1b key-owner rig implemented) · starts alongside [R1](runtime.md#r1) and [S1](storage.md#s1).** [`relega-testing`](../../crates/testing/src/rig.rs) (behind the optional `tokio` feature) exposes [`rig`](../../crates/testing/src/rig.rs), [`Gate`](../../crates/testing/src/gate.rs), and scripted [`PollHarness`](../../crates/testing/src/rig.rs) next to `conversation()`, verified in [rig tests](../../crates/testing/tests/rig.rs) (barriers, shared vs per-member key selectors, delayed old-owner teardown, and zero-task idle eviction). Remaining M3 harness capabilities—storage crash points, independent clock injection for albums/waits, webhook streaming faults, and the load profile—land alongside M2/M3. `Message.date` timestamps and timer clocks stay controllable independently.
 
 | When the harness is needed | First required check |
 | --- | --- |

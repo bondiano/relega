@@ -3,6 +3,7 @@ mod api_check;
 mod api_diff;
 mod api_watch;
 mod codegen;
+mod consumer;
 mod graph;
 mod style;
 
@@ -78,6 +79,8 @@ enum TestSuite {
     Cluster,
     /// Test the offline conversation DSL and examples using it.
     Testing,
+    /// Build and run the standalone external Echo consumer outside the workspace.
+    Consumer,
     /// Test the framework core (`relega-core`)
     Core,
     /// Test the automation harness, graph rules, style checks, and codegen (`xtask`)
@@ -192,9 +195,31 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
         Some(TestSuite::Testing) => {
             cargo(&["test", "--locked", "-p", "relega-testing"])?;
             cargo(&[
-                "test", "--locked", "-p", "relega", "--test", "dsl", "--test", "scenes",
+                "test",
+                "--locked",
+                "-p",
+                "relega-testing",
+                "--features",
+                "tokio",
+            ])?;
+            cargo(&[
+                "test",
+                "--locked",
+                "-p",
+                "relega",
+                "--test",
+                "dsl",
+                "--test",
+                "scenes",
+                "--test",
+                "p1_updates",
+                "--test",
+                "compile_fail",
+                "--test",
+                "dispatch_cost",
             ])
         }
+        Some(TestSuite::Consumer) => consumer::run(root()),
         Some(TestSuite::Core) => cargo(&[
             "test",
             "--locked",
@@ -355,58 +380,33 @@ mod tests {
             parse(&["test"]).expect("test").command,
             Some(CliCommand::Test { suite: None })
         );
-        assert_eq!(
-            parse(&["test", "types"]).expect("test types").command,
-            Some(CliCommand::Test {
-                suite: Some(TestSuite::Types),
-            })
-        );
-        assert_eq!(
-            parse(&["test", "client"]).expect("test client").command,
-            Some(CliCommand::Test {
-                suite: Some(TestSuite::Client),
-            })
-        );
-        assert_eq!(
-            parse(&["test", "http"]).expect("test http").command,
-            Some(CliCommand::Test {
-                suite: Some(TestSuite::Http),
-            })
-        );
-        assert_eq!(
-            parse(&["test", "runtime"]).expect("test runtime").command,
-            Some(CliCommand::Test {
-                suite: Some(TestSuite::Runtime),
-            })
-        );
-        assert_eq!(
-            parse(&["test", "cluster"]).expect("test cluster").command,
-            Some(CliCommand::Test {
-                suite: Some(TestSuite::Cluster),
-            })
-        );
-        assert_eq!(
-            parse(&["test", "testing"]).expect("test testing").command,
-            Some(CliCommand::Test {
-                suite: Some(TestSuite::Testing),
-            })
-        );
-        assert_eq!(
-            parse(&["test", "core"]).expect("test core").command,
-            Some(CliCommand::Test {
-                suite: Some(TestSuite::Core),
-            })
-        );
-        assert_eq!(
-            parse(&["test", "xtask"]).expect("test xtask").command,
-            Some(CliCommand::Test {
-                suite: Some(TestSuite::Xtask),
-            })
-        );
         assert_eq!(parse(&["doc"]).expect("doc").command, Some(CliCommand::Doc));
         assert_eq!(
             parse(&["check"]).expect("check").command,
             Some(CliCommand::Check)
         );
+    }
+
+    #[test]
+    fn parses_test_suite_subcommands() {
+        for (name, expected) in [
+            ("types", TestSuite::Types),
+            ("client", TestSuite::Client),
+            ("http", TestSuite::Http),
+            ("agents", TestSuite::Agents),
+            ("runtime", TestSuite::Runtime),
+            ("cluster", TestSuite::Cluster),
+            ("testing", TestSuite::Testing),
+            ("consumer", TestSuite::Consumer),
+            ("core", TestSuite::Core),
+            ("xtask", TestSuite::Xtask),
+        ] {
+            assert_eq!(
+                parse(&["test", name]).expect(name).command,
+                Some(CliCommand::Test {
+                    suite: Some(expected),
+                })
+            );
+        }
     }
 }

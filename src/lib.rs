@@ -37,6 +37,7 @@ mod text_scene;
 pub use relega_client as client;
 pub use relega_core::scene::Scene;
 pub use relega_core::session;
+pub use relega_core::update;
 pub use relega_core::{Error, bot, domain, impl_scene, parse_allowed_updates, router, scene};
 pub use relega_macros::Scene;
 #[cfg(feature = "reqwest")]
@@ -44,7 +45,7 @@ pub use relega_reqwest::{ReqwestTransport, Telegram, TransportError as ReqwestEr
 #[cfg(feature = "tokio")]
 pub use relega_tokio as runtime;
 pub use relega_types::method_info::BOT_API_VERSION;
-pub use relega_types::{ChatId, TaggedVariant, method_info, model, update_info};
+pub use relega_types::{ChatId, TaggedVariant, method_info, model, target, update_info};
 #[cfg(feature = "ureq")]
 pub use relega_ureq::{
     Telegram as SyncTelegram, TransportError as UreqError, UreqTransport, telegram as telegram_sync,

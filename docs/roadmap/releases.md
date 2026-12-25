@@ -15,7 +15,7 @@ M1b through M5 track the [11 Telegram examples](parity.md#examples). [Web chat](
 
 ## M1b. One echo in tests and a standalone app
 
-**Start from a working example.** The [program assembly](../../crates/tokio/examples/echo/app.rs) is already shared between the [offline test and local HTTP test](../../crates/tokio/tests/poll_http.rs). A [manual out-of-workspace run](runtime.md#r2) also passed on 10.4. Repeat it on the pinned 10.5 schema in CI and keep the original consumer signatures for the actor refactor.
+**Implemented on Bot API 10.5.** Verified across the [standalone Echo 00 project](../../tests/standalone/echo/) (`cargo relega test consumer` in [CI](../../.github/workflows/ci.yml) on pinned Rust and MSRV `1.100.0`), [P1 update normalization](../../tests/p1_updates.rs), [compile-fail diagnostics](../../tests/compile_fail.rs), [concurrent key-owner rig](../../crates/testing/tests/rig.rs), and [loopback polling](../../crates/tokio/tests/poll_http.rs), preserving all original consumer signatures.
 
 | Order | What to do | How to catch a regression |
 | --- | --- | --- |

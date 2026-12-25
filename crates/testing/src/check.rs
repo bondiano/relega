@@ -1,11 +1,12 @@
 //! Ordered checks within a single incoming update.
 
+use std::collections::BTreeSet;
 use std::panic::Location;
 use std::slice::Iter;
 
 use relega_core::bot::Outcome;
 use relega_types::ChatId;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::mock::Call;
 
@@ -19,13 +20,14 @@ pub(crate) enum Expected<S> {
     Contains(String),
     Keyboard(Option<String>, Vec<String>),
     ApiCall(String, String),
+    Request { method: &'static str, body: Value },
     Count(usize),
     NoReply,
     Outcome(Outcome),
     State(fn(&S) -> bool),
 }
 
-fn is_reply(call: &Call) -> bool {
+pub(crate) fn is_reply(call: &Call) -> bool {
     matches!(call.method, "sendMessage" | "editMessageText")
 }
 
@@ -68,6 +70,64 @@ fn check_keyboard(call: &Call, buttons: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn check_request(
+    cursor: &mut Iter<'_, Call>,
+    method: &'static str,
+    expected_body: &Value,
+) -> Result<(), String> {
+    let Some(call) = cursor.find(|call| call.method == method) else {
+        let mut pretty = expected_body.clone();
+        pretty.sort_all_objects();
+        return Err(format!(
+            "expected request `{method}` with body {pretty}, found no matching call"
+        ));
+    };
+    if call.body == *expected_body {
+        return Ok(());
+    }
+    Err(describe_body_mismatch(method, expected_body, &call.body))
+}
+
+fn describe_body_mismatch(method: &'static str, expected: &Value, actual: &Value) -> String {
+    if let (Some(exp_map), Some(act_map)) = (expected.as_object(), actual.as_object()) {
+        let keys: BTreeSet<&str> = exp_map
+            .keys()
+            .chain(act_map.keys())
+            .map(String::as_str)
+            .collect();
+        let mut diffs = Vec::new();
+        for key in keys {
+            match (exp_map.get(key), act_map.get(key)) {
+                (Some(e), Some(a)) if e != a => {
+                    diffs.push(format!("{key}: expected {e}, got {a}"));
+                }
+                (Some(e), None) => diffs.push(format!("{key}: expected {e}, missing")),
+                (None, Some(a)) => diffs.push(format!("{key}: unexpected field {a}")),
+                _ => {}
+            }
+        }
+        return format!("request `{method}` body mismatch ({})", diffs.join("; "));
+    }
+    format!("request `{method}` body mismatch: expected {expected}, got {actual}")
+}
+
+pub(crate) fn check_reply(
+    cursor: &mut Iter<'_, Call>,
+    chat: Option<&ChatId>,
+    text: &str,
+) -> Result<(), String> {
+    let call = reply(cursor, &format!("reply {text:?}"))?;
+    if let Some(chat) = chat
+        && call.body["chat_id"] != json!(chat)
+    {
+        return Err(format!(
+            "expected reply in chat {chat}, got {}",
+            call.body["chat_id"]
+        ));
+    }
+    check_text(call, text, true)
+}
+
 impl<S> Expected<S> {
     pub(crate) fn verify(
         &self,
@@ -77,18 +137,7 @@ impl<S> Expected<S> {
         state: &S,
     ) -> Result<(), String> {
         match self {
-            Self::Reply(chat, text) => {
-                let call = reply(cursor, &format!("reply {text:?}"))?;
-                if let Some(chat) = chat
-                    && call.body["chat_id"] != json!(chat)
-                {
-                    return Err(format!(
-                        "expected reply in chat {chat}, got {}",
-                        call.body["chat_id"]
-                    ));
-                }
-                check_text(call, text, true)
-            }
+            Self::Reply(chat, text) => check_reply(cursor, chat.as_ref(), text),
             Self::Contains(text) => {
                 let call = reply(cursor, &format!("reply containing {text:?}"))?;
                 check_text(call, text, false)
@@ -109,6 +158,7 @@ impl<S> Expected<S> {
                 }
                 Ok(())
             }
+            Self::Request { method, body } => check_request(cursor, method, body),
             Self::Count(count) if calls.len() != *count => {
                 Err(format!("expected {count} API calls, got {}", calls.len()))
             }

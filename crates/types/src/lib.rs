@@ -11,6 +11,7 @@ extern crate alloc;
 mod codec;
 mod generated;
 mod primitives;
+pub mod target;
 
 pub use generated::method_info;
 pub use generated::types as model;

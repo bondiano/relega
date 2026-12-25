@@ -31,7 +31,7 @@ Here `app`, `Session`, and `shutdown_requested` belong to the application. The [
 
 ## R1. One owner per active key
 
-**Partial · M1b · requires [A1](agents.md#a1) and [P1](plugins.md#p1) for Telegram keys.** `Actor<S, M>` applies `Change<S>` sequentially. `ChatActor<S>` keeps the Telegram specialization. [relega-tokio](../../crates/tokio/src/registry.rs) provides the registry, bounded queues, and [two-actor tests](../../crates/tokio/tests/actors.rs). The driver accepts a built program and runs on the application's runtime. The [default client](../../crates/reqwest/README.md) and actors can share one runtime. [Ownership boundaries](../architecture.md#http-and-runtime).
+**Implemented · M1b · requires [A1](agents.md#a1) and [P1](plugins.md#p1) for Telegram keys.** `Actor<S, M>` applies `Change<S>` sequentially. `ChatActor<S>` keeps the Telegram specialization. [relega-tokio](../../crates/tokio/src/registry.rs) provides the registry, bounded queues, idle task reaping (`Actors::worker_tasks()`), and [two-actor tests](../../crates/tokio/tests/actors.rs). The driver accepts a built program and runs on the application's runtime, and the bot-author [key-owner rig](../../crates/testing/tests/rig.rs) verifies barriers, shared vs per-member keys, delayed old-owner teardown, and zero remaining slots or tasks after eviction. The [default client](../../crates/reqwest/README.md) and actors can share one runtime. [Ownership boundaries](../architecture.md#http-and-runtime).
 
 | Mode | Test |
 | --- | --- |
@@ -78,9 +78,9 @@ In [Telega](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed79
 
 ## R2. Startup and long polling
 
-**Partial · M1b · requires [C1](client.md#c1), [C2](client.md#c2), [R1](#r1).** [Polling](../../crates/tokio/src/polling.rs) uses the same registry as manual `Update` submission. The [local HTTP test](../../crates/tokio/tests/poll_http.rs) verifies startup, batches with ID gaps, echo replies, and shutdown during reads. [Overload](../../crates/tokio/tests/admission.rs) and [polling errors](../../crates/tokio/tests/resilience.rs) are tested separately. Repeat the [external project check](testing.md#t1) on [Bot API 10.5](client.md#c7). Webhooks connect separately in [R4](#r4).
+**Implemented · M1b · requires [C1](client.md#c1), [C2](client.md#c2), [R1](#r1).** [Polling](../../crates/tokio/src/polling.rs) uses the same registry as manual `Update` submission. The [local HTTP test](../../crates/tokio/tests/poll_http.rs) verifies startup, batches with ID gaps, P1 update kinds, echo replies, and shutdown during reads. [Overload](../../crates/tokio/tests/admission.rs) and [polling errors](../../crates/tokio/tests/resilience.rs) are tested separately. Webhooks connect separately in [R4](#r4).
 
-The external project passed manual verification on contract 10.4. `relega` (with `tokio`) and Tokio were paired with `relega-testing` in dev-dependencies only, with a `Change::Pass` plugin placed ahead of [echo](../../crates/tokio/examples/echo/app.rs). One `app` function passed both `conversation()` and a live run against a local Bot API URL via `ReqwestTransport::builder`. The bot replied in the group to event 41, requested `offset = 42`, and exited with code 0 on SIGINT while waiting for a response. This standalone-process check is not yet in CI.
+The [standalone Echo 00 consumer](../../tests/standalone/echo/) runs outside the workspace on [Bot API 10.5](client.md#c7) in [CI](../../.github/workflows/ci.yml) (`cargo relega test consumer` on pinned Rust and MSRV `1.100.0`). `relega` (with `tokio`) and Tokio are the only two direct normal dependencies, with `relega-testing` in `dev-dependencies` only and a `Change::Pass` plugin ahead of `/start`, `/help`, and echo. One `app(api)` passes both `conversation()` with `expect_request` and a real spawned binary against a local Bot API server via `ReqwestTransport::builder`, replying in order, advancing to `offset = 45`, and exiting with code 0 on `SIGINT` while waiting on a long poll.
 
 **AC**
 

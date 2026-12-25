@@ -70,9 +70,16 @@ fn in_chat(chat: i64, sender: Option<Sender>, connection: Option<&str>) -> Sessi
 /// Select a session for every known event and isolate future event kinds.
 /// Empty or ambiguous updates return `None`. See [`Update::event`] for the reason.
 pub fn by_chat_and_sender(update: &Update) -> Option<SessionKey> {
+    update
+        .event()
+        .ok()
+        .map(|event| key_for_event(update.update_id, event))
+}
+
+pub(crate) fn key_for_event(update_id: i64, event: UpdateEvent<'_>) -> SessionKey {
     use UpdateEvent as Event;
 
-    let key = match update.event().ok()? {
+    match event {
         Event::Message(m)
         | Event::EditedMessage(m)
         | Event::ChannelPost(m)
@@ -132,9 +139,8 @@ pub fn by_chat_and_sender(update: &Update) -> Option<SessionKey> {
         Event::Subscription(s) => SessionKey::User(s.user.id),
         Event::StoppedMessageGeneration(g) => SessionKey::Chat(g.chat.id),
         // UpdateEvent is non-exhaustive. The contract test enumerates every known variant.
-        _ => SessionKey::Unknown(update.update_id),
-    };
-    Some(key)
+        _ => SessionKey::Unknown(update_id),
+    }
 }
 
 /// Share state between senders in one chat. No chat means no key.

@@ -24,7 +24,9 @@ use crate::scene::Scene;
 
 pub use handler::{Condition, FromContext, Grant, Handler, Res, State};
 #[cfg(feature = "telegram")]
-pub use message::{Command, Photo, Text, command, command_for, exact, photo, private, text};
+pub use message::{
+    Caption, Command, Photo, Text, caption, command, command_for, exact, photo, private, text,
+};
 
 /// Borrow the payload exposed to matchers, policies and extractors.
 /// Return `None` to pass the entire event to the next plugin. A plugin that

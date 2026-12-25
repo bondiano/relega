@@ -2,8 +2,11 @@
 
 use alloc::borrow::ToOwned;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use relega_types::model::{Message, MessageEntity};
+
+use crate::update::parse_command;
 
 /// A leading Telegram command matched by name and optional bot address.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +18,15 @@ pub struct Command {
 /// A text message without a leading command entity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Text(pub String);
+
+/// A media caption and its caption entities, separate from message text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Caption {
+    /// Raw UTF-8 caption text.
+    pub text: String,
+    /// Entities belonging to this caption.
+    pub entities: Vec<MessageEntity>,
+}
 
 /// The last size supplied in a Telegram photo message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,12 +40,12 @@ pub fn private(message: &Message) -> bool {
     message.chat.kind == "private"
 }
 
-fn command_entity(message: &Message) -> Option<&MessageEntity> {
-    message
-        .entities
-        .as_ref()?
-        .iter()
-        .find(|entity| entity.offset == 0 && entity.kind == "bot_command")
+fn has_command_entity(message: &Message) -> bool {
+    message.entities.as_ref().is_some_and(|entities| {
+        entities
+            .iter()
+            .any(|e| e.offset == 0 && e.kind == "bot_command")
+    })
 }
 
 /// Match a bare command such as `/media`. The slash in `name` is optional.
@@ -57,28 +69,15 @@ fn command_matcher<'a>(
 ) -> impl Fn(&Message) -> Option<Command> + 'a {
     let name = name.strip_prefix('/').unwrap_or(name);
     move |message| {
-        let entity = command_entity(message)?;
-        let text = message.text.as_deref()?;
-        // Telegram counts UTF-16 units. For an ASCII command beginning at offset
-        // zero these equal byte offsets, even if the arguments contain emoji.
-        let (token, rest) = text.split_at_checked(usize::try_from(entity.length).ok()?)?;
-        if !token.is_ascii() || !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
-            return None;
-        }
-        let token = token.strip_prefix('/')?;
-        let command = match token.split_once('@') {
-            Some((cmd, bot)) if !bot.is_empty() && bot.eq_ignore_ascii_case(username?) => cmd,
-            Some(_) => return None,
-            None => token,
-        };
-        (!command.is_empty() && command.eq_ignore_ascii_case(name)).then(|| Command {
-            args: rest.trim_start().to_owned(),
+        let parsed = parse_command(message)?;
+        (parsed.matches_name(name) && parsed.matches_bot(username)).then(|| Command {
+            args: parsed.args.to_owned(),
         })
     }
 }
 
 fn plain_text(message: &Message) -> Option<&str> {
-    if command_entity(message).is_some() {
+    if has_command_entity(message) {
         return None;
     }
     message.text.as_deref()
@@ -92,6 +91,15 @@ pub fn text(message: &Message) -> Option<Text> {
 /// Match a case-sensitive literal without a leading command entity.
 pub fn exact(value: &str) -> impl Fn(&Message) -> Option<Text> {
     move |message| (plain_text(message)? == value).then(|| Text(value.to_owned()))
+}
+
+/// Match a media caption together with its caption entities, never falling back to `text`.
+pub fn caption(message: &Message) -> Option<Caption> {
+    let text = message.caption.as_deref()?;
+    Some(Caption {
+        text: text.to_owned(),
+        entities: message.caption_entities.clone().unwrap_or_default(),
+    })
 }
 
 /// Match a photo with at least one size. Only the final file identifier is cloned.

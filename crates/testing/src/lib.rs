@@ -18,18 +18,65 @@
 mod check;
 mod conversation;
 pub mod factory;
+mod gate;
 pub mod mock;
+#[cfg(feature = "tokio")]
+pub mod rig;
 
 use std::pin::pin;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context as TaskContext, Poll, Waker};
+
+use relega_core::bot::{Change, Context, Plugin};
 
 pub use conversation::{Conversation, Failure, Report, conversation};
+pub use gate::{Gate, Pause, WaitEntered};
+#[cfg(feature = "tokio")]
+pub use rig::{
+    PendingTurn, PollHarness, Rig, RigBuilder, TurnReport, UpdateFeed, rig, rig_with,
+    rig_with_loader,
+};
+
+/// Build a [`Context`] for testing a single [`Plugin`] in isolation without a `Bot` or actor.
+pub const fn context<'a, S, D, M>(
+    session: &'a S,
+    deps: &'a D,
+    update: &'a M,
+) -> Context<'a, S, D, M> {
+    Context {
+        session,
+        deps,
+        update,
+    }
+}
+
+/// Drive a single [`Plugin`] turn synchronously in isolation.
+///
+/// For async plugins that suspend, await [`call_plugin`] on your runtime instead.
+#[track_caller]
+pub fn run_plugin<S, E, D, M>(
+    plugin: &impl Plugin<S, E, D, M>,
+    session: &S,
+    deps: &D,
+    update: &M,
+) -> Result<Change<S>, E> {
+    complete(plugin.handle(context(session, deps, update)))
+}
+
+/// Drive a single [`Plugin`] turn asynchronously in isolation without an actor registry.
+pub async fn call_plugin<S, E, D, M>(
+    plugin: &impl Plugin<S, E, D, M>,
+    session: &S,
+    deps: &D,
+    update: &M,
+) -> Result<Change<S>, E> {
+    plugin.handle(context(session, deps, update)).await
+}
 
 /// Poll an immediate test future once. For effects that can wait, drive
 /// [`Conversation::try_run_with`] on your application's async runtime.
 #[track_caller]
 pub fn complete<T>(future: impl Future<Output = T>) -> T {
-    let Poll::Ready(value) = pin!(future).poll(&mut Context::from_waker(Waker::noop())) else {
+    let Poll::Ready(value) = pin!(future).poll(&mut TaskContext::from_waker(Waker::noop())) else {
         panic!("test future returned Pending, use try_run_with(...).await on an async runtime");
     };
     value
