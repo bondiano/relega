@@ -1,0 +1,69 @@
+//! Deterministic and wall-clock time sources for TTL, leases, and replay windows.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Monotonic millisecond clock used for TTL expiry and lease deadlines.
+pub trait Clock: Send + Sync {
+    /// Current timestamp in milliseconds since an epoch.
+    fn now_ms(&self) -> u64;
+}
+
+/// Wall-clock [`Clock`] backed by [`SystemTime`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+/// Controlled virtual [`Clock`] for deterministic TTL and lease expiration tests.
+///
+/// Leaves zero background tasks or timers on drop.
+#[derive(Clone, Debug)]
+pub struct ManualClock {
+    now_ms: Arc<AtomicU64>,
+}
+
+impl Default for ManualClock {
+    fn default() -> Self {
+        Self::new(1_000)
+    }
+}
+
+impl ManualClock {
+    /// Create a manual clock starting at `start_ms`.
+    pub fn new(start_ms: u64) -> Self {
+        Self {
+            now_ms: Arc::new(AtomicU64::new(start_ms)),
+        }
+    }
+
+    /// Advance the clock by `delta`.
+    pub fn advance(&self, delta: Duration) -> u64 {
+        let add = u64::try_from(delta.as_millis()).unwrap_or(u64::MAX);
+        self.now_ms
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                Some(cur.saturating_add(add))
+            })
+            .unwrap_or(u64::MAX)
+            .saturating_add(add)
+    }
+
+    /// Set the clock explicitly to `timestamp_ms`.
+    pub fn set(&self, timestamp_ms: u64) {
+        self.now_ms.store(timestamp_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::SeqCst)
+    }
+}

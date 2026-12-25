@@ -16,7 +16,7 @@ The names below identify proposed capabilities. They are not exported Rust metho
 
 ## MSG1. Operations and producer identity
 
-**Planned on top of [A1](agents.md#a1) and [DM1–DM2](domains.md#dm1).** Specify the [operation contracts](../messaging.md#operations) first. Exercise them with an in-process test driver, without requiring a network client, broker, allocator for the counter or a particular executor.
+**Implemented on top of [A1](agents.md#a1) and [DM1–DM2](domains.md#dm1).** Portable `#![no_std]` operation contracts, `ProducerId`, `ProducerCounter`, `MessageEnvelope`, `ReceiptScopeMigration`, `SignalQueue`, and deterministic `MessageHost` live in [`crates/core/src/messaging.rs`](../../crates/core/src/messaging.rs) with full coverage in [`crates/core/tests/messaging.rs`](../../crates/core/tests/messaging.rs).
 
 1. Address a room from two producers that both issue command 1. Both visits count. Retry one under the original identity and compare the stored outcome. Changed immutable content conflicts. Keep a second room independent even if its key or producer matches in another namespace.
 2. Keep the existing single-stream `Envelope`, Telegram bot-wide update IDs and entity-partition receipts usable. Test an explicit version migration before mixing receipt scopes. Reject source spoofing, ambiguous upgrades, exhausted counters and invalid targets.

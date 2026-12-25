@@ -95,7 +95,7 @@ The [standalone Echo 00 consumer](../../tests/standalone/echo/) runs outside the
 
 ## R3. Supervision, observability, and graceful shutdown
 
-**Partial (core supervision, health, graceful shutdown, C6 wakeups, and redacted telemetry implemented; pending [S3](storage.md#s3)/[S7](storage.md#s7) restart replay integration) · M3 · requires [R1](#r1), [R2](#r2).** Implemented in [`registry.rs`](../../crates/tokio/src/registry.rs), [`telemetry.rs`](../../crates/tokio/src/telemetry.rs), and verified in [`supervision.rs`](../../crates/tokio/tests/supervision.rs). Applications manage process signals themselves; the library never installs global signal handlers when creating `Bot`.
+**Implemented · M3 · requires [R1](#r1), [R2](#r2).** Implemented in [`registry.rs`](../../crates/tokio/src/registry.rs), [`telemetry.rs`](../../crates/tokio/src/telemetry.rs), verified in [`supervision.rs`](../../crates/tokio/tests/supervision.rs) and [`sqlite_kv.rs`](../../crates/sqlite/tests/sqlite_kv.rs) (`on_unfinished` -> `S3` SQLite `FailureLog` single replay after restart). Applications manage process signals themselves; the library never installs global signal handlers when creating `Bot`.
 
 **AC**
 

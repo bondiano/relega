@@ -14,7 +14,7 @@ Send `/visit` twice in one web conversation and once in a new one. The first cou
 
 **Acceptance.** Use the same ID in two namespaces, then use two IDs in one namespace. Each address has a separate counter. Retrying a command against the wrong address must leave the original state unchanged. Never use a worker ID, socket handle or queue address as the room's identity.
 
-**Next identity test.** Two devices can both submit command 1 to the same room. The current envelope has no producer field. Today the application must coordinate one ID space per room. [MSG1](messaging.md#msg1) must preserve independent producer identities through retries, while keeping both devices on the same actor. A restart must not silently reuse the same identity for a different operation.
+**Multi-producer identity (`MSG1`).** Implemented in [`crates/core/src/messaging.rs`](../../crates/core/src/messaging.rs) and verified in [`crates/core/tests/messaging.rs`](../../crates/core/tests/messaging.rs): two producers both submit command `1` to the same room with independent receipts across retries, while `ProducerCounter` rejects counter exhaustion instead of recycling IDs.
 
 <a id="dm2"></a>
 

@@ -34,7 +34,7 @@ The [delivery policy](../messaging.md#delivery) depends on what the adapter comm
 
 ## S1. Unified contract, in-memory, and SQLite
 
-**Planned · M3 · can start at [B0](../roadmap.md#b0).** Write a portable conformance suite first, modeled on [`testing/storage.check`](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/testing/storage.gleam). Run an in-memory backend with a controlled clock and file-backed SQLite through it. Drivers stay outside the core.
+**Implemented · M3.** Portable `KeyValueStore` contract, `ManualClock`, `MemoryStore`, `NamespacedStore`, and `verify_kv_backend` conformance suite live in [`crates/storage`](../../crates/storage/src/kv.rs); file-backed SQLite (`WAL`, verified `PRAGMA synchronous=FULL`, `BEGIN IMMEDIATE`) lives in [`crates/sqlite`](../../crates/sqlite/src/kv.rs) and passes the full conformance and multi-connection suite in [`crates/sqlite/tests/sqlite_kv.rs`](../../crates/sqlite/tests/sqlite_kv.rs).
 
 **AC**
 
@@ -47,7 +47,7 @@ The [delivery policy](../messaging.md#delivery) depends on what the adapter comm
 
 ## S2. Session versioning and shared Store
 
-**Planned · M3 · requires [S1](#s1), [R1](runtime.md#r1).** Persistence attaches to the session owner. Plugins still only read `&S` and return `Change<S>`. Key, codec, migration, default value, and TTL are owned by the application. For [web restart](agents.md#a4), scope each stable key by application and channel. Use the same numeric ID in a Telegram chat and a browser conversation and verify that restoring one cannot reveal the other.
+**Implemented · M3 · requires [S1](#s1), [R1](runtime.md#r1).** `VersionedSessionStore`, `SessionCodec`, `OwnerEpoch` fencing, and cache-free `SharedStore` live in [`crates/storage/src/session.rs`](../../crates/storage/src/session.rs) and are verified on both memory and SQLite restart/concurrency tests in [`crates/storage/tests/storage.rs`](../../crates/storage/tests/storage.rs) and [`crates/sqlite/tests/sqlite_kv.rs`](../../crates/sqlite/tests/sqlite_kv.rs).
 
 **First persistence test.** [Verify restart between turns](releases.md#registration). Persist the confirmation step of [registration](../../tests/scenes.rs) in SQLite. Stop the process after the write succeeds and "Save name Anya?" is sent. In a new process, replying "yes" finishes the same form. Repeat the [two-member check](runtime.md#r1) with the same key selector. The first test needs a session codec and the read and compare-and-set operations from S1. Scanning and the shared `Store` can follow. [S7](#s7) covers crashes during a turn.
 
@@ -74,9 +74,7 @@ The update closure may be retried on conflict. Sending messages or issuing invoi
 
 ## S3. Duplicates, failure log, and manual replay
 
-In [cluster mode](#s6), intake tickets stay valid across owner changes. The temporary lease durations and manual replay rules below apply to local mode.
-
-**Planned · M3 · requires [S1](#s1), [R1](runtime.md#r1), [P3](plugins.md#p3).** In [Telega](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/idempotency.gleam), `get/set` is serialized in one process and an operation can slip through on failure. [Replaying from the log](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega.gleam#L2341-L2411) bypasses all early filters. Reserve events atomically. Manual replay resumes an unfinished attempt under its original identity and current access checks. A completed receipt prevents running a second turn. A new business action needs a new command ID.
+**Implemented · M3 · requires [S1](#s1), [R1](runtime.md#r1), [P3](plugins.md#p3).** Atomic `ReservationStore` (with lease renewal, fenced takeover, and completion-time TTL), `FailureLog`, `ManualReplayer`, and `OperationLedger` live in [`crates/storage/src/dedup.rs`](../../crates/storage/src/dedup.rs) and are verified on memory and SQLite (including `R3` shutdown timeout handoff and post-restart single replay).
 
 **AC**
 

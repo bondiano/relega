@@ -19,6 +19,7 @@ extern crate alloc;
 
 pub mod bot;
 pub mod domain;
+pub mod messaging;
 pub mod router;
 pub mod scene;
 #[cfg(feature = "telegram")]

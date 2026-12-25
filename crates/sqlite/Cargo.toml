@@ -1,0 +1,26 @@
+[package]
+name = "relega-sqlite"
+description = "SQLite WAL storage backend (S1-S3) and single-process durable turn host (S7/MSG2/MSG3) for Relega"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+relega-storage.workspace = true
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+relega-core.workspace = true
+relega-tokio = { workspace = true, default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

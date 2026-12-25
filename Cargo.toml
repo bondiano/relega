@@ -49,6 +49,7 @@ relega-tokio = { path = "crates/tokio", version = "0.1.0", default-features = fa
 relega-testing = { path = "crates/testing", version = "0.1.0" }
 relega-macros = { path = "crates/macros", version = "0.1.0" }
 relega-core = { path = "crates/core", version = "0.1.0", default-features = false }
+relega-storage = { path = "crates/storage", version = "0.1.0" }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 http-body = "1"
