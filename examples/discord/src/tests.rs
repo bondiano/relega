@@ -9,19 +9,23 @@ use std::sync::{Arc, Mutex};
 
 use pretty_assertions::assert_eq;
 use relega_core::bot::Outcome;
+#[cfg(feature = "durable")]
 use relega_core::messaging::AckStatus;
+#[cfg(feature = "durable")]
 use relega_sqlite::SqliteDurableHost;
+#[cfg(feature = "durable")]
 use relega_storage::{EffectStatus, ReconcileAction};
 use serde_json::{Value, json};
+#[cfg(feature = "durable")]
 use tempfile::TempDir;
 use twilight_http::Client;
 use twilight_model::gateway::payload::incoming::{InteractionCreate, MessageCreate};
 use twilight_model::id::Id;
 use twilight_model::id::marker::ChannelMarker;
 
-use crate::adapter::{
-    AdapterError, DeliveryReport, DiscordHost, DurableCommandOutcome, DurableDiscordAdapter,
-};
+use crate::adapter::DiscordHost;
+#[cfg(feature = "durable")]
+use crate::adapter::{AdapterError, DeliveryReport, DurableCommandOutcome, DurableDiscordAdapter};
 use crate::events::{
     CONFIRM_NO_CUSTOM_ID, CONFIRM_YES_CUSTOM_ID, DiscordEvent, OutboundReply, ReplyButtons,
     ReplyTarget, map_interaction_create, map_message_create,
@@ -42,6 +46,7 @@ struct RecordingSender {
 enum ScriptedSend {
     Ok,
     /// Remote Discord API accepted the message, but the HTTP response was lost in transit.
+    #[cfg(feature = "durable")]
     DeliverThenLoseResponse,
 }
 
@@ -50,6 +55,7 @@ impl RecordingSender {
         Arc::new(Self::default())
     }
 
+    #[cfg(feature = "durable")]
     fn push_script(&self, step: ScriptedSend) {
         self.scripted.lock().expect("script lock").push_back(step);
     }
@@ -58,6 +64,7 @@ impl RecordingSender {
         mem::take(&mut *self.sent.lock().expect("sent lock"))
     }
 
+    #[cfg(feature = "durable")]
     fn remote_deliveries(&self) -> Vec<OutboundReply> {
         self.remote_delivered.lock().expect("remote lock").clone()
     }
@@ -83,6 +90,7 @@ impl DiscordSender for RecordingSender {
                     .push(reply.clone());
                 Ok(())
             }
+            #[cfg(feature = "durable")]
             ScriptedSend::DeliverThenLoseResponse => {
                 // Remote Discord actually delivered the message before the HTTP response dropped!
                 self.remote_delivered
@@ -580,6 +588,7 @@ async fn ac_a5_3_registration_scenario_matches_telegram_and_webchat_across_gatew
     host.shutdown().await.expect("clean shutdown");
 }
 
+#[cfg(feature = "durable")]
 #[tokio::test]
 async fn ac_a5_4_durable_replay_and_lost_remote_send_unknown_visibility() {
     let dir = TempDir::new().expect("tempdir");

@@ -215,12 +215,24 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
             "tokio-tungstenite",
             "rusqlite",
         ],
-        Build::WebChat | Build::Discord => &[
+        Build::WebChat => &[
             "relega-http",
             "relega-reqwest",
             "relega-ureq",
             "reqwest",
             "ureq",
+            "relega-sqlite",
+            "rusqlite",
+        ],
+        Build::Discord => &[
+            "relega-http",
+            "relega-reqwest",
+            "relega-ureq",
+            "reqwest",
+            "ureq",
+            "relega-sqlite",
+            "relega-storage",
+            "rusqlite",
         ],
         Build::ActorRuntime | Build::Runtime => &[
             "relega-http",
@@ -344,11 +356,11 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                 )
             ) || (kind == "normal" && optional && to == "rcgen"),
         ),
-        _ => permitted_example(from, to, kind),
+        _ => permitted_example(from, to, kind, optional),
     }
 }
 
-fn permitted_example(from: &str, to: &str, kind: &str) -> Option<bool> {
+fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option<bool> {
     match from {
         "relega-room" => Some(matches!(
             (kind, to),
@@ -361,46 +373,48 @@ fn permitted_example(from: &str, to: &str, kind: &str) -> Option<bool> {
                 "relega-core" | "relega-tokio" | "relega-room" | "tokio" | "axum"
             ) | ("dev", "futures-util" | "tokio-tungstenite")
         )),
-        "relega-webrooms" => Some(matches!(
-            (kind, to),
-            (
-                "normal",
-                "relega-cluster"
-                    | "relega-cluster-net"
-                    | "relega-core"
-                    | "relega-room"
-                    | "relega-sqlite"
-                    | "relega-storage"
-                    | "relega-tokio"
-                    | "tokio"
-                    | "axum"
-                    | "futures-util"
-                    | "serde"
-                    | "serde_json"
-                    | "tracing"
-            ) | (
-                "dev",
-                "relega-cluster-net" | "tempfile" | "tokio-tungstenite"
-            )
-        )),
-        "relega-discord" => Some(matches!(
-            (kind, to),
-            (
-                "normal",
-                "relega-core"
-                    | "relega-sqlite"
-                    | "relega-storage"
-                    | "relega-tokio"
-                    | "serde"
-                    | "serde_json"
-                    | "thiserror"
-                    | "tokio"
-                    | "tracing"
-                    | "twilight-gateway"
-                    | "twilight-http"
-                    | "twilight-model"
-            ) | ("dev", "pretty_assertions" | "tempfile")
-        )),
+        "relega-webrooms" => Some(
+            matches!(
+                (kind, to),
+                (
+                    "normal",
+                    "relega-cluster"
+                        | "relega-cluster-net"
+                        | "relega-core"
+                        | "relega-room"
+                        | "relega-storage"
+                        | "relega-tokio"
+                        | "tokio"
+                        | "axum"
+                        | "futures-util"
+                        | "serde"
+                        | "serde_json"
+                        | "tracing"
+                ) | (
+                    "dev",
+                    "relega-cluster-net" | "tempfile" | "tokio-tungstenite"
+                )
+            ) || (kind == "normal" && optional && to == "relega-sqlite"),
+        ),
+        "relega-discord" => Some(
+            matches!(
+                (kind, to),
+                (
+                    "normal",
+                    "relega-core"
+                        | "relega-tokio"
+                        | "serde"
+                        | "thiserror"
+                        | "tokio"
+                        | "tracing"
+                        | "twilight-gateway"
+                        | "twilight-http"
+                        | "twilight-model"
+                ) | ("dev", "pretty_assertions" | "serde_json" | "tempfile")
+            ) || (kind == "normal"
+                && optional
+                && matches!(to, "relega-sqlite" | "relega-storage" | "serde_json")),
+        ),
         _ => None,
     }
 }

@@ -18,12 +18,13 @@ use relega_core::messaging::{AckStatus, DeliveryPolicy};
 use relega_core::scene::Transition;
 use relega_room::Profile;
 use relega_room::group::{GroupRoom, PrivateDialog, RoomEvent};
+#[cfg(feature = "durable")]
 use relega_sqlite::SqliteDurableHost;
 #[cfg(test)]
 use relega_storage::StreamCheckpoint;
 use relega_storage::{
-    AdmitOutcome, AdmitRequest, BackendErrorKind, DurableError, FactSpec, StorageError,
-    SubscriptionPoll, TurnCommit, TurnCommitKind,
+    AdmitOutcome, AdmitRequest, BackendErrorKind, DurableActor, DurableError, FactSpec,
+    MemoryDurableHost, StorageError, SubscriptionPoll, TurnCommit, TurnCommitKind,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -107,9 +108,146 @@ pub(crate) enum StreamReplayPlan {
     Gap { gap: WireGap, current_cursor: u64 },
 }
 
-/// Unified SQLite durability layer backing `RoomService` (`S7`, `MSG2`, `MSG3`).
+/// Selectable durable host backend: pure-Rust in-memory by default, or SQLite WAL
+/// (`S7`/`MSG2`/`MSG3`) when built with `--features durable`.
+enum HostBackend {
+    Memory(MemoryDurableHost),
+    #[cfg(feature = "durable")]
+    Sqlite(SqliteDurableHost),
+}
+
+impl HostBackend {
+    fn open(db_path: Option<&Path>) -> Result<Self, DurableError> {
+        match db_path {
+            None => Ok(Self::Memory(MemoryDurableHost::default())),
+            #[cfg(feature = "durable")]
+            Some(path) => Ok(Self::Sqlite(SqliteDurableHost::open(path)?)),
+            #[cfg(not(feature = "durable"))]
+            Some(_) => Err(DurableError::Storage(StorageError::Backend {
+                kind: BackendErrorKind::Unavailable,
+                detail:
+                    "rebuild relega-webrooms with `--features durable` to enable SQLite persistence"
+                        .into(),
+            })),
+        }
+    }
+
+    fn actor(&self, address: &str) -> Result<Option<DurableActor>, DurableError> {
+        match self {
+            Self::Memory(host) => Ok(host.actor(address)),
+            #[cfg(feature = "durable")]
+            Self::Sqlite(host) => host.actor(address),
+        }
+    }
+
+    fn claim_owner(
+        &self,
+        address: &str,
+        owner_id: &str,
+        epoch: u64,
+    ) -> Result<DurableActor, DurableError> {
+        match self {
+            Self::Memory(host) => {
+                host.claim_owner(address, owner_id, epoch)?;
+                host.actor(address).ok_or(DurableError::NotFound)
+            }
+            #[cfg(feature = "durable")]
+            Self::Sqlite(host) => host.claim_owner(address, owner_id, epoch),
+        }
+    }
+
+    fn admit(&self, req: &AdmitRequest) -> Result<AdmitOutcome, DurableError> {
+        match self {
+            Self::Memory(host) => host.admit(req),
+            #[cfg(feature = "durable")]
+            Self::Sqlite(host) => host.admit(req),
+        }
+    }
+
+    fn complete_turn(&self, commit: TurnCommit) -> Result<AckStatus, DurableError> {
+        match self {
+            Self::Memory(host) => host.complete_turn(commit),
+            #[cfg(feature = "durable")]
+            Self::Sqlite(host) => host.complete_turn(commit),
+        }
+    }
+
+    fn register_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        max_in_flight: usize,
+    ) -> Result<u64, DurableError> {
+        match self {
+            Self::Memory(host) => {
+                host.register_subscription(sub_id, stream_id, max_in_flight);
+                Ok(0)
+            }
+            #[cfg(feature = "durable")]
+            Self::Sqlite(host) => host.register_subscription(sub_id, stream_id, max_in_flight),
+        }
+    }
+
+    fn resync_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        cursor: u64,
+    ) -> Result<(), DurableError> {
+        match self {
+            Self::Memory(host) => host.resync_subscription(sub_id, stream_id, cursor),
+            #[cfg(feature = "durable")]
+            Self::Sqlite(host) => host.resync_subscription(sub_id, stream_id, cursor),
+        }
+    }
+
+    fn read_stream_after(
+        &self,
+        stream_id: &str,
+        after_pos: u64,
+        limit: usize,
+    ) -> Result<SubscriptionPoll, DurableError> {
+        match self {
+            Self::Memory(host) => host.read_stream_after(stream_id, after_pos, limit),
+            #[cfg(feature = "durable")]
+            Self::Sqlite(host) => host.read_stream_after(stream_id, after_pos, limit),
+        }
+    }
+
+    fn ack_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        cursor: u64,
+    ) -> Result<u64, DurableError> {
+        match self {
+            Self::Memory(host) => host.ack_subscription(sub_id, stream_id, cursor),
+            #[cfg(feature = "durable")]
+            Self::Sqlite(host) => host.ack_subscription(sub_id, stream_id, cursor),
+        }
+    }
+
+    #[cfg(test)]
+    fn compact_stream(
+        &self,
+        stream_id: &str,
+        retain_from_pos: u64,
+        checkpoint: &StreamCheckpoint,
+    ) -> Result<(), DurableError> {
+        match self {
+            Self::Memory(host) => {
+                host.compact_stream(stream_id, retain_from_pos, checkpoint.clone());
+                Ok(())
+            }
+            #[cfg(feature = "durable")]
+            Self::Sqlite(host) => host.compact_stream(stream_id, retain_from_pos, checkpoint),
+        }
+    }
+}
+
+/// Unified durability layer backing `RoomService` (`S7`, `MSG2`, `MSG3`).
 pub(crate) struct DurableStore {
-    host: Arc<SqliteDurableHost>,
+    host: Arc<HostBackend>,
     worker_id: String,
     seq_gen: AtomicU64,
     /// Deterministic test hook: pauses private turn execution AFTER durable admission (`AC-A4.2`).
@@ -121,10 +259,7 @@ pub(crate) struct DurableStore {
 
 impl DurableStore {
     pub(crate) fn open(db_path: Option<&Path>) -> Result<Arc<Self>, DurableError> {
-        let host = match db_path {
-            Some(path) => SqliteDurableHost::open(path)?,
-            None => SqliteDurableHost::open_in_memory()?,
-        };
+        let host = HostBackend::open(db_path)?;
         Ok(Arc::new(Self {
             host: Arc::new(host),
             worker_id: format!("webrooms-{}", process::id()),
@@ -435,7 +570,7 @@ impl DurableStore {
     }
 
     /// Inspect raw persisted actor snapshot bytes (verifies zero socket descriptors on disk).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "durable"))]
     pub(crate) fn raw_private_snapshot_bytes(
         &self,
         room_id: &str,

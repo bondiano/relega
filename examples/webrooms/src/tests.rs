@@ -1,10 +1,12 @@
 //! Real loopback HTTP + WebSocket tests covering AC-A3.1, AC-A3.2, AC-A3.3, and R3 health/shutdown.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "durable")]
 use std::env;
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+#[cfg(feature = "durable")]
 use std::process::Command as OsCommand;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,9 +22,12 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
+#[cfg(feature = "durable")]
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
-use tokio::task::{JoinHandle, spawn_blocking};
+use tokio::task::JoinHandle;
+#[cfg(feature = "durable")]
+use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message, client::IntoClientRequest};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async, connect_async};
@@ -764,6 +769,11 @@ async fn room_http_lifecycle_logout_and_wire_frame_validation() {
 // A4 Acceptance Tests (AC-A4.1 .. AC-A4.4 & AC-MSG4.1)
 // ============================================================================
 
+fn optional_test_db_path(dir: &TempDir, file_name: &str) -> Option<PathBuf> {
+    cfg!(feature = "durable").then(|| dir.path().join(file_name))
+}
+
+#[cfg(feature = "durable")]
 #[test]
 fn child_a4_restart_writer_helper() {
     let Ok(db_str) = env::var("RELEGA_A4_CHILD_DB") else {
@@ -807,6 +817,7 @@ fn child_a4_restart_writer_helper() {
     });
 }
 
+#[cfg(feature = "durable")]
 #[tokio::test]
 async fn ac_a4_1_real_os_process_restart_restores_pending_name_without_persisting_sockets() {
     let temp = TempDir::new().expect("tempdir");
@@ -923,9 +934,8 @@ async fn connect_joined_ws(url: &str, bearer: &str) -> WsClient {
 #[tokio::test]
 async fn ac_a4_2_retries_after_durable_admission_and_after_commit_conflict_and_isolated_scopes() {
     let temp = TempDir::new().expect("tempdir");
-    let db_path = temp.path().join("webrooms_a4_2.sqlite");
     let server = TestServer::start(Config {
-        db_path: Some(db_path),
+        db_path: optional_test_db_path(&temp, "webrooms_a4_2.sqlite"),
         ..Config::default()
     })
     .await;
@@ -1046,9 +1056,8 @@ async fn ac_a4_2_retries_after_durable_admission_and_after_commit_conflict_and_i
 )]
 async fn ac_a4_3_cursor_replay_before_live_dropped_ack_dedup_compaction_gap_and_revocation() {
     let temp = TempDir::new().expect("tempdir");
-    let db_path = temp.path().join("webrooms_a4_3.sqlite");
     let server = TestServer::start(Config {
-        db_path: Some(db_path),
+        db_path: optional_test_db_path(&temp, "webrooms_a4_3.sqlite"),
         ..Config::default()
     })
     .await;

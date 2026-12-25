@@ -10,13 +10,17 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+default = []
+durable = ["dep:relega-storage", "dep:relega-sqlite", "dep:serde_json"]
+
 [dependencies]
 relega-core.workspace = true
 relega-tokio.workspace = true
-relega-storage.workspace = true
-relega-sqlite.workspace = true
+relega-storage = { workspace = true, optional = true }
+relega-sqlite = { workspace = true, optional = true }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
@@ -26,4 +30,5 @@ twilight-model = "0.18"
 
 [dev-dependencies]
 pretty_assertions.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true

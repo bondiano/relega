@@ -698,6 +698,39 @@ impl<C: Clock> MemoryDurableHost<C> {
         sub.buffered_acks.clear();
         Ok(())
     }
+
+    /// Read committed stream events strictly after `after_pos`, returning a [`SubscriptionPoll::Gap`]
+    /// if compaction already removed `after_pos + 1`.
+    pub fn read_stream_after(
+        &self,
+        stream_id: &str,
+        after_pos: u64,
+        limit: usize,
+    ) -> Result<SubscriptionPoll, DurableError> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(stream) = guard.streams.get(stream_id) else {
+            return Ok(SubscriptionPoll::Events(Vec::new()));
+        };
+        let expected_next = after_pos.saturating_add(1);
+        if stream.earliest_pos > expected_next {
+            return Ok(SubscriptionPoll::Gap {
+                report: GapReport {
+                    expected_next,
+                    earliest_available: stream.earliest_pos,
+                    latest_position: stream.latest_pos,
+                },
+                checkpoint: stream.checkpoint.clone(),
+            });
+        }
+        let events = stream
+            .events
+            .iter()
+            .filter(|ev| ev.position > after_pos)
+            .take(limit.max(1))
+            .cloned()
+            .collect();
+        Ok(SubscriptionPoll::Events(events))
+    }
 }
 
 fn apply_mem_commit(

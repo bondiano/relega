@@ -136,8 +136,8 @@ Each arrow is a verified workspace or transport boundary. The shared [profile so
 | Adapter | [`relega-tokio`](../crates/tokio/README.md) | Per-key queues, supervision (`R3`), telemetry, health probe, and optional Telegram polling (`R2`) | Uses `relega-core`. Only the `telegram` feature needs `relega-client` |
 | Example | [`relega-room`](../examples/room/README.md) | Shared registration scene, `GroupRoom`, visitor counter and ESP32 device adapter | Only core at runtime. Host tests use the cluster simulator |
 | Example | [`relega-webchat`](../examples/webchat/README.md) | Anonymous WebSocket demo (`A2`) | Builds with `telegram` disabled on both core and registry |
-| Example | [`relega-webrooms`](../examples/webrooms/README.md) | Authenticated rooms (`A3`) and v2 SQLite + live cluster recovery (`A4`) | Builds with zero Telegram dependencies (`cargo relega graph`) |
-| Example | [`relega-discord`](../examples/discord/README.md) | Standalone Discord adapter (`A5`) on `twilight` 0.18 + optional durable SQLite mode | Builds with zero Telegram dependencies (`cargo relega graph`) |
+| Example | [`relega-webrooms`](../examples/webrooms/README.md) | Authenticated rooms (`A3`) and v2 recovery (`A4`) on `MemoryDurableHost` / `ClusterNode`, plus optional SQLite WAL (`--features durable`) | Default build has zero Telegram and zero SQLite/rusqlite (`cargo relega graph`) |
+| Example | [`relega-discord`](../examples/discord/README.md) | Standalone Discord adapter (`A5`) on `twilight` 0.18, plus optional SQLite outbox (`--features durable`) | Default build has zero Telegram and zero SQLite/rusqlite (`cargo relega graph`) |
 | Facade | [`relega`](../src/lib.rs) | Actor APIs with Telegram bindings | `reqwest` enabled by default; `ureq` and `tokio` enabled independently |
 | Testing | [`relega-testing`](../crates/testing/README.md) | Scenario execution through `Program`, call log, state assertions, and concurrent `rig` | Linked by facade for tests and examples only |
 | Harness | [`xtask`](../xtask/README.md) | `cargo relega`: `graph`, `codegen`, `api-check`, `style`, `lint`, `test`, `tla`, `doc`, `check` | Internal dependencies `∅` |

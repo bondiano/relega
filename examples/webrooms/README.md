@@ -5,11 +5,11 @@ Multi-user authenticated rooms with a registered bot participant, isolated priva
 ## Run
 
 ```bash
-# In-memory SQLite (ephemeral demo)
+# Default build: pure Rust in-memory store (zero Telegram, zero SQLite/libsqlite3)
 cargo run --locked -p relega-webrooms
 
-# File-backed SQLite WAL + synchronous=FULL (survives process restarts)
-RELEGA_WEBROOMS_DB=/tmp/webrooms.sqlite cargo run --locked -p relega-webrooms
+# Durable SQLite WAL + synchronous=FULL (opt-in `--features durable`, survives process restarts)
+RELEGA_WEBROOMS_DB=/tmp/webrooms.sqlite cargo run --locked -p relega-webrooms --features durable
 ```
 
 Open `http://127.0.0.1:3001/` in two browser profiles (for example `alice` and `bob`).
@@ -30,7 +30,11 @@ Open `http://127.0.0.1:3001/` in two browser profiles (for example `alice` and `
 ## Tests
 
 ```bash
+# Without SQLite (A3 + in-memory A4.2/A4.3 + live cluster handoff A4.4)
 cargo test --locked -p relega-webrooms
+
+# With optional SQLite WAL persistence (adds AC-A4.1 real OS process restart)
+cargo test --locked -p relega-webrooms --features durable
 ```
 
 Covers `AC-A3.1..A3.3` (authentication, revocation, shared order, bot isolation, slow reader eviction) and `AC-A4.1..A4.4` (real OS process restart recovery with zero persisted sockets, retries after durable admission and after commit, cursor replay + compaction gap + revocation, and live 3-voter TCP+mTLS handoff across two gateways).

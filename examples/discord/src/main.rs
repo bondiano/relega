@@ -1,8 +1,8 @@
 //! Standalone Discord adapter running Relega's shared registration scene (`A5`).
 //!
-//! Builds without any Telegram crates (`cargo relega graph`), runs the exact
-//! `examples/shared/profile.rs` state machine used by Telegram and WebSocket,
-//! and supports both live `Registry::keyed` execution and durable SQLite (`S7`/`MSG2`) mode.
+//! Builds without Telegram or SQLite dependencies by default (`cargo relega graph`),
+//! runs the exact `examples/shared/profile.rs` state machine used by Telegram and WebSocket,
+//! and supports optional durable SQLite (`S7`/`MSG2`) mode via `--features durable`.
 
 extern crate alloc;
 
@@ -10,6 +10,8 @@ extern crate alloc;
 pub mod profile;
 
 pub mod adapter;
+#[cfg(feature = "durable")]
+pub mod durable;
 pub mod events;
 pub mod key;
 pub mod sender;
@@ -19,22 +21,27 @@ mod tests;
 
 use std::env;
 use std::error::Error;
+#[cfg(feature = "durable")]
 use std::process;
 use std::sync::Arc;
 
+#[cfg(feature = "durable")]
 use relega_sqlite::SqliteDurableHost;
 use tokio::signal;
 use tracing::{error, info, warn};
 use twilight_gateway::{Event, EventTypeFlags, Intents, Shard, ShardId, StreamExt as _};
 use twilight_http::Client;
 
-use crate::adapter::{DiscordHost, DurableDiscordAdapter};
+use crate::adapter::DiscordHost;
+#[cfg(feature = "durable")]
+use crate::adapter::DurableDiscordAdapter;
 use crate::events::map_gateway_event;
 use crate::key::SessionKeyMode;
 use crate::sender::TwilightHttpSender;
 
 enum RuntimeBackend {
     Live(DiscordHost),
+    #[cfg(feature = "durable")]
     Durable(DurableDiscordAdapter<TwilightHttpSender>),
 }
 
@@ -47,6 +54,7 @@ impl RuntimeBackend {
                     warn!(error = %err, "discord turn failed");
                 }
             }
+            #[cfg(feature = "durable")]
             Self::Durable(durable) => match durable.handle_event(&event).await {
                 Ok(outcome) => info!(?outcome, "durable discord turn settled"),
                 Err(err) => warn!(error = %err, "durable discord turn failed"),
@@ -55,6 +63,7 @@ impl RuntimeBackend {
     }
 
     async fn shutdown(&self) {
+        #[allow(irrefutable_let_patterns)]
         if let Self::Live(host) = self
             && let Err(err) = host.shutdown().await
         {
@@ -70,6 +79,33 @@ fn parse_session_mode() -> SessionKeyMode {
     }
 }
 
+fn build_backend(sender: Arc<TwilightHttpSender>) -> Result<RuntimeBackend, Box<dyn Error>> {
+    if let Ok(db_path) = env::var("RELEGA_DISCORD_DB")
+        && !db_path.trim().is_empty()
+    {
+        #[cfg(feature = "durable")]
+        {
+            let durable_host = SqliteDurableHost::open(db_path)?;
+            let owner_id = format!("discord-pid-{}", process::id());
+            let epoch = u64::from(process::id()).max(1);
+            return Ok(RuntimeBackend::Durable(DurableDiscordAdapter::new(
+                durable_host,
+                sender,
+                owner_id,
+                epoch,
+            )));
+        }
+        #[cfg(not(feature = "durable"))]
+        {
+            return Err(
+                "RELEGA_DISCORD_DB requires building relega-discord with `--features durable`"
+                    .into(),
+            );
+        }
+    }
+    Ok(RuntimeBackend::Live(DiscordHost::new(sender)?))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let Ok(token) = env::var("DISCORD_BOT_TOKEN") else {
@@ -77,8 +113,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "Set DISCORD_BOT_TOKEN to connect to Discord Gateway.\n\
              Optional env vars:\n\
              - DISCORD_SESSION_MODE=per-member|shared-channel (default: per-member)\n\
-             - RELEGA_DISCORD_DB=/path/to/discord.sqlite (enables durable S7/MSG2 mode)\n\
-             Run `cargo test --locked -p relega-discord` for offline fixture and durable tests."
+             - RELEGA_DISCORD_DB=/path/to/discord.sqlite (requires `--features durable`)\n\
+             Run `cargo test --locked -p relega-discord` for offline fixture tests."
         );
         return Ok(());
     };
@@ -86,21 +122,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mode = parse_session_mode();
     let http = Arc::new(Client::new(token.clone()));
     let sender = Arc::new(TwilightHttpSender::new(http));
-
-    let backend = match env::var("RELEGA_DISCORD_DB") {
-        Ok(db_path) if !db_path.trim().is_empty() => {
-            let durable_host = SqliteDurableHost::open(db_path)?;
-            let owner_id = format!("discord-pid-{}", process::id());
-            let epoch = u64::from(process::id()).max(1);
-            RuntimeBackend::Durable(DurableDiscordAdapter::new(
-                durable_host,
-                sender,
-                owner_id,
-                epoch,
-            ))
-        }
-        _ => RuntimeBackend::Live(DiscordHost::new(sender)?),
-    };
+    let backend = build_backend(sender)?;
 
     let intents = Intents::GUILD_MESSAGES | Intents::DIRECT_MESSAGES | Intents::MESSAGE_CONTENT;
     let mut shard = Shard::new(ShardId::ONE, token, intents);

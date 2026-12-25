@@ -132,6 +132,16 @@ fn run(cli: Cli) -> Result<()> {
         CliCommand::Check => {
             lint()?;
             cargo(&["test", "--workspace", "--locked"])?;
+            cargo(&[
+                "test",
+                "--locked",
+                "-p",
+                "relega-webrooms",
+                "-p",
+                "relega-discord",
+                "--features",
+                "durable",
+            ])?;
             doc()?;
         }
     }
@@ -153,38 +163,7 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
             "-p",
             "relega-ureq",
         ]),
-        Some(TestSuite::Agents) => {
-            cargo(&[
-                "test",
-                "--locked",
-                "-p",
-                "relega-core",
-                "--no-default-features",
-            ])?;
-            cargo(&[
-                "test",
-                "--locked",
-                "-p",
-                "relega-tokio",
-                "--no-default-features",
-                "--test",
-                "events",
-            ])?;
-            cargo(&[
-                "test",
-                "--locked",
-                "-p",
-                "relega-room",
-                "-p",
-                "relega-cluster",
-            ])?;
-            cargo(&["test", "--locked", "-p", "relega-webchat"])?;
-            cargo(&["test", "--locked", "-p", "relega-webrooms"])?;
-            cargo(&["test", "--locked", "-p", "relega-discord"])?;
-            cargo(&[
-                "test", "--locked", "-p", "relega", "--test", "dsl", "--test", "scenes",
-            ])
-        }
+        Some(TestSuite::Agents) => run_agents_suite(),
         Some(TestSuite::Runtime) => cargo(&["test", "--locked", "-p", "relega-tokio"]),
         Some(TestSuite::Cluster) => {
             cargo(&["test", "--locked", "-p", "relega-cluster"])?;
@@ -237,6 +216,55 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
         ]),
         Some(TestSuite::Xtask) => cargo(&["test", "--locked", "-p", "xtask"]),
     }
+}
+
+fn run_agents_suite() -> Result<()> {
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-core",
+        "--no-default-features",
+    ])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-tokio",
+        "--no-default-features",
+        "--test",
+        "events",
+    ])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-room",
+        "-p",
+        "relega-cluster",
+    ])?;
+    cargo(&["test", "--locked", "-p", "relega-webchat"])?;
+    cargo(&["test", "--locked", "-p", "relega-webrooms"])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-webrooms",
+        "--features",
+        "durable",
+    ])?;
+    cargo(&["test", "--locked", "-p", "relega-discord"])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-discord",
+        "--features",
+        "durable",
+    ])?;
+    cargo(&[
+        "test", "--locked", "-p", "relega", "--test", "dsl", "--test", "scenes",
+    ])
 }
 
 fn lint() -> Result<()> {
