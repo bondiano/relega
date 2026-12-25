@@ -6,6 +6,8 @@ extern crate alloc;
 #[path = "../../shared/profile.rs"]
 mod profile;
 
+pub mod group;
+
 use alloc::format;
 use alloc::string::String;
 use relega_core::bot::{Change, Context, Plugin};

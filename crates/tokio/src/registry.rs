@@ -1,32 +1,45 @@
-//! Local ownership, bounded admission and actor lifetimes.
+//! Local ownership, bounded admission, supervision, health probing, and actor lifetimes.
 
 use std::{
     any::Any,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     error, fmt,
-    future::ready,
+    future::{pending, ready},
     hash::Hash,
     marker::PhantomData,
     mem,
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak},
     task::{Context, Poll},
     time::Duration,
 };
 
 #[cfg(feature = "telegram")]
 use relega_client::model::Update;
-use relega_core::bot::{Actor, DefaultEvent, Outcome, Program};
+use relega_core::bot::{Change, DefaultEvent, Outcome, Program};
 use thiserror::Error;
 use tokio::{
     runtime::Handle,
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     task::JoinSet,
-    time::timeout,
+    time::{Instant, sleep, timeout},
 };
+use tracing::{error, warn};
 
+use crate::telemetry::{
+    ActorExitReason, HealthReport, HealthStatus, RuntimeEvent, ShutdownPhase, SinkId, Telemetry,
+    TelemetrySink, TurnOutcomeKind,
+};
 #[cfg(feature = "telegram")]
 use crate::{SessionKey, by_chat_and_sender};
+
+/// Default sliding-window restart budget applied to each actor key.
+pub const DEFAULT_MAX_RESTARTS: usize = 3;
+/// Default sliding window duration for restart budgeting and quarantine.
+pub const DEFAULT_RESTART_WINDOW: Duration = Duration::from_secs(60);
+
+const COOPERATIVE_ABORT_GRACE: Duration = Duration::from_millis(50);
 
 /// Startup failed before any tasks were launched.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -72,9 +85,56 @@ pub enum RejectReason {
     /// Opening a new session would exceed the actor budget.
     #[error("too many active sessions")]
     ActorLimit,
+    /// This key exceeded its restart budget and is temporarily quarantined.
+    #[error("session restart budget exceeded")]
+    RestartLimit,
     /// Intake has stopped.
     #[error("registry closed")]
     Closed,
+}
+
+/// Sliding-window restart budget for an individual session key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestartBudget {
+    /// Maximum crash recoveries allowed within [`Self::window`] before quarantining the key.
+    pub max_restarts: usize,
+    /// Sliding window over which crashes are counted and quarantine lasts.
+    pub window: Duration,
+}
+
+impl Default for RestartBudget {
+    fn default() -> Self {
+        Self {
+            max_restarts: DEFAULT_MAX_RESTARTS,
+            window: DEFAULT_RESTART_WINDOW,
+        }
+    }
+}
+
+/// Why an admitted event could not finish before graceful shutdown ended.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnfinishedReason {
+    /// The event was executing when the shutdown drain deadline expired.
+    InFlightTimeout,
+    /// The event was still queued in a session mailbox when shutdown aborted draining.
+    QueuedAtShutdown,
+}
+
+/// An admitted event handed off when graceful shutdown exceeds its drain deadline.
+pub struct Unfinished<M> {
+    /// The original admitted event.
+    pub event: Arc<M>,
+    /// Whether the event was running or still queued when the deadline expired.
+    pub reason: UnfinishedReason,
+}
+
+impl<M> fmt::Debug for Unfinished<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Unfinished")
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A rejected event can be resubmitted without cloning its contents.
@@ -137,6 +197,11 @@ pub enum TurnError<E> {
 }
 
 type ResultOf<E> = Result<Outcome, TurnError<E>>;
+type PreparedTurn<S, E, M> = (Command<S, E, M>, Ticket<E>);
+type ShutdownFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type ShutdownHookFn = Box<dyn FnOnce() -> ShutdownFuture + Send>;
+type ShutdownHook = Mutex<Option<ShutdownHookFn>>;
+type UnfinishedHook<M> = Arc<dyn Fn(Unfinished<M>) + Send + Sync>;
 
 /// Completion of one admitted turn. Dropping this handle only stops observing it.
 #[must_use = "await the ticket to observe the turn, or explicitly drop it for fire-and-forget"]
@@ -194,6 +259,7 @@ struct Limits {
     init: Duration,
     idle: Option<Duration>,
     turn: Option<Duration>,
+    restart: RestartBudget,
 }
 
 impl Default for Limits {
@@ -205,6 +271,7 @@ impl Default for Limits {
             init: Duration::from_secs(10),
             idle: Some(Duration::from_mins(30)),
             turn: None,
+            restart: RestartBudget::default(),
         }
     }
 }
@@ -222,6 +289,8 @@ pub struct Registry<P, I, R = DefaultKey, M = DefaultEvent> {
     init: I,
     route: R,
     limits: Limits,
+    on_shutdown: ShutdownHook,
+    on_unfinished: Option<UnfinishedHook<M>>,
     event: PhantomData<fn(&M)>,
 }
 
@@ -270,6 +339,8 @@ impl<P, I, R, M> Registry<P, I, R, M> {
             init,
             route,
             limits: Limits::default(),
+            on_shutdown: Mutex::new(None),
+            on_unfinished: None,
             event: PhantomData,
         }
     }
@@ -284,6 +355,8 @@ impl<P, I, R, M> Registry<P, I, R, M> {
             init: self.init,
             route,
             limits: self.limits,
+            on_shutdown: self.on_shutdown,
+            on_unfinished: self.on_unfinished,
             event: PhantomData,
         }
     }
@@ -324,6 +397,58 @@ impl<P, I, R, M> Registry<P, I, R, M> {
         self
     }
 
+    /// Limit per-key crash recoveries within a sliding window.
+    ///
+    /// Default is 3 recoveries per 60 seconds. Setting `max_restarts` to `0`
+    /// quarantines a key on its first turn panic.
+    pub const fn restart_budget(mut self, max_restarts: usize, window: Duration) -> Self {
+        self.limits.restart = RestartBudget {
+            max_restarts,
+            window,
+        };
+        self
+    }
+
+    /// Register an async hook executed once during graceful shutdown after
+    /// draining active turns and before shutdown completes.
+    pub fn on_shutdown<F, Fut>(self, hook: F) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let boxed: ShutdownHookFn = Box::new(move || Box::pin(hook()));
+        *self
+            .on_shutdown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(boxed);
+        self
+    }
+
+    /// Register a callback receiving admitted events that could not complete
+    /// before the graceful shutdown deadline expired.
+    pub fn on_unfinished<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(Unfinished<M>) + Send + Sync + 'static,
+    {
+        self.on_unfinished = Some(Arc::new(handler));
+        self
+    }
+
+    fn take_shutdown_hook(&self) -> Option<ShutdownHookFn> {
+        self.on_shutdown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    fn notify_unfinished(&self, unfinished: Unfinished<M>) {
+        if let Some(handler) = &self.on_unfinished
+            && catch_unwind(AssertUnwindSafe(|| handler(unfinished))).is_err()
+        {
+            warn!("on_unfinished shutdown handler panicked");
+        }
+    }
+
     /// Bind to the current runtime without starting any background loop.
     pub fn start<K, S, E, D>(self) -> Result<Actors<Self, K, S, E, D, M>, ConfigError>
     where
@@ -350,33 +475,41 @@ impl<P, I, R, M> Registry<P, I, R, M> {
             ("init_timeout", Some(limits.init)),
             ("idle_timeout", limits.idle),
             ("turn_timeout", limits.turn),
+            ("restart_window", Some(limits.restart.window)),
         ] {
             if value == Some(Duration::ZERO) {
                 return Err(ConfigError::Timeout(name));
             }
         }
+        let (force_stop, _) = watch::channel(false);
         Ok(Actors {
             runtime: Handle::try_current().map_err(|_| ConfigError::MissingRuntime)?,
             config: Arc::new(self),
             shared: Arc::new(Shared {
                 slots: Mutex::new(Slots {
                     entries: HashMap::new(),
+                    restarts: HashMap::new(),
+                    quarantined: HashMap::new(),
                     workers: JoinSet::new(),
                     closed: false,
+                    phase: LifecyclePhase::Running,
                     #[cfg(feature = "telegram")]
                     polling: false,
                 }),
                 permits: Arc::new(Semaphore::new(limits.in_flight)),
+                max_in_flight: limits.in_flight,
                 changed: watch::channel(()).0,
                 shutdown: OnceLock::new(),
+                force_stop,
                 close: Notify::new(),
+                telemetry: Arc::new(Telemetry::default()),
             }),
             dependencies: PhantomData,
         })
     }
 }
 
-/// Cheaply cloned entry point for manual dispatch and polling.
+/// Cheaply cloned entry point for manual dispatch, health probing, telemetry, and polling.
 /// Its generic arguments are inferred by [`Registry::start`].
 pub struct Actors<C, K, S, E, D, M = DefaultEvent> {
     runtime: Handle,
@@ -389,25 +522,38 @@ impl<C, K, S, E, D, M> Clone for Actors<C, K, S, E, D, M> {
     fn clone(&self) -> Self {
         Self {
             runtime: self.runtime.clone(),
-            config: self.config.clone(),
-            shared: self.shared.clone(),
+            config: Arc::clone(&self.config),
+            shared: Arc::clone(&self.shared),
             dependencies: PhantomData,
         }
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LifecyclePhase {
+    Running,
+    Draining,
+    Stopped,
+}
+
 struct Shared<K, S, E, M> {
     slots: Mutex<Slots<K, S, E, M>>,
     shutdown: OnceLock<watch::Receiver<Option<bool>>>,
+    force_stop: watch::Sender<bool>,
     close: Notify,
     permits: Arc<Semaphore>,
+    max_in_flight: usize,
     changed: watch::Sender<()>,
+    telemetry: Arc<Telemetry>,
 }
 
 struct Slots<K, S, E, M> {
     entries: HashMap<K, Entry<S, E, M>>,
+    restarts: HashMap<K, VecDeque<Instant>>,
+    quarantined: HashMap<K, Instant>,
     workers: JoinSet<()>,
     closed: bool,
+    phase: LifecyclePhase,
     #[cfg(feature = "telegram")]
     polling: bool,
 }
@@ -415,6 +561,11 @@ struct Slots<K, S, E, M> {
 impl<K, S, E, M> Shared<K, S, E, M> {
     fn lock(&self) -> MutexGuard<'_, Slots<K, S, E, M>> {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn in_flight(&self) -> usize {
+        self.max_in_flight
+            .saturating_sub(self.permits.available_permits())
     }
 }
 
@@ -424,7 +575,7 @@ struct Entry<S, E, M> {
 }
 
 enum Command<S, E, M> {
-    Turn(Box<M>, oneshot::Sender<ResultOf<E>>, Permit),
+    Turn(Arc<M>, oneshot::Sender<ResultOf<E>>, Permit),
     Read(fn(&S) -> S, oneshot::Sender<S>),
 }
 
@@ -442,36 +593,111 @@ impl Drop for Permit {
     }
 }
 
-struct Lease<K: Eq + Hash, S, E, M> {
+enum CrashDecision {
+    Recover {
+        restarts_in_window: usize,
+    },
+    Quarantined {
+        restarts_in_window: usize,
+        active_actors: usize,
+    },
+}
+
+struct Lease<K: Eq + Hash + Clone, S, E, M> {
     key: K,
     owner: Arc<()>,
     shared: Weak<Shared<K, S, E, M>>,
+    retired: bool,
 }
 
-impl<K: Eq + Hash, S, E, M> Lease<K, S, E, M> {
+impl<K: Eq + Hash + Clone, S, E, M> Lease<K, S, E, M> {
     // Admission and idle eviction must see the same mailbox under the same lock.
-    fn retire(&self, idle: bool) -> bool {
+    fn retire_with(&mut self, idle: bool, reason: ActorExitReason) -> bool {
+        if self.retired {
+            return true;
+        }
         let Some(shared) = self.shared.upgrade() else {
+            self.retired = true;
             return true;
         };
-        let mut slots = shared.lock();
-        if let Some(entry) = slots.entries.get(&self.key)
-            && Arc::ptr_eq(&entry.owner, &self.owner)
-        {
-            if idle && entry.sender.capacity() != entry.sender.max_capacity() {
-                return false;
+        let active_actors = {
+            let mut slots = shared.lock();
+            if let Some(entry) = slots.entries.get(&self.key)
+                && Arc::ptr_eq(&entry.owner, &self.owner)
+            {
+                if idle && entry.sender.capacity() != entry.sender.max_capacity() {
+                    return false;
+                }
+                slots.entries.remove(&self.key);
+                while slots.workers.try_join_next().is_some() {}
+                shared.changed.send_replace(());
             }
-            slots.entries.remove(&self.key);
-            while slots.workers.try_join_next().is_some() {}
-            shared.changed.send_replace(());
-        }
+            slots.entries.len()
+        };
+        self.retired = true;
+        shared.telemetry.emit(&RuntimeEvent::ActorExited {
+            reason,
+            active_actors,
+        });
         true
+    }
+
+    fn record_crash(&mut self, budget: RestartBudget) -> CrashDecision {
+        let now = Instant::now();
+        let Some(shared) = self.shared.upgrade() else {
+            self.retired = true;
+            return CrashDecision::Quarantined {
+                restarts_in_window: 1,
+                active_actors: 0,
+            };
+        };
+        let mut slots = shared.lock();
+        let history = slots.restarts.entry(self.key.clone()).or_default();
+        while let Some(&oldest) = history.front() {
+            if now.saturating_duration_since(oldest) >= budget.window {
+                history.pop_front();
+            } else {
+                break;
+            }
+        }
+        history.push_back(now);
+        let restarts_in_window = history.len();
+        if restarts_in_window > budget.max_restarts {
+            slots
+                .quarantined
+                .insert(self.key.clone(), now + budget.window);
+            if let Some(entry) = slots.entries.get(&self.key)
+                && Arc::ptr_eq(&entry.owner, &self.owner)
+            {
+                slots.entries.remove(&self.key);
+                shared.changed.send_replace(());
+            }
+            self.retired = true;
+            CrashDecision::Quarantined {
+                restarts_in_window,
+                active_actors: slots.entries.len(),
+            }
+        } else {
+            CrashDecision::Recover { restarts_in_window }
+        }
     }
 }
 
-impl<K: Eq + Hash, S, E, M> Drop for Lease<K, S, E, M> {
+impl<K: Eq + Hash + Clone, S, E, M> Drop for Lease<K, S, E, M> {
     fn drop(&mut self) {
-        self.retire(false);
+        if !self.retired {
+            let reason = self
+                .shared
+                .upgrade()
+                .map_or(ActorExitReason::Shutdown, |shared| {
+                    if shared.lock().closed {
+                        ActorExitReason::Shutdown
+                    } else {
+                        ActorExitReason::ChannelClosed
+                    }
+                });
+            self.retire_with(false, reason);
+        }
     }
 }
 
@@ -507,7 +733,7 @@ where
 
     /// Total admitted events, including queued turns and those awaiting initialization.
     pub fn in_flight(&self) -> usize {
-        self.config.limits.in_flight - self.available()
+        self.shared.in_flight()
     }
 
     /// Number of free admission slots across all keys.
@@ -520,6 +746,76 @@ where
         self.shared.lock().closed
     }
 
+    /// Register a custom sink for structured [`RuntimeEvent`] observations.
+    pub fn add_sink(&self, sink: impl TelemetrySink) -> SinkId {
+        self.shared.telemetry.add_sink(sink)
+    }
+
+    /// Detach a previously registered telemetry sink. Returns `true` if removed.
+    pub fn remove_sink(&self, id: SinkId) -> bool {
+        self.shared.telemetry.remove_sink(id)
+    }
+
+    fn try_snapshot(&self) -> Option<(usize, LifecyclePhase)> {
+        match self.shared.slots.try_lock() {
+            Ok(guard) => Some((guard.entries.len(), guard.phase)),
+            Err(TryLockError::Poisoned(poisoned)) => {
+                let guard = poisoned.into_inner();
+                Some((guard.entries.len(), guard.phase))
+            }
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Run a time-bounded health probe against the registry.
+    ///
+    /// Returns [`HealthStatus::Unavailable`] if the registry does not respond
+    /// within `probe_timeout` or has already completed shutdown,
+    /// [`HealthStatus::Draining`] during shutdown, [`HealthStatus::Overloaded`]
+    /// when admission limits are saturated, and [`HealthStatus::Healthy`]
+    /// otherwise.
+    pub async fn health(&self, probe_timeout: Duration) -> HealthReport {
+        let limit = self.config.limits.in_flight;
+        let max_actors = self.config.limits.actors;
+        let snapshot = if probe_timeout.is_zero() {
+            self.try_snapshot()
+        } else {
+            timeout(probe_timeout, async {
+                loop {
+                    if let Some(snap) = self.try_snapshot() {
+                        return snap;
+                    }
+                    sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .ok()
+        };
+        let in_flight = self.in_flight();
+        let Some((sessions, phase)) = snapshot else {
+            return HealthReport {
+                status: HealthStatus::Unavailable,
+                sessions: 0,
+                in_flight,
+                limit,
+            };
+        };
+        let status = match phase {
+            LifecyclePhase::Stopped => HealthStatus::Unavailable,
+            LifecyclePhase::Draining => HealthStatus::Draining,
+            LifecyclePhase::Running if in_flight >= limit || sessions >= max_actors => {
+                HealthStatus::Overloaded
+            }
+            LifecyclePhase::Running => HealthStatus::Healthy,
+        };
+        HealthReport {
+            status,
+            sessions,
+            in_flight,
+            limit,
+        }
+    }
+
     /// Compute the configured key without creating an actor.
     pub fn key(&self, update: &M) -> Option<K> {
         (self.config.route)(update)
@@ -528,6 +824,7 @@ where
     /// Admit without waiting for another handler or for any queue to drain.
     pub fn try_dispatch(&self, update: M) -> Result<Ticket<E>, Rejected<M>> {
         let Some(key) = self.key(&update) else {
+            self.emit_rejection(RejectReason::NoKey);
             return Err(Rejected {
                 update: Box::new(update),
                 reason: RejectReason::NoKey,
@@ -536,7 +833,57 @@ where
         self.admit(key, Box::new(update))
     }
 
+    fn emit_rejection(&self, reason: RejectReason) {
+        self.shared
+            .telemetry
+            .emit(&RuntimeEvent::AdmissionRejected {
+                reason,
+                in_flight: self.in_flight(),
+                limit: self.config.limits.in_flight,
+            });
+    }
+
+    fn prepare_turn(&self, update: Box<M>) -> Result<PreparedTurn<S, E, M>, Rejected<M>> {
+        let Ok(slot) = Arc::clone(&self.shared.permits).try_acquire_owned() else {
+            return Err(Rejected {
+                update,
+                reason: RejectReason::Capacity,
+            });
+        };
+        let permit = Permit {
+            slot: Some(slot),
+            changed: self.shared.changed.clone(),
+        };
+        let (reply, result) = oneshot::channel();
+        Ok((
+            Command::Turn(Arc::from(update), reply, permit),
+            Ticket(result),
+        ))
+    }
+
     pub(crate) fn admit(&self, key: K, update: Box<M>) -> Result<Ticket<E>, Rejected<M>> {
+        let outcome = self.admit_locked(key, update);
+        match outcome {
+            Ok((ticket, spawned_active)) => {
+                if let Some(active_actors) = spawned_active {
+                    self.shared
+                        .telemetry
+                        .emit(&RuntimeEvent::ActorSpawned { active_actors });
+                }
+                Ok(ticket)
+            }
+            Err(rejected) => {
+                self.emit_rejection(rejected.reason);
+                Err(rejected)
+            }
+        }
+    }
+
+    fn admit_locked(
+        &self,
+        key: K,
+        update: Box<M>,
+    ) -> Result<(Ticket<E>, Option<usize>), Rejected<M>> {
         let mut slots = self.shared.lock();
         if slots.closed {
             return Err(Rejected {
@@ -544,26 +891,23 @@ where
                 reason: RejectReason::Closed,
             });
         }
-        let turn = |update| {
-            let Ok(slot) = self.shared.permits.clone().try_acquire_owned() else {
+        let now = Instant::now();
+        if let Some(&until) = slots.quarantined.get(&key) {
+            if now < until {
                 return Err(Rejected {
                     update,
-                    reason: RejectReason::Capacity,
+                    reason: RejectReason::RestartLimit,
                 });
-            };
-            let permit = Permit {
-                slot: Some(slot),
-                changed: self.shared.changed.clone(),
-            };
-            let (reply, result) = oneshot::channel();
-            Ok((Command::Turn(update, reply, permit), Ticket(result)))
-        };
+            }
+            slots.quarantined.remove(&key);
+            slots.restarts.remove(&key);
+        }
         if let Some(entry) = slots.entries.get(&key) {
             match entry.sender.try_reserve() {
                 Ok(space) => {
-                    let (command, ticket) = turn(update)?;
+                    let (command, ticket) = self.prepare_turn(update)?;
                     space.send(command);
-                    return Ok(ticket);
+                    return Ok((ticket, None));
                 }
                 Err(mpsc::error::TrySendError::Full(())) => {
                     return Err(Rejected {
@@ -582,26 +926,45 @@ where
                 reason: RejectReason::ActorLimit,
             });
         }
-        let (first, ticket) = turn(update)?;
+        let (first, ticket) = self.prepare_turn(update)?;
         let (sender, receiver) = mpsc::channel(self.config.limits.mailbox);
         let owner = Arc::new(());
         let lease = Lease {
             key: key.clone(),
-            owner: owner.clone(),
+            owner: Arc::clone(&owner),
             shared: Arc::downgrade(&self.shared),
+            retired: false,
         };
         slots.entries.insert(key, Entry { sender, owner });
+        let active_actors = slots.entries.len();
         // The first turn occupies the actor itself. The full queue is available
         // to followers even while the asynchronous loader is suspended.
-        let config = self.config.clone();
+        let config = Arc::clone(&self.config);
+        let runtime = self.runtime.clone();
         let changed = self.shared.changed.clone();
+        let force_stop = self.shared.force_stop.subscribe();
+        let telemetry = Arc::clone(&self.shared.telemetry);
+        let shared = Arc::downgrade(&self.shared);
         slots.workers.spawn_on(
             async move {
-                run_actor(&config, lease, first, receiver, &changed).await;
+                run_actor(
+                    ActorTask {
+                        config,
+                        runtime,
+                        lease,
+                        queue: receiver,
+                        changed,
+                        force_stop,
+                        telemetry,
+                        shared,
+                    },
+                    first,
+                )
+                .await;
             },
             &self.runtime,
         );
-        Ok(ticket)
+        Ok((ticket, Some(active_actors)))
     }
 
     /// Read a snapshot in FIFO order. Never starts an absent session.
@@ -652,8 +1015,11 @@ where
         self.shared.changed.subscribe()
     }
 
-    /// Close all senders, then join workers. Returns false if the deadline forced cancellation.
-    /// The first call sets the deadline. Cancelling a waiter never aborts draining.
+    /// Close all senders, drain active turns within `grace`, run `on_shutdown`,
+    /// hand off any unfinished events on timeout, and join workers.
+    ///
+    /// Returns `false` if the deadline forced cancellation. The first call sets
+    /// the deadline. Cancelling a waiter never aborts draining.
     pub async fn shutdown(&self, grace: Duration) -> bool {
         let mut result = self
             .shared
@@ -670,99 +1036,496 @@ where
         let mut tasks = {
             let mut slots = self.shared.lock();
             slots.closed = true;
+            slots.phase = LifecyclePhase::Draining;
             self.shared.close.notify_one();
             slots.entries.clear();
             self.shared.changed.send_replace(());
             mem::take(&mut slots.workers)
         };
+        let telemetry = Arc::clone(&self.shared.telemetry);
+        telemetry.emit(&RuntimeEvent::Shutdown {
+            phase: ShutdownPhase::Started,
+            remaining_in_flight: self.in_flight(),
+        });
         // The task owns the JoinSet so losing a select! race in the caller
         // cannot drop it and silently abort work accepted by another caller.
         let (finished, result) = watch::channel(None);
+        let config = Arc::clone(&self.config);
+        let shared = Arc::downgrade(&self.shared);
+        let force_stop = self.shared.force_stop.clone();
+        let runtime = self.runtime.clone();
         self.runtime.spawn(async move {
             let drained = timeout(grace, async { while tasks.join_next().await.is_some() {} })
                 .await
                 .is_ok();
-            if !drained {
+            if drained {
+                telemetry.emit(&RuntimeEvent::Shutdown {
+                    phase: ShutdownPhase::Drained,
+                    remaining_in_flight: 0,
+                });
+            } else {
+                let remaining = shared.upgrade().map_or(0, |s| s.in_flight());
+                telemetry.emit(&RuntimeEvent::Shutdown {
+                    phase: ShutdownPhase::TimedOut,
+                    remaining_in_flight: remaining,
+                });
+                force_stop.send_replace(true);
+                let _ = timeout(COOPERATIVE_ABORT_GRACE, async {
+                    while tasks.join_next().await.is_some() {}
+                })
+                .await;
                 tasks.shutdown().await;
             }
+            if let Some(hook) = config.take_shutdown_hook() {
+                let hook_task = runtime.spawn(hook());
+                if hook_task.await.is_err() {
+                    warn!("on_shutdown hook panicked or was cancelled");
+                }
+            }
+            let remaining = if let Some(shared) = shared.upgrade() {
+                shared.lock().phase = LifecyclePhase::Stopped;
+                shared.in_flight()
+            } else {
+                0
+            };
+            telemetry.emit(&RuntimeEvent::Shutdown {
+                phase: ShutdownPhase::Completed,
+                remaining_in_flight: remaining,
+            });
             finished.send_replace(Some(drained));
         });
         result
     }
 }
 
-async fn run_actor<P, I, R, K, S, E, D, M: 'static>(
-    config: &Registry<P, I, R, M>,
+struct ActorTask<P, I, R, K: Eq + Hash + Clone, S, E, M> {
+    config: Arc<Registry<P, I, R, M>>,
+    runtime: Handle,
     lease: Lease<K, S, E, M>,
-    first: Command<S, E, M>,
-    mut queue: mpsc::Receiver<Command<S, E, M>>,
-    changed: &watch::Sender<()>,
-) where
-    P: Program<S, E, D, M>,
-    I: Initialize<K, S, E>,
+    queue: mpsc::Receiver<Command<S, E, M>>,
+    changed: watch::Sender<()>,
+    force_stop: watch::Receiver<bool>,
+    telemetry: Arc<Telemetry>,
+    shared: Weak<Shared<K, S, E, M>>,
+}
+
+async fn wait_force_stop(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow_and_update() {
+            return;
+        }
+    }
+    pending::<()>().await;
+}
+
+enum TurnStep<S, E> {
+    Completed(Result<Change<S>, E>),
+    TimedOut,
+    Panicked,
+    ForceStopped,
+}
+
+async fn await_turn<S: 'static, E: 'static>(
+    turn_set: &mut JoinSet<Result<Change<S>, E>>,
+    turn_limit: Option<Duration>,
+    force_stop: &mut watch::Receiver<bool>,
+) -> TurnStep<S, E> {
+    match turn_limit {
+        Some(delay) => {
+            tokio::select! {
+                biased;
+                () = wait_force_stop(force_stop) => TurnStep::ForceStopped,
+                outcome = timeout(delay, turn_set.join_next()) => match outcome {
+                    Ok(Some(Ok(result))) => TurnStep::Completed(result),
+                    Ok(Some(Err(_)) | None) => TurnStep::Panicked,
+                    Err(_) => TurnStep::TimedOut,
+                },
+            }
+        }
+        None => {
+            tokio::select! {
+                biased;
+                () = wait_force_stop(force_stop) => TurnStep::ForceStopped,
+                outcome = turn_set.join_next() => match outcome {
+                    Some(Ok(result)) => TurnStep::Completed(result),
+                    Some(Err(_)) | None => TurnStep::Panicked,
+                },
+            }
+        }
+    }
+}
+
+fn fail_queued_commands<S, E, M>(queue: &mut mpsc::Receiver<Command<S, E, M>>) {
+    queue.close();
+    while let Ok(command) = queue.try_recv() {
+        if let Command::Turn(_, tx, permit) = command {
+            drop(permit);
+            let _ = tx.send(Err(TurnError::ActorStopped));
+        }
+    }
+}
+
+fn handoff_queued_commands<P, I, R, S, E, M>(
+    config: &Registry<P, I, R, M>,
+    queue: &mut mpsc::Receiver<Command<S, E, M>>,
+) {
+    queue.close();
+    while let Ok(command) = queue.try_recv() {
+        if let Command::Turn(update, tx, permit) = command {
+            config.notify_unfinished(Unfinished {
+                event: update,
+                reason: UnfinishedReason::QueuedAtShutdown,
+            });
+            drop(permit);
+            let _ = tx.send(Err(TurnError::ActorStopped));
+        }
+    }
+}
+
+fn handoff_command<P, I, R, S, E, M>(
+    config: &Registry<P, I, R, M>,
+    command: Command<S, E, M>,
+    reason: UnfinishedReason,
+) {
+    if let Command::Turn(update, tx, permit) = command {
+        config.notify_unfinished(Unfinished {
+            event: update,
+            reason,
+        });
+        drop(permit);
+        let _ = tx.send(Err(TurnError::ActorStopped));
+    }
+}
+
+enum InitStep<S, E> {
+    Loaded(S),
+    Failed {
+        error: TurnError<E>,
+        timed_out: bool,
+    },
+    ForceStopped,
+}
+
+async fn run_init<P, I, R, K, S, E, M>(
+    config: &Arc<Registry<P, I, R, M>>,
+    runtime: &Handle,
+    key: K,
+    force_stop: &mut watch::Receiver<bool>,
+) -> InitStep<S, E>
+where
+    P: Send + Sync + 'static,
+    I: Initialize<K, S, E> + 'static,
+    R: Send + Sync + 'static,
+    K: Send + 'static,
+    S: Send + 'static,
+    E: Send + 'static,
+    M: Send + Sync + 'static,
+{
+    let mut init_set = JoinSet::new();
+    let cfg = Arc::clone(config);
+    init_set.spawn_on(async move { cfg.init.initialize(key).await }, runtime);
+    tokio::select! {
+        biased;
+        () = wait_force_stop(force_stop) => {
+            init_set.abort_all();
+            InitStep::ForceStopped
+        }
+        outcome = timeout(config.limits.init, init_set.join_next()) => match outcome {
+            Ok(Some(Ok(Ok(session)))) => InitStep::Loaded(session),
+            Ok(Some(Ok(Err(error)))) => InitStep::Failed {
+                error: TurnError::Initialize(error),
+                timed_out: false,
+            },
+            Ok(Some(Err(_)) | None) => InitStep::Failed {
+                error: TurnError::ActorStopped,
+                timed_out: false,
+            },
+            Err(_) => {
+                init_set.abort_all();
+                InitStep::Failed {
+                    error: TurnError::InitTimeout,
+                    timed_out: true,
+                }
+            }
+        },
+    }
+}
+
+enum LoopControl {
+    Continue,
+    Stop,
+}
+
+async fn next_command<P, I, R, K, S, E, M>(
+    task: &mut ActorTask<P, I, R, K, S, E, M>,
+    next: &mut Option<Command<S, E, M>>,
+) -> Option<Command<S, E, M>>
+where
     K: Eq + Hash + Clone,
 {
-    let loaded = timeout(
-        config.limits.init,
-        config.init.initialize(lease.key.clone()),
+    if *task.force_stop.borrow() {
+        if let Some(pending_cmd) = next.take() {
+            handoff_command(
+                &task.config,
+                pending_cmd,
+                UnfinishedReason::QueuedAtShutdown,
+            );
+        }
+        handoff_queued_commands(&task.config, &mut task.queue);
+        task.lease.retire_with(false, ActorExitReason::Shutdown);
+        return None;
+    }
+    if let Some(command) = next.take() {
+        return Some(command);
+    }
+    loop {
+        let received = match task.config.limits.idle {
+            Some(delay) => {
+                tokio::select! {
+                    biased;
+                    () = wait_force_stop(&mut task.force_stop) => {
+                        handoff_queued_commands(&task.config, &mut task.queue);
+                        task.lease.retire_with(false, ActorExitReason::Shutdown);
+                        return None;
+                    }
+                    result = timeout(delay, task.queue.recv()) => match result {
+                        Ok(message) => message,
+                        Err(_) if task.lease.retire_with(true, ActorExitReason::Idle) => return None,
+                        Err(_) => continue,
+                    },
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    () = wait_force_stop(&mut task.force_stop) => {
+                        handoff_queued_commands(&task.config, &mut task.queue);
+                        task.lease.retire_with(false, ActorExitReason::Shutdown);
+                        return None;
+                    }
+                    message = task.queue.recv() => message,
+                }
+            }
+        };
+        let Some(command) = received else {
+            let reason = task
+                .shared
+                .upgrade()
+                .map_or(ActorExitReason::Shutdown, |shared| {
+                    if shared.lock().closed {
+                        ActorExitReason::Shutdown
+                    } else {
+                        ActorExitReason::ChannelClosed
+                    }
+                });
+            task.lease.retire_with(false, reason);
+            return None;
+        };
+        task.changed.send_replace(());
+        return Some(command);
+    }
+}
+
+fn handle_turn_panic<P, I, R, K, S, E, M>(
+    task: &mut ActorTask<P, I, R, K, S, E, M>,
+    tx: oneshot::Sender<ResultOf<E>>,
+    permit: Permit,
+    duration: Duration,
+) -> LoopControl
+where
+    K: Eq + Hash + Clone,
+{
+    drop(permit);
+    let _ = tx.send(Err(TurnError::ActorStopped));
+    let remaining = task.shared.upgrade().map_or(0, |shared| shared.in_flight());
+    task.telemetry.emit(&RuntimeEvent::TurnFinished {
+        outcome: TurnOutcomeKind::Panicked,
+        duration,
+        in_flight: remaining,
+    });
+    let budget = task.config.limits.restart;
+    match task.lease.record_crash(budget) {
+        CrashDecision::Recover { restarts_in_window } => {
+            task.telemetry.emit(&RuntimeEvent::ActorPanicked {
+                restarts_in_window,
+                max_restarts: budget.max_restarts,
+            });
+            LoopControl::Continue
+        }
+        CrashDecision::Quarantined {
+            restarts_in_window,
+            active_actors,
+        } => {
+            task.telemetry.emit(&RuntimeEvent::ActorPanicked {
+                restarts_in_window,
+                max_restarts: budget.max_restarts,
+            });
+            task.telemetry.emit(&RuntimeEvent::ActorQuarantined {
+                restarts_in_window,
+                max_restarts: budget.max_restarts,
+                window: budget.window,
+            });
+            fail_queued_commands(&mut task.queue);
+            task.telemetry.emit(&RuntimeEvent::ActorExited {
+                reason: ActorExitReason::RestartBudgetExceeded,
+                active_actors,
+            });
+            LoopControl::Stop
+        }
+    }
+}
+
+async fn run_turn<P, I, R, K, S, E, D, M>(
+    task: &mut ActorTask<P, I, R, K, S, E, M>,
+    session: &mut Arc<S>,
+    update: Arc<M>,
+    tx: oneshot::Sender<ResultOf<E>>,
+    permit: Permit,
+) -> LoopControl
+where
+    P: Program<S, E, D, M> + 'static,
+    I: Initialize<K, S, E> + 'static,
+    R: Send + Sync + 'static,
+    K: Eq + Hash + Clone + Send + 'static,
+    S: Send + Sync + 'static,
+    E: Send + 'static,
+    D: 'static,
+    M: Send + Sync + 'static,
+{
+    let started_at = Instant::now();
+    let in_flight = task.shared.upgrade().map_or(0, |shared| shared.in_flight());
+    task.telemetry.emit(&RuntimeEvent::TurnStarted {
+        in_flight,
+        queue_depth: task.queue.len(),
+    });
+
+    let mut turn_set = JoinSet::new();
+    let cfg = Arc::clone(&task.config);
+    let current = Arc::clone(session);
+    let event = Arc::clone(&update);
+    turn_set.spawn_on(
+        async move { cfg.program.dispatch(current.as_ref(), event.as_ref()).await },
+        &task.runtime,
+    );
+
+    match await_turn(&mut turn_set, task.config.limits.turn, &mut task.force_stop).await {
+        TurnStep::ForceStopped => {
+            turn_set.abort_all();
+            task.config.notify_unfinished(Unfinished {
+                event: update,
+                reason: UnfinishedReason::InFlightTimeout,
+            });
+            drop(permit);
+            let _ = tx.send(Err(TurnError::ActorStopped));
+            handoff_queued_commands(&task.config, &mut task.queue);
+            task.lease.retire_with(false, ActorExitReason::Shutdown);
+            LoopControl::Stop
+        }
+        TurnStep::TimedOut => {
+            turn_set.abort_all();
+            drop(permit);
+            let _ = tx.send(Err(TurnError::Timeout));
+            let remaining = task.shared.upgrade().map_or(0, |shared| shared.in_flight());
+            task.telemetry.emit(&RuntimeEvent::TurnFinished {
+                outcome: TurnOutcomeKind::Timeout,
+                duration: started_at.elapsed(),
+                in_flight: remaining,
+            });
+            LoopControl::Continue
+        }
+        TurnStep::Completed(result) => {
+            let (outcome, kind) = match result {
+                Ok(Change::Pass) => (Ok(Outcome::Unmatched), TurnOutcomeKind::Unmatched),
+                Ok(Change::Handled) => (Ok(Outcome::Handled), TurnOutcomeKind::Handled),
+                Ok(Change::Set(next_session)) => {
+                    *session = Arc::new(next_session);
+                    (Ok(Outcome::Changed), TurnOutcomeKind::Changed)
+                }
+                Err(err) => {
+                    error!(
+                        update_id = update_id(update.as_ref()),
+                        "chat handler failed"
+                    );
+                    (Err(TurnError::Handler(err)), TurnOutcomeKind::HandlerError)
+                }
+            };
+            drop(permit);
+            let _ = tx.send(outcome);
+            let remaining = task.shared.upgrade().map_or(0, |shared| shared.in_flight());
+            task.telemetry.emit(&RuntimeEvent::TurnFinished {
+                outcome: kind,
+                duration: started_at.elapsed(),
+                in_flight: remaining,
+            });
+            LoopControl::Continue
+        }
+        TurnStep::Panicked => handle_turn_panic(task, tx, permit, started_at.elapsed()),
+    }
+}
+
+async fn run_actor<P, I, R, K, S, E, D, M>(
+    mut task: ActorTask<P, I, R, K, S, E, M>,
+    first: Command<S, E, M>,
+) where
+    P: Program<S, E, D, M> + 'static,
+    I: Initialize<K, S, E> + 'static,
+    R: Send + Sync + 'static,
+    K: Eq + Hash + Clone + Send + 'static,
+    S: Send + Sync + 'static,
+    E: Send + 'static,
+    D: 'static,
+    M: Send + Sync + 'static,
+{
+    let mut session = match run_init(
+        &task.config,
+        &task.runtime,
+        task.lease.key.clone(),
+        &mut task.force_stop,
     )
-    .await;
-    let mut actor = match loaded
-        .map_err(|_| TurnError::InitTimeout)
-        .and_then(|r| r.map_err(TurnError::Initialize))
+    .await
     {
-        Ok(session) => Actor::new(session),
-        Err(reason) => {
-            lease.retire(false);
+        InitStep::Loaded(initial) => Arc::new(initial),
+        InitStep::ForceStopped => {
+            task.lease.retire_with(false, ActorExitReason::Shutdown);
+            handoff_command(&task.config, first, UnfinishedReason::InFlightTimeout);
+            handoff_queued_commands(&task.config, &mut task.queue);
+            return;
+        }
+        InitStep::Failed {
+            error: init_err,
+            timed_out,
+        } => {
+            task.lease.retire_with(false, ActorExitReason::InitFailed);
+            task.telemetry.emit(&RuntimeEvent::InitFailed { timed_out });
             if let Command::Turn(update, reply, permit) = first {
-                tracing::error!(
+                error!(
                     update_id = update_id(update.as_ref()),
                     "session initialization failed"
                 );
                 drop(permit);
-                let _ = reply.send(Err(reason));
+                let _ = reply.send(Err(init_err));
             }
+            fail_queued_commands(&mut task.queue);
             return;
         }
     };
+
     let mut next = Some(first);
-    loop {
-        let command = if let Some(command) = next.take() {
-            command
-        } else {
-            let command = match config.limits.idle {
-                Some(delay) => match timeout(delay, queue.recv()).await {
-                    Ok(message) => message,
-                    Err(_) if lease.retire(true) => return,
-                    Err(_) => continue,
-                },
-                None => queue.recv().await,
-            };
-            let Some(command) = command else { return };
-            changed.send_replace(());
-            command
-        };
+    while let Some(command) = next_command(&mut task, &mut next).await {
         match command {
             Command::Read(copy, tx) => {
-                let _ = tx.send(copy(actor.session()));
+                let _ = tx.send(copy(session.as_ref()));
             }
             Command::Turn(update, tx, permit) => {
-                let turn = actor.receive(&config.program, &update);
-                let result = match config.limits.turn {
-                    Some(delay) => timeout(delay, turn)
-                        .await
-                        .map_err(|_| TurnError::Timeout)
-                        .and_then(|r| r.map_err(TurnError::Handler)),
-                    None => turn.await.map_err(TurnError::Handler),
-                };
-                if result.is_err() {
-                    tracing::error!(
-                        update_id = update_id(update.as_ref()),
-                        "chat handler failed"
-                    );
+                if matches!(
+                    run_turn(&mut task, &mut session, update, tx, permit).await,
+                    LoopControl::Stop
+                ) {
+                    return;
                 }
-                drop(permit);
-                let _ = tx.send(result);
             }
         }
     }
@@ -774,7 +1537,7 @@ mod tests {
 
     use relega_core::bot::Bot;
 
-    use super::{Lease, Registry};
+    use super::{ActorExitReason, HealthStatus, Lease, Registry};
 
     #[tokio::test]
     async fn stale_owner_cannot_retire_its_replacement() {
@@ -790,16 +1553,43 @@ mod tests {
             .expect("turn");
 
         // Reproduce the gap between retiring an idle owner and dropping its lease.
-        let stale = Lease {
-            owner: actors.shared.lock().entries[&key].owner.clone(),
+        let mut stale = Lease {
+            owner: Arc::clone(&actors.shared.lock().entries[&key].owner),
             key,
             shared: Arc::downgrade(&actors.shared),
+            retired: false,
         };
-        assert!(stale.retire(true));
+        assert!(stale.retire_with(true, ActorExitReason::Idle));
         let ticket = actors.try_dispatch(update).expect("replace");
         drop(stale);
         ticket.await.expect("successor");
         assert_eq!(actors.session(&key).await.expect("snapshot"), Some(()));
+        assert!(actors.shutdown(Duration::from_secs(1)).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "deliberately holds the registry mutex across health() to simulate a hung registry"
+    )]
+    async fn hung_registry_health_probe_returns_unavailable_within_deadline() {
+        let actors = Registry::keyed(Bot::<(), (), (), u8>::new(()), || (), |key: &u8| Some(*key))
+            .start()
+            .expect("registry");
+        assert_eq!(
+            actors.health(Duration::from_secs(1)).await.status,
+            HealthStatus::Healthy
+        );
+
+        let guard = actors.shared.lock();
+        let report = actors.health(Duration::from_millis(20)).await;
+        assert_eq!(report.status, HealthStatus::Unavailable);
+        assert_eq!(report.http_status_code(), 503);
+        drop(guard);
+
+        let recovered = actors.health(Duration::from_secs(1)).await;
+        assert_eq!(recovered.status, HealthStatus::Healthy);
+        assert_eq!(recovered.http_status_code(), 200);
         assert!(actors.shutdown(Duration::from_secs(1)).await);
     }
 }

@@ -85,6 +85,7 @@ pub(super) fn check() -> Result<()> {
         ("relega-room", minimal, Build::Actors),
         ("relega-tokio", minimal, Build::ActorRuntime),
         ("relega-webchat", &[], Build::WebChat),
+        ("relega-webrooms", &[], Build::WebChat),
         ("relega", &[], Build::DefaultFacade),
         ("relega", tokio_only, Build::Runtime),
         ("relega-tokio", &[], Build::Runtime),
@@ -203,6 +204,7 @@ fn check_binary_targets(from: &str, targets: &[Target], errors: &mut Vec<String>
     let allowed_bins: &[&str] = match from {
         "xtask" => &["xtask"],
         "relega-webchat" => &["relega-webchat"],
+        "relega-webrooms" => &["relega-webrooms"],
         _ => &[],
     };
     for target in targets {
@@ -245,7 +247,7 @@ fn permitted(
                 "dev",
                 "relega-testing" | "relega-reqwest" | "serde_json" | "tokio"
             )
-        )
+        ) || (kind == "normal" && optional && to == "serde")
     } else if from == "relega-room" {
         matches!(
             (kind, to),
@@ -258,6 +260,22 @@ fn permitted(
                 "normal",
                 "relega-core" | "relega-tokio" | "relega-room" | "tokio" | "axum"
             ) | ("dev", "futures-util" | "tokio-tungstenite")
+        )
+    } else if from == "relega-webrooms" {
+        matches!(
+            (kind, to),
+            (
+                "normal",
+                "relega-core"
+                    | "relega-tokio"
+                    | "relega-room"
+                    | "tokio"
+                    | "axum"
+                    | "futures-util"
+                    | "serde"
+                    | "serde_json"
+                    | "tracing"
+            ) | ("dev", "tokio-tungstenite")
         )
     } else if internal {
         allowed_internal.contains(&to)
@@ -309,7 +327,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
         // Allowed internal edges always point downwards, ruling out cycles by construction.
         let allowed_internal: &[&str] = match from {
             "relega-types" | "relega-macros" | "relega-tokio" | "relega-cluster" | "xtask"
-            | "relega-room" | "relega-webchat" => &[],
+            | "relega-room" | "relega-webchat" | "relega-webrooms" => &[],
             "relega-core" | "relega-client" => &["relega-types"],
             "relega-http" => &["relega-client"],
             "relega-reqwest" | "relega-ureq" => &["relega-client", "relega-http"],

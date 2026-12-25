@@ -1166,6 +1166,7 @@ dependencies = [
  "relega-core",
  "relega-reqwest",
  "relega-testing",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",
@@ -1202,6 +1203,22 @@ dependencies = [
  "relega-tokio",
  "tokio",
  "tokio-tungstenite",
+]
+
+[[package]]
+name = "relega-webrooms"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "relega-core",
+ "relega-room",
+ "relega-tokio",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
 ]
 
 [[package]]

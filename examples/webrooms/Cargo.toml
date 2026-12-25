@@ -1,0 +1,25 @@
+[package]
+name = "relega-webrooms"
+description = "Authenticated multi-user WebSocket rooms with a bot participant and isolated private forms"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "ws"] }
+futures-util = { version = "0.3", features = ["sink"] }
+relega-core.workspace = true
+relega-room.workspace = true
+relega-tokio = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "signal", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"

@@ -1,5 +1,6 @@
-//! Bounded per-key actors and optional Telegram long polling, outbound queue,
-//! and broadcast runner on an application-owned Tokio runtime.
+//! Bounded per-key actors, supervision, health probing, structured telemetry,
+//! and optional Telegram long polling, outbound queue, and broadcast runner on
+//! an application-owned Tokio runtime.
 //!
 //! Build a [`Registry`] from a statically composed program. Admission returns a
 //! [`Ticket`] immediately. Await it to observe completion. Dropping the ticket
@@ -8,7 +9,8 @@
 //!
 //! Use [`Registry::keyed`] with an application-defined event and key selector.
 //! Disable default features to leave out the Telegram client, polling, queue,
-//! and broadcast modules.
+//! and broadcast modules. Enable the optional `serde` feature to serialize
+//! [`HealthReport`] directly.
 
 #[cfg(feature = "telegram")]
 pub mod broadcast;
@@ -17,6 +19,7 @@ mod polling;
 #[cfg(feature = "telegram")]
 pub mod queue;
 mod registry;
+mod telemetry;
 
 #[cfg(feature = "telegram")]
 use std::pin::Pin;
@@ -32,13 +35,18 @@ use tokio::time::sleep;
 pub use polling::{PollError, Polling, Progress, Retry, Running, Source, Status};
 
 pub use registry::{
-    Actors, ConfigError, Initialize, Registry, RejectReason, Rejected, Ticket, TurnError,
+    Actors, ConfigError, DEFAULT_MAX_RESTARTS, DEFAULT_RESTART_WINDOW, Initialize, Registry,
+    RejectReason, Rejected, RestartBudget, Ticket, TurnError, Unfinished, UnfinishedReason,
 };
 #[doc(hidden)]
 pub use registry::{Fresh, Loader};
 #[cfg(feature = "telegram")]
 pub use relega_core::session::{
     Sender as SessionSender, SessionKey, by_chat, by_chat_and_sender, by_user,
+};
+pub use telemetry::{
+    ActorExitReason, HealthReport, HealthStatus, RuntimeEvent, ShutdownPhase, SinkId,
+    TelemetrySink, TurnOutcomeKind,
 };
 
 /// Async [`Sleeper`] backed by `tokio::time::sleep` (respects `tokio::time::pause`).

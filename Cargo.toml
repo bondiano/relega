@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/room", "examples/webchat", "xtask"]
+members = ["crates/*", "examples/room", "examples/webchat", "examples/webrooms", "xtask"]
 exclude = ["tests/standalone/echo"]
 
 [workspace.package]

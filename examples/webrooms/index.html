@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relega · Authenticated Rooms</title>
+<style>
+  :root {
+    font: 100%/1.45 system-ui, sans-serif;
+    color: #172f4d;
+    background: #e9f1fb;
+    --blue: #175cbb;
+    --bot: #116466;
+    --priv: #5b3cc4;
+    --muted: #51677e;
+    --line: #dce5ef;
+    --danger: #a13617;
+  }
+  * { box-sizing: border-box }
+  body { margin: 0; min-height: 100dvh; display: grid; place-items: center; padding: 1rem }
+  .shell {
+    width: min(74rem, 100%); height: min(52rem, 94dvh);
+    display: grid; grid-template-rows: auto minmax(0, 1fr);
+    background: #fff; border-radius: 1.15rem; box-shadow: 0 16px 60px #123e6b16;
+    overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; flex-wrap: wrap; gap: .75rem;
+    padding: .9rem 1.25rem; border-bottom: 1px solid var(--line);
+  }
+  header h1 { margin: 0; font-size: 1.05rem; margin-right: auto }
+  .pill {
+    font-size: .78rem; padding: .22rem .6rem; border-radius: 999px;
+    background: #edf5ff; color: var(--blue); font-weight: 600;
+  }
+  .pill.bad { background: #fdece7; color: var(--danger) }
+  .pill.ok { background: #e6f6ef; color: #097a4d }
+  button {
+    border: 0; border-radius: .65rem; padding: .45rem .8rem; cursor: pointer;
+    font: 600 .85rem system-ui, sans-serif; background: #edf5ff; color: var(--blue);
+  }
+  button.primary { background: var(--blue); color: #fff }
+  button.private { background: var(--priv); color: #fff }
+  button.danger { background: #fdece7; color: var(--danger) }
+  button:disabled { opacity: .45; cursor: default }
+  input, select {
+    border: 1px solid #bfd0e2; border-radius: .65rem; padding: .45rem .65rem;
+    font: inherit; color: inherit; min-width: 0;
+  }
+  .workspace {
+    display: grid; grid-template-columns: 15.5rem minmax(0, 1.35fr) minmax(0, 1fr);
+    min-height: 0;
+  }
+  aside, .panel {
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  aside {
+    border-right: 1px solid var(--line); padding: 1rem; gap: 1rem; overflow-y: auto;
+    background: #f8fbff;
+  }
+  .panel { padding: 1rem; gap: .75rem }
+  .panel.private-panel { border-left: 1px solid var(--line); background: #faf9ff }
+  h2 { margin: 0; font-size: .92rem; display: flex; align-items: center; gap: .5rem }
+  .sub { font-size: .78rem; color: var(--muted) }
+  .list { display: flex; flex-direction: column; gap: .4rem }
+  .room-btn {
+    text-align: left; width: 100%; background: #fff; border: 1px solid var(--line);
+    color: inherit; padding: .55rem .7rem; border-radius: .65rem;
+  }
+  .room-btn.active { border-color: var(--blue); background: #edf5ff; color: var(--blue) }
+  .member-row {
+    display: flex; align-items: center; justify-content: space-between; gap: .4rem;
+    font-size: .85rem; padding: .35rem .5rem; background: #fff; border-radius: .5rem;
+    border: 1px solid var(--line);
+  }
+  .log {
+    flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: .55rem;
+    padding-right: .25rem;
+  }
+  .entry {
+    padding: .55rem .75rem; border-radius: .75rem; background: #eff4fa;
+    font-size: .9rem; overflow-wrap: anywhere;
+  }
+  .entry.bot { background: #e8f6f5; border-left: 3px solid var(--bot) }
+  .entry.system { background: #f5f7fa; color: var(--muted); font-size: .82rem }
+  .entry.me { background: #dcebff; border-left: 3px solid var(--blue) }
+  .entry.priv-user { background: #ebe5ff; align-self: flex-end }
+  .entry.priv-bot { background: #fff; border: 1px solid #ddd4fb }
+  .meta { font-size: .72rem; color: var(--muted); margin-bottom: .15rem }
+  .row { display: flex; gap: .45rem }
+  .row input { flex: 1 }
+  .chips { display: flex; flex-wrap: wrap; gap: .4rem }
+  .banner {
+    font-size: .83rem; padding: .5rem .7rem; border-radius: .6rem;
+    background: #fdece7; color: var(--danger);
+  }
+  .banner:empty { display: none }
+  @media (max-width: 56rem) {
+    body { padding: 0 }
+    .shell { height: 100dvh; border-radius: 0 }
+    .workspace { grid-template-columns: 1fr; overflow-y: auto }
+    aside, .panel.private-panel { border: 0; border-top: 1px solid var(--line) }
+  }
+</style>
+<div class="shell">
+  <header>
+    <h1>Relega · A3 Rooms</h1>
+    <span id="health" class="pill">health: …</span>
+    <span id="ws-status" class="pill">disconnected</span>
+    <select id="user-select" aria-label="Demo user">
+      <option value="alice">alice (owner of lobby)</option>
+      <option value="bob">bob</option>
+      <option value="charlie">charlie</option>
+    </select>
+    <button id="login-btn" class="primary">Sign in</button>
+    <button id="logout-btn" disabled>Sign out</button>
+  </header>
+
+  <div class="workspace">
+    <aside>
+      <div>
+        <h2>Rooms</h2>
+        <div id="rooms-list" class="list" style="margin-top:.5rem"></div>
+      </div>
+      <form id="create-room-form" class="row">
+        <input id="new-room-id" placeholder="new-room" maxlength="64" disabled>
+        <button id="create-room-btn" disabled>Create</button>
+      </form>
+      <div>
+        <h2>Members <span id="owner-badge" class="sub"></span></h2>
+        <div id="members-list" class="list" style="margin-top:.5rem"></div>
+      </div>
+      <form id="add-member-form" class="row">
+        <input id="add-member-name" placeholder="charlie" maxlength="64" disabled>
+        <button id="add-member-btn" disabled>Add</button>
+      </form>
+    </aside>
+
+    <section class="panel">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:.5rem">
+        <div>
+          <h2 id="room-title">Shared Room</h2>
+          <div id="room-meta" class="sub">Sign in and select a room.</div>
+        </div>
+        <button id="reconnect-btn" disabled>Reconnect</button>
+      </div>
+      <div id="room-banner" class="banner" role="alert"></div>
+      <div id="room-log" class="log" role="log" aria-label="Room messages"></div>
+      <div class="chips">
+        <button class="room-quick" data-text="/visit" disabled>/visit</button>
+        <button class="room-quick" data-text="/help" disabled>/help</button>
+        <button class="room-quick" data-text="/name" disabled>/name (redirects)</button>
+      </div>
+      <form id="room-form" class="row">
+        <input id="room-input" placeholder="Message room & bot…" maxlength="1500" disabled>
+        <button id="room-send" class="primary" disabled>Send</button>
+      </form>
+    </section>
+
+    <section class="panel private-panel">
+      <div>
+        <h2>Private Bot Form</h2>
+        <div id="private-prompt" class="sub">Isolated per (room, user). Only your tabs see this.</div>
+      </div>
+      <div id="private-log" class="log" role="log" aria-label="Private bot dialog"></div>
+      <div class="chips">
+        <button class="priv-quick" data-text="/name" disabled>/name</button>
+        <button class="priv-quick" data-text="yes" disabled>yes</button>
+        <button class="priv-quick" data-text="no" disabled>no</button>
+        <button class="priv-quick" data-text="/cancel" disabled>/cancel</button>
+        <button class="priv-quick" data-text="/reset" disabled>/reset</button>
+      </div>
+      <form id="private-form" class="row">
+        <input id="private-input" placeholder="Private message to bot…" maxlength="1500" disabled>
+        <button id="private-send" class="private" disabled>Send</button>
+      </form>
+    </section>
+  </div>
+</div>
+
+<script type="module">
+  const $ = id => document.getElementById(id);
+  let currentUser = null;
+  let currentRoom = null;
+  let roomOwner = null;
+  let currentMembers = [];
+  let socket = null;
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", ...(opts.headers || {}) },
+      ...opts,
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : null;
+    if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  async function refreshHealth() {
+    try {
+      const res = await fetch("/healthz");
+      const data = await res.json();
+      const el = $("health");
+      el.textContent = `health: ${data.status} (${data.sessions} actors)`;
+      el.className = "pill " + (res.ok ? "ok" : "bad");
+    } catch {
+      $("health").textContent = "health: offline";
+      $("health").className = "pill bad";
+    }
+  }
+
+  function setControls() {
+    const authed = Boolean(currentUser);
+    const open = socket?.readyState === WebSocket.OPEN;
+    const isOwner = authed && currentRoom && roomOwner === currentUser;
+    $("logout-btn").disabled = !authed;
+    $("new-room-id").disabled = !authed;
+    $("create-room-btn").disabled = !authed;
+    $("add-member-name").disabled = !isOwner;
+    $("add-member-btn").disabled = !isOwner;
+    $("reconnect-btn").disabled = !authed || !currentRoom;
+    $("room-input").disabled = !open;
+    $("room-send").disabled = !open;
+    $("private-input").disabled = !open;
+    $("private-send").disabled = !open;
+    for (const b of document.querySelectorAll(".room-quick, .priv-quick")) b.disabled = !open;
+  }
+
+  function appendRoomEntry(entry) {
+    const el = document.createElement("div");
+    const author = entry.author;
+    const ev = entry.event;
+    let cls = "entry";
+    let label = "";
+    let body = "";
+    if (author.kind === "bot") {
+      cls += " bot";
+      label = `#${entry.seq} · bot (${author.id})` + (ev.in_reply_to ? ` → #${ev.in_reply_to}` : "");
+      body = ev.text;
+    } else if (author.kind === "system") {
+      cls += " system";
+      label = `#${entry.seq} · system`;
+      body = ev.kind === "member_joined" ? `${ev.user} joined the room` : `${ev.user} membership revoked`;
+    } else {
+      if (author.id === currentUser) cls += " me";
+      label = `#${entry.seq} · ${author.id}`;
+      body = ev.text;
+    }
+    el.className = cls;
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.textContent = label;
+    const content = document.createElement("div");
+    content.textContent = body;
+    el.append(meta, content);
+    const log = $("room-log");
+    log.append(el);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function appendPrivate(role, text, prompt) {
+    const el = document.createElement("div");
+    el.className = "entry " + (role === "user" ? "priv-user" : "priv-bot");
+    el.textContent = (role === "user" ? "You: " : "Bot: ") + text;
+    const log = $("private-log");
+    log.append(el);
+    log.scrollTop = log.scrollHeight;
+    if (prompt) $("private-prompt").textContent = prompt;
+  }
+
+  function renderMembers() {
+    const list = $("members-list");
+    list.replaceChildren();
+    $("owner-badge").textContent = roomOwner ? `owner: ${roomOwner}` : "";
+    for (const m of currentMembers) {
+      const row = document.createElement("div");
+      row.className = "member-row";
+      const name = document.createElement("span");
+      name.textContent = m + (m === roomOwner ? " ★" : "");
+      row.append(name);
+      if (currentUser === roomOwner && m !== roomOwner) {
+        const btn = document.createElement("button");
+        btn.className = "danger";
+        btn.textContent = "Revoke";
+        btn.onclick = async () => {
+          try {
+            await api(`/rooms/${encodeURIComponent(currentRoom)}/members/${encodeURIComponent(m)}`, {
+              method: "DELETE",
+            });
+          } catch (err) {
+            $("room-banner").textContent = err.message;
+          }
+        };
+        row.append(btn);
+      }
+      list.append(row);
+    }
+    setControls();
+  }
+
+  async function refreshRooms() {
+    if (!currentUser) {
+      $("rooms-list").replaceChildren();
+      return;
+    }
+    const rooms = await api("/rooms");
+    const list = $("rooms-list");
+    list.replaceChildren();
+    for (const r of rooms) {
+      const btn = document.createElement("button");
+      btn.className = "room-btn" + (r.room_id === currentRoom ? " active" : "");
+      btn.textContent = `${r.room_id} (${r.members.length} members, visits: ${r.visitors})`;
+      btn.onclick = () => connectRoom(r.room_id);
+      list.append(btn);
+    }
+    if (!currentRoom && rooms.length > 0) connectRoom(rooms[0].room_id);
+  }
+
+  function closeSocket() {
+    if (socket) {
+      socket.onopen = socket.onmessage = socket.onclose = null;
+      socket.close();
+      socket = null;
+    }
+  }
+
+  function connectRoom(roomId) {
+    closeSocket();
+    currentRoom = roomId;
+    $("room-title").textContent = `Room: ${roomId}`;
+    $("room-banner").textContent = "";
+    $("room-log").replaceChildren();
+    $("private-log").replaceChildren();
+    const url = new URL(`/ws/rooms/${encodeURIComponent(roomId)}`, location.href);
+    url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    $("ws-status").textContent = "connecting…";
+    $("ws-status").className = "pill";
+    socket = new WebSocket(url);
+    socket.onopen = () => {
+      $("ws-status").textContent = `connected (${currentUser})`;
+      $("ws-status").className = "pill ok";
+      setControls();
+      refreshRooms().catch(() => {});
+    };
+    socket.onmessage = ev => {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "joined") {
+        roomOwner = msg.owner;
+        currentMembers = msg.members;
+        $("room-meta").textContent = `seq #${msg.seq} · visits: ${msg.visitors} · bot: ${msg.bots.join(", ")}`
+          + (msg.history_gap ? " · older history trimmed" : "");
+        $("private-prompt").textContent = msg.private_prompt;
+        $("room-log").replaceChildren();
+        for (const h of msg.history) appendRoomEntry(h);
+        renderMembers();
+      } else if (msg.type === "room_event") {
+        appendRoomEntry(msg);
+        if (msg.event.kind === "member_joined" && !currentMembers.includes(msg.event.user)) {
+          currentMembers.push(msg.event.user);
+          renderMembers();
+        } else if (msg.event.kind === "member_revoked") {
+          currentMembers = currentMembers.filter(m => m !== msg.event.user);
+          renderMembers();
+        }
+      } else if (msg.type === "private") {
+        appendPrivate(msg.role, msg.text, msg.prompt);
+      } else if (msg.type === "error") {
+        $("room-banner").textContent = `${msg.code}: ${msg.message}`;
+      }
+    };
+    socket.onclose = ev => {
+      $("ws-status").textContent = `closed (${ev.code})`;
+      $("ws-status").className = "pill bad";
+      if (ev.code === 4003) $("room-banner").textContent = "Access revoked (4003). Reconnecting will be rejected.";
+      else if (ev.code === 4008) $("room-banner").textContent = "Disconnected as slow consumer (4008). Click Reconnect.";
+      else if (ev.code === 1001) $("room-banner").textContent = "Server shutting down (1001).";
+      setControls();
+    };
+  }
+
+  function sendFrame(scope, text) {
+    if (!socket || socket.readyState !== WebSocket.OPEN || !text.trim()) return;
+    socket.send(JSON.stringify({ v: 1, scope, text }));
+  }
+
+  $("login-btn").onclick = async () => {
+    const username = $("user-select").value;
+    try {
+      const res = await api("/auth/login", { method: "POST", body: JSON.stringify({ username }) });
+      currentUser = res.user;
+      currentRoom = null;
+      closeSocket();
+      setControls();
+      await refreshRooms();
+    } catch (err) {
+      $("room-banner").textContent = err.message;
+    }
+  };
+
+  $("logout-btn").onclick = async () => {
+    await fetch("/auth/logout", { method: "POST", credentials: "same-origin" });
+    closeSocket();
+    currentUser = currentRoom = roomOwner = null;
+    currentMembers = [];
+    $("rooms-list").replaceChildren();
+    $("members-list").replaceChildren();
+    $("room-log").replaceChildren();
+    $("private-log").replaceChildren();
+    $("ws-status").textContent = "signed out";
+    $("ws-status").className = "pill";
+    setControls();
+  };
+
+  $("create-room-form").onsubmit = async ev => {
+    ev.preventDefault();
+    const id = $("new-room-id").value.trim();
+    if (!id) return;
+    try {
+      await api("/rooms", { method: "POST", body: JSON.stringify({ room_id: id }) });
+      $("new-room-id").value = "";
+      await refreshRooms();
+      connectRoom(id);
+    } catch (err) {
+      $("room-banner").textContent = err.message;
+    }
+  };
+
+  $("add-member-form").onsubmit = async ev => {
+    ev.preventDefault();
+    const user = $("add-member-name").value.trim();
+    if (!user || !currentRoom) return;
+    try {
+      await api(`/rooms/${encodeURIComponent(currentRoom)}/members`, {
+        method: "POST",
+        body: JSON.stringify({ user }),
+      });
+      $("add-member-name").value = "";
+    } catch (err) {
+      $("room-banner").textContent = err.message;
+    }
+  };
+
+  $("room-form").onsubmit = ev => {
+    ev.preventDefault();
+    sendFrame("room", $("room-input").value);
+    $("room-input").value = "";
+  };
+  $("private-form").onsubmit = ev => {
+    ev.preventDefault();
+    sendFrame("private", $("private-input").value);
+    $("private-input").value = "";
+  };
+  for (const b of document.querySelectorAll(".room-quick")) {
+    b.onclick = () => sendFrame("room", b.dataset.text);
+  }
+  for (const b of document.querySelectorAll(".priv-quick")) {
+    b.onclick = () => sendFrame("private", b.dataset.text);
+  }
+  $("reconnect-btn").onclick = () => { if (currentRoom) connectRoom(currentRoom); };
+
+  setControls();
+  refreshHealth();
+  setInterval(refreshHealth, 5000);
+  api("/auth/me").then(res => {
+    currentUser = res.user;
+    $("user-select").value = res.user;
+    setControls();
+    return refreshRooms();
+  }).catch(() => {});
+</script>
+</html>

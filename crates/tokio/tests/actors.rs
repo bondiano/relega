@@ -281,23 +281,45 @@ async fn handler_failure_and_timeout_preserve_state_and_dropping_ticket_keeps_th
 }
 
 #[tokio::test(start_paused = true)]
-async fn panic_closes_pending_tickets_and_allows_a_new_owner() {
+async fn panic_recovers_committed_state_and_quarantines_after_exceeding_budget() {
     let gate = Arc::new(Gate::default());
     let actors = Registry::new(program(gate.clone()), History::new)
         .session_key(by_chat)
+        .restart_budget(1, Duration::from_secs(10))
         .start()
         .expect("start");
     let a = sender(1, 10);
-    let first = actors.try_dispatch(a.text(1, "panic")).expect("first");
+    changed(actors.try_dispatch(a.text(1, "ok")).expect("commit")).await;
+
+    // First crash stays within budget: queued turn runs on the last committed state.
+    let first_panic = actors.try_dispatch(a.text(2, "panic")).expect("first");
     gate.wait().await;
-    let next = actors.try_dispatch(a.text(2, "queued")).expect("next");
+    let queued = actors.try_dispatch(a.text(3, "queued")).expect("next");
     gate.release.notify_one();
-    for ticket in [first, next] {
-        assert!(matches!(ticket.await, Err(TurnError::ActorStopped)));
-    }
+    assert!(matches!(first_panic.await, Err(TurnError::ActorStopped)));
+    changed(queued).await;
+    assert_eq!(actors.session(&1).await.expect("read"), Some(vec![1, 3]));
+
+    // Second crash exceeds budget: queued turn fails explicitly and key enters quarantine.
+    let second_panic = actors.try_dispatch(a.text(4, "panic")).expect("second");
+    gate.wait().await;
+    let dropped = actors.try_dispatch(a.text(5, "queued")).expect("queued");
+    gate.release.notify_one();
+    assert!(matches!(second_panic.await, Err(TurnError::ActorStopped)));
+    assert!(matches!(dropped.await, Err(TurnError::ActorStopped)));
     assert_eq!(actors.in_flight(), 0);
-    changed(actors.try_dispatch(a.text(3, "again")).expect("new owner")).await;
-    assert_eq!(actors.session(&1).await.expect("read"), Some(vec![3]));
+    assert_eq!(
+        actors
+            .try_dispatch(a.text(6, "blocked"))
+            .expect_err("quarantined")
+            .reason,
+        RejectReason::RestartLimit
+    );
+
+    // After the sliding window expires, a fresh owner can be admitted again.
+    advance(Duration::from_secs(10)).await;
+    changed(actors.try_dispatch(a.text(7, "again")).expect("new owner")).await;
+    assert_eq!(actors.session(&1).await.expect("read"), Some(vec![7]));
 }
 
 #[tokio::test(start_paused = true)]

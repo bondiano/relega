@@ -175,6 +175,7 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
                 "relega-cluster",
             ])?;
             cargo(&["test", "--locked", "-p", "relega-webchat"])?;
+            cargo(&["test", "--locked", "-p", "relega-webrooms"])?;
             cargo(&[
                 "test", "--locked", "-p", "relega", "--test", "dsl", "--test", "scenes",
             ])
@@ -238,7 +239,13 @@ fn lint() -> Result<()> {
     codegen::run(root(), CodegenMode::Check)?;
     style::check(root())?;
     cargo(&["fmt", "--all", "--", "--check"])?;
-    for package in ["relega", "relega-core", "relega-tokio", "relega-webchat"] {
+    for package in [
+        "relega",
+        "relega-core",
+        "relega-tokio",
+        "relega-webchat",
+        "relega-webrooms",
+    ] {
         cargo(&["check", "--locked", "-p", package, "--no-default-features"])?;
     }
     for feature in ["tokio", "ureq"] {
