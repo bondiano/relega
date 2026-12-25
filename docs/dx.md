@@ -42,10 +42,11 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --no-default-features -p
 | `cargo relega style` | Check immediately invoked closures, totality in `crates/types/src/` and CI workflow invariants |
 | `cargo relega lint` | Run `graph`, `api-check`, `codegen --check`, `style`, `rustfmt --check`, independent minimal builds of the facade, core, registry and web chat, isolated facade builds with `tokio` and `ureq`, `clippy --all-targets --all-features -- -D warnings`, `cargo machete`, and `cargo deny check` |
 | `cargo relega test [types\|client\|http\|agents\|runtime\|cluster\|core\|testing\|consumer\|xtask]` | Run tests for the selected layer or the entire workspace (`--locked`) |
-| `cargo relega test agents` | Check [application events](roadmap/agents.md#a1), keyed queues, [local and replicated rooms](../examples/room/README.md), WebSocket reconnects and Telegram compatibility |
+| `cargo relega test agents` | Check [application events](roadmap/agents.md#a1), keyed queues, [local and replicated rooms](../examples/room/README.md), WebSocket demos/rooms ([`A2`–`A4`](roadmap/agents.md)), [Discord adapter (`A5`)](../examples/discord/README.md), and Telegram compatibility |
 | `cargo relega test http` | Test shared HTTP rules, reqwest, and ureq over loopback with no Telegram token |
 | `cargo relega test runtime` | Test the [registry and polling](../crates/tokio/README.md), session keys, overload handling, and shutdown, including echo against a local server |
-| `cargo relega test cluster` | Simulate the network and replica crashes in [`relega-cluster`](../crates/cluster/README.md), then run [chat migration with the DSL](../tests/distributed_chats/main.rs) without default facade features |
+| `cargo relega test cluster` | Run [`relega-cluster`](../crates/cluster/README.md) simulator + 64-seed DST + BFS model checker, [`relega-cluster-net`](../crates/cluster-net/) live TCP+mTLS + Jepsen linearizability suites, and [chat migration](../tests/distributed_chats/main.rs) without default facade features |
+| `cargo relega tla` | Run TLC formal model checking over [`specs/tla/`](../specs/tla/) (`RelegaConsensus.tla` and `RelegaOwnershipHandoff.tla`) |
 | `cargo relega test testing` | Test the [testing DSL](../crates/testing/README.md) (default and `tokio` rig), P1 updates, compile-fail diagnostics, dispatch smoke, and admin/registration scenarios |
 | `cargo relega test consumer` | Copy [tests/standalone/echo](../tests/standalone/echo/) outside the repository and run offline conversation + live local-HTTP polling with `SIGINT` shutdown |
 | `cargo relega doc` | Build `cargo doc --workspace --no-deps --locked` with `RUSTDOCFLAGS="-D warnings"` |
@@ -74,7 +75,7 @@ New crates and binaries in the workspace require an explicit rule in [`xtask/src
 - `cargo relega graph` checks standalone `relega-ureq` and the facade with `--no-default-features --features ureq` to ensure reqwest, Hyper, and Tokio are absent. The facade's default feature set excludes ureq. `lint` compiles both isolated `ureq` and `tokio` configurations.
 - [`relega-tokio`](../crates/tokio/README.md) depends on the core and adds the client only with `telegram`. `graph` separately checks runtime builds and the facade with `--no-default-features --features tokio` without HTTP. The default facade includes the transport without the runtime. The runtime executes on the application's Tokio runtime.
 - Facade `relega` combines `relega-types`, `relega-client`, `relega-core`, and `relega-macros`, with `relega-reqwest` enabled by default. Under `--no-default-features` with no extra features, `relega-http`, `relega-reqwest`, `relega-ureq`, `relega-tokio`, `reqwest`, `ureq`, `hyper`, and `tokio` are forbidden from the facade's graph; the same rule is checked separately for client and core.
-- [`relega-room`](../examples/room/README.md) and [`relega-webchat`](../examples/webchat/README.md) exercise the core without Telegram. Only `relega-webchat` and `xtask` may declare binary targets. The latter has no internal dependencies.
+- [`relega-room`](../examples/room/README.md), [`relega-webchat`](../examples/webchat/README.md), [`relega-webrooms`](../examples/webrooms/README.md), and [`relega-discord`](../examples/discord/README.md) exercise the core without Telegram. Only `relega-webchat`, `relega-webrooms`, `relega-discord`, and `xtask` may declare binary targets. The latter has no internal dependencies.
 
 ## Keeping documentation in sync
 

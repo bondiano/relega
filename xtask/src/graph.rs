@@ -89,6 +89,7 @@ pub(super) fn check() -> Result<()> {
         ("relega-tokio", minimal, Build::ActorRuntime),
         ("relega-webchat", &[], Build::WebChat),
         ("relega-webrooms", &[], Build::WebChat),
+        ("relega-discord", &[], Build::Discord),
         ("relega", &[], Build::DefaultFacade),
         ("relega", tokio_only, Build::Runtime),
         ("relega-tokio", &[], Build::Runtime),
@@ -126,6 +127,7 @@ enum Build {
     ClusterNet,
     ActorRuntime,
     WebChat,
+    Discord,
     Portable,
     DefaultFacade,
     Runtime,
@@ -139,7 +141,12 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
         .collect();
     if matches!(
         build,
-        Build::Actors | Build::Storage | Build::ClusterNet | Build::ActorRuntime | Build::WebChat
+        Build::Actors
+            | Build::Storage
+            | Build::ClusterNet
+            | Build::ActorRuntime
+            | Build::WebChat
+            | Build::Discord
     ) {
         for name in ["relega", "relega-client", "relega-types", "relega-testing"] {
             if names.contains(name) {
@@ -150,8 +157,10 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             bail!("{package}: missing relega-core");
         }
     }
-    if matches!(build, Build::Runtime | Build::ActorRuntime | Build::WebChat)
-        && !names.contains("relega-tokio")
+    if matches!(
+        build,
+        Build::Runtime | Build::ActorRuntime | Build::WebChat | Build::Discord
+    ) && !names.contains("relega-tokio")
     {
         bail!("{package}: the tokio feature must enable relega-tokio");
     }
@@ -160,7 +169,16 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
     {
         bail!("{package}: the ureq feature must enable relega-ureq and ureq");
     }
-    let forbidden: &[&str] = match build {
+    for &name in forbidden_transitive(build) {
+        if names.contains(name) {
+            bail!("forbidden transitive dependency in {build:?} build: {package} -> {name}");
+        }
+    }
+    Ok(())
+}
+
+fn forbidden_transitive(build: Build) -> &'static [&'static str] {
+    match build {
         Build::Actors | Build::Portable => &[
             "relega-http",
             "relega-ureq",
@@ -197,7 +215,7 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             "tokio-tungstenite",
             "rusqlite",
         ],
-        Build::WebChat => &[
+        Build::WebChat | Build::Discord => &[
             "relega-http",
             "relega-reqwest",
             "relega-ureq",
@@ -223,13 +241,7 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
         ],
         // The default HTTP adapter uses Tokio, but the actor driver is opt-in.
         Build::DefaultFacade => &["relega-tokio", "relega-ureq", "ureq"],
-    };
-    for &name in forbidden {
-        if names.contains(name) {
-            bail!("forbidden transitive dependency in {build:?} build: {package} -> {name}");
-        }
     }
-    Ok(())
 }
 
 fn check_binary_targets(from: &str, targets: &[Target], errors: &mut Vec<String>) {
@@ -237,6 +249,7 @@ fn check_binary_targets(from: &str, targets: &[Target], errors: &mut Vec<String>
         "xtask" => &["xtask"],
         "relega-webchat" => &["relega-webchat"],
         "relega-webrooms" => &["relega-webrooms"],
+        "relega-discord" => &["relega-discord"],
         _ => &[],
     };
     for target in targets {
@@ -370,6 +383,24 @@ fn permitted_example(from: &str, to: &str, kind: &str) -> Option<bool> {
                 "relega-cluster-net" | "tempfile" | "tokio-tungstenite"
             )
         )),
+        "relega-discord" => Some(matches!(
+            (kind, to),
+            (
+                "normal",
+                "relega-core"
+                    | "relega-sqlite"
+                    | "relega-storage"
+                    | "relega-tokio"
+                    | "serde"
+                    | "serde_json"
+                    | "thiserror"
+                    | "tokio"
+                    | "tracing"
+                    | "twilight-gateway"
+                    | "twilight-http"
+                    | "twilight-model"
+            ) | ("dev", "pretty_assertions" | "tempfile")
+        )),
         _ => None,
     }
 }
@@ -436,7 +467,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
         let allowed_internal: &[&str] = match from {
             "relega-types" | "relega-macros" | "relega-tokio" | "relega-cluster"
             | "relega-cluster-net" | "relega-storage" | "relega-sqlite" | "xtask"
-            | "relega-room" | "relega-webchat" | "relega-webrooms" => &[],
+            | "relega-room" | "relega-webchat" | "relega-webrooms" | "relega-discord" => &[],
             "relega-core" | "relega-client" => &["relega-types"],
             "relega-http" => &["relega-client"],
             "relega-reqwest" | "relega-ureq" => &["relega-client", "relega-http"],

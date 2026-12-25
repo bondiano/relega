@@ -180,6 +180,7 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
             ])?;
             cargo(&["test", "--locked", "-p", "relega-webchat"])?;
             cargo(&["test", "--locked", "-p", "relega-webrooms"])?;
+            cargo(&["test", "--locked", "-p", "relega-discord"])?;
             cargo(&[
                 "test", "--locked", "-p", "relega", "--test", "dsl", "--test", "scenes",
             ])
@@ -250,6 +251,7 @@ fn lint() -> Result<()> {
         "relega-tokio",
         "relega-webchat",
         "relega-webrooms",
+        "relega-discord",
     ] {
         cargo(&["check", "--locked", "-p", package, "--no-default-features"])?;
     }

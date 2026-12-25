@@ -4,7 +4,7 @@
 
 **Goal.** Run the same typed application decisions in a local actor, on a small device or behind a replicated inbox. An application owns its state, events and keys. A host owns ordering and recovery. Each channel maps inputs to those keys and routes replies to the right recipient.
 
-**The next end-to-end test** is a room with two producers. Each submits visit 1. Both visits count. One loses its reply, the process restarts and that producer retries. The count must stay at 2, the caller must recover the original result, and an ambiguous notification must be visible separately. Today the [local entity](roadmap/domains.md#dm2) supports one command stream and the [browser demo](roadmap/agents.md#a2) treats each line as a new event.
+**End-to-end proof (verified across `MSG1`/`S7`/`MSG2`/`A4`/`DM4`/`A5`).** Two producers in one room independently submit ID 1 (`MSG1`), losing a reply across process restart recovers the saved receipt without a second turn (`S7`/`MSG2`/`A4`/`A5`), and an ambiguous external send stays visible as `Unknown` independently of the committed receipt (`DM4`/`A5`). The next end-to-end targets are Telegram webhooks (`R4`), durable jobs and workflows (`S4`/`MSG5`/`D2`), and hardware ESP32 power-loss runs (`H1`–`H5`).
 
 <a id="milestones"></a>
 
@@ -12,7 +12,7 @@
 
 | Capability | Evidence now | What remains to prove |
 | --- | --- | --- |
-| [Agents and channels](roadmap/agents.md) | **Implemented (`A1–A4`).** Typed events, per-key queues, Telegram registration, anonymous WebSocket demo ([A2](roadmap/agents.md#a2)), authenticated rooms ([A3](roadmap/agents.md#a3)), and SQLite + live cluster recovery ([A4](roadmap/agents.md#a4)) | Run the [Discord example](roadmap/agents.md#a5) against fixtures |
+| [Agents and channels](roadmap/agents.md) | **Implemented (`A1–A4`); `A5` partial.** Typed events, per-key queues, Telegram registration, WebSocket demo ([A2](roadmap/agents.md#a2)), authenticated rooms ([A3](roadmap/agents.md#a3)), SQLite + live cluster recovery ([A4](roadmap/agents.md#a4)), and standalone Discord adapter ([A5](roadmap/agents.md#a5)) verified offline without Telegram | Run the opt-in live Discord token smoke check (`ac_a5_5_live_discord_smoke`) before advertising live Discord entry points |
 | [Addressed domains](roadmap/domains.md) | **Implemented (`DM1–DM2`, `DM4`; `DM3` simulated).** Pure visitor aggregate, entity receipt scopes, and live multi-gateway external delivery with `Unknown` reconciliation | Bound and compact replica logs/receipts (`AC-DM3.5`) |
 | [Messaging](roadmap/messaging.md) | **Implemented (`MSG1`, `MSG3`; `MSG2`, `MSG4` partial).** Multi-producer `MessageHost`, durable SQLite intake/outbox + polling/browser recovery, resumable fact streams with gap resync, and certified HTTP/WS + TCP/mTLS wire profiles | Finish webhook adapter (`R4`), CBOR/MQTT wire profiles (`H5`), and durable workflows (`MSG5`) |
 | [Persistence](roadmap/storage.md) | **Implemented (`S1–S3`, `S6`, `S7`).** Versioned snapshots with epoch fencing, two-transaction SQLite WAL (`synchronous=FULL`) intake/completion with child-process crash tests, and real-disk replicated partition logs (`relega-cluster-net`) | Add scheduled jobs (`S4`), PostgreSQL/Redis (`S5`), and optional event sourcing (`S8`) |
@@ -42,7 +42,7 @@ This is the recommended sequence for the next end-to-end checks. Keep [no-Telegr
 
 - **WebSocket.** Keep [A2](roadmap/agents.md#a2) runnable without accounts. Authenticated multi-user rooms ([A3](roadmap/agents.md#a3)) and full SQLite + live cluster recovery ([A4](roadmap/agents.md#a4)) are implemented in [`examples/webrooms`](../examples/webrooms/README.md).
 - **Telegram.** [M1b](roadmap/releases.md#m1b) is verified on Bot API 10.5 with a standalone consumer in CI, exact request assertions, P1 target separation, and concurrent key-owner tests. Next Telegram milestones are [M2](roadmap/releases.md#m2) (admin button flows) and persistence ([S1–S2](roadmap/storage.md#s1)).
-- **Discord.** [A5](roadmap/agents.md#a5) is a proposed adapter. Reuse the registration scene, isolate two guild members and route replies to the originating channel or interaction.
+- **Discord.** [A5](roadmap/agents.md#a5) is implemented in [`examples/discord`](../examples/discord/README.md) with zero Telegram dependencies (`cargo relega graph`), reusing `Profile::step`, key isolation, Gateway reconnect, and durable SQLite `Unknown` effect tracking; the opt-in live token smoke test (`ac_a5_5_live_discord_smoke`) remains gated on `DISCORD_BOT_TOKEN` + `DISCORD_TEST_CHANNEL_ID`.
 - **ESP32.** [Standalone, Edge and Remote](roadmap/esp32.md#roles) describe who owns each decision. Keep a server-owned desired configuration separate from device-owned observations. Running a voter on the board is unnecessary.
 
 <a id="telegram"></a>
@@ -57,7 +57,7 @@ The [release scenarios](roadmap/releases.md) measure the Telegram adapter agains
 | [M1a · Generated API](roadmap/client.md#c4) · implemented | [C1](roadmap/client.md#c1), [C4](roadmap/client.md#c4) | Reproduce Bot API 10.5, 194 methods, 997 parameter occurrences and all 29 update kinds |
 | [M1b · Echo](roadmap/releases.md#m1b) · implemented | [C2](roadmap/client.md#c2), [C7](roadmap/client.md#c7), [P1](roadmap/plugins.md#p1), [R1–R2](roadmap/runtime.md#r1), [T1](roadmap/testing.md#t1), early C5 and T2 checks | One `app(api)` runs offline and in a standalone process in CI on Bot API 10.5, catching wrong recipients, indeterminate sends, queue overload, and shutdown hangs |
 | [M2 · Admin](roadmap/releases.md#m2) · prototype | [C3](roadmap/client.md#c3), [C5](roadmap/client.md#c5), [P2–P7](roadmap/plugins.md#p2), [D1](roadmap/dialogs.md#d1) | Send an album, revoke a grant and reject a stale or repeated purge |
-| [M3 · Operations](roadmap/releases.md#m3) · planned | [C6](roadmap/client.md#c6), [R3–R4](roadmap/runtime.md#r3), [S1–S4](roadmap/storage.md#s1), [S7](roadmap/storage.md#s7), [T2](roadmap/testing.md#t2) | Recover an acknowledged registration after a crash. Exercise examples 08 and 09 under load, failed writes and shutdown |
+| [M3 · Operations](roadmap/releases.md#m3) · partial | [C6](roadmap/client.md#c6), [R3](roadmap/runtime.md#r3), [S1–S3](roadmap/storage.md#s1), [S7](roadmap/storage.md#s7) (done); [R4](roadmap/runtime.md#r4), [S4](roadmap/storage.md#s4), [T2](roadmap/testing.md#t2) | Recover an acknowledged registration after a crash. Exercise examples 08 and 09 under load, failed writes and shutdown |
 | [M4 · Booking](roadmap/releases.md#m4) · planned | [D2–D5](roadmap/dialogs.md#d2), [E3](roadmap/ecosystem.md#e3), [T3](roadmap/testing.md#t3) | Resume restaurant 06 after restart. A repeated confirmation creates one booking |
 | [M5 · Telega parity](roadmap/releases.md#m5) · planned | [S5](roadmap/storage.md#s5), [E1–E2](roadmap/ecosystem.md#e1), [E4–E5](roadmap/ecosystem.md#e4), [T4](roadmap/testing.md#t4) | Reproduce 11 scenarios, document intentional differences and verify installation outside the workspace |
 
@@ -143,7 +143,7 @@ Run the [development checks](dx.md#behavior) from the repository root. The follo
 
 | Command | What it exercises | Boundary |
 | --- | --- | --- |
-| `cargo relega test agents` | [Application events](../crates/core/tests/agents.rs), [queues](../crates/tokio/tests/events.rs), [room](../examples/room/), [browser](../examples/webchat/), simulator and [Telegram scene](../tests/scenes.rs) | Reconnect reaches a live owner. The demo has no persistent command ID |
+| `cargo relega test agents` | [Application events](../crates/core/tests/agents.rs), [queues](../crates/tokio/tests/events.rs), [room](../examples/room/), [browser](../examples/webchat/), [webrooms (`A3`/`A4`)](../examples/webrooms/), [Discord (`A5`)](../examples/discord/), simulator and [Telegram scene](../tests/scenes.rs) | Loopback/SQLite/fixture suites need no live Telegram or Discord token |
 | `cargo relega test cluster` | [Network faults](../crates/cluster/tests/network.rs), [64-seed DST + BFS model checker](../crates/cluster/tests/dst_chaos.rs), [live TCP+mTLS `relega-cluster-net` tests & Jepsen linearizability](../crates/cluster-net/tests/distributed_verification.rs), and [chat handoff](../tests/distributed_chats/main.rs) | Loopback multi-process voters on local disk; formal TLC specs run via `cargo relega tla` |
 | `cargo relega test runtime` | [Polling and local HTTP](../crates/tokio/tests/poll_http.rs), [keys](../crates/tokio/tests/session_keys.rs), partial admission and shutdown | In-memory queues, no restart recovery |
 | `cargo relega test client` and `cargo relega test http` | [Typed requests](../crates/client/README.md), [reqwest](../crates/reqwest/README.md) and [ureq](../crates/ureq/README.md) with multipart, downloads and error handling | Mock and loopback endpoints. [Retry and broadcast](../crates/client/README.md#outbound) state is local |

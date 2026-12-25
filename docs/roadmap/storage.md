@@ -26,7 +26,7 @@ In example 08, one member sent two messages, another sent three, and a neighbori
 | SQLite | One host and one database for the [two transactions](#s7) | First durable target. Enable WAL on a local file, set and verify [`synchronous=FULL`](https://www.sqlite.org/pragma.html#pragma_synchronous) on every writer, and check errors at commit. Test process restart separately from power loss on the target filesystem |
 | PostgreSQL | Multiple workers sharing one transactional database | Next SQL target after SQLite. Repeat the [S7](#s7) crash suite with independent connections and stale owners before advertising durable turns |
 | Flash | One device, bounded local state and pending work | Planned [board tests](esp32.md#flash). Recover a complete versioned record after power loss, bound write amplification and refuse new work if no safe slot remains |
-| Replicated | One partition with three independent voters and a two-vote quorum | [S6](#s6) is simulated. A local database backup cannot recover a missing voter's authority |
+| Replicated | One partition with three independent voters and a two-vote quorum | [S6](#s6) is implemented (`relega-cluster-net`, TCP+mTLS, `fsync`). A local database backup cannot recover a missing voter's authority |
 
 The [delivery policy](../messaging.md#delivery) depends on what the adapter commits. Passing the key-value tests below alone gives no durable turn guarantee.
 

@@ -1,0 +1,29 @@
+[package]
+name = "relega-discord"
+description = "Standalone Discord adapter running Relega's shared registration scene without Telegram dependencies"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+relega-core.workspace = true
+relega-tokio.workspace = true
+relega-storage.workspace = true
+relega-sqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+twilight-gateway = { version = "0.18", default-features = false, features = ["rustls-native-roots", "twilight-http"] }
+twilight-http = { version = "0.18", default-features = false, features = ["rustls-native-roots"] }
+twilight-model = "0.18"
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tempfile.workspace = true
