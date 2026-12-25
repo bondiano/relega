@@ -12,7 +12,7 @@
 
 | Capability | Evidence now | What remains to prove |
 | --- | --- | --- |
-| [Agents and channels](roadmap/agents.md) | **Local.** Typed events, per-key queues, Telegram registration and the WebSocket example use the same scene rules | Authenticate rooms, recover sessions after restart and run the [Discord example](roadmap/agents.md#a5) against fixtures |
+| [Agents and channels](roadmap/agents.md) | **Local.** Typed events, per-key queues, Telegram registration, the anonymous WebSocket demo ([A2](roadmap/agents.md#a2)) and authenticated rooms with a bot participant ([A3](roadmap/agents.md#a3)) use the same scene rules | Recover sessions after restart and handoff ([A4](roadmap/agents.md#a4)) and run the [Discord example](roadmap/agents.md#a5) against fixtures |
 | [Addressed domains](roadmap/domains.md) | **Local and simulated.** The same visitor decision runs directly, with one receipt on a device host, and in a simulated partition | Recover independent producers and a saved reply after loss or failover |
 | [Messaging](roadmap/messaging.md) | **Partial foundations.** Local tickets, one pending fact, simulated sequences and ordered intents | Define the public operations, delivery policies, subscription cursors and versioned wire profiles |
 | [Persistence](roadmap/storage.md) | **Planned.** A loader can supply initial state. The live registry keeps no durable inbox | Restore a versioned form, then survive a crash after intake but before completion |
@@ -40,7 +40,7 @@ This is the recommended sequence for the next end-to-end checks. Keep [no-Telegr
 
 ### Channel and platform checks
 
-- **WebSocket.** Keep [A2](roadmap/agents.md#a2) runnable without accounts. Add authenticated multi-user rooms in [A3](roadmap/agents.md#a3). In [A4](roadmap/agents.md#a4) verify reconnect, process restart, redelivery and live handoff as distinct cases.
+- **WebSocket.** Keep [A2](roadmap/agents.md#a2) runnable without accounts. Authenticated multi-user rooms are implemented in [A3](roadmap/agents.md#a3) ([`examples/webrooms`](../examples/webrooms/README.md)). In [A4](roadmap/agents.md#a4) verify reconnect, process restart, redelivery and live handoff as distinct cases.
 - **Telegram.** [M1b](roadmap/releases.md#m1b) is verified on Bot API 10.5 with a standalone consumer in CI, exact request assertions, P1 target separation, and concurrent key-owner tests. Next Telegram milestones are [M2](roadmap/releases.md#m2) (admin button flows) and persistence ([S1–S2](roadmap/storage.md#s1)).
 - **Discord.** [A5](roadmap/agents.md#a5) is a proposed adapter. Reuse the registration scene, isolate two guild members and route replies to the originating channel or interaction.
 - **ESP32.** [Standalone, Edge and Remote](roadmap/esp32.md#roles) describe who owns each decision. Keep a server-owned desired configuration separate from device-owned observations. Running a voter on the board is unnecessary.

@@ -25,7 +25,7 @@ use tokio::{
     task::JoinSet,
     time::{Instant, sleep, timeout},
 };
-use tracing::{error, warn};
+use tracing::{Instrument as _, error, info_span, warn};
 
 use crate::telemetry::{
     ActorExitReason, HealthReport, HealthStatus, RuntimeEvent, ShutdownPhase, SinkId, Telemetry,
@@ -392,6 +392,10 @@ impl<P, I, R, M> Registry<P, I, R, M> {
     }
 
     /// Limit a handler's execution time. Disabled by default.
+    ///
+    /// An async timeout cancels the turn future at an `.await` point; it cannot
+    /// forcibly interrupt arbitrary synchronous blocking code running inside a
+    /// handler.
     pub const fn turn_timeout(mut self, delay: Duration) -> Self {
         self.limits.turn = Some(delay);
         self
@@ -1406,8 +1410,10 @@ where
     let cfg = Arc::clone(&task.config);
     let current = Arc::clone(session);
     let event = Arc::clone(&update);
+    let span = info_span!("relega.turn");
     turn_set.spawn_on(
-        async move { cfg.program.dispatch(current.as_ref(), event.as_ref()).await },
+        async move { cfg.program.dispatch(current.as_ref(), event.as_ref()).await }
+            .instrument(span),
         &task.runtime,
     );
 

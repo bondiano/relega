@@ -4,7 +4,7 @@
 //! the `telegram` feature.
 
 use std::{
-    future::pending,
+    future::{pending, ready},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -450,4 +450,167 @@ fn zero_restart_window_is_rejected_before_spawning() {
         result,
         Err(ConfigError::Timeout("restart_window"))
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn fast_shutdown_completes_immediately_and_clears_workers() {
+    let gate = Arc::new(Gate::default());
+    let unfinished = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let log = Arc::clone(&unfinished);
+    let actors = Registry::keyed(
+        Bot::new(Arc::clone(&gate)).plugin(Worker),
+        NonCloneState::default,
+        |ev: &Event| Some(ev.key),
+    )
+    .on_unfinished(move |item| {
+        log.lock().expect("log lock").push(item.event.id);
+    })
+    .start()
+    .expect("registry");
+
+    let active = actors
+        .try_dispatch(event(1, 501, Action::Wait(1)))
+        .expect("admit active");
+    gate.wait().await;
+
+    assert!(!actors.shutdown(Duration::ZERO).await);
+    assert!(matches!(active.await, Err(TurnError::ActorStopped)));
+    assert_eq!(actors.in_flight(), 0);
+    assert_eq!(actors.worker_tasks(), 0);
+    assert_eq!(*unfinished.lock().expect("log lock"), vec![501]);
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CloneState {
+    total: u32,
+    applied: Vec<u32>,
+}
+
+struct CloneWorker;
+
+impl Plugin<CloneState, &'static str, (), Event> for CloneWorker {
+    fn handle(
+        &self,
+        ctx: Context<'_, CloneState, (), Event>,
+    ) -> impl Future<Output = Result<Change<CloneState>, &'static str>> {
+        ready(match ctx.update.action {
+            Action::Add(delta) => {
+                let mut applied = ctx.session.applied.clone();
+                applied.push(ctx.update.id);
+                Ok(Change::Set(CloneState {
+                    total: ctx.session.total + delta,
+                    applied,
+                }))
+            }
+            Action::Fail => Err("secret_token=never-log-me"),
+            Action::Panic | Action::Wait(_) | Action::Hang => Ok(Change::Handled),
+        })
+    }
+}
+
+#[tokio::test]
+async fn concurrent_turns_keep_telemetry_and_state_isolated() {
+    let events = Arc::new(Mutex::new(Vec::<RuntimeEvent>::new()));
+    let actors = Registry::keyed(
+        Bot::new(()).plugin(CloneWorker),
+        CloneState::default,
+        |ev: &Event| Some(ev.key),
+    )
+    .start()
+    .expect("registry");
+    let sink_log = Arc::clone(&events);
+    let _sink = actors.add_sink(move |ev: &RuntimeEvent| {
+        sink_log.lock().expect("events").push(ev.clone());
+    });
+
+    let t1 = actors
+        .try_dispatch(event(1, 1, Action::Add(3)))
+        .expect("key 1");
+    let t2 = actors
+        .try_dispatch(event(2, 2, Action::Fail))
+        .expect("key 2");
+    let (r1, r2) = tokio::join!(t1, t2);
+    assert_eq!(r1.expect("key 1 ok"), Outcome::Changed);
+    assert!(matches!(r2, Err(TurnError::Handler(_))));
+
+    let s1 = actors
+        .session(&1)
+        .await
+        .expect("read key 1")
+        .expect("session 1");
+    let s2 = actors
+        .session(&2)
+        .await
+        .expect("read key 2")
+        .expect("session 2");
+    assert_eq!((s1.total, s1.applied), (3, vec![1]));
+    assert_eq!((s2.total, s2.applied), (0, vec![]));
+
+    let recorded = events.lock().expect("events").clone();
+    let changed_count = recorded
+        .iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                RuntimeEvent::TurnFinished {
+                    outcome: TurnOutcomeKind::Changed,
+                    ..
+                }
+            )
+        })
+        .count();
+    let failed_count = recorded
+        .iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                RuntimeEvent::TurnFinished {
+                    outcome: TurnOutcomeKind::HandlerError,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(changed_count, 1);
+    assert_eq!(failed_count, 1);
+    let dumped = format!("{recorded:?}");
+    assert!(!dumped.contains("bearer-super-secret-payload"));
+    assert!(!dumped.contains("never-log-me"));
+    assert!(actors.shutdown(LIMIT).await);
+}
+
+#[cfg(feature = "telegram")]
+#[tokio::test(start_paused = true)]
+async fn shutdown_hook_wakes_c6_request_queue_waiters() {
+    use relega_tokio::queue::{QueueConfig, QueueReject, RequestQueue};
+
+    let queue = RequestQueue::new(
+        QueueConfig::telegram()
+            .overall_rate(Some(1))
+            .max_concurrent(Some(1)),
+    );
+    let held_permit = queue.acquire(None, Some(42)).await.expect("initial permit");
+    let waiter_queue = queue.clone();
+    let waiter = tokio::spawn(async move { waiter_queue.acquire(None, Some(42)).await });
+    yield_now().await;
+
+    let shutdown_queue = queue.clone();
+    let actors = Registry::keyed(
+        Bot::new(Arc::new(Gate::default())).plugin(Worker),
+        NonCloneState::default,
+        |ev: &Event| Some(ev.key),
+    )
+    .on_shutdown(move || async move {
+        shutdown_queue.shutdown();
+    })
+    .start()
+    .expect("registry");
+
+    assert!(actors.shutdown(LIMIT).await);
+    let waiter_result = timeout(LIMIT, waiter)
+        .await
+        .expect("waiter woke promptly")
+        .expect("join waiter");
+    assert!(matches!(waiter_result, Err(QueueReject::Closed)));
+    drop(held_permit);
 }

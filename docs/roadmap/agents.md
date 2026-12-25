@@ -51,11 +51,13 @@ The plugin queues its reply before committing the new state. The connection writ
 
 ## A3. Authenticated rooms and bot participants
 
-**Planned · requires [A2](#a2) and [R3](runtime.md#r3).** Extend the [addressed room](domains.md#dm1) beyond a visitor count. Start with two people and one bot in a room. Give the room its own key for membership and message ordering. Give the bot a separate key when its dialog is private to one participant.
+**Implemented · requires [A2](#a2) and [R3](runtime.md#r3).** [Portable room state](../../examples/room/src/group.rs) and the [authenticated WebSocket host](../../examples/webrooms/README.md) extend the [addressed room](domains.md#dm1) to multiple authenticated humans and a bot participant. Each room owns key `Address(1, room_id)` for membership, visits, and shared timeline ordering; each participant's private bot dialog owns key `Address(2, (room_id, user_id))`.
 
-1. Authenticate each connection and authorize room access before subscribing or dispatching. Revoke membership while two tabs are open. Both must lose access, and reconnecting with a copied room ID must fail.
-2. Have two members send concurrently. Every active subscriber sees the same room order. A bot reply appears once and does not trigger an endless exchange with itself. A private form stays private.
-3. Bound outgoing queues and define what a slow client sees when it falls behind. Pause one reader, let the others continue, then disconnect it. Check subscription cleanup, reconnect behavior, and shutdown.
+Verified over real loopback HTTP and WebSockets in [`examples/webrooms/src/tests.rs`](../../examples/webrooms/src/tests.rs) and [`examples/room/tests/group.rs`](../../examples/room/tests/group.rs):
+
+1. Every connection authenticates (`HttpOnly` cookie or `Bearer`) and authorizes room membership before upgrade (`401`/`404`/`403`) and atomically on subscribe inside the room actor. Revoking membership while two tabs are open terminates both immediately (`Close 4003`), blocks the private dialog, and rejects reconnects (`403`).
+2. Concurrent messages from two members commit in one shared contiguous `seq` order observed identically by all subscribers. Bot replies appear once without self-triggering loops (`Author::Bot` ignored structurally plus `DuplicateBotReply` guard), while private registration forms stay strictly isolated.
+3. Bounded per-connection outgoing queues and write timeouts evict slow readers (`Close 4008`) without stalling healthy readers, clean up subscriptions, support reconnect snapshot/gap resync, and shut down cleanly (`Close 1001`, `/healthz` transitioning to `503`).
 
 <a id="a4"></a>
 
