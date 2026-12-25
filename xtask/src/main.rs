@@ -6,6 +6,7 @@ mod codegen;
 mod consumer;
 mod graph;
 mod style;
+mod tla;
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -59,6 +60,8 @@ enum CliCommand {
     },
     /// Build workspace documentation with `-D warnings`
     Doc,
+    /// Run TLA+ / TLC formal model checking on `specs/tla/`
+    Tla,
     /// Run lint, workspace tests, and strict rustdoc checks
     Check,
 }
@@ -125,6 +128,7 @@ fn run(cli: Cli) -> Result<()> {
         CliCommand::Lint => lint()?,
         CliCommand::Test { suite } => run_test_suite(suite)?,
         CliCommand::Doc => doc()?,
+        CliCommand::Tla => tla::run(root())?,
         CliCommand::Check => {
             lint()?;
             cargo(&["test", "--workspace", "--locked"])?;
@@ -183,6 +187,7 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
         Some(TestSuite::Runtime) => cargo(&["test", "--locked", "-p", "relega-tokio"]),
         Some(TestSuite::Cluster) => {
             cargo(&["test", "--locked", "-p", "relega-cluster"])?;
+            cargo(&["test", "--locked", "-p", "relega-cluster-net"])?;
             cargo(&[
                 "test",
                 "--locked",
@@ -388,6 +393,7 @@ mod tests {
             Some(CliCommand::Test { suite: None })
         );
         assert_eq!(parse(&["doc"]).expect("doc").command, Some(CliCommand::Doc));
+        assert_eq!(parse(&["tla"]).expect("tla").command, Some(CliCommand::Tla));
         assert_eq!(
             parse(&["check"]).expect("check").command,
             Some(CliCommand::Check)
