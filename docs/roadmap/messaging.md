@@ -28,7 +28,7 @@ The names below identify proposed capabilities. They are not exported Rust metho
 
 ## MSG2. Reliable commands and external delivery
 
-**Planned · requires [MSG1](#msg1), [S2](storage.md#s2), [S3](storage.md#s3) and [S7](storage.md#s7) for the first durable host.** Use the [two transactions](../decisions/proposed/architecture/durable-turns.md) on one host. The equivalent network checks belong to [DM4](domains.md#dm4).
+**Partial (memory/SQLite durable host, outbox `Unknown` + reconciliation, backoff/isolation, and durable Telegram polling implemented; pending [A4](agents.md#a4) browser and [R4](runtime.md#r4) webhook adapters) · requires [MSG1](#msg1), [S2](storage.md#s2), [S3](storage.md#s3) and [S7](storage.md#s7).** Implemented in [`crates/storage/src/durable.rs`](../../crates/storage/src/durable.rs) and [`crates/sqlite/src/durable.rs`](../../crates/sqlite/src/durable.rs), verified by real child-process crash tests in [`durable_s7_msg2_msg3.rs`](../../crates/sqlite/tests/durable_s7_msg2_msg3.rs).
 
 1. Run the same command against a memory host and a disk host. Refuse an unsupported [delivery policy](../messaging.md#delivery) explicitly. Keep `BestEffort` signals out of the durable backlog. Show where an `AtLeastOnce` consumer can observe duplicates.
 2. Kill the process before and after each commit. Repeat both valid and rejected commands during recovery. For `EffectivelyOnce`, verify one durable transition, the original sequence and the same result inside the promised window. Exercise expiry, source gaps, storage errors, a full inbox and an epoch change.
@@ -40,7 +40,7 @@ The names below identify proposed capabilities. They are not exported Rust metho
 
 ## MSG3. Publication, subscription and resumption
 
-**Planned · builds on [MSG2](#msg2).** A replayable event feed needs a retained ordered source. A bounded publication log can serve that role even when the actor restores from a snapshot. [S8](storage.md#s8) separately tests using facts to reconstruct the aggregate.
+**Implemented · builds on [MSG2](#msg2).** Committed fact streams, independent subscriptions with bounded in-flight backpressure, strict contiguous-prefix acknowledgments, and compaction with explicit `Gap` + compatible `StreamCheckpoint` resync live in [`crates/storage/src/durable.rs`](../../crates/storage/src/durable.rs) and [`crates/sqlite/src/durable.rs`](../../crates/sqlite/src/durable.rs) (`ac_msg3_committed_facts_independent_consumers_prefix_ack_and_compaction_gap_resync`).
 
 1. Publish only committed, versioned facts with stable positions. Reject a command and verify it contributes no successful visit fact. An inbox sequence can therefore differ from a stream position.
 2. Subscribe two independent consumers to one room. Stop the first after its projection commits but before its acknowledgment. Restart and deliver the same fact again. A transactional projection or idempotent sink applies it once. The second consumer continues from its own cursor.

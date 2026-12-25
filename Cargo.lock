@@ -1198,6 +1198,7 @@ name = "relega-sqlite"
 version = "0.1.0"
 dependencies = [
  "pretty_assertions",
+ "relega-client",
  "relega-core",
  "relega-storage",
  "relega-tokio",
@@ -1213,6 +1214,7 @@ name = "relega-storage"
 version = "0.1.0"
 dependencies = [
  "pretty_assertions",
+ "relega-core",
  "serde",
  "serde_json",
  "thiserror",

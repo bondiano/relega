@@ -8,6 +8,7 @@
 pub mod clock;
 pub mod conformance;
 pub mod dedup;
+pub mod durable;
 pub mod kv;
 pub mod session;
 
@@ -15,6 +16,11 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use dedup::{
     DedupError, DedupScope, FailureLog, FailureMode, FailureRecord, LeaseToken, ManualReplayer,
     OperationLedger, ReplayOutcome, ReplayReport, ReservationStore, ReserveOutcome,
+};
+pub use durable::{
+    AdmitOutcome, AdmitRequest, DurableActor, DurableEffectId, DurableError, DurableReceipt,
+    EffectStatus, FactSpec, InboxEntry, MemoryDurableHost, OutboxRecord, OutboxSpec,
+    ReconcileAction, StreamCheckpoint, StreamEvent, SubscriptionPoll, TurnCommit, TurnCommitKind,
 };
 pub use kv::{
     BackendErrorKind, CasExpected, CasOutcome, FaultSchedule, FaultyStore, KeyValueStore,

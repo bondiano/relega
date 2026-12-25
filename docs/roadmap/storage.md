@@ -132,7 +132,7 @@ The update closure may be retried on conflict. Sending messages or issuing invoi
 
 ## S7. Single-process intake and recovery with SQLite
 
-**Planned · early M3 · requires [R2](runtime.md#r2), SQLite from [S1](#s1), codec from [S2](#s2), ticket rules from [S3](#s3).** [Registration](../../tests/scenes.rs) needs only one process and one SQLite file. The bot author opts into logged mode with pure scene transitions; the first bot keeps the in-memory queue. Cluster [S6](#s6) can be developed independently.
+**Implemented · early M3 · requires [R2](runtime.md#r2), SQLite from [S1](#s1), codec from [S2](#s2), ticket rules from [S3](#s3).** Opt-in two-transaction SQLite WAL (`PRAGMA synchronous=FULL`) host lives in [`crates/sqlite/src/durable.rs`](../../crates/sqlite/src/durable.rs) with opt-in `DurableIngress` in [`crates/tokio/src/polling.rs`](../../crates/tokio/src/polling.rs), verified by all four child-process crash rows and the `[43, 44]` gap retention test in [`durable_s7_msg2_msg3.rs`](../../crates/sqlite/tests/durable_s7_msg2_msg3.rs).
 
 <a id="records"></a>
 

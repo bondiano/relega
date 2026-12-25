@@ -32,7 +32,9 @@ use relega_client::retry::Sleeper;
 use tokio::time::sleep;
 
 #[cfg(feature = "telegram")]
-pub use polling::{PollError, Polling, Progress, Retry, Running, Source, Status};
+pub use polling::{
+    DurableIngress, IngressAdmission, PollError, Polling, Progress, Retry, Running, Source, Status,
+};
 
 pub use registry::{
     Actors, ConfigError, DEFAULT_MAX_RESTARTS, DEFAULT_RESTART_WINDOW, Initialize, Registry,

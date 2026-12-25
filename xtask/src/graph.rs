@@ -282,8 +282,10 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
             ) | (
                 "dev",
                 "pretty_assertions"
+                    | "relega-client"
                     | "relega-core"
                     | "relega-tokio"
+                    | "relega-types"
                     | "serde"
                     | "serde_json"
                     | "tempfile"

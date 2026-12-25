@@ -13,13 +13,14 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
+relega-core.workspace = true
 relega-storage.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
 
 [dev-dependencies]
 pretty_assertions.workspace = true
-relega-core.workspace = true
-relega-tokio = { workspace = true, default-features = false }
+relega-client.workspace = true
+relega-tokio = { workspace = true, features = ["telegram"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

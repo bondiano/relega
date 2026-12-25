@@ -1,6 +1,6 @@
 //! A single cancellable intake loop with an admission cursor.
 
-use std::{collections::HashSet, future::ready, hash::Hash, time::Duration};
+use std::{collections::HashSet, future::ready, hash::Hash, sync::Arc, time::Duration};
 
 use relega_client::{
     ClientError, Execute,
@@ -49,6 +49,26 @@ pub enum Retry {
     Conflict,
 }
 
+/// Result of durably admitting one Telegram update before advancing the polling offset (`S7`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IngressAdmission {
+    /// Newly recorded on disk; dispatch to the actor registry.
+    Accepted,
+    /// Matched an already persisted receipt; skip running a duplicate turn.
+    Duplicate,
+    /// Durable inbox is full for this key; pause offset advancement at this update.
+    Full,
+}
+
+/// Optional durable intake bridge for `S7` logged-mode Telegram polling (`AC-S7.1`, `AC-S7.4`).
+pub trait DurableIngress: Send + Sync + 'static {
+    /// Atomically persist `update` and its `(bot_id, update_id)` receipt before advancing `offset`.
+    fn admit(&self, update: &Update) -> Result<IngressAdmission, String>;
+
+    /// Persist the confirmed contiguous next Telegram `offset`.
+    fn confirm_offset(&self, next_offset: i64) -> Result<(), String>;
+}
+
 /// Terminal failures delivered once by [`Running::wait`].
 #[derive(Debug, Error)]
 pub enum PollError<X> {
@@ -76,6 +96,16 @@ pub enum PollError<X> {
     Overflow {
         /// Position in the batch returned by Telegram.
         index: usize,
+    },
+    /// Durable intake failed before the polling offset could safely advance.
+    #[error("durable ingress failed for getUpdates result[{index}], update {id}: {detail}")]
+    DurableIngress {
+        /// Position in the batch returned by Telegram.
+        index: usize,
+        /// Update identifier.
+        id: i64,
+        /// Categorized storage failure detail.
+        detail: String,
     },
     /// Input was closed independently while the poller was active.
     #[error("registry is closed")]
@@ -131,6 +161,7 @@ struct Settings {
     allowed: Option<Vec<String>>,
     drop_pending: bool,
     grace: Duration,
+    durable: Option<Arc<dyn DurableIngress>>,
 }
 
 /// A typed source of Telegram updates. The managed client and a custom
@@ -321,6 +352,7 @@ impl<A, B> Polling<A, B> {
                 allowed: None,
                 drop_pending: false,
                 grace: Duration::from_secs(5),
+                durable: None,
             },
             start_hook: |_| {},
             stop_hook: |_| {},
@@ -357,6 +389,13 @@ impl<A, B, Start, Stop> Polling<A, B, Start, Stop> {
     /// Send an explicit subscription. An empty list resets Telegram's previous filter.
     pub fn allowed_updates(mut self, kinds: impl IntoIterator<Item = UpdateKind>) -> Self {
         self.settings.allowed = Some(kinds.into_iter().map(|k| k.as_str().to_owned()).collect());
+        self
+    }
+
+    /// Attach an opt-in durable ingress store (`S7`) so polling advances `offset`
+    /// only after durable admission and deduplicates redelivered updates across restarts.
+    pub fn durable_ingress(mut self, ingress: impl DurableIngress) -> Self {
+        self.settings.durable = Some(Arc::new(ingress));
         self
     }
 
@@ -531,7 +570,8 @@ where
             }
             match api.fetch(request).await {
                 Ok(batch) => {
-                    self.admit_batch(batch, state).await?;
+                    self.admit_batch(batch, state, options.durable.as_deref())
+                        .await?;
                     delays = Backoff::default();
                     recovered = false;
                     sleep(interval).await;
@@ -563,6 +603,7 @@ where
         &self,
         updates: Vec<Update>,
         state: &watch::Sender<Progress>,
+        durable: Option<&dyn DurableIngress>,
     ) -> Result<(), PollError<X>> {
         // Keep only this batch. Never fetch the tail again while another chat's
         // earlier turn is waiting. The cursor moves through the accepted prefix.
@@ -588,6 +629,24 @@ where
                 if blocked.contains(&key) {
                     *entry = Some((key, update));
                     continue;
+                }
+                if let Some(ingress) = durable {
+                    let id = update.update_id;
+                    match ingress.admit(&update) {
+                        Ok(IngressAdmission::Accepted) => {}
+                        Ok(IngressAdmission::Duplicate) => {
+                            // Already durably admitted earlier: do not launch a second turn.
+                            continue;
+                        }
+                        Ok(IngressAdmission::Full) => {
+                            blocked.insert(key.clone());
+                            *entry = Some((key, update));
+                            continue;
+                        }
+                        Err(detail) => {
+                            return Err(PollError::DurableIngress { index, id, detail });
+                        }
+                    }
                 }
                 match self.admit(key.clone(), update) {
                     Ok(ticket) => drop(ticket),
@@ -617,7 +676,17 @@ where
                 first += 1;
             }
             if first > before {
-                state.send_modify(|p| p.offset = pending[first - 1].0);
+                let next_offset = pending[first - 1].0;
+                if let Some(ingress) = durable
+                    && let Err(detail) = ingress.confirm_offset(next_offset)
+                {
+                    return Err(PollError::DurableIngress {
+                        index: first - 1,
+                        id: next_offset - 1,
+                        detail,
+                    });
+                }
+                state.send_modify(|p| p.offset = next_offset);
             }
             if first < pending.len() {
                 changed.changed().await.map_err(|_| PollError::Closed)?;
