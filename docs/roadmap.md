@@ -1,0 +1,188 @@
+# Relega roadmap
+
+[Milestones](#milestones) · [Development order](#priorities) · [Telegram releases](#telegram) · [Decisions](#decisions) · [All tracks](#tracks) · [Runnable checks](#b0) · [Project README](../README.md)
+
+**Goal.** Run the same typed application decisions in a local actor, on a small device or behind a replicated inbox. An application owns its state, events and keys. A host owns ordering and recovery. Each channel maps inputs to those keys and routes replies to the right recipient.
+
+**The next end-to-end test** is a room with two producers. Each submits visit 1. Both visits count. One loses its reply, the process restarts and that producer retries. The count must stay at 2, the caller must recover the original result, and an ambiguous notification must be visible separately. Today the [local entity](roadmap/domains.md#dm2) supports one command stream and the [browser demo](roadmap/agents.md#a2) treats each line as a new event.
+
+<a id="milestones"></a>
+
+## Framework milestones
+
+| Capability | Evidence now | What remains to prove |
+| --- | --- | --- |
+| [Agents and channels](roadmap/agents.md) | **Local.** Typed events, per-key queues, Telegram registration and the WebSocket example use the same scene rules | Authenticate rooms, recover sessions after restart and run the [Discord example](roadmap/agents.md#a5) against fixtures |
+| [Addressed domains](roadmap/domains.md) | **Local and simulated.** The same visitor decision runs directly, with one receipt on a device host, and in a simulated partition | Recover independent producers and a saved reply after loss or failover |
+| [Messaging](roadmap/messaging.md) | **Partial foundations.** Local tickets, one pending fact, simulated sequences and ordered intents | Define the public operations, delivery policies, subscription cursors and versioned wire profiles |
+| [Persistence](roadmap/storage.md) | **Planned.** A loader can supply initial state. The live registry keeps no durable inbox | Restore a versioned form, then survive a crash after intake but before completion |
+| [ESP32](roadmap/esp32.md) | **Builds.** The portable room and Telegram example have separate cross-builds | Measure memory on hardware and power-cut a pending command before claiming flash recovery |
+| [Distribution](roadmap/cluster.md) | **Simulated.** Three virtual voters, quorum, ownership transfer, failures and ordered effects | Run three independent processes on real disks and move a busy actor under packet loss |
+| [Workflows](roadmap/dialogs.md) | **Partial.** Local scenes remember the next expected input | Persist named steps, cancel or fire deadlines atomically, and recover a booking without a second charge or reservation |
+
+See [what an acknowledgment proves](messaging.md#acknowledgments) before relying on any milestone. A successful cross-build says nothing about power-loss behavior. A simulated crash exercises the protocol and leaves filesystem and transport behavior untested.
+
+<a id="priorities"></a>
+
+## Development order
+
+This is the recommended sequence for the next end-to-end checks. Keep [no-Telegram builds](roadmap/agents.md#a1), [ESP32 cross-compilation](roadmap/esp32.md#h0) and the existing Telegram entry points working throughout. The process-level replication work can start alongside the SQLite work.
+
+| Order | Work and dependencies | Evidence to advance |
+| --- | --- | --- |
+| 1. Messaging | [MSG1](roadmap/messaging.md#msg1) on [DM1–DM2](roadmap/domains.md#dm1) and [A1](roadmap/agents.md#a1) | Distinguish `Tell`, `Ask`, `Query` and `Signal`. Two authenticated producers reuse the same numeric ID safely. A timeout does not cancel an admitted command |
+| 2. Persistence | [S1](roadmap/storage.md#s1) and [S2](roadmap/storage.md#s2) for versioned snapshots, [S3](roadmap/storage.md#s3) for reservations, [S7](roadmap/storage.md#s7) for atomic intake and completion | Resume [registration](roadmap/releases.md#registration) in a new process. Kill it again after admission and recover the queued confirmation. Reject stale writers |
+| 3. Reliable delivery | [MSG2](roadmap/messaging.md#msg2), [T2](roadmap/testing.md#t2) and the SQLite outbox | Recover the same reply or refusal. Deduplicate a retried effect at a capable receiver. Preserve `Unknown` after an ambiguous non-idempotent send |
+| 4. Events | [MSG3](roadmap/messaging.md#msg3) for publication and subscription, optional [S8](roadmap/storage.md#s8) for event sourcing | Independent readers recover by cursor. A lagging reader detects a gap. Replaying a checkpoint and its tail produces the original state without sending effects |
+| 5. Embedded operation | [H1–H5](roadmap/esp32.md#h1) and selected [MSG4](roadmap/messaging.md#msg4) profiles | Run offline, bound flash writes, interrupt power and reconnect over WebSocket or MQTT. Verify broker and application acknowledgments separately |
+| 6. Distribution | [S6](roadmap/cluster.md#disk), [R5](roadmap/cluster.md#owners), [R6](roadmap/cluster.md#handoff), [DM4](roadmap/domains.md#dm4) and [MSG4](roadmap/messaging.md#msg4) | A minority cannot admit work. A new owner resumes the same sequence and effects. The previous epoch cannot commit or discard an intent |
+| 7. Workflows | [S4](roadmap/storage.md#s4), [MSG5](roadmap/messaging.md#msg5) and [D2](roadmap/dialogs.md#d2) | Race firing against cancellation. Resume a [booking](roadmap/parity.md#restaurant) at the right step, including an explicit compensation when a later service fails |
+
+### Channel and platform checks
+
+- **WebSocket.** Keep [A2](roadmap/agents.md#a2) runnable without accounts. Add authenticated multi-user rooms in [A3](roadmap/agents.md#a3). In [A4](roadmap/agents.md#a4) verify reconnect, process restart, redelivery and live handoff as distinct cases.
+- **Telegram.** Complete [M1b](roadmap/releases.md#m1b) with the pinned Bot API schema, a standalone consumer, exact requests and shutdown under load. Keep the existing tokenless tests.
+- **Discord.** [A5](roadmap/agents.md#a5) is a proposed adapter. Reuse the registration scene, isolate two guild members and route replies to the originating channel or interaction.
+- **ESP32.** [Standalone, Edge and Remote](roadmap/esp32.md#roles) describe who owns each decision. Keep a server-owned desired configuration separate from device-owned observations. Running a voter on the board is unnecessary.
+
+<a id="telegram"></a>
+
+## Telegram releases
+
+The [release scenarios](roadmap/releases.md) measure the Telegram adapter against the [parity matrix](roadmap/parity.md). Framework work can advance independently. A completed client feature contributes to a release even when the end-to-end example remains open. Version numbers and dates are unassigned.
+
+| Milestone | Scope | Exit check |
+| --- | --- | --- |
+| [M0 · Prototype](#b0) · done | Local routing, scenes and admin flow | Two independent users, access denial and unchanged state on rejection |
+| [M1a · Generated API](roadmap/client.md#c4) · implemented | [C1](roadmap/client.md#c1), [C4](roadmap/client.md#c4) | Reproduce Bot API 10.5, 194 methods, 997 parameter occurrences and all 29 update kinds |
+| [M1b · Echo](roadmap/releases.md#m1b) · in progress | [C2](roadmap/client.md#c2), [C7](roadmap/client.md#c7), [P1](roadmap/plugins.md#p1), [R1–R2](roadmap/runtime.md#r1), [T1](roadmap/testing.md#t1), early C5 and T2 checks | Run one app offline and in a standalone process. Catch wrong recipients, indeterminate sends, queue overload and shutdown hangs |
+| [M2 · Admin](roadmap/releases.md#m2) · prototype | [C3](roadmap/client.md#c3), [C5](roadmap/client.md#c5), [P2–P7](roadmap/plugins.md#p2), [D1](roadmap/dialogs.md#d1) | Send an album, revoke a grant and reject a stale or repeated purge |
+| [M3 · Operations](roadmap/releases.md#m3) · planned | [C6](roadmap/client.md#c6), [R3–R4](roadmap/runtime.md#r3), [S1–S4](roadmap/storage.md#s1), [S7](roadmap/storage.md#s7), [T2](roadmap/testing.md#t2) | Recover an acknowledged registration after a crash. Exercise examples 08 and 09 under load, failed writes and shutdown |
+| [M4 · Booking](roadmap/releases.md#m4) · planned | [D2–D5](roadmap/dialogs.md#d2), [E3](roadmap/ecosystem.md#e3), [T3](roadmap/testing.md#t3) | Resume restaurant 06 after restart. A repeated confirmation creates one booking |
+| [M5 · Telega parity](roadmap/releases.md#m5) · planned | [S5](roadmap/storage.md#s5), [E1–E2](roadmap/ecosystem.md#e1), [E4–E5](roadmap/ecosystem.md#e4), [T4](roadmap/testing.md#t4) | Reproduce 11 scenarios, document intentional differences and verify installation outside the workspace |
+
+The [Rust library comparison](rust-telegram-bots.md#core) informs exact request assertions, controlled time, typed command arguments and the distinction between write conflicts and backend failures. Test redelivery on registration before introducing nested booking windows.
+
+## Dependencies between framework and adapter milestones
+
+Arrows show selected prerequisites. The [track pages](#tracks) define the full checks. Each [wire profile](roadmap/messaging.md#profiles) is certified with its adapter after the shared formats are specified. Local storage and the replica driver can progress independently. Sharing the session codec matters at handoff. Optional replay does not block the first persisted form.
+
+```mermaid
+flowchart TD
+    Local["A1, R1, DM1–2 · local agents"] --> MSG1["MSG1 · identity"]
+    Local --> S2["S1–2 · state and schema"]
+    S2 --> S7["S7 · durable turns"]
+    Intake["R2, S3 · intake and reservations"] --> S7
+    MSG1 --> MSG2["MSG2 · reliable delivery"]
+    S7 --> MSG2
+    MSG2 --> MSG3["MSG3 · subscriptions"]
+    S7 --> S8["S8 · optional replay"]
+    S2 --> Jobs["S4 · scheduled jobs"]
+    Jobs --> MSG5["MSG5 · durable workflows"]
+    MSG2 --> MSG5
+    MSG1 --> MSG4["MSG4 · formats and fixtures"]
+    Local --> H1["H0–1 · offline device"]
+    H1 --> Device["H4–5 · reconnect and flash"]
+    MSG4 --> Device
+    S6["S6 · replicated log"] --> R5["R5 · peer network"]
+    R5 --> R6["R6 · handoff"]
+    S2 --> R6
+    R5 --> DM4["DM4 · external delivery"]
+    Local --> A2["A2 · browser demo"]
+    A2 --> A5["A5 · Discord"]
+    A2 --> A4["A4 · web recovery"]
+    S7 --> A4
+    R6 --> A4
+```
+
+<a id="decisions"></a>
+
+## Architectural commitments
+
+| Scope | Accepted | Proposed extension |
+| --- | --- | --- |
+| Program | [Static plugins and scenes](decisions/accepted/architecture/static-bot.md), [domain decisions](decisions/accepted/architecture/domain.md) and [portable core](decisions/accepted/architecture/esp32.md) | [Operation and identity contracts](roadmap/messaging.md#msg1) across producers |
+| Local host | [One owner per active key](decisions/accepted/architecture/session-actors.md) and [in-memory polling](decisions/accepted/architecture/polling.md) | [Durable admission and completion](decisions/proposed/architecture/durable-turns.md) with a separate send outcome |
+| Replication | [Sans-I/O protocol and simulator](decisions/accepted/architecture/cluster-core.md) | [Live peers](decisions/proposed/architecture/distributed-chats.md), disk, discovery and fenced migration |
+| Telegram | [Generated model](decisions/accepted/architecture/bot-api.md), [standalone client](decisions/accepted/architecture/client.md), [HTTP adapters](decisions/accepted/architecture/http-transports.md) and [scenario DSL](decisions/accepted/testing/conversation.md) | [Release checks](roadmap/releases.md) for standalone consumers and new adapters |
+
+The [decision index](decisions/README.md) records alternatives and trade-offs. [Messaging and recovery](messaging.md) defines the proposed terms and maps them to today's actual APIs.
+
+<a id="tracks"></a>
+
+## All tracks and acceptance criteria
+
+**Implemented** means the stated scope has code and tests. **Simulated** means the protocol ran under controlled virtual I/O. **Partial** identifies the missing check. **Planned** describes a target. API sketches can change.
+
+| Track | Questions it answers |
+| --- | --- |
+| [Agents and adapters · A1–A5](roadmap/agents.md) | What is shared across Telegram, WebSocket, device input and a future Discord adapter? |
+| [Domains · DM1–DM4](roadmap/domains.md) | Who owns a room, validates a command and records its fact? |
+| [Messaging · MSG1–MSG5](roadmap/messaging.md) | How do calls, events, delivery policies, cursors and schedules behave? |
+| [Runtime · R1–R6](roadmap/runtime.md) | When is work accepted, who can process it and how does intake stop? |
+| [Storage · S1–S8](roadmap/storage.md) | What must survive a crash, and when can receipts or history be pruned? |
+| [Cluster · S6, R5, R6](roadmap/cluster.md) | How do we test the same protocol on three independent processes? |
+| [ESP32 · H0–H5](roadmap/esp32.md) | What runs on a board, how much memory does it need and who owns offline changes? |
+| [Dialogs · D1–D5](roadmap/dialogs.md) | How do scenes, persistent flows, windows and navigation compose? |
+| [Plugins · P1–P7](roadmap/plugins.md) | How do routing, grants, commands and reply rendering work? |
+| [Bot API · C1–C7](roadmap/client.md) | How do we generate requests, handle files, classify failures and rate-limit sends? |
+| [Telegram features · E1–E5](roadmap/ecosystem.md) | How do payments, localization, Mini Apps and specialized events integrate? |
+| [Testing and release · T1–T4](roadmap/testing.md) | Which assertions, fault tests and independent consumer builds qualify each claim? |
+| [Telegram releases · M1b–M5](roadmap/releases.md) | Which end-to-end bot example closes each milestone? |
+| [Telega parity](roadmap/parity.md) | Which source behaviors, examples and companion packages are still missing? |
+
+The Telegram baseline is [Telega in Gleam, revision `f29d114`](https://github.com/bondiano/telega-gleam/tree/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/), package version 4.0.1. That revision already includes changes from [Unreleased](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/CHANGELOG.md). We compare bot behavior, client, operations, testing tools, and add-on packages. For Erlang-specific designs, we verify equivalent behavior in Rust. Items from old Telega roadmaps without a working implementation do not count as porting debt.
+
+For the protocol, we check sets of methods, fields, result types, and update variants. For the Telegram adapter, we separately reproduce [11 bots](roadmap/parity.md#examples) and audit [add-on packages](roadmap/parity.md). When updating the contract, we preserve the original comparison baseline.
+
+<a id="b0"></a>
+
+## B0. What Can Be Verified Today
+
+Run the [development checks](dx.md#behavior) from the repository root. The following tests need no bot token.
+
+| Command | What it exercises | Boundary |
+| --- | --- | --- |
+| `cargo relega test agents` | [Application events](../crates/core/tests/agents.rs), [queues](../crates/tokio/tests/events.rs), [room](../examples/room/), [browser](../examples/webchat/), simulator and [Telegram scene](../tests/scenes.rs) | Reconnect reaches a live owner. The demo has no persistent command ID |
+| `cargo relega test cluster` | [Network faults](../crates/cluster/tests/network.rs) and [chat handoff](../tests/distributed_chats/main.rs) | Virtual disks and packets, with no live quorum or external receiver |
+| `cargo relega test runtime` | [Polling and local HTTP](../crates/tokio/tests/poll_http.rs), [keys](../crates/tokio/tests/session_keys.rs), partial admission and shutdown | In-memory queues, no restart recovery |
+| `cargo relega test client` and `cargo relega test http` | [Typed requests](../crates/client/README.md), [reqwest](../crates/reqwest/README.md) and [ureq](../crates/ureq/README.md) with multipart, downloads and error handling | Mock and loopback endpoints. [Retry and broadcast](../crates/client/README.md#outbound) state is local |
+| `cargo relega test testing` | [Admin](../examples/admin_feature/admin.rs), registration and [conversation assertions](../crates/testing/README.md) | State and outgoing requests in one process |
+| `cargo room-c3` and `cargo room-c6` | [Device adapter](../examples/room/examples/device.rs) and portable room | Requires the target toolchains. See [H0](roadmap/esp32.md#h0) for Xtensa and the Telegram builds |
+| `cargo relega check` | [Graph](../xtask/src/graph.rs), generated files, lint, workspace tests and strict Rustdoc | Separate checks cover cross-builds and standalone consumers |
+
+For an interactive check, run `cargo run --locked -p relega-webchat` and follow the [reconnect scenario](roadmap/agents.md#a2).
+
+In the [admin panel test](../tests/dsl/conversation.rs), two users interact with the same bot. Denying the second user does not reset the first user's upload.
+
+```rust
+conversation()
+    .as_user(1)
+    .send("/media Summer")
+    .expect_state(|s| matches!(s, Media::Upload { album, .. } if album == "Summer"))
+    .as_user(2)
+    .send("/media")
+    .expect_reply("No media permissions")
+    .as_user(1)
+    .send_photo()
+    .expect_reply("Photo saved")
+    .run(admin_bot, Media::default);
+```
+
+## Open questions and verification gates
+
+| When | What to Verify | Signal to Revisit the Design |
+| --- | --- | --- |
+| Before adding a channel | Run [A1 and A2](roadmap/agents.md) with an application-defined event and an independent dependency graph | A scene needs a fabricated Telegram update, a socket in its state, or an HTTP adapter to compile |
+| On every contract update | Required parameters, mutually exclusive addresses, result unions, and file sources | A valid callback-only request cannot be constructed, or an invalid response is treated as success. Pause template expansion and add a representative test |
+| Before publishing the DSL | Type inference across module boundaries, route ordering, lifetimes of `Res`, `State`, and `Grant` | Two plugins require `dyn`, spelling out the entire chain type, or only fail to compile at `run`. Check groups and short signatures first. Measure static dispatch cost via [T1 benchmarks](roadmap/testing.md#t1) |
+| Before durable intake | Crash on both sides of [admission](decisions/proposed/architecture/durable-turns.md#admission) and completion | An acknowledged input disappears, a changed payload wins a duplicate race or a stale owner commits |
+| Before reliable external effects | Lose the receiver response and interrupt the local acknowledgment | A non-idempotent send silently repeats or a new owner loses the unresolved record |
+| Before compacting history | Exercise a slow subscriber, an offline producer and a damaged checkpoint | A retry mutates state again inside the promised window, or a gap passes unnoticed |
+| Before shipping on a board | Interrupt power during each flash write and exhaust the pending queue | The counter regresses, an ID is reused or the device acknowledges a lost request |
+| Before the first persisted dialog | Stable keys, schema versions, expiration, protection against stale actions | An app upgrade resets a form, or an old button mutates a new booking. Block release until a migration test passes |
+| Before [networked launch](roadmap/runtime.md#r5) | Key and protocol versions, verifying a worker outside the replica trio, refusal on quorum loss | During a partition, two nodes make decisions for the same agent, or losing the first node halts the whole network |
+| After [manual handoff](roadmap/cluster.md#load) | When to move a busy actor, how to compact the log, and how to change replica membership | Frequent ping-pong handoffs, a lost ticket, or two owners for one session |
+| Before claiming parity | Divergences from Telega, MSRV, crate compatibility, example matrix | Any unexplained gap sends the corresponding task back to active work |
+
+**How to close a task.** For each criterion, link to code and a test, including an error path. Move the settled contract into crate documentation and replace sketches with runnable examples. Run the applicable [T4](roadmap/testing.md#t4) checks. For Telegram changes, update the [parity matrix](roadmap/parity.md). A milestone closes on its end-to-end test.

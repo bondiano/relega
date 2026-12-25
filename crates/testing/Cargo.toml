@@ -1,0 +1,20 @@
+[package]
+name = "relega-testing"
+description = "Deterministic conversation tests and offline Telegram Bot API fixtures"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+relega-client.workspace = true
+relega-core = { workspace = true, features = ["telegram"] }
+relega-types.workspace = true
+serde_json.workspace = true

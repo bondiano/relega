@@ -1,0 +1,52 @@
+//! Relega is a typed Rust framework for building stateful agents.
+//!
+//! A [program](bot::Program) defines how an agent responds to typed events.
+//! Each [actor](bot::Actor) owns its state and handles one event at a time.
+//! A [domain aggregate](domain::Aggregate) decides commands and applies facts
+//! independently of the event source. Local actors and [entities](domain::Entity)
+//! keep state in memory. The separate `relega-cluster` simulator exercises
+//! handoff and failure recovery with virtual disks.
+//!
+//! This facade includes the Telegram adapter and a standalone [client].
+//! For application events without Telegram, use `relega-core` and optionally
+//! `relega-tokio` with default features disabled on both crates.
+//!
+//! Disable default features for bare-metal targets. The application supplies
+//! a global allocator and a transport for the [client].
+//!
+//! # Telegram Bot API example
+//!
+//! ```
+//! use relega::method_info::is_idempotent;
+//! use relega::update_info::UpdateKind;
+//! use relega::ChatId;
+//!
+//! let chat = ChatId::from(123_456_789_i64);
+//! assert_eq!(chat.to_string(), "123456789");
+//! assert!(is_idempotent("getUpdates"));
+//! assert!(!is_idempotent("sendMessage"));
+//! assert_eq!(UpdateKind::from_field_name("message"), Some(UpdateKind::Message));
+//! ```
+
+#![no_std]
+
+extern crate alloc;
+
+mod text_scene;
+
+pub use relega_client as client;
+pub use relega_core::scene::Scene;
+pub use relega_core::session;
+pub use relega_core::{Error, bot, domain, impl_scene, parse_allowed_updates, router, scene};
+pub use relega_macros::Scene;
+#[cfg(feature = "reqwest")]
+pub use relega_reqwest::{ReqwestTransport, Telegram, TransportError as ReqwestError, telegram};
+#[cfg(feature = "tokio")]
+pub use relega_tokio as runtime;
+pub use relega_types::method_info::BOT_API_VERSION;
+pub use relega_types::{ChatId, TaggedVariant, method_info, model, update_info};
+#[cfg(feature = "ureq")]
+pub use relega_ureq::{
+    Telegram as SyncTelegram, TransportError as UreqError, UreqTransport, telegram as telegram_sync,
+};
+pub use text_scene::{text_scene, text_scene_with};

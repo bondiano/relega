@@ -1,0 +1,628 @@
+//! A single cancellable intake loop with an admission cursor.
+
+use std::{collections::HashSet, future::ready, hash::Hash, time::Duration};
+
+use relega_client::{
+    ClientError, Execute,
+    model::{BotFullInfo, Update},
+    requests::{DeleteWebhook, GetMe, GetUpdates, GetWebhookInfo},
+    update_info::UpdateKind,
+};
+use relega_core::bot::Program;
+use thiserror::Error;
+use tokio::{runtime::Handle, sync::watch, task::JoinHandle, time::sleep};
+
+use crate::{Actors, ConfigError, Initialize, Registry, RejectReason};
+
+/// Lifecycle of a single intake loop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Status {
+    /// Preparing the Telegram endpoint and the bot.
+    Starting,
+    /// Polling or waiting for capacity.
+    Running,
+    /// Intake closed and all admitted turns finished.
+    Stopped,
+    /// A terminal error or drain timeout ended the loop.
+    Failed,
+}
+
+/// Live polling state. The offset is the next one to request, not a durable checkpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Progress {
+    /// Current lifecycle phase.
+    pub status: Status,
+    /// First update not yet acknowledged by the local admission cursor.
+    pub offset: i64,
+}
+
+/// Decision after a failed Telegram exchange.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Retry {
+    /// Propagate this failure to the application.
+    Stop,
+    /// Wait an exponentially increasing delay, from one to sixty seconds.
+    Backoff,
+    /// Respect an explicit retry delay.
+    After(Duration),
+    /// Check for an active webhook once before trying the same offset again.
+    Conflict,
+}
+
+/// Terminal failures delivered once by [`Running::wait`].
+#[derive(Debug, Error)]
+pub enum PollError<X> {
+    /// An API call failed permanently.
+    #[error("Telegram polling failed: {0}")]
+    Api(X),
+    /// Dropping pending updates is never retried after an ambiguous failure.
+    #[error("deleteWebhook with drop_pending_updates failed: {0}")]
+    DropPending(X),
+    /// Telegram declined to clear the webhook.
+    #[error("deleteWebhook returned false")]
+    Webhook,
+    /// The batch cannot be acknowledged safely. The index is zero-based.
+    #[error("getUpdates result[{index}], update {id}: {reason}")]
+    Update {
+        /// Position in the batch returned by Telegram.
+        index: usize,
+        /// Update identifier.
+        id: i64,
+        /// Reason processing stopped.
+        reason: RejectReason,
+    },
+    /// A higher offset cannot be represented.
+    #[error("getUpdates result[{index}] has an overflowing update_id")]
+    Overflow {
+        /// Position in the batch returned by Telegram.
+        index: usize,
+    },
+    /// Input was closed independently while the poller was active.
+    #[error("registry is closed")]
+    Closed,
+    /// At least one task had to be aborted after intake stopped.
+    #[error("actor shutdown deadline exceeded")]
+    DrainTimeout,
+    /// The polling task panicked or was aborted by the runtime.
+    #[error("polling task stopped unexpectedly")]
+    TaskStopped,
+}
+
+/// A handle to a running poller. Dropping the handle signals graceful shutdown.
+pub struct Running<X> {
+    stop: watch::Sender<()>,
+    progress: watch::Receiver<Progress>,
+    task: JoinHandle<Result<(), PollError<X>>>,
+}
+
+impl<X> Running<X> {
+    /// Stop immediately, including while waiting for the server, slots or backoff.
+    /// Use [`Self::wait`] to wait for accepted work to drain.
+    pub fn stop(&self) {
+        self.stop.send_replace(());
+    }
+
+    /// The current lifecycle status.
+    pub fn status(&self) -> Status {
+        self.progress.borrow().status
+    }
+
+    /// The next offset the poller may send.
+    pub fn offset(&self) -> i64 {
+        self.progress.borrow().offset
+    }
+
+    /// Observe lifecycle and cursor changes without busy polling.
+    pub fn subscribe(&self) -> watch::Receiver<Progress> {
+        self.progress.clone()
+    }
+
+    /// Join the poller once. This can be used as a branch of `tokio::select!`.
+    pub async fn wait(&mut self) -> Result<(), PollError<X>> {
+        (&mut self.task).await.map_err(|_| PollError::TaskStopped)?
+    }
+}
+
+struct Settings {
+    offset: i64,
+    limit: u8,
+    timeout: u32,
+    interval: Option<Duration>,
+    allowed: Option<Vec<String>>,
+    drop_pending: bool,
+    grace: Duration,
+}
+
+/// A typed source of Telegram updates. The managed client and a custom
+/// `Execute<GetUpdates>` are supported by [`Polling::new`] and [`Polling::from_updates`].
+pub trait Source: Send + Sync + 'static {
+    /// The HTTP-independent client or application's error.
+    type Error: Send + 'static;
+
+    /// Read the bot identity and configure the endpoint before opening intake.
+    fn prepare(
+        &self,
+        drop_pending: bool,
+    ) -> impl Future<Output = Result<Option<BotFullInfo>, PollError<Self::Error>>> + Send;
+
+    /// Fetch one batch with an already computed offset and capacity.
+    fn fetch(
+        &self,
+        request: GetUpdates,
+    ) -> impl Future<Output = Result<Vec<Update>, Self::Error>> + Send;
+
+    /// Decide whether to retry a failed exchange.
+    fn retry(&self, error: &Self::Error) -> Retry;
+
+    /// Resolve a webhook conflict once. False leaves the original failure visible.
+    fn recover(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send;
+}
+
+/// The Bot API operations needed for managed startup and webhook recovery.
+#[doc(hidden)]
+pub struct Managed<A>(A);
+
+/// An application-managed feed that only needs the generated `GetUpdates` request.
+#[doc(hidden)]
+pub struct Feed<A, F>(A, F);
+
+impl<A, X> Source for Managed<A>
+where
+    A: Execute<GetMe, Error = ClientError<X>>
+        + Execute<DeleteWebhook, Error = ClientError<X>>
+        + Execute<GetWebhookInfo, Error = ClientError<X>>
+        + Execute<GetUpdates, Error = ClientError<X>>
+        + Send
+        + 'static,
+    X: Send + 'static,
+{
+    type Error = ClientError<X>;
+
+    async fn prepare(
+        &self,
+        drop_pending: bool,
+    ) -> Result<Option<BotFullInfo>, PollError<Self::Error>> {
+        let me = self.0.execute(GetMe::new()).await.map_err(PollError::Api)?;
+        let mut delete = DeleteWebhook::new();
+        if drop_pending {
+            delete = delete.drop_pending_updates(true);
+        }
+        let deleted = self.0.execute(delete).await.map_err(|error| {
+            if drop_pending {
+                PollError::DropPending(error)
+            } else {
+                PollError::Api(error)
+            }
+        })?;
+        if !deleted {
+            return Err(PollError::Webhook);
+        }
+        Ok(Some(me))
+    }
+
+    fn fetch(
+        &self,
+        request: GetUpdates,
+    ) -> impl Future<Output = Result<Vec<Update>, Self::Error>> + Send {
+        self.0.execute(request)
+    }
+
+    fn retry(&self, error: &Self::Error) -> Retry {
+        match error {
+            ClientError::Telegram { code: 409, .. } => Retry::Conflict,
+            ClientError::Telegram {
+                code: 429,
+                parameters,
+                ..
+            } => parameters
+                .as_ref()
+                .and_then(|p| p.retry_after)
+                .and_then(|s| u64::try_from(s).ok())
+                .map_or(Retry::Backoff, |s| {
+                    Retry::After(Duration::from_secs(s.max(1)))
+                }),
+            ClientError::Transport {
+                transient: true, ..
+            }
+            | ClientError::Telegram {
+                code: 500..=599, ..
+            } => Retry::Backoff,
+            _ => Retry::Stop,
+        }
+    }
+
+    async fn recover(&self) -> Result<bool, Self::Error> {
+        let webhook = self.0.execute(GetWebhookInfo::new()).await?;
+        if webhook.url.is_empty() {
+            return Ok(false);
+        }
+        self.0.execute(DeleteWebhook::new()).await
+    }
+}
+
+impl<A, F> Source for Feed<A, F>
+where
+    A: Execute<GetUpdates> + Send + 'static,
+    A::Error: Send + 'static,
+    F: Fn(&A::Error) -> Retry + Send + Sync + 'static,
+{
+    type Error = A::Error;
+
+    fn prepare(
+        &self,
+        _: bool,
+    ) -> impl Future<Output = Result<Option<BotFullInfo>, PollError<Self::Error>>> + Send {
+        ready(Ok(None))
+    }
+
+    fn fetch(
+        &self,
+        request: GetUpdates,
+    ) -> impl Future<Output = Result<Vec<Update>, Self::Error>> + Send {
+        self.0.execute(request)
+    }
+
+    fn retry(&self, error: &Self::Error) -> Retry {
+        (self.1)(error)
+    }
+
+    fn recover(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        ready(Ok(false))
+    }
+}
+
+/// Configure polling. The source and actor registry are concrete types.
+/// The loop owns intake and drains the shared registry on exit.
+#[must_use]
+pub struct Polling<A, B, Start = fn(&BotFullInfo), Stop = fn(Status)> {
+    api: A,
+    actors: B,
+    settings: Settings,
+    start_hook: Start,
+    stop_hook: Stop,
+}
+
+impl<A, B> Polling<Managed<A>, B> {
+    /// Fetch the bot identity and remove an existing webhook, preserving queued updates.
+    pub fn new(api: A, actors: B) -> Self {
+        Self::with_source(Managed(api), actors)
+    }
+
+    /// Discard pending updates on the initial webhook deletion only. Disabled by default.
+    pub const fn drop_pending_updates(mut self, drop_pending: bool) -> Self {
+        self.settings.drop_pending = drop_pending;
+        self
+    }
+}
+
+impl<A, B, F> Polling<Feed<A, F>, B>
+where
+    A: Execute<GetUpdates>,
+    F: Fn(&A::Error) -> Retry,
+{
+    /// Use an already prepared endpoint. No getMe, webhook calls or startup hook.
+    /// The application supplies the retry policy for its own error type.
+    pub fn from_updates(api: A, actors: B, retry: F) -> Self {
+        Self::with_source(Feed(api, retry), actors)
+    }
+}
+
+impl<A, B> Polling<A, B> {
+    /// Supply a custom source including its preparation and recovery strategy.
+    pub fn with_source(api: A, actors: B) -> Self {
+        Self {
+            api,
+            actors,
+            settings: Settings {
+                offset: 0,
+                limit: 100,
+                timeout: 30,
+                interval: None,
+                allowed: None,
+                drop_pending: false,
+                grace: Duration::from_secs(5),
+            },
+            start_hook: |_| {},
+            stop_hook: |_| {},
+        }
+    }
+}
+
+impl<A, B, Start, Stop> Polling<A, B, Start, Stop> {
+    /// Initial nonnegative cursor, default zero.
+    pub const fn offset(mut self, offset: i64) -> Self {
+        self.settings.offset = offset;
+        self
+    }
+
+    /// Maximum batch size (1–100). The free admission budget also limits the request.
+    pub const fn limit(mut self, limit: u8) -> Self {
+        self.settings.limit = limit;
+        self
+    }
+
+    /// Telegram long poll timeout in seconds. Zero enables short polling.
+    pub const fn timeout(mut self, seconds: u32) -> Self {
+        self.settings.timeout = seconds;
+        self
+    }
+
+    /// Pause after each successful batch. Defaults to 10 ms for long polling,
+    /// one second for short polling.
+    pub const fn interval(mut self, duration: Duration) -> Self {
+        self.settings.interval = Some(duration);
+        self
+    }
+
+    /// Send an explicit subscription. An empty list resets Telegram's previous filter.
+    pub fn allowed_updates(mut self, kinds: impl IntoIterator<Item = UpdateKind>) -> Self {
+        self.settings.allowed = Some(kinds.into_iter().map(|k| k.as_str().to_owned()).collect());
+        self
+    }
+
+    /// Time to finish admitted turns after polling stops. Default five seconds.
+    pub const fn shutdown_timeout(mut self, grace: Duration) -> Self {
+        self.settings.grace = grace;
+        self
+    }
+
+    /// Run a synchronous hook after successful managed startup and before intake.
+    pub fn on_start<F: FnOnce(&BotFullInfo)>(self, hook: F) -> Polling<A, B, F, Stop> {
+        Polling {
+            api: self.api,
+            actors: self.actors,
+            settings: self.settings,
+            start_hook: hook,
+            stop_hook: self.stop_hook,
+        }
+    }
+
+    /// Run once after actor shutdown, including terminal polling errors.
+    pub fn on_stop<F: FnOnce(Status)>(self, hook: F) -> Polling<A, B, Start, F> {
+        Polling {
+            api: self.api,
+            actors: self.actors,
+            settings: self.settings,
+            start_hook: self.start_hook,
+            stop_hook: hook,
+        }
+    }
+}
+
+impl<A, P, I, R, K, S, E, D, Start, Stop>
+    Polling<A, Actors<Registry<P, I, R>, K, S, E, D>, Start, Stop>
+where
+    A: Source,
+    P: Program<S, E, D> + 'static,
+    I: Initialize<K, S, E> + 'static,
+    R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
+    K: Clone + Eq + Hash + Send + 'static,
+    S: Send + Sync + 'static,
+    E: Send + 'static,
+    D: 'static,
+    Start: FnOnce(&BotFullInfo) + Send + 'static,
+    Stop: FnOnce(Status) + Send + 'static,
+{
+    /// Start one polling loop on the caller's runtime. Configuration errors
+    /// return synchronously. Network and handler lifecycle errors go to the handle.
+    pub fn start(self) -> Result<Running<A::Error>, ConfigError> {
+        let Self {
+            api,
+            actors,
+            settings,
+            start_hook,
+            stop_hook,
+        } = self;
+        if !(1..=100).contains(&settings.limit) {
+            return Err(ConfigError::BatchSize);
+        }
+        if settings.offset < 0 {
+            return Err(ConfigError::Offset);
+        }
+        let runtime = Handle::try_current().map_err(|_| ConfigError::MissingRuntime)?;
+        actors.claim_poller()?;
+        let (stop, mut shutdown) = watch::channel(());
+        let (state, progress) = watch::channel(Progress {
+            status: Status::Starting,
+            offset: settings.offset,
+        });
+        let task = runtime.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = shutdown.changed() => Ok(()),
+                () = actors.closing() => Ok(()),
+                result = actors.poll(&api, &settings, start_hook, &state) => result,
+            };
+            let drained = actors.shutdown(settings.grace).await;
+            let result = result.and(if drained {
+                Ok(())
+            } else {
+                Err(PollError::DrainTimeout)
+            });
+            let status = if result.is_ok() {
+                Status::Stopped
+            } else {
+                Status::Failed
+            };
+            state.send_modify(|p| p.status = status);
+            stop_hook(status);
+            result
+        });
+        Ok(Running {
+            stop,
+            progress,
+            task,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Backoff(u32);
+
+impl Backoff {
+    async fn pause(&mut self, policy: Retry) {
+        let delay = match policy {
+            Retry::After(delay) => delay,
+            _ => Duration::from_secs((1_u64 << self.0.min(6)).min(60)),
+        };
+        self.0 = self.0.saturating_add(1);
+        tracing::warn!(attempt = self.0, ?delay, "retrying Telegram polling");
+        sleep(delay).await;
+    }
+}
+
+impl<P, I, R, K, S, E, D> Actors<Registry<P, I, R>, K, S, E, D>
+where
+    P: Program<S, E, D> + 'static,
+    I: Initialize<K, S, E> + 'static,
+    R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
+    K: Clone + Eq + Hash + Send + 'static,
+    S: Send + Sync + 'static,
+    E: Send + 'static,
+    D: 'static,
+{
+    async fn poll<A: Source>(
+        &self,
+        api: &A,
+        options: &Settings,
+        start: impl FnOnce(&BotFullInfo) + Send,
+        state: &watch::Sender<Progress>,
+    ) -> Result<(), PollError<A::Error>> {
+        let mut delays = Backoff::default();
+        loop {
+            match api.prepare(options.drop_pending).await {
+                Ok(me) => {
+                    if let Some(me) = me {
+                        start(&me);
+                    }
+                    break;
+                }
+                Err(PollError::Api(error)) => match api.retry(&error) {
+                    Retry::Stop | Retry::Conflict => return Err(PollError::Api(error)),
+                    policy => delays.pause(policy).await,
+                },
+                Err(fatal) => return Err(fatal),
+            }
+        }
+        state.send_modify(|p| p.status = Status::Running);
+        let interval = options.interval.unwrap_or(if options.timeout == 0 {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(10)
+        });
+        let mut capacity = self.changes();
+        let mut recovered = false;
+        delays = Backoff::default();
+        loop {
+            if self.is_closed() {
+                return Err(PollError::Closed);
+            }
+            let limit = self.available().min(usize::from(options.limit));
+            if limit == 0 {
+                capacity.changed().await.map_err(|_| PollError::Closed)?;
+                continue;
+            }
+            let mut request = GetUpdates::new()
+                .offset(state.borrow().offset)
+                .limit(i64::try_from(limit).expect("limit <= 100"))
+                .timeout(i64::from(options.timeout));
+            if let Some(allowed) = &options.allowed {
+                request = request.allowed_updates(allowed.clone());
+            }
+            match api.fetch(request).await {
+                Ok(batch) => {
+                    self.admit_batch(batch, state).await?;
+                    delays = Backoff::default();
+                    recovered = false;
+                    sleep(interval).await;
+                }
+                Err(error) => match api.retry(&error) {
+                    Retry::Conflict if !recovered => {
+                        recovered = true;
+                        loop {
+                            match api.recover().await {
+                                Ok(true) => break,
+                                Ok(false) => return Err(PollError::Api(error)),
+                                Err(failure) => match api.retry(&failure) {
+                                    Retry::Stop | Retry::Conflict => {
+                                        return Err(PollError::Api(failure));
+                                    }
+                                    policy => delays.pause(policy).await,
+                                },
+                            }
+                        }
+                    }
+                    Retry::Conflict | Retry::Stop => return Err(PollError::Api(error)),
+                    policy => delays.pause(policy).await,
+                },
+            }
+        }
+    }
+
+    async fn admit_batch<X>(
+        &self,
+        updates: Vec<Update>,
+        state: &watch::Sender<Progress>,
+    ) -> Result<(), PollError<X>> {
+        // Keep only this batch. Never fetch the tail again while another chat's
+        // earlier turn is waiting. The cursor moves through the accepted prefix.
+        let mut pending = Vec::with_capacity(updates.len());
+        for (index, update) in updates.into_iter().enumerate() {
+            let id = update.update_id;
+            let key = self.key(&update).ok_or(PollError::Update {
+                index,
+                id,
+                reason: RejectReason::NoKey,
+            })?;
+            let next = id.checked_add(1).ok_or(PollError::Overflow { index })?;
+            pending.push((next, Some((key, Box::new(update)))));
+        }
+        let mut changed = self.changes();
+        let mut first = 0;
+        while first < pending.len() {
+            let mut blocked = HashSet::new();
+            for (index, (_, entry)) in pending.iter_mut().enumerate().skip(first) {
+                let Some((key, update)) = entry.take() else {
+                    continue;
+                };
+                if blocked.contains(&key) {
+                    *entry = Some((key, update));
+                    continue;
+                }
+                match self.admit(key.clone(), update) {
+                    Ok(ticket) => drop(ticket),
+                    Err(rejected) => {
+                        match rejected.reason {
+                            RejectReason::Full => {
+                                blocked.insert(key.clone());
+                            }
+                            RejectReason::Capacity => {
+                                *entry = Some((key, rejected.update));
+                                break;
+                            }
+                            reason => {
+                                return Err(PollError::Update {
+                                    index,
+                                    id: rejected.update.update_id,
+                                    reason,
+                                });
+                            }
+                        }
+                        *entry = Some((key, rejected.update));
+                    }
+                }
+            }
+            let before = first;
+            while first < pending.len() && pending[first].1.is_none() {
+                first += 1;
+            }
+            if first > before {
+                state.send_modify(|p| p.offset = pending[first - 1].0);
+            }
+            if first < pending.len() {
+                changed.changed().await.map_err(|_| PollError::Closed)?;
+            }
+        }
+        Ok(())
+    }
+}

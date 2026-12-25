@@ -1,0 +1,14 @@
+{
+  "repository": "https://github.com/PaulSonOfLars/telegram-bot-api-spec",
+  "revision": "dec1bc21faace4d2b34469f0a1d72fe730c8bb8a",
+  "spec_path": "api.json",
+  "version": "Bot API 10.5",
+  "release_date": "November 22, 2026",
+  "sha256": "bfa2345bbdcd2147b30efb3fbc478e1fc688ee613393dd25d43269967ce9d7f3",
+  "previous": {
+    "version": "Bot API 10.4",
+    "release_date": "November 9, 2026",
+    "snapshot": "codegen/snapshots/10.4.json",
+    "sha256": "d0d0c10ee0f1b3f4e6262a678f381106637a61c0b77525ffb27f16a675bf324a"
+  }
+}

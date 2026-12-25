@@ -1,0 +1,686 @@
+//! Layered workspace dependency and binary-target enforcement.
+//!
+//! Checks normal, dev, build, optional, and renamed (`alias = { package = "..." }`)
+//! edges using Cargo metadata's canonical package names.
+
+use std::collections::BTreeSet;
+
+use miette::{IntoDiagnostic, Result, WrapErr, bail};
+use serde::Deserialize;
+
+use crate::command;
+
+#[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<Package>,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    dependencies: Vec<Dependency>,
+    #[serde(default)]
+    targets: Vec<Target>,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    name: String,
+    kind: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Dependency {
+    // Cargo reports the package's original name here, not its local alias.
+    name: String,
+    kind: Option<String>,
+    #[serde(default)]
+    optional: bool,
+}
+
+/// Runtime external crates permitted inside `relega-types` (pure data & serde model).
+const ALLOWED_TYPES_RUNTIME_DEPS: &[&str] = &["serde", "serde_json"];
+
+/// The standalone JSON client stays independent of bot state and concrete transports.
+const ALLOWED_CLIENT_RUNTIME_DEPS: &[&str] = &["serde", "serde_json", "thiserror"];
+
+/// Runtime external crates permitted inside `relega-core` (transport- and storage-agnostic core).
+const ALLOWED_CORE_RUNTIME_DEPS: &[&str] = &[
+    "dynosaur",
+    "miette",
+    "secrecy",
+    "serde",
+    "serde_json",
+    "subtle",
+    "thiserror",
+    "tracing",
+];
+
+pub(super) fn check() -> Result<()> {
+    let output = command()
+        .args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
+        .output()
+        .into_diagnostic()
+        .wrap_err("failed to execute cargo metadata")?;
+    if !output.status.success() {
+        bail!("{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let metadata: Metadata = serde_json::from_slice(&output.stdout)
+        .into_diagnostic()
+        .wrap_err("failed to parse cargo metadata JSON")?;
+    for line in inspect(&metadata)? {
+        println!("{line}");
+    }
+    // Resolve each consumer separately, so a sibling's enabled features cannot mask a leak.
+    let minimal = &["--no-default-features"][..];
+    let tokio_only = &["--no-default-features", "--features", "tokio"][..];
+    let ureq_only = &["--no-default-features", "--features", "ureq"][..];
+    for (package, flags, build) in [
+        ("relega", minimal, Build::Portable),
+        ("relega-client", &[], Build::Portable),
+        ("relega-cluster", &[], Build::Portable),
+        ("relega-core", &[], Build::Portable),
+        ("relega-core", minimal, Build::Actors),
+        ("relega-room", minimal, Build::Actors),
+        ("relega-tokio", minimal, Build::ActorRuntime),
+        ("relega-webchat", &[], Build::WebChat),
+        ("relega", &[], Build::DefaultFacade),
+        ("relega", tokio_only, Build::Runtime),
+        ("relega-tokio", &[], Build::Runtime),
+        ("relega", ureq_only, Build::Blocking),
+        ("relega-ureq", &[], Build::Blocking),
+    ] {
+        let mut tree = command();
+        tree.args([
+            "tree",
+            "--locked",
+            "-p",
+            package,
+            "--edges",
+            "normal,build",
+            "--prefix",
+            "none",
+        ]);
+        let output = tree
+            .args(flags)
+            .output()
+            .into_diagnostic()
+            .wrap_err("failed to execute cargo tree")?;
+        if !output.status.success() {
+            bail!("{}", String::from_utf8_lossy(&output.stderr));
+        }
+        check_tree(package, build, &String::from_utf8_lossy(&output.stdout))?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Build {
+    Actors,
+    ActorRuntime,
+    WebChat,
+    Portable,
+    DefaultFacade,
+    Runtime,
+    Blocking,
+}
+
+fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
+    let names: BTreeSet<_> = tree
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    if matches!(build, Build::Actors | Build::ActorRuntime | Build::WebChat) {
+        for name in ["relega", "relega-client", "relega-types", "relega-testing"] {
+            if names.contains(name) {
+                bail!("Telegram dependency in {build:?} build: {package} -> {name}");
+            }
+        }
+        if !names.contains("relega-core") {
+            bail!("{package}: missing relega-core");
+        }
+    }
+    if matches!(build, Build::Runtime | Build::ActorRuntime | Build::WebChat)
+        && !names.contains("relega-tokio")
+    {
+        bail!("{package}: the tokio feature must enable relega-tokio");
+    }
+    if matches!(build, Build::Blocking)
+        && !(names.contains("relega-ureq") && names.contains("ureq"))
+    {
+        bail!("{package}: the ureq feature must enable relega-ureq and ureq");
+    }
+    let forbidden: &[&str] = match build {
+        Build::Actors | Build::Portable => &[
+            "relega-http",
+            "relega-ureq",
+            "ureq",
+            "relega-reqwest",
+            "reqwest",
+            "hyper",
+            "axum",
+            "tokio-tungstenite",
+            "relega-tokio",
+            "tokio",
+        ],
+        Build::WebChat => &[
+            "relega-http",
+            "relega-reqwest",
+            "relega-ureq",
+            "reqwest",
+            "ureq",
+        ],
+        Build::ActorRuntime | Build::Runtime => &[
+            "relega-http",
+            "relega-ureq",
+            "ureq",
+            "relega-reqwest",
+            "reqwest",
+            "hyper",
+        ],
+        Build::Blocking => &[
+            "relega-reqwest",
+            "reqwest",
+            "hyper",
+            "axum",
+            "tokio-tungstenite",
+            "relega-tokio",
+            "tokio",
+        ],
+        // The default HTTP adapter uses Tokio, but the actor driver is opt-in.
+        Build::DefaultFacade => &["relega-tokio", "relega-ureq", "ureq"],
+    };
+    for &name in forbidden {
+        if names.contains(name) {
+            bail!("forbidden transitive dependency in {build:?} build: {package} -> {name}");
+        }
+    }
+    Ok(())
+}
+
+fn check_binary_targets(from: &str, targets: &[Target], errors: &mut Vec<String>) {
+    let allowed_bins: &[&str] = match from {
+        "xtask" => &["xtask"],
+        "relega-webchat" => &["relega-webchat"],
+        _ => &[],
+    };
+    for target in targets {
+        if target.kind.iter().any(|kind| kind == "bin")
+            && !allowed_bins.contains(&target.name.as_str())
+        {
+            errors.push(format!(
+                "forbidden binary target: {from} -> bin `{}` (add a rule in xtask/src/graph.rs)",
+                target.name
+            ));
+        }
+    }
+}
+
+fn is_forbidden_adapter_crate(name: &str) -> bool {
+    const FORBIDDEN_PREFIXES: &[&str] = &[
+        "actix", "axum", "deadpool", "hyper", "poem", "redis", "reqwest", "rocket", "rusqlite",
+        "salvo", "sqlx", "tokio", "topcoat", "ureq", "warp",
+    ];
+    FORBIDDEN_PREFIXES
+        .iter()
+        .any(|prefix| name == *prefix || name.starts_with(&format!("{prefix}-")))
+}
+
+fn permitted(
+    from: &str,
+    to: &str,
+    kind: &str,
+    optional: bool,
+    internal: bool,
+    allowed_internal: &[&str],
+) -> bool {
+    if from == "relega-tokio" {
+        matches!(
+            (kind, to),
+            (
+                "normal",
+                "relega-core" | "relega-client" | "tokio" | "thiserror" | "tracing"
+            ) | (
+                "dev",
+                "relega-testing" | "relega-reqwest" | "serde_json" | "tokio"
+            )
+        )
+    } else if from == "relega-room" {
+        matches!(
+            (kind, to),
+            ("normal", "relega-core") | ("dev", "relega-cluster")
+        )
+    } else if from == "relega-webchat" {
+        matches!(
+            (kind, to),
+            (
+                "normal",
+                "relega-core" | "relega-tokio" | "relega-room" | "tokio" | "axum"
+            ) | ("dev", "futures-util" | "tokio-tungstenite")
+        )
+    } else if internal {
+        allowed_internal.contains(&to)
+            || (from == "relega"
+                && matches!(to, "relega-testing" | "relega-cluster")
+                && kind == "dev")
+            || (from == "relega"
+                && matches!(to, "relega-reqwest" | "relega-ureq" | "relega-tokio")
+                && kind == "normal"
+                && optional)
+    } else {
+        match from {
+            "relega-types" => kind == "dev" || ALLOWED_TYPES_RUNTIME_DEPS.contains(&to),
+            "relega-core" | "relega-client" => {
+                let allowed = if from == "relega-core" {
+                    ALLOWED_CORE_RUNTIME_DEPS
+                } else {
+                    ALLOWED_CLIENT_RUNTIME_DEPS
+                };
+                !is_forbidden_adapter_crate(to) && (kind == "dev" || allowed.contains(&to))
+            }
+            "relega-testing" => to == "serde_json",
+            "relega-http" => matches!(to, "url" | "serde_json" | "thiserror"),
+            "relega-ureq" => {
+                matches!((kind, to), ("normal", "ureq") | ("dev", "serde_json"))
+            }
+            "relega-reqwest" => {
+                matches!(
+                    to,
+                    "bytes" | "http-body" | "reqwest" | "serde_json" | "thiserror" | "tokio"
+                )
+            }
+            "relega" => kind == "dev" || !is_forbidden_adapter_crate(to),
+            "xtask" => true,
+            _ => false,
+        }
+    }
+}
+
+fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
+    let packages: BTreeSet<_> = metadata.packages.iter().map(|p| p.name.as_str()).collect();
+    let mut graph = BTreeSet::new();
+    let mut errors = Vec::new();
+    for package in &metadata.packages {
+        let from = package.name.as_str();
+        // Allowed internal edges always point downwards, ruling out cycles by construction.
+        let allowed_internal: &[&str] = match from {
+            "relega-types" | "relega-macros" | "relega-tokio" | "relega-cluster" | "xtask"
+            | "relega-room" | "relega-webchat" => &[],
+            "relega-core" | "relega-client" => &["relega-types"],
+            "relega-http" => &["relega-client"],
+            "relega-reqwest" | "relega-ureq" => &["relega-client", "relega-http"],
+            "relega-testing" => &["relega-core", "relega-client", "relega-types"],
+            "relega" => &[
+                "relega-types",
+                "relega-core",
+                "relega-client",
+                "relega-macros",
+            ],
+            _ => {
+                bail!("add a layer rule for {from} in xtask/src/graph.rs");
+            }
+        };
+        check_binary_targets(from, &package.targets, &mut errors);
+        let mut edges = BTreeSet::new();
+        for dependency in &package.dependencies {
+            let to = dependency.name.as_str();
+            let kind = dependency.kind.as_deref().unwrap_or("normal");
+            let internal = packages.contains(to);
+            if !permitted(
+                from,
+                to,
+                kind,
+                dependency.optional,
+                internal,
+                allowed_internal,
+            ) {
+                errors.push(format!("forbidden dependency: {from} -> {to} ({kind})"));
+            }
+            if internal {
+                edges.insert(match kind {
+                    "normal" if dependency.optional => format!("{to} [optional]"),
+                    "normal" => to.to_owned(),
+                    _ => format!("{to} [{kind}]"),
+                });
+            }
+        }
+        let targets = if edges.is_empty() {
+            "∅".to_owned()
+        } else {
+            edges.into_iter().collect::<Vec<_>>().join(", ")
+        };
+        graph.insert(format!("{from} -> {targets}"));
+    }
+    if errors.is_empty() {
+        Ok(graph)
+    } else {
+        bail!("{}", errors.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn accepts_clean_layered_workspace() {
+        let data: Metadata = serde_json::from_str(
+            r#"{"packages":[
+                {"name":"relega-types","dependencies":[{"name":"serde"},{"name":"serde_json"},{"name":"pretty_assertions","kind":"dev"}],"targets":[{"name":"relega_types","kind":["lib"]}]},
+                {"name":"relega-core","dependencies":[{"name":"relega-types"},{"name":"thiserror"},{"name":"tracing"}],"targets":[{"name":"relega_core","kind":["lib"]}]},
+                {"name":"relega-client","dependencies":[{"name":"relega-types"},{"name":"serde_json"},{"name":"thiserror"}]},
+                {"name":"relega-macros","dependencies":[]},
+                {"name":"relega","dependencies":[{"name":"relega-types"},{"name":"relega-core"},{"name":"relega-client"},{"name":"relega-macros"}],"targets":[{"name":"relega","kind":["lib"]}]},
+                {"name":"xtask","dependencies":[{"name":"clap"},{"name":"serde"}],"targets":[{"name":"xtask","kind":["bin"]}]}
+            ]}"#,
+        )
+        .expect("valid metadata fixture");
+        let graph = inspect(&data).expect("clean graph must pass");
+        assert!(graph.contains("relega-types -> ∅"));
+        assert!(graph.contains("relega-core -> relega-types"));
+        assert!(graph.contains("relega-client -> relega-types"));
+        assert!(graph.contains("relega-macros -> ∅"));
+        assert!(
+            graph.contains("relega -> relega-client, relega-core, relega-macros, relega-types")
+        );
+        assert!(graph.contains("xtask -> ∅"));
+    }
+
+    #[test]
+    fn only_an_optional_normal_edge_exposes_the_http_adapter() {
+        let mut data: Metadata = serde_json::from_str(r#"{"packages":[
+            {"name":"relega-client","dependencies":[]},
+            {"name":"relega-reqwest","dependencies":[{"name":"relega-client"},{"name":"reqwest"},{"name":"serde_json"},{"name":"thiserror"},{"name":"tokio"},{"name":"tokio","kind":"dev"}]},
+            {"name":"relega","dependencies":[{"name":"relega-reqwest","optional":true,"rename":"transport"}]}
+        ]}"#).expect("HTTP adapter fixture");
+        let graph = inspect(&data).expect("adapter may depend on HTTP and Tokio");
+        assert!(graph.contains("relega -> relega-reqwest [optional]"));
+        assert!(graph.contains("relega-reqwest -> relega-client"));
+        for (optional, kind) in [(false, None), (true, Some("build")), (false, Some("dev"))] {
+            let edge = &mut data.packages[2].dependencies[0];
+            edge.optional = optional;
+            edge.kind = kind.map(str::to_owned);
+            assert!(
+                inspect(&data)
+                    .expect_err("forbidden edge")
+                    .to_string()
+                    .contains("relega -> relega-reqwest")
+            );
+        }
+    }
+
+    #[test]
+    fn cluster_has_no_dependencies_even_in_simulations() {
+        let data: Metadata = serde_json::from_str(
+            r#"{"packages":[
+                {"name":"relega-core","dependencies":[]},
+                {"name":"relega-cluster","dependencies":[
+                    {"name":"tokio","kind":"dev","rename":"runtime"},
+                    {"name":"relega-core","optional":true},
+                    {"name":"serde","kind":"build"},
+                    {"name":"tracing"}
+                ]}
+            ]}"#,
+        )
+        .expect("cluster dependencies");
+        let err = inspect(&data).expect_err("dependency leaks").to_string();
+        for edge in [
+            "tokio (dev)",
+            "relega-core (normal)",
+            "serde (build)",
+            "tracing (normal)",
+        ] {
+            assert!(err.contains(&format!("relega-cluster -> {edge}")), "{err}");
+        }
+    }
+
+    #[test]
+    fn facade_uses_cluster_only_for_tests() {
+        let mut data: Metadata = serde_json::from_str(
+            r#"{"packages":[
+                {"name":"relega-cluster","dependencies":[]},
+                {"name":"relega","dependencies":[{"name":"relega-cluster","kind":"dev"}]}
+            ]}"#,
+        )
+        .expect("cluster fixture");
+        let graph = inspect(&data).expect("cluster test dependency");
+        assert!(graph.contains("relega-cluster -> ∅"));
+        assert!(graph.contains("relega -> relega-cluster [dev]"));
+        for (optional, kind) in [(false, None), (true, None), (false, Some("build"))] {
+            let edge = &mut data.packages[1].dependencies[0];
+            edge.optional = optional;
+            edge.kind = kind.map(str::to_owned);
+            let err = inspect(&data).expect_err("forbidden edge").to_string();
+            assert!(err.contains("relega -> relega-cluster"), "{err}");
+        }
+    }
+
+    #[test]
+    fn tokio_driver_keeps_http_and_test_helpers_in_dev_only() {
+        let mut data: Metadata = serde_json::from_str(r#"{"packages":[
+            {"name":"relega-core","dependencies":[]},
+            {"name":"relega-client","dependencies":[]},
+            {"name":"relega-testing","dependencies":[]},
+            {"name":"relega-reqwest","dependencies":[]},
+            {"name":"relega-tokio","dependencies":[
+                {"name":"relega-core"},{"name":"relega-client"},{"name":"tokio"},
+                {"name":"thiserror"},{"name":"tracing"},{"name":"tokio","kind":"dev"},
+                {"name":"relega-testing","kind":"dev"},{"name":"relega-reqwest","kind":"dev"},
+                {"name":"serde_json","kind":"dev"}
+            ]},
+            {"name":"relega","dependencies":[{"name":"relega-tokio","optional":true,"rename":"runtime"}]}
+        ]}"#).expect("Tokio driver fixture");
+        let graph = inspect(&data).expect("isolated Tokio driver");
+        assert!(graph.contains("relega -> relega-tokio [optional]"));
+        data.packages[5].dependencies[0].optional = false;
+        for dependency in &mut data.packages[4].dependencies[6..] {
+            dependency.kind = None;
+        }
+        let error = inspect(&data).expect_err("forbidden edges").to_string();
+        for edge in [
+            "relega -> relega-tokio (normal)",
+            "relega-tokio -> relega-testing (normal)",
+            "relega-tokio -> relega-reqwest (normal)",
+            "relega-tokio -> serde_json (normal)",
+        ] {
+            assert!(error.contains(edge), "missing {edge} in {error}");
+        }
+    }
+
+    #[test]
+    fn runtime_dependencies_stay_in_the_adapter() {
+        let data: Metadata = serde_json::from_str(
+            r#"{"packages":[
+            {"name":"relega-core","dependencies":[{"name":"tokio","kind":"dev"}]},
+            {"name":"relega-client","dependencies":[{"name":"tokio","rename":"runtime"}]},
+            {"name":"relega","dependencies":[{"name":"tokio","optional":true}]},
+            {"name":"relega-reqwest","dependencies":[{"name":"relega-core"},{"name":"sqlx"}]},
+            {"name":"relega-tokio","dependencies":[{"name":"reqwest","rename":"web"},{"name":"tokio","kind":"build"}]}
+        ]}"#,
+        )
+        .expect("runtime fixture");
+        let err = inspect(&data).expect_err("runtime leaks").to_string();
+        for edge in [
+            "relega-core -> tokio (dev)",
+            "relega-client -> tokio (normal)",
+            "relega -> tokio (normal)",
+            "relega-reqwest -> relega-core (normal)",
+            "relega-reqwest -> sqlx (normal)",
+            "relega-tokio -> reqwest (normal)",
+            "relega-tokio -> tokio (build)",
+        ] {
+            assert!(err.contains(edge), "missing {edge} in {err}");
+        }
+    }
+
+    #[test]
+    fn neutral_builds_reject_transitive_telegram_dependencies() {
+        let core = "relega-core v0.1.0\n";
+        let runtime = format!("{core}relega-tokio v0.1.0\ntokio v1.0\n");
+        let web = format!("{runtime}axum v0.8.9\nhyper v1.0\n");
+        for (build, tree) in [
+            (Build::Actors, core),
+            (Build::ActorRuntime, runtime.as_str()),
+            (Build::WebChat, web.as_str()),
+        ] {
+            check_tree("test", build, tree).expect("independent build");
+            for forbidden in ["relega", "relega-client", "relega-types", "relega-testing"] {
+                let leak = format!("{tree}{forbidden} v0.1.0");
+                let err = check_tree("test", build, &leak).expect_err("Telegram dependency");
+                assert!(err.to_string().contains(forbidden));
+            }
+        }
+        assert!(check_tree("test", Build::Actors, &runtime).is_err());
+        assert!(check_tree("test", Build::ActorRuntime, &web).is_err());
+        assert!(check_tree("test", Build::WebChat, core).is_err());
+    }
+
+    #[test]
+    fn resolved_tree_checks_package_names_and_ignores_paths() {
+        let clean = "relega v0.1.0 (/tmp/tokio/relega)\nserde v1.0.0 (*)\n";
+        check_tree("relega", Build::Portable, clean).expect("no HTTP stack");
+        for name in [
+            "relega-http",
+            "relega-ureq",
+            "ureq",
+            "relega-reqwest",
+            "reqwest",
+            "hyper",
+            "tokio",
+            "relega-tokio",
+        ] {
+            let tree = format!("{clean}{name} v1.0.0 (*)");
+            let error = check_tree("relega", Build::Portable, &tree).expect_err("transitive leak");
+            assert!(error.to_string().contains(&format!("relega -> {name}")));
+        }
+    }
+
+    #[test]
+    fn blocking_adapter_works_without_async_http_or_tokio() {
+        let tree = "relega v0.1.0\nrelega-ureq v0.1.0\nureq v3.6.0\nrelega-http v0.1.0\n";
+        check_tree("relega", Build::Blocking, tree).expect("sync feature");
+        assert!(check_tree("relega", Build::Blocking, "relega v0.1.0").is_err());
+        assert!(check_tree("relega", Build::DefaultFacade, tree).is_err());
+        for name in [
+            "reqwest",
+            "hyper",
+            "relega-reqwest",
+            "tokio",
+            "relega-tokio",
+        ] {
+            let leak = format!("{tree}{name} v1.0.0");
+            assert!(check_tree("relega-ureq", Build::Blocking, &leak).is_err());
+        }
+    }
+
+    #[test]
+    fn runtime_feature_enables_only_the_driver() {
+        let tree = "relega v0.1.0\nrelega-tokio v0.1.0\ntokio v1.0.0\n";
+        check_tree("relega", Build::Runtime, tree).expect("Tokio without HTTP");
+        assert!(check_tree("relega", Build::DefaultFacade, tree).is_err());
+        let default = "relega v0.1.0\nrelega-reqwest v0.1.0\ntokio v1.0.0\n";
+        check_tree("relega", Build::DefaultFacade, default).expect("Tokio via reqwest");
+        assert!(check_tree("relega", Build::Runtime, "relega v0.1.0").is_err());
+        for name in [
+            "reqwest",
+            "hyper",
+            "relega-reqwest",
+            "relega-ureq",
+            "ureq",
+            "relega-http",
+        ] {
+            let leak = format!("{tree}{name} v1.0.0");
+            assert!(check_tree("relega-tokio", Build::Runtime, &leak).is_err());
+        }
+    }
+
+    #[test]
+    fn testing_is_a_dev_dependency_of_the_facade_only() {
+        let mut data: Metadata = serde_json::from_str(
+            r#"{"packages":[
+            {"name":"relega-testing","dependencies":[{"name":"relega-core"},{"name":"serde_json"}]},
+            {"name":"relega-core","dependencies":[]},
+            {"name":"relega","dependencies":[{"name":"relega-testing","kind":"dev"}]}
+        ]}"#,
+        )
+        .expect("testing graph");
+        let graph = inspect(&data).expect("testing dependencies");
+        assert!(graph.contains("relega -> relega-testing [dev]"));
+        data.packages[2].dependencies[0].kind = None;
+        let error = inspect(&data).expect_err("no runtime edge").to_string();
+        assert!(error.contains("relega -> relega-testing (normal)"));
+    }
+
+    #[test]
+    fn rejects_back_edges_aliases_and_unapproved_runtime_dependencies() {
+        let data: Metadata = serde_json::from_str(
+            r#"{"packages":[
+                {"name":"relega-types","dependencies":[{"name":"tokio","kind":null},{"name":"relega-core","rename":"core"}]},
+                {"name":"relega-core","dependencies":[{"name":"reqwest","rename":"http"},{"name":"sqlx-postgres","kind":"dev"},{"name":"axum","kind":"build"}]},
+                {"name":"xtask","dependencies":[{"name":"relega-types"}]}
+            ]}"#,
+        )
+        .expect("valid metadata fixture");
+        let err = inspect(&data)
+            .expect_err("forbidden edges must fail")
+            .to_string();
+        assert_eq!(err.lines().count(), 6, "{err}");
+        for edge in [
+            "relega-types -> tokio (normal)",
+            "relega-types -> relega-core (normal)",
+            "relega-core -> reqwest (normal)",
+            "relega-core -> sqlx-postgres (dev)",
+            "relega-core -> axum (build)",
+            "xtask -> relega-types (normal)",
+        ] {
+            assert!(err.contains(edge), "missing `{edge}` in:\n{err}");
+        }
+    }
+
+    #[test]
+    fn standalone_client_and_bot_core_are_siblings() {
+        let data: Metadata = serde_json::from_str(r#"{"packages":[
+            {"name":"relega-client","dependencies":[{"name":"relega-core"},{"name":"reqwest","kind":"dev"}]},
+            {"name":"relega-core","dependencies":[{"name":"relega-client"}]}
+        ]}"#).expect("client boundary fixture");
+        let err = inspect(&data)
+            .expect_err("forbidden client edges")
+            .to_string();
+        assert!(err.contains("relega-client -> relega-core (normal)"));
+        assert!(err.contains("relega-core -> relega-client (normal)"));
+        assert!(err.contains("relega-client -> reqwest (dev)"));
+    }
+
+    #[test]
+    fn rejects_unknown_workspace_packages() {
+        let data: Metadata = serde_json::from_str(
+            r#"{"packages":[
+                {"name":"relega-rogue","dependencies":[]}
+            ]}"#,
+        )
+        .expect("valid metadata fixture");
+        let err = inspect(&data)
+            .expect_err("unknown package must fail")
+            .to_string();
+        assert!(err.contains("add a layer rule for relega-rogue"), "{err}");
+    }
+
+    #[test]
+    fn governs_binary_targets_per_package() {
+        let invalid: Metadata = serde_json::from_str(
+            r#"{"packages":[
+                {"name":"relega","dependencies":[],"targets":[{"name":"relega-cli","kind":["bin"]}]},
+                {"name":"relega-types","dependencies":[],"targets":[{"name":"dump","kind":["bin"]}]},
+                {"name":"xtask","dependencies":[],"targets":[{"name":"extra","kind":["bin"]}]}
+            ]}"#,
+        )
+        .expect("invalid binary fixture");
+        let err = inspect(&invalid)
+            .expect_err("unlisted binaries must fail")
+            .to_string();
+        assert!(err.contains("relega -> bin `relega-cli`"), "{err}");
+        assert!(err.contains("relega-types -> bin `dump`"), "{err}");
+        assert!(err.contains("xtask -> bin `extra`"), "{err}");
+    }
+}

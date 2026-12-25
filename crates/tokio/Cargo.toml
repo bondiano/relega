@@ -1,0 +1,59 @@
+[package]
+name = "relega-tokio"
+description = "Bounded keyed actors and optional Telegram long polling on an application-owned Tokio runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[features]
+default = ["telegram"]
+telegram = ["relega-core/telegram", "dep:relega-client"]
+
+[dependencies]
+relega-core.workspace = true
+relega-client = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "macros"] }
+tracing.workspace = true
+
+[dev-dependencies]
+relega-testing.workspace = true
+relega-reqwest.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["test-util", "net", "io-util", "rt-multi-thread", "signal"] }
+
+[[example]]
+name = "echo"
+required-features = ["telegram"]
+
+[[test]]
+name = "actors"
+required-features = ["telegram"]
+
+[[test]]
+name = "admission"
+required-features = ["telegram"]
+
+[[test]]
+name = "poll_http"
+required-features = ["telegram"]
+
+[[test]]
+name = "queue_broadcast"
+required-features = ["telegram"]
+
+[[test]]
+name = "resilience"
+required-features = ["telegram"]
+
+[[test]]
+name = "session_keys"
+required-features = ["telegram"]

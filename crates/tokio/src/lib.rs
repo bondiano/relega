@@ -1,0 +1,52 @@
+//! Bounded per-key actors and optional Telegram long polling, outbound queue,
+//! and broadcast runner on an application-owned Tokio runtime.
+//!
+//! Build a [`Registry`] from a statically composed program. Admission returns a
+//! [`Ticket`] immediately. Await it to observe completion. Dropping the ticket
+//! leaves the admitted event with the actor. Queues and sessions live in
+//! memory. Admission does not confirm delivery of a reply or survive a crash.
+//!
+//! Use [`Registry::keyed`] with an application-defined event and key selector.
+//! Disable default features to leave out the Telegram client, polling, queue,
+//! and broadcast modules.
+
+#[cfg(feature = "telegram")]
+pub mod broadcast;
+#[cfg(feature = "telegram")]
+mod polling;
+#[cfg(feature = "telegram")]
+pub mod queue;
+mod registry;
+
+#[cfg(feature = "telegram")]
+use std::pin::Pin;
+#[cfg(feature = "telegram")]
+use std::time::Duration;
+
+#[cfg(feature = "telegram")]
+use relega_client::retry::Sleeper;
+#[cfg(feature = "telegram")]
+use tokio::time::sleep;
+
+#[cfg(feature = "telegram")]
+pub use polling::{PollError, Polling, Progress, Retry, Running, Source, Status};
+
+pub use registry::{
+    Actors, ConfigError, Initialize, Registry, RejectReason, Rejected, Ticket, TurnError,
+};
+#[cfg(feature = "telegram")]
+pub use relega_core::session::{
+    Sender as SessionSender, SessionKey, by_chat, by_chat_and_sender, by_user,
+};
+
+/// Async [`Sleeper`] backed by `tokio::time::sleep` (respects `tokio::time::pause`).
+#[cfg(feature = "telegram")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TokioSleeper;
+
+#[cfg(feature = "telegram")]
+impl Sleeper for TokioSleeper {
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(sleep(duration))
+    }
+}

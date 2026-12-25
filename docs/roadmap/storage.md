@@ -1,0 +1,183 @@
+# Storage, Recovery, and Background Jobs
+
+[Roadmap](../roadmap.md) · [Parity with Telega](parity.md)
+
+[Telega contract](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/storage.gleam) · [v4 migration](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/docs/migration-v4.md) · [Group bot 08](https://github.com/bondiano/telega-gleam/tree/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/examples/08-group-bot)
+
+In example 08, one member sent two messages, another sent three, and a neighboring chat had four more. Before handling `/stats` itself, the first member sees a personal count of 2, a group count of 5, and a global count of 9. These values cannot live in a single session copy.
+
+| Data | Who owns mutations | Lifetime |
+| --- | --- | --- |
+| Auth fact, current request locale | Single event [P3](plugins.md#p3) | Until handler returns |
+| [Local entity receipt and pending fact](domains.md#dm2) | Single entity owner | One latest command result and at most one pending publication. Both are lost on device reset |
+| WebSocket connection, pending writer | [Web adapter](agents.md#a2) | Until disconnect. A reconnect uses a new writer for the same live conversation |
+| Current step of a personal form, personal counter | Key owner [R1](runtime.md#r1) | Until eviction; if persisted, until TTL or deletion |
+| Chat counter, cross-chat user profile, global flag | `Store` and atomic storage operation | Per value policy |
+| In-progress booking | [D2](dialogs.md#d2) instance with name, key, version, and history | Until completion or cleanup |
+| Completed booking, payment, delivered item | Application domain DB with operation key | Per app requirements; deleting the scene does not erase them |
+
+<a id="backends"></a>
+
+## Choosing a storage profile
+
+| Profile | Recovery boundary | Status and test |
+| --- | --- | --- |
+| Memory | Live owner only. Process loss drops pending work and receipts | Current registry and local entity. Exercise queue limits and eviction without a disk |
+| SQLite | One host and one database for the [two transactions](#s7) | First durable target. Enable WAL on a local file, set and verify [`synchronous=FULL`](https://www.sqlite.org/pragma.html#pragma_synchronous) on every writer, and check errors at commit. Test process restart separately from power loss on the target filesystem |
+| PostgreSQL | Multiple workers sharing one transactional database | Next SQL target after SQLite. Repeat the [S7](#s7) crash suite with independent connections and stale owners before advertising durable turns |
+| Flash | One device, bounded local state and pending work | Planned [board tests](esp32.md#flash). Recover a complete versioned record after power loss, bound write amplification and refuse new work if no safe slot remains |
+| Replicated | One partition with three independent voters and a two-vote quorum | [S6](#s6) is simulated. A local database backup cannot recover a missing voter's authority |
+
+The [delivery policy](../messaging.md#delivery) depends on what the adapter commits. Passing the key-value tests below alone gives no durable turn guarantee.
+
+<a id="s1"></a>
+
+## S1. Unified contract, in-memory, and SQLite
+
+**Planned · M3 · can start at [B0](../roadmap.md#b0).** Write a portable conformance suite first, modeled on [`testing/storage.check`](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/testing/storage.gleam). Run an in-memory backend with a controlled clock and file-backed SQLite through it. Drivers stay outside the core.
+
+**AC**
+
+1. `get` distinguishes missing from error, `set` overwrites, and `delete` is idempotent. TTL is explicit and can be cleared by overwriting. A key expiring at the exact boundary is absent from `get`, scans, and compare-and-set. Backend errors convert to application errors without losing their category.
+2. `compare_and_set(key, expected, next, ttl)` compares and writes atomically. Verify creation when absent or expired, replacing an expected value, and rejecting a stale value. Only one of two concurrent writes on the same version succeeds; the loser does not extend TTL. Following [Telorite Storage V2](https://docs.rs/crate/telorite-storage/0.1.0/source/src/v2.rs), distinguish version conflict from backend error. Disk failures must not trigger a recompute loop.
+3. `scan(prefix, cursor, limit)` walks live keys in pages; `scan_all` runs to completion. On a static set, collect every matching key including literal `_ % * ?` and Unicode. Cover partial pages, exact-size pages, empty pages with continuation, and errors on page two. Termination is driven by the cursor.
+4. SQLite reopens after restart, supports idempotent re-migration, and accepts a valid custom table name. Two connections pass the same concurrency test. In-memory storage leaves zero timers after test namespace teardown. Verify isolation of two bots sharing identical user IDs.
+
+<a id="s2"></a>
+
+## S2. Session versioning and shared Store
+
+**Planned · M3 · requires [S1](#s1), [R1](runtime.md#r1).** Persistence attaches to the session owner. Plugins still only read `&S` and return `Change<S>`. Key, codec, migration, default value, and TTL are owned by the application. For [web restart](agents.md#a4), scope each stable key by application and channel. Use the same numeric ID in a Telegram chat and a browser conversation and verify that restoring one cannot reveal the other.
+
+**First persistence test.** [Verify restart between turns](releases.md#registration). Persist the confirmation step of [registration](../../tests/scenes.rs) in SQLite. Stop the process after the write succeeds and "Save name Anya?" is sent. In a new process, replying "yes" finishes the same form. Repeat the [two-member check](runtime.md#r1) with the same key selector. The first test needs a session codec and the read and compare-and-set operations from S1. Scanning and the shared `Store` can follow. [S7](#s7) covers crashes during a turn.
+
+A session snapshot contains the stable key, codec version, state revision and serialized state. In logged mode it also identifies the completed sequence covered by that state. Validate write authority separately from the data revision. A dirty in-memory value after a failed save cannot count as a committed turn.
+
+**Sketch.** Two calls to one counter API from a handler and a background job:
+
+```rust
+let count = totals.update(chat_id, |n| n + 1).await?;
+let visible = totals.get(chat_id).await?;
+```
+
+The update closure may be retried on conflict. Sending messages or issuing invoices inside it is forbidden.
+
+**AC**
+
+1. Under `PersistOnChange`, reads and `Handled` on a clean session do not write; `Set` does. `PersistAlways` refreshes TTL. After a failed write, the new version stays dirty and the caller sees the error; retry works even on a subsequent no-op turn. Eviction never reports a lost version as saved.
+2. On read failure, `FailUpdate` skips the handler and does not overwrite data. Test explicit `ReadOnly` and `UseDefault` modes, including the next successful read. Separate storage failure from corrupt JSON. In Telega, decode errors can look like missing records; Relega preserves the raw payload and requires an explicit reset policy.
+3. Unwrapped records are treated as v0. For `{"v":1,"d":...}`, test migration to v2, re-reading, unknown future versions, and failed migration. A failed migration does not corrupt the prior record. Compatibility with a real Gleam database is claimed only by importing real anonymized fixtures.
+4. `Store` works by chat, user, global, and custom keys inside and outside handlers. Verify defaults, reads after deletion, expiration, decode errors, and conflicts. Two independent owners increment a shared counter 100 times each and reach 200. No stale per-actor cache.
+5. For ownership handoff, check write authority together with version. Pause A, issue a new owner epoch to B, and resume A before B's first write. Even with a matching data version, A's write is rejected. Repeat after B writes. Without epoch checks, allow only one owner for the entire lifetime. In cluster mode, the [partition log](#s6) enforces this.
+
+<a id="s3"></a>
+
+## S3. Duplicates, failure log, and manual replay
+
+In [cluster mode](#s6), intake tickets stay valid across owner changes. The temporary lease durations and manual replay rules below apply to local mode.
+
+**Planned · M3 · requires [S1](#s1), [R1](runtime.md#r1), [P3](plugins.md#p3).** In [Telega](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/idempotency.gleam), `get/set` is serialized in one process and an operation can slip through on failure. [Replaying from the log](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega.gleam#L2341-L2411) bypasses all early filters. Reserve events atomically. Manual replay resumes an unfinished attempt under its original identity and current access checks. A completed receipt prevents running a second turn. A new business action needs a new command ID.
+
+**AC**
+
+1. Telegram receipts use bot ID and `update_id` within a stable routing scope. [Entity partitions](domains.md#dm3) scope each command ID by namespace and entity ID. For [web receipts](agents.md#a4), scope a stable event ID to the sender and conversation so reconnects can retry independently of socket identity. Two concurrent deliveries acquire a single reservation. Persist the [producer scope](../messaging.md#envelope) across restarts. Reject reuse with a changed payload. Start the completed-ticket TTL at completion. An active reservation must never expire merely because enough time has passed since intake. Deleting a completed ticket ends deduplication for that ID. Queue rejection releases the reservation or lets it expire safely.
+2. When deduplication storage is unavailable, test explicit fail-open and fail-closed modes (only best-effort processing can fail open). Cover crashes between reservation and handler start. Separately reproduce [lock expiration during a long turn](../rust-telegram-bots.md#core) by moving the lease to B. Verify that stale handler A can neither complete the turn nor release B's lease. Cross-check with [session writes](#s2). External side effects require their own idempotency.
+3. For lost unfinished turns, the failure log stores a TTL-bounded raw update, cause, timestamp, and attempt count. Support pagination, lookup, deletion, and replay ordered by ID. Updating the cause does not create a duplicate. Failure of the log itself is observable and never reported as saved.
+4. Seed three entries: one that succeeds, one that fails again, and one with an unreadable body. After replay, only the succeeded entry is cleared; the report shows all three outcomes. Revoking a role between the first attempt and replay blocks the clear action. Log inspection and replay are separated from regular user commands.
+5. Kill the example right after a committed domain-DB mutation, before recording turn completion. Replay does not create a second booking thanks to a unique operation key. Outbound messages with unknown outcomes surface a distinct status. The failure log alone cannot recover an event lost before it was written.
+
+<a id="s4"></a>
+
+## S4. One-shot and recurring jobs
+
+**Planned · M3 · requires [S1](#s1), [S2](#s2), [R1](runtime.md#r1).** Port [`jobs`](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/jobs.gleam) and the background context. Closures are allowed in memory. Persisted jobs store handler name, target key, payload, due time, and optional interval.
+
+**AC**
+
+1. With a controlled clock, verify `run_after`, `run_every`, cancellation before and during execution, listing pending jobs, registering handlers by name, and replacing by ID. An old timer never fires a replaced job.
+2. `/remind 2 water` survives closing SQLite and starting a new process. Overdue jobs fire immediately. Unknown handlers preserve job data for a later deploy. Resuming a recurring job does not burst-replay missed intervals.
+3. Two scheduler instances see the same job and use CAS to pick one worker per interval. In the Telega profile, the next run time is written before executing the action. Test a crash between claim and execution and document the possibility of skipping that run. Panics do not automatically reschedule side effects.
+4. Transient context-creation failures are tested with a bounded retry budget (Telega baseline: five attempts including the first, spaced one minute apart). Background jobs see services and reply target, and route session mutations through the key owner. Waiting for the next message from a background job is rejected. Shutdown returns an explicit result for unfinished jobs.
+
+**After S4.** [MSG5](messaging.md#msg5) adds atomic admission of a due command and advancement of its schedule. The four baseline checks above can close S4 independently. A scheduler that passes only S4 can still skip an occurrence between claim and execution.
+
+<a id="s5"></a>
+
+## S5. PostgreSQL, Redis, and compatible servers
+
+**Planned · M5 · requires [S1](#s1).** Start with PostgreSQL, then test Redis separately for key-value parity. Verify multi-record turn transactions independently of this suite. Compare behavior with the [Telega adapter](https://github.com/bondiano/telega-gleam/tree/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/telega_storage_postgres) while keeping driver choice open.
+
+**AC**
+
+1. PostgreSQL passes migration on empty and existing DBs, custom table names, idempotent re-migration, and CAS across two connections. Cover transaction rollback and expiration on read.
+2. Redis passes TTL, atomic CAS, opaque-cursor scans, special prefix characters, dropped connections, and timeouts. Claim Valkey compatibility only after a dedicated run.
+3. For every claimed backend, run [S1](#s1) and [T2](testing.md#t2), the concurrent counter [S2](#s2), two schedulers [S4](#s4), and recovery of one [D2](dialogs.md#d2) flow. Skipping due to an unreachable server does not count as passing. No driver enters the minimal dependency graph.
+
+<a id="s6"></a>
+
+## S6. Replicated partition log
+
+[Rollout order from on-disk format to three processes](cluster.md#disk)
+
+**Prototype exists · required for [R5](runtime.md#r5) · requires [B0](../roadmap.md#b0).** Move [replication tests](../../crates/cluster/tests/network.rs) from virtual disks to three independent processes with separate disks. Implement the [driver contract](../../crates/cluster/README.md#driver) with durable writes of promises, accepted values, and decisions. The [log protocol](../decisions/proposed/architecture/distributed-chats.md#agreement) defines command ordering. Single-key operations from [S1](#s1) are insufficient for atomic turn completion.
+
+**AC**
+
+1. Kill a process before and after writing a promise, an accepted value, and a reply in every phase. After restart, no replica forgets a promise it issued. For all nine pair combinations, recover the chosen command when the proposer crashes before announcing the decision. Also kill the proposer right after replying to Telegram. With zero new events, periodic partition probing recovers the latest entry and wakes the owner. A single replica never commits even if its vote is delivered twice.
+2. When crashing after logging an event but before replying, retry intake through another node and get the same queue sequence number. Repeat with a full partition, a dropped owner notification, and simultaneous duplicates. On disk error, out-of-space, or lost quorum, never report unverified success. If the decision may already have been chosen, return `Unknown` and resolve the original identity through quorum recovery.
+3. Interrupt turn completion at every boundary across state, cursor, and outbound intents. After recovery, either all outputs are visible or the prior state and original event remain at the queue head. Compare the recovered snapshot and log against an uninterrupted run, including owner epochs, unfinished turns, and tickets.
+4. Verify catch-up of a lagging replica and refusal to vote with an empty disk under a reused identity. Changes to live peers do not alter voting membership; reject mismatched configs until membership reconfiguration is supported.
+5. Reopen each partition with the original [receipt scope](domains.md#dm3). Replay an acknowledged visit after recovery and verify the receipt still exists. Reject acknowledgments from an old owner or for a later intent. Crash between external delivery and acknowledgment and run the [receiver checks](domains.md#dm4).
+6. Measure intake and turn-commit latency, log size per event, and catch-up time for a lagging node. Verify separately that one saturated chat cannot exhaust headroom reserved for turn completions and control commands.
+
+<a id="s7"></a>
+
+## S7. Single-process intake and recovery with SQLite
+
+**Planned · early M3 · requires [R2](runtime.md#r2), SQLite from [S1](#s1), codec from [S2](#s2), ticket rules from [S3](#s3).** [Registration](../../tests/scenes.rs) needs only one process and one SQLite file. The bot author opts into logged mode with pure scene transitions; the first bot keeps the in-memory queue. Cluster [S6](#s6) can be developed independently.
+
+<a id="records"></a>
+
+### Recovery records
+
+These are logical records for the proposed SQL store. A backend can combine rows if it preserves the transaction boundaries. Keep credentials and live handles out of serialized state.
+
+| Record | Data to recover | Retention rule |
+| --- | --- | --- |
+| Actor | Address, schema, revision, owner epoch, snapshot and completed sequence | Keep until explicit retirement or a safe replacement. Session TTL alone cannot remove pending work |
+| Inbox | Address, admission sequence, input bytes and codec, identity, attempts and next retry | Keep the head until completion or an explicit terminal decision |
+| Receipt | Scoped identity, payload comparison data, original sequence, status and any cached reply or typed rejection | Keep through the advertised retry window and unresolved source gaps. Never expire an active reservation |
+| Outbox | Stable effect ID, target, payload, order, claim, attempts and outcome | Retain pending and `Unknown` entries through reconciliation. Keep completed evidence through the receiver's retry window |
+| Timer | Schedule ID, target, command, due time, recurrence and occurrence ID | Persist until cancellation or atomic admission of the occurrence |
+| Failure log | Input reference or retained payload, reason, attempts and timestamps | Apply an explicit inspection and replay window. Preserve unresolved work independently |
+| Optional event stream and subscriptions | Ordered versioned facts per address and each subscriber's acknowledged cursor | Apply [S8](#s8) before removing history needed for recovery or catch-up |
+
+### Crash tests
+
+| Where to kill the process | What must be visible after restarting with the same file |
+| --- | --- |
+| Before intake commit | Intake is unconfirmed; redelivery may enter the queue |
+| After intake commit, before reply or before handler start | Event is available without redelivery; duplicate finds the existing queue sequence number |
+| Inside the completion transaction | Either the event stays queued and the form waits for "yes", or the name is saved, the turn is complete, and one intent to send "Done" is recorded |
+| After the server receives `sendMessage`, before recording the outcome | Name is saved once; log shows `Unknown`; redelivery and restart trigger no second automatic send |
+
+**AC**
+
+1. [Admission](../decisions/proposed/architecture/durable-turns.md#admission) atomically writes the raw event, session key, sequence number and `(bot_id, update_id)` ticket. Only then report `Accepted`. [Polling](runtime.md#r2) advances the offset after commit. A [webhook](runtime.md#r4) returns 200 under the same rule. Never confirm a new event on overflow or disk failure. A duplicate with the same payload finds its ticket even when the queue is full. On startup, read unfinished turns in order per key.
+2. [Completion](../decisions/proposed/architecture/durable-turns.md#commit) checks the expected head, revision and owner epoch inside the transaction. Save the new snapshot, completed cursor, result receipt, optional facts, timer changes and ordered intents together. Consume the head in that same commit. Report `Committed` for an applied transition or `Rejected` for a recorded domain refusal that leaves domain state unchanged. A stale writer changes nothing. Profile insertion in the example is guarded by a unique operation key. Separate `compare_and_set` calls from S1 cannot provide a shared transaction. An external application database or HTTP call needs its own recovery protocol.
+3. Persist the [effect claim](../decisions/proposed/architecture/durable-turns.md#effects) before the network call. Crash both before the call and after remote acceptance. An unresolved claim can mean either outcome. Report `Delivered` only against the documented receiver acknowledgment. On a lost response, follow the [send rules](../decisions/proposed/architecture/distributed-chats.md#effects) and [C5](client.md#c5). Execute every row of the table in [T2](testing.md#t2), plus known rejection and successful send. Define retention for completed records and reconciliation for `Unknown`. Routine pruning never deletes unfinished turns.
+4. Retain tickets for already-admitted events past a gap in a batch until polling confirms them to Telegram. In the [R2](runtime.md#r2) scenario, delay admitting 43 past completed-ticket retention, restart, and receive `[43, 44]`. Ticket 44 is still present, so no second turn for 44 runs before the next poll with `offset=45`. Verify pruning only after both offset confirmation and the retry window permit it.
+
+<a id="s8"></a>
+
+## S8. Optional event sourcing and safe compaction
+
+**Planned · requires [DM2](domains.md#dm2) and a transactional host such as [S7](#s7).** The default design saves session snapshots without requiring an event stream. Choose an event stream for a domain that needs history or rebuildable projections. The [replay contract](../decisions/proposed/architecture/durable-turns.md#replay) applies to committed domain facts. A replica's consensus log instead orders protocol commands, including ownership changes and unsuccessful admissions.
+
+**AC**
+
+1. Append versioned facts under the expected per-address stream revision in the completion transaction. A retried command cannot append twice. A refusal may advance the inbox cursor without advancing the stream revision. Test two writers competing for the same revision.
+2. Compare full replay with a verified snapshot at revision 1,000 plus the remaining suffix. Apply only `evolve`, without rerunning decisions, advancing timers, publishing events or sending replies. Check migration from an older schema, an unknown schema, a gap and a damaged snapshot. Fall back only if a trusted checkpoint and complete suffix remain available.
+3. Install and verify a replacement checkpoint before pruning. Crash before installation, after installation and during pruning. Each restart must reconstruct the same state and pending work. Keep history required by audit policy, [subscriber cursors](messaging.md#msg3) and projections, or arrange an explicit snapshot resynchronization before retiring their inputs. Never silently skip a cursor gap.
+4. Prune receipts under their own retry and source-confirmation rules. A checkpoint alone cannot resolve an ambiguous send or replace deduplication evidence. Prove a retry across compaction returns the stored result and a pending effect retains its ID.
+5. Keep [replica log compaction](cluster.md#load) separate. Require a recoverable partition image, voting metadata, retained tickets, epochs, queues and a safe catch-up path for lagging voters before truncating any consensus history.

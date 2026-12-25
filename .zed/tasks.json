@@ -1,0 +1,57 @@
+[
+  {
+    "label": "Relega · Package graph",
+    "command": "cargo",
+    "args": [
+      "relega",
+      "graph"
+    ],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "Relega · Codegen",
+    "command": "cargo",
+    "args": [
+      "relega",
+      "codegen"
+    ],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "Relega · Lint",
+    "command": "cargo",
+    "args": [
+      "relega",
+      "lint"
+    ],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "Relega · Quick tests",
+    "command": "cargo",
+    "args": [
+      "relega",
+      "test",
+      "types"
+    ],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "Relega · All checks",
+    "command": "cargo",
+    "args": [
+      "relega",
+      "check"
+    ],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "Relega · Docs",
+    "command": "cargo",
+    "args": [
+      "relega",
+      "doc"
+    ],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  }
+]

@@ -1,0 +1,412 @@
+//! Developer and CI entry point for Relega. All paths are relative to the workspace root.
+mod api_check;
+mod api_diff;
+mod api_watch;
+mod codegen;
+mod graph;
+mod style;
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use clap::{CommandFactory, Parser, Subcommand};
+use miette::{IntoDiagnostic, Result, WrapErr, bail};
+
+use codegen::Mode as CodegenMode;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "cargo relega",
+    bin_name = "cargo relega",
+    about = "Developer and CI automation harness for Relega"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<CliCommand>,
+}
+
+#[derive(Debug, Subcommand, PartialEq, Eq)]
+enum CliCommand {
+    /// Check and print workspace dependency and binary boundaries
+    Graph,
+    /// Regenerate Bot API models, typed requests, update dispatch and metadata from `codegen/api.json`
+    Codegen {
+        /// Fail if checked-in generated files differ from `codegen/api.json` without writing
+        #[arg(long)]
+        check: bool,
+    },
+    /// Verify Bot API version agrees across spec, generated tables, and README
+    ApiCheck,
+    /// Diff two local Bot API schema snapshots (defaults to 10.4 vs current api.json)
+    ApiDiff {
+        /// Path to the older Bot API JSON snapshot
+        old: Option<PathBuf>,
+        /// Path to the newer Bot API JSON snapshot
+        new: Option<PathBuf>,
+    },
+    /// Compare the pinned local snapshot against Telegram changelog and upstream spec
+    ApiWatch,
+    /// Run pure-Rust style, totality, and CI workflow invariant checks
+    Style,
+    /// Run all static checks: graph, api-check, codegen, style, fmt, clippy, machete, cargo-deny
+    Lint,
+    /// Run workspace or per-layer tests
+    Test {
+        #[command(subcommand)]
+        suite: Option<TestSuite>,
+    },
+    /// Build workspace documentation with `-D warnings`
+    Doc,
+    /// Run lint, workspace tests, and strict rustdoc checks
+    Check,
+}
+
+#[derive(Clone, Copy, Debug, Subcommand, PartialEq, Eq)]
+enum TestSuite {
+    /// Test the generated Bot API types and serde codecs (`relega-types`)
+    Types,
+    /// Test the standalone Telegram Bot API client.
+    Client,
+    /// Test shared HTTP policy and the reqwest and ureq adapters against local endpoints.
+    Http,
+    /// Exercise portable events, the WebSocket server and the shared Telegram scene.
+    Agents,
+    /// Test the Tokio chat registry and polling driver.
+    Runtime,
+    /// Simulate replica failures and test distributed chat transitions without Tokio.
+    Cluster,
+    /// Test the offline conversation DSL and examples using it.
+    Testing,
+    /// Test the framework core (`relega-core`)
+    Core,
+    /// Test the automation harness, graph rules, style checks, and codegen (`xtask`)
+    Xtask,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    run(cli)
+}
+
+pub(crate) fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask lives inside the workspace")
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let Some(subcommand) = cli.command else {
+        Cli::command().print_help().into_diagnostic()?;
+        println!();
+        return Ok(());
+    };
+    match subcommand {
+        CliCommand::Graph => graph::check()?,
+        CliCommand::Codegen { check } => {
+            let mode = if check {
+                CodegenMode::Check
+            } else {
+                CodegenMode::Write
+            };
+            codegen::run(root(), mode)?;
+        }
+        CliCommand::ApiCheck => api_check::check(root())?,
+        CliCommand::ApiDiff { old, new } => {
+            let old = old.unwrap_or_else(|| root().join("codegen/snapshots/10.4.json"));
+            let new = new.unwrap_or_else(|| root().join("codegen/api.json"));
+            api_diff::run(&old, &new)?;
+        }
+        CliCommand::ApiWatch => api_watch::run(root())?,
+        CliCommand::Style => style::check(root())?,
+        CliCommand::Lint => lint()?,
+        CliCommand::Test { suite } => run_test_suite(suite)?,
+        CliCommand::Doc => doc()?,
+        CliCommand::Check => {
+            lint()?;
+            cargo(&["test", "--workspace", "--locked"])?;
+            doc()?;
+        }
+    }
+    Ok(())
+}
+
+fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
+    match suite {
+        None => cargo(&["test", "--workspace", "--locked"]),
+        Some(TestSuite::Types) => cargo(&["test", "--locked", "-p", "relega-types"]),
+        Some(TestSuite::Client) => cargo(&["test", "--locked", "-p", "relega-client"]),
+        Some(TestSuite::Http) => cargo(&[
+            "test",
+            "--locked",
+            "-p",
+            "relega-http",
+            "-p",
+            "relega-reqwest",
+            "-p",
+            "relega-ureq",
+        ]),
+        Some(TestSuite::Agents) => {
+            cargo(&[
+                "test",
+                "--locked",
+                "-p",
+                "relega-core",
+                "--no-default-features",
+            ])?;
+            cargo(&[
+                "test",
+                "--locked",
+                "-p",
+                "relega-tokio",
+                "--no-default-features",
+                "--test",
+                "events",
+            ])?;
+            cargo(&[
+                "test",
+                "--locked",
+                "-p",
+                "relega-room",
+                "-p",
+                "relega-cluster",
+            ])?;
+            cargo(&["test", "--locked", "-p", "relega-webchat"])?;
+            cargo(&[
+                "test", "--locked", "-p", "relega", "--test", "dsl", "--test", "scenes",
+            ])
+        }
+        Some(TestSuite::Runtime) => cargo(&["test", "--locked", "-p", "relega-tokio"]),
+        Some(TestSuite::Cluster) => {
+            cargo(&["test", "--locked", "-p", "relega-cluster"])?;
+            cargo(&[
+                "test",
+                "--locked",
+                "-p",
+                "relega",
+                "--no-default-features",
+                "--test",
+                "distributed_chats",
+            ])
+        }
+        Some(TestSuite::Testing) => {
+            cargo(&["test", "--locked", "-p", "relega-testing"])?;
+            cargo(&[
+                "test", "--locked", "-p", "relega", "--test", "dsl", "--test", "scenes",
+            ])
+        }
+        Some(TestSuite::Core) => cargo(&[
+            "test",
+            "--locked",
+            "-p",
+            "relega-types",
+            "-p",
+            "relega-core",
+        ]),
+        Some(TestSuite::Xtask) => cargo(&["test", "--locked", "-p", "xtask"]),
+    }
+}
+
+fn lint() -> Result<()> {
+    graph::check()?;
+    api_check::check(root())?;
+    codegen::run(root(), CodegenMode::Check)?;
+    style::check(root())?;
+    cargo(&["fmt", "--all", "--", "--check"])?;
+    for package in ["relega", "relega-core", "relega-tokio", "relega-webchat"] {
+        cargo(&["check", "--locked", "-p", package, "--no-default-features"])?;
+    }
+    for feature in ["tokio", "ureq"] {
+        cargo(&[
+            "check",
+            "--locked",
+            "-p",
+            "relega",
+            "--no-default-features",
+            "--features",
+            feature,
+        ])?;
+    }
+    cargo(&[
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--all-features",
+        "--locked",
+        "--",
+        "-D",
+        "warnings",
+    ])?;
+    cargo(&["machete"])?;
+    cargo(&["deny", "check"])?;
+    Ok(())
+}
+
+fn doc() -> Result<()> {
+    let mut flags = env::var("RUSTDOCFLAGS").unwrap_or_default();
+    if !flags.is_empty() {
+        flags.push(' ');
+    }
+    flags.push_str("-D warnings");
+    let args = ["doc", "--workspace", "--no-deps", "--locked"];
+    eprintln!("+ RUSTDOCFLAGS={flags:?} cargo {}", args.join(" "));
+    let status = command()
+        .env("RUSTDOCFLAGS", &flags)
+        .args(args)
+        .status()
+        .into_diagnostic()
+        .wrap_err("failed to start cargo doc")?;
+    if !status.success() {
+        bail!("cargo {} failed ({status})", args.join(" "));
+    }
+    Ok(())
+}
+
+pub(crate) fn command() -> Command {
+    let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    // `cargo run -p xtask` exports `CARGO_PKG_NAME`; third-party subcommands such as
+    // `cargo-machete` use its presence to detect `cargo run` and skip stripping their
+    // subcommand name from argv.
+    cargo.env_remove("CARGO_PKG_NAME");
+    cargo.current_dir(root());
+    cargo
+}
+
+fn cargo(args: &[&str]) -> Result<()> {
+    let line = args.join(" ");
+    eprintln!("+ cargo {line}");
+    let status = command()
+        .args(args)
+        .status()
+        .into_diagnostic()
+        .wrap_err_with(|| format!("cannot start cargo ({line})"))?;
+    if !status.success() {
+        bail!("cargo {line} failed ({status})");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::Result as ClapResult;
+    use pretty_assertions::assert_eq;
+
+    fn parse(args: &[&str]) -> ClapResult<Cli> {
+        let mut command_line = vec!["cargo relega"];
+        command_line.extend_from_slice(args);
+        Cli::try_parse_from(command_line)
+    }
+
+    #[test]
+    fn rejects_unknown_subcommands_and_extra_flags() {
+        for bad in [
+            &["codegen", "--force"][..],
+            &["graph", "--fix"],
+            &["lint", "--allow-dirty"],
+            &["test", "postgres"],
+            &["deploy"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn parses_expected_subcommands_and_flags() {
+        assert_eq!(parse(&[]).expect("empty args").command, None);
+        assert_eq!(
+            parse(&["graph"]).expect("graph").command,
+            Some(CliCommand::Graph)
+        );
+        assert_eq!(
+            parse(&["codegen"]).expect("codegen").command,
+            Some(CliCommand::Codegen { check: false })
+        );
+        assert_eq!(
+            parse(&["codegen", "--check"])
+                .expect("codegen check")
+                .command,
+            Some(CliCommand::Codegen { check: true })
+        );
+        assert_eq!(
+            parse(&["api-check"]).expect("api-check").command,
+            Some(CliCommand::ApiCheck)
+        );
+        assert_eq!(
+            parse(&["api-diff"]).expect("api-diff").command,
+            Some(CliCommand::ApiDiff {
+                old: None,
+                new: None,
+            })
+        );
+        assert_eq!(
+            parse(&["api-watch"]).expect("api-watch").command,
+            Some(CliCommand::ApiWatch)
+        );
+        assert_eq!(
+            parse(&["style"]).expect("style").command,
+            Some(CliCommand::Style)
+        );
+        assert_eq!(
+            parse(&["lint"]).expect("lint").command,
+            Some(CliCommand::Lint)
+        );
+        assert_eq!(
+            parse(&["test"]).expect("test").command,
+            Some(CliCommand::Test { suite: None })
+        );
+        assert_eq!(
+            parse(&["test", "types"]).expect("test types").command,
+            Some(CliCommand::Test {
+                suite: Some(TestSuite::Types),
+            })
+        );
+        assert_eq!(
+            parse(&["test", "client"]).expect("test client").command,
+            Some(CliCommand::Test {
+                suite: Some(TestSuite::Client),
+            })
+        );
+        assert_eq!(
+            parse(&["test", "http"]).expect("test http").command,
+            Some(CliCommand::Test {
+                suite: Some(TestSuite::Http),
+            })
+        );
+        assert_eq!(
+            parse(&["test", "runtime"]).expect("test runtime").command,
+            Some(CliCommand::Test {
+                suite: Some(TestSuite::Runtime),
+            })
+        );
+        assert_eq!(
+            parse(&["test", "cluster"]).expect("test cluster").command,
+            Some(CliCommand::Test {
+                suite: Some(TestSuite::Cluster),
+            })
+        );
+        assert_eq!(
+            parse(&["test", "testing"]).expect("test testing").command,
+            Some(CliCommand::Test {
+                suite: Some(TestSuite::Testing),
+            })
+        );
+        assert_eq!(
+            parse(&["test", "core"]).expect("test core").command,
+            Some(CliCommand::Test {
+                suite: Some(TestSuite::Core),
+            })
+        );
+        assert_eq!(
+            parse(&["test", "xtask"]).expect("test xtask").command,
+            Some(CliCommand::Test {
+                suite: Some(TestSuite::Xtask),
+            })
+        );
+        assert_eq!(parse(&["doc"]).expect("doc").command, Some(CliCommand::Doc));
+        assert_eq!(
+            parse(&["check"]).expect("check").command,
+            Some(CliCommand::Check)
+        );
+    }
+}

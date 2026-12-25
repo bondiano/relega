@@ -1,0 +1,22 @@
+[package]
+name = "relega-room"
+description = "Portable Relega room and registration example for devices and hosts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+relega-core.workspace = true
+
+[[example]]
+name = "device"
+crate-type = ["rlib"]
+test = true
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+relega-cluster.workspace = true

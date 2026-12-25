@@ -1,0 +1,85 @@
+name: Relega checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# Replace superseded checks on main and PRs. Each release tag has its own ref.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # Installs the toolchain and components pinned in rust-toolchain.toml.
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just@1.59.0,cargo-machete@0.9.2,cargo-deny@0.22.3
+      - name: Run static checks and linters
+        run: just lint
+
+  esp32:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the Telegram bot, portable room and cluster library for ESP32-C3 and ESP32-C6
+        run: |
+          rustup target add riscv32imc-unknown-none-elf riscv32imac-unknown-none-elf
+          cargo esp32c3
+          cargo esp32c6
+          cargo room-c3
+          cargo room-c6
+          cargo build --locked --release -p relega-cluster --target riscv32imc-unknown-none-elf --target riscv32imac-unknown-none-elf
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: espup@0.19.0
+      - name: Build the Telegram bot, portable room and cluster library for ESP32 (Xtensa)
+        run: |
+          espup install --targets esp32 --toolchain-version 1.100.0.0 --skip-version-parse
+          source "$HOME/export-esp.sh"
+          cargo +esp esp32
+          cargo +esp room-esp32
+          cargo +esp build --locked --release -p relega-cluster --target xtensa-esp32-none-elf -Zbuild-std=core,alloc
+
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # Installs the toolchain and components pinned in rust-toolchain.toml.
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just@1.59.0,cargo-nextest@0.9.152
+      - name: Test independent actor and Telegram feature selections
+        run: cargo relega test agents
+      - name: Run workspace tests
+        run: just nextest --profile ci
+      - name: Build documentation
+        run: just doc
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: junit-${{ github.job }}
+          path: target/nextest/ci/junit.xml

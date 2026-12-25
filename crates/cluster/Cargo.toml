@@ -1,0 +1,14 @@
+[package]
+name = "relega-cluster"
+description = "Sans-I/O replication and deterministic simulation for Relega actors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true

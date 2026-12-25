@@ -1,0 +1,29 @@
+[package]
+name = "relega-core"
+description = "Typed actors, plugins, routes and scenes with optional Telegram bindings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[features]
+default = ["telegram"]
+telegram = ["dep:relega-types", "dep:thiserror", "dep:tracing"]
+
+[dependencies]
+relega-types = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+
+# Bare-metal targets may lack even the pointer atomics required by tracing-core.
+[target.'cfg(not(target_os = "none"))'.dependencies]
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+pretty_assertions.workspace = true

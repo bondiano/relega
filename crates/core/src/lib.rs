@@ -1,0 +1,30 @@
+//! Transport- and storage-agnostic framework core for Relega.
+//!
+//! [`bot`] composes plugins and owns a single session per actor. [`router`]
+//! and [`impl_scene!`] group handlers by stage and define typed transitions.
+//! Disable default features to use application events without a Telegram dependency.
+//! Applications supply their own runtime, transport and storage.
+//!
+//! Use a [domain aggregate](domain::Aggregate) for a decision shared by several
+//! hosts. A local [entity](domain::Entity) adds one in-memory receipt and one
+//! pending fact per address. An [actor](bot::Actor) runs a program directly
+//! without automatically assigning command IDs or deduplicating events.
+//!
+//! Concrete HTTP clients, webhook frameworks, and database drivers are forbidden here and
+//! enforced automatically by `cargo relega graph`.
+
+#![no_std]
+
+extern crate alloc;
+
+pub mod bot;
+pub mod domain;
+pub mod router;
+pub mod scene;
+#[cfg(feature = "telegram")]
+pub mod session;
+
+#[cfg(feature = "telegram")]
+mod telegram;
+#[cfg(feature = "telegram")]
+pub use telegram::{Error, parse_allowed_updates};

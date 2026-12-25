@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relega · Profile bot</title>
+<style>
+  :root {
+    font: 100%/1.5 system-ui, sans-serif;
+    color: #172f4d;
+    background: #e9f1fb;
+    --blue: #175cbb;
+    --muted: #51677e;
+    --line: #dce5ef;
+  }
+  * { box-sizing: border-box }
+  ::selection { background: #b6dcff; color: #102a49 }
+  body { margin: 0; display: grid; place-items: center; height: 100dvh }
+  main {
+    width: min(45rem, 100%); height: min(48rem, 94dvh);
+    display: grid; grid-template-rows: auto minmax(0, 1fr) auto;
+    background: white; border-radius: 1.25rem; box-shadow: 0 16px 60px #123e6b16;
+  }
+  header, form, #choices, button { display: flex; align-items: center; gap: .5rem }
+  header { padding: 1rem 1.5rem; border-bottom: 1px solid var(--line) }
+  header > div { margin-right: auto }
+  h1, h2, p { margin: 0 }
+  h1 { font-size: 1.125rem; letter-spacing: -.025em }
+  #status { font-size: .8125rem; color: var(--muted) }
+  #status::before {
+    content: ""; display: inline-block; width: .5rem; height: .5rem;
+    border-radius: 50%; margin-right: .4rem; background: #bf7100;
+  }
+  #status.online::before { background: #098755 }
+  button {
+    justify-content: center; min-height: 2.5rem; padding: 0 .8rem;
+    color: var(--blue); background: #edf5ff; border: 0; border-radius: .75rem;
+    font: 600 .875rem system-ui, sans-serif; cursor: pointer; transition: background .15s;
+  }
+  #reconnect { color: var(--muted); background: white }
+  button:enabled:hover, #reconnect:hover { background: #dfeeff }
+  button:enabled:active { transform: translateY(1px) }
+  button:disabled { opacity: .5; cursor: default }
+  button:focus-visible { outline: 3px solid var(--blue); outline-offset: 3px }
+  button svg { width: 1.2rem; height: 1.2rem; fill: none; stroke: currentColor; stroke-width: 1.8 }
+  #intro { align-self: center; text-align: center; padding: 1rem; overflow: auto; max-height: 100% }
+  #intro svg { width: 9.5rem; height: min(7rem, 18dvh) }
+  h2 { font-size: 1.5rem; letter-spacing: -.035em }
+  #intro p { color: var(--muted); max-width: 22rem; margin: .5rem auto }
+  #log { overflow-y: auto; padding: 1.5rem; scrollbar-color: #bfcede white }
+  #log:empty, main:has(#log p) #intro { display: none }
+  #log p {
+    width: fit-content; max-width: 85%; overflow-wrap: anywhere; white-space: pre-wrap;
+    background: #eff4fa; padding: .65rem 1rem; border-radius: 1rem 1rem 1rem .25rem;
+  }
+  #log p + p { margin-top: .75rem }
+  #log .you { margin-left: auto; background: var(--blue); color: white; border-radius: 1rem 1rem .25rem }
+  #log span { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden }
+  footer { padding: .5rem 1.5rem 1.5rem }
+  #choices { flex-wrap: wrap; margin-bottom: .75rem }
+  #error { color: #a13617; font-size: .875rem; margin-bottom: .5rem }
+  #error:empty { display: none }
+  form { padding: .375rem; border: 1px solid #aebfd2; border-radius: 1rem }
+  form:focus-within { outline: 2px solid var(--blue); outline-offset: -1px }
+  input { flex: 1; min-width: 0; border: 0; outline: 0; padding: .5rem; font: inherit; color: inherit; caret-color: var(--blue) }
+  input::placeholder { color: var(--muted) }
+  #send { background: var(--blue); color: white; width: 2.6rem; padding: 0 }
+  #send:enabled:hover { background: #104994 }
+  @media (max-width: 46rem), (max-height: 34rem) {
+    main { height: 100dvh; width: 100%; border-radius: 0 }
+    header, #log, footer { padding: 1rem }
+    footer { padding-bottom: max(1rem, env(safe-area-inset-bottom)) }
+  }
+  @media (max-width: 29rem) {
+    #reconnect span { display: none }
+    button { min-height: 2.75rem }
+  }
+  @media (max-height: 32rem) { #intro svg { display: none } }
+</style>
+<main>
+  <header>
+    <div>
+      <h1>Relega</h1>
+      <p id="status" role="status">Connecting…</p>
+    </div>
+    <button id="reconnect" aria-label="Reconnect" title="Reconnect to the same conversation">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v6h-6M20 11a8 8 0 1 0-1.6 6"/></svg>
+      <span>Reconnect</span>
+    </button>
+    <button id="fresh">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>
+      New chat
+    </button>
+  </header>
+  <section id="intro">
+    <svg viewBox="0 0 160 112" aria-hidden="true">
+      <path d="M9 96c14 0 52-14 40-28C33 51 20 94 63 83" fill="none" stroke="#77a8dc" stroke-width="2" stroke-dasharray="4 5"/>
+      <path d="M29 43 139 9 102 97 74 68Z" fill="#b5dcff"/>
+      <path d="M65 62 139 9 73 74 66 89Z" fill="#2361b1"/>
+      <path d="M66 89 73 68 90 76Z" fill="#0b3e7d"/>
+      <path d="M73 68 139 9 102 97Z" fill="#3588e9"/>
+    </svg>
+    <h2>Meet the profile bot</h2>
+    <p>Send <strong>/name</strong> to introduce yourself. Try reconnecting halfway through to pick up where you left off.</p>
+  </section>
+  <div id="log" role="log" aria-label="Conversation"></div>
+  <footer>
+    <p id="error" role="alert"></p>
+    <div id="choices" role="group" aria-label="Quick replies"></div>
+    <form>
+      <input id="message" aria-label="Message" placeholder="Message the bot" autocomplete="off" maxlength="1024">
+      <button id="send" aria-label="Send message" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21V4m-8 8 8-8 8 8"/></svg>
+      </button>
+    </form>
+  </footer>
+</main>
+<script type="module">
+  const get = id => document.getElementById(id);
+  const input = get("message"), log = get("log"), choices = get("choices");
+  const status = get("status"), error = get("error");
+  const key = "relega.session";
+  // A new tab can inherit a copy of the opener's session storage.
+  const opened = window.opener && performance.getEntriesByType("navigation")[0]?.type === "navigate";
+  let session = (!opened && sessionStorage.getItem(key)) || crypto.randomUUID();
+  let socket, retry, delay = 500, pending = false;
+
+  function controls() {
+    const ready = socket?.readyState === WebSocket.OPEN && !pending;
+    get("send").disabled = !ready || !input.value.trim();
+    for (const button of choices.children) button.disabled = !ready;
+  }
+
+  function suggest(...replies) {
+    choices.replaceChildren();
+    for (const reply of replies) {
+      const button = document.createElement("button");
+      button.textContent = reply;
+      button.onclick = () => send(reply);
+      choices.append(button);
+    }
+    controls();
+  }
+
+  function append(text, sender) {
+    const bubble = document.createElement("p");
+    bubble.className = sender;
+    const speaker = document.createElement("span");
+    speaker.textContent = sender === "you" ? "You, " : "Bot, ";
+    bubble.append(speaker, text);
+    log.append(bubble);
+    if (log.childElementCount > 100) log.firstChild.remove();
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function send(text) {
+    if (!text || pending || socket.readyState !== WebSocket.OPEN) return;
+    if (new TextEncoder().encode(text).length > 1024) {
+      error.textContent = "Please shorten your message to 1,024 UTF-8 bytes or less.";
+      return;
+    }
+    socket.send(text);
+    pending = true;
+    append(text, "you");
+    error.textContent = "";
+    controls();
+    input.focus();
+    return true;
+  }
+
+  function disconnected() {
+    status.className = "";
+    status.textContent = "Reconnecting…";
+    if (pending) error.textContent = "Connection lost before the reply. Your message won’t be resent.";
+    pending = false;
+    controls();
+  }
+
+  function connect() {
+    clearTimeout(retry);
+    if (socket) {
+      socket.onopen = socket.onmessage = socket.onclose = null;
+      socket.close();
+      disconnected();
+    }
+    sessionStorage.setItem(key, session);
+    const url = new URL("/ws", location.href);
+    url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    url.searchParams.set("session", session);
+    socket = new WebSocket(url);
+    socket.onopen = () => {
+      status.className = "online";
+      status.textContent = "Connected";
+      delay = 500;
+      controls();
+    };
+    socket.onmessage = event => {
+      pending = false;
+      append(event.data, "bot");
+      if (event.data.startsWith("Room visits: ") || event.data.startsWith("Use /name ")) controls();
+      else if (event.data.startsWith("Save name ")) suggest("yes", "no", "/cancel", "/visit");
+      else if (event.data === "What is your name?" || event.data === "Let's try again") suggest("/cancel", "/help", "/visit");
+      else suggest("/name", "/visit", "/help", "/reset");
+    };
+    socket.onclose = () => {
+      disconnected();
+      retry = setTimeout(connect, delay);
+      delay = Math.min(delay * 2, 10000);
+    };
+  }
+
+  input.oninput = controls;
+  input.form.onsubmit = event => {
+    event.preventDefault();
+    if (send(input.value.trim())) input.value = "";
+  };
+  get("reconnect").onclick = connect;
+  get("fresh").onclick = () => {
+    session = crypto.randomUUID();
+    log.replaceChildren();
+    pending = false;
+    input.value = error.textContent = "";
+    connect();
+    suggest("/name", "/visit", "/help");
+    input.focus();
+  };
+  suggest("/name", "/visit", "/help");
+  connect();
+</script>
+</html>

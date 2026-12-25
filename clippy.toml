@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::process::exit", reason = "library and xtask code must return Result instead of terminating the process; annotate genuine CLI boundaries with `#[expect(clippy::disallowed_methods, reason = \"...\")]`" },
+    { path = "std::thread::sleep", reason = "blocking a thread stalls async executors; use an async timer or annotate genuine synchronous waiting with `#[expect(clippy::disallowed_methods, reason = \"...\")]`" },
+]

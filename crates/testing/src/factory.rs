@@ -1,0 +1,266 @@
+//! Deterministic Telegram updates with the same default identities as Telega.
+//! The caller supplies the update id. Generated messages reuse it as their id.
+
+use relega_types::model::{Audio, Message, PhotoSize, Update, Video, Voice};
+use serde_json::{Value, from_value, json};
+
+/// Sender, conversation and timestamp shared by the generated fixtures.
+#[derive(Clone, Debug)]
+pub struct Factory {
+    /// User sending the message or query.
+    pub user_id: i64,
+    /// Destination of messages and callback queries.
+    pub chat_id: i64,
+    /// Telegram chat kind, such as `private` or `supergroup`.
+    pub chat_type: String,
+    /// Timestamp in seconds since the Unix epoch.
+    pub date: i64,
+}
+
+impl Default for Factory {
+    fn default() -> Self {
+        Self {
+            user_id: 987_654_321,
+            chat_id: 123_456_789,
+            chat_type: "private".into(),
+            date: 1_640_995_200,
+        }
+    }
+}
+
+impl Factory {
+    fn sender(&self) -> Value {
+        json!({
+            "id": self.user_id, "is_bot": false, "first_name": "TestUser", "username": "testuser"
+        })
+    }
+
+    fn envelope(&self, id: i64) -> Message {
+        from_value(json!({
+            "message_id": id, "date": self.date, "from": self.sender(),
+            "chat": {"id": self.chat_id, "type": self.chat_type, "first_name": "TestUser"}
+        }))
+        .expect("valid Telegram message fixture")
+    }
+
+    /// Build a text message. A leading `/command@bot` gets a `bot_command` entity
+    /// covering only the first token. The original text and payload stay intact.
+    pub fn message(&self, id: i64, text: impl Into<String>) -> Message {
+        let mut msg = self.envelope(id);
+        let text = text.into();
+        if text.starts_with('/')
+            && let Some(token) = text.split_whitespace().next()
+            && token.len() > 1
+        {
+            msg.entities = Some(vec![
+                from_value(json!({
+                    "type": "bot_command", "offset": 0, "length": token.encode_utf16().count()
+                }))
+                .expect("valid command entity"),
+            ]);
+        }
+        msg.text = Some(text);
+        msg
+    }
+
+    /// Send text or a command from this user and chat.
+    pub fn text(&self, id: i64, text: impl Into<String>) -> Update {
+        update(id, self.message(id, text))
+    }
+
+    /// Send a photo with the supplied sizes in their original order.
+    pub fn photo(&self, id: i64, photos: Vec<PhotoSize>) -> Update {
+        let mut msg = self.envelope(id);
+        msg.photo = Some(photos);
+        update(id, msg)
+    }
+
+    /// Send a video message.
+    pub fn video(&self, id: i64, video: Video) -> Update {
+        let mut msg = self.envelope(id);
+        msg.video = Some(Box::new(video));
+        update(id, msg)
+    }
+
+    /// Send an audio file.
+    pub fn audio(&self, id: i64, audio: Audio) -> Update {
+        let mut msg = self.envelope(id);
+        msg.audio = Some(Box::new(audio));
+        update(id, msg)
+    }
+
+    /// Send a voice note.
+    pub fn voice(&self, id: i64, voice: Voice) -> Update {
+        let mut msg = self.envelope(id);
+        msg.voice = Some(voice);
+        update(id, msg)
+    }
+
+    /// Press a callback button attached to a message in this chat.
+    pub fn callback(&self, id: i64, data: impl Into<String>) -> Update {
+        from_value(json!({
+            "update_id": id,
+            "callback_query": {
+                "id": format!("test_callback_query_{id}"), "from": self.sender(),
+                "message": self.message(id, ""), "chat_instance": "test_chat_instance",
+                "data": data.into()
+            }
+        }))
+        .expect("valid callback query fixture")
+    }
+
+    /// Create an inline query, which has a sender but no chat.
+    pub fn inline_query(&self, id: i64, query: impl Into<String>) -> Update {
+        from_value(json!({
+            "update_id": id,
+            "inline_query": {
+                "id": format!("test_inline_query_{id}"), "from": self.sender(),
+                "query": query.into(), "offset": ""
+            }
+        }))
+        .expect("valid inline query fixture")
+    }
+}
+
+/// Wrap a custom message, preserving its original id, sender, chat and timestamp.
+pub fn update(id: i64, message: Message) -> Update {
+    let mut event: Update = from_value(json!({"update_id": id})).expect("valid update id");
+    event.message = Some(Box::new(message));
+    event
+}
+
+/// A 640×480 photo size with an identifier chosen by the test.
+pub fn photo_size(file_id: impl Into<String>) -> PhotoSize {
+    let file_id = file_id.into();
+    PhotoSize {
+        file_unique_id: format!("{file_id}_unique"),
+        file_id,
+        width: 640,
+        height: 480,
+        file_size: Some(12_345),
+    }
+}
+
+/// A one-minute video.
+pub fn video() -> Video {
+    from_value(json!({
+        "file_id": "test_video", "file_unique_id": "test_video_unique",
+        "width": 1280, "height": 720, "duration": 60, "mime_type": "video/mp4"
+    }))
+    .expect("valid video fixture")
+}
+
+/// A thirty-second audio file.
+pub fn audio() -> Audio {
+    from_value(json!({
+        "file_id": "test_audio", "file_unique_id": "test_audio_unique",
+        "duration": 30, "mime_type": "audio/mpeg"
+    }))
+    .expect("valid audio fixture")
+}
+
+/// A five-second voice note.
+pub fn voice() -> Voice {
+    from_value(json!({
+        "file_id": "test_voice", "file_unique_id": "test_voice_unique",
+        "duration": 5, "mime_type": "audio/ogg"
+    }))
+    .expect("valid voice fixture")
+}
+
+#[cfg(test)]
+mod tests {
+    use relega_types::model::MaybeInaccessibleMessage;
+
+    use super::*;
+
+    #[test]
+    fn command_entity_stops_before_payload_and_uses_utf16() {
+        let f = Factory::default();
+        let event = f.text(12, "/media@Demo_Bot\nSummer 🌊");
+        let msg = event.message.expect("message");
+        assert_eq!(msg.text.as_deref(), Some("/media@Demo_Bot\nSummer 🌊"));
+        assert_eq!(msg.message_id, 12);
+        assert_eq!(msg.date, 1_640_995_200);
+        assert_eq!(msg.chat.id, 123_456_789);
+        assert_eq!(msg.from.expect("sender").id, 987_654_321);
+        let entities = msg.entities.expect("command");
+        assert_eq!(entities[0].kind, "bot_command");
+        assert_eq!((entities[0].offset, entities[0].length), (0, 15));
+        let entity = f.message(13, "/🌊 payload").entities.expect("UTF-16 test");
+        assert_eq!(entity[0].length, 3);
+        for plain in ["", "/", " /start", "a /start"] {
+            assert!(f.message(14, plain).entities.is_none());
+        }
+    }
+
+    #[test]
+    fn raw_message_keeps_its_identity() {
+        let f = Factory {
+            chat_type: "group".into(),
+            chat_id: -7,
+            user_id: 42,
+            date: 99,
+        };
+        let mut msg = f.message(1, "custom");
+        msg.message_thread_id = Some(78);
+        let event = update(17, msg.clone());
+        assert_eq!(event.update_id, 17);
+        assert_eq!(event.message.as_deref(), Some(&msg));
+        assert_eq!(msg.chat.kind, "group");
+        assert_eq!(
+            (msg.chat.id, msg.date, msg.from.expect("sender").id),
+            (-7, 99, 42)
+        );
+    }
+
+    #[test]
+    fn media_preserve_custom_payloads_without_text() {
+        let f = Factory::default();
+        let photos = vec![photo_size("thumb"), photo_size("large")];
+        let msg = f.photo(1, photos.clone()).message.expect("photo message");
+        assert!(msg.text.is_none() && msg.entities.is_none());
+        assert_eq!(msg.photo, Some(photos));
+        let mut clip = video();
+        clip.duration = 2;
+        assert_eq!(
+            f.video(2, clip.clone())
+                .message
+                .expect("video")
+                .video
+                .as_deref(),
+            Some(&clip)
+        );
+        assert_eq!(
+            f.audio(3, audio()).message.expect("audio").audio.as_deref(),
+            Some(&audio())
+        );
+        assert_eq!(
+            f.voice(4, voice()).message.expect("voice").voice,
+            Some(voice())
+        );
+    }
+
+    #[test]
+    fn queries_do_not_also_trigger_message_handlers() {
+        let f = Factory {
+            chat_id: -7,
+            user_id: 42,
+            ..Factory::default()
+        };
+        let event = f.callback(19, "confirm:yes");
+        assert!(event.message.is_none());
+        let callback = event.callback_query.expect("callback");
+        assert_eq!(callback.data.as_deref(), Some("confirm:yes"));
+        assert_eq!(callback.from.id, 42);
+        let Some(MaybeInaccessibleMessage::Message(source)) = callback.message.as_deref() else {
+            panic!("expected an accessible message")
+        };
+        assert_eq!(source.chat.id, -7);
+        let inline = f.inline_query(20, "Rust");
+        assert!(inline.message.is_none() && inline.callback_query.is_none());
+        let query = inline.inline_query.expect("query");
+        assert_eq!(query.from.id, 42);
+        assert_eq!(query.query, "Rust");
+    }
+}

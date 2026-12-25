@@ -1,0 +1,80 @@
+# Messaging and delivery roadmap
+
+[Framework roadmap](../roadmap.md#priorities) · [Messaging reference](../messaging.md) · [Domain commands](domains.md) · [Storage](storage.md) · [Test harness](testing.md#t2)
+
+The names below identify proposed capabilities. They are not exported Rust methods or configuration switches. Preserve the [current Telegram API](../../README.md#telegram-bot-api), standalone execution without Telegram and [device builds](esp32.md#h0) at every step. A transport can implement the subset it advertises.
+
+| Work | Starting evidence | Exit check |
+| --- | --- | --- |
+| [MSG1](#msg1) · identity and operations | Local entity, per-key mailbox, simulated receipts | Two producers can reuse a counter value safely |
+| [MSG2](#msg2) · delivery and result recovery | Ordered simulated intents and typed local rejections | A real process restarts at each write boundary and the receiver sees a traceable outcome |
+| [MSG3](#msg3) · publication and subscriptions | One pending fact locally | Two consumers recover independently, including after history expires |
+| [MSG4](#msg4) · wire profiles | Local text frames and deterministic test packets | Independent peers pass version, bounds, reconnect and malformed-input tests |
+| [MSG5](#msg5) · schedules and workflows | Scene steps and explicit commands | A timer race and a crash between services produce one recorded business outcome |
+
+<a id="msg1"></a>
+
+## MSG1. Operations and producer identity
+
+**Planned on top of [A1](agents.md#a1) and [DM1–DM2](domains.md#dm1).** Specify the [operation contracts](../messaging.md#operations) first. Exercise them with an in-process test driver, without requiring a network client, broker, allocator for the counter or a particular executor.
+
+1. Address a room from two producers that both issue command 1. Both visits count. Retry one under the original identity and compare the stored outcome. Changed immutable content conflicts. Keep a second room independent even if its key or producer matches in another namespace.
+2. Keep the existing single-stream `Envelope`, Telegram bot-wide update IDs and entity-partition receipts usable. Test an explicit version migration before mixing receipt scopes. Reject source spoofing, ambiguous upgrades, exhausted counters and invalid targets.
+3. For `Tell`, expose the declared admission level. For `Ask`, lose the reply after success and after a typed rejection. A timeout ends the wait, a status lookup resolves the same operation, and no retry creates another turn. Separate correlation and causation from identity.
+4. For `Query`, verify no mutation or publication. Reject an unavailable minimum revision within the deadline. Identify a stale read as such. For `Signal`, overload a bounded queue and observe coalescing or loss without replaying stale signals.
+5. Check admission order within one address and independent progress across addresses. Preserve the same identity when a connection, gateway or owner changes. A retry that finds a receipt must work even when no new input slots remain.
+
+<a id="msg2"></a>
+
+## MSG2. Reliable commands and external delivery
+
+**Planned · requires [MSG1](#msg1), [S2](storage.md#s2), [S3](storage.md#s3) and [S7](storage.md#s7) for the first durable host.** Use the [two transactions](../decisions/proposed/architecture/durable-turns.md) on one host. The equivalent network checks belong to [DM4](domains.md#dm4).
+
+1. Run the same command against a memory host and a disk host. Refuse an unsupported [delivery policy](../messaging.md#delivery) explicitly. Keep `BestEffort` signals out of the durable backlog. Show where an `AtLeastOnce` consumer can observe duplicates.
+2. Kill the process before and after each commit. Repeat both valid and rejected commands during recovery. For `EffectivelyOnce`, verify one durable transition, the original sequence and the same result inside the promised window. Exercise expiry, source gaps, storage errors, a full inbox and an epoch change.
+3. Observe [admission, completion and effect status](../messaging.md#acknowledgments) separately. Drop a response after the receiver accepts an effect. Redeliver to a deduplicating sink with the original ID. For an ambiguous non-idempotent call, persist `Unknown`, block dependent sends and require reconciliation. A lost delivery response cannot undo the decision.
+4. Record attempt counts, deadlines, retry delays, terminal refusal and exhausted work. Exercise bounded backoff and manual recovery under current permissions. Verify a stuck key leaves other keys responsive. Log IDs and causes without secrets or unbounded payloads.
+5. Repeat the source tests for [polling](runtime.md#ack), [webhooks](runtime.md#r4) and a [recovering browser](agents.md#a4) as each adapter gains durable support. Today a local ticket, a socket write and a Bot API response each prove something different.
+
+<a id="msg3"></a>
+
+## MSG3. Publication, subscription and resumption
+
+**Planned · builds on [MSG2](#msg2).** A replayable event feed needs a retained ordered source. A bounded publication log can serve that role even when the actor restores from a snapshot. [S8](storage.md#s8) separately tests using facts to reconstruct the aggregate.
+
+1. Publish only committed, versioned facts with stable positions. Reject a command and verify it contributes no successful visit fact. An inbox sequence can therefore differ from a stream position.
+2. Subscribe two independent consumers to one room. Stop the first after its projection commits but before its acknowledgment. Restart and deliver the same fact again. A transactional projection or idempotent sink applies it once. The second consumer continues from its own cursor.
+3. Bound in-flight deliveries and storage. Exercise a slow subscriber, dropped acknowledgments, cancellation and reconnection. Acknowledge only a processed contiguous prefix. An out-of-order acknowledgment cannot skip an earlier gap.
+4. Compact history with a lagging reader. Retain the required suffix or return an explicit gap with a compatible snapshot and resume position. Verify catch-up without a missing or duplicated change across the snapshot boundary. Never derive subscriber progress from the publisher's send status.
+
+<a id="msg4"></a>
+
+## MSG4. Transport and codec interoperability
+
+**Planned · requires [MSG1](#msg1) for the formats.** First specify versioned formats, resource limits and shared test vectors. These fixtures let an adapter start independently. The public protocol, peer protocol, storage format and domain schema evolve independently. Direct actors and aggregates continue to work without a transport.
+
+<a id="profiles"></a>
+
+### Certifying each transport
+
+Run these checks per [transport profile](../messaging.md#transports) once its adapter exists. A device profile uses the corresponding hardware test for certification. Completing every profile is never a prerequisite for implementing one.
+
+| Profile | Acceptance test |
+| --- | --- |
+| JSON over HTTP and WebSocket | Authenticate the producer, bound frame and message sizes, and test reconnect through a second gateway. Preserve large integer IDs across a browser round trip. A ping, successful write or HTTP upgrade cannot complete a command |
+| Bounded binary frames | Use shared CBOR fixtures for host and device. Check deterministic bytes where required, integer ranges, nesting limits, unknown versions and truncated frames. Reject oversize lengths before allocating the body |
+| [MQTT 5 QoS 1](esp32.md#h5) | Use the H5 hardware run. Lose a broker acknowledgment, then lose the application acknowledgment independently. Redeliver after a power cycle with the saved identity. The receiver records one visit |
+| [Peer TCP with mutual TLS](../decisions/proposed/architecture/distributed-chats.md#wire) | Reject foreign clusters, wrong peers and incompatible versions. Exercise split and coalesced frames. Disconnect between a durable vote and its response. A minority cannot admit work |
+
+Test backpressure and input validation with independent implementations or fixed fixtures. A version upgrade must either interoperate or fail explicitly before mutation. Require [MSG2](#msg2) for durable claims and [MSG3](#msg3) for resumable streams. The existing text demo stays a small example.
+
+<a id="msg5"></a>
+
+## MSG5. Durable schedules and workflows
+
+**Planned · requires the [S4 scheduler baseline](storage.md#s4) and [MSG2](#msg2).** Route due work through ordinary command admission. Persist named steps and data. A waiting workflow releases its worker and can resume in a fresh process. A job that advances its schedule before execution belongs to the simpler baseline described in S4.
+
+1. Race cancellation, replacement and firing under a controlled clock. Atomically admit a due occurrence and advance its schedule. Crash on either side. Each stable occurrence ID gets at most one effective transition within the receipt window.
+2. Specify late, recurring and missed-run policies. Reboot after ten missed intervals and verify the configured behavior without an unbounded burst. Retain unknown handler data for a compatible deployment.
+3. Exercise a [booking](parity.md#restaurant) across two owners. Deduplicate confirmations, correlate replies, and resume after a timeout or external failure. If a later step fails, issue a separate idempotent compensation and retain its outcome. An unresolved send must remain visible.
+4. Compare a local restart with a [handoff](runtime.md#r6) when distributed execution is available. Verify the same step, outstanding command IDs and terminal result. Never imply a single atomic transaction across independent services.

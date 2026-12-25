@@ -1,0 +1,22 @@
+[package]
+name = "relega-webchat"
+description = "Local WebSocket chat example using Relega actors without Telegram"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "ws"] }
+relega-core.workspace = true
+relega-room.workspace = true
+relega-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "signal", "sync", "time"] }
+
+[dev-dependencies]
+futures-util = { version = "0.3", features = ["sink"] }
+tokio-tungstenite = "0.29"
