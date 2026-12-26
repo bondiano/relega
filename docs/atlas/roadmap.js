@@ -206,7 +206,7 @@ const roadmap = [
     status: "partial",
     deps: ["S1"],
     path: "docs/roadmap/storage.md",
-    detail: "Реализованы relega-postgres (KV и транзакционный PostgresDurableHost с краш-матрицей S7/S8.3 и фенсингом владельцев) и relega-redis (Redis 7.4 и Valkey 8 отдельно), подтверждённые через cargo relega test backends. Остаётся прогнать восстановление Flow (D2) после выхода M4.",
+    detail: "Реализованы relega-postgres (KV и транзакционный PostgresDurableHost с краш-матрицей S7/S8.3 и фенсингом владельцев) и relega-redis (Redis 7.4 и Valkey 8 отдельно), подтверждённые через cargo relega test backends. Остаётся прогнать восстановление Flow (relega-flow / D2) на всех трёх бэкендах.",
   },
   {
     id: "S6",
@@ -286,15 +286,15 @@ const roadmap = [
     status: "partial",
     deps: ["A1", "R1", "P1", "P2"],
     path: "docs/roadmap/dialogs.md",
-    detail: "Сцена регистрации уже помнит, ожидает ли она имя или подтверждение. Для короткого ожидания ещё нужно проверить отмену, тайм-аут и обработку посторонних событий.",
+    detail: "Реализованы библиотека wait-матчеров, ChoicePrompt, miss policy, bypass команд/платежей и одноадресные таймеры Tokio (d1_waits.rs). Остались правки по ревью: сборка/доки без default-features, цепочки wait под map_error, сохранность wait при таймауте/панике/отмене хода, wait_message и edited_message.",
   },
   {
     id: "D2",
     title: "Диалог после перезапуска",
-    status: "planned",
+    status: "partial",
     deps: ["S1", "S2", "P1", "S3"],
     path: "docs/roadmap/dialogs.md",
-    detail: "Сохранять имя шага, данные и версию диалога. Бронирование должно продолжиться после сбоя, а повтор подтверждения должен вернуть исходный результат.",
+    detail: "Реализованы relega-flow, #[derive(FlowStep)], версионированный кодек, DurableFlowDriver и пример ресторана с краш-матрицей SQLite (d2_flow.rs, restaurant_d2_crash_matrix.rs). Остались правки по ревью: строгие дедлайны > и ttl_ms в DurableFlowDriver, восстановление install в инбоксе, KeepWaiting при wait_kind: None, CAS-удаление, on_exit и тест старого таймера поверх нового ожидания.",
   },
   {
     id: "D3",
@@ -547,10 +547,10 @@ const roadmap = [
   {
     id: "M4",
     title: "Бронирование после сбоя",
-    status: "planned",
+    status: "partial",
     deps: ["D2", "D3", "D4", "D5", "E3", "T3"],
     path: "docs/roadmap/releases.md",
-    detail: "Пользователь выбирает время и подтверждает бронь. После перезапуска бот должен восстановить тот же шаг, а повторное нажатие должно создать только одну бронь.",
+    detail: "Базовый персистентный Flow (D2) и SQLite краш-матрица бронирования ресторана уже реализованы (открыты замечания ревью по D2). Впереди композиция флоу (D3), живые окна (D4), виджеты/вложенные формы (D5), локализация (E3) и драйвер снапшотов (T3).",
   },
   {
     id: "M5",

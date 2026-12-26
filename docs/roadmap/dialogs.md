@@ -26,7 +26,7 @@ All three share one principle: processing a single update ends with a decision f
 
 ## D1. Scenes and Waiting for the Next Event
 
-**Partial · M2 · prereq [A1](agents.md#a1) and [R1](runtime.md#r1), plus [P1](plugins.md#p1) and [P2](plugins.md#p2) for Telegram routing.** Preserve both ways of using `impl_scene!`: pure `step` for transition rules, and a stage router for async effects and shared middleware. Current syntax is exercised in [registration](../../tests/scenes.rs).
+**Partial (`AC-D1.1`–`AC-D1.5` implemented in [`crates/core/src/wait.rs`](../../crates/core/src/wait.rs), [`src/wait_choice.rs`](../../src/wait_choice.rs), [`crates/tokio/src/registry.rs`](../../crates/tokio/src/registry.rs), and [`crates/tokio/tests/d1_waits.rs`](../../crates/tokio/tests/d1_waits.rs); review follow-ups open) · M2 · prereq [A1](agents.md#a1) and [R1](runtime.md#r1), plus [P1](plugins.md#p1) and [P2](plugins.md#p2) for Telegram routing.** Preserve both ways of using `impl_scene!`: pure `step` for transition rules, and a stage router for async effects and shared middleware. Current syntax is exercised in [registration](../../tests/scenes.rs). Remaining before closing D1: fix `--no-default-features` rustdoc/test builds, preserve chained waits under `map_error` and active waits across bypassed turn timeouts/panics/cancellations, exclude commands from `wait_message()`, and keep `edited_message` from triggering waits.
 
 ```rust
 #[derive(Scene, Default)]
@@ -66,7 +66,7 @@ impl_scene! {
 
 ## D2. Persistent Flow
 
-**Planned · M4 · prereq [S1](storage.md#s1), [S2](storage.md#s2), [P1](plugins.md#p1); [S3](storage.md#s3) for verifying booking writes.** First example: restaurant registration. Move step behavior into typed data. Keep an explicit codec for arbitrary state compatibility. In-memory and non-persistent stores remain useful for short flows and tests.
+**Partial (`relega-flow` [`crates/flow`](../../crates/flow/README.md), `#[derive(FlowStep)]` in [`crates/macros/src/lib.rs`](../../crates/macros/src/lib.rs), [`crates/flow/tests/d2_flow.rs`](../../crates/flow/tests/d2_flow.rs), and [`examples/restaurant`](../../examples/restaurant/README.md) SQLite OS child-process crash matrix implemented; review follow-ups open) · M4 · prereq [S1](storage.md#s1), [S2](storage.md#s2), [P1](plugins.md#p1); [S3](storage.md#s3) for verifying booking writes.** First example: restaurant registration and booking confirmation. Move step behavior into typed data. Keep an explicit codec for arbitrary state compatibility. In-memory and non-persistent stores remain useful for short flows and tests. Remaining before closing D2: enforce strict `>` dual-deadline (`ttl_ms` + `wait_timeout_at_ms`) and `install_waiting_flow` inbox recovery in `DurableFlowDriver`, fix `FlowEngine` `KeepWaiting` on `wait_kind: None` + version-fenced terminal deletes + `on_exit` teardown, and add a real delayed-timeout-vs-newer-wait test in `AC-D2.7`.
 
 **Sketch.** On-disk step names must be chosen independently of Rust enum variant names.
 
