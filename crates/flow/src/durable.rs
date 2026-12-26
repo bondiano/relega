@@ -24,6 +24,9 @@ use thiserror::Error;
 
 use crate::instance::{FlowCodecError, FlowInstance, decode_instance, encode_instance};
 
+/// Inbox codec tag for durable flow installation commands.
+pub const FLOW_INSTALL_CODEC: &str = "relega.flow.install.v1";
+
 /// Inbox codec tag for durable flow confirmation commands.
 pub const FLOW_CONFIRM_CODEC: &str = "relega.flow.confirm.v1";
 
@@ -105,19 +108,35 @@ pub struct TimeoutPayload {
 /// Durable cached decision recorded in `durable_receipts` (`AC-D2.7`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DurableFlowDecision {
-    /// Confirmation matched `(instance_id, attempt_token)`, committed `operation_key`,
-    /// deleted the active flow, cancelled its timer, and enqueued notification outbox work.
+    /// Waiting flow instance was installed and its timeout schedule armed (including
+    /// crash-recovery replay of `relega.flow.install.v1` in [`DurableFlowDriver::process_next`]).
+    Installed {
+        /// Installed flow instance ID.
+        instance_id: String,
+        /// Installed wait attempt token.
+        attempt_token: String,
+    },
+    /// Confirmation matched `(instance_id, attempt_token)` before expiration, committed
+    /// `operation_key`, deleted the active flow, cancelled its timer, and enqueued notification work.
     Confirmed {
         /// Confirmed flow instance ID.
         instance_id: String,
         /// Committed unique domain operation key.
         operation_key: String,
     },
-    /// Timeout matched `(instance_id, attempt_token)` and expired/deleted the active flow.
+    /// Active flow expired strictly past `ttl_ms` or `wait_timeout_at_ms` (`AC-D2.4`) and was deleted.
     TimedOut {
         /// Expired flow instance ID.
         instance_id: String,
         /// Expired wait attempt token.
+        attempt_token: String,
+    },
+    /// Timeout delivery arrived before strict `>` expiration (e.g. exact deadline equality);
+    /// active flow remains alive (`AC-D2.4`).
+    NotYetExpired {
+        /// Active flow instance ID.
+        instance_id: String,
+        /// Active wait attempt token.
         attempt_token: String,
     },
     /// Command or delayed timeout did not match the currently active `(instance_id, attempt_token)`.
@@ -201,9 +220,23 @@ impl<H, C> DurableFlowDriver<H, C> {
     }
 }
 
+/// Earliest strict `>` expiration timestamp (`min(created_at + ttl, wait_timeout_at) + 1`)
+/// matching Telega's dual-deadline rule (`AC-D2.4`).
+fn earliest_expiry_due_ms<D>(instance: &FlowInstance<D>) -> Option<u64> {
+    let ttl_bound = instance
+        .ttl_ms
+        .map(|ttl| instance.created_at_ms.saturating_add(ttl));
+    let wait_bound = instance.wait_timeout_at_ms;
+    let bound = match (ttl_bound, wait_bound) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    bound.map(|b| b.saturating_add(1))
+}
+
 impl<H: DurableHost, C: Clock> DurableFlowDriver<H, C> {
     /// Persist a waiting [`FlowInstance`] into `address` and atomically arm its `MSG5`
-    /// timeout schedule (when `instance.wait_timeout_at_ms` is `Some`).
+    /// timeout schedule at strict `>` expiration (`min(created_at + ttl, wait_timeout_at) + 1`).
     pub async fn install_waiting_flow<D, Codec>(
         &self,
         address: &str,
@@ -220,8 +253,10 @@ impl<H: DurableHost, C: Clock> DurableFlowDriver<H, C> {
             .host
             .claim_owner(address, owner_id, owner_epoch)
             .await?;
+        let prev_snapshot = DurableFlowSnapshot::decode(&actor.snapshot)?;
         let flow_bytes = encode_instance(instance, codec)?;
-        let schedule_id = instance.wait_timeout_at_ms.map(|_| {
+        let due_at_ms = earliest_expiry_due_ms(instance);
+        let schedule_id = due_at_ms.map(|_| {
             format!(
                 "flow_timeout:{}:{}",
                 instance.instance_id, instance.attempt_token
@@ -233,7 +268,7 @@ impl<H: DurableHost, C: Clock> DurableFlowDriver<H, C> {
             .admit(&AdmitRequest {
                 address: address.to_owned(),
                 receipt_key: install_command_id.to_owned(),
-                codec: String::from("relega.flow.install.v1"),
+                codec: String::from(FLOW_INSTALL_CODEC),
                 payload: flow_bytes.clone(),
                 policy: DeliveryPolicy::EffectivelyOnce,
                 source_id: None,
@@ -250,30 +285,9 @@ impl<H: DurableHost, C: Clock> DurableFlowDriver<H, C> {
             AdmitOutcome::Accepted { seq, .. } | AdmitOutcome::Duplicate { seq, .. } => seq,
         };
 
-        let snapshot = DurableFlowSnapshot {
-            active_flow: Some(flow_bytes),
-            active_timeout_schedule_id: schedule_id.clone(),
-        };
-
-        let mut schedule_ops = Vec::new();
-        if let (Some(sid), Some(due_at_ms)) = (&schedule_id, instance.wait_timeout_at_ms) {
-            let payload = serde_json::to_vec(&TimeoutPayload {
-                flow_name: instance.flow_name.clone(),
-                instance_id: instance.instance_id.clone(),
-                attempt_token: instance.attempt_token.clone(),
-            })
+        let plan = self.plan_install(address, &prev_snapshot, flow_bytes, instance)?;
+        let cached_reply = serde_json::to_vec(&plan.decision)
             .map_err(|e| DurableFlowError::Payload(e.to_string()))?;
-            let mut spec = ScheduleSpec::one_shot(
-                sid.clone(),
-                address.to_owned(),
-                FLOW_TIMEOUT_HANDLER,
-                payload,
-                due_at_ms,
-            )
-            .with_inbox_capacity(self.inbox_capacity.max(1));
-            spec.codec = String::from(FLOW_TIMEOUT_CODEC);
-            schedule_ops.push(ScheduleOp::Upsert(spec));
-        }
 
         let _ = self
             .host
@@ -286,15 +300,15 @@ impl<H: DurableHost, C: Clock> DurableFlowDriver<H, C> {
                     owner_epoch,
                     kind: TurnCommitKind::Commit {
                         schema_version: 1,
-                        next_snapshot: snapshot.encode()?,
-                        cached_reply: None,
+                        next_snapshot: plan.next_snapshot.encode()?,
+                        cached_reply: Some(cached_reply),
                         operation_key: None,
                         facts: Vec::new(),
                         effects: Vec::new(),
                     },
                     receipt_ttl: self.receipt_ttl,
                 },
-                &schedule_ops,
+                &plan.schedule_ops,
                 None,
             )
             .await?;
@@ -383,16 +397,24 @@ impl<H: DurableHost, C: Clock> DurableFlowDriver<H, C> {
             operation_key,
             effects,
             schedule_ops,
-        } = if head.codec == FLOW_CONFIRM_CODEC {
+        } = if head.codec == FLOW_INSTALL_CODEC {
+            let install_instance = decode_instance(&head.payload, codec)?;
+            self.plan_install(address, &snapshot, head.payload, &install_instance)?
+        } else if head.codec == FLOW_CONFIRM_CODEC {
             let cmd: ConfirmCommand = serde_json::from_slice(&head.payload)
                 .map_err(|e| DurableFlowError::Payload(e.to_string()))?;
-            Self::decide_confirm(&snapshot, active_instance.as_ref(), cmd)
+            self.decide_confirm(&snapshot, active_instance.as_ref(), cmd)
         } else if head.codec == SCHEDULE_INBOX_CODEC {
             let env = ScheduledCommandEnvelope::decode_bytes(&head.payload)
                 .map_err(DurableError::Storage)?;
             let timeout_payload: TimeoutPayload = serde_json::from_slice(&env.payload)
                 .map_err(|e| DurableFlowError::Payload(e.to_string()))?;
-            self.decide_timeout(&snapshot, active_instance.as_ref(), timeout_payload)
+            self.decide_timeout(
+                address,
+                &snapshot,
+                active_instance.as_ref(),
+                timeout_payload,
+            )?
         } else {
             return Err(DurableFlowError::Payload(format!(
                 "unsupported durable flow inbox codec: {}",
@@ -449,7 +471,74 @@ impl<H: DurableHost, C: Clock> DurableFlowDriver<H, C> {
         }
     }
 
+    fn build_timeout_schedule_op<D>(
+        &self,
+        address: &str,
+        schedule_id: &str,
+        instance: &FlowInstance<D>,
+        due_ms: u64,
+    ) -> Result<ScheduleOp, DurableFlowError> {
+        let payload = serde_json::to_vec(&TimeoutPayload {
+            flow_name: instance.flow_name.clone(),
+            instance_id: instance.instance_id.clone(),
+            attempt_token: instance.attempt_token.clone(),
+        })
+        .map_err(|e| DurableFlowError::Payload(e.to_string()))?;
+        let mut spec = ScheduleSpec::one_shot(
+            schedule_id.to_owned(),
+            address.to_owned(),
+            FLOW_TIMEOUT_HANDLER,
+            payload,
+            due_ms,
+        )
+        .with_inbox_capacity(self.inbox_capacity.max(1));
+        spec.codec = String::from(FLOW_TIMEOUT_CODEC);
+        Ok(ScheduleOp::Upsert(spec))
+    }
+
+    fn plan_install<D>(
+        &self,
+        address: &str,
+        prev_snapshot: &DurableFlowSnapshot,
+        flow_bytes: Vec<u8>,
+        instance: &FlowInstance<D>,
+    ) -> Result<TransitionPlan, DurableFlowError> {
+        let due_at_ms = earliest_expiry_due_ms(instance);
+        let schedule_id = due_at_ms.map(|_| {
+            format!(
+                "flow_timeout:{}:{}",
+                instance.instance_id, instance.attempt_token
+            )
+        });
+        let mut schedule_ops = Vec::new();
+        if let Some(prev_sid) = &prev_snapshot.active_timeout_schedule_id
+            && schedule_id.as_deref() != Some(prev_sid.as_str())
+        {
+            schedule_ops.push(ScheduleOp::Cancel {
+                schedule_id: prev_sid.clone(),
+            });
+        }
+        if let (Some(sid), Some(due_ms)) = (&schedule_id, due_at_ms) {
+            schedule_ops.push(self.build_timeout_schedule_op(address, sid, instance, due_ms)?);
+        }
+
+        Ok(TransitionPlan {
+            decision: DurableFlowDecision::Installed {
+                instance_id: instance.instance_id.clone(),
+                attempt_token: instance.attempt_token.clone(),
+            },
+            next_snapshot: DurableFlowSnapshot {
+                active_flow: Some(flow_bytes),
+                active_timeout_schedule_id: schedule_id,
+            },
+            operation_key: None,
+            effects: Vec::new(),
+            schedule_ops,
+        })
+    }
+
     fn decide_confirm<D>(
+        &self,
         snapshot: &DurableFlowSnapshot,
         active: Option<&FlowInstance<D>>,
         cmd: ConfirmCommand,
@@ -467,14 +556,34 @@ impl<H: DurableHost, C: Clock> DurableFlowDriver<H, C> {
             );
         }
 
-        // Winning confirm: commit unique S3 operation_key, delete active flow,
-        // enqueue notification in outbox, and cancel timeout schedule atomically!
         let mut schedule_ops = Vec::new();
         if let Some(sid) = &snapshot.active_timeout_schedule_id {
             schedule_ops.push(ScheduleOp::Cancel {
                 schedule_id: sid.clone(),
             });
         }
+
+        // Enforce strict `>` dual-deadline (`ttl_ms` OR `wait_timeout_at_ms`, `AC-D2.4`):
+        // never confirm a logically expired flow!
+        let now = self.clock.now_ms();
+        if inst.is_expired(now) {
+            return TransitionPlan {
+                decision: DurableFlowDecision::TimedOut {
+                    instance_id: inst.instance_id.clone(),
+                    attempt_token: inst.attempt_token.clone(),
+                },
+                next_snapshot: DurableFlowSnapshot {
+                    active_flow: None,
+                    active_timeout_schedule_id: None,
+                },
+                operation_key: None,
+                effects: Vec::new(),
+                schedule_ops,
+            };
+        }
+
+        // Winning confirm: commit unique S3 operation_key, delete active flow,
+        // enqueue notification in outbox, and cancel timeout schedule atomically!
         TransitionPlan {
             decision: DurableFlowDecision::Confirmed {
                 instance_id: cmd.instance_id,
@@ -496,31 +605,63 @@ impl<H: DurableHost, C: Clock> DurableFlowDriver<H, C> {
 
     fn decide_timeout<D>(
         &self,
+        address: &str,
         snapshot: &DurableFlowSnapshot,
         active: Option<&FlowInstance<D>>,
         payload: TimeoutPayload,
-    ) -> TransitionPlan {
+    ) -> Result<TransitionPlan, DurableFlowError> {
         let Some(inst) = active else {
-            return TransitionPlan::stale(
+            return Ok(TransitionPlan::stale(
                 snapshot,
                 payload.instance_id,
                 payload.attempt_token,
                 None,
                 None,
-            );
+            ));
         };
         if inst.instance_id != payload.instance_id || inst.attempt_token != payload.attempt_token {
-            return TransitionPlan::stale(
+            return Ok(TransitionPlan::stale(
                 snapshot,
                 payload.instance_id,
                 payload.attempt_token,
                 Some(inst.instance_id.clone()),
                 Some(inst.attempt_token.clone()),
-            );
+            ));
         }
 
-        let _now = self.clock.now_ms();
-        TransitionPlan {
+        let now = self.clock.now_ms();
+        if !inst.is_expired(now) {
+            let mut next_snapshot = snapshot.clone();
+            let mut schedule_ops = Vec::new();
+            if let Some(due_ms) = earliest_expiry_due_ms(inst) {
+                let sid = snapshot
+                    .active_timeout_schedule_id
+                    .clone()
+                    .unwrap_or_else(|| {
+                        format!("flow_timeout:{}:{}", inst.instance_id, inst.attempt_token)
+                    });
+                schedule_ops.push(self.build_timeout_schedule_op(address, &sid, inst, due_ms)?);
+                next_snapshot.active_timeout_schedule_id = Some(sid);
+            }
+            return Ok(TransitionPlan {
+                decision: DurableFlowDecision::NotYetExpired {
+                    instance_id: payload.instance_id,
+                    attempt_token: payload.attempt_token,
+                },
+                next_snapshot,
+                operation_key: None,
+                effects: Vec::new(),
+                schedule_ops,
+            });
+        }
+
+        let mut schedule_ops = Vec::new();
+        if let Some(sid) = &snapshot.active_timeout_schedule_id {
+            schedule_ops.push(ScheduleOp::Cancel {
+                schedule_id: sid.clone(),
+            });
+        }
+        Ok(TransitionPlan {
             decision: DurableFlowDecision::TimedOut {
                 instance_id: payload.instance_id,
                 attempt_token: payload.attempt_token,
@@ -531,8 +672,8 @@ impl<H: DurableHost, C: Clock> DurableFlowDriver<H, C> {
             },
             operation_key: None,
             effects: Vec::new(),
-            schedule_ops: Vec::new(),
-        }
+            schedule_ops,
+        })
     }
 }
 

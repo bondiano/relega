@@ -1,0 +1,17 @@
+---
+source: crates/testing/tests/t3_snapshots.rs
+expression: calls.transcript()
+---
+1. deleteMessage
+{
+  "chat_id": 1,
+  "message_id": 10
+}
+
+2. sendPhoto
+{
+  "caption": "Pic",
+  "chat_id": 1,
+  "parse_mode": "HTML",
+  "photo": "p1"
+}

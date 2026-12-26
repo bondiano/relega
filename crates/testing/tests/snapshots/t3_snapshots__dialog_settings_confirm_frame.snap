@@ -1,0 +1,9 @@
+---
+source: crates/testing/tests/t3_snapshots.rs
+expression: "window_frame(&render_settings_confirm(&SettingsState\n{ lang: String::from(\"ru\"), name: String::from(\"Alice\"), ..st.clone() }))"
+---
+parse_mode: HTML
+---
+Confirm lang=ru, name=Alice
+---
+[ Save ](save) | [ ‹ Back ](back)

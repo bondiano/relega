@@ -2,13 +2,15 @@
 //! Redis, and Valkey backends.
 
 use std::collections::BTreeSet;
-use std::future::Future;
+use std::future::{Future, poll_fn};
+use std::pin::pin;
+use std::task::Poll;
 use std::time::Duration;
 
 use crate::clock::ManualClock;
 use crate::kv::{
     BackendErrorKind, CasExpected, CasOutcome, FaultSchedule, FaultyStore, KeyValueStore,
-    NamespacedStore, StorageError,
+    NamespacedStore, StorageError, Version,
 };
 
 /// Scan ordering guarantee verified by the `S1` conformance suite.
@@ -123,6 +125,7 @@ async fn verify_kv_backend_driven<B, F, Fut>(
 {
     verify_basic_and_ttl(store, driver).await;
     verify_cas_and_conflicts(store, driver).await;
+    verify_compare_and_delete(store, driver).await;
     verify_scan_pagination_and_special_chars(store, scan_order, driver).await;
     verify_namespace_isolation(store).await;
 }
@@ -314,6 +317,234 @@ async fn verify_cas_race_and_fault<B: KeyValueStore + Clone>(store: &B) {
         .compare_and_set("s1:race", CasExpected::Absent, b"x", None)
         .await
         .expect_err("backend error");
+    assert_eq!(err.backend_kind(), Some(BackendErrorKind::Busy));
+}
+
+async fn join2<F1, F2>(f1: F1, f2: F2) -> (F1::Output, F2::Output)
+where
+    F1: Future,
+    F2: Future,
+{
+    let mut f1 = pin!(f1);
+    let mut f2 = pin!(f2);
+    let mut out1: Option<F1::Output> = None;
+    let mut out2: Option<F2::Output> = None;
+    poll_fn(|cx| {
+        if out1.is_none()
+            && let Poll::Ready(val) = f1.as_mut().poll(cx)
+        {
+            out1 = Some(val);
+        }
+        if out2.is_none()
+            && let Poll::Ready(val) = f2.as_mut().poll(cx)
+        {
+            out2 = Some(val);
+        }
+        if out1.is_some()
+            && out2.is_some()
+            && let (Some(v1), Some(v2)) = (out1.take(), out2.take())
+        {
+            Poll::Ready((v1, v2))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+async fn verify_compare_and_delete<B, F, Fut>(store: &B, driver: &TtlDriver<F>)
+where
+    B: KeyValueStore + Clone,
+    F: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    verify_compare_and_delete_ttl(store, driver).await;
+    verify_compare_and_delete_match(store).await;
+    verify_compare_and_delete_races(store).await;
+}
+
+async fn verify_compare_and_delete_ttl<B, F, Fut>(store: &B, driver: &TtlDriver<F>)
+where
+    B: KeyValueStore,
+    F: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    // Invalid keys and missing keys.
+    assert_eq!(
+        store.compare_and_delete("", Version(1)).await,
+        Err(StorageError::InvalidKey)
+    );
+    assert_eq!(
+        store.compare_and_delete("bad\0key", Version(1)).await,
+        Err(StorageError::InvalidKey)
+    );
+    assert_eq!(
+        store.compare_and_delete("s1:cad:missing", Version(1)).await,
+        Ok(false)
+    );
+
+    // Wrong version returns Ok(false) and preserves both value and original TTL.
+    let ttl_ver = store
+        .set("s1:cad:wrong-ver", b"keep-me", Some(driver.ttl))
+        .await
+        .expect("set cad wrong-ver");
+    let bogus_ver = Version(ttl_ver.0.saturating_add(99));
+    assert_eq!(
+        store
+            .compare_and_delete("s1:cad:wrong-ver", bogus_ver)
+            .await,
+        Ok(false)
+    );
+    driver.wait_before_expiry().await;
+    assert_eq!(
+        store
+            .get("s1:cad:wrong-ver")
+            .await
+            .expect("value preserved before expiry"),
+        Some(b"keep-me".to_vec())
+    );
+    driver.wait_cross_expiry().await;
+    assert_eq!(
+        store
+            .get("s1:cad:wrong-ver")
+            .await
+            .expect("original TTL preserved"),
+        None
+    );
+
+    // Expired key at exact boundary returns Ok(false).
+    let exp_ver = store
+        .set("s1:cad:expired", b"ephemeral", Some(driver.ttl))
+        .await
+        .expect("set cad expired");
+    driver.wait_before_expiry().await;
+    assert_eq!(
+        store
+            .get("s1:cad:expired")
+            .await
+            .expect("live before boundary"),
+        Some(b"ephemeral".to_vec())
+    );
+    driver.wait_cross_expiry().await;
+    assert_eq!(
+        store.compare_and_delete("s1:cad:expired", exp_ver).await,
+        Ok(false)
+    );
+    assert_eq!(
+        store.get("s1:cad:expired").await.expect("expired absent"),
+        None
+    );
+}
+
+async fn verify_compare_and_delete_match<B: KeyValueStore>(store: &B) {
+    // Matching version deletes cleanly so subsequent get is None and set/CAS start fresh.
+    let v1 = store
+        .set("s1:cad:match", b"v1", None)
+        .await
+        .expect("set v1");
+    let v2 = store
+        .set("s1:cad:match", b"v2", None)
+        .await
+        .expect("set v2");
+    assert!(v2 > v1);
+    assert_eq!(
+        store.compare_and_delete("s1:cad:match", v1).await,
+        Ok(false)
+    );
+    assert_eq!(store.compare_and_delete("s1:cad:match", v2).await, Ok(true));
+    assert_eq!(
+        store.compare_and_delete("s1:cad:match", v2).await,
+        Ok(false)
+    );
+    assert_eq!(store.get("s1:cad:match").await.expect("gone"), None);
+    assert_eq!(
+        store.get_versioned("s1:cad:match").await.expect("gone ver"),
+        None
+    );
+
+    let CasOutcome::Applied(fresh_ver) = store
+        .compare_and_set("s1:cad:match", CasExpected::Absent, b"fresh", None)
+        .await
+        .expect("cas absent after cad")
+    else {
+        panic!("expected CasExpected::Absent to succeed after compare_and_delete");
+    };
+    assert_eq!(
+        store.get("s1:cad:match").await.expect("fresh"),
+        Some(b"fresh".to_vec())
+    );
+    assert_eq!(
+        store.compare_and_delete("s1:cad:match", fresh_ver).await,
+        Ok(true)
+    );
+    let reseeded_ver = store
+        .set("s1:cad:match", b"reseeded", None)
+        .await
+        .expect("set after cad");
+    assert_eq!(reseeded_ver, Version(1));
+    assert_eq!(
+        store.get("s1:cad:match").await.expect("reseeded"),
+        Some(b"reseeded".to_vec())
+    );
+}
+
+async fn verify_compare_and_delete_races<B: KeyValueStore + Clone>(store: &B) {
+    // Concurrent compare_and_delete vs compare_and_delete on same version: at most one winner.
+    let cad_ver = store
+        .set("s1:cad:race-cad", b"once", None)
+        .await
+        .expect("init cad race");
+    let s1 = store.clone();
+    let s2 = store.clone();
+    let (d1, d2) = join2(
+        s1.compare_and_delete("s1:cad:race-cad", cad_ver),
+        s2.compare_and_delete("s1:cad:race-cad", cad_ver),
+    )
+    .await;
+    let cad_winners = usize::from(d1.expect("cad 1")) + usize::from(d2.expect("cad 2"));
+    assert_eq!(cad_winners, 1);
+    assert_eq!(store.get("s1:cad:race-cad").await.expect("deleted"), None);
+
+    // Concurrent compare_and_delete vs compare_and_set on same version: at most one winner.
+    let update_ver = store
+        .set("s1:cad:race-cas", b"initial", None)
+        .await
+        .expect("init cad vs cas");
+    let s1 = store.clone();
+    let s2 = store.clone();
+    let (del_res, cas_res) = join2(
+        s1.compare_and_delete("s1:cad:race-cas", update_ver),
+        s2.compare_and_set(
+            "s1:cad:race-cas",
+            CasExpected::Version(update_ver),
+            b"updated",
+            None,
+        ),
+    )
+    .await;
+    let del_won = del_res.expect("cad in cad-vs-cas");
+    let cas_won = matches!(cas_res.expect("cas in cad-vs-cas"), CasOutcome::Applied(_));
+    assert_eq!(usize::from(del_won) + usize::from(cas_won), 1);
+    let final_val = store.get("s1:cad:race-cas").await.expect("final val");
+    if del_won {
+        assert_eq!(final_val, None);
+    } else {
+        assert_eq!(final_val, Some(b"updated".to_vec()));
+    }
+
+    // FaultyStore propagates backend errors through compare_and_delete.
+    let faulty = FaultyStore::new(
+        store.clone(),
+        FaultSchedule {
+            fail_cas_on: Some(1),
+            kind: Some(BackendErrorKind::Busy),
+            ..FaultSchedule::default()
+        },
+    );
+    let err = faulty
+        .compare_and_delete("s1:cad:race-cas", Version(1))
+        .await
+        .expect_err("cad backend error");
     assert_eq!(err.backend_kind(), Some(BackendErrorKind::Busy));
 }
 
@@ -518,7 +749,7 @@ async fn verify_scan_page2_error<B: KeyValueStore + Clone>(
 async fn verify_namespace_isolation<B: KeyValueStore + Clone>(store: &B) {
     let bot_a = NamespacedStore::new(store.clone(), "bot:1").expect("ns a");
     let bot_b = NamespacedStore::new(store.clone(), "bot:2").expect("ns b");
-    bot_a
+    let ver_a = bot_a
         .set("user:42", b"alice", None)
         .await
         .expect("bot a set");
@@ -534,5 +765,11 @@ async fn verify_namespace_isolation<B: KeyValueStore + Clone>(store: &B) {
     assert_eq!(
         bot_a.scan_all("user:", 10).await.expect("scan a"),
         vec![("user:42".to_owned(), b"alice".to_vec())]
+    );
+    assert_eq!(bot_a.compare_and_delete("user:42", ver_a).await, Ok(true));
+    assert_eq!(bot_a.get("user:42").await.expect("a deleted"), None);
+    assert_eq!(
+        bot_b.get("user:42").await.expect("b intact"),
+        Some(b"bob".to_vec())
     );
 }

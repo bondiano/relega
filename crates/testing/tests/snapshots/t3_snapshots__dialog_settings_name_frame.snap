@@ -1,0 +1,9 @@
+---
+source: crates/testing/tests/t3_snapshots.rs
+expression: window_frame(&render_settings_name(&st))
+---
+parse_mode: HTML
+---
+Enter your name (current: )
+---
+[ ‹ Back ](back)

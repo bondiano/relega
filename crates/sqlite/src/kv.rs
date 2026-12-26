@@ -187,6 +187,35 @@ impl<C: Clock> SqliteStore<C> {
         Ok(was_live)
     }
 
+    fn compare_and_delete_sync(&self, key: &str, expected: Version) -> Result<bool, StorageError> {
+        validate_key(key)?;
+        let now = self.now_i64();
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        let sel = format!(
+            "SELECT ver, expires_at_ms FROM \"{}\" WHERE k = ?1",
+            self.table
+        );
+        let row: Option<(i64, Option<i64>)> = tx
+            .query_row(&sel, params![key], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(map_sqlite_err)?;
+        let matched = match row {
+            Some((ver, exp)) if exp.is_none_or(|e| now < e) => {
+                Version(u64::try_from(ver).unwrap_or(0)) == expected
+            }
+            _ => false,
+        };
+        if matched {
+            let del = format!("DELETE FROM \"{}\" WHERE k = ?1", self.table);
+            tx.execute(&del, params![key]).map_err(map_sqlite_err)?;
+        }
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(matched)
+    }
+
     fn cas_sync(
         &self,
         key: &str,
@@ -350,6 +379,14 @@ impl<C: Clock> KeyValueStore for SqliteStore<C> {
 
     fn delete(&self, key: &str) -> impl Future<Output = Result<bool, StorageError>> + Send {
         ready(self.delete_sync(key))
+    }
+
+    fn compare_and_delete(
+        &self,
+        key: &str,
+        expected: Version,
+    ) -> impl Future<Output = Result<bool, StorageError>> + Send {
+        ready(self.compare_and_delete_sync(key, expected))
     }
 
     fn compare_and_set(

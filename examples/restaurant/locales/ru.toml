@@ -1,0 +1,94 @@
+[cmd]
+start = "Открыть ресторан Bella Vista"
+menu = "Открыть меню"
+book = "Забронировать столик"
+bookings = "Мои бронирования"
+register = "Регистрация гостя"
+lang = "Сменить язык (EN/RU)"
+cancel = "Отменить текущий диалог"
+
+[common]
+restaurant_name = "Bella Vista Restaurant"
+back = "‹ Назад"
+back_categories = "← Назад к категориям"
+cancel = "Отмена"
+cancelled = "Действие отменено."
+expired = "Время ожидания истекло. Начните заново, когда будете готовы."
+register_first = "Сначала зарегистрируйтесь через /register, чтобы видеть бронирования."
+no_bookings = "У вас пока нет бронирований."
+
+[labels]
+prev = "‹"
+next = "›"
+done = "✓ Готово"
+stale = "Кнопка устарела."
+
+[reg]
+ask_name = "Добро пожаловать! Как вас зовут?"
+invalid_name = "Введите имя длиной не менее 2 символов."
+ask_phone = "Введите номер телефона (например +79991234567):"
+invalid_phone = "Неверный номер телефона. Нужно не менее 7 цифр."
+ask_email = "Введите ваш email:"
+invalid_email = "Некорректный email. Попробуйте ещё раз."
+confirm_title = "Подтвердите регистрацию:"
+confirm_btn = "✅ Подтвердить регистрацию"
+complete = "Регистрация завершена! Добро пожаловать, {name}."
+
+[menu]
+title = "🍽️ Меню ресторана Bella Vista"
+categories_header = "🍽️ Категории блюд"
+category_title = "🍽️ Меню: {category}"
+reservations_section = "📋 Бронирование"
+make_reservation = "🍽️ Забронировать столик"
+my_bookings = "📋 Мои бронирования"
+dish_not_found = "Это блюдо больше недоступно в меню. Вернитесь к списку категории."
+
+[menu.category_items]
+one = "{count} блюдо"
+few = "{count} блюда"
+many = "{count} блюд"
+other = "{count} блюд"
+
+[booking]
+ask_date = "📅 Введите дату бронирования (ГГГГ-ММ-ДД):"
+invalid_date = "Используйте формат ГГГГ-ММ-ДД (например 2026-12-25)."
+ask_time = "🕐 Выберите время на {date}:"
+ask_guests = "👥 Сколько гостей? (1–12)"
+guests_continue = "Далее →"
+ask_prefs = "📍 Выберите зону и дополнительные пожелания:"
+photo_caption = "🏛️ Главный зал ресторана Bella Vista"
+confirm_header = "🎉 Подтвердите бронь:"
+field_date = "📅 Дата: {date}"
+field_time = "🕐 Время: {time}"
+field_guests = "👥 Гостей: {guests}"
+field_zone = "📍 Зона: {zone}"
+field_extras = "✨ Пожелания: {extras}"
+field_delivery = "🏠 Доставка торта: {address}"
+field_restaurant = "🍽️ Ресторан: Bella Vista Restaurant"
+confirm_footer = "Мы подберём для вас свободный столик!"
+btn_confirm = "✅ Подтвердить бронь"
+btn_address = "🏠 Указать адрес доставки"
+btn_photo = "📷 Посмотреть зал"
+confirmed = "Ваш столик забронирован! ({date} в {time})"
+
+[zone]
+terrace = "🌿 Терраса"
+hall = "🏛️ Основной зал"
+vip = "👑 VIP-зал"
+
+[extra]
+birthday_cake = "🎂 Праздничный торт"
+flowers = "💐 Цветы на стол"
+window_seat = "🪟 Столик у окна"
+
+[address]
+ask_city = "🏙️ Введите город доставки:"
+invalid_city = "Введите название города."
+ask_street = "🛣️ {city} — записали. Теперь улица и номер дома:"
+invalid_street = "Введите улицу и номер дома."
+
+[guests_plural]
+one = "{count} гость"
+few = "{count} гостя"
+many = "{count} гостей"
+other = "{count} гостей"

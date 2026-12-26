@@ -46,7 +46,7 @@ Keep the API log and test database for success, rejection, duplicate delivery, e
 
 ## E3. Localization
 
-**Planned · M4 · prereq [P3](plugins.md#p3); [P4](plugins.md#p4) for menus.** The counterpart to [`telega_i18n`](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/telega_i18n/src/telega_i18n.gleam) reads the catalog from dependencies, the chosen language from the session, and the sender's language from the update. The path to translated text must be testable without Telegram.
+**Implemented ([`crates/i18n`](../../crates/i18n/README.md), [`crates/i18n/tests/e3_i18n.rs`](../../crates/i18n/tests/e3_i18n.rs), and [`examples/restaurant/locales/`](../../examples/restaurant/locales/en.toml)) · M4 · prereq [P3](plugins.md#p3); [P4](plugins.md#p4) for menus.** The counterpart to [`telega_i18n`](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/telega_i18n/src/telega_i18n.gleam) has zero Telegram dependencies by default (optional `feature = "telegram"` adds `user_language_code`, `resolve_telegram_locale`, and ISO 639-1-filtered `build_set_my_commands`), loading catalogs atomically from memory, JSON, TOML, or directories (with symlink containment checks) and resolving BCP-47 locales, East Slavic/English plurals, and `TurnScope` identically across Telegram and web channels.
 
 **AC**
 

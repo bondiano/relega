@@ -6,10 +6,10 @@ use std::sync::Mutex;
 use pretty_assertions::assert_eq;
 use relega_flow::{
     CallFrame, ConfirmAdmitOutcome, ConfirmCommand, DurableFlowDecision, DurableFlowDriver,
-    FLOW_ENVELOPE_VERSION, Flow, FlowBuildError, FlowCodecError, FlowEngine, FlowError,
-    FlowErrorAction, FlowInstance, FlowOutcome, FlowStep, FlowStore, JsonCodec, KvFlowStore,
-    StepDecision, TextStep, WaitInput, WaitKind, callback_step, decode_instance, encode_instance,
-    message_step,
+    EnvelopeHeader, FLOW_ENVELOPE_VERSION, Flow, FlowBuildError, FlowCodecError, FlowEngine,
+    FlowError, FlowErrorAction, FlowInstance, FlowOutcome, FlowStep, FlowStore, JsonCodec,
+    KvFlowStore, StepDecision, TextStep, WaitInput, WaitKind, callback_step, decode_instance,
+    encode_instance, message_step,
 };
 use relega_storage::{
     CodecError, ManualClock, MemoryDurableHost, MemoryStore, OperationLedger, SessionCodec,
@@ -126,6 +126,8 @@ fn ac_d2_1_instance_round_trip_version_fencing_and_schema_migration() {
         flow_name: "parent".into(),
         return_step: "after_reg".into(),
         saved_data: json!({"table": 4}),
+        subflow_id: String::new(),
+        saved_history: Vec::new(),
     });
     inst.wait_kind = Some(WaitKind::Text);
     let tok = inst.next_attempt_token();
@@ -271,6 +273,8 @@ async fn ac_d2_2_and_d2_3_lifecycle_validation_dedup_history_conditionals_reset_
                             flow_name: "outer".into(),
                             return_step: "ret".into(),
                             saved_data: json!({}),
+                            subflow_id: String::new(),
+                            saved_history: Vec::new(),
                         });
                         inst.scratch.set("tmp", json!(1));
                         Ok(StepDecision::reset_to(inst, RegStep::GuestName))
@@ -1133,7 +1137,16 @@ async fn ac_d2_6_and_d2_7_s3_domain_commit_before_complete_and_msg5_confirm_vs_t
         .await
         .expect("install 1");
 
-    // Confirm enters inbox first; timeout becomes due right as confirm is about to commit.
+    // Confirm enters inbox first at exact equality `t = 20_000` (NOT expired under strict `>`!).
+    clock.set(20_000);
+    assert_eq!(
+        driver
+            .admit_due_timeouts()
+            .await
+            .expect("exact equality not due"),
+        0,
+        "strict `>` must not schedule or fire timeout at exact equality"
+    );
     assert!(matches!(
         driver
             .admit_confirm(address, "cmd-confirm-1", &confirm_cmd)
@@ -1141,10 +1154,12 @@ async fn ac_d2_6_and_d2_7_s3_domain_commit_before_complete_and_msg5_confirm_vs_t
             .expect("admit confirm"),
         ConfirmAdmitOutcome::Accepted { .. }
     ));
+    // Advance +1 ms past deadline so the losing timeout becomes due while confirm is ahead in inbox.
     clock.set(20_001);
     assert_eq!(driver.admit_due_timeouts().await.expect("admit timeout"), 1);
 
-    // Winning confirm commits in Tx2 -> deletes flow, commits unique operation_key, cancels schedule.
+    // Set clock back to exact equality for the winning confirm commit (confirm arrived before expiry).
+    clock.set(20_000);
     let win = driver
         .process_next(address, "node-1", 1, &codec)
         .await
@@ -1158,6 +1173,7 @@ async fn ac_d2_6_and_d2_7_s3_domain_commit_before_complete_and_msg5_confirm_vs_t
     );
 
     // Handoff to a new owner epoch before the losing timeout delivery executes.
+    clock.set(20_001);
     let _ = driver
         .host()
         .claim_owner(address, "node-2", 2)
@@ -1342,4 +1358,878 @@ async fn telegram_flow_plugin_integrates_with_bot_and_chat_actor() {
         Outcome::Handled
     );
     assert_eq!(*completed.lock().expect("done"), vec!["Anya".to_owned()]);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn ac_d2_4_d2_5_d2_7_followup_guarantees() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use relega_core::messaging::DeliveryPolicy;
+    use relega_flow::{
+        FLOW_INSTALL_CODEC, FLOW_TIMEOUT_CODEC, FLOW_TIMEOUT_HANDLER, TimeoutPayload,
+    };
+    use relega_storage::{AdmitRequest, SCHEDULE_INBOX_CODEC, ScheduledCommandEnvelope};
+
+    #[derive(FlowStep, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum Step2 {
+        #[step("first")]
+        First,
+        #[step("second")]
+        Second,
+    }
+
+    // 1. AC-D2.5: KeepWaiting after `start`/`Next`/`ResetTo`/`Back` must NOT brick flow in `wait_kind: None`,
+    //    AND `on_exit` MUST run even when a terminal hook (`on_complete`/`on_cancel`/`on_timeout`) fails!
+    let clock = ManualClock::new(1_000);
+    let store = KvFlowStore::new(MemoryStore::new(clock.clone()));
+    let engine = FlowEngine::new(store.clone(), clock.clone());
+    let log = Log::default();
+    let fail_once = Arc::new(AtomicBool::new(true));
+    let fail_next = Arc::clone(&fail_once);
+
+    let flow = Flow::<Step2, u32, Log, &'static str, u32>::builder("keep_wait", Step2::First)
+        .step(Step2::First, move |_, inst| {
+            let f = Arc::clone(&fail_next);
+            Box::pin(async move {
+                if f.swap(false, Ordering::SeqCst) {
+                    return Err("transient_on_start");
+                }
+                match inst.input() {
+                    WaitInput::Text(_) => Ok(StepDecision::next(inst, Step2::Second)),
+                    _ => Ok(StepDecision::wait(inst, WaitKind::Text)),
+                }
+            })
+        })
+        .step(Step2::Second, |_, inst| {
+            Box::pin(async move {
+                match inst.input() {
+                    WaitInput::Pending => Err("transient_on_next"),
+                    WaitInput::Text(_) => Ok(StepDecision::complete(inst, 7)),
+                    _ => Ok(StepDecision::wait(inst, WaitKind::Text)),
+                }
+            })
+        })
+        .on_error(|log: &Log, _, err: &&'static str| {
+            let e = *err;
+            Box::pin(async move {
+                log.push(format!("err:{e}"));
+                Ok(FlowErrorAction::KeepWaiting)
+            })
+        })
+        .on_complete(|log: &Log, _, _| {
+            Box::pin(async move {
+                log.push("on_complete_boom");
+                Err("complete_failed")
+            })
+        })
+        .on_exit(|log: &Log, _| {
+            Box::pin(async move {
+                log.push("on_exit_guaranteed");
+                Ok(())
+            })
+        })
+        .build()
+        .expect("flow");
+
+    // Error on `start` with KeepWaiting -> flow is persisted with valid WaitKind and remains resumable!
+    let started = engine
+        .start(&flow, &log, "b", "u1", 0)
+        .await
+        .expect("start");
+    assert!(matches!(
+        started,
+        FlowOutcome::Waiting {
+            step: Step2::First,
+            ..
+        }
+    ));
+    let stored = engine
+        .load(&flow, "b", "u1")
+        .await
+        .expect("load")
+        .expect("active");
+    assert!(
+        stored.wait_kind.is_some(),
+        "KeepWaiting after start must persist non-None wait_kind"
+    );
+
+    // Reply advances via `Next` to `Second`, which fails on entry with KeepWaiting -> STILL resumable!
+    let moved = engine
+        .resume(&flow, &log, "b", "u1", "d1", WaitInput::Text("go".into()))
+        .await
+        .expect("next keep waiting");
+    assert!(matches!(
+        moved,
+        FlowOutcome::Waiting {
+            step: Step2::Second,
+            ..
+        }
+    ));
+    let stored2 = engine
+        .load(&flow, "b", "u1")
+        .await
+        .expect("load")
+        .expect("active");
+    assert!(
+        stored2.wait_kind.is_some(),
+        "KeepWaiting after Next must persist non-None wait_kind"
+    );
+
+    // Next reply completes; `on_complete` fails, yet `on_exit` MUST still run and instance stays deleted!
+    let err = engine
+        .resume(
+            &flow,
+            &log,
+            "b",
+            "u1",
+            "d2",
+            WaitInput::Text("finish".into()),
+        )
+        .await
+        .expect_err("on_complete error must surface");
+    assert!(matches!(err, FlowError::Hook("complete_failed")));
+    assert!(engine.load(&flow, "b", "u1").await.expect("load").is_none());
+    assert_eq!(
+        log.entries(),
+        vec![
+            "err:transient_on_start",
+            "err:transient_on_next",
+            "on_complete_boom",
+            "on_exit_guaranteed"
+        ]
+    );
+
+    // 2. AC-D2.5: CAS-fenced delete detects concurrent overwrite and refuses to delete the newer record!
+    let ver1 = store
+        .put_raw("b", "u_cas", "f", b"v1")
+        .await
+        .expect("put v1");
+    let ver2 = store
+        .put_raw("b", "u_cas", "f", b"v2")
+        .await
+        .expect("put v2");
+    assert_ne!(ver1, ver2);
+    assert!(
+        !store
+            .delete_if_version("b", "u_cas", "f", ver1)
+            .await
+            .expect("stale cas delete"),
+        "stale version must not delete newer flow record"
+    );
+    assert_eq!(
+        store
+            .load_raw("b", "u_cas", "f")
+            .await
+            .expect("load")
+            .expect("still v2")
+            .bytes,
+        b"v2"
+    );
+    assert!(
+        store
+            .delete_if_version("b", "u_cas", "f", ver2)
+            .await
+            .expect("fresh cas delete")
+    );
+    assert!(
+        store
+            .load_raw("b", "u_cas", "f")
+            .await
+            .expect("load")
+            .is_none()
+    );
+
+    // 3. AC-D2.4 & AC-D2.7 in DurableFlowDriver:
+    //    - Strict `>` on `ttl_ms` (without `wait_timeout_at_ms`), refuses confirming expired flow.
+    //    - Crash-recovery of `relega.flow.install.v1` in `process_next`.
+    //    - Real delayed timeout from older attempt delivered ON TOP OF an already-active newer wait!
+    let dclock = ManualClock::new(10_000);
+    let host = MemoryDurableHost::new(dclock.clone());
+    let driver = DurableFlowDriver::new(host, dclock.clone());
+    let codec = JsonCodec::<RegData>::new();
+    let addr = "flow:durable:ttl_and_race";
+
+    // Crash recovery of `relega.flow.install.v1`: admit install directly (simulating crash before Tx2)
+    // and let `process_next` finish installing the flow + arming its TTL schedule!
+    let mut ttl_inst = FlowInstance::new(
+        "ttl-inst-1",
+        "booking",
+        "b",
+        "s",
+        1,
+        RegStep::Confirm.wire_name(),
+        RegData::default(),
+        10_000,
+        Some(5_000), // expires strictly > 15_000 (at 15_001), no wait_timeout_at_ms!
+    );
+    ttl_inst.wait_kind = Some(WaitKind::Text);
+    let ttl_tok = ttl_inst.next_attempt_token();
+    let raw_install = encode_instance(&ttl_inst, &codec).expect("encode");
+    let _ = driver.host().claim_owner(addr, "node-1", 1).expect("claim");
+    let _ = driver
+        .host()
+        .admit(&AdmitRequest {
+            address: addr.into(),
+            receipt_key: "crash-install-1".into(),
+            codec: FLOW_INSTALL_CODEC.into(),
+            payload: raw_install,
+            policy: DeliveryPolicy::EffectivelyOnce,
+            source_id: None,
+            source_stream: None,
+            inbox_capacity: 64,
+        })
+        .expect("admit install");
+    let installed = driver
+        .process_next(addr, "node-1", 1, &codec)
+        .await
+        .expect("recover install");
+    assert_eq!(
+        installed,
+        Some(DurableFlowDecision::Installed {
+            instance_id: "ttl-inst-1".into(),
+            attempt_token: ttl_tok.clone(),
+        })
+    );
+
+    // At exact equality t = 15_000 -> NOT due yet!
+    dclock.set(15_000);
+    assert_eq!(driver.admit_due_timeouts().await.expect("exact eq"), 0);
+
+    // At t = 15_001 (+1 ms past ttl_ms) -> confirm MUST be rejected as TimedOut (never confirms expired flow)!
+    dclock.set(15_001);
+    let late_confirm = ConfirmCommand {
+        instance_id: "ttl-inst-1".into(),
+        attempt_token: ttl_tok.clone(),
+        operation_key: "op:expired".into(),
+        domain_payload: b"{}".to_vec(),
+        notification_target: "telegram:sendMessage".into(),
+        notification_payload: b"ok".to_vec(),
+        notification_idempotent: false,
+    };
+    let _ = driver
+        .admit_confirm(addr, "cmd-late-confirm", &late_confirm)
+        .await
+        .expect("admit late");
+    let rejected = driver
+        .process_next(addr, "node-1", 1, &codec)
+        .await
+        .expect("process late confirm");
+    assert_eq!(
+        rejected,
+        Some(DurableFlowDecision::TimedOut {
+            instance_id: "ttl-inst-1".into(),
+            attempt_token: ttl_tok,
+        })
+    );
+
+    // Real delayed-timeout-vs-active-newer-wait test (`AC-D2.7`):
+    // Install `new_inst` (`new_tok`, deadline 50_000), then deliver a delayed `MSG5` timeout
+    // carrying `old_inst` + `old_tok` ON TOP OF the already-active `new_inst` ->
+    // MUST return `StaleAttempt` and leave `new_inst` active and intact!
+    dclock.set(20_001);
+    let old_tok = String::from("old-inst:a1");
+    let mut new_inst = FlowInstance::new(
+        "new-inst",
+        "booking",
+        "b",
+        "s2",
+        1,
+        RegStep::Confirm.wire_name(),
+        RegData::default(),
+        20_001,
+        None,
+    );
+    new_inst.wait_kind = Some(WaitKind::Text);
+    let new_tok = new_inst.next_attempt_token();
+    new_inst.wait_timeout_at_ms = Some(50_000);
+
+    let addr3 = "flow:durable:active_new_vs_delayed_old";
+    let _ = driver
+        .install_waiting_flow(addr3, "node-2", 2, "inst-new", &new_inst, &codec)
+        .await
+        .expect("install new");
+
+    let delayed_env = ScheduledCommandEnvelope {
+        schedule_id: format!("flow_timeout:old-inst:{old_tok}"),
+        generation: 1,
+        occurrence_seq: 1,
+        occurrence_id: format!("flow_timeout:old-inst:{old_tok}:20001"),
+        handler_name: FLOW_TIMEOUT_HANDLER.into(),
+        inner_codec: FLOW_TIMEOUT_CODEC.into(),
+        scheduled_for_ms: 20_001,
+        payload: serde_json::to_vec(&TimeoutPayload {
+            flow_name: "booking".into(),
+            instance_id: "old-inst".into(),
+            attempt_token: old_tok.clone(),
+        })
+        .expect("payload"),
+    };
+    let _ = driver
+        .host()
+        .admit(&AdmitRequest {
+            address: addr3.into(),
+            receipt_key: delayed_env.occurrence_id.clone(),
+            codec: SCHEDULE_INBOX_CODEC.into(),
+            payload: delayed_env.encode_bytes().expect("env bytes"),
+            policy: DeliveryPolicy::EffectivelyOnce,
+            source_id: None,
+            source_stream: None,
+            inbox_capacity: 64,
+        })
+        .expect("admit delayed old timer");
+
+    let outcome = driver
+        .process_next(addr3, "node-2", 2, &codec)
+        .await
+        .expect("process delayed old timer");
+    assert_eq!(
+        outcome,
+        Some(DurableFlowDecision::StaleAttempt {
+            expected_instance_id: "old-inst".into(),
+            expected_attempt_token: old_tok,
+            actual_instance_id: Some("new-inst".into()),
+            actual_attempt_token: Some(new_tok.clone()),
+        })
+    );
+    let still_active = driver
+        .active_flow(addr3, &codec)
+        .await
+        .expect("load active")
+        .expect("new_inst MUST remain active!");
+    assert_eq!(still_active.instance_id, "new-inst");
+    assert_eq!(still_active.attempt_token, new_tok);
+}
+
+#[test]
+fn envelope_header_fail_closed_and_wait_kind_message_and_any_of() {
+    // Future envelope version with completely different fields MUST return
+    // `UnsupportedEnvelopeVersion` rather than `CorruptJson`!
+    let future_bytes = serde_json::to_vec(&json!({
+        "envelope_version": FLOW_ENVELOPE_VERSION + 5,
+        "renamed_future_field": "vNext"
+    }))
+    .expect("json");
+    assert_eq!(
+        EnvelopeHeader::decode(&future_bytes).expect_err("must fail closed"),
+        FlowCodecError::UnsupportedEnvelopeVersion {
+            found: FLOW_ENVELOPE_VERSION + 5,
+            max_supported: FLOW_ENVELOPE_VERSION,
+        }
+    );
+
+    // `WaitKind::Message` accepts text/media/location/OtherMessage, NEVER Command/Callback/Pending.
+    let msg_kind = WaitKind::Message;
+    assert!(msg_kind.accepts(&WaitInput::Text("hi".into())));
+    assert!(msg_kind.accepts(&WaitInput::Photo {
+        file_id: "p1".into(),
+        file_ids: vec!["p1".into()],
+    }));
+    assert!(msg_kind.accepts(&WaitInput::Audio {
+        file_id: "a1".into()
+    }));
+    assert!(msg_kind.accepts(&WaitInput::Video {
+        file_id: "v1".into()
+    }));
+    assert!(msg_kind.accepts(&WaitInput::Voice {
+        file_id: "vo1".into()
+    }));
+    assert!(msg_kind.accepts(&WaitInput::Location {
+        latitude: 1.0,
+        longitude: 2.0,
+    }));
+    assert!(msg_kind.accepts(&WaitInput::OtherMessage {
+        kind: "document".into(),
+        file_id: Some("doc1".into()),
+    }));
+    assert!(!msg_kind.accepts(&WaitInput::Pending));
+    assert!(!msg_kind.accepts(&WaitInput::Command {
+        name: "start".into(),
+        args: String::new(),
+    }));
+    assert!(!msg_kind.accepts(&WaitInput::Callback {
+        id: "cb".into(),
+        data: "x".into(),
+    }));
+
+    // `WaitKind::AnyOf` matches inner kinds AND survives JSON envelope round-trip!
+    let any_of = WaitKind::AnyOf(vec![WaitKind::Text, WaitKind::callback_prefix("dlg:")]);
+    assert!(any_of.accepts(&WaitInput::Text("ok".into())));
+    assert!(any_of.accepts(&WaitInput::Callback {
+        id: "1".into(),
+        data: "dlg:next".into(),
+    }));
+    assert!(!any_of.accepts(&WaitInput::Callback {
+        id: "2".into(),
+        data: "other:next".into(),
+    }));
+    assert!(!any_of.accepts(&WaitInput::Pending));
+
+    let mut inst = FlowInstance::new("i-anyof", "f", "b", "s", 1, "ask", (), 100, None);
+    inst.wait_kind = Some(any_of);
+    let codec = JsonCodec::<()>::new();
+    let encoded = encode_instance(&inst, &codec).expect("encode AnyOf");
+    let decoded = decode_instance(&encoded, &codec).expect("decode AnyOf");
+    assert_eq!(decoded, inst);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers handle_timeout boundary cases and DurableFlowDriver NotYetExpired schedule re-arm"
+)]
+async fn handle_timeout_enforces_strict_expiry_and_durable_not_yet_expired_rearms() {
+    #[derive(FlowStep, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum WaitStep {
+        #[step("ask")]
+        Ask,
+    }
+
+    // 1. `FlowEngine::handle_timeout` MUST refuse expiring at exact equality (`now == deadline`)
+    //    and on an unbounded flow!
+    let clock = ManualClock::new(1_000);
+    let engine = FlowEngine::new(
+        KvFlowStore::new(MemoryStore::new(clock.clone())),
+        clock.clone(),
+    );
+    let timed_flow = Flow::<WaitStep, (), (), &'static str, ()>::builder("timed", WaitStep::Ask)
+        .step(WaitStep::Ask, |(), inst| {
+            Box::pin(
+                async move { Ok(StepDecision::wait_with_timeout(inst, WaitKind::Text, 5_000)) },
+            )
+        })
+        .build()
+        .expect("timed");
+    let FlowOutcome::Waiting {
+        instance_id,
+        attempt_token,
+        ..
+    } = engine
+        .start(&timed_flow, &(), "b", "s", ())
+        .await
+        .expect("start")
+    else {
+        panic!("expected waiting");
+    };
+
+    // Exact deadline equality (`1_000 + 5_000 = 6_000`) -> NOT expired -> StaleTimeout!
+    clock.set(6_000);
+    assert_eq!(
+        engine
+            .handle_timeout(&timed_flow, &(), "b", "s", &instance_id, &attempt_token)
+            .await
+            .expect("eq timeout"),
+        FlowOutcome::StaleTimeout
+    );
+    assert!(
+        engine
+            .load(&timed_flow, "b", "s")
+            .await
+            .expect("load")
+            .is_some()
+    );
+
+    // +1 ms past deadline (`6_001`) -> expires cleanly!
+    clock.set(6_001);
+    assert_eq!(
+        engine
+            .handle_timeout(&timed_flow, &(), "b", "s", &instance_id, &attempt_token)
+            .await
+            .expect("expired timeout"),
+        FlowOutcome::TimedOut { instance_id }
+    );
+    assert!(
+        engine
+            .load(&timed_flow, "b", "s")
+            .await
+            .expect("load")
+            .is_none()
+    );
+
+    // Unbounded flow (`ttl_ms: None`, `wait_timeout_at_ms: None`) NEVER expires on `handle_timeout`.
+    let unbounded_flow =
+        Flow::<WaitStep, (), (), &'static str, ()>::builder("unbounded", WaitStep::Ask)
+            .step(WaitStep::Ask, |(), inst| {
+                Box::pin(async move { Ok(StepDecision::wait(inst, WaitKind::Text)) })
+            })
+            .build()
+            .expect("unbounded");
+    let FlowOutcome::Waiting {
+        instance_id: u_id,
+        attempt_token: u_tok,
+        ..
+    } = engine
+        .start(&unbounded_flow, &(), "b", "u", ())
+        .await
+        .expect("start unbounded")
+    else {
+        panic!("expected waiting");
+    };
+    clock.set(999_999);
+    assert_eq!(
+        engine
+            .handle_timeout(&unbounded_flow, &(), "b", "u", &u_id, &u_tok)
+            .await
+            .expect("unbounded timeout"),
+        FlowOutcome::StaleTimeout
+    );
+    assert!(
+        engine
+            .load(&unbounded_flow, "b", "u")
+            .await
+            .expect("load")
+            .is_some()
+    );
+
+    // 2. `DurableFlowDriver::decide_timeout` on `NotYetExpired` MUST re-arm the one-shot schedule!
+    let dclock = ManualClock::new(10_000);
+    let driver = DurableFlowDriver::new(MemoryDurableHost::new(dclock.clone()), dclock.clone());
+    let codec = JsonCodec::<RegData>::new();
+    let addr = "flow:durable:rearm_early_timeout";
+
+    let mut inst = FlowInstance::new(
+        "rearm-1",
+        "booking",
+        "b",
+        "s",
+        1,
+        RegStep::Confirm.wire_name(),
+        RegData::default(),
+        10_000,
+        None,
+    );
+    inst.wait_kind = Some(WaitKind::Text);
+    let tok = inst.next_attempt_token();
+    inst.wait_timeout_at_ms = Some(20_000); // expires strictly > 20_000 (due at 20_001)
+
+    let _ = driver
+        .install_waiting_flow(addr, "n1", 1, "inst-rearm", &inst, &codec)
+        .await
+        .expect("install");
+
+    // Simulate clock skew: schedule admitted at 20_001, then clock steps back to 20_000 before turn runs!
+    dclock.set(20_001);
+    assert_eq!(driver.admit_due_timeouts().await.expect("admit 1"), 1);
+    dclock.set(20_000);
+    let early = driver
+        .process_next(addr, "n1", 1, &codec)
+        .await
+        .expect("early timeout");
+    assert_eq!(
+        early,
+        Some(DurableFlowDecision::NotYetExpired {
+            instance_id: "rearm-1".into(),
+            attempt_token: tok.clone(),
+        })
+    );
+    assert!(
+        driver
+            .active_flow(addr, &codec)
+            .await
+            .expect("active")
+            .is_some()
+    );
+
+    // Re-armed one-shot schedule MUST fire once the clock actually passes 20_000!
+    dclock.set(20_001);
+    assert_eq!(
+        driver.admit_due_timeouts().await.expect("re-armed due"),
+        1,
+        "NotYetExpired must re-arm one-shot MSG5 schedule"
+    );
+    let expired = driver
+        .process_next(addr, "n1", 1, &codec)
+        .await
+        .expect("re-armed fire");
+    assert_eq!(
+        expired,
+        Some(DurableFlowDecision::TimedOut {
+            instance_id: "rearm-1".into(),
+            attempt_token: tok,
+        })
+    );
+    assert!(
+        driver
+            .active_flow(addr, &codec)
+            .await
+            .expect("deleted")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn build_validation_cross_map_duplicates_invalid_wires_dynamic_targets_and_back_exit_hook() {
+    use relega_flow::DynStep;
+
+    // Cross-map duplicate wire (registered in both `.step` and `.conditional`) -> DuplicateStep!
+    let cross_dup = Flow::<DynStep, (), (), ()>::builder("dup", DynStep::new("a"))
+        .step(DynStep::new("a"), |(), inst| {
+            Box::pin(async move { Ok(StepDecision::complete(inst, ())) })
+        })
+        .conditional(
+            DynStep::new("a"),
+            |_| true,
+            DynStep::new("a"),
+            DynStep::new("a"),
+        )
+        .build();
+    assert_eq!(
+        cross_dup.expect_err("cross-map duplicate"),
+        FlowBuildError::DuplicateStep("a".into())
+    );
+
+    // Invalid empty wire name on conditional / parallel / initial_step -> InvalidWireName!
+    let bad_cond = Flow::<DynStep, (), (), ()>::builder("bad", DynStep::new("start"))
+        .step(DynStep::new("start"), |(), inst| {
+            Box::pin(async move { Ok(StepDecision::complete(inst, ())) })
+        })
+        .conditional(
+            DynStep::new("   "),
+            |_| true,
+            DynStep::new("start"),
+            DynStep::new("start"),
+        )
+        .build();
+    assert_eq!(
+        bad_cond.expect_err("blank conditional wire"),
+        FlowBuildError::InvalidWireName
+    );
+
+    // Dynamic `Next` to unknown step fails BEFORE mutating persisted storage, AND `Back` at
+    // beginning does NOT fire `on_step_exit`!
+    let clock = ManualClock::new(1_000);
+    let engine = FlowEngine::new(KvFlowStore::new(MemoryStore::new(clock.clone())), clock);
+    let log = Log::default();
+    let flow = Flow::<DynStep, (), Log, &'static str, ()>::builder("dyn_guard", DynStep::new("s1"))
+        .step(DynStep::new("s1"), |_log, inst| {
+            Box::pin(async move {
+                match inst.input().as_text() {
+                    Some("bad_next") => Ok(StepDecision::next(inst, DynStep::new("ghost_step"))),
+                    Some("back") => Ok(StepDecision::back(inst)),
+                    Some("go") => Ok(StepDecision::next(inst, DynStep::new("s2"))),
+                    _ => Ok(StepDecision::wait(inst, WaitKind::Text)),
+                }
+            })
+        })
+        .on_step_exit(DynStep::new("s1"), |log: &Log, inst| {
+            Box::pin(async move {
+                log.push("s1:exit");
+                Ok(inst)
+            })
+        })
+        .step(DynStep::new("s2"), |_log, inst| {
+            Box::pin(async move { Ok(StepDecision::wait(inst, WaitKind::Text)) })
+        })
+        .build()
+        .expect("flow");
+
+    let _ = engine
+        .start(&flow, &log, "b", "u1", ())
+        .await
+        .expect("start");
+
+    // `Back` at beginning must NOT fire `s1:exit`!
+    let at_begin = engine
+        .resume(&flow, &log, "b", "u1", "d1", WaitInput::Text("back".into()))
+        .await
+        .expect("back at beginning");
+    assert!(matches!(at_begin, FlowOutcome::AtBeginning { .. }));
+    assert!(
+        log.entries().is_empty(),
+        "on_step_exit must not fire on AtBeginning"
+    );
+
+    // Dynamic `Next("ghost_step")` returns `UnknownStep` WITHOUT overwriting stored step `s1`!
+    let err = engine
+        .resume(
+            &flow,
+            &log,
+            "b",
+            "u1",
+            "d2",
+            WaitInput::Text("bad_next".into()),
+        )
+        .await
+        .expect_err("unknown dynamic target");
+    assert!(matches!(err, FlowError::UnknownStep(ref s) if s == "ghost_step"));
+    let still_s1 = engine
+        .load(&flow, "b", "u1")
+        .await
+        .expect("load")
+        .expect("record preserved");
+    assert_eq!(still_s1.step, "s1");
+    assert_eq!(still_s1.wait_kind, Some(WaitKind::Text));
+}
+
+#[cfg(feature = "telegram")]
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "integration test covering Telegram WaitInput extraction, bot filtering, and FlowPlugin short-wait rollback"
+)]
+async fn telegram_other_message_bot_username_filter_and_flow_plugin_short_wait_guard() {
+    use std::future::{Future, ready};
+    use std::sync::Arc;
+
+    use relega_core::bot::{Bot, Change, ChatActor, Context, Plugin, Program};
+    use relega_core::wait::{WaitHandle, wait_text};
+    use relega_flow::FlowPlugin;
+    use relega_types::model::Update;
+
+    #[derive(FlowStep, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum BadStep {
+        #[step("ask_illegal")]
+        AskIllegal,
+    }
+
+    #[derive(Clone, Default)]
+    struct WaitSink(Arc<Mutex<Option<WaitHandle<(), Self, Update>>>>);
+
+    struct CaptureWait;
+    impl Plugin<(), FlowError<&'static str>, WaitSink, Update> for CaptureWait {
+        fn handle(
+            &self,
+            ctx: Context<'_, (), WaitSink, Update>,
+        ) -> impl Future<Output = Result<Change<()>, FlowError<&'static str>>> {
+            *ctx.deps.0.lock().expect("sink") = Some(ctx.wait());
+            ready(Ok(Change::Pass))
+        }
+    }
+
+    // 1. `WaitInput::from_update` emits `OtherMessage` for document, animation, sticker, contact.
+    let doc_upd: Update = serde_json::from_value(json!({
+        "update_id": 1,
+        "message": {
+            "message_id": 1, "date": 1,
+            "chat": { "id": 1, "type": "private" },
+            "document": { "file_id": "doc_42", "file_unique_id": "u42" }
+        }
+    }))
+    .expect("doc");
+    assert_eq!(
+        WaitInput::from_update(&doc_upd),
+        Some(WaitInput::OtherMessage {
+            kind: "document".into(),
+            file_id: Some("doc_42".into()),
+        })
+    );
+
+    let anim_upd: Update = serde_json::from_value(json!({
+        "update_id": 2,
+        "message": {
+            "message_id": 2, "date": 1,
+            "chat": { "id": 1, "type": "private" },
+            "animation": { "file_id": "gif_1", "file_unique_id": "ug1", "width": 10, "height": 10, "duration": 1 },
+            "document": { "file_id": "gif_1", "file_unique_id": "ug1" }
+        }
+    }))
+    .expect("anim");
+    assert_eq!(
+        WaitInput::from_update(&anim_upd),
+        Some(WaitInput::OtherMessage {
+            kind: "animation".into(),
+            file_id: Some("gif_1".into()),
+        })
+    );
+
+    let contact_upd: Update = serde_json::from_value(json!({
+        "update_id": 3,
+        "message": {
+            "message_id": 3, "date": 1,
+            "chat": { "id": 1, "type": "private" },
+            "contact": { "phone_number": "+1555", "first_name": "Ada" }
+        }
+    }))
+    .expect("contact");
+    assert_eq!(
+        WaitInput::from_update(&contact_upd),
+        Some(WaitInput::OtherMessage {
+            kind: "contact".into(),
+            file_id: None,
+        })
+    );
+
+    // 2. `/cmd@other_bot` is ignored by `from_update` and matched only by `from_update_for_bot`.
+    let foreign_cmd: Update = serde_json::from_value(json!({
+        "update_id": 4,
+        "message": {
+            "message_id": 4, "date": 1,
+            "chat": { "id": 1, "type": "group" },
+            "text": "/go@other_bot arg",
+            "entities": [{ "offset": 0, "length": 13, "type": "bot_command" }]
+        }
+    }))
+    .expect("foreign cmd");
+    assert_eq!(WaitInput::from_update(&foreign_cmd), None);
+    assert_eq!(
+        WaitInput::from_update_for_bot(&foreign_cmd, Some("my_bot")),
+        None
+    );
+    assert_eq!(
+        WaitInput::from_update_for_bot(&foreign_cmd, Some("other_bot")),
+        Some(WaitInput::Command {
+            name: "go".into(),
+            args: "arg".into(),
+        })
+    );
+
+    // 3. `FlowPlugin` diagnoses short waits with exact flow/step name and leaves ZERO persisted state!
+    let clock = ManualClock::new(1_000);
+    let engine = Arc::new(FlowEngine::new(
+        KvFlowStore::new(MemoryStore::new(clock.clone())),
+        clock,
+    ));
+    let bad_flow = Arc::new(
+        Flow::<BadStep, (), WaitSink, &'static str, ()>::builder("plugin_bad", BadStep::AskIllegal)
+            .step(BadStep::AskIllegal, |sink: &WaitSink, inst| {
+                Box::pin(async move {
+                    let handle = sink.0.lock().expect("sink").clone().expect("wait handle");
+                    let plan =
+                        wait_text().then(|_t: String, _c: Context<'_, (), WaitSink>| async {
+                            Ok::<Change<()>, FlowError<&'static str>>(Change::Handled)
+                        });
+                    assert!(handle.try_arm(plan).is_err());
+                    Ok(StepDecision::wait(inst, WaitKind::Text))
+                })
+            })
+            .build()
+            .expect("bad_flow"),
+    );
+
+    let program = Bot::<(), FlowError<&'static str>, WaitSink>::new(WaitSink::default())
+        .plugin(CaptureWait)
+        .plugin(FlowPlugin::on_command(
+            "bot-p",
+            "/bad",
+            Arc::clone(&bad_flow),
+            Arc::clone(&engine),
+            |_| (),
+        ));
+    let mut actor = ChatActor::new(());
+    let start_upd: Update = serde_json::from_value(json!({
+        "update_id": 10,
+        "message": {
+            "message_id": 10, "date": 1,
+            "chat": { "id": 77, "type": "private" },
+            "from": { "id": 77, "is_bot": false, "first_name": "Ada" },
+            "text": "/bad",
+            "entities": [{ "offset": 0, "length": 4, "type": "bot_command" }]
+        }
+    }))
+    .expect("start_upd");
+    let res = actor.receive(&program, &start_upd).await;
+    assert!(matches!(
+        res,
+        Err(FlowError::ShortWaitInPersistentStep { ref flow_name, ref step })
+            if flow_name == "plugin_bad" && step == "ask_illegal"
+    ));
+    assert!(
+        engine
+            .load(&bad_flow, "bot-p", "cs:77:77")
+            .await
+            .expect("load")
+            .is_none(),
+        "short-wait violation must roll back with zero persisted state"
+    );
 }

@@ -25,6 +25,7 @@ use relega_client::requests::{
 use relega_client::update_info::UpdateKind;
 use relega_client::{ClientError, Execute, InputFile, Request};
 use relega_core::bot::Program;
+use relega_core::scope::TurnScope;
 use serde::Serialize;
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -826,6 +827,88 @@ impl<A> WebhookResponder<A> {
         self.try_webhook_or_client(update_id, request).await
     }
 
+    /// Eligible webhook-reply helper for `answerCallbackQuery` honoring
+    /// [`TurnScope::bypass_webhook_reply`] and recording `request.callback_query_id`
+    /// as answered in `scope` upon successful capture or confirmed `true` response
+    /// so later middleware or dialog auto-answer skips a duplicate call (`AC-P6.3`).
+    pub async fn answer_callback_query_in(
+        &self,
+        scope: &TurnScope,
+        update_id: i64,
+        request: AnswerCallbackQuery,
+    ) -> Result<WebhookSendOutcome<bool>, A::Error>
+    where
+        A: Execute<AnswerCallbackQuery>,
+    {
+        let callback_query_id = request.callback_query_id.clone();
+        let outcome = self
+            .try_webhook_or_client_in(Some(scope), update_id, request)
+            .await?;
+        if matches!(
+            outcome,
+            WebhookSendOutcome::UnconfirmedInResponse | WebhookSendOutcome::Confirmed(true)
+        ) {
+            scope.mark_callback_answered(&callback_query_id);
+        }
+        Ok(outcome)
+    }
+
+    /// Eligible webhook-reply helper for `deleteMessage` honoring [`TurnScope::bypass_webhook_reply`].
+    pub async fn delete_message_in(
+        &self,
+        scope: &TurnScope,
+        update_id: i64,
+        request: DeleteMessage,
+    ) -> Result<WebhookSendOutcome<bool>, A::Error>
+    where
+        A: Execute<DeleteMessage>,
+    {
+        self.try_webhook_or_client_in(Some(scope), update_id, request)
+            .await
+    }
+
+    /// Eligible webhook-reply helper for `setMessageReaction` honoring [`TurnScope::bypass_webhook_reply`].
+    pub async fn set_message_reaction_in(
+        &self,
+        scope: &TurnScope,
+        update_id: i64,
+        request: SetMessageReaction,
+    ) -> Result<WebhookSendOutcome<bool>, A::Error>
+    where
+        A: Execute<SetMessageReaction>,
+    {
+        self.try_webhook_or_client_in(Some(scope), update_id, request)
+            .await
+    }
+
+    /// Eligible webhook-reply helper for `sendChatAction` honoring [`TurnScope::bypass_webhook_reply`].
+    pub async fn send_chat_action_in(
+        &self,
+        scope: &TurnScope,
+        update_id: i64,
+        request: SendChatAction,
+    ) -> Result<WebhookSendOutcome<bool>, A::Error>
+    where
+        A: Execute<SendChatAction>,
+    {
+        self.try_webhook_or_client_in(Some(scope), update_id, request)
+            .await
+    }
+
+    /// Explicit fire-and-forget text send honoring [`TurnScope::bypass_webhook_reply`] (`AC-D4.3`).
+    pub async fn send_text_fire_and_forget_in(
+        &self,
+        scope: &TurnScope,
+        update_id: i64,
+        request: SendMessage,
+    ) -> Result<WebhookSendOutcome<Message>, A::Error>
+    where
+        A: Execute<SendMessage>,
+    {
+        self.try_webhook_or_client_in(Some(scope), update_id, request)
+            .await
+    }
+
     async fn try_webhook_or_client<R>(
         &self,
         update_id: i64,
@@ -835,7 +918,23 @@ impl<A> WebhookResponder<A> {
         R: Request + Serialize,
         A: Execute<R>,
     {
-        if R::FILE_FIELDS.is_empty()
+        self.try_webhook_or_client_in(None, update_id, request)
+            .await
+    }
+
+    async fn try_webhook_or_client_in<R>(
+        &self,
+        scope: Option<&TurnScope>,
+        update_id: i64,
+        request: R,
+    ) -> Result<WebhookSendOutcome<R::Output>, A::Error>
+    where
+        R: Request + Serialize,
+        A: Execute<R>,
+    {
+        let bypassed = scope.is_some_and(TurnScope::is_webhook_reply_bypassed);
+        if !bypassed
+            && R::FILE_FIELDS.is_empty()
             && request.validate().is_ok()
             && let Some(json_body) = serialize_webhook_reply(&request)
             && self.hub.try_capture(update_id, json_body)
@@ -846,6 +945,19 @@ impl<A> WebhookResponder<A> {
             .execute(request)
             .await
             .map(WebhookSendOutcome::Confirmed)
+    }
+}
+
+impl<R, A> Execute<R> for WebhookResponder<A>
+where
+    R: Request,
+    A: Execute<R>,
+{
+    type Error = A::Error;
+
+    async fn execute(&self, request: R) -> Result<R::Output, Self::Error> {
+        // Operations needing typed results (such as `message_id`) always bypass webhook reply (`AC-D4.3`).
+        self.api.execute(request).await
     }
 }
 
@@ -1428,7 +1540,7 @@ fn join_public_url(base: &str, path: &str) -> Result<String, ConfigError> {
 
 #[cfg(test)]
 mod tests {
-    use std::future::pending;
+    use std::future::{pending, ready};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use relega_core::bot::Bot;
@@ -1588,5 +1700,300 @@ mod tests {
         assert_eq!(body["status"], "unavailable");
         drop(hang_handle);
         let _ = actors_hang.shutdown(Duration::from_secs(1)).await;
+    }
+
+    #[derive(Clone, Default)]
+    struct MockApi {
+        calls: Arc<Mutex<Vec<&'static str>>>,
+        bool_result: bool,
+        fail: bool,
+    }
+
+    impl MockApi {
+        fn ok() -> Self {
+            Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                bool_result: true,
+                fail: false,
+            }
+        }
+
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Execute<AnswerCallbackQuery> for MockApi {
+        type Error = &'static str;
+
+        fn execute(
+            &self,
+            _request: AnswerCallbackQuery,
+        ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(AnswerCallbackQuery::METHOD);
+            ready(if self.fail {
+                Err("api_fail")
+            } else {
+                Ok(self.bool_result)
+            })
+        }
+    }
+
+    impl Execute<DeleteMessage> for MockApi {
+        type Error = &'static str;
+
+        fn execute(
+            &self,
+            _request: DeleteMessage,
+        ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(DeleteMessage::METHOD);
+            ready(Ok(self.bool_result))
+        }
+    }
+
+    impl Execute<SetMessageReaction> for MockApi {
+        type Error = &'static str;
+
+        fn execute(
+            &self,
+            _request: SetMessageReaction,
+        ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(SetMessageReaction::METHOD);
+            ready(Ok(self.bool_result))
+        }
+    }
+
+    impl Execute<SendChatAction> for MockApi {
+        type Error = &'static str;
+
+        fn execute(
+            &self,
+            _request: SendChatAction,
+        ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(SendChatAction::METHOD);
+            ready(Ok(self.bool_result))
+        }
+    }
+
+    impl Execute<SendMessage> for MockApi {
+        type Error = &'static str;
+
+        fn execute(
+            &self,
+            _request: SendMessage,
+        ) -> impl Future<Output = Result<Message, Self::Error>> + Send {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(SendMessage::METHOD);
+            let msg = serde_json::from_value(json!({
+                "message_id": 77,
+                "date": 0,
+                "chat": { "id": 1, "type": "private" }
+            }))
+            .expect("valid message json");
+            ready(Ok(msg))
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_responder_scoped_methods_capture_when_not_bypassed() {
+        let hub = WebhookReplyHub::new();
+        let api = MockApi::ok();
+        let responder = WebhookResponder::new(api.clone(), hub.clone());
+        let scope = TurnScope::new();
+
+        let (_s1, rx1) = hub.try_register(101).expect("slot 101");
+        let res = responder
+            .answer_callback_query_in(&scope, 101, AnswerCallbackQuery::new("cb-101"))
+            .await
+            .expect("answer ok");
+        assert_eq!(res, WebhookSendOutcome::UnconfirmedInResponse);
+        assert!(scope.is_callback_answered("cb-101"));
+        assert!(!scope.try_claim_callback_answer("cb-101"));
+        let body1: Value = serde_json::from_slice(&rx1.await.expect("captured")).expect("json");
+        assert_eq!(body1["method"], AnswerCallbackQuery::METHOD);
+
+        let (_s2, rx2) = hub.try_register(102).expect("slot 102");
+        assert_eq!(
+            responder
+                .send_text_fire_and_forget_in(&scope, 102, SendMessage::new(1_i64, "hi"))
+                .await
+                .expect("send ok"),
+            WebhookSendOutcome::UnconfirmedInResponse
+        );
+        let body2: Value = serde_json::from_slice(&rx2.await.expect("captured")).expect("json");
+        assert_eq!(body2["method"], SendMessage::METHOD);
+
+        let (_s3, rx3) = hub.try_register(103).expect("slot 103");
+        assert_eq!(
+            responder
+                .delete_message_in(&scope, 103, DeleteMessage::new(1_i64, 5))
+                .await
+                .expect("delete ok"),
+            WebhookSendOutcome::UnconfirmedInResponse
+        );
+        let body3: Value = serde_json::from_slice(&rx3.await.expect("captured")).expect("json");
+        assert_eq!(body3["method"], DeleteMessage::METHOD);
+
+        let (_s4, rx4) = hub.try_register(104).expect("slot 104");
+        assert_eq!(
+            responder
+                .set_message_reaction_in(&scope, 104, SetMessageReaction::new(1_i64, 5))
+                .await
+                .expect("react ok"),
+            WebhookSendOutcome::UnconfirmedInResponse
+        );
+        let body4: Value = serde_json::from_slice(&rx4.await.expect("captured")).expect("json");
+        assert_eq!(body4["method"], SetMessageReaction::METHOD);
+
+        let (_s5, rx5) = hub.try_register(105).expect("slot 105");
+        assert_eq!(
+            responder
+                .send_chat_action_in(&scope, 105, SendChatAction::new(1_i64, "typing"))
+                .await
+                .expect("action ok"),
+            WebhookSendOutcome::UnconfirmedInResponse
+        );
+        let body5: Value = serde_json::from_slice(&rx5.await.expect("captured")).expect("json");
+        assert_eq!(body5["method"], SendChatAction::METHOD);
+        assert!(api.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn webhook_responder_scoped_methods_bypass_when_guard_active() {
+        let hub = WebhookReplyHub::new();
+        let api = MockApi::ok();
+        let responder = WebhookResponder::new(api.clone(), hub.clone());
+        let bypass_scope = TurnScope::new();
+        let _bypass = bypass_scope.bypass_webhook_reply();
+
+        let (b1, mut brx1) = hub.try_register(201).expect("slot 201");
+        assert_eq!(
+            responder
+                .answer_callback_query_in(&bypass_scope, 201, AnswerCallbackQuery::new("cb-201"))
+                .await
+                .expect("answer bypassed"),
+            WebhookSendOutcome::Confirmed(true)
+        );
+        assert!(bypass_scope.is_callback_answered("cb-201"));
+        assert!(b1.close(), "bypassed call must leave webhook slot open");
+        assert!(brx1.try_recv().is_err());
+
+        let (b2, _brx2) = hub.try_register(202).expect("slot 202");
+        let sent = responder
+            .send_text_fire_and_forget_in(&bypass_scope, 202, SendMessage::new(1_i64, "real"))
+            .await
+            .expect("send bypassed");
+        assert!(matches!(sent, WebhookSendOutcome::Confirmed(msg) if msg.message_id == 77));
+        assert!(b2.close());
+
+        let (b3, _brx3) = hub.try_register(203).expect("slot 203");
+        assert_eq!(
+            responder
+                .delete_message_in(&bypass_scope, 203, DeleteMessage::new(1_i64, 9))
+                .await
+                .expect("delete bypassed"),
+            WebhookSendOutcome::Confirmed(true)
+        );
+        assert!(b3.close());
+
+        let (b4, _brx4) = hub.try_register(204).expect("slot 204");
+        assert_eq!(
+            responder
+                .set_message_reaction_in(&bypass_scope, 204, SetMessageReaction::new(1_i64, 9))
+                .await
+                .expect("react bypassed"),
+            WebhookSendOutcome::Confirmed(true)
+        );
+        assert!(b4.close());
+
+        let (b5, _brx5) = hub.try_register(205).expect("slot 205");
+        assert_eq!(
+            responder
+                .send_chat_action_in(&bypass_scope, 205, SendChatAction::new(1_i64, "typing"))
+                .await
+                .expect("action bypassed"),
+            WebhookSendOutcome::Confirmed(true)
+        );
+        assert!(b5.close());
+
+        assert_eq!(
+            api.calls(),
+            vec![
+                AnswerCallbackQuery::METHOD,
+                SendMessage::METHOD,
+                DeleteMessage::METHOD,
+                SetMessageReaction::METHOD,
+                SendChatAction::METHOD,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_responder_execute_always_bypasses_and_failed_answer_does_not_mark_scope() {
+        let hub = WebhookReplyHub::new();
+        let api = MockApi::ok();
+        let responder = WebhookResponder::new(api.clone(), hub.clone());
+
+        // `Execute` trait implementation ALWAYS bypasses webhook reply even with open slot & no bypass guard.
+        let (slot, mut rx) = hub.try_register(301).expect("slot 301");
+        let msg = Execute::execute(&responder, SendMessage::new(1_i64, "direct"))
+            .await
+            .expect("direct execute");
+        assert_eq!(msg.message_id, 77);
+        assert!(
+            slot.close(),
+            "Execute must never capture webhook reply slot"
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(api.calls(), vec![SendMessage::METHOD]);
+
+        // Unsuccessful or false `answerCallbackQuery` does not mark `scope` answered.
+        let false_api = MockApi {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            bool_result: false,
+            fail: false,
+        };
+        let false_responder = WebhookResponder::new(false_api, hub.clone());
+        let scope = TurnScope::new();
+        let _bypass = scope.bypass_webhook_reply();
+        assert_eq!(
+            false_responder
+                .answer_callback_query_in(&scope, 302, AnswerCallbackQuery::new("cb-false"))
+                .await
+                .expect("false ok"),
+            WebhookSendOutcome::Confirmed(false)
+        );
+        assert!(!scope.is_callback_answered("cb-false"));
+
+        let err_api = MockApi {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            bool_result: true,
+            fail: true,
+        };
+        let err_responder = WebhookResponder::new(err_api, hub);
+        assert_eq!(
+            err_responder
+                .answer_callback_query_in(&scope, 303, AnswerCallbackQuery::new("cb-err"))
+                .await,
+            Err("api_fail")
+        );
+        assert!(!scope.is_callback_answered("cb-err"));
     }
 }

@@ -1,0 +1,1286 @@
+//! Declarative live-message Dialogs (`D4`) with managed widgets and nested subdialogs (`D5`).
+//!
+//! External data loading (`loader`), strictly pure rendering (`render(&State, &Data, &RenderCtx)`),
+//! and Bot API execution (`render_window`) are cleanly separated so every window can be
+//! snapshot-tested offline without Telegram or actors.
+
+pub mod engine;
+pub mod render;
+pub mod types;
+pub mod widget;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use relega_core::keyboard::TELEGRAM_MAX_CALLBACK_DATA_BYTES;
+use relega_storage::Clock;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::dialog::engine::{
+    CompiledDialog, CompiledDialogFlow, CompiledSub, DialogInstanceData, ErasedActionFn,
+    ErasedDoneFn, ErasedLoadAndRenderFn, ErasedMessageFn, ErasedSubInitFn, ErasedSubResultFn,
+    ErasedTextFn, ErasedWindow, InitialEncodedFn, LabelsFn, SUB_SEPARATOR,
+    active_dialog_from_scope, caller_from_scope, compile, dialog_flow_name,
+};
+use crate::dialog::render::{
+    answer_alert, answer_toast, dialog_callback_prefix, static_budget_callback_data,
+};
+use crate::dialog::types::{
+    ActionEvent, DialogAction, DialogApi, DialogBuildError, DialogCtx, KeyboardWidget, Labels,
+    MessageInput, RenderCtx, RenderedWindow, ShowMode, WidgetEventCtx, WidgetRenderCtx,
+    WidgetResult,
+};
+use crate::engine::{FlowBuildError, FlowError, FlowFuture};
+use crate::registry::{FlowRegistry, FlowTrigger};
+use crate::store::FlowStore;
+
+pub use engine::{FatalRenderError, MAX_RENDER_REVISION, SubFrame, dialog_wait_kind};
+pub use render::{
+    CallbackScope, DIALOG_CALLBACK_SCHEME, ParsedDialogCallback, REVISION_HEADROOM_TOKEN,
+    RenderError, RenderOutcome, RenderStrategy, build_markup_with_widgets, decode_base36,
+    encode_base36, format_callback_data, pack_widget_button_callback, parse_callback_data,
+    render_window_with_widgets,
+};
+pub use types::{
+    ActionEvent as DialogActionEvent, DialogAction as Action, DialogApi as Api,
+    DialogApiError as ApiError, DialogBuildError as BuildError, DialogButton as Button,
+    DialogCtx as Context, DialogMedia as Media, KeyboardWidget as Widget, Labels as DialogLabels,
+    LiveMessage as DialogLiveMessage, MessageInput as DialogMessageInput,
+    MessageKind as DialogMessageKind, RenderCtx as WindowRenderCtx, RenderedWindow as WindowFrame,
+    ShowMode as DialogShowMode, WidgetEventCtx as DialogWidgetEventCtx,
+    WidgetRenderCtx as DialogWidgetRenderCtx, WidgetResult as DialogWidgetResult,
+    WidgetStore as DialogWidgetStore, widget_store_key,
+};
+
+type TypedLoadAndRenderFn<State, A, D, E> = Arc<
+    dyn for<'a> Fn(
+            &'a State,
+            &'a DialogCtx<A, D>,
+            &'a RenderCtx<'a>,
+        ) -> FlowFuture<'a, Result<RenderedWindow, E>>
+        + Send
+        + Sync,
+>;
+
+type TypedActionFn<State, A, D, E> = Arc<
+    dyn for<'a> Fn(
+            State,
+            ActionEvent,
+            &'a DialogCtx<A, D>,
+        ) -> FlowFuture<'a, Result<DialogAction<State>, E>>
+        + Send
+        + Sync,
+>;
+
+type TypedTextFn<State, A, D, E> = Arc<
+    dyn for<'a> Fn(
+            State,
+            String,
+            &'a DialogCtx<A, D>,
+        ) -> FlowFuture<'a, Result<DialogAction<State>, E>>
+        + Send
+        + Sync,
+>;
+
+type TypedMessageFn<State, A, D, E> = Arc<
+    dyn for<'a> Fn(
+            State,
+            MessageInput,
+            &'a DialogCtx<A, D>,
+        ) -> FlowFuture<'a, Result<DialogAction<State>, E>>
+        + Send
+        + Sync,
+>;
+
+type TypedSubResultHook<State, A, D, E> = (
+    String,
+    String,
+    Arc<
+        dyn for<'a> Fn(
+                State,
+                String,
+                &'a DialogCtx<A, D>,
+            ) -> FlowFuture<'a, Result<DialogAction<State>, E>>
+            + Send
+            + Sync,
+    >,
+);
+
+/// Declarative definition of one dialog window separating async data loading, strictly pure
+/// rendering, button/text/media handlers, and managed widgets (`D4`, `D5`).
+pub struct Window<State, A, D, E> {
+    id: String,
+    load_and_render: TypedLoadAndRenderFn<State, A, D, E>,
+    on_action: TypedActionFn<State, A, D, E>,
+    on_text: Option<TypedTextFn<State, A, D, E>>,
+    on_message: Option<TypedMessageFn<State, A, D, E>>,
+    widgets: Vec<KeyboardWidget<State, A, D, E>>,
+    show_mode: Option<ShowMode>,
+}
+
+impl<State, A, D, E> Window<State, A, D, E>
+where
+    State: Send + Sync + 'static,
+    A: Send + Sync + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+{
+    /// Construct a window with a strictly pure `render(&State, &RenderCtx)` and async `on_action`.
+    pub fn new<R, H>(id: impl Into<String>, render: R, on_action: H) -> Self
+    where
+        R: Fn(&State, &RenderCtx<'_>) -> RenderedWindow + Send + Sync + 'static,
+        H: for<'a> Fn(
+                State,
+                ActionEvent,
+                &'a DialogCtx<A, D>,
+            ) -> FlowFuture<'a, Result<DialogAction<State>, E>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let render = Arc::new(render);
+        Self {
+            id: id.into(),
+            load_and_render: Arc::new(move |state, _ctx, rctx| {
+                let frame = (render)(state, rctx);
+                Box::pin(async move { Ok(frame) })
+            }),
+            on_action: Arc::new(on_action),
+            on_text: None,
+            on_message: None,
+            widgets: Vec::new(),
+            show_mode: None,
+        }
+    }
+
+    /// Construct a window separating an async external `loader(&State, &DialogCtx)` from a
+    /// strictly pure `render(&State, &Data, &RenderCtx)` (`D4`, `AC-D4.1`).
+    ///
+    /// If `loader` returns `Err`, the dialog keeps its existing entered fields intact.
+    pub fn with_data<Data, L, R, H>(
+        id: impl Into<String>,
+        loader: L,
+        render: R,
+        on_action: H,
+    ) -> Self
+    where
+        Data: Send + 'static,
+        L: for<'a> Fn(&'a State, &'a DialogCtx<A, D>) -> FlowFuture<'a, Result<Data, E>>
+            + Send
+            + Sync
+            + 'static,
+        R: Fn(&State, &Data, &RenderCtx<'_>) -> RenderedWindow + Send + Sync + 'static,
+        H: for<'a> Fn(
+                State,
+                ActionEvent,
+                &'a DialogCtx<A, D>,
+            ) -> FlowFuture<'a, Result<DialogAction<State>, E>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let loader = Arc::new(loader);
+        let render = Arc::new(render);
+        Self {
+            id: id.into(),
+            load_and_render: Arc::new(move |state, ctx, rctx| {
+                let loader = Arc::clone(&loader);
+                let render = Arc::clone(&render);
+                Box::pin(async move {
+                    let data = (loader)(state, ctx).await?;
+                    Ok((render)(state, &data, rctx))
+                })
+            }),
+            on_action: Arc::new(on_action),
+            on_text: None,
+            on_message: None,
+            widgets: Vec::new(),
+            show_mode: None,
+        }
+    }
+
+    /// Accept plain text messages on this window (`AC-D4.1`).
+    #[must_use]
+    pub fn on_text<H>(mut self, handler: H) -> Self
+    where
+        H: for<'a> Fn(
+                State,
+                String,
+                &'a DialogCtx<A, D>,
+            ) -> FlowFuture<'a, Result<DialogAction<State>, E>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.on_text = Some(Arc::new(handler));
+        self
+    }
+
+    /// Accept non-text messages (photo, video, voice, audio, location) on this window (`AC-D4.1`).
+    #[must_use]
+    pub fn on_message<H>(mut self, handler: H) -> Self
+    where
+        H: for<'a> Fn(
+                State,
+                MessageInput,
+                &'a DialogCtx<A, D>,
+            ) -> FlowFuture<'a, Result<DialogAction<State>, E>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.on_message = Some(Arc::new(handler));
+        self
+    }
+
+    /// Attach a managed keyboard widget whose rows render after this window's own buttons (`D5`).
+    #[must_use]
+    pub fn widget(mut self, widget: KeyboardWidget<State, A, D, E>) -> Self {
+        self.widgets.push(widget);
+        self
+    }
+
+    /// Attach multiple managed keyboard widgets in declaration order (`D5`).
+    #[must_use]
+    pub fn widgets(
+        mut self,
+        widgets: impl IntoIterator<Item = KeyboardWidget<State, A, D, E>>,
+    ) -> Self {
+        self.widgets.extend(widgets);
+        self
+    }
+
+    /// Override the dialog's display mode for this window alone (`D4`).
+    #[must_use]
+    pub const fn show_mode(mut self, mode: ShowMode) -> Self {
+        self.show_mode = Some(mode);
+        self
+    }
+}
+
+struct SubAttachment<A, D, E> {
+    id: String,
+    windows: Vec<ErasedWindow<A, D, E>>,
+    initial: String,
+    init: ErasedSubInitFn<A, D>,
+    nested: Vec<(String, CompiledSub<A, D>)>,
+}
+
+type InitStateFn<State, A, D> = Arc<dyn Fn(&DialogCtx<A, D>) -> State + Send + Sync>;
+type EncodeStateFn<State> = Arc<dyn Fn(&State) -> String + Send + Sync>;
+type DecodeStateFn<State> = Arc<dyn Fn(&str) -> Option<State> + Send + Sync>;
+type DecodeOrInitFn<State, A, D> = Arc<dyn Fn(&DialogCtx<A, D>, &str) -> State + Send + Sync>;
+type TypedDoneFn<State, A, D, E> =
+    Arc<dyn for<'a> Fn(State, &'a DialogCtx<A, D>) -> FlowFuture<'a, Result<(), E>> + Send + Sync>;
+type WindowSubHooksMap<A, D, E> = BTreeMap<String, BTreeMap<String, ErasedSubResultFn<A, D, E>>>;
+
+/// Validated, immutable dialog ready to compile into a persistent flow, attach to a
+/// [`FlowRegistry`], or attach as a reusable child subdialog (`D4`, `D5`).
+pub struct Dialog<State, A, D, E> {
+    compiled: Arc<CompiledDialog<A, D, E>>,
+    encode_state: EncodeStateFn<State>,
+    decode_or_initial: DecodeOrInitFn<State, A, D>,
+}
+
+impl<State, A, D, E> Clone for Dialog<State, A, D, E> {
+    fn clone(&self) -> Self {
+        Self {
+            compiled: Arc::clone(&self.compiled),
+            encode_state: Arc::clone(&self.encode_state),
+            decode_or_initial: Arc::clone(&self.decode_or_initial),
+        }
+    }
+}
+
+impl<State, A, D, E> Dialog<State, A, D, E>
+where
+    State: Serialize + DeserializeOwned + Send + Sync + 'static,
+    A: Send + Sync + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+{
+    /// Begin building a dialog using serde JSON state encoding.
+    pub fn builder<Init>(
+        id: impl Into<String>,
+        initial_state: Init,
+    ) -> DialogBuilder<State, A, D, E>
+    where
+        Init: Fn(&DialogCtx<A, D>) -> State + Send + Sync + 'static,
+    {
+        DialogBuilder {
+            id: id.into(),
+            windows: Vec::new(),
+            initial: None,
+            initial_state: Arc::new(initial_state),
+            encode_state: Arc::new(|state| {
+                serde_json::to_string(state).unwrap_or_else(|_| String::from("null"))
+            }),
+            decode_state: Arc::new(|raw| serde_json::from_str(raw).ok()),
+            on_done: None,
+            subs: Vec::new(),
+            sub_result_hooks: Vec::new(),
+            ttl_ms: None,
+            labels: Arc::new(|_| Labels::default_labels()),
+            show_mode: ShowMode::EditLive,
+        }
+    }
+}
+
+impl<State, A, D, E> Dialog<State, A, D, E> {
+    /// Dialog identifier.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.compiled.id
+    }
+
+    /// Borrow the type-erased [`CompiledDialog`] (used by `T3` `DialogGraph` and `DialogDriver`).
+    #[must_use]
+    pub fn compiled(&self) -> &Arc<CompiledDialog<A, D, E>> {
+        &self.compiled
+    }
+
+    /// Encode a typed state value using this dialog's state codec (for `T3` probing).
+    #[must_use]
+    pub fn encode_state(&self, state: &State) -> String {
+        (self.encode_state)(state)
+    }
+
+    /// Decode a persisted state string back into `State` (falling back to initial on mismatch).
+    #[must_use]
+    pub fn decode_state(&self, ctx: &DialogCtx<A, D>, raw: &str) -> State {
+        (self.decode_or_initial)(ctx, raw)
+    }
+
+    /// Compile this dialog into a persistent [`crate::Flow`] ready for [`crate::FlowEngine`] or [`FlowRegistry`].
+    pub fn compile(&self) -> Result<CompiledDialogFlow<A, D, E>, FlowBuildError>
+    where
+        A: DialogApi + 'static,
+        D: Send + Sync + 'static,
+        E: Send + 'static,
+    {
+        compile(&self.compiled)
+    }
+}
+
+/// Builder configuring and validating a [`Dialog`] (`D4`, `D5`).
+pub struct DialogBuilder<State, A, D, E> {
+    id: String,
+    windows: Vec<Window<State, A, D, E>>,
+    initial: Option<String>,
+    initial_state: InitStateFn<State, A, D>,
+    encode_state: EncodeStateFn<State>,
+    decode_state: DecodeStateFn<State>,
+    on_done: Option<TypedDoneFn<State, A, D, E>>,
+    subs: Vec<SubAttachment<A, D, E>>,
+    sub_result_hooks: Vec<TypedSubResultHook<State, A, D, E>>,
+    ttl_ms: Option<u64>,
+    labels: LabelsFn<A, D>,
+    show_mode: ShowMode,
+}
+
+impl<State, A, D, E> DialogBuilder<State, A, D, E>
+where
+    State: Send + Sync + 'static,
+    A: Send + Sync + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+{
+    /// Add a [`Window`] to this dialog.
+    #[must_use]
+    pub fn window(mut self, window: Window<State, A, D, E>) -> Self {
+        self.windows.push(window);
+        self
+    }
+
+    /// Set the starting window ID of this dialog.
+    #[must_use]
+    pub fn initial(mut self, window_id: impl Into<String>) -> Self {
+        self.initial = Some(window_id.into());
+        self
+    }
+
+    /// Set the completion hook invoked once when top-level `Done` executes (`D4`).
+    #[must_use]
+    pub fn on_done<H>(mut self, handler: H) -> Self
+    where
+        H: for<'a> Fn(State, &'a DialogCtx<A, D>) -> FlowFuture<'a, Result<(), E>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.on_done = Some(Arc::new(handler));
+        self
+    }
+
+    /// Set the total dialog TTL in milliseconds (`AC-D2.4`, `AC-D5.4`).
+    #[must_use]
+    pub const fn ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.ttl_ms = Some(ttl_ms);
+        self
+    }
+
+    /// Set the localized [`Labels`] factory (`AC-D4.4`, `AC-D5.5`).
+    #[must_use]
+    pub fn labels<F>(mut self, factory: F) -> Self
+    where
+        F: Fn(&DialogCtx<A, D>) -> Labels + Send + Sync + 'static,
+    {
+        self.labels = Arc::new(factory);
+        self
+    }
+
+    /// Set the dialog-level default [`ShowMode`] (`AC-D4.2`).
+    #[must_use]
+    pub const fn show_mode(mut self, mode: ShowMode) -> Self {
+        self.show_mode = mode;
+        self
+    }
+
+    /// Attach a built reusable [`Dialog`] as a child subdialog (supports arbitrary nesting depth, `AC-D5.4`).
+    #[must_use]
+    pub fn subdialog<SubState, InitFn>(
+        mut self,
+        sub: &Dialog<SubState, A, D, E>,
+        init: InitFn,
+    ) -> Self
+    where
+        SubState: Send + Sync + 'static,
+        InitFn: Fn(&State, &BTreeMap<String, String>) -> SubState + Send + Sync + 'static,
+    {
+        let parent_decode = self.build_decode_or_initial();
+        let sub_encode = Arc::clone(&sub.encode_state);
+        let init_erased: ErasedSubInitFn<A, D> = Arc::new(move |ctx, parent_raw, args| {
+            let parent_state = (parent_decode)(ctx, parent_raw);
+            let sub_state = init(&parent_state, args);
+            (sub_encode)(&sub_state)
+        });
+        self.subs.push(SubAttachment {
+            id: sub.compiled.id.clone(),
+            windows: sub.compiled.windows.values().cloned().collect(),
+            initial: sub.compiled.initial.clone(),
+            init: init_erased,
+            nested: sub
+                .compiled
+                .subs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        });
+        self
+    }
+
+    /// Register a typed result handler for `(window_id, sub)` invoked when `sub` finishes with `Done` (`AC-D5.4`).
+    #[must_use]
+    pub fn on_sub_result<SubState, H>(
+        mut self,
+        window_id: impl Into<String>,
+        sub: &Dialog<SubState, A, D, E>,
+        handler: H,
+    ) -> Self
+    where
+        SubState: Send + Sync + 'static,
+        H: for<'a> Fn(
+                State,
+                SubState,
+                &'a DialogCtx<A, D>,
+            ) -> FlowFuture<'a, Result<DialogAction<State>, E>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let decode_sub = Arc::clone(&sub.decode_or_initial);
+        let handler = Arc::new(handler);
+        self.sub_result_hooks.push((
+            window_id.into(),
+            sub.compiled.id.clone(),
+            Arc::new(move |parent_state, sub_raw, ctx| {
+                let handler = Arc::clone(&handler);
+                let sub_state = (decode_sub)(ctx, &sub_raw);
+                Box::pin(async move { (handler)(parent_state, sub_state, ctx).await })
+            }),
+        ));
+        self
+    }
+
+    /// Validate all IDs, targets, subdialogs, and 64-byte static callback budgets (including
+    /// `@zzz` revision headroom and full nesting paths), producing an immutable [`Dialog`] (`AC-D5.3`).
+    pub fn build(self) -> Result<Dialog<State, A, D, E>, DialogBuildError> {
+        let own_ids = validate_own_windows(&self.id, &self.windows)?;
+        let sub_ids = validate_subdialogs(&self.id, &self.subs)?;
+
+        let initial = self
+            .initial
+            .clone()
+            .ok_or_else(|| DialogBuildError::UnknownInitialWindow { id: String::new() })?;
+        if !own_ids.contains(&initial) {
+            return Err(DialogBuildError::UnknownInitialWindow { id: initial });
+        }
+
+        let decode_or_initial = self.build_decode_or_initial();
+        let encode = Arc::clone(&self.encode_state);
+        let mut hooks_by_window = collect_sub_result_hooks(
+            self.sub_result_hooks,
+            &own_ids,
+            &sub_ids,
+            &decode_or_initial,
+            &encode,
+        )?;
+
+        let decode_pure = Arc::clone(&self.decode_state);
+        let mut compiled_windows = BTreeMap::new();
+        for win in self.windows {
+            let sub_hooks = hooks_by_window.remove(&win.id).unwrap_or_default();
+            let erased = erase_window(win, &encode, &decode_or_initial, &decode_pure, sub_hooks);
+            compiled_windows.insert(erased.id.clone(), erased);
+        }
+
+        let mut compiled_subs = BTreeMap::new();
+        for sub in self.subs {
+            for win in sub.windows {
+                let namespaced = namespace_window(&sub.id, win);
+                compiled_windows.insert(namespaced.id.clone(), namespaced);
+            }
+            compiled_subs.insert(
+                sub.id.clone(),
+                CompiledSub {
+                    id: sub.id.clone(),
+                    initial: namespaced_id(&sub.id, &sub.initial),
+                    init: sub.init,
+                },
+            );
+            for (nested_key, nested_sub) in sub.nested {
+                let full_key = namespaced_id(&sub.id, &nested_key);
+                compiled_subs.insert(
+                    full_key.clone(),
+                    CompiledSub {
+                        id: full_key,
+                        initial: namespaced_id(&sub.id, &nested_sub.initial),
+                        init: nested_sub.init,
+                    },
+                );
+            }
+        }
+
+        let init_state = Arc::clone(&self.initial_state);
+        let encode_init = Arc::clone(&encode);
+        let initial_encoded: InitialEncodedFn<A, D> = Arc::new(move |ctx| {
+            let s = (init_state)(ctx);
+            (encode_init)(&s)
+        });
+
+        let on_done: Option<ErasedDoneFn<A, D, E>> = self.on_done.map(|done_fn| {
+            let decode_done = Arc::clone(&decode_or_initial);
+            let erased: ErasedDoneFn<A, D, E> = Arc::new(move |raw, ctx| {
+                let done_fn = Arc::clone(&done_fn);
+                let typed = (decode_done)(ctx, &raw);
+                Box::pin(async move { (done_fn)(typed, ctx).await })
+            });
+            erased
+        });
+
+        let compiled = Arc::new(CompiledDialog {
+            id: self.id,
+            windows: compiled_windows,
+            initial,
+            initial_encoded,
+            on_done,
+            subs: compiled_subs,
+            ttl_ms: self.ttl_ms,
+            labels: self.labels,
+            show_mode: self.show_mode,
+        });
+
+        Ok(Dialog {
+            compiled,
+            encode_state: encode,
+            decode_or_initial,
+        })
+    }
+
+    fn build_decode_or_initial(&self) -> DecodeOrInitFn<State, A, D> {
+        let decode = Arc::clone(&self.decode_state);
+        let initial = Arc::clone(&self.initial_state);
+        Arc::new(move |ctx, raw| (decode)(raw).unwrap_or_else(|| (initial)(ctx)))
+    }
+}
+
+fn validate_own_windows<State, A, D, E>(
+    dialog_id: &str,
+    windows: &[Window<State, A, D, E>],
+) -> Result<BTreeSet<String>, DialogBuildError> {
+    if windows.is_empty() {
+        return Err(DialogBuildError::NoWindows);
+    }
+    validate_identifier("dialog", dialog_id, IdentifierKind::Strict)?;
+
+    let mut own_ids = BTreeSet::new();
+    for win in windows {
+        validate_identifier("window", &win.id, IdentifierKind::Strict)?;
+        if !own_ids.insert(win.id.clone()) {
+            return Err(DialogBuildError::DuplicateWindowId { id: win.id.clone() });
+        }
+        validate_static_budget(dialog_id, &win.id, "x")?;
+        let mut widget_ids = BTreeSet::new();
+        for widget in &win.widgets {
+            validate_identifier("widget", &widget.id, IdentifierKind::Widget)?;
+            if !widget_ids.insert(widget.id.clone()) {
+                return Err(DialogBuildError::DuplicateWidgetId {
+                    window: win.id.clone(),
+                    id: widget.id.clone(),
+                });
+            }
+            let mut seen_widget_cmds = BTreeSet::new();
+            for act in &widget.static_actions {
+                validate_widget_static_action(&win.id, &widget.id, act, &mut seen_widget_cmds)?;
+                validate_static_budget(dialog_id, &win.id, act)?;
+            }
+        }
+    }
+
+    for win in windows {
+        for widget in &win.widgets {
+            for target in &widget.goto_targets {
+                if target.contains(SUB_SEPARATOR) {
+                    return Err(DialogBuildError::CrossNamespaceJump {
+                        from: win.id.clone(),
+                        target: target.clone(),
+                    });
+                }
+                if !own_ids.contains(target) {
+                    return Err(DialogBuildError::UnknownWindowReference {
+                        from: win.id.clone(),
+                        to: target.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(own_ids)
+}
+
+fn validate_subdialogs<A, D, E>(
+    dialog_id: &str,
+    subs: &[SubAttachment<A, D, E>],
+) -> Result<BTreeSet<String>, DialogBuildError> {
+    let mut sub_ids = BTreeSet::new();
+    for sub in subs {
+        validate_identifier("subdialog", &sub.id, IdentifierKind::Strict)?;
+        if !sub_ids.insert(sub.id.clone()) {
+            return Err(DialogBuildError::DuplicateSubDialogId { id: sub.id.clone() });
+        }
+        for win in &sub.windows {
+            let full_path = namespaced_id(&sub.id, &win.id);
+            validate_static_budget(dialog_id, &full_path, "x")?;
+            for widget in &win.widgets {
+                for act in &widget.static_actions {
+                    validate_static_budget(dialog_id, &full_path, act)?;
+                }
+            }
+        }
+    }
+    Ok(sub_ids)
+}
+
+fn collect_sub_result_hooks<State, A, D, E>(
+    hooks: Vec<TypedSubResultHook<State, A, D, E>>,
+    own_ids: &BTreeSet<String>,
+    sub_ids: &BTreeSet<String>,
+    decode_or_initial: &DecodeOrInitFn<State, A, D>,
+    encode: &EncodeStateFn<State>,
+) -> Result<WindowSubHooksMap<A, D, E>, DialogBuildError>
+where
+    State: Send + Sync + 'static,
+    A: Send + Sync + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+{
+    let mut hooks_by_window: WindowSubHooksMap<A, D, E> = BTreeMap::new();
+    for (win_id, sub_id, hook) in hooks {
+        if !own_ids.contains(&win_id) {
+            return Err(DialogBuildError::UnknownWindowReference {
+                from: String::from("on_sub_result"),
+                to: win_id,
+            });
+        }
+        if !sub_ids.contains(&sub_id) {
+            return Err(DialogBuildError::UnattachedSubDialog {
+                window: win_id,
+                sub: sub_id,
+            });
+        }
+        let decode_p = Arc::clone(decode_or_initial);
+        let encode_p = Arc::clone(encode);
+        let erased_hook: ErasedSubResultFn<A, D, E> = Arc::new(move |raw_parent, sub_raw, ctx| {
+            let hook = Arc::clone(&hook);
+            let encode_p = Arc::clone(&encode_p);
+            let typed_parent = (decode_p)(ctx, &raw_parent);
+            Box::pin(async move {
+                let act = (hook)(typed_parent, sub_raw, ctx).await?;
+                Ok(act.map_state(|s| (encode_p)(&s)))
+            })
+        });
+        let window_hooks = hooks_by_window.entry(win_id.clone()).or_default();
+        if window_hooks.contains_key(&sub_id) {
+            return Err(DialogBuildError::DuplicateSubResultHandler {
+                window: win_id,
+                sub: sub_id,
+            });
+        }
+        window_hooks.insert(sub_id, erased_hook);
+    }
+    Ok(hooks_by_window)
+}
+
+fn validate_widget_static_action<'a>(
+    window_id: &str,
+    widget_id: &str,
+    static_action: &'a str,
+    seen_cmds: &mut BTreeSet<&'a str>,
+) -> Result<(), DialogBuildError> {
+    let prefix = format!("w:{widget_id}:");
+    let Some(rest) = static_action.strip_prefix(&prefix) else {
+        return Err(DialogBuildError::ReservedIdCharacter {
+            kind: "widget_action",
+            id: static_action.to_owned(),
+        });
+    };
+    let (cmd, sample_arg) = match rest.split_once(':') {
+        Some((cmd, arg)) => (cmd, Some(arg)),
+        None => (rest, None),
+    };
+    if cmd.is_empty()
+        || cmd.contains('@')
+        || sample_arg.is_some_and(|arg| arg.is_empty() || arg.contains(':') || arg.contains('@'))
+    {
+        return Err(DialogBuildError::ReservedIdCharacter {
+            kind: "widget_action",
+            id: static_action.to_owned(),
+        });
+    }
+    if !seen_cmds.insert(cmd) {
+        return Err(DialogBuildError::DuplicateWidgetActionId {
+            window: window_id.to_owned(),
+            widget: widget_id.to_owned(),
+            action: cmd.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum IdentifierKind {
+    Strict,
+    Widget,
+}
+
+fn validate_identifier(
+    kind: &'static str,
+    id: &str,
+    mode: IdentifierKind,
+) -> Result<(), DialogBuildError> {
+    let invalid = match mode {
+        IdentifierKind::Strict => {
+            id.is_empty() || id.contains(':') || id.contains('.') || id.contains('@')
+        }
+        IdentifierKind::Widget => id.is_empty() || id.contains(':') || id.contains('@'),
+    };
+    if invalid {
+        return Err(DialogBuildError::ReservedIdCharacter {
+            kind,
+            id: id.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_static_budget(
+    dialog_id: &str,
+    window_id: &str,
+    action_id: &str,
+) -> Result<(), DialogBuildError> {
+    let sample = static_budget_callback_data(dialog_id, window_id, action_id);
+    let bytes = sample.len();
+    if bytes > TELEGRAM_MAX_CALLBACK_DATA_BYTES {
+        return Err(DialogBuildError::CallbackDataTooLong {
+            window: window_id.to_owned(),
+            action: action_id.to_owned(),
+            bytes,
+        });
+    }
+    Ok(())
+}
+
+fn namespaced_id(prefix: &str, id: &str) -> String {
+    format!("{prefix}{SUB_SEPARATOR}{id}")
+}
+
+fn erase_window<State, A, D, E>(
+    window: Window<State, A, D, E>,
+    encode: &EncodeStateFn<State>,
+    decode: &DecodeOrInitFn<State, A, D>,
+    decode_pure: &DecodeStateFn<State>,
+    on_sub_result: BTreeMap<String, ErasedSubResultFn<A, D, E>>,
+) -> ErasedWindow<A, D, E>
+where
+    State: Send + Sync + 'static,
+    A: Send + Sync + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+{
+    let decode_r = Arc::clone(decode);
+    let lr = Arc::clone(&window.load_and_render);
+    let load_and_render: ErasedLoadAndRenderFn<A, D, E> = Arc::new(move |raw, ctx, rctx| {
+        let lr = Arc::clone(&lr);
+        let state = (decode_r)(ctx, raw);
+        Box::pin(async move { (lr)(&state, ctx, rctx).await })
+    });
+
+    let decode_a = Arc::clone(decode);
+    let encode_a = Arc::clone(encode);
+    let act_fn = Arc::clone(&window.on_action);
+    let on_action: ErasedActionFn<A, D, E> = Arc::new(move |raw, event, ctx| {
+        let act_fn = Arc::clone(&act_fn);
+        let encode_a = Arc::clone(&encode_a);
+        let state = (decode_a)(ctx, &raw);
+        Box::pin(async move {
+            let res = (act_fn)(state, event, ctx).await?;
+            Ok(res.map_state(|s| (encode_a)(&s)))
+        })
+    });
+
+    let on_text: Option<ErasedTextFn<A, D, E>> = window.on_text.map(|txt_fn| {
+        let decode_t = Arc::clone(decode);
+        let encode_t = Arc::clone(encode);
+        let erased: ErasedTextFn<A, D, E> = Arc::new(move |raw, text, ctx| {
+            let txt_fn = Arc::clone(&txt_fn);
+            let encode_t = Arc::clone(&encode_t);
+            let state = (decode_t)(ctx, &raw);
+            Box::pin(async move {
+                let res = (txt_fn)(state, text, ctx).await?;
+                Ok(res.map_state(|s| (encode_t)(&s)))
+            })
+        });
+        erased
+    });
+
+    let on_message: Option<ErasedMessageFn<A, D, E>> = window.on_message.map(|msg_fn| {
+        let decode_m = Arc::clone(decode);
+        let encode_m = Arc::clone(encode);
+        let erased: ErasedMessageFn<A, D, E> = Arc::new(move |raw, input, ctx| {
+            let msg_fn = Arc::clone(&msg_fn);
+            let encode_m = Arc::clone(&encode_m);
+            let state = (decode_m)(ctx, &raw);
+            Box::pin(async move {
+                let res = (msg_fn)(state, input, ctx).await?;
+                Ok(res.map_state(|s| (encode_m)(&s)))
+            })
+        });
+        erased
+    });
+
+    let widgets = window
+        .widgets
+        .into_iter()
+        .map(|w| erase_widget(w, encode, decode, decode_pure))
+        .collect();
+
+    ErasedWindow {
+        id: window.id,
+        load_and_render,
+        on_action,
+        on_text,
+        on_message,
+        widgets,
+        on_sub_result,
+        show_mode: window.show_mode,
+    }
+}
+
+fn erase_widget<State, A, D, E>(
+    widget: KeyboardWidget<State, A, D, E>,
+    encode: &EncodeStateFn<State>,
+    decode: &DecodeOrInitFn<State, A, D>,
+    decode_pure: &DecodeStateFn<State>,
+) -> KeyboardWidget<String, A, D, E>
+where
+    State: Send + Sync + 'static,
+    A: Send + Sync + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+{
+    let render_fn = Arc::clone(&widget.render);
+    let event_fn = Arc::clone(&widget.on_event);
+    let decode_r = Arc::clone(decode_pure);
+    let decode_e = Arc::clone(decode);
+    let encode_e = Arc::clone(encode);
+
+    KeyboardWidget {
+        id: widget.id,
+        render: Arc::new(move |wctx: &WidgetRenderCtx<'_, String>| {
+            let Some(state) = (decode_r)(wctx.state) else {
+                return Vec::new();
+            };
+            let typed = WidgetRenderCtx {
+                state: &state,
+                store: wctx.store,
+                labels: wctx.labels,
+                locale: wctx.locale,
+            };
+            (render_fn)(&typed)
+        }),
+        on_event: Arc::new(move |wctx: WidgetEventCtx<'_, String, A, D>, cmd, arg| {
+            let event_fn = Arc::clone(&event_fn);
+            let encode_e = Arc::clone(&encode_e);
+            let state = (decode_e)(wctx.ctx, &wctx.state);
+            let typed = WidgetEventCtx {
+                state,
+                store: wctx.store,
+                labels: wctx.labels,
+                ctx: wctx.ctx,
+            };
+            Box::pin(async move {
+                match (event_fn)(typed, cmd, arg).await? {
+                    WidgetResult::StoreUpdated(store) => Ok(WidgetResult::StoreUpdated(store)),
+                    WidgetResult::Emit(action) => {
+                        Ok(WidgetResult::Emit(action.map_state(|s| (encode_e)(&s))))
+                    }
+                }
+            })
+        }),
+        goto_targets: widget.goto_targets,
+        static_actions: widget.static_actions,
+    }
+}
+
+fn namespace_action(namespace: &str, action: DialogAction<String>) -> DialogAction<String> {
+    match action {
+        DialogAction::Goto { window_id, state } => DialogAction::Goto {
+            window_id: namespaced_id(namespace, &window_id),
+            state,
+        },
+        DialogAction::StartSub {
+            sub_id,
+            args,
+            state,
+        } => DialogAction::StartSub {
+            sub_id: namespaced_id(namespace, &sub_id),
+            args,
+            state,
+        },
+        DialogAction::Shown { mode, action } => DialogAction::Shown {
+            mode,
+            action: Box::new(namespace_action(namespace, *action)),
+        },
+        other => other,
+    }
+}
+
+fn namespace_window<A, D, E>(
+    namespace: &str,
+    window: ErasedWindow<A, D, E>,
+) -> ErasedWindow<A, D, E>
+where
+    A: Send + Sync + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+{
+    let ns_a = namespace.to_owned();
+    let act_fn = window.on_action;
+    let on_action: ErasedActionFn<A, D, E> = Arc::new(move |raw, ev, ctx| {
+        let act_fn = Arc::clone(&act_fn);
+        let ns = ns_a.clone();
+        Box::pin(async move { Ok(namespace_action(&ns, (act_fn)(raw, ev, ctx).await?)) })
+    });
+
+    let on_text = window.on_text.map(|txt_fn| {
+        let ns_t = namespace.to_owned();
+        let mapped: ErasedTextFn<A, D, E> = Arc::new(move |raw, txt, ctx| {
+            let txt_fn = Arc::clone(&txt_fn);
+            let ns = ns_t.clone();
+            Box::pin(async move { Ok(namespace_action(&ns, (txt_fn)(raw, txt, ctx).await?)) })
+        });
+        mapped
+    });
+
+    let on_message = window.on_message.map(|msg_fn| {
+        let ns_m = namespace.to_owned();
+        let mapped: ErasedMessageFn<A, D, E> = Arc::new(move |raw, inp, ctx| {
+            let msg_fn = Arc::clone(&msg_fn);
+            let ns = ns_m.clone();
+            Box::pin(async move { Ok(namespace_action(&ns, (msg_fn)(raw, inp, ctx).await?)) })
+        });
+        mapped
+    });
+
+    let widgets = window
+        .widgets
+        .into_iter()
+        .map(|w| {
+            let ns_w = namespace.to_owned();
+            let ev_fn = w.on_event;
+            KeyboardWidget {
+                id: w.id,
+                render: w.render,
+                on_event: Arc::new(move |wctx, cmd, arg| {
+                    let ev_fn = Arc::clone(&ev_fn);
+                    let ns = ns_w.clone();
+                    Box::pin(async move {
+                        match (ev_fn)(wctx, cmd, arg).await? {
+                            WidgetResult::StoreUpdated(store) => {
+                                Ok(WidgetResult::StoreUpdated(store))
+                            }
+                            WidgetResult::Emit(act) => {
+                                Ok(WidgetResult::Emit(namespace_action(&ns, act)))
+                            }
+                        }
+                    })
+                }),
+                goto_targets: w
+                    .goto_targets
+                    .into_iter()
+                    .map(|t| namespaced_id(namespace, &t))
+                    .collect(),
+                static_actions: w.static_actions,
+            }
+        })
+        .collect();
+
+    let on_sub_result = window
+        .on_sub_result
+        .into_iter()
+        .map(|(sub_id, handler)| {
+            let ns_s = namespace.to_owned();
+            let mapped: ErasedSubResultFn<A, D, E> = Arc::new(move |raw, sub_raw, ctx| {
+                let handler = Arc::clone(&handler);
+                let ns = ns_s.clone();
+                Box::pin(
+                    async move { Ok(namespace_action(&ns, (handler)(raw, sub_raw, ctx).await?)) },
+                )
+            });
+            (namespaced_id(namespace, &sub_id), mapped)
+        })
+        .collect();
+
+    ErasedWindow {
+        id: namespaced_id(namespace, &window.id),
+        load_and_render: window.load_and_render,
+        on_action,
+        on_text,
+        on_message,
+        widgets,
+        on_sub_result,
+        show_mode: window.show_mode,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registry attachment & linked dialog lifecycle helpers (`AC-D4.4`, `AC-D4.5`)
+// ---------------------------------------------------------------------------
+
+/// Attach `dialog` to `registry` as a callable dialog (started via [`start`]) and wire
+/// its per-dialog callback prefix filter + closed-dialog stale-button orphan handler (`AC-D4.4`).
+pub fn attach<Store, Clk, State, A, D, E>(
+    registry: &mut FlowRegistry<Store, Clk, DialogCtx<A, D>, E>,
+    dialog: &Dialog<State, A, D, E>,
+) -> Result<(), DialogBuildError>
+where
+    Store: FlowStore + 'static,
+    Clk: Clock + 'static,
+    A: DialogApi + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+{
+    attach_with_trigger(registry, dialog, FlowTrigger::CallableOnly)
+}
+
+/// Attach `dialog` to `registry` triggered by `/command` and wire its callback filter +
+/// closed-dialog stale-button orphan handler (`AC-D4.4`).
+pub fn attach_on_command<Store, Clk, State, A, D, E>(
+    registry: &mut FlowRegistry<Store, Clk, DialogCtx<A, D>, E>,
+    command: impl Into<String>,
+    dialog: &Dialog<State, A, D, E>,
+) -> Result<(), DialogBuildError>
+where
+    Store: FlowStore + 'static,
+    Clk: Clock + 'static,
+    A: DialogApi + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+{
+    attach_with_trigger(registry, dialog, FlowTrigger::command(command))
+}
+
+fn attach_with_trigger<Store, Clk, State, A, D, E>(
+    registry: &mut FlowRegistry<Store, Clk, DialogCtx<A, D>, E>,
+    dialog: &Dialog<State, A, D, E>,
+    trigger: FlowTrigger,
+) -> Result<(), DialogBuildError>
+where
+    Store: FlowStore + 'static,
+    Clk: Clock + 'static,
+    A: DialogApi + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+{
+    let flow = Arc::new(dialog.compile()?);
+    let flow_name = flow.name().to_owned();
+    let initial_encoded = Arc::clone(&dialog.compiled.initial_encoded);
+    let labels = Arc::clone(&dialog.compiled.labels);
+    let prefix = dialog_callback_prefix(&dialog.compiled.id);
+    let prefix_orphan = prefix.clone();
+
+    registry
+        .register(flow, trigger, move |ctx| DialogInstanceData {
+            state: (initial_encoded)(ctx),
+            owner_user_id: ctx.user_id,
+            ..DialogInstanceData::default()
+        })
+        .with_callback_filter(&flow_name, move |data| data.starts_with(&prefix))
+        .with_orphan_callback_handler(
+            move |data| data.starts_with(&prefix_orphan),
+            move |ctx, _cb_id, _data| {
+                let labels = Arc::clone(&labels);
+                Box::pin(async move {
+                    let lbl = (labels)(ctx);
+                    let _ = answer_toast(ctx, lbl.stale).await;
+                    Ok(())
+                })
+            },
+        );
+    Ok(())
+}
+
+/// Start (or resume) an attached dialog by `dialog_id` (`D4`, `AC-D4.5`).
+///
+/// When called from inside another dialog's handler, records the calling dialog ID so
+/// the newly opened dialog can later refresh it via [`return_to_caller`], including when
+/// `ReentryPolicy::ResumeExisting` resumes an already-active target dialog.
+pub async fn start<Store, Clk, A, D, E>(
+    registry: &FlowRegistry<Store, Clk, DialogCtx<A, D>, E>,
+    ctx: &DialogCtx<A, D>,
+    dialog_id: &str,
+) -> Result<(), FlowError<E>>
+where
+    Store: FlowStore + 'static,
+    Clk: Clock + 'static,
+    A: DialogApi + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+{
+    let caller = active_dialog_from_scope(&ctx.scope);
+    let flow_name = dialog_flow_name(dialog_id);
+    let initial_override: Option<Value> = if caller.is_some() || ctx.user_id.is_some() {
+        Some(
+            serde_json::to_value(DialogInstanceData {
+                caller: caller.clone(),
+                owner_user_id: ctx.user_id,
+                ..DialogInstanceData::default()
+            })
+            .unwrap_or(Value::Null),
+        )
+    } else {
+        None
+    };
+    let _ = registry
+        .call_flow(ctx, &ctx.session_key, &flow_name, initial_override)
+        .await?;
+    if let Some(caller_id) = caller {
+        let caller_val = Value::String(caller_id);
+        let _ = registry
+            .mutate_active_flow(&ctx.session_key, &flow_name, |data| {
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert(String::from("caller"), caller_val);
+                }
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+/// Re-render an open dialog (reloading external data) without resetting its form state (`D4`).
+///
+/// Returns `Ok(false)` if the dialog is not currently active.
+pub async fn refresh<Store, Clk, A, D, E>(
+    registry: &FlowRegistry<Store, Clk, DialogCtx<A, D>, E>,
+    ctx: &DialogCtx<A, D>,
+    dialog_id: &str,
+) -> Result<bool, FlowError<E>>
+where
+    Store: FlowStore + 'static,
+    Clk: Clock + 'static,
+    A: DialogApi + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+{
+    let refreshed = registry
+        .refresh_flow(ctx, &ctx.session_key, &dialog_flow_name(dialog_id))
+        .await?;
+    Ok(refreshed)
+}
+
+/// Explicitly cancel any existing instance (removing its old keyboard) and start `dialog_id`
+/// from scratch with clean state and widget stores (`D4`).
+pub async fn restart<Store, Clk, A, D, E>(
+    registry: &FlowRegistry<Store, Clk, DialogCtx<A, D>, E>,
+    ctx: &DialogCtx<A, D>,
+    dialog_id: &str,
+) -> Result<(), FlowError<E>>
+where
+    Store: FlowStore + 'static,
+    Clk: Clock + 'static,
+    A: DialogApi + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+{
+    let _ = registry
+        .cancel_instance(ctx, &ctx.session_key, &dialog_flow_name(dialog_id), None)
+        .await?;
+    start(registry, ctx, dialog_id).await
+}
+
+/// Read the ID of the dialog that opened the currently handled dialog, if any (`AC-D4.5`).
+#[must_use]
+pub fn caller<A, D>(ctx: &DialogCtx<A, D>) -> Option<String> {
+    caller_from_scope(&ctx.scope)
+}
+
+/// Re-render the calling dialog when returning from a linked dialog (`AC-D4.5`).
+///
+/// Returns `Ok(true)` if a live caller dialog existed and was refreshed, `Ok(false)` otherwise.
+pub async fn return_to_caller<Store, Clk, A, D, E>(
+    registry: &FlowRegistry<Store, Clk, DialogCtx<A, D>, E>,
+    ctx: &DialogCtx<A, D>,
+) -> Result<bool, FlowError<E>>
+where
+    Store: FlowStore + 'static,
+    Clk: Clock + 'static,
+    A: DialogApi + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+{
+    let Some(caller_id) = caller(ctx) else {
+        return Ok(false);
+    };
+    refresh(registry, ctx, &caller_id).await
+}
+
+/// Show a toast notification for the active button click, suppressing the engine's
+/// automatic callback answer (`AC-D4.4`, `AC-D5.5`).
+pub async fn toast<A, D>(ctx: &DialogCtx<A, D>, text: impl Into<String>) -> Result<bool, A::Error>
+where
+    A: DialogApi,
+{
+    answer_toast(ctx, text).await
+}
+
+/// Show a modal alert for the active button click, suppressing the engine's
+/// automatic callback answer (`AC-D4.4`, `AC-D5.5`).
+pub async fn alert<A, D>(ctx: &DialogCtx<A, D>, text: impl Into<String>) -> Result<bool, A::Error>
+where
+    A: DialogApi,
+{
+    answer_alert(ctx, text).await
+}

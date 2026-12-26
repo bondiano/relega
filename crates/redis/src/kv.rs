@@ -121,6 +121,20 @@ end
 return {1, ver}
 ";
 
+/// Atomic Lua compare-and-delete script checking the 8-byte big-endian version header
+/// and deleting the key only on exact match without returning stored payloads on mismatch.
+const LUA_CAD_SCRIPT: &str = r"
+local key = KEYS[1]
+local exp_ver = ARGV[1]
+
+local cur = redis.call('GET', key)
+if cur ~= false and #cur >= 8 and string.sub(cur, 1, 8) == exp_ver then
+  redis.call('DEL', key)
+  return 1
+end
+return 0
+";
+
 /// Configuration for [`RedisKvStore`].
 #[derive(Clone)]
 pub struct RedisConfig {
@@ -197,6 +211,7 @@ struct RedisInner {
     next_generation: AtomicU64,
     set_script: Script,
     cas_script: Script,
+    cad_script: Script,
 }
 
 impl fmt::Debug for RedisKvStore {
@@ -230,6 +245,7 @@ impl RedisKvStore {
                 next_generation: AtomicU64::new(1),
                 set_script: Script::new(LUA_SET_SCRIPT),
                 cas_script: Script::new(LUA_CAS_SCRIPT),
+                cad_script: Script::new(LUA_CAD_SCRIPT),
             }),
         };
         store.ping().await?;
@@ -383,6 +399,25 @@ impl KeyValueStore for RedisKvStore {
             let (conn_gen, mut conn) = self.get_connection().await?;
             let removed: i64 = self.run_cmd(conn_gen, conn.del::<_, i64>(&full)).await?;
             Ok(removed > 0)
+        }
+    }
+
+    fn compare_and_delete(
+        &self,
+        key: &str,
+        expected: Version,
+    ) -> impl Future<Output = Result<bool, StorageError>> + Send {
+        let key = key.to_owned();
+        async move {
+            let full = self.full_key(&key)?;
+            let exp_bytes = expected.0.to_be_bytes();
+            let (conn_gen, mut conn) = self.get_connection().await?;
+            let mut inv = self.inner.cad_script.prepare_invoke();
+            inv.key(&full).arg(exp_bytes.as_slice());
+            let reply: i64 = self
+                .run_cmd(conn_gen, inv.invoke_async::<i64>(&mut conn))
+                .await?;
+            decode_cad_reply(reply)
         }
     }
 
@@ -574,6 +609,17 @@ fn decode_stored_value(bytes: &[u8]) -> Result<StoredValue, StorageError> {
     })
 }
 
+fn decode_cad_reply(reply: i64) -> Result<bool, StorageError> {
+    match reply {
+        1 => Ok(true),
+        0 => Ok(false),
+        other => Err(StorageError::backend(
+            BackendErrorKind::Corruption,
+            format!("unexpected Redis CAD reply: {other}"),
+        )),
+    }
+}
+
 fn decode_cas_reply(value: RedisValue) -> Result<CasOutcome, StorageError> {
     let RedisValue::Array(items) = value else {
         return Err(StorageError::backend(
@@ -708,5 +754,13 @@ mod tests {
 
         let no_auth = RedisConfig::new("redis://127.0.0.1:6379/");
         assert!(format!("{no_auth:?}").contains("redis://127.0.0.1:6379/"));
+    }
+
+    #[test]
+    fn decode_cad_reply_handles_match_mismatch_and_corruption() {
+        assert_eq!(decode_cad_reply(1), Ok(true));
+        assert_eq!(decode_cad_reply(0), Ok(false));
+        let err = decode_cad_reply(2).expect_err("invalid reply");
+        assert_eq!(err.backend_kind(), Some(BackendErrorKind::Corruption));
     }
 }

@@ -21,9 +21,15 @@ pub mod bot;
 #[cfg(feature = "cbor")]
 pub mod cbor;
 pub mod domain;
+#[cfg(feature = "telegram")]
+pub mod format;
+#[cfg(feature = "telegram")]
+pub mod keyboard;
 pub mod messaging;
 pub mod router;
 pub mod scene;
+#[cfg(feature = "std")]
+pub mod scope;
 #[cfg(feature = "telegram")]
 pub mod session;
 #[cfg(feature = "telegram")]

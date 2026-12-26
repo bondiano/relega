@@ -6,9 +6,11 @@ use std::sync::Arc;
 use core::future::ready;
 use core::marker::PhantomData;
 
+#[cfg(feature = "std")]
+use crate::scope::TurnScope;
 use crate::wait::WaitScope;
 #[cfg(feature = "std")]
-use crate::wait::{ActiveWait, WaitAttemptId, WaitHandle, WaitSlot, run_turn_with_wait};
+use crate::wait::{WaitAttemptId, WaitHandle, WaitSlot, WaitStepKind, run_turn_with_wait};
 
 /// Event assumed by the legacy bot API when the Telegram adapter is enabled.
 /// Specify the event explicitly for a portable program.
@@ -55,10 +57,26 @@ pub struct Context<'a, S, D, M = DefaultEvent> {
     pub update: &'a M,
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     pub(crate) wait: WaitScope<'a>,
+    #[cfg(feature = "std")]
+    pub(crate) scope: TurnScope,
 }
 
 impl<'a, S, D, M> Context<'a, S, D, M> {
+    /// Construct a standalone context not attached to an actor wait slot,
+    /// backed by a live per-turn [`TurnScope`].
+    #[cfg(feature = "std")]
+    pub fn new(session: &'a S, deps: &'a D, update: &'a M) -> Self {
+        Self {
+            session,
+            deps,
+            update,
+            wait: WaitScope::detached(),
+            scope: TurnScope::new(),
+        }
+    }
+
     /// Construct a standalone context not attached to an actor wait slot.
+    #[cfg(not(feature = "std"))]
     pub const fn new(session: &'a S, deps: &'a D, update: &'a M) -> Self {
         Self {
             session,
@@ -68,19 +86,41 @@ impl<'a, S, D, M> Context<'a, S, D, M> {
         }
     }
 
+    /// Construct a standalone context attached to a live per-turn [`TurnScope`].
     #[cfg(feature = "std")]
-    pub(crate) const fn with_wait(
+    pub const fn with_scope(session: &'a S, deps: &'a D, update: &'a M, scope: TurnScope) -> Self {
+        Self {
+            session,
+            deps,
+            update,
+            wait: WaitScope::detached(),
+            scope,
+        }
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) const fn with_wait_and_scope(
         session: &'a S,
         deps: &'a D,
         update: &'a M,
         wait: WaitScope<'a>,
+        scope: TurnScope,
     ) -> Self {
         Self {
             session,
             deps,
             update,
             wait,
+            scope,
         }
+    }
+
+    /// Clone a handle to this turn's [`TurnScope`] (callback-answer flag, webhook-reply
+    /// bypass, and typed per-update extensions).
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn scope(&self) -> TurnScope {
+        self.scope.clone()
     }
 
     /// Obtain a handle for arming or cancelling a short in-memory `wait` on the
@@ -88,7 +128,7 @@ impl<'a, S, D, M> Context<'a, S, D, M> {
     #[cfg(feature = "std")]
     #[must_use]
     pub fn wait(&self) -> WaitHandle<S, D, M> {
-        self.wait.handle()
+        self.wait.handle_with_scope(&self.scope)
     }
 }
 
@@ -202,7 +242,15 @@ macro_rules! plugin_group {
         {
             async fn handle(&self, ctx: Context<'_, S, D, M>) -> Result<Change<S>, E> {
                 $(
-                    match self.$index.handle(Context { ..ctx }).await? {
+                    let branch_ctx = Context {
+                        session: ctx.session,
+                        deps: ctx.deps,
+                        update: ctx.update,
+                        wait: ctx.wait,
+                        #[cfg(feature = "std")]
+                        scope: ctx.scope.clone(),
+                    };
+                    match self.$index.handle(branch_ctx).await? {
                         Change::Pass => {}
                         claimed => return Ok(claimed),
                     }
@@ -295,12 +343,23 @@ impl<S: Sync, E, D: Sync, M: Sync, B: Program<S, E, D, M>, P: Plugin<S, E, D, M>
     }
 
     async fn dispatch(&self, session: &S, update: &M) -> Result<Change<S>, E> {
-        self.dispatch_in(Context::new(session, self.dependencies(), update))
-            .await
+        #[cfg(feature = "std")]
+        let ctx = Context::with_scope(session, self.dependencies(), update, TurnScope::new());
+        #[cfg(not(feature = "std"))]
+        let ctx = Context::new(session, self.dependencies(), update);
+        self.dispatch_in(ctx).await
     }
 
     async fn dispatch_in(&self, ctx: Context<'_, S, D, M>) -> Result<Change<S>, E> {
-        match self.0.dispatch_in(Context { ..ctx }).await? {
+        let first_ctx = Context {
+            session: ctx.session,
+            deps: ctx.deps,
+            update: ctx.update,
+            wait: ctx.wait,
+            #[cfg(feature = "std")]
+            scope: ctx.scope.clone(),
+        };
+        match self.0.dispatch_in(first_ctx).await? {
             Change::Pass => {}
             claimed => return Ok(claimed),
         }
@@ -443,10 +502,16 @@ impl<S, M> Actor<S, M> {
         D: Sync + 'static,
         M: Send + Sync + 'static,
     {
-        let (active, cell, _expired) = self.wait.prepare_turn(now_ms);
-        let prev_attempt = active.as_ref().map(ActiveWait::attempt_id);
+        let (prev_attempt, cell, _expired) = self.wait.prepare_turn(now_ms);
+        let mut guard = WaitTurnGuard {
+            slot: &mut self.wait,
+            previous_attempt: prev_attempt,
+            disarmed: false,
+        };
         let (result, returned_wait, step_kind) =
-            run_turn_with_wait(active, cell, &self.session, program, update).await;
+            run_turn_with_wait(cell, &self.session, program, update).await;
+        guard.disarmed = true;
+        drop(guard);
         match result {
             Ok(change) => {
                 let _ = self
@@ -467,6 +532,24 @@ impl<S, M> Actor<S, M> {
                     .settle_turn(false, prev_attempt, returned_wait, step_kind);
                 Err(err)
             }
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+struct WaitTurnGuard<'a> {
+    slot: &'a mut WaitSlot,
+    previous_attempt: Option<WaitAttemptId>,
+    disarmed: bool,
+}
+
+#[cfg(feature = "std")]
+impl Drop for WaitTurnGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = self
+                .slot
+                .settle_turn(false, self.previous_attempt, None, WaitStepKind::NoWait);
         }
     }
 }

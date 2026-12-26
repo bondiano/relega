@@ -1,10 +1,13 @@
 //! Pure-Rust static style, totality, and CI workflow invariant checks.
 //!
-//! Enforces three repo-wide guardrails without external script runtimes:
+//! Enforces four repo-wide guardrails without external script runtimes:
 //! 1. **No IIFEs** (`(|| ...)()` / `(move || ...)()`), mirroring `wss-boost`'s style gate.
-//! 2. **Totality on `relega-types`**, forbidding panic/unwrap/expect macros and methods on
+//! 2. **No two-arm wildcard `match`** (`match x { A => ..., B => ..., _ => {} }`), which
+//!    must be written with `if let ... else if let ...` (supports `--fix` for pure place
+//!    scrutinees).
+//! 3. **Totality on `relega-types`**, forbidding panic/unwrap/expect macros and methods on
 //!    Telegram Bot API decode and model paths (outside `#[cfg(test)]`).
-//! 3. **CI workflow invariants** in `.github/workflows/ci.yml` (`permissions: contents: read`
+//! 4. **CI workflow invariants** in `.github/workflows/ci.yml` (`permissions: contents: read`
 //!    and concurrency rules that supersede main/PR runs while keeping release tags separate).
 
 use std::ffi::OsStr;
@@ -38,11 +41,23 @@ const TOTALITY_FORBIDDEN: &[(&str, &str)] = &[
 ];
 
 pub(super) fn check(repo_root: &Path) -> Result<()> {
+    run(repo_root, false)
+}
+
+pub(super) fn run(repo_root: &Path, fix: bool) -> Result<()> {
     let mut errors = Vec::new();
 
     let rs_files = collect_rust_files(repo_root)?;
+    let mut fixed_count = 0_usize;
+    if fix {
+        fixed_count = fix_two_arm_matches(&rs_files)?;
+    }
+
     let iife_findings = lint_no_iife(repo_root, &rs_files)?;
     errors.extend(iife_findings);
+
+    let two_arm_findings = lint_no_two_arm_wildcard_match(repo_root, &rs_files)?;
+    errors.extend(two_arm_findings);
 
     let types_src = repo_root.join("crates/types/src");
     let totality_findings = lint_totality(repo_root, &types_src)?;
@@ -53,12 +68,24 @@ pub(super) fn check(repo_root: &Path) -> Result<()> {
     }
 
     if errors.is_empty() {
-        println!(
-            "style OK ({} Rust files checked: no IIFEs, relega-types totality, ci.yml invariants)",
-            rs_files.len()
-        );
+        if fixed_count > 0 {
+            println!(
+                "style OK ({} Rust files checked, {fixed_count} two-arm wildcard match(es) rewritten; run `cargo fmt --all`)",
+                rs_files.len()
+            );
+        } else {
+            println!(
+                "style OK ({} Rust files checked: no IIFEs, no two-arm wildcard matches, relega-types totality, ci.yml invariants)",
+                rs_files.len()
+            );
+        }
         Ok(())
     } else {
+        if fixed_count > 0 {
+            eprintln!(
+                "style --fix rewrote {fixed_count} two-arm wildcard match(es); remaining issues require manual edits:"
+            );
+        }
         bail!("style checks failed:\n  {}", errors.join("\n  "));
     }
 }
@@ -370,6 +397,627 @@ fn lint_no_iife(repo_root: &Path, files: &[PathBuf]) -> Result<Vec<String>> {
     Ok(findings)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MatchArmSpan {
+    has_attr: bool,
+    has_cfg_attr: bool,
+    pat_start: usize,
+    pat_end: usize,
+    guard: Option<(usize, usize)>,
+    body_start: usize,
+    body_end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TwoArmMatch {
+    line: usize,
+    match_start: usize,
+    match_end: usize,
+    open_brace: usize,
+    scrutinee_start: usize,
+    scrutinee_end: usize,
+    arms: [MatchArmSpan; 3],
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn trim_span(bytes: &[u8], mut start: usize, mut end: usize) -> (usize, usize) {
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    (start, end)
+}
+
+fn starts_with_keyword(bytes: &[u8], pos: usize, kw: &[u8]) -> bool {
+    if !bytes[pos..].starts_with(kw) {
+        return false;
+    }
+    if pos > 0 && is_ident_byte(bytes[pos - 1]) {
+        return false;
+    }
+    let after = pos + kw.len();
+    after >= bytes.len() || !is_ident_byte(bytes[after])
+}
+
+fn find_match_open_brace(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut paren = 0_usize;
+    let mut bracket = 0_usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => {
+                if paren == 0 {
+                    return None;
+                }
+                paren -= 1;
+            }
+            b'[' => bracket += 1,
+            b']' => {
+                if bracket == 0 {
+                    return None;
+                }
+                bracket -= 1;
+            }
+            b'{' if paren == 0 && bracket == 0 => return Some(i),
+            b';' | b'}' if paren == 0 && bracket == 0 => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_top_level_arrow(bytes: &[u8], start: usize, end: usize) -> Option<usize> {
+    let mut paren = 0_usize;
+    let mut bracket = 0_usize;
+    let mut brace = 0_usize;
+    let mut i = start;
+    while i + 1 < end {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'=' if paren == 0 && bracket == 0 && brace == 0 && bytes[i + 1] == b'>' => {
+                return Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_pattern_and_guard(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+) -> ((usize, usize), Option<(usize, usize)>) {
+    let mut paren = 0_usize;
+    let mut bracket = 0_usize;
+    let mut brace = 0_usize;
+    let mut i = start;
+    while i < end {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'i' if paren == 0
+                && bracket == 0
+                && brace == 0
+                && starts_with_keyword(bytes, i, b"if") =>
+            {
+                let pat = trim_span(bytes, start, i);
+                let guard = trim_span(bytes, i + 2, end);
+                return (pat, Some(guard));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (trim_span(bytes, start, end), None)
+}
+
+fn skip_leading_attrs(bytes: &[u8], mut cursor: usize, end: usize) -> Option<(usize, bool, bool)> {
+    let mut has_attr = false;
+    let mut has_cfg_attr = false;
+    loop {
+        cursor = skip_space(bytes, cursor);
+        if cursor + 1 >= end || bytes[cursor] != b'#' || bytes[cursor + 1] != b'[' {
+            return Some((cursor, has_attr, has_cfg_attr));
+        }
+        let close = find_matching_close(bytes, cursor + 1, b'[', b']')?;
+        if close >= end {
+            return None;
+        }
+        has_attr = true;
+        let inner = trim_span(bytes, cursor + 2, close);
+        if bytes[inner.0..inner.1].starts_with(b"cfg") {
+            let next_after = inner.0 + 3;
+            if next_after < inner.1
+                && (bytes[next_after] == b'(' || bytes[inner.0..inner.1].starts_with(b"cfg_attr"))
+            {
+                has_cfg_attr = true;
+            }
+        }
+        cursor = close + 1;
+    }
+}
+
+fn find_block_expr_end(bytes: &[u8], start: usize, end: usize) -> Option<usize> {
+    let mut pos = skip_space(bytes, start);
+    if pos >= end {
+        return None;
+    }
+    // Optional loop/block label `'label:`.
+    if bytes[pos] == b'\'' {
+        let mut j = pos + 1;
+        while j < end && is_ident_byte(bytes[j]) {
+            j += 1;
+        }
+        let colon = skip_space(bytes, j);
+        if colon < end && bytes[colon] == b':' && (colon + 1 >= end || bytes[colon + 1] != b':') {
+            pos = skip_space(bytes, colon + 1);
+            if pos >= end {
+                return None;
+            }
+        }
+    }
+    if bytes[pos] == b'{' {
+        let close = find_matching_close(bytes, pos, b'{', b'}')?;
+        return (close < end).then_some(close + 1);
+    }
+    if starts_with_keyword(bytes, pos, b"if") {
+        return skip_if_chain_end(bytes, pos, end);
+    }
+    for kw in [
+        b"match".as_slice(),
+        b"loop".as_slice(),
+        b"while".as_slice(),
+        b"for".as_slice(),
+        b"unsafe".as_slice(),
+        b"async".as_slice(),
+        b"const".as_slice(),
+    ] {
+        if starts_with_keyword(bytes, pos, kw) {
+            let open = find_block_open_before_break(bytes, pos + kw.len(), end)?;
+            let close = find_matching_close(bytes, open, b'{', b'}')?;
+            return (close < end).then_some(close + 1);
+        }
+    }
+    None
+}
+
+fn find_block_open_before_break(bytes: &[u8], start: usize, end: usize) -> Option<usize> {
+    let mut paren = 0_usize;
+    let mut bracket = 0_usize;
+    let mut i = start;
+    while i < end {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' if paren == 0 && bracket == 0 => return Some(i),
+            b',' | b';' | b'|' if paren == 0 && bracket == 0 => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_if_chain_end(bytes: &[u8], mut pos: usize, end: usize) -> Option<usize> {
+    loop {
+        let open = find_block_open_before_break(bytes, pos + 2, end)?;
+        let close = find_matching_close(bytes, open, b'{', b'}')?;
+        if close >= end {
+            return None;
+        }
+        let next = skip_space(bytes, close + 1);
+        if next < end && starts_with_keyword(bytes, next, b"else") {
+            let after_else = skip_space(bytes, next + 4);
+            if after_else < end && bytes[after_else] == b'{' {
+                let else_close = find_matching_close(bytes, after_else, b'{', b'}')?;
+                return (else_close < end).then_some(else_close + 1);
+            }
+            if after_else < end && starts_with_keyword(bytes, after_else, b"if") {
+                pos = after_else;
+                continue;
+            }
+            return None;
+        }
+        return Some(close + 1);
+    }
+}
+
+fn starts_expr_continuation(bytes: &[u8], pos: usize, end: usize) -> bool {
+    if pos >= end {
+        return false;
+    }
+    let b = bytes[pos];
+    if matches!(b, b'.' | b'?' | b'+' | b'/' | b'%' | b'^') {
+        return true;
+    }
+    if starts_with_keyword(bytes, pos, b"as") {
+        return true;
+    }
+    pos + 1 < end
+        && matches!(
+            &bytes[pos..pos + 2],
+            b"==" | b"!=" | b"&&" | b"||" | b"<=" | b">="
+        )
+}
+
+fn parse_match_arm_body(bytes: &[u8], start: usize, end: usize) -> Option<(usize, usize)> {
+    let (expr_pos, _, _) = skip_leading_attrs(bytes, start, end)?;
+    if let Some(after_block) = find_block_expr_end(bytes, expr_pos, end) {
+        let next = skip_space(bytes, after_block);
+        if next >= end {
+            let (_, body_end) = trim_span(bytes, start, after_block);
+            return Some((body_end, end));
+        }
+        if bytes[next] == b',' {
+            let (_, body_end) = trim_span(bytes, start, after_block);
+            return Some((body_end, next + 1));
+        }
+        if !starts_expr_continuation(bytes, next, end) {
+            let (_, body_end) = trim_span(bytes, start, after_block);
+            return Some((body_end, next));
+        }
+    }
+
+    let mut paren = 0_usize;
+    let mut bracket = 0_usize;
+    let mut brace = 0_usize;
+    let mut i = expr_pos;
+    while i < end {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b',' if paren == 0 && bracket == 0 && brace == 0 => {
+                let (_, body_end) = trim_span(bytes, start, i);
+                return Some((body_end, i + 1));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let (_, body_end) = trim_span(bytes, start, end);
+    Some((body_end, end))
+}
+
+fn parse_match_arms(bytes: &[u8], start: usize, end: usize) -> Option<Vec<MatchArmSpan>> {
+    let mut arms = Vec::new();
+    let mut cursor = start;
+    while cursor < end {
+        let (pat_start, has_attr, has_cfg_attr) = skip_leading_attrs(bytes, cursor, end)?;
+        if pat_start >= end {
+            break;
+        }
+        let arrow = find_top_level_arrow(bytes, pat_start, end)?;
+        let ((pat_start, pat_end), guard) = split_pattern_and_guard(bytes, pat_start, arrow);
+        if pat_start >= pat_end {
+            return None;
+        }
+        let body_start = skip_space(bytes, arrow + 2);
+        if body_start >= end {
+            return None;
+        }
+        let (body_end, next_cursor) = parse_match_arm_body(bytes, body_start, end)?;
+        if body_start >= body_end {
+            return None;
+        }
+        arms.push(MatchArmSpan {
+            has_attr,
+            has_cfg_attr,
+            pat_start,
+            pat_end,
+            guard,
+            body_start,
+            body_end,
+        });
+        cursor = next_cursor;
+    }
+    Some(arms)
+}
+
+fn is_empty_arm_body(body: &str) -> bool {
+    let trimmed = body.trim();
+    if let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        return inner.trim().is_empty();
+    }
+    if let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        return inner.trim().is_empty();
+    }
+    false
+}
+
+/// Detect `match` expressions with exactly two meaningful arms followed by an empty wildcard
+/// `_ => {}` or `_ => ()`, which should be written with `if let ... else if let ...`.
+fn find_two_arm_wildcard_matches(source: &str) -> Vec<TwoArmMatch> {
+    let stripped = strip_comments_and_literals(source);
+    debug_assert_eq!(stripped.len(), source.len());
+    let bytes = stripped.as_bytes();
+    let len = bytes.len();
+    let mut hits = Vec::new();
+    let mut i = 0;
+
+    while i + 5 < len {
+        if bytes[i] == b'm'
+            && starts_with_keyword(bytes, i, b"match")
+            && (i == 0 || (bytes[i - 1] != b'.' && bytes[i - 1] != b'#'))
+        {
+            if let Some(found) = try_parse_two_arm_match(&stripped, bytes, i) {
+                hits.push(found);
+            }
+            i += 5;
+            continue;
+        }
+        i += 1;
+    }
+    hits
+}
+
+fn try_parse_two_arm_match(
+    stripped: &str,
+    bytes: &[u8],
+    match_start: usize,
+) -> Option<TwoArmMatch> {
+    let scrutinee_cursor = skip_space(bytes, match_start + 5);
+    if scrutinee_cursor >= bytes.len()
+        || matches!(
+            bytes[scrutinee_cursor],
+            b'{' | b';' | b':' | b'=' | b',' | b')' | b']' | b'}' | b'!'
+        )
+    {
+        return None;
+    }
+    let open_brace = find_match_open_brace(bytes, scrutinee_cursor)?;
+    let (scrutinee_start, scrutinee_end) = trim_span(bytes, scrutinee_cursor, open_brace);
+    if scrutinee_start >= scrutinee_end {
+        return None;
+    }
+    let close_brace = find_matching_close(bytes, open_brace, b'{', b'}')?;
+    let parsed_arms = parse_match_arms(bytes, open_brace + 1, close_brace)?;
+    let [first, second, wildcard]: [MatchArmSpan; 3] = parsed_arms.try_into().ok()?;
+    if first.has_cfg_attr || second.has_cfg_attr || wildcard.has_cfg_attr || wildcard.has_attr {
+        return None;
+    }
+    if wildcard.guard.is_some() || &stripped[wildcard.pat_start..wildcard.pat_end] != "_" {
+        return None;
+    }
+    if !is_empty_arm_body(&stripped[wildcard.body_start..wildcard.body_end]) {
+        return None;
+    }
+    if is_empty_arm_body(&stripped[first.body_start..first.body_end])
+        || is_empty_arm_body(&stripped[second.body_start..second.body_end])
+    {
+        return None;
+    }
+    if (first.guard.is_none() && &stripped[first.pat_start..first.pat_end] == "_")
+        || (second.guard.is_none() && &stripped[second.pat_start..second.pat_end] == "_")
+    {
+        return None;
+    }
+    Some(TwoArmMatch {
+        line: line_number_at(stripped, match_start),
+        match_start,
+        match_end: close_brace + 1,
+        open_brace,
+        scrutinee_start,
+        scrutinee_end,
+        arms: [first, second, wildcard],
+    })
+}
+
+fn is_pure_place_scrutinee(scrutinee: &str) -> bool {
+    let trimmed = scrutinee.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if !trimmed.bytes().all(|b| {
+        is_ident_byte(b) || matches!(b, b'.' | b':' | b'&' | b'*') || b.is_ascii_whitespace()
+    }) {
+        return false;
+    }
+    // Reject `.await` because re-evaluating it would poll a future twice.
+    let bytes = trimmed.as_bytes();
+    for (idx, window) in bytes.windows(6).enumerate() {
+        if window == b".await" {
+            let after = idx + 6;
+            if after >= bytes.len() || !is_ident_byte(bytes[after]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn normalize_body_for_eq(body: &str) -> String {
+    let mut trimmed = body.trim();
+    if let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        trimmed = inner.trim();
+    }
+    trimmed = trimmed.trim_end_matches(';').trim();
+    trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn has_comment_in_slice(slice: &str) -> bool {
+    slice.contains("//") || slice.contains("/*")
+}
+
+fn contains_top_level_or(guard: &str) -> bool {
+    let bytes = guard.as_bytes();
+    let mut paren = 0_usize;
+    let mut bracket = 0_usize;
+    let mut brace = 0_usize;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'|' if paren == 0 && bracket == 0 && brace == 0 && bytes[i + 1] == b'|' => {
+                return true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn render_two_arm_autofix(source: &str, stripped: &str, m: &TwoArmMatch) -> Option<String> {
+    if m.arms[0].has_attr || m.arms[1].has_attr {
+        return None;
+    }
+    if !is_pure_place_scrutinee(&stripped[m.scrutinee_start..m.scrutinee_end]) {
+        return None;
+    }
+    // Never drop comments located between match arms or around the wildcard arm.
+    let gaps = [
+        &source[m.open_brace + 1..m.arms[0].pat_start],
+        &source[m.arms[0].body_end..m.arms[1].pat_start],
+        &source[m.arms[1].body_end..m.match_end - 1],
+    ];
+    if gaps.iter().any(|gap| has_comment_in_slice(gap)) {
+        return None;
+    }
+    let body0 = source[m.arms[0].body_start..m.arms[0].body_end].trim();
+    let body1 = source[m.arms[1].body_start..m.arms[1].body_end].trim();
+    // Skip identical arm bodies so autofix never introduces `clippy::if_same_then_else`.
+    if normalize_body_for_eq(body0) == normalize_body_for_eq(body1) {
+        return None;
+    }
+
+    let scrutinee = source[m.scrutinee_start..m.scrutinee_end].trim();
+    let branch0 = format_if_let_arm("if", source, stripped, scrutinee, &m.arms[0]);
+    let branch1 = format_if_let_arm("else if", source, stripped, scrutinee, &m.arms[1]);
+    Some(format!("{branch0} {branch1}"))
+}
+
+fn format_if_let_arm(
+    keyword: &str,
+    source: &str,
+    stripped: &str,
+    scrutinee: &str,
+    arm: &MatchArmSpan,
+) -> String {
+    let pat = source[arm.pat_start..arm.pat_end].trim();
+    let body = source[arm.body_start..arm.body_end].trim();
+    let body_block = if body.starts_with('{') && body.ends_with('}') {
+        body.to_owned()
+    } else if body.ends_with(';') || body.ends_with('}') {
+        format!("{{ {body} }}")
+    } else {
+        format!("{{ {body}; }}")
+    };
+    if let Some((g_start, g_end)) = arm.guard {
+        let guard_src = source[g_start..g_end].trim();
+        let guard_stripped = stripped[g_start..g_end].trim();
+        if contains_top_level_or(guard_stripped) {
+            format!("{keyword} let {pat} = {scrutinee} && ({guard_src}) {body_block}")
+        } else {
+            format!("{keyword} let {pat} = {scrutinee} && {guard_src} {body_block}")
+        }
+    } else {
+        format!("{keyword} let {pat} = {scrutinee} {body_block}")
+    }
+}
+
+fn autofix_two_arm_matches_in_str(source: &str) -> (String, usize) {
+    let mut current = source.to_owned();
+    let mut total_fixed = 0_usize;
+
+    loop {
+        let stripped = strip_comments_and_literals(&current);
+        let candidates = find_two_arm_wildcard_matches(&current);
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        for m in &candidates {
+            if let Some(replacement) = render_two_arm_autofix(&current, &stripped, m) {
+                edits.push((m.match_start, m.match_end, replacement));
+            }
+        }
+        if edits.is_empty() {
+            break;
+        }
+        // Keep only non-overlapping outermost edits in this pass.
+        edits.sort_by_key(|(start, _, _)| *start);
+        let mut non_overlapping: Vec<(usize, usize, String)> = Vec::new();
+        let mut last_end = 0_usize;
+        for edit in edits {
+            if edit.0 >= last_end {
+                last_end = edit.1;
+                non_overlapping.push(edit);
+            }
+        }
+        total_fixed += non_overlapping.len();
+        for (start, end, replacement) in non_overlapping.into_iter().rev() {
+            current.replace_range(start..end, &replacement);
+        }
+    }
+
+    (current, total_fixed)
+}
+
+fn fix_two_arm_matches(files: &[PathBuf]) -> Result<usize> {
+    let mut total_fixed = 0_usize;
+    for file in files {
+        let source = fs::read_to_string(file)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to read {}", file.display()))?;
+        let (updated, fixed) = autofix_two_arm_matches_in_str(&source);
+        if fixed > 0 {
+            fs::write(file, updated)
+                .into_diagnostic()
+                .wrap_err_with(|| format!("failed to write {}", file.display()))?;
+            total_fixed += fixed;
+        }
+    }
+    Ok(total_fixed)
+}
+
+fn lint_no_two_arm_wildcard_match(repo_root: &Path, files: &[PathBuf]) -> Result<Vec<String>> {
+    let mut findings = Vec::new();
+    for file in files {
+        let source = fs::read_to_string(file)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to read {}", file.display()))?;
+        let rel = file.strip_prefix(repo_root).unwrap_or(file);
+        for m in find_two_arm_wildcard_matches(&source) {
+            let snippet = source
+                .lines()
+                .nth(m.line.saturating_sub(1))
+                .map_or_default(str::trim);
+            findings.push(format!(
+                "{}:{}: `match` with two meaningful arms and empty `_` wildcard — rewrite with `if let ... else if let ...` (or run `cargo relega style --fix`) ({snippet})",
+                rel.display(),
+                m.line
+            ));
+        }
+    }
+    Ok(findings)
+}
+
 /// Remove `#[cfg(test)] mod ... { ... }` blocks from stripped source before totality scanning.
 fn strip_cfg_test_blocks(stripped: &str) -> String {
     let bytes = stripped.as_bytes();
@@ -545,5 +1193,113 @@ mod tests {
 
         let bad_cancel = "name: Relega checks\npermissions:\n  contents: read\nconcurrency:\n  group: ci-${{ github.workflow }}-${{ github.ref }}\n  cancel-in-progress: true\n";
         assert!(check_ci_workflow_str(bad_cancel).is_err());
+    }
+
+    #[test]
+    fn two_arm_wildcard_match_flags_only_two_meaningful_arms_with_empty_wildcard() {
+        let src = r"
+fn flagged(target: &EditTarget) {
+    match target {
+        EditTarget::ChatMessage(binding) => {
+            do_chat(binding);
+        }
+        EditTarget::Inline { id } => {
+            do_inline(id);
+        }
+        _ => {}
+    }
+}
+
+fn flagged_unit_wildcard(x: Option<i32>) {
+    match x {
+        Some(1) => a(),
+        Some(2) => b(),
+        _ => (),
+    }
+}
+
+fn allowed_exhaustive(x: Two) {
+    match x {
+        Two::A => a(),
+        Two::B => b(),
+    }
+}
+
+fn allowed_named_empty_third(x: Three) {
+    match x {
+        Three::A => a(),
+        Three::B => b(),
+        Three::C => {}
+    }
+}
+
+fn allowed_three_meaningful(x: Four) {
+    match x {
+        Four::A => a(),
+        Four::B => b(),
+        Four::C => c(),
+        _ => {}
+    }
+}
+
+fn allowed_non_empty_wildcard(x: Four) {
+    match x {
+        Four::A => a(),
+        Four::B => b(),
+        _ => fallback(),
+    }
+}
+";
+        let lines: Vec<usize> = find_two_arm_wildcard_matches(src)
+            .into_iter()
+            .map(|m| m.line)
+            .collect();
+        assert_eq!(lines, vec![3, 15]);
+    }
+
+    #[test]
+    fn two_arm_wildcard_match_autofix_rewrites_pure_place_and_skips_impure_or_duplicate_bodies() {
+        let src = r"
+fn apply(target: &EditTarget) {
+    match target {
+        EditTarget::ChatMessage(binding) => {
+            do_chat(binding);
+        }
+        EditTarget::Inline { id } => {
+            do_inline(id);
+        }
+        _ => {}
+    }
+}
+
+fn impure() {
+    match next_event() {
+        Event::A(v) => handle_a(v),
+        Event::B(v) => handle_b(v),
+        _ => {}
+    }
+}
+
+fn duplicate(state: &State) {
+    match state {
+        State::Idle => return,
+        State::Busy if flag => return,
+        _ => {}
+    }
+}
+";
+        let (fixed, count) = autofix_two_arm_matches_in_str(src);
+        assert_eq!(count, 1);
+        assert!(
+            fixed.contains("if let EditTarget::ChatMessage(binding) = target {"),
+            "{fixed}"
+        );
+        assert!(
+            fixed.contains("else if let EditTarget::Inline { id } = target {"),
+            "{fixed}"
+        );
+        // Impure scrutinee and duplicate bodies are left for manual rewrite.
+        assert!(fixed.contains("match next_event()"), "{fixed}");
+        assert!(fixed.contains("match state"), "{fixed}");
     }
 }

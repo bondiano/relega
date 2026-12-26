@@ -766,6 +766,14 @@ mod tests {
             self.inner.delete(key)
         }
 
+        fn compare_and_delete(
+            &self,
+            key: &str,
+            expected: Version,
+        ) -> impl Future<Output = Result<bool, StorageError>> + Send {
+            self.inner.compare_and_delete(key, expected)
+        }
+
         fn compare_and_set(
             &self,
             key: &str,

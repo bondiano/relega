@@ -32,7 +32,11 @@ use std::time::Duration;
 #[cfg(feature = "telegram")]
 use relega_client::retry::Sleeper;
 #[cfg(feature = "telegram")]
-use tokio::time::sleep;
+use relega_client::stream::{StreamClock, TextChunkStream};
+#[cfg(feature = "telegram")]
+use tokio::sync::mpsc::Receiver;
+#[cfg(feature = "telegram")]
+use tokio::time::{Instant, sleep};
 
 #[cfg(feature = "telegram")]
 pub use polling::{
@@ -77,5 +81,176 @@ pub struct TokioSleeper;
 impl Sleeper for TokioSleeper {
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(sleep(duration))
+    }
+}
+
+/// [`StreamClock`] backed by `tokio::time::Instant` (respects `tokio::time::pause` and `advance`).
+#[cfg(feature = "telegram")]
+#[derive(Debug, Clone)]
+pub struct TokioStreamClock {
+    origin: Instant,
+}
+
+#[cfg(feature = "telegram")]
+impl Default for TokioStreamClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "telegram")]
+impl TokioStreamClock {
+    /// Start a Tokio stream clock anchored at the current Tokio `Instant`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+
+#[cfg(feature = "telegram")]
+impl StreamClock for TokioStreamClock {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn sleep_ms(&self, ms: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(sleep(Duration::from_millis(ms)))
+    }
+}
+
+/// [`TextChunkStream`] backed by a Tokio `mpsc::Receiver<String>`.
+#[cfg(feature = "telegram")]
+#[derive(Debug)]
+pub struct MpscChunkStream {
+    rx: Receiver<String>,
+}
+
+#[cfg(feature = "telegram")]
+impl MpscChunkStream {
+    /// Wrap a Tokio `mpsc::Receiver<String>` as a [`TextChunkStream`].
+    #[must_use]
+    pub const fn new(rx: Receiver<String>) -> Self {
+        Self { rx }
+    }
+}
+
+#[cfg(feature = "telegram")]
+impl TextChunkStream for MpscChunkStream {
+    fn next_chunk(&mut self) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+        Box::pin(self.rx.recv())
+    }
+}
+
+#[cfg(all(test, feature = "telegram"))]
+mod tests {
+    use std::time::Duration;
+
+    use relega_client::stream::{StreamClock, StreamConfig, TextChunkStream, stream_text};
+    use relega_client::target::ChatTarget;
+    use relega_testing::mock;
+    use tokio::sync::mpsc;
+    use tokio::task::yield_now;
+    use tokio::time::advance;
+
+    use super::{MpscChunkStream, TokioStreamClock};
+
+    #[tokio::test(start_paused = true)]
+    async fn tokio_stream_clock_tracks_now_sleeps_and_cancels_cleanly() {
+        let clock = TokioStreamClock::new();
+        assert_eq!(clock.now_ms(), 0);
+
+        // Dropping a pending sleep cancels immediately without panicking or stalling.
+        let cancelled = clock.sleep_ms(1_000);
+        drop(cancelled);
+
+        let sleeper = clock.sleep_ms(250);
+        advance(Duration::from_millis(250)).await;
+        sleeper.await;
+        assert_eq!(clock.now_ms(), 250);
+
+        // Dropping an in-flight stream_text future cancels its Tokio flush timer cleanly.
+        let (client, calls) = mock::interactive_client();
+        let (tx, rx) = mpsc::channel(4);
+        let target = ChatTarget::new(102);
+        let cfg = StreamConfig::with_throttle_ms(500);
+        let cancel_clock = TokioStreamClock::new();
+        let handle = tokio::spawn(async move {
+            stream_text(
+                &client,
+                &target,
+                MpscChunkStream::new(rx),
+                &cancel_clock,
+                &cfg,
+            )
+            .await
+        });
+        tx.send(String::from("First")).await.expect("send first");
+        tx.send(String::from(" buffered"))
+            .await
+            .expect("send buffered");
+        for _ in 0..4 {
+            yield_now().await;
+        }
+        assert_eq!(calls.len(), 1);
+        handle.abort();
+        let _ = handle.await;
+        advance(Duration::from_millis(1_000)).await;
+        for _ in 0..4 {
+            yield_now().await;
+        }
+        // Aborted stream never fired its pending flush timer.
+        assert_eq!(calls.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mpsc_chunk_stream_flushes_throttled_text_on_timer_while_producer_pauses() {
+        let (tx, rx) = mpsc::channel(8);
+        let mut raw_stream = MpscChunkStream::new(rx);
+        tx.send(String::from("one")).await.expect("send one");
+        assert_eq!(raw_stream.next_chunk().await.as_deref(), Some("one"));
+        drop(tx);
+        assert_eq!(raw_stream.next_chunk().await, None);
+
+        // Full end-to-end idle-producer timer flush with TokioStreamClock + MpscChunkStream.
+        let (client, calls) = mock::interactive_client();
+        let (tx, rx) = mpsc::channel(8);
+        let clock = TokioStreamClock::new();
+        let target = ChatTarget::new(101);
+        let cfg = StreamConfig::with_throttle_ms(500);
+
+        let handle = tokio::spawn(async move {
+            stream_text(&client, &target, MpscChunkStream::new(rx), &clock, &cfg).await
+        });
+
+        tx.send(String::from("Hello")).await.expect("send hello");
+        tx.send(String::from(" world")).await.expect("send world");
+        for _ in 0..4 {
+            yield_now().await;
+        }
+        // Only the initial send ran so far (" world" is throttled for 500ms).
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls.snapshot()[0].body["text"], "Hello▌");
+
+        // Advance paused Tokio time while producer stays silent -> timer flushes "Hello world▌"!
+        advance(Duration::from_millis(500)).await;
+        for _ in 0..4 {
+            yield_now().await;
+        }
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.snapshot()[1].method, "editMessageText");
+        assert_eq!(calls.snapshot()[1].body["text"], "Hello world▌");
+
+        // Closing the channel finalizes without cursor.
+        drop(tx);
+        let msg = handle
+            .await
+            .expect("join")
+            .expect("stream ok")
+            .expect("final message");
+        assert_eq!(msg.text.as_deref(), Some("Hello world"));
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.snapshot()[2].body["text"], "Hello world");
     }
 }

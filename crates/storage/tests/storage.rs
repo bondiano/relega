@@ -755,6 +755,14 @@ impl KeyValueStore for OpaqueCursorStore {
         ready(Ok(false))
     }
 
+    fn compare_and_delete(
+        &self,
+        _key: &str,
+        _expected: Version,
+    ) -> impl Future<Output = Result<bool, StorageError>> {
+        ready(Ok(false))
+    }
+
     fn compare_and_set(
         &self,
         _key: &str,

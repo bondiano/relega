@@ -162,15 +162,30 @@ impl Factory {
 
     /// Press a callback button attached to a message in this chat.
     pub fn callback(&self, id: i64, data: impl Into<String>) -> Update {
+        self.callback_on_message(id, id, data)
+    }
+
+    /// Press a callback button attached to a specific `message_id` in this chat (`T1`, `T3`).
+    pub fn callback_on_message(&self, id: i64, message_id: i64, data: impl Into<String>) -> Update {
         from_value(json!({
             "update_id": id,
             "callback_query": {
                 "id": format!("test_callback_query_{id}"), "from": self.sender(),
-                "message": self.message(id, ""), "chat_instance": "test_chat_instance",
+                "message": self.message(message_id, ""), "chat_instance": "test_chat_instance",
                 "data": data.into()
             }
         }))
         .expect("valid callback query fixture")
+    }
+
+    /// Send a geographic location message in this chat (`D4`).
+    pub fn location(&self, id: i64, latitude: f64, longitude: f64) -> Update {
+        let mut msg = self.envelope(id);
+        msg.location = Some(
+            from_value(json!({ "latitude": latitude, "longitude": longitude }))
+                .expect("valid location fixture"),
+        );
+        update(id, msg)
     }
 
     /// Press a callback button attached to an inline message (no `chat` or `message`).

@@ -1,0 +1,9 @@
+---
+source: examples/restaurant/tests/restaurant_m4_acceptance.rs
+expression: "window_frame(&render_menu_items_frame(\"Appetizers\", \"en\", &i18n))"
+---
+parse_mode: HTML
+---
+<b>🍽️ Appetizers Menu</b>
+---
+[ ← Back to Categories ](back)

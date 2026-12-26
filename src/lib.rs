@@ -32,6 +32,8 @@
 
 extern crate alloc;
 
+#[cfg(feature = "std")]
+pub mod reply;
 mod text_scene;
 #[cfg(feature = "std")]
 mod wait_choice;
@@ -39,19 +41,27 @@ mod wait_choice;
 #[cfg(feature = "axum")]
 pub use relega_axum as axum;
 pub use relega_client as client;
+pub use relega_core::format;
+pub use relega_core::keyboard;
 pub use relega_core::scene::Scene;
+#[cfg(feature = "std")]
+pub use relega_core::scope;
 pub use relega_core::session;
 pub use relega_core::update;
 pub use relega_core::{Error, bot, domain, impl_scene, parse_allowed_updates, router, scene, wait};
 #[cfg(feature = "flow")]
 pub use relega_flow as flow;
+#[cfg(feature = "i18n")]
+pub use relega_i18n as i18n;
 pub use relega_macros::Scene;
 #[cfg(feature = "reqwest")]
 pub use relega_reqwest::{ReqwestTransport, Telegram, TransportError as ReqwestError, telegram};
 #[cfg(feature = "tokio")]
 pub use relega_tokio as runtime;
 pub use relega_types::method_info::BOT_API_VERSION;
-pub use relega_types::{ChatId, TaggedVariant, method_info, model, target, update_info};
+pub use relega_types::{
+    ChatId, ParseMode, RenderedText, TaggedVariant, method_info, model, target, update_info,
+};
 #[cfg(feature = "ureq")]
 pub use relega_ureq::{
     Telegram as SyncTelegram, TransportError as UreqError, UreqTransport, telegram as telegram_sync,

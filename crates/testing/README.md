@@ -38,6 +38,7 @@ Sources: [Telega testing docs](https://github.com/bondiano/telega-gleam/blob/f29
 | `conversation_test() \|> send(...)` | `conversation().send("/media@demo_bot Summer")` with a UTF-16 `bot_command` entity |
 | `send_photo`, `send_video`, `send_audio`, `send_voice` | Same method names without arguments, plus `*_with` variants taking `model` payloads |
 | `send_message`, `send_callback` | `send_message(msg)`, `send_callback("yes")`. Also `send_inline_query(query)` and `send_update(update)` |
+| `click` / button replay | `click("Yes")`, `click_nth("Pick", 1)`, `capture_button("Yes", &slot)`, and `click_captured(&slot)` (keyed per chat; ignores failed API calls and clears on markup removal) |
 | `expect_reply`, `expect_reply_containing` | Exact match or substring. `expect_reply_in(chat, text)` also checks the target chat |
 | `expect_keyboard`, `expect_reply_with_keyboard` | `expect_keyboard(["Yes", "No"])` checks button labels. `expect_reply_with_keyboard("Continue", ["Yes"])` checks text and buttons in a single reply |
 | `expect_api_call` | `expect_api_call("copyMessage", "@log")` matches a substring in the method name, then in compact JSON. For strict method and field checks, use `expect_request(SendMessage::new(12, "Yes"))` |
@@ -86,7 +87,43 @@ let error = result.expect_err("Telegram rejected the send");
 assert!(error.to_string().contains("Telegram error 429"));
 ```
 
-The [mock](src/mock.rs) swaps out `Transport`; the regular `Client` still serializes requests and decodes responses. `message_client()` handles `sendMessage` and `copyMessage`, using synthetic chat ID `-1` for channel usernames. Unknown methods return a Telegram 404 error. `routed_client` picks the first exact match on method name. `stateful_client(|call, index| ...)` receives each request and its zero-based index. Use `mock::stub()` (`StubBuilder` + `StubAction`) for method+body matching (`on_match` / `on_request`), `Gate`-delayed responses, dropped connections (`Outcome::Unknown` / `Transient`), and reusing an existing `Calls` journal. For a custom `Execute` implementation, record calls via `Calls::record`.
+The [mock](src/mock.rs) swaps out `Transport`; the regular `Client` still serializes requests and decodes responses. `message_client()` handles `sendMessage` and `copyMessage`, using synthetic chat ID `-1` for channel usernames. `interactive_client()` covers text, media, multipart uploads (`Reply::photo_bytes`), edits, deletions, albums (without `message_id` collisions), and callbacks. Unknown methods return a Telegram 404 error. `routed_client` picks the first exact match on method name. `stateful_client(|call, index| ...)` receives each request and its zero-based index. Use `mock::stub()` (`StubBuilder` + `StubAction`) for method+body matching (`on_match` / `on_request`), `Gate`-delayed responses, dropped connections (`Outcome::Unknown` / `Transient`), and reusing an existing `Calls` journal (recording `response_message_id` and `response_ok`). For a custom `Execute` implementation, record calls via `Calls::record`.
+
+## Snapshot canonicalizers (`render`)
+
+The [`render`](src/render.rs) module provides token-free, byte-deterministic snapshot helpers:
+
+- `render::canonical_json(input)` — recursively sorts JSON object keys with two-space indentation.
+- `render::calls_transcript(calls)` — numbered Bot API transcript omitting empty `{}`/`null` bodies (while `mock::transcript` / `Calls::transcript()` prints every body explicitly).
+- `render::keyboard_grid(markup)` — ASCII button grid showing visible labels and payloads.
+- `render::formatted_frame` / `render::formatted_frame_as` / `render::entities_frame` — parse-mode (`HTML`, `Markdown`, `MarkdownV2`) and UTF-16 entity snapshots.
+- `render::window_frame(window)` *(requires `features = ["dialog"]`)* — pure dialog window frame with media header, text, and button grid.
+
+## Live-message dialog driver and navigation graphs (`dialog` feature)
+
+Enable `features = ["dialog"]` on `relega-testing` to drive `D4`/`D5` dialogs offline through real `Update`s, `Bot` + `FlowRegistryPlugin`, and `ChatActor`, and to export deterministic navigation graphs:
+
+```rust,ignore
+use relega_testing::dialog_driver::DialogDriver;
+use relega_testing::graph::{of_dialog, to_dot, to_mermaid};
+
+let mut ui = DialogDriver::new(booking_dialog(), deps)?
+    .with_cancel_command("cancel")
+    .in_chat(42)
+    .as_user(7);
+ui.start().await?;
+let old = ui.message_id().await?.expect("live message");
+ui.press("17:00").await?;
+ui.press_on_message(old, "18:30").await?;
+ui.expect_stale();
+assert_eq!(ui.last_callback_answer_text().as_deref(), Some("⏳"));
+ui.send_command("/cancel").await?;
+```
+
+- `DialogDriver::new`, `DialogDriver::with_store_and_client`, and `DialogDriver::for_program` construct drivers backed by `interactive_client()` (with `text_client()` and `media_client()` aliases) or a full production `Program`.
+- Chain `.with_plugin(...)` to install outer authorization/middleware plugins before `FlowRegistryPlugin`, `.with_cancel_command("cancel")` to register slash cancellation, and `.as_user(...)` / `.in_chat(...)` / `.with_locale(...)` (or `set_user` / `set_chat` / `set_locale`) to switch actors mid-dialog with strict per-session isolation.
+- Drive turns with `start`, `start_command`, `send_command`, `send_text`, `send_photo`, `press`, `press_label_nth`, `press_action`, `press_on_message` (searches current then historical keyboards on `message_id`, including across `ShowMode::EditLive` edits), `capture_button`, `press_handle`, `refresh`, `restart`, and `cancel`.
+- Export flow and dialog graphs via `graph::of_flow`, `graph::of_flow_metadata`, `graph::of_dialog`, and `graph::of_dialog_probing`, rendered to deterministic Graphviz DOT (`graph::to_dot`) or Mermaid (`graph::to_mermaid`) with explicit `unreached` and `truncated` annotations.
 
 ## Concurrent key-owner rig (`tokio` feature)
 

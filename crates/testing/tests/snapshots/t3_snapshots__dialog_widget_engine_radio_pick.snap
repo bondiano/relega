@@ -1,0 +1,56 @@
+---
+source: crates/testing/tests/t3_snapshots.rs
+expression: d.transcript()
+---
+1. sendMessage
+{
+  "chat_id": 1,
+  "parse_mode": "HTML",
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:wr:w@1:w:r:pick:en",
+          "text": "○ EN"
+        }
+      ],
+      [
+        {
+          "callback_data": "dlg:wr:w@1:w:r:pick:ru",
+          "text": "○ RU"
+        }
+      ]
+    ]
+  },
+  "text": "picked=none"
+}
+
+2. editMessageText
+{
+  "chat_id": 1,
+  "message_id": 1,
+  "parse_mode": "HTML",
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:wr:w@2:w:r:pick:en",
+          "text": "○ EN"
+        }
+      ],
+      [
+        {
+          "callback_data": "dlg:wr:w@2:w:r:pick:ru",
+          "text": "● RU"
+        }
+      ]
+    ]
+  },
+  "text": "picked=ru"
+}
+
+3. answerCallbackQuery
+{
+  "callback_query_id": "test_callback_query_1",
+  "show_alert": false
+}

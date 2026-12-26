@@ -3,9 +3,8 @@
 //! All declarative [`WaitSpec`] matchers, [`TextPattern`], [`WaitNumber`],
 //! [`is_valid_email`], and [`ChoiceSpec`] work under `#![no_std]` with `alloc`.
 //! With the `std` feature enabled, handlers arm or cancel short in-memory waits
-//! via [`WaitHandle`] (from [`crate::bot::Context::wait`] or as a
-//! [`crate::router::FromContext`] extractor) without ever blocking the actor's
-//! receive loop.
+//! via `WaitHandle` (from `Context::wait` or as a `FromContext` extractor)
+//! without ever blocking the actor's receive loop.
 
 #[cfg(feature = "telegram")]
 use alloc::borrow::ToOwned;
@@ -19,6 +18,8 @@ use core::str::FromStr;
 
 #[cfg(feature = "std")]
 use core::any::Any;
+#[cfg(feature = "std")]
+use core::error::Error as CoreError;
 #[cfg(feature = "std")]
 use core::future::Future;
 #[cfg(feature = "std")]
@@ -40,6 +41,8 @@ use relega_types::update_info::UpdateEvent;
 use crate::bot::{Change, Context, DefaultEvent, Program};
 #[cfg(feature = "telegram")]
 use crate::router::Command;
+#[cfg(feature = "std")]
+use crate::scope::TurnScope;
 #[cfg(feature = "telegram")]
 use crate::update::{UpdateView, parse_command};
 
@@ -57,7 +60,7 @@ impl WaitAttemptId {
     }
 }
 
-/// Zero-dependency text pattern used by [`wait_hears`] and [`wait_callback_matching`].
+/// Zero-dependency text pattern used by `wait_hears` and `wait_callback_matching`.
 pub enum TextPattern {
     /// Case-sensitive exact string match.
     Exact(String),
@@ -169,7 +172,7 @@ fn wildcard_matches(pattern: &str, text: &str) -> bool {
     p == pat.len()
 }
 
-/// Numeric types accepted by [`wait_number`].
+/// Numeric types accepted by `wait_number`.
 ///
 /// Floating-point implementations reject `NaN` and infinities.
 pub trait WaitNumber: FromStr + PartialOrd + Send + Sync + 'static {
@@ -406,7 +409,7 @@ pub struct ChoiceSelection<T> {
     pub callback_query_id: String,
 }
 
-/// Telegram bypass classifier (`AC-D1.3`): commands, `shipping_query`, and
+/// Telegram bypass classifier (`AC-D1.3`): fresh commands, `shipping_query`, and
 /// `pre_checkout_query` pass through to the router unless consumed by the wait itself.
 #[cfg(feature = "telegram")]
 #[must_use]
@@ -416,7 +419,8 @@ pub fn telegram_wait_bypass(update: &Update) -> bool {
     };
     match view.event() {
         UpdateEvent::ShippingQuery(_) | UpdateEvent::PreCheckoutQuery(_) => true,
-        _ => view.command().is_some(),
+        UpdateEvent::Message(msg) => parse_command(msg).is_some(),
+        _ => false,
     }
 }
 
@@ -555,12 +559,20 @@ pub fn matching<M: 'static, T: 'static>(
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "telegram")]
+fn fresh_message(update: &Update) -> Option<&Message> {
+    match UpdateView::parse(update).ok()?.event() {
+        UpdateEvent::Message(msg) => Some(msg),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "telegram")]
 fn plain_message_text(update: &Update) -> Option<&str> {
-    let view = UpdateView::parse(update).ok()?;
-    if view.command().is_some() {
+    let msg = fresh_message(update)?;
+    if parse_command(msg).is_some() {
         return None;
     }
-    view.text().map(|t| t.text)
+    msg.text.as_deref()
 }
 
 /// Wait for any Telegram [`Update`].
@@ -577,7 +589,7 @@ pub fn wait_command(
     let expected = name.into().trim_start_matches('/').to_owned();
     WaitSpec::new(
         move |update: &Update| {
-            let msg = UpdateView::parse(update).ok()?.message()?;
+            let msg = fresh_message(update)?;
             let parsed = parse_command(msg)?;
             (parsed.matches_name(&expected) && parsed.matches_bot(None)).then(|| Command {
                 args: parsed.args.to_owned(),
@@ -597,7 +609,7 @@ pub fn wait_command_for(
     let bot = bot_username.into().trim_start_matches('@').to_owned();
     WaitSpec::new(
         move |update: &Update| {
-            let msg = UpdateView::parse(update).ok()?.message()?;
+            let msg = fresh_message(update)?;
             let parsed = parse_command(msg)?;
             (parsed.matches_name(&expected) && parsed.matches_bot(Some(&bot))).then(|| Command {
                 args: parsed.args.to_owned(),
@@ -618,7 +630,7 @@ pub fn wait_commands(
         .collect();
     WaitSpec::new(
         move |update: &Update| {
-            let msg = UpdateView::parse(update).ok()?.message()?;
+            let msg = fresh_message(update)?;
             let parsed = parse_command(msg)?;
             (parsed.matches_bot(None) && expected.iter().any(|name| parsed.matches_name(name)))
                 .then(|| MatchedCommand {
@@ -644,7 +656,7 @@ pub fn wait_commands_for(
     let bot = bot_username.into().trim_start_matches('@').to_owned();
     WaitSpec::new(
         move |update: &Update| {
-            let msg = UpdateView::parse(update).ok()?.message()?;
+            let msg = fresh_message(update)?;
             let parsed = parse_command(msg)?;
             (parsed.matches_bot(Some(&bot))
                 && expected.iter().any(|name| parsed.matches_name(name)))
@@ -681,13 +693,18 @@ pub fn wait_hears(
     )
 }
 
-/// Wait for any message-bearing Telegram update (excluding commands when not desired;
-/// accepts any [`Message`] including text, media, and captions).
+/// Wait for any non-command fresh Telegram [`Message`] (including text, media, and captions).
+///
+/// Commands and `edited_message` updates are excluded so commands pass through to the
+/// router (`AC-D1.2`, `AC-D1.3`).
 #[cfg(feature = "telegram")]
 pub fn wait_message() -> WaitSpec<Update, Message, impl Fn(&Update) -> Option<Message> + Send + Sync>
 {
     WaitSpec::new(
-        |update: &Update| UpdateView::parse(update).ok()?.message().cloned(),
+        |update: &Update| {
+            let msg = fresh_message(update)?;
+            parse_command(msg).is_none().then(|| msg.clone())
+        },
         telegram_wait_bypass,
     )
 }
@@ -735,7 +752,7 @@ pub fn wait_photo()
 -> WaitSpec<Update, PhotoInput, impl Fn(&Update) -> Option<PhotoInput> + Send + Sync> {
     WaitSpec::new(
         |update: &Update| {
-            let msg = UpdateView::parse(update).ok()?.message()?;
+            let msg = fresh_message(update)?;
             let sizes = msg.photo.as_ref()?;
             let largest = sizes.last()?;
             Some(PhotoInput {
@@ -751,14 +768,7 @@ pub fn wait_photo()
 #[cfg(feature = "telegram")]
 pub fn wait_audio() -> WaitSpec<Update, Audio, impl Fn(&Update) -> Option<Audio> + Send + Sync> {
     WaitSpec::new(
-        |update: &Update| {
-            UpdateView::parse(update)
-                .ok()?
-                .message()?
-                .audio
-                .as_deref()
-                .cloned()
-        },
+        |update: &Update| fresh_message(update)?.audio.as_deref().cloned(),
         telegram_wait_bypass,
     )
 }
@@ -767,14 +777,7 @@ pub fn wait_audio() -> WaitSpec<Update, Audio, impl Fn(&Update) -> Option<Audio>
 #[cfg(feature = "telegram")]
 pub fn wait_video() -> WaitSpec<Update, Video, impl Fn(&Update) -> Option<Video> + Send + Sync> {
     WaitSpec::new(
-        |update: &Update| {
-            UpdateView::parse(update)
-                .ok()?
-                .message()?
-                .video
-                .as_deref()
-                .cloned()
-        },
+        |update: &Update| fresh_message(update)?.video.as_deref().cloned(),
         telegram_wait_bypass,
     )
 }
@@ -783,7 +786,7 @@ pub fn wait_video() -> WaitSpec<Update, Video, impl Fn(&Update) -> Option<Video>
 #[cfg(feature = "telegram")]
 pub fn wait_voice() -> WaitSpec<Update, Voice, impl Fn(&Update) -> Option<Voice> + Send + Sync> {
     WaitSpec::new(
-        |update: &Update| UpdateView::parse(update).ok()?.message()?.voice.clone(),
+        |update: &Update| fresh_message(update)?.voice.clone(),
         telegram_wait_bypass,
     )
 }
@@ -889,9 +892,31 @@ impl WaitScope<'_> {
     }
 
     #[cfg(feature = "std")]
-    pub(crate) fn handle<S, D, M>(self) -> WaitHandle<S, D, M> {
+    pub(crate) fn handle_with_scope<S, D, M>(self, scope: &TurnScope) -> WaitHandle<S, D, M> {
+        if let Some(cell) = self.cell {
+            return WaitHandle {
+                cell: Some(Arc::clone(cell)),
+                attached: true,
+                marker: PhantomData,
+            };
+        }
+        if scope.is_attached() {
+            let cell = if let Some(existing) = scope.get::<DetachedWaitCell>() {
+                existing.0
+            } else {
+                let fresh = Arc::new(TurnWaitCell::new_detached());
+                scope.insert(DetachedWaitCell(Arc::clone(&fresh)));
+                fresh
+            };
+            return WaitHandle {
+                cell: Some(cell),
+                attached: false,
+                marker: PhantomData,
+            };
+        }
         WaitHandle {
-            cell: self.cell.cloned(),
+            cell: None,
+            attached: false,
             marker: PhantomData,
         }
     }
@@ -1027,6 +1052,10 @@ where
 }
 
 #[cfg(feature = "std")]
+#[derive(Clone)]
+struct DetachedWaitCell(Arc<TurnWaitCell>);
+
+#[cfg(feature = "std")]
 struct MappedWaitRunner<S, E, T, D, M, F> {
     inner: Box<dyn WaitRunner<S, E, D, M>>,
     map: Arc<F>,
@@ -1045,10 +1074,15 @@ where
 {
     fn step(self: Box<Self>, ctx: Context<'_, S, D, M>) -> WaitMatch<'_, S, T, D, M> {
         let Self { inner, map, .. } = *self;
+        let wait_scope = ctx.wait;
         match inner.step(ctx) {
-            WaitMatch::Matched(fut) => {
-                WaitMatch::Matched(Box::pin(async move { fut.await.map_err(|err| (map)(err)) }))
-            }
+            WaitMatch::Matched(fut) => WaitMatch::Matched(Box::pin(async move {
+                let result = fut.await.map_err(|err| (map)(err));
+                if result.is_ok() {
+                    wait_scope.map_armed_error::<S, E, T, D, M, F>(&map);
+                }
+                result
+            })),
             WaitMatch::Missed(inner) => WaitMatch::Missed(Box::new(MappedWaitRunner {
                 inner,
                 map,
@@ -1060,7 +1094,7 @@ where
 
 #[cfg(feature = "std")]
 struct MappedMissRunner<S, E, T, D, M, F> {
-    inner: Box<dyn MissRunner<S, E, D, M>>,
+    inner: Arc<dyn MissRunner<S, E, D, M>>,
     map: Arc<F>,
     marker: PhantomData<fn(E) -> T>,
 }
@@ -1077,8 +1111,15 @@ where
 {
     fn run<'a>(&self, ctx: Context<'a, S, D, M>) -> BoxedTurnFuture<'a, S, T> {
         let map = Arc::clone(&self.map);
+        let wait_scope = ctx.wait;
         let fut = self.inner.run(ctx);
-        Box::pin(async move { fut.await.map_err(|err| (map)(err)) })
+        Box::pin(async move {
+            let result = fut.await.map_err(|err| (map)(err));
+            if result.is_ok() {
+                wait_scope.map_armed_error::<S, E, T, D, M, F>(&map);
+            }
+            result
+        })
     }
 }
 
@@ -1086,7 +1127,7 @@ where
 #[cfg(feature = "std")]
 pub struct WaitPlan<S, E, D, M = DefaultEvent> {
     runner: Box<dyn WaitRunner<S, E, D, M>>,
-    miss: Option<Box<dyn MissRunner<S, E, D, M>>>,
+    miss: Option<Arc<dyn MissRunner<S, E, D, M>>>,
     bypass: fn(&M) -> bool,
     timeout: Option<Duration>,
     deadline_ms: Option<u64>,
@@ -1122,7 +1163,7 @@ where
     where
         F: for<'a> MissCallback<'a, S, E, D, M> + Send + Sync + 'static,
     {
-        self.miss = Some(Box::new(FnMissRunner {
+        self.miss = Some(Arc::new(FnMissRunner {
             handler,
             marker: PhantomData,
         }));
@@ -1162,7 +1203,7 @@ where
                 marker: PhantomData,
             }),
             miss: self.miss.map(|inner| {
-                let mapped: Box<dyn MissRunner<S, T, D, M>> = Box::new(MappedMissRunner {
+                let mapped: Arc<dyn MissRunner<S, T, D, M>> = Arc::new(MappedMissRunner {
                     inner,
                     map,
                     marker: PhantomData,
@@ -1189,17 +1230,99 @@ enum RawWaitDirective {
     Cancel,
 }
 
-/// Turn-local shared cell collecting `arm` / `cancel` directives emitted during one turn.
+/// Error returned by [`WaitHandle::try_arm`] when arming a short `wait` is disallowed.
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitArmError {
+    /// Handle came from a detached [`Context::new`] with no owning actor turn.
+    Detached,
+    /// Persistent flow step is executing; short in-memory waits are forbidden (`AC-D3.4`).
+    ForbiddenInPersistentStep,
+}
+
+#[cfg(feature = "std")]
+impl fmt::Display for WaitArmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Detached => f.write_str("wait handle is detached from any actor turn"),
+            Self::ForbiddenInPersistentStep => {
+                f.write_str("short in-memory wait cannot be armed inside a persistent flow step")
+            }
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl CoreError for WaitArmError {}
+
+/// RAII guard installed while a persistent flow step executes (`AC-D3.4`).
+///
+/// While active, any attempt to arm a short in-memory wait via [`WaitHandle::arm`]
+/// or [`WaitHandle::try_arm`] is rejected and recorded so the persistent flow engine
+/// can diagnose it as an error without installing a volatile wait.
+#[cfg(feature = "std")]
+pub struct PersistentStepGuard {
+    cell: Option<Arc<TurnWaitCell>>,
+}
+
+#[cfg(feature = "std")]
+impl fmt::Debug for PersistentStepGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersistentStepGuard")
+            .field("attached", &self.cell.is_some())
+            .finish()
+    }
+}
+
+#[cfg(feature = "std")]
+impl PersistentStepGuard {
+    /// Returns `true` if code inside this persistent step attempted to arm a short `wait`.
+    #[must_use]
+    pub fn take_violation(&self) -> bool {
+        self.cell
+            .as_ref()
+            .is_some_and(|cell| cell.take_forbidden_arm_violation())
+    }
+}
+
+#[cfg(feature = "std")]
+impl Drop for PersistentStepGuard {
+    fn drop(&mut self) {
+        if let Some(cell) = &self.cell {
+            cell.exit_persistent_step();
+        }
+    }
+}
+
 #[cfg(feature = "std")]
 #[derive(Default)]
+struct TurnWaitState {
+    directive: Option<RawWaitDirective>,
+    stashed_wait: Option<ActiveWait>,
+    persistent_depth: usize,
+    forbidden_arm_violation: bool,
+}
+
+/// Turn-local shared cell collecting `arm` / `cancel` directives emitted during one turn.
+#[cfg(feature = "std")]
 pub struct TurnWaitCell {
-    directive: Mutex<Option<RawWaitDirective>>,
+    attached: bool,
+    state: Mutex<TurnWaitState>,
+}
+
+#[cfg(feature = "std")]
+impl Default for TurnWaitCell {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(feature = "std")]
 impl fmt::Debug for TurnWaitCell {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TurnWaitCell").finish_non_exhaustive()
+        f.debug_struct("TurnWaitCell")
+            .field("attached", &self.attached)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1207,28 +1330,82 @@ impl fmt::Debug for TurnWaitCell {
 impl TurnWaitCell {
     /// Create an empty turn directive cell.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            attached: true,
+            state: Mutex::new(TurnWaitState::default()),
+        }
     }
 
-    fn set(&self, directive: RawWaitDirective) {
-        let mut slot = self
-            .directive
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *slot = Some(directive);
+    fn new_detached() -> Self {
+        Self {
+            attached: false,
+            state: Mutex::new(TurnWaitState::default()),
+        }
+    }
+
+    fn try_arm_raw(&self, raw: RawArmedWait) -> Result<(), WaitArmError> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.persistent_depth > 0 {
+            guard.forbidden_arm_violation = true;
+            return Err(WaitArmError::ForbiddenInPersistentStep);
+        }
+        if !self.attached {
+            return Err(WaitArmError::Detached);
+        }
+        guard.directive = Some(RawWaitDirective::Arm(raw));
+        Ok(())
+    }
+
+    fn set_cancel(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.directive = Some(RawWaitDirective::Cancel);
     }
 
     fn take(&self) -> Option<RawWaitDirective> {
-        let mut slot = self
-            .directive
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        slot.take()
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.directive.take()
     }
 
-    /// Clear any uncommitted directive left in the cell.
+    fn stash_wait(&self, wait: ActiveWait) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.stashed_wait = Some(wait);
+    }
+
+    fn take_stashed_wait(&self) -> Option<ActiveWait> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.stashed_wait.take()
+    }
+
+    fn enter_persistent_step(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.persistent_depth == 0 {
+            guard.forbidden_arm_violation = false;
+        }
+        guard.persistent_depth = guard.persistent_depth.saturating_add(1);
+    }
+
+    fn exit_persistent_step(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.persistent_depth = guard.persistent_depth.saturating_sub(1);
+        if guard.persistent_depth == 0 {
+            guard.forbidden_arm_violation = false;
+        }
+    }
+
+    fn take_forbidden_arm_violation(&self) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let violated = guard.forbidden_arm_violation;
+        guard.forbidden_arm_violation = false;
+        violated
+    }
+
+    /// Clear any uncommitted directive and stashed wait left in the cell.
     pub fn clear(&self) {
-        let _ = self.take();
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.directive = None;
+        guard.stashed_wait = None;
+        guard.persistent_depth = 0;
+        guard.forbidden_arm_violation = false;
     }
 
     fn map_armed_error<S, E, T, D, M, F>(&self, map: &Arc<F>)
@@ -1240,11 +1417,8 @@ impl TurnWaitCell {
         M: Send + Sync + 'static,
         F: Fn(E) -> T + Send + Sync + 'static,
     {
-        let mut slot = self
-            .directive
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(RawWaitDirective::Arm(raw)) = slot.take() else {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(RawWaitDirective::Arm(raw)) = guard.directive.take() else {
             return;
         };
         let timeout = raw.timeout;
@@ -1252,14 +1426,14 @@ impl TurnWaitCell {
         match raw.plan.downcast::<WaitPlan<S, E, D, M>>() {
             Ok(plan) => {
                 let mapped = plan.map_error(Arc::clone(map));
-                *slot = Some(RawWaitDirective::Arm(RawArmedWait {
+                guard.directive = Some(RawWaitDirective::Arm(RawArmedWait {
                     plan: Box::new(mapped),
                     timeout,
                     deadline_ms,
                 }));
             }
             Err(original) => {
-                *slot = Some(RawWaitDirective::Arm(RawArmedWait {
+                guard.directive = Some(RawWaitDirective::Arm(RawArmedWait {
                     plan: original,
                     timeout,
                     deadline_ms,
@@ -1278,6 +1452,7 @@ impl TurnWaitCell {
 #[cfg(feature = "std")]
 pub struct WaitHandle<S, D, M = DefaultEvent> {
     cell: Option<Arc<TurnWaitCell>>,
+    attached: bool,
     marker: PhantomData<fn(S, D, M)>,
 }
 
@@ -1286,6 +1461,7 @@ impl<S, D, M> Clone for WaitHandle<S, D, M> {
     fn clone(&self) -> Self {
         Self {
             cell: self.cell.clone(),
+            attached: self.attached,
             marker: PhantomData,
         }
     }
@@ -1295,17 +1471,43 @@ impl<S, D, M> Clone for WaitHandle<S, D, M> {
 impl<S, D, M> fmt::Debug for WaitHandle<S, D, M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WaitHandle")
-            .field("attached", &self.cell.is_some())
-            .finish()
+            .field("attached", &self.attached)
+            .finish_non_exhaustive()
     }
 }
 
 #[cfg(feature = "std")]
 impl<S, D, M> WaitHandle<S, D, M> {
+    /// Fallibly arm `plan` for the next event arriving at this actor.
+    ///
+    /// # Errors
+    /// Returns [`WaitArmError::Detached`] if the handle was created outside an actor turn
+    /// or [`WaitArmError::ForbiddenInPersistentStep`] if invoked inside a persistent flow step (`AC-D3.4`).
+    pub fn try_arm<E>(&self, plan: WaitPlan<S, E, D, M>) -> Result<(), WaitArmError>
+    where
+        S: Send + Sync + 'static,
+        E: Send + 'static,
+        D: Sync + 'static,
+        M: Send + Sync + 'static,
+    {
+        let Some(cell) = &self.cell else {
+            return Err(WaitArmError::Detached);
+        };
+        let timeout = plan.timeout;
+        let deadline_ms = plan.deadline_ms;
+        cell.try_arm_raw(RawArmedWait {
+            plan: Box::new(plan),
+            timeout,
+            deadline_ms,
+        })
+    }
+
     /// Arm `plan` for the next event arriving at this actor.
     ///
     /// Returns immediately without blocking the actor; the directive takes effect
-    /// only if the current turn completes with `Ok(_)`.
+    /// only if the current turn completes with `Ok(_)`. When called inside a
+    /// persistent flow step, the short wait is NOT installed and the violation is
+    /// recorded for [`PersistentStepGuard::take_violation`] (`AC-D3.4`).
     pub fn arm<E>(&self, plan: WaitPlan<S, E, D, M>)
     where
         S: Send + Sync + 'static,
@@ -1313,28 +1515,33 @@ impl<S, D, M> WaitHandle<S, D, M> {
         D: Sync + 'static,
         M: Send + Sync + 'static,
     {
+        let _ = self.try_arm(plan);
+    }
+
+    /// Enter a RAII guard forbidding short waits for the duration of a persistent flow step (`AC-D3.4`).
+    #[must_use]
+    pub fn enter_persistent_step(&self) -> PersistentStepGuard {
         if let Some(cell) = &self.cell {
-            let timeout = plan.timeout;
-            let deadline_ms = plan.deadline_ms;
-            cell.set(RawWaitDirective::Arm(RawArmedWait {
-                plan: Box::new(plan),
-                timeout,
-                deadline_ms,
-            }));
+            cell.enter_persistent_step();
+        }
+        PersistentStepGuard {
+            cell: self.cell.clone(),
         }
     }
 
     /// Cancel any currently armed short `wait` on this actor when the turn succeeds.
     pub fn cancel(&self) {
-        if let Some(cell) = &self.cell {
-            cell.set(RawWaitDirective::Cancel);
+        if self.attached
+            && let Some(cell) = &self.cell
+        {
+            cell.set_cancel();
         }
     }
 
     /// Whether this handle is attached to an active actor turn.
     #[must_use]
     pub const fn is_attached(&self) -> bool {
-        self.cell.is_some()
+        self.attached
     }
 }
 
@@ -1496,18 +1703,27 @@ impl WaitSlot {
         self.active.take().is_some()
     }
 
-    /// Prepare `(active_wait, turn_cell)` before executing one turn.
+    /// Prepare `(active_attempt, turn_cell, expired_attempt)` before executing one turn.
+    ///
+    /// Allocates a fresh [`TurnWaitCell`] isolated to this turn and pre-stashes any
+    /// active wait inside it so cancelling or timing out the turn before its first poll
+    /// cannot lose the wait.
     pub fn prepare_turn(
         &mut self,
         now_ms: Option<u64>,
-    ) -> (Option<ActiveWait>, Arc<TurnWaitCell>, Option<WaitAttemptId>) {
+    ) -> (
+        Option<WaitAttemptId>,
+        Arc<TurnWaitCell>,
+        Option<WaitAttemptId>,
+    ) {
         let expired = now_ms.and_then(|now| self.expire_if_due(now));
-        let cell = Arc::clone(
-            self.cell
-                .get_or_insert_with(|| Arc::new(TurnWaitCell::new())),
-        );
-        cell.clear();
-        (self.active.take(), cell, expired)
+        let cell = Arc::new(TurnWaitCell::new());
+        let active_attempt = self.active.as_ref().map(ActiveWait::attempt_id);
+        if let Some(active) = self.active.take() {
+            cell.stash_wait(active);
+        }
+        self.cell = Some(Arc::clone(&cell));
+        (active_attempt, cell, expired)
     }
 
     /// Commit or discard wait directives after one turn finishes.
@@ -1518,11 +1734,15 @@ impl WaitSlot {
         returned_wait: Option<ActiveWait>,
         step_kind: WaitStepKind,
     ) -> WaitSettlement {
-        let directive = self.cell.as_ref().and_then(|cell| cell.take());
+        let cell = self.cell.take();
+        let directive = cell.as_deref().and_then(TurnWaitCell::take);
+        let stashed = cell.as_deref().and_then(TurnWaitCell::take_stashed_wait);
+        let preserved_wait = returned_wait.or(stashed);
         if !succeeded {
             // Failed, timed-out, or panicked turn never commits a new wait or cancel.
-            // Preserve an unmatched wait that was merely bypassed or missed.
-            if let Some(wait) = returned_wait {
+            // Preserve an unmatched wait that was merely bypassed or missed (even when
+            // the turn task was aborted on timeout or panicked mid-dispatch, `AC-D1.3`).
+            if let Some(wait) = preserved_wait {
                 self.active = Some(wait);
             }
             return WaitSettlement::Unchanged;
@@ -1547,7 +1767,7 @@ impl WaitSlot {
                 }
             }
             None => {
-                if let Some(wait) = returned_wait {
+                if let Some(wait) = preserved_wait {
                     self.active = Some(wait);
                     WaitSettlement::Unchanged
                 } else if step_kind == WaitStepKind::Matched
@@ -1567,7 +1787,7 @@ impl WaitSlot {
 fn restore_active_wait<S, E, D, M>(
     attempt_id: WaitAttemptId,
     runner: Box<dyn WaitRunner<S, E, D, M>>,
-    miss: Option<Box<dyn MissRunner<S, E, D, M>>>,
+    miss: Option<Arc<dyn MissRunner<S, E, D, M>>>,
     bypass: fn(&M) -> bool,
     timeout: Option<Duration>,
     deadline_ms: Option<u64>,
@@ -1594,11 +1814,10 @@ where
     }
 }
 
-/// Execute one actor turn against `active` (if any) and `program`, implementing
-/// the `D1` matcher, bypass, and miss-policy order (`AC-D1.2`, `AC-D1.3`).
+/// Execute one actor turn against any pre-stashed wait in `cell` and `program`,
+/// implementing the `D1` matcher, bypass, and miss-policy order (`AC-D1.2`, `AC-D1.3`).
 #[cfg(feature = "std")]
 pub async fn run_turn_with_wait<S, E, D, M>(
-    active: Option<ActiveWait>,
     cell: Arc<TurnWaitCell>,
     session: &S,
     program: &impl Program<S, E, D, M>,
@@ -1610,14 +1829,16 @@ where
     D: Sync + 'static,
     M: Send + Sync + 'static,
 {
-    let ctx = Context::with_wait(
+    let turn_scope = TurnScope::new();
+    let ctx = Context::with_wait_and_scope(
         session,
         program.dependencies(),
         update,
         WaitScope::attached(&cell),
+        turn_scope.clone(),
     );
 
-    let Some(entry) = active else {
+    let Some(entry) = cell.take_stashed_wait() else {
         let result = program.dispatch_in(ctx).await;
         return (result, None, WaitStepKind::NoWait);
     };
@@ -1643,51 +1864,48 @@ where
     match runner.step(ctx) {
         WaitMatch::Matched(fut) => (fut.await, None, WaitStepKind::Matched),
         WaitMatch::Missed(runner) => {
-            let mut restored_miss = miss;
             if (bypass)(update) {
-                let bypass_ctx = Context::with_wait(
+                // Re-stash the active wait synchronously BEFORE awaiting the bypassed
+                // handler so turn_timeout, panic, or task abort cannot lose it (`AC-D1.3`).
+                // `WaitSlot::settle_turn` is the sole consumer of `stashed_wait` afterward.
+                let restored =
+                    restore_active_wait(attempt_id, runner, miss, bypass, timeout, deadline_ms);
+                cell.stash_wait(restored);
+                let bypass_ctx = Context::with_wait_and_scope(
                     session,
                     program.dependencies(),
                     update,
                     WaitScope::attached(&cell),
+                    turn_scope,
                 );
                 let result = program.dispatch_in(bypass_ctx).await;
+                (result, None, WaitStepKind::Bypassed)
+            } else if let Some(miss_runner) = miss {
                 let restored = restore_active_wait(
                     attempt_id,
                     runner,
-                    restored_miss,
+                    Some(Arc::clone(&miss_runner)),
                     bypass,
                     timeout,
                     deadline_ms,
                 );
-                (result, Some(restored), WaitStepKind::Bypassed)
-            } else if let Some(miss_runner) = restored_miss.take() {
-                let miss_ctx = Context::with_wait(
+                cell.stash_wait(restored);
+                let miss_ctx = Context::with_wait_and_scope(
                     session,
                     program.dependencies(),
                     update,
                     WaitScope::attached(&cell),
+                    turn_scope,
                 );
                 let result = miss_runner.run(miss_ctx).await;
-                let restored = restore_active_wait(
-                    attempt_id,
-                    runner,
-                    Some(miss_runner),
-                    bypass,
-                    timeout,
-                    deadline_ms,
-                );
-                (result, Some(restored), WaitStepKind::MissedHandled)
+                (result, None, WaitStepKind::MissedHandled)
             } else {
                 // Unexpected ordinary input stays unhandled and does NOT fall through
                 // to lower plugins (`AC-D1.3`).
                 let restored =
                     restore_active_wait(attempt_id, runner, None, bypass, timeout, deadline_ms);
-                (
-                    Ok(Change::Pass),
-                    Some(restored),
-                    WaitStepKind::MissedUnhandled,
-                )
+                cell.stash_wait(restored);
+                (Ok(Change::Pass), None, WaitStepKind::MissedUnhandled)
             }
         }
     }
@@ -1763,5 +1981,86 @@ mod tests {
         assert_eq!(spec.resolve_callback("choice:01"), None);
         assert_eq!(spec.resolve_callback("choice:+0"), None);
         assert_eq!(spec.resolve_callback("other:0"), None);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn persistent_step_guard_clears_stale_violations_and_works_on_detached_context() {
+        use core::future::ready;
+
+        let make_plan = || {
+            any_event::<u8>()
+                .then(|_: u8, _: Context<'_, (), (), u8>| ready(Ok::<_, ()>(Change::Handled)))
+        };
+
+        // 1. Detached `Context::new` has a live scope: normal `try_arm` returns `Detached`,
+        // while `try_arm` inside `enter_persistent_step` returns `ForbiddenInPersistentStep`
+        // and records a violation observable via `PersistentStepGuard::take_violation`.
+        let ctx = Context::new(&(), &(), &1_u8);
+        let handle = ctx.wait();
+        assert!(!handle.is_attached());
+        assert_eq!(handle.try_arm(make_plan()), Err(WaitArmError::Detached));
+
+        let guard1 = ctx.wait().enter_persistent_step();
+        assert_eq!(
+            handle.try_arm(make_plan()),
+            Err(WaitArmError::ForbiddenInPersistentStep)
+        );
+        // Drop guard1 WITHOUT calling `take_violation`: violation MUST NOT leak into guard2!
+        drop(guard1);
+
+        let guard2 = ctx.wait().enter_persistent_step();
+        assert!(!guard2.take_violation());
+        assert_eq!(
+            handle.try_arm(make_plan()),
+            Err(WaitArmError::ForbiddenInPersistentStep)
+        );
+        assert!(guard2.take_violation());
+        assert!(!guard2.take_violation());
+        drop(guard2);
+
+        // Nested persistent guards preserve inner violation for outer guard.
+        let outer = ctx.wait().enter_persistent_step();
+        {
+            let _inner = ctx.wait().enter_persistent_step();
+            assert_eq!(
+                handle.try_arm(make_plan()),
+                Err(WaitArmError::ForbiddenInPersistentStep)
+            );
+        }
+        assert!(outer.take_violation());
+        drop(outer);
+
+        // Outside persistent step, detached handle returns `Detached` again.
+        assert_eq!(handle.try_arm(make_plan()), Err(WaitArmError::Detached));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn wait_slot_isolates_turn_cells_across_turns() {
+        use core::future::ready;
+
+        let mut slot = WaitSlot::new();
+        let (prev1, cell1, _) = slot.prepare_turn(None);
+        assert_eq!(prev1, None);
+        let stale_handle =
+            WaitScope::attached(&cell1).handle_with_scope::<(), (), u8>(&TurnScope::new());
+        assert!(stale_handle.is_attached());
+        stale_handle.arm(
+            any_event::<u8>()
+                .then(|_: u8, _: Context<'_, (), (), u8>| ready(Ok::<_, ()>(Change::Handled))),
+        );
+        let settled1 = slot.settle_turn(true, prev1, None, WaitStepKind::NoWait);
+        assert!(matches!(settled1, WaitSettlement::Armed { .. }));
+
+        // Turn 2 gets a distinct TurnWaitCell; mutations on Turn 1's stale handle cannot touch Turn 2.
+        let (prev2, cell2, _) = slot.prepare_turn(None);
+        assert_eq!(prev2, Some(WaitAttemptId(1)));
+        assert!(!Arc::ptr_eq(&cell1, &cell2));
+        stale_handle.cancel();
+        let _stale_guard = stale_handle.enter_persistent_step();
+        let settled2 = slot.settle_turn(false, prev2, None, WaitStepKind::NoWait);
+        assert_eq!(settled2, WaitSettlement::Unchanged);
+        assert_eq!(slot.active_attempt(), Some(WaitAttemptId(1)));
     }
 }

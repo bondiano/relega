@@ -6,10 +6,10 @@
 //!
 //! Additional capabilities live in dedicated modules:
 //! - [`requests`] — all generated Bot API request structs, constructors, and builders.
-//! - [`download`] — streaming and bounded file downloads (`std`).
-//! - [`middleware`] — composable request/response [`Transformer`] chains,
-//!   [`DefaultParseMode`], and [`GetMeCache`] (`std`).
-//! - [`retry`] — explicit [`RetryPolicy`] and sync/async retry helpers (`std`).
+//! - `download` — streaming and bounded file downloads (`std`).
+//! - `middleware` — composable request/response `Transformer` chains,
+//!   `DefaultParseMode`, and `GetMeCache` (`std`).
+//! - `retry` — explicit `RetryPolicy` and sync/async retry helpers (`std`).
 //!
 //! ```
 //! use relega_client::{Execute, model::Message, requests::SendMessage};
@@ -45,10 +45,12 @@ mod files;
 mod independent;
 #[cfg(feature = "std")]
 pub mod middleware;
+pub mod reply;
 #[path = "generated.rs"]
 pub mod requests;
 #[cfg(feature = "std")]
 pub mod retry;
+pub mod stream;
 mod validate;
 
 pub use album::{Album, AlbumError, AlbumInput, BuiltAlbum};
@@ -60,10 +62,10 @@ pub use files::{
 #[cfg(feature = "std")]
 pub use files::{ByteStream, OnceStream};
 pub use independent::{LocalTransport, SyncTransport};
-pub use relega_types::{ChatId, model, target, update_info};
+pub use relega_types::{ChatId, ParseMode, RenderedText, model, target, update_info};
 
 #[cfg(feature = "std")]
-use middleware::{DefaultParseMode, GetMeCache, Next, ParseMode, Payload, RawRequest, Transformer};
+use middleware::{DefaultParseMode, GetMeCache, Next, Payload, RawRequest, Transformer};
 use relega_types::model::{InlineKeyboardMarkup, Message, ResponseParameters};
 use relega_types::target::{
     CallbackTarget, ChatTarget, EditTarget, MissingChatTarget, ReplyTarget,
@@ -197,8 +199,8 @@ pub trait Transport: Sync {
 ///
 /// By default, [`Client::new`] performs one attempt per call with no middleware
 /// overhead. With the `std` feature enabled, attach transformers (such as
-/// [`DefaultParseMode`], [`GetMeCache`], or an outbound request queue) and an
-/// explicit [`RetryPolicy`] directly on the same `Client<T>` type.
+/// `DefaultParseMode`, `GetMeCache`, or an outbound request queue) and an
+/// explicit `RetryPolicy` directly on the same `Client<T>` type.
 #[derive(Clone)]
 pub struct Client<T> {
     transport: T,

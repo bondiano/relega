@@ -1,0 +1,12 @@
+---
+source: crates/testing/tests/t3_snapshots.rs
+expression: window_frame(&render_settings_menu(&st))
+---
+parse_mode: HTML
+---
+<b>Settings</b>
+lang: en, name: 
+---
+[ EN ](lang:en) | [ RU ](lang:ru)
+[ Name ](name)
+[ Done ](done)

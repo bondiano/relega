@@ -1,0 +1,120 @@
+---
+source: crates/testing/tests/t3_snapshots.rs
+expression: d.transcript()
+---
+1. sendMessage
+{
+  "chat_id": 1,
+  "parse_mode": "HTML",
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:wp:w@1:w:ps:pick:17:00",
+          "text": "17:00"
+        },
+        {
+          "callback_data": "dlg:wp:w@1:w:ps:pick:17:30",
+          "text": "17:30"
+        }
+      ],
+      [
+        {
+          "callback_data": "dlg:wp:w@1:w:ps:prev",
+          "text": "‹"
+        },
+        {
+          "copy_text": {
+            "text": "1/2"
+          },
+          "text": "1/2"
+        },
+        {
+          "callback_data": "dlg:wp:w@1:w:ps:next",
+          "text": "›"
+        }
+      ]
+    ]
+  },
+  "text": "page=0 picked=none"
+}
+
+2. editMessageText
+{
+  "chat_id": 1,
+  "message_id": 1,
+  "parse_mode": "HTML",
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:wp:w@2:w:ps:pick:18:00",
+          "text": "18:00"
+        }
+      ],
+      [
+        {
+          "callback_data": "dlg:wp:w@2:w:ps:prev",
+          "text": "‹"
+        },
+        {
+          "copy_text": {
+            "text": "2/2"
+          },
+          "text": "2/2"
+        },
+        {
+          "callback_data": "dlg:wp:w@2:w:ps:next",
+          "text": "›"
+        }
+      ]
+    ]
+  },
+  "text": "page=1 picked=none"
+}
+
+3. answerCallbackQuery
+{
+  "callback_query_id": "test_callback_query_1",
+  "show_alert": false
+}
+
+4. editMessageText
+{
+  "chat_id": 1,
+  "message_id": 1,
+  "parse_mode": "HTML",
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:wp:w@3:w:ps:pick:18:00",
+          "text": "18:00"
+        }
+      ],
+      [
+        {
+          "callback_data": "dlg:wp:w@3:w:ps:prev",
+          "text": "‹"
+        },
+        {
+          "copy_text": {
+            "text": "2/2"
+          },
+          "text": "2/2"
+        },
+        {
+          "callback_data": "dlg:wp:w@3:w:ps:next",
+          "text": "›"
+        }
+      ]
+    ]
+  },
+  "text": "page=1 picked=18:00"
+}
+
+5. answerCallbackQuery
+{
+  "callback_query_id": "test_callback_query_2",
+  "show_alert": false
+}

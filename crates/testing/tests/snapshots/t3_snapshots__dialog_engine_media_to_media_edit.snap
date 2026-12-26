@@ -1,0 +1,116 @@
+---
+source: crates/testing/tests/t3_snapshots.rs
+expression: d.transcript()
+---
+1. sendMessage
+{
+  "chat_id": 1,
+  "parse_mode": "HTML",
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:settings:menu@1:lang:en",
+          "text": "EN"
+        },
+        {
+          "callback_data": "dlg:settings:menu@1:lang:ru",
+          "text": "RU"
+        }
+      ],
+      [
+        {
+          "callback_data": "dlg:settings:menu@1:name",
+          "text": "Name"
+        }
+      ],
+      [
+        {
+          "callback_data": "dlg:settings:menu@1:done",
+          "text": "Done"
+        }
+      ]
+    ]
+  },
+  "text": "<b>Settings</b>\nlang: en, name: "
+}
+
+2. deleteMessage
+{
+  "chat_id": 1,
+  "message_id": 1
+}
+
+3. sendPhoto
+{
+  "caption": "Photo a",
+  "chat_id": 1,
+  "has_spoiler": true,
+  "parse_mode": "HTML",
+  "photo": "file_a",
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:settings:gallery@2:pick:a",
+          "text": "A"
+        },
+        {
+          "callback_data": "dlg:settings:gallery@2:pick:b",
+          "text": "B"
+        }
+      ],
+      [
+        {
+          "callback_data": "dlg:settings:gallery@2:back",
+          "text": "‹ Back"
+        }
+      ]
+    ]
+  }
+}
+
+4. answerCallbackQuery
+{
+  "callback_query_id": "test_callback_query_1",
+  "show_alert": false
+}
+
+5. editMessageMedia
+{
+  "chat_id": 1,
+  "media": {
+    "caption": "Photo b",
+    "has_spoiler": true,
+    "media": "file_b",
+    "parse_mode": "HTML",
+    "type": "photo"
+  },
+  "message_id": 3,
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:settings:gallery@3:pick:a",
+          "text": "A"
+        },
+        {
+          "callback_data": "dlg:settings:gallery@3:pick:b",
+          "text": "B"
+        }
+      ],
+      [
+        {
+          "callback_data": "dlg:settings:gallery@3:back",
+          "text": "‹ Back"
+        }
+      ]
+    ]
+  }
+}
+
+6. answerCallbackQuery
+{
+  "callback_query_id": "test_callback_query_2",
+  "show_alert": false
+}

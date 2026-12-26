@@ -52,7 +52,11 @@ enum CliCommand {
     /// Compare the pinned local snapshot against Telegram changelog and upstream spec
     ApiWatch,
     /// Run pure-Rust style, totality, and CI workflow invariant checks
-    Style,
+    Style {
+        /// Automatically rewrite eligible two-arm wildcard `match` expressions into `if let`
+        #[arg(long)]
+        fix: bool,
+    },
     /// Run all static checks: graph, api-check, codegen, style, fmt, clippy, machete, cargo-deny
     Lint,
     /// Run workspace or per-layer tests
@@ -130,57 +134,89 @@ fn run(cli: Cli) -> Result<()> {
             api_diff::run(&old, &new)?;
         }
         CliCommand::ApiWatch => api_watch::run(root())?,
-        CliCommand::Style => style::check(root())?,
+        CliCommand::Style { fix } => style::run(root(), fix)?,
         CliCommand::Lint => lint()?,
         CliCommand::Test { suite } => run_test_suite(suite)?,
         CliCommand::Doc => doc()?,
         CliCommand::Tla => tla::run(root())?,
         CliCommand::Bench => bench::run()?,
-        CliCommand::Check => {
-            lint()?;
-            cargo(&["test", "--workspace", "--locked"])?;
-            cargo(&[
-                "test",
-                "--locked",
-                "-p",
-                "relega-core",
-                "--features",
-                "cbor-fixtures",
-                "--test",
-                "cbor_wire",
-            ])?;
-            cargo(&[
-                "test",
-                "--locked",
-                "-p",
-                "relega-room",
-                "--features",
-                "cbor-fixtures",
-                "--test",
-                "cbor_device",
-            ])?;
-            cargo(&[
-                "test",
-                "--locked",
-                "-p",
-                "relega-flow",
-                "--features",
-                "telegram",
-            ])?;
-            cargo(&[
-                "test",
-                "--locked",
-                "-p",
-                "relega-webrooms",
-                "-p",
-                "relega-discord",
-                "--features",
-                "durable",
-            ])?;
-            doc()?;
-        }
+        CliCommand::Check => check()?,
     }
     Ok(())
+}
+
+fn check() -> Result<()> {
+    lint()?;
+    cargo(&["test", "--workspace", "--locked"])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-core",
+        "--features",
+        "cbor-fixtures",
+        "--test",
+        "cbor_wire",
+    ])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-room",
+        "--features",
+        "cbor-fixtures",
+        "--test",
+        "cbor_device",
+    ])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-flow",
+        "--no-default-features",
+    ])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-flow",
+        "--features",
+        "dialog",
+    ])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-testing",
+        "--features",
+        "dialog",
+    ])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-i18n",
+        "--no-default-features",
+    ])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-i18n",
+        "--features",
+        "telegram",
+    ])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-webrooms",
+        "-p",
+        "relega-discord",
+        "--features",
+        "durable",
+    ])?;
+    doc()
 }
 
 fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
@@ -228,6 +264,14 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
                 "test",
                 "--locked",
                 "-p",
+                "relega-testing",
+                "--features",
+                "dialog",
+            ])?;
+            cargo(&[
+                "test",
+                "--locked",
+                "-p",
                 "relega",
                 "--test",
                 "dsl",
@@ -235,6 +279,8 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
                 "scenes",
                 "--test",
                 "p1_updates",
+                "--test",
+                "p5_p6_replies_and_keyboards",
                 "--test",
                 "compile_fail",
                 "--test",
@@ -335,6 +381,8 @@ fn lint() -> Result<()> {
         "relega",
         "relega-core",
         "relega-flow",
+        "relega-i18n",
+        "relega-testing",
         "relega-tokio",
         "relega-webchat",
         "relega-webrooms",
@@ -342,7 +390,7 @@ fn lint() -> Result<()> {
     ] {
         cargo(&["check", "--locked", "-p", package, "--no-default-features"])?;
     }
-    for feature in ["flow", "tokio", "axum", "ureq"] {
+    for feature in ["flow", "dialog", "i18n", "tokio", "axum", "ureq"] {
         cargo(&[
             "check",
             "--locked",
@@ -374,10 +422,62 @@ fn doc() -> Result<()> {
         flags.push(' ');
     }
     flags.push_str("-D warnings");
-    let args = ["doc", "--workspace", "--no-deps", "--locked"];
+    for args in [
+        &["doc", "--workspace", "--no-deps", "--locked"][..],
+        &[
+            "doc",
+            "--locked",
+            "--no-deps",
+            "--no-default-features",
+            "-p",
+            "relega-core",
+            "-p",
+            "relega-tokio",
+            "-p",
+            "relega-client",
+            "-p",
+            "relega-i18n",
+            "-p",
+            "relega-flow",
+        ],
+        &[
+            "doc",
+            "--locked",
+            "--no-deps",
+            "-p",
+            "relega-flow",
+            "--features",
+            "dialog",
+        ],
+        &[
+            "doc",
+            "--locked",
+            "--no-deps",
+            "-p",
+            "relega-testing",
+            "--features",
+            "dialog",
+        ],
+        &[
+            "doc",
+            "--locked",
+            "--no-deps",
+            "-p",
+            "relega",
+            "--no-default-features",
+            "--features",
+            "dialog,i18n",
+        ],
+    ] {
+        cargo_doc(&flags, args)?;
+    }
+    Ok(())
+}
+
+fn cargo_doc(flags: &str, args: &[&str]) -> Result<()> {
     eprintln!("+ RUSTDOCFLAGS={flags:?} cargo {}", args.join(" "));
     let status = command()
-        .env("RUSTDOCFLAGS", &flags)
+        .env("RUSTDOCFLAGS", flags)
         .args(args)
         .status()
         .into_diagnostic()
@@ -471,7 +571,11 @@ mod tests {
         );
         assert_eq!(
             parse(&["style"]).expect("style").command,
-            Some(CliCommand::Style)
+            Some(CliCommand::Style { fix: false })
+        );
+        assert_eq!(
+            parse(&["style", "--fix"]).expect("style fix").command,
+            Some(CliCommand::Style { fix: true })
         );
         assert_eq!(
             parse(&["lint"]).expect("lint").command,

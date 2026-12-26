@@ -84,7 +84,7 @@ a1.await?.expect_outcome(Outcome::Handled);
 
 ## T3. Dialog driver, snapshots, and graphs
 
-**Planned · M4 · requires [D2](dialogs.md#d2) and the first [D4](dialogs.md#d4) screen.** In [Telega](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/testing/dialog.gleam), the dialog test driver tracks the active instance and source message. Extend [M2 label clicks](#click) with window and instance metadata while keeping transitions executed by the real program.
+**Implemented ([`crates/testing/src/dialog_driver.rs`](../../crates/testing/src/dialog_driver.rs), [`render.rs`](../../crates/testing/src/render.rs), [`graph.rs`](../../crates/testing/src/graph.rs), [`crates/testing/tests/t3_snapshots.rs`](../../crates/testing/tests/t3_snapshots.rs), [`examples/restaurant/tests/restaurant_m4_acceptance.rs`](../../examples/restaurant/tests/restaurant_m4_acceptance.rs), and [56-snapshot parity map](t3-snapshot-parity.md)) · M4 · requires [D2](dialogs.md#d2) and [D4](dialogs.md#d4).** In [Telega](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/testing/dialog.gleam), the dialog test driver tracks the active instance and source message. Extends [M2 label clicks](#click) with window, revision, and instance metadata while keeping transitions executed by the real program (`insta` snapshots verified across all 56 core snapshots + 8 restaurant example snapshots, including full `booking_dialog_graph` probing and Step 4 real OS child-process restart recovery).
 
 **Simplified stale-button sketch**
 

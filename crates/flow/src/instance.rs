@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 
 use relega_storage::{CodecError, SessionCodec};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
@@ -15,7 +15,7 @@ use relega_core::session::{Sender as SessionSender, SessionKey};
 #[cfg(feature = "telegram")]
 use relega_core::update::UpdateView;
 #[cfg(feature = "telegram")]
-use relega_types::model::Update;
+use relega_types::model::{Message, Update};
 
 /// Current envelope format version written for persisted [`FlowInstance`] records.
 pub const FLOW_ENVELOPE_VERSION: u32 = 1;
@@ -79,17 +79,17 @@ where
 }
 
 /// Persisted expectation describing which input type can wake a waiting step (`AC-D2.2`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WaitKind {
     /// Accept any non-pending input.
     Any,
     /// Accept plain text input only.
     Text,
+    /// Accept any message payload (`Text`, media, `Location`, or `OtherMessage`), never `Command` or `Callback`.
+    Message,
     /// Accept callback query input only (never plain text!), optionally filtered by prefix.
     Callback {
         /// Optional required callback data prefix.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         prefix: Option<String>,
     },
     /// Accept photo input only.
@@ -104,6 +104,90 @@ pub enum WaitKind {
     Location,
     /// Accept command input only.
     Command,
+    /// Accept an input if any inner [`WaitKind`] accepts it.
+    AnyOf(Vec<Self>),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WaitKindWireRef<'a> {
+    Any,
+    Text,
+    Message,
+    Callback {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prefix: Option<&'a str>,
+    },
+    Photo,
+    Audio,
+    Video,
+    Voice,
+    Location,
+    Command,
+    AnyOf {
+        kinds: &'a [WaitKind],
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WaitKindWire {
+    Any,
+    Text,
+    Message,
+    Callback {
+        #[serde(default)]
+        prefix: Option<String>,
+    },
+    Photo,
+    Audio,
+    Video,
+    Voice,
+    Location,
+    Command,
+    AnyOf {
+        kinds: Vec<WaitKind>,
+    },
+}
+
+impl Serialize for WaitKind {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = match self {
+            Self::Any => WaitKindWireRef::Any,
+            Self::Text => WaitKindWireRef::Text,
+            Self::Message => WaitKindWireRef::Message,
+            Self::Callback { prefix } => WaitKindWireRef::Callback {
+                prefix: prefix.as_deref(),
+            },
+            Self::Photo => WaitKindWireRef::Photo,
+            Self::Audio => WaitKindWireRef::Audio,
+            Self::Video => WaitKindWireRef::Video,
+            Self::Voice => WaitKindWireRef::Voice,
+            Self::Location => WaitKindWireRef::Location,
+            Self::Command => WaitKindWireRef::Command,
+            Self::AnyOf(kinds) => WaitKindWireRef::AnyOf { kinds },
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for WaitKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = WaitKindWire::deserialize(deserializer)?;
+        Ok(match wire {
+            WaitKindWire::Any => Self::Any,
+            WaitKindWire::Text => Self::Text,
+            WaitKindWire::Message => Self::Message,
+            WaitKindWire::Callback { prefix } => Self::Callback { prefix },
+            WaitKindWire::Photo => Self::Photo,
+            WaitKindWire::Audio => Self::Audio,
+            WaitKindWire::Video => Self::Video,
+            WaitKindWire::Voice => Self::Voice,
+            WaitKindWire::Location => Self::Location,
+            WaitKindWire::Command => Self::Command,
+            WaitKindWire::AnyOf { kinds } => Self::AnyOf(kinds),
+        })
+    }
 }
 
 impl WaitKind {
@@ -121,14 +205,27 @@ impl WaitKind {
 
     /// Check whether an incoming [`WaitInput`] is compatible with this wait kind.
     ///
-    /// A text message never satisfies [`WaitKind::Callback`], and a callback with
-    /// a foreign prefix never satisfies [`WaitKind::Callback`] with a configured prefix.
+    /// A text message never satisfies [`WaitKind::Callback`], a callback with
+    /// a foreign prefix never satisfies [`WaitKind::Callback`] with a configured prefix,
+    /// and [`WaitKind::Message`] never satisfies `Command`, `Callback`, or `Pending`.
     #[must_use]
     pub fn accepts(&self, input: &WaitInput) -> bool {
+        if matches!(input, WaitInput::Pending) {
+            return false;
+        }
         match (self, input) {
-            (_, WaitInput::Pending) => false,
             (Self::Any, _)
             | (Self::Text, WaitInput::Text(_))
+            | (
+                Self::Message,
+                WaitInput::Text(_)
+                | WaitInput::Photo { .. }
+                | WaitInput::Audio { .. }
+                | WaitInput::Video { .. }
+                | WaitInput::Voice { .. }
+                | WaitInput::Location { .. }
+                | WaitInput::OtherMessage { .. },
+            )
             | (Self::Callback { prefix: None }, WaitInput::Callback { .. })
             | (Self::Photo, WaitInput::Photo { .. })
             | (Self::Audio, WaitInput::Audio { .. })
@@ -142,6 +239,7 @@ impl WaitKind {
                 },
                 WaitInput::Callback { data, .. },
             ) => data.starts_with(expected.as_str()),
+            (Self::AnyOf(kinds), _) => kinds.iter().any(|kind| kind.accepts(input)),
             _ => false,
         }
     }
@@ -199,6 +297,15 @@ pub enum WaitInput {
         /// Trimmed argument text after the command token.
         args: String,
     },
+    /// Any non-text/photo/audio/video/voice/location message (such as `document`,
+    /// `animation`, `sticker`, `contact`, `video_note`, `venue`, `poll`, or `dice`).
+    OtherMessage {
+        /// Message payload kind identifier (e.g. `"document"`, `"animation"`, `"sticker"`, `"contact"`).
+        kind: String,
+        /// Associated Telegram `file_id`, when the payload carries one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_id: Option<String>,
+    },
 }
 
 impl WaitInput {
@@ -227,9 +334,22 @@ impl WaitInput {
     }
 
     /// Extract a [`WaitInput`] from a normalized Telegram [`Update`].
+    ///
+    /// Commands targeting another bot (`/cmd@other_bot`) are ignored (`None`).
     #[cfg(feature = "telegram")]
     #[must_use]
     pub fn from_update(update: &Update) -> Option<Self> {
+        Self::from_update_for_bot(update, None)
+    }
+
+    /// Extract a [`WaitInput`] from a normalized Telegram [`Update`], filtering `@bot`
+    /// command mentions against `bot_username`.
+    ///
+    /// Commands addressed to a different bot return `None` rather than hijacking this
+    /// bot's triggers or falling through as plain text.
+    #[cfg(feature = "telegram")]
+    #[must_use]
+    pub fn from_update_for_bot(update: &Update, bot_username: Option<&str>) -> Option<Self> {
         let view = UpdateView::parse(update).ok()?;
         if let Some(query) = view.callback_query() {
             let data = query.data.as_deref()?;
@@ -239,45 +359,91 @@ impl WaitInput {
             });
         }
         if let Some(cmd) = view.command() {
+            if !cmd.matches_bot(bot_username) {
+                return None;
+            }
             return Some(Self::Command {
                 name: cmd.name.to_owned(),
                 args: cmd.args.to_owned(),
             });
         }
         let msg = view.message()?;
-        if let Some(text) = msg.text.as_deref() {
-            return Some(Self::Text(text.to_owned()));
-        }
-        if let Some(sizes) = msg.photo.as_ref()
-            && let Some(largest) = sizes.last()
-        {
-            return Some(Self::Photo {
-                file_id: largest.file_id.clone(),
-                file_ids: sizes.iter().map(|s| s.file_id.clone()).collect(),
-            });
-        }
-        if let Some(audio) = msg.audio.as_deref() {
-            return Some(Self::Audio {
-                file_id: audio.file_id.clone(),
-            });
-        }
-        if let Some(video) = msg.video.as_deref() {
-            return Some(Self::Video {
-                file_id: video.file_id.clone(),
-            });
-        }
-        if let Some(voice) = msg.voice.as_ref() {
-            return Some(Self::Voice {
-                file_id: voice.file_id.clone(),
-            });
-        }
-        if let Some(loc) = msg.location.as_ref() {
-            return Some(Self::Location {
-                latitude: loc.latitude,
-                longitude: loc.longitude,
-            });
-        }
-        None
+        Some(extract_message_input(msg))
+    }
+}
+
+#[cfg(feature = "telegram")]
+fn extract_message_input(msg: &Message) -> WaitInput {
+    if let Some(text) = msg.text.as_deref() {
+        return WaitInput::Text(text.to_owned());
+    }
+    if let Some(sizes) = msg.photo.as_ref()
+        && let Some(largest) = sizes.last()
+    {
+        return WaitInput::Photo {
+            file_id: largest.file_id.clone(),
+            file_ids: sizes.iter().map(|s| s.file_id.clone()).collect(),
+        };
+    }
+    if let Some(audio) = msg.audio.as_deref() {
+        return WaitInput::Audio {
+            file_id: audio.file_id.clone(),
+        };
+    }
+    if let Some(video) = msg.video.as_deref() {
+        return WaitInput::Video {
+            file_id: video.file_id.clone(),
+        };
+    }
+    if let Some(voice) = msg.voice.as_ref() {
+        return WaitInput::Voice {
+            file_id: voice.file_id.clone(),
+        };
+    }
+    if let Some(loc) = msg.location.as_ref() {
+        return WaitInput::Location {
+            latitude: loc.latitude,
+            longitude: loc.longitude,
+        };
+    }
+    if let Some(anim) = msg.animation.as_deref() {
+        return WaitInput::OtherMessage {
+            kind: String::from("animation"),
+            file_id: Some(anim.file_id.clone()),
+        };
+    }
+    if let Some(doc) = msg.document.as_deref() {
+        return WaitInput::OtherMessage {
+            kind: String::from("document"),
+            file_id: Some(doc.file_id.clone()),
+        };
+    }
+    if let Some(sticker) = msg.sticker.as_deref() {
+        return WaitInput::OtherMessage {
+            kind: String::from("sticker"),
+            file_id: Some(sticker.file_id.clone()),
+        };
+    }
+    if let Some(video_note) = msg.video_note.as_deref() {
+        return WaitInput::OtherMessage {
+            kind: String::from("video_note"),
+            file_id: Some(video_note.file_id.clone()),
+        };
+    }
+    let kind = if msg.contact.is_some() {
+        "contact"
+    } else if msg.venue.is_some() {
+        "venue"
+    } else if msg.poll.is_some() {
+        "poll"
+    } else if msg.dice.is_some() {
+        "dice"
+    } else {
+        "other"
+    };
+    WaitInput::OtherMessage {
+        kind: String::from(kind),
+        file_id: None,
     }
 }
 
@@ -364,7 +530,7 @@ impl StepScratch {
     }
 }
 
-/// Saved parent frame on [`FlowInstance::call_stack`] (preserved for `D3` subflows).
+/// Saved parent frame on [`FlowInstance::call_stack`] (persisted for `D3` subflows).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CallFrame {
     /// Parent flow name.
@@ -373,6 +539,153 @@ pub struct CallFrame {
     pub return_step: String,
     /// Serialized parent state preserved across child execution.
     pub saved_data: Value,
+    /// Registered subflow identifier currently running on top of this frame.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subflow_id: String,
+    /// Parent step history preserved across child execution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_history: Vec<String>,
+}
+
+/// Persisted child subflow runtime cursor embedded inside the parent envelope (`AC-D3.5`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SubflowRuntimeState {
+    /// Registered child subflow attachment name in the parent flow.
+    pub subflow_name: String,
+    /// Current wire step name inside the child subflow.
+    pub child_step: String,
+    /// Serialized child form data (`data_version` tracked alongside).
+    pub child_data: Value,
+    /// Schema version of `child_data`.
+    pub child_data_version: u32,
+    /// Step history local to the child subflow.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_history: Vec<String>,
+    /// Step-local scratch state inside the child subflow.
+    #[serde(default)]
+    pub child_scratch: StepScratch,
+    /// Nested child parallel state, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_parallel_state: Option<ParallelState>,
+    /// Collected fork/join branch results inside the child subflow, if any.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_parallel_results: BTreeMap<String, Value>,
+    /// Nested call frames inside the child subflow when invoking grandchild subflows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_call_stack: Vec<CallFrame>,
+    /// Active nested grandchild subflow state when suspended inside a nested subflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_subflow_state: Option<Box<Self>>,
+    /// Whether the child flow's `on_flow_enter` hook has already executed.
+    #[serde(default)]
+    pub child_entered: bool,
+    /// Creation timestamp in milliseconds for the child subflow (preserved across resumes for child `ttl_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_created_at_ms: Option<u64>,
+    /// Child's currently parked [`WaitKind`], preserved on empty `Back`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_wait_kind: Option<WaitKind>,
+    /// Child's currently parked wait expiration timestamp in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_wait_timeout_at_ms: Option<u64>,
+}
+
+impl SubflowRuntimeState {
+    /// Borrow the innermost active [`StepScratch`] across arbitrarily nested subflows.
+    #[must_use]
+    pub fn innermost_scratch_mut(&mut self) -> &mut StepScratch {
+        match self.child_subflow_state.as_deref_mut() {
+            Some(nested) => nested.innermost_scratch_mut(),
+            None => &mut self.child_scratch,
+        }
+    }
+}
+
+/// Persisted fork/join state executing branches in declared order (Telega parity, `AC-D3.6`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ParallelState {
+    /// Remaining branch step wire names in declared execution order.
+    pub pending_steps: Vec<String>,
+    /// Completed branch step wire names in execution order.
+    pub completed_steps: Vec<String>,
+    /// Collected JSON results keyed by branch step wire name.
+    pub results: BTreeMap<String, Value>,
+    /// Wire step name resumed once `pending_steps` becomes empty.
+    pub join_step: String,
+}
+
+/// Lightweight envelope metadata decoded without knowing the flow's concrete data type `D`.
+///
+/// Used by `FlowRegistry` (`AC-D3.2`) to rank waiting flows by `updated_at_ms` and
+/// check expiration/wait compatibility before routing to the winning flow.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct EnvelopeHeader {
+    /// Persisted envelope format version.
+    pub envelope_version: u32,
+    /// Unique identifier for this flow instance.
+    pub instance_id: String,
+    /// Logical flow name.
+    pub flow_name: String,
+    /// Current wire step name.
+    pub step: String,
+    /// Expected input kind while parked on a step.
+    pub wait_kind: Option<WaitKind>,
+    /// Creation timestamp in milliseconds.
+    pub created_at_ms: u64,
+    /// Last activity timestamp in milliseconds.
+    pub updated_at_ms: u64,
+    /// Optional total flow TTL in milliseconds.
+    pub ttl_ms: Option<u64>,
+    /// Optional per-wait expiration deadline in milliseconds.
+    pub wait_timeout_at_ms: Option<u64>,
+}
+
+fn validate_envelope_version(obj: &Map<String, Value>) -> Result<u32, FlowCodecError> {
+    let envelope_version = obj
+        .get("envelope_version")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| {
+            FlowCodecError::CorruptJson("missing or invalid integer `envelope_version`".into())
+        })?;
+    if envelope_version == 0 || envelope_version > FLOW_ENVELOPE_VERSION {
+        return Err(FlowCodecError::UnsupportedEnvelopeVersion {
+            found: envelope_version,
+            max_supported: FLOW_ENVELOPE_VERSION,
+        });
+    }
+    Ok(envelope_version)
+}
+
+impl EnvelopeHeader {
+    /// Decode lightweight routing metadata from raw persisted envelope bytes.
+    ///
+    /// Validates `envelope_version` before deserializing typed fields so future
+    /// incompatible envelope versions fail closed with
+    /// [`FlowCodecError::UnsupportedEnvelopeVersion`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, FlowCodecError> {
+        let raw: Value = serde_json::from_slice(bytes)
+            .map_err(|err| FlowCodecError::CorruptJson(err.to_string()))?;
+        let obj = raw.as_object().ok_or_else(|| {
+            FlowCodecError::CorruptJson("flow envelope must be a JSON object".into())
+        })?;
+        let _ = validate_envelope_version(obj)?;
+        serde_json::from_value(raw).map_err(|err| FlowCodecError::CorruptJson(err.to_string()))
+    }
+
+    /// Dual-deadline logical expiration check matching [`FlowInstance::is_expired`] (`AC-D2.4`).
+    #[must_use]
+    pub const fn is_expired(&self, now_ms: u64) -> bool {
+        let ttl_expired = match self.ttl_ms {
+            Some(ttl) => now_ms.saturating_sub(self.created_at_ms) > ttl,
+            None => false,
+        };
+        let wait_expired = match self.wait_timeout_at_ms {
+            Some(deadline) => now_ms > deadline,
+            None => false,
+        };
+        ttl_expired || wait_expired
+    }
 }
 
 /// Complete persistent flow instance (`AC-D2.1`, `AC-D2.4`).
@@ -403,6 +716,12 @@ pub struct FlowInstance<D> {
     pub history: Vec<String>,
     /// Nested subflow call stack (persisted for `D3` subflow recovery).
     pub call_stack: Vec<CallFrame>,
+    /// Active child subflow cursor when suspended inside a subflow (`AC-D3.5`).
+    pub subflow_state: Option<SubflowRuntimeState>,
+    /// Active sequential fork/join progress, if any (`AC-D3.6`).
+    pub parallel_state: Option<ParallelState>,
+    /// Collected fork/join branch results preserved across routing steps onto the join step (`AC-D3.6`).
+    pub parallel_results: BTreeMap<String, Value>,
     /// Expected input kind while parked on a step (`None` before first wait).
     pub wait_kind: Option<WaitKind>,
     /// Monotonic wait-attempt counter incremented each time a step parks on a wait.
@@ -423,7 +742,10 @@ pub struct FlowInstance<D> {
 
 impl<D> FlowInstance<D> {
     /// Construct a fresh flow instance at `initial_step`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructs a full FlowInstance from explicit envelope fields"
+    )]
     pub fn new(
         instance_id: impl Into<String>,
         flow_name: impl Into<String>,
@@ -449,6 +771,9 @@ impl<D> FlowInstance<D> {
             scratch: StepScratch::default(),
             history: Vec::new(),
             call_stack: Vec::new(),
+            subflow_state: None,
+            parallel_state: None,
+            parallel_results: BTreeMap::new(),
             wait_kind: None,
             attempt_seq: 0,
             attempt_token,
@@ -510,6 +835,12 @@ impl<D> FlowInstance<D> {
     pub const fn input(&self) -> &WaitInput {
         &self.scratch.input
     }
+
+    /// Borrow collected fork/join branch results stored on the join step (`AC-D3.6`).
+    #[must_use]
+    pub fn parallel_results(&self) -> Option<&BTreeMap<String, Value>> {
+        (!self.parallel_results.is_empty()).then_some(&self.parallel_results)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -525,6 +856,12 @@ struct PersistedEnvelope {
     scratch: StepScratch,
     history: Vec<String>,
     call_stack: Vec<CallFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subflow_state: Option<SubflowRuntimeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parallel_state: Option<ParallelState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    parallel_results: BTreeMap<String, Value>,
     wait_kind: Option<WaitKind>,
     attempt_seq: u64,
     attempt_token: String,
@@ -556,6 +893,9 @@ where
         scratch: instance.scratch.clone(),
         history: instance.history.clone(),
         call_stack: instance.call_stack.clone(),
+        subflow_state: instance.subflow_state.clone(),
+        parallel_state: instance.parallel_state.clone(),
+        parallel_results: instance.parallel_results.clone(),
         wait_kind: instance.wait_kind.clone(),
         attempt_seq: instance.attempt_seq,
         attempt_token: instance.attempt_token.clone(),
@@ -582,19 +922,7 @@ where
         .as_object()
         .ok_or_else(|| FlowCodecError::CorruptJson("flow envelope must be a JSON object".into()))?;
 
-    let envelope_version = obj
-        .get("envelope_version")
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .ok_or_else(|| {
-            FlowCodecError::CorruptJson("missing or invalid integer `envelope_version`".into())
-        })?;
-    if envelope_version == 0 || envelope_version > FLOW_ENVELOPE_VERSION {
-        return Err(FlowCodecError::UnsupportedEnvelopeVersion {
-            found: envelope_version,
-            max_supported: FLOW_ENVELOPE_VERSION,
-        });
-    }
+    let _ = validate_envelope_version(obj)?;
 
     let data_version = obj
         .get("data_version")
@@ -628,6 +956,9 @@ where
         scratch: envelope.scratch,
         history: envelope.history,
         call_stack: envelope.call_stack,
+        subflow_state: envelope.subflow_state,
+        parallel_state: envelope.parallel_state,
+        parallel_results: envelope.parallel_results,
         wait_kind: envelope.wait_kind,
         attempt_seq: envelope.attempt_seq,
         attempt_token: envelope.attempt_token,

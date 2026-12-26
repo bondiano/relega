@@ -10,6 +10,7 @@ use relega_client::{Client, Multipart, Request, Transport, TransportErrorKind};
 use serde_json::{Error, Value, json};
 
 use crate::Gate;
+use crate::render::format_calls_transcript;
 
 /// One outbound Bot API request. No endpoint or credentials are recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,26 +21,117 @@ pub struct Call {
     pub body: Value,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct RecordedCall {
+    pub(crate) call: Call,
+    pub(crate) response_message_id: Option<i64>,
+    pub(crate) response_ok: Option<bool>,
+}
+
+impl RecordedCall {
+    pub(crate) const fn succeeded(&self) -> bool {
+        !matches!(self.response_ok, Some(false))
+    }
+}
+
+#[derive(Default, Debug)]
+struct CallsInner {
+    calls: Vec<Call>,
+    response_message_ids: Vec<Option<i64>>,
+    response_ok: Vec<Option<bool>>,
+    extra_message_ids: usize,
+}
+
 /// Clones share a single ordered log. Reading calls never consumes them.
 #[derive(Clone, Default, Debug)]
-pub struct Calls(Arc<Mutex<Vec<Call>>>);
+pub struct Calls(Arc<Mutex<CallsInner>>);
 
 impl Calls {
     /// Record a call from a custom test double.
     pub fn record(&self, method: &'static str, body: Value) {
-        self.push(Call { method, body });
+        let _ = self.push(Call { method, body });
     }
 
     fn push(&self, call: Call) -> usize {
-        let mut calls = self.0.lock().expect("call log poisoned");
-        let index = calls.len();
-        calls.push(call);
-        index
+        self.push_with_id_slot(call, false).0
+    }
+
+    fn push_with_id_slot(&self, call: Call, reserve_media_group: bool) -> (usize, usize) {
+        let mut inner = self.0.lock().expect("call log poisoned");
+        let index = inner.calls.len();
+        let id_index = index.saturating_add(inner.extra_message_ids);
+        if reserve_media_group && call.method == "sendMediaGroup" {
+            let count = call
+                .body
+                .get("media")
+                .and_then(Value::as_array)
+                .map_or(1, Vec::len);
+            inner.extra_message_ids = inner
+                .extra_message_ids
+                .saturating_add(count.saturating_sub(1));
+        }
+        inner.calls.push(call);
+        inner.response_message_ids.push(None);
+        inner.response_ok.push(None);
+        (index, id_index)
+    }
+
+    pub(crate) fn record_response_json(&self, index: usize, response: &Value) {
+        let ok = response.get("ok").and_then(Value::as_bool) == Some(true);
+        let msg_id = if ok {
+            response
+                .get("result")
+                .and_then(|res| res.get("message_id"))
+                .and_then(Value::as_i64)
+        } else {
+            None
+        };
+        let mut inner = self.0.lock().expect("call log poisoned");
+        if let Some(slot) = inner.response_ok.get_mut(index) {
+            *slot = Some(ok);
+        }
+        if let Some(id) = msg_id
+            && let Some(slot) = inner.response_message_ids.get_mut(index)
+        {
+            *slot = Some(id);
+        }
+    }
+
+    pub(crate) fn record_response_error(&self, index: usize) {
+        let mut inner = self.0.lock().expect("call log poisoned");
+        if let Some(slot) = inner.response_ok.get_mut(index) {
+            *slot = Some(false);
+        }
+    }
+
+    /// Observed Telegram `result.message_id` returned by the mock for call `index`, if any.
+    #[must_use]
+    pub fn response_message_id(&self, index: usize) -> Option<i64> {
+        self.0
+            .lock()
+            .expect("call log poisoned")
+            .response_message_ids
+            .get(index)
+            .copied()
+            .flatten()
+    }
+
+    /// Whether the mock response for call `index` reported `"ok": true` (`Some(false)` on API or
+    /// transport error, `None` when recorded manually via [`Self::record`]).
+    #[must_use]
+    pub fn response_ok(&self, index: usize) -> Option<bool> {
+        self.0
+            .lock()
+            .expect("call log poisoned")
+            .response_ok
+            .get(index)
+            .copied()
+            .flatten()
     }
 
     /// The current cursor for [`Self::since`].
     pub fn len(&self) -> usize {
-        self.0.lock().expect("call log poisoned").len()
+        self.0.lock().expect("call log poisoned").calls.len()
     }
 
     /// Whether the log is empty.
@@ -54,7 +146,33 @@ impl Calls {
 
     /// Calls recorded after a prior [`Self::len`] reading.
     pub fn since(&self, offset: usize) -> Vec<Call> {
-        self.0.lock().expect("call log poisoned")[offset..].to_vec()
+        self.0.lock().expect("call log poisoned").calls[offset..].to_vec()
+    }
+
+    /// Calls together with their recorded mock response `message_id`s starting at `offset`.
+    #[must_use]
+    pub fn since_with_ids(&self, offset: usize) -> Vec<(Call, Option<i64>)> {
+        let inner = self.0.lock().expect("call log poisoned");
+        inner.calls[offset..]
+            .iter()
+            .cloned()
+            .zip(inner.response_message_ids[offset..].iter().copied())
+            .collect()
+    }
+
+    pub(crate) fn since_with_outcomes(&self, offset: usize) -> Vec<RecordedCall> {
+        let inner = self.0.lock().expect("call log poisoned");
+        inner.calls[offset..]
+            .iter()
+            .cloned()
+            .zip(inner.response_message_ids[offset..].iter().copied())
+            .zip(inner.response_ok[offset..].iter().copied())
+            .map(|((call, response_message_id), response_ok)| RecordedCall {
+                call,
+                response_message_id,
+                response_ok,
+            })
+            .collect()
     }
 
     /// Render this log in Telega's snapshot format.
@@ -64,17 +182,11 @@ impl Calls {
 }
 
 /// Number the requests and pretty-print their JSON with recursively sorted keys.
+///
+/// Unlike [`crate::render::calls_transcript`], this always prints the JSON body
+/// (including `{}` for parameterless requests).
 pub fn transcript(calls: &[Call]) -> String {
-    calls
-        .iter()
-        .enumerate()
-        .map(|(index, call)| {
-            let mut body = call.body.clone();
-            body.sort_all_objects();
-            format!("{}. {}\n{body:#}", index + 1, call.method)
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    format_calls_transcript(calls, false)
 }
 
 /// Wrap a successful Bot API result.
@@ -120,18 +232,178 @@ pub fn message_response(call: &Call, index: usize) -> Value {
     }
 }
 
+fn chat_from_body(body: &Value) -> Result<Value, Value> {
+    match body.get("chat_id") {
+        Some(Value::Number(id)) => Ok(json!({
+            "id": id,
+            "type": if id.as_i64().is_some_and(|v| v < 0) { "group" } else { "private" }
+        })),
+        Some(Value::String(name)) if !name.is_empty() => Ok(json!({
+            "id": -1,
+            "type": "channel",
+            "username": name.trim_start_matches('@')
+        })),
+        _ => Err(error_response(400, "Bad Request: chat_id is empty")),
+    }
+}
+
+fn multipart_body(form: &Multipart) -> Result<Value, Error> {
+    let mut body: Value = serde_json::from_slice(&form.parameters)?;
+    if let Value::Object(map) = &mut body {
+        for (field, file) in &form.files {
+            let mut meta = json!({ "filename": file.filename });
+            if let Some(mime) = &file.mime_type {
+                meta["mime_type"] = Value::String(mime.clone());
+            }
+            if let Some(bytes) = file.as_bytes() {
+                meta["bytes_len"] = Value::from(bytes.len());
+            }
+            map.insert(field.clone(), meta);
+        }
+    }
+    Ok(body)
+}
+
+fn has_callback_reply_target(body: &Value) -> bool {
+    body.get("callback_query_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty())
+        || body
+            .get("ephemeral_message_parameters")
+            .and_then(|ephem| ephem.get("callback_query_id"))
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+}
+
+/// Extended offline response handler covering text, media, edits, deletions,
+/// callback answers, dice, polls, stickers, forwards, and albums (`P5`, `P6`, `D4`, `T3`).
+///
+/// Methods requiring `chat_id` (when `inline_message_id` and callback ephemeral targets
+/// are absent) return a Telegram 400 `"Bad Request: chat_id is empty"` envelope if
+/// `chat_id` is missing.
+pub fn interactive_response(call: &Call, index: usize) -> Value {
+    let next_id = i64::try_from(index).unwrap_or(0).saturating_add(1);
+    match call.method {
+        "sendMessage" | "sendPhoto" | "sendVideo" | "sendAnimation" | "sendDocument"
+        | "sendDice" | "sendPoll" | "sendSticker" | "forwardMessage" => {
+            let chat = match chat_from_body(&call.body) {
+                Ok(chat) => chat,
+                Err(_) if has_callback_reply_target(&call.body) => {
+                    json!({ "id": 1, "type": "private" })
+                }
+                Err(err) => return err,
+            };
+            ok_response(json!({
+                "message_id": next_id,
+                "date": 1,
+                "chat": chat,
+                "text": call.body.get("text").cloned().unwrap_or(Value::Null),
+                "caption": call.body.get("caption").cloned().unwrap_or(Value::Null),
+                "reply_markup": call.body.get("reply_markup").cloned().unwrap_or(Value::Null),
+                "message_thread_id": call.body.get("message_thread_id").cloned().unwrap_or(Value::Null),
+                "business_connection_id": call.body.get("business_connection_id").cloned().unwrap_or(Value::Null)
+            }))
+        }
+        "editMessageText"
+        | "editMessageMedia"
+        | "editMessageReplyMarkup"
+        | "editMessageCaption" => {
+            if call.body.get("inline_message_id").is_some() {
+                bool_response()
+            } else {
+                let chat = match chat_from_body(&call.body) {
+                    Ok(chat) => chat,
+                    Err(err) => return err,
+                };
+                let message_id = call
+                    .body
+                    .get("message_id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(next_id);
+                ok_response(json!({
+                    "message_id": message_id,
+                    "date": 1,
+                    "chat": chat,
+                    "text": call.body.get("text").cloned().unwrap_or(Value::Null),
+                    "caption": call.body.get("caption").cloned().unwrap_or(Value::Null),
+                    "reply_markup": call.body.get("reply_markup").cloned().unwrap_or(Value::Null),
+                }))
+            }
+        }
+        "sendMediaGroup" => {
+            let chat = match chat_from_body(&call.body) {
+                Ok(chat) => chat,
+                Err(err) => return err,
+            };
+            let count = call
+                .body
+                .get("media")
+                .and_then(Value::as_array)
+                .map_or(1, Vec::len);
+            let msgs: Vec<Value> = (0..count)
+                .map(|offset| {
+                    let mid = next_id.saturating_add(i64::try_from(offset).unwrap_or(0));
+                    json!({ "message_id": mid, "date": 1, "chat": chat })
+                })
+                .collect();
+            ok_response(Value::Array(msgs))
+        }
+        "copyMessage" => {
+            if let Err(err) = chat_from_body(&call.body) {
+                return err;
+            }
+            ok_response(json!({"message_id": next_id}))
+        }
+        "deleteMessage" | "sendChatAction" => {
+            if let Err(err) = chat_from_body(&call.body) {
+                return err;
+            }
+            bool_response()
+        }
+        "answerCallbackQuery" | "setMyCommands" => bool_response(),
+        _ => error_response(404, &format!("unscripted method {}", call.method)),
+    }
+}
+
+/// Create a recording client supporting text, media, multipart uploads, edits,
+/// deletions, albums without `message_id` collisions, and callback responses.
+pub fn interactive_client() -> (Client<Mock>, Calls) {
+    let calls = Calls::default();
+    let transport = Mock {
+        calls: calls.clone(),
+        respond: Arc::new(interactive_response as fn(&Call, usize) -> Value),
+        reserve_media_group: true,
+    };
+    (Client::new(transport), calls)
+}
+
 /// A recording transport that holds one concrete responder shared by client clones.
 pub struct Mock<F = fn(&Call, usize) -> Value> {
     calls: Calls,
     respond: Arc<F>,
+    reserve_media_group: bool,
 }
 
 impl<F> Clone for Mock<F> {
     fn clone(&self) -> Self {
         Self {
             calls: self.calls.clone(),
-            respond: self.respond.clone(),
+            respond: Arc::clone(&self.respond),
+            reserve_media_group: self.reserve_media_group,
         }
+    }
+}
+
+impl<F: Fn(&Call, usize) -> Value + Send + Sync> Mock<F> {
+    fn dispatch_body(&self, method: &'static str, body: Value) -> Result<Vec<u8>, Error> {
+        let call = Call { method, body };
+        // Release the lock before running user code, which may inspect this log.
+        let (index, id_index) = self
+            .calls
+            .push_with_id_slot(call.clone(), self.reserve_media_group);
+        let response = (self.respond)(&call, id_index);
+        self.calls.record_response_json(index, &response);
+        serde_json::to_vec(&response)
     }
 }
 
@@ -143,12 +415,17 @@ impl<F: Fn(&Call, usize) -> Value + Send + Sync> Transport for Mock<F> {
         method: &'static str,
         body: Vec<u8>,
     ) -> impl Future<Output = Result<Vec<u8>, Error>> + Send {
-        ready(serde_json::from_slice(&body).and_then(|body| {
-            let call = Call { method, body };
-            // Release the lock before running user code, which may inspect this log.
-            let index = self.calls.push(call.clone());
-            serde_json::to_vec(&(self.respond)(&call, index))
-        }))
+        ready(serde_json::from_slice(&body).and_then(|body| self.dispatch_body(method, body)))
+    }
+
+    fn post_multipart(
+        &self,
+        method: &'static str,
+        form: Multipart,
+    ) -> Option<impl Future<Output = Result<Vec<u8>, Error>> + Send> {
+        Some(ready(
+            multipart_body(&form).and_then(|body| self.dispatch_body(method, body)),
+        ))
     }
 }
 
@@ -169,6 +446,7 @@ where
     let transport = Mock {
         calls: calls.clone(),
         respond: Arc::new(handler),
+        reserve_media_group: false,
     };
     (Client::new(transport), calls)
 }
@@ -332,12 +610,14 @@ impl StubBuilder {
 
     /// Match a specific typed [`Request`] by exact method name and serialized JSON body.
     #[must_use]
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "ergonomic builder call site: on_request(SendMessage::new(...), action)"
-    )]
     pub fn on_request<R: Request>(self, request: R, action: StubAction) -> Self {
-        let body = serde_json::to_value(&request).expect("valid stub request");
+        let parameters = serde_json::to_vec(&request).expect("valid stub request");
+        let files = request.into_files();
+        let body = if files.is_empty() {
+            serde_json::from_slice(&parameters).expect("valid stub request JSON")
+        } else {
+            multipart_body(&Multipart { parameters, files }).expect("valid stub multipart JSON")
+        };
         self.on_match(
             move |call| call.method == R::METHOD && call.body == body,
             action,
@@ -369,6 +649,8 @@ impl StubBuilder {
 }
 
 fn execute_action(
+    calls: Calls,
+    index: usize,
     action: StubAction,
 ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, MockTransportError>> + Send>> {
     Box::pin(async move {
@@ -380,15 +662,19 @@ fn execute_action(
                     current = *then;
                 }
                 StubAction::Respond(value) => {
+                    calls.record_response_json(index, &value);
                     return serde_json::to_vec(&value).map_err(MockTransportError::Json);
                 }
                 StubAction::DropConnection => {
+                    calls.record_response_error(index);
                     return Err(MockTransportError::ConnectionDropped);
                 }
                 StubAction::ServerError { status, body } => {
+                    calls.record_response_error(index);
                     return Err(MockTransportError::ServerStatus { status, body });
                 }
                 StubAction::PermanentError(message) => {
+                    calls.record_response_error(index);
                     return Err(MockTransportError::Permanent(message));
                 }
             }
@@ -397,12 +683,7 @@ fn execute_action(
 }
 
 impl StubTransport {
-    fn resolve(
-        &self,
-        method: &'static str,
-        bytes: &[u8],
-    ) -> Result<StubAction, MockTransportError> {
-        let body: Value = serde_json::from_slice(bytes).map_err(MockTransportError::Json)?;
+    fn resolve_body(&self, method: &'static str, body: Value) -> (usize, StubAction) {
         let call = Call { method, body };
         let index = self.calls.push(call.clone());
         let action = self
@@ -414,7 +695,25 @@ impl StubTransport {
                 || (self.inner.fallback)(&call, index),
                 |rule| rule.action.clone(),
             );
-        Ok(action)
+        (index, action)
+    }
+
+    fn resolve(
+        &self,
+        method: &'static str,
+        bytes: &[u8],
+    ) -> Result<(usize, StubAction), MockTransportError> {
+        let body: Value = serde_json::from_slice(bytes).map_err(MockTransportError::Json)?;
+        Ok(self.resolve_body(method, body))
+    }
+
+    fn resolve_multipart(
+        &self,
+        method: &'static str,
+        form: &Multipart,
+    ) -> Result<(usize, StubAction), MockTransportError> {
+        let body = multipart_body(form).map_err(MockTransportError::Json)?;
+        Ok(self.resolve_body(method, body))
     }
 }
 
@@ -447,8 +746,12 @@ impl Transport for StubTransport {
         method: &'static str,
         body: Vec<u8>,
     ) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send {
+        let calls = self.calls.clone();
         let resolved = self.resolve(method, &body);
-        async move { execute_action(resolved?).await }
+        async move {
+            let (index, action) = resolved?;
+            execute_action(calls, index, action).await
+        }
     }
 
     fn post_multipart(
@@ -456,8 +759,12 @@ impl Transport for StubTransport {
         method: &'static str,
         form: Multipart,
     ) -> Option<impl Future<Output = Result<Vec<u8>, Self::Error>> + Send> {
-        let resolved = self.resolve(method, &form.parameters);
-        Some(async move { execute_action(resolved?).await })
+        let calls = self.calls.clone();
+        let resolved = self.resolve_multipart(method, &form);
+        Some(async move {
+            let (index, action) = resolved?;
+            execute_action(calls, index, action).await
+        })
     }
 }
 
@@ -531,5 +838,63 @@ mod tests {
             "1. sendMessage\n{\n  \"chat_id\": 7,\n  \"text\": \"Hi\"\n}\n\n2. getMe\n{}"
         );
         assert_eq!(message_response(&calls.snapshot()[1], 1)["error_code"], 404);
+    }
+
+    #[test]
+    fn stub_records_response_ids_and_interactive_supports_multipart_and_albums() {
+        use relega_client::{
+            Album, InputFile,
+            requests::{SendMediaGroup, SendPhoto},
+        };
+
+        let (stub_client, stub_calls) = stub()
+            .on_method(
+                "sendMessage",
+                StubAction::respond(error_response(400, "bad")),
+            )
+            .fallback(|call, idx| StubAction::Respond(interactive_response(call, idx)))
+            .build();
+        assert!(complete(stub_client.execute(SendMessage::new(7, "fail"))).is_err());
+        assert_eq!(stub_calls.response_ok(0), Some(false));
+        assert_eq!(stub_calls.response_message_id(0), None);
+
+        let copied = complete(stub_client.execute(CopyMessage::new(7, 7, 1))).expect("copy");
+        assert_eq!(copied.message_id, 2);
+        assert_eq!(stub_calls.response_ok(1), Some(true));
+        assert_eq!(stub_calls.response_message_id(1), Some(2));
+
+        let (client, calls) = interactive_client();
+        let album = Album::new()
+            .photo("https://example.com/a.jpg")
+            .photo("https://example.com/b.jpg")
+            .build()
+            .expect("album");
+        let sent_album = complete(client.execute(SendMediaGroup::new(7, album))).expect("album");
+        assert_eq!(sent_album.len(), 2);
+        assert_eq!((sent_album[0].message_id, sent_album[1].message_id), (1, 2));
+
+        let after_album = complete(client.execute(SendMessage::new(7, "next"))).expect("next");
+        assert_eq!(after_album.message_id, 3);
+        assert_eq!(calls.response_message_id(1), Some(3));
+
+        let uploaded =
+            complete(client.execute(
+                SendPhoto::new(7, InputFile::bytes("pic.png", vec![1, 2, 3])).caption("Raw"),
+            ))
+            .expect("multipart upload");
+        assert_eq!(uploaded.message_id, 4);
+        assert_eq!(calls.response_message_id(2), Some(4));
+        assert_eq!(calls.snapshot()[2].body["photo"]["filename"], "pic.png");
+        assert_eq!(calls.snapshot()[2].body["photo"]["bytes_len"], 3);
+
+        let missing_chat = interactive_response(
+            &Call {
+                method: "sendMessage",
+                body: json!({"text": "orphan"}),
+            },
+            0,
+        );
+        assert_eq!(missing_chat["ok"], false);
+        assert_eq!(missing_chat["error_code"], 400);
     }
 }

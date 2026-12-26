@@ -8,7 +8,7 @@ use relega_core::update::UpdateView;
 use relega_storage::{Clock, SessionCodec};
 use relega_types::model::Update;
 
-use crate::engine::{Flow, FlowEngine, FlowError, FlowOutcome};
+use crate::engine::{Flow, FlowEngine, FlowError, FlowOutcome, FlowTarget, StepGuardFactory};
 use crate::instance::{WaitInput, canonical_session_key};
 use crate::step::FlowStep;
 use crate::store::FlowStore;
@@ -19,6 +19,7 @@ type PluginMarker<Step, Data, Out> = PhantomData<fn() -> (Step, Data, Out)>;
 /// resuming active instances automatically on matching updates.
 pub struct FlowPlugin<Step, Data, Deps, Err, Out, Codec, Store, Clk, InitData> {
     bot_key: String,
+    bot_username: Option<String>,
     trigger_command: String,
     flow: Arc<Flow<Step, Data, Deps, Err, Out, Codec>>,
     engine: Arc<FlowEngine<Store, Clk>>,
@@ -42,12 +43,21 @@ impl<Step, Data, Deps, Err, Out, Codec, Store, Clk, InitData>
     {
         Self {
             bot_key: bot_key.into(),
+            bot_username: None,
             trigger_command: trigger_command.into().trim_start_matches('/').to_owned(),
             flow,
             engine,
             initial_data,
             marker: PhantomData,
         }
+    }
+
+    /// Configure the bot's Telegram username so `/cmd@username` commands are accepted while
+    /// `/cmd@other_bot` commands are ignored.
+    #[must_use]
+    pub fn with_bot_username(mut self, username: impl Into<String>) -> Self {
+        self.bot_username = Some(username.into());
+        self
     }
 }
 
@@ -71,32 +81,42 @@ where
             return Ok(Change::Pass);
         };
         let session_key = canonical_session_key(&view.session_key());
+        let target = FlowTarget {
+            bot_key: &self.bot_key,
+            session_key: &session_key,
+        };
+        let wait_handle = ctx.wait();
+        let make_guard = move || wait_handle.enter_persistent_step();
+        let guard: &StepGuardFactory<'_> = &make_guard;
 
-        if let Some(cmd) = view.command()
-            && cmd.matches_name(&self.trigger_command)
-            && cmd.matches_bot(None)
-        {
-            let data = (self.initial_data)(ctx.update);
-            let _ = self
-                .engine
-                .start(&self.flow, ctx.deps, &self.bot_key, &session_key, data)
-                .await?;
-            return Ok(Change::Handled);
+        if let Some(cmd) = view.command() {
+            if !cmd.matches_bot(self.bot_username.as_deref()) {
+                return Ok(Change::Pass);
+            }
+            if cmd.matches_name(&self.trigger_command) {
+                let data = (self.initial_data)(ctx.update);
+                let _ = self
+                    .engine
+                    .start_with_guard(&self.flow, ctx.deps, target, data, Some(guard))
+                    .await?;
+                return Ok(Change::Handled);
+            }
         }
 
-        let Some(input) = WaitInput::from_update(ctx.update) else {
+        let Some(input) = WaitInput::from_update_for_bot(ctx.update, self.bot_username.as_deref())
+        else {
             return Ok(Change::Pass);
         };
         let delivery_id = format!("tg:{}:{}", self.bot_key, view.update_id());
         let outcome = self
             .engine
-            .resume(
+            .resume_with_guard(
                 &self.flow,
                 ctx.deps,
-                &self.bot_key,
-                &session_key,
+                target,
                 delivery_id,
                 input,
+                Some(guard),
             )
             .await?;
 

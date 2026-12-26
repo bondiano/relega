@@ -1,0 +1,26 @@
+---
+source: crates/testing/tests/t3_snapshots.rs
+expression: calls_transcript(&calls)
+---
+1. sendMessage
+{
+  "chat_id": 123,
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "ok",
+          "text": "Ok"
+        }
+      ]
+    ]
+  },
+  "text": "Hello"
+}
+
+2. answerCallbackQuery
+{
+  "callback_query_id": "42"
+}
+
+3. getMe

@@ -79,6 +79,13 @@ jobs:
           tool: just@1.59.0,cargo-nextest@0.9.152
       - name: Test independent actor and Telegram feature selections
         run: cargo relega test agents
+      - name: Test persistent flows, dialogs, snapshots, and i18n feature selections
+        run: |
+          cargo test --locked -p relega-flow --no-default-features
+          cargo test --locked -p relega-flow --features dialog
+          cargo test --locked -p relega-testing --features dialog
+          cargo test --locked -p relega-i18n --no-default-features
+          cargo test --locked -p relega-i18n --features telegram
       - name: Run concurrent key-owner rig tests
         run: cargo test --locked -p relega-testing --features tokio
       - name: Run standalone Bot API 10.5 echo consumer outside the workspace

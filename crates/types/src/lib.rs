@@ -16,4 +16,4 @@ pub mod target;
 pub use generated::method_info;
 pub use generated::types as model;
 pub use generated::update_info;
-pub use primitives::{ChatId, TaggedVariant};
+pub use primitives::{ChatId, ParseMode, RenderedText, TaggedVariant};

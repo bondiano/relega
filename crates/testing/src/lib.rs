@@ -17,9 +17,14 @@
 
 mod check;
 mod conversation;
+#[cfg(feature = "dialog")]
+pub mod dialog_driver;
 pub mod factory;
 mod gate;
+#[cfg(feature = "dialog")]
+pub mod graph;
 pub mod mock;
+pub mod render;
 #[cfg(feature = "tokio")]
 pub mod rig;
 
@@ -28,7 +33,9 @@ use std::task::{Context as TaskContext, Poll, Waker};
 
 use relega_core::bot::{Change, Context, Plugin};
 
-pub use conversation::{Conversation, Failure, Report, conversation};
+pub use conversation::{ButtonHandle, ButtonSlot, Conversation, Failure, Report, conversation};
+#[cfg(feature = "dialog")]
+pub use dialog_driver::{DialogDriver, DriverError, RenderedButton, media_client, text_client};
 pub use gate::{Gate, Pause, WaitEntered};
 #[cfg(feature = "tokio")]
 pub use rig::{
@@ -37,11 +44,7 @@ pub use rig::{
 };
 
 /// Build a [`Context`] for testing a single [`Plugin`] in isolation without a `Bot` or actor.
-pub const fn context<'a, S, D, M>(
-    session: &'a S,
-    deps: &'a D,
-    update: &'a M,
-) -> Context<'a, S, D, M> {
+pub fn context<'a, S, D, M>(session: &'a S, deps: &'a D, update: &'a M) -> Context<'a, S, D, M> {
     Context::new(session, deps, update)
 }
 

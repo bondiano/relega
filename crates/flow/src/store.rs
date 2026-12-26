@@ -78,6 +78,18 @@ pub trait FlowStore: Send + Sync {
         flow_name: &str,
     ) -> impl Future<Output = Result<bool, FlowStoreError>> + Send;
 
+    /// Atomically delete the active record only if its backend version matches `expected` (`AC-D2.5`).
+    ///
+    /// Returns `Ok(true)` if the matching version was deleted, or `Ok(false)` if a concurrent
+    /// writer already updated or removed the record.
+    fn delete_if_version(
+        &self,
+        bot_key: &str,
+        session_key: &str,
+        flow_name: &str,
+        expected: Version,
+    ) -> impl Future<Output = Result<bool, FlowStoreError>> + Send;
+
     /// List all active flow records for `(bot_key, session_key)` (used by `D3` multi-flow dispatch).
     fn list_for_session(
         &self,
@@ -212,6 +224,17 @@ impl<B: KeyValueStore> FlowStore for KvFlowStore<B> {
     ) -> Result<bool, FlowStoreError> {
         let key = flow_storage_key(bot_key, session_key, flow_name)?;
         Ok(self.backend.delete(&key).await?)
+    }
+
+    async fn delete_if_version(
+        &self,
+        bot_key: &str,
+        session_key: &str,
+        flow_name: &str,
+        expected: Version,
+    ) -> Result<bool, FlowStoreError> {
+        let key = flow_storage_key(bot_key, session_key, flow_name)?;
+        Ok(self.backend.compare_and_delete(&key, expected).await?)
     }
 
     async fn list_for_session(

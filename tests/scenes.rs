@@ -342,6 +342,7 @@ fn telegram_rejection_points_at_the_input_and_shows_the_failed_request() {
     assert!(error.contains("What is your name?"), "{error}");
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn choice_prompt_answers_callback_and_does_not_arm_wait_when_send_fails() {
     use relega::ChoicePrompt;

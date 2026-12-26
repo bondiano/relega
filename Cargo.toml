@@ -52,12 +52,14 @@ relega-testing = { path = "crates/testing", version = "0.1.0" }
 relega-macros = { path = "crates/macros", version = "0.1.0" }
 relega-core = { path = "crates/core", version = "0.1.0", default-features = false }
 relega-flow = { path = "crates/flow", version = "0.1.0", default-features = false }
+relega-i18n = { path = "crates/i18n", version = "0.1.0", default-features = false }
 relega-storage = { path = "crates/storage", version = "0.1.0" }
 relega-sqlite = { path = "crates/sqlite", version = "0.1.0" }
 bytes = "1"
 cbor4ii = { version = "1.2.5", default-features = false, features = ["use_alloc"] }
 clap = { version = "4", features = ["derive"] }
 http-body = "1"
+insta = "1"
 miette = "7"
 pretty_assertions = "1"
 reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "multipart"] }
@@ -69,6 +71,7 @@ serde_json = { version = "1", default-features = false, features = ["alloc"] }
 tempfile = "3"
 thiserror = { version = "2", default-features = false }
 tokio = { version = "1", features = ["rt"] }
+toml = "0.8"
 tracing = "0.1"
 
 [profile.dev]
@@ -93,6 +96,8 @@ workspace = true
 default = ["reqwest", "flow"]
 std = ["relega-client/std", "relega-core/std"]
 flow = ["dep:relega-flow", "std"]
+dialog = ["flow", "relega-flow/dialog"]
+i18n = ["dep:relega-i18n", "std"]
 reqwest = ["dep:relega-reqwest", "std"]
 ureq = ["dep:relega-ureq", "std"]
 tokio = ["dep:relega-tokio", "std"]
@@ -104,6 +109,7 @@ relega-core = { workspace = true, features = ["telegram"] }
 relega-macros.workspace = true
 relega-client = { workspace = true, default-features = false }
 relega-flow = { workspace = true, features = ["telegram"], optional = true }
+relega-i18n = { workspace = true, features = ["telegram"], optional = true }
 relega-axum = { workspace = true, optional = true }
 relega-reqwest = { workspace = true, optional = true }
 relega-ureq = { workspace = true, optional = true }

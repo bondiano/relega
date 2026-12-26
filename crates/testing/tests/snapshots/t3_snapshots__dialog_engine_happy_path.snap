@@ -1,0 +1,94 @@
+---
+source: crates/testing/tests/t3_snapshots.rs
+expression: d.transcript()
+---
+1. sendMessage
+{
+  "chat_id": 1,
+  "parse_mode": "HTML",
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:settings:menu@1:lang:en",
+          "text": "EN"
+        },
+        {
+          "callback_data": "dlg:settings:menu@1:lang:ru",
+          "text": "RU"
+        }
+      ],
+      [
+        {
+          "callback_data": "dlg:settings:menu@1:name",
+          "text": "Name"
+        }
+      ],
+      [
+        {
+          "callback_data": "dlg:settings:menu@1:done",
+          "text": "Done"
+        }
+      ]
+    ]
+  },
+  "text": "<b>Settings</b>\nlang: en, name: "
+}
+
+2. editMessageText
+{
+  "chat_id": 1,
+  "message_id": 1,
+  "parse_mode": "HTML",
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:settings:name@2:back",
+          "text": "‹ Back"
+        }
+      ]
+    ]
+  },
+  "text": "Enter your name (current: )"
+}
+
+3. answerCallbackQuery
+{
+  "callback_query_id": "test_callback_query_1",
+  "show_alert": false
+}
+
+4. editMessageText
+{
+  "chat_id": 1,
+  "message_id": 1,
+  "parse_mode": "HTML",
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:settings:confirm@3:save",
+          "text": "Save"
+        },
+        {
+          "callback_data": "dlg:settings:confirm@3:back",
+          "text": "‹ Back"
+        }
+      ]
+    ]
+  },
+  "text": "Confirm lang=en, name=Alice"
+}
+
+5. answerCallbackQuery
+{
+  "callback_query_id": "test_callback_query_3",
+  "show_alert": false
+}
+
+6. editMessageReplyMarkup
+{
+  "chat_id": 1,
+  "message_id": 1
+}

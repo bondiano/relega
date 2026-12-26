@@ -5,22 +5,79 @@ use std::error::Error;
 use std::fmt::{self, Debug};
 use std::hash::Hash;
 use std::panic::Location;
+use std::sync::{Arc, Mutex};
 
 use relega_client::Request;
 use relega_core::bot::{ChatActor, Outcome, Program};
-use relega_core::session::{SessionKey, by_chat_and_sender};
+use relega_core::session::{SessionKey, by_chat, by_chat_and_sender};
 use relega_types::ChatId;
 use relega_types::model::{Audio, Message, PhotoSize, Update, Video, Voice};
+use serde_json::Value;
 
 use crate::check::{Check, Expected};
 use crate::complete;
 use crate::factory::{self, Factory};
-use crate::mock::{self, Call, Calls, MockClient};
+use crate::mock::{self, Call, Calls, MockClient, RecordedCall};
+
+/// Captured inline button handle storing the rendered `(message_id, callback_data)` so a test
+/// can replay clicks against an older message version with a fresh `callback_query.id` (`T1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ButtonHandle {
+    /// Visible label of the captured button.
+    pub label: String,
+    /// Telegram `message_id` carrying this button.
+    pub message_id: i64,
+    /// Exact `callback_data` encoded on the button.
+    pub callback_data: String,
+}
+
+/// Shared cell capturing a [`ButtonHandle`] during a scripted [`Conversation`] turn (`T1`).
+#[derive(Clone, Debug, Default)]
+pub struct ButtonSlot(Arc<Mutex<Option<ButtonHandle>>>);
+
+impl ButtonSlot {
+    /// Create an empty capture slot.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Read the captured [`ButtonHandle`], if the capturing turn has run.
+    #[must_use]
+    pub fn get(&self) -> Option<ButtonHandle> {
+        self.0.lock().expect("button slot poisoned").clone()
+    }
+
+    fn set(&self, handle: ButtonHandle) {
+        *self.0.lock().expect("button slot poisoned") = Some(handle);
+    }
+}
+
+enum TurnAction {
+    Update(Update),
+    Click {
+        factory: Factory,
+        update_id: i64,
+        label: String,
+        occurrence: Option<usize>,
+    },
+    ClickCaptured {
+        factory: Factory,
+        update_id: i64,
+        slot: ButtonSlot,
+    },
+}
 
 struct Turn<S> {
-    update: Update,
+    action: TurnAction,
     at: &'static Location<'static>,
     checks: Vec<Check<S>>,
+    captures: Vec<(
+        String,
+        Option<usize>,
+        ButtonSlot,
+        &'static Location<'static>,
+    )>,
 }
 
 /// A sequence of Telegram updates and checks. The program and initializer
@@ -102,11 +159,86 @@ impl<S, R> Conversation<S, R> {
         self.send_update(update)
     }
 
-    /// Press a button with the given callback data.
+    /// Press a button with the given raw callback data (for forged/explicit payloads).
     #[track_caller]
     pub fn send_callback(self, data: impl Into<String>) -> Self {
         let update = self.factory.callback(self.next_id, data);
         self.send_update(update)
+    }
+
+    /// Click an inline button by its exact visible label from the most recently rendered
+    /// keyboard, pulling `message_id` from the mock response and `callback_data` from the
+    /// rendered markup (`T1`, `AC-P6.5`).
+    ///
+    /// Fails if zero buttons or two or more buttons share `label`, listing all available
+    /// labels so the caller can disambiguate via [`Self::click_nth`].
+    #[track_caller]
+    pub fn click(mut self, label: impl Into<String>) -> Self {
+        let update_id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.turns.push(Turn {
+            action: TurnAction::Click {
+                factory: self.factory.clone(),
+                update_id,
+                label: label.into(),
+                occurrence: None,
+            },
+            at: Location::caller(),
+            checks: Vec::new(),
+            captures: Vec::new(),
+        });
+        self
+    }
+
+    /// Click the `index`-th (0-based) inline button matching `label` when duplicate labels exist.
+    #[track_caller]
+    pub fn click_nth(mut self, label: impl Into<String>, index: usize) -> Self {
+        let update_id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.turns.push(Turn {
+            action: TurnAction::Click {
+                factory: self.factory.clone(),
+                update_id,
+                label: label.into(),
+                occurrence: Some(index),
+            },
+            at: Location::caller(),
+            checks: Vec::new(),
+            captures: Vec::new(),
+        });
+        self
+    }
+
+    /// Capture a button `(message_id, callback_data)` from the current turn's rendered keyboard
+    /// into `slot` so a later turn can click the old version via [`Self::click_captured`] (`T1`).
+    #[track_caller]
+    pub fn capture_button(mut self, label: impl Into<String>, slot: &ButtonSlot) -> Self {
+        let turn = self
+            .turns
+            .last_mut()
+            .expect("send an update before capturing a button");
+        turn.captures
+            .push((label.into(), None, slot.clone(), Location::caller()));
+        self
+    }
+
+    /// Click a previously captured button handle with a fresh `callback_query.id` and the
+    /// current [`Self::as_user`] / [`Self::in_chat`] sender (`T1`, `AC-P6.5`).
+    #[track_caller]
+    pub fn click_captured(mut self, slot: &ButtonSlot) -> Self {
+        let update_id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.turns.push(Turn {
+            action: TurnAction::ClickCaptured {
+                factory: self.factory.clone(),
+                update_id,
+                slot: slot.clone(),
+            },
+            at: Location::caller(),
+            checks: Vec::new(),
+            captures: Vec::new(),
+        });
+        self
     }
 
     /// Send an inline query in the sender's own session.
@@ -141,9 +273,10 @@ impl<S, R> Conversation<S, R> {
     pub fn send_update(mut self, update: Update) -> Self {
         self.next_id = update.update_id.saturating_add(1);
         self.turns.push(Turn {
-            update,
+            action: TurnAction::Update(update),
             at: Location::caller(),
             checks: Vec::new(),
+            captures: Vec::new(),
         });
         self
     }
@@ -314,24 +447,32 @@ where
     {
         let mut actors = HashMap::new();
         let mut log = Vec::new();
+        let mut keyboards_by_chat: HashMap<i64, (i64, Vec<ButtonHandle>)> = HashMap::new();
+
         for (index, turn) in self.turns.into_iter().enumerate() {
-            let key = (self.route)(&turn.update).ok_or_else(|| {
-                let reason = match turn.update.event() {
+            let (update, turn_chat_id) =
+                resolve_turn_action(turn.action, &keyboards_by_chat, index, turn.at)?;
+
+            let key = (self.route)(&update).ok_or_else(|| {
+                let reason = match update.event() {
                     Ok(_) => "no session key for this update".to_owned(),
                     Err(error) => error.to_string(),
                 };
                 Failure(format!(
                     "turn {} (update {}) at {}\n{reason}",
                     index + 1,
-                    turn.update.update_id,
+                    update.update_id,
                     turn.at
                 ))
             })?;
             let actor = actors.entry(key).or_insert_with(|| ChatActor::new(init()));
             let start = calls.len();
-            let result = actor.receive(program, &turn.update).await;
+            let result = actor.receive(program, &update).await;
             let offset = log.len();
-            log.extend(calls.since(start));
+            let turn_calls = calls.since_with_outcomes(start);
+            let last_updated_chat =
+                update_chat_keyboards(&mut keyboards_by_chat, &turn_calls, start, turn_chat_id);
+            log.extend(turn_calls.into_iter().map(|recorded| recorded.call));
             let current = &log[offset..];
             let failure = |at: &Location<'_>, reason: String| {
                 let transcript = if current.is_empty() {
@@ -339,7 +480,7 @@ where
                 } else {
                     mock::transcript(current)
                 };
-                let sender = match by_chat_and_sender(&turn.update) {
+                let sender = match by_chat_and_sender(&update) {
                     Some(SessionKey::ChatSender(chat, user)) => {
                         format!(", chat {chat}, user {user}")
                     }
@@ -348,7 +489,7 @@ where
                 Failure(format!(
                     "turn {} (update {}{sender}) at {at}\n{reason}\n{transcript}",
                     index + 1,
-                    turn.update.update_id,
+                    update.update_id,
                 ))
             };
             let outcome = result.map_err(|e| failure(turn.at, format!("handler failed: {e:?}")))?;
@@ -359,8 +500,198 @@ where
                     .verify(&mut cursor, current, outcome, actor.session())
                     .map_err(|why| failure(check.at, why))?;
             }
+            let capture_chat = turn_chat_id.or(last_updated_chat);
+            let capture_keyboard = capture_chat.and_then(|chat_id| keyboards_by_chat.get(&chat_id));
+            for (label, occurrence, slot, at) in turn.captures {
+                let handle = resolve_button(capture_keyboard, &label, occurrence)
+                    .map_err(|why| failure(at, why))?;
+                slot.set(handle);
+            }
         }
         Ok(Report { actors, calls: log })
+    }
+}
+
+fn resolve_turn_action(
+    action: TurnAction,
+    keyboards_by_chat: &HashMap<i64, (i64, Vec<ButtonHandle>)>,
+    index: usize,
+    at: &'static Location<'static>,
+) -> Result<(Update, Option<i64>), Failure> {
+    match action {
+        TurnAction::Update(update) => {
+            let chat_id = by_chat(&update);
+            Ok((update, chat_id))
+        }
+        TurnAction::Click {
+            factory,
+            update_id,
+            label,
+            occurrence,
+        } => {
+            let handle =
+                resolve_button(keyboards_by_chat.get(&factory.chat_id), &label, occurrence)
+                    .map_err(|reason| Failure(format!("turn {} at {at}\n{reason}", index + 1)))?;
+            let chat_id = factory.chat_id;
+            Ok((
+                factory.callback_on_message(update_id, handle.message_id, handle.callback_data),
+                Some(chat_id),
+            ))
+        }
+        TurnAction::ClickCaptured {
+            factory,
+            update_id,
+            slot,
+        } => {
+            let handle = slot.get().ok_or_else(|| {
+                Failure(format!(
+                    "turn {} at {at}\nbutton slot is empty (capture a button first)",
+                    index + 1,
+                ))
+            })?;
+            let chat_id = factory.chat_id;
+            Ok((
+                factory.callback_on_message(update_id, handle.message_id, handle.callback_data),
+                Some(chat_id),
+            ))
+        }
+    }
+}
+
+pub(crate) fn is_keyboard_bearing_method(method: &str) -> bool {
+    matches!(
+        method,
+        "sendMessage"
+            | "sendPhoto"
+            | "sendVideo"
+            | "sendAnimation"
+            | "sendDocument"
+            | "editMessageText"
+            | "editMessageCaption"
+            | "editMessageMedia"
+            | "editMessageReplyMarkup"
+    )
+}
+
+pub(crate) fn is_message_send_method(method: &str) -> bool {
+    matches!(
+        method,
+        "sendMessage" | "sendPhoto" | "sendVideo" | "sendAnimation" | "sendDocument"
+    )
+}
+
+pub(crate) fn extract_inline_buttons_from_body(
+    body: &Value,
+    message_id: i64,
+) -> Option<Vec<ButtonHandle>> {
+    let rows = body
+        .get("reply_markup")
+        .and_then(|m| m.get("inline_keyboard"))
+        .and_then(Value::as_array)?;
+    let mut buttons = Vec::new();
+    for row in rows {
+        if let Some(cols) = row.as_array() {
+            for btn in cols {
+                if let (Some(text), Some(data)) = (
+                    btn.get("text").and_then(Value::as_str),
+                    btn.get("callback_data").and_then(Value::as_str),
+                ) {
+                    buttons.push(ButtonHandle {
+                        label: text.to_owned(),
+                        message_id,
+                        callback_data: data.to_owned(),
+                    });
+                }
+            }
+        }
+    }
+    (!buttons.is_empty()).then_some(buttons)
+}
+
+fn update_chat_keyboards(
+    keyboards_by_chat: &mut HashMap<i64, (i64, Vec<ButtonHandle>)>,
+    turn_calls: &[RecordedCall],
+    start: usize,
+    turn_chat_id: Option<i64>,
+) -> Option<i64> {
+    let mut last_updated_chat = None;
+    for (rel_idx, recorded) in turn_calls.iter().enumerate() {
+        if !recorded.succeeded() {
+            continue;
+        }
+        let call = &recorded.call;
+        let target_chat = match call.body.get("chat_id") {
+            Some(Value::Number(n)) => n.as_i64(),
+            Some(_) => None,
+            None => turn_chat_id,
+        };
+        let Some(chat_id) = target_chat else {
+            continue;
+        };
+        if call.method == "deleteMessage" {
+            if let Some(deleted_mid) = call.body.get("message_id").and_then(Value::as_i64)
+                && keyboards_by_chat
+                    .get(&chat_id)
+                    .is_some_and(|(mid, _)| *mid == deleted_mid)
+            {
+                keyboards_by_chat.remove(&chat_id);
+            }
+            continue;
+        }
+        if !is_keyboard_bearing_method(call.method) {
+            continue;
+        }
+        let message_id = recorded
+            .response_message_id
+            .or_else(|| call.body.get("message_id").and_then(Value::as_i64))
+            .unwrap_or_else(|| {
+                i64::try_from(start.saturating_add(rel_idx))
+                    .unwrap_or(0)
+                    .saturating_add(1)
+            });
+        last_updated_chat = Some(chat_id);
+        if let Some(buttons) = extract_inline_buttons_from_body(&call.body, message_id) {
+            keyboards_by_chat.insert(chat_id, (message_id, buttons));
+        } else if is_message_send_method(call.method)
+            || keyboards_by_chat
+                .get(&chat_id)
+                .is_none_or(|(mid, _)| *mid == message_id)
+        {
+            keyboards_by_chat.remove(&chat_id);
+        }
+    }
+    last_updated_chat
+}
+
+fn resolve_button(
+    keyboard: Option<&(i64, Vec<ButtonHandle>)>,
+    label: &str,
+    occurrence: Option<usize>,
+) -> Result<ButtonHandle, String> {
+    let Some((_, buttons)) = keyboard else {
+        return Err(format!(
+            "cannot click {label:?}: no inline keyboard has been rendered yet"
+        ));
+    };
+    let available: Vec<&str> = buttons.iter().map(|b| b.label.as_str()).collect();
+    let matches: Vec<&ButtonHandle> = buttons.iter().filter(|b| b.label == label).collect();
+    if let Some(idx) = occurrence {
+        return matches.get(idx).copied().cloned().ok_or_else(|| {
+            format!(
+                "button {label:?} occurrence {idx} not found (matched {}, available labels: {available:?})",
+                matches.len()
+            )
+        });
+    }
+    match matches.as_slice() {
+        [] => Err(format!(
+            "no button with label {label:?} (available labels: {available:?})"
+        )),
+        [single] => Ok((*single).clone()),
+        _ => Err(format!(
+            "ambiguous button label {label:?} matched {} buttons; use click_nth to disambiguate (available labels: {available:?})",
+            matches.len()
+        )),
     }
 }
 
@@ -411,3 +742,197 @@ impl fmt::Display for Failure {
 }
 
 impl Error for Failure {}
+
+#[cfg(test)]
+mod tests {
+    use relega_client::requests::{
+        AnswerCallbackQuery, EditMessageCaption, EditMessageReplyMarkup, SendMessage,
+    };
+    use relega_client::{Client, ClientError, Execute};
+    use relega_core::bot::{Bot, Change, Context, Plugin};
+    use relega_types::model::{InlineKeyboardButton, InlineKeyboardMarkup};
+    use serde_json::Error as JsonError;
+
+    use crate::mock::{Mock, error_response, interactive_response, stateful_client};
+
+    use super::*;
+
+    struct MultiChatMenu;
+
+    impl<F> Plugin<(), ClientError<JsonError>, Client<Mock<F>>> for MultiChatMenu
+    where
+        F: Fn(&Call, usize) -> Value + Send + Sync + 'static,
+    {
+        async fn handle(
+            &self,
+            ctx: Context<'_, (), Client<Mock<F>>>,
+        ) -> Result<Change<()>, ClientError<JsonError>> {
+            if let Some(cb) = &ctx.update.callback_query {
+                let data = cb.data.as_deref().unwrap_or("");
+                ctx.deps
+                    .execute(AnswerCallbackQuery::new(cb.id.clone()).text(data))
+                    .await?;
+                if let Some(chat_id) = by_chat(ctx.update) {
+                    match data {
+                        "clear_markup" => {
+                            let _ = ctx
+                                .deps
+                                .execute(
+                                    EditMessageReplyMarkup::new().chat_id(chat_id).message_id(1),
+                                )
+                                .await;
+                        }
+                        "clear_caption" => {
+                            let _ = ctx
+                                .deps
+                                .execute(
+                                    EditMessageCaption::new()
+                                        .chat_id(chat_id)
+                                        .message_id(1)
+                                        .caption("cleared"),
+                                )
+                                .await;
+                        }
+                        "clear_plain" => {
+                            let _ = ctx.deps.execute(SendMessage::new(chat_id, "plain")).await;
+                        }
+                        _ => {}
+                    }
+                }
+                return Ok(Change::Handled);
+            }
+            let Some(msg) = ctx.update.message.as_deref() else {
+                return Ok(Change::Pass);
+            };
+            match msg.text.as_deref() {
+                Some("/menu") => {
+                    let label = format!("Btn{}", msg.chat.id);
+                    let data = format!("go:{}", msg.chat.id);
+                    let kb = InlineKeyboardMarkup::new(vec![vec![
+                        InlineKeyboardButton::new(label).callback_data(data),
+                    ]]);
+                    let _ = ctx
+                        .deps
+                        .execute(SendMessage::in_context(msg, "Menu").keyboard(kb))
+                        .await;
+                    Ok(Change::Handled)
+                }
+                Some("/clear_kb") => {
+                    let kb = InlineKeyboardMarkup::new(vec![vec![
+                        InlineKeyboardButton::new("Clear").callback_data("clear_markup"),
+                        InlineKeyboardButton::new("Caption").callback_data("clear_caption"),
+                        InlineKeyboardButton::new("Plain").callback_data("clear_plain"),
+                    ]]);
+                    let _ = ctx
+                        .deps
+                        .execute(SendMessage::in_context(msg, "Actions").keyboard(kb))
+                        .await;
+                    Ok(Change::Handled)
+                }
+                Some("/fail_kb") => {
+                    let kb = InlineKeyboardMarkup::new(vec![vec![
+                        InlineKeyboardButton::new("Ghost").callback_data("ghost"),
+                    ]]);
+                    let _ = ctx
+                        .deps
+                        .execute(SendMessage::in_context(msg, "FAIL_ME").keyboard(kb))
+                        .await;
+                    Ok(Change::Handled)
+                }
+                _ => Ok(Change::Pass),
+            }
+        }
+    }
+
+    #[test]
+    fn keyboards_are_isolated_per_chat() {
+        let (client, calls) = mock::interactive_client();
+        let bot = Bot::new(client).plugin(MultiChatMenu);
+
+        conversation()
+            .in_chat(10, "private")
+            .as_user(1)
+            .send("/menu")
+            .in_chat(20, "private")
+            .as_user(2)
+            .send("/menu")
+            .in_chat(10, "private")
+            .as_user(1)
+            .click("Btn10")
+            .expect_api_call("answerCallbackQuery", "go:10")
+            .in_chat(20, "private")
+            .as_user(2)
+            .click("Btn20")
+            .expect_api_call("answerCallbackQuery", "go:20")
+            .run_with(&bot, || (), &calls);
+    }
+
+    #[test]
+    fn cleared_markup_removes_tracked_keyboard() {
+        for action_label in ["Clear", "Caption", "Plain"] {
+            let (client, calls) = mock::interactive_client();
+            let bot = Bot::new(client).plugin(MultiChatMenu);
+            let err = complete(
+                conversation()
+                    .in_chat(30, "private")
+                    .as_user(1)
+                    .send("/clear_kb")
+                    .click(action_label)
+                    .click(action_label)
+                    .try_run_with(&bot, || (), &calls),
+            )
+            .expect_err("clicking after keyboard removal must fail");
+            assert!(
+                err.to_string()
+                    .contains("no inline keyboard has been rendered yet"),
+                "unexpected error for {action_label}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_api_calls_do_not_overwrite_or_register_keyboards() {
+        let (client, calls) = stateful_client(|call, index| {
+            if call.method == "sendMessage" && call.body["text"] == "FAIL_ME" {
+                error_response(400, "Bad Request: simulated failure")
+            } else {
+                interactive_response(call, index)
+            }
+        });
+        let bot = Bot::new(client).plugin(MultiChatMenu);
+
+        // Failed call does not overwrite an existing chat keyboard.
+        conversation()
+            .in_chat(40, "private")
+            .as_user(1)
+            .send("/menu")
+            .send("/fail_kb")
+            .click("Btn40")
+            .expect_api_call("answerCallbackQuery", "go:40")
+            .run_with(&bot, || (), &calls);
+
+        // Failed call in a fresh chat does not register a clickable keyboard.
+        let (client2, calls2) = stateful_client(|call, index| {
+            if call.method == "sendMessage" && call.body["text"] == "FAIL_ME" {
+                error_response(400, "Bad Request: simulated failure")
+            } else {
+                interactive_response(call, index)
+            }
+        });
+        let bot2 = Bot::new(client2).plugin(MultiChatMenu);
+        let err = complete(
+            conversation()
+                .in_chat(41, "private")
+                .as_user(1)
+                .send("/fail_kb")
+                .click("Ghost")
+                .try_run_with(&bot2, || (), &calls2),
+        )
+        .expect_err("failed sendMessage must not register keyboard");
+        assert!(
+            err.to_string()
+                .contains("no inline keyboard has been rendered yet"),
+            "{err}"
+        );
+    }
+}

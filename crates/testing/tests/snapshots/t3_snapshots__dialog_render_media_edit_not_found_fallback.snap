@@ -1,0 +1,23 @@
+---
+source: crates/testing/tests/t3_snapshots.rs
+expression: calls.transcript()
+---
+1. editMessageMedia
+{
+  "chat_id": 1,
+  "media": {
+    "caption": "Pic",
+    "media": "p1",
+    "parse_mode": "HTML",
+    "type": "photo"
+  },
+  "message_id": 20
+}
+
+2. sendPhoto
+{
+  "caption": "Pic",
+  "chat_id": 1,
+  "parse_mode": "HTML",
+  "photo": "p1"
+}

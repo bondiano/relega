@@ -879,27 +879,26 @@ async fn ac_a4_1_real_os_process_restart_restores_pending_name_without_persistin
     let mut saw_done = false;
     let mut saw_receipt = false;
     for _ in 0..3 {
-        match recv_frame(&mut ws).await {
-            ServerFrame::Private {
-                role: PrivateRole::Bot,
-                text,
-                ..
-            } => {
-                assert_eq!(text, "Done");
-                saw_done = true;
-            }
-            ServerFrame::Receipt {
-                status,
-                command_id,
-                reply,
-                ..
-            } => {
-                assert_eq!(command_id, "step-3");
-                assert_eq!(status, WireReceiptStatus::Committed);
-                assert_eq!(reply.as_deref(), Some("Done"));
-                saw_receipt = true;
-            }
-            _ => {}
+        let frame = recv_frame(&mut ws).await;
+        if let ServerFrame::Private {
+            role: PrivateRole::Bot,
+            text,
+            ..
+        } = frame
+        {
+            assert_eq!(text, "Done");
+            saw_done = true;
+        } else if let ServerFrame::Receipt {
+            status,
+            command_id,
+            reply,
+            ..
+        } = frame
+        {
+            assert_eq!(command_id, "step-3");
+            assert_eq!(status, WireReceiptStatus::Committed);
+            assert_eq!(reply.as_deref(), Some("Done"));
+            saw_receipt = true;
         }
     }
     assert!(saw_done && saw_receipt);
@@ -1093,17 +1092,19 @@ async fn ac_a4_3_cursor_replay_before_live_dropped_ack_dedup_compaction_gap_and_
         let mut saw_bot = false;
         let mut saw_receipt = false;
         while !(saw_bot && saw_receipt) {
-            match recv_frame(&mut alice_ws).await {
-                ServerFrame::RoomEvent {
-                    entry:
-                        WireRoomEvent {
-                            author: WireAuthor::Bot { .. },
-                            ..
-                        },
-                    ..
-                } => saw_bot = true,
-                ServerFrame::Receipt { .. } => saw_receipt = true,
-                _ => {}
+            let frame = recv_frame(&mut alice_ws).await;
+            if let ServerFrame::RoomEvent {
+                entry:
+                    WireRoomEvent {
+                        author: WireAuthor::Bot { .. },
+                        ..
+                    },
+                ..
+            } = frame
+            {
+                saw_bot = true;
+            } else if let ServerFrame::Receipt { .. } = frame {
+                saw_receipt = true;
             }
         }
     }

@@ -11,8 +11,9 @@
 //! - Non-blocking proof (`AC-D1.5`): two messages sent back-to-back finish two turns
 //!   with zero success-wait timer.
 
-use std::future::{Future, ready};
+use std::future::{Future, pending, ready};
 use std::mem;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,10 +26,12 @@ use relega_core::wait::{
     wait_for, wait_hears, wait_message, wait_number, wait_photo, wait_text, wait_video, wait_voice,
 };
 use relega_testing::factory::{self, Factory};
-use relega_tokio::{Registry, RuntimeEvent, SessionKey};
+use relega_tokio::{Registry, RejectReason, RuntimeEvent, SessionKey, TurnError};
 use serde_json::json;
+use tokio::spawn;
 use tokio::sync::Notify;
-use tokio::time::{advance, pause, sleep};
+use tokio::task::yield_now;
+use tokio::time::{advance, pause, sleep, timeout};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PlanTier {
@@ -728,4 +731,639 @@ async fn ac_d1_4_router_wait_handle_extractor_and_map_error_work_transparently()
         Ok(Outcome::Changed)
     );
     assert_eq!(actor.session(), "fallback:hi");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn ac_d1_2_edited_message_excluded_commands_bypass_wait_message_and_filter_combinators() {
+    struct MsgWaitPlugin;
+    impl Plugin<State, &'static str, Recorder> for MsgWaitPlugin {
+        fn handle(
+            &self,
+            ctx: Context<'_, State, Recorder>,
+        ) -> impl Future<Output = Result<Change<State>, &'static str>> {
+            if let Some(msg) = ctx.update.message.as_deref() {
+                let text = msg.text.as_deref();
+                if text == Some("/ask_msg") {
+                    ctx.wait().arm::<&'static str>(wait_message().then(
+                        |m: Message, next_ctx: Context<'_, State, Recorder>| {
+                            next_ctx
+                                .deps
+                                .push(format!("got_msg:{}", m.text.unwrap_or_default()));
+                            ready(Ok(Change::Handled))
+                        },
+                    ));
+                    return ready(Ok(Change::Handled));
+                } else if text == Some("/help") {
+                    ctx.deps.push("help_ran");
+                    return ready(Ok(Change::Handled));
+                }
+            }
+            ready(Ok(Change::Pass))
+        }
+    }
+
+    let f = Factory::default();
+
+    // `edited_message` MUST NOT trigger any fresh-message wait (`AC-D1.2`).
+    let edited_text = f.edited_text(1, "42");
+    let edited_cmd = f.edited_text(2, "/confirm");
+    assert!(wait_text().evaluate(&edited_text).is_none());
+    assert!(
+        wait_hears(TextPattern::exact("42"))
+            .evaluate(&edited_text)
+            .is_none()
+    );
+    assert!(wait_message().evaluate(&edited_text).is_none());
+    assert!(
+        wait_number::<i64>(Some(1), Some(100))
+            .evaluate(&edited_text)
+            .is_none()
+    );
+    assert!(wait_email().evaluate(&f.edited_text(3, "a@b.co")).is_none());
+    assert!(wait_command("confirm").evaluate(&edited_cmd).is_none());
+    assert!(wait_commands(["confirm"]).evaluate(&edited_cmd).is_none());
+
+    // `wait_message()` excludes commands so commands bypass to the router (`AC-D1.2`, `AC-D1.3`).
+    assert!(wait_message().evaluate(&f.command(4, "/help")).is_none());
+    assert!(wait_message().should_bypass(&f.command(4, "/help")));
+    assert!(wait_message().evaluate(&f.text(5, "plain")).is_some());
+
+    // `filter` and `filter_map` keep waiting on rejection and transform on acceptance (`AC-D1.2`).
+    let filtered = wait_text().filter(|s| s.len() >= 3);
+    assert!(filtered.evaluate(&f.text(6, "ab")).is_none());
+    assert_eq!(filtered.evaluate(&f.text(7, "abc")), Some("abc".into()));
+
+    let mapped = wait_text().filter_map(|s| s.strip_prefix("id:").map(str::to_owned));
+    assert!(mapped.evaluate(&f.text(8, "plain")).is_none());
+    assert_eq!(mapped.evaluate(&f.text(9, "id:42")), Some("42".into()));
+
+    // End-to-end actor proof: `/help` bypasses `wait_message()` without dropping the wait,
+    // and `edited_message` does not satisfy `wait_message()`.
+    let rec = Recorder::default();
+    let program = Bot::new(rec.clone()).plugin(MsgWaitPlugin);
+    let mut actor = ChatActor::new(State::default());
+
+    assert_eq!(
+        actor.receive(&program, &f.command(10, "/ask_msg")).await,
+        Ok(Outcome::Handled)
+    );
+    assert_eq!(
+        actor.receive(&program, &f.command(11, "/help")).await,
+        Ok(Outcome::Handled)
+    );
+    assert!(
+        actor.has_active_wait(),
+        "command must bypass wait_message without dropping it"
+    );
+    assert_eq!(
+        actor.receive(&program, &f.edited_text(12, "edited")).await,
+        Ok(Outcome::Unmatched)
+    );
+    assert!(
+        actor.has_active_wait(),
+        "edited_message must not consume wait_message"
+    );
+    assert_eq!(
+        actor.receive(&program, &f.text(13, "real reply")).await,
+        Ok(Outcome::Handled)
+    );
+    assert!(!actor.has_active_wait());
+    assert_eq!(rec.take(), vec!["help_ran", "got_msg:real reply"]);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn ac_d1_3_active_wait_survives_bypassed_turn_timeout_and_panic() {
+    struct FaultyBypassPlugin;
+    impl Plugin<State, &'static str, Recorder> for FaultyBypassPlugin {
+        async fn handle(
+            &self,
+            ctx: Context<'_, State, Recorder>,
+        ) -> Result<Change<State>, &'static str> {
+            let Some(msg) = ctx.update.message.as_deref() else {
+                return Ok(Change::Pass);
+            };
+            match msg.text.as_deref() {
+                Some("/ask") => {
+                    ctx.wait().arm::<&'static str>(
+                        wait_text()
+                            .then(|answer: String, next_ctx: Context<'_, State, Recorder>| {
+                                next_ctx.deps.push(format!("answered:{answer}"));
+                                ready(Ok(Change::Handled))
+                            })
+                            .timeout(Duration::from_secs(30)),
+                    );
+                    Ok(Change::Handled)
+                }
+                Some("/hang") => {
+                    pending::<()>().await;
+                    Ok(Change::Handled)
+                }
+                Some("/panic") => {
+                    panic!("simulated bypassed command panic");
+                }
+                _ => Ok(Change::Pass),
+            }
+        }
+    }
+
+    let rec = Recorder::default();
+    let program = Bot::new(rec.clone()).plugin(FaultyBypassPlugin);
+    let actors = Registry::new(program, State::default)
+        .turn_timeout(Duration::from_millis(25))
+        .start()
+        .expect("registry");
+    let f = Factory::default();
+    let key = SessionKey::ChatSender(f.chat_id, f.user_id);
+
+    actors
+        .try_dispatch(f.command(1, "/ask"))
+        .expect("arm")
+        .await
+        .expect("armed");
+    let attempt = actors
+        .active_wait_attempt(&key)
+        .await
+        .expect("query")
+        .expect("active");
+
+    // 1. Bypassed command hits turn_timeout -> active wait MUST survive!
+    let timed_out = actors
+        .try_dispatch(f.command(2, "/hang"))
+        .expect("hang")
+        .await;
+    assert!(timed_out.is_err());
+    assert_eq!(
+        actors
+            .active_wait_attempt(&key)
+            .await
+            .expect("still active"),
+        Some(attempt)
+    );
+
+    // 2. Bypassed command panics -> active wait MUST survive!
+    let panicked = actors
+        .try_dispatch(f.command(3, "/panic"))
+        .expect("panic")
+        .await;
+    assert!(panicked.is_err());
+    assert_eq!(
+        actors
+            .active_wait_attempt(&key)
+            .await
+            .expect("still active after panic"),
+        Some(attempt)
+    );
+
+    // 3. Real reply still completes the surviving wait.
+    actors
+        .try_dispatch(f.text(4, "survived"))
+        .expect("reply")
+        .await
+        .expect("handled");
+    assert_eq!(actors.active_wait_attempt(&key).await.expect("done"), None);
+    assert_eq!(rec.take(), vec!["answered:survived"]);
+    assert!(actors.shutdown(Duration::from_secs(1)).await);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn ac_d1_4_chained_waits_under_map_error_huge_timeout_and_nonblocking_cancel_wait() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum InnerErr {
+        BadStep,
+    }
+    #[derive(Debug, PartialEq, Eq)]
+    enum OuterErr {
+        Wrapped(InnerErr),
+    }
+
+    struct ChainedPlugin;
+    impl Plugin<Vec<String>, InnerErr, ()> for ChainedPlugin {
+        fn handle(
+            &self,
+            ctx: Context<'_, Vec<String>, ()>,
+        ) -> impl Future<Output = Result<Change<Vec<String>>, InnerErr>> {
+            if ctx
+                .update
+                .message
+                .as_deref()
+                .and_then(|m| m.text.as_deref())
+                == Some("/chain")
+            {
+                ctx.wait().arm::<InnerErr>(wait_text().then(
+                    |first: String, step1_ctx: Context<'_, Vec<String>, ()>| {
+                        let mut next = step1_ctx.session.clone();
+                        next.push(first);
+                        // Arm a SECOND wait with InnerErr inside the first mapped wait!
+                        step1_ctx.wait().arm::<InnerErr>(wait_text().then(
+                            |second: String, step2_ctx: Context<'_, Vec<String>, ()>| {
+                                if second == "fail" {
+                                    return ready(Err(InnerErr::BadStep));
+                                }
+                                let mut done = step2_ctx.session.clone();
+                                done.push(second);
+                                ready(Ok(Change::Set(done)))
+                            },
+                        ));
+                        ready(Ok(Change::Set(next)))
+                    },
+                ));
+                return ready(Ok(Change::Handled));
+            }
+            ready(Ok(Change::Pass))
+        }
+    }
+
+    struct QueueFullPlugin {
+        entered: Arc<Notify>,
+        gate: Arc<Notify>,
+    }
+    impl Plugin<State, &'static str, ()> for QueueFullPlugin {
+        async fn handle(&self, ctx: Context<'_, State, ()>) -> Result<Change<State>, &'static str> {
+            match ctx
+                .update
+                .message
+                .as_deref()
+                .and_then(|m| m.text.as_deref())
+            {
+                Some("/huge") => {
+                    ctx.wait().arm::<&'static str>(
+                        wait_text()
+                            .then(|_: String, _: Context<'_, State, ()>| ready(Ok(Change::Handled)))
+                            .timeout(Duration::MAX),
+                    );
+                    Ok(Change::Handled)
+                }
+                Some("/block") => {
+                    self.entered.notify_one();
+                    self.gate.notified().await;
+                    Ok(Change::Handled)
+                }
+                _ => Ok(Change::Pass),
+            }
+        }
+    }
+
+    let program = Bot::<Vec<String>, OuterErr, ()>::new(())
+        .plugin(ChainedPlugin.map_error(OuterErr::Wrapped));
+    let mut actor = ChatActor::new(Vec::new());
+    let f = Factory::default();
+
+    assert_eq!(
+        actor.receive(&program, &f.command(1, "/chain")).await,
+        Ok(Outcome::Handled)
+    );
+    assert_eq!(
+        actor.receive(&program, &f.text(2, "one")).await,
+        Ok(Outcome::Changed)
+    );
+    assert!(
+        actor.has_active_wait(),
+        "chained wait armed under map_error must survive into next turn"
+    );
+    assert_eq!(
+        actor.receive(&program, &f.text(3, "two")).await,
+        Ok(Outcome::Changed)
+    );
+    assert_eq!(actor.session(), &vec!["one".to_owned(), "two".to_owned()]);
+
+    // Exercise depth-2 error mapping ("fail" -> Err(OuterErr::Wrapped(InnerErr::BadStep))).
+    assert_eq!(
+        actor.receive(&program, &f.command(4, "/chain")).await,
+        Ok(Outcome::Handled)
+    );
+    assert_eq!(
+        actor.receive(&program, &f.text(5, "first-ok")).await,
+        Ok(Outcome::Changed)
+    );
+    assert!(actor.has_active_wait());
+    assert_eq!(
+        actor.receive(&program, &f.text(6, "fail")).await,
+        Err(OuterErr::Wrapped(InnerErr::BadStep))
+    );
+    assert!(!actor.has_active_wait());
+    assert_eq!(
+        actor.session(),
+        &vec!["one".to_owned(), "two".to_owned(), "first-ok".to_owned()]
+    );
+
+    // Also verify Duration::MAX timeout never panics and cancel_wait never blocks on full queue.
+    let entered = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let actors = Registry::new(
+        Bot::new(()).plugin(QueueFullPlugin {
+            entered: Arc::clone(&entered),
+            gate: Arc::clone(&gate),
+        }),
+        State::default,
+    )
+    .mailbox_capacity(1)
+    .start()
+    .expect("registry");
+    let key = SessionKey::ChatSender(f.chat_id, f.user_id);
+
+    // Duration::MAX must not panic in WaitTimerGuard::arm.
+    actors
+        .try_dispatch(f.command(10, "/huge"))
+        .expect("huge")
+        .await
+        .expect("ok");
+    assert!(actors.active_wait_attempt(&key).await.expect("q").is_some());
+
+    // Fill the mailbox completely (1 running bypassed `/block` + 1 queued `/block` = mailbox full).
+    let running = actors.try_dispatch(f.command(11, "/block")).expect("run");
+    entered.notified().await;
+    let queued = actors.try_dispatch(f.command(12, "/block")).expect("queue");
+    assert!(actors.try_dispatch(f.command(13, "/block")).is_err());
+
+    // Trigger cancel_wait while mailbox is completely full; it enters out-of-band control channel
+    // without blocking on mailbox capacity and executes immediately before the queued turn!
+    let actors_cancel = actors.clone();
+    let key_cancel = key.clone();
+    let cancel_task = spawn(async move { actors_cancel.cancel_wait(&key_cancel).await });
+    yield_now().await;
+    gate.notify_one();
+    assert!(cancel_task.await.expect("join").expect("cancel"));
+    let _ = running.await;
+    gate.notify_one();
+    let _ = queued.await;
+    assert!(actors.shutdown(Duration::from_secs(1)).await);
+}
+
+#[tokio::test]
+async fn ac_d1_3_direct_actor_wait_survives_dropped_bypass_and_miss_futures() {
+    struct CancelPlugin;
+    impl Plugin<State, &'static str, Recorder> for CancelPlugin {
+        async fn handle(
+            &self,
+            ctx: Context<'_, State, Recorder>,
+        ) -> Result<Change<State>, &'static str> {
+            let Some(msg) = ctx.update.message.as_deref() else {
+                return Ok(Change::Pass);
+            };
+            match msg.text.as_deref() {
+                Some("/ask") => {
+                    ctx.wait().arm::<&'static str>(
+                        wait_number::<i64>(Some(1), Some(10))
+                            .then(|n, next_ctx: Context<'_, State, Recorder>| {
+                                next_ctx.deps.push(format!("got:{n}"));
+                                ready(Ok(Change::Handled))
+                            })
+                            .on_miss(|_miss_ctx: Context<'_, State, Recorder>| async {
+                                pending::<()>().await;
+                                Ok(Change::Handled)
+                            }),
+                    );
+                    Ok(Change::Handled)
+                }
+                Some("/hang") => {
+                    pending::<()>().await;
+                    Ok(Change::Handled)
+                }
+                _ => Ok(Change::Pass),
+            }
+        }
+    }
+
+    let rec = Recorder::default();
+    let program = Bot::new(rec.clone()).plugin(CancelPlugin);
+    let mut actor = ChatActor::new(State::default());
+    let f = Factory::default();
+
+    assert_eq!(
+        actor.receive(&program, &f.command(1, "/ask")).await,
+        Ok(Outcome::Handled)
+    );
+    assert!(actor.has_active_wait());
+
+    // Dropping a suspended bypassed-command future must restore the active wait.
+    let cancelled_bypass = timeout(
+        Duration::from_millis(10),
+        actor.receive(&program, &f.command(2, "/hang")),
+    )
+    .await;
+    assert!(cancelled_bypass.is_err());
+    assert!(
+        actor.has_active_wait(),
+        "dropped bypassed-command future on Actor::receive must preserve active wait"
+    );
+
+    // Dropping a suspended miss-handler future must also restore the active wait.
+    let cancelled_miss = timeout(
+        Duration::from_millis(10),
+        actor.receive(&program, &f.text(3, "not-a-number")),
+    )
+    .await;
+    assert!(cancelled_miss.is_err());
+    assert!(
+        actor.has_active_wait(),
+        "dropped miss-handler future on Actor::receive must preserve active wait"
+    );
+
+    // Next matching reply still completes the preserved wait.
+    assert_eq!(
+        actor.receive(&program, &f.text(4, "7")).await,
+        Ok(Outcome::Handled)
+    );
+    assert!(!actor.has_active_wait());
+    assert_eq!(rec.take(), vec!["got:7"]);
+}
+
+#[tokio::test]
+async fn ac_d1_3_registry_wait_survives_miss_handler_timeout_and_panic() {
+    struct FaultyMissPlugin;
+    impl Plugin<State, &'static str, Recorder> for FaultyMissPlugin {
+        fn handle(
+            &self,
+            ctx: Context<'_, State, Recorder>,
+        ) -> impl Future<Output = Result<Change<State>, &'static str>> + Send {
+            let Some(msg) = ctx.update.message.as_deref() else {
+                return ready(Ok(Change::Pass));
+            };
+            if msg.text.as_deref() == Some("/ask") {
+                ctx.wait().arm::<&'static str>(
+                    wait_number::<i64>(Some(1), Some(10))
+                        .then(|n, next_ctx: Context<'_, State, Recorder>| {
+                            next_ctx.deps.push(format!("got:{n}"));
+                            ready(Ok(Change::Handled))
+                        })
+                        .on_miss(|miss_ctx: Context<'_, State, Recorder>| {
+                            let body = miss_ctx
+                                .update
+                                .message
+                                .as_deref()
+                                .and_then(|m| m.text.as_deref());
+                            let should_hang = body == Some("hang");
+                            let should_panic = body == Some("panic");
+                            async move {
+                                if should_hang {
+                                    pending::<()>().await;
+                                }
+                                assert!(!should_panic, "simulated miss handler panic");
+                                Ok(Change::Handled)
+                            }
+                        })
+                        .timeout(Duration::from_secs(30)),
+                );
+                return ready(Ok(Change::Handled));
+            }
+            ready(Ok(Change::Pass))
+        }
+    }
+
+    let rec = Recorder::default();
+    let program = Bot::new(rec.clone()).plugin(FaultyMissPlugin);
+    let actors = Registry::new(program, State::default)
+        .turn_timeout(Duration::from_millis(25))
+        .start()
+        .expect("registry");
+    let f = Factory::default();
+    let key = SessionKey::ChatSender(f.chat_id, f.user_id);
+
+    actors
+        .try_dispatch(f.command(1, "/ask"))
+        .expect("arm")
+        .await
+        .expect("armed");
+    let attempt = actors
+        .active_wait_attempt(&key)
+        .await
+        .expect("query")
+        .expect("active");
+
+    // 1. Miss handler hits turn_timeout -> active wait MUST survive!
+    let timed_out = actors
+        .try_dispatch(f.text(2, "hang"))
+        .expect("miss hang")
+        .await;
+    assert!(matches!(timed_out, Err(TurnError::Timeout)));
+    assert_eq!(
+        actors.active_wait_attempt(&key).await.expect("active"),
+        Some(attempt)
+    );
+
+    // 2. Miss handler panics -> active wait MUST survive!
+    let panicked = actors
+        .try_dispatch(f.text(3, "panic"))
+        .expect("miss panic")
+        .await;
+    assert!(matches!(panicked, Err(TurnError::ActorStopped)));
+    assert_eq!(
+        actors.active_wait_attempt(&key).await.expect("active"),
+        Some(attempt)
+    );
+
+    // 3. Matching reply completes the preserved wait.
+    actors
+        .try_dispatch(f.text(4, "9"))
+        .expect("reply")
+        .await
+        .expect("handled");
+    assert_eq!(actors.active_wait_attempt(&key).await.expect("done"), None);
+    assert_eq!(rec.take(), vec!["got:9"]);
+    assert!(actors.shutdown(Duration::from_secs(1)).await);
+}
+
+#[tokio::test]
+async fn ac_d1_3_repeated_misses_with_on_miss_stay_constant_depth_and_still_match() {
+    struct RepeatedMissPlugin {
+        misses: Arc<AtomicUsize>,
+    }
+    impl Plugin<State, &'static str, Recorder> for RepeatedMissPlugin {
+        fn handle(
+            &self,
+            ctx: Context<'_, State, Recorder>,
+        ) -> impl Future<Output = Result<Change<State>, &'static str>> {
+            if ctx
+                .update
+                .message
+                .as_deref()
+                .and_then(|m| m.text.as_deref())
+                == Some("/ask")
+            {
+                let misses = Arc::clone(&self.misses);
+                ctx.wait().arm::<&'static str>(
+                    wait_number::<i64>(Some(1), Some(10))
+                        .then(|n, next_ctx: Context<'_, State, Recorder>| {
+                            next_ctx.deps.push(format!("matched:{n}"));
+                            ready(Ok(Change::Handled))
+                        })
+                        .on_miss(move |_miss_ctx: Context<'_, State, Recorder>| {
+                            misses.fetch_add(1, Ordering::Relaxed);
+                            ready(Ok(Change::Handled))
+                        }),
+                );
+                return ready(Ok(Change::Handled));
+            }
+            ready(Ok(Change::Pass))
+        }
+    }
+
+    let misses = Arc::new(AtomicUsize::new(0));
+    let rec = Recorder::default();
+    let program = Bot::new(rec.clone()).plugin(RepeatedMissPlugin {
+        misses: Arc::clone(&misses),
+    });
+    let mut actor = ChatActor::new(State::default());
+    let f = Factory::default();
+
+    assert_eq!(
+        actor.receive(&program, &f.command(1, "/ask")).await,
+        Ok(Outcome::Handled)
+    );
+    for idx in 0_i64..2_000 {
+        assert_eq!(
+            actor.receive(&program, &f.text(idx + 2, "wrong")).await,
+            Ok(Outcome::Handled)
+        );
+    }
+    assert_eq!(misses.load(Ordering::Relaxed), 2_000);
+    assert!(actor.has_active_wait());
+
+    assert_eq!(
+        actor.receive(&program, &f.text(3_000, "4")).await,
+        Ok(Outcome::Handled)
+    );
+    assert!(!actor.has_active_wait());
+    assert_eq!(rec.take(), vec!["matched:4"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_budget_with_duration_max_window_keeps_key_quarantined() {
+    struct AlwaysPanicPlugin;
+    impl Plugin<State, &'static str, ()> for AlwaysPanicPlugin {
+        async fn handle(
+            &self,
+            _ctx: Context<'_, State, ()>,
+        ) -> Result<Change<State>, &'static str> {
+            panic!("intentional crash for quarantine overflow test");
+        }
+    }
+
+    let actors = Registry::new(Bot::new(()).plugin(AlwaysPanicPlugin), State::default)
+        .restart_budget(0, Duration::MAX)
+        .start()
+        .expect("registry");
+    let f = Factory::default();
+
+    let first = actors
+        .try_dispatch(f.text(1, "boom"))
+        .expect("first admitted")
+        .await;
+    assert!(matches!(first, Err(TurnError::ActorStopped)));
+
+    let rejected_immediately = actors
+        .try_dispatch(f.text(2, "blocked"))
+        .expect_err("key must stay quarantined when window overflows Instant");
+    assert_eq!(rejected_immediately.reason, RejectReason::RestartLimit);
+
+    advance(Duration::from_secs(3_600)).await;
+    let rejected_later = actors
+        .try_dispatch(f.text(3, "still-blocked"))
+        .expect_err("Duration::MAX quarantine must not expire");
+    assert_eq!(rejected_later.reason, RejectReason::RestartLimit);
+
+    assert!(actors.shutdown(Duration::from_secs(1)).await);
 }

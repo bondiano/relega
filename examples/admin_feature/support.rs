@@ -5,7 +5,10 @@ use std::mem;
 use std::sync::{Arc, Mutex};
 
 use relega::bot::{Change, Context, Provides};
-use relega::client::{Execute, requests::SendMessage};
+use relega::client::Execute;
+use relega::client::requests::{
+    AnswerCallbackQuery, EditMessageReplyMarkup, MessageOrBoolean, SendMessage,
+};
 use relega::model::{Message, Update};
 use relega::router::FromContext;
 pub(crate) use relega_testing::complete;
@@ -86,7 +89,7 @@ impl Api {
         }
     }
 
-    fn record(&self, call: impl Into<String>) {
+    pub(crate) fn record(&self, call: impl Into<String>) {
         self.events.lock().expect("call log").push(call.into());
     }
 
@@ -100,6 +103,33 @@ impl Execute<SendMessage> for Api {
 
     async fn execute(&self, request: SendMessage) -> Result<Message, Failure> {
         self.record(request.text.clone());
+        self.client
+            .execute(request)
+            .await
+            .map_err(|_| Failure::SendFailed)
+    }
+}
+
+impl Execute<AnswerCallbackQuery> for Api {
+    type Error = Failure;
+
+    async fn execute(&self, request: AnswerCallbackQuery) -> Result<bool, Failure> {
+        let label = request.text.as_deref().unwrap_or("");
+        self.record(format!("answer:{label}"));
+        self.client
+            .execute(request)
+            .await
+            .map_err(|_| Failure::SendFailed)
+    }
+}
+
+impl Execute<EditMessageReplyMarkup> for Api {
+    type Error = Failure;
+
+    async fn execute(&self, request: EditMessageReplyMarkup) -> Result<MessageOrBoolean, Failure> {
+        if let Some(mid) = request.message_id {
+            self.record(format!("edit_markup:{mid}"));
+        }
         self.client
             .execute(request)
             .await
@@ -153,8 +183,7 @@ impl Chat {
     }
 
     pub(crate) fn typing(&self) -> Typing {
-        self.api.record("typing:start");
-        Typing(self.api.clone())
+        Typing::start(self.api.clone())
     }
 
     pub(crate) fn save(&self, collection: i64, album: &str, file: &str) {
@@ -167,6 +196,13 @@ impl Chat {
 }
 
 pub(crate) struct Typing(Api);
+
+impl Typing {
+    pub(crate) fn start(api: Api) -> Self {
+        api.record("typing:start");
+        Self(api)
+    }
+}
 
 impl Drop for Typing {
     fn drop(&mut self) {

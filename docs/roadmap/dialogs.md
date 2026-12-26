@@ -26,7 +26,7 @@ All three share one principle: processing a single update ends with a decision f
 
 ## D1. Scenes and Waiting for the Next Event
 
-**Partial (`AC-D1.1`–`AC-D1.5` implemented in [`crates/core/src/wait.rs`](../../crates/core/src/wait.rs), [`src/wait_choice.rs`](../../src/wait_choice.rs), [`crates/tokio/src/registry.rs`](../../crates/tokio/src/registry.rs), and [`crates/tokio/tests/d1_waits.rs`](../../crates/tokio/tests/d1_waits.rs); review follow-ups open) · M2 · prereq [A1](agents.md#a1) and [R1](runtime.md#r1), plus [P1](plugins.md#p1) and [P2](plugins.md#p2) for Telegram routing.** Preserve both ways of using `impl_scene!`: pure `step` for transition rules, and a stage router for async effects and shared middleware. Current syntax is exercised in [registration](../../tests/scenes.rs). Remaining before closing D1: fix `--no-default-features` rustdoc/test builds, preserve chained waits under `map_error` and active waits across bypassed turn timeouts/panics/cancellations, exclude commands from `wait_message()`, and keep `edited_message` from triggering waits.
+**Implemented (`AC-D1.1`–`AC-D1.5` verified in [`crates/core/src/wait.rs`](../../crates/core/src/wait.rs), [`src/wait_choice.rs`](../../src/wait_choice.rs), [`crates/tokio/src/registry.rs`](../../crates/tokio/src/registry.rs), and [`crates/tokio/tests/d1_waits.rs`](../../crates/tokio/tests/d1_waits.rs)) · M2 · prereq [A1](agents.md#a1) and [R1](runtime.md#r1), plus [P1](plugins.md#p1) and [P2](plugins.md#p2) for Telegram routing.** Preserve both ways of using `impl_scene!`: pure `step` for transition rules, and a stage router for async effects and shared middleware. Current syntax is exercised in [registration](../../tests/scenes.rs). Covers `--no-default-features` builds, `map_error` wait-chain preservation, bypassed-command timeout/panic/cancel safety, `edited_message` exclusion, command pass-through past `wait_message()`, and non-blocking `cancel_wait`.
 
 ```rust
 #[derive(Scene, Default)]
@@ -66,7 +66,7 @@ impl_scene! {
 
 ## D2. Persistent Flow
 
-**Partial (`relega-flow` [`crates/flow`](../../crates/flow/README.md), `#[derive(FlowStep)]` in [`crates/macros/src/lib.rs`](../../crates/macros/src/lib.rs), [`crates/flow/tests/d2_flow.rs`](../../crates/flow/tests/d2_flow.rs), and [`examples/restaurant`](../../examples/restaurant/README.md) SQLite OS child-process crash matrix implemented; review follow-ups open) · M4 · prereq [S1](storage.md#s1), [S2](storage.md#s2), [P1](plugins.md#p1); [S3](storage.md#s3) for verifying booking writes.** First example: restaurant registration and booking confirmation. Move step behavior into typed data. Keep an explicit codec for arbitrary state compatibility. In-memory and non-persistent stores remain useful for short flows and tests. Remaining before closing D2: enforce strict `>` dual-deadline (`ttl_ms` + `wait_timeout_at_ms`) and `install_waiting_flow` inbox recovery in `DurableFlowDriver`, fix `FlowEngine` `KeepWaiting` on `wait_kind: None` + version-fenced terminal deletes + `on_exit` teardown, and add a real delayed-timeout-vs-newer-wait test in `AC-D2.7`.
+**Implemented (`relega-flow` [`crates/flow`](../../crates/flow/README.md), `#[derive(FlowStep)]` in [`crates/macros/src/lib.rs`](../../crates/macros/src/lib.rs), [`crates/flow/tests/d2_flow.rs`](../../crates/flow/tests/d2_flow.rs), and [`examples/restaurant`](../../examples/restaurant/README.md) SQLite OS child-process crash matrix across Step 4 and Steps 6–7) · M4 · prereq [S1](storage.md#s1), [S2](storage.md#s2), [P1](plugins.md#p1); [S3](storage.md#s3) for verifying booking writes.** First example: restaurant registration and booking confirmation. Move step behavior into typed data. Keep an explicit codec for arbitrary state compatibility. In-memory and non-persistent stores remain useful for short flows and tests. Enforces strict `>` dual deadlines (`ttl_ms` + `wait_timeout_at_ms`), `relega.flow.install.v1` inbox recovery, `KeepWaiting` wait-kind preservation, version-fenced terminal deletes with guaranteed `on_exit` teardown, and `AC-D2.7` stale-timer-vs-newer-wait fencing.
 
 **Sketch.** On-disk step names must be chosen independently of Rust enum variant names.
 
@@ -94,7 +94,7 @@ let registration = Flow::new("register", Registration::Name)
 
 ## D3. Multiple Flows, Composition, and Navigation
 
-**Planned · M4 · prereq [D2](#d2), [P2](plugins.md#p2), [P6](plugins.md#p6).**
+**Implemented ([`crates/flow/src/registry.rs`](../../crates/flow/src/registry.rs), [`compose.rs`](../../crates/flow/src/compose.rs), [`engine.rs`](../../crates/flow/src/engine.rs), and [`crates/flow/tests/d3_multiflow.rs`](../../crates/flow/tests/d3_multiflow.rs)) · M4 · prereq [D2](#d2), [P2](plugins.md#p2), [P6](plugins.md#p6).**
 
 **AC**
 
@@ -109,7 +109,7 @@ let registration = Flow::new("register", Registration::Name)
 
 ## D4. Windows and a Single Live Message
 
-**Planned · M4 · prereq [D2](#d2), [D3](#d3), [P5](plugins.md#p5), [P6](plugins.md#p6).** Separate external data loading, pure `render(state, data, locale)`, and effect execution so screens can be snapshot-tested without Telegram.
+**Implemented ([`crates/flow/src/dialog/`](../../crates/flow/src/dialog/mod.rs) behind `feature = "dialog"`, [`crates/flow/tests/d4_dialog.rs`](../../crates/flow/tests/d4_dialog.rs), and [`examples/restaurant`](../../examples/restaurant/README.md)) · M4 · prereq [D2](#d2), [D3](#d3), [P5](plugins.md#p5), [P6](plugins.md#p6).** Separate external data loading (`Window::with_data`), strictly pure `render(&State, &Data, &RenderCtx)`, and Bot API execution (`render_window`) so screens can be snapshot-tested without Telegram. Embeds mandatory base36 `@<rev>` in `dlg:` callbacks for in-place stale protection.
 
 | Event | Action | Message & State AC |
 | --- | --- | --- |
@@ -131,7 +131,7 @@ let registration = Flow::new("register", Registration::Name)
 
 ## D5. Widgets and Nested Dialogs
 
-**Planned · M4 · prereq [D4](#d4).** Verify against the [booking flow](parity.md#restaurant): the time screen displays 12 slots in pages of six, preferences use radio and multiselect, and the address form is reusable as an embedded subdialog.
+**Implemented ([`crates/flow/src/dialog/widget.rs`](../../crates/flow/src/dialog/widget.rs), [`engine.rs`](../../crates/flow/src/dialog/engine.rs), [`crates/flow/tests/d5_widgets_and_subdialogs.rs`](../../crates/flow/tests/d5_widgets_and_subdialogs.rs), and [`examples/restaurant/tests/restaurant_m4_acceptance.rs`](../../examples/restaurant/tests/restaurant_m4_acceptance.rs)) · M4 · prereq [D4](#d4).** Verified against the [booking flow](parity.md#restaurant): the time screen displays 12 slots in pages of six, preferences use radio and multiselect, the reusable address form runs as an embedded subdialog (including real OS child-process crash recovery in Step 4), and `booking_dialog_graph` probes the full dialog state graph.
 
 **AC**
 

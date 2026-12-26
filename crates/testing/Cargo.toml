@@ -16,18 +16,28 @@ workspace = true
 [features]
 default = []
 tokio = ["dep:relega-tokio", "dep:tokio"]
+dialog = ["dep:relega-flow", "dep:relega-storage"]
 
 [dependencies]
 relega-client.workspace = true
 relega-core = { workspace = true, features = ["std", "telegram"] }
+relega-flow = { workspace = true, optional = true, features = ["dialog"] }
+relega-storage = { workspace = true, optional = true }
 relega-tokio = { workspace = true, optional = true, features = ["telegram"] }
 relega-types.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, optional = true, features = ["sync", "time", "rt", "macros"] }
 
 [dev-dependencies]
+insta.workspace = true
+pretty_assertions.workspace = true
+serde.workspace = true
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros"] }
 
 [[test]]
 name = "rig"
 required-features = ["tokio"]
+
+[[test]]
+name = "t3_snapshots"
+required-features = ["dialog"]

@@ -1,0 +1,11 @@
+---
+source: crates/testing/tests/t3_snapshots.rs
+expression: "render_w(multiselect(\"m\", ms_items, 2, 3, \"next\"),\nWidgetStore::new().set(\"values\", r#\"[\"a\"]\"#), \"Multiselect below min\")"
+---
+parse_mode: HTML
+---
+Multiselect below min
+---
+[ ☑ Seat ](w:m:tgl:a)
+[ ☐ Cake ](w:m:tgl:b)
+[ ☐ Music ](w:m:tgl:c)

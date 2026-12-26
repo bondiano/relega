@@ -26,7 +26,7 @@ use tokio::{
     runtime::Handle,
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 use tracing::{Instrument as _, error, info_span, warn};
 
@@ -43,6 +43,7 @@ pub const DEFAULT_MAX_RESTARTS: usize = 3;
 pub const DEFAULT_RESTART_WINDOW: Duration = Duration::from_secs(60);
 
 const COOPERATIVE_ABORT_GRACE: Duration = Duration::from_millis(50);
+const CONTROL_QUEUE_CAPACITY: usize = 64;
 
 /// Startup failed before any tasks were launched.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -585,10 +586,29 @@ enum IntakeMode {
     Webhook,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum QuarantineUntil {
+    Until(Instant),
+    Forever,
+}
+
+impl QuarantineUntil {
+    fn from_window(now: Instant, window: Duration) -> Self {
+        now.checked_add(window).map_or(Self::Forever, Self::Until)
+    }
+
+    fn is_active(self, now: Instant) -> bool {
+        match self {
+            Self::Until(until) => now < until,
+            Self::Forever => true,
+        }
+    }
+}
+
 struct Slots<K, S, E, M> {
     entries: HashMap<K, Entry<S, E, M>>,
     restarts: HashMap<K, VecDeque<Instant>>,
-    quarantined: HashMap<K, Instant>,
+    quarantined: HashMap<K, QuarantineUntil>,
     workers: JoinSet<()>,
     closed: bool,
     phase: LifecyclePhase,
@@ -609,14 +629,17 @@ impl<K, S, E, M> Shared<K, S, E, M> {
 
 struct Entry<S, E, M> {
     sender: mpsc::Sender<Command<S, E, M>>,
+    control: mpsc::Sender<ControlCommand>,
     owner: Arc<()>,
 }
-
-type ActorSender<S, E, M> = mpsc::Sender<Command<S, E, M>>;
 
 enum Command<S, E, M> {
     Turn(Arc<M>, oneshot::Sender<ResultOf<E>>, Permit),
     Read(fn(&S) -> S, oneshot::Sender<S>),
+}
+
+/// Out-of-band actor control messages that never block on a full turn mailbox (`AC-D1.4`).
+enum ControlCommand {
     CancelWait(oneshot::Sender<bool>),
     CancelWaitAttempt(WaitAttemptId, oneshot::Sender<bool>),
     ActiveWait(oneshot::Sender<Option<WaitAttemptId>>),
@@ -707,9 +730,10 @@ impl<K: Eq + Hash + Clone, S, E, M> Lease<K, S, E, M> {
         history.push_back(now);
         let restarts_in_window = history.len();
         if restarts_in_window > budget.max_restarts {
-            slots
-                .quarantined
-                .insert(self.key.clone(), now + budget.window);
+            slots.quarantined.insert(
+                self.key.clone(),
+                QuarantineUntil::from_window(now, budget.window),
+            );
             if let Some(entry) = slots.entries.get(&self.key)
                 && Arc::ptr_eq(&entry.owner, &self.owner)
             {
@@ -936,8 +960,8 @@ where
             });
         }
         let now = Instant::now();
-        if let Some(&until) = slots.quarantined.get(&key) {
-            if now < until {
+        if let Some(&quarantine) = slots.quarantined.get(&key) {
+            if quarantine.is_active(now) {
                 return Err(Rejected {
                     update,
                     reason: RejectReason::RestartLimit,
@@ -972,7 +996,8 @@ where
         }
         let (first, ticket) = self.prepare_turn(update)?;
         let (sender, receiver) = mpsc::channel(self.config.limits.mailbox);
-        let self_sender = sender.downgrade();
+        let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
+        let self_control = control_tx.downgrade();
         let owner = Arc::new(());
         let lease = Lease {
             key: key.clone(),
@@ -980,7 +1005,14 @@ where
             shared: Arc::downgrade(&self.shared),
             retired: false,
         };
-        slots.entries.insert(key, Entry { sender, owner });
+        slots.entries.insert(
+            key,
+            Entry {
+                sender,
+                control: control_tx,
+                owner,
+            },
+        );
         let active_actors = slots.entries.len();
         // The first turn occupies the actor itself. The full queue is available
         // to followers even while the asynchronous loader is suspended.
@@ -998,7 +1030,8 @@ where
                         runtime,
                         lease,
                         queue: receiver,
-                        self_sender,
+                        control: control_rx,
+                        self_control,
                         changed,
                         force_stop,
                         telemetry,
@@ -1038,25 +1071,28 @@ where
         rx.await.map(Some).map_err(|_| RejectReason::Closed)
     }
 
-    fn lookup_sender(&self, key: &K) -> Result<Option<ActorSender<S, E, M>>, RejectReason> {
+    fn lookup_control(
+        &self,
+        key: &K,
+    ) -> Result<Option<mpsc::Sender<ControlCommand>>, RejectReason> {
         let slots = self.shared.lock();
         if slots.closed {
             return Err(RejectReason::Closed);
         }
-        Ok(slots.entries.get(key).map(|entry| entry.sender.clone()))
+        Ok(slots.entries.get(key).map(|entry| entry.control.clone()))
     }
 
     /// Externally cancel any active short `wait` owned by `key` through the actor's
-    /// single-owner mailbox (`AC-D1.4`).
+    /// single-owner control channel without blocking on a full turn queue (`AC-D1.4`).
     ///
     /// Returns `Ok(true)` if an active wait was cancelled, or `Ok(false)` if the
     /// key has no live actor or no active wait.
     pub async fn cancel_wait(&self, key: &K) -> Result<bool, RejectReason> {
-        let Some(sender) = self.lookup_sender(key)? else {
+        let Some(control) = self.lookup_control(key)? else {
             return Ok(false);
         };
         let (tx, rx) = oneshot::channel();
-        if sender.send(Command::CancelWait(tx)).await.is_err() {
+        if control.send(ControlCommand::CancelWait(tx)).await.is_err() {
             return Ok(false);
         }
         Ok(rx.await.unwrap_or(false))
@@ -1069,12 +1105,12 @@ where
         key: &K,
         attempt_id: WaitAttemptId,
     ) -> Result<bool, RejectReason> {
-        let Some(sender) = self.lookup_sender(key)? else {
+        let Some(control) = self.lookup_control(key)? else {
             return Ok(false);
         };
         let (tx, rx) = oneshot::channel();
-        if sender
-            .send(Command::CancelWaitAttempt(attempt_id, tx))
+        if control
+            .send(ControlCommand::CancelWaitAttempt(attempt_id, tx))
             .await
             .is_err()
         {
@@ -1083,16 +1119,16 @@ where
         Ok(rx.await.unwrap_or(false))
     }
 
-    /// Inspect the active short `wait` attempt ID for `key` through the actor mailbox.
+    /// Inspect the active short `wait` attempt ID for `key` through the actor control channel.
     pub async fn active_wait_attempt(
         &self,
         key: &K,
     ) -> Result<Option<WaitAttemptId>, RejectReason> {
-        let Some(sender) = self.lookup_sender(key)? else {
+        let Some(control) = self.lookup_control(key)? else {
             return Ok(None);
         };
         let (tx, rx) = oneshot::channel();
-        if sender.send(Command::ActiveWait(tx)).await.is_err() {
+        if control.send(ControlCommand::ActiveWait(tx)).await.is_err() {
             return Ok(None);
         }
         Ok(rx.await.ok().flatten())
@@ -1150,7 +1186,7 @@ where
         if slots
             .quarantined
             .get(&key)
-            .is_some_and(|&until| Instant::now() < until)
+            .is_some_and(|&quarantine| quarantine.is_active(Instant::now()))
         {
             return IntakeCapacity::Quarantined;
         }
@@ -1273,7 +1309,8 @@ struct ActorTask<P, I, R, K: Eq + Hash + Clone, S, E, M> {
     runtime: Handle,
     lease: Lease<K, S, E, M>,
     queue: mpsc::Receiver<Command<S, E, M>>,
-    self_sender: mpsc::WeakSender<Command<S, E, M>>,
+    control: mpsc::Receiver<ControlCommand>,
+    self_control: mpsc::WeakSender<ControlCommand>,
     changed: watch::Sender<()>,
     force_stop: watch::Receiver<bool>,
     telemetry: Arc<Telemetry>,
@@ -1300,23 +1337,23 @@ impl WaitTimerGuard {
         self.deadline = None;
     }
 
-    fn arm<S, E, M>(
+    fn arm(
         &mut self,
         runtime: &Handle,
-        weak_tx: mpsc::WeakSender<Command<S, E, M>>,
+        weak_control: mpsc::WeakSender<ControlCommand>,
         attempt_id: WaitAttemptId,
         delay: Duration,
-    ) where
-        S: Send + Sync + 'static,
-        E: Send + 'static,
-        M: Send + Sync + 'static,
-    {
+    ) {
         self.cancel();
-        self.deadline = Some((attempt_id, Instant::now() + delay));
+        let Some(deadline) = Instant::now().checked_add(delay) else {
+            // Delay overflows Instant: treat as effectively unbounded without panicking (`AC-D1.4`).
+            return;
+        };
+        self.deadline = Some((attempt_id, deadline));
         let handle = runtime.spawn(async move {
-            sleep(delay).await;
-            if let Some(tx) = weak_tx.upgrade() {
-                let _ = tx.send(Command::WaitTimeout(attempt_id)).await;
+            sleep_until(deadline).await;
+            if let Some(tx) = weak_control.upgrade() {
+                let _ = tx.send(ControlCommand::WaitTimeout(attempt_id)).await;
             }
         });
         self.handle = Some(handle);
@@ -1492,10 +1529,20 @@ enum LoopControl {
     Stop,
 }
 
-async fn next_command<P, I, R, K, S, E, M>(
+enum ActorEvent<S, E, M> {
+    Control(ControlCommand),
+    Queue(Command<S, E, M>),
+}
+
+async fn drain_join_set<T: 'static>(set: &mut JoinSet<T>) {
+    while set.join_next().await.is_some() {}
+}
+
+async fn next_event<P, I, R, K, S, E, M>(
     task: &mut ActorTask<P, I, R, K, S, E, M>,
     next: &mut Option<Command<S, E, M>>,
-) -> Option<Command<S, E, M>>
+    idle_deadline: &mut Option<Instant>,
+) -> Option<ActorEvent<S, E, M>>
 where
     K: Eq + Hash + Clone,
 {
@@ -1511,12 +1558,26 @@ where
         task.lease.retire_with(false, ActorExitReason::Shutdown);
         return None;
     }
+    if idle_deadline.is_none_or(|deadline| Instant::now() < deadline)
+        && let Ok(ctrl) = task.control.try_recv()
+    {
+        return Some(ActorEvent::Control(ctrl));
+    }
     if let Some(command) = next.take() {
-        return Some(command);
+        return Some(ActorEvent::Queue(command));
     }
     loop {
-        let received = match task.config.limits.idle {
-            Some(delay) => {
+        let deadline = task.config.limits.idle.and_then(|delay| {
+            if let Some(existing) = *idle_deadline {
+                Some(existing)
+            } else {
+                let computed = Instant::now().checked_add(delay);
+                *idle_deadline = computed;
+                computed
+            }
+        });
+        let received = match deadline {
+            Some(deadline) => {
                 tokio::select! {
                     biased;
                     () = wait_force_stop(&mut task.force_stop) => {
@@ -1524,11 +1585,16 @@ where
                         task.lease.retire_with(false, ActorExitReason::Shutdown);
                         return None;
                     }
-                    result = timeout(delay, task.queue.recv()) => match result {
-                        Ok(message) => message,
-                        Err(_) if task.lease.retire_with(true, ActorExitReason::Idle) => return None,
-                        Err(_) => continue,
-                    },
+                    message = task.queue.recv() => message,
+                    () = sleep_until(deadline) => {
+                        if task.lease.retire_with(true, ActorExitReason::Idle) {
+                            return None;
+                        }
+                        continue;
+                    }
+                    Some(ctrl) = task.control.recv() => {
+                        return Some(ActorEvent::Control(ctrl));
+                    }
                 }
             }
             None => {
@@ -1538,6 +1604,9 @@ where
                         handoff_queued_commands(&task.config, &mut task.queue);
                         task.lease.retire_with(false, ActorExitReason::Shutdown);
                         return None;
+                    }
+                    Some(ctrl) = task.control.recv() => {
+                        return Some(ActorEvent::Control(ctrl));
                     }
                     message = task.queue.recv() => message,
                 }
@@ -1558,7 +1627,7 @@ where
             return None;
         };
         task.changed.send_replace(());
-        return Some(command);
+        return Some(ActorEvent::Queue(command));
     }
 }
 
@@ -1636,7 +1705,7 @@ where
                     attempt_id,
                     timeout: Some(delay),
                 } => {
-                    timer.arm(&task.runtime, task.self_sender.clone(), attempt_id, delay);
+                    timer.arm(&task.runtime, task.self_control.clone(), attempt_id, delay);
                 }
                 WaitSettlement::Armed { timeout: None, .. } | WaitSettlement::Completed { .. } => {
                     timer.cancel();
@@ -1669,6 +1738,46 @@ where
     }
 }
 
+fn emit_turn_finished<P, I, R, K, S, E, M>(
+    task: &ActorTask<P, I, R, K, S, E, M>,
+    outcome: TurnOutcomeKind,
+    duration: Duration,
+) where
+    K: Eq + Hash + Clone,
+{
+    let remaining = task.shared.upgrade().map_or(0, |shared| shared.in_flight());
+    task.telemetry.emit(&RuntimeEvent::TurnFinished {
+        outcome,
+        duration,
+        in_flight: remaining,
+    });
+}
+
+fn finish_force_stop<P, I, R, K, S, E, M>(
+    task: &mut ActorTask<P, I, R, K, S, E, M>,
+    wait_slot: &mut WaitSlot,
+    timer: &mut WaitTimerGuard,
+    prev_attempt: Option<WaitAttemptId>,
+    update: Arc<M>,
+    tx: oneshot::Sender<ResultOf<E>>,
+    permit: Permit,
+) -> LoopControl
+where
+    K: Eq + Hash + Clone,
+{
+    let _ = wait_slot.settle_turn(false, prev_attempt, None, WaitStepKind::NoWait);
+    timer.cancel();
+    task.config.notify_unfinished(Unfinished {
+        event: update,
+        reason: UnfinishedReason::InFlightTimeout,
+    });
+    drop(permit);
+    let _ = tx.send(Err(TurnError::ActorStopped));
+    handoff_queued_commands(&task.config, &mut task.queue);
+    task.lease.retire_with(false, ActorExitReason::Shutdown);
+    LoopControl::Stop
+}
+
 async fn run_turn<P, I, R, K, S, E, D, M>(
     task: &mut ActorTask<P, I, R, K, S, E, M>,
     session: &mut Arc<S>,
@@ -1696,8 +1805,7 @@ where
     });
 
     timer.expire_if_due(wait_slot, &task.telemetry);
-    let (active, cell, _expired) = wait_slot.prepare_turn(None);
-    let prev_attempt = active.as_ref().map(ActiveWait::attempt_id);
+    let (prev_attempt, cell, _expired) = wait_slot.prepare_turn(None);
 
     let mut turn_set = JoinSet::new();
     let cfg = Arc::clone(&task.config);
@@ -1706,7 +1814,7 @@ where
     let span = info_span!("relega.turn");
     turn_set.spawn_on(
         async move {
-            run_turn_with_wait(active, cell, current.as_ref(), &cfg.program, event.as_ref()).await
+            run_turn_with_wait(cell, current.as_ref(), &cfg.program, event.as_ref()).await
         }
         .instrument(span),
         &task.runtime,
@@ -1715,30 +1823,25 @@ where
     match await_turn(&mut turn_set, task.config.limits.turn, &mut task.force_stop).await {
         TurnStep::ForceStopped => {
             turn_set.abort_all();
-            let _ = wait_slot.settle_turn(false, prev_attempt, None, WaitStepKind::NoWait);
-            timer.cancel();
-            task.config.notify_unfinished(Unfinished {
-                event: update,
-                reason: UnfinishedReason::InFlightTimeout,
-            });
-            drop(permit);
-            let _ = tx.send(Err(TurnError::ActorStopped));
-            handoff_queued_commands(&task.config, &mut task.queue);
-            task.lease.retire_with(false, ActorExitReason::Shutdown);
-            LoopControl::Stop
+            finish_force_stop(task, wait_slot, timer, prev_attempt, update, tx, permit)
         }
         TurnStep::TimedOut => {
             turn_set.abort_all();
+            let force_stopped = tokio::select! {
+                biased;
+                () = wait_force_stop(&mut task.force_stop) => true,
+                () = drain_join_set(&mut turn_set) => false,
+            };
+            if force_stopped {
+                return finish_force_stop(task, wait_slot, timer, prev_attempt, update, tx, permit);
+            }
             let _ = wait_slot.settle_turn(false, prev_attempt, None, WaitStepKind::NoWait);
-            timer.cancel();
+            if !wait_slot.is_active() {
+                timer.cancel();
+            }
             drop(permit);
             let _ = tx.send(Err(TurnError::Timeout));
-            let remaining = task.shared.upgrade().map_or(0, |shared| shared.in_flight());
-            task.telemetry.emit(&RuntimeEvent::TurnFinished {
-                outcome: TurnOutcomeKind::Timeout,
-                duration: started_at.elapsed(),
-                in_flight: remaining,
-            });
+            emit_turn_finished(task, TurnOutcomeKind::Timeout, started_at.elapsed());
             LoopControl::Continue
         }
         TurnStep::Completed(completed) => {
@@ -1753,17 +1856,14 @@ where
             );
             drop(permit);
             let _ = tx.send(outcome);
-            let remaining = task.shared.upgrade().map_or(0, |shared| shared.in_flight());
-            task.telemetry.emit(&RuntimeEvent::TurnFinished {
-                outcome: kind,
-                duration: started_at.elapsed(),
-                in_flight: remaining,
-            });
+            emit_turn_finished(task, kind, started_at.elapsed());
             LoopControl::Continue
         }
         TurnStep::Panicked => {
             let _ = wait_slot.settle_turn(false, prev_attempt, None, WaitStepKind::NoWait);
-            timer.cancel();
+            if !wait_slot.is_active() {
+                timer.cancel();
+            }
             handle_turn_panic(task, tx, permit, started_at.elapsed())
         }
     }
@@ -1818,13 +1918,11 @@ async fn run_actor<P, I, R, K, S, E, D, M>(
 
     let mut wait_slot = WaitSlot::new();
     let mut timer = WaitTimerGuard::new();
+    let mut idle_deadline: Option<Instant> = None;
     let mut next = Some(first);
-    while let Some(command) = next_command(&mut task, &mut next).await {
-        match command {
-            Command::Read(copy, tx) => {
-                let _ = tx.send(copy(session.as_ref()));
-            }
-            Command::CancelWait(tx) => {
+    while let Some(event) = next_event(&mut task, &mut next, &mut idle_deadline).await {
+        match event {
+            ActorEvent::Control(ControlCommand::CancelWait(tx)) => {
                 timer.expire_if_due(&mut wait_slot, &task.telemetry);
                 let cancelled = wait_slot.cancel();
                 if cancelled {
@@ -1833,7 +1931,7 @@ async fn run_actor<P, I, R, K, S, E, D, M>(
                 }
                 let _ = tx.send(cancelled);
             }
-            Command::CancelWaitAttempt(attempt_id, tx) => {
+            ActorEvent::Control(ControlCommand::CancelWaitAttempt(attempt_id, tx)) => {
                 timer.expire_if_due(&mut wait_slot, &task.telemetry);
                 let cancelled = wait_slot.expire_attempt(attempt_id);
                 if cancelled {
@@ -1842,17 +1940,20 @@ async fn run_actor<P, I, R, K, S, E, D, M>(
                 }
                 let _ = tx.send(cancelled);
             }
-            Command::ActiveWait(tx) => {
+            ActorEvent::Control(ControlCommand::ActiveWait(tx)) => {
                 timer.expire_if_due(&mut wait_slot, &task.telemetry);
                 let _ = tx.send(wait_slot.active_attempt());
             }
-            Command::WaitTimeout(attempt_id) => {
+            ActorEvent::Control(ControlCommand::WaitTimeout(attempt_id)) => {
                 if wait_slot.expire_attempt(attempt_id) {
                     timer.cancel();
                     task.telemetry.emit(&RuntimeEvent::WaitTimedOut);
                 }
             }
-            Command::Turn(update, tx, permit) => {
+            ActorEvent::Queue(Command::Read(copy, tx)) => {
+                let _ = tx.send(copy(session.as_ref()));
+            }
+            ActorEvent::Queue(Command::Turn(update, tx, permit)) => {
                 if matches!(
                     run_turn(
                         &mut task,
@@ -1868,6 +1969,7 @@ async fn run_actor<P, I, R, K, S, E, D, M>(
                 ) {
                     return;
                 }
+                idle_deadline = None;
             }
         }
     }
@@ -1878,6 +1980,8 @@ mod tests {
     use std::{sync::Arc, time::Duration};
 
     use relega_core::bot::Bot;
+    use tokio::task::yield_now;
+    use tokio::time::advance;
 
     use super::{ActorExitReason, HealthStatus, Lease, Registry};
 
@@ -1932,6 +2036,36 @@ mod tests {
         let recovered = actors.health(Duration::from_secs(1)).await;
         assert_eq!(recovered.status, HealthStatus::Healthy);
         assert_eq!(recovered.http_status_code(), 200);
+        assert!(actors.shutdown(Duration::from_secs(1)).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_queries_do_not_reset_idle_eviction_deadline() {
+        let actors = Registry::keyed(Bot::<(), (), (), u8>::new(()), || (), |key: &u8| Some(*key))
+            .idle_timeout(Some(Duration::from_secs(10)))
+            .start()
+            .expect("registry");
+
+        actors.try_dispatch(7).expect("admit").await.expect("turn");
+        yield_now().await;
+        assert_eq!(actors.len(), 1);
+
+        // Query control channel repeatedly across the 10-second idle window (at 3s, 6s, 9s).
+        for _ in 0..3 {
+            advance(Duration::from_secs(3)).await;
+            yield_now().await;
+            let _ = actors.active_wait_attempt(&7).await.expect("control query");
+        }
+        assert_eq!(actors.len(), 1, "actor should still be live at 9s < 10s");
+
+        // Advancing 2s more reaches 11s > 10s; actor must evict despite prior control queries.
+        advance(Duration::from_secs(2)).await;
+        yield_now().await;
+        assert_eq!(
+            actors.len(),
+            0,
+            "control queries must not keep an idle actor alive past idle_timeout"
+        );
         assert!(actors.shutdown(Duration::from_secs(1)).await);
     }
 }

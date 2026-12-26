@@ -104,7 +104,7 @@ The final branch matches only its own prefix when a click reaches it. It sits ou
 
 ## P5. Replies, formatting, and streaming text
 
-**Partial · M2 · requires [C1](client.md#c1), [P1](#p1).** Low-level `Execute<R>` returns the Telegram response. Regular handlers need concise replies with automatic targeting. Sketch of building a message without manual offsets:
+**Implemented ([`crates/core/src/format.rs`](../../crates/core/src/format.rs), [`crates/client/src/reply.rs`](../../crates/client/src/reply.rs), [`crates/client/src/stream.rs`](../../crates/client/src/stream.rs), [`tests/p5_p6_replies_and_keyboards.rs`](../../tests/p5_p6_replies_and_keyboards.rs), and [`crates/sqlite/tests/p5_logged_effects.rs`](../../crates/sqlite/tests/p5_logged_effects.rs) for `AC-P5.5`) · M2 · requires [C1](client.md#c1), [P1](#p1).** Low-level `Execute<R>` returns the Telegram response. Regular handlers need concise replies with automatic targeting. Sketch of building a message without manual offsets:
 
 ```rust
 let body = RichText::new()
@@ -126,7 +126,7 @@ chat.reply(body).await?;
 
 ## P6. Keyboards and typed callbacks
 
-**Partial · M2 · requires [P1](#p1), [P3](#p3), [C1](client.md#c1).** Passing prebuilt inline markup and DSL assertions already exist. Add row/grid builders, a button payload codec, and callback answering. For deletion, passing a short revision suffices while reading the target from the session.
+**Implemented ([`crates/core/src/keyboard.rs`](../../crates/core/src/keyboard.rs), [`crates/core/src/scope.rs`](../../crates/core/src/scope.rs), [`crates/testing/src/conversation.rs`](../../crates/testing/src/conversation.rs), [`tests/p5_p6_replies_and_keyboards.rs`](../../tests/p5_p6_replies_and_keyboards.rs), and [`tests/dsl/conversation.rs`](../../tests/dsl/conversation.rs) for `AC-P6.5` button confirmation) · M2 · requires [P1](#p1), [P3](#p3), [C1](client.md#c1).** Passing prebuilt inline markup and DSL assertions already exist. Adds row/grid builders, validated 64-byte button payload codecs, single per-update callback answer suppression, ephemeral replies, and `click("label")` disambiguation.
 
 **AC**
 

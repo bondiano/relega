@@ -74,15 +74,22 @@ pub(super) fn check() -> Result<()> {
     }
     // Resolve each consumer separately, so a sibling's enabled features cannot mask a leak.
     let minimal = &["--no-default-features"][..];
+    let dialog_only = &["--no-default-features", "--features", "dialog"][..];
+    let i18n_only = &["--no-default-features", "--features", "i18n"][..];
+    let testing_dialog = &["--features", "dialog"][..];
     let tokio_only = &["--no-default-features", "--features", "tokio"][..];
     let ureq_only = &["--no-default-features", "--features", "ureq"][..];
     for (package, flags, build) in [
         ("relega", minimal, Build::Portable),
+        ("relega", dialog_only, Build::Portable),
+        ("relega", i18n_only, Build::Portable),
         ("relega-client", &[], Build::Portable),
         ("relega-cluster", &[], Build::Portable),
         ("relega-core", &[], Build::Portable),
         ("relega-testing", &[], Build::Portable),
+        ("relega-testing", testing_dialog, Build::Portable),
         ("relega-core", minimal, Build::Actors),
+        ("relega-i18n", &[], Build::Actors),
         ("relega-device", &[], Build::Actors),
         ("relega-storage", &[], Build::Storage),
         ("relega-flow", &[], Build::Storage),
@@ -448,7 +455,24 @@ fn permitted_storage_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                         | "serde_json"
                         | "thiserror"
                 ) | ("dev", "pretty_assertions" | "tokio")
-            ) || (kind == "normal" && optional && to == "relega-types"),
+            ) || (kind == "normal" && optional && matches!(to, "relega-types" | "relega-client")),
+        ),
+        "relega-i18n" => Some(
+            matches!(
+                (kind, to),
+                (
+                    "normal",
+                    "relega-core" | "serde_json" | "thiserror" | "toml"
+                ) | (
+                    "dev",
+                    "pretty_assertions"
+                        | "relega-client"
+                        | "relega-core"
+                        | "relega-testing"
+                        | "relega-types"
+                        | "tempfile"
+                )
+            ) || (kind == "normal" && optional && matches!(to, "relega-client" | "relega-types")),
         ),
         "relega-postgres" => Some(matches!(
             (kind, to),
@@ -623,14 +647,20 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
             (kind, to),
             (
                 "normal",
-                "relega-core"
+                "relega-client"
+                    | "relega-core"
                     | "relega-flow"
+                    | "relega-i18n"
                     | "relega-storage"
+                    | "relega-types"
                     | "serde"
                     | "serde_json"
                     | "thiserror"
                     | "tokio"
-            ) | ("dev", "pretty_assertions" | "relega-sqlite" | "tempfile")
+            ) | (
+                "dev",
+                "insta" | "pretty_assertions" | "relega-sqlite" | "relega-testing" | "tempfile"
+            )
         )),
         _ => None,
     }
@@ -649,7 +679,10 @@ fn permitted(
     }
     if internal {
         allowed_internal.contains(&to)
-            || (from == "relega-testing" && to == "relega-tokio" && kind == "normal" && optional)
+            || (from == "relega-testing"
+                && matches!(to, "relega-tokio" | "relega-flow" | "relega-storage")
+                && kind == "normal"
+                && optional)
             || (from == "relega"
                 && matches!(to, "relega-testing" | "relega-cluster")
                 && kind == "dev")
@@ -658,6 +691,7 @@ fn permitted(
                     to,
                     "relega-axum"
                         | "relega-flow"
+                        | "relega-i18n"
                         | "relega-reqwest"
                         | "relega-ureq"
                         | "relega-tokio"
@@ -676,7 +710,9 @@ fn permitted(
                 !is_forbidden_adapter_crate(to) && (kind == "dev" || allowed.contains(&to))
             }
             "relega-testing" => {
-                to == "serde_json" || (to == "tokio" && (optional || kind == "dev"))
+                to == "serde_json"
+                    || (to == "tokio" && (optional || kind == "dev"))
+                    || (kind == "dev" && matches!(to, "insta" | "pretty_assertions" | "serde"))
             }
             "relega-http" => matches!(to, "url" | "serde_json" | "thiserror"),
             "relega-ureq" => {
@@ -713,6 +749,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-device"
             | "relega-storage"
             | "relega-flow"
+            | "relega-i18n"
             | "relega-sqlite"
             | "relega-postgres"
             | "relega-redis"

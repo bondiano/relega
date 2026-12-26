@@ -241,6 +241,47 @@ impl<C: Clock> KeyValueStore for PostgresKvStore<C> {
         }
     }
 
+    fn compare_and_delete(
+        &self,
+        key: &str,
+        expected: Version,
+    ) -> impl Future<Output = Result<bool, StorageError>> + Send {
+        let key = key.to_owned();
+        async move {
+            validate_key(&key)?;
+            let now = self.now_i64();
+            let lock_tag = self.lock_tag(&key);
+            let mut client = self.pool.checkout().await?;
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                &[&lock_tag],
+            )
+            .await
+            .map_err(map_pg_err)?;
+            let sel = format!(
+                "SELECT ver, expires_at_ms FROM \"{}\" WHERE k = $1",
+                self.table
+            );
+            let row = tx.query_opt(&sel, &[&key]).await.map_err(map_pg_err)?;
+            let matched = match row {
+                Some(r) => {
+                    let ver: i64 = r.get(0);
+                    let exp: Option<i64> = r.get(1);
+                    exp.is_none_or(|e| now < e)
+                        && Version(u64::try_from(ver).unwrap_or(0)) == expected
+                }
+                None => false,
+            };
+            if matched {
+                let del = format!("DELETE FROM \"{}\" WHERE k = $1", self.table);
+                tx.execute(&del, &[&key]).await.map_err(map_pg_err)?;
+            }
+            tx.commit().await.map_err(map_pg_err)?;
+            Ok(matched)
+        }
+    }
+
     fn compare_and_set(
         &self,
         key: &str,

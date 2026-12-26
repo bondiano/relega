@@ -163,6 +163,17 @@ pub trait KeyValueStore: Send + Sync {
     /// Idempotently delete `key`, returning `true` if a live key was removed.
     fn delete(&self, key: &str) -> impl Future<Output = Result<bool, StorageError>> + Send;
 
+    /// Atomically delete `key` only when it is live and its current version equals `expected`.
+    ///
+    /// Returns `Ok(true)` if the matching live record was deleted, or `Ok(false)` if the key
+    /// was absent, expired, or had a different version (leaving any existing value and TTL
+    /// untouched).
+    fn compare_and_delete(
+        &self,
+        key: &str,
+        expected: Version,
+    ) -> impl Future<Output = Result<bool, StorageError>> + Send;
+
     /// Atomically compare `expected` and write `next` with `ttl`.
     fn compare_and_set(
         &self,
@@ -276,6 +287,11 @@ impl<B: KeyValueStore> KeyValueStore for NamespacedStore<B> {
         self.backend.delete(&scoped).await
     }
 
+    async fn compare_and_delete(&self, key: &str, expected: Version) -> Result<bool, StorageError> {
+        let scoped = self.scoped(key)?;
+        self.backend.compare_and_delete(&scoped, expected).await
+    }
+
     async fn compare_and_set(
         &self,
         key: &str,
@@ -383,6 +399,14 @@ impl<C: Clock> KeyValueStore for MemoryStore<C> {
         ready(self.delete_sync(key))
     }
 
+    fn compare_and_delete(
+        &self,
+        key: &str,
+        expected: Version,
+    ) -> impl Future<Output = Result<bool, StorageError>> + Send {
+        ready(self.compare_and_delete_sync(key, expected))
+    }
+
     fn compare_and_set(
         &self,
         key: &str,
@@ -463,6 +487,24 @@ impl<C: Clock> MemoryStore<C> {
         Ok(map
             .remove(key)
             .is_some_and(|entry| !Self::is_expired(&entry, now)))
+    }
+
+    fn compare_and_delete_sync(&self, key: &str, expected: Version) -> Result<bool, StorageError> {
+        validate_key(key)?;
+        let now = self.clock.now_ms();
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = map.get(key) else {
+            return Ok(false);
+        };
+        if Self::is_expired(entry, now) {
+            map.remove(key);
+            return Ok(false);
+        }
+        if entry.version != expected {
+            return Ok(false);
+        }
+        map.remove(key);
+        Ok(true)
     }
 
     fn cas_sync(
@@ -650,6 +692,11 @@ impl<B: KeyValueStore> KeyValueStore for FaultyStore<B> {
     async fn delete(&self, key: &str) -> Result<bool, StorageError> {
         self.check(&self.set_calls, |s| s.fail_set_on)?;
         self.inner.delete(key).await
+    }
+
+    async fn compare_and_delete(&self, key: &str, expected: Version) -> Result<bool, StorageError> {
+        self.check(&self.cas_calls, |s| s.fail_cas_on)?;
+        self.inner.compare_and_delete(key, expected).await
     }
 
     async fn compare_and_set(

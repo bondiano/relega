@@ -251,7 +251,7 @@ impl<E> ClientError<E> {
         self.classify() == ApiErrorKind::MessageNotModified
     }
 
-    /// The message to edit was not found (400).
+    /// The target message to edit or delete was not found (400).
     pub fn is_message_not_found(&self) -> bool {
         self.classify() == ApiErrorKind::MessageNotFound
     }
@@ -303,7 +303,9 @@ fn classify_telegram(
                 ApiErrorKind::ChatNotFound
             } else if lower.contains("message is not modified") {
                 ApiErrorKind::MessageNotModified
-            } else if lower.contains("message to edit not found") {
+            } else if lower.contains("message to edit not found")
+                || lower.contains("message to delete not found")
+            {
                 ApiErrorKind::MessageNotFound
             } else if lower.contains("message can't be edited") {
                 ApiErrorKind::MessageCantBeEdited
@@ -325,4 +327,48 @@ fn is_write_forbidden(lower: &str) -> bool {
         || lower.contains("have no rights to send a message")
         || lower.contains("not enough rights to send")
         || lower.contains("can't send messages to bots")
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::borrow::ToOwned;
+
+    use super::{ApiErrorKind, ClientError};
+
+    fn tg_error(method: &'static str, code: i64, description: &str) -> ClientError<()> {
+        ClientError::Telegram {
+            method,
+            code,
+            description: description.to_owned(),
+            parameters: None,
+        }
+    }
+
+    #[test]
+    fn classifies_edit_and_delete_missing_messages_as_message_not_found() {
+        let edit = tg_error(
+            "editMessageText",
+            400,
+            "Bad Request: message to edit not found",
+        );
+        assert_eq!(edit.classify(), ApiErrorKind::MessageNotFound);
+        assert!(edit.is_message_not_found());
+
+        let delete = tg_error(
+            "deleteMessage",
+            400,
+            "Bad Request: message to delete not found",
+        );
+        assert_eq!(delete.classify(), ApiErrorKind::MessageNotFound);
+        assert!(delete.is_message_not_found());
+
+        // Matching prose under a different HTTP status code stays generic.
+        let wrong_code = tg_error(
+            "deleteMessage",
+            403,
+            "Forbidden: message to delete not found",
+        );
+        assert_eq!(wrong_code.classify(), ApiErrorKind::Forbidden);
+        assert!(!wrong_code.is_message_not_found());
+    }
 }

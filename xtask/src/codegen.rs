@@ -2043,30 +2043,28 @@ fn emit_migration_deserialize(
         out,
         "        let value = Value::deserialize(deserializer)?;"
     );
-    match name {
-        "BotFullInfo" => {
-            let _ = writeln!(
-                out,
-                "        if let Some(map) = value.as_object() && map.contains_key(\"id\") && map.contains_key(\"is_bot\") && map.contains_key(\"first_name\") && !map.contains_key(\"can_join_groups\") {{"
-            );
-            let _ = writeln!(
-                out,
-                "            return Err(de::Error::custom(\"Bot API 10.5 changed `getMe` from `User` to `BotFullInfo`: missing bot capability fields such as `can_join_groups`; migrate `getMe` fixtures and `on_start` handlers to `BotFullInfo`\"));"
-            );
-            let _ = writeln!(out, "        }}");
-        }
-        "RichBlockExpandableBlockQuotation" | "InputRichBlockExpandableBlockQuotation" => {
-            let _ = writeln!(
-                out,
-                "        if let Some(map) = value.as_object() && !map.contains_key(\"blocks\") && map.contains_key(\"text\") {{"
-            );
-            let _ = writeln!(
-                out,
-                "            return Err(de::Error::custom(\"Bot API 10.5 replaced `text` with `blocks` in {name}: wrap legacy `text` into a `paragraph` block inside `blocks`\"));"
-            );
-            let _ = writeln!(out, "        }}");
-        }
-        _ => {}
+    if let "BotFullInfo" = name {
+        let _ = writeln!(
+            out,
+            "        if let Some(map) = value.as_object() && map.contains_key(\"id\") && map.contains_key(\"is_bot\") && map.contains_key(\"first_name\") && !map.contains_key(\"can_join_groups\") {{"
+        );
+        let _ = writeln!(
+            out,
+            "            return Err(de::Error::custom(\"Bot API 10.5 changed `getMe` from `User` to `BotFullInfo`: missing bot capability fields such as `can_join_groups`; migrate `getMe` fixtures and `on_start` handlers to `BotFullInfo`\"));"
+        );
+        let _ = writeln!(out, "        }}");
+    } else if let "RichBlockExpandableBlockQuotation" | "InputRichBlockExpandableBlockQuotation" =
+        name
+    {
+        let _ = writeln!(
+            out,
+            "        if let Some(map) = value.as_object() && !map.contains_key(\"blocks\") && map.contains_key(\"text\") {{"
+        );
+        let _ = writeln!(
+            out,
+            "            return Err(de::Error::custom(\"Bot API 10.5 replaced `text` with `blocks` in {name}: wrap legacy `text` into a `paragraph` block inside `blocks`\"));"
+        );
+        let _ = writeln!(out, "        }}");
     }
     let _ = writeln!(
         out,

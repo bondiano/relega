@@ -193,27 +193,7 @@ where
     }
 }
 
-/// Telegram formatting mode injected by [`DefaultParseMode`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ParseMode {
-    /// Telegram HTML formatting (`"HTML"`).
-    Html,
-    /// Telegram `MarkdownV2` formatting (`"MarkdownV2"`).
-    MarkdownV2,
-    /// Legacy Telegram Markdown formatting (`"Markdown"`).
-    Markdown,
-}
-
-impl ParseMode {
-    /// Exact Bot API wire string for this parse mode.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Html => "HTML",
-            Self::MarkdownV2 => "MarkdownV2",
-            Self::Markdown => "Markdown",
-        }
-    }
-}
+pub use relega_types::ParseMode;
 
 /// Transformer that injects a default `parse_mode` when none is explicitly set
 /// and no `entities` / `caption_entities` field is supplied.
@@ -285,21 +265,17 @@ impl DefaultParseMode {
 }
 
 fn apply_nested_media_parse_mode(media: &mut Value, mode_str: &str) {
-    match media {
-        Value::Array(items) => {
-            for item in items {
-                apply_nested_media_parse_mode(item, mode_str);
-            }
+    if let Value::Array(items) = media {
+        for item in items {
+            apply_nested_media_parse_mode(item, mode_str);
         }
-        Value::Object(map) => {
-            let has_caption = map.get("caption").is_some_and(|v| !v.is_null());
-            let has_explicit = map.get("parse_mode").is_some_and(|v| !v.is_null());
-            let has_entities = map.get("caption_entities").is_some_and(|v| !v.is_null());
-            if has_caption && !has_explicit && !has_entities {
-                map.insert("parse_mode".to_owned(), Value::String(mode_str.to_owned()));
-            }
+    } else if let Value::Object(map) = media {
+        let has_caption = map.get("caption").is_some_and(|v| !v.is_null());
+        let has_explicit = map.get("parse_mode").is_some_and(|v| !v.is_null());
+        let has_entities = map.get("caption_entities").is_some_and(|v| !v.is_null());
+        if has_caption && !has_explicit && !has_entities {
+            map.insert("parse_mode".to_owned(), Value::String(mode_str.to_owned()));
         }
-        _ => {}
     }
 }
 

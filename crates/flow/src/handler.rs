@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::engine::{FlowFuture, StepDecision};
 use crate::instance::{FlowInstance, WaitInput, WaitKind};
-use crate::step::FlowStep;
+use crate::step::StepId;
 
 type PromptFn<D, Ctx, E> = Arc<
     dyn for<'a> Fn(&'a Ctx, &'a FlowInstance<D>) -> FlowFuture<'a, Result<(), E>> + Send + Sync,
@@ -39,7 +39,7 @@ pub struct TextStep<Step, D, Ctx, E, Parsed = String> {
 
 impl<Step, D, Ctx, E> TextStep<Step, D, Ctx, E, String>
 where
-    Step: FlowStep,
+    Step: StepId,
     D: Send + Sync + 'static,
     Ctx: Sync + 'static,
     E: Send + 'static,
@@ -68,7 +68,7 @@ where
 
 impl<Step, D, Ctx, E, Parsed> TextStep<Step, D, Ctx, E, Parsed>
 where
-    Step: FlowStep,
+    Step: StepId,
     D: Send + Sync + 'static,
     Ctx: Sync + 'static,
     E: Send + 'static,
@@ -151,6 +151,7 @@ where
             let validate = Arc::clone(&validate);
             let hint = hint.clone();
             let apply = Arc::clone(&apply);
+            let next_step = next_step.clone();
             let max_attempts = max_attempts.clone();
 
             Box::pin(async move {
@@ -180,7 +181,7 @@ where
                         match (validate)(&raw) {
                             Ok(parsed) => {
                                 (apply)(&mut instance.data, parsed);
-                                Ok(StepDecision::next(instance, next_step))
+                                Ok(StepDecision::next(instance, next_step.clone()))
                             }
                             Err(reason) => {
                                 let attempts =
@@ -213,7 +214,7 @@ pub fn message_step<Step, D, Ctx, E, Out, F>(
     next_step: Step,
 ) -> impl for<'a> Fn(&'a Ctx, FlowInstance<D>) -> StepFuture<'a, Step, D, Out, E> + Send + Sync + 'static
 where
-    Step: FlowStep,
+    Step: StepId,
     D: Send + Sync + 'static,
     Ctx: Sync + 'static,
     E: Send + 'static,
@@ -226,6 +227,7 @@ where
     let send = Arc::new(send_message);
     move |ctx: &Ctx, instance: FlowInstance<D>| {
         let send = Arc::clone(&send);
+        let next_step = next_step.clone();
         Box::pin(async move {
             (send)(ctx, &instance).await?;
             Ok(StepDecision::next(instance, next_step))
@@ -241,7 +243,7 @@ pub fn callback_step<Step, D, Ctx, E, Out, P, Handle>(
     on_callback: Handle,
 ) -> impl for<'a> Fn(&'a Ctx, FlowInstance<D>) -> StepFuture<'a, Step, D, Out, E> + Send + Sync + 'static
 where
-    Step: FlowStep,
+    Step: StepId,
     D: Send + Sync + 'static,
     Ctx: Sync + 'static,
     E: Send + 'static,

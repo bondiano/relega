@@ -210,8 +210,8 @@ impl fmt::Debug for InputSource {
 /// A binary upload. The form field name comes from the request, independently of `filename`.
 ///
 /// Construct Telegram references explicitly with [`InputFile::id`] or [`InputFile::url`],
-/// and local uploads with [`InputFile::bytes`], [`InputFile::path`], [`InputFile::reader`],
-/// or [`InputFile::stream`].
+/// and local uploads with [`InputFile::bytes`], `InputFile::path`, `InputFile::reader`,
+/// or `InputFile::stream` (file/reader/stream require the `std` feature).
 #[derive(Clone, PartialEq, Eq)]
 pub struct InputFile {
     /// Filename supplied to the multipart encoder.
@@ -541,24 +541,20 @@ impl Multipart {
 
 // Plain message text, captions and user-defined strings can also start with "attach://".
 fn attachment_names<'a>(value: &'a Value, keys: &[&str], out: &mut Vec<&'a str>) {
-    match value {
-        Value::Array(values) => {
-            for item in values {
-                attachment_names(item, NESTED_FILE_KEYS, out);
+    if let Value::Array(values) = value {
+        for item in values {
+            attachment_names(item, NESTED_FILE_KEYS, out);
+        }
+    } else if let Value::Object(object) = value {
+        for (key, value) in object {
+            if keys.contains(&key.as_str())
+                && let Some(name) = value.as_str().and_then(|s| s.strip_prefix("attach://"))
+            {
+                out.push(name);
+            } else {
+                attachment_names(value, NESTED_FILE_KEYS, out);
             }
         }
-        Value::Object(object) => {
-            for (key, value) in object {
-                if keys.contains(&key.as_str())
-                    && let Some(name) = value.as_str().and_then(|s| s.strip_prefix("attach://"))
-                {
-                    out.push(name);
-                } else {
-                    attachment_names(value, NESTED_FILE_KEYS, out);
-                }
-            }
-        }
-        _ => {}
     }
 }
 

@@ -1,39 +1,53 @@
-//! Persistent multi-step flows (`D2`) with versioned state, dual deadlines,
-//! `S3` operational-key commits, and `MSG5` durable confirm-vs-timeout races.
+//! Persistent multi-step flows (`D2`, `D3`) with versioned state, dual deadlines,
+//! `S3` operational-key commits, `MSG5` durable confirm-vs-timeout races, multi-flow
+//! registry, composition, hooks, middleware, subflows, and sequential fork/join.
 //!
 //! Only serializable data and stable identifiers are written to storage; closures
 //! and suspended futures are never serialized.
 
+pub mod compose;
+#[cfg(feature = "dialog")]
+pub mod dialog;
 pub mod durable;
 pub mod engine;
 pub mod handler;
 pub mod instance;
 #[cfg(feature = "telegram")]
 pub mod plugin;
+pub mod registry;
 pub mod step;
 pub mod store;
 
+pub use compose::{ComposedStage, ComposedState, compose_conditional, compose_sequential};
 pub use durable::{
     ConfirmAdmitOutcome, ConfirmCommand, DurableFlowDecision, DurableFlowDriver, DurableFlowError,
-    DurableFlowSnapshot, FLOW_CONFIRM_CODEC, FLOW_TIMEOUT_CODEC, FLOW_TIMEOUT_HANDLER,
-    TimeoutPayload,
+    DurableFlowSnapshot, FLOW_CONFIRM_CODEC, FLOW_INSTALL_CODEC, FLOW_TIMEOUT_CODEC,
+    FLOW_TIMEOUT_HANDLER, TimeoutPayload,
 };
 pub use engine::{
-    CancelHookFn, CompleteHookFn, Flow, FlowAction, FlowBuildError, FlowBuilder, FlowEngine,
-    FlowError, FlowErrorAction, FlowFuture, FlowOutcome, GlobalErrorHookFn, LifecycleHookFn,
-    LocalErrorHookFn, StepDecision, StepHandlerFn,
+    CancelHookFn, CompleteHookFn, ConditionPred, DeclaredTarget, DeclaredTransition, Flow,
+    FlowAction, FlowBuildError, FlowBuilder, FlowEngine, FlowError, FlowErrorAction, FlowFuture,
+    FlowGraphMetadata, FlowOutcome, GlobalErrorHookFn, LifecycleHookFn, LocalErrorHookFn,
+    MutLifecycleHookFn, ParallelTriggerSpec, StepDecision, StepHandlerFn, StepMiddlewareFn,
 };
 pub use handler::{StepFuture, TextStep, callback_step, message_step};
 #[cfg(feature = "telegram")]
 pub use instance::canonical_session_key;
 pub use instance::{
-    CallFrame, FLOW_ENVELOPE_VERSION, FlowCodecError, FlowInstance, JsonCodec, RECENT_DELIVERY_CAP,
-    StepScratch, WaitInput, WaitKind, decode_instance, encode_instance,
+    CallFrame, EnvelopeHeader, FLOW_ENVELOPE_VERSION, FlowCodecError, FlowInstance, JsonCodec,
+    ParallelState, RECENT_DELIVERY_CAP, StepScratch, SubflowRuntimeState, WaitInput, WaitKind,
+    decode_instance, encode_instance,
 };
 #[cfg(feature = "telegram")]
 pub use plugin::FlowPlugin;
+pub use registry::{
+    CallbackFilterFn, DispatchOutcome, FlowRegistry, FlowTrigger, OrphanCallbackHandlerFn,
+    ReentryPolicy,
+};
+#[cfg(feature = "telegram")]
+pub use registry::{FlowRegistryPlugin, TelegramFlowCtx};
 pub use relega_macros::FlowStep;
-pub use step::FlowStep;
+pub use step::{DynStep, FlowStep, StepId};
 pub use store::{
     FlowStore, FlowStoreError, KvFlowStore, SaveOutcome, StoredFlowRecord, flow_storage_key,
 };

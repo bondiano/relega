@@ -1,0 +1,31 @@
+[package]
+name = "relega-i18n"
+description = "Transport-agnostic localization catalogs, fallback chains, Slavic/English pluralization, and optional Telegram helpers for Relega"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+telegram = ["dep:relega-types", "dep:relega-client", "relega-core/telegram"]
+
+[dependencies]
+relega-core = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+relega-types = { workspace = true, optional = true }
+relega-client = { workspace = true, default-features = false, optional = true }
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+relega-testing.workspace = true
+tempfile.workspace = true
