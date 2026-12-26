@@ -341,3 +341,104 @@ fn telegram_rejection_points_at_the_input_and_shows_the_failed_request() {
     assert!(error.contains("Telegram error 429"), "{error}");
     assert!(error.contains("What is your name?"), "{error}");
 }
+
+#[test]
+fn choice_prompt_answers_callback_and_does_not_arm_wait_when_send_fails() {
+    use relega::ChoicePrompt;
+    use relega::client::requests::AnswerCallbackQuery;
+    use relega::wait::ChoiceSpec;
+    use relega_testing::factory::Factory;
+    use relega_testing::mock::{error_response, ok_response, routed_client};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Zone {
+        Terrace,
+        Hall,
+    }
+
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    struct ChoiceState {
+        selected: Option<Zone>,
+    }
+
+    struct PickZone;
+
+    impl<A> Plugin<ChoiceState, <A as Execute<SendMessage>>::Error, A> for PickZone
+    where
+        A: Execute<SendMessage> + Execute<AnswerCallbackQuery> + Sync + 'static,
+        <A as Execute<SendMessage>>::Error: Send + 'static,
+    {
+        async fn handle(
+            &self,
+            ctx: Context<'_, ChoiceState, A>,
+        ) -> Result<Change<ChoiceState>, <A as Execute<SendMessage>>::Error> {
+            let Some(msg) = ctx
+                .update
+                .message
+                .as_deref()
+                .filter(|m| m.text.as_deref() == Some("/zone"))
+            else {
+                return Ok(Change::Pass);
+            };
+            let spec = ChoiceSpec::new([("Terrace", Zone::Terrace), ("Main Hall", Zone::Hall)]);
+            ChoicePrompt::new(spec, "Choose a zone:")
+                .send_and_wait(
+                    &ctx,
+                    msg,
+                    |api| api,
+                    |zone: Zone, _: Context<'_, ChoiceState, A>| {
+                        ready(Ok::<_, <A as Execute<SendMessage>>::Error>(Change::Set(
+                            ChoiceState {
+                                selected: Some(zone),
+                            },
+                        )))
+                    },
+                )
+                .await?;
+            Ok(Change::Handled)
+        }
+    }
+
+    // 1. Happy path: sends inline keyboard, ignores invalid index, resolves domain value & answers callback.
+    let (client, calls) = routed_client([
+        (
+            "sendMessage",
+            ok_response(json!({
+                "message_id": 10, "date": 1,
+                "chat": { "id": 1, "type": "private" }
+            })),
+        ),
+        ("answerCallbackQuery", ok_response(json!(true))),
+    ]);
+    let program = Bot::new(client).plugin(PickZone);
+    let mut actor = ChatActor::new(ChoiceState::default());
+    let f = Factory::default();
+
+    assert_eq!(
+        complete(actor.receive(&program, &f.command(1, "/zone"))).expect("prompt sent"),
+        Outcome::Handled
+    );
+    assert!(actor.has_active_wait());
+    assert_eq!(
+        complete(actor.receive(&program, &f.callback(2, "choice:99"))).expect("miss"),
+        Outcome::Unmatched
+    );
+    assert!(actor.has_active_wait());
+    assert_eq!(
+        complete(actor.receive(&program, &f.callback(3, "choice:1"))).expect("picked"),
+        Outcome::Changed
+    );
+    assert!(!actor.has_active_wait());
+    assert_eq!(actor.session().selected, Some(Zone::Hall));
+    let recorded = calls.since(0);
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].method, "sendMessage");
+    assert_eq!(recorded[1].method, "answerCallbackQuery");
+
+    // 2. Prompt send failure: returns Err and leaves zero armed wait.
+    let (failing, _) = routed_client([("sendMessage", error_response(500, "down"))]);
+    let failing_program = Bot::new(failing).plugin(PickZone);
+    let mut failing_actor = ChatActor::new(ChoiceState::default());
+    assert!(complete(failing_actor.receive(&failing_program, &f.command(4, "/zone"))).is_err());
+    assert!(!failing_actor.has_active_wait());
+}

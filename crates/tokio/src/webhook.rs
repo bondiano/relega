@@ -872,7 +872,7 @@ where
     K: Clone + Eq + Hash + Send + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
-    D: 'static,
+    D: Sync + 'static,
 {
     inner: Arc<WebhookInner<P, I, R, K, S, E, D>>,
 }
@@ -885,7 +885,7 @@ where
     K: Clone + Eq + Hash + Send + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
-    D: 'static,
+    D: Sync + 'static,
 {
     fn clone(&self) -> Self {
         Self {
@@ -902,7 +902,7 @@ where
     K: Clone + Eq + Hash + Send + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
-    D: 'static,
+    D: Sync + 'static,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WebhookHandle")
@@ -924,7 +924,7 @@ where
     K: Clone + Eq + Hash + Send + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
-    D: 'static,
+    D: Sync + 'static,
 {
     actors: Actors<Registry<P, I, R, Update>, K, S, E, D, Update>,
     webhook_url: String,
@@ -947,7 +947,7 @@ where
     K: Clone + Eq + Hash + Send + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
-    D: 'static,
+    D: Sync + 'static,
 {
     fn drop(&mut self) {
         self.actors.release_webhook();
@@ -962,7 +962,7 @@ where
     K: Clone + Eq + Hash + Send + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
-    D: 'static,
+    D: Sync + 'static,
 {
     actors: Option<TelegramActors<P, I, R, K, S, E, D>>,
 }
@@ -975,7 +975,7 @@ where
     K: Clone + Eq + Hash + Send + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
-    D: 'static,
+    D: Sync + 'static,
 {
     fn disarm(mut self) -> Actors<Registry<P, I, R, Update>, K, S, E, D, Update> {
         self.actors
@@ -992,7 +992,7 @@ where
     K: Clone + Eq + Hash + Send + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
-    D: 'static,
+    D: Sync + 'static,
 {
     fn drop(&mut self) {
         if let Some(actors) = self.actors.take() {
@@ -1009,7 +1009,7 @@ where
     K: Clone + Eq + Hash + Send + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
-    D: 'static,
+    D: Sync + 'static,
 {
     /// Open unmanaged webhook intake on `actors` without calling Telegram `setWebhook`.
     ///

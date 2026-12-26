@@ -123,7 +123,7 @@ where
     P: Program<Profile, SendError, D, DiscordEvent> + 'static,
     I: Initialize<DiscordSessionKey, Profile, SendError> + 'static,
     R: Fn(&DiscordEvent) -> Option<DiscordSessionKey> + Send + Sync + 'static,
-    D: 'static,
+    D: Sync + 'static,
 {
     fn try_dispatch(
         &self,

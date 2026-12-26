@@ -42,11 +42,7 @@ pub const fn context<'a, S, D, M>(
     deps: &'a D,
     update: &'a M,
 ) -> Context<'a, S, D, M> {
-    Context {
-        session,
-        deps,
-        update,
-    }
+    Context::new(session, deps, update)
 }
 
 /// Drive a single [`Plugin`] turn synchronously in isolation.

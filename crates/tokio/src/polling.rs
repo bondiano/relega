@@ -490,7 +490,7 @@ where
     K: Clone + Eq + Hash + Send + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
-    D: 'static,
+    D: Sync + 'static,
     Start: FnOnce(&BotFullInfo) + Send + 'static,
     Stop: FnOnce(Status) + Send + 'static,
 {
@@ -570,7 +570,7 @@ where
     K: Clone + Eq + Hash + Send + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
-    D: 'static,
+    D: Sync + 'static,
 {
     async fn poll<A: Source>(
         &self,

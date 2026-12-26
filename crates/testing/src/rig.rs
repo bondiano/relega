@@ -124,7 +124,7 @@ impl<P, I, R> RigBuilder<P, I, R> {
         K: Clone + Eq + Hash + Send + 'static,
         S: Send + Sync + 'static,
         E: Send + 'static,
-        D: 'static,
+        D: Sync + 'static,
     {
         Ok(Rig {
             actors: self.registry.start()?,
@@ -156,7 +156,7 @@ where
     K: Clone + Eq + Hash + Send + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
-    D: 'static,
+    D: Sync + 'static,
 {
     /// Submit an update without blocking on other actors.
     ///

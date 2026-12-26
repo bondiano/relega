@@ -282,6 +282,10 @@ pub enum RuntimeEvent {
         /// Whether the HTTP `200` body carried a single webhook-reply API call.
         used_reply: bool,
     },
+    /// A short in-memory `wait` expired via timeout without receiving a matching reply (`D1`).
+    WaitTimedOut,
+    /// A short in-memory `wait` was cancelled inside a handler or externally by key (`D1`).
+    WaitCancelled,
 }
 
 /// Handle identifying a registered [`TelemetrySink`].
@@ -485,6 +489,12 @@ fn trace_subsystem_event(event: &RuntimeEvent) {
                 event = "webhook_outcome",
                 status_code, duplicate, used_reply, "webhook request completed"
             );
+        }
+        RuntimeEvent::WaitTimedOut => {
+            debug!(event = "wait_timed_out", "short wait timed out");
+        }
+        RuntimeEvent::WaitCancelled => {
+            debug!(event = "wait_cancelled", "short wait cancelled");
         }
         _ => {}
     }

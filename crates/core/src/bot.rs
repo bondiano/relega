@@ -1,7 +1,14 @@
 //! Static bot composition. Each installed plugin retains its concrete Rust type.
 
+#[cfg(feature = "std")]
+use std::sync::Arc;
+
 use core::future::ready;
 use core::marker::PhantomData;
+
+use crate::wait::WaitScope;
+#[cfg(feature = "std")]
+use crate::wait::{ActiveWait, WaitAttemptId, WaitHandle, WaitSlot, run_turn_with_wait};
 
 /// Event assumed by the legacy bot API when the Telegram adapter is enabled.
 /// Specify the event explicitly for a portable program.
@@ -46,6 +53,43 @@ pub struct Context<'a, S, D, M = DefaultEvent> {
     pub deps: &'a D,
     /// The incoming application event.
     pub update: &'a M,
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    pub(crate) wait: WaitScope<'a>,
+}
+
+impl<'a, S, D, M> Context<'a, S, D, M> {
+    /// Construct a standalone context not attached to an actor wait slot.
+    pub const fn new(session: &'a S, deps: &'a D, update: &'a M) -> Self {
+        Self {
+            session,
+            deps,
+            update,
+            wait: WaitScope::detached(),
+        }
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) const fn with_wait(
+        session: &'a S,
+        deps: &'a D,
+        update: &'a M,
+        wait: WaitScope<'a>,
+    ) -> Self {
+        Self {
+            session,
+            deps,
+            update,
+            wait,
+        }
+    }
+
+    /// Obtain a handle for arming or cancelling a short in-memory `wait` on the
+    /// current actor without blocking the receive loop (`D1`).
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn wait(&self) -> WaitHandle<S, D, M> {
+        self.wait.handle()
+    }
 }
 
 /// The sole instruction a handler gives the session owner.
@@ -101,24 +145,51 @@ pub trait Plugin<S, E, D, M = DefaultEvent>: Send + Sync {
     ) -> impl Future<Output = Result<Change<S>, E>> + Send;
 
     /// Convert a feature's own error to the application's common error.
-    fn map_error<T>(self, map: impl Fn(E) -> T + Send + Sync) -> impl Plugin<S, T, D, M>
+    fn map_error<T>(self, map: impl Fn(E) -> T + Send + Sync + 'static) -> impl Plugin<S, T, D, M>
     where
         Self: Sized,
-        S: Sync,
-        D: Sync,
-        M: Sync,
+        S: Send + Sync + 'static,
+        E: Send + 'static,
+        T: Send + 'static,
+        D: Sync + 'static,
+        M: Send + Sync + 'static,
     {
-        MapError(self, map, PhantomData)
+        #[cfg(feature = "std")]
+        {
+            MapError(self, Arc::new(map), PhantomData)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            MapError(self, map, PhantomData)
+        }
     }
 }
 
+#[cfg(feature = "std")]
+struct MapError<P, F, E>(P, Arc<F>, PhantomData<fn(E)>);
+
+#[cfg(not(feature = "std"))]
 struct MapError<P, F, E>(P, F, PhantomData<fn(E)>);
 
-impl<S: Sync, E, T, D: Sync, M: Sync, P: Plugin<S, E, D, M>, F: Fn(E) -> T + Send + Sync>
-    Plugin<S, T, D, M> for MapError<P, F, E>
+impl<
+    S: Send + Sync + 'static,
+    E: Send + 'static,
+    T: Send + 'static,
+    D: Sync + 'static,
+    M: Send + Sync + 'static,
+    P: Plugin<S, E, D, M>,
+    F: Fn(E) -> T + Send + Sync + 'static,
+> Plugin<S, T, D, M> for MapError<P, F, E>
 {
     async fn handle(&self, ctx: Context<'_, S, D, M>) -> Result<Change<S>, T> {
-        self.0.handle(ctx).await.map_err(&self.1)
+        #[cfg(feature = "std")]
+        let wait = ctx.wait;
+        let result = self.0.handle(ctx).await.map_err(|err| (self.1)(err));
+        #[cfg(feature = "std")]
+        if result.is_ok() {
+            wait.map_armed_error::<S, E, T, D, M, F>(&self.1);
+        }
+        result
     }
 }
 
@@ -166,6 +237,20 @@ pub trait Program<S, E, D, M = DefaultEvent>: Send + Sync {
         update: &M,
     ) -> impl Future<Output = Result<Change<S>, E>> + Send;
 
+    /// Dispatch one turn using an actor-supplied [`Context`] (carrying turn-local
+    /// `wait` control when `feature = "std"` is enabled).
+    fn dispatch_in(
+        &self,
+        ctx: Context<'_, S, D, M>,
+    ) -> impl Future<Output = Result<Change<S>, E>> + Send
+    where
+        S: Sync,
+        D: Sync,
+        M: Sync,
+    {
+        self.dispatch(ctx.session, ctx.update)
+    }
+
     /// Attach a plugin. Its types are checked at the registration site.
     fn plugin<P: Plugin<S, E, D, M>>(self, plugin: P) -> impl Program<S, E, D, M>
     where
@@ -186,6 +271,18 @@ impl<S: Send, E: Send, D: Send + Sync, M> Program<S, E, D, M> for Bot<S, E, D, M
     fn dispatch(&self, _: &S, _: &M) -> impl Future<Output = Result<Change<S>, E>> + Send {
         ready(Ok(Change::Pass))
     }
+
+    fn dispatch_in(
+        &self,
+        _: Context<'_, S, D, M>,
+    ) -> impl Future<Output = Result<Change<S>, E>> + Send
+    where
+        S: Sync,
+        D: Sync,
+        M: Sync,
+    {
+        ready(Ok(Change::Pass))
+    }
 }
 
 struct Installed<B, P>(B, P);
@@ -198,17 +295,16 @@ impl<S: Sync, E, D: Sync, M: Sync, B: Program<S, E, D, M>, P: Plugin<S, E, D, M>
     }
 
     async fn dispatch(&self, session: &S, update: &M) -> Result<Change<S>, E> {
-        match self.0.dispatch(session, update).await? {
+        self.dispatch_in(Context::new(session, self.dependencies(), update))
+            .await
+    }
+
+    async fn dispatch_in(&self, ctx: Context<'_, S, D, M>) -> Result<Change<S>, E> {
+        match self.0.dispatch_in(Context { ..ctx }).await? {
             Change::Pass => {}
             claimed => return Ok(claimed),
         }
-        self.1
-            .handle(Context {
-                session,
-                deps: self.dependencies(),
-                update,
-            })
-            .await
+        self.1.handle(ctx).await
     }
 }
 
@@ -217,6 +313,8 @@ impl<S: Sync, E, D: Sync, M: Sync, B: Program<S, E, D, M>, P: Plugin<S, E, D, M>
 #[derive(Debug)]
 pub struct Actor<S, M> {
     session: S,
+    #[cfg(feature = "std")]
+    wait: WaitSlot,
     event: PhantomData<fn(M)>,
 }
 
@@ -240,6 +338,8 @@ impl<S, M> Actor<S, M> {
     pub const fn new(session: S) -> Self {
         Self {
             session,
+            #[cfg(feature = "std")]
+            wait: WaitSlot::new(),
             event: PhantomData,
         }
     }
@@ -254,6 +354,32 @@ impl<S, M> Actor<S, M> {
         self.session
     }
 
+    /// Whether a short in-memory `wait` is currently armed on this actor.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub const fn has_active_wait(&self) -> bool {
+        self.wait.is_active()
+    }
+
+    /// Attempt ID of the currently armed short `wait`, if any.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub const fn active_wait_attempt(&self) -> Option<WaitAttemptId> {
+        self.wait.active_attempt()
+    }
+
+    /// Cancel any active short `wait` on this actor immediately.
+    #[cfg(feature = "std")]
+    pub fn cancel_wait(&mut self) -> bool {
+        self.wait.cancel()
+    }
+
+    /// Expire an active short `wait` only if its attempt ID matches `attempt_id`.
+    #[cfg(feature = "std")]
+    pub fn expire_wait(&mut self, attempt_id: WaitAttemptId) -> bool {
+        self.wait.expire_attempt(attempt_id)
+    }
+
     /// Run exactly one turn. Exclusive access serializes turns for this actor.
     ///
     /// # Errors
@@ -263,13 +389,83 @@ impl<S, M> Actor<S, M> {
         &mut self,
         program: &impl Program<S, E, D, M>,
         update: &M,
-    ) -> Result<Outcome, E> {
-        match program.dispatch(&self.session, update).await? {
-            Change::Pass => Ok(Outcome::Unmatched),
-            Change::Handled => Ok(Outcome::Handled),
-            Change::Set(session) => {
-                self.session = session;
-                Ok(Outcome::Changed)
+    ) -> Result<Outcome, E>
+    where
+        S: Send + Sync + 'static,
+        E: Send + 'static,
+        D: Sync + 'static,
+        M: Send + Sync + 'static,
+    {
+        #[cfg(feature = "std")]
+        {
+            self.receive_inner(program, update, None).await
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            match program.dispatch(&self.session, update).await? {
+                Change::Pass => Ok(Outcome::Unmatched),
+                Change::Handled => Ok(Outcome::Handled),
+                Change::Set(session) => {
+                    self.session = session;
+                    Ok(Outcome::Changed)
+                }
+            }
+        }
+    }
+
+    /// Run one turn with an explicit millisecond timestamp for lazy deadline checks.
+    #[cfg(feature = "std")]
+    pub async fn receive_at<E, D>(
+        &mut self,
+        program: &impl Program<S, E, D, M>,
+        update: &M,
+        now_ms: u64,
+    ) -> Result<Outcome, E>
+    where
+        S: Send + Sync + 'static,
+        E: Send + 'static,
+        D: Sync + 'static,
+        M: Send + Sync + 'static,
+    {
+        self.receive_inner(program, update, Some(now_ms)).await
+    }
+
+    #[cfg(feature = "std")]
+    async fn receive_inner<E, D>(
+        &mut self,
+        program: &impl Program<S, E, D, M>,
+        update: &M,
+        now_ms: Option<u64>,
+    ) -> Result<Outcome, E>
+    where
+        S: Send + Sync + 'static,
+        E: Send + 'static,
+        D: Sync + 'static,
+        M: Send + Sync + 'static,
+    {
+        let (active, cell, _expired) = self.wait.prepare_turn(now_ms);
+        let prev_attempt = active.as_ref().map(ActiveWait::attempt_id);
+        let (result, returned_wait, step_kind) =
+            run_turn_with_wait(active, cell, &self.session, program, update).await;
+        match result {
+            Ok(change) => {
+                let _ = self
+                    .wait
+                    .settle_turn(true, prev_attempt, returned_wait, step_kind);
+                match change {
+                    Change::Pass => Ok(Outcome::Unmatched),
+                    Change::Handled => Ok(Outcome::Handled),
+                    Change::Set(session) => {
+                        self.session = session;
+                        Ok(Outcome::Changed)
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = self
+                    .wait
+                    .settle_turn(false, prev_attempt, returned_wait, step_kind);
+                Err(err)
             }
         }
     }

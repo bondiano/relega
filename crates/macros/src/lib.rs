@@ -1,5 +1,6 @@
-//! Derive a payload-free routing key for a Relega scene.
+//! Derive macros for Relega scenes and persistent flow steps.
 
+use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::iter::{Peekable, from_fn};
 
@@ -172,4 +173,263 @@ fn expand(input: TokenStream) -> Result<TokenStream, Error> {
     )
     .parse()
     .map_err(|_| (name.span(), "could not generate Scene implementation"))
+}
+
+/// Derive `relega_flow::FlowStep` with explicit, refactor-safe on-disk step names (`D2`).
+///
+/// Every variant of the unit enum **must** carry `#[step("wire_name")]` with a unique,
+/// non-empty string literal so renaming a Rust enum variant can never silently break
+/// persisted flow records. Use `#[flow_step(crate = path)]` to target a re-export path
+/// such as `#[flow_step(crate = relega::flow)]`.
+///
+/// ```
+/// # pub mod relega_flow {
+/// #     pub trait FlowStep: Copy + Eq + core::hash::Hash + Send + Sync + 'static {
+/// #         const ALL_STEPS: &'static [Self];
+/// #         fn wire_name(self) -> &'static str;
+/// #         fn from_wire_name(name: &str) -> Option<Self>;
+/// #     }
+/// # }
+/// use relega_flow::FlowStep as _;
+/// use relega_macros::FlowStep;
+///
+/// #[derive(FlowStep, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// #[flow_step(crate = relega_flow)]
+/// enum RegisterStep {
+///     #[step("ask_name")]
+///     Name,
+///     #[step("ask_phone")]
+///     Phone,
+///     #[step("confirm")]
+///     Confirm,
+/// }
+///
+/// fn main() {
+///     assert_eq!(RegisterStep::Name.wire_name(), "ask_name");
+///     assert_eq!(RegisterStep::from_wire_name("ask_phone"), Some(RegisterStep::Phone));
+///     assert_eq!(RegisterStep::from_wire_name("unknown"), None);
+///     assert_eq!(RegisterStep::ALL_STEPS.len(), 3);
+/// }
+/// ```
+///
+/// Missing `#[step("...")]` fails at compile time:
+///
+/// ```compile_fail
+/// use relega_macros::FlowStep;
+/// #[derive(FlowStep, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// enum Bad {
+///     #[step("a")]
+///     A,
+///     B,
+/// }
+/// ```
+///
+/// Duplicate wire names fail at compile time:
+///
+/// ```compile_fail
+/// use relega_macros::FlowStep;
+/// #[derive(FlowStep, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// enum Dup {
+///     #[step("same")]
+///     A,
+///     #[step("same")]
+///     B,
+/// }
+/// ```
+#[proc_macro_derive(FlowStep, attributes(flow_step, step))]
+pub fn derive_flow_step(input: TokenStream) -> TokenStream {
+    expand_flow_step(input).unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+fn flow_step_crate(tokens: &mut Tokens) -> Result<String, Error> {
+    let mut path = None;
+    for attr in attributes(tokens) {
+        let mut args = attr.stream().into_iter();
+        if !is_ident(args.next().as_ref(), "flow_step") {
+            continue;
+        }
+        let invalid = (attr.span(), "expected #[flow_step(crate = path)]");
+        let Some(TokenTree::Group(options)) = args.next() else {
+            return Err(invalid);
+        };
+        let mut options = options.stream().into_iter();
+        if !is_ident(options.next().as_ref(), "crate")
+            || !matches!(options.next(), Some(TokenTree::Punct(p)) if p.as_char() == '=')
+        {
+            return Err(invalid);
+        }
+        let name: TokenStream = options.collect();
+        if name.is_empty() || args.next().is_some() {
+            return Err(invalid);
+        }
+        if path.replace(name.to_string()).is_some() {
+            return Err((attr.span(), "duplicate #[flow_step(crate = ...)]"));
+        }
+    }
+    Ok(path.unwrap_or_else(|| "::relega_flow".into()))
+}
+
+fn parse_string_literal(token: &TokenTree) -> Result<String, Error> {
+    let TokenTree::Literal(lit) = token else {
+        return Err((
+            token.span(),
+            "expected a string literal in #[step(\"...\")]",
+        ));
+    };
+    let raw = lit.to_string();
+    let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return Err((
+            lit.span(),
+            "expected a plain double-quoted string literal in #[step(\"...\")]",
+        ));
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                _ => {
+                    return Err((
+                        lit.span(),
+                        "unsupported escape sequence in #[step(\"...\")]",
+                    ));
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+fn extract_step_wire_name(variant_attrs: &[Group], variant_span: Span) -> Result<String, Error> {
+    let mut found: Option<String> = None;
+    for attr in variant_attrs {
+        let mut args = attr.stream().into_iter();
+        if !is_ident(args.next().as_ref(), "step") {
+            continue;
+        }
+        let invalid = (attr.span(), "expected #[step(\"wire_name\")]");
+        let Some(TokenTree::Group(group)) = args.next() else {
+            return Err(invalid);
+        };
+        if group.delimiter() != Delimiter::Parenthesis || args.next().is_some() {
+            return Err(invalid);
+        }
+        let mut inner = group.stream().into_iter();
+        let Some(lit) = inner.next() else {
+            return Err(invalid);
+        };
+        if inner.next().is_some() {
+            return Err(invalid);
+        }
+        let name = parse_string_literal(&lit)?;
+        if name.trim().is_empty() || name.contains('\0') {
+            return Err((
+                lit.span(),
+                "#[step(\"...\")] wire name must be non-empty and contain no NUL bytes",
+            ));
+        }
+        if found.replace(name).is_some() {
+            return Err((attr.span(), "duplicate #[step(\"...\")] on variant"));
+        }
+    }
+    found.ok_or((
+        variant_span,
+        "FlowStep requires an explicit #[step(\"wire_name\")] attribute on every variant",
+    ))
+}
+
+fn expand_flow_step(input: TokenStream) -> Result<TokenStream, Error> {
+    let mut tokens = input.into_iter().peekable();
+    let crate_path = flow_step_crate(&mut tokens)?;
+    if tokens.next_if(|t| is_ident(Some(t), "pub")).is_some() {
+        let _ = tokens.next_if(
+            |t| matches!(t, TokenTree::Group(g) if g.delimiter() == Delimiter::Parenthesis),
+        );
+    }
+    let kind = tokens.next();
+    if !is_ident(kind.as_ref(), "enum") {
+        return Err((
+            kind.as_ref().map_or_else(Span::call_site, TokenTree::span),
+            "FlowStep can only be derived for an enum",
+        ));
+    }
+    let Some(TokenTree::Ident(name)) = tokens.next() else {
+        return Err((Span::call_site(), "expected a FlowStep enum name"));
+    };
+    let body = match tokens.next() {
+        Some(TokenTree::Group(body)) if body.delimiter() == Delimiter::Brace => body,
+        _ => {
+            return Err((
+                name.span(),
+                "FlowStep requires a non-generic enum without a where clause",
+            ));
+        }
+    };
+
+    let mut seen_names = BTreeSet::new();
+    let mut all_list = String::new();
+    let mut to_wire_arms = String::new();
+    let mut from_wire_arms = String::new();
+    let mut items = body.stream().into_iter().peekable();
+
+    while items.peek().is_some() {
+        let attrs: Vec<Group> = attributes(&mut items).collect();
+        let Some(TokenTree::Ident(variant)) = items.next() else {
+            return Err((body.span(), "expected a FlowStep enum variant"));
+        };
+        if let Some(group) = items.next_if(|t| matches!(t, TokenTree::Group(_))) {
+            return Err((
+                group.span(),
+                "FlowStep variants must be unit variants; store form fields in FlowInstance data",
+            ));
+        }
+        if let Some(token) = items.next()
+            && !matches!(&token, TokenTree::Punct(p) if p.as_char() == ',')
+        {
+            return Err((
+                token.span(),
+                "FlowStep variants cannot have explicit discriminants",
+            ));
+        }
+
+        let wire = extract_step_wire_name(&attrs, variant.span())?;
+        if !seen_names.insert(wire.clone()) {
+            return Err((
+                variant.span(),
+                "duplicate #[step(\"...\")] wire name in FlowStep enum",
+            ));
+        }
+        let escaped = format!("{wire:?}");
+        let _ = write!(all_list, "Self::{variant},");
+        let _ = write!(to_wire_arms, "Self::{variant} => {escaped},");
+        let _ = write!(
+            from_wire_arms,
+            "{escaped} => ::core::option::Option::Some(Self::{variant}),"
+        );
+    }
+
+    if all_list.is_empty() {
+        return Err((name.span(), "FlowStep needs at least one variant"));
+    }
+
+    format!(
+        "impl {crate_path}::FlowStep for {name} {{
+             const ALL_STEPS: &'static [Self] = &[{all_list}];
+             fn wire_name(self) -> &'static str {{ match self {{ {to_wire_arms} }} }}
+             fn from_wire_name(name: &str) -> ::core::option::Option<Self> {{
+                 match name {{
+                     {from_wire_arms}
+                     _ => ::core::option::Option::None,
+                 }}
+             }}
+         }}"
+    )
+    .parse()
+    .map_err(|_| (name.span(), "could not generate FlowStep implementation"))
 }

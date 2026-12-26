@@ -22,6 +22,8 @@ type Stored<T> = T;
 use crate::bot::{Change, Context, DefaultEvent, Plugin};
 use crate::scene::Scene;
 
+#[cfg(feature = "std")]
+pub use crate::wait::WaitHandle;
 pub use handler::{Condition, FromContext, Grant, Handler, Res, State};
 #[cfg(feature = "telegram")]
 pub use message::{

@@ -13,7 +13,7 @@
 //! Concrete HTTP clients, webhook frameworks, and database drivers are forbidden here and
 //! enforced automatically by `cargo relega graph`.
 
-#![no_std]
+#![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
 
@@ -28,6 +28,7 @@ pub mod scene;
 pub mod session;
 #[cfg(feature = "telegram")]
 pub mod update;
+pub mod wait;
 
 #[cfg(feature = "telegram")]
 mod telegram;

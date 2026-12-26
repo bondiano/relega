@@ -268,11 +268,14 @@ where
     /// Build a program with a fresh recording client and run an immediate script.
     /// Panics with the failing turn and source location on an unexpected result.
     #[track_caller]
-    pub fn run<E: Debug, D, P: Program<S, E, D>>(
+    pub fn run<E: Debug + Send + 'static, D: Send + Sync + 'static, P: Program<S, E, D>>(
         self,
         build: impl FnOnce(MockClient) -> P,
         init: impl FnMut() -> S,
-    ) -> Report<S, K> {
+    ) -> Report<S, K>
+    where
+        S: Send + Sync + 'static,
+    {
         let (client, calls) = mock::message_client();
         self.run_with(&build(client), init, &calls)
     }
@@ -280,12 +283,15 @@ where
     /// Use a prebuilt program, including any services or custom mock. All
     /// futures must be immediately ready. For asynchronous work use [`Self::try_run_with`].
     #[track_caller]
-    pub fn run_with<E: Debug, D>(
+    pub fn run_with<E: Debug + Send + 'static, D: Send + Sync + 'static>(
         self,
         program: &impl Program<S, E, D>,
         init: impl FnMut() -> S,
         calls: &Calls,
-    ) -> Report<S, K> {
+    ) -> Report<S, K>
+    where
+        S: Send + Sync + 'static,
+    {
         match complete(self.try_run_with(program, init, calls)) {
             Ok(report) => report,
             Err(error) => panic!("{error}"),
@@ -297,12 +303,15 @@ where
     ///
     /// # Errors
     /// Returns the first dispatch failure or failed expectation with its location.
-    pub async fn try_run_with<E: Debug, D>(
+    pub async fn try_run_with<E: Debug + Send + 'static, D: Send + Sync + 'static>(
         self,
         program: &impl Program<S, E, D>,
         mut init: impl FnMut() -> S,
         calls: &Calls,
-    ) -> Result<Report<S, K>, Failure> {
+    ) -> Result<Report<S, K>, Failure>
+    where
+        S: Send + Sync + 'static,
+    {
         let mut actors = HashMap::new();
         let mut log = Vec::new();
         for (index, turn) in self.turns.into_iter().enumerate() {

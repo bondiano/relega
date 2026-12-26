@@ -1,0 +1,25 @@
+[package]
+name = "relega-restaurant"
+description = "D2 persistent flow example: restaurant guest registration, S3/MSG5 booking confirm, menu catalog, and RU/EN localization"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+relega-core = { workspace = true, features = ["std"] }
+relega-flow.workspace = true
+relega-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+relega-sqlite.workspace = true
+tempfile.workspace = true

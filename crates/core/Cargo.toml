@@ -14,7 +14,8 @@ readme = "README.md"
 workspace = true
 
 [features]
-default = ["telegram"]
+default = ["std", "telegram"]
+std = []
 cbor = ["dep:cbor4ii"]
 cbor-fixtures = ["cbor"]
 telegram = ["dep:relega-types", "dep:thiserror", "dep:tracing"]

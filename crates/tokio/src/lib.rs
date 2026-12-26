@@ -62,6 +62,7 @@ pub use registry::{Fresh, Loader};
 pub use relega_core::session::{
     Sender as SessionSender, SessionKey, by_chat, by_chat_and_sender, by_user,
 };
+pub use relega_core::wait::WaitAttemptId;
 pub use telemetry::{
     ActorExitReason, HealthReport, HealthStatus, JobOutcomeKind, RuntimeEvent, ShutdownPhase,
     SinkId, TelemetrySink, TurnOutcomeKind,

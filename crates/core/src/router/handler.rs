@@ -3,6 +3,8 @@
 use super::Routable;
 
 use crate::bot::{Context, DefaultEvent, Provides};
+#[cfg(feature = "std")]
+use crate::wait::WaitHandle;
 
 /// A dependency projected from the application services. Use cheap handles such as
 /// `Arc<T>` for shared resources. Only requested handles are cloned.
@@ -41,6 +43,13 @@ impl<U: Routable, S, D: Provides<T>, T: Clone + Send> FromContext<S, D, U> for R
 impl<U: Routable, S: Clone + Send, D> FromContext<S, D, U> for State<S> {
     fn from_context(ctx: &Context<'_, S, D, U>, _: &U::Message) -> Self {
         Self(ctx.session.clone())
+    }
+}
+
+#[cfg(feature = "std")]
+impl<U: Routable, S, D> FromContext<S, D, U> for WaitHandle<S, D, U> {
+    fn from_context(ctx: &Context<'_, S, D, U>, _: &U::Message) -> Self {
+        ctx.wait()
     }
 }
 

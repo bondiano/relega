@@ -19,7 +19,7 @@ tokio = ["dep:relega-tokio", "dep:tokio"]
 
 [dependencies]
 relega-client.workspace = true
-relega-core = { workspace = true, features = ["telegram"] }
+relega-core = { workspace = true, features = ["std", "telegram"] }
 relega-tokio = { workspace = true, optional = true, features = ["telegram"] }
 relega-types.workspace = true
 serde_json.workspace = true

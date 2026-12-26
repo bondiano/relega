@@ -20,7 +20,7 @@ serde = ["dep:serde"]
 
 [dependencies]
 getrandom = { version = "0.4", optional = true }
-relega-core.workspace = true
+relega-core = { workspace = true, features = ["std"] }
 relega-client = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -60,4 +60,8 @@ required-features = ["telegram"]
 
 [[test]]
 name = "session_keys"
+required-features = ["telegram"]
+
+[[test]]
+name = "d1_waits"
 required-features = ["telegram"]

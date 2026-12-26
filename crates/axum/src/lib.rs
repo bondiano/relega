@@ -43,7 +43,7 @@ where
     K: Clone + Eq + Hash + Send + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
-    D: 'static,
+    D: Sync + 'static,
 {
     let post_handle = webhook.clone();
     let path = webhook.path().to_owned();
@@ -80,7 +80,7 @@ where
     K: Clone + Eq + Hash + Send + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
-    D: 'static,
+    D: Sync + 'static,
 {
     // 1. Validate secret token BEFORE touching the body stream (`read_bytes == 0` on 401).
     let secret_header = req

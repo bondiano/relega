@@ -1,0 +1,640 @@
+//! Persistent [`FlowInstance`] data model, wait kinds, scratch data, dual-deadline
+//! expiration, and fail-closed versioned envelope encoding (`AC-D2.1`, `AC-D2.4`).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::marker::PhantomData;
+
+use relega_storage::{CodecError, SessionCodec};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use thiserror::Error;
+
+#[cfg(feature = "telegram")]
+use relega_core::session::{Sender as SessionSender, SessionKey};
+#[cfg(feature = "telegram")]
+use relega_core::update::UpdateView;
+#[cfg(feature = "telegram")]
+use relega_types::model::Update;
+
+/// Current envelope format version written for persisted [`FlowInstance`] records.
+pub const FLOW_ENVELOPE_VERSION: u32 = 1;
+
+/// Maximum number of recently consumed delivery IDs retained per instance (`AC-D2.2`).
+pub const RECENT_DELIVERY_CAP: usize = 16;
+
+/// Errors returned when encoding or decoding a persisted [`FlowInstance`].
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FlowCodecError {
+    /// Stored bytes were not valid UTF-8 JSON or did not match the envelope structure.
+    #[error("corrupt flow instance JSON: {0}")]
+    CorruptJson(String),
+    /// Envelope version was written by a newer incompatible build (`AC-D2.1`).
+    #[error("unsupported future flow envelope version {found} (max supported {max_supported})")]
+    UnsupportedEnvelopeVersion {
+        /// Envelope version found on disk.
+        found: u32,
+        /// Highest envelope version understood by this build.
+        max_supported: u32,
+    },
+    /// Application form data codec error (including unsupported future `data_version`).
+    #[error("flow data codec error: {0}")]
+    DataCodec(#[from] CodecError),
+    /// Serialization error.
+    #[error("flow encode error: {0}")]
+    Encode(String),
+}
+
+/// Default JSON [`SessionCodec`] at schema version `1` for any `Serialize + DeserializeOwned` form data.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JsonCodec<D>(PhantomData<fn() -> D>);
+
+impl<D> JsonCodec<D> {
+    /// Construct a version-1 JSON codec for `D`.
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<D> SessionCodec<D> for JsonCodec<D>
+where
+    D: Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    const CURRENT_VERSION: u32 = 1;
+
+    fn encode(&self, state: &D) -> Result<Value, CodecError> {
+        serde_json::to_value(state).map_err(|err| CodecError::Encode(err.to_string()))
+    }
+
+    fn decode_version(&self, version: u32, raw: Value) -> Result<D, CodecError> {
+        if version > Self::CURRENT_VERSION {
+            return Err(CodecError::UnsupportedFutureVersion {
+                found: version,
+                max_supported: Self::CURRENT_VERSION,
+            });
+        }
+        serde_json::from_value(raw).map_err(|err| CodecError::CorruptJson(err.to_string()))
+    }
+}
+
+/// Persisted expectation describing which input type can wake a waiting step (`AC-D2.2`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WaitKind {
+    /// Accept any non-pending input.
+    Any,
+    /// Accept plain text input only.
+    Text,
+    /// Accept callback query input only (never plain text!), optionally filtered by prefix.
+    Callback {
+        /// Optional required callback data prefix.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
+    },
+    /// Accept photo input only.
+    Photo,
+    /// Accept audio input only.
+    Audio,
+    /// Accept video input only.
+    Video,
+    /// Accept voice input only.
+    Voice,
+    /// Accept location input only.
+    Location,
+    /// Accept command input only.
+    Command,
+}
+
+impl WaitKind {
+    /// Callback wait accepting any callback payload.
+    pub const fn callback() -> Self {
+        Self::Callback { prefix: None }
+    }
+
+    /// Callback wait accepting only payloads starting with `prefix`.
+    pub fn callback_prefix(prefix: impl Into<String>) -> Self {
+        Self::Callback {
+            prefix: Some(prefix.into()),
+        }
+    }
+
+    /// Check whether an incoming [`WaitInput`] is compatible with this wait kind.
+    ///
+    /// A text message never satisfies [`WaitKind::Callback`], and a callback with
+    /// a foreign prefix never satisfies [`WaitKind::Callback`] with a configured prefix.
+    #[must_use]
+    pub fn accepts(&self, input: &WaitInput) -> bool {
+        match (self, input) {
+            (_, WaitInput::Pending) => false,
+            (Self::Any, _)
+            | (Self::Text, WaitInput::Text(_))
+            | (Self::Callback { prefix: None }, WaitInput::Callback { .. })
+            | (Self::Photo, WaitInput::Photo { .. })
+            | (Self::Audio, WaitInput::Audio { .. })
+            | (Self::Video, WaitInput::Video { .. })
+            | (Self::Voice, WaitInput::Voice { .. })
+            | (Self::Location, WaitInput::Location { .. })
+            | (Self::Command, WaitInput::Command { .. }) => true,
+            (
+                Self::Callback {
+                    prefix: Some(expected),
+                },
+                WaitInput::Callback { data, .. },
+            ) => data.starts_with(expected.as_str()),
+            _ => false,
+        }
+    }
+}
+
+/// Input delivered to a re-entrant flow step (`Pending` on first entry, or user reply on resume).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum WaitInput {
+    /// Initial visit to a step before the user has replied.
+    #[default]
+    Pending,
+    /// Plain text reply (without a leading command).
+    Text(String),
+    /// Inline keyboard callback press.
+    Callback {
+        /// Telegram callback query ID (or transport correlation ID).
+        id: String,
+        /// Callback data payload.
+        data: String,
+    },
+    /// Photo upload.
+    Photo {
+        /// Largest supplied `file_id`.
+        file_id: String,
+        /// All supplied photo `file_id` sizes.
+        file_ids: Vec<String>,
+    },
+    /// Audio upload.
+    Audio {
+        /// Telegram audio `file_id`.
+        file_id: String,
+    },
+    /// Video upload.
+    Video {
+        /// Telegram video `file_id`.
+        file_id: String,
+    },
+    /// Voice upload.
+    Voice {
+        /// Telegram voice `file_id`.
+        file_id: String,
+    },
+    /// Geographic location.
+    Location {
+        /// Latitude in degrees.
+        latitude: f64,
+        /// Longitude in degrees.
+        longitude: f64,
+    },
+    /// Leading slash command.
+    Command {
+        /// Command name without leading `/`.
+        name: String,
+        /// Trimmed argument text after the command token.
+        args: String,
+    },
+}
+
+impl WaitInput {
+    /// Borrow plain text when this input is [`WaitInput::Text`].
+    #[must_use]
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Borrow `(id, data)` when this input is [`WaitInput::Callback`].
+    #[must_use]
+    pub fn as_callback(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Callback { id, data } => Some((id.as_str(), data.as_str())),
+            _ => None,
+        }
+    }
+
+    /// Whether this input represents the initial prompt phase ([`WaitInput::Pending`]).
+    #[must_use]
+    pub const fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    /// Extract a [`WaitInput`] from a normalized Telegram [`Update`].
+    #[cfg(feature = "telegram")]
+    #[must_use]
+    pub fn from_update(update: &Update) -> Option<Self> {
+        let view = UpdateView::parse(update).ok()?;
+        if let Some(query) = view.callback_query() {
+            let data = query.data.as_deref()?;
+            return Some(Self::Callback {
+                id: query.id.clone(),
+                data: data.to_owned(),
+            });
+        }
+        if let Some(cmd) = view.command() {
+            return Some(Self::Command {
+                name: cmd.name.to_owned(),
+                args: cmd.args.to_owned(),
+            });
+        }
+        let msg = view.message()?;
+        if let Some(text) = msg.text.as_deref() {
+            return Some(Self::Text(text.to_owned()));
+        }
+        if let Some(sizes) = msg.photo.as_ref()
+            && let Some(largest) = sizes.last()
+        {
+            return Some(Self::Photo {
+                file_id: largest.file_id.clone(),
+                file_ids: sizes.iter().map(|s| s.file_id.clone()).collect(),
+            });
+        }
+        if let Some(audio) = msg.audio.as_deref() {
+            return Some(Self::Audio {
+                file_id: audio.file_id.clone(),
+            });
+        }
+        if let Some(video) = msg.video.as_deref() {
+            return Some(Self::Video {
+                file_id: video.file_id.clone(),
+            });
+        }
+        if let Some(voice) = msg.voice.as_ref() {
+            return Some(Self::Voice {
+                file_id: voice.file_id.clone(),
+            });
+        }
+        if let Some(loc) = msg.location.as_ref() {
+            return Some(Self::Location {
+                latitude: loc.latitude,
+                longitude: loc.longitude,
+            });
+        }
+        None
+    }
+}
+
+/// Encode a Telegram [`SessionKey`] into a collision-free canonical string key.
+#[cfg(feature = "telegram")]
+#[must_use]
+pub fn canonical_session_key(key: &SessionKey) -> String {
+    match key {
+        SessionKey::ChatSender(chat, user) => format!("cs:{chat}:{user}"),
+        SessionKey::Chat(chat) => format!("c:{chat}"),
+        SessionKey::User(user) => format!("u:{user}"),
+        SessionKey::SenderChat(chat, sender) => format!("sc:{chat}:{sender}"),
+        SessionKey::Business {
+            connection,
+            chat,
+            sender,
+        } => {
+            let sender_part = match sender {
+                Some(SessionSender::User(id)) => format!("u:{id}"),
+                Some(SessionSender::Chat(id)) => format!("c:{id}"),
+                None => String::from("none"),
+            };
+            format!("biz:{}:{connection}:{chat}:{sender_part}", connection.len())
+        }
+        SessionKey::Poll(poll_id) => format!("poll:{}:{poll_id}", poll_id.len()),
+        SessionKey::Unknown(update_id) => format!("unk:{update_id}"),
+        _ => format!("other:{key:?}"),
+    }
+}
+
+/// Step-local scratch state cleared on step transitions and `reset_to` (`AC-D2.1`, `AC-D2.2`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StepScratch {
+    /// Current input for this step (`Pending` on first entry or after re-wait clears prior reply).
+    #[serde(default)]
+    pub input: WaitInput,
+    /// Number of failed validation attempts on the current step.
+    #[serde(default)]
+    pub attempts: u32,
+    /// Last validation hint shown to the user, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_hint: Option<String>,
+    /// Arbitrary step-local JSON scratch values.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl StepScratch {
+    /// Clear the current step input back to [`WaitInput::Pending`], keeping attempt counters
+    /// and step-local scratch entries intact across re-waits on the same step (`AC-D2.2`).
+    pub fn clear_input(&mut self) {
+        self.input = WaitInput::Pending;
+    }
+
+    /// Increment and return the updated validation attempt counter.
+    pub fn record_attempt(&mut self, hint: Option<String>) -> u32 {
+        self.attempts = self.attempts.saturating_add(1);
+        self.last_hint = hint;
+        self.attempts
+    }
+
+    /// Insert a typed scratch value under `key`.
+    pub fn set(&mut self, key: impl Into<String>, value: Value) {
+        self.extra.insert(key.into(), value);
+    }
+
+    /// Borrow a scratch value by `key`.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.extra.get(key)
+    }
+
+    /// Remove a scratch value by `key`.
+    pub fn remove(&mut self, key: &str) -> Option<Value> {
+        self.extra.remove(key)
+    }
+
+    /// Reset all step-local scratch state (used on step transitions and `reset_to`).
+    pub fn clear_all(&mut self) {
+        self.input = WaitInput::Pending;
+        self.attempts = 0;
+        self.last_hint = None;
+        self.extra.clear();
+    }
+}
+
+/// Saved parent frame on [`FlowInstance::call_stack`] (preserved for `D3` subflows).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CallFrame {
+    /// Parent flow name.
+    pub flow_name: String,
+    /// Wire step name in the parent flow to resume upon child return.
+    pub return_step: String,
+    /// Serialized parent state preserved across child execution.
+    pub saved_data: Value,
+}
+
+/// Complete persistent flow instance (`AC-D2.1`, `AC-D2.4`).
+///
+/// Contains only serializable data and stable identifiers — never closures,
+/// live sockets, or suspended futures.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlowInstance<D> {
+    /// Persisted envelope format version (currently [`FLOW_ENVELOPE_VERSION`]).
+    pub envelope_version: u32,
+    /// Schema version of [`Self::data`] owned by the flow's [`SessionCodec`].
+    pub data_version: u32,
+    /// Unique identifier for this flow instance.
+    pub instance_id: String,
+    /// Logical flow name (for example `"register"`).
+    pub flow_name: String,
+    /// Bot or application namespace key preventing cross-bot collisions.
+    pub bot_key: String,
+    /// Canonical session owner key within `bot_key`.
+    pub session_key: String,
+    /// Current wire step name (independent of Rust enum variant identifiers).
+    pub step: String,
+    /// Typed persistent form data surviving across steps and process restarts.
+    pub data: D,
+    /// Step-local scratch state (input, attempts, hints, temporary keys).
+    pub scratch: StepScratch,
+    /// Previously visited non-routing step wire names (empty on start and after `reset_to`).
+    pub history: Vec<String>,
+    /// Nested subflow call stack (persisted for `D3` subflow recovery).
+    pub call_stack: Vec<CallFrame>,
+    /// Expected input kind while parked on a step (`None` before first wait).
+    pub wait_kind: Option<WaitKind>,
+    /// Monotonic wait-attempt counter incremented each time a step parks on a wait.
+    pub attempt_seq: u64,
+    /// Stable attempt token checked before applying replies or delayed timeouts (`AC-D2.7`).
+    pub attempt_token: String,
+    /// Bounded ring of recently applied delivery IDs preventing duplicate transitions (`AC-D2.2`).
+    pub recent_deliveries: VecDeque<String>,
+    /// Creation timestamp in milliseconds (immutable; activity never extends total TTL).
+    pub created_at_ms: u64,
+    /// Last activity timestamp in milliseconds.
+    pub updated_at_ms: u64,
+    /// Optional total flow TTL in milliseconds relative to `created_at_ms`.
+    pub ttl_ms: Option<u64>,
+    /// Optional per-wait expiration deadline in milliseconds.
+    pub wait_timeout_at_ms: Option<u64>,
+}
+
+impl<D> FlowInstance<D> {
+    /// Construct a fresh flow instance at `initial_step`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        instance_id: impl Into<String>,
+        flow_name: impl Into<String>,
+        bot_key: impl Into<String>,
+        session_key: impl Into<String>,
+        data_version: u32,
+        initial_step: impl Into<String>,
+        data: D,
+        now_ms: u64,
+        ttl_ms: Option<u64>,
+    ) -> Self {
+        let instance_id = instance_id.into();
+        let attempt_token = format!("{instance_id}:a0");
+        Self {
+            envelope_version: FLOW_ENVELOPE_VERSION,
+            data_version,
+            instance_id,
+            flow_name: flow_name.into(),
+            bot_key: bot_key.into(),
+            session_key: session_key.into(),
+            step: initial_step.into(),
+            data,
+            scratch: StepScratch::default(),
+            history: Vec::new(),
+            call_stack: Vec::new(),
+            wait_kind: None,
+            attempt_seq: 0,
+            attempt_token,
+            recent_deliveries: VecDeque::new(),
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            ttl_ms,
+            wait_timeout_at_ms: None,
+        }
+    }
+
+    /// Check Telega dual-deadline logical expiration (`AC-D2.4`):
+    /// expires strictly when `now - created_at > ttl` OR `now > wait_timeout_at`.
+    ///
+    /// Exact equality (`now - created_at == ttl` or `now == wait_timeout_at`) is
+    /// **not** expired; `+1 ms` is expired.
+    #[must_use]
+    pub const fn is_expired(&self, now_ms: u64) -> bool {
+        let ttl_expired = match self.ttl_ms {
+            Some(ttl) => now_ms.saturating_sub(self.created_at_ms) > ttl,
+            None => false,
+        };
+        let wait_expired = match self.wait_timeout_at_ms {
+            Some(deadline) => now_ms > deadline,
+            None => false,
+        };
+        ttl_expired || wait_expired
+    }
+
+    /// Advance the monotonic wait attempt token for a newly armed wait.
+    pub fn next_attempt_token(&mut self) -> String {
+        self.attempt_seq = self.attempt_seq.saturating_add(1);
+        self.attempt_token = format!("{}:a{}", self.instance_id, self.attempt_seq);
+        self.attempt_token.clone()
+    }
+
+    /// Whether `delivery_id` was already applied to this instance (`AC-D2.2`).
+    #[must_use]
+    pub fn has_seen_delivery(&self, delivery_id: &str) -> bool {
+        self.recent_deliveries
+            .iter()
+            .any(|seen| seen == delivery_id)
+    }
+
+    /// Record `delivery_id` in the bounded deduplication ring.
+    pub fn record_delivery(&mut self, delivery_id: impl Into<String>) {
+        let id = delivery_id.into();
+        if self.has_seen_delivery(&id) {
+            return;
+        }
+        if self.recent_deliveries.len() >= RECENT_DELIVERY_CAP {
+            let _ = self.recent_deliveries.pop_front();
+        }
+        self.recent_deliveries.push_back(id);
+    }
+
+    /// Current step input borrowed from [`Self::scratch`].
+    #[must_use]
+    pub const fn input(&self) -> &WaitInput {
+        &self.scratch.input
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedEnvelope {
+    envelope_version: u32,
+    data_version: u32,
+    instance_id: String,
+    flow_name: String,
+    bot_key: String,
+    session_key: String,
+    step: String,
+    data: Value,
+    scratch: StepScratch,
+    history: Vec<String>,
+    call_stack: Vec<CallFrame>,
+    wait_kind: Option<WaitKind>,
+    attempt_seq: u64,
+    attempt_token: String,
+    recent_deliveries: VecDeque<String>,
+    created_at_ms: u64,
+    updated_at_ms: u64,
+    ttl_ms: Option<u64>,
+    wait_timeout_at_ms: Option<u64>,
+}
+
+/// Encode `instance` into versioned JSON bytes using `codec` (`AC-D2.1`).
+pub fn encode_instance<D, C>(
+    instance: &FlowInstance<D>,
+    codec: &C,
+) -> Result<Vec<u8>, FlowCodecError>
+where
+    C: SessionCodec<D>,
+{
+    let data = codec.encode(&instance.data)?;
+    let envelope = PersistedEnvelope {
+        envelope_version: FLOW_ENVELOPE_VERSION,
+        data_version: C::CURRENT_VERSION,
+        instance_id: instance.instance_id.clone(),
+        flow_name: instance.flow_name.clone(),
+        bot_key: instance.bot_key.clone(),
+        session_key: instance.session_key.clone(),
+        step: instance.step.clone(),
+        data,
+        scratch: instance.scratch.clone(),
+        history: instance.history.clone(),
+        call_stack: instance.call_stack.clone(),
+        wait_kind: instance.wait_kind.clone(),
+        attempt_seq: instance.attempt_seq,
+        attempt_token: instance.attempt_token.clone(),
+        recent_deliveries: instance.recent_deliveries.clone(),
+        created_at_ms: instance.created_at_ms,
+        updated_at_ms: instance.updated_at_ms,
+        ttl_ms: instance.ttl_ms,
+        wait_timeout_at_ms: instance.wait_timeout_at_ms,
+    };
+    serde_json::to_vec(&envelope).map_err(|err| FlowCodecError::Encode(err.to_string()))
+}
+
+/// Decode versioned JSON bytes into a [`FlowInstance`] using `codec` (`AC-D2.1`).
+///
+/// Checks both `envelope_version` and `data_version` **before** constructing any
+/// partial instance so a newer incompatible build is never partially read.
+pub fn decode_instance<D, C>(bytes: &[u8], codec: &C) -> Result<FlowInstance<D>, FlowCodecError>
+where
+    C: SessionCodec<D>,
+{
+    let raw: Value = serde_json::from_slice(bytes)
+        .map_err(|err| FlowCodecError::CorruptJson(err.to_string()))?;
+    let obj: &Map<String, Value> = raw
+        .as_object()
+        .ok_or_else(|| FlowCodecError::CorruptJson("flow envelope must be a JSON object".into()))?;
+
+    let envelope_version = obj
+        .get("envelope_version")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| {
+            FlowCodecError::CorruptJson("missing or invalid integer `envelope_version`".into())
+        })?;
+    if envelope_version == 0 || envelope_version > FLOW_ENVELOPE_VERSION {
+        return Err(FlowCodecError::UnsupportedEnvelopeVersion {
+            found: envelope_version,
+            max_supported: FLOW_ENVELOPE_VERSION,
+        });
+    }
+
+    let data_version = obj
+        .get("data_version")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| {
+            FlowCodecError::CorruptJson("missing or invalid integer `data_version`".into())
+        })?;
+    if data_version > C::CURRENT_VERSION {
+        return Err(FlowCodecError::DataCodec(
+            CodecError::UnsupportedFutureVersion {
+                found: data_version,
+                max_supported: C::CURRENT_VERSION,
+            },
+        ));
+    }
+
+    let envelope: PersistedEnvelope =
+        serde_json::from_value(raw).map_err(|err| FlowCodecError::CorruptJson(err.to_string()))?;
+    let data = codec.decode_version(envelope.data_version, envelope.data)?;
+
+    Ok(FlowInstance {
+        envelope_version: envelope.envelope_version,
+        data_version: envelope.data_version,
+        instance_id: envelope.instance_id,
+        flow_name: envelope.flow_name,
+        bot_key: envelope.bot_key,
+        session_key: envelope.session_key,
+        step: envelope.step,
+        data,
+        scratch: envelope.scratch,
+        history: envelope.history,
+        call_stack: envelope.call_stack,
+        wait_kind: envelope.wait_kind,
+        attempt_seq: envelope.attempt_seq,
+        attempt_token: envelope.attempt_token,
+        recent_deliveries: envelope.recent_deliveries,
+        created_at_ms: envelope.created_at_ms,
+        updated_at_ms: envelope.updated_at_ms,
+        ttl_ms: envelope.ttl_ms,
+        wait_timeout_at_ms: envelope.wait_timeout_at_ms,
+    })
+}

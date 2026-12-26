@@ -85,6 +85,7 @@ pub(super) fn check() -> Result<()> {
         ("relega-core", minimal, Build::Actors),
         ("relega-device", &[], Build::Actors),
         ("relega-storage", &[], Build::Storage),
+        ("relega-flow", &[], Build::Storage),
         ("relega-sqlite", &[], Build::Storage),
         ("relega-postgres", &[], Build::PostgresBackend),
         ("relega-redis", &[], Build::RedisBackend),
@@ -346,6 +347,7 @@ fn check_binary_targets(from: &str, targets: &[Target], errors: &mut Vec<String>
         "relega-webchat" => &["relega-webchat"],
         "relega-webrooms" => &["relega-webrooms"],
         "relega-discord" => &["relega-discord"],
+        "relega-restaurant" => &["relega-restaurant"],
         "relega-webhook-example" => &["relega-webhook"],
         _ => &[],
     };
@@ -373,7 +375,7 @@ fn is_forbidden_adapter_crate(name: &str) -> bool {
 
 fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<bool> {
     if let Some(allowed) = permitted_runtime_addon(from, to, kind, optional)
-        .or_else(|| permitted_storage_addon(from, to, kind))
+        .or_else(|| permitted_storage_addon(from, to, kind, optional))
     {
         return Some(allowed);
     }
@@ -425,7 +427,7 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
     }
 }
 
-fn permitted_storage_addon(from: &str, to: &str, kind: &str) -> Option<bool> {
+fn permitted_storage_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<bool> {
     match from {
         "relega-storage" => Some(matches!(
             (kind, to),
@@ -434,6 +436,20 @@ fn permitted_storage_addon(from: &str, to: &str, kind: &str) -> Option<bool> {
                 "relega-core" | "serde" | "serde_json" | "thiserror"
             ) | ("dev", "pretty_assertions" | "tokio")
         )),
+        "relega-flow" => Some(
+            matches!(
+                (kind, to),
+                (
+                    "normal",
+                    "relega-core"
+                        | "relega-macros"
+                        | "relega-storage"
+                        | "serde"
+                        | "serde_json"
+                        | "thiserror"
+                ) | ("dev", "pretty_assertions" | "tokio")
+            ) || (kind == "normal" && optional && to == "relega-types"),
+        ),
         "relega-postgres" => Some(matches!(
             (kind, to),
             (
@@ -603,6 +619,19 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                     "http" | "http-body-util" | "relega-testing" | "serde_json" | "tower"
                 )
         )),
+        "relega-restaurant" => Some(matches!(
+            (kind, to),
+            (
+                "normal",
+                "relega-core"
+                    | "relega-flow"
+                    | "relega-storage"
+                    | "serde"
+                    | "serde_json"
+                    | "thiserror"
+                    | "tokio"
+            ) | ("dev", "pretty_assertions" | "relega-sqlite" | "tempfile")
+        )),
         _ => None,
     }
 }
@@ -627,7 +656,11 @@ fn permitted(
             || (from == "relega"
                 && matches!(
                     to,
-                    "relega-axum" | "relega-reqwest" | "relega-ureq" | "relega-tokio"
+                    "relega-axum"
+                        | "relega-flow"
+                        | "relega-reqwest"
+                        | "relega-ureq"
+                        | "relega-tokio"
                 )
                 && kind == "normal"
                 && optional)
@@ -679,6 +712,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-cluster-telegram"
             | "relega-device"
             | "relega-storage"
+            | "relega-flow"
             | "relega-sqlite"
             | "relega-postgres"
             | "relega-redis"
@@ -687,6 +721,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-webchat"
             | "relega-webrooms"
             | "relega-discord"
+            | "relega-restaurant"
             | "relega-webhook-example" => &[],
             "relega-core" | "relega-client" => &["relega-types"],
             "relega-http" => &["relega-client"],

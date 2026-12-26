@@ -33,6 +33,8 @@
 extern crate alloc;
 
 mod text_scene;
+#[cfg(feature = "std")]
+mod wait_choice;
 
 #[cfg(feature = "axum")]
 pub use relega_axum as axum;
@@ -40,7 +42,9 @@ pub use relega_client as client;
 pub use relega_core::scene::Scene;
 pub use relega_core::session;
 pub use relega_core::update;
-pub use relega_core::{Error, bot, domain, impl_scene, parse_allowed_updates, router, scene};
+pub use relega_core::{Error, bot, domain, impl_scene, parse_allowed_updates, router, scene, wait};
+#[cfg(feature = "flow")]
+pub use relega_flow as flow;
 pub use relega_macros::Scene;
 #[cfg(feature = "reqwest")]
 pub use relega_reqwest::{ReqwestTransport, Telegram, TransportError as ReqwestError, telegram};
@@ -53,3 +57,5 @@ pub use relega_ureq::{
     Telegram as SyncTelegram, TransportError as UreqError, UreqTransport, telegram as telegram_sync,
 };
 pub use text_scene::{text_scene, text_scene_with};
+#[cfg(feature = "std")]
+pub use wait_choice::ChoicePrompt;

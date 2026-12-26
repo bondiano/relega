@@ -163,6 +163,14 @@ fn run(cli: Cli) -> Result<()> {
                 "test",
                 "--locked",
                 "-p",
+                "relega-flow",
+                "--features",
+                "telegram",
+            ])?;
+            cargo(&[
+                "test",
+                "--locked",
+                "-p",
                 "relega-webrooms",
                 "-p",
                 "relega-discord",
@@ -326,6 +334,7 @@ fn lint() -> Result<()> {
     for package in [
         "relega",
         "relega-core",
+        "relega-flow",
         "relega-tokio",
         "relega-webchat",
         "relega-webrooms",
@@ -333,7 +342,7 @@ fn lint() -> Result<()> {
     ] {
         cargo(&["check", "--locked", "-p", package, "--no-default-features"])?;
     }
-    for feature in ["tokio", "axum", "ureq"] {
+    for feature in ["flow", "tokio", "axum", "ureq"] {
         cargo(&[
             "check",
             "--locked",
