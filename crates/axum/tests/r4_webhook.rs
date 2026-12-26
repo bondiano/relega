@@ -33,9 +33,9 @@ use relega_core::update::{MessageBinding, ReplyTarget, UpdateView};
 use relega_storage::{AdmitOutcome, AdmitRequest, DurableError, ManualClock, MemoryDurableHost};
 use relega_testing::mock::{Call, bool_response, message_response, ok_response};
 use relega_tokio::{
-    AckBoundary, ConfigError, IngressAdmission, Polling, Registry, RuntimeEvent, SecretToken,
-    WEBHOOK_SECRET_HEADER, WebhookConfig, WebhookHandle, WebhookIngress, WebhookReplyHub,
-    WebhookResponder, WebhookSendOutcome, by_chat_and_sender,
+    AckBoundary, ConfigError, IngressAdmission, IngressFuture, Polling, Registry, RuntimeEvent,
+    SecretToken, WEBHOOK_SECRET_HEADER, WebhookConfig, WebhookHandle, WebhookIngress,
+    WebhookReplyHub, WebhookResponder, WebhookSendOutcome, by_chat_and_sender,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -528,50 +528,52 @@ struct MemoryWebhookIngress {
 }
 
 impl WebhookIngress for MemoryWebhookIngress {
-    fn admit_webhook(
-        &self,
-        update: &Update,
+    fn admit_webhook<'a>(
+        &'a self,
+        update: &'a Update,
         has_ram_capacity: bool,
-    ) -> Result<IngressAdmission, String> {
-        let receipt_key = format!("tg:{}:{}", self.bot_id, update.update_id);
-        let address = format!("chat:{}", update.update_id % 1000);
-        let payload = serde_json::to_vec(update).map_err(|e| e.to_string())?;
+    ) -> IngressFuture<'a, Result<IngressAdmission, String>> {
+        Box::pin(async move {
+            let receipt_key = format!("tg:{}:{}", self.bot_id, update.update_id);
+            let address = format!("chat:{}", update.update_id % 1000);
+            let payload = serde_json::to_vec(update).map_err(|e| e.to_string())?;
 
-        // Check confirmed duplicate + payload equality BEFORE rejecting for RAM capacity.
-        if let Some(existing) = self.host.receipt(&receipt_key) {
-            if let Some(prev) = self.seen_payloads.lock().expect("p").get(&update.update_id)
-                && prev != &payload
-            {
-                return Err(String::from("payload conflict for duplicate update_id"));
+            // Check confirmed duplicate + payload equality BEFORE rejecting for RAM capacity.
+            if let Some(existing) = self.host.receipt(&receipt_key) {
+                if let Some(prev) = self.seen_payloads.lock().expect("p").get(&update.update_id)
+                    && prev != &payload
+                {
+                    return Err(String::from("payload conflict for duplicate update_id"));
+                }
+                return Ok(IngressAdmission::DuplicateSeq(existing.seq));
             }
-            return Ok(IngressAdmission::DuplicateSeq(existing.seq));
-        }
 
-        if !has_ram_capacity {
-            return Ok(IngressAdmission::Full);
-        }
-
-        match self.host.admit(&AdmitRequest {
-            address,
-            receipt_key,
-            codec: String::from("telegram-json"),
-            payload: payload.clone(),
-            policy: DeliveryPolicy::EffectivelyOnce,
-            source_id: Some(update.update_id),
-            source_stream: Some(String::from("tg:webhook")),
-            inbox_capacity: self.inbox_cap,
-        }) {
-            Ok(AdmitOutcome::Accepted { .. }) => {
-                self.seen_payloads
-                    .lock()
-                    .expect("p")
-                    .insert(update.update_id, payload);
-                Ok(IngressAdmission::Accepted)
+            if !has_ram_capacity {
+                return Ok(IngressAdmission::Full);
             }
-            Ok(AdmitOutcome::Duplicate { seq, .. }) => Ok(IngressAdmission::DuplicateSeq(seq)),
-            Err(DurableError::InboxFull) => Ok(IngressAdmission::Full),
-            Err(err) => Err(err.to_string()),
-        }
+
+            match self.host.admit(&AdmitRequest {
+                address,
+                receipt_key,
+                codec: String::from("telegram-json"),
+                payload: payload.clone(),
+                policy: DeliveryPolicy::EffectivelyOnce,
+                source_id: Some(update.update_id),
+                source_stream: Some(String::from("tg:webhook")),
+                inbox_capacity: self.inbox_cap,
+            }) {
+                Ok(AdmitOutcome::Accepted { .. }) => {
+                    self.seen_payloads
+                        .lock()
+                        .expect("p")
+                        .insert(update.update_id, payload);
+                    Ok(IngressAdmission::Accepted)
+                }
+                Ok(AdmitOutcome::Duplicate { seq, .. }) => Ok(IngressAdmission::DuplicateSeq(seq)),
+                Err(DurableError::InboxFull) => Ok(IngressAdmission::Full),
+                Err(err) => Err(err.to_string()),
+            }
+        })
     }
 }
 
@@ -1172,4 +1174,120 @@ async fn ac_r4_4_deadline_race_concurrent_dup_and_timeout_continues_in_backgroun
         24,
         "every call must take exactly one path (http={http_captured}, client={client_sent})"
     );
+}
+
+struct ToggleHealthClusterIngress {
+    healthy: Arc<AtomicBool>,
+}
+
+impl WebhookIngress for ToggleHealthClusterIngress {
+    fn admit_webhook<'a>(
+        &'a self,
+        _update: &'a Update,
+        _has_ram_capacity: bool,
+    ) -> IngressFuture<'a, Result<IngressAdmission, String>> {
+        Box::pin(async { Ok(IngressAdmission::Accepted) })
+    }
+
+    fn is_healthy(&self) -> IngressFuture<'_, bool> {
+        let ok = self.healthy.load(Ordering::SeqCst);
+        Box::pin(async move { ok })
+    }
+}
+
+#[tokio::test]
+async fn ac_r4_5_builder_order_invariance_and_cluster_logged_healthz_probe() {
+    let secret = SecretToken::try_new("r4-order-secret").expect("secret");
+    let healthy = Arc::new(AtomicBool::new(true));
+
+    // Order A: ack_boundary(InMemory { allow_webhook_reply: true }) then durable_ingress / cluster_ingress.
+    let actors_a = Registry::new(Bot::<(), (), _>::new(()), || ())
+        .start()
+        .expect("actors");
+    assert!(matches!(
+        WebhookHandle::new(
+            actors_a.clone(),
+            WebhookConfig::new("https://bot.example.com", "/wh")
+                .secret_token(secret.clone())
+                .ack_boundary(AckBoundary::InMemory {
+                    allow_webhook_reply: true,
+                })
+                .cluster_ingress(ToggleHealthClusterIngress {
+                    healthy: Arc::clone(&healthy),
+                }),
+        ),
+        Err(ConfigError::WebhookReplyRequiresInMemory)
+    ));
+
+    // Order B: cluster_ingress / durable_ingress then ack_boundary(InMemory { allow_webhook_reply: true }).
+    assert!(matches!(
+        WebhookHandle::new(
+            actors_a.clone(),
+            WebhookConfig::new("https://bot.example.com", "/wh")
+                .secret_token(secret.clone())
+                .cluster_ingress(ToggleHealthClusterIngress {
+                    healthy: Arc::clone(&healthy),
+                })
+                .ack_boundary(AckBoundary::InMemory {
+                    allow_webhook_reply: true,
+                }),
+        ),
+        Err(ConfigError::WebhookReplyRequiresInMemory)
+    ));
+    assert!(matches!(
+        WebhookHandle::new(
+            actors_a.clone(),
+            WebhookConfig::new("https://bot.example.com", "/wh")
+                .secret_token(secret.clone())
+                .durable_ingress(ToggleHealthClusterIngress {
+                    healthy: Arc::clone(&healthy),
+                })
+                .ack_boundary(AckBoundary::InMemory {
+                    allow_webhook_reply: true,
+                }),
+        ),
+        Err(ConfigError::WebhookReplyRequiresInMemory)
+    ));
+
+    // ClusterLogged /healthz over Axum probes the backing WebhookIngress::is_healthy.
+    let handle = WebhookHandle::new(
+        actors_a.clone(),
+        WebhookConfig::new("https://bot.example.com", "/wh")
+            .secret_token(secret)
+            .cluster_ingress(ToggleHealthClusterIngress {
+                healthy: Arc::clone(&healthy),
+            }),
+    )
+    .expect("valid cluster handle");
+    let app = webhook_router(handle);
+
+    let ok_resp = app
+        .clone()
+        .oneshot(Request::get("/healthz").body(Body::empty()).expect("req"))
+        .await
+        .expect("resp");
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_body: Value =
+        serde_json::from_slice(&ok_resp.into_body().collect().await.expect("b").to_bytes())
+            .expect("json");
+    assert_eq!(ok_body["status"], "healthy");
+
+    healthy.store(false, Ordering::SeqCst);
+    let unavail_resp = app
+        .oneshot(Request::get("/healthz").body(Body::empty()).expect("req"))
+        .await
+        .expect("resp");
+    assert_eq!(unavail_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let unavail_body: Value = serde_json::from_slice(
+        &unavail_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("b")
+            .to_bytes(),
+    )
+    .expect("json");
+    assert_eq!(unavail_body["status"], "unavailable");
+
+    assert!(actors_a.shutdown(Duration::from_secs(2)).await);
 }

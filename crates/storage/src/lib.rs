@@ -1,28 +1,39 @@
 //! Portable storage contracts (`S1`), versioned sessions and shared [`SharedStore`]
-//! (`S2`), atomic event reservations and manual replay (`S3`), and deterministic
-//! in-memory backends for testing without external database drivers.
+//! (`S2`), atomic event reservations and manual replay (`S3`), durable turn hosts
+//! (`S7`/`MSG2`/`MSG3`/`MSG5`), optional event sourcing & safe compaction (`S8`),
+//! and deterministic in-memory backends for testing without external database drivers.
 //!
-//! Concrete database drivers (such as `relega-sqlite`) implement [`KeyValueStore`]
-//! outside this crate and run through [`conformance::verify_kv_backend`].
+//! Concrete database drivers (such as `relega-sqlite`, `relega-postgres`, `relega-redis`)
+//! implement [`KeyValueStore`] (and [`DurableHost`] for transactional backends) outside
+//! this crate and run through [`conformance::verify_kv_backend`].
 
 pub mod clock;
 pub mod conformance;
 pub mod dedup;
 pub mod durable;
+pub mod event_sourcing;
 pub mod kv;
 pub mod schedule;
 pub mod session;
 pub mod workflow;
 
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use conformance::ScanOrder;
 pub use dedup::{
     DedupError, DedupScope, FailureLog, FailureMode, FailureRecord, LeaseToken, ManualReplayer,
     OperationLedger, ReplayOutcome, ReplayReport, ReservationStore, ReserveOutcome,
 };
 pub use durable::{
-    AdmitOutcome, AdmitRequest, DurableActor, DurableEffectId, DurableError, DurableReceipt,
-    EffectStatus, FactSpec, InboxEntry, MemoryDurableHost, OutboxRecord, OutboxSpec,
-    ReconcileAction, StreamCheckpoint, StreamEvent, SubscriptionPoll, TurnCommit, TurnCommitKind,
+    AdmitOutcome, AdmitRequest, DurableActor, DurableEffectId, DurableError, DurableHost,
+    DurableReceipt, EffectStatus, FactSpec, InboxEntry, MemoryDurableHost, OutboxRecord,
+    OutboxSpec, ReconcileAction, StreamCheckpoint, StreamEvent, SubInFlightTracker,
+    SubscriptionPoll, TurnCommit, TurnCommitKind, TurnFailure, validate_stream_guard_facts,
+};
+pub use event_sourcing::{
+    CheckpointState, CompactionReport, EventSourcedReplayEngine, EventSourcingError, FactCodec,
+    PruneBoundaryPlan, ReplayResult, ReplaySnapshot, RetentionPolicy, SnapshotCodec,
+    StreamRevisionGuard, SubscriberRetentionMode, VerifiedCheckpoint, address_stream_id,
+    compute_prune_boundary, crc32_ieee, replay_aggregate, validate_checkpoint_promotion,
 };
 pub use kv::{
     BackendErrorKind, CasExpected, CasOutcome, FaultSchedule, FaultyStore, KeyValueStore,
@@ -30,9 +41,10 @@ pub use kv::{
     validate_table_name,
 };
 pub use schedule::{
-    AdmitDueReport, AdvancePlan, DueOccurrence, LatePolicy, MissedRunPolicy, Recurrence,
-    SCHEDULE_INBOX_CODEC, ScheduleOp, ScheduleRecord, ScheduleSpec, ScheduledCommandEnvelope,
-    compute_advance_plan, decode_missed_policy, encode_missed_policy, format_occurrence_id,
+    AdmitDueReport, AdvancePlan, DueOccurrence, KvScheduleStore, LatePolicy, MissedRunPolicy,
+    Recurrence, SCHEDULE_INBOX_CODEC, ScheduleOp, ScheduleRecord, ScheduleSpec,
+    ScheduledCommandEnvelope, compute_advance_plan, decode_missed_policy, encode_missed_policy,
+    format_occurrence_id,
 };
 pub use session::{
     CodecError, CorruptDataPolicy, EvictStatus, OwnerEpoch, PersistPolicy, ReadFailurePolicy,

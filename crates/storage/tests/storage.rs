@@ -1,16 +1,18 @@
 //! In-memory conformance and contract tests for S1, S2, and S3.
 
+use std::future::{Future, ready};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use relega_storage::conformance::verify_kv_backend;
 use relega_storage::{
-    BackendErrorKind, CodecError, CorruptDataPolicy, DedupError, DedupScope, EvictStatus,
-    FailureLog, FailureMode, FaultSchedule, FaultyStore, ManualClock, ManualReplayer, MemoryStore,
-    OperationLedger, OwnerEpoch, PersistPolicy, ReadFailurePolicy, ReplayOutcome, ReservationStore,
-    ReserveOutcome, SessionCodec, SessionError, SessionScope, SharedStore, StoreKey,
-    VersionedSessionStore, validate_table_name,
+    BackendErrorKind, CasExpected, CasOutcome, CodecError, CorruptDataPolicy, DedupError,
+    DedupScope, EvictStatus, FailureLog, FailureMode, FaultSchedule, FaultyStore, KeyValueStore,
+    ManualClock, ManualReplayer, MemoryStore, NamespacedStore, OperationLedger, OwnerEpoch,
+    PersistPolicy, ReadFailurePolicy, ReplayOutcome, ReservationStore, ReserveOutcome, ScanPage,
+    SessionCodec, SessionError, SessionScope, SharedStore, StorageError, StoreKey, StoredValue,
+    Version, VersionedSessionStore, validate_table_name,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -723,4 +725,69 @@ async fn ac_s3_3_s3_4_and_s3_5_failure_log_manual_replay_and_operation_key() {
     assert!(!dup1 && dup2);
     assert_eq!(res1, b"reservation-42");
     assert_eq!(res2, b"reservation-42");
+}
+
+#[derive(Clone)]
+struct OpaqueCursorStore;
+
+impl KeyValueStore for OpaqueCursorStore {
+    fn get(&self, _key: &str) -> impl Future<Output = Result<Option<Vec<u8>>, StorageError>> {
+        ready(Ok(None))
+    }
+
+    fn get_versioned(
+        &self,
+        _key: &str,
+    ) -> impl Future<Output = Result<Option<StoredValue>, StorageError>> {
+        ready(Ok(None))
+    }
+
+    fn set(
+        &self,
+        _key: &str,
+        _value: &[u8],
+        _ttl: Option<Duration>,
+    ) -> impl Future<Output = Result<Version, StorageError>> {
+        ready(Ok(Version(1)))
+    }
+
+    fn delete(&self, _key: &str) -> impl Future<Output = Result<bool, StorageError>> {
+        ready(Ok(false))
+    }
+
+    fn compare_and_set(
+        &self,
+        _key: &str,
+        _expected: CasExpected,
+        _next: &[u8],
+        _ttl: Option<Duration>,
+    ) -> impl Future<Output = Result<CasOutcome, StorageError>> {
+        ready(Ok(CasOutcome::Applied(Version(1))))
+    }
+
+    fn scan(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        _limit: usize,
+    ) -> impl Future<Output = Result<ScanPage, StorageError>> {
+        ready(match cursor {
+            None => Ok(ScanPage {
+                entries: Vec::new(),
+                next_cursor: Some(String::from("128")),
+            }),
+            Some("128") => Ok(ScanPage {
+                entries: vec![(format!("{prefix}42"), b"alice".to_vec())],
+                next_cursor: None,
+            }),
+            Some(other) => panic!("NamespacedStore mutated opaque cursor: {other}"),
+        })
+    }
+}
+
+#[tokio::test]
+async fn namespaced_store_preserves_opaque_backend_cursors_across_empty_pages() {
+    let ns = NamespacedStore::new(OpaqueCursorStore, "bot:1").expect("ns");
+    let entries = ns.scan_all("user:", 10).await.expect("scan_all");
+    assert_eq!(entries, vec![(String::from("user:42"), b"alice".to_vec())]);
 }

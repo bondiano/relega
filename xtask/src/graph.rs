@@ -86,7 +86,10 @@ pub(super) fn check() -> Result<()> {
         ("relega-device", &[], Build::Actors),
         ("relega-storage", &[], Build::Storage),
         ("relega-sqlite", &[], Build::Storage),
+        ("relega-postgres", &[], Build::PostgresBackend),
+        ("relega-redis", &[], Build::RedisBackend),
         ("relega-cluster-net", &[], Build::ClusterNet),
+        ("relega-cluster-telegram", &[], Build::ClusterTelegram),
         ("relega-room", minimal, Build::Actors),
         ("relega-tokio", minimal, Build::ActorRuntime),
         ("relega-webchat", &[], Build::WebChat),
@@ -127,7 +130,10 @@ pub(super) fn check() -> Result<()> {
 enum Build {
     Actors,
     Storage,
+    PostgresBackend,
+    RedisBackend,
     ClusterNet,
+    ClusterTelegram,
     ActorRuntime,
     WebChat,
     Discord,
@@ -147,6 +153,8 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
         build,
         Build::Actors
             | Build::Storage
+            | Build::PostgresBackend
+            | Build::RedisBackend
             | Build::ClusterNet
             | Build::ActorRuntime
             | Build::WebChat
@@ -157,7 +165,11 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
                 bail!("Telegram dependency in {build:?} build: {package} -> {name}");
             }
         }
-        if !matches!(build, Build::Storage | Build::ClusterNet) && !names.contains("relega-core") {
+        if !matches!(
+            build,
+            Build::Storage | Build::PostgresBackend | Build::RedisBackend | Build::ClusterNet
+        ) && !names.contains("relega-core")
+        {
             bail!("{package}: missing relega-core");
         }
     }
@@ -178,8 +190,42 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             bail!("forbidden transitive dependency in {build:?} build: {package} -> {name}");
         }
     }
+    if !matches!(build, Build::PostgresBackend) {
+        for name in ["relega-postgres", "tokio-postgres"] {
+            if names.contains(name) {
+                bail!(
+                    "external PostgreSQL backend driver leaked into {build:?} build: {package} -> {name}"
+                );
+            }
+        }
+    }
+    if !matches!(build, Build::RedisBackend) {
+        for name in ["relega-redis", "redis"] {
+            if names.contains(name) {
+                bail!(
+                    "external Redis backend driver leaked into {build:?} build: {package} -> {name}"
+                );
+            }
+        }
+    }
+    if !matches!(build, Build::ClusterTelegram) && names.contains("relega-cluster-telegram") {
+        bail!(
+            "cluster Telegram bridge leaked into {build:?} build: {package} -> relega-cluster-telegram"
+        );
+    }
     Ok(())
 }
+
+const FORBIDDEN_RUNTIME_HTTP: &[&str] = &[
+    "relega-http",
+    "relega-ureq",
+    "ureq",
+    "relega-reqwest",
+    "reqwest",
+    "hyper",
+    "axum",
+    "relega-axum",
+];
 
 fn forbidden_transitive(build: Build) -> &'static [&'static str] {
     match build {
@@ -208,6 +254,18 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
             "relega-tokio",
             "tokio",
         ],
+        Build::PostgresBackend | Build::RedisBackend => &[
+            "relega-http",
+            "relega-ureq",
+            "ureq",
+            "relega-reqwest",
+            "reqwest",
+            "hyper",
+            "axum",
+            "tokio-tungstenite",
+            "relega-tokio",
+            "rusqlite",
+        ],
         Build::ClusterNet => &[
             "relega-http",
             "relega-ureq",
@@ -219,26 +277,7 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
             "tokio-tungstenite",
             "rusqlite",
         ],
-        Build::WebChat => &[
-            "relega-http",
-            "relega-reqwest",
-            "relega-ureq",
-            "reqwest",
-            "ureq",
-            "relega-sqlite",
-            "rusqlite",
-        ],
-        Build::Discord => &[
-            "relega-http",
-            "relega-reqwest",
-            "relega-ureq",
-            "reqwest",
-            "ureq",
-            "relega-sqlite",
-            "relega-storage",
-            "rusqlite",
-        ],
-        Build::ActorRuntime | Build::Runtime => &[
+        Build::ClusterTelegram => &[
             "relega-http",
             "relega-ureq",
             "ureq",
@@ -247,7 +286,11 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
             "hyper",
             "axum",
             "relega-axum",
+            "tokio-tungstenite",
+            "rusqlite",
         ],
+        Build::WebChat | Build::Discord => forbidden_example_transitive(build),
+        Build::ActorRuntime | Build::Runtime => FORBIDDEN_RUNTIME_HTTP,
         Build::Axum => &[
             "relega-http",
             "relega-ureq",
@@ -269,6 +312,31 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
         ],
         // The default HTTP adapter uses Tokio, but the actor driver and webhook adapter are opt-in.
         Build::DefaultFacade => &["relega-tokio", "relega-axum", "axum", "relega-ureq", "ureq"],
+    }
+}
+
+fn forbidden_example_transitive(build: Build) -> &'static [&'static str] {
+    match build {
+        Build::WebChat => &[
+            "relega-http",
+            "relega-reqwest",
+            "relega-ureq",
+            "reqwest",
+            "ureq",
+            "relega-sqlite",
+            "rusqlite",
+        ],
+        Build::Discord => &[
+            "relega-http",
+            "relega-reqwest",
+            "relega-ureq",
+            "reqwest",
+            "ureq",
+            "relega-sqlite",
+            "relega-storage",
+            "rusqlite",
+        ],
+        _ => &[],
     }
 }
 
@@ -304,40 +372,12 @@ fn is_forbidden_adapter_crate(name: &str) -> bool {
 }
 
 fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<bool> {
-    if let Some(allowed) = permitted_runtime_addon(from, to, kind, optional) {
+    if let Some(allowed) = permitted_runtime_addon(from, to, kind, optional)
+        .or_else(|| permitted_storage_addon(from, to, kind))
+    {
         return Some(allowed);
     }
     match from {
-        "relega-storage" => Some(matches!(
-            (kind, to),
-            (
-                "normal",
-                "relega-core" | "serde" | "serde_json" | "thiserror"
-            ) | ("dev", "pretty_assertions" | "tokio")
-        )),
-        "relega-sqlite" => Some(matches!(
-            (kind, to),
-            (
-                "normal",
-                "relega-core"
-                    | "relega-storage"
-                    | "rusqlite"
-                    | "serde"
-                    | "serde_json"
-                    | "thiserror"
-            ) | (
-                "dev",
-                "pretty_assertions"
-                    | "relega-client"
-                    | "relega-core"
-                    | "relega-tokio"
-                    | "relega-types"
-                    | "serde"
-                    | "serde_json"
-                    | "tempfile"
-                    | "tokio"
-            )
-        )),
         "relega-cluster-net" => Some(
             matches!(
                 (kind, to),
@@ -364,7 +404,83 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                 )
             ) || (kind == "normal" && optional && to == "rcgen"),
         ),
+        "relega-cluster-telegram" => Some(matches!(
+            (kind, to),
+            (
+                "normal",
+                "relega-client"
+                    | "relega-cluster"
+                    | "relega-cluster-net"
+                    | "relega-core"
+                    | "relega-tokio"
+                    | "serde"
+                    | "serde_json"
+                    | "thiserror"
+            ) | (
+                "dev",
+                "axum" | "rcgen" | "relega-axum" | "tempfile" | "tokio"
+            )
+        )),
         _ => permitted_example(from, to, kind, optional),
+    }
+}
+
+fn permitted_storage_addon(from: &str, to: &str, kind: &str) -> Option<bool> {
+    match from {
+        "relega-storage" => Some(matches!(
+            (kind, to),
+            (
+                "normal",
+                "relega-core" | "serde" | "serde_json" | "thiserror"
+            ) | ("dev", "pretty_assertions" | "tokio")
+        )),
+        "relega-postgres" => Some(matches!(
+            (kind, to),
+            (
+                "normal",
+                "relega-core" | "relega-storage" | "tokio" | "tokio-postgres"
+            ) | (
+                "dev",
+                "pretty_assertions" | "relega-tokio" | "serde" | "serde_json" | "tokio"
+            )
+        )),
+        "relega-redis" => Some(matches!(
+            (kind, to),
+            ("normal", "redis" | "relega-storage" | "tokio")
+                | (
+                    "dev",
+                    "pretty_assertions"
+                        | "relega-core"
+                        | "relega-tokio"
+                        | "serde"
+                        | "serde_json"
+                        | "tokio"
+                )
+        )),
+        "relega-sqlite" => Some(matches!(
+            (kind, to),
+            (
+                "normal",
+                "relega-core"
+                    | "relega-storage"
+                    | "rusqlite"
+                    | "serde"
+                    | "serde_json"
+                    | "thiserror"
+            ) | (
+                "dev",
+                "pretty_assertions"
+                    | "relega-client"
+                    | "relega-core"
+                    | "relega-tokio"
+                    | "relega-types"
+                    | "serde"
+                    | "serde_json"
+                    | "tempfile"
+                    | "tokio"
+            )
+        )),
+        _ => None,
     }
 }
 
@@ -560,9 +676,12 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-axum"
             | "relega-cluster"
             | "relega-cluster-net"
+            | "relega-cluster-telegram"
             | "relega-device"
             | "relega-storage"
             | "relega-sqlite"
+            | "relega-postgres"
+            | "relega-redis"
             | "xtask"
             | "relega-room"
             | "relega-webchat"
@@ -931,6 +1050,33 @@ mod tests {
             .expect_err("unknown package must fail")
             .to_string();
         assert!(err.contains("add a layer rule for relega-rogue"), "{err}");
+    }
+
+    #[test]
+    fn postgres_and_redis_backends_are_mutually_exclusive() {
+        let pg_tree = "relega-postgres v0.1.0\ntokio-postgres v0.7.0\nrelega-storage v0.1.0\n";
+        let redis_tree = "relega-redis v0.1.0\nredis v1.8.0\nrelega-storage v0.1.0\n";
+        check_tree("relega-postgres", Build::PostgresBackend, pg_tree).expect("clean pg tree");
+        check_tree("relega-redis", Build::RedisBackend, redis_tree).expect("clean redis tree");
+
+        for leak in ["redis", "relega-redis"] {
+            let bad = format!("{pg_tree}{leak} v0.1.0\n");
+            assert!(
+                check_tree("relega-postgres", Build::PostgresBackend, &bad)
+                    .expect_err("pg must not pull redis")
+                    .to_string()
+                    .contains(leak)
+            );
+        }
+        for leak in ["tokio-postgres", "relega-postgres"] {
+            let bad = format!("{redis_tree}{leak} v0.1.0\n");
+            assert!(
+                check_tree("relega-redis", Build::RedisBackend, &bad)
+                    .expect_err("redis must not pull postgres")
+                    .to_string()
+                    .contains(leak)
+            );
+        }
     }
 
     #[test]

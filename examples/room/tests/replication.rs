@@ -31,7 +31,7 @@ fn read(net: &Network, node: NodeId) -> &Chat {
     net.replica(0, node)
         .expect("live voter")
         .machine()
-        .chat(KEY)
+        .chat(&KEY)
         .expect("admitted room")
 }
 
@@ -135,7 +135,7 @@ fn device_and_replicas_agree_across_handoff_retries_and_reboot() {
         // A retry reaches the new owner before publication. Compare the pending
         // facts and snapshots before allowing either host to retire the effect.
         assert_eq!(local.submit(request), Ok(Submission::Duplicate));
-        assert_eq!(apply(&mut net, 2, enqueue), Outcome::Admitted(seq));
+        assert_eq!(apply(&mut net, 2, enqueue), Outcome::Duplicate(seq));
         let chat = read(&net, 2);
         assert!(chat.inbox.is_empty());
         assert_eq!(chat.snapshot, local.state().visitors.to_be_bytes());

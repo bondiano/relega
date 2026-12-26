@@ -125,7 +125,15 @@ pub enum CasOutcome {
 /// One page returned by [`KeyValueStore::scan`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanPage {
-    /// Live entries matching the prefix in strictly ascending key order.
+    /// Live entries matching the scanned prefix.
+    ///
+    /// Ordering and page sizing depend on the backend's [`crate::ScanOrder`]:
+    /// ordered backends (`MemoryStore`, SQLite, PostgreSQL) return entries in
+    /// strictly ascending lexicographic key order with at most `limit` entries
+    /// per page, while unordered backends (such as Redis/Valkey native `SCAN`)
+    /// treat `limit` as a backend page-count hint (`COUNT`), may return keys in
+    /// arbitrary hash-slot order, and may repeat a key across pages during a
+    /// live table rehash.
     pub entries: Vec<(String, Vec<u8>)>,
     /// Opaque continuation cursor; `None` signals scan completion.
     pub next_cursor: Option<String>,
@@ -164,7 +172,15 @@ pub trait KeyValueStore: Send + Sync {
         ttl: Option<Duration>,
     ) -> impl Future<Output = Result<CasOutcome, StorageError>> + Send;
 
-    /// Walk live keys beginning with `prefix` in cursor-driven pages of at most `limit` entries.
+    /// Walk live keys beginning with `prefix` in cursor-driven pages.
+    ///
+    /// Ordered backends ([`crate::ScanOrder::Ordered`]) return entries in strictly
+    /// ascending lexicographic key order with at most `limit` entries per page and
+    /// exact page boundaries. Unordered backends ([`crate::ScanOrder::Unordered`],
+    /// such as Redis/Valkey native `SCAN`) treat `limit` as a page-count hint
+    /// (`COUNT`), may return more or fewer than `limit` entries (including empty
+    /// pages while `next_cursor` is `Some`), and may emit a key more than once
+    /// across pages if the backend hash table rehashes mid-scan.
     fn scan(
         &self,
         prefix: &str,
@@ -173,6 +189,9 @@ pub trait KeyValueStore: Send + Sync {
     ) -> impl Future<Output = Result<ScanPage, StorageError>> + Send;
 
     /// Collect all live keys matching `prefix` by following [`ScanPage::next_cursor`] to completion.
+    ///
+    /// Callers using [`crate::ScanOrder::Unordered`] backends should deduplicate
+    /// entries by key when concurrent mutations or server rehashes may occur.
     fn scan_all(
         &self,
         prefix: &str,
@@ -277,22 +296,17 @@ impl<B: KeyValueStore> KeyValueStore for NamespacedStore<B> {
         limit: usize,
     ) -> Result<ScanPage, StorageError> {
         let scoped_prefix = self.scoped_prefix(prefix)?;
-        let scoped_cursor = cursor.map(|c| format!("{}{c}", self.prefix));
-        let page = self
-            .backend
-            .scan(&scoped_prefix, scoped_cursor.as_deref(), limit)
-            .await?;
+        // Cursors are opaque backend tokens (e.g., Redis hash-bucket indices),
+        // so they must pass through unmodified without stripping or re-prefixing.
+        let page = self.backend.scan(&scoped_prefix, cursor, limit).await?;
         let entries = page
             .entries
             .into_iter()
             .filter_map(|(k, v)| k.strip_prefix(&self.prefix).map(|s| (s.to_owned(), v)))
             .collect();
-        let next_cursor = page
-            .next_cursor
-            .and_then(|c| c.strip_prefix(&self.prefix).map(ToOwned::to_owned));
         Ok(ScanPage {
             entries,
-            next_cursor,
+            next_cursor: page.next_cursor,
         })
     }
 }

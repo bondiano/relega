@@ -2,6 +2,7 @@
 //! and resumable event publication/subscriptions (`MSG3`), plus an in-memory reference host.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -10,7 +11,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::clock::{Clock, SystemClock};
-use crate::kv::StorageError;
+use crate::event_sourcing::{
+    CheckpointState, CompactionReport, ReplaySnapshot, RetentionPolicy, StreamRevisionGuard,
+    SubscriberRetentionMode, VerifiedCheckpoint, compute_prune_boundary,
+    validate_checkpoint_promotion,
+};
+use crate::kv::{BackendErrorKind, StorageError};
 use crate::schedule::{
     AdmitDueReport, DueOccurrence, SCHEDULE_INBOX_CODEC, ScheduleOp, ScheduleRecord, ScheduleSpec,
     ScheduledCommandEnvelope, compute_advance_plan,
@@ -287,7 +293,26 @@ pub enum ReconcileAction {
     MarkFailed,
 }
 
-/// Errors returned by durable host operations (`S7`, `MSG2`, `MSG3`).
+/// Parameters for recording a transient turn execution failure (`AC-MSG2.4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnFailure<'a> {
+    /// Target actor address.
+    pub address: &'a str,
+    /// Expected head inbox sequence number.
+    pub expected_seq: u64,
+    /// Fenced owner identifier.
+    pub owner_id: &'a str,
+    /// Fenced owner epoch.
+    pub owner_epoch: u64,
+    /// Redacted diagnostic cause (bounded on write).
+    pub safe_cause: &'a str,
+    /// Backoff delay before the next retry attempt.
+    pub backoff: Duration,
+    /// Maximum allowed attempts before pausing this address.
+    pub max_attempts: u32,
+}
+
+/// Errors returned by durable host operations (`S7`, `MSG2`, `MSG3`, `S8`).
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DurableError {
@@ -309,6 +334,17 @@ pub enum DurableError {
     /// Expected inbox head sequence or actor state revision did not match.
     #[error("sequence or revision mismatch")]
     SequenceMismatch,
+    /// Expected per-address event stream revision did not match (`AC-S8.1`).
+    #[error("stream revision conflict: expected {expected}, actual {actual}")]
+    StreamRevisionConflict {
+        /// Revision expected by the writer.
+        expected: u64,
+        /// Current stream revision persisted in storage.
+        actual: u64,
+    },
+    /// Checkpoint verification failed before promotion or pruning (`AC-S8.3`).
+    #[error("invalid checkpoint: {0}")]
+    CheckpointInvalid(String),
     /// Duplicate domain operation key already committed inside this database.
     #[error("duplicate domain operation key")]
     DuplicateOperationKey,
@@ -327,6 +363,360 @@ pub enum DurableError {
     /// Subscription is already at its bounded in-flight limit.
     #[error("subscription in-flight limit reached")]
     InFlightLimit,
+    /// Invalid caller-supplied argument (for example mismatched stream guard and fact target).
+    #[error("invalid durable argument: {0}")]
+    InvalidArgument(String),
+}
+
+/// Validate that every fact in a [`TurnCommitKind::Commit`] targets `stream_guard.stream_id`
+/// whenever a [`StreamRevisionGuard`] is supplied (`AC-S8.1`).
+pub fn validate_stream_guard_facts(
+    stream_guard: Option<&StreamRevisionGuard>,
+    kind: &TurnCommitKind,
+) -> Result<(), DurableError> {
+    if let (Some(sg), TurnCommitKind::Commit { facts, .. }) = (stream_guard, kind)
+        && let Some(bad) = facts.iter().find(|f| f.stream_id != sg.stream_id)
+    {
+        return Err(DurableError::InvalidArgument(format!(
+            "fact stream_id {:?} does not match StreamRevisionGuard stream_id {:?}",
+            bad.stream_id, sg.stream_id
+        )));
+    }
+    Ok(())
+}
+
+/// Pure in-flight delivery and contiguous-prefix acknowledgment tracker shared by
+/// `MSG3` subscription implementations (`AC-MSG3.2`, `AC-MSG3.3`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubInFlightTracker {
+    delivered: BTreeSet<u64>,
+    buffered_acks: BTreeSet<u64>,
+}
+
+impl SubInFlightTracker {
+    /// Create an empty in-flight tracker.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Remaining delivery slots under `max_in_flight`.
+    #[must_use]
+    pub fn available_slots(&self, max_in_flight: usize) -> usize {
+        max_in_flight.max(1).saturating_sub(self.delivered.len())
+    }
+
+    /// Return `true` if `position` is neither currently in-flight nor already buffered-acked.
+    #[must_use]
+    pub fn is_deliverable(&self, position: u64) -> bool {
+        !self.delivered.contains(&position) && !self.buffered_acks.contains(&position)
+    }
+
+    /// Record `position` as delivered and awaiting acknowledgment.
+    pub fn mark_delivered(&mut self, position: u64) {
+        self.delivered.insert(position);
+    }
+
+    /// Acknowledge `position` given the current durable contiguous `acked_pos`,
+    /// returning the updated contiguous `acked_pos`.
+    ///
+    /// Out-of-order acknowledgments beyond `acked_pos + 1` are buffered until every
+    /// earlier position in the contiguous prefix is acknowledged (`AC-MSG3.3`).
+    pub fn ack(&mut self, mut acked_pos: u64, position: u64) -> u64 {
+        if position <= acked_pos {
+            return acked_pos;
+        }
+        self.delivered.remove(&position);
+        self.buffered_acks.insert(position);
+        while self.buffered_acks.remove(&(acked_pos + 1)) {
+            acked_pos += 1;
+        }
+        acked_pos
+    }
+
+    /// Clear all transient in-flight and buffered-ack tracking (for resync or reconnect).
+    pub fn clear(&mut self) {
+        self.delivered.clear();
+        self.buffered_acks.clear();
+    }
+}
+
+/// Unified async durable host contract (`S7`, `MSG2`, `MSG3`, `MSG5`, `S8`).
+///
+/// Implemented by [`MemoryDurableHost`], `SqliteDurableHost`, and `PostgresDurableHost`.
+pub trait DurableHost: Send + Sync {
+    /// Claim or advance fenced write authority for `address`.
+    fn claim_owner(
+        &self,
+        address: &str,
+        owner_id: &str,
+        epoch: u64,
+    ) -> impl Future<Output = Result<DurableActor, DurableError>> + Send;
+
+    /// Transaction 1 (`Admission`): deduplicate, validate inbox capacity, assign `seq`,
+    /// and persist inbox + receipt rows atomically.
+    fn admit(
+        &self,
+        req: &AdmitRequest,
+    ) -> impl Future<Output = Result<AdmitOutcome, DurableError>> + Send;
+
+    /// Inspect the next unfinished inbox entry for `address`.
+    fn peek_head(
+        &self,
+        address: &str,
+    ) -> impl Future<Output = Result<Option<InboxEntry>, DurableError>> + Send;
+
+    /// Inspect current durable actor metadata and snapshot for `address`.
+    fn actor(
+        &self,
+        address: &str,
+    ) -> impl Future<Output = Result<Option<DurableActor>, DurableError>> + Send;
+
+    /// Inspect a receipt by key.
+    fn receipt(
+        &self,
+        receipt_key: &str,
+    ) -> impl Future<Output = Result<Option<DurableReceipt>, DurableError>> + Send;
+
+    /// Transaction 2 (`Completion`): atomically verify owner, sequence, revision, and
+    /// optional per-address stream revision guard (`AC-S8.1`), then commit snapshot,
+    /// facts, outbox effects, and schedule mutations.
+    fn complete_turn_guarded(
+        &self,
+        commit: TurnCommit,
+        schedule_ops: &[ScheduleOp],
+        stream_guard: Option<&StreamRevisionGuard>,
+    ) -> impl Future<Output = Result<AckStatus, DurableError>> + Send;
+
+    /// Convenience wrapper over [`Self::complete_turn_guarded`] with no schedule ops or stream guard.
+    fn complete_turn(
+        &self,
+        commit: TurnCommit,
+    ) -> impl Future<Output = Result<AckStatus, DurableError>> + Send {
+        async move { self.complete_turn_guarded(commit, &[], None).await }
+    }
+
+    /// Record a transient execution error on the head inbox entry (`AC-MSG2.4`).
+    fn record_turn_failure(
+        &self,
+        failure: &TurnFailure<'_>,
+    ) -> impl Future<Output = Result<InboxEntry, DurableError>> + Send;
+
+    /// Manually re-enable an exhausted head inbox entry under authorization (`AC-MSG2.4`).
+    fn manual_retry_head(
+        &self,
+        address: &str,
+        authorized: bool,
+    ) -> impl Future<Output = Result<InboxEntry, DurableError>> + Send;
+
+    /// Persist a fenced pre-send `Effect claim` for the head unresolved effect of `address`.
+    fn claim_next_effect(
+        &self,
+        address: &str,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> impl Future<Output = Result<Option<OutboxRecord>, DurableError>> + Send;
+
+    /// Confirm delivery of a claimed outbox effect under fenced authority.
+    fn mark_effect_delivered(
+        &self,
+        id: &DurableEffectId,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> impl Future<Output = Result<(), DurableError>> + Send;
+
+    /// Mark an ambiguous send outcome as `Unknown`, blocking dependent outbox entries.
+    fn mark_effect_unknown(
+        &self,
+        id: &DurableEffectId,
+        owner_id: &str,
+        owner_epoch: u64,
+        safe_cause: &str,
+    ) -> impl Future<Output = Result<(), DurableError>> + Send;
+
+    /// Record a known retryable or terminal send refusal with bounded backoff.
+    fn mark_effect_retry_or_fail(
+        &self,
+        id: &DurableEffectId,
+        owner_id: &str,
+        owner_epoch: u64,
+        safe_cause: &str,
+        retry_after: Option<Duration>,
+        max_attempts: u32,
+    ) -> impl Future<Output = Result<EffectStatus, DurableError>> + Send;
+
+    /// Explicitly reconcile an `Unknown` effect under operator authorization.
+    fn reconcile_unknown(
+        &self,
+        id: &DurableEffectId,
+        action: ReconcileAction,
+        authorized: bool,
+    ) -> impl Future<Output = Result<EffectStatus, DurableError>> + Send;
+
+    /// List all outbox effects for `address` in permanent `(seq, idx)` order.
+    fn outbox_for(
+        &self,
+        address: &str,
+    ) -> impl Future<Output = Result<Vec<OutboxRecord>, DurableError>> + Send;
+
+    /// Persist the confirmed contiguous ingress offset for `source_stream`.
+    fn confirm_source_offset(
+        &self,
+        source_stream: &str,
+        confirmed_offset: i64,
+    ) -> impl Future<Output = Result<(), DurableError>> + Send;
+
+    /// Read the confirmed contiguous ingress offset for `source_stream`.
+    fn confirmed_source_offset(
+        &self,
+        source_stream: &str,
+    ) -> impl Future<Output = Result<i64, DurableError>> + Send;
+
+    /// Prune expired completed receipts not pinned behind an unconfirmed source gap.
+    fn prune_completed_receipts(&self) -> impl Future<Output = Result<usize, DurableError>> + Send;
+
+    /// Register or fetch a durable `MSG3` subscription.
+    fn register_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        max_in_flight: usize,
+    ) -> impl Future<Output = Result<u64, DurableError>> + Send;
+
+    /// Poll next committed events or an explicit compaction gap for `(sub_id, stream_id)`.
+    fn poll_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        limit: usize,
+    ) -> impl Future<Output = Result<SubscriptionPoll, DurableError>> + Send;
+
+    /// Acknowledge processed stream position along the contiguous prefix.
+    fn ack_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        position: u64,
+    ) -> impl Future<Output = Result<u64, DurableError>> + Send;
+
+    /// Resynchronize a lagging subscription cursor to a checkpoint position.
+    fn resync_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        checkpoint_pos: u64,
+    ) -> impl Future<Output = Result<(), DurableError>> + Send;
+
+    /// Read committed stream events strictly after `after_pos`.
+    fn read_stream_after(
+        &self,
+        stream_id: &str,
+        after_pos: u64,
+        limit: usize,
+    ) -> impl Future<Output = Result<SubscriptionPoll, DurableError>> + Send;
+
+    /// Inspect the current monotonic revision (`latest_pos`, `0` if empty) of `stream_id`.
+    fn stream_revision(
+        &self,
+        stream_id: &str,
+    ) -> impl Future<Output = Result<u64, DurableError>> + Send;
+
+    /// Phase 1 of safe compaction (`AC-S8.3`): write a staging CRC32-protected checkpoint before promotion.
+    fn install_staging_checkpoint(
+        &self,
+        stream_id: &str,
+        position: u64,
+        schema_version: u32,
+        snapshot: Vec<u8>,
+    ) -> impl Future<Output = Result<VerifiedCheckpoint, DurableError>> + Send;
+
+    /// Phase 2 of safe compaction (`AC-S8.3`): read back, verify CRC32, run `verify_snapshot`,
+    /// verify suffix continuity, and atomically promote `generation` to `Active` while retaining
+    /// the prior trusted checkpoint as `Superseded`.
+    fn verify_and_promote_checkpoint<F>(
+        &self,
+        stream_id: &str,
+        generation: u64,
+        verify_snapshot: F,
+    ) -> impl Future<Output = Result<VerifiedCheckpoint, DurableError>> + Send
+    where
+        F: Fn(u32, &[u8]) -> Result<(), String> + Send;
+
+    /// Phase 3 of safe compaction (`AC-S8.3`): prune facts strictly below `retain_from_pos`
+    /// while respecting active checkpoint coverage, audit floors, and `MSG3` subscriber cursors.
+    fn prune_stream_with_policy(
+        &self,
+        stream_id: &str,
+        retain_from_pos: u64,
+        policy: RetentionPolicy,
+    ) -> impl Future<Output = Result<CompactionReport, DurableError>> + Send;
+
+    /// Load all persisted checkpoint generations for `stream_id`.
+    fn load_checkpoints(
+        &self,
+        stream_id: &str,
+    ) -> impl Future<Output = Result<Vec<VerifiedCheckpoint>, DurableError>> + Send;
+
+    /// Load `(earliest_pos, latest_pos, events)` currently retained for `stream_id`.
+    fn load_stream_range(
+        &self,
+        stream_id: &str,
+    ) -> impl Future<Output = Result<(u64, u64, Vec<StreamEvent>), DurableError>> + Send;
+
+    /// Atomically load checkpoints and retained stream events from one consistent snapshot
+    /// (`AC-S8.2`), preventing torn reads between concurrent compaction and replay.
+    fn load_replay_snapshot(
+        &self,
+        stream_id: &str,
+    ) -> impl Future<Output = Result<ReplaySnapshot, DurableError>> + Send {
+        async move {
+            let checkpoints = self.load_checkpoints(stream_id).await?;
+            let (earliest_pos, latest_pos, events) = self.load_stream_range(stream_id).await?;
+            Ok(ReplaySnapshot {
+                checkpoints,
+                earliest_pos,
+                latest_pos,
+                events,
+            })
+        }
+    }
+
+    /// Insert or replace a schedule by ID, incrementing its generation (`S4`, `MSG5`).
+    fn upsert_schedule(
+        &self,
+        spec: &ScheduleSpec,
+    ) -> impl Future<Output = Result<ScheduleRecord, DurableError>> + Send;
+
+    /// Cancel an active schedule by ID.
+    fn cancel_schedule(
+        &self,
+        schedule_id: &str,
+    ) -> impl Future<Output = Result<bool, DurableError>> + Send;
+
+    /// Inspect a single persisted schedule record.
+    fn schedule(
+        &self,
+        schedule_id: &str,
+    ) -> impl Future<Output = Result<Option<ScheduleRecord>, DurableError>> + Send;
+
+    /// List all currently active schedules ordered by `(next_run_ms, schedule_id)`.
+    fn list_pending_schedules(
+        &self,
+    ) -> impl Future<Output = Result<Vec<ScheduleRecord>, DurableError>> + Send;
+
+    /// Baseline `S4` CAS claim for one schedule.
+    fn claim_due_s4(
+        &self,
+        schedule_id: &str,
+        expected_generation: u64,
+        expected_next_run_ms: u64,
+    ) -> impl Future<Output = Result<Vec<DueOccurrence>, DurableError>> + Send;
+
+    /// Durable `MSG5` atomic `admit + advance` across due schedules.
+    fn admit_due_msg5(
+        &self,
+        known_handlers: Option<&BTreeSet<String>>,
+    ) -> impl Future<Output = Result<AdmitDueReport, DurableError>> + Send;
 }
 
 /// Deterministic in-memory reference implementation of the `S7`/`MSG2`/`MSG3`
@@ -363,13 +753,14 @@ struct MemStream {
     latest_pos: u64,
     events: VecDeque<StreamEvent>,
     checkpoint: Option<StreamCheckpoint>,
+    checkpoints: BTreeMap<u64, VerifiedCheckpoint>,
+    next_checkpoint_gen: u64,
 }
 
 struct MemSubscription {
     acked_pos: u64,
     max_in_flight: usize,
-    delivered_in_flight: BTreeSet<u64>,
-    buffered_acks: BTreeSet<u64>,
+    in_flight: SubInFlightTracker,
 }
 
 impl Default for MemoryDurableHost<SystemClock> {
@@ -387,38 +778,35 @@ impl<C: Clock> MemoryDurableHost<C> {
         }
     }
 
-    /// Claim or advance write authority for `address`.
+    /// Claim or advance write authority for `address`, returning the updated actor under one lock.
     pub fn claim_owner(
         &self,
         address: &str,
         owner_id: &str,
         epoch: u64,
-    ) -> Result<(), DurableError> {
+    ) -> Result<DurableActor, DurableError> {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        match guard.actors.get_mut(address) {
-            Some(actor) => {
-                if epoch <= actor.owner_epoch {
-                    return Err(DurableError::StaleOwner);
-                }
-                owner_id.clone_into(&mut actor.owner_id);
-                actor.owner_epoch = epoch;
+        let actor = if let Some(actor) = guard.actors.get_mut(address) {
+            if epoch <= actor.owner_epoch {
+                return Err(DurableError::StaleOwner);
             }
-            None => {
-                guard.actors.insert(
-                    address.to_owned(),
-                    DurableActor {
-                        address: address.to_owned(),
-                        schema_version: 0,
-                        revision: 0,
-                        owner_id: owner_id.to_owned(),
-                        owner_epoch: epoch,
-                        snapshot: Vec::new(),
-                        completed_seq: 0,
-                    },
-                );
-            }
-        }
-        Ok(())
+            owner_id.clone_into(&mut actor.owner_id);
+            actor.owner_epoch = epoch;
+            actor.clone()
+        } else {
+            let fresh = DurableActor {
+                address: address.to_owned(),
+                schema_version: 0,
+                revision: 0,
+                owner_id: owner_id.to_owned(),
+                owner_epoch: epoch,
+                snapshot: Vec::new(),
+                completed_seq: 0,
+            };
+            guard.actors.insert(address.to_owned(), fresh.clone());
+            fresh
+        };
+        Ok(actor)
     }
 
     /// Transaction 1 (in-memory): deduplicate, check inbox quota, and admit input.
@@ -513,6 +901,17 @@ impl<C: Clock> MemoryDurableHost<C> {
         commit: TurnCommit,
         schedule_ops: &[ScheduleOp],
     ) -> Result<AckStatus, DurableError> {
+        self.complete_turn_guarded(commit, schedule_ops, None)
+    }
+
+    /// Transaction 2 (in-memory) with optional per-address stream revision guard (`AC-S8.1`).
+    pub fn complete_turn_guarded(
+        &self,
+        commit: TurnCommit,
+        schedule_ops: &[ScheduleOp],
+        stream_guard: Option<&StreamRevisionGuard>,
+    ) -> Result<AckStatus, DurableError> {
+        validate_stream_guard_facts(stream_guard, &commit.kind)?;
         let now = self.clock.now_ms();
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let actor = guard
@@ -532,6 +931,15 @@ impl<C: Clock> MemoryDurableHost<C> {
             .ok_or(DurableError::SequenceMismatch)?;
         if head.seq != commit.expected_seq {
             return Err(DurableError::SequenceMismatch);
+        }
+        if let Some(sg) = stream_guard {
+            let actual = guard.streams.get(&sg.stream_id).map_or(0, |s| s.latest_pos);
+            if actual != sg.expected_revision {
+                return Err(DurableError::StreamRevisionConflict {
+                    expected: sg.expected_revision,
+                    actual,
+                });
+            }
         }
         let receipt_key = head.receipt_key.clone();
 
@@ -557,6 +965,463 @@ impl<C: Clock> MemoryDurableHost<C> {
                 .map(|ttl| now.saturating_add(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX)));
         }
         Ok(status)
+    }
+
+    /// Record a transient execution failure on the head inbox entry (`AC-MSG2.4`).
+    pub fn record_turn_failure(
+        &self,
+        failure: &TurnFailure<'_>,
+    ) -> Result<InboxEntry, DurableError> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let actor = guard
+            .actors
+            .get(failure.address)
+            .ok_or(DurableError::StaleOwner)?;
+        if actor.owner_id != failure.owner_id || actor.owner_epoch != failure.owner_epoch {
+            return Err(DurableError::StaleOwner);
+        }
+        let head = guard
+            .inboxes
+            .get_mut(failure.address)
+            .and_then(VecDeque::front_mut)
+            .ok_or(DurableError::SequenceMismatch)?;
+        if head.seq != failure.expected_seq {
+            return Err(DurableError::SequenceMismatch);
+        }
+        head.attempts = head.attempts.saturating_add(1);
+        head.exhausted = head.attempts >= failure.max_attempts.max(1);
+        let add = u64::try_from(failure.backoff.as_millis()).unwrap_or(u64::MAX);
+        head.next_retry_ms = self.clock.now_ms().saturating_add(add);
+        head.last_error = Some(failure.safe_cause.chars().take(256).collect());
+        Ok(head.clone())
+    }
+
+    /// Manually re-enable an exhausted head entry under authorization (`AC-MSG2.4`).
+    pub fn manual_retry_head(
+        &self,
+        address: &str,
+        authorized: bool,
+    ) -> Result<InboxEntry, DurableError> {
+        if !authorized {
+            return Err(DurableError::Unauthorized);
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let head = guard
+            .inboxes
+            .get_mut(address)
+            .and_then(VecDeque::front_mut)
+            .ok_or(DurableError::NotFound)?;
+        head.attempts = 0;
+        head.next_retry_ms = 0;
+        head.exhausted = false;
+        Ok(head.clone())
+    }
+
+    /// Claim the head unresolved outbox effect for `address` (`AC-MSG2.3`).
+    pub fn claim_next_effect(
+        &self,
+        address: &str,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> Result<Option<OutboxRecord>, DurableError> {
+        let now = self.clock.now_ms();
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let actor = guard.actors.get(address).ok_or(DurableError::StaleOwner)?;
+        if actor.owner_id != owner_id || actor.owner_epoch != owner_epoch {
+            return Err(DurableError::StaleOwner);
+        }
+        let Some(list) = guard.outbox.get_mut(address) else {
+            return Ok(None);
+        };
+        let Some(rec) = list
+            .iter_mut()
+            .find(|e| !matches!(e.status, EffectStatus::Delivered | EffectStatus::Failed))
+        else {
+            return Ok(None);
+        };
+        if rec.status == EffectStatus::Unknown {
+            return Err(DurableError::BlockedByUnknown(rec.id.clone()));
+        }
+        if rec.status == EffectStatus::Claimed && !rec.idempotent {
+            rec.status = EffectStatus::Unknown;
+            rec.last_error = Some(String::from(
+                "unresolved prior claim on non-idempotent effect",
+            ));
+            return Err(DurableError::BlockedByUnknown(rec.id.clone()));
+        }
+        if now < rec.next_retry_ms {
+            return Ok(None);
+        }
+        rec.status = EffectStatus::Claimed;
+        rec.claim_owner = Some(owner_id.to_owned());
+        rec.claim_epoch = owner_epoch;
+        rec.attempts = rec.attempts.saturating_add(1);
+        Ok(Some(rec.clone()))
+    }
+
+    /// Confirm receiver delivery for a claimed effect.
+    pub fn mark_effect_delivered(
+        &self,
+        id: &DurableEffectId,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> Result<(), DurableError> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let actor = guard
+            .actors
+            .get(&id.address)
+            .ok_or(DurableError::StaleOwner)?;
+        if actor.owner_id != owner_id || actor.owner_epoch != owner_epoch {
+            return Err(DurableError::StaleOwner);
+        }
+        let rec = guard
+            .outbox
+            .get_mut(&id.address)
+            .and_then(|l| l.iter_mut().find(|e| &e.id == id))
+            .ok_or(DurableError::StaleOwner)?;
+        if rec.status != EffectStatus::Claimed || rec.claim_epoch != owner_epoch {
+            return Err(DurableError::StaleOwner);
+        }
+        rec.status = EffectStatus::Delivered;
+        rec.last_error = None;
+        Ok(())
+    }
+
+    /// Record an ambiguous send outcome as `Unknown`, blocking dependent sends.
+    pub fn mark_effect_unknown(
+        &self,
+        id: &DurableEffectId,
+        owner_id: &str,
+        owner_epoch: u64,
+        safe_cause: &str,
+    ) -> Result<(), DurableError> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let actor = guard
+            .actors
+            .get(&id.address)
+            .ok_or(DurableError::StaleOwner)?;
+        if actor.owner_id != owner_id || actor.owner_epoch != owner_epoch {
+            return Err(DurableError::StaleOwner);
+        }
+        let rec = guard
+            .outbox
+            .get_mut(&id.address)
+            .and_then(|l| l.iter_mut().find(|e| &e.id == id))
+            .ok_or(DurableError::StaleOwner)?;
+        if rec.claim_epoch != owner_epoch {
+            return Err(DurableError::StaleOwner);
+        }
+        rec.status = EffectStatus::Unknown;
+        rec.last_error = Some(safe_cause.chars().take(256).collect());
+        Ok(())
+    }
+
+    /// Record a known retryable or terminal send refusal with bounded backoff.
+    pub fn mark_effect_retry_or_fail(
+        &self,
+        id: &DurableEffectId,
+        owner_id: &str,
+        owner_epoch: u64,
+        safe_cause: &str,
+        retry_after: Option<Duration>,
+        max_attempts: u32,
+    ) -> Result<EffectStatus, DurableError> {
+        let now = self.clock.now_ms();
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let actor = guard
+            .actors
+            .get(&id.address)
+            .ok_or(DurableError::StaleOwner)?;
+        if actor.owner_id != owner_id || actor.owner_epoch != owner_epoch {
+            return Err(DurableError::StaleOwner);
+        }
+        let rec = guard
+            .outbox
+            .get_mut(&id.address)
+            .and_then(|l| l.iter_mut().find(|e| &e.id == id))
+            .ok_or(DurableError::StaleOwner)?;
+        if rec.claim_epoch != owner_epoch {
+            return Err(DurableError::StaleOwner);
+        }
+        rec.last_error = Some(safe_cause.chars().take(256).collect());
+        match retry_after {
+            Some(delay) if rec.attempts < max_attempts.max(1) => {
+                rec.status = EffectStatus::Pending;
+                rec.next_retry_ms =
+                    now.saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX));
+            }
+            _ => {
+                rec.status = EffectStatus::Failed;
+                rec.next_retry_ms = 0;
+            }
+        }
+        Ok(rec.status)
+    }
+
+    /// Explicitly reconcile an `Unknown` outbox effect under authorization.
+    pub fn reconcile_unknown(
+        &self,
+        id: &DurableEffectId,
+        action: ReconcileAction,
+        authorized: bool,
+    ) -> Result<EffectStatus, DurableError> {
+        if !authorized {
+            return Err(DurableError::Unauthorized);
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let rec = guard
+            .outbox
+            .get_mut(&id.address)
+            .and_then(|l| {
+                l.iter_mut()
+                    .find(|e| &e.id == id && e.status == EffectStatus::Unknown)
+            })
+            .ok_or(DurableError::NotFound)?;
+        rec.status = match action {
+            ReconcileAction::ConfirmDelivered => EffectStatus::Delivered,
+            ReconcileAction::RequeuePending => EffectStatus::Pending,
+            ReconcileAction::MarkFailed => EffectStatus::Failed,
+        };
+        rec.next_retry_ms = 0;
+        Ok(rec.status)
+    }
+
+    /// List all outbox effects for `address` in `(seq, idx)` order.
+    pub fn outbox_for(&self, address: &str) -> Vec<OutboxRecord> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.outbox.get(address).cloned().unwrap_or_default()
+    }
+
+    /// Inspect confirmed source offset for `stream`.
+    pub fn confirmed_source_offset(&self, stream: &str) -> i64 {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.source_offsets.get(stream).copied().unwrap_or(0)
+    }
+
+    /// Inspect current monotonic stream revision (`0` if empty).
+    pub fn stream_revision(&self, stream_id: &str) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.streams.get(stream_id).map_or(0, |s| s.latest_pos)
+    }
+
+    /// Phase 1 of safe compaction (`AC-S8.3`): persist a staging CRC32 checkpoint.
+    pub fn install_staging_checkpoint(
+        &self,
+        stream_id: &str,
+        position: u64,
+        schema_version: u32,
+        snapshot: Vec<u8>,
+    ) -> VerifiedCheckpoint {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let stream = guard.streams.entry(stream_id.to_owned()).or_default();
+        stream.next_checkpoint_gen = stream.next_checkpoint_gen.saturating_add(1);
+        let generation = stream.next_checkpoint_gen;
+        let cp = VerifiedCheckpoint::new(
+            stream_id,
+            generation,
+            position,
+            schema_version,
+            snapshot,
+            CheckpointState::Staging,
+        );
+        stream.checkpoints.insert(generation, cp.clone());
+        cp
+    }
+
+    /// Phase 2 of safe compaction (`AC-S8.3`): verify CRC32, decodeability, and suffix continuity,
+    /// then atomically promote `generation` to `Active` while keeping at most the latest 2
+    /// `Superseded` checkpoints for fallback.
+    pub fn verify_and_promote_checkpoint<F>(
+        &self,
+        stream_id: &str,
+        generation: u64,
+        verify_snapshot: F,
+    ) -> Result<VerifiedCheckpoint, DurableError>
+    where
+        F: Fn(u32, &[u8]) -> Result<(), String>,
+    {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let stream = guard
+            .streams
+            .get_mut(stream_id)
+            .ok_or(DurableError::NotFound)?;
+        let staged = stream
+            .checkpoints
+            .get(&generation)
+            .cloned()
+            .ok_or(DurableError::NotFound)?;
+        let active_position = stream
+            .checkpoints
+            .values()
+            .filter(|cp| cp.state == CheckpointState::Active)
+            .map(|cp| cp.position)
+            .max();
+        validate_checkpoint_promotion(&staged, active_position, stream.latest_pos)?;
+        verify_snapshot(staged.schema_version, &staged.snapshot)
+            .map_err(DurableError::CheckpointInvalid)?;
+        let mut expected = staged.position.saturating_add(1);
+        for ev in &stream.events {
+            if ev.position <= staged.position {
+                continue;
+            }
+            if ev.position != expected {
+                return Err(DurableError::CheckpointInvalid(format!(
+                    "suffix gap before promotion: expected {expected}, found {}",
+                    ev.position
+                )));
+            }
+            expected = expected.saturating_add(1);
+        }
+        if expected <= stream.latest_pos {
+            return Err(DurableError::CheckpointInvalid(format!(
+                "incomplete suffix before promotion: expected through {}, reached {}",
+                stream.latest_pos,
+                expected.saturating_sub(1)
+            )));
+        }
+        for existing in stream.checkpoints.values_mut() {
+            if existing.state == CheckpointState::Active {
+                existing.state = CheckpointState::Superseded;
+            }
+        }
+        let promoted = VerifiedCheckpoint {
+            state: CheckpointState::Active,
+            ..staged
+        };
+        stream.checkpoint = Some(promoted.to_stream_checkpoint());
+        stream.checkpoints.insert(generation, promoted.clone());
+
+        // Bound superseded history to the latest 2 generations so fallback works while memory stays bounded.
+        let superseded_gens: Vec<u64> = stream
+            .checkpoints
+            .iter()
+            .filter_map(|(&g, cp)| (cp.state == CheckpointState::Superseded).then_some(g))
+            .collect();
+        if superseded_gens.len() > 2 {
+            for old_gen in &superseded_gens[..superseded_gens.len() - 2] {
+                stream.checkpoints.remove(old_gen);
+            }
+        }
+        Ok(promoted)
+    }
+
+    /// Phase 3 of safe compaction (`AC-S8.3`): prune facts strictly below `retain_from_pos`
+    /// respecting the verified active checkpoint, audit floor, and active `MSG3` subscriptions.
+    pub fn prune_stream_with_policy(
+        &self,
+        stream_id: &str,
+        retain_from_pos: u64,
+        policy: RetentionPolicy,
+    ) -> Result<CompactionReport, DurableError> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let min_sub_acked: Option<u64> = match policy.subscriber_mode {
+            SubscriberRetentionMode::BlockActive => guard
+                .subscriptions
+                .iter()
+                .filter(|((_, sid), _)| sid == stream_id)
+                .map(|(_, sub)| sub.acked_pos)
+                .min(),
+            SubscriberRetentionMode::AllowResyncWithCheckpoint => None,
+        };
+        let stream = guard
+            .streams
+            .get_mut(stream_id)
+            .ok_or(DurableError::NotFound)?;
+        let active_cp = stream
+            .checkpoints
+            .values()
+            .filter(|cp| cp.state == CheckpointState::Active)
+            .max_by_key(|cp| cp.generation)
+            .cloned()
+            .ok_or_else(|| {
+                DurableError::CheckpointInvalid(String::from(
+                    "cannot prune stream before a verified active checkpoint is installed",
+                ))
+            })?;
+        if !active_cp.verify_integrity() {
+            return Err(DurableError::CheckpointInvalid(String::from(
+                "active checkpoint CRC32 integrity failed before prune",
+            )));
+        }
+        let plan =
+            compute_prune_boundary(active_cp.position, retain_from_pos, policy, min_sub_acked);
+        let effective = plan.effective_retain_from;
+        let mut pruned = 0usize;
+        while stream
+            .events
+            .front()
+            .is_some_and(|ev| ev.position < effective)
+        {
+            let _ = stream.events.pop_front();
+            pruned += 1;
+        }
+        stream.earliest_pos = stream
+            .events
+            .front()
+            .map_or(effective.max(stream.earliest_pos), |ev| ev.position);
+        Ok(CompactionReport {
+            checkpoint_generation: active_cp.generation,
+            checkpoint_position: active_cp.position,
+            pruned_events: pruned,
+            earliest_pos: stream.earliest_pos,
+            retained_by_audit: plan.retained_by_audit,
+            retained_by_subscribers: plan.retained_by_subscribers,
+        })
+    }
+
+    /// Load all persisted checkpoint generations for `stream_id`.
+    pub fn load_checkpoints(&self, stream_id: &str) -> Vec<VerifiedCheckpoint> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .streams
+            .get(stream_id)
+            .map_or_default(|s| s.checkpoints.values().cloned().collect())
+    }
+
+    /// Load `(earliest_pos, latest_pos, events)` currently retained for `stream_id`.
+    pub fn load_stream_range(&self, stream_id: &str) -> (u64, u64, Vec<StreamEvent>) {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.streams.get(stream_id).map_or_else(
+            || (0, 0, Vec::new()),
+            |s| {
+                (
+                    s.earliest_pos,
+                    s.latest_pos,
+                    s.events.iter().cloned().collect(),
+                )
+            },
+        )
+    }
+
+    /// Atomically load checkpoints and retained stream history under one lock (`AC-S8.2`).
+    pub fn load_replay_snapshot(&self, stream_id: &str) -> ReplaySnapshot {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .streams
+            .get(stream_id)
+            .map_or_else(ReplaySnapshot::default, |s| ReplaySnapshot {
+                checkpoints: s.checkpoints.values().cloned().collect(),
+                earliest_pos: s.earliest_pos,
+                latest_pos: s.latest_pos,
+                events: s.events.iter().cloned().collect(),
+            })
+    }
+
+    /// Corrupt a stored checkpoint's snapshot bytes in memory (unit-test only).
+    #[cfg(test)]
+    fn corrupt_checkpoint_for_test(&self, stream_id: &str, generation: u64) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(stream) = guard.streams.get_mut(stream_id)
+            && let Some(cp) = stream.checkpoints.get_mut(&generation)
+        {
+            if let Some(first) = cp.snapshot.first_mut() {
+                *first ^= 0xFF;
+            } else {
+                cp.snapshot.push(0xFF);
+            }
+            return true;
+        }
+        false
     }
 
     /// Insert or replace a schedule by ID, incrementing its generation (`S4`, `MSG5`).
@@ -752,10 +1617,14 @@ impl<C: Clock> MemoryDurableHost<C> {
         Ok(report)
     }
 
-    /// Inspect confirmed source offset for a source stream.
+    /// Persist the confirmed contiguous ingress offset for `stream` monotonically.
     pub fn confirm_source_offset(&self, stream: &str, offset: i64) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.source_offsets.insert(stream.to_owned(), offset);
+        guard
+            .source_offsets
+            .entry(stream.to_owned())
+            .and_modify(|cur| *cur = (*cur).max(offset))
+            .or_insert(offset);
     }
 
     /// Prune expired completed receipts unless still pinned behind an unconfirmed source gap.
@@ -779,18 +1648,23 @@ impl<C: Clock> MemoryDurableHost<C> {
         before.saturating_sub(guard.receipts.len())
     }
 
-    /// Register or fetch a subscription (`MSG3`).
-    pub fn register_subscription(&self, sub_id: &str, stream_id: &str, max_in_flight: usize) {
+    /// Register or fetch a subscription (`MSG3`), returning its current `acked_pos` under one lock.
+    pub fn register_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        max_in_flight: usize,
+    ) -> u64 {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard
+        let sub = guard
             .subscriptions
             .entry((sub_id.to_owned(), stream_id.to_owned()))
             .or_insert_with(|| MemSubscription {
                 acked_pos: 0,
                 max_in_flight: max_in_flight.max(1),
-                delivered_in_flight: BTreeSet::new(),
-                buffered_acks: BTreeSet::new(),
+                in_flight: SubInFlightTracker::default(),
             });
+        sub.acked_pos
     }
 
     /// Poll next events for a subscription or report an explicit compaction gap (`MSG3`).
@@ -807,9 +1681,7 @@ impl<C: Clock> MemoryDurableHost<C> {
             .get(&key)
             .ok_or(DurableError::NotFound)?;
         let expected_next = sub.acked_pos + 1;
-        let in_flight_avail = sub
-            .max_in_flight
-            .saturating_sub(sub.delivered_in_flight.len());
+        let in_flight_avail = sub.in_flight.available_slots(sub.max_in_flight);
         if in_flight_avail == 0 {
             return Err(DurableError::InFlightLimit);
         }
@@ -817,22 +1689,21 @@ impl<C: Clock> MemoryDurableHost<C> {
             return Ok(SubscriptionPoll::Events(Vec::new()));
         };
         if stream.earliest_pos > 0 && expected_next < stream.earliest_pos {
+            let checkpoint = verified_mem_gap_checkpoint(stream, stream_id)?;
             return Ok(SubscriptionPoll::Gap {
                 report: GapReport {
                     expected_next,
                     earliest_available: stream.earliest_pos,
                     latest_position: stream.latest_pos,
                 },
-                checkpoint: stream.checkpoint.clone(),
+                checkpoint,
             });
         }
         let cap = limit.max(1).min(in_flight_avail);
         let events: Vec<StreamEvent> = stream
             .events
             .iter()
-            .filter(|ev| {
-                ev.position >= expected_next && !sub.delivered_in_flight.contains(&ev.position)
-            })
+            .filter(|ev| ev.position >= expected_next && sub.in_flight.is_deliverable(ev.position))
             .take(cap)
             .cloned()
             .collect();
@@ -841,7 +1712,7 @@ impl<C: Clock> MemoryDurableHost<C> {
             .get_mut(&key)
             .expect("subscription exists");
         for ev in &events {
-            sub_mut.delivered_in_flight.insert(ev.position);
+            sub_mut.in_flight.mark_delivered(ev.position);
         }
         Ok(SubscriptionPoll::Events(events))
     }
@@ -859,14 +1730,7 @@ impl<C: Clock> MemoryDurableHost<C> {
             .subscriptions
             .get_mut(&(sub_id.to_owned(), stream_id.to_owned()))
             .ok_or(DurableError::NotFound)?;
-        if position <= sub.acked_pos {
-            return Ok(sub.acked_pos);
-        }
-        sub.delivered_in_flight.remove(&position);
-        sub.buffered_acks.insert(position);
-        while sub.buffered_acks.remove(&(sub.acked_pos + 1)) {
-            sub.acked_pos += 1;
-        }
+        sub.acked_pos = sub.in_flight.ack(sub.acked_pos, position);
         Ok(sub.acked_pos)
     }
 
@@ -906,8 +1770,7 @@ impl<C: Clock> MemoryDurableHost<C> {
             .get_mut(&(sub_id.to_owned(), stream_id.to_owned()))
             .ok_or(DurableError::NotFound)?;
         sub.acked_pos = checkpoint_pos;
-        sub.delivered_in_flight.clear();
-        sub.buffered_acks.clear();
+        sub.in_flight.clear();
         Ok(())
     }
 
@@ -925,13 +1788,14 @@ impl<C: Clock> MemoryDurableHost<C> {
         };
         let expected_next = after_pos.saturating_add(1);
         if stream.earliest_pos > expected_next {
+            let checkpoint = verified_mem_gap_checkpoint(stream, stream_id)?;
             return Ok(SubscriptionPoll::Gap {
                 report: GapReport {
                     expected_next,
                     earliest_available: stream.earliest_pos,
                     latest_position: stream.latest_pos,
                 },
-                checkpoint: stream.checkpoint.clone(),
+                checkpoint,
             });
         }
         let events = stream
@@ -943,6 +1807,30 @@ impl<C: Clock> MemoryDurableHost<C> {
             .collect();
         Ok(SubscriptionPoll::Events(events))
     }
+}
+
+fn verified_mem_gap_checkpoint(
+    stream: &MemStream,
+    stream_id: &str,
+) -> Result<Option<StreamCheckpoint>, DurableError> {
+    if let Some(active_cp) = stream
+        .checkpoints
+        .values()
+        .filter(|cp| cp.state == CheckpointState::Active)
+        .max_by_key(|cp| cp.generation)
+    {
+        if !active_cp.verify_integrity() {
+            return Err(DurableError::Storage(StorageError::backend(
+                BackendErrorKind::Corruption,
+                format!(
+                    "active checkpoint generation {} for stream {stream_id:?} failed CRC32 verification on gap resync",
+                    active_cp.generation
+                ),
+            )));
+        }
+        return Ok(Some(active_cp.to_stream_checkpoint()));
+    }
+    Ok(stream.checkpoint.clone())
 }
 
 fn apply_mem_schedule_op(guard: &mut MemState, op: &ScheduleOp) {
@@ -1053,5 +1941,555 @@ fn apply_mem_commit(
                 Some(cached_rejection),
             ))
         }
+    }
+}
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "futures must stay lazy so dropping an unpolled DurableHost future executes zero side effects"
+)]
+impl<C: Clock> DurableHost for MemoryDurableHost<C> {
+    async fn claim_owner(
+        &self,
+        address: &str,
+        owner_id: &str,
+        epoch: u64,
+    ) -> Result<DurableActor, DurableError> {
+        self.claim_owner(address, owner_id, epoch)
+    }
+
+    async fn admit(&self, req: &AdmitRequest) -> Result<AdmitOutcome, DurableError> {
+        self.admit(req)
+    }
+
+    async fn peek_head(&self, address: &str) -> Result<Option<InboxEntry>, DurableError> {
+        Ok(self.peek_head(address))
+    }
+
+    async fn actor(&self, address: &str) -> Result<Option<DurableActor>, DurableError> {
+        Ok(self.actor(address))
+    }
+
+    async fn receipt(&self, receipt_key: &str) -> Result<Option<DurableReceipt>, DurableError> {
+        Ok(self.receipt(receipt_key))
+    }
+
+    async fn complete_turn_guarded(
+        &self,
+        commit: TurnCommit,
+        schedule_ops: &[ScheduleOp],
+        stream_guard: Option<&StreamRevisionGuard>,
+    ) -> Result<AckStatus, DurableError> {
+        self.complete_turn_guarded(commit, schedule_ops, stream_guard)
+    }
+
+    async fn record_turn_failure(
+        &self,
+        failure: &TurnFailure<'_>,
+    ) -> Result<InboxEntry, DurableError> {
+        self.record_turn_failure(failure)
+    }
+
+    async fn manual_retry_head(
+        &self,
+        address: &str,
+        authorized: bool,
+    ) -> Result<InboxEntry, DurableError> {
+        self.manual_retry_head(address, authorized)
+    }
+
+    async fn claim_next_effect(
+        &self,
+        address: &str,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> Result<Option<OutboxRecord>, DurableError> {
+        self.claim_next_effect(address, owner_id, owner_epoch)
+    }
+
+    async fn mark_effect_delivered(
+        &self,
+        id: &DurableEffectId,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> Result<(), DurableError> {
+        self.mark_effect_delivered(id, owner_id, owner_epoch)
+    }
+
+    async fn mark_effect_unknown(
+        &self,
+        id: &DurableEffectId,
+        owner_id: &str,
+        owner_epoch: u64,
+        safe_cause: &str,
+    ) -> Result<(), DurableError> {
+        self.mark_effect_unknown(id, owner_id, owner_epoch, safe_cause)
+    }
+
+    async fn mark_effect_retry_or_fail(
+        &self,
+        id: &DurableEffectId,
+        owner_id: &str,
+        owner_epoch: u64,
+        safe_cause: &str,
+        retry_after: Option<Duration>,
+        max_attempts: u32,
+    ) -> Result<EffectStatus, DurableError> {
+        self.mark_effect_retry_or_fail(
+            id,
+            owner_id,
+            owner_epoch,
+            safe_cause,
+            retry_after,
+            max_attempts,
+        )
+    }
+
+    async fn reconcile_unknown(
+        &self,
+        id: &DurableEffectId,
+        action: ReconcileAction,
+        authorized: bool,
+    ) -> Result<EffectStatus, DurableError> {
+        self.reconcile_unknown(id, action, authorized)
+    }
+
+    async fn outbox_for(&self, address: &str) -> Result<Vec<OutboxRecord>, DurableError> {
+        Ok(self.outbox_for(address))
+    }
+
+    async fn confirm_source_offset(
+        &self,
+        source_stream: &str,
+        confirmed_offset: i64,
+    ) -> Result<(), DurableError> {
+        self.confirm_source_offset(source_stream, confirmed_offset);
+        Ok(())
+    }
+
+    async fn confirmed_source_offset(&self, source_stream: &str) -> Result<i64, DurableError> {
+        Ok(self.confirmed_source_offset(source_stream))
+    }
+
+    async fn prune_completed_receipts(&self) -> Result<usize, DurableError> {
+        Ok(self.prune_receipts())
+    }
+
+    async fn register_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        max_in_flight: usize,
+    ) -> Result<u64, DurableError> {
+        Ok(self.register_subscription(sub_id, stream_id, max_in_flight))
+    }
+
+    async fn poll_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        limit: usize,
+    ) -> Result<SubscriptionPoll, DurableError> {
+        self.poll_subscription(sub_id, stream_id, limit)
+    }
+
+    async fn ack_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        position: u64,
+    ) -> Result<u64, DurableError> {
+        self.ack_subscription(sub_id, stream_id, position)
+    }
+
+    async fn resync_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        checkpoint_pos: u64,
+    ) -> Result<(), DurableError> {
+        self.resync_subscription(sub_id, stream_id, checkpoint_pos)
+    }
+
+    async fn read_stream_after(
+        &self,
+        stream_id: &str,
+        after_pos: u64,
+        limit: usize,
+    ) -> Result<SubscriptionPoll, DurableError> {
+        self.read_stream_after(stream_id, after_pos, limit)
+    }
+
+    async fn stream_revision(&self, stream_id: &str) -> Result<u64, DurableError> {
+        Ok(self.stream_revision(stream_id))
+    }
+
+    async fn install_staging_checkpoint(
+        &self,
+        stream_id: &str,
+        position: u64,
+        schema_version: u32,
+        snapshot: Vec<u8>,
+    ) -> Result<VerifiedCheckpoint, DurableError> {
+        Ok(self.install_staging_checkpoint(stream_id, position, schema_version, snapshot))
+    }
+
+    async fn verify_and_promote_checkpoint<F>(
+        &self,
+        stream_id: &str,
+        generation: u64,
+        verify_snapshot: F,
+    ) -> Result<VerifiedCheckpoint, DurableError>
+    where
+        F: Fn(u32, &[u8]) -> Result<(), String> + Send,
+    {
+        self.verify_and_promote_checkpoint(stream_id, generation, verify_snapshot)
+    }
+
+    async fn prune_stream_with_policy(
+        &self,
+        stream_id: &str,
+        retain_from_pos: u64,
+        policy: RetentionPolicy,
+    ) -> Result<CompactionReport, DurableError> {
+        self.prune_stream_with_policy(stream_id, retain_from_pos, policy)
+    }
+
+    async fn load_checkpoints(
+        &self,
+        stream_id: &str,
+    ) -> Result<Vec<VerifiedCheckpoint>, DurableError> {
+        Ok(self.load_checkpoints(stream_id))
+    }
+
+    async fn load_stream_range(
+        &self,
+        stream_id: &str,
+    ) -> Result<(u64, u64, Vec<StreamEvent>), DurableError> {
+        Ok(self.load_stream_range(stream_id))
+    }
+
+    async fn load_replay_snapshot(&self, stream_id: &str) -> Result<ReplaySnapshot, DurableError> {
+        Ok(self.load_replay_snapshot(stream_id))
+    }
+
+    async fn upsert_schedule(&self, spec: &ScheduleSpec) -> Result<ScheduleRecord, DurableError> {
+        Ok(self.upsert_schedule(spec))
+    }
+
+    async fn cancel_schedule(&self, schedule_id: &str) -> Result<bool, DurableError> {
+        Ok(self.cancel_schedule(schedule_id))
+    }
+
+    async fn schedule(&self, schedule_id: &str) -> Result<Option<ScheduleRecord>, DurableError> {
+        Ok(self.schedule(schedule_id))
+    }
+
+    async fn list_pending_schedules(&self) -> Result<Vec<ScheduleRecord>, DurableError> {
+        Ok(self.list_pending_schedules())
+    }
+
+    async fn claim_due_s4(
+        &self,
+        schedule_id: &str,
+        expected_generation: u64,
+        expected_next_run_ms: u64,
+    ) -> Result<Vec<DueOccurrence>, DurableError> {
+        Ok(self.claim_due_s4(schedule_id, expected_generation, expected_next_run_ms))
+    }
+
+    async fn admit_due_msg5(
+        &self,
+        known_handlers: Option<&BTreeSet<String>>,
+    ) -> Result<AdmitDueReport, DurableError> {
+        self.admit_due_msg5(known_handlers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use relega_core::domain::Aggregate;
+
+    use super::*;
+    use crate::clock::ManualClock;
+    use crate::event_sourcing::{
+        EventSourcedReplayEngine, EventSourcingError, FactCodec, SnapshotCodec,
+    };
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct NumAgg(i64);
+
+    impl Aggregate for NumAgg {
+        type Command = i64;
+        type Event = i64;
+        type Rejection = &'static str;
+
+        fn decide(&self, command: &Self::Command) -> Result<Self::Event, Self::Rejection> {
+            Ok(*command)
+        }
+
+        fn evolve(&self, event: &Self::Event) -> Self {
+            Self(self.0 + event)
+        }
+    }
+
+    struct NumCodec;
+
+    impl FactCodec<i64> for NumCodec {
+        const CURRENT_VERSION: u32 = 1;
+
+        fn encode(&self, event: &i64) -> Result<Vec<u8>, EventSourcingError> {
+            Ok(event.to_be_bytes().to_vec())
+        }
+
+        fn decode_version(&self, version: u32, raw: &[u8]) -> Result<i64, EventSourcingError> {
+            match version {
+                1 => {
+                    let arr: [u8; 8] = raw
+                        .try_into()
+                        .map_err(|_| EventSourcingError::Decode(String::from("bad fact")))?;
+                    Ok(i64::from_be_bytes(arr))
+                }
+                other => Err(EventSourcingError::UnknownFactSchema(other)),
+            }
+        }
+    }
+
+    impl SnapshotCodec<NumAgg> for NumCodec {
+        const CURRENT_VERSION: u32 = 1;
+
+        fn encode(&self, state: &NumAgg) -> Result<Vec<u8>, EventSourcingError> {
+            Ok(state.0.to_be_bytes().to_vec())
+        }
+
+        fn decode_version(&self, version: u32, raw: &[u8]) -> Result<NumAgg, EventSourcingError> {
+            match version {
+                1 => {
+                    let arr: [u8; 8] = raw
+                        .try_into()
+                        .map_err(|_| EventSourcingError::Decode(String::from("bad snap")))?;
+                    Ok(NumAgg(i64::from_be_bytes(arr)))
+                }
+                other => Err(EventSourcingError::UnknownSnapshotSchema(other)),
+            }
+        }
+    }
+
+    fn commit_fact(host: &MemoryDurableHost<ManualClock>, addr: &str, stream: &str, seq: u64) {
+        let req = AdmitRequest {
+            address: addr.to_owned(),
+            receipt_key: format!("rk:{seq}"),
+            codec: String::from("bin"),
+            payload: seq.to_be_bytes().to_vec(),
+            policy: DeliveryPolicy::EffectivelyOnce,
+            source_id: None,
+            source_stream: None,
+            inbox_capacity: 16,
+        };
+        host.admit(&req).expect("admit");
+        let guard = StreamRevisionGuard::new(stream, seq - 1);
+        host.complete_turn_guarded(
+            TurnCommit {
+                address: addr.to_owned(),
+                expected_seq: seq,
+                expected_revision: seq - 1,
+                owner_id: String::from("w1"),
+                owner_epoch: 1,
+                kind: TurnCommitKind::Commit {
+                    schema_version: 1,
+                    next_snapshot: Vec::new(),
+                    cached_reply: None,
+                    operation_key: None,
+                    facts: vec![FactSpec {
+                        stream_id: stream.to_owned(),
+                        schema_version: 1,
+                        payload: 10_i64.to_be_bytes().to_vec(),
+                    }],
+                    effects: Vec::new(),
+                },
+                receipt_ttl: None,
+            },
+            &[],
+            Some(&guard),
+        )
+        .expect("commit");
+    }
+
+    #[test]
+    fn memory_durable_host_lazy_futures_perform_zero_mutations_until_polled() {
+        let host = MemoryDurableHost::new(ManualClock::new(1_000));
+        let req = AdmitRequest {
+            address: String::from("a:1"),
+            receipt_key: String::from("r:1"),
+            codec: String::from("json"),
+            payload: b"hello".to_vec(),
+            policy: DeliveryPolicy::EffectivelyOnce,
+            source_id: None,
+            source_stream: None,
+            inbox_capacity: 4,
+        };
+        let sched = ScheduleSpec::one_shot("s1", "a:1", "h1", b"p".to_vec(), 2_000);
+
+        // Construct futures via DurableHost trait and drop them without polling.
+        drop(DurableHost::claim_owner(&host, "a:1", "w1", 1));
+        drop(DurableHost::admit(&host, &req));
+        drop(DurableHost::confirm_source_offset(&host, "tg:1", 42));
+        drop(DurableHost::register_subscription(
+            &host, "sub", "es:a:1", 4,
+        ));
+        drop(DurableHost::install_staging_checkpoint(
+            &host,
+            "es:a:1",
+            1,
+            1,
+            b"snap".to_vec(),
+        ));
+        drop(DurableHost::upsert_schedule(&host, &sched));
+
+        assert!(host.actor("a:1").is_none());
+        assert!(host.peek_head("a:1").is_none());
+        assert!(host.receipt("r:1").is_none());
+        assert_eq!(host.confirmed_source_offset("tg:1"), 0);
+        assert!(host.load_checkpoints("es:a:1").is_empty());
+        assert!(host.list_pending_schedules().is_empty());
+        assert_eq!(
+            host.poll_subscription("sub", "es:a:1", 4),
+            Err(DurableError::NotFound)
+        );
+    }
+
+    #[test]
+    fn memory_durable_host_confirm_source_offset_is_monotonic() {
+        let host = MemoryDurableHost::new(ManualClock::new(1_000));
+        host.confirm_source_offset("tg:bot", 45);
+        assert_eq!(host.confirmed_source_offset("tg:bot"), 45);
+        host.confirm_source_offset("tg:bot", 30);
+        assert_eq!(host.confirmed_source_offset("tg:bot"), 45);
+        host.confirm_source_offset("tg:bot", 50);
+        assert_eq!(host.confirmed_source_offset("tg:bot"), 50);
+    }
+
+    #[tokio::test]
+    async fn memory_durable_host_corrupt_checkpoint_fallback_fail_closed_and_msg3_gap() {
+        let host = MemoryDurableHost::new(ManualClock::new(1_000));
+        let addr = "num:1";
+        let stream = "es:num:1";
+        host.claim_owner(addr, "w1", 1).expect("claim");
+        for seq in 1..=6 {
+            commit_fact(&host, addr, stream, seq);
+        }
+
+        // Install & promote cp1 @ pos 3, then cp2 @ pos 5.
+        let cp1 = host.install_staging_checkpoint(stream, 3, 1, 30_i64.to_be_bytes().to_vec());
+        host.verify_and_promote_checkpoint(stream, cp1.generation, |_, _| Ok(()))
+            .expect("promote cp1");
+        let cp2 = host.install_staging_checkpoint(stream, 5, 1, 50_i64.to_be_bytes().to_vec());
+        host.verify_and_promote_checkpoint(stream, cp2.generation, |_, _| Ok(()))
+            .expect("promote cp2");
+
+        // Corrupt active cp2 while cp1 + full unpruned suffix exist -> falls back to cp1!
+        assert!(host.corrupt_checkpoint_for_test(stream, cp2.generation));
+        let recovered =
+            EventSourcedReplayEngine::replay(&host, stream, NumAgg(0), &NumCodec, &NumCodec)
+                .await
+                .expect("fallback to cp1");
+        assert!(recovered.fell_back_from_corrupt_checkpoint);
+        assert_eq!(recovered.used_checkpoint_pos, Some(3));
+        assert_eq!(recovered.state, NumAgg(60));
+
+        // Promote a clean cp3 @ pos 5, register lagging sub, prune 1..=5, then corrupt cp3:
+        // both replay AND MSG3 gap resync must fail closed!
+        let cp3 = host.install_staging_checkpoint(stream, 5, 1, 50_i64.to_be_bytes().to_vec());
+        host.verify_and_promote_checkpoint(stream, cp3.generation, |_, _| Ok(()))
+            .expect("promote cp3");
+        host.register_subscription("lagging", stream, 4);
+        host.prune_stream_with_policy(
+            stream,
+            6,
+            RetentionPolicy {
+                audit_retain_from: None,
+                subscriber_mode: SubscriberRetentionMode::AllowResyncWithCheckpoint,
+                prune_batch_size: 10,
+            },
+        )
+        .expect("prune 1..=5");
+
+        assert!(host.corrupt_checkpoint_for_test(stream, cp3.generation));
+        let replay_err =
+            EventSourcedReplayEngine::replay(&host, stream, NumAgg(0), &NumCodec, &NumCodec)
+                .await
+                .expect_err("pruned prefix prevents fallback to cp1/cp2");
+        assert!(matches!(
+            replay_err,
+            EventSourcingError::CorruptCheckpointWithoutFallback { position: 5, .. }
+        ));
+
+        let gap_err = host
+            .poll_subscription("lagging", stream, 4)
+            .expect_err("tampered active checkpoint must fail closed on MSG3 gap");
+        assert!(matches!(
+            gap_err,
+            DurableError::Storage(ref se) if se.backend_kind() == Some(BackendErrorKind::Corruption)
+        ));
+        let read_err = host
+            .read_stream_after(stream, 0, 4)
+            .expect_err("tampered active checkpoint must fail closed on read_stream_after gap");
+        assert!(matches!(
+            read_err,
+            DurableError::Storage(ref se) if se.backend_kind() == Some(BackendErrorKind::Corruption)
+        ));
+    }
+
+    #[test]
+    fn memory_durable_host_bounds_superseded_checkpoints_to_latest_two() {
+        let host = MemoryDurableHost::new(ManualClock::new(1_000));
+        let addr = "bound:1";
+        let stream = "es:bound:1";
+        host.claim_owner(addr, "w1", 1).expect("claim");
+        for seq in 1..=5 {
+            commit_fact(&host, addr, stream, seq);
+            let cp = host.install_staging_checkpoint(
+                stream,
+                seq,
+                1,
+                (i64::try_from(seq).expect("seq") * 10)
+                    .to_be_bytes()
+                    .to_vec(),
+            );
+            host.verify_and_promote_checkpoint(stream, cp.generation, |_, _| Ok(()))
+                .expect("promote");
+        }
+        let cps = host.load_checkpoints(stream);
+        assert_eq!(cps.len(), 3, "must keep 1 Active + latest 2 Superseded");
+        let gens: Vec<(u64, CheckpointState)> =
+            cps.into_iter().map(|c| (c.generation, c.state)).collect();
+        assert_eq!(
+            gens,
+            vec![
+                (3, CheckpointState::Superseded),
+                (4, CheckpointState::Superseded),
+                (5, CheckpointState::Active),
+            ]
+        );
+    }
+
+    #[test]
+    fn sub_in_flight_tracker_respects_cap_and_contiguous_prefix() {
+        let mut tracker = SubInFlightTracker::new();
+        assert_eq!(tracker.available_slots(2), 2);
+        assert!(tracker.is_deliverable(1));
+        tracker.mark_delivered(1);
+        tracker.mark_delivered(2);
+        assert_eq!(tracker.available_slots(2), 0);
+        assert!(!tracker.is_deliverable(1));
+
+        // Out-of-order ack for 2 buffers without advancing acked_pos and prevents redelivery of 2.
+        assert_eq!(tracker.ack(0, 2), 0);
+        assert!(!tracker.is_deliverable(2));
+        assert_eq!(tracker.available_slots(2), 1);
+
+        // Acking 1 advances contiguous prefix through 2.
+        assert_eq!(tracker.ack(0, 1), 2);
+        assert_eq!(tracker.available_slots(2), 2);
     }
 }

@@ -23,6 +23,18 @@ const SPECS: &[(&str, &str)] = &[
         "specs/tla/RelegaConsensus.tla",
         "specs/tla/RelegaConsensusMultiSlot.cfg",
     ),
+    (
+        "specs/tla/RelegaReconfigCompaction.tla",
+        "specs/tla/RelegaReconfigCompaction.cfg",
+    ),
+    (
+        "specs/tla/RelegaReconfigCompaction.tla",
+        "specs/tla/RelegaReconfigCompaction3to5.cfg",
+    ),
+    (
+        "specs/tla/RelegaReconfigCompaction.tla",
+        "specs/tla/RelegaReconfigCompaction5to3.cfg",
+    ),
 ];
 
 pub(super) fn run(root: &Path) -> Result<()> {

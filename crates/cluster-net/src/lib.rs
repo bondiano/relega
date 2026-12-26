@@ -7,6 +7,7 @@
 //! - multi-process quorum execution and live handoff ([`node`]), and
 //! - external delivery with pre-send claims and `Unknown` reconciliation ([`delivery`]).
 
+pub mod automigrate;
 pub mod delivery;
 pub mod disk;
 pub mod node;
@@ -14,12 +15,15 @@ pub mod placement;
 pub mod tls;
 pub mod wire;
 
+pub use automigrate::{
+    AutoMigrationConfig, AutoMigrationController, MigrationDecision, TriggerStatus, TurnSample,
+};
 pub use delivery::{
     DeliveryError, DeliveryId, DeliveryOutcome, EffectReceiver, ExternalDeliveryWorker,
     ReconcileRequest, Reconciliation, ReconciliationAuth,
 };
 pub use disk::{ClaimState, DiskClaimLog, DiskCrashPoint, DiskError, DiskReplicaStore};
-pub use node::{ClusterError, ClusterNode, NodeConfig};
+pub use node::{ClusterError, ClusterNode, HandoffReservationGrant, NodeConfig};
 pub use placement::{
     Membership, NodeRole, PeerRecord, PeerState, owner_score, rank_candidates, shard_for_key,
 };

@@ -22,7 +22,7 @@ use relega_storage::{
     MemoryDurableHost, OutboxSpec, ReconcileAction, StreamCheckpoint, SubscriptionPoll, TurnCommit,
     TurnCommitKind,
 };
-use relega_tokio::{DurableIngress, IngressAdmission, Polling, Registry, Retry};
+use relega_tokio::{DurableIngress, IngressAdmission, IngressFuture, Polling, Registry, Retry};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use tokio::sync::Notify;
@@ -712,33 +712,40 @@ struct SqliteTelegramIngress {
 }
 
 impl DurableIngress for SqliteTelegramIngress {
-    fn admit(&self, update: &Update) -> Result<IngressAdmission, String> {
-        if self.block_update_id == Some(update.update_id) {
-            return Ok(IngressAdmission::Full);
-        }
-        let payload = serde_json::to_vec(update).map_err(|e| e.to_string())?;
-        let chat_id = update.message.as_ref().map_or(0, |m| m.chat.id);
-        match self.host.admit(&AdmitRequest {
-            address: format!("tg:{}:{chat_id}", self.bot_id),
-            receipt_key: format!("tg:{}:{}", self.bot_id, update.update_id),
-            codec: "telegram/update/v1".into(),
-            payload,
-            policy: DeliveryPolicy::EffectivelyOnce,
-            source_id: Some(update.update_id),
-            source_stream: Some(self.stream.clone()),
-            inbox_capacity: 16,
-        }) {
-            Ok(AdmitOutcome::Accepted { .. }) => Ok(IngressAdmission::Accepted),
-            Ok(AdmitOutcome::Duplicate { .. }) => Ok(IngressAdmission::Duplicate),
-            Err(DurableError::InboxFull) => Ok(IngressAdmission::Full),
-            Err(err) => Err(err.to_string()),
-        }
+    fn admit<'a>(
+        &'a self,
+        update: &'a Update,
+    ) -> IngressFuture<'a, Result<IngressAdmission, String>> {
+        Box::pin(async move {
+            if self.block_update_id == Some(update.update_id) {
+                return Ok(IngressAdmission::Full);
+            }
+            let payload = serde_json::to_vec(update).map_err(|e| e.to_string())?;
+            let chat_id = update.message.as_ref().map_or(0, |m| m.chat.id);
+            match self.host.admit(&AdmitRequest {
+                address: format!("tg:{}:{chat_id}", self.bot_id),
+                receipt_key: format!("tg:{}:{}", self.bot_id, update.update_id),
+                codec: "telegram/update/v1".into(),
+                payload,
+                policy: DeliveryPolicy::EffectivelyOnce,
+                source_id: Some(update.update_id),
+                source_stream: Some(self.stream.clone()),
+                inbox_capacity: 16,
+            }) {
+                Ok(AdmitOutcome::Accepted { .. }) => Ok(IngressAdmission::Accepted),
+                Ok(AdmitOutcome::Duplicate { .. }) => Ok(IngressAdmission::Duplicate),
+                Err(DurableError::InboxFull) => Ok(IngressAdmission::Full),
+                Err(err) => Err(err.to_string()),
+            }
+        })
     }
 
-    fn confirm_offset(&self, next_offset: i64) -> Result<(), String> {
-        self.host
-            .confirm_source_offset(&self.stream, next_offset)
-            .map_err(|e| e.to_string())
+    fn confirm_offset(&self, next_offset: i64) -> IngressFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.host
+                .confirm_source_offset(&self.stream, next_offset)
+                .map_err(|e| e.to_string())
+        })
     }
 }
 
@@ -812,11 +819,17 @@ async fn ac_s7_4_polling_retains_ticket_44_past_gap_43_across_restart_until_offs
             block_update_id: Some(43),
         };
         assert_eq!(
-            ingress.admit(&text_update(43, 100, "A3")).expect("43"),
+            ingress
+                .admit(&text_update(43, 100, "A3"))
+                .await
+                .expect("43"),
             IngressAdmission::Full
         );
         assert_eq!(
-            ingress.admit(&text_update(44, 200, "B1")).expect("44"),
+            ingress
+                .admit(&text_update(44, 200, "B1"))
+                .await
+                .expect("44"),
             IngressAdmission::Accepted
         );
         host.claim_owner("tg:77:200", "p1", 1).expect("claim");

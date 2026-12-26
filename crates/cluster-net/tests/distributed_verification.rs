@@ -252,6 +252,7 @@ async fn jepsen_concurrent_linearizability_under_live_nemesis_partition_and_heal
     for client_id in 0..3_i64 {
         let node = nodes[usize::try_from(client_id).expect("idx")].clone();
         let hist = Arc::clone(&history);
+        let key = key.clone();
         handles.push(tokio::spawn(async move {
             for step in 0..4_i64 {
                 let cmd_id = client_id * 10 + step + 1;
@@ -259,13 +260,19 @@ async fn jepsen_concurrent_linearizability_under_live_nemesis_partition_and_heal
                 let res = node
                     .propose(
                         0,
-                        Command::enqueue(key, cmd_id, format!("c{client_id}-s{step}").into_bytes()),
+                        Command::enqueue(
+                            key.clone(),
+                            cmd_id,
+                            format!("c{client_id}-s{step}").into_bytes(),
+                        ),
                         Duration::from_millis(800),
                     )
                     .await;
                 let return_ns = epoch_t0.elapsed().as_nanos();
                 let reg_res = match res {
-                    Ok(Outcome::Admitted(seq)) => RegResult::Admitted(seq),
+                    Ok(Outcome::Admitted(seq) | Outcome::Duplicate(seq)) => {
+                        RegResult::Admitted(seq)
+                    }
                     Err(ClusterError::Unknown) => RegResult::Unknown,
                     other => panic!("unexpected admit outcome: {other:?}"),
                 };
@@ -280,7 +287,7 @@ async fn jepsen_concurrent_linearizability_under_live_nemesis_partition_and_heal
 
                 let r_start = epoch_t0.elapsed().as_nanos();
                 let read = node
-                    .read_chat_quorum(0, key, Duration::from_millis(800))
+                    .read_chat_quorum(0, key.clone(), Duration::from_millis(800))
                     .await;
                 let r_end = epoch_t0.elapsed().as_nanos();
                 let read_res = match read {
@@ -384,22 +391,30 @@ async fn tla_ownership_handoff_trace_refinement_holds_on_live_tcp_mtls_cluster()
         };
 
     assert_eq!(
-        n1.propose(0, Command::enqueue(key, 1, b"m1".to_vec()), DEADLINE)
-            .await
-            .expect("admit 1"),
+        n1.propose(
+            0,
+            Command::enqueue(key.clone(), 1, b"m1".to_vec()),
+            DEADLINE
+        )
+        .await
+        .expect("admit 1"),
         Outcome::Admitted(1)
     );
     assert_eq!(
-        n2.propose(0, Command::enqueue(key, 2, b"m2".to_vec()), DEADLINE)
-            .await
-            .expect("admit 2"),
+        n2.propose(
+            0,
+            Command::enqueue(key.clone(), 2, b"m2".to_vec()),
+            DEADLINE
+        )
+        .await
+        .expect("admit 2"),
         Outcome::Admitted(2)
     );
     let Outcome::Owned(o1) = n1
         .propose(
             0,
             Command::Claim {
-                key,
+                key: key.clone(),
                 worker: n1.worker(),
             },
             DEADLINE,
@@ -410,7 +425,7 @@ async fn tla_ownership_handoff_trace_refinement_holds_on_live_tcp_mtls_cluster()
         panic!("claim");
     };
     let v = n1
-        .read_chat_quorum(0, key, DEADLINE)
+        .read_chat_quorum(0, key.clone(), DEADLINE)
         .await
         .expect("r")
         .expect("c");
@@ -420,7 +435,7 @@ async fn tla_ownership_handoff_trace_refinement_holds_on_live_tcp_mtls_cluster()
         .propose(
             0,
             Command::Begin {
-                key,
+                key: key.clone(),
                 owner: o1,
                 seq: 1,
             },
@@ -446,7 +461,7 @@ async fn tla_ownership_handoff_trace_refinement_holds_on_live_tcp_mtls_cluster()
         Outcome::Finished
     );
     let v = n2
-        .read_chat_quorum(0, key, DEADLINE)
+        .read_chat_quorum(0, key.clone(), DEADLINE)
         .await
         .expect("r")
         .expect("c");
@@ -455,12 +470,12 @@ async fn tla_ownership_handoff_trace_refinement_holds_on_live_tcp_mtls_cluster()
     assert_eq!(v.inbox.len(), 1);
 
     let o2 = n1
-        .handoff(0, key, o1, n2.worker(), |_| true, DEADLINE)
+        .handoff(0, key.clone(), o1, n2.worker(), |_| true, DEADLINE)
         .await
         .expect("handoff 1->2");
     assert!(o2.epoch > o1.epoch);
     let v = n3
-        .read_chat_quorum(0, key, DEADLINE)
+        .read_chat_quorum(0, key.clone(), DEADLINE)
         .await
         .expect("r")
         .expect("c");
@@ -471,7 +486,7 @@ async fn tla_ownership_handoff_trace_refinement_holds_on_live_tcp_mtls_cluster()
         n1.propose(
             0,
             Command::Begin {
-                key,
+                key: key.clone(),
                 owner: o1,
                 seq: 2,
             },
@@ -486,7 +501,7 @@ async fn tla_ownership_handoff_trace_refinement_holds_on_live_tcp_mtls_cluster()
         .propose(
             0,
             Command::Begin {
-                key,
+                key: key.clone(),
                 owner: o2,
                 seq: 2,
             },
@@ -512,7 +527,7 @@ async fn tla_ownership_handoff_trace_refinement_holds_on_live_tcp_mtls_cluster()
         Outcome::Finished
     );
     let v = n2
-        .read_chat_quorum(0, key, DEADLINE)
+        .read_chat_quorum(0, key.clone(), DEADLINE)
         .await
         .expect("r")
         .expect("c");
@@ -526,7 +541,7 @@ async fn tla_ownership_handoff_trace_refinement_holds_on_live_tcp_mtls_cluster()
         n2.propose(
             0,
             Command::Ack {
-                key,
+                key: key.clone(),
                 owner: o2,
                 seq: 2,
                 index: 0,
@@ -541,7 +556,7 @@ async fn tla_ownership_handoff_trace_refinement_holds_on_live_tcp_mtls_cluster()
         n2.propose(
             0,
             Command::Ack {
-                key,
+                key: key.clone(),
                 owner: o2,
                 seq: 1,
                 index: 0,
@@ -556,7 +571,7 @@ async fn tla_ownership_handoff_trace_refinement_holds_on_live_tcp_mtls_cluster()
         n2.propose(
             0,
             Command::Ack {
-                key,
+                key: key.clone(),
                 owner: o2,
                 seq: 2,
                 index: 0,
@@ -602,21 +617,33 @@ async fn gray_failure_non_transitive_partition_preserves_quorum_progress_and_agr
 
     let key = ChatKey::entity(55, 1);
     assert_eq!(
-        n1.propose(0, Command::enqueue(key, 1, b"via-1".to_vec()), DEADLINE)
-            .await
-            .expect("commit via 1+2"),
+        n1.propose(
+            0,
+            Command::enqueue(key.clone(), 1, b"via-1".to_vec()),
+            DEADLINE
+        )
+        .await
+        .expect("commit via 1+2"),
         Outcome::Admitted(1)
     );
     assert_eq!(
-        n3.propose(0, Command::enqueue(key, 2, b"via-3".to_vec()), DEADLINE)
-            .await
-            .expect("commit via 3+2"),
+        n3.propose(
+            0,
+            Command::enqueue(key.clone(), 2, b"via-3".to_vec()),
+            DEADLINE
+        )
+        .await
+        .expect("commit via 3+2"),
         Outcome::Admitted(2)
     );
     assert_eq!(
-        n2.propose(0, Command::enqueue(key, 3, b"via-2".to_vec()), DEADLINE)
-            .await
-            .expect("commit via 2"),
+        n2.propose(
+            0,
+            Command::enqueue(key.clone(), 3, b"via-2".to_vec()),
+            DEADLINE
+        )
+        .await
+        .expect("commit via 2"),
         Outcome::Admitted(3)
     );
 
@@ -625,7 +652,7 @@ async fn gray_failure_non_transitive_partition_preserves_quorum_progress_and_agr
     n3.set_blocked_peers(&[]);
     for node in [&n1, &n2, &n3] {
         let view = node
-            .read_chat_quorum(0, key, DEADLINE)
+            .read_chat_quorum(0, key.clone(), DEADLINE)
             .await
             .expect("quorum read")
             .expect("chat");

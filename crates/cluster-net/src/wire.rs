@@ -2,8 +2,10 @@
 //!
 //! Validates magic bytes, wire version, and declared payload length BEFORE
 //! allocating the frame buffer, handles fragmented and coalesced TCP reads,
-//! and discards incomplete frames cleanly on disconnect.
+//! supports bounded chunked snapshot transfers, and discards incomplete frames
+//! cleanly on disconnect.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
 
@@ -17,8 +19,8 @@ use crate::placement::{NodeRole, PeerRecord};
 /// 4-byte framing magic prefix.
 pub const FRAME_MAGIC: [u8; 4] = *b"RLNW";
 
-/// Current peer TCP framing version.
-pub const WIRE_VERSION: u16 = 1;
+/// Current peer TCP framing version (v2: matches `PACKET_VERSION = 2` + per-shard voters + bound reservations).
+pub const WIRE_VERSION: u16 = 2;
 
 /// Fixed 11-byte header length (`magic[4] + version[2] + kind[1] + len[4]`).
 pub const HEADER_LEN: usize = 11;
@@ -75,6 +77,49 @@ pub enum RpcBody {
         bot: u64,
         /// Chat / entity ID.
         chat: i64,
+        /// Optional canonical sub-key within `(bot, chat)`.
+        #[serde(default)]
+        scope: String,
+    },
+    /// Request capacity reservation on a candidate worker before proposing `Command::Drain`.
+    ReserveHandoff {
+        /// Bot / namespace ID.
+        bot: u64,
+        /// Chat / entity ID.
+        chat: i64,
+        /// Optional canonical sub-key.
+        #[serde(default)]
+        scope: String,
+        /// Optional capability the candidate must advertise.
+        required_capability: Option<String>,
+        /// Reservation lease TTL in milliseconds.
+        ttl_ms: u64,
+    },
+    /// Verify an existing handoff reservation is still active on the same candidate boot before `Activate`.
+    VerifyReservation {
+        /// Reservation ID returned by [`RpcResult::Reservation`].
+        reservation_id: u64,
+        /// Bot / namespace ID bound to this reservation.
+        bot: u64,
+        /// Chat / entity ID bound to this reservation.
+        chat: i64,
+        /// Optional canonical sub-key bound to this reservation.
+        #[serde(default)]
+        scope: String,
+        /// Expected candidate `boot_id` to detect mid-handoff candidate restart.
+        expected_boot: u64,
+    },
+    /// Release a previously granted handoff reservation after activation or abort.
+    ReleaseHandoff {
+        /// Reservation ID returned by [`RpcResult::Reservation`].
+        reservation_id: u64,
+        /// Bot / namespace ID bound to this reservation.
+        bot: u64,
+        /// Chat / entity ID bound to this reservation.
+        chat: i64,
+        /// Optional canonical sub-key bound to this reservation.
+        #[serde(default)]
+        scope: String,
     },
 }
 
@@ -83,6 +128,12 @@ pub enum RpcBody {
 pub struct WireChatView {
     /// Current owner `(node, boot, epoch)` if assigned.
     pub owner: Option<(u64, u64, u64)>,
+    /// True if a turn is currently in progress (`running.is_some()`).
+    #[serde(default)]
+    pub running: bool,
+    /// Pending handoff destination `(node, boot)`, if draining.
+    #[serde(default)]
+    pub draining_to: Option<(u64, u64)>,
     /// Last completed turn sequence.
     pub done: u64,
     /// Committed snapshot bytes.
@@ -102,6 +153,19 @@ pub enum RpcResult {
     Outcome(Vec<u8>),
     /// Quorum-confirmed chat state (`None` if chat has no state yet).
     Chat(Option<WireChatView>),
+    /// Candidate worker response to [`RpcBody::ReserveHandoff`], [`RpcBody::VerifyReservation`],
+    /// or [`RpcBody::ReleaseHandoff`].
+    Reservation {
+        /// True if capacity was reserved/verified/released for the incoming actor.
+        accepted: bool,
+        /// Non-zero reservation token when `accepted` is `true`.
+        reservation_id: u64,
+        /// Authoritative candidate `boot_id` on which this reservation lives.
+        #[serde(default)]
+        boot_id: u64,
+        /// Optional diagnostic refusal reason when `accepted` is `false`.
+        reason: Option<String>,
+    },
     /// Explicit error (for example `Unknown` on quorum loss or `NotVoter`).
     Error {
         /// Machine-readable error code (`"unknown"`, `"not_voter"`, `"bad_shard"`, `"bad_request"`).
@@ -126,7 +190,7 @@ pub enum WireFrame {
         listen_addr: SocketAddr,
         /// Protocol version (`WIRE_VERSION`).
         protocol_version: u16,
-        /// Partition configuration version.
+        /// Cluster handshake configuration version.
         config_version: u64,
         /// Voter vs non-voting worker role.
         role: NodeRole,
@@ -139,10 +203,15 @@ pub enum WireFrame {
     JoinAck {
         /// Logical cluster identifier.
         cluster_id: String,
-        /// Partition configuration version.
+        /// Live shard-0 configuration version (at least `NodeConfig.config_version`).
         config_version: u64,
-        /// Fixed voting triple.
-        voters: [NodeId; 3],
+        /// Authenticated remote peer's role (`Voter` vs `Worker`).
+        role: NodeRole,
+        /// Active partition voter list snapshot (shard 0).
+        voters: Vec<NodeId>,
+        /// Live per-shard `(config_version, voters)` directory.
+        #[serde(default)]
+        shard_voters: BTreeMap<usize, (u64, Vec<NodeId>)>,
         /// Current known peers for transitive discovery.
         peers: Vec<PeerRecord>,
     },
@@ -180,17 +249,20 @@ pub enum WireFrame {
     SwimGossip {
         /// Peer records to merge.
         peers: Vec<PeerRecord>,
+        /// Optional per-shard `(config_version, voters)` updates propagated from voters.
+        #[serde(default)]
+        shard_voters: BTreeMap<usize, (u64, Vec<NodeId>)>,
     },
     /// Authenticated Paxos / Probe packet routed to `Replica::step`.
     ReplicaPacket {
         /// Partition shard index.
         shard: usize,
-        /// Expected configuration version.
+        /// Cluster handshake configuration version.
         config_version: u64,
         /// Encoded `relega_cluster::Message` bytes.
         payload: Vec<u8>,
     },
-    /// Client/worker RPC request routed to a voter.
+    /// Client/worker RPC request routed to a peer.
     RpcRequest {
         /// Correlation ID scoped to this TCP connection.
         req_id: u64,
@@ -205,6 +277,22 @@ pub enum WireFrame {
         req_id: u64,
         /// Response payload.
         result: RpcResult,
+    },
+    /// One chunk of a large encoded [`relega_cluster::Message`] (for example a large
+    /// [`relega_cluster::Message::InstallSnapshot`]) split cleanly under `max_frame_bytes`.
+    ReplicaPacketChunk {
+        /// Sender-unique transfer identifier.
+        transfer_id: u64,
+        /// Partition shard index.
+        shard: usize,
+        /// Cluster handshake configuration version.
+        config_version: u64,
+        /// Zero-based chunk index.
+        chunk_index: u32,
+        /// Total number of chunks in this transfer.
+        total_chunks: u32,
+        /// Raw bytes of this chunk.
+        data: Vec<u8>,
     },
 }
 
@@ -221,6 +309,7 @@ impl WireFrame {
             Self::ReplicaPacket { .. } => 8,
             Self::RpcRequest { .. } => 9,
             Self::RpcResponse { .. } => 10,
+            Self::ReplicaPacketChunk { .. } => 11,
         }
     }
 }
@@ -284,7 +373,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         return Err(WireError::UnsupportedVersion(version));
     }
     let tag = header[6];
-    if !(1..=10).contains(&tag) {
+    if !(1..=11).contains(&tag) {
         return Err(WireError::UnknownKind(tag));
     }
     let declared = usize::try_from(u32::from_be_bytes([
@@ -372,6 +461,22 @@ mod tests {
         assert!(matches!(
             read_frame(&mut rx3, DEFAULT_MAX_FRAME_BYTES).await,
             Err(WireError::Truncated)
+        ));
+
+        // Wire version 1 header rejected cleanly by v2 peer.
+        assert_eq!(WIRE_VERSION, 2);
+        let (mut tx4, mut rx4) = duplex(64);
+        let mut v1_hdr = Vec::new();
+        v1_hdr.extend_from_slice(&FRAME_MAGIC);
+        v1_hdr.extend_from_slice(&1_u16.to_be_bytes());
+        v1_hdr.push(4);
+        v1_hdr.extend_from_slice(&2_u32.to_be_bytes());
+        v1_hdr.extend_from_slice(b"{}");
+        tx4.write_all(&v1_hdr).await.expect("write v1 hdr");
+        drop(tx4);
+        assert!(matches!(
+            read_frame(&mut rx4, DEFAULT_MAX_FRAME_BYTES).await,
+            Err(WireError::UnsupportedVersion(1))
         ));
     }
 }

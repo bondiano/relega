@@ -9,9 +9,11 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
+use std::future::Future;
 use std::hash::Hash;
 use std::hint::black_box;
 use std::mem;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -28,8 +30,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::select;
 use tokio::sync::oneshot;
-use tokio::task::spawn_blocking;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep, timeout};
 use tracing::warn;
 
 use crate::registry::IntakeCapacity;
@@ -37,6 +38,9 @@ use crate::{
     Actors, ConfigError, HealthStatus, IngressAdmission, Initialize, Registry, RejectReason,
     RuntimeEvent,
 };
+
+/// Object-safe boxed future returned by async ingress hooks ([`WebhookIngress`], [`crate::DurableIngress`]).
+pub type IngressFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Durable intake bridge dedicated to logged-mode Telegram webhooks (`AC-R4.2`, `AC-R4.5`, `AC-MSG2.5`).
 ///
@@ -47,11 +51,24 @@ use crate::{
 pub trait WebhookIngress: Send + Sync + 'static {
     /// Atomically persist a new `update` (only when `has_ram_capacity` is `true`) or
     /// confirm an existing receipt duplicate regardless of RAM queue pressure.
-    fn admit_webhook(
-        &self,
-        update: &Update,
+    ///
+    /// Implementations execute on the async HTTP runtime and MUST be non-blocking
+    /// (offload blocking storage or disk I/O to a dedicated thread pool or
+    /// `tokio::task::spawn_blocking`).
+    fn admit_webhook<'a>(
+        &'a self,
+        update: &'a Update,
         has_ram_capacity: bool,
-    ) -> Result<IngressAdmission, String>;
+    ) -> IngressFuture<'a, Result<IngressAdmission, String>>;
+
+    /// Probe whether the backing durable or cluster ingress is currently healthy.
+    ///
+    /// Invoked by [`WebhookHandle::health`] in [`AckBoundary::ClusterLogged`] mode
+    /// (bounded by [`WebhookConfig::health_probe_timeout`]) so halted or unreachable
+    /// cluster nodes report HTTP `503` (`unavailable`). Defaults to `true`.
+    fn is_healthy(&self) -> IngressFuture<'_, bool> {
+        Box::pin(async { true })
+    }
 }
 
 /// Durable outbound intent-log sink used in logged webhook mode (`AC-R4.5`).
@@ -160,8 +177,13 @@ pub enum AckBoundary {
         /// Whether one eligible JSON POST API call may be returned in the HTTP `200` body.
         allow_webhook_reply: bool,
     },
-    /// Logged durable ingress (`200` is impossible before durable commit; webhook reply is forbidden).
+    /// Logged durable ingress with local actor dispatch (`200` is impossible before durable
+    /// commit; webhook reply is forbidden).
     Logged(Arc<dyn WebhookIngress>),
+    /// Ingress-only cluster mode (`R4 + S6`): commits directly into the replicated cluster
+    /// log without dispatching into local in-memory actors (cluster workers own and execute
+    /// chats asynchronously). Webhook reply is forbidden.
+    ClusterLogged(Arc<dyn WebhookIngress>),
 }
 
 impl fmt::Debug for AckBoundary {
@@ -174,6 +196,7 @@ impl fmt::Debug for AckBoundary {
                 .field("allow_webhook_reply", allow_webhook_reply)
                 .finish(),
             Self::Logged(_) => f.write_str("AckBoundary::Logged(..)"),
+            Self::ClusterLogged(_) => f.write_str("AckBoundary::ClusterLogged(..)"),
         }
     }
 }
@@ -211,8 +234,13 @@ pub struct WebhookConfig {
     /// Optional pre-constructed [`WebhookReplyHub`] shared with handlers before `Registry::start()`.
     reply_hub: Option<WebhookReplyHub>,
     /// Tracks whether an explicit `allow_webhook_reply: true` boundary was ever requested so
-    /// combining it with [`Self::durable_ingress`] always fails with [`ConfigError::WebhookReplyRequiresInMemory`].
+    /// combining it with [`Self::durable_ingress`] or [`Self::cluster_ingress`] always fails
+    /// with [`ConfigError::WebhookReplyRequiresInMemory`] regardless of builder call order.
     webhook_reply_requested: bool,
+    /// Tracks whether any durable/logged ingress boundary was ever requested so calling
+    /// [`Self::ack_boundary`] with `allow_webhook_reply: true` afterwards cannot silently
+    /// bypass [`ConfigError::WebhookReplyRequiresInMemory`].
+    durable_ingress_requested: bool,
 }
 
 impl fmt::Debug for WebhookConfig {
@@ -233,6 +261,7 @@ impl fmt::Debug for WebhookConfig {
             .field("ack_boundary", &self.ack_boundary)
             .field("has_reply_hub", &self.reply_hub.is_some())
             .field("webhook_reply_requested", &self.webhook_reply_requested)
+            .field("durable_ingress_requested", &self.durable_ingress_requested)
             .finish_non_exhaustive()
     }
 }
@@ -259,6 +288,7 @@ impl WebhookConfig {
             ack_boundary: None,
             reply_hub: None,
             webhook_reply_requested: false,
+            durable_ingress_requested: false,
         }
     }
 
@@ -345,11 +375,18 @@ impl WebhookConfig {
     /// `AckBoundary::InMemory { allow_webhook_reply: true }`.
     #[must_use]
     pub fn ack_boundary(mut self, boundary: AckBoundary) -> Self {
-        if let AckBoundary::InMemory {
-            allow_webhook_reply: true,
-        } = boundary
-        {
-            self.webhook_reply_requested = true;
+        match boundary {
+            AckBoundary::InMemory {
+                allow_webhook_reply: true,
+            } => {
+                self.webhook_reply_requested = true;
+            }
+            AckBoundary::Logged(_) | AckBoundary::ClusterLogged(_) => {
+                self.durable_ingress_requested = true;
+            }
+            AckBoundary::InMemory {
+                allow_webhook_reply: false,
+            } => {}
         }
         self.ack_boundary = Some(boundary);
         self
@@ -358,7 +395,18 @@ impl WebhookConfig {
     /// Enable logged durable ingress (`200` only after commit; webhook reply forbidden).
     #[must_use]
     pub fn durable_ingress(mut self, ingress: impl WebhookIngress) -> Self {
+        self.durable_ingress_requested = true;
         self.ack_boundary = Some(AckBoundary::Logged(Arc::new(ingress)));
+        self
+    }
+
+    /// Enable ingress-only cluster durable ingress (`R4 + S6`): commits into the cluster log
+    /// without local actor dispatch (`200` only after quorum commit or confirmed duplicate;
+    /// webhook reply forbidden).
+    #[must_use]
+    pub fn cluster_ingress(mut self, ingress: impl WebhookIngress) -> Self {
+        self.durable_ingress_requested = true;
+        self.ack_boundary = Some(AckBoundary::ClusterLogged(Arc::new(ingress)));
         self
     }
 
@@ -384,7 +432,19 @@ impl WebhookConfig {
         let ack_boundary = self.ack_boundary.unwrap_or(AckBoundary::InMemory {
             allow_webhook_reply: false,
         });
-        if self.webhook_reply_requested && matches!(ack_boundary, AckBoundary::Logged(_)) {
+        let durable_requested = self.durable_ingress_requested
+            || matches!(
+                ack_boundary,
+                AckBoundary::Logged(_) | AckBoundary::ClusterLogged(_)
+            );
+        let webhook_reply_requested = self.webhook_reply_requested
+            || matches!(
+                ack_boundary,
+                AckBoundary::InMemory {
+                    allow_webhook_reply: true
+                }
+            );
+        if webhook_reply_requested && durable_requested {
             return Err(ConfigError::WebhookReplyRequiresInMemory);
         }
         let path = normalize_route_path(&self.path)?;
@@ -1090,11 +1150,27 @@ where
 
     /// Produce the `R3` health check HTTP status code and JSON body (`AC-R4.2`).
     pub async fn health(&self) -> WebhookResponse {
-        let report = self
+        let started = Instant::now();
+        let mut report = self
             .inner
             .actors
             .health(self.inner.health_probe_timeout)
             .await;
+        if let AckBoundary::ClusterLogged(ingress) = &self.inner.ack_boundary
+            && report.status.is_healthy()
+        {
+            let remaining = self
+                .inner
+                .health_probe_timeout
+                .saturating_sub(started.elapsed());
+            let ingress_healthy = !remaining.is_zero()
+                && timeout(remaining, ingress.is_healthy())
+                    .await
+                    .unwrap_or(false);
+            if !ingress_healthy {
+                report.status = HealthStatus::Unavailable;
+            }
+        }
         let status_label = match report.status {
             HealthStatus::Healthy => "healthy",
             HealthStatus::Draining => "draining",
@@ -1149,6 +1225,9 @@ where
 
         let (resp, duplicate) = match &self.inner.ack_boundary {
             AckBoundary::Logged(ingress) => self.handle_logged(Arc::clone(ingress), update).await,
+            AckBoundary::ClusterLogged(ingress) => {
+                Self::handle_cluster_logged(Arc::clone(ingress), update).await
+            }
             AckBoundary::InMemory {
                 allow_webhook_reply,
             } => (
@@ -1178,16 +1257,14 @@ where
             IntakeCapacity::Ready | IntakeCapacity::Full | IntakeCapacity::Quarantined => {}
         }
         let has_ram_capacity = matches!(cap, IntakeCapacity::Ready);
-        let update_for_log = update.clone();
-        let outcome =
-            spawn_blocking(move || ingress.admit_webhook(&update_for_log, has_ram_capacity)).await;
+        let outcome = ingress.admit_webhook(&update, has_ram_capacity).await;
 
         match outcome {
-            Ok(Ok(IngressAdmission::Duplicate | IngressAdmission::DuplicateSeq(_))) => {
+            Ok(IngressAdmission::Duplicate | IngressAdmission::DuplicateSeq(_)) => {
                 // Confirmed duplicate while queue may be full: return 200 without starting a new turn.
                 (WebhookResponse::empty(200), true)
             }
-            Ok(Ok(IngressAdmission::Accepted)) => {
+            Ok(IngressAdmission::Accepted) => {
                 // Durably committed: dispatch into actors (log a warning if RAM filled concurrently
                 // after disk commit so recovery/draining visibility is preserved).
                 if let Err(rejected) = self.inner.actors.try_dispatch(update) {
@@ -1198,7 +1275,38 @@ where
                 }
                 (WebhookResponse::empty(200), false)
             }
-            Ok(Ok(IngressAdmission::Full | IngressAdmission::Unknown) | Err(_)) | Err(_) => {
+            Ok(IngressAdmission::Full | IngressAdmission::Unknown) => {
+                (WebhookResponse::empty(503), false)
+            }
+            Err(err) => {
+                warn!(
+                    update_id = update.update_id,
+                    error = %err,
+                    "durable webhook ingress failed; returning HTTP 503"
+                );
+                (WebhookResponse::empty(503), false)
+            }
+        }
+    }
+
+    async fn handle_cluster_logged(
+        ingress: Arc<dyn WebhookIngress>,
+        update: Update,
+    ) -> (WebhookResponse, bool) {
+        match ingress.admit_webhook(&update, true).await {
+            Ok(IngressAdmission::Accepted) => (WebhookResponse::empty(200), false),
+            Ok(IngressAdmission::Duplicate | IngressAdmission::DuplicateSeq(_)) => {
+                (WebhookResponse::empty(200), true)
+            }
+            Ok(IngressAdmission::Full | IngressAdmission::Unknown) => {
+                (WebhookResponse::empty(503), false)
+            }
+            Err(err) => {
+                warn!(
+                    update_id = update.update_id,
+                    error = %err,
+                    "cluster webhook ingress failed; returning HTTP 503"
+                );
                 (WebhookResponse::empty(503), false)
             }
         }
@@ -1316,4 +1424,169 @@ fn join_public_url(base: &str, path: &str) -> Result<String, ConfigError> {
         ));
     }
     Ok(format!("{trimmed}{path}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use relega_core::bot::Bot;
+
+    use super::*;
+
+    struct ProbeIngress {
+        healthy: Arc<AtomicBool>,
+        hang: bool,
+    }
+
+    impl WebhookIngress for ProbeIngress {
+        fn admit_webhook<'a>(
+            &'a self,
+            _update: &'a Update,
+            _has_ram_capacity: bool,
+        ) -> IngressFuture<'a, Result<IngressAdmission, String>> {
+            Box::pin(async { Ok(IngressAdmission::Accepted) })
+        }
+
+        fn is_healthy(&self) -> IngressFuture<'_, bool> {
+            if self.hang {
+                Box::pin(async {
+                    pending::<()>().await;
+                    true
+                })
+            } else {
+                let ok = self.healthy.load(Ordering::SeqCst);
+                Box::pin(async move { ok })
+            }
+        }
+    }
+
+    fn dummy_ingress() -> ProbeIngress {
+        ProbeIngress {
+            healthy: Arc::new(AtomicBool::new(true)),
+            hang: false,
+        }
+    }
+
+    #[test]
+    fn webhook_reply_and_durable_ingress_rejected_in_every_builder_order() {
+        // Order 1: ack_boundary(InMemory { allow_webhook_reply: true }) then durable/cluster_ingress.
+        let cfg1 = WebhookConfig::new("https://bot.example.com", "/wh")
+            .ack_boundary(AckBoundary::InMemory {
+                allow_webhook_reply: true,
+            })
+            .durable_ingress(dummy_ingress());
+        assert!(matches!(
+            cfg1.validate_and_resolve(),
+            Err(ConfigError::WebhookReplyRequiresInMemory)
+        ));
+
+        let cfg2 = WebhookConfig::new("https://bot.example.com", "/wh")
+            .ack_boundary(AckBoundary::InMemory {
+                allow_webhook_reply: true,
+            })
+            .cluster_ingress(dummy_ingress());
+        assert!(matches!(
+            cfg2.validate_and_resolve(),
+            Err(ConfigError::WebhookReplyRequiresInMemory)
+        ));
+
+        // Order 2: durable/cluster_ingress then ack_boundary(InMemory { allow_webhook_reply: true }).
+        let cfg3 = WebhookConfig::new("https://bot.example.com", "/wh")
+            .durable_ingress(dummy_ingress())
+            .ack_boundary(AckBoundary::InMemory {
+                allow_webhook_reply: true,
+            });
+        assert!(matches!(
+            cfg3.validate_and_resolve(),
+            Err(ConfigError::WebhookReplyRequiresInMemory)
+        ));
+
+        let cfg4 = WebhookConfig::new("https://bot.example.com", "/wh")
+            .cluster_ingress(dummy_ingress())
+            .ack_boundary(AckBoundary::InMemory {
+                allow_webhook_reply: true,
+            });
+        assert!(matches!(
+            cfg4.validate_and_resolve(),
+            Err(ConfigError::WebhookReplyRequiresInMemory)
+        ));
+
+        // Order 3: ack_boundary(ClusterLogged) then ack_boundary(InMemory { true }) and vice versa.
+        let cfg5 = WebhookConfig::new("https://bot.example.com", "/wh")
+            .ack_boundary(AckBoundary::ClusterLogged(Arc::new(dummy_ingress())))
+            .ack_boundary(AckBoundary::InMemory {
+                allow_webhook_reply: true,
+            });
+        assert!(matches!(
+            cfg5.validate_and_resolve(),
+            Err(ConfigError::WebhookReplyRequiresInMemory)
+        ));
+
+        // Direct field mutation bypass after builder call is still caught.
+        let mut cfg6 =
+            WebhookConfig::new("https://bot.example.com", "/wh").cluster_ingress(dummy_ingress());
+        cfg6.ack_boundary = Some(AckBoundary::InMemory {
+            allow_webhook_reply: true,
+        });
+        assert!(matches!(
+            cfg6.validate_and_resolve(),
+            Err(ConfigError::WebhookReplyRequiresInMemory)
+        ));
+    }
+
+    #[tokio::test]
+    async fn cluster_logged_health_probes_backing_ingress_and_respects_timeout() {
+        let healthy = Arc::new(AtomicBool::new(true));
+        let actors = Registry::new(Bot::<(), (), _>::new(()), || ())
+            .start()
+            .expect("actors");
+        let handle = WebhookHandle::new(
+            actors.clone(),
+            WebhookConfig::new("https://bot.example.com", "/wh")
+                .health_probe_timeout(Duration::from_millis(50))
+                .cluster_ingress(ProbeIngress {
+                    healthy: Arc::clone(&healthy),
+                    hang: false,
+                }),
+        )
+        .expect("handle");
+
+        let ok = handle.health().await;
+        assert_eq!(ok.status, 200);
+        let ok_json: Value = serde_json::from_slice(&ok.body).expect("json");
+        assert_eq!(ok_json["status"], "healthy");
+
+        healthy.store(false, Ordering::SeqCst);
+        let unavail = handle.health().await;
+        assert_eq!(unavail.status, 503);
+        let unavail_json: Value = serde_json::from_slice(&unavail.body).expect("json");
+        assert_eq!(unavail_json["status"], "unavailable");
+        drop(handle);
+        let _ = actors.shutdown(Duration::from_secs(1)).await;
+
+        // Hung ingress probe must time out bounded by health_probe_timeout and return 503.
+        let actors_hang = Registry::new(Bot::<(), (), _>::new(()), || ())
+            .start()
+            .expect("actors");
+        let hang_handle = WebhookHandle::new(
+            actors_hang.clone(),
+            WebhookConfig::new("https://bot.example.com", "/wh")
+                .health_probe_timeout(Duration::from_millis(40))
+                .cluster_ingress(ProbeIngress {
+                    healthy: Arc::new(AtomicBool::new(true)),
+                    hang: true,
+                }),
+        )
+        .expect("hang handle");
+        let started = Instant::now();
+        let timed_out = hang_handle.health().await;
+        assert_eq!(timed_out.status, 503);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let body: Value = serde_json::from_slice(&timed_out.body).expect("json");
+        assert_eq!(body["status"], "unavailable");
+        drop(hang_handle);
+        let _ = actors_hang.shutdown(Duration::from_secs(1)).await;
+    }
 }

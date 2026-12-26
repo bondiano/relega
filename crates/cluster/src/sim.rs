@@ -41,46 +41,64 @@ pub struct Network {
     order: u64,
     queue: BTreeMap<Deadline, (ShardId, Job)>,
     observations: Vec<(ShardId, Worker, Action)>,
+    capacity: usize,
+    max_attempts: u32,
+    entity_scope: bool,
 }
 
 impl Network {
-    /// Start three connected voters on boot 1, each with a fresh disk.
-    pub fn new(voters: [NodeId; 3], capacity: usize, max_attempts: u32) -> Self {
-        Self::partitioned([voters], capacity, max_attempts)
+    /// Start a connected voting group on boot 1, each with a fresh disk.
+    pub fn new(voters: impl Into<Vec<NodeId>>, capacity: usize, max_attempts: u32) -> Self {
+        Self::partitioned([voters.into()], capacity, max_attempts)
     }
 
     /// Start a partition with command IDs scoped to individual entity addresses.
-    pub fn for_entities(voters: [NodeId; 3], capacity: usize, max_attempts: u32) -> Self {
-        Self::bootstrap([voters], |node, members| {
-            Durable::for_entities(node, members, capacity, max_attempts)
-        })
-    }
-
-    /// Create a network of fixed triples. All replicas on one host share
-    /// its boot ID and failure boundary, but each shard has a separate log.
-    pub fn partitioned(
-        groups: impl IntoIterator<Item = [NodeId; 3]>,
+    pub fn for_entities(
+        voters: impl Into<Vec<NodeId>>,
         capacity: usize,
         max_attempts: u32,
     ) -> Self {
-        Self::bootstrap(groups, |node, members| {
+        Self::bootstrap(
+            [voters.into()],
+            capacity,
+            max_attempts,
+            true,
+            |node, members| Durable::for_entities(node, members, capacity, max_attempts),
+        )
+    }
+
+    /// Create a network of voting groups. All replicas on one host share
+    /// its boot ID and failure boundary, but each shard has a separate log.
+    pub fn partitioned<G>(
+        groups: impl IntoIterator<Item = G>,
+        capacity: usize,
+        max_attempts: u32,
+    ) -> Self
+    where
+        G: Into<Vec<NodeId>>,
+    {
+        let groups: Vec<Vec<NodeId>> = groups.into_iter().map(Into::into).collect();
+        Self::bootstrap(groups, capacity, max_attempts, false, |node, members| {
             Durable::new(node, members, capacity, max_attempts)
         })
     }
 
     fn bootstrap(
-        groups: impl IntoIterator<Item = [NodeId; 3]>,
-        create_disk: impl Fn(NodeId, [NodeId; 3]) -> Durable,
+        groups: impl IntoIterator<Item = Vec<NodeId>>,
+        capacity: usize,
+        max_attempts: u32,
+        entity_scope: bool,
+        create_disk: impl Fn(NodeId, Vec<NodeId>) -> Durable,
     ) -> Self {
         let mut hosts = BTreeMap::new();
         for (shard, voters) in groups.into_iter().enumerate() {
-            for node in voters {
+            for &node in &voters {
                 let host = hosts.entry(node).or_insert_with(|| Host {
                     boot: 1,
                     disks: BTreeMap::new(),
                     replicas: BTreeMap::new(),
                 });
-                let disk = create_disk(node, voters);
+                let disk = create_disk(node, voters.clone());
                 let replica = Replica::open(
                     Worker {
                         node,
@@ -100,20 +118,62 @@ impl Network {
             order: 0,
             queue: BTreeMap::new(),
             observations: Vec::new(),
+            capacity,
+            max_attempts,
+            entity_scope,
         }
     }
 
+    /// Add a joining node to `shard` before proposing [`Command::ReconfigureJoint`].
+    ///
+    /// The joining node starts with an empty disk knowing `seed_voters` and catches up
+    /// via `Learn` / `InstallSnapshot` when [`Self::sync`] is triggered.
+    pub fn add_joining_node(
+        &mut self,
+        shard: ShardId,
+        node: NodeId,
+        seed_voters: impl Into<Vec<NodeId>>,
+    ) -> Worker {
+        let seed_voters = seed_voters.into();
+        let disk = if self.entity_scope {
+            Durable::joining_for_entities(node, seed_voters, self.capacity, self.max_attempts)
+        } else {
+            Durable::joining(node, seed_voters, self.capacity, self.max_attempts)
+        };
+        let host = self.hosts.entry(node).or_insert_with(|| Host {
+            boot: 1,
+            disks: BTreeMap::new(),
+            replicas: BTreeMap::new(),
+        });
+        let worker = Worker {
+            node,
+            boot: host.boot,
+        };
+        let replica = Replica::open(worker, disk.clone());
+        host.disks.insert(shard, disk);
+        host.replicas.insert(shard, replica);
+        worker
+    }
+
+    /// Trigger local consensus-log compaction on `(shard, node)` up to `up_to_slot` inclusive.
+    pub fn compact(&mut self, shard: ShardId, node: NodeId, up_to_slot: u64) {
+        self.dispatch(shard, node, Event::Compact(up_to_slot));
+    }
+
     /// Current virtual tick.
-    pub fn now(&self) -> u64 {
+    #[must_use]
+    pub const fn now(&self) -> u64 {
         self.now
     }
 
     /// Inspect the running process, if any.
+    #[must_use]
     pub fn replica(&self, shard: ShardId, node: NodeId) -> Option<&Replica> {
-        self.hosts[&node].replicas.get(&shard)
+        self.hosts.get(&node)?.replicas.get(&shard)
     }
 
     /// Inspect the last completed write even if the process has crashed.
+    #[must_use]
     pub fn disk(&self, shard: ShardId, node: NodeId) -> &Durable {
         &self.hosts[&node].disks[&shard]
     }

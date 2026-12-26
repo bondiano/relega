@@ -103,30 +103,125 @@ pub fn rank_candidates(
 }
 
 /// Thread-safe SWIM membership directory keeping live peer discovery strictly separate
-/// from the immutable voting trio (`AC-R5.1`, `AC-S6.4`).
+/// from each partition's consensus voting group (`AC-R5.1`, `AC-S6.4`).
+///
+/// Dynamic worker discovery never alters consensus voting groups; per-shard voters only
+/// advance when a committed Joint Consensus `Reconfigure`/`InstallSnapshot` updates a
+/// hosted shard or when a higher `config_version` arrives via voter gossip/`JoinAck`.
 #[derive(Debug)]
 pub struct Membership {
     self_node: NodeId,
-    voters: [NodeId; 3],
+    default_voters: Vec<NodeId>,
+    shard_voters: Mutex<BTreeMap<usize, (u64, Vec<NodeId>)>>,
     peers: Mutex<BTreeMap<NodeId, PeerRecord>>,
 }
 
 impl Membership {
-    /// Initialize membership containing `self_record` and the immutable `voters` triple.
-    pub fn new(self_record: PeerRecord, voters: [NodeId; 3]) -> Self {
+    /// Initialize membership containing `self_record` and the initial `voters` list for shard 0.
+    pub fn new(self_record: PeerRecord, voters: impl Into<Vec<NodeId>>) -> Self {
         let self_node = self_record.node_id;
+        let initial_voters = voters.into();
+        let mut shard_voters = BTreeMap::new();
+        if !initial_voters.is_empty() {
+            shard_voters.insert(0, (1, initial_voters.clone()));
+        }
         let mut map = BTreeMap::new();
         map.insert(self_node, self_record);
         Self {
             self_node,
-            voters,
+            default_voters: initial_voters,
+            shard_voters: Mutex::new(shard_voters),
             peers: Mutex::new(map),
         }
     }
 
-    /// Configured immutable voting triple (never altered by dynamic worker discovery).
-    pub const fn voters(&self) -> [NodeId; 3] {
-        self.voters
+    /// Active voting group for shard 0 (convenience accessor).
+    #[must_use]
+    pub fn voters(&self) -> Vec<NodeId> {
+        self.voters_for_shard(0)
+    }
+
+    /// Active voting group known for `shard`, falling back to the initial default voter list.
+    #[must_use]
+    pub fn voters_for_shard(&self, shard: usize) -> Vec<NodeId> {
+        self.shard_voters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&shard)
+            .map_or_else(|| self.default_voters.clone(), |(_, v)| v.clone())
+    }
+
+    /// Latest known monotonic `config_version` for `shard` (defaults to `1`).
+    #[must_use]
+    pub fn config_version_for_shard(&self, shard: usize) -> u64 {
+        self.shard_voters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&shard)
+            .map_or(1, |(ver, _)| *ver)
+    }
+
+    /// Snapshot of all tracked per-shard `(config_version, voters)` entries.
+    #[must_use]
+    pub fn shard_voters_snapshot(&self) -> BTreeMap<usize, (u64, Vec<NodeId>)> {
+        self.shard_voters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Authoritatively set `shard`'s `(config_version, voters)` from local `Replica` consensus state.
+    pub fn set_shard_voters(&self, shard: usize, config_version: u64, voters: Vec<NodeId>) {
+        if voters.is_empty() || config_version == 0 {
+            return;
+        }
+        let mut map = self
+            .shard_voters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match map.get(&shard) {
+            Some((existing_ver, _)) if *existing_ver > config_version => {}
+            _ => {
+                map.insert(shard, (config_version, voters));
+            }
+        }
+    }
+
+    /// Merge a gossip/`JoinAck` voter update for `shard`, accepting ONLY strictly higher
+    /// `config_version` values. Returns `true` if updated.
+    pub fn merge_shard_voters(
+        &self,
+        shard: usize,
+        config_version: u64,
+        voters: Vec<NodeId>,
+    ) -> bool {
+        if voters.is_empty() || config_version == 0 {
+            return false;
+        }
+        let mut map = self
+            .shard_voters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match map.get(&shard) {
+            Some((existing_ver, _)) if config_version <= *existing_ver => false,
+            _ => {
+                map.insert(shard, (config_version, voters));
+                true
+            }
+        }
+    }
+
+    /// Replace shard 0's active voting group (convenience wrapper).
+    pub fn update_voters(&self, voters: Vec<NodeId>) {
+        if voters.is_empty() {
+            return;
+        }
+        let mut map = self
+            .shard_voters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let next_ver = map.get(&0).map_or(1, |(v, _)| *v);
+        map.insert(0, (next_ver, voters));
     }
 
     /// Merge one peer announcement respecting `boot_id`, SWIM `incarnation`, and
@@ -170,7 +265,18 @@ impl Membership {
         }
     }
 
-    /// Mark `self` as `Draining` during graceful shutdown.
+    /// Update `self`'s advertised `free_capacity`, bumping `incarnation` so SWIM propagates it.
+    pub fn update_self_capacity(&self, free_capacity: u32) {
+        let mut map = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(me) = map.get_mut(&self.self_node)
+            && me.free_capacity != free_capacity
+        {
+            me.free_capacity = free_capacity;
+            me.incarnation = me.incarnation.saturating_add(1);
+        }
+    }
+
+    /// Mark `self` as `Draining` during graceful shutdown or load drain.
     pub fn mark_self_draining(&self) {
         let mut map = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(me) = map.get_mut(&self.self_node) {
@@ -195,6 +301,7 @@ impl Membership {
     }
 
     /// Snapshot of all known peers.
+    #[must_use]
     pub fn snapshot(&self) -> Vec<PeerRecord> {
         self.peers
             .lock()
@@ -205,6 +312,7 @@ impl Membership {
     }
 
     /// Snapshot of our own [`PeerRecord`].
+    #[must_use]
     pub fn self_record(&self) -> PeerRecord {
         self.peers
             .lock()
@@ -215,6 +323,7 @@ impl Membership {
     }
 
     /// Look up one peer's address.
+    #[must_use]
     pub fn addr_of(&self, node_id: NodeId) -> Option<SocketAddr> {
         self.peers
             .lock()
@@ -223,7 +332,18 @@ impl Membership {
             .map(|p| p.addr)
     }
 
+    /// Look up one peer's advertised cluster role (`Voter` vs `Worker`).
+    #[must_use]
+    pub fn role_of(&self, node_id: NodeId) -> Option<NodeRole> {
+        self.peers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&node_id)
+            .map(|p| p.role)
+    }
+
     /// Set of known remote peer IDs.
+    #[must_use]
     pub fn known_ids(&self) -> BTreeSet<NodeId> {
         self.peers
             .lock()
@@ -283,5 +403,37 @@ mod tests {
         let refuted = membership.self_record();
         assert_eq!(refuted.state, PeerState::Alive);
         assert_eq!(refuted.incarnation, 2);
+    }
+
+    #[test]
+    fn per_shard_voters_require_strictly_higher_config_version_for_gossip_merges() {
+        let self_rec = PeerRecord {
+            node_id: 4,
+            boot_id: 1,
+            addr: "127.0.0.1:7004".parse().expect("addr"),
+            role: NodeRole::Worker,
+            state: PeerState::Alive,
+            incarnation: 1,
+            free_capacity: 10,
+            capabilities: Vec::new(),
+        };
+        let membership = Membership::new(self_rec, [1, 2, 3]);
+        assert_eq!(membership.voters_for_shard(0), vec![1, 2, 3]);
+        assert_eq!(membership.config_version_for_shard(0), 1);
+
+        // Equal or lower config_version ignored by gossip merge.
+        assert!(!membership.merge_shard_voters(0, 1, vec![2, 3, 4]));
+        assert_eq!(membership.voters_for_shard(0), vec![1, 2, 3]);
+
+        // Strictly higher config_version accepted independently per shard.
+        assert!(membership.merge_shard_voters(0, 3, vec![2, 3, 4]));
+        assert!(membership.merge_shard_voters(1, 2, vec![5, 6, 7]));
+        assert_eq!(membership.voters_for_shard(0), vec![2, 3, 4]);
+        assert_eq!(membership.config_version_for_shard(0), 3);
+        assert_eq!(membership.voters_for_shard(1), vec![5, 6, 7]);
+        assert_eq!(membership.config_version_for_shard(1), 2);
+        // Stale update for shard 0 ignored.
+        assert!(!membership.merge_shard_voters(0, 2, vec![9, 10, 11]));
+        assert_eq!(membership.voters_for_shard(0), vec![2, 3, 4]);
     }
 }

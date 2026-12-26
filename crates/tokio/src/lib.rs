@@ -41,9 +41,9 @@ pub use polling::{
 #[cfg(feature = "telegram")]
 pub use webhook::{
     AckBoundary, DEFAULT_HEALTH_PROBE_TIMEOUT, DEFAULT_MAX_BODY_BYTES, DEFAULT_REPLY_TIMEOUT,
-    LoggedWebhookResponder, OutboundIntentSink, SecretToken, WEBHOOK_SECRET_HEADER, WebhookConfig,
-    WebhookHandle, WebhookIngress, WebhookReplyHub, WebhookResponder, WebhookResponse,
-    WebhookSendOutcome, WebhookSetupError,
+    IngressFuture, LoggedWebhookResponder, OutboundIntentSink, SecretToken, WEBHOOK_SECRET_HEADER,
+    WebhookConfig, WebhookHandle, WebhookIngress, WebhookReplyHub, WebhookResponder,
+    WebhookResponse, WebhookSendOutcome, WebhookSetupError,
 };
 
 pub use jobs::{

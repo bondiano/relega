@@ -25,12 +25,12 @@ use relega_storage::{
     ReconcileAction, TurnCommit, TurnCommitKind,
 };
 use relega_tokio::{
-    AckBoundary, ConfigError, IngressAdmission, LoggedWebhookResponder, OutboundIntentSink,
-    Registry, SecretToken, WebhookConfig, WebhookHandle, WebhookIngress, by_chat_and_sender,
+    AckBoundary, ConfigError, IngressAdmission, IngressFuture, LoggedWebhookResponder,
+    OutboundIntentSink, Registry, SecretToken, WebhookConfig, WebhookHandle, WebhookIngress,
+    by_chat_and_sender,
 };
 use serde_json::json;
 use tempfile::tempdir;
-use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::time::sleep;
 
@@ -164,64 +164,68 @@ struct SqliteWebhookIngress {
 }
 
 impl WebhookIngress for SqliteWebhookIngress {
-    fn admit_webhook(
-        &self,
-        update: &Update,
+    fn admit_webhook<'a>(
+        &'a self,
+        update: &'a Update,
         has_ram_capacity: bool,
-    ) -> Result<IngressAdmission, String> {
-        if let Some((entered, release)) = &self.stalled {
-            entered.notify_one();
-            Handle::current().block_on(release.notified());
-        }
-        if self.fail_storage.load(Ordering::SeqCst) {
-            return Err(String::from("sqlite journal unavailable"));
-        }
-        if self.force_unknown.load(Ordering::SeqCst) {
-            return Ok(IngressAdmission::Unknown);
-        }
-
-        let receipt_key = format!("tg:{}:{}", self.bot_id, update.update_id);
-        let address = format!("chat:{}", update.update_id % 1000);
-        let payload = serde_json::to_vec(update).map_err(|e| e.to_string())?;
-
-        // Duplicate-first check with payload/address conflict validation via `SqliteDurableHost::admit`!
-        let already_exists = self
-            .host
-            .receipt(&receipt_key)
-            .map_err(|e| e.to_string())?
-            .is_some();
-        if !already_exists && !has_ram_capacity {
-            return Ok(IngressAdmission::Full);
-        }
-
-        match self.host.admit(&AdmitRequest {
-            address,
-            receipt_key,
-            codec: String::from("telegram-json"),
-            payload,
-            policy: DeliveryPolicy::EffectivelyOnce,
-            source_id: Some(update.update_id),
-            source_stream: Some(String::from("tg:webhook")),
-            inbox_capacity: self.inbox_cap,
-        }) {
-            Ok(AdmitOutcome::Accepted { seq, .. }) => {
-                self.seen_seqs
-                    .lock()
-                    .expect("seqs")
-                    .insert(update.update_id, seq);
-                Ok(IngressAdmission::Accepted)
+    ) -> IngressFuture<'a, Result<IngressAdmission, String>> {
+        Box::pin(async move {
+            if let Some((entered, release)) = &self.stalled {
+                entered.notify_one();
+                release.notified().await;
             }
-            Ok(AdmitOutcome::Duplicate { seq, .. }) => {
-                self.seen_seqs
-                    .lock()
-                    .expect("seqs")
-                    .insert(update.update_id, seq);
-                Ok(IngressAdmission::DuplicateSeq(seq))
+            if self.fail_storage.load(Ordering::SeqCst) {
+                return Err(String::from("sqlite journal unavailable"));
             }
-            Err(DurableError::InboxFull) => Ok(IngressAdmission::Full),
-            Err(DurableError::Conflict) => Err(String::from("conflict: mutated webhook payload")),
-            Err(err) => Err(err.to_string()),
-        }
+            if self.force_unknown.load(Ordering::SeqCst) {
+                return Ok(IngressAdmission::Unknown);
+            }
+
+            let receipt_key = format!("tg:{}:{}", self.bot_id, update.update_id);
+            let address = format!("chat:{}", update.update_id % 1000);
+            let payload = serde_json::to_vec(update).map_err(|e| e.to_string())?;
+
+            // Duplicate-first check with payload/address conflict validation via `SqliteDurableHost::admit`!
+            let already_exists = self
+                .host
+                .receipt(&receipt_key)
+                .map_err(|e| e.to_string())?
+                .is_some();
+            if !already_exists && !has_ram_capacity {
+                return Ok(IngressAdmission::Full);
+            }
+
+            match self.host.admit(&AdmitRequest {
+                address,
+                receipt_key,
+                codec: String::from("telegram-json"),
+                payload,
+                policy: DeliveryPolicy::EffectivelyOnce,
+                source_id: Some(update.update_id),
+                source_stream: Some(String::from("tg:webhook")),
+                inbox_capacity: self.inbox_cap,
+            }) {
+                Ok(AdmitOutcome::Accepted { seq, .. }) => {
+                    self.seen_seqs
+                        .lock()
+                        .expect("seqs")
+                        .insert(update.update_id, seq);
+                    Ok(IngressAdmission::Accepted)
+                }
+                Ok(AdmitOutcome::Duplicate { seq, .. }) => {
+                    self.seen_seqs
+                        .lock()
+                        .expect("seqs")
+                        .insert(update.update_id, seq);
+                    Ok(IngressAdmission::DuplicateSeq(seq))
+                }
+                Err(DurableError::InboxFull) => Ok(IngressAdmission::Full),
+                Err(DurableError::Conflict) => {
+                    Err(String::from("conflict: mutated webhook payload"))
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        })
     }
 }
 

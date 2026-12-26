@@ -148,16 +148,20 @@ async fn ac_dm4_1_and_dm4_2_presend_claim_handoff_dedup_and_unknown_reconciliati
 
     let key = ChatKey::entity(50, 1);
     assert_eq!(
-        n1.propose(0, Command::enqueue(key, 1, b"visit".to_vec()), DEADLINE)
-            .await
-            .expect("admit"),
+        n1.propose(
+            0,
+            Command::enqueue(key.clone(), 1, b"visit".to_vec()),
+            DEADLINE
+        )
+        .await
+        .expect("admit"),
         Outcome::Admitted(1)
     );
     let Outcome::Owned(owner1) = n1
         .propose(
             0,
             Command::Claim {
-                key,
+                key: key.clone(),
                 worker: n1.worker(),
             },
             DEADLINE,
@@ -171,7 +175,7 @@ async fn ac_dm4_1_and_dm4_2_presend_claim_handoff_dedup_and_unknown_reconciliati
         .propose(
             0,
             Command::Begin {
-                key,
+                key: key.clone(),
                 owner: owner1,
                 seq: 1,
             },
@@ -204,7 +208,7 @@ async fn ac_dm4_1_and_dm4_2_presend_claim_handoff_dedup_and_unknown_reconciliati
     let worker1 = ExternalDeliveryWorker::new(DiskClaimLog::open(&claim_dir).expect("claim log"));
     let dedup = DedupReceiver::new(true);
     let first = worker1
-        .dispatch_head(&n1, 0, key, owner1, &dedup, DEADLINE)
+        .dispatch_head(&n1, 0, key.clone(), owner1, &dedup, DEADLINE)
         .await
         .expect("dedup response loss returns Ok(None)");
     assert_eq!(first, None);
@@ -212,19 +216,19 @@ async fn ac_dm4_1_and_dm4_2_presend_claim_handoff_dedup_and_unknown_reconciliati
 
     // Handoff 1 -> 2 before Ack: new owner 2 retries with the EXACT permanent DeliveryId(key, 1, 0).
     let owner2 = n1
-        .handoff(0, key, owner1, n2.worker(), |_| true, DEADLINE)
+        .handoff(0, key.clone(), owner1, n2.worker(), |_| true, DEADLINE)
         .await
         .expect("handoff 1 -> 2");
     let worker2 = ExternalDeliveryWorker::new(DiskClaimLog::open(&claim_dir).expect("reopen log"));
     let delivered_id = worker2
-        .dispatch_head(&n2, 0, key, owner2, &dedup, DEADLINE)
+        .dispatch_head(&n2, 0, key.clone(), owner2, &dedup, DEADLINE)
         .await
         .expect("retry on new owner")
         .expect("acked");
     assert_eq!(
         delivered_id,
         DeliveryId {
-            key,
+            key: key.clone(),
             seq: 1,
             index: 0,
         }
@@ -240,18 +244,18 @@ async fn ac_dm4_1_and_dm4_2_presend_claim_handoff_dedup_and_unknown_reconciliati
     // automatic resend, rejects unauthorized reconciliation, unblocks only after authorized reconcile!
     let non_idem = NonIdempotentReceiver::new(true);
     let id1 = DeliveryId {
-        key,
+        key: key.clone(),
         seq: 1,
         index: 1,
     };
     let err = worker2
-        .dispatch_head(&n2, 0, key, owner2, &non_idem, DEADLINE)
+        .dispatch_head(&n2, 0, key.clone(), owner2, &non_idem, DEADLINE)
         .await
         .expect_err("non-idempotent response loss must block as Unknown");
     assert!(matches!(err, DeliveryError::BlockedByUnknown(got) if got == id1));
     assert_eq!(non_idem.count(), 1);
     assert!(matches!(
-        worker2.claim_state(id1).expect("read claim"),
+        worker2.claim_state(&id1).expect("read claim"),
         Some(ClaimState::Unknown { .. })
     ));
 
@@ -259,7 +263,7 @@ async fn ac_dm4_1_and_dm4_2_presend_claim_handoff_dedup_and_unknown_reconciliati
     let reopened_worker =
         ExternalDeliveryWorker::new(DiskClaimLog::open(&claim_dir).expect("reopen after crash"));
     let still_blocked = reopened_worker
-        .dispatch_head(&n2, 0, key, owner2, &non_idem, DEADLINE)
+        .dispatch_head(&n2, 0, key.clone(), owner2, &non_idem, DEADLINE)
         .await
         .expect_err("must remain blocked after restart");
     assert!(matches!(still_blocked, DeliveryError::BlockedByUnknown(got) if got == id1));
@@ -271,7 +275,7 @@ async fn ac_dm4_1_and_dm4_2_presend_claim_handoff_dedup_and_unknown_reconciliati
             &n2,
             ReconcileRequest {
                 shard: 0,
-                id: id1,
+                id: id1.clone(),
                 owner: owner2,
                 decision: Reconciliation::ConfirmedDelivered,
                 auth: ReconciliationAuth::Denied,
@@ -346,7 +350,7 @@ async fn ac_dm4_3_two_gateways_routing_to_three_voters_deduplicate_retry_across_
     let gw2 = ClusterNode::start(gw2_cfg).await.expect("gw2");
 
     let room = ChatKey::entity(77, 1);
-    let visit_cmd = Command::enqueue(room, 501, b"/visit".to_vec());
+    let visit_cmd = Command::enqueue(room.clone(), 501, b"/visit".to_vec());
 
     // Client sends /visit via gateway 1; gateway 1 commits admission, then disconnects before client sees reply.
     assert_eq!(
@@ -362,7 +366,7 @@ async fn ac_dm4_3_two_gateways_routing_to_three_voters_deduplicate_retry_across_
         gw2.propose(0, visit_cmd, DEADLINE)
             .await
             .expect("gw2 retry"),
-        Outcome::Admitted(1)
+        Outcome::Duplicate(1)
     );
 
     // Owner on voter 1 executes the single admitted visit -> Room visits: 1.
@@ -370,7 +374,7 @@ async fn ac_dm4_3_two_gateways_routing_to_three_voters_deduplicate_retry_across_
         .propose(
             0,
             Command::Claim {
-                key: room,
+                key: room.clone(),
                 worker: n1.worker(),
             },
             DEADLINE,
@@ -384,7 +388,7 @@ async fn ac_dm4_3_two_gateways_routing_to_three_voters_deduplicate_retry_across_
         .propose(
             0,
             Command::Begin {
-                key: room,
+                key: room.clone(),
                 owner,
                 seq: 1,
             },

@@ -16,7 +16,7 @@ use crate::disk::{ClaimState, DiskClaimLog, DiskError};
 use crate::node::{ClusterError, ClusterNode};
 
 /// Permanent delivery identifier preserved across retries and owner changes (`AC-DM4.2`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DeliveryId {
     /// Target chat / entity key.
     pub key: ChatKey,
@@ -90,7 +90,7 @@ pub enum ReconciliationAuth {
 }
 
 /// Operator reconciliation request for an ambiguous (`Unknown`) delivery (`AC-DM4.2`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReconcileRequest {
     /// Partition shard index hosting the entity.
     pub shard: usize,
@@ -112,6 +112,7 @@ pub struct ExternalDeliveryWorker {
 
 impl ExternalDeliveryWorker {
     /// Open a delivery worker backed by real-disk `claims`.
+    #[must_use]
     pub fn new(claims: DiskClaimLog) -> Self {
         Self {
             claims: Arc::new(claims),
@@ -133,18 +134,18 @@ impl ExternalDeliveryWorker {
         receiver: &R,
         deadline: Duration,
     ) -> Result<Option<DeliveryId>, DeliveryError> {
-        let Some(view) = node.read_chat_quorum(shard, key, deadline).await? else {
+        let Some(view) = node.read_chat_quorum(shard, key.clone(), deadline).await? else {
             return Ok(None);
         };
         let Some((seq, index, payload)) = view.outbox.first() else {
             return Ok(None);
         };
         let id = DeliveryId {
-            key,
+            key: key.clone(),
             seq: *seq,
             index: *index,
         };
-        let claim_key = DiskClaimLog::claim_key(key, *seq, *index);
+        let claim_key = DiskClaimLog::claim_key(&key, *seq, *index);
 
         // Step 1: Check existing durable claim and persist new claim BEFORE network send.
         {
@@ -202,7 +203,7 @@ impl ExternalDeliveryWorker {
         }
 
         // Step 2: Execute external delivery outside disk lock.
-        match receiver.deliver(id, payload).await {
+        match receiver.deliver(id.clone(), payload).await {
             DeliveryOutcome::Confirmed => {
                 {
                     let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -231,11 +232,11 @@ impl ExternalDeliveryWorker {
     }
 
     /// Inspect persisted claim state for `id`.
-    pub fn claim_state(&self, id: DeliveryId) -> Result<Option<ClaimState>, DeliveryError> {
+    pub fn claim_state(&self, id: &DeliveryId) -> Result<Option<ClaimState>, DeliveryError> {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         let map = self.claims.load()?;
         Ok(map
-            .get(&DiskClaimLog::claim_key(id.key, id.seq, id.index))
+            .get(&DiskClaimLog::claim_key(&id.key, id.seq, id.index))
             .cloned())
     }
 
@@ -249,7 +250,7 @@ impl ExternalDeliveryWorker {
         if req.auth != ReconciliationAuth::Authorized {
             return Err(DeliveryError::Unauthorized);
         }
-        let claim_key = DiskClaimLog::claim_key(req.id.key, req.id.seq, req.id.index);
+        let claim_key = DiskClaimLog::claim_key(&req.id.key, req.id.seq, req.id.index);
         {
             let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
             let mut map = self.claims.load()?;
@@ -283,7 +284,7 @@ impl ExternalDeliveryWorker {
             .propose(
                 shard,
                 Command::Ack {
-                    key: id.key,
+                    key: id.key.clone(),
                     owner,
                     seq: id.seq,
                     index: id.index,

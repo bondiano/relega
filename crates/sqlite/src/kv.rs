@@ -430,16 +430,23 @@ fn validate_key(key: &str) -> Result<(), StorageError> {
     reason = "used directly as a callback in Result::map_err"
 )]
 pub(crate) fn map_sqlite_err(err: SqliteError) -> StorageError {
-    let kind = match err.sqlite_error_code() {
-        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => BackendErrorKind::Busy,
-        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => BackendErrorKind::Corruption,
-        Some(
-            ErrorCode::DiskFull
-            | ErrorCode::SystemIoFailure
-            | ErrorCode::ReadOnly
-            | ErrorCode::CannotOpen,
-        ) => BackendErrorKind::Io,
-        _ => BackendErrorKind::Other,
+    let kind = match &err {
+        SqliteError::FromSqlConversionFailure(..)
+        | SqliteError::IntegralValueOutOfRange(..)
+        | SqliteError::InvalidColumnType(..) => BackendErrorKind::Corruption,
+        _ => match err.sqlite_error_code() {
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => BackendErrorKind::Busy,
+            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
+                BackendErrorKind::Corruption
+            }
+            Some(
+                ErrorCode::DiskFull
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::ReadOnly
+                | ErrorCode::CannotOpen,
+            ) => BackendErrorKind::Io,
+            _ => BackendErrorKind::Other,
+        },
     };
     StorageError::backend(kind, err.to_string())
 }

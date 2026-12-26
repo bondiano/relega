@@ -3,7 +3,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use super::{QUORUM, Replica};
+use super::Replica;
 use crate::{Action, Command, Message, NodeId, Probe, TimerId, Worker};
 
 struct Attempt {
@@ -27,7 +27,7 @@ fn send(to: NodeId, probe: Probe) -> Action {
 }
 
 impl Replica {
-    pub(super) fn busy(&self) -> bool {
+    pub(super) const fn busy(&self) -> bool {
         self.round.is_some() || self.probes.candidate.is_some()
     }
 
@@ -71,11 +71,15 @@ impl Replica {
             Probe::Miss(id) => {
                 if let Some(attempt) = &mut self.probes.candidate
                     && attempt.id == id
-                    && attempt.misses.insert(from)
-                    && attempt.misses.len() == QUORUM
                 {
-                    let attempt = self.probes.candidate.take().expect("active recovery");
-                    self.start(attempt.command, 0, out);
+                    let was_quorum = self.machine.config().is_quorum(&attempt.misses);
+                    if attempt.misses.insert(from)
+                        && !was_quorum
+                        && self.machine.config().is_quorum(&attempt.misses)
+                    {
+                        let attempt = self.probes.candidate.take().expect("active recovery");
+                        self.start(attempt.command, 0, out);
+                    }
                 }
             }
             Probe::Check(..) | Probe::Ping(..) => {}

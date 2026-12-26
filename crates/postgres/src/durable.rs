@@ -1,0 +1,3021 @@
+//! PostgreSQL implementation of [`relega_storage::DurableHost`] (`S5`, `S7`, `MSG2`,
+//! `MSG3`, `MSG5`, `S8`).
+//!
+//! Uses transaction-scoped `pg_advisory_xact_lock` locks acquired in a single global
+//! canonical order (`addr -> rcpt -> sorted stream -> sorted sched`) inside
+//! `BEGIN ... COMMIT` transactions so concurrent connections and independent workers
+//! observe strict linearizability with zero lock-order deadlocks.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Write as _};
+use std::future::Future;
+use std::process::abort;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use relega_core::messaging::{AckStatus, AdmissionLevel, DeliveryPolicy, GapReport};
+use relega_storage::{
+    AdmitDueReport, AdmitOutcome, AdmitRequest, BackendErrorKind, CheckpointState, Clock,
+    CompactionReport, DueOccurrence, DurableActor, DurableEffectId, DurableError, DurableHost,
+    DurableReceipt, EffectStatus, InboxEntry, LatePolicy, OutboxRecord, PruneBoundaryPlan,
+    ReconcileAction, Recurrence, ReplaySnapshot, RetentionPolicy, SCHEDULE_INBOX_CODEC, ScheduleOp,
+    ScheduleRecord, ScheduleSpec, ScheduledCommandEnvelope, StorageError, StreamCheckpoint,
+    StreamEvent, StreamRevisionGuard, SubInFlightTracker, SubscriberRetentionMode,
+    SubscriptionPoll, SystemClock, TurnCommit, TurnCommitKind, TurnFailure, VerifiedCheckpoint,
+    compute_advance_plan, compute_prune_boundary, decode_missed_policy, encode_missed_policy,
+    validate_checkpoint_promotion, validate_stream_guard_facts,
+};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio_postgres::{IsolationLevel, Row, Transaction};
+
+use crate::kv::{PG_MAX_IDENT_LEN, validate_pg_ident};
+use crate::pool::{PgPool, map_pg_err};
+
+/// Default table name prefix for [`PostgresDurableHost`] tables (`durable_*`).
+pub const DEFAULT_DURABLE_PREFIX: &str = "durable";
+
+/// Longest suffix appended to `prefix` in [`build_durable_ddl`] (`_stream_checkpoints` = 19 bytes),
+/// leaving at most 44 bytes for `prefix` under PostgreSQL's 63-byte `NAMEDATALEN` limit.
+const MAX_DURABLE_PREFIX_LEN: usize = PG_MAX_IDENT_LEN - "_stream_checkpoints".len();
+
+/// Deterministic crash-injection points for OS child-process crash-matrix tests (`S7`, `MSG2`, `S8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PgCrashPoint {
+    /// Hard-abort process inside Transaction 1 immediately before `COMMIT`.
+    BeforeAdmitCommit,
+    /// Hard-abort process immediately after Transaction 1 commits, before returning `Accepted`.
+    AfterAdmitCommit,
+    /// Hard-abort process inside Transaction 2 immediately before `COMMIT`.
+    BeforeCompletionCommit,
+    /// Hard-abort process immediately after Transaction 2 commits, before returning `Committed`.
+    AfterCompletionCommit,
+    /// Hard-abort process immediately after persisting an outbox `Effect claim`, before sending.
+    AfterEffectClaim,
+    /// Hard-abort process inside `S8` checkpoint staging immediately before `COMMIT` (`AC-S8.3`).
+    BeforeCheckpointInstall,
+    /// Hard-abort process immediately after `S8` staging checkpoint commits, before promotion (`AC-S8.3`).
+    AfterCheckpointInstallBeforePromote,
+    /// Hard-abort process immediately after `S8` checkpoint promotion commits, before pruning (`AC-S8.3`).
+    AfterCheckpointPromoteBeforePrune,
+    /// Hard-abort process during `S8` batched pruning after the first batch commits (`AC-S8.3`).
+    DuringPrune,
+}
+
+type SubKey = (String, String);
+type SubTrackerMap = BTreeMap<SubKey, Arc<AsyncMutex<SubInFlightTracker>>>;
+
+/// Multi-connection PostgreSQL host implementing `S7`, `MSG2`, `MSG3`, `MSG5`, and `S8`.
+#[derive(Clone)]
+pub struct PostgresDurableHost<C = SystemClock> {
+    pool: PgPool,
+    prefix: Arc<str>,
+    clock: C,
+    crash_point: Arc<Mutex<Option<PgCrashPoint>>>,
+    in_flight_subs: Arc<Mutex<SubTrackerMap>>,
+}
+
+impl<C> fmt::Debug for PostgresDurableHost<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PostgresDurableHost")
+            .field("prefix", &self.prefix)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PostgresDurableHost<SystemClock> {
+    /// Connect to PostgreSQL at `url` using [`DEFAULT_DURABLE_PREFIX`] and run idempotent migration.
+    pub async fn connect(url: impl Into<String>) -> Result<Self, StorageError> {
+        Self::connect_with_prefix_and_clock(url, DEFAULT_DURABLE_PREFIX, SystemClock).await
+    }
+}
+
+impl<C: Clock> PostgresDurableHost<C> {
+    /// Connect to PostgreSQL at `url` with a validated custom table prefix (`<= 44` bytes)
+    /// and clock, running idempotent schema migration.
+    pub async fn connect_with_prefix_and_clock(
+        url: impl Into<String>,
+        prefix: &str,
+        clock: C,
+    ) -> Result<Self, StorageError> {
+        validate_pg_ident(prefix, MAX_DURABLE_PREFIX_LEN)?;
+        let pool = PgPool::connect(url, 12).await?;
+        let host = Self {
+            pool,
+            prefix: Arc::from(prefix),
+            clock,
+            crash_point: Arc::new(Mutex::new(None)),
+            in_flight_subs: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        host.migrate().await?;
+        Ok(host)
+    }
+
+    /// Wrap an existing [`PgPool`] with a validated custom table prefix (`<= 44` bytes)
+    /// and clock, running idempotent schema migration.
+    pub async fn from_pool(pool: PgPool, prefix: &str, clock: C) -> Result<Self, StorageError> {
+        validate_pg_ident(prefix, MAX_DURABLE_PREFIX_LEN)?;
+        let host = Self {
+            pool,
+            prefix: Arc::from(prefix),
+            clock,
+            crash_point: Arc::new(Mutex::new(None)),
+            in_flight_subs: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        host.migrate().await?;
+        Ok(host)
+    }
+
+    /// Borrow the underlying [`PgPool`].
+    pub const fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// Configured table prefix.
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// Arm a deterministic process-abort point for child-process crash-matrix testing.
+    pub fn arm_crash_point(&self, point: Option<PgCrashPoint>) {
+        *self
+            .crash_point
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = point;
+    }
+
+    fn maybe_crash(&self, point: PgCrashPoint) {
+        let armed = *self
+            .crash_point
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if armed == Some(point) {
+            abort();
+        }
+    }
+
+    /// Idempotently create all durable host tables and constraints under `self.prefix`.
+    pub async fn migrate(&self) -> Result<(), StorageError> {
+        let ddl = build_durable_ddl(&self.prefix);
+        let client = self.pool.checkout().await?;
+        client.batch_execute(&ddl).await.map_err(map_pg_err)?;
+        Ok(())
+    }
+
+    /// Read durable confirmed cursor for `(sub_id, stream_id)`.
+    pub async fn subscription_cursor(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+    ) -> Result<u64, DurableError> {
+        let client = self.pool.checkout().await?;
+        let sel = format!(
+            "SELECT acked_pos FROM \"{}_subscriptions\"
+             WHERE subscription_id = $1 AND stream_id = $2",
+            self.prefix
+        );
+        let acked: i64 = client
+            .query_opt(&sel, &[&sub_id, &stream_id])
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DurableError::NotFound)?
+            .get(0);
+        Ok(i64_to_u64(acked))
+    }
+
+    /// Clear transient in-flight subscription state on subscriber reconnect.
+    pub fn reset_subscription_in_flight(&self, sub_id: &str, stream_id: &str) {
+        let mut map = self
+            .in_flight_subs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        map.remove(&(sub_id.to_owned(), stream_id.to_owned()));
+    }
+
+    fn sub_tracker(&self, sub_id: &str, stream_id: &str) -> Arc<AsyncMutex<SubInFlightTracker>> {
+        let mut map = self
+            .in_flight_subs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            map.entry((sub_id.to_owned(), stream_id.to_owned()))
+                .or_insert_with(|| Arc::new(AsyncMutex::new(SubInFlightTracker::new()))),
+        )
+    }
+
+    fn now_i64(&self) -> i64 {
+        u64_to_i64(self.clock.now_ms())
+    }
+
+    fn lock_key(&self, kind: &str, id: &str) -> String {
+        format!("{}:{kind}:{id}", self.prefix)
+    }
+}
+
+impl<C: Clock> DurableHost for PostgresDurableHost<C> {
+    fn claim_owner(
+        &self,
+        address: &str,
+        owner_id: &str,
+        epoch: u64,
+    ) -> impl Future<Output = Result<DurableActor, DurableError>> + Send {
+        let address = address.to_owned();
+        let owner_id = owner_id.to_owned();
+        async move {
+            let now = self.now_i64();
+            let epoch_i64 = u64_to_i64(epoch);
+            let mut client = self.pool.checkout().await?;
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            advisory_lock(&tx, &self.lock_key("addr", &address)).await?;
+
+            let sel = format!(
+                "SELECT schema_version, revision, owner_epoch, snapshot, completed_seq
+                 FROM \"{}_actors\" WHERE address = $1",
+                self.prefix
+            );
+            let res: Result<DurableActor, DurableError> = async {
+                let existing = tx.query_opt(&sel, &[&address]).await.map_err(map_pg_err)?;
+                if let Some(row) = existing {
+                    let schema_version = i32_to_u32(row.get(0));
+                    let rev: i64 = row.get(1);
+                    let old_epoch: i64 = row.get(2);
+                    let snapshot: Vec<u8> = row.get(3);
+                    let completed_seq: i64 = row.get(4);
+                    if epoch_i64 <= old_epoch {
+                        return Err(DurableError::StaleOwner);
+                    }
+                    let upd = format!(
+                        "UPDATE \"{}_actors\" SET owner_id = $2, owner_epoch = $3, updated_at_ms = $4
+                         WHERE address = $1",
+                        self.prefix
+                    );
+                    tx.execute(&upd, &[&address, &owner_id, &epoch_i64, &now])
+                        .await
+                        .map_err(map_pg_err)?;
+                    Ok(DurableActor {
+                        address,
+                        schema_version,
+                        revision: i64_to_u64(rev),
+                        owner_id,
+                        owner_epoch: epoch,
+                        snapshot,
+                        completed_seq: i64_to_u64(completed_seq),
+                    })
+                } else {
+                    let empty: Vec<u8> = Vec::new();
+                    let ins = format!(
+                        "INSERT INTO \"{}_actors\"
+                         (address, schema_version, revision, owner_id, owner_epoch, snapshot, completed_seq, updated_at_ms)
+                         VALUES ($1, 0, 0, $2, $3, $4, 0, $5)",
+                        self.prefix
+                    );
+                    tx.execute(&ins, &[&address, &owner_id, &epoch_i64, &empty, &now])
+                        .await
+                        .map_err(map_pg_err)?;
+                    Ok(DurableActor {
+                        address,
+                        schema_version: 0,
+                        revision: 0,
+                        owner_id,
+                        owner_epoch: epoch,
+                        snapshot: empty,
+                        completed_seq: 0,
+                    })
+                }
+            }
+            .await;
+            finish_or_rollback(tx, res).await
+        }
+    }
+
+    fn admit(
+        &self,
+        req: &AdmitRequest,
+    ) -> impl Future<Output = Result<AdmitOutcome, DurableError>> + Send {
+        let req = req.clone();
+        async move {
+            if matches!(req.policy, DeliveryPolicy::BestEffort) {
+                return Err(DurableError::UnsupportedPolicy(req.policy));
+            }
+            let mut client = self.pool.checkout().await?;
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            // Canonical lock order: addr -> rcpt.
+            advisory_lock(&tx, &self.lock_key("addr", &req.address)).await?;
+            advisory_lock(&tx, &self.lock_key("rcpt", &req.receipt_key)).await?;
+            let outcome = match admit_pg_tx(&tx, &self.prefix, &req).await {
+                Ok(out) => out,
+                Err(err) => return rollback_and_return(tx, err).await,
+            };
+            if matches!(outcome, AdmitOutcome::Accepted { .. }) {
+                self.maybe_crash(PgCrashPoint::BeforeAdmitCommit);
+            }
+            tx.commit().await.map_err(map_pg_err)?;
+            if matches!(outcome, AdmitOutcome::Accepted { .. }) {
+                self.maybe_crash(PgCrashPoint::AfterAdmitCommit);
+            }
+            Ok(outcome)
+        }
+    }
+
+    fn peek_head(
+        &self,
+        address: &str,
+    ) -> impl Future<Output = Result<Option<InboxEntry>, DurableError>> + Send {
+        let address = address.to_owned();
+        async move {
+            let client = self.pool.checkout().await?;
+            let sql = format!(
+                "SELECT address, seq, receipt_key, codec, payload, attempts, next_retry_ms, last_error, exhausted
+                 FROM \"{}_inbox\" WHERE address = $1 ORDER BY seq ASC LIMIT 1",
+                self.prefix
+            );
+            let row = client
+                .query_opt(&sql, &[&address])
+                .await
+                .map_err(map_pg_err)?;
+            Ok(row.as_ref().map(row_to_inbox))
+        }
+    }
+
+    fn actor(
+        &self,
+        address: &str,
+    ) -> impl Future<Output = Result<Option<DurableActor>, DurableError>> + Send {
+        let address = address.to_owned();
+        async move {
+            let client = self.pool.checkout().await?;
+            let sql = format!(
+                "SELECT address, schema_version, revision, owner_id, owner_epoch, snapshot, completed_seq
+                 FROM \"{}_actors\" WHERE address = $1",
+                self.prefix
+            );
+            let row = client
+                .query_opt(&sql, &[&address])
+                .await
+                .map_err(map_pg_err)?;
+            Ok(row.map(|r| DurableActor {
+                address: r.get(0),
+                schema_version: i32_to_u32(r.get(1)),
+                revision: i64_to_u64(r.get(2)),
+                owner_id: r.get(3),
+                owner_epoch: i64_to_u64(r.get(4)),
+                snapshot: r.get(5),
+                completed_seq: i64_to_u64(r.get(6)),
+            }))
+        }
+    }
+
+    fn receipt(
+        &self,
+        receipt_key: &str,
+    ) -> impl Future<Output = Result<Option<DurableReceipt>, DurableError>> + Send {
+        let receipt_key = receipt_key.to_owned();
+        async move {
+            let client = self.pool.checkout().await?;
+            let sql = format!(
+                "SELECT receipt_key, address, seq, status, cached_outcome, source_id
+                 FROM \"{}_receipts\" WHERE receipt_key = $1",
+                self.prefix
+            );
+            let row = client
+                .query_opt(&sql, &[&receipt_key])
+                .await
+                .map_err(map_pg_err)?;
+            Ok(row.map(|r| {
+                let seq = i64_to_u64(r.get(2));
+                let status_str: String = r.get(3);
+                DurableReceipt {
+                    receipt_key: r.get(0),
+                    address: r.get(1),
+                    seq,
+                    status: decode_receipt_status(&status_str, seq),
+                    cached_outcome: r.get(4),
+                    source_id: r.get(5),
+                }
+            }))
+        }
+    }
+
+    fn complete_turn_guarded(
+        &self,
+        commit: TurnCommit,
+        schedule_ops: &[ScheduleOp],
+        stream_guard: Option<&StreamRevisionGuard>,
+    ) -> impl Future<Output = Result<AckStatus, DurableError>> + Send {
+        let schedule_ops = schedule_ops.to_vec();
+        let stream_guard = stream_guard.cloned();
+        async move {
+            validate_stream_guard_facts(stream_guard.as_ref(), &commit.kind)?;
+
+            let (stream_ids, sched_ids) =
+                collect_turn_lock_ids(stream_guard.as_ref(), &commit.kind, &schedule_ops);
+            let now = self.now_i64();
+            let expires_at = commit.receipt_ttl.map(|ttl| {
+                let add = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+                u64_to_i64(self.clock.now_ms().saturating_add(add))
+            });
+            let mut client = self.pool.checkout().await?;
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+
+            // Canonical lock order: addr -> sorted stream -> sorted sched.
+            advisory_lock(&tx, &self.lock_key("addr", &commit.address)).await?;
+            for sid in &stream_ids {
+                advisory_lock(&tx, &self.lock_key("stream", sid)).await?;
+            }
+            for sched_id in &sched_ids {
+                advisory_lock(&tx, &self.lock_key("sched", sched_id)).await?;
+            }
+
+            let status = match async {
+                let (head_seq, receipt_key) =
+                    verify_turn_preconditions_tx(&tx, &self.prefix, &commit, stream_guard.as_ref())
+                        .await?;
+
+                let (status, status_str, cached_outcome) = apply_pg_turn_commit_tx(
+                    &tx,
+                    &self.prefix,
+                    &commit.address,
+                    head_seq,
+                    commit.expected_seq,
+                    now,
+                    commit.kind,
+                )
+                .await?;
+
+                for op in &schedule_ops {
+                    apply_pg_schedule_op_tx(&tx, &self.prefix, op).await?;
+                }
+
+                let del_inbox = format!(
+                    "DELETE FROM \"{}_inbox\" WHERE address = $1 AND seq = $2",
+                    self.prefix
+                );
+                tx.execute(&del_inbox, &[&commit.address, &head_seq])
+                    .await
+                    .map_err(map_pg_err)?;
+
+                let upd_rcpt = format!(
+                    "UPDATE \"{}_receipts\"
+                     SET status = $2, cached_outcome = $3, completed_at_ms = $4, expires_at_ms = $5
+                     WHERE receipt_key = $1",
+                    self.prefix
+                );
+                tx.execute(
+                    &upd_rcpt,
+                    &[
+                        &receipt_key,
+                        &status_str,
+                        &cached_outcome,
+                        &now,
+                        &expires_at,
+                    ],
+                )
+                .await
+                .map_err(map_pg_err)?;
+                Ok(status)
+            }
+            .await
+            {
+                Ok(st) => st,
+                Err(err) => return rollback_and_return(tx, err).await,
+            };
+
+            self.maybe_crash(PgCrashPoint::BeforeCompletionCommit);
+            tx.commit().await.map_err(map_pg_err)?;
+            self.maybe_crash(PgCrashPoint::AfterCompletionCommit);
+            Ok(status)
+        }
+    }
+
+    fn record_turn_failure(
+        &self,
+        failure: &TurnFailure<'_>,
+    ) -> impl Future<Output = Result<InboxEntry, DurableError>> + Send {
+        let address = failure.address.to_owned();
+        let expected_seq = failure.expected_seq;
+        let owner_id = failure.owner_id.to_owned();
+        let owner_epoch = failure.owner_epoch;
+        let safe_cause: String = failure.safe_cause.chars().take(256).collect();
+        let backoff = failure.backoff;
+        let max_attempts = failure.max_attempts;
+        async move {
+            let mut client = self.pool.checkout().await?;
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            advisory_lock(&tx, &self.lock_key("addr", &address)).await?;
+            let res: Result<InboxEntry, DurableError> = async {
+                verify_pg_owner_tx(&tx, &self.prefix, &address, &owner_id, owner_epoch).await?;
+                let sel = format!(
+                    "SELECT address, seq, receipt_key, codec, payload, attempts, next_retry_ms, last_error, exhausted
+                     FROM \"{}_inbox\" WHERE address = $1 ORDER BY seq ASC LIMIT 1",
+                    self.prefix
+                );
+                let head = tx
+                    .query_opt(&sel, &[&address])
+                    .await
+                    .map_err(map_pg_err)?
+                    .map(|r| row_to_inbox(&r))
+                    .ok_or(DurableError::SequenceMismatch)?;
+                if head.seq != expected_seq {
+                    return Err(DurableError::SequenceMismatch);
+                }
+                let next_attempts = head.attempts.saturating_add(1);
+                let exhausted = next_attempts >= max_attempts.max(1);
+                let add = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX);
+                let next_retry = self.clock.now_ms().saturating_add(add);
+                let upd = format!(
+                    "UPDATE \"{}_inbox\"
+                     SET attempts = $3, next_retry_ms = $4, last_error = $5, exhausted = $6
+                     WHERE address = $1 AND seq = $2",
+                    self.prefix
+                );
+                let seq_i64 = u64_to_i64(expected_seq);
+                let att_i32 = u32_to_i32(next_attempts);
+                let nr_i64 = u64_to_i64(next_retry);
+                tx.execute(
+                    &upd,
+                    &[
+                        &address,
+                        &seq_i64,
+                        &att_i32,
+                        &nr_i64,
+                        &safe_cause,
+                        &exhausted,
+                    ],
+                )
+                .await
+                .map_err(map_pg_err)?;
+                Ok(InboxEntry {
+                    attempts: next_attempts,
+                    next_retry_ms: next_retry,
+                    last_error: Some(safe_cause),
+                    exhausted,
+                    ..head
+                })
+            }
+            .await;
+            finish_or_rollback(tx, res).await
+        }
+    }
+
+    fn manual_retry_head(
+        &self,
+        address: &str,
+        authorized: bool,
+    ) -> impl Future<Output = Result<InboxEntry, DurableError>> + Send {
+        let address = address.to_owned();
+        async move {
+            if !authorized {
+                return Err(DurableError::Unauthorized);
+            }
+            let mut client = self.pool.checkout().await?;
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            advisory_lock(&tx, &self.lock_key("addr", &address)).await?;
+            let res: Result<InboxEntry, DurableError> = async {
+                let sel = format!(
+                    "SELECT address, seq, receipt_key, codec, payload, attempts, next_retry_ms, last_error, exhausted
+                     FROM \"{}_inbox\" WHERE address = $1 ORDER BY seq ASC LIMIT 1",
+                    self.prefix
+                );
+                let head = tx
+                    .query_opt(&sel, &[&address])
+                    .await
+                    .map_err(map_pg_err)?
+                    .map(|r| row_to_inbox(&r))
+                    .ok_or(DurableError::NotFound)?;
+                let upd = format!(
+                    "UPDATE \"{}_inbox\" SET attempts = 0, next_retry_ms = 0, exhausted = FALSE
+                     WHERE address = $1 AND seq = $2",
+                    self.prefix
+                );
+                let seq_i64 = u64_to_i64(head.seq);
+                tx.execute(&upd, &[&address, &seq_i64])
+                    .await
+                    .map_err(map_pg_err)?;
+                Ok(InboxEntry {
+                    attempts: 0,
+                    next_retry_ms: 0,
+                    exhausted: false,
+                    ..head
+                })
+            }
+            .await;
+            finish_or_rollback(tx, res).await
+        }
+    }
+
+    fn claim_next_effect(
+        &self,
+        address: &str,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> impl Future<Output = Result<Option<OutboxRecord>, DurableError>> + Send {
+        let address = address.to_owned();
+        let owner_id = owner_id.to_owned();
+        async move {
+            let now_u64 = self.clock.now_ms();
+            let mut client = self.pool.checkout().await?;
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            advisory_lock(&tx, &self.lock_key("addr", &address)).await?;
+            if let Err(err) =
+                verify_pg_owner_tx(&tx, &self.prefix, &address, &owner_id, owner_epoch).await
+            {
+                return rollback_and_return(tx, err).await;
+            }
+
+            let sel = format!(
+                "SELECT address, seq, idx, target, payload, idempotent, status, claim_owner, claim_epoch, attempts, next_retry_ms, last_error
+                 FROM \"{}_outbox\"
+                 WHERE address = $1 AND status NOT IN ('delivered', 'failed')
+                 ORDER BY seq ASC, idx ASC LIMIT 1",
+                self.prefix
+            );
+            let Some(mut rec) = tx
+                .query_opt(&sel, &[&address])
+                .await
+                .map_err(map_pg_err)?
+                .map(|r| row_to_outbox(&r))
+            else {
+                tx.commit().await.map_err(map_pg_err)?;
+                return Ok(None);
+            };
+            if rec.status == EffectStatus::Unknown {
+                tx.commit().await.map_err(map_pg_err)?;
+                return Err(DurableError::BlockedByUnknown(rec.id));
+            }
+            if rec.status == EffectStatus::Claimed && !rec.idempotent {
+                let upd = format!(
+                    "UPDATE \"{}_outbox\" SET status = 'unknown', last_error = $4
+                     WHERE address = $1 AND seq = $2 AND idx = $3",
+                    self.prefix
+                );
+                let seq_i64 = u64_to_i64(rec.id.seq);
+                let idx_i32 = usize_to_i32(rec.id.index);
+                let cause = "unresolved prior claim on non-idempotent effect";
+                tx.execute(&upd, &[&rec.id.address, &seq_i64, &idx_i32, &cause])
+                    .await
+                    .map_err(map_pg_err)?;
+                tx.commit().await.map_err(map_pg_err)?;
+                return Err(DurableError::BlockedByUnknown(rec.id));
+            }
+            if now_u64 < rec.next_retry_ms {
+                tx.commit().await.map_err(map_pg_err)?;
+                return Ok(None);
+            }
+            let next_attempts = rec.attempts.saturating_add(1);
+            let upd = format!(
+                "UPDATE \"{}_outbox\"
+                 SET status = 'claimed', claim_owner = $4, claim_epoch = $5, attempts = $6
+                 WHERE address = $1 AND seq = $2 AND idx = $3",
+                self.prefix
+            );
+            let seq_i64 = u64_to_i64(rec.id.seq);
+            let idx_i32 = usize_to_i32(rec.id.index);
+            let ep_i64 = u64_to_i64(owner_epoch);
+            let att_i32 = u32_to_i32(next_attempts);
+            tx.execute(
+                &upd,
+                &[
+                    &rec.id.address,
+                    &seq_i64,
+                    &idx_i32,
+                    &owner_id,
+                    &ep_i64,
+                    &att_i32,
+                ],
+            )
+            .await
+            .map_err(map_pg_err)?;
+            tx.commit().await.map_err(map_pg_err)?;
+            self.maybe_crash(PgCrashPoint::AfterEffectClaim);
+            rec.status = EffectStatus::Claimed;
+            rec.claim_owner = Some(owner_id);
+            rec.claim_epoch = owner_epoch;
+            rec.attempts = next_attempts;
+            Ok(Some(rec))
+        }
+    }
+
+    fn mark_effect_delivered(
+        &self,
+        id: &DurableEffectId,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> impl Future<Output = Result<(), DurableError>> + Send {
+        let id = id.clone();
+        let owner_id = owner_id.to_owned();
+        async move {
+            let mut client = self.pool.checkout().await?;
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            advisory_lock(&tx, &self.lock_key("addr", &id.address)).await?;
+            let res: Result<(), DurableError> = async {
+                verify_pg_owner_tx(&tx, &self.prefix, &id.address, &owner_id, owner_epoch).await?;
+                let upd = format!(
+                    "UPDATE \"{}_outbox\" SET status = 'delivered', last_error = NULL
+                     WHERE address = $1 AND seq = $2 AND idx = $3 AND status = 'claimed' AND claim_epoch = $4",
+                    self.prefix
+                );
+                let seq_i64 = u64_to_i64(id.seq);
+                let idx_i32 = usize_to_i32(id.index);
+                let ep_i64 = u64_to_i64(owner_epoch);
+                let updated = tx
+                    .execute(&upd, &[&id.address, &seq_i64, &idx_i32, &ep_i64])
+                    .await
+                    .map_err(map_pg_err)?;
+                if updated == 0 {
+                    return Err(DurableError::StaleOwner);
+                }
+                Ok(())
+            }
+            .await;
+            finish_or_rollback(tx, res).await
+        }
+    }
+
+    fn mark_effect_unknown(
+        &self,
+        id: &DurableEffectId,
+        owner_id: &str,
+        owner_epoch: u64,
+        safe_cause: &str,
+    ) -> impl Future<Output = Result<(), DurableError>> + Send {
+        let id = id.clone();
+        let owner_id = owner_id.to_owned();
+        let bounded: String = safe_cause.chars().take(256).collect();
+        async move {
+            let mut client = self.pool.checkout().await?;
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            advisory_lock(&tx, &self.lock_key("addr", &id.address)).await?;
+            let res: Result<(), DurableError> = async {
+                verify_pg_owner_tx(&tx, &self.prefix, &id.address, &owner_id, owner_epoch).await?;
+                let upd = format!(
+                    "UPDATE \"{}_outbox\" SET status = 'unknown', last_error = $4
+                     WHERE address = $1 AND seq = $2 AND idx = $3 AND claim_epoch = $5",
+                    self.prefix
+                );
+                let seq_i64 = u64_to_i64(id.seq);
+                let idx_i32 = usize_to_i32(id.index);
+                let ep_i64 = u64_to_i64(owner_epoch);
+                let updated = tx
+                    .execute(&upd, &[&id.address, &seq_i64, &idx_i32, &bounded, &ep_i64])
+                    .await
+                    .map_err(map_pg_err)?;
+                if updated == 0 {
+                    return Err(DurableError::StaleOwner);
+                }
+                Ok(())
+            }
+            .await;
+            finish_or_rollback(tx, res).await
+        }
+    }
+
+    fn mark_effect_retry_or_fail(
+        &self,
+        id: &DurableEffectId,
+        owner_id: &str,
+        owner_epoch: u64,
+        safe_cause: &str,
+        retry_after: Option<Duration>,
+        max_attempts: u32,
+    ) -> impl Future<Output = Result<EffectStatus, DurableError>> + Send {
+        let id = id.clone();
+        let owner_id = owner_id.to_owned();
+        let bounded: String = safe_cause.chars().take(256).collect();
+        async move {
+            let mut client = self.pool.checkout().await?;
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            advisory_lock(&tx, &self.lock_key("addr", &id.address)).await?;
+            let res: Result<EffectStatus, DurableError> = async {
+                verify_pg_owner_tx(&tx, &self.prefix, &id.address, &owner_id, owner_epoch).await?;
+                let sel = format!(
+                    "SELECT attempts FROM \"{}_outbox\"
+                     WHERE address = $1 AND seq = $2 AND idx = $3 AND claim_epoch = $4",
+                    self.prefix
+                );
+                let seq_i64 = u64_to_i64(id.seq);
+                let idx_i32 = usize_to_i32(id.index);
+                let ep_i64 = u64_to_i64(owner_epoch);
+                let attempts = i32_to_u32(
+                    tx.query_opt(&sel, &[&id.address, &seq_i64, &idx_i32, &ep_i64])
+                        .await
+                        .map_err(map_pg_err)?
+                        .ok_or(DurableError::StaleOwner)?
+                        .get(0),
+                );
+                let (next_status, status_str, next_retry) = match retry_after {
+                    Some(delay) if attempts < max_attempts.max(1) => {
+                        let add = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+                        (
+                            EffectStatus::Pending,
+                            "pending",
+                            self.clock.now_ms().saturating_add(add),
+                        )
+                    }
+                    _ => (EffectStatus::Failed, "failed", 0),
+                };
+                let upd = format!(
+                    "UPDATE \"{}_outbox\"
+                     SET status = $4, next_retry_ms = $5, last_error = $6
+                     WHERE address = $1 AND seq = $2 AND idx = $3",
+                    self.prefix
+                );
+                let nr_i64 = u64_to_i64(next_retry);
+                tx.execute(
+                    &upd,
+                    &[
+                        &id.address,
+                        &seq_i64,
+                        &idx_i32,
+                        &status_str,
+                        &nr_i64,
+                        &bounded,
+                    ],
+                )
+                .await
+                .map_err(map_pg_err)?;
+                Ok(next_status)
+            }
+            .await;
+            finish_or_rollback(tx, res).await
+        }
+    }
+
+    fn reconcile_unknown(
+        &self,
+        id: &DurableEffectId,
+        action: ReconcileAction,
+        authorized: bool,
+    ) -> impl Future<Output = Result<EffectStatus, DurableError>> + Send {
+        let id = id.clone();
+        async move {
+            if !authorized {
+                return Err(DurableError::Unauthorized);
+            }
+            let (status, status_str) = match action {
+                ReconcileAction::ConfirmDelivered => (EffectStatus::Delivered, "delivered"),
+                ReconcileAction::RequeuePending => (EffectStatus::Pending, "pending"),
+                ReconcileAction::MarkFailed => (EffectStatus::Failed, "failed"),
+            };
+            let mut client = self.pool.checkout().await?;
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            advisory_lock(&tx, &self.lock_key("addr", &id.address)).await?;
+            let upd = format!(
+                "UPDATE \"{}_outbox\" SET status = $4, next_retry_ms = 0
+                 WHERE address = $1 AND seq = $2 AND idx = $3 AND status = 'unknown'",
+                self.prefix
+            );
+            let seq_i64 = u64_to_i64(id.seq);
+            let idx_i32 = usize_to_i32(id.index);
+            let updated = match tx
+                .execute(&upd, &[&id.address, &seq_i64, &idx_i32, &status_str])
+                .await
+                .map_err(map_pg_err)
+            {
+                Ok(n) => n,
+                Err(err) => return rollback_and_return(tx, err.into()).await,
+            };
+            if updated == 0 {
+                return rollback_and_return(tx, DurableError::NotFound).await;
+            }
+            tx.commit().await.map_err(map_pg_err)?;
+            Ok(status)
+        }
+    }
+
+    fn outbox_for(
+        &self,
+        address: &str,
+    ) -> impl Future<Output = Result<Vec<OutboxRecord>, DurableError>> + Send {
+        let address = address.to_owned();
+        async move {
+            let client = self.pool.checkout().await?;
+            let sql = format!(
+                "SELECT address, seq, idx, target, payload, idempotent, status, claim_owner, claim_epoch, attempts, next_retry_ms, last_error
+                 FROM \"{}_outbox\" WHERE address = $1 ORDER BY seq ASC, idx ASC",
+                self.prefix
+            );
+            let rows = client.query(&sql, &[&address]).await.map_err(map_pg_err)?;
+            Ok(rows.iter().map(row_to_outbox).collect())
+        }
+    }
+
+    fn confirm_source_offset(
+        &self,
+        source_stream: &str,
+        confirmed_offset: i64,
+    ) -> impl Future<Output = Result<(), DurableError>> + Send {
+        let source_stream = source_stream.to_owned();
+        async move {
+            let client = self.pool.checkout().await?;
+            let sql = format!(
+                "INSERT INTO \"{}_ingress_cursor\" (source_stream, confirmed_offset)
+                 VALUES ($1, $2)
+                 ON CONFLICT (source_stream) DO UPDATE SET
+                   confirmed_offset = GREATEST(\"{}_ingress_cursor\".confirmed_offset, EXCLUDED.confirmed_offset)",
+                self.prefix, self.prefix
+            );
+            client
+                .execute(&sql, &[&source_stream, &confirmed_offset])
+                .await
+                .map_err(map_pg_err)?;
+            Ok(())
+        }
+    }
+
+    fn confirmed_source_offset(
+        &self,
+        source_stream: &str,
+    ) -> impl Future<Output = Result<i64, DurableError>> + Send {
+        let source_stream = source_stream.to_owned();
+        async move {
+            let client = self.pool.checkout().await?;
+            let sql = format!(
+                "SELECT confirmed_offset FROM \"{}_ingress_cursor\" WHERE source_stream = $1",
+                self.prefix
+            );
+            Ok(client
+                .query_opt(&sql, &[&source_stream])
+                .await
+                .map_err(map_pg_err)?
+                .map_or(0, |r| r.get(0)))
+        }
+    }
+
+    async fn prune_completed_receipts(&self) -> Result<usize, DurableError> {
+        let now = self.now_i64();
+        let client = self.pool.checkout().await?;
+        let p = &self.prefix;
+        let sql = format!(
+            "DELETE FROM \"{p}_receipts\" r
+             WHERE r.status != 'accepted'
+               AND r.expires_at_ms IS NOT NULL
+               AND r.expires_at_ms <= $1
+               AND (
+                   r.source_stream IS NULL
+                   OR r.source_id IS NULL
+                   OR r.source_id < COALESCE(
+                       (SELECT c.confirmed_offset FROM \"{p}_ingress_cursor\" c
+                        WHERE c.source_stream = r.source_stream),
+                       0
+                   )
+               )"
+        );
+        let removed = client.execute(&sql, &[&now]).await.map_err(map_pg_err)?;
+        Ok(usize::try_from(removed).unwrap_or(0))
+    }
+
+    fn register_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        max_in_flight: usize,
+    ) -> impl Future<Output = Result<u64, DurableError>> + Send {
+        let sub_id = sub_id.to_owned();
+        let stream_id = stream_id.to_owned();
+        let cap = usize_to_i32(max_in_flight.max(1));
+        async move {
+            let client = self.pool.checkout().await?;
+            let ins = format!(
+                "INSERT INTO \"{}_subscriptions\" (subscription_id, stream_id, acked_pos, max_in_flight)
+                 VALUES ($1, $2, 0, $3)
+                 ON CONFLICT (subscription_id, stream_id) DO NOTHING",
+                self.prefix
+            );
+            client
+                .execute(&ins, &[&sub_id, &stream_id, &cap])
+                .await
+                .map_err(map_pg_err)?;
+            let sel = format!(
+                "SELECT acked_pos FROM \"{}_subscriptions\"
+                 WHERE subscription_id = $1 AND stream_id = $2",
+                self.prefix
+            );
+            let acked: i64 = client
+                .query_one(&sel, &[&sub_id, &stream_id])
+                .await
+                .map_err(map_pg_err)?
+                .get(0);
+            Ok(i64_to_u64(acked))
+        }
+    }
+
+    fn poll_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        limit: usize,
+    ) -> impl Future<Output = Result<SubscriptionPoll, DurableError>> + Send {
+        let sub_id = sub_id.to_owned();
+        let stream_id = stream_id.to_owned();
+        async move {
+            // Serialize per-subscription polls/acks so concurrent callers never exceed max_in_flight.
+            let tracker = self.sub_tracker(&sub_id, &stream_id);
+            let mut st = tracker.lock().await;
+
+            let mut client = self.pool.checkout().await?;
+            let tx = client
+                .build_transaction()
+                .isolation_level(IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .await
+                .map_err(map_pg_err)?;
+
+            let sel_sub = format!(
+                "SELECT acked_pos, max_in_flight FROM \"{}_subscriptions\"
+                 WHERE subscription_id = $1 AND stream_id = $2",
+                self.prefix
+            );
+            let sub_row = tx
+                .query_opt(&sel_sub, &[&sub_id, &stream_id])
+                .await
+                .map_err(map_pg_err)?
+                .ok_or(DurableError::NotFound)?;
+            let acked_pos: i64 = sub_row.get(0);
+            let max_in_flight: i32 = sub_row.get(1);
+            let expected_next = i64_to_u64(acked_pos).saturating_add(1);
+            let inflight_cap = usize::try_from(max_in_flight).unwrap_or(1).max(1);
+
+            let available = st.available_slots(inflight_cap);
+            if available == 0 {
+                tx.commit().await.map_err(map_pg_err)?;
+                return Err(DurableError::InFlightLimit);
+            }
+
+            let Some(meta) = load_pg_stream_meta_tx(&tx, &self.prefix, &stream_id).await? else {
+                tx.commit().await.map_err(map_pg_err)?;
+                return Ok(SubscriptionPoll::Events(Vec::new()));
+            };
+            if meta.earliest > 0 && expected_next < meta.earliest {
+                let earliest_available = meta.earliest;
+                let latest_position = meta.latest;
+                let checkpoint = match verified_pg_gap_checkpoint_tx(
+                    &tx,
+                    &self.prefix,
+                    &stream_id,
+                    meta,
+                )
+                .await
+                {
+                    Ok(cp) => cp,
+                    Err(err) => return rollback_and_return(tx, err).await,
+                };
+                tx.commit().await.map_err(map_pg_err)?;
+                return Ok(SubscriptionPoll::Gap {
+                    report: GapReport {
+                        expected_next,
+                        earliest_available,
+                        latest_position,
+                    },
+                    checkpoint,
+                });
+            }
+
+            let cap = limit.max(1).min(available);
+            let events = match fetch_deliverable_events_tx(
+                &tx,
+                &self.prefix,
+                &stream_id,
+                expected_next,
+                cap,
+                inflight_cap,
+                &mut st,
+            )
+            .await
+            {
+                Ok(evs) => evs,
+                Err(err) => return rollback_and_return(tx, err).await,
+            };
+            tx.commit().await.map_err(map_pg_err)?;
+            Ok(SubscriptionPoll::Events(events))
+        }
+    }
+
+    fn ack_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        position: u64,
+    ) -> impl Future<Output = Result<u64, DurableError>> + Send {
+        let sub_id = sub_id.to_owned();
+        let stream_id = stream_id.to_owned();
+        async move {
+            let tracker = self.sub_tracker(&sub_id, &stream_id);
+            let mut st = tracker.lock().await;
+
+            let mut client = self.pool.checkout().await?;
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            advisory_lock(&tx, &self.lock_key("sub", &format!("{sub_id}:{stream_id}"))).await?;
+            let res: Result<(u64, Option<SubInFlightTracker>), DurableError> = async {
+                let sel = format!(
+                    "SELECT acked_pos FROM \"{}_subscriptions\"
+                     WHERE subscription_id = $1 AND stream_id = $2",
+                    self.prefix
+                );
+                let cur: i64 = tx
+                    .query_opt(&sel, &[&sub_id, &stream_id])
+                    .await
+                    .map_err(map_pg_err)?
+                    .ok_or(DurableError::NotFound)?
+                    .get(0);
+                let acked = i64_to_u64(cur);
+                if position <= acked {
+                    return Ok((acked, None));
+                }
+
+                // Compute contiguous ack update on a staging clone; commit DB BEFORE mutating `st`.
+                let mut next_tracker = st.clone();
+                let next_acked = next_tracker.ack(acked, position);
+
+                let upd = format!(
+                    "UPDATE \"{}_subscriptions\" SET acked_pos = $3
+                     WHERE subscription_id = $1 AND stream_id = $2",
+                    self.prefix
+                );
+                let acked_i64 = u64_to_i64(next_acked);
+                tx.execute(&upd, &[&sub_id, &stream_id, &acked_i64])
+                    .await
+                    .map_err(map_pg_err)?;
+                Ok((next_acked, Some(next_tracker)))
+            }
+            .await;
+            let (next_acked, updated_tracker) = finish_or_rollback(tx, res).await?;
+            if let Some(next_tracker) = updated_tracker {
+                *st = next_tracker;
+            }
+            Ok(next_acked)
+        }
+    }
+
+    fn resync_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        checkpoint_pos: u64,
+    ) -> impl Future<Output = Result<(), DurableError>> + Send {
+        let sub_id = sub_id.to_owned();
+        let stream_id = stream_id.to_owned();
+        async move {
+            let tracker = self.sub_tracker(&sub_id, &stream_id);
+            let mut st = tracker.lock().await;
+
+            let client = self.pool.checkout().await?;
+            let upd = format!(
+                "UPDATE \"{}_subscriptions\" SET acked_pos = $3
+                 WHERE subscription_id = $1 AND stream_id = $2",
+                self.prefix
+            );
+            let pos_i64 = u64_to_i64(checkpoint_pos);
+            let updated = client
+                .execute(&upd, &[&sub_id, &stream_id, &pos_i64])
+                .await
+                .map_err(map_pg_err)?;
+            if updated == 0 {
+                return Err(DurableError::NotFound);
+            }
+            st.clear();
+            Ok(())
+        }
+    }
+
+    fn read_stream_after(
+        &self,
+        stream_id: &str,
+        after_pos: u64,
+        limit: usize,
+    ) -> impl Future<Output = Result<SubscriptionPoll, DurableError>> + Send {
+        let stream_id = stream_id.to_owned();
+        async move {
+            let mut client = self.pool.checkout().await?;
+            let tx = client
+                .build_transaction()
+                .isolation_level(IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .await
+                .map_err(map_pg_err)?;
+            let expected_next = after_pos.saturating_add(1);
+            let Some(meta) = load_pg_stream_meta_tx(&tx, &self.prefix, &stream_id).await? else {
+                tx.commit().await.map_err(map_pg_err)?;
+                return Ok(SubscriptionPoll::Events(Vec::new()));
+            };
+            if meta.earliest > 0 && expected_next < meta.earliest {
+                let earliest_available = meta.earliest;
+                let latest_position = meta.latest;
+                let checkpoint = match verified_pg_gap_checkpoint_tx(
+                    &tx,
+                    &self.prefix,
+                    &stream_id,
+                    meta,
+                )
+                .await
+                {
+                    Ok(cp) => cp,
+                    Err(err) => return rollback_and_return(tx, err).await,
+                };
+                tx.commit().await.map_err(map_pg_err)?;
+                return Ok(SubscriptionPoll::Gap {
+                    report: GapReport {
+                        expected_next,
+                        earliest_available,
+                        latest_position,
+                    },
+                    checkpoint,
+                });
+            }
+            let sql = format!(
+                "SELECT stream_id, pos, address, turn_seq, schema_version, fact_bytes
+                 FROM \"{}_stream\" WHERE stream_id = $1 AND pos >= $2 ORDER BY pos ASC LIMIT $3",
+                self.prefix
+            );
+            let exp_i64 = u64_to_i64(expected_next);
+            let lim_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+            let rows = tx
+                .query(&sql, &[&stream_id, &exp_i64, &lim_i64])
+                .await
+                .map_err(map_pg_err)?;
+            tx.commit().await.map_err(map_pg_err)?;
+            Ok(SubscriptionPoll::Events(
+                rows.iter().map(row_to_stream_event).collect(),
+            ))
+        }
+    }
+
+    fn stream_revision(
+        &self,
+        stream_id: &str,
+    ) -> impl Future<Output = Result<u64, DurableError>> + Send {
+        let stream_id = stream_id.to_owned();
+        async move {
+            let client = self.pool.checkout().await?;
+            let sql = format!(
+                "SELECT latest_pos FROM \"{}_stream_meta\" WHERE stream_id = $1",
+                self.prefix
+            );
+            Ok(client
+                .query_opt(&sql, &[&stream_id])
+                .await
+                .map_err(map_pg_err)?
+                .map_or(0, |r| i64_to_u64(r.get(0))))
+        }
+    }
+
+    fn install_staging_checkpoint(
+        &self,
+        stream_id: &str,
+        position: u64,
+        schema_version: u32,
+        snapshot: Vec<u8>,
+    ) -> impl Future<Output = Result<VerifiedCheckpoint, DurableError>> + Send {
+        let stream_id = stream_id.to_owned();
+        async move {
+            let mut client = self.pool.checkout().await?;
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            advisory_lock(&tx, &self.lock_key("stream", &stream_id)).await?;
+            let sel = format!(
+                "SELECT COALESCE(MAX(generation), 0) FROM \"{}_stream_checkpoints\" WHERE stream_id = $1",
+                self.prefix
+            );
+            let prev: i64 = tx
+                .query_one(&sel, &[&stream_id])
+                .await
+                .map_err(map_pg_err)?
+                .get(0);
+            let generation = i64_to_u64(prev).saturating_add(1);
+            let cp = VerifiedCheckpoint::new(
+                &stream_id,
+                generation,
+                position,
+                schema_version,
+                snapshot,
+                CheckpointState::Staging,
+            );
+            let ins = format!(
+                "INSERT INTO \"{}_stream_checkpoints\"
+                 (stream_id, generation, position, schema_version, snapshot, crc32, state)
+                 VALUES ($1, $2, $3, $4, $5, $6, 'staging')",
+                self.prefix
+            );
+            let gen_i64 = u64_to_i64(cp.generation);
+            let pos_i64 = u64_to_i64(cp.position);
+            let sch_i32 = u32_to_i32(cp.schema_version);
+            let crc_i64 = i64::from(cp.crc32);
+            tx.execute(
+                &ins,
+                &[
+                    &cp.stream_id,
+                    &gen_i64,
+                    &pos_i64,
+                    &sch_i32,
+                    &cp.snapshot,
+                    &crc_i64,
+                ],
+            )
+            .await
+            .map_err(map_pg_err)?;
+            self.maybe_crash(PgCrashPoint::BeforeCheckpointInstall);
+            tx.commit().await.map_err(map_pg_err)?;
+            self.maybe_crash(PgCrashPoint::AfterCheckpointInstallBeforePromote);
+            Ok(cp)
+        }
+    }
+
+    fn verify_and_promote_checkpoint<F>(
+        &self,
+        stream_id: &str,
+        generation: u64,
+        verify_snapshot: F,
+    ) -> impl Future<Output = Result<VerifiedCheckpoint, DurableError>> + Send
+    where
+        F: Fn(u32, &[u8]) -> Result<(), String> + Send,
+    {
+        let stream_id = stream_id.to_owned();
+        async move {
+            let mut client = self.pool.checkout().await?;
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            advisory_lock(&tx, &self.lock_key("stream", &stream_id)).await?;
+
+            let promoted = match promote_pg_checkpoint_tx(
+                &tx,
+                &self.prefix,
+                &stream_id,
+                generation,
+                verify_snapshot,
+            )
+            .await
+            {
+                Ok(cp) => cp,
+                Err(err) => return rollback_and_return(tx, err).await,
+            };
+            tx.commit().await.map_err(map_pg_err)?;
+            self.maybe_crash(PgCrashPoint::AfterCheckpointPromoteBeforePrune);
+            Ok(promoted)
+        }
+    }
+
+    fn prune_stream_with_policy(
+        &self,
+        stream_id: &str,
+        retain_from_pos: u64,
+        policy: RetentionPolicy,
+    ) -> impl Future<Output = Result<CompactionReport, DurableError>> + Send {
+        let stream_id = stream_id.to_owned();
+        async move {
+            let batch_limit = i64::try_from(policy.prune_batch_size.max(1)).unwrap_or(500);
+            let mut total_pruned = 0usize;
+            let mut any_retained_by_audit = false;
+            let mut any_retained_by_subscribers = false;
+
+            loop {
+                let mut client = self.pool.checkout().await?;
+                let tx = client.transaction().await.map_err(map_pg_err)?;
+                advisory_lock(&tx, &self.lock_key("stream", &stream_id)).await?;
+
+                let step = match prune_one_pg_batch_tx(
+                    &tx,
+                    &self.prefix,
+                    &stream_id,
+                    retain_from_pos,
+                    policy,
+                    batch_limit,
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(err) => return rollback_and_return(tx, err).await,
+                };
+                tx.commit().await.map_err(map_pg_err)?;
+
+                any_retained_by_audit |= step.plan.retained_by_audit;
+                any_retained_by_subscribers |= step.plan.retained_by_subscribers;
+                if let Some(earliest_pos) = step.finished_earliest {
+                    return Ok(CompactionReport {
+                        checkpoint_generation: step.active_cp.generation,
+                        checkpoint_position: step.active_cp.position,
+                        pruned_events: total_pruned,
+                        earliest_pos,
+                        retained_by_audit: any_retained_by_audit,
+                        retained_by_subscribers: any_retained_by_subscribers,
+                    });
+                }
+                total_pruned += step.pruned;
+                self.maybe_crash(PgCrashPoint::DuringPrune);
+            }
+        }
+    }
+
+    fn load_checkpoints(
+        &self,
+        stream_id: &str,
+    ) -> impl Future<Output = Result<Vec<VerifiedCheckpoint>, DurableError>> + Send {
+        let stream_id = stream_id.to_owned();
+        async move {
+            let mut client = self.pool.checkout().await?;
+            let tx = client
+                .build_transaction()
+                .isolation_level(IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .await
+                .map_err(map_pg_err)?;
+            let cps = load_pg_checkpoints_tx(&tx, &self.prefix, &stream_id).await?;
+            tx.commit().await.map_err(map_pg_err)?;
+            Ok(cps)
+        }
+    }
+
+    fn load_stream_range(
+        &self,
+        stream_id: &str,
+    ) -> impl Future<Output = Result<(u64, u64, Vec<StreamEvent>), DurableError>> + Send {
+        let stream_id = stream_id.to_owned();
+        async move {
+            let mut client = self.pool.checkout().await?;
+            let tx = client
+                .build_transaction()
+                .isolation_level(IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .await
+                .map_err(map_pg_err)?;
+            let Some(meta) = load_pg_stream_meta_tx(&tx, &self.prefix, &stream_id).await? else {
+                tx.commit().await.map_err(map_pg_err)?;
+                return Ok((0, 0, Vec::new()));
+            };
+            let events = load_pg_stream_events_tx(&tx, &self.prefix, &stream_id).await?;
+            tx.commit().await.map_err(map_pg_err)?;
+            Ok((meta.earliest, meta.latest, events))
+        }
+    }
+
+    fn load_replay_snapshot(
+        &self,
+        stream_id: &str,
+    ) -> impl Future<Output = Result<ReplaySnapshot, DurableError>> + Send {
+        let stream_id = stream_id.to_owned();
+        async move {
+            let mut client = self.pool.checkout().await?;
+            let tx = client
+                .build_transaction()
+                .isolation_level(IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .await
+                .map_err(map_pg_err)?;
+            let checkpoints = load_pg_checkpoints_tx(&tx, &self.prefix, &stream_id).await?;
+            let Some(meta) = load_pg_stream_meta_tx(&tx, &self.prefix, &stream_id).await? else {
+                tx.commit().await.map_err(map_pg_err)?;
+                return Ok(ReplaySnapshot {
+                    checkpoints,
+                    earliest_pos: 0,
+                    latest_pos: 0,
+                    events: Vec::new(),
+                });
+            };
+            let events = load_pg_stream_events_tx(&tx, &self.prefix, &stream_id).await?;
+            tx.commit().await.map_err(map_pg_err)?;
+            Ok(ReplaySnapshot {
+                checkpoints,
+                earliest_pos: meta.earliest,
+                latest_pos: meta.latest,
+                events,
+            })
+        }
+    }
+
+    fn upsert_schedule(
+        &self,
+        spec: &ScheduleSpec,
+    ) -> impl Future<Output = Result<ScheduleRecord, DurableError>> + Send {
+        let spec = spec.clone();
+        async move {
+            let mut client = self.pool.checkout().await?;
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            advisory_lock(&tx, &self.lock_key("sched", &spec.schedule_id)).await?;
+            apply_pg_schedule_op_tx(&tx, &self.prefix, &ScheduleOp::Upsert(spec.clone())).await?;
+            let rec = load_pg_schedule_tx(&tx, &self.prefix, &spec.schedule_id)
+                .await?
+                .ok_or(DurableError::NotFound)?;
+            tx.commit().await.map_err(map_pg_err)?;
+            Ok(rec)
+        }
+    }
+
+    fn cancel_schedule(
+        &self,
+        schedule_id: &str,
+    ) -> impl Future<Output = Result<bool, DurableError>> + Send {
+        let schedule_id = schedule_id.to_owned();
+        async move {
+            let mut client = self.pool.checkout().await?;
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            advisory_lock(&tx, &self.lock_key("sched", &schedule_id)).await?;
+            let upd = format!(
+                "UPDATE \"{}_timers\" SET active = FALSE WHERE schedule_id = $1 AND active = TRUE",
+                self.prefix
+            );
+            let changed = tx
+                .execute(&upd, &[&schedule_id])
+                .await
+                .map_err(map_pg_err)?;
+            tx.commit().await.map_err(map_pg_err)?;
+            Ok(changed > 0)
+        }
+    }
+
+    fn schedule(
+        &self,
+        schedule_id: &str,
+    ) -> impl Future<Output = Result<Option<ScheduleRecord>, DurableError>> + Send {
+        let schedule_id = schedule_id.to_owned();
+        async move {
+            let client = self.pool.checkout().await?;
+            let sql = format!(
+                "SELECT schedule_id, generation, occurrence_seq, target_address, handler_name, codec,
+                        payload, next_run_ms, interval_ms, late_max_ms, missed_policy,
+                        inbox_capacity, active, unknown_preserved
+                 FROM \"{}_timers\" WHERE schedule_id = $1",
+                self.prefix
+            );
+            let row = client
+                .query_opt(&sql, &[&schedule_id])
+                .await
+                .map_err(map_pg_err)?;
+            match row {
+                Some(r) => Ok(Some(row_to_schedule(&r)?)),
+                None => Ok(None),
+            }
+        }
+    }
+
+    async fn list_pending_schedules(&self) -> Result<Vec<ScheduleRecord>, DurableError> {
+        let client = self.pool.checkout().await?;
+        let sql = format!(
+            "SELECT schedule_id, generation, occurrence_seq, target_address, handler_name, codec,
+                    payload, next_run_ms, interval_ms, late_max_ms, missed_policy,
+                    inbox_capacity, active, unknown_preserved
+             FROM \"{}_timers\" WHERE active = TRUE
+             ORDER BY next_run_ms ASC, schedule_id COLLATE \"C\" ASC",
+            self.prefix
+        );
+        let rows = client.query(&sql, &[]).await.map_err(map_pg_err)?;
+        rows.iter().map(row_to_schedule).collect()
+    }
+
+    fn claim_due_s4(
+        &self,
+        schedule_id: &str,
+        expected_generation: u64,
+        expected_next_run_ms: u64,
+    ) -> impl Future<Output = Result<Vec<DueOccurrence>, DurableError>> + Send {
+        let schedule_id = schedule_id.to_owned();
+        async move {
+            let now = self.clock.now_ms();
+            let mut client = self.pool.checkout().await?;
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            advisory_lock(&tx, &self.lock_key("sched", &schedule_id)).await?;
+            let res: Result<Vec<DueOccurrence>, DurableError> = async {
+                let Some(rec) = load_pg_schedule_tx(&tx, &self.prefix, &schedule_id).await? else {
+                    return Ok(Vec::new());
+                };
+                if !rec.active
+                    || rec.generation != expected_generation
+                    || rec.next_run_ms != expected_next_run_ms
+                    || now < rec.next_run_ms
+                {
+                    return Ok(Vec::new());
+                }
+                let Some(plan) = compute_advance_plan(&rec, now) else {
+                    return Ok(Vec::new());
+                };
+                let upd = format!(
+                    "UPDATE \"{}_timers\"
+                     SET occurrence_seq = $4, next_run_ms = $5, active = $6, unknown_preserved = FALSE
+                     WHERE schedule_id = $1 AND generation = $2 AND next_run_ms = $3 AND active = TRUE",
+                    self.prefix
+                );
+                let exp_gen = u64_to_i64(expected_generation);
+                let exp_nr = u64_to_i64(expected_next_run_ms);
+                let next_occ = u64_to_i64(plan.next_occurrence_seq);
+                let next_nr = u64_to_i64(plan.next_run_ms);
+                let updated = tx
+                    .execute(
+                        &upd,
+                        &[
+                            &schedule_id,
+                            &exp_gen,
+                            &exp_nr,
+                            &next_occ,
+                            &next_nr,
+                            &plan.next_active,
+                        ],
+                    )
+                    .await
+                    .map_err(map_pg_err)?;
+                if updated == 0 {
+                    return Ok(Vec::new());
+                }
+                Ok(plan.occurrences)
+            }
+            .await;
+            finish_or_rollback(tx, res).await
+        }
+    }
+
+    fn admit_due_msg5(
+        &self,
+        known_handlers: Option<&BTreeSet<String>>,
+    ) -> impl Future<Output = Result<AdmitDueReport, DurableError>> + Send {
+        let known = known_handlers.cloned();
+        async move {
+            let now = self.clock.now_ms();
+            let now_i64 = u64_to_i64(now);
+            let due_targets: Vec<(String, String)> = {
+                let client = self.pool.checkout().await?;
+                let sql = format!(
+                    "SELECT schedule_id, target_address FROM \"{}_timers\"
+                     WHERE active = TRUE AND next_run_ms <= $1
+                     ORDER BY next_run_ms ASC, schedule_id COLLATE \"C\" ASC",
+                    self.prefix
+                );
+                client
+                    .query(&sql, &[&now_i64])
+                    .await
+                    .map_err(map_pg_err)?
+                    .into_iter()
+                    .map(|r| (r.get(0), r.get(1)))
+                    .collect()
+            };
+
+            let mut report = AdmitDueReport::default();
+            for (schedule_id, mut target_address) in due_targets {
+                for _attempt in 0..4 {
+                    let mut client = self.pool.checkout().await?;
+                    let tx = client.transaction().await.map_err(map_pg_err)?;
+                    // Canonical lock order matching `complete_turn_guarded`:
+                    // acquire `addr:{target_address}` FIRST, then `sched:{schedule_id}` SECOND!
+                    advisory_lock(&tx, &self.lock_key("addr", &target_address)).await?;
+                    advisory_lock(&tx, &self.lock_key("sched", &schedule_id)).await?;
+
+                    let Some(rec) = load_pg_schedule_tx(&tx, &self.prefix, &schedule_id).await?
+                    else {
+                        tx.rollback().await.map_err(map_pg_err)?;
+                        break;
+                    };
+                    if !rec.active || now < rec.next_run_ms {
+                        tx.rollback().await.map_err(map_pg_err)?;
+                        break;
+                    }
+                    if rec.target_address != target_address {
+                        target_address = rec.target_address;
+                        tx.rollback().await.map_err(map_pg_err)?;
+                        continue;
+                    }
+
+                    match admit_one_pg_schedule_tx(&tx, &self.prefix, &rec, now, known.as_ref())
+                        .await
+                    {
+                        Ok(Some(batch)) => {
+                            tx.commit().await.map_err(map_pg_err)?;
+                            report.admitted.extend(batch);
+                            break;
+                        }
+                        Ok(None) => {
+                            tx.rollback().await.map_err(map_pg_err)?;
+                            break;
+                        }
+                        Err(DurableError::InboxFull) => {
+                            tx.rollback().await.map_err(map_pg_err)?;
+                            report.deferred_full.push(schedule_id);
+                            break;
+                        }
+                        Err(other) => return rollback_and_return(tx, other).await,
+                    }
+                }
+            }
+            Ok(report)
+        }
+    }
+}
+
+fn build_durable_ddl(p: &str) -> String {
+    let mut ddl = String::with_capacity(2400);
+    let _ = write!(
+        ddl,
+        "CREATE TABLE IF NOT EXISTS \"{p}_actors\" (
+            address TEXT PRIMARY KEY NOT NULL, schema_version INT NOT NULL,
+            revision BIGINT NOT NULL, owner_id TEXT NOT NULL, owner_epoch BIGINT NOT NULL,
+            snapshot BYTEA NOT NULL, completed_seq BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS \"{p}_inbox\" (
+            address TEXT NOT NULL, seq BIGINT NOT NULL, receipt_key TEXT NOT NULL,
+            codec TEXT NOT NULL, payload BYTEA NOT NULL, attempts INT NOT NULL,
+            next_retry_ms BIGINT NOT NULL, last_error TEXT, exhausted BOOLEAN NOT NULL DEFAULT FALSE,
+            PRIMARY KEY (address, seq)
+        );
+        CREATE TABLE IF NOT EXISTS \"{p}_receipts\" (
+            receipt_key TEXT PRIMARY KEY NOT NULL, address TEXT NOT NULL,
+            payload_bytes BYTEA NOT NULL, seq BIGINT NOT NULL, status TEXT NOT NULL,
+            cached_outcome BYTEA, source_stream TEXT, source_id BIGINT,
+            completed_at_ms BIGINT, expires_at_ms BIGINT
+        );
+        CREATE TABLE IF NOT EXISTS \"{p}_outbox\" (
+            address TEXT NOT NULL, seq BIGINT NOT NULL, idx INT NOT NULL,
+            target TEXT NOT NULL, payload BYTEA NOT NULL, idempotent BOOLEAN NOT NULL,
+            status TEXT NOT NULL, claim_owner TEXT, claim_epoch BIGINT NOT NULL,
+            attempts INT NOT NULL, next_retry_ms BIGINT NOT NULL, last_error TEXT,
+            PRIMARY KEY (address, seq, idx)
+        );
+        CREATE TABLE IF NOT EXISTS \"{p}_domain_ops\" (
+            op_key TEXT PRIMARY KEY NOT NULL, result_bytes BYTEA NOT NULL
+        );"
+    );
+    let _ = write!(
+        ddl,
+        "CREATE TABLE IF NOT EXISTS \"{p}_stream\" (
+            stream_id TEXT NOT NULL, pos BIGINT NOT NULL, address TEXT NOT NULL,
+            turn_seq BIGINT NOT NULL, schema_version INT NOT NULL, fact_bytes BYTEA NOT NULL,
+            PRIMARY KEY (stream_id, pos)
+        );
+        CREATE TABLE IF NOT EXISTS \"{p}_stream_meta\" (
+            stream_id TEXT PRIMARY KEY NOT NULL, earliest_pos BIGINT NOT NULL,
+            latest_pos BIGINT NOT NULL, checkpoint_pos BIGINT,
+            checkpoint_schema INT, checkpoint_snapshot BYTEA
+        );
+        CREATE TABLE IF NOT EXISTS \"{p}_stream_checkpoints\" (
+            stream_id TEXT NOT NULL, generation BIGINT NOT NULL, position BIGINT NOT NULL,
+            schema_version INT NOT NULL, snapshot BYTEA NOT NULL, crc32 BIGINT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('staging', 'active', 'superseded')),
+            PRIMARY KEY (stream_id, generation)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS \"{p}_cp_one_active\"
+            ON \"{p}_stream_checkpoints\" (stream_id) WHERE state = 'active';
+        CREATE TABLE IF NOT EXISTS \"{p}_subscriptions\" (
+            subscription_id TEXT NOT NULL, stream_id TEXT NOT NULL,
+            acked_pos BIGINT NOT NULL, max_in_flight INT NOT NULL,
+            PRIMARY KEY (subscription_id, stream_id)
+        );
+        CREATE TABLE IF NOT EXISTS \"{p}_ingress_cursor\" (
+            source_stream TEXT PRIMARY KEY NOT NULL, confirmed_offset BIGINT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS \"{p}_timers\" (
+            schedule_id TEXT PRIMARY KEY NOT NULL, generation BIGINT NOT NULL,
+            occurrence_seq BIGINT NOT NULL, target_address TEXT NOT NULL,
+            handler_name TEXT NOT NULL, codec TEXT NOT NULL, payload BYTEA NOT NULL,
+            next_run_ms BIGINT NOT NULL, interval_ms BIGINT, late_max_ms BIGINT,
+            missed_policy TEXT NOT NULL, inbox_capacity INT NOT NULL,
+            active BOOLEAN NOT NULL DEFAULT TRUE, unknown_preserved BOOLEAN NOT NULL DEFAULT FALSE
+        );"
+    );
+    ddl
+}
+
+async fn admit_pg_tx(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    req: &AdmitRequest,
+) -> Result<AdmitOutcome, DurableError> {
+    let sel_rcpt = format!(
+        "SELECT address, payload_bytes, seq, status, cached_outcome
+         FROM \"{prefix}_receipts\" WHERE receipt_key = $1"
+    );
+    if let Some(row) = tx
+        .query_opt(&sel_rcpt, &[&req.receipt_key])
+        .await
+        .map_err(map_pg_err)?
+    {
+        let address: String = row.get(0);
+        let payload_bytes: Vec<u8> = row.get(1);
+        let seq: i64 = row.get(2);
+        let status_str: String = row.get(3);
+        let cached_outcome: Option<Vec<u8>> = row.get(4);
+        if address != req.address || payload_bytes != req.payload {
+            return Err(DurableError::Conflict);
+        }
+        let seq_u64 = i64_to_u64(seq);
+        return Ok(AdmitOutcome::Duplicate {
+            seq: seq_u64,
+            status: decode_receipt_status(&status_str, seq_u64),
+            cached_outcome,
+        });
+    }
+    let next_seq = next_inbox_seq_checked(tx, prefix, &req.address, req.inbox_capacity).await?;
+    insert_inbox_and_receipt(
+        tx,
+        prefix,
+        &req.address,
+        next_seq,
+        &req.receipt_key,
+        &req.codec,
+        &req.payload,
+        req.source_stream.as_deref(),
+        req.source_id,
+    )
+    .await?;
+    Ok(AdmitOutcome::Accepted {
+        level: AdmissionLevel::LocalDisk,
+        seq: i64_to_u64(next_seq),
+    })
+}
+
+async fn next_inbox_seq_checked(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    address: &str,
+    inbox_capacity: usize,
+) -> Result<i64, DurableError> {
+    let cnt_sql = format!("SELECT COUNT(*) FROM \"{prefix}_inbox\" WHERE address = $1");
+    let queued: i64 = tx
+        .query_one(&cnt_sql, &[&address])
+        .await
+        .map_err(map_pg_err)?
+        .get(0);
+    if usize::try_from(queued).unwrap_or(usize::MAX) >= inbox_capacity.max(1) {
+        return Err(DurableError::InboxFull);
+    }
+    let comp_sql = format!("SELECT completed_seq FROM \"{prefix}_actors\" WHERE address = $1");
+    let completed: i64 = tx
+        .query_opt(&comp_sql, &[&address])
+        .await
+        .map_err(map_pg_err)?
+        .map_or(0, |r| r.get(0));
+    let max_sql =
+        format!("SELECT COALESCE(MAX(seq), 0) FROM \"{prefix}_inbox\" WHERE address = $1");
+    let max_q: i64 = tx
+        .query_one(&max_sql, &[&address])
+        .await
+        .map_err(map_pg_err)?
+        .get(0);
+    Ok(completed.max(max_q).saturating_add(1))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared transactional helper inserting matching inbox and receipt rows"
+)]
+async fn insert_inbox_and_receipt(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    address: &str,
+    seq: i64,
+    receipt_key: &str,
+    codec: &str,
+    payload: &[u8],
+    source_stream: Option<&str>,
+    source_id: Option<i64>,
+) -> Result<(), DurableError> {
+    let ins_inbox = format!(
+        "INSERT INTO \"{prefix}_inbox\"
+         (address, seq, receipt_key, codec, payload, attempts, next_retry_ms, last_error, exhausted)
+         VALUES ($1, $2, $3, $4, $5, 0, 0, NULL, FALSE)"
+    );
+    tx.execute(
+        &ins_inbox,
+        &[&address, &seq, &receipt_key, &codec, &payload],
+    )
+    .await
+    .map_err(map_pg_err)?;
+    let ins_rcpt = format!(
+        "INSERT INTO \"{prefix}_receipts\"
+         (receipt_key, address, payload_bytes, seq, status, cached_outcome, source_stream, source_id, completed_at_ms, expires_at_ms)
+         VALUES ($1, $2, $3, $4, 'accepted', NULL, $5, $6, NULL, NULL)"
+    );
+    tx.execute(
+        &ins_rcpt,
+        &[
+            &receipt_key,
+            &address,
+            &payload,
+            &seq,
+            &source_stream,
+            &source_id,
+        ],
+    )
+    .await
+    .map_err(map_pg_err)?;
+    Ok(())
+}
+
+struct PgStreamMeta {
+    earliest: u64,
+    latest: u64,
+    checkpoint: Option<StreamCheckpoint>,
+}
+
+fn collect_turn_lock_ids(
+    stream_guard: Option<&StreamRevisionGuard>,
+    kind: &TurnCommitKind,
+    schedule_ops: &[ScheduleOp],
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut stream_ids = BTreeSet::new();
+    if let Some(sg) = stream_guard {
+        stream_ids.insert(sg.stream_id.clone());
+    }
+    if let TurnCommitKind::Commit { facts, .. } = kind {
+        for fact in facts {
+            stream_ids.insert(fact.stream_id.clone());
+        }
+    }
+    let mut sched_ids = BTreeSet::new();
+    for op in schedule_ops {
+        match op {
+            ScheduleOp::Upsert(spec) => {
+                sched_ids.insert(spec.schedule_id.clone());
+            }
+            ScheduleOp::Cancel { schedule_id } => {
+                sched_ids.insert(schedule_id.clone());
+            }
+        }
+    }
+    (stream_ids, sched_ids)
+}
+
+async fn verify_turn_preconditions_tx(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    commit: &TurnCommit,
+    stream_guard: Option<&StreamRevisionGuard>,
+) -> Result<(i64, String), DurableError> {
+    let sel_actor = format!(
+        "SELECT revision, owner_id, owner_epoch FROM \"{prefix}_actors\" WHERE address = $1"
+    );
+    let actor_row = tx
+        .query_opt(&sel_actor, &[&commit.address])
+        .await
+        .map_err(map_pg_err)?
+        .ok_or(DurableError::StaleOwner)?;
+    let rev: i64 = actor_row.get(0);
+    let cur_owner: String = actor_row.get(1);
+    let cur_epoch: i64 = actor_row.get(2);
+    if cur_owner != commit.owner_id || i64_to_u64(cur_epoch) != commit.owner_epoch {
+        return Err(DurableError::StaleOwner);
+    }
+    if i64_to_u64(rev) != commit.expected_revision {
+        return Err(DurableError::SequenceMismatch);
+    }
+
+    let sel_head = format!(
+        "SELECT seq, receipt_key FROM \"{prefix}_inbox\"
+         WHERE address = $1 ORDER BY seq ASC LIMIT 1"
+    );
+    let head_row = tx
+        .query_opt(&sel_head, &[&commit.address])
+        .await
+        .map_err(map_pg_err)?
+        .ok_or(DurableError::SequenceMismatch)?;
+    let head_seq: i64 = head_row.get(0);
+    let receipt_key: String = head_row.get(1);
+    if i64_to_u64(head_seq) != commit.expected_seq {
+        return Err(DurableError::SequenceMismatch);
+    }
+
+    if let Some(sg) = stream_guard {
+        let actual = pg_stream_revision_tx(tx, prefix, &sg.stream_id).await?;
+        if actual != sg.expected_revision {
+            return Err(DurableError::StreamRevisionConflict {
+                expected: sg.expected_revision,
+                actual,
+            });
+        }
+    }
+    Ok((head_seq, receipt_key))
+}
+
+async fn promote_pg_checkpoint_tx<F>(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    stream_id: &str,
+    generation: u64,
+    verify_snapshot: F,
+) -> Result<VerifiedCheckpoint, DurableError>
+where
+    F: Fn(u32, &[u8]) -> Result<(), String>,
+{
+    let sel = format!(
+        "SELECT stream_id, generation, position, schema_version, snapshot, crc32, state
+         FROM \"{prefix}_stream_checkpoints\" WHERE stream_id = $1 AND generation = $2"
+    );
+    let gen_i64 = u64_to_i64(generation);
+    let staged_row = tx
+        .query_opt(&sel, &[&stream_id, &gen_i64])
+        .await
+        .map_err(map_pg_err)?
+        .ok_or(DurableError::NotFound)?;
+    let staged = row_to_checkpoint(&staged_row)?;
+    let latest = pg_stream_revision_tx(tx, prefix, stream_id).await?;
+    let active_pos_sql = format!(
+        "SELECT MAX(position) FROM \"{prefix}_stream_checkpoints\"
+         WHERE stream_id = $1 AND state = 'active'"
+    );
+    let active_pos: Option<u64> = tx
+        .query_one(&active_pos_sql, &[&stream_id])
+        .await
+        .map_err(map_pg_err)?
+        .get::<_, Option<i64>>(0)
+        .map(|p| {
+            u64::try_from(p).map_err(|_| {
+                StorageError::backend(
+                    BackendErrorKind::Corruption,
+                    format!("negative active checkpoint position: {p}"),
+                )
+            })
+        })
+        .transpose()?;
+    validate_checkpoint_promotion(&staged, active_pos, latest)?;
+    verify_snapshot(staged.schema_version, &staged.snapshot)
+        .map_err(DurableError::CheckpointInvalid)?;
+    verify_pg_suffix_contiguous_tx(tx, prefix, stream_id, staged.position, latest).await?;
+
+    let sup = format!(
+        "UPDATE \"{prefix}_stream_checkpoints\" SET state = 'superseded'
+         WHERE stream_id = $1 AND state = 'active'"
+    );
+    tx.execute(&sup, &[&stream_id]).await.map_err(map_pg_err)?;
+    let act = format!(
+        "UPDATE \"{prefix}_stream_checkpoints\" SET state = 'active'
+         WHERE stream_id = $1 AND generation = $2"
+    );
+    tx.execute(&act, &[&stream_id, &gen_i64])
+        .await
+        .map_err(map_pg_err)?;
+
+    // Retain at most the 2 newest Superseded generations for corruption fallback.
+    let trim = format!(
+        "DELETE FROM \"{prefix}_stream_checkpoints\"
+         WHERE stream_id = $1
+           AND state = 'superseded'
+           AND generation NOT IN (
+               SELECT generation FROM \"{prefix}_stream_checkpoints\"
+               WHERE stream_id = $1 AND state = 'superseded'
+               ORDER BY generation DESC
+               LIMIT 2
+           )"
+    );
+    tx.execute(&trim, &[&stream_id]).await.map_err(map_pg_err)?;
+
+    let earliest_sql =
+        format!("SELECT earliest_pos FROM \"{prefix}_stream_meta\" WHERE stream_id = $1");
+    let earliest: i64 = tx
+        .query_opt(&earliest_sql, &[&stream_id])
+        .await
+        .map_err(map_pg_err)?
+        .map_or(1, |r| r.get(0));
+    let upsert_meta = format!(
+        "INSERT INTO \"{prefix}_stream_meta\"
+         (stream_id, earliest_pos, latest_pos, checkpoint_pos, checkpoint_schema, checkpoint_snapshot)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (stream_id) DO UPDATE SET
+           checkpoint_pos = EXCLUDED.checkpoint_pos,
+           checkpoint_schema = EXCLUDED.checkpoint_schema,
+           checkpoint_snapshot = EXCLUDED.checkpoint_snapshot"
+    );
+    let latest_i64 = u64_to_i64(latest);
+    let pos_i64 = u64_to_i64(staged.position);
+    let sch_i32 = u32_to_i32(staged.schema_version);
+    tx.execute(
+        &upsert_meta,
+        &[
+            &stream_id,
+            &earliest,
+            &latest_i64,
+            &pos_i64,
+            &sch_i32,
+            &staged.snapshot,
+        ],
+    )
+    .await
+    .map_err(map_pg_err)?;
+    Ok(VerifiedCheckpoint {
+        state: CheckpointState::Active,
+        ..staged
+    })
+}
+
+struct PruneBatchStep {
+    active_cp: VerifiedCheckpoint,
+    plan: PruneBoundaryPlan,
+    pruned: usize,
+    finished_earliest: Option<u64>,
+}
+
+async fn prune_one_pg_batch_tx(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    stream_id: &str,
+    retain_from_pos: u64,
+    policy: RetentionPolicy,
+    batch_limit: i64,
+) -> Result<PruneBatchStep, DurableError> {
+    let (active_cp, plan) =
+        compute_pg_prune_boundary_tx(tx, prefix, stream_id, retain_from_pos, policy).await?;
+    let eff_i64 = u64_to_i64(plan.effective_retain_from);
+    let sel = format!(
+        "SELECT pos FROM \"{prefix}_stream\"
+         WHERE stream_id = $1 AND pos < $2
+         ORDER BY pos ASC LIMIT $3"
+    );
+    let rows = tx
+        .query(&sel, &[&stream_id, &eff_i64, &batch_limit])
+        .await
+        .map_err(map_pg_err)?;
+    if rows.is_empty() {
+        let min_sql =
+            format!("SELECT COALESCE(MIN(pos), $2) FROM \"{prefix}_stream\" WHERE stream_id = $1");
+        let cur_earliest: i64 = tx
+            .query_one(&min_sql, &[&stream_id, &eff_i64])
+            .await
+            .map_err(map_pg_err)?
+            .get(0);
+        let upd = format!(
+            "UPDATE \"{prefix}_stream_meta\"
+             SET earliest_pos = GREATEST(earliest_pos, $2)
+             WHERE stream_id = $1
+             RETURNING earliest_pos"
+        );
+        let persisted_earliest: i64 = tx
+            .query_opt(&upd, &[&stream_id, &cur_earliest])
+            .await
+            .map_err(map_pg_err)?
+            .map_or(cur_earliest, |r| r.get(0));
+        return Ok(PruneBatchStep {
+            active_cp,
+            plan,
+            pruned: 0,
+            finished_earliest: Some(i64_to_u64(persisted_earliest)),
+        });
+    }
+
+    let max_in_batch: i64 = rows.last().expect("non-empty batch").get(0);
+    let del = format!("DELETE FROM \"{prefix}_stream\" WHERE stream_id = $1 AND pos <= $2");
+    let deleted = tx
+        .execute(&del, &[&stream_id, &max_in_batch])
+        .await
+        .map_err(map_pg_err)?;
+    let fallback_next = max_in_batch.saturating_add(1);
+    let min_sql =
+        format!("SELECT COALESCE(MIN(pos), $2) FROM \"{prefix}_stream\" WHERE stream_id = $1");
+    let next_earliest: i64 = tx
+        .query_one(&min_sql, &[&stream_id, &fallback_next])
+        .await
+        .map_err(map_pg_err)?
+        .get(0);
+    let upd = format!(
+        "UPDATE \"{prefix}_stream_meta\"
+         SET earliest_pos = GREATEST(earliest_pos, $2)
+         WHERE stream_id = $1"
+    );
+    tx.execute(&upd, &[&stream_id, &next_earliest])
+        .await
+        .map_err(map_pg_err)?;
+    Ok(PruneBatchStep {
+        active_cp,
+        plan,
+        pruned: usize::try_from(deleted).unwrap_or(0),
+        finished_earliest: None,
+    })
+}
+
+async fn fetch_deliverable_events_tx(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    stream_id: &str,
+    expected_next: u64,
+    cap: usize,
+    inflight_cap: usize,
+    st: &mut SubInFlightTracker,
+) -> Result<Vec<StreamEvent>, DurableError> {
+    let fetch_limit = cap.saturating_add(inflight_cap).max(1);
+    let fetch_limit_i64 = i64::try_from(fetch_limit).unwrap_or(i64::MAX);
+    let sel_ev = format!(
+        "SELECT stream_id, pos, address, turn_seq, schema_version, fact_bytes
+         FROM \"{prefix}_stream\"
+         WHERE stream_id = $1 AND pos >= $2
+         ORDER BY pos ASC LIMIT $3"
+    );
+
+    let mut events = Vec::with_capacity(cap);
+    let mut scan_from = expected_next;
+    loop {
+        let scan_i64 = u64_to_i64(scan_from);
+        let rows = tx
+            .query(&sel_ev, &[&stream_id, &scan_i64, &fetch_limit_i64])
+            .await
+            .map_err(map_pg_err)?;
+        if rows.is_empty() {
+            break;
+        }
+        let mut last_pos = scan_from;
+        for row in &rows {
+            let ev = row_to_stream_event(row);
+            last_pos = ev.position;
+            if !st.is_deliverable(ev.position) {
+                continue;
+            }
+            st.mark_delivered(ev.position);
+            events.push(ev);
+            if events.len() >= cap {
+                break;
+            }
+        }
+        if events.len() >= cap || rows.len() < fetch_limit {
+            break;
+        }
+        scan_from = last_pos.saturating_add(1);
+    }
+    Ok(events)
+}
+
+async fn finish_or_rollback<T>(
+    tx: Transaction<'_>,
+    res: Result<T, DurableError>,
+) -> Result<T, DurableError> {
+    match res {
+        Ok(val) => {
+            tx.commit().await.map_err(map_pg_err)?;
+            Ok(val)
+        }
+        Err(err) => rollback_and_return(tx, err).await,
+    }
+}
+
+async fn rollback_and_return<T>(tx: Transaction<'_>, err: DurableError) -> Result<T, DurableError> {
+    let _ = tx.rollback().await;
+    Err(err)
+}
+
+async fn advisory_lock(tx: &Transaction<'_>, key: &str) -> Result<(), DurableError> {
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        &[&key],
+    )
+    .await
+    .map_err(map_pg_err)?;
+    Ok(())
+}
+
+async fn verify_pg_owner_tx(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    address: &str,
+    owner_id: &str,
+    owner_epoch: u64,
+) -> Result<(), DurableError> {
+    let sql = format!("SELECT owner_id, owner_epoch FROM \"{prefix}_actors\" WHERE address = $1");
+    let row = tx
+        .query_opt(&sql, &[&address])
+        .await
+        .map_err(map_pg_err)?
+        .ok_or(DurableError::StaleOwner)?;
+    let cur_owner: String = row.get(0);
+    let cur_epoch: i64 = row.get(1);
+    if cur_owner != owner_id || i64_to_u64(cur_epoch) != owner_epoch {
+        return Err(DurableError::StaleOwner);
+    }
+    Ok(())
+}
+
+async fn pg_stream_revision_tx(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    stream_id: &str,
+) -> Result<u64, DurableError> {
+    let sql = format!("SELECT latest_pos FROM \"{prefix}_stream_meta\" WHERE stream_id = $1");
+    Ok(tx
+        .query_opt(&sql, &[&stream_id])
+        .await
+        .map_err(map_pg_err)?
+        .map_or(0, |r| i64_to_u64(r.get(0))))
+}
+
+async fn append_pg_stream_fact_tx(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    stream_id: &str,
+    address: &str,
+    turn_seq: i64,
+    schema_version: u32,
+    payload: &[u8],
+) -> Result<u64, DurableError> {
+    let sel = format!(
+        "SELECT earliest_pos, latest_pos FROM \"{prefix}_stream_meta\" WHERE stream_id = $1"
+    );
+    let meta = tx
+        .query_opt(&sel, &[&stream_id])
+        .await
+        .map_err(map_pg_err)?;
+    let (earliest, next_pos) = match meta {
+        Some(r) => {
+            let e: i64 = r.get(0);
+            let l: i64 = r.get(1);
+            (if e == 0 { l + 1 } else { e }, l + 1)
+        }
+        None => (1_i64, 1_i64),
+    };
+    let ins = format!(
+        "INSERT INTO \"{prefix}_stream\" (stream_id, pos, address, turn_seq, schema_version, fact_bytes)
+         VALUES ($1, $2, $3, $4, $5, $6)"
+    );
+    let sch = u32_to_i32(schema_version);
+    tx.execute(
+        &ins,
+        &[&stream_id, &next_pos, &address, &turn_seq, &sch, &payload],
+    )
+    .await
+    .map_err(map_pg_err)?;
+    let upsert = format!(
+        "INSERT INTO \"{prefix}_stream_meta\" (stream_id, earliest_pos, latest_pos)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (stream_id) DO UPDATE SET earliest_pos = $2, latest_pos = $3"
+    );
+    tx.execute(&upsert, &[&stream_id, &earliest, &next_pos])
+        .await
+        .map_err(map_pg_err)?;
+    Ok(i64_to_u64(next_pos))
+}
+
+async fn apply_pg_turn_commit_tx(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    address: &str,
+    head_seq: i64,
+    expected_seq: u64,
+    now: i64,
+    kind: TurnCommitKind,
+) -> Result<(AckStatus, &'static str, Option<Vec<u8>>), DurableError> {
+    match kind {
+        TurnCommitKind::Commit {
+            schema_version,
+            next_snapshot,
+            cached_reply,
+            operation_key,
+            facts,
+            effects,
+        } => {
+            if let Some((op_key, op_val)) = operation_key {
+                let ins_op = format!(
+                    "INSERT INTO \"{prefix}_domain_ops\" (op_key, result_bytes) VALUES ($1, $2)
+                     ON CONFLICT (op_key) DO NOTHING"
+                );
+                let inserted = tx
+                    .execute(&ins_op, &[&op_key, &op_val])
+                    .await
+                    .map_err(map_pg_err)?;
+                if inserted == 0 {
+                    return Err(DurableError::DuplicateOperationKey);
+                }
+            }
+            let upd = format!(
+                "UPDATE \"{prefix}_actors\"
+                 SET schema_version = $2, revision = revision + 1, snapshot = $3,
+                     completed_seq = $4, updated_at_ms = $5
+                 WHERE address = $1"
+            );
+            let sch = u32_to_i32(schema_version);
+            tx.execute(&upd, &[&address, &sch, &next_snapshot, &head_seq, &now])
+                .await
+                .map_err(map_pg_err)?;
+            for fact in facts {
+                append_pg_stream_fact_tx(
+                    tx,
+                    prefix,
+                    &fact.stream_id,
+                    address,
+                    head_seq,
+                    fact.schema_version,
+                    &fact.payload,
+                )
+                .await?;
+            }
+            let ins_out = format!(
+                "INSERT INTO \"{prefix}_outbox\"
+                 (address, seq, idx, target, payload, idempotent, status, claim_owner, claim_epoch, attempts, next_retry_ms, last_error)
+                 VALUES ($1, $2, $3, $4, $5, $6, 'pending', NULL, 0, 0, 0, NULL)"
+            );
+            for (index, spec) in effects.into_iter().enumerate() {
+                let idx_i32 = usize_to_i32(index);
+                tx.execute(
+                    &ins_out,
+                    &[
+                        &address,
+                        &head_seq,
+                        &idx_i32,
+                        &spec.target,
+                        &spec.payload,
+                        &spec.idempotent,
+                    ],
+                )
+                .await
+                .map_err(map_pg_err)?;
+            }
+            Ok((
+                AckStatus::Committed { seq: expected_seq },
+                "committed",
+                cached_reply,
+            ))
+        }
+        TurnCommitKind::Reject { cached_rejection } => {
+            let upd = format!(
+                "UPDATE \"{prefix}_actors\" SET completed_seq = $2, updated_at_ms = $3 WHERE address = $1"
+            );
+            tx.execute(&upd, &[&address, &head_seq, &now])
+                .await
+                .map_err(map_pg_err)?;
+            Ok((
+                AckStatus::Rejected { seq: expected_seq },
+                "rejected",
+                Some(cached_rejection),
+            ))
+        }
+    }
+}
+
+async fn verify_pg_suffix_contiguous_tx(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    stream_id: &str,
+    checkpoint_pos: u64,
+    latest: u64,
+) -> Result<(), DurableError> {
+    let sql = format!(
+        "SELECT pos FROM \"{prefix}_stream\" WHERE stream_id = $1 AND pos > $2 ORDER BY pos ASC"
+    );
+    let pos_i64 = u64_to_i64(checkpoint_pos);
+    let rows = tx
+        .query(&sql, &[&stream_id, &pos_i64])
+        .await
+        .map_err(map_pg_err)?;
+    let mut expected = checkpoint_pos.saturating_add(1);
+    for row in rows {
+        let pos = i64_to_u64(row.get(0));
+        if pos != expected {
+            return Err(DurableError::CheckpointInvalid(format!(
+                "suffix gap before promotion: expected {expected}, found {pos}"
+            )));
+        }
+        expected = expected.saturating_add(1);
+    }
+    if expected <= latest {
+        return Err(DurableError::CheckpointInvalid(format!(
+            "incomplete suffix before promotion: expected through {latest}, reached {}",
+            expected.saturating_sub(1)
+        )));
+    }
+    Ok(())
+}
+
+async fn compute_pg_prune_boundary_tx(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    stream_id: &str,
+    retain_from_pos: u64,
+    policy: RetentionPolicy,
+) -> Result<(VerifiedCheckpoint, PruneBoundaryPlan), DurableError> {
+    let sel = format!(
+        "SELECT stream_id, generation, position, schema_version, snapshot, crc32, state
+         FROM \"{prefix}_stream_checkpoints\"
+         WHERE stream_id = $1 AND state = 'active'
+         ORDER BY generation DESC LIMIT 1"
+    );
+    let active_row = tx
+        .query_opt(&sel, &[&stream_id])
+        .await
+        .map_err(map_pg_err)?
+        .ok_or_else(|| {
+            DurableError::CheckpointInvalid(String::from(
+                "cannot prune stream before a verified active checkpoint is installed",
+            ))
+        })?;
+    let active_cp = row_to_checkpoint(&active_row)?;
+    if !active_cp.verify_integrity() {
+        return Err(DurableError::CheckpointInvalid(String::from(
+            "active checkpoint CRC32 integrity failed before prune",
+        )));
+    }
+    let min_sub_acked: Option<u64> = match policy.subscriber_mode {
+        SubscriberRetentionMode::BlockActive => {
+            let sub_sql = format!(
+                "SELECT MIN(acked_pos) FROM \"{prefix}_subscriptions\" WHERE stream_id = $1"
+            );
+            let min_acked: Option<i64> = tx
+                .query_one(&sub_sql, &[&stream_id])
+                .await
+                .map_err(map_pg_err)?
+                .get(0);
+            min_acked.map(i64_to_u64)
+        }
+        SubscriberRetentionMode::AllowResyncWithCheckpoint => None,
+    };
+    let plan = compute_prune_boundary(active_cp.position, retain_from_pos, policy, min_sub_acked);
+    Ok((active_cp, plan))
+}
+
+async fn load_pg_checkpoints_tx(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    stream_id: &str,
+) -> Result<Vec<VerifiedCheckpoint>, DurableError> {
+    let sql = format!(
+        "SELECT stream_id, generation, position, schema_version, snapshot, crc32, state
+         FROM \"{prefix}_stream_checkpoints\" WHERE stream_id = $1 ORDER BY generation ASC"
+    );
+    let rows = tx.query(&sql, &[&stream_id]).await.map_err(map_pg_err)?;
+    rows.iter().map(row_to_checkpoint).collect()
+}
+
+async fn load_pg_stream_events_tx(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    stream_id: &str,
+) -> Result<Vec<StreamEvent>, DurableError> {
+    let sql = format!(
+        "SELECT stream_id, pos, address, turn_seq, schema_version, fact_bytes
+         FROM \"{prefix}_stream\" WHERE stream_id = $1 ORDER BY pos ASC"
+    );
+    let rows = tx.query(&sql, &[&stream_id]).await.map_err(map_pg_err)?;
+    Ok(rows.iter().map(row_to_stream_event).collect())
+}
+
+async fn load_pg_stream_meta_tx(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    stream_id: &str,
+) -> Result<Option<PgStreamMeta>, DurableError> {
+    let sql = format!(
+        "SELECT earliest_pos, latest_pos, checkpoint_pos, checkpoint_schema, checkpoint_snapshot
+         FROM \"{prefix}_stream_meta\" WHERE stream_id = $1"
+    );
+    let Some(row) = tx
+        .query_opt(&sql, &[&stream_id])
+        .await
+        .map_err(map_pg_err)?
+    else {
+        return Ok(None);
+    };
+    let earliest = i64_to_u64(row.get(0));
+    let latest = i64_to_u64(row.get(1));
+    let cp_pos: Option<i64> = row.get(2);
+    let cp_schema: Option<i32> = row.get(3);
+    let cp_snap: Option<Vec<u8>> = row.get(4);
+    let checkpoint = match (cp_pos, cp_schema, cp_snap) {
+        (Some(p), Some(s), Some(snap)) => Some(StreamCheckpoint {
+            position: i64_to_u64(p),
+            schema_version: i32_to_u32(s),
+            snapshot: snap,
+        }),
+        _ => None,
+    };
+    Ok(Some(PgStreamMeta {
+        earliest,
+        latest,
+        checkpoint,
+    }))
+}
+
+async fn verified_pg_gap_checkpoint_tx(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    stream_id: &str,
+    meta: PgStreamMeta,
+) -> Result<Option<StreamCheckpoint>, DurableError> {
+    let sel = format!(
+        "SELECT stream_id, generation, position, schema_version, snapshot, crc32, state
+         FROM \"{prefix}_stream_checkpoints\"
+         WHERE stream_id = $1 AND state = 'active'
+         ORDER BY generation DESC LIMIT 1"
+    );
+    if let Some(active_row) = tx
+        .query_opt(&sel, &[&stream_id])
+        .await
+        .map_err(map_pg_err)?
+    {
+        let active = row_to_checkpoint(&active_row)?;
+        if !active.verify_integrity() {
+            return Err(DurableError::Storage(StorageError::backend(
+                BackendErrorKind::Corruption,
+                format!(
+                    "active checkpoint generation {} for stream {stream_id:?} failed CRC32 verification on gap resync",
+                    active.generation
+                ),
+            )));
+        }
+        let expected_cp = active.to_stream_checkpoint();
+        if let Some(meta_cp) = meta.checkpoint
+            && meta_cp != expected_cp
+        {
+            return Err(DurableError::Storage(StorageError::backend(
+                BackendErrorKind::Corruption,
+                format!(
+                    "stream metadata checkpoint disagrees with verified active checkpoint for {stream_id:?}"
+                ),
+            )));
+        }
+        return Ok(Some(expected_cp));
+    }
+    Ok(meta.checkpoint)
+}
+
+async fn apply_pg_schedule_op_tx(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    op: &ScheduleOp,
+) -> Result<(), DurableError> {
+    match op {
+        ScheduleOp::Upsert(spec) => {
+            let sel = format!("SELECT generation FROM \"{prefix}_timers\" WHERE schedule_id = $1");
+            let prev: Option<i64> = tx
+                .query_opt(&sel, &[&spec.schedule_id])
+                .await
+                .map_err(map_pg_err)?
+                .map(|r| r.get(0));
+            let next_gen = prev.map_or(1, |g| g.saturating_add(1));
+            let interval_ms = match spec.recurrence {
+                Recurrence::OneShot => None,
+                Recurrence::Every { interval_ms } => Some(u64_to_i64(interval_ms.max(1))),
+            };
+            let late_max_ms = match spec.late_policy {
+                LatePolicy::FireImmediately => None,
+                LatePolicy::ExpireAfter { max_lateness_ms } => Some(u64_to_i64(max_lateness_ms)),
+            };
+            let missed = encode_missed_policy(spec.missed_policy);
+            let due_i64 = u64_to_i64(spec.due_at_ms);
+            let cap_i32 = usize_to_i32(spec.inbox_capacity.max(1));
+            let upsert = format!(
+                "INSERT INTO \"{prefix}_timers\"
+                 (schedule_id, generation, occurrence_seq, target_address, handler_name, codec,
+                  payload, next_run_ms, interval_ms, late_max_ms, missed_policy,
+                  inbox_capacity, active, unknown_preserved)
+                 VALUES ($1, $2, 0, $3, $4, $5, $6, $7, $8, $9, $10, $11, TRUE, FALSE)
+                 ON CONFLICT (schedule_id) DO UPDATE SET
+                   generation = EXCLUDED.generation,
+                   occurrence_seq = 0,
+                   target_address = EXCLUDED.target_address,
+                   handler_name = EXCLUDED.handler_name,
+                   codec = EXCLUDED.codec,
+                   payload = EXCLUDED.payload,
+                   next_run_ms = EXCLUDED.next_run_ms,
+                   interval_ms = EXCLUDED.interval_ms,
+                   late_max_ms = EXCLUDED.late_max_ms,
+                   missed_policy = EXCLUDED.missed_policy,
+                   inbox_capacity = EXCLUDED.inbox_capacity,
+                   active = TRUE,
+                   unknown_preserved = FALSE"
+            );
+            tx.execute(
+                &upsert,
+                &[
+                    &spec.schedule_id,
+                    &next_gen,
+                    &spec.target_address,
+                    &spec.handler_name,
+                    &spec.codec,
+                    &spec.payload,
+                    &due_i64,
+                    &interval_ms,
+                    &late_max_ms,
+                    &missed,
+                    &cap_i32,
+                ],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        }
+        ScheduleOp::Cancel { schedule_id } => {
+            let upd =
+                format!("UPDATE \"{prefix}_timers\" SET active = FALSE WHERE schedule_id = $1");
+            tx.execute(&upd, &[schedule_id]).await.map_err(map_pg_err)?;
+        }
+    }
+    Ok(())
+}
+
+async fn load_pg_schedule_tx(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    schedule_id: &str,
+) -> Result<Option<ScheduleRecord>, DurableError> {
+    let sql = format!(
+        "SELECT schedule_id, generation, occurrence_seq, target_address, handler_name, codec,
+                payload, next_run_ms, interval_ms, late_max_ms, missed_policy,
+                inbox_capacity, active, unknown_preserved
+         FROM \"{prefix}_timers\" WHERE schedule_id = $1"
+    );
+    let Some(row) = tx
+        .query_opt(&sql, &[&schedule_id])
+        .await
+        .map_err(map_pg_err)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(row_to_schedule(&row)?))
+}
+
+async fn admit_one_pg_schedule_tx(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    rec: &ScheduleRecord,
+    now_ms: u64,
+    known_handlers: Option<&BTreeSet<String>>,
+) -> Result<Option<Vec<DueOccurrence>>, DurableError> {
+    if let Some(known) = known_handlers
+        && !known.contains(&rec.handler_name)
+    {
+        let upd = format!(
+            "UPDATE \"{prefix}_timers\" SET unknown_preserved = TRUE
+             WHERE schedule_id = $1 AND active = TRUE"
+        );
+        tx.execute(&upd, &[&rec.schedule_id])
+            .await
+            .map_err(map_pg_err)?;
+        return Ok(Some(Vec::new()));
+    }
+    let Some(plan) = compute_advance_plan(rec, now_ms) else {
+        return Ok(Some(Vec::new()));
+    };
+    let mut admitted = Vec::with_capacity(plan.occurrences.len());
+    for mut occ in plan.occurrences {
+        let sel_rcpt = format!("SELECT seq FROM \"{prefix}_receipts\" WHERE receipt_key = $1");
+        if let Some(row) = tx
+            .query_opt(&sel_rcpt, &[&occ.occurrence_id])
+            .await
+            .map_err(map_pg_err)?
+        {
+            occ.admitted_seq = Some(i64_to_u64(row.get(0)));
+            admitted.push(occ);
+            continue;
+        }
+        let next_seq =
+            next_inbox_seq_checked(tx, prefix, &occ.target_address, rec.inbox_capacity).await?;
+        let envelope_bytes = ScheduledCommandEnvelope::from_occurrence(&occ).encode_bytes()?;
+        insert_inbox_and_receipt(
+            tx,
+            prefix,
+            &occ.target_address,
+            next_seq,
+            &occ.occurrence_id,
+            SCHEDULE_INBOX_CODEC,
+            &envelope_bytes,
+            None,
+            None,
+        )
+        .await?;
+        occ.admitted_seq = Some(i64_to_u64(next_seq));
+        admitted.push(occ);
+    }
+    let upd_timer = format!(
+        "UPDATE \"{prefix}_timers\"
+         SET occurrence_seq = $2, next_run_ms = $3, active = $4, unknown_preserved = FALSE
+         WHERE schedule_id = $1 AND generation = $5 AND active = TRUE"
+    );
+    let next_occ = u64_to_i64(plan.next_occurrence_seq);
+    let next_nr = u64_to_i64(plan.next_run_ms);
+    let gen_i64 = u64_to_i64(rec.generation);
+    let updated = tx
+        .execute(
+            &upd_timer,
+            &[
+                &rec.schedule_id,
+                &next_occ,
+                &next_nr,
+                &plan.next_active,
+                &gen_i64,
+            ],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    if updated != 1 {
+        return Ok(None);
+    }
+    Ok(Some(admitted))
+}
+
+fn row_to_inbox(r: &Row) -> InboxEntry {
+    InboxEntry {
+        address: r.get(0),
+        seq: i64_to_u64(r.get(1)),
+        receipt_key: r.get(2),
+        codec: r.get(3),
+        payload: r.get(4),
+        attempts: i32_to_u32(r.get(5)),
+        next_retry_ms: i64_to_u64(r.get(6)),
+        last_error: r.get(7),
+        exhausted: r.get(8),
+    }
+}
+
+fn row_to_outbox(r: &Row) -> OutboxRecord {
+    let status_str: String = r.get(6);
+    let status = match status_str.as_str() {
+        "claimed" => EffectStatus::Claimed,
+        "delivered" => EffectStatus::Delivered,
+        "unknown" => EffectStatus::Unknown,
+        "failed" => EffectStatus::Failed,
+        _ => EffectStatus::Pending,
+    };
+    OutboxRecord {
+        id: DurableEffectId {
+            address: r.get(0),
+            seq: i64_to_u64(r.get(1)),
+            index: usize::try_from(r.get::<_, i32>(2)).unwrap_or(0),
+        },
+        target: r.get(3),
+        payload: r.get(4),
+        idempotent: r.get(5),
+        status,
+        claim_owner: r.get(7),
+        claim_epoch: i64_to_u64(r.get(8)),
+        attempts: i32_to_u32(r.get(9)),
+        next_retry_ms: i64_to_u64(r.get(10)),
+        last_error: r.get(11),
+    }
+}
+
+fn row_to_stream_event(r: &Row) -> StreamEvent {
+    StreamEvent {
+        stream_id: r.get(0),
+        position: i64_to_u64(r.get(1)),
+        address: r.get(2),
+        turn_seq: i64_to_u64(r.get(3)),
+        schema_version: i32_to_u32(r.get(4)),
+        payload: r.get(5),
+    }
+}
+
+fn row_to_checkpoint(r: &Row) -> Result<VerifiedCheckpoint, DurableError> {
+    let stream_id: String = r.get(0);
+    let gen_i64: i64 = r.get(1);
+    let generation = u64::try_from(gen_i64).map_err(|_| {
+        StorageError::backend(
+            BackendErrorKind::Corruption,
+            format!("negative checkpoint generation: {gen_i64}"),
+        )
+    })?;
+    let pos_i64: i64 = r.get(2);
+    let position = u64::try_from(pos_i64).map_err(|_| {
+        StorageError::backend(
+            BackendErrorKind::Corruption,
+            format!("negative checkpoint position: {pos_i64}"),
+        )
+    })?;
+    let schema_i32: i32 = r.get(3);
+    let schema_version = u32::try_from(schema_i32).map_err(|_| {
+        StorageError::backend(
+            BackendErrorKind::Corruption,
+            format!("negative checkpoint schema_version: {schema_i32}"),
+        )
+    })?;
+    let snapshot: Vec<u8> = r.get(4);
+    let crc_i64: i64 = r.get(5);
+    let crc32 = u32::try_from(crc_i64).map_err(|_| {
+        StorageError::backend(
+            BackendErrorKind::Corruption,
+            format!("out-of-range checkpoint crc32: {crc_i64}"),
+        )
+    })?;
+    let state_str: String = r.get(6);
+    let state = match state_str.as_str() {
+        "staging" => CheckpointState::Staging,
+        "active" => CheckpointState::Active,
+        "superseded" => CheckpointState::Superseded,
+        other => {
+            return Err(DurableError::Storage(StorageError::backend(
+                BackendErrorKind::Corruption,
+                format!("unknown checkpoint state: {other:?}"),
+            )));
+        }
+    };
+    Ok(VerifiedCheckpoint {
+        stream_id,
+        generation,
+        position,
+        schema_version,
+        snapshot,
+        crc32,
+        state,
+    })
+}
+
+fn row_to_schedule(r: &Row) -> Result<ScheduleRecord, DurableError> {
+    let interval_opt: Option<i64> = r.get(8);
+    let late_opt: Option<i64> = r.get(9);
+    let missed_str: String = r.get(10);
+    let missed_policy = decode_missed_policy(&missed_str)?;
+    Ok(ScheduleRecord {
+        schedule_id: r.get(0),
+        generation: i64_to_u64(r.get(1)),
+        occurrence_seq: i64_to_u64(r.get(2)),
+        target_address: r.get(3),
+        handler_name: r.get(4),
+        codec: r.get(5),
+        payload: r.get(6),
+        next_run_ms: i64_to_u64(r.get(7)),
+        recurrence: match interval_opt {
+            Some(ms) => Recurrence::Every {
+                interval_ms: i64_to_u64(ms).max(1),
+            },
+            None => Recurrence::OneShot,
+        },
+        late_policy: match late_opt {
+            Some(ms) => LatePolicy::ExpireAfter {
+                max_lateness_ms: i64_to_u64(ms),
+            },
+            None => LatePolicy::FireImmediately,
+        },
+        missed_policy,
+        inbox_capacity: usize::try_from(r.get::<_, i32>(11)).unwrap_or(1).max(1),
+        active: r.get(12),
+        unknown_handler_preserved: r.get(13),
+    })
+}
+
+fn decode_receipt_status(status: &str, seq: u64) -> AckStatus {
+    match status {
+        "committed" => AckStatus::Committed { seq },
+        "rejected" => AckStatus::Rejected { seq },
+        _ => AckStatus::Accepted {
+            level: AdmissionLevel::LocalDisk,
+            seq,
+        },
+    }
+}
+
+fn u64_to_i64(val: u64) -> i64 {
+    i64::try_from(val).unwrap_or(i64::MAX)
+}
+
+fn i64_to_u64(val: i64) -> u64 {
+    u64::try_from(val).unwrap_or(0)
+}
+
+fn u32_to_i32(val: u32) -> i32 {
+    i32::try_from(val).unwrap_or(i32::MAX)
+}
+
+fn i32_to_u32(val: i32) -> u32 {
+    u32::try_from(val).unwrap_or(0)
+}
+
+fn usize_to_i32(val: usize) -> i32 {
+    i32::try_from(val).unwrap_or(i32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use relega_storage::ManualClock;
+
+    #[test]
+    fn durable_prefix_enforces_postgres_63_byte_namedatalen_for_all_tables_and_indexes() {
+        assert_eq!(MAX_DURABLE_PREFIX_LEN, 44);
+        let max_prefix = "p".repeat(44);
+        let too_long = "p".repeat(45);
+        assert_eq!(
+            validate_pg_ident(&max_prefix, MAX_DURABLE_PREFIX_LEN),
+            Ok(())
+        );
+        assert_eq!(
+            validate_pg_ident(&too_long, MAX_DURABLE_PREFIX_LEN),
+            Err(StorageError::InvalidTableName)
+        );
+
+        let ddl = build_durable_ddl(&max_prefix);
+        for suffix in [
+            "_actors",
+            "_inbox",
+            "_receipts",
+            "_outbox",
+            "_domain_ops",
+            "_stream",
+            "_stream_meta",
+            "_stream_checkpoints",
+            "_cp_one_active",
+            "_subscriptions",
+            "_ingress_cursor",
+            "_timers",
+        ] {
+            let ident = format!("{max_prefix}{suffix}");
+            assert!(
+                ident.len() <= PG_MAX_IDENT_LEN,
+                "identifier {ident} exceeds 63 bytes ({})",
+                ident.len()
+            );
+            assert!(
+                ddl.contains(&format!("\"{ident}\"")),
+                "DDL missing identifier {ident}"
+            );
+        }
+        assert!(ddl.contains("CHECK (state IN ('staging', 'active', 'superseded'))"));
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_prefix_longer_than_44_bytes_before_dialing() {
+        let too_long = "p".repeat(45);
+        let err = PostgresDurableHost::connect_with_prefix_and_clock(
+            "postgres://127.0.0.1:1/unused",
+            &too_long,
+            ManualClock::new(0),
+        )
+        .await
+        .expect_err("prefix > 44 bytes must be rejected");
+        assert_eq!(err, StorageError::InvalidTableName);
+    }
+}

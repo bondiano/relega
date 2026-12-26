@@ -698,8 +698,9 @@ pub struct ScheduledJob {
     pub interval_ms: Option<u64>,
 }
 
-/// Storage bridge implemented by durable backends (such as `SqliteDurableHost`)
-/// to drive [`Scheduler`] without coupling `relega-tokio` to a specific DB driver.
+/// Storage bridge implemented by durable backends (such as `SqliteDurableHost`,
+/// `PostgresDurableHost`, or `KvScheduleStore`) to drive [`Scheduler`] without
+/// coupling `relega-tokio` to a specific DB driver.
 pub trait ScheduleBackend: Send + Sync + 'static {
     /// Current backend clock time in milliseconds.
     fn now_ms(&self) -> u64;
@@ -713,13 +714,13 @@ pub trait ScheduleBackend: Send + Sync + 'static {
         payload: &[u8],
         due_at_ms: u64,
         interval_ms: Option<u64>,
-    ) -> Result<u64, String>;
+    ) -> impl Future<Output = Result<u64, String>> + Send;
 
     /// Cancel a pending job by ID; returns `true` if it was active.
-    fn cancel_job(&self, job_id: &str) -> Result<bool, String>;
+    fn cancel_job(&self, job_id: &str) -> impl Future<Output = Result<bool, String>> + Send;
 
     /// List currently pending active jobs ordered by `(next_run_ms, job_id)`.
-    fn list_pending(&self) -> Result<Vec<ScheduledJob>, String>;
+    fn list_pending(&self) -> impl Future<Output = Result<Vec<ScheduledJob>, String>> + Send;
 
     /// CAS-claim one due job for `(job_id, expected_generation, expected_next_run_ms)`.
     ///
@@ -730,7 +731,7 @@ pub trait ScheduleBackend: Send + Sync + 'static {
         expected_generation: u64,
         expected_next_run_ms: u64,
         known_handlers: &BTreeSet<String>,
-    ) -> Result<Vec<ScheduledJob>, String>;
+    ) -> impl Future<Output = Result<Vec<ScheduledJob>, String>> + Send;
 }
 
 /// Complete `S4` scheduler runtime combining a pluggable [`ScheduleBackend`] with
@@ -787,7 +788,7 @@ where
     }
 
     /// Schedule (or replace by ID) a one-shot job firing after `delay` (`AC-S4.1`).
-    pub fn run_after(
+    pub async fn run_after(
         &self,
         job_id: &str,
         target_key: &str,
@@ -799,10 +800,11 @@ where
         let due_at = self.backend.now_ms().saturating_add(delay_ms);
         self.backend
             .upsert_job(job_id, target_key, handler_name, payload, due_at, None)
+            .await
     }
 
     /// Schedule (or replace by ID) a recurring job firing every `interval` (`AC-S4.1`).
-    pub fn run_every(
+    pub async fn run_every(
         &self,
         job_id: &str,
         target_key: &str,
@@ -814,43 +816,46 @@ where
             .unwrap_or(u64::MAX)
             .max(1);
         let first_due = self.backend.now_ms().saturating_add(interval_ms);
-        self.backend.upsert_job(
-            job_id,
-            target_key,
-            handler_name,
-            payload,
-            first_due,
-            Some(interval_ms),
-        )
+        self.backend
+            .upsert_job(
+                job_id,
+                target_key,
+                handler_name,
+                payload,
+                first_due,
+                Some(interval_ms),
+            )
+            .await
     }
 
     /// Cancel a job both in persistent storage (if pending) AND in flight (if executing) (`AC-S4.1`).
     ///
     /// Returns `true` if either a pending schedule or a running job was cancelled.
-    pub fn cancel(&self, job_id: &str) -> Result<bool, String> {
-        let pending_cancelled = self.backend.cancel_job(job_id)?;
+    pub async fn cancel(&self, job_id: &str) -> Result<bool, String> {
+        let pending_cancelled = self.backend.cancel_job(job_id).await?;
         let running_cancelled = self.runner.cancel_running(job_id);
         Ok(pending_cancelled || running_cancelled)
     }
 
     /// List currently pending active jobs ordered by `(next_run_ms, job_id)` (`AC-S4.1`).
-    pub fn list_pending(&self) -> Result<Vec<ScheduledJob>, String> {
-        self.backend.list_pending()
+    pub async fn list_pending(&self) -> Result<Vec<ScheduledJob>, String> {
+        self.backend.list_pending().await
     }
 
     /// Poll due jobs once using CAS claiming per schedule and dispatch claimed jobs to [`JobRunner`].
-    pub fn tick_once(&self) -> Result<Vec<JoinHandle<JobRunOutcome>>, String> {
+    pub async fn tick_once(&self) -> Result<Vec<JoinHandle<JobRunOutcome>>, String> {
         let now = self.backend.now_ms();
         let known = self.runner.registered_handler_names();
-        let pending = self.backend.list_pending()?;
+        let pending = self.backend.list_pending().await?;
         let mut spawned = Vec::new();
         for job in pending {
             if job.next_run_ms > now {
                 break;
             }
-            let claimed =
-                self.backend
-                    .claim_due(&job.job_id, job.generation, job.next_run_ms, &known)?;
+            let claimed = self
+                .backend
+                .claim_due(&job.job_id, job.generation, job.next_run_ms, &known)
+                .await?;
             for occ in claimed {
                 match self.runner.spawn_job(
                     occ.job_id.clone(),
@@ -886,32 +891,74 @@ where
         let backend = Arc::clone(&self.backend);
         let mut stop_rx = self.loop_stop_tx.subscribe();
         let handle = spawn(async move {
-            loop {
+            'poll: loop {
+                if *stop_rx.borrow() {
+                    break 'poll;
+                }
                 let now = backend.now_ms();
                 let known = runner.registered_handler_names();
-                if let Ok(pending) = backend.list_pending() {
-                    for job in pending {
-                        if job.next_run_ms > now {
-                            break;
-                        }
-                        if let Ok(claimed) =
-                            backend.claim_due(&job.job_id, job.generation, job.next_run_ms, &known)
-                        {
-                            for occ in claimed {
-                                debug!(job_id = %occ.job_id, "scheduler dispatching due job");
-                                let _ = runner.spawn_job(
-                                    occ.job_id,
-                                    &occ.handler_name,
-                                    occ.target_key,
-                                    occ.payload,
-                                );
+                let pending_res = select! {
+                    biased;
+                    () = wait_flag(&mut stop_rx) => break 'poll,
+                    res = backend.list_pending() => res,
+                };
+                match pending_res {
+                    Ok(pending) => {
+                        for job in pending {
+                            if *stop_rx.borrow() {
+                                break 'poll;
+                            }
+                            if job.next_run_ms > now {
+                                break;
+                            }
+                            let claim_res = select! {
+                                biased;
+                                () = wait_flag(&mut stop_rx) => break 'poll,
+                                res = backend.claim_due(
+                                    &job.job_id,
+                                    job.generation,
+                                    job.next_run_ms,
+                                    &known,
+                                ) => res,
+                            };
+                            match claim_res {
+                                Ok(claimed) => {
+                                    for occ in claimed {
+                                        if *stop_rx.borrow() {
+                                            break 'poll;
+                                        }
+                                        debug!(job_id = %occ.job_id, "scheduler dispatching due job");
+                                        if let Err(err) = runner.spawn_job(
+                                            occ.job_id.clone(),
+                                            &occ.handler_name,
+                                            occ.target_key,
+                                            occ.payload,
+                                        ) {
+                                            warn!(
+                                                job_id = %occ.job_id,
+                                                error = %err,
+                                                "claimed scheduled job could not be spawned"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        job_id = %job.job_id,
+                                        error = %err,
+                                        "scheduler failed to claim due job"
+                                    );
+                                }
                             }
                         }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "scheduler failed to list pending jobs");
                     }
                 }
                 select! {
                     biased;
-                    () = wait_flag(&mut stop_rx) => break,
+                    () = wait_flag(&mut stop_rx) => break 'poll,
                     () = sleep(poll_interval) => {}
                 }
             }
@@ -921,15 +968,270 @@ where
 
     /// Stop the polling loop (if started) and shut down [`JobRunner`] to full quiescence.
     pub async fn shutdown(&self, grace: Duration) -> SchedulerShutdownReport {
+        let started = Instant::now();
         let _ = self.loop_stop_tx.send(true);
         let loop_handle = self
             .loop_task
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(handle) = loop_handle {
-            let _ = handle.await;
+        if let Some(mut handle) = loop_handle
+            && timeout(grace, &mut handle).await.is_err()
+        {
+            handle.abort();
+            let _ = timeout(Duration::from_millis(50), handle).await;
         }
-        self.runner.shutdown(grace).await
+        let remaining = grace.saturating_sub(started.elapsed());
+        self.runner.shutdown(remaining).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::ready;
+    use std::sync::atomic::AtomicUsize;
+
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    struct DummyFactory;
+
+    impl BackgroundContextFactory<(), ()> for DummyFactory {
+        fn create(&self, _job_id: &str, _target_key: &str) -> ContextCreateFuture<'_, (), ()> {
+            Box::pin(ready(Ok(((), ()))))
+        }
+    }
+
+    fn make_runner() -> JobRunner<(), (), DummyFactory> {
+        let dispatch: OwnerDispatchFn = Arc::new(|_, _| Box::pin(ready(Ok(()))));
+        JobRunner::new(DummyFactory, ContextRetryPolicy::default(), dispatch)
+    }
+
+    struct StalledListBackend {
+        entered_list: Arc<Notify>,
+        claims: Arc<AtomicUsize>,
+    }
+
+    impl ScheduleBackend for StalledListBackend {
+        fn now_ms(&self) -> u64 {
+            1_000
+        }
+
+        fn upsert_job(
+            &self,
+            _job_id: &str,
+            _target_key: &str,
+            _handler_name: &str,
+            _payload: &[u8],
+            _due_at_ms: u64,
+            _interval_ms: Option<u64>,
+        ) -> impl Future<Output = Result<u64, String>> + Send {
+            ready(Ok(1))
+        }
+
+        fn cancel_job(&self, _job_id: &str) -> impl Future<Output = Result<bool, String>> + Send {
+            ready(Ok(false))
+        }
+
+        async fn list_pending(&self) -> Result<Vec<ScheduledJob>, String> {
+            self.entered_list.notify_one();
+            pending::<()>().await;
+            Ok(Vec::new())
+        }
+
+        fn claim_due(
+            &self,
+            _job_id: &str,
+            _expected_generation: u64,
+            _expected_next_run_ms: u64,
+            _known_handlers: &BTreeSet<String>,
+        ) -> impl Future<Output = Result<Vec<ScheduledJob>, String>> + Send {
+            self.claims.fetch_add(1, Ordering::SeqCst);
+            ready(Ok(Vec::new()))
+        }
+    }
+
+    struct StalledClaimBackend {
+        entered_claim: Arc<Notify>,
+        claims: Arc<AtomicUsize>,
+        pending_jobs: Vec<ScheduledJob>,
+    }
+
+    impl ScheduleBackend for StalledClaimBackend {
+        fn now_ms(&self) -> u64 {
+            1_000
+        }
+
+        fn upsert_job(
+            &self,
+            _job_id: &str,
+            _target_key: &str,
+            _handler_name: &str,
+            _payload: &[u8],
+            _due_at_ms: u64,
+            _interval_ms: Option<u64>,
+        ) -> impl Future<Output = Result<u64, String>> + Send {
+            ready(Ok(1))
+        }
+
+        fn cancel_job(&self, _job_id: &str) -> impl Future<Output = Result<bool, String>> + Send {
+            ready(Ok(false))
+        }
+
+        fn list_pending(&self) -> impl Future<Output = Result<Vec<ScheduledJob>, String>> + Send {
+            ready(Ok(self.pending_jobs.clone()))
+        }
+
+        async fn claim_due(
+            &self,
+            _job_id: &str,
+            _expected_generation: u64,
+            _expected_next_run_ms: u64,
+            _known_handlers: &BTreeSet<String>,
+        ) -> Result<Vec<ScheduledJob>, String> {
+            self.claims.fetch_add(1, Ordering::SeqCst);
+            self.entered_claim.notify_one();
+            pending::<()>().await;
+            Ok(Vec::new())
+        }
+    }
+
+    struct GateListBackend {
+        release_list: Arc<Notify>,
+        entered_list: Arc<Notify>,
+        claims: Arc<AtomicUsize>,
+        pending_jobs: Vec<ScheduledJob>,
+    }
+
+    impl ScheduleBackend for GateListBackend {
+        fn now_ms(&self) -> u64 {
+            1_000
+        }
+
+        fn upsert_job(
+            &self,
+            _job_id: &str,
+            _target_key: &str,
+            _handler_name: &str,
+            _payload: &[u8],
+            _due_at_ms: u64,
+            _interval_ms: Option<u64>,
+        ) -> impl Future<Output = Result<u64, String>> + Send {
+            ready(Ok(1))
+        }
+
+        fn cancel_job(&self, _job_id: &str) -> impl Future<Output = Result<bool, String>> + Send {
+            ready(Ok(false))
+        }
+
+        async fn list_pending(&self) -> Result<Vec<ScheduledJob>, String> {
+            self.entered_list.notify_one();
+            self.release_list.notified().await;
+            Ok(self.pending_jobs.clone())
+        }
+
+        fn claim_due(
+            &self,
+            _job_id: &str,
+            _expected_generation: u64,
+            _expected_next_run_ms: u64,
+            _known_handlers: &BTreeSet<String>,
+        ) -> impl Future<Output = Result<Vec<ScheduledJob>, String>> + Send {
+            self.claims.fetch_add(1, Ordering::SeqCst);
+            ready(Ok(Vec::new()))
+        }
+    }
+
+    fn due_job(id: &str) -> ScheduledJob {
+        ScheduledJob {
+            job_id: id.to_owned(),
+            generation: 1,
+            target_key: String::from("chat:1"),
+            handler_name: String::from("noop"),
+            payload: Vec::new(),
+            next_run_ms: 500,
+            interval_ms: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_completes_promptly_when_list_pending_is_stalled() {
+        let entered = Arc::new(Notify::new());
+        let claims = Arc::new(AtomicUsize::new(0));
+        let scheduler = Scheduler::new(
+            make_runner(),
+            StalledListBackend {
+                entered_list: Arc::clone(&entered),
+                claims: Arc::clone(&claims),
+            },
+        );
+        scheduler.register_handler("noop", |_| async { Ok(()) });
+        scheduler.start_loop(Duration::from_millis(10));
+        entered.notified().await;
+
+        let started = Instant::now();
+        let report = timeout(
+            Duration::from_millis(500),
+            scheduler.shutdown(Duration::from_millis(100)),
+        )
+        .await
+        .expect("shutdown must not hang on stalled list_pending");
+        assert!(!report.timed_out);
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(claims.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_completes_promptly_when_claim_due_is_stalled_and_claims_no_more_jobs() {
+        let entered = Arc::new(Notify::new());
+        let claims = Arc::new(AtomicUsize::new(0));
+        let scheduler = Scheduler::new(
+            make_runner(),
+            StalledClaimBackend {
+                entered_claim: Arc::clone(&entered),
+                claims: Arc::clone(&claims),
+                pending_jobs: vec![due_job("j1"), due_job("j2"), due_job("j3")],
+            },
+        );
+        scheduler.register_handler("noop", |_| async { Ok(()) });
+        scheduler.start_loop(Duration::from_millis(10));
+        entered.notified().await;
+
+        let started = Instant::now();
+        let report = timeout(
+            Duration::from_millis(500),
+            scheduler.shutdown(Duration::from_millis(100)),
+        )
+        .await
+        .expect("shutdown must not hang on stalled claim_due");
+        assert!(!report.timed_out);
+        assert!(started.elapsed() < Duration::from_millis(200));
+        // Only the single in-flight claim that started BEFORE shutdown ran; j2 & j3 were never claimed.
+        assert_eq!(claims.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_prevents_claiming_pending_jobs_after_stop_signal() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let claims = Arc::new(AtomicUsize::new(0));
+        let scheduler = Scheduler::new(
+            make_runner(),
+            GateListBackend {
+                release_list: Arc::clone(&release),
+                entered_list: Arc::clone(&entered),
+                claims: Arc::clone(&claims),
+                pending_jobs: vec![due_job("j1"), due_job("j2")],
+            },
+        );
+        scheduler.register_handler("noop", |_| async { Ok(()) });
+        scheduler.start_loop(Duration::from_millis(10));
+        entered.notified().await;
+
+        let report = scheduler.shutdown(Duration::from_millis(100)).await;
+        release.notify_one();
+        assert!(!report.timed_out);
+        assert_eq!(claims.load(Ordering::SeqCst), 0);
     }
 }

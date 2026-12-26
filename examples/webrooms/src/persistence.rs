@@ -878,7 +878,7 @@ impl ClusterPrivateBackend {
             )
             .await?
         {
-            Outcome::Admitted(seq) => Ok(Ok(seq)),
+            Outcome::Admitted(seq) | Outcome::Duplicate(seq) => Ok(Ok(seq)),
             Outcome::Rejected(rej) => Ok(Err(rej)),
             _ => Err(ClusterError::Unknown),
         }
@@ -893,7 +893,11 @@ impl ClusterPrivateBackend {
         let key = Self::chat_key(room_id, user);
         let mut results = Vec::new();
         loop {
-            let Some(view) = self.node.read_chat_quorum(0, key, CLUSTER_DEADLINE).await? else {
+            let Some(view) = self
+                .node
+                .read_chat_quorum(0, key.clone(), CLUSTER_DEADLINE)
+                .await?
+            else {
                 break;
             };
             if view.inbox.is_empty() {
@@ -917,7 +921,7 @@ impl ClusterPrivateBackend {
                     .propose(
                         0,
                         Command::Claim {
-                            key,
+                            key: key.clone(),
                             worker: self.node.worker(),
                         },
                         CLUSTER_DEADLINE,
@@ -933,7 +937,15 @@ impl ClusterPrivateBackend {
             let input_text = String::from_utf8(view.inbox[0].1.clone()).unwrap_or_default();
             let Outcome::Begun(ticket) = self
                 .node
-                .propose(0, Command::Begin { key, owner, seq }, CLUSTER_DEADLINE)
+                .propose(
+                    0,
+                    Command::Begin {
+                        key: key.clone(),
+                        owner,
+                        seq,
+                    },
+                    CLUSTER_DEADLINE,
+                )
                 .await?
             else {
                 break;

@@ -1,6 +1,12 @@
 //! A single cancellable intake loop with an admission cursor.
 
-use std::{collections::HashSet, future::ready, hash::Hash, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    future::{Future, ready},
+    hash::Hash,
+    sync::Arc,
+    time::Duration,
+};
 
 use relega_client::{
     ClientError, Execute,
@@ -12,7 +18,19 @@ use relega_core::bot::Program;
 use thiserror::Error;
 use tokio::{runtime::Handle, sync::watch, task::JoinHandle, time::sleep};
 
+use crate::webhook::IngressFuture;
 use crate::{Actors, ConfigError, Initialize, Registry, RejectReason};
+
+/// Bounded exponential backoff schedule used while an ingress-only polling batch waits
+/// for cluster inbox capacity or quorum recovery (resets on any progress).
+const INGRESS_BACKOFF_STEPS: &[Duration] = &[
+    Duration::from_millis(25),
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(1000),
+];
 
 /// Lifecycle of a single intake loop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,13 +82,26 @@ pub enum IngressAdmission {
     Unknown,
 }
 
-/// Optional durable intake bridge for `S7` logged-mode Telegram polling (`AC-S7.1`, `AC-S7.4`).
+/// Optional durable intake bridge for `S7` and `R2 + S6` logged-mode Telegram polling.
 pub trait DurableIngress: Send + Sync + 'static {
     /// Atomically persist `update` and its `(bot_id, update_id)` receipt before confirming ingress.
-    fn admit(&self, update: &Update) -> Result<IngressAdmission, String>;
+    fn admit<'a>(
+        &'a self,
+        update: &'a Update,
+    ) -> IngressFuture<'a, Result<IngressAdmission, String>>;
 
-    /// Persist the confirmed contiguous next Telegram `offset`.
-    fn confirm_offset(&self, next_offset: i64) -> Result<(), String>;
+    /// Persist or observe the confirmed contiguous next Telegram `offset`.
+    fn confirm_offset(&self, next_offset: i64) -> IngressFuture<'_, Result<(), String>>;
+
+    /// Canonical per-key head-of-line blocking identifier for `update`.
+    ///
+    /// When `Some(key)` is returned, [`Polling`] tracks per-key backpressure using
+    /// that canonical ingress key instead of the local actor registry's key closure,
+    /// and in [`Polling::cluster_ingress`] mode skips the local registry's key selector
+    /// so ingress routing never diverges from the cluster.
+    fn blocking_key(&self, _update: &Update) -> Option<String> {
+        None
+    }
 }
 
 /// Terminal failures delivered once by [`Running::wait`].
@@ -166,6 +197,8 @@ struct Settings {
     drop_pending: bool,
     grace: Duration,
     durable: Option<Arc<dyn DurableIngress>>,
+    ingress_only: bool,
+    retry_unknown: bool,
 }
 
 /// A typed source of Telegram updates. The managed client and a custom
@@ -357,6 +390,8 @@ impl<A, B> Polling<A, B> {
                 drop_pending: false,
                 grace: Duration::from_secs(5),
                 durable: None,
+                ingress_only: false,
+                retry_unknown: false,
             },
             start_hook: |_| {},
             stop_hook: |_| {},
@@ -400,6 +435,19 @@ impl<A, B, Start, Stop> Polling<A, B, Start, Stop> {
     /// only after durable admission and deduplicates redelivered updates across restarts.
     pub fn durable_ingress(mut self, ingress: impl DurableIngress) -> Self {
         self.settings.durable = Some(Arc::new(ingress));
+        self.settings.ingress_only = false;
+        self.settings.retry_unknown = false;
+        self
+    }
+
+    /// Attach an opt-in cluster durable ingress (`R2 + S6`): the single poller owns only
+    /// the bot cursor, never dispatches into local actors or claims chat ownership, waits
+    /// with backoff when a chat's cluster inbox is full, and retries transient `Unknown`
+    /// quorum outcomes idempotently by original `update_id`.
+    pub fn cluster_ingress(mut self, ingress: impl DurableIngress) -> Self {
+        self.settings.durable = Some(Arc::new(ingress));
+        self.settings.ingress_only = true;
+        self.settings.retry_unknown = true;
         self
     }
 
@@ -560,7 +608,11 @@ where
             if self.is_closed() {
                 return Err(PollError::Closed);
             }
-            let limit = self.available().min(usize::from(options.limit));
+            let limit = if options.ingress_only {
+                usize::from(options.limit)
+            } else {
+                self.available().min(usize::from(options.limit))
+            };
             if limit == 0 {
                 capacity.changed().await.map_err(|_| PollError::Closed)?;
                 continue;
@@ -574,8 +626,7 @@ where
             }
             match api.fetch(request).await {
                 Ok(batch) => {
-                    self.admit_batch(batch, state, options.durable.as_deref())
-                        .await?;
+                    self.admit_batch(batch, state, options).await?;
                     delays = Backoff::default();
                     recovered = false;
                     sleep(interval).await;
@@ -603,49 +654,150 @@ where
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "ordered batch admission loop preserving per-key order, canonical ingress keys, exponential backoff, and contiguous cursor advancement"
+    )]
     async fn admit_batch<X>(
         &self,
         updates: Vec<Update>,
         state: &watch::Sender<Progress>,
-        durable: Option<&dyn DurableIngress>,
+        options: &Settings,
     ) -> Result<(), PollError<X>> {
+        enum PendingItem<K> {
+            IngressOnly {
+                blocking_key: String,
+                update: Box<Update>,
+            },
+            Actor {
+                actor_key: K,
+                ingress_key: Option<String>,
+                update: Box<Update>,
+            },
+        }
+
+        impl<K: Eq + Hash> PendingItem<K> {
+            const fn update(&self) -> &Update {
+                match self {
+                    Self::IngressOnly { update, .. } | Self::Actor { update, .. } => update,
+                }
+            }
+
+            fn is_blocked(
+                &self,
+                blocked_keys: &HashSet<String>,
+                blocked_actors: &HashSet<K>,
+            ) -> bool {
+                match self {
+                    Self::IngressOnly { blocking_key, .. } => blocked_keys.contains(blocking_key),
+                    Self::Actor {
+                        actor_key,
+                        ingress_key,
+                        ..
+                    } => {
+                        ingress_key
+                            .as_ref()
+                            .is_some_and(|key| blocked_keys.contains(key))
+                            || blocked_actors.contains(actor_key)
+                    }
+                }
+            }
+
+            fn mark_blocked(
+                &self,
+                blocked_keys: &mut HashSet<String>,
+                blocked_actors: &mut HashSet<K>,
+            ) where
+                K: Clone,
+            {
+                match self {
+                    Self::IngressOnly { blocking_key, .. } => {
+                        blocked_keys.insert(blocking_key.clone());
+                    }
+                    Self::Actor {
+                        actor_key,
+                        ingress_key,
+                        ..
+                    } => {
+                        if let Some(key) = ingress_key {
+                            blocked_keys.insert(key.clone());
+                        } else {
+                            blocked_actors.insert(actor_key.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let durable = options.durable.as_deref();
         // Keep only this batch. Never fetch the tail again while another chat's
         // earlier turn is waiting. The cursor moves through the accepted prefix.
         let mut pending = Vec::with_capacity(updates.len());
         for (index, update) in updates.into_iter().enumerate() {
             let id = update.update_id;
-            let key = self.key(&update).ok_or(PollError::Update {
-                index,
-                id,
-                reason: RejectReason::NoKey,
-            })?;
             let next = id.checked_add(1).ok_or(PollError::Overflow { index })?;
-            pending.push((next, Some((key, Box::new(update)))));
+            let ingress_key = durable.and_then(|ingress| ingress.blocking_key(&update));
+            let item = if options.ingress_only
+                && let Some(blocking_key) = ingress_key
+            {
+                PendingItem::IngressOnly {
+                    blocking_key,
+                    update: Box::new(update),
+                }
+            } else {
+                let actor_key = self.key(&update).ok_or(PollError::Update {
+                    index,
+                    id,
+                    reason: RejectReason::NoKey,
+                })?;
+                PendingItem::Actor {
+                    actor_key,
+                    ingress_key,
+                    update: Box::new(update),
+                }
+            };
+            pending.push((next, Some(item)));
         }
         let mut changed = self.changes();
         let mut first = 0;
+        let mut backoff_step = 0usize;
         while first < pending.len() {
-            let mut blocked = HashSet::new();
+            let mut blocked_keys: HashSet<String> = HashSet::new();
+            let mut blocked_actors: HashSet<K> = HashSet::new();
+            let mut advanced = false;
             for (index, (_, entry)) in pending.iter_mut().enumerate().skip(first) {
-                let Some((key, update)) = entry.take() else {
+                let Some(item) = entry.take() else {
                     continue;
                 };
-                if blocked.contains(&key) {
-                    *entry = Some((key, update));
+                if item.is_blocked(&blocked_keys, &blocked_actors) {
+                    *entry = Some(item);
                     continue;
                 }
                 if let Some(ingress) = durable {
-                    let id = update.update_id;
-                    match ingress.admit(&update) {
-                        Ok(IngressAdmission::Accepted) => {}
+                    let id = item.update().update_id;
+                    match ingress.admit(item.update()).await {
+                        Ok(IngressAdmission::Accepted) => {
+                            if options.ingress_only {
+                                advanced = true;
+                                continue;
+                            }
+                        }
                         Ok(IngressAdmission::Duplicate | IngressAdmission::DuplicateSeq(_)) => {
                             // Already durably admitted earlier: do not launch a second turn.
+                            advanced = true;
                             continue;
                         }
                         Ok(IngressAdmission::Full) => {
-                            blocked.insert(key.clone());
-                            *entry = Some((key, update));
+                            item.mark_blocked(&mut blocked_keys, &mut blocked_actors);
+                            *entry = Some(item);
                             continue;
+                        }
+                        Ok(IngressAdmission::Unknown) if options.retry_unknown => {
+                            // Break the pass early so shard-wide quorum loss does not serially
+                            // stall on deadline for every remaining update in the batch.
+                            item.mark_blocked(&mut blocked_keys, &mut blocked_actors);
+                            *entry = Some(item);
+                            break;
                         }
                         Ok(IngressAdmission::Unknown) => {
                             return Err(PollError::DurableIngress {
@@ -659,27 +811,50 @@ where
                         }
                     }
                 }
-                match self.admit(key.clone(), update) {
-                    Ok(ticket) => drop(ticket),
-                    Err(rejected) => {
-                        match rejected.reason {
-                            RejectReason::Full => {
-                                blocked.insert(key.clone());
-                            }
-                            RejectReason::Capacity => {
-                                *entry = Some((key, rejected.update));
-                                break;
-                            }
-                            reason => {
-                                return Err(PollError::Update {
-                                    index,
-                                    id: rejected.update.update_id,
-                                    reason,
-                                });
-                            }
-                        }
-                        *entry = Some((key, rejected.update));
+                match item {
+                    PendingItem::IngressOnly { .. } => {
+                        advanced = true;
                     }
+                    PendingItem::Actor {
+                        actor_key,
+                        ingress_key,
+                        update,
+                    } => match self.admit(actor_key.clone(), update) {
+                        Ok(ticket) => {
+                            drop(ticket);
+                            advanced = true;
+                        }
+                        Err(rejected) => {
+                            match rejected.reason {
+                                RejectReason::Full => {
+                                    if let Some(key) = &ingress_key {
+                                        blocked_keys.insert(key.clone());
+                                    }
+                                    blocked_actors.insert(actor_key.clone());
+                                }
+                                RejectReason::Capacity => {
+                                    *entry = Some(PendingItem::Actor {
+                                        actor_key,
+                                        ingress_key,
+                                        update: rejected.update,
+                                    });
+                                    break;
+                                }
+                                reason => {
+                                    return Err(PollError::Update {
+                                        index,
+                                        id: rejected.update.update_id,
+                                        reason,
+                                    });
+                                }
+                            }
+                            *entry = Some(PendingItem::Actor {
+                                actor_key,
+                                ingress_key,
+                                update: rejected.update,
+                            });
+                        }
+                    },
                 }
             }
             let before = first;
@@ -687,9 +862,10 @@ where
                 first += 1;
             }
             if first > before {
+                advanced = true;
                 let next_offset = pending[first - 1].0;
                 if let Some(ingress) = durable
-                    && let Err(detail) = ingress.confirm_offset(next_offset)
+                    && let Err(detail) = ingress.confirm_offset(next_offset).await
                 {
                     return Err(PollError::DurableIngress {
                         index: first - 1,
@@ -699,10 +875,194 @@ where
                 }
                 state.send_modify(|p| p.offset = next_offset);
             }
+            if advanced {
+                backoff_step = 0;
+            }
             if first < pending.len() {
-                changed.changed().await.map_err(|_| PollError::Closed)?;
+                if options.ingress_only {
+                    let delay = INGRESS_BACKOFF_STEPS[backoff_step];
+                    backoff_step = (backoff_step + 1).min(INGRESS_BACKOFF_STEPS.len() - 1);
+                    sleep(delay).await;
+                } else {
+                    changed.changed().await.map_err(|_| PollError::Closed)?;
+                }
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use relega_core::bot::Bot;
+    use relega_core::session::by_chat;
+    use serde_json::json;
+    use tokio::task::yield_now;
+    use tokio::time::{Instant, advance};
+
+    use super::*;
+
+    struct OneBatchFeed {
+        batch: Mutex<Option<Vec<Update>>>,
+        next_offsets: Arc<Mutex<Vec<i64>>>,
+    }
+
+    impl Execute<GetUpdates> for OneBatchFeed {
+        type Error = &'static str;
+
+        fn execute(
+            &self,
+            request: GetUpdates,
+        ) -> impl Future<Output = Result<Vec<Update>, Self::Error>> + Send {
+            let offset = request.offset.unwrap_or(0);
+            self.next_offsets.lock().expect("offsets").push(offset);
+            let batch = self.batch.lock().expect("batch").take().unwrap_or_default();
+            ready(Ok(batch))
+        }
+    }
+
+    struct StubClusterIngress {
+        unknown_gate: Arc<AtomicBool>,
+        admit_calls: Arc<Mutex<Vec<i64>>>,
+        call_times: Arc<Mutex<Vec<Instant>>>,
+        confirmed: Arc<AtomicUsize>,
+    }
+
+    impl DurableIngress for StubClusterIngress {
+        fn blocking_key(&self, update: &Update) -> Option<String> {
+            Some(format!("canonical:{}", update.update_id % 100))
+        }
+
+        fn admit<'a>(
+            &'a self,
+            update: &'a Update,
+        ) -> IngressFuture<'a, Result<IngressAdmission, String>> {
+            let id = update.update_id;
+            self.admit_calls.lock().expect("calls").push(id);
+            self.call_times.lock().expect("times").push(Instant::now());
+            let unknown = self.unknown_gate.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if unknown {
+                    Ok(IngressAdmission::Unknown)
+                } else {
+                    Ok(IngressAdmission::Accepted)
+                }
+            })
+        }
+
+        fn confirm_offset(&self, next_offset: i64) -> IngressFuture<'_, Result<(), String>> {
+            self.confirmed
+                .store(usize::try_from(next_offset).unwrap_or(0), Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cluster_ingress_uses_blocking_key_skips_actor_key_and_breaks_early_on_unknown() {
+        // InlineQuery and Poll have NO `by_chat` key, so `Actors` using `by_chat` would
+        // abort with `RejectReason::NoKey` unless `blocking_key` bypasses `self.key`.
+        let inline_query: Update = serde_json::from_value(json!({
+            "update_id": 10,
+            "inline_query": {
+                "id": "iq1",
+                "from": {"id": 7, "is_bot": false, "first_name": "Ada"},
+                "query": "rust",
+                "offset": ""
+            }
+        }))
+        .expect("inline_query");
+        let poll_upd: Update = serde_json::from_value(json!({
+            "update_id": 11,
+            "poll": {
+                "id": "p1",
+                "question": "?",
+                "options": [],
+                "total_voter_count": 0,
+                "is_closed": false,
+                "is_anonymous": true,
+                "type": "regular",
+                "allows_multiple_answers": false,
+                "allows_revoting": false,
+                "members_only": false
+            }
+        }))
+        .expect("poll");
+        let pre_checkout: Update = serde_json::from_value(json!({
+            "update_id": 12,
+            "pre_checkout_query": {
+                "id": "pcq1",
+                "from": {"id": 8, "is_bot": false, "first_name": "Bob"},
+                "currency": "EUR",
+                "total_amount": 100,
+                "invoice_payload": "inv"
+            }
+        }))
+        .expect("pre_checkout");
+
+        let actors = Registry::new(Bot::<(), (), _>::new(()), || ())
+            .session_key(by_chat)
+            .start()
+            .expect("actors");
+        let offsets = Arc::new(Mutex::new(Vec::new()));
+        let feed = OneBatchFeed {
+            batch: Mutex::new(Some(vec![inline_query, poll_upd, pre_checkout])),
+            next_offsets: Arc::clone(&offsets),
+        };
+        let unknown_gate = Arc::new(AtomicBool::new(true));
+        let admit_calls = Arc::new(Mutex::new(Vec::new()));
+        let call_times = Arc::new(Mutex::new(Vec::new()));
+        let confirmed = Arc::new(AtomicUsize::new(0));
+        let ingress = StubClusterIngress {
+            unknown_gate: Arc::clone(&unknown_gate),
+            admit_calls: Arc::clone(&admit_calls),
+            call_times: Arc::clone(&call_times),
+            confirmed: Arc::clone(&confirmed),
+        };
+
+        let mut poller = Polling::from_updates(feed, actors, |_| Retry::Stop)
+            .timeout(0)
+            .interval(Duration::from_millis(10))
+            .cluster_ingress(ingress)
+            .start()
+            .expect("start poller");
+
+        // Advance through multiple Unknown retries: each pass MUST stop at update 10 (early break!)
+        // and back off exponentially: 25ms, 50ms, 100ms, 200ms, 400ms, 1000ms.
+        yield_now().await;
+        for step_ms in [25, 50, 100, 200, 400, 1000] {
+            advance(Duration::from_millis(step_ms)).await;
+            yield_now().await;
+        }
+        {
+            let calls = admit_calls.lock().expect("calls");
+            assert!(calls.len() >= 6, "expected >= 6 retries, got {calls:?}");
+            assert!(
+                calls.iter().all(|&id| id == 10),
+                "Unknown on update 10 must break pass early without probing 11/12: {calls:?}"
+            );
+            let times = call_times.lock().expect("times");
+            let deltas: Vec<u128> = times
+                .windows(2)
+                .map(|w| w[1].duration_since(w[0]).as_millis())
+                .collect();
+            assert_eq!(
+                &deltas[..6],
+                &[25, 50, 100, 200, 400, 1000],
+                "exponential backoff steps mismatch: {deltas:?}"
+            );
+        }
+
+        // Heal Unknown -> all 3 chatless updates (10, 11, 12) admit without NoKey abort!
+        unknown_gate.store(false, Ordering::SeqCst);
+        advance(Duration::from_secs(2)).await;
+        yield_now().await;
+        assert_eq!(poller.offset(), 13);
+        assert_eq!(confirmed.load(Ordering::SeqCst), 13);
+
+        poller.stop();
+        poller.wait().await.expect("poller stopped cleanly");
     }
 }

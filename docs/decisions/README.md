@@ -18,6 +18,7 @@ Each ADR states the problem, the decision, the alternatives considered, and the 
 | [Testing DSL](accepted/testing/conversation.md) | Scenarios use the same program and key selection, with expectations scoped to the current turn |
 | [ESP32 and `no_std`](accepted/architecture/esp32.md) | Portable library boundary and handler ownership on targets without atomic pointers |
 | [Cluster protocol core](accepted/architecture/cluster-core.md) | Sans-I/O design and deterministic network simulation. Physical storage and a real network driver are outside this guarantee |
+| [Joint Consensus reconfiguration and compaction](accepted/architecture/cluster-reconfig-compaction.md) | Two-commit Joint Consensus (`Single -> Joint -> Single`), separate consensus-log compaction preserving voting metadata/tickets/epochs, and authenticated chunked `InstallSnapshot` |
 
 ## Proposed
 

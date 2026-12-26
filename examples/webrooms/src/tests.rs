@@ -1331,7 +1331,7 @@ async fn ac_a4_4_browser_registration_survives_live_r5_r6_handoff_and_authorized
     // Step 2: Initiate planned R6 handoff (Drain A -> B) while browser sends "yes" via Gateway A!
     let key = ClusterPrivateBackend::chat_key("lobby", "alice");
     let view_before = n1
-        .read_chat_quorum(0, key, CLUSTER_WAIT)
+        .read_chat_quorum(0, key.clone(), CLUSTER_WAIT)
         .await
         .expect("read")
         .expect("chat");
@@ -1348,7 +1348,7 @@ async fn ac_a4_4_browser_registration_survives_live_r5_r6_handoff_and_authorized
         n1.propose(
             0,
             ClusterCommand::Drain {
-                key,
+                key: key.clone(),
                 owner: owner_a,
                 to: n2.worker(),
             },

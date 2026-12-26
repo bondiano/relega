@@ -780,21 +780,23 @@ async fn ac_msg4_5_cross_version_compatibility_and_backpressure_matrix() {
     );
     assert_eq!(room_visitors(receiver.host()), 2);
 
-    // 3. Peer TCP + mTLS (RLNW): unsupported v=2 and oversized body rejected before allocation.
-    let mut rlnw_v2 = Vec::new();
-    rlnw_v2.extend_from_slice(&RLNW_MAGIC);
-    rlnw_v2.extend_from_slice(&2u16.to_be_bytes());
-    rlnw_v2.push(1);
-    rlnw_v2.extend_from_slice(&2u32.to_be_bytes());
-    rlnw_v2.extend_from_slice(b"{}");
-    let mut cursor_v2 = Cursor::new(rlnw_v2);
-    assert!(matches!(
-        read_frame(&mut cursor_v2, 1024).await,
-        Err(WireError::UnsupportedVersion(2))
-    ));
+    // 3. Peer TCP + mTLS (RLNW v2): unsupported versions (v=1, v=3) and oversized body rejected before allocation.
+    for bad_ver in [1u16, 3u16] {
+        let mut rlnw_bad = Vec::new();
+        rlnw_bad.extend_from_slice(&RLNW_MAGIC);
+        rlnw_bad.extend_from_slice(&bad_ver.to_be_bytes());
+        rlnw_bad.push(1);
+        rlnw_bad.extend_from_slice(&2u32.to_be_bytes());
+        rlnw_bad.extend_from_slice(b"{}");
+        let mut cursor_bad = Cursor::new(rlnw_bad);
+        assert!(matches!(
+            read_frame(&mut cursor_bad, 1024).await,
+            Err(WireError::UnsupportedVersion(v)) if v == bad_ver
+        ));
+    }
     let mut rlnw_oversized = Vec::new();
     rlnw_oversized.extend_from_slice(&RLNW_MAGIC);
-    rlnw_oversized.extend_from_slice(&1u16.to_be_bytes());
+    rlnw_oversized.extend_from_slice(&2u16.to_be_bytes());
     rlnw_oversized.push(1);
     rlnw_oversized.extend_from_slice(&(10_000_000u32).to_be_bytes());
     let mut cursor_big = Cursor::new(rlnw_oversized);

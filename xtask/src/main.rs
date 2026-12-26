@@ -2,6 +2,8 @@
 mod api_check;
 mod api_diff;
 mod api_watch;
+mod backends;
+mod bench;
 mod codegen;
 mod consumer;
 mod graph;
@@ -62,6 +64,8 @@ enum CliCommand {
     Doc,
     /// Run TLA+ / TLC formal model checking on `specs/tla/`
     Tla,
+    /// Run release-mode post-R6 load, auto-migration, and isolation benchmarks
+    Bench,
     /// Run lint, workspace tests, and strict rustdoc checks
     Check,
 }
@@ -88,6 +92,8 @@ enum TestSuite {
     Core,
     /// Test the automation harness, graph rules, style checks, and codegen (`xtask`)
     Xtask,
+    /// Run S5 real-server backend verification suites (PostgreSQL, Redis, and Valkey)
+    Backends,
 }
 
 fn main() -> Result<()> {
@@ -129,6 +135,7 @@ fn run(cli: Cli) -> Result<()> {
         CliCommand::Test { suite } => run_test_suite(suite)?,
         CliCommand::Doc => doc()?,
         CliCommand::Tla => tla::run(root())?,
+        CliCommand::Bench => bench::run()?,
         CliCommand::Check => {
             lint()?;
             cargo(&["test", "--workspace", "--locked"])?;
@@ -188,6 +195,7 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
         Some(TestSuite::Cluster) => {
             cargo(&["test", "--locked", "-p", "relega-cluster"])?;
             cargo(&["test", "--locked", "-p", "relega-cluster-net"])?;
+            cargo(&["test", "--locked", "-p", "relega-cluster-telegram"])?;
             cargo(&[
                 "test",
                 "--locked",
@@ -235,6 +243,7 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
             "relega-core",
         ]),
         Some(TestSuite::Xtask) => cargo(&["test", "--locked", "-p", "xtask"]),
+        Some(TestSuite::Backends) => backends::run(),
     }
 }
 
@@ -466,6 +475,10 @@ mod tests {
         assert_eq!(parse(&["doc"]).expect("doc").command, Some(CliCommand::Doc));
         assert_eq!(parse(&["tla"]).expect("tla").command, Some(CliCommand::Tla));
         assert_eq!(
+            parse(&["bench"]).expect("bench").command,
+            Some(CliCommand::Bench)
+        );
+        assert_eq!(
             parse(&["check"]).expect("check").command,
             Some(CliCommand::Check)
         );
@@ -484,6 +497,7 @@ mod tests {
             ("consumer", TestSuite::Consumer),
             ("core", TestSuite::Core),
             ("xtask", TestSuite::Xtask),
+            ("backends", TestSuite::Backends),
         ] {
             assert_eq!(
                 parse(&["test", name]).expect(name).command,

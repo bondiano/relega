@@ -52,7 +52,7 @@ impl ScheduleBackend for SqliteScheduleBackend {
         payload: &[u8],
         due_at_ms: u64,
         interval_ms: Option<u64>,
-    ) -> Result<u64, String> {
+    ) -> impl Future<Output = Result<u64, String>> + Send {
         let spec = match interval_ms {
             Some(ms) => ScheduleSpec::recurring(
                 job_id,
@@ -70,37 +70,40 @@ impl ScheduleBackend for SqliteScheduleBackend {
                 due_at_ms,
             ),
         };
-        let rec = self
-            .host
-            .upsert_schedule(&spec)
-            .map_err(|e| e.to_string())?;
-        Ok(rec.generation)
+        ready(
+            self.host
+                .upsert_schedule(&spec)
+                .map(|rec| rec.generation)
+                .map_err(|e| e.to_string()),
+        )
     }
 
-    fn cancel_job(&self, job_id: &str) -> Result<bool, String> {
-        self.host.cancel_schedule(job_id).map_err(|e| e.to_string())
+    fn cancel_job(&self, job_id: &str) -> impl Future<Output = Result<bool, String>> + Send {
+        ready(self.host.cancel_schedule(job_id).map_err(|e| e.to_string()))
     }
 
-    fn list_pending(&self) -> Result<Vec<ScheduledJob>, String> {
-        let list = self
-            .host
-            .list_pending_schedules()
-            .map_err(|e| e.to_string())?;
-        Ok(list
-            .into_iter()
-            .map(|r| ScheduledJob {
-                job_id: r.schedule_id,
-                generation: r.generation,
-                target_key: r.target_address,
-                handler_name: r.handler_name,
-                payload: r.payload,
-                next_run_ms: r.next_run_ms,
-                interval_ms: match r.recurrence {
-                    Recurrence::OneShot => None,
-                    Recurrence::Every { interval_ms } => Some(interval_ms),
-                },
-            })
-            .collect())
+    fn list_pending(&self) -> impl Future<Output = Result<Vec<ScheduledJob>, String>> + Send {
+        ready(
+            self.host
+                .list_pending_schedules()
+                .map_err(|e| e.to_string())
+                .map(|list| {
+                    list.into_iter()
+                        .map(|r| ScheduledJob {
+                            job_id: r.schedule_id,
+                            generation: r.generation,
+                            target_key: r.target_address,
+                            handler_name: r.handler_name,
+                            payload: r.payload,
+                            next_run_ms: r.next_run_ms,
+                            interval_ms: match r.recurrence {
+                                Recurrence::OneShot => None,
+                                Recurrence::Every { interval_ms } => Some(interval_ms),
+                            },
+                        })
+                        .collect()
+                }),
+        )
     }
 
     fn claim_due(
@@ -109,28 +112,32 @@ impl ScheduleBackend for SqliteScheduleBackend {
         expected_generation: u64,
         expected_next_run_ms: u64,
         known_handlers: &BTreeSet<String>,
-    ) -> Result<Vec<ScheduledJob>, String> {
-        if let Some(rec) = self.host.schedule(job_id).map_err(|e| e.to_string())?
-            && !known_handlers.contains(&rec.handler_name)
-        {
-            return Ok(Vec::new());
+    ) -> impl Future<Output = Result<Vec<ScheduledJob>, String>> + Send {
+        let host = self.host.clone();
+        let job_id = job_id.to_owned();
+        let known = known_handlers.clone();
+        async move {
+            if let Some(rec) = host.schedule(&job_id).map_err(|e| e.to_string())?
+                && !known.contains(&rec.handler_name)
+            {
+                return Ok(Vec::new());
+            }
+            let claimed = host
+                .claim_due_s4(&job_id, expected_generation, expected_next_run_ms)
+                .map_err(|e| e.to_string())?;
+            Ok(claimed
+                .into_iter()
+                .map(|occ| ScheduledJob {
+                    job_id: occ.schedule_id,
+                    generation: occ.generation,
+                    target_key: occ.target_address,
+                    handler_name: occ.handler_name,
+                    payload: occ.payload,
+                    next_run_ms: occ.scheduled_for_ms,
+                    interval_ms: None,
+                })
+                .collect())
         }
-        let claimed = self
-            .host
-            .claim_due_s4(job_id, expected_generation, expected_next_run_ms)
-            .map_err(|e| e.to_string())?;
-        Ok(claimed
-            .into_iter()
-            .map(|occ| ScheduledJob {
-                job_id: occ.schedule_id,
-                generation: occ.generation,
-                target_key: occ.target_address,
-                handler_name: occ.handler_name,
-                payload: occ.payload,
-                next_run_ms: occ.scheduled_for_ms,
-                interval_ms: None,
-            })
-            .collect())
     }
 }
 
@@ -238,6 +245,7 @@ async fn ac_s4_1_to_s4_3_scheduler_virtual_clock_restart_cas_and_crash_window() 
                 b"water-v1",
                 Duration::from_secs(2),
             )
+            .await
             .expect("run_after v1");
         assert_eq!(gen1, 1);
         let gen2 = scheduler
@@ -248,6 +256,7 @@ async fn ac_s4_1_to_s4_3_scheduler_virtual_clock_restart_cas_and_crash_window() 
                 b"water",
                 Duration::from_secs(2),
             )
+            .await
             .expect("replace remind");
         assert_eq!(gen2, 2);
 
@@ -269,6 +278,7 @@ async fn ac_s4_1_to_s4_3_scheduler_virtual_clock_restart_cas_and_crash_window() 
                 b"daily",
                 Duration::from_secs(1),
             )
+            .await
             .expect("run_every");
         scheduler
             .run_after(
@@ -278,8 +288,14 @@ async fn ac_s4_1_to_s4_3_scheduler_virtual_clock_restart_cas_and_crash_window() 
                 b"never",
                 Duration::from_millis(500),
             )
+            .await
             .expect("cancel-before");
-        assert!(scheduler.cancel("cancel-before").expect("cancel pending"));
+        assert!(
+            scheduler
+                .cancel("cancel-before")
+                .await
+                .expect("cancel pending")
+        );
         host.upsert_schedule(&ScheduleSpec::one_shot(
             "future-s4",
             "chat:7",
@@ -289,7 +305,7 @@ async fn ac_s4_1_to_s4_3_scheduler_virtual_clock_restart_cas_and_crash_window() 
         ))
         .expect("unknown s4 job");
 
-        let pending = scheduler.list_pending().expect("list pending");
+        let pending = scheduler.list_pending().await.expect("list pending");
         assert_eq!(pending.len(), 3);
         assert_eq!(pending[0].job_id, "future-s4");
         assert_eq!(pending[1].job_id, "digest-1");
@@ -304,13 +320,17 @@ async fn ac_s4_1_to_s4_3_scheduler_virtual_clock_restart_cas_and_crash_window() 
                 b"x",
                 Duration::from_millis(10),
             )
+            .await
             .expect("inflight");
         clock.set(1_020);
-        let handles = scheduler.tick_once().expect("tick inflight");
+        let handles = scheduler.tick_once().await.expect("tick inflight");
         assert_eq!(handles.len(), 1);
         let _ = started_gate.wait().await;
         assert!(
-            scheduler.cancel("inflight-job").expect("cancel running"),
+            scheduler
+                .cancel("inflight-job")
+                .await
+                .expect("cancel running"),
             "cancel_running must cancel in-flight job"
         );
         let out = handles

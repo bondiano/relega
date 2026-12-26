@@ -9,11 +9,13 @@ use std::process::{self, abort};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use relega_cluster::codec::{CodecError, DEFAULT_MAX_BYTES, decode_durable, encode_durable};
-use relega_cluster::{ChatKey, Durable, NodeId};
+use relega_cluster::{ChatKey, Command, Durable, NodeId, VoterConfig};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Deterministic disk crash points for real OS child-process `S6` tests.
+const MAX_IMAGE_BYTES: usize = DEFAULT_MAX_BYTES * 4;
+
+/// Deterministic disk crash points for real OS child-process `S6` and `S8.5` tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskCrashPoint {
     /// Abort before writing any bytes to the temporary image file.
@@ -37,7 +39,7 @@ pub enum DiskError {
     /// Refused to start an empty voting replica under a reused identity (`AC-S6.4`).
     #[error("refusing to vote with empty disk for existing node identity {0}")]
     EmptyDiskRejoin(NodeId),
-    /// Stored image's node, voter triple, or receipt scope disagreed with startup config.
+    /// Stored image's node, voter set, or receipt scope disagreed with startup config.
     #[error("replica disk image does not match configured membership or scope")]
     ConfigMismatch,
     /// Claim ledger JSON decoding failed.
@@ -45,7 +47,7 @@ pub enum DiskError {
     Json(#[from] serde_json::Error),
 }
 
-/// Durable single-partition voter storage on a real filesystem (`S6`).
+/// Durable single-partition voter storage on a real filesystem (`S6`, `S8.5`).
 #[derive(Debug)]
 pub struct DiskReplicaStore {
     dir: PathBuf,
@@ -69,7 +71,7 @@ impl DiskReplicaStore {
         Ok(next)
     }
 
-    /// Open an existing partition image or bootstrap a fresh voter disk.
+    /// Open an existing partition image or bootstrap a fresh voter (or joining node) disk.
     ///
     /// When `require_existing` is `true`, a missing image returns [`DiskError::EmptyDiskRejoin`]
     /// so a voter that lost its disk can never rejoin with empty promises (`AC-S6.4`).
@@ -81,21 +83,33 @@ impl DiskReplicaStore {
         dir: impl AsRef<Path>,
         shard: usize,
         node: NodeId,
-        voters: [NodeId; 3],
+        voters: impl Into<Vec<NodeId>>,
         entity_scope: bool,
         capacity: usize,
         max_attempts: u32,
         require_existing: bool,
     ) -> Result<(Self, Durable), DiskError> {
         let dir = dir.as_ref().to_path_buf();
+        let voters = voters.into();
+        if !VoterConfig::is_valid_group(&voters) {
+            return Err(DiskError::ConfigMismatch);
+        }
         fs::create_dir_all(&dir)?;
         let image_path = dir.join(format!("shard_{shard}_node_{node}.rlci"));
 
         let durable = if image_path.exists() {
             let bytes = fs::read(&image_path)?;
-            let loaded = decode_durable(&bytes, DEFAULT_MAX_BYTES).map_err(DiskError::Codec)?;
+            let loaded = decode_durable(&bytes, MAX_IMAGE_BYTES).map_err(DiskError::Codec)?;
+            let reconfigured = loaded.base_config_version() > 1
+                || loaded.log().iter().any(|cmd| {
+                    matches!(
+                        cmd,
+                        Command::ReconfigureJoint { .. } | Command::ReconfigureFinalize
+                    )
+                });
             if loaded.node() != node
-                || loaded.voters() != voters
+                || !loaded.base_config().is_valid()
+                || (!reconfigured && loaded.voters() != voters.as_slice())
                 || loaded.is_entity_scope() != entity_scope
                 || loaded.capacity() != capacity
                 || loaded.max_attempts() != max_attempts
@@ -107,12 +121,19 @@ impl DiskReplicaStore {
             if require_existing {
                 return Err(DiskError::EmptyDiskRejoin(node));
             }
-            let fresh = if entity_scope {
-                Durable::for_entities(node, voters, capacity, max_attempts)
-            } else {
-                Durable::new(node, voters, capacity, max_attempts)
+            let is_member = voters.contains(&node);
+            let fresh = match (entity_scope, is_member) {
+                (true, true) => Durable::for_entities(node, voters, capacity, max_attempts),
+                (false, true) => Durable::new(node, voters, capacity, max_attempts),
+                (true, false) => {
+                    Durable::joining_for_entities(node, voters, capacity, max_attempts)
+                }
+                (false, false) => Durable::joining(node, voters, capacity, max_attempts),
             };
             let encoded = encode_durable(&fresh);
+            if encoded.len() > MAX_IMAGE_BYTES {
+                return Err(DiskError::Codec(CodecError::Oversized));
+            }
             atomic_write_file(&dir, &image_path, &encoded, 0)?;
             fresh
         };
@@ -129,7 +150,7 @@ impl DiskReplicaStore {
 
     /// Atomically persist `state` to disk with `fsync` + rename + directory `fsync`.
     ///
-    /// Returns `Ok(())` ONLY after durable flush completes.
+    /// Returns `Ok(encoded_bytes)` ONLY after durable flush completes.
     pub fn persist(
         &self,
         state: &Durable,
@@ -139,6 +160,9 @@ impl DiskReplicaStore {
             abort();
         }
         let encoded = encode_durable(state);
+        if encoded.len() > MAX_IMAGE_BYTES {
+            return Err(DiskError::Codec(CodecError::Oversized));
+        }
         let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
         let tmp_path = self.dir.join(format!(
             ".{}.tmp.{}.{seq}",
@@ -161,6 +185,7 @@ impl DiskReplicaStore {
     }
 
     /// Path of the active replica disk image.
+    #[must_use]
     pub fn image_path(&self) -> &Path {
         &self.image_path
     }
@@ -225,8 +250,13 @@ impl DiskClaimLog {
     }
 
     /// Stable string key for permanent delivery ID `(key, seq, index)`.
-    pub fn claim_key(key: ChatKey, seq: u64, index: usize) -> String {
-        format!("{}:{}:{seq}:{index}", key.bot, key.chat)
+    #[must_use]
+    pub fn claim_key(key: &ChatKey, seq: u64, index: usize) -> String {
+        if key.scope.is_empty() {
+            format!("{}:{}:{seq}:{index}", key.bot, key.chat)
+        } else {
+            format!("{}:{}:{}:{seq}:{index}", key.bot, key.chat, key.scope)
+        }
     }
 }
 
@@ -263,4 +293,74 @@ fn sync_dir(dir: &Path) -> Result<(), DiskError> {
     let handle = File::open(dir)?;
     handle.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use relega_cluster::{Action, Event, Message, Replica, Worker};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn open_validates_voter_group_rejects_non_reconfigured_mismatch_and_bounds_persist() {
+        let temp = TempDir::new().expect("tempdir");
+
+        // Invalid (empty or duplicate) voter lists return ConfigMismatch rather than panicking.
+        assert!(matches!(
+            DiskReplicaStore::open(temp.path().join("empty"), 0, 1, [], true, 16, 3, false),
+            Err(DiskError::ConfigMismatch)
+        ));
+        assert!(matches!(
+            DiskReplicaStore::open(temp.path().join("dup"), 0, 1, [1, 1, 2], true, 16, 3, false),
+            Err(DiskError::ConfigMismatch)
+        ));
+
+        // Non-empty log WITHOUT reconfiguration must still reject mismatched voter sets on reopen.
+        let dir = temp.path().join("non_reconf");
+        let (store, initial) =
+            DiskReplicaStore::open(&dir, 0, 1, [1, 2, 3], true, 16, 3, false).expect("open");
+        let mut replica = Replica::open(Worker { node: 1, boot: 1 }, initial);
+        let acts = replica.step(Event::Received {
+            from: 2,
+            message: Message::Learn {
+                slot: 1,
+                command: Command::enqueue(ChatKey::entity(1, 1), 1, b"hello".to_vec()),
+            },
+        });
+        for act in acts {
+            if let Action::Persist { id, state } = act {
+                store.persist(&state, None).expect("persist slot 1");
+                let _ = replica.step(Event::Persisted(id));
+            }
+        }
+        assert!(matches!(
+            DiskReplicaStore::open(&dir, 0, 1, [1, 2, 9], true, 16, 3, true),
+            Err(DiskError::ConfigMismatch)
+        ));
+
+        // Persisting an image exceeding MAX_IMAGE_BYTES returns typed DiskError::Codec(Oversized).
+        let huge_acts = replica.step(Event::Received {
+            from: 2,
+            message: Message::Learn {
+                slot: 2,
+                command: Command::enqueue(
+                    ChatKey::entity(1, 1),
+                    2,
+                    vec![0xAA_u8; MAX_IMAGE_BYTES + 128],
+                ),
+            },
+        });
+        let mut persisted_huge = false;
+        for act in huge_acts {
+            if let Action::Persist { state, .. } = act {
+                persisted_huge = true;
+                assert!(matches!(
+                    store.persist(&state, None),
+                    Err(DiskError::Codec(CodecError::Oversized))
+                ));
+            }
+        }
+        assert!(persisted_huge);
+    }
 }

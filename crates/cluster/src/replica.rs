@@ -1,16 +1,16 @@
 //! One voter, proposer and learner. Only the current slot can be in flight.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 use crate::codec::is_worker_pong;
 use crate::{
-    Action, Ballot, Command, Durable, Event, Machine, Message, NodeId, TimerId, Worker, WriteId,
+    Action, Ballot, Command, Durable, Event, Machine, Message, NodeId, PartitionSnapshot, TimerId,
+    VoterConfig, Worker, WriteId,
 };
 
 mod probes;
-
-const QUORUM: usize = 2;
 
 enum Phase {
     Preparing { highest: Option<(Ballot, Command)> },
@@ -39,7 +39,12 @@ impl Round {
         }
     }
 
-    fn promise(&mut self, from: NodeId, accepted: Option<(Ballot, Command)>) -> bool {
+    fn promise(
+        &mut self,
+        from: NodeId,
+        accepted: Option<(Ballot, Command)>,
+        config: &VoterConfig,
+    ) -> bool {
         let Phase::Preparing { highest } = &mut self.phase else {
             return false;
         };
@@ -51,7 +56,7 @@ impl Round {
         {
             *highest = Some((ballot, command));
         }
-        if self.replies.len() < QUORUM {
+        if !config.is_quorum(&self.replies) {
             return false;
         }
         // Freeze this value for the entire ballot, including timer retries.
@@ -69,6 +74,8 @@ enum AfterWrite {
     Start,
     Reply(NodeId, Message),
     Chosen { learned_from: Option<NodeId> },
+    Compacted,
+    SnapshotInstalled { from: NodeId },
 }
 
 struct Pending {
@@ -77,7 +84,8 @@ struct Pending {
     after: AfterWrite,
 }
 
-/// Protocol state of one process for one fixed group of voters.
+/// Protocol state of one process for one partition with dynamic Joint Consensus
+/// membership and safe snapshot-based log compaction (`AC-S8.5`).
 ///
 /// A driver serializes calls to [`Self::step`]. While a write is in flight,
 /// network events wait in FIFO order. Drivers should bound pending traffic.
@@ -94,11 +102,12 @@ pub struct Replica {
 }
 
 impl Replica {
-    /// Replay the durable prefix silently. Running turns remain fenced by the
-    /// previous incarnation until a new owner is agreed. Never reuse a boot ID.
+    /// Replay the durable snapshot plus suffix silently. Running turns remain fenced
+    /// by the previous incarnation until a new owner is agreed. Never reuse a boot ID.
+    #[must_use]
     pub fn open(worker: Worker, disk: Durable) -> Self {
         assert_eq!(worker.node, disk.node, "wrong voter's disk");
-        let mut machine = Machine::with_scope(disk.capacity, disk.max_attempts, disk.scope);
+        let mut machine = disk.base_machine();
         for command in disk.log() {
             machine.apply(command);
         }
@@ -116,22 +125,49 @@ impl Replica {
     }
 
     /// The current process incarnation.
-    pub fn worker(&self) -> Worker {
+    #[must_use]
+    pub const fn worker(&self) -> Worker {
         self.worker
     }
 
     /// Local applied state. It may lag the quorum until a barrier succeeds.
-    pub fn machine(&self) -> &Machine {
+    #[must_use]
+    pub const fn machine(&self) -> &Machine {
         &self.machine
     }
 
-    /// Confirmed local prefix. Unacknowledged writes are invisible.
+    /// Active dynamic voter configuration as of the latest applied slot.
+    #[must_use]
+    pub const fn config(&self) -> &VoterConfig {
+        self.machine.config()
+    }
+
+    /// Active monotonic shard configuration version.
+    #[must_use]
+    pub const fn config_version(&self) -> u64 {
+        self.machine.config_version()
+    }
+
+    /// Highest slot folded into the compacted durable snapshot (zero before compaction).
+    #[must_use]
+    pub const fn base_slot(&self) -> u64 {
+        self.disk.base_slot
+    }
+
+    /// Confirmed local suffix after [`Self::base_slot`]. Unacknowledged writes are invisible.
+    #[must_use]
     pub fn log(&self) -> &[Command] {
         self.disk.log()
     }
 
+    /// Highest committed slot durable on this replica (`base_slot + log.len()`).
+    #[must_use]
+    pub fn last_slot(&self) -> u64 {
+        self.disk.last_slot()
+    }
+
     fn slot(&self) -> u64 {
-        self.log().len() as u64 + 1
+        self.last_slot().saturating_add(1)
     }
 
     /// Advance the protocol without blocking. Delayed or duplicate completions
@@ -160,9 +196,13 @@ impl Replica {
                     AfterWrite::Start => self.transmit(&mut out),
                     AfterWrite::Reply(to, message) => out.push(Action::Send { to, message }),
                     AfterWrite::Chosen { learned_from } => self.apply(learned_from, &mut out),
+                    AfterWrite::Compacted => {}
+                    AfterWrite::SnapshotInstalled { from } => {
+                        self.finish_install_snapshot(from, &mut out);
+                    }
                 }
             }
-            Event::Propose(command) if self.busy() => {
+            Event::Propose(command) if self.busy() || !self.can_vote() => {
                 out.push(Action::Retry(command));
             }
             other => self.waiting.push_back(other),
@@ -175,9 +215,17 @@ impl Replica {
         out
     }
 
+    /// Whether this local replica currently holds voting rights in the active configuration.
+    #[must_use]
+    pub fn can_vote(&self) -> bool {
+        self.machine.config().is_member(self.worker.node)
+    }
+
     fn handle(&mut self, event: Event, out: &mut Vec<Action>) {
         match event {
-            Event::Propose(command) if self.busy() => out.push(Action::Retry(command)),
+            Event::Propose(command) if self.busy() || !self.can_vote() => {
+                out.push(Action::Retry(command));
+            }
             Event::Propose(command @ Command::Recover { owner, .. }) => {
                 self.check_owner(command, owner.worker, out);
             }
@@ -186,13 +234,17 @@ impl Replica {
                 self.probe_timeout(id, out);
                 self.timeout(id, out);
             }
-            Event::Received { from, message }
-                if self.disk.voters.contains(&from) || is_worker_pong(&message) =>
-            {
-                self.receive(from, message, out);
+            Event::Received { from, message } => {
+                let allowed = self.machine.config().is_member(from)
+                    || is_worker_pong(&message)
+                    || matches!(message, Message::Sync { .. });
+                if allowed {
+                    self.receive(from, message, out);
+                }
             }
             Event::Sync => self.broadcast(&Message::Sync { slot: self.slot() }, false, out),
-            Event::Received { .. } | Event::Persisted(_) | Event::StorageFailed(_) => {}
+            Event::Compact(up_to_slot) => self.compact(up_to_slot, out),
+            Event::Persisted(_) | Event::StorageFailed(_) => {}
         }
     }
 
@@ -209,7 +261,7 @@ impl Replica {
     }
 
     fn broadcast(&self, message: &Message, loopback: bool, out: &mut Vec<Action>) {
-        for to in self.disk.voters {
+        for to in self.machine.config().all_voters() {
             if loopback || to != self.worker.node {
                 out.push(Action::Send {
                     to,
@@ -220,6 +272,10 @@ impl Replica {
     }
 
     fn start(&mut self, original: Command, floor: u64, out: &mut Vec<Action>) {
+        if !self.can_vote() {
+            out.push(Action::Retry(original));
+            return;
+        }
         let mut state = self.disk.clone();
         let seen = state.promised.map_or(0, |b| b.counter);
         state.counter = state
@@ -253,12 +309,7 @@ impl Replica {
         let request = round.request(slot);
         self.broadcast(&request, true, out);
         // Stagger retries by voter rank so contending proposers do not run in lockstep.
-        let rank = self
-            .disk
-            .voters
-            .iter()
-            .position(|&n| n == self.worker.node)
-            .expect("voter");
+        let rank = self.machine.config().rank(self.worker.node).unwrap_or(0);
         out.push(Action::Schedule {
             id,
             after: 16 + 8 * rank as u64,
@@ -269,6 +320,11 @@ impl Replica {
         let Some(round) = self.round.as_ref().filter(|r| r.timer == id) else {
             return;
         };
+        if !self.can_vote() {
+            let displaced = self.round.take().expect("active round");
+            out.push(Action::Retry(displaced.original));
+            return;
+        }
         if let Some(higher) = round.rejected_by {
             self.start(round.original.clone(), higher.counter, out);
         } else {
@@ -285,6 +341,7 @@ impl Replica {
         }
         match message {
             Message::Probe(probe) => self.on_probe(from, probe, out),
+            Message::InstallSnapshot(snapshot) => self.install_snapshot(from, snapshot, out),
             Message::Prepare { ballot, .. } => self.vote(from, ballot, None, out),
             Message::Accept {
                 ballot, command, ..
@@ -296,7 +353,7 @@ impl Replica {
             } => {
                 if let Some(round) = &mut self.round
                     && round.ballot == ballot
-                    && round.promise(from, accepted)
+                    && round.promise(from, accepted, self.machine.config())
                 {
                     self.transmit(out);
                 }
@@ -305,11 +362,15 @@ impl Replica {
                 if let Some(round) = &mut self.round
                     && round.ballot == ballot
                     && let Phase::Voting(command) = &round.phase
-                    && round.replies.insert(from)
-                    && round.replies.len() == QUORUM
                 {
-                    let chosen = command.clone();
-                    self.record(chosen, None, out);
+                    let was_quorum = self.machine.config().is_quorum(&round.replies);
+                    if round.replies.insert(from)
+                        && !was_quorum
+                        && self.machine.config().is_quorum(&round.replies)
+                    {
+                        let chosen = command.clone();
+                        self.record(chosen, None, out);
+                    }
                 }
             }
             Message::Reject {
@@ -336,10 +397,20 @@ impl Replica {
             ) {
                 return;
             }
-            let index = usize::try_from(slot - 1).expect("inside log");
-            Message::Learn {
-                slot,
-                command: self.log()[index].clone(),
+            if slot <= self.disk.base_slot {
+                Message::InstallSnapshot(PartitionSnapshot {
+                    base_slot: self.disk.base_slot,
+                    config_version: self.disk.base_config_version,
+                    config: self.disk.base_config.clone(),
+                    machine: self.disk.base_machine(),
+                })
+            } else {
+                let offset = slot - self.disk.base_slot - 1;
+                let index = usize::try_from(offset).expect("inside suffix log");
+                Message::Learn {
+                    slot,
+                    command: self.log()[index].clone(),
+                }
             }
         } else {
             Message::Sync { slot: self.slot() }
@@ -358,7 +429,7 @@ impl Replica {
         out: &mut Vec<Action>,
     ) {
         let slot = self.slot();
-        if ballot.node != from {
+        if !self.can_vote() || !self.machine.config().is_member(from) || ballot.node != from {
             return;
         }
         if let Some(promised) = self.disk.promised
@@ -410,9 +481,94 @@ impl Replica {
         self.persist(state, AfterWrite::Chosen { learned_from }, out);
     }
 
+    fn compact(&mut self, up_to_slot: u64, out: &mut Vec<Action>) {
+        let target = up_to_slot.min(self.last_slot());
+        if target <= self.disk.base_slot {
+            return;
+        }
+        let drop_len = usize::try_from(target - self.disk.base_slot).expect("within suffix log");
+        let mut snap_machine = self.disk.base_machine();
+        for cmd in &self.disk.log[..drop_len] {
+            snap_machine.apply(cmd);
+        }
+        let remaining = self.disk.log[drop_len..].to_vec();
+        let state = Durable {
+            node: self.disk.node,
+            base_slot: target,
+            base_config_version: snap_machine.config_version(),
+            base_config: snap_machine.config().clone(),
+            base_snapshot: Some(Box::new(snap_machine)),
+            scope: self.disk.scope,
+            capacity: self.disk.capacity,
+            max_attempts: self.disk.max_attempts,
+            log: remaining,
+            // Preserve ballot counter, promised, and accepted for the active next slot (`AC-S8.5`).
+            counter: self.disk.counter,
+            promised: self.disk.promised,
+            accepted: self.disk.accepted.clone(),
+        };
+        self.persist(state, AfterWrite::Compacted, out);
+    }
+
+    fn install_snapshot(
+        &mut self,
+        from: NodeId,
+        snapshot: PartitionSnapshot,
+        out: &mut Vec<Action>,
+    ) {
+        if from == self.disk.node
+            || !self.machine.config().is_member(from)
+            || snapshot.base_slot <= self.last_slot()
+            || snapshot.base_slot == u64::MAX
+            || snapshot.config_version < self.machine.config_version()
+            || !snapshot.config.is_valid()
+            || !snapshot.config.is_member(from)
+            || snapshot.machine.capacity() != self.disk.capacity
+            || snapshot.machine.max_attempts() != self.disk.max_attempts
+            || snapshot.machine.scope() != self.disk.scope
+            || snapshot.machine.config() != &snapshot.config
+            || snapshot.machine.config_version() != snapshot.config_version
+        {
+            return;
+        }
+        let state = Durable {
+            node: self.disk.node,
+            base_slot: snapshot.base_slot,
+            base_config_version: snapshot.config_version,
+            base_config: snapshot.config,
+            base_snapshot: Some(Box::new(snapshot.machine)),
+            scope: self.disk.scope,
+            capacity: self.disk.capacity,
+            max_attempts: self.disk.max_attempts,
+            log: Vec::new(),
+            // Never reset local monotonic ballot counter across snapshot installs.
+            counter: self.disk.counter,
+            promised: None,
+            accepted: None,
+        };
+        self.persist(state, AfterWrite::SnapshotInstalled { from }, out);
+    }
+
+    fn finish_install_snapshot(&mut self, from: NodeId, out: &mut Vec<Action>) {
+        self.machine = self.disk.base_machine();
+        let displaced = self.round.take().map(|r| r.original);
+        out.push(Action::Send {
+            to: from,
+            message: Message::Sync { slot: self.slot() },
+        });
+        if let Some(original) = displaced {
+            if self.can_vote() {
+                self.start(original, 0, out);
+            } else {
+                out.push(Action::Retry(original));
+            }
+        }
+    }
+
     fn apply(&mut self, learned_from: Option<NodeId>, out: &mut Vec<Action>) {
         let slot = self.slot() - 1;
         let command = self.disk.log.last().expect("newly persisted slot").clone();
+        let prev_voters = self.machine.config().all_voters();
         let outcome = self.machine.apply(&command);
         let request = self.round.take().map(|r| r.original);
         // A non-Barrier command adopted and learned from a peer has already committed
@@ -434,13 +590,35 @@ impl Replica {
                 message: Message::Sync { slot: self.slot() },
             });
         } else {
-            self.broadcast(&Message::Learn { slot, command }, false, out);
+            // Broadcast Learn to union of previous and new voters so newly added or
+            // outgoing voters observe ReconfigureJoint / ReconfigureFinalize promptly.
+            let mut targets = prev_voters;
+            for node in self.machine.config().all_voters() {
+                if !targets.contains(&node) {
+                    targets.push(node);
+                }
+            }
+            for to in targets {
+                if to != self.worker.node {
+                    out.push(Action::Send {
+                        to,
+                        message: Message::Learn {
+                            slot,
+                            command: command.clone(),
+                        },
+                    });
+                }
+            }
         }
         // Preserve a displaced request across recovery and lagging-prefix replay.
         if let Some(original) = request
             && !local
         {
-            self.start(original, 0, out);
+            if self.can_vote() {
+                self.start(original, 0, out);
+            } else {
+                out.push(Action::Retry(original));
+            }
         }
     }
 }

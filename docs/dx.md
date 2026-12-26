@@ -41,12 +41,14 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --no-default-features -p
 | `cargo relega api-watch` | Contact upstream sources to check for drift. Run separately from the offline schema checks |
 | `cargo relega style` | Check immediately invoked closures, totality in `crates/types/src/` and CI workflow invariants |
 | `cargo relega lint` | Run `graph`, `api-check`, `codegen --check`, `style`, `rustfmt --check`, independent minimal builds of the facade, core, registry and web chat, isolated facade builds with `tokio` and `ureq`, `clippy --all-targets --all-features -- -D warnings`, `cargo machete`, and `cargo deny check` |
-| `cargo relega test [types\|client\|http\|agents\|runtime\|cluster\|core\|testing\|consumer\|xtask]` | Run tests for the selected layer or the entire workspace (`--locked`) |
+| `cargo relega test [types\|client\|http\|agents\|runtime\|cluster\|core\|testing\|consumer\|xtask\|backends]` | Run tests for the selected layer or the entire workspace (`--locked`) |
+| `cargo relega test backends` | Spin up ephemeral Docker PostgreSQL 17, Redis 7.4, and Valkey 8 containers and run `S5` + PostgreSQL `S7`/`S8` suites with zero skips |
 | `cargo relega test agents` | Check [application events](roadmap/agents.md#a1), keyed queues, [local and replicated rooms](../examples/room/README.md), WebSocket demos/rooms ([`A2`–`A4`](roadmap/agents.md)), [Discord adapter (`A5`)](../examples/discord/README.md), and Telegram compatibility |
 | `cargo relega test http` | Test shared HTTP rules, reqwest, and ureq over loopback with no Telegram token |
 | `cargo relega test runtime` | Test the [registry and polling](../crates/tokio/README.md), session keys, overload handling, and shutdown, including echo against a local server |
 | `cargo relega test cluster` | Run [`relega-cluster`](../crates/cluster/README.md) simulator + 64-seed DST + BFS model checker, [`relega-cluster-net`](../crates/cluster-net/) live TCP+mTLS + Jepsen linearizability suites, and [chat migration](../tests/distributed_chats/main.rs) without default facade features |
-| `cargo relega tla` | Run TLC formal model checking over [`specs/tla/`](../specs/tla/) (`RelegaConsensus.tla` and `RelegaOwnershipHandoff.tla`) |
+| `cargo relega tla` | Run TLC formal model checking over [`specs/tla/`](../specs/tla/) (`RelegaConsensus.tla`, `RelegaOwnershipHandoff.tla`, and `RelegaReconfigCompaction.tla` across `3->3`/`3->5`/`5->3`) |
+| `cargo relega bench` | Run release-mode post-R6 actor load, isolation, and live auto-migration benchmarks (`crates/cluster-net/tests/post_r6_bench.rs`) |
 | `cargo relega test testing` | Test the [testing DSL](../crates/testing/README.md) (default and `tokio` rig), P1 updates, compile-fail diagnostics, dispatch smoke, and admin/registration scenarios |
 | `cargo relega test consumer` | Copy [tests/standalone/echo](../tests/standalone/echo/) outside the repository and run offline conversation + live local-HTTP polling with `SIGINT` shutdown |
 | `cargo relega doc` | Build `cargo doc --workspace --no-deps --locked` with `RUSTDOCFLAGS="-D warnings"` |
@@ -70,6 +72,8 @@ New crates and binaries in the workspace require an explicit rule in [`xtask/src
 - `relega-client`: allowed `relega-types` and crates in `ALLOWED_CLIENT_RUNTIME_DEPS`. Dependencies between client and core are forbidden in both directions.
 - `relega-testing`: depends on core, client, types, and `serde_json`, with an optional `tokio` feature enabling `relega-tokio` and `tokio` for the concurrent key-owner rig (`cargo relega graph` verifies default builds remain Tokio-free). The facade may depend on it only in `dev-dependencies`.
 - `relega-cluster`: builds with zero dependencies, including tests and the simulator. `graph` verifies its dependency tree separately. The facade depends on it only in `dev-dependencies`.
+- [`relega-postgres`](../crates/postgres/README.md) and [`relega-redis`](../crates/redis/README.md): opt-in `S5` backends isolated in separate `Build::PostgresBackend` and `Build::RedisBackend` graph checks; neither driver enters minimal facade, core, storage, runtime, or cross-backend builds.
+- [`relega-cluster-telegram`](../crates/cluster-telegram/README.md): opt-in Telegram cluster ingress and worker bridge isolated in `Build::ClusterTelegram`; never leaks Telegram dependencies into `relega-cluster-net` or neutral builds.
 - `relega-device`: `#![no_std]` device flash (`AC-FLASH`) and Sans-I/O MQTT 5 (`AC-MSG4.3`) crate depending only on `relega-core` (`cbor` feature) at runtime.
 - Procedural macro crate `relega-macros` uses standard `proc_macro` only and has no crate dependencies.
 - [Shared HTTP logic](../crates/http/README.md) depends on `relega-client`, `url`, `serde_json`, and `thiserror`. Both the [reqwest](../crates/reqwest/README.md) and [ureq](../crates/ureq/README.md) adapters depend on it. On Linux, building either requires system OpenSSL development headers.

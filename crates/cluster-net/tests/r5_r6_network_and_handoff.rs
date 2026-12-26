@@ -60,18 +60,26 @@ fn decode_profile(bytes: &[u8]) -> Result<Profile, ()> {
 
 async fn run_one_profile_turn(
     node: &ClusterNode,
-    key: ChatKey,
+    key: &ChatKey,
     owner: Owner,
     seq: u64,
 ) -> Result<(Profile, String), ClusterError> {
     let view = node
-        .read_chat_quorum(0, key, DEADLINE)
+        .read_chat_quorum(0, key.clone(), DEADLINE)
         .await?
         .expect("chat exists");
     let current = decode_profile(&view.snapshot).expect("valid profile snapshot");
     let input = String::from_utf8(view.inbox[0].1.clone()).expect("utf8 input");
     let out = node
-        .propose(0, Command::Begin { key, owner, seq }, DEADLINE)
+        .propose(
+            0,
+            Command::Begin {
+                key: key.clone(),
+                owner,
+                seq,
+            },
+            DEADLINE,
+        )
         .await?;
     let Outcome::Begun(ticket) = out else {
         panic!("expected Begun for seq {seq}, got {out:?}");
@@ -171,16 +179,20 @@ async fn ac_r5_1_and_msg4_4_seed_discovery_non_voting_worker_and_handshake_rejec
     // Worker 4 executes a real turn by proposing through surviving voters {2, 3}.
     let chat = ChatKey::entity(1, 100);
     assert_eq!(
-        w4.propose(0, Command::enqueue(chat, 1, b"/name".to_vec()), DEADLINE)
-            .await
-            .expect("worker admit"),
+        w4.propose(
+            0,
+            Command::enqueue(chat.clone(), 1, b"/name".to_vec()),
+            DEADLINE
+        )
+        .await
+        .expect("worker admit"),
         Outcome::Admitted(1)
     );
     let claim_out = w4
         .propose(
             0,
             Command::Claim {
-                key: chat,
+                key: chat.clone(),
                 worker: w4.worker(),
             },
             DEADLINE,
@@ -190,7 +202,7 @@ async fn ac_r5_1_and_msg4_4_seed_discovery_non_voting_worker_and_handshake_rejec
     let Outcome::Owned(owner) = claim_out else {
         panic!("worker claim failed: got {claim_out:?}");
     };
-    let (state, reply) = run_one_profile_turn(&w4, chat, owner, 1)
+    let (state, reply) = run_one_profile_turn(&w4, &chat, owner, 1)
         .await
         .expect("worker turn");
     assert_eq!(state, Profile::Name);
@@ -312,7 +324,7 @@ async fn ac_r5_2_and_r5_4_hrw_concurrent_claim_partition_and_paused_worker_fenci
         n1.propose(
             0,
             Command::Claim {
-                key,
+                key: key.clone(),
                 worker: n1.worker(),
             },
             DEADLINE
@@ -360,16 +372,20 @@ async fn ac_r5_2_and_r5_4_hrw_concurrent_claim_partition_and_paused_worker_fenci
 
     let w_key = ChatKey::entity(7, 99);
     assert_eq!(
-        w4.propose(0, Command::enqueue(w_key, 1, b"/name".to_vec()), DEADLINE)
-            .await
-            .expect("admit"),
+        w4.propose(
+            0,
+            Command::enqueue(w_key.clone(), 1, b"/name".to_vec()),
+            DEADLINE
+        )
+        .await
+        .expect("admit"),
         Outcome::Admitted(1)
     );
     let Outcome::Owned(w4_owner) = w4
         .propose(
             0,
             Command::Claim {
-                key: w_key,
+                key: w_key.clone(),
                 worker: w4.worker(),
             },
             DEADLINE,
@@ -383,7 +399,7 @@ async fn ac_r5_2_and_r5_4_hrw_concurrent_claim_partition_and_paused_worker_fenci
         .propose(
             0,
             Command::Begin {
-                key: w_key,
+                key: w_key.clone(),
                 owner: w4_owner,
                 seq: 1,
             },
@@ -404,7 +420,7 @@ async fn ac_r5_2_and_r5_4_hrw_concurrent_claim_partition_and_paused_worker_fenci
         .propose(
             0,
             Command::Recover {
-                key: w_key,
+                key: w_key.clone(),
                 owner: w4_owner,
                 to: n2.worker(),
                 done: 0,
@@ -439,7 +455,7 @@ async fn ac_r5_2_and_r5_4_hrw_concurrent_claim_partition_and_paused_worker_fenci
     assert_eq!(late, Outcome::Rejected(Rejection::Stale));
 
     // New owner (voter 2) finishes cleanly once.
-    let (state, reply) = run_one_profile_turn(&n2, w_key, b_owner, 1)
+    let (state, reply) = run_one_profile_turn(&n2, &w_key, b_owner, 1)
         .await
         .expect("voter 2 executes");
     assert_eq!(state, Profile::Name);
@@ -473,7 +489,7 @@ async fn ac_r6_1_r6_2_r6_3_live_registration_handoff_sibling_isolation_abort_and
         .propose(
             0,
             Command::Claim {
-                key: anya,
+                key: anya.clone(),
                 worker: n1.worker(),
             },
             DEADLINE,
@@ -487,7 +503,7 @@ async fn ac_r6_1_r6_2_r6_3_live_registration_handoff_sibling_isolation_abort_and
         .propose(
             0,
             Command::Claim {
-                key: sibling,
+                key: sibling.clone(),
                 worker: n1.worker(),
             },
             DEADLINE,
@@ -499,23 +515,31 @@ async fn ac_r6_1_r6_2_r6_3_live_registration_handoff_sibling_isolation_abort_and
     };
 
     assert_eq!(
-        n1.propose(0, Command::enqueue(anya, 1, b"/name".to_vec()), DEADLINE)
-            .await
-            .expect("admit 1"),
+        n1.propose(
+            0,
+            Command::enqueue(anya.clone(), 1, b"/name".to_vec()),
+            DEADLINE
+        )
+        .await
+        .expect("admit 1"),
         Outcome::Admitted(1)
     );
-    let (_, r1) = run_one_profile_turn(&n1, anya, anya_a, 1)
+    let (_, r1) = run_one_profile_turn(&n1, &anya, anya_a, 1)
         .await
         .expect("turn 1");
     assert_eq!(r1, "What is your name?");
 
     assert_eq!(
-        n1.propose(0, Command::enqueue(anya, 2, b"Anya".to_vec()), DEADLINE)
-            .await
-            .expect("admit 2"),
+        n1.propose(
+            0,
+            Command::enqueue(anya.clone(), 2, b"Anya".to_vec()),
+            DEADLINE
+        )
+        .await
+        .expect("admit 2"),
         Outcome::Admitted(2)
     );
-    let (st2, r2) = run_one_profile_turn(&n1, anya, anya_a, 2)
+    let (st2, r2) = run_one_profile_turn(&n1, &anya, anya_a, 2)
         .await
         .expect("turn 2");
     assert_eq!(
@@ -528,11 +552,18 @@ async fn ac_r6_1_r6_2_r6_3_live_registration_handoff_sibling_isolation_abort_and
 
     // AC-R6.3: Incompatible schema aborts handoff cleanly and preserves owner A (with bumped epoch).
     let aborted = n1
-        .handoff(0, anya, anya_a, n2.worker(), |_snap| false, DEADLINE)
+        .handoff(
+            0,
+            anya.clone(),
+            anya_a,
+            n2.worker(),
+            |_snap| false,
+            DEADLINE,
+        )
         .await;
     assert!(matches!(aborted, Err(ClusterError::HandoffAborted)));
     let after_abort = n1
-        .read_chat_quorum(0, anya, DEADLINE)
+        .read_chat_quorum(0, anya.clone(), DEADLINE)
         .await
         .expect("read after abort")
         .expect("chat");
@@ -554,7 +585,7 @@ async fn ac_r6_1_r6_2_r6_3_live_registration_handoff_sibling_isolation_abort_and
         n2.propose(
             0,
             Command::Activate {
-                key: anya,
+                key: anya.clone(),
                 owner: anya_a,
                 to: n2.worker(),
                 done: 2,
@@ -571,7 +602,7 @@ async fn ac_r6_1_r6_2_r6_3_live_registration_handoff_sibling_isolation_abort_and
         n1.propose(
             0,
             Command::Drain {
-                key: anya,
+                key: anya.clone(),
                 owner: anya_a_next,
                 to: n2.worker(),
             },
@@ -583,21 +614,29 @@ async fn ac_r6_1_r6_2_r6_3_live_registration_handoff_sibling_isolation_abort_and
     );
     // Sibling user on voter 1 keeps progressing while Anya is draining!
     assert_eq!(
-        n1.propose(0, Command::enqueue(sibling, 1, b"/name".to_vec()), DEADLINE)
-            .await
-            .expect("sibling admit"),
+        n1.propose(
+            0,
+            Command::enqueue(sibling.clone(), 1, b"/name".to_vec()),
+            DEADLINE
+        )
+        .await
+        .expect("sibling admit"),
         Outcome::Admitted(1)
     );
-    let (_, sib_reply) = run_one_profile_turn(&n1, sibling, sib_a, 1)
+    let (_, sib_reply) = run_one_profile_turn(&n1, &sibling, sib_a, 1)
         .await
         .expect("sibling progresses unblocked");
     assert_eq!(sib_reply, "What is your name?");
 
     // "yes" admitted via voter 1 while draining gets contiguous seq=3.
     assert_eq!(
-        n1.propose(0, Command::enqueue(anya, 3, b"yes".to_vec()), DEADLINE)
-            .await
-            .expect("admit yes during drain"),
+        n1.propose(
+            0,
+            Command::enqueue(anya.clone(), 3, b"yes".to_vec()),
+            DEADLINE
+        )
+        .await
+        .expect("admit yes during drain"),
         Outcome::Admitted(3)
     );
     // Complete handoff A -> B.
@@ -605,7 +644,7 @@ async fn ac_r6_1_r6_2_r6_3_live_registration_handoff_sibling_isolation_abort_and
         .propose(
             0,
             Command::Activate {
-                key: anya,
+                key: anya.clone(),
                 owner: anya_a_next,
                 to: n2.worker(),
                 done: 2,
@@ -620,7 +659,7 @@ async fn ac_r6_1_r6_2_r6_3_live_registration_handoff_sibling_isolation_abort_and
     assert!(anya_b.epoch > anya_a_next.epoch);
 
     // Voter 2 executes seq=3 ("yes") once producing "Done".
-    let (st3, r3) = run_one_profile_turn(&n2, anya, anya_b, 3)
+    let (st3, r3) = run_one_profile_turn(&n2, &anya, anya_b, 3)
         .await
         .expect("B runs yes");
     assert_eq!(
@@ -636,7 +675,7 @@ async fn ac_r6_1_r6_2_r6_3_live_registration_handoff_sibling_isolation_abort_and
         n1.propose(
             0,
             Command::Ack {
-                key: anya,
+                key: anya.clone(),
                 owner: anya_a,
                 seq: 1,
                 index: 0,
@@ -651,7 +690,7 @@ async fn ac_r6_1_r6_2_r6_3_live_registration_handoff_sibling_isolation_abort_and
         n2.propose(
             0,
             Command::Ack {
-                key: anya,
+                key: anya.clone(),
                 owner: anya_b,
                 seq: 1,
                 index: 0,
@@ -667,7 +706,7 @@ async fn ac_r6_1_r6_2_r6_3_live_registration_handoff_sibling_isolation_abort_and
     let anya_a2 = n2
         .handoff(
             0,
-            anya,
+            anya.clone(),
             anya_b,
             n1.worker(),
             |snap| decode_profile(snap).is_ok(),
@@ -680,7 +719,7 @@ async fn ac_r6_1_r6_2_r6_3_live_registration_handoff_sibling_isolation_abort_and
         n1.propose(
             0,
             Command::Begin {
-                key: anya,
+                key: anya.clone(),
                 owner: anya_a,
                 seq: 4,
             },
@@ -693,16 +732,20 @@ async fn ac_r6_1_r6_2_r6_3_live_registration_handoff_sibling_isolation_abort_and
 
     // AC-R6.3: Handler Fail during active turn preserves head event for retry.
     assert_eq!(
-        n1.propose(0, Command::enqueue(anya, 4, b"/name".to_vec()), DEADLINE)
-            .await
-            .expect("admit 4"),
+        n1.propose(
+            0,
+            Command::enqueue(anya.clone(), 4, b"/name".to_vec()),
+            DEADLINE
+        )
+        .await
+        .expect("admit 4"),
         Outcome::Admitted(4)
     );
     let Outcome::Begun(fail_ticket) = n1
         .propose(
             0,
             Command::Begin {
-                key: anya,
+                key: anya.clone(),
                 owner: anya_a2,
                 seq: 4,
             },
@@ -728,7 +771,7 @@ async fn ac_r6_1_r6_2_r6_3_live_registration_handoff_sibling_isolation_abort_and
         panic!("expected Owned after Fail");
     };
     assert!(after_fail.epoch > anya_a2.epoch);
-    let (_, r4) = run_one_profile_turn(&n1, anya, after_fail, 4)
+    let (_, r4) = run_one_profile_turn(&n1, &anya, after_fail, 4)
         .await
         .expect("retry after Fail");
     assert_eq!(r4, "Your name is Anya");
@@ -840,16 +883,20 @@ async fn ac_r6_4_real_process_crash_on_activate_and_finish_vs_recover_orderings(
 
     let key = ChatKey::entity(9, 1);
     assert_eq!(
-        n1.propose(0, Command::enqueue(key, 1, b"/name".to_vec()), DEADLINE)
-            .await
-            .expect("admit 1"),
+        n1.propose(
+            0,
+            Command::enqueue(key.clone(), 1, b"/name".to_vec()),
+            DEADLINE
+        )
+        .await
+        .expect("admit 1"),
         Outcome::Admitted(1)
     );
     let Outcome::Owned(owner_a) = n1
         .propose(
             0,
             Command::Claim {
-                key,
+                key: key.clone(),
                 worker: n1.worker(),
             },
             DEADLINE,
@@ -859,13 +906,17 @@ async fn ac_r6_4_real_process_crash_on_activate_and_finish_vs_recover_orderings(
     else {
         panic!("claim");
     };
-    let _ = run_one_profile_turn(&n1, key, owner_a, 1)
+    let _ = run_one_profile_turn(&n1, &key, owner_a, 1)
         .await
         .expect("turn 1");
     assert_eq!(
-        n1.propose(0, Command::enqueue(key, 2, b"Anya".to_vec()), DEADLINE)
-            .await
-            .expect("admit 2"),
+        n1.propose(
+            0,
+            Command::enqueue(key.clone(), 2, b"Anya".to_vec()),
+            DEADLINE
+        )
+        .await
+        .expect("admit 2"),
         Outcome::Admitted(2)
     );
     // Drain towards voter 2 (child will get boot_id=1).
@@ -874,7 +925,7 @@ async fn ac_r6_4_real_process_crash_on_activate_and_finish_vs_recover_orderings(
         n1.propose(
             0,
             Command::Drain {
-                key,
+                key: key.clone(),
                 owner: owner_a,
                 to: target_child,
             },
@@ -911,7 +962,7 @@ async fn ac_r6_4_real_process_crash_on_activate_and_finish_vs_recover_orderings(
     // Surviving majority {1, 3} sees the committed Activate on crashed child (node 2, boot 1)
     // and recovers ownership cleanly to voter 3!
     let view = n1
-        .read_chat_quorum(0, key, DEADLINE)
+        .read_chat_quorum(0, key.clone(), DEADLINE)
         .await
         .expect("read after child crash")
         .expect("chat");
@@ -928,7 +979,7 @@ async fn ac_r6_4_real_process_crash_on_activate_and_finish_vs_recover_orderings(
         .propose(
             0,
             Command::Recover {
-                key,
+                key: key.clone(),
                 owner: crashed_owner,
                 to: n3.worker(),
                 done: 1,
@@ -941,7 +992,7 @@ async fn ac_r6_4_real_process_crash_on_activate_and_finish_vs_recover_orderings(
         panic!("expected recovery onto voter 3");
     };
     assert_eq!(recovered_owner.worker, n3.worker());
-    let (st2, r2) = run_one_profile_turn(&n3, key, recovered_owner, 2)
+    let (st2, r2) = run_one_profile_turn(&n3, &key, recovered_owner, 2)
         .await
         .expect("voter 3 continues seq 2");
     assert_eq!(
@@ -956,16 +1007,20 @@ async fn ac_r6_4_real_process_crash_on_activate_and_finish_vs_recover_orderings(
     // carries forward done=1 without re-running seq=1.
     let key2 = ChatKey::entity(9, 2);
     assert_eq!(
-        n1.propose(0, Command::enqueue(key2, 1, b"/name".to_vec()), DEADLINE)
-            .await
-            .expect("admit"),
+        n1.propose(
+            0,
+            Command::enqueue(key2.clone(), 1, b"/name".to_vec()),
+            DEADLINE
+        )
+        .await
+        .expect("admit"),
         Outcome::Admitted(1)
     );
     let Outcome::Owned(o1) = n1
         .propose(
             0,
             Command::Claim {
-                key: key2,
+                key: key2.clone(),
                 worker: n1.worker(),
             },
             DEADLINE,
@@ -975,7 +1030,7 @@ async fn ac_r6_4_real_process_crash_on_activate_and_finish_vs_recover_orderings(
     else {
         panic!("claim");
     };
-    let _ = run_one_profile_turn(&n1, key2, o1, 1)
+    let _ = run_one_profile_turn(&n1, &key2, o1, 1)
         .await
         .expect("finish wins");
     // Isolate n1 after Finish so n3 recovers with done=1 (n1's committed state preserved).
@@ -997,7 +1052,7 @@ async fn ac_r6_4_real_process_crash_on_activate_and_finish_vs_recover_orderings(
         .propose(
             0,
             Command::Recover {
-                key: key2,
+                key: key2.clone(),
                 owner: o1,
                 to: n3.worker(),
                 done: 1,

@@ -1,7 +1,9 @@
-//! Live Tokio TCP + mutual TLS cluster node (`S6`, `R5`, `R6`).
+//! Live Tokio TCP + mutual TLS cluster node (`S6`, `R5`, `R6`, `S8.5`).
 //!
 //! Runs real `Replica` instances backed by `fsync`ed [`DiskReplicaStore`] files on
 //! voting nodes, non-voting worker processes (`NodeRole::Worker`), SWIM peer discovery,
+//! dynamic Joint Consensus voter reconfiguration, consensus-log compaction with
+//! wire-level chunked `InstallSnapshot` catch-up, capacity reservation RPCs,
 //! periodic `Sync`/`Barrier` recovery, and live cross-process actor handoff.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -21,7 +23,8 @@ use relega_cluster::codec::{
     encode_message, encode_outcome, respond_worker_probe,
 };
 use relega_cluster::{
-    Action, ChatKey, Command, Event, Message, NodeId, Outcome, Owner, Replica, Worker,
+    Action, ChatKey, Command, Event, Message, NodeId, Outcome, Owner, Probe, Replica, VoterConfig,
+    Worker,
 };
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, split};
@@ -40,10 +43,24 @@ use crate::tls::{
 };
 use crate::wire::{
     DEFAULT_MAX_FRAME_BYTES, RpcBody, RpcResult, WIRE_VERSION, WireChatView, WireError, WireFrame,
-    read_frame, write_frame,
+    encode_frame, read_frame, write_frame,
 };
 
 const TICK_MS: u64 = 25;
+const MAX_CHUNK_TRANSFERS: usize = 64;
+const MAX_CHUNK_TRANSFERS_PER_PEER: usize = 8;
+const MAX_TOTAL_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+const CHUNK_TRANSFER_TTL: Duration = Duration::from_secs(30);
+const MAX_REASSEMBLED_PACKET_BYTES: usize = DEFAULT_MAX_BYTES * 4;
+
+/// Authoritative reservation grant returned by a candidate worker for [`ClusterNode::reserve_handoff_on_peer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandoffReservationGrant {
+    /// Non-zero reservation token bound to the requester and chat key.
+    pub reservation_id: u64,
+    /// Authoritative live `boot_id` of the candidate worker holding this reservation.
+    pub boot_id: u64,
+}
 
 /// Errors returned by [`ClusterNode`] startup, proposals, handoffs, and queries.
 #[derive(Debug, Error)]
@@ -75,14 +92,17 @@ pub enum ClusterError {
     /// Requested shard is not configured on this node.
     #[error("unknown shard {0}")]
     UnknownShard(usize),
+    /// Local shard replica does not currently have voting rights (evicted or still joining).
+    #[error("local node is not an active voter for shard {0}")]
+    NotVoter(usize),
     /// Local admission queue headroom is saturated (control/completion commands remain unaffected).
     #[error("admission queue saturated")]
     AdmissionBackpressure,
     /// Replica halted due to disk failure or node shutdown.
     #[error("cluster node halted")]
     Halted,
-    /// Schema mismatch during live handoff triggered `Abort` (`AC-R6.3`).
-    #[error("handoff aborted due to incompatible schema")]
+    /// Schema mismatch, in-flight timeout, or candidate refusal aborted handoff (`AC-R6.3`).
+    #[error("handoff aborted")]
     HandoffAborted,
 }
 
@@ -95,8 +115,8 @@ pub struct NodeConfig {
     pub node_id: NodeId,
     /// Voter vs non-voting worker role.
     pub role: NodeRole,
-    /// Fixed voting trio for hosted partitions.
-    pub voters: [NodeId; 3],
+    /// Initial voting group for hosted partitions (may change later via Joint Consensus).
+    pub voters: Vec<NodeId>,
     /// Shard indices hosted by this node (empty allowed for workers).
     pub shards: Vec<usize>,
     /// True for entity-scoped receipts (`DM3`); false for Telegram bot-wide receipts.
@@ -105,7 +125,7 @@ pub struct NodeConfig {
     pub capacity: usize,
     /// Retry budget per inbox head in `relega-cluster`.
     pub max_attempts: u32,
-    /// Configuration version verified on every peer handshake and packet.
+    /// Cluster handshake configuration version verified on every peer handshake.
     pub config_version: u64,
     /// Local TCP bind address (use `127.0.0.1:0` for ephemeral test ports).
     pub listen_addr: SocketAddr,
@@ -119,6 +139,8 @@ pub struct NodeConfig {
     pub max_frame_bytes: usize,
     /// Reserved limit for concurrent pending `Admit` proposals per shard (control commands bypass).
     pub max_pending_admits: usize,
+    /// Initial free actor capacity advertised in `Hello` / SWIM gossip.
+    pub initial_free_capacity: u32,
     /// Capabilities advertised in `Hello` / SWIM gossip.
     pub capabilities: Vec<String>,
     /// Mutual TLS certificates and private key for this node.
@@ -130,7 +152,7 @@ impl NodeConfig {
     pub fn voter(
         cluster_id: impl Into<String>,
         node_id: NodeId,
-        voters: [NodeId; 3],
+        voters: impl Into<Vec<NodeId>>,
         data_dir: PathBuf,
         tls: NodeTlsMaterial,
     ) -> Self {
@@ -138,7 +160,7 @@ impl NodeConfig {
             cluster_id: cluster_id.into(),
             node_id,
             role: NodeRole::Voter,
-            voters,
+            voters: voters.into(),
             shards: vec![0],
             entity_scope: true,
             capacity: 16,
@@ -150,6 +172,7 @@ impl NodeConfig {
             require_existing_disk: false,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             max_pending_admits: 64,
+            initial_free_capacity: 100,
             capabilities: vec!["profile/v1".into()],
             tls,
         }
@@ -159,7 +182,7 @@ impl NodeConfig {
     pub fn worker(
         cluster_id: impl Into<String>,
         node_id: NodeId,
-        voters: [NodeId; 3],
+        voters: impl Into<Vec<NodeId>>,
         data_dir: PathBuf,
         tls: NodeTlsMaterial,
     ) -> Self {
@@ -171,11 +194,170 @@ impl NodeConfig {
     }
 }
 
+/// Active handoff capacity reservation held on a candidate node, bound to requester and chat key.
+#[derive(Clone, Debug)]
+struct HandoffReservation {
+    requester: NodeId,
+    key: ChatKey,
+    expires_at: Instant,
+}
+
+struct ChunkTransfer {
+    shard: usize,
+    total_chunks: u32,
+    received: BTreeMap<u32, Vec<u8>>,
+    total_bytes: usize,
+    seq: u64,
+    created_at: Instant,
+}
+
+#[derive(Default)]
+struct ChunkReassemblyTable {
+    transfers: BTreeMap<(NodeId, u64), ChunkTransfer>,
+    total_bytes: usize,
+    next_seq: u64,
+}
+
+impl ChunkReassemblyTable {
+    fn remove_key(&mut self, key: &(NodeId, u64)) -> Option<ChunkTransfer> {
+        let removed = self.transfers.remove(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(removed.total_bytes);
+        Some(removed)
+    }
+
+    fn expire_stale(&mut self, now: Instant) {
+        let expired: Vec<(NodeId, u64)> = self
+            .transfers
+            .iter()
+            .filter(|(_, t)| now.saturating_duration_since(t.created_at) >= CHUNK_TRANSFER_TTL)
+            .map(|(k, _)| *k)
+            .collect();
+        for key in expired {
+            let _ = self.remove_key(&key);
+        }
+    }
+
+    fn evict_oldest_matching(&mut self, predicate: impl Fn(&(NodeId, u64)) -> bool) -> bool {
+        let oldest = self
+            .transfers
+            .iter()
+            .filter(|(k, _)| predicate(k))
+            .min_by_key(|(_, t)| t.seq)
+            .map(|(k, _)| *k);
+        oldest.is_some_and(|key| self.remove_key(&key).is_some())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "chunk transfer key, shard, indices, payload, and explicit timestamp for TTL testing"
+    )]
+    fn ingest(
+        &mut self,
+        from: NodeId,
+        transfer_id: u64,
+        shard: usize,
+        chunk_index: u32,
+        total_chunks: u32,
+        data: Vec<u8>,
+        now: Instant,
+    ) -> Option<(usize, Vec<u8>)> {
+        if total_chunks == 0
+            || chunk_index >= total_chunks
+            || data.len() > MAX_REASSEMBLED_PACKET_BYTES
+            || data.len() > MAX_TOTAL_CHUNK_BYTES
+        {
+            return None;
+        }
+        self.expire_stale(now);
+
+        let key = (from, transfer_id);
+        if !self.transfers.contains_key(&key) {
+            while self
+                .transfers
+                .keys()
+                .filter(|(peer, _)| *peer == from)
+                .count()
+                >= MAX_CHUNK_TRANSFERS_PER_PEER
+            {
+                if !self.evict_oldest_matching(|(peer, _)| *peer == from) {
+                    break;
+                }
+            }
+            while self.transfers.len() >= MAX_CHUNK_TRANSFERS {
+                if !self.evict_oldest_matching(|_| true) {
+                    break;
+                }
+            }
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.saturating_add(1);
+            self.transfers.insert(
+                key,
+                ChunkTransfer {
+                    shard,
+                    total_chunks,
+                    received: BTreeMap::new(),
+                    total_bytes: 0,
+                    seq,
+                    created_at: now,
+                },
+            );
+        }
+
+        let (mismatch, already_has, next_entry_bytes) = {
+            let entry = self.transfers.get(&key)?;
+            (
+                entry.shard != shard || entry.total_chunks != total_chunks,
+                entry.received.contains_key(&chunk_index),
+                entry.total_bytes.saturating_add(data.len()),
+            )
+        };
+        if mismatch {
+            let _ = self.remove_key(&key);
+            return None;
+        }
+        if !already_has {
+            if next_entry_bytes > MAX_REASSEMBLED_PACKET_BYTES {
+                let _ = self.remove_key(&key);
+                return None;
+            }
+            while self.total_bytes.saturating_add(data.len()) > MAX_TOTAL_CHUNK_BYTES {
+                if !self.evict_oldest_matching(|k| *k != key) {
+                    let _ = self.remove_key(&key);
+                    return None;
+                }
+            }
+            let added = data.len();
+            let entry = self.transfers.get_mut(&key)?;
+            entry.total_bytes = next_entry_bytes;
+            entry.received.insert(chunk_index, data);
+            self.total_bytes = self.total_bytes.saturating_add(added);
+        }
+
+        let ready = self.transfers.get(&key).is_some_and(|e| {
+            e.received.len() == usize::try_from(total_chunks).unwrap_or(usize::MAX)
+        });
+        if ready {
+            let done = self.remove_key(&key)?;
+            let mut full = Vec::with_capacity(done.total_bytes);
+            for part in done.received.into_values() {
+                full.extend_from_slice(&part);
+            }
+            Some((done.shard, full))
+        } else {
+            None
+        }
+    }
+}
+
 enum ShardInput {
     Event(Event),
     Propose {
         command: Command,
         reply: oneshot::Sender<Result<Outcome, ClusterError>>,
+    },
+    Compact {
+        up_to_slot: u64,
+        reply: oneshot::Sender<Result<u64, ClusterError>>,
     },
     BackgroundBarrier,
     RetryActive,
@@ -184,11 +366,17 @@ enum ShardInput {
         reply: oneshot::Sender<Option<WireChatView>>,
     },
     LogLen(oneshot::Sender<usize>),
+    LocalMeta(oneshot::Sender<(u64, u64, u64, VoterConfig)>),
 }
 
 struct PendingProposal {
     command: Command,
     reply: Option<oneshot::Sender<Result<Outcome, ClusterError>>>,
+}
+
+struct PendingCompact {
+    target_slot: u64,
+    reply: oneshot::Sender<Result<u64, ClusterError>>,
 }
 
 struct PeerTx {
@@ -200,7 +388,6 @@ struct NodeInner {
     cluster_id: String,
     worker: Worker,
     role: NodeRole,
-    voters: [NodeId; 3],
     config_version: u64,
     max_frame_bytes: usize,
     max_pending_admits: usize,
@@ -213,8 +400,13 @@ struct NodeInner {
     peers: Mutex<BTreeMap<NodeId, PeerTx>>,
     dial_locks: Mutex<BTreeMap<NodeId, Arc<AsyncMutex<()>>>>,
     next_conn_id: AtomicU64,
+    next_transfer_id: AtomicU64,
+    chunk_reassembly: Mutex<ChunkReassemblyTable>,
     rpc_waiters: Mutex<BTreeMap<u64, oneshot::Sender<RpcResult>>>,
     next_rpc_id: AtomicU64,
+    accept_reservations: AtomicBool,
+    reservations: Mutex<BTreeMap<u64, HandoffReservation>>,
+    next_reservation_id: AtomicU64,
     blocked_peers: Mutex<BTreeSet<NodeId>>,
     drop_learn: AtomicBool,
     disk_crash: Mutex<Option<DiskCrashPoint>>,
@@ -253,15 +445,16 @@ impl ClusterNode {
         let listener = TcpListener::bind(config.listen_addr).await?;
         let listen_addr = listener.local_addr()?;
 
-        let membership = build_initial_membership(&config, boot, listen_addr);
-        let (shard_handles, shard_runners) = bootstrap_shards(&config, worker)?;
+        let (shard_handles, shard_runners, initial_shard_voters) =
+            bootstrap_shards(&config, worker)?;
+        let membership =
+            build_initial_membership(&config, &initial_shard_voters, boot, listen_addr);
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let inner = Arc::new(NodeInner {
             cluster_id: config.cluster_id,
             worker,
             role: config.role,
-            voters: config.voters,
             config_version: config.config_version,
             max_frame_bytes: config.max_frame_bytes,
             max_pending_admits: config.max_pending_admits.max(1),
@@ -274,8 +467,13 @@ impl ClusterNode {
             peers: Mutex::new(BTreeMap::new()),
             dial_locks: Mutex::new(BTreeMap::new()),
             next_conn_id: AtomicU64::new(1),
+            next_transfer_id: AtomicU64::new(1),
+            chunk_reassembly: Mutex::new(ChunkReassemblyTable::default()),
             rpc_waiters: Mutex::new(BTreeMap::new()),
             next_rpc_id: AtomicU64::new(1),
+            accept_reservations: AtomicBool::new(true),
+            reservations: Mutex::new(BTreeMap::new()),
+            next_reservation_id: AtomicU64::new(1),
             blocked_peers: Mutex::new(BTreeSet::new()),
             drop_learn: AtomicBool::new(false),
             disk_crash: Mutex::new(None),
@@ -289,7 +487,6 @@ impl ClusterNode {
             let sd = shutdown_rx.clone();
             tasks.spawn(run_voter_shard(node, shard, replica, disk, rx, sd));
         }
-
         {
             let node = Arc::clone(&inner);
             let sd = shutdown_rx.clone();
@@ -306,7 +503,6 @@ impl ClusterNode {
             tasks: Arc::new(Mutex::new(tasks)),
         };
 
-        // Kick off initial seed handshakes immediately.
         for &(peer_id, addr) in &config.seeds {
             if peer_id != handle.node_id() {
                 let _ = handle.connect_peer(peer_id, addr).await;
@@ -317,28 +513,75 @@ impl ClusterNode {
     }
 
     /// Persistent node ID.
+    #[must_use]
     pub fn node_id(&self) -> NodeId {
         self.inner.worker.node
     }
 
     /// Current `(node, boot)` worker incarnation.
+    #[must_use]
     pub fn worker(&self) -> Worker {
         self.inner.worker
     }
 
     /// Bound TCP+mTLS socket address.
+    #[must_use]
     pub fn listen_addr(&self) -> SocketAddr {
         self.inner.listen_addr
     }
 
     /// Snapshot of SWIM membership directory.
+    #[must_use]
     pub fn peers(&self) -> Vec<PeerRecord> {
         self.inner.membership.snapshot()
     }
 
-    /// Immutable configured voting triple.
-    pub fn voters(&self) -> [NodeId; 3] {
-        self.inner.voters
+    /// Snapshot of our own SWIM [`PeerRecord`].
+    #[must_use]
+    pub fn self_record(&self) -> PeerRecord {
+        self.inner.membership.self_record()
+    }
+
+    /// Current active voting group for shard 0 (updated via Joint Consensus or voter gossip).
+    #[must_use]
+    pub fn voters(&self) -> Vec<NodeId> {
+        self.inner.membership.voters()
+    }
+
+    /// Current active voting group known for `shard`.
+    #[must_use]
+    pub fn voters_for_shard(&self, shard: usize) -> Vec<NodeId> {
+        self.inner.membership.voters_for_shard(shard)
+    }
+
+    /// Update this node's advertised free capacity and propagate via SWIM gossip.
+    pub fn update_free_capacity(&self, free_capacity: u32) {
+        self.inner.membership.update_self_capacity(free_capacity);
+    }
+
+    /// Mark this node as `Draining` in SWIM so no new chats are placed here.
+    pub fn begin_drain(&self) {
+        self.inner.membership.mark_self_draining();
+    }
+
+    /// Control whether this node accepts incoming `ReserveHandoff` capacity reservations.
+    pub fn set_accept_handoff_reservations(&self, accept: bool) {
+        self.inner
+            .accept_reservations
+            .store(accept, Ordering::SeqCst);
+    }
+
+    /// Number of currently live (unexpired) incoming handoff capacity reservations.
+    #[must_use]
+    pub fn active_reservations(&self) -> usize {
+        let now = Instant::now();
+        let mut map = self
+            .inner
+            .reservations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        map.retain(|_, res| res.expires_at > now);
+        map.len()
     }
 
     /// Simulate a network partition by blocking traffic to/from `blocked` node IDs.
@@ -350,7 +593,6 @@ impl ClusterNode {
             .unwrap_or_else(PoisonError::into_inner);
         set.clear();
         set.extend(blocked.iter().copied());
-        // Drop cached outbound connections to blocked peers so packets immediately stop flowing.
         let mut peers = self
             .inner
             .peers
@@ -381,11 +623,12 @@ impl ClusterNode {
         peer_id: NodeId,
         addr: SocketAddr,
     ) -> Result<(), ClusterError> {
+        let voters = self.inner.membership.voters();
         self.inner.membership.merge_peer(PeerRecord {
             node_id: peer_id,
             boot_id: 0,
             addr,
-            role: if self.inner.voters.contains(&peer_id) {
+            role: if voters.contains(&peer_id) {
                 NodeRole::Voter
             } else {
                 NodeRole::Worker
@@ -406,31 +649,41 @@ impl ClusterNode {
         command: Command,
         deadline: Duration,
     ) -> Result<Outcome, ClusterError> {
+        let started = Instant::now();
         if let Some(tx) = self.inner.shards.get(&shard) {
             let (reply_tx, reply_rx) = oneshot::channel();
             tx.send(ShardInput::Propose {
-                command,
+                command: command.clone(),
                 reply: reply_tx,
             })
             .await
             .map_err(|_| ClusterError::Halted)?;
-            return match timeout(deadline, reply_rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err(ClusterError::Halted),
-                Err(_) => Err(ClusterError::Unknown),
-            };
+            match timeout(deadline, reply_rx).await {
+                Ok(Ok(Err(ClusterError::NotVoter(_)))) => {
+                    // Local replica is evicted or still joining: forward to active voters.
+                }
+                Ok(Ok(res)) => return res,
+                Ok(Err(_)) => return Err(ClusterError::Halted),
+                Err(_) => return Err(ClusterError::Unknown),
+            }
         }
-        // Non-voting worker or remote shard -> forward RPC over mTLS to a reachable voter.
+        let rem = deadline.saturating_sub(started.elapsed());
+        if rem.is_zero() {
+            return Err(ClusterError::Unknown);
+        }
         let bytes = encode_command(&command);
         let result = self
-            .call_voter_rpc(shard, RpcBody::Propose { command: bytes }, deadline)
+            .call_voter_rpc(shard, RpcBody::Propose { command: bytes }, rem)
             .await?;
         match result {
             RpcResult::Outcome(raw) => decode_outcome(&raw)
                 .map_err(|e| ClusterError::Wire(WireError::Decode(format!("{e:?}")))),
             RpcResult::Error { code, .. } if code == "unknown" => Err(ClusterError::Unknown),
+            RpcResult::Error { code, .. } if code == "backpressure" => {
+                Err(ClusterError::AdmissionBackpressure)
+            }
             RpcResult::Error { code, message } => Err(ClusterError::Rejected { code, message }),
-            RpcResult::Chat(_) => Err(ClusterError::Unknown),
+            RpcResult::Chat(_) | RpcResult::Reservation { .. } => Err(ClusterError::Unknown),
         }
     }
 
@@ -441,16 +694,37 @@ impl ClusterNode {
         key: ChatKey,
         deadline: Duration,
     ) -> Result<Option<WireChatView>, ClusterError> {
+        let started = Instant::now();
         if let Some(tx) = self.inner.shards.get(&shard) {
-            let _ = self.propose(shard, Command::Barrier, deadline).await?;
-            let (reply_tx, reply_rx) = oneshot::channel();
-            tx.send(ShardInput::ReadChat {
-                key,
-                reply: reply_tx,
+            let (bar_tx, bar_rx) = oneshot::channel();
+            tx.send(ShardInput::Propose {
+                command: Command::Barrier,
+                reply: bar_tx,
             })
             .await
             .map_err(|_| ClusterError::Halted)?;
-            return reply_rx.await.map_err(|_| ClusterError::Halted);
+            match timeout(deadline, bar_rx).await {
+                Ok(Ok(Ok(_))) => {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    tx.send(ShardInput::ReadChat {
+                        key,
+                        reply: reply_tx,
+                    })
+                    .await
+                    .map_err(|_| ClusterError::Halted)?;
+                    return reply_rx.await.map_err(|_| ClusterError::Halted);
+                }
+                Ok(Ok(Err(ClusterError::NotVoter(_)))) => {
+                    // Forward linearizable read to active voters.
+                }
+                Ok(Ok(Err(err))) => return Err(err),
+                Ok(Err(_)) => return Err(ClusterError::Halted),
+                Err(_) => return Err(ClusterError::Unknown),
+            }
+        }
+        let rem = deadline.saturating_sub(started.elapsed());
+        if rem.is_zero() {
+            return Err(ClusterError::Unknown);
         }
         let result = self
             .call_voter_rpc(
@@ -458,19 +732,93 @@ impl ClusterNode {
                 RpcBody::ReadChat {
                     bot: key.bot,
                     chat: key.chat,
+                    scope: key.scope,
                 },
-                deadline,
+                rem,
             )
             .await?;
         match result {
             RpcResult::Chat(view) => Ok(view),
             RpcResult::Error { code, .. } if code == "unknown" => Err(ClusterError::Unknown),
             RpcResult::Error { code, message } => Err(ClusterError::Rejected { code, message }),
-            RpcResult::Outcome(_) => Err(ClusterError::Unknown),
+            RpcResult::Outcome(_) | RpcResult::Reservation { .. } => Err(ClusterError::Unknown),
         }
     }
 
-    /// Inspect local replicated log length for `shard` (voters only).
+    /// Inspect local replicated state of `key` on `shard` without issuing a quorum `Barrier` (voters only).
+    pub async fn local_chat_view(
+        &self,
+        shard: usize,
+        key: ChatKey,
+    ) -> Result<Option<WireChatView>, ClusterError> {
+        let tx = self
+            .inner
+            .shards
+            .get(&shard)
+            .ok_or(ClusterError::UnknownShard(shard))?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(ShardInput::ReadChat {
+            key,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| ClusterError::Halted)?;
+        reply_rx.await.map_err(|_| ClusterError::Halted)
+    }
+
+    /// Wait until any in-flight turn on `key` commits `Finish`, then return a linearizable
+    /// quorum-confirmed [`WireChatView`] without spamming quorum `Barrier` proposals.
+    pub(crate) async fn wait_chat_quiescent(
+        &self,
+        shard: usize,
+        key: &ChatKey,
+        deadline: Duration,
+    ) -> Result<WireChatView, ClusterError> {
+        let started = Instant::now();
+        let is_voter = self.inner.shards.contains_key(&shard);
+        let mut last_quorum_probe = Instant::now();
+        loop {
+            let rem = deadline.saturating_sub(started.elapsed());
+            if rem.is_zero() {
+                return Err(ClusterError::HandoffAborted);
+            }
+            if is_voter {
+                if let Some(local) = self.local_chat_view(shard, key.clone()).await?
+                    && !local.running
+                {
+                    let confirmed = self
+                        .read_chat_quorum(shard, key.clone(), rem)
+                        .await?
+                        .ok_or(ClusterError::HandoffAborted)?;
+                    if !confirmed.running {
+                        return Ok(confirmed);
+                    }
+                }
+                if last_quorum_probe.elapsed() >= Duration::from_millis(120) {
+                    last_quorum_probe = Instant::now();
+                    let confirmed = self
+                        .read_chat_quorum(shard, key.clone(), rem)
+                        .await?
+                        .ok_or(ClusterError::HandoffAborted)?;
+                    if !confirmed.running {
+                        return Ok(confirmed);
+                    }
+                }
+                sleep(Duration::from_millis(10).min(rem)).await;
+            } else {
+                let confirmed = self
+                    .read_chat_quorum(shard, key.clone(), rem)
+                    .await?
+                    .ok_or(ClusterError::HandoffAborted)?;
+                if !confirmed.running {
+                    return Ok(confirmed);
+                }
+                sleep(Duration::from_millis(40).min(rem)).await;
+            }
+        }
+    }
+
+    /// Inspect local replicated suffix log length for `shard` (voters only).
     pub async fn local_log_len(&self, shard: usize) -> Result<usize, ClusterError> {
         let tx = self
             .inner
@@ -482,6 +830,79 @@ impl ClusterNode {
             .await
             .map_err(|_| ClusterError::Halted)?;
         reply_rx.await.map_err(|_| ClusterError::Halted)
+    }
+
+    /// Inspect local `(base_slot, last_slot, config_version, VoterConfig)` for `shard`.
+    pub async fn local_shard_meta(
+        &self,
+        shard: usize,
+    ) -> Result<(u64, u64, u64, VoterConfig), ClusterError> {
+        let tx = self
+            .inner
+            .shards
+            .get(&shard)
+            .ok_or(ClusterError::UnknownShard(shard))?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(ShardInput::LocalMeta(reply_tx))
+            .await
+            .map_err(|_| ClusterError::Halted)?;
+        reply_rx.await.map_err(|_| ClusterError::Halted)
+    }
+
+    /// Compact the local durable consensus log for `shard` up to `up_to_slot` inclusive,
+    /// returning the new durable `base_slot` once `fsync`ed (`AC-S8.5`).
+    pub async fn compact_shard(
+        &self,
+        shard: usize,
+        up_to_slot: u64,
+        deadline: Duration,
+    ) -> Result<u64, ClusterError> {
+        let tx = self
+            .inner
+            .shards
+            .get(&shard)
+            .ok_or(ClusterError::UnknownShard(shard))?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(ShardInput::Compact {
+            up_to_slot,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| ClusterError::Halted)?;
+        match timeout(deadline, reply_rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(ClusterError::Halted),
+            Err(_) => Err(ClusterError::Unknown),
+        }
+    }
+
+    /// Execute two-phase Joint Consensus reconfiguration (`ReconfigureJoint` ->
+    /// `ReconfigureFinalize`) on `shard`, returning the final shard `config_version`.
+    pub async fn reconfigure_voters(
+        &self,
+        shard: usize,
+        new_voters: Vec<NodeId>,
+        deadline: Duration,
+    ) -> Result<u64, ClusterError> {
+        let joint = self
+            .propose(shard, Command::ReconfigureJoint { new_voters }, deadline)
+            .await?;
+        let Outcome::Reconfigured { .. } = joint else {
+            return Err(ClusterError::Rejected {
+                code: "reconfig_rejected".into(),
+                message: format!("ReconfigureJoint rejected: {joint:?}"),
+            });
+        };
+        let finalized = self
+            .propose(shard, Command::ReconfigureFinalize, deadline)
+            .await?;
+        match finalized {
+            Outcome::Reconfigured { config_version } => Ok(config_version),
+            other => Err(ClusterError::Rejected {
+                code: "reconfig_finalize_rejected".into(),
+                message: format!("ReconfigureFinalize rejected: {other:?}"),
+            }),
+        }
     }
 
     /// Trigger an immediate `Event::Sync` catch-up request on `shard`.
@@ -496,8 +917,136 @@ impl ClusterNode {
             .map_err(|_| ClusterError::Halted)
     }
 
-    /// Execute a planned handoff (`Drain` -> read snapshot -> schema check -> `Activate` or `Abort`)
-    /// per `distributed-chats.md#handoff` (`AC-R6.1`, `AC-R6.3`).
+    /// Request capacity reservation on candidate peer `target_node` before proposing `Drain`.
+    pub async fn reserve_handoff_on_peer(
+        &self,
+        target_node: NodeId,
+        key: &ChatKey,
+        required_capability: Option<String>,
+        ttl: Duration,
+        deadline: Duration,
+    ) -> Result<Result<HandoffReservationGrant, String>, ClusterError> {
+        let body = RpcBody::ReserveHandoff {
+            bot: key.bot,
+            chat: key.chat,
+            scope: key.scope.clone(),
+            required_capability,
+            ttl_ms: u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX),
+        };
+        let res = self.send_peer_rpc(target_node, 0, body, deadline).await?;
+        match res {
+            RpcResult::Reservation {
+                accepted: true,
+                reservation_id,
+                boot_id,
+                ..
+            } => Ok(Ok(HandoffReservationGrant {
+                reservation_id,
+                boot_id,
+            })),
+            RpcResult::Reservation {
+                accepted: false,
+                reason,
+                ..
+            } => Ok(Err(reason.unwrap_or_else(|| "candidate refused".into()))),
+            RpcResult::Error { code, message } => Err(ClusterError::Rejected { code, message }),
+            RpcResult::Outcome(_) | RpcResult::Chat(_) => Err(ClusterError::Unknown),
+        }
+    }
+
+    /// Verify that `reservation_id` is still held by `target_node` for `key` on `expected_boot`.
+    pub async fn verify_handoff_on_peer(
+        &self,
+        target_node: NodeId,
+        key: &ChatKey,
+        reservation_id: u64,
+        expected_boot: u64,
+        deadline: Duration,
+    ) -> Result<bool, ClusterError> {
+        let res = self
+            .send_peer_rpc(
+                target_node,
+                0,
+                RpcBody::VerifyReservation {
+                    reservation_id,
+                    bot: key.bot,
+                    chat: key.chat,
+                    scope: key.scope.clone(),
+                    expected_boot,
+                },
+                deadline,
+            )
+            .await?;
+        Ok(matches!(res, RpcResult::Reservation { accepted: true, .. }))
+    }
+
+    /// Release a previously acquired handoff reservation for `key` on `target_node`.
+    ///
+    /// Returns `Ok(true)` if the reservation was owned by this requester for `key` and removed.
+    pub async fn release_handoff_on_peer(
+        &self,
+        target_node: NodeId,
+        key: &ChatKey,
+        reservation_id: u64,
+        deadline: Duration,
+    ) -> Result<bool, ClusterError> {
+        let res = self
+            .send_peer_rpc(
+                target_node,
+                0,
+                RpcBody::ReleaseHandoff {
+                    reservation_id,
+                    bot: key.bot,
+                    chat: key.chat,
+                    scope: key.scope.clone(),
+                },
+                deadline,
+            )
+            .await?;
+        Ok(matches!(res, RpcResult::Reservation { accepted: true, .. }))
+    }
+
+    /// Best-effort cleanup proposing `Command::Abort` if `key` is still draining and idle.
+    pub(crate) async fn try_abort_draining(
+        &self,
+        shard: usize,
+        key: &ChatKey,
+        current_owner: Owner,
+        deadline: Duration,
+    ) -> Option<Owner> {
+        let half = deadline / 2;
+        let view = match self.wait_chat_quiescent(shard, key, half).await {
+            Ok(v) => v,
+            Err(_) => self
+                .read_chat_quorum(shard, key.clone(), half)
+                .await
+                .ok()??,
+        };
+        if view.draining_to.is_none() || view.running {
+            return None;
+        }
+        let abort_out = self
+            .propose(
+                shard,
+                Command::Abort {
+                    key: key.clone(),
+                    owner: current_owner,
+                    done: view.done,
+                },
+                deadline
+                    .saturating_sub(half)
+                    .max(Duration::from_millis(250)),
+            )
+            .await
+            .ok()?;
+        match abort_out {
+            Outcome::Owned(resumed) => Some(resumed),
+            _ => None,
+        }
+    }
+
+    /// Execute a planned handoff (`Drain` -> await in-flight `Finish` -> read snapshot ->
+    /// schema check -> `Activate` or `Abort`) per `distributed-chats.md#handoff` (`AC-R6.1`, `AC-R6.3`).
     pub async fn handoff(
         &self,
         shard: usize,
@@ -507,11 +1056,12 @@ impl ClusterNode {
         schema_compatible: impl FnOnce(&[u8]) -> bool,
         deadline: Duration,
     ) -> Result<Owner, ClusterError> {
+        let start = Instant::now();
         let drain_out = self
             .propose(
                 shard,
                 Command::Drain {
-                    key,
+                    key: key.clone(),
                     owner: current_owner,
                     to: target,
                 },
@@ -521,10 +1071,17 @@ impl ClusterNode {
         if drain_out != Outcome::Draining {
             return Err(ClusterError::HandoffAborted);
         }
-        let view = self
-            .read_chat_quorum(shard, key, deadline)
-            .await?
-            .ok_or(ClusterError::HandoffAborted)?;
+        // Wait for any in-flight turn (`running == true`) to finish before `Activate`.
+        let rem = deadline.saturating_sub(start.elapsed());
+        let view = match self.wait_chat_quiescent(shard, &key, rem).await {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = self
+                    .try_abort_draining(shard, &key, current_owner, Duration::from_secs(1))
+                    .await;
+                return Err(err);
+            }
+        };
         if !schema_compatible(&view.snapshot) {
             let _ = self
                 .propose(
@@ -557,62 +1114,103 @@ impl ClusterNode {
         }
     }
 
+    async fn send_peer_rpc(
+        &self,
+        peer: NodeId,
+        shard: usize,
+        body: RpcBody,
+        deadline: Duration,
+    ) -> Result<RpcResult, ClusterError> {
+        if is_blocked(&self.inner, peer) {
+            return Err(ClusterError::Unknown);
+        }
+        let addr = self
+            .inner
+            .membership
+            .addr_of(peer)
+            .ok_or(ClusterError::Unknown)?;
+        ensure_peer_connection(&self.inner, peer, addr).await?;
+        let req_id = self.inner.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .rpc_waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(req_id, tx);
+        let frame = WireFrame::RpcRequest {
+            req_id,
+            shard,
+            body,
+        };
+        if send_frame_to_peer(&self.inner, peer, frame).await.is_err() {
+            self.inner
+                .rpc_waiters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&req_id);
+            return Err(ClusterError::Unknown);
+        }
+        match timeout(deadline, rx).await {
+            Ok(Ok(res)) => Ok(res),
+            Ok(Err(_)) => Err(ClusterError::Unknown),
+            Err(_) => {
+                self.inner
+                    .rpc_waiters
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&req_id);
+                Err(ClusterError::Unknown)
+            }
+        }
+    }
+
     async fn call_voter_rpc(
         &self,
         shard: usize,
         body: RpcBody,
         deadline: Duration,
     ) -> Result<RpcResult, ClusterError> {
-        let mut last_err = ClusterError::Unknown;
-        for voter in self.inner.voters {
-            if is_blocked(&self.inner, voter) {
-                continue;
+        let started = Instant::now();
+        let mut tried = BTreeSet::new();
+        let mut last_result: Option<RpcResult> = None;
+        loop {
+            let rem = deadline.saturating_sub(started.elapsed());
+            if rem.is_zero() {
+                break;
             }
-            let Some(addr) = self.inner.membership.addr_of(voter) else {
-                continue;
+            let candidates: Vec<NodeId> = self
+                .inner
+                .membership
+                .voters_for_shard(shard)
+                .into_iter()
+                .filter(|&v| {
+                    v != self.inner.worker.node
+                        && !tried.contains(&v)
+                        && !is_blocked(&self.inner, v)
+                })
+                .collect();
+            let Some(&voter) = candidates.first() else {
+                break;
             };
-            if ensure_peer_connection(&self.inner, voter, addr)
+            tried.insert(voter);
+            let remaining_count = u32::try_from(candidates.len()).unwrap_or(1).max(1);
+            let per_try = (rem / remaining_count)
+                .max(Duration::from_millis(800))
+                .min(rem);
+            match self
+                .send_peer_rpc(voter, shard, body.clone(), per_try)
                 .await
-                .is_err()
             {
-                continue;
-            }
-            let req_id = self.inner.next_rpc_id.fetch_add(1, Ordering::Relaxed);
-            let (tx, rx) = oneshot::channel();
-            self.inner
-                .rpc_waiters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(req_id, tx);
-            let frame = WireFrame::RpcRequest {
-                req_id,
-                shard,
-                body: body.clone(),
-            };
-            if send_frame_to_peer(&self.inner, voter, frame).await.is_err() {
-                self.inner
-                    .rpc_waiters
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&req_id);
-                continue;
-            }
-            match timeout(deadline, rx).await {
-                Ok(Ok(res)) => return Ok(res),
-                Ok(Err(_)) => last_err = ClusterError::Unknown,
-                Err(_) => {
-                    self.inner
-                        .rpc_waiters
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove(&req_id);
-                    // Request was transmitted over the network; outcome is uncertain.
-                    // Never silently re-propose a potentially non-idempotent command to another voter.
-                    return Err(ClusterError::Unknown);
+                Ok(RpcResult::Error { code, message })
+                    if code == "not_voter" || code == "unknown" =>
+                {
+                    last_result = Some(RpcResult::Error { code, message });
                 }
+                Ok(res) => return Ok(res),
+                Err(_) => {}
             }
         }
-        Err(last_err)
+        last_result.ok_or(ClusterError::Unknown)
     }
 
     /// Announce `Draining`, close listeners and peer links, and await full task quiescence.
@@ -646,7 +1244,12 @@ fn is_blocked(inner: &NodeInner, peer: NodeId) -> bool {
         .contains(&peer)
 }
 
-fn build_initial_membership(config: &NodeConfig, boot: u64, listen_addr: SocketAddr) -> Membership {
+fn build_initial_membership(
+    config: &NodeConfig,
+    shard_voters: &[(usize, u64, Vec<NodeId>)],
+    boot: u64,
+    listen_addr: SocketAddr,
+) -> Membership {
     let self_record = PeerRecord {
         node_id: config.node_id,
         boot_id: boot,
@@ -654,17 +1257,23 @@ fn build_initial_membership(config: &NodeConfig, boot: u64, listen_addr: SocketA
         role: config.role,
         state: PeerState::Alive,
         incarnation: 1,
-        free_capacity: 100,
+        free_capacity: config.initial_free_capacity,
         capabilities: config.capabilities.clone(),
     };
-    let membership = Membership::new(self_record, config.voters);
+    let initial_voters = shard_voters
+        .first()
+        .map_or_else(|| config.voters.clone(), |(_, _, v)| v.clone());
+    let membership = Membership::new(self_record, initial_voters.clone());
+    for (shard, ver, voters) in shard_voters {
+        membership.set_shard_voters(*shard, *ver, voters.clone());
+    }
     for &(peer_id, addr) in &config.seeds {
         if peer_id != config.node_id {
             membership.merge_peer(PeerRecord {
                 node_id: peer_id,
                 boot_id: 0,
                 addr,
-                role: if config.voters.contains(&peer_id) {
+                role: if initial_voters.contains(&peer_id) {
                     NodeRole::Voter
                 } else {
                     NodeRole::Worker
@@ -688,36 +1297,46 @@ type ShardRunner = (
 
 type ShardHandles = BTreeMap<usize, mpsc::Sender<ShardInput>>;
 
+type InitialShardVoters = Vec<(usize, u64, Vec<NodeId>)>;
+
 fn bootstrap_shards(
     config: &NodeConfig,
     worker: Worker,
-) -> Result<(ShardHandles, Vec<ShardRunner>), ClusterError> {
+) -> Result<(ShardHandles, Vec<ShardRunner>, InitialShardVoters), ClusterError> {
     let mut shard_handles = BTreeMap::new();
     let mut shard_runners = Vec::new();
+    let mut initial_shard_voters = Vec::new();
     if config.role == NodeRole::Voter {
         for &shard in &config.shards {
             let (disk, durable) = DiskReplicaStore::open(
                 &config.data_dir,
                 shard,
                 config.node_id,
-                config.voters,
+                config.voters.clone(),
                 config.entity_scope,
                 config.capacity,
                 config.max_attempts,
                 config.require_existing_disk,
             )?;
             let replica = Replica::open(worker, durable);
+            initial_shard_voters.push((
+                shard,
+                replica.config_version(),
+                replica.config().all_voters(),
+            ));
             let (tx, rx) = mpsc::channel(256);
             shard_handles.insert(shard, tx);
             shard_runners.push((shard, replica, Arc::new(disk), rx));
         }
     }
-    Ok((shard_handles, shard_runners))
+    Ok((shard_handles, shard_runners, initial_shard_voters))
 }
 
-fn build_chat_view(replica: &Replica, key: ChatKey) -> Option<WireChatView> {
+fn build_chat_view(replica: &Replica, key: &ChatKey) -> Option<WireChatView> {
     replica.machine().chat(key).map(|chat| WireChatView {
         owner: chat.owner.map(|o| (o.worker.node, o.worker.boot, o.epoch)),
+        running: chat.running.is_some(),
+        draining_to: chat.draining_to.map(|w| (w.node, w.boot)),
         done: chat.done,
         snapshot: chat.snapshot.clone(),
         inbox: chat.inbox.iter().cloned().collect(),
@@ -749,6 +1368,73 @@ fn pop_next_live_proposal(
     None
 }
 
+struct ShardDriverState {
+    control_queue: VecDeque<PendingProposal>,
+    admit_queue: VecDeque<PendingProposal>,
+    active_proposal: Option<PendingProposal>,
+    compact_waiters: Vec<PendingCompact>,
+}
+
+impl ShardDriverState {
+    const fn new() -> Self {
+        Self {
+            control_queue: VecDeque::new(),
+            admit_queue: VecDeque::new(),
+            active_proposal: None,
+            compact_waiters: Vec::new(),
+        }
+    }
+
+    fn resolve_compactions(&mut self, base_slot: u64) {
+        let mut remaining = Vec::new();
+        for waiter in self.compact_waiters.drain(..) {
+            if base_slot >= waiter.target_slot {
+                let _ = waiter.reply.send(Ok(base_slot));
+            } else {
+                remaining.push(waiter);
+            }
+        }
+        self.compact_waiters = remaining;
+    }
+
+    fn fail_proposals_not_voter(&mut self, shard: usize) {
+        if let Some(active) = self.active_proposal.take()
+            && let Some(reply) = active.reply
+        {
+            let _ = reply.send(Err(ClusterError::NotVoter(shard)));
+        }
+        for pending in self
+            .control_queue
+            .drain(..)
+            .chain(self.admit_queue.drain(..))
+        {
+            if let Some(reply) = pending.reply {
+                let _ = reply.send(Err(ClusterError::NotVoter(shard)));
+            }
+        }
+    }
+
+    fn halt_all(&mut self) {
+        if let Some(active) = self.active_proposal.take()
+            && let Some(reply) = active.reply
+        {
+            let _ = reply.send(Err(ClusterError::Halted));
+        }
+        for pending in self
+            .control_queue
+            .drain(..)
+            .chain(self.admit_queue.drain(..))
+        {
+            if let Some(reply) = pending.reply {
+                let _ = reply.send(Err(ClusterError::Halted));
+            }
+        }
+        for waiter in self.compact_waiters.drain(..) {
+            let _ = waiter.reply.send(Err(ClusterError::Halted));
+        }
+    }
+}
+
 async fn run_voter_shard(
     node: Arc<NodeInner>,
     shard: usize,
@@ -758,9 +1444,7 @@ async fn run_voter_shard(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let self_tx = node.shards[&shard].clone();
-    let mut control_queue: VecDeque<PendingProposal> = VecDeque::new();
-    let mut admit_queue: VecDeque<PendingProposal> = VecDeque::new();
-    let mut active_proposal: Option<PendingProposal> = None;
+    let mut driver = ShardDriverState::new();
 
     loop {
         if *shutdown.borrow() {
@@ -780,14 +1464,8 @@ async fn run_voter_shard(
             return;
         };
 
-        let Some(actions) = handle_shard_input(
-            input,
-            &node,
-            &mut replica,
-            &mut active_proposal,
-            &mut control_queue,
-            &mut admit_queue,
-        ) else {
+        let Some(actions) = handle_shard_input(input, &node, shard, &mut replica, &mut driver)
+        else {
             continue;
         };
 
@@ -797,9 +1475,7 @@ async fn run_voter_shard(
             &disk,
             &self_tx,
             actions,
-            &mut active_proposal,
-            &mut control_queue,
-            &mut admit_queue,
+            &mut driver,
             &mut replica,
         ) {
             return;
@@ -807,50 +1483,89 @@ async fn run_voter_shard(
     }
 }
 
+fn handle_shard_propose(
+    node: &NodeInner,
+    shard: usize,
+    command: Command,
+    reply: oneshot::Sender<Result<Outcome, ClusterError>>,
+    replica: &mut Replica,
+    driver: &mut ShardDriverState,
+) -> Option<Vec<Action>> {
+    if !replica.can_vote() {
+        let _ = reply.send(Err(ClusterError::NotVoter(shard)));
+        return None;
+    }
+    node.last_activity_ms.fetch_add(1, Ordering::Relaxed);
+    let is_admit = matches!(command, Command::Admit { .. });
+    if is_admit && driver.admit_queue.len() >= node.max_pending_admits {
+        let _ = reply.send(Err(ClusterError::AdmissionBackpressure));
+        return None;
+    }
+    let pending = PendingProposal {
+        command,
+        reply: Some(reply),
+    };
+    if driver.active_proposal.is_none() {
+        let cmd = pending.command.clone();
+        driver.active_proposal = Some(pending);
+        Some(replica.step(Event::Propose(cmd)))
+    } else {
+        if is_admit {
+            driver.admit_queue.push_back(pending);
+        } else {
+            driver.control_queue.push_back(pending);
+        }
+        None
+    }
+}
+
 fn handle_shard_input(
     input: ShardInput,
-    node: &NodeInner,
+    node: &Arc<NodeInner>,
+    shard: usize,
     replica: &mut Replica,
-    active_proposal: &mut Option<PendingProposal>,
-    control_queue: &mut VecDeque<PendingProposal>,
-    admit_queue: &mut VecDeque<PendingProposal>,
+    driver: &mut ShardDriverState,
 ) -> Option<Vec<Action>> {
     match input {
         ShardInput::ReadChat { key, reply } => {
-            let _ = reply.send(build_chat_view(replica, key));
+            let _ = reply.send(build_chat_view(replica, &key));
             None
         }
         ShardInput::LogLen(reply) => {
             let _ = reply.send(replica.log().len());
             None
         }
-        ShardInput::Propose { command, reply } => {
-            node.last_activity_ms.fetch_add(1, Ordering::Relaxed);
-            let is_admit = matches!(command, Command::Admit { .. });
-            if is_admit && admit_queue.len() >= node.max_pending_admits {
-                let _ = reply.send(Err(ClusterError::AdmissionBackpressure));
+        ShardInput::LocalMeta(reply) => {
+            let _ = reply.send((
+                replica.base_slot(),
+                replica.last_slot(),
+                replica.config_version(),
+                replica.config().clone(),
+            ));
+            None
+        }
+        ShardInput::Compact { up_to_slot, reply } => {
+            let target = up_to_slot.min(replica.last_slot());
+            if target <= replica.base_slot() {
+                let _ = reply.send(Ok(replica.base_slot()));
                 return None;
             }
-            let pending = PendingProposal {
-                command,
-                reply: Some(reply),
-            };
-            if active_proposal.is_none() {
-                let cmd = pending.command.clone();
-                *active_proposal = Some(pending);
-                Some(replica.step(Event::Propose(cmd)))
-            } else {
-                if is_admit {
-                    admit_queue.push_back(pending);
-                } else {
-                    control_queue.push_back(pending);
-                }
-                None
-            }
+            driver.compact_waiters.push(PendingCompact {
+                target_slot: target,
+                reply,
+            });
+            Some(replica.step(Event::Compact(target)))
+        }
+        ShardInput::Propose { command, reply } => {
+            handle_shard_propose(node, shard, command, reply, replica, driver)
         }
         ShardInput::BackgroundBarrier => {
-            if active_proposal.is_none() && control_queue.is_empty() && admit_queue.is_empty() {
-                *active_proposal = Some(PendingProposal {
+            if replica.can_vote()
+                && driver.active_proposal.is_none()
+                && driver.control_queue.is_empty()
+                && driver.admit_queue.is_empty()
+            {
+                driver.active_proposal = Some(PendingProposal {
                     command: Command::Barrier,
                     reply: None,
                 });
@@ -860,25 +1575,68 @@ fn handle_shard_input(
             }
         }
         ShardInput::RetryActive => {
-            let active = active_proposal.as_ref()?;
+            if !replica.can_vote() {
+                driver.fail_proposals_not_voter(shard);
+                return None;
+            }
+            let active = driver.active_proposal.as_ref()?;
             if active.reply.as_ref().is_none_or(oneshot::Sender::is_closed) {
-                *active_proposal = None;
-                let next = pop_next_live_proposal(control_queue, admit_queue)?;
+                driver.active_proposal = None;
+                let next =
+                    pop_next_live_proposal(&mut driver.control_queue, &mut driver.admit_queue)?;
                 let cmd = next.command.clone();
-                *active_proposal = Some(next);
+                driver.active_proposal = Some(next);
                 Some(replica.step(Event::Propose(cmd)))
             } else {
                 let cmd = active.command.clone();
                 Some(replica.step(Event::Propose(cmd)))
             }
         }
-        ShardInput::Event(ev) => Some(replica.step(ev)),
+        ShardInput::Event(ev) => {
+            let was_persisted = matches!(ev, Event::Persisted(_));
+            let prev_cfg_ver = replica.config_version();
+            let actions = replica.step(ev);
+            if was_persisted {
+                driver.resolve_compactions(replica.base_slot());
+                if replica.config_version() != prev_cfg_ver {
+                    node.membership.set_shard_voters(
+                        shard,
+                        replica.config_version(),
+                        replica.config().all_voters(),
+                    );
+                    spawn_gossip_broadcast(Arc::clone(node));
+                }
+            }
+            Some(actions)
+        }
     }
+}
+
+fn spawn_gossip_broadcast(node: Arc<NodeInner>) {
+    tokio::spawn(async move {
+        let peers = node.membership.snapshot();
+        let shard_voters = node.membership.shard_voters_snapshot();
+        for peer in &peers {
+            if peer.node_id == node.worker.node || is_blocked(&node, peer.node_id) {
+                continue;
+            }
+            let _ = send_frame_to_peer(
+                &node,
+                peer.node_id,
+                WireFrame::SwimGossip {
+                    peers: peers.clone(),
+                    shard_voters: shard_voters.clone(),
+                },
+            )
+            .await;
+        }
+    });
 }
 
 fn dispatch_send_action(
     node: &Arc<NodeInner>,
     shard: usize,
+    config_version: u64,
     self_tx: &mpsc::Sender<ShardInput>,
     to: NodeId,
     message: Message,
@@ -897,32 +1655,67 @@ fn dispatch_send_action(
                 .send(ShardInput::Event(Event::Received { from, message }))
                 .await;
         });
-    } else {
-        let frame = WireFrame::ReplicaPacket {
-            shard,
-            config_version: node.config_version,
-            payload: encode_message(&message),
-        };
-        let node_ref = Arc::clone(node);
-        tokio::spawn(async move {
-            let _ = send_frame_to_peer(&node_ref, to, frame).await;
-        });
+        return;
     }
+    let payload = encode_message(&message);
+    let single = WireFrame::ReplicaPacket {
+        shard,
+        config_version,
+        payload: payload.clone(),
+    };
+    let frames = if encode_frame(&single, node.max_frame_bytes).is_ok() {
+        vec![single]
+    } else {
+        let transfer_id = node.next_transfer_id.fetch_add(1, Ordering::Relaxed);
+        build_chunk_frames(
+            node.max_frame_bytes,
+            transfer_id,
+            shard,
+            config_version,
+            &payload,
+        )
+    };
+    let node_ref = Arc::clone(node);
+    tokio::spawn(async move {
+        for frame in frames {
+            if send_frame_to_peer(&node_ref, to, frame).await.is_err() {
+                break;
+            }
+        }
+    });
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single-threaded shard driver state transition helper"
-)]
+fn build_chunk_frames(
+    max_frame_bytes: usize,
+    transfer_id: u64,
+    shard: usize,
+    config_version: u64,
+    payload: &[u8],
+) -> Vec<WireFrame> {
+    // JSON encodes each byte in Vec<u8> as up to 4 bytes ("255,"), with <= 256 bytes of envelope.
+    let chunk_size = (max_frame_bytes.saturating_sub(256) / 4).clamp(1, 128 * 1024);
+    let total_chunks = u32::try_from(payload.len().div_ceil(chunk_size).max(1)).unwrap_or(u32::MAX);
+    payload
+        .chunks(chunk_size)
+        .enumerate()
+        .map(|(idx, part)| WireFrame::ReplicaPacketChunk {
+            transfer_id,
+            shard,
+            config_version,
+            chunk_index: u32::try_from(idx).unwrap_or(u32::MAX),
+            total_chunks,
+            data: part.to_vec(),
+        })
+        .collect()
+}
+
 fn process_replica_actions(
     node: &Arc<NodeInner>,
     shard: usize,
     disk: &Arc<DiskReplicaStore>,
     self_tx: &mpsc::Sender<ShardInput>,
     mut actions: Vec<Action>,
-    active_proposal: &mut Option<PendingProposal>,
-    control_queue: &mut VecDeque<PendingProposal>,
-    admit_queue: &mut VecDeque<PendingProposal>,
+    driver: &mut ShardDriverState,
     replica: &mut Replica,
 ) -> bool {
     let mut queue: VecDeque<Action> = actions.drain(..).collect();
@@ -946,7 +1739,7 @@ fn process_replica_actions(
                 });
             }
             Action::Send { to, message } => {
-                dispatch_send_action(node, shard, self_tx, to, message);
+                dispatch_send_action(node, shard, replica.config_version(), self_tx, to, message);
             }
             Action::Schedule { id, after } => {
                 let tx = self_tx.clone();
@@ -956,29 +1749,56 @@ fn process_replica_actions(
                     let _ = tx.send(ShardInput::Event(Event::Timeout(id))).await;
                 });
             }
-            Action::Applied { outcome, local, .. } => {
+            Action::Applied {
+                command,
+                outcome,
+                local,
+                ..
+            } => {
+                if matches!(
+                    command,
+                    Command::ReconfigureJoint { .. } | Command::ReconfigureFinalize
+                ) {
+                    node.membership.set_shard_voters(
+                        shard,
+                        replica.config_version(),
+                        replica.config().all_voters(),
+                    );
+                    spawn_gossip_broadcast(Arc::clone(node));
+                }
                 if local {
-                    if let Some(active) = active_proposal.take()
+                    if let Some(active) = driver.active_proposal.take()
                         && let Some(reply) = active.reply
                     {
                         let _ = reply.send(Ok(outcome));
                     }
-                    if let Some(next) = pop_next_live_proposal(control_queue, admit_queue) {
+                    if !replica.can_vote() {
+                        driver.fail_proposals_not_voter(shard);
+                    } else if let Some(next) =
+                        pop_next_live_proposal(&mut driver.control_queue, &mut driver.admit_queue)
+                    {
                         let cmd = next.command.clone();
-                        *active_proposal = Some(next);
+                        driver.active_proposal = Some(next);
                         queue.extend(replica.step(Event::Propose(cmd)));
                     }
                 }
             }
             Action::Retry(_) => {
-                let cancelled = active_proposal
+                if !replica.can_vote() {
+                    driver.fail_proposals_not_voter(shard);
+                    continue;
+                }
+                let cancelled = driver
+                    .active_proposal
                     .as_ref()
                     .is_none_or(|a| a.reply.as_ref().is_none_or(oneshot::Sender::is_closed));
                 if cancelled {
-                    *active_proposal = None;
-                    if let Some(next) = pop_next_live_proposal(control_queue, admit_queue) {
+                    driver.active_proposal = None;
+                    if let Some(next) =
+                        pop_next_live_proposal(&mut driver.control_queue, &mut driver.admit_queue)
+                    {
                         let cmd = next.command.clone();
-                        *active_proposal = Some(next);
+                        driver.active_proposal = Some(next);
                         queue.extend(replica.step(Event::Propose(cmd)));
                     }
                 } else {
@@ -990,16 +1810,7 @@ fn process_replica_actions(
                 }
             }
             Action::Halted => {
-                if let Some(active) = active_proposal.take()
-                    && let Some(reply) = active.reply
-                {
-                    let _ = reply.send(Err(ClusterError::Halted));
-                }
-                for pending in control_queue.drain(..).chain(admit_queue.drain(..)) {
-                    if let Some(reply) = pending.reply {
-                        let _ = reply.send(Err(ClusterError::Halted));
-                    }
-                }
+                driver.halt_all();
                 return true;
             }
         }
@@ -1113,13 +1924,20 @@ async fn handle_inbound_connection(
     }
 
     let peer_id = peer.node_id;
+    let peer_role = peer.role;
     node.membership.merge_peer(peer);
+    let live_cfg_ver = node
+        .membership
+        .config_version_for_shard(0)
+        .max(node.config_version);
     write_frame(
         &mut tls_stream,
         &WireFrame::JoinAck {
             cluster_id: node.cluster_id.clone(),
-            config_version: node.config_version,
-            voters: node.voters,
+            config_version: live_cfg_ver,
+            role: node.role,
+            voters: node.membership.voters_for_shard(0),
+            shard_voters: node.membership.shard_voters_snapshot(),
             peers: node.membership.snapshot(),
         },
         node.max_frame_bytes,
@@ -1128,7 +1946,10 @@ async fn handle_inbound_connection(
 
     let (reader, writer) = split(tls_stream);
     let (conn_id, rx) = register_peer_channel(&node, peer_id);
-    drive_peer_io(node, peer_id, conn_id, rx, reader, writer, shutdown).await;
+    drive_peer_io(
+        node, peer_id, peer_role, conn_id, rx, reader, writer, shutdown,
+    )
+    .await;
     Ok(())
 }
 
@@ -1193,7 +2014,7 @@ async fn ensure_peer_connection(
         node.max_frame_bytes,
     )
     .await?;
-    process_join_ack(
+    let peer_role = process_join_ack(
         node,
         read_frame(&mut tls_stream, node.max_frame_bytes).await?,
     )?;
@@ -1203,7 +2024,10 @@ async fn ensure_peer_connection(
     let node_ref = Arc::clone(node);
     let sd = node.shutdown_tx.subscribe();
     tokio::spawn(async move {
-        drive_peer_io(node_ref, peer_id, conn_id, rx, reader, writer, sd).await;
+        drive_peer_io(
+            node_ref, peer_id, peer_role, conn_id, rx, reader, writer, sd,
+        )
+        .await;
     });
     Ok(())
 }
@@ -1218,27 +2042,64 @@ fn register_peer_channel(node: &NodeInner, peer_id: NodeId) -> (u64, mpsc::Recei
     (conn_id, rx)
 }
 
-fn process_join_ack(node: &NodeInner, reply: WireFrame) -> Result<(), ClusterError> {
+fn process_join_ack(node: &NodeInner, reply: WireFrame) -> Result<NodeRole, ClusterError> {
     match reply {
         WireFrame::JoinAck {
             cluster_id,
             config_version,
+            role,
             voters,
+            shard_voters,
             peers,
         } => {
             if cluster_id != node.cluster_id
-                || config_version != node.config_version
-                || voters != node.voters
+                || config_version == 0
+                || config_version < node.config_version
+                || !VoterConfig::is_valid_group(&voters)
             {
                 return Err(ClusterError::Rejected {
                     code: "config_mismatch".into(),
                     message: "remote cluster configuration disagreed with local config".into(),
                 });
             }
+            let local_ver = node.membership.config_version_for_shard(0);
+            if config_version == 1
+                && local_ver == 1
+                && voters != node.membership.voters_for_shard(0)
+            {
+                return Err(ClusterError::Rejected {
+                    code: "config_mismatch".into(),
+                    message: "initial voter configuration disagreed with remote peer".into(),
+                });
+            }
+            for (&shard, (ver, s_voters)) in &shard_voters {
+                if *ver == 1
+                    && node.membership.config_version_for_shard(shard) == 1
+                    && node.shards.contains_key(&shard)
+                    && *s_voters != node.membership.voters_for_shard(shard)
+                {
+                    return Err(ClusterError::Rejected {
+                        code: "config_mismatch".into(),
+                        message: format!("initial voter mismatch for shard {shard}"),
+                    });
+                }
+            }
+            if role == NodeRole::Voter {
+                if !node.shards.contains_key(&0) {
+                    let _ = node
+                        .membership
+                        .merge_shard_voters(0, config_version, voters);
+                }
+                for (shard, (ver, s_voters)) in shard_voters {
+                    if !node.shards.contains_key(&shard) && VoterConfig::is_valid_group(&s_voters) {
+                        let _ = node.membership.merge_shard_voters(shard, ver, s_voters);
+                    }
+                }
+            }
             for peer in peers {
                 node.membership.merge_peer(peer);
             }
-            Ok(())
+            Ok(role)
         }
         WireFrame::Reject { code, message } => Err(ClusterError::Rejected { code, message }),
         _ => Err(ClusterError::Rejected {
@@ -1255,9 +2116,14 @@ fn remove_peer_if_same(node: &NodeInner, peer_id: NodeId, conn_id: u64) {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "peer connection driver owns authenticated peer identity, role, split stream halves, and shutdown signal"
+)]
 async fn drive_peer_io<R, W>(
     node: Arc<NodeInner>,
     peer_id: NodeId,
+    peer_role: NodeRole,
     conn_id: u64,
     mut rx: mpsc::Receiver<WireFrame>,
     reader: R,
@@ -1279,15 +2145,15 @@ async fn drive_peer_io<R, W>(
             }
         }
     });
-    run_peer_reader(Arc::clone(&node), peer_id, reader, shutdown).await;
+    run_peer_reader(Arc::clone(&node), peer_id, peer_role, reader, shutdown).await;
     remove_peer_if_same(&node, peer_id, conn_id);
-    // Let writer drain any already-queued frames (like RpcResponse) before closing.
     let _ = timeout(Duration::from_millis(100), writer_task).await;
 }
 
 async fn run_peer_reader<R>(
     node: Arc<NodeInner>,
     peer_id: NodeId,
+    peer_role: NodeRole,
     mut reader: R,
     mut shutdown: watch::Receiver<bool>,
 ) where
@@ -1308,11 +2174,112 @@ async fn run_peer_reader<R>(
         if is_blocked(&node, peer_id) {
             return;
         }
-        handle_peer_frame(&node, peer_id, frame).await;
+        handle_peer_frame(&node, peer_id, peer_role, frame).await;
     }
 }
 
-async fn handle_peer_frame(node: &Arc<NodeInner>, from: NodeId, frame: WireFrame) {
+fn is_worker_sender(node: &NodeInner, from: NodeId, session_role: NodeRole) -> bool {
+    session_role == NodeRole::Worker || node.membership.role_of(from) == Some(NodeRole::Worker)
+}
+
+async fn deliver_replica_payload(
+    node: &Arc<NodeInner>,
+    from: NodeId,
+    peer_role: NodeRole,
+    shard: usize,
+    payload: &[u8],
+) {
+    let Ok(message) = decode_message(payload, MAX_REASSEMBLED_PACKET_BYTES) else {
+        return;
+    };
+    if is_worker_sender(node, from, peer_role) && !matches!(message, Message::Probe(Probe::Pong(_)))
+    {
+        return;
+    }
+    if let Some(tx) = node.shards.get(&shard) {
+        let _ = tx
+            .send(ShardInput::Event(Event::Received { from, message }))
+            .await;
+    } else if let Some(pong) = respond_worker_probe(node.worker, &message) {
+        let _ = send_frame_to_peer(
+            node,
+            from,
+            WireFrame::ReplicaPacket {
+                shard,
+                config_version: node.membership.config_version_for_shard(shard),
+                payload: encode_message(&pong),
+            },
+        )
+        .await;
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "authenticated chunk metadata validated before entering bounded reassembly table"
+)]
+fn ingest_packet_chunk(
+    node: &NodeInner,
+    from: NodeId,
+    peer_role: NodeRole,
+    transfer_id: u64,
+    shard: usize,
+    chunk_index: u32,
+    total_chunks: u32,
+    data: Vec<u8>,
+) -> Option<(usize, Vec<u8>)> {
+    if !node.shards.contains_key(&shard) || is_worker_sender(node, from, peer_role) {
+        return None;
+    }
+    let mut table = node
+        .chunk_reassembly
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    table.ingest(
+        from,
+        transfer_id,
+        shard,
+        chunk_index,
+        total_chunks,
+        data,
+        Instant::now(),
+    )
+}
+
+fn spawn_rpc_handler(
+    node: &Arc<NodeInner>,
+    from: NodeId,
+    req_id: u64,
+    shard: usize,
+    body: RpcBody,
+) {
+    let node_ref = Arc::clone(node);
+    tokio::spawn(async move {
+        let result = handle_rpc_request(&node_ref, from, shard, body).await;
+        if matches!(&result, RpcResult::Error { code, .. } if code == "not_voter") {
+            // Push updated voter membership BEFORE the RpcResponse on the ordered TCP
+            // stream so the caller learns active voters immediately before failing over.
+            let _ = send_frame_to_peer(
+                &node_ref,
+                from,
+                WireFrame::SwimGossip {
+                    peers: node_ref.membership.snapshot(),
+                    shard_voters: node_ref.membership.shard_voters_snapshot(),
+                },
+            )
+            .await;
+        }
+        let _ =
+            send_frame_to_peer(&node_ref, from, WireFrame::RpcResponse { req_id, result }).await;
+    });
+}
+
+async fn handle_peer_frame(
+    node: &Arc<NodeInner>,
+    from: NodeId,
+    peer_role: NodeRole,
+    frame: WireFrame,
+) {
     match frame {
         WireFrame::SwimPing { seq, .. } => {
             let _ = send_frame_to_peer(
@@ -1341,52 +2308,54 @@ async fn handle_peer_frame(node: &Arc<NodeInner>, from: NodeId, frame: WireFrame
                     send_frame_to_peer(node, from, WireFrame::SwimAck { from: target, seq }).await;
             }
         }
-        WireFrame::SwimGossip { peers } => {
+        WireFrame::SwimGossip {
+            peers,
+            shard_voters,
+        } => {
             for peer in peers {
                 node.membership.merge_peer(peer);
+            }
+            if !is_worker_sender(node, from, peer_role) {
+                for (shard, (ver, voters)) in shard_voters {
+                    if !node.shards.contains_key(&shard) && VoterConfig::is_valid_group(&voters) {
+                        let _ = node.membership.merge_shard_voters(shard, ver, voters);
+                    }
+                }
             }
         }
         WireFrame::ReplicaPacket {
             shard,
             config_version,
             payload,
-        } => {
-            if config_version != node.config_version {
-                return;
-            }
-            let Ok(message) = decode_message(&payload, DEFAULT_MAX_BYTES) else {
-                return;
-            };
-            if let Some(tx) = node.shards.get(&shard) {
-                let _ = tx
-                    .send(ShardInput::Event(Event::Received { from, message }))
-                    .await;
-            } else if let Some(pong) = respond_worker_probe(node.worker, &message) {
-                let _ = send_frame_to_peer(
-                    node,
-                    from,
-                    WireFrame::ReplicaPacket {
-                        shard,
-                        config_version: node.config_version,
-                        payload: encode_message(&pong),
-                    },
-                )
-                .await;
+        } if config_version > 0 => {
+            deliver_replica_payload(node, from, peer_role, shard, &payload).await;
+        }
+        WireFrame::ReplicaPacketChunk {
+            transfer_id,
+            shard,
+            config_version,
+            chunk_index,
+            total_chunks,
+            data,
+        } if config_version > 0 => {
+            if let Some((ready_shard, full)) = ingest_packet_chunk(
+                node,
+                from,
+                peer_role,
+                transfer_id,
+                shard,
+                chunk_index,
+                total_chunks,
+                data,
+            ) {
+                deliver_replica_payload(node, from, peer_role, ready_shard, &full).await;
             }
         }
         WireFrame::RpcRequest {
             req_id,
             shard,
             body,
-        } => {
-            let node_ref = Arc::clone(node);
-            tokio::spawn(async move {
-                let result = handle_rpc_request(&node_ref, shard, body).await;
-                let _ =
-                    send_frame_to_peer(&node_ref, from, WireFrame::RpcResponse { req_id, result })
-                        .await;
-            });
-        }
+        } => spawn_rpc_handler(node, from, req_id, shard, body),
         WireFrame::RpcResponse { req_id, result } => {
             let waiter = node
                 .rpc_waiters
@@ -1397,88 +2366,288 @@ async fn handle_peer_frame(node: &Arc<NodeInner>, from: NodeId, frame: WireFrame
                 let _ = tx.send(result);
             }
         }
-        WireFrame::SwimAck { .. }
+        WireFrame::ReplicaPacket { .. }
+        | WireFrame::ReplicaPacketChunk { .. }
+        | WireFrame::SwimAck { .. }
         | WireFrame::Hello { .. }
         | WireFrame::JoinAck { .. }
         | WireFrame::Reject { .. } => {}
     }
 }
 
-async fn handle_rpc_request(node: &Arc<NodeInner>, shard: usize, body: RpcBody) -> RpcResult {
+fn handle_reserve_handoff(
+    node: &NodeInner,
+    from: NodeId,
+    key: ChatKey,
+    required_capability: Option<&str>,
+    ttl_ms: u64,
+) -> RpcResult {
+    let boot_id = node.worker.boot;
+    if !node.accept_reservations.load(Ordering::SeqCst) {
+        return RpcResult::Reservation {
+            accepted: false,
+            reservation_id: 0,
+            boot_id,
+            reason: Some("node refusing handoff reservations".into()),
+        };
+    }
+    let me = node.membership.self_record();
+    if me.state != PeerState::Alive {
+        return RpcResult::Reservation {
+            accepted: false,
+            reservation_id: 0,
+            boot_id,
+            reason: Some(format!("node state is {:?}", me.state)),
+        };
+    }
+    if let Some(cap) = required_capability
+        && !me.capabilities.iter().any(|c| c == cap)
+    {
+        return RpcResult::Reservation {
+            accepted: false,
+            reservation_id: 0,
+            boot_id,
+            reason: Some(format!("missing capability {cap}")),
+        };
+    }
+    let now = Instant::now();
+    let mut map = node
+        .reservations
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    map.retain(|_, res| res.expires_at > now);
+    if u32::try_from(map.len()).unwrap_or(u32::MAX) >= me.free_capacity {
+        return RpcResult::Reservation {
+            accepted: false,
+            reservation_id: 0,
+            boot_id,
+            reason: Some("no free capacity".into()),
+        };
+    }
+    let id = node.next_reservation_id.fetch_add(1, Ordering::Relaxed);
+    map.insert(
+        id,
+        HandoffReservation {
+            requester: from,
+            key,
+            expires_at: now + Duration::from_millis(ttl_ms.clamp(100, 60_000)),
+        },
+    );
+    RpcResult::Reservation {
+        accepted: true,
+        reservation_id: id,
+        boot_id,
+        reason: None,
+    }
+}
+
+fn handle_verify_reservation(
+    node: &NodeInner,
+    from: NodeId,
+    key: &ChatKey,
+    reservation_id: u64,
+    expected_boot: u64,
+) -> RpcResult {
+    let boot_id = node.worker.boot;
+    if !node.accept_reservations.load(Ordering::SeqCst)
+        || boot_id != expected_boot
+        || node.membership.self_record().state != PeerState::Alive
+    {
+        return RpcResult::Reservation {
+            accepted: false,
+            reservation_id,
+            boot_id,
+            reason: Some("candidate unavailable or restarted".into()),
+        };
+    }
+    let now = Instant::now();
+    let mut map = node
+        .reservations
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    map.retain(|_, res| res.expires_at > now);
+    let accepted = map
+        .get(&reservation_id)
+        .is_some_and(|res| res.requester == from && &res.key == key);
+    RpcResult::Reservation {
+        accepted,
+        reservation_id,
+        boot_id,
+        reason: if accepted {
+            None
+        } else {
+            Some("reservation missing, expired, or unauthorized".into())
+        },
+    }
+}
+
+fn handle_release_handoff(
+    node: &NodeInner,
+    from: NodeId,
+    key: &ChatKey,
+    reservation_id: u64,
+) -> RpcResult {
+    let boot_id = node.worker.boot;
+    let mut map = node
+        .reservations
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let authorized = map
+        .get(&reservation_id)
+        .is_some_and(|res| res.requester == from && &res.key == key);
+    if authorized {
+        map.remove(&reservation_id);
+        RpcResult::Reservation {
+            accepted: true,
+            reservation_id,
+            boot_id,
+            reason: None,
+        }
+    } else {
+        RpcResult::Reservation {
+            accepted: false,
+            reservation_id,
+            boot_id,
+            reason: Some("reservation missing or unauthorized".into()),
+        }
+    }
+}
+
+fn not_voter_rpc_error(node: &NodeInner, shard: usize) -> RpcResult {
+    RpcResult::Error {
+        code: "not_voter".into(),
+        message: format!(
+            "node {} is not an active voter for shard {shard} (active: {:?})",
+            node.worker.node,
+            node.membership.voters_for_shard(shard)
+        ),
+    }
+}
+
+async fn handle_propose_rpc(node: &NodeInner, shard: usize, command: &[u8]) -> RpcResult {
     let Some(tx) = node.shards.get(&shard) else {
+        return not_voter_rpc_error(node, shard);
+    };
+    let Ok(cmd) = decode_command(command, DEFAULT_MAX_BYTES) else {
         return RpcResult::Error {
-            code: "not_voter".into(),
-            message: format!("node {} does not host shard {shard}", node.worker.node),
+            code: "bad_request".into(),
+            message: "failed to decode Command".into(),
         };
     };
-    match body {
-        RpcBody::Propose { command } => {
-            let Ok(cmd) = decode_command(&command, DEFAULT_MAX_BYTES) else {
-                return RpcResult::Error {
-                    code: "bad_request".into(),
-                    message: "failed to decode Command".into(),
-                };
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if tx
+        .send(ShardInput::Propose {
+            command: cmd,
+            reply: reply_tx,
+        })
+        .await
+        .is_err()
+    {
+        return RpcResult::Error {
+            code: "unknown".into(),
+            message: "shard stopped".into(),
+        };
+    }
+    match timeout(Duration::from_secs(3), reply_rx).await {
+        Ok(Ok(Ok(outcome))) => RpcResult::Outcome(encode_outcome(&outcome)),
+        Ok(Ok(Err(ClusterError::NotVoter(_)))) => not_voter_rpc_error(node, shard),
+        Ok(Ok(Err(ClusterError::AdmissionBackpressure))) => RpcResult::Error {
+            code: "backpressure".into(),
+            message: "admission queue saturated".into(),
+        },
+        _ => RpcResult::Error {
+            code: "unknown".into(),
+            message: "quorum timeout".into(),
+        },
+    }
+}
+
+async fn handle_read_chat_rpc(node: &NodeInner, shard: usize, key: ChatKey) -> RpcResult {
+    let Some(tx) = node.shards.get(&shard) else {
+        return not_voter_rpc_error(node, shard);
+    };
+    let (bar_tx, bar_rx) = oneshot::channel();
+    if tx
+        .send(ShardInput::Propose {
+            command: Command::Barrier,
+            reply: bar_tx,
+        })
+        .await
+        .is_err()
+    {
+        return RpcResult::Error {
+            code: "unknown".into(),
+            message: "shard stopped".into(),
+        };
+    }
+    match timeout(Duration::from_secs(3), bar_rx).await {
+        Ok(Ok(Ok(Outcome::Barrier))) => {}
+        Ok(Ok(Err(ClusterError::NotVoter(_)))) => return not_voter_rpc_error(node, shard),
+        _ => {
+            return RpcResult::Error {
+                code: "unknown".into(),
+                message: "barrier failed".into(),
             };
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if tx
-                .send(ShardInput::Propose {
-                    command: cmd,
-                    reply: reply_tx,
-                })
-                .await
-                .is_err()
-            {
-                return RpcResult::Error {
-                    code: "unknown".into(),
-                    message: "shard stopped".into(),
-                };
-            }
-            match timeout(Duration::from_secs(3), reply_rx).await {
-                Ok(Ok(Ok(outcome))) => RpcResult::Outcome(encode_outcome(outcome)),
-                _ => RpcResult::Error {
-                    code: "unknown".into(),
-                    message: "quorum timeout".into(),
-                },
-            }
         }
-        RpcBody::ReadChat { bot, chat } => {
-            let (bar_tx, bar_rx) = oneshot::channel();
-            if tx
-                .send(ShardInput::Propose {
-                    command: Command::Barrier,
-                    reply: bar_tx,
-                })
-                .await
-                .is_err()
-            {
-                return RpcResult::Error {
-                    code: "unknown".into(),
-                    message: "shard stopped".into(),
-                };
-            }
-            if !matches!(
-                timeout(Duration::from_secs(3), bar_rx).await,
-                Ok(Ok(Ok(Outcome::Barrier)))
-            ) {
-                return RpcResult::Error {
-                    code: "unknown".into(),
-                    message: "barrier failed".into(),
-                };
-            }
-            let (read_tx, read_rx) = oneshot::channel();
-            let _ = tx
-                .send(ShardInput::ReadChat {
-                    key: ChatKey { bot, chat },
-                    reply: read_tx,
-                })
-                .await;
-            match timeout(Duration::from_secs(1), read_rx).await {
-                Ok(Ok(view)) => RpcResult::Chat(view),
-                _ => RpcResult::Error {
-                    code: "unknown".into(),
-                    message: "read timed out".into(),
-                },
-            }
+    }
+    let (read_tx, read_rx) = oneshot::channel();
+    let _ = tx
+        .send(ShardInput::ReadChat {
+            key,
+            reply: read_tx,
+        })
+        .await;
+    match timeout(Duration::from_secs(1), read_rx).await {
+        Ok(Ok(view)) => RpcResult::Chat(view),
+        _ => RpcResult::Error {
+            code: "unknown".into(),
+            message: "read timed out".into(),
+        },
+    }
+}
+
+async fn handle_rpc_request(
+    node: &Arc<NodeInner>,
+    from: NodeId,
+    shard: usize,
+    body: RpcBody,
+) -> RpcResult {
+    match body {
+        RpcBody::ReserveHandoff {
+            bot,
+            chat,
+            scope,
+            required_capability,
+            ttl_ms,
+        } => handle_reserve_handoff(
+            node,
+            from,
+            ChatKey { bot, chat, scope },
+            required_capability.as_deref(),
+            ttl_ms,
+        ),
+        RpcBody::VerifyReservation {
+            reservation_id,
+            bot,
+            chat,
+            scope,
+            expected_boot,
+        } => handle_verify_reservation(
+            node,
+            from,
+            &ChatKey { bot, chat, scope },
+            reservation_id,
+            expected_boot,
+        ),
+        RpcBody::ReleaseHandoff {
+            reservation_id,
+            bot,
+            chat,
+            scope,
+        } => handle_release_handoff(node, from, &ChatKey { bot, chat, scope }, reservation_id),
+        RpcBody::Propose { command } => handle_propose_rpc(node, shard, &command).await,
+        RpcBody::ReadChat { bot, chat, scope } => {
+            handle_read_chat_rpc(node, shard, ChatKey { bot, chat, scope }).await
         }
     }
 }
@@ -1533,6 +2702,7 @@ async fn run_gossip_and_sync_loop(node: Arc<NodeInner>, mut shutdown: watch::Rec
             return;
         }
         let peers = node.membership.snapshot();
+        let shard_voters = node.membership.shard_voters_snapshot();
         for peer in &peers {
             if peer.node_id == node.worker.node || is_blocked(&node, peer.node_id) {
                 continue;
@@ -1542,6 +2712,7 @@ async fn run_gossip_and_sync_loop(node: Arc<NodeInner>, mut shutdown: watch::Rec
                 peer.node_id,
                 WireFrame::SwimGossip {
                     peers: peers.clone(),
+                    shard_voters: shard_voters.clone(),
                 },
             )
             .await
@@ -1563,5 +2734,88 @@ async fn run_gossip_and_sync_loop(node: Arc<NodeInner>, mut shutdown: watch::Rec
                 let _ = tx.try_send(ShardInput::BackgroundBarrier);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunking_at_small_max_frame_bytes_never_exceeds_limit_and_reassembles() {
+        let small_limit = 1024;
+        // 0xFF maximizes JSON byte encoding length ("255," = 4 bytes per raw byte).
+        let payload = vec![0xFF_u8; 4096];
+        let frames = build_chunk_frames(small_limit, 42, 0, 3, &payload);
+        assert!(frames.len() > 1);
+
+        let mut table = ChunkReassemblyTable::default();
+        let now = Instant::now();
+        let mut reassembled = None;
+        for frame in frames {
+            assert!(
+                encode_frame(&frame, small_limit).is_ok(),
+                "chunk frame exceeded small_limit={small_limit}"
+            );
+            let WireFrame::ReplicaPacketChunk {
+                transfer_id,
+                shard,
+                chunk_index,
+                total_chunks,
+                data,
+                ..
+            } = frame
+            else {
+                panic!("expected chunk");
+            };
+            if let Some(done) =
+                table.ingest(2, transfer_id, shard, chunk_index, total_chunks, data, now)
+            {
+                reassembled = Some(done);
+            }
+        }
+        assert_eq!(reassembled, Some((0, payload)));
+        assert_eq!(table.total_bytes, 0);
+    }
+
+    #[test]
+    fn chunk_reassembly_evicts_oldest_by_seq_enforces_per_peer_cap_and_expires_ttl() {
+        let mut table = ChunkReassemblyTable::default();
+        let t0 = Instant::now();
+
+        // Insert MAX_CHUNK_TRANSFERS_PER_PEER transfers for peer 2 with reverse-lexicographic IDs
+        // (100 down to 93) so lexicographic eviction would wrongly evict 93 instead of oldest 100!
+        for i in 0..MAX_CHUNK_TRANSFERS_PER_PEER {
+            let tid = 100_u64 - u64::try_from(i).expect("small");
+            assert!(table.ingest(2, tid, 0, 0, 2, vec![1; 16], t0).is_none());
+        }
+        // Adding one more for peer 2 must evict the oldest inserted (tid = 100), NOT tid = 93!
+        assert!(table.ingest(2, 200, 0, 0, 2, vec![1; 16], t0).is_none());
+        assert!(!table.transfers.contains_key(&(2, 100)));
+        assert!(table.transfers.contains_key(&(2, 93)));
+        assert!(table.transfers.contains_key(&(2, 200)));
+
+        // After CHUNK_TRANSFER_TTL elapses, stale transfers are purged and memory returns to zero.
+        let t_later = t0 + CHUNK_TRANSFER_TTL + Duration::from_secs(1);
+        assert!(table.ingest(3, 1, 0, 0, 2, vec![2; 8], t_later).is_none());
+        assert_eq!(table.transfers.len(), 1);
+        assert_eq!(table.total_bytes, 8);
+
+        // Enforce aggregate byte budget (MAX_TOTAL_CHUNK_BYTES) by evicting oldest transfers.
+        let mut budget_table = ChunkReassemblyTable::default();
+        let chunk_16m = vec![0xAA_u8; 16 * 1024 * 1024];
+        for peer in 10_u64..15 {
+            assert!(
+                budget_table
+                    .ingest(peer, 1, 0, 0, 2, chunk_16m.clone(), t_later)
+                    .is_none()
+            );
+            assert!(budget_table.total_bytes <= MAX_TOTAL_CHUNK_BYTES);
+        }
+        assert!(
+            !budget_table.transfers.contains_key(&(10, 1)),
+            "oldest 16 MiB transfer must be evicted to stay within MAX_TOTAL_CHUNK_BYTES"
+        );
+        assert!(budget_table.transfers.contains_key(&(14, 1)));
     }
 }

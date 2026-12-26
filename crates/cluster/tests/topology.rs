@@ -21,7 +21,7 @@ fn one_crash_affects_all_three_shards_on_a_host_in_a_hundred_node_ring() {
     // Every shard still has a quorum. Use a distinct payload per shard so
     // accidentally crossing packets or write completions would corrupt the log.
     let command = |node: u64| Command::Admit {
-        key: ChatKey { bot: 1, chat: 2 },
+        key: ChatKey::new(1, 2),
         update_id: 1,
         payload: node.to_le_bytes().to_vec(),
     };

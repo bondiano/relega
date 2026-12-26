@@ -1,5 +1,8 @@
-//! Portable `S1` conformance test suite shared by in-memory and SQLite backends.
+//! Portable `S1` conformance test suite shared by in-memory, SQLite, PostgreSQL,
+//! Redis, and Valkey backends.
 
+use std::collections::BTreeSet;
+use std::future::Future;
 use std::time::Duration;
 
 use crate::clock::ManualClock;
@@ -8,8 +11,18 @@ use crate::kv::{
     NamespacedStore, StorageError,
 };
 
+/// Scan ordering guarantee verified by the `S1` conformance suite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanOrder {
+    /// Strict ascending lexicographic order and exact page boundaries (Memory, SQLite, PostgreSQL).
+    Ordered,
+    /// Unordered opaque-cursor scan (Redis/Valkey native `SCAN`), verified for complete key
+    /// set coverage, special-character literal prefix filtering, and multi-page error propagation.
+    Unordered,
+}
+
 /// Execute the full `S1` conformance suite (`AC-S1.1`..`AC-S1.4`) against any
-/// [`KeyValueStore`] driven by `clock`.
+/// [`KeyValueStore`] driven by a deterministic [`ManualClock`] with strict scan ordering.
 ///
 /// # Panics
 /// Panics with a diagnostic assertion message if the backend violates any `S1`
@@ -18,68 +31,136 @@ pub async fn verify_kv_backend<B>(store: &B, clock: &ManualClock)
 where
     B: KeyValueStore + Clone,
 {
-    verify_basic_and_ttl(store, clock).await;
-    verify_cas_and_conflicts(store, clock).await;
-    verify_scan_pagination_and_special_chars(store, clock).await;
+    verify_kv_backend_with(store, clock, ScanOrder::Ordered).await;
+}
+
+/// Execute the `S1` conformance suite with a selectable [`ScanOrder`] driven by `clock`.
+///
+/// # Panics
+/// Panics with a diagnostic assertion message if the backend violates any `S1`
+/// contract invariant.
+pub async fn verify_kv_backend_with<B>(store: &B, clock: &ManualClock, scan_order: ScanOrder)
+where
+    B: KeyValueStore + Clone,
+{
+    let driver = TtlDriver {
+        ttl: Duration::from_millis(500),
+        pre_expiry_wait: Duration::from_millis(499),
+        cross_expiry_wait: Duration::from_millis(1),
+        advance: |d| async move {
+            clock.advance(d);
+        },
+    };
+    verify_kv_backend_driven(store, scan_order, &driver).await;
+}
+
+/// Execute the `S1` conformance suite against a real-clock backend using native server TTLs
+/// (such as Redis or Valkey `PX` expiry) driven by an async `sleep` function.
+///
+/// # Panics
+/// Panics with a diagnostic assertion message if the backend violates any `S1`
+/// contract invariant.
+pub async fn verify_kv_backend_realtime<B, F, Fut>(
+    store: &B,
+    scan_order: ScanOrder,
+    short_ttl: Duration,
+    wait_after_expiry: Duration,
+    sleep: F,
+) where
+    B: KeyValueStore + Clone,
+    F: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let driver = TtlDriver {
+        ttl: short_ttl,
+        pre_expiry_wait: Duration::ZERO,
+        cross_expiry_wait: wait_after_expiry,
+        advance: sleep,
+    };
+    verify_kv_backend_driven(store, scan_order, &driver).await;
+}
+
+struct TtlDriver<F> {
+    ttl: Duration,
+    pre_expiry_wait: Duration,
+    cross_expiry_wait: Duration,
+    advance: F,
+}
+
+impl<F, Fut> TtlDriver<F>
+where
+    F: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    async fn wait_before_expiry(&self) {
+        if !self.pre_expiry_wait.is_zero() {
+            (self.advance)(self.pre_expiry_wait).await;
+        }
+    }
+
+    async fn wait_cross_expiry(&self) {
+        (self.advance)(self.cross_expiry_wait).await;
+    }
+
+    async fn wait_full_expiry(&self) {
+        let total = if self.pre_expiry_wait.is_zero() {
+            self.cross_expiry_wait
+        } else {
+            self.pre_expiry_wait.saturating_add(self.cross_expiry_wait)
+        };
+        (self.advance)(total).await;
+    }
+}
+
+async fn verify_kv_backend_driven<B, F, Fut>(
+    store: &B,
+    scan_order: ScanOrder,
+    driver: &TtlDriver<F>,
+) where
+    B: KeyValueStore + Clone,
+    F: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    verify_basic_and_ttl(store, driver).await;
+    verify_cas_and_conflicts(store, driver).await;
+    verify_scan_pagination_and_special_chars(store, scan_order, driver).await;
     verify_namespace_isolation(store).await;
 }
 
-async fn verify_basic_and_ttl<B: KeyValueStore>(store: &B, clock: &ManualClock) {
-    // Missing vs error.
-    assert_eq!(store.get("s1:missing").await, Ok(None));
-    assert_eq!(store.get("").await, Err(StorageError::InvalidKey));
-
-    // Set, overwrite, idempotent delete.
-    let v1 = store.set("s1:k1", b"one", None).await.expect("set v1");
-    assert_eq!(
-        store.get("s1:k1").await.expect("get k1"),
-        Some(b"one".to_vec())
-    );
-    let v2 = store.set("s1:k1", b"two", None).await.expect("set v2");
-    assert!(v2 > v1);
-    assert_eq!(
-        store.get("s1:k1").await.expect("get k1 v2"),
-        Some(b"two".to_vec())
-    );
-    assert!(store.delete("s1:k1").await.expect("first delete"));
-    assert!(
-        !store
-            .delete("s1:k1")
-            .await
-            .expect("second delete idempotent")
-    );
-    assert_eq!(store.get("s1:k1").await.expect("gone"), None);
+async fn verify_basic_and_ttl<B, F, Fut>(store: &B, driver: &TtlDriver<F>)
+where
+    B: KeyValueStore,
+    F: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    verify_basic_crud(store).await;
 
     // Explicit TTL cleared by overwrite.
     store
-        .set("s1:ttl-clear", b"temp", Some(Duration::from_secs(5)))
+        .set("s1:ttl-clear", b"temp", Some(driver.ttl))
         .await
         .expect("set ttl");
     store
         .set("s1:ttl-clear", b"perm", None)
         .await
         .expect("clear ttl");
-    clock.advance(Duration::from_secs(10));
+    driver.wait_full_expiry().await;
     assert_eq!(
         store.get("s1:ttl-clear").await.expect("still present"),
         Some(b"perm".to_vec())
     );
 
-    // Exact boundary expiration in get, scan, and compare_and_set.
+    // Boundary/server TTL expiration in get, scan, and compare_and_set.
     store
-        .set(
-            "s1:exp:boundary",
-            b"alive",
-            Some(Duration::from_millis(500)),
-        )
+        .set("s1:exp:boundary", b"alive", Some(driver.ttl))
         .await
         .expect("set boundary");
-    clock.advance(Duration::from_millis(499));
+    driver.wait_before_expiry().await;
     assert_eq!(
         store.get("s1:exp:boundary").await.expect("before boundary"),
         Some(b"alive".to_vec())
     );
-    clock.advance(Duration::from_millis(1));
+    driver.wait_cross_expiry().await;
     assert_eq!(
         store
             .get("s1:exp:boundary")
@@ -105,15 +186,42 @@ async fn verify_basic_and_ttl<B: KeyValueStore>(store: &B, clock: &ManualClock) 
     );
 }
 
-async fn verify_cas_and_conflicts<B: KeyValueStore + Clone>(store: &B, clock: &ManualClock) {
+async fn verify_basic_crud<B: KeyValueStore>(store: &B) {
+    // Missing vs error.
+    assert_eq!(store.get("s1:missing").await, Ok(None));
+    assert_eq!(store.get("").await, Err(StorageError::InvalidKey));
+
+    // Set, overwrite, idempotent delete.
+    let v1 = store.set("s1:k1", b"one", None).await.expect("set v1");
+    assert_eq!(
+        store.get("s1:k1").await.expect("get k1"),
+        Some(b"one".to_vec())
+    );
+    let v2 = store.set("s1:k1", b"two", None).await.expect("set v2");
+    assert!(v2 > v1);
+    assert_eq!(
+        store.get("s1:k1").await.expect("get k1 v2"),
+        Some(b"two".to_vec())
+    );
+    assert!(store.delete("s1:k1").await.expect("first delete"));
+    assert!(
+        !store
+            .delete("s1:k1")
+            .await
+            .expect("second delete idempotent")
+    );
+    assert_eq!(store.get("s1:k1").await.expect("gone"), None);
+}
+
+async fn verify_cas_and_conflicts<B, F, Fut>(store: &B, driver: &TtlDriver<F>)
+where
+    B: KeyValueStore + Clone,
+    F: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
     // Creation when absent, replacement on expected version, rejection on stale version.
     let CasOutcome::Applied(v1) = store
-        .compare_and_set(
-            "s1:cas",
-            CasExpected::Absent,
-            b"v1",
-            Some(Duration::from_secs(10)),
-        )
+        .compare_and_set("s1:cas", CasExpected::Absent, b"v1", Some(driver.ttl))
         .await
         .expect("cas create")
     else {
@@ -126,24 +234,28 @@ async fn verify_cas_and_conflicts<B: KeyValueStore + Clone>(store: &B, clock: &M
             "s1:cas",
             CasExpected::Absent,
             b"bad",
-            Some(Duration::from_secs(999)),
+            Some(Duration::from_secs(60)),
         )
         .await
         .expect("conflict is Ok(CasOutcome::Conflict), not Err");
     assert!(matches!(stale_conflict, CasOutcome::Conflict(Some(ref cur)) if cur.version == v1));
 
-    // Confirm loser did not extend TTL past the original 10 s.
-    clock.advance(Duration::from_secs(9));
+    // Confirm loser did not extend TTL past the original duration.
+    driver.wait_before_expiry().await;
     assert_eq!(
         store.get("s1:cas").await.expect("still alive"),
         Some(b"v1".to_vec())
     );
-    clock.advance(Duration::from_secs(1));
+    driver.wait_cross_expiry().await;
     assert_eq!(
         store.get("s1:cas").await.expect("expired on original TTL"),
         None
     );
 
+    verify_cas_race_and_fault(store).await;
+}
+
+async fn verify_cas_race_and_fault<B: KeyValueStore + Clone>(store: &B) {
     // Recreate and verify exact-version CAS + race between two writers.
     let CasOutcome::Applied(base_ver) = store
         .compare_and_set("s1:race", CasExpected::Absent, b"0", None)
@@ -169,6 +281,26 @@ async fn verify_cas_and_conflicts<B: KeyValueStore + Clone>(store: &B, clock: &M
     assert_eq!(applied, 1);
     assert_eq!(conflicts, 1);
 
+    // Zero-duration CAS expiry (used by S3 ReservationStore::release fencing).
+    let CasOutcome::Applied(zver) = store
+        .compare_and_set("s1:zero-ttl", CasExpected::Absent, b"held", None)
+        .await
+        .expect("init zero-ttl")
+    else {
+        panic!("expected zero-ttl create");
+    };
+    let rel = store
+        .compare_and_set(
+            "s1:zero-ttl",
+            CasExpected::Version(zver),
+            b"released",
+            Some(Duration::ZERO),
+        )
+        .await
+        .expect("zero-ttl cas");
+    assert!(matches!(rel, CasOutcome::Applied(_)));
+    assert_eq!(store.get("s1:zero-ttl").await.expect("expired zero"), None);
+
     // Backend error preserves category and stays distinct from CAS conflict.
     let faulty = FaultyStore::new(
         store.clone(),
@@ -185,11 +317,44 @@ async fn verify_cas_and_conflicts<B: KeyValueStore + Clone>(store: &B, clock: &M
     assert_eq!(err.backend_kind(), Some(BackendErrorKind::Busy));
 }
 
-async fn verify_scan_pagination_and_special_chars<B: KeyValueStore + Clone>(
+async fn verify_scan_pagination_and_special_chars<B, F, Fut>(
     store: &B,
-    clock: &ManualClock,
-) {
+    scan_order: ScanOrder,
+    driver: &TtlDriver<F>,
+) where
+    B: KeyValueStore + Clone,
+    F: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let prefix = "s1:scan_%*?_";
+    let expected_keys = seed_scan_fixture(store, prefix).await;
+    check_scan_pages(store, prefix, &expected_keys, scan_order).await;
+
+    // Empty page with continuation when the first page consists solely of expired keys.
+    let exp_prefix = "s1:epage:";
+    store
+        .set("s1:epage:1", b"old1", Some(driver.ttl))
+        .await
+        .expect("e1");
+    store
+        .set("s1:epage:2", b"old2", Some(driver.ttl))
+        .await
+        .expect("e2");
+    store.set("s1:epage:3", b"live", None).await.expect("e3");
+    driver.wait_full_expiry().await;
+    let collected_live = store
+        .scan_all(exp_prefix, 2)
+        .await
+        .expect("empty page continuation");
+    assert_eq!(
+        collected_live,
+        vec![("s1:epage:3".to_owned(), b"live".to_vec())]
+    );
+
+    verify_scan_page2_error(store, prefix, scan_order).await;
+}
+
+async fn seed_scan_fixture<B: KeyValueStore>(store: &B, prefix: &str) -> [String; 5] {
     let expected_keys = [
         format!("{prefix}a_1"),
         format!("{prefix}b%2"),
@@ -203,44 +368,134 @@ async fn verify_scan_pagination_and_special_chars<B: KeyValueStore + Clone>(
             .await
             .expect("seed scan key");
     }
-    // Distractor outside prefix (would match if `_` or `%` were wildcards).
+    // Distractor outside prefix (would match if `_`, `%`, `*`, `?` were treated as wildcards).
     store
         .set("s1:scanX%X?Xother", b"distractor", None)
         .await
         .expect("seed distractor");
+    expected_keys
+}
 
-    // Partial pages (limit 2 over 5 keys -> 2 + 2 + 1).
-    let collected = store.scan_all(prefix, 2).await.expect("scan_all partial");
-    let got_keys: Vec<String> = collected.into_iter().map(|(k, _)| k).collect();
-    assert_eq!(got_keys, expected_keys);
+async fn check_scan_pages<B: KeyValueStore>(
+    store: &B,
+    prefix: &str,
+    expected_keys: &[String; 5],
+    scan_order: ScanOrder,
+) {
+    match scan_order {
+        ScanOrder::Ordered => {
+            // Walk pages manually at limit 2: assert strict order, zero duplicates, exact sizes.
+            let mut seen = BTreeSet::new();
+            let mut paged_keys = Vec::new();
+            let mut page_sizes = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                let page = store
+                    .scan(prefix, cursor.as_deref(), 2)
+                    .await
+                    .expect("ordered scan page");
+                page_sizes.push(page.entries.len());
+                for (k, _) in page.entries {
+                    assert!(
+                        seen.insert(k.clone()),
+                        "ordered scan emitted duplicate key {k:?}"
+                    );
+                    paged_keys.push(k);
+                }
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            assert_eq!(page_sizes, vec![2, 2, 1]);
+            assert_eq!(paged_keys, expected_keys);
 
-    // Exact-size page (limit 5 over 5 keys).
-    let exact = store.scan(prefix, None, 5).await.expect("exact page");
-    assert_eq!(exact.entries.len(), 5);
-    assert_eq!(exact.next_cursor, None);
+            let collected = store.scan_all(prefix, 2).await.expect("scan_all partial");
+            let got_keys: Vec<String> = collected.into_iter().map(|(k, _)| k).collect();
+            assert_eq!(got_keys, expected_keys);
 
-    // Empty page with continuation when the first page consists solely of expired keys.
-    let exp_prefix = "s1:epage:";
-    store
-        .set("s1:epage:1", b"old1", Some(Duration::from_millis(10)))
-        .await
-        .expect("e1");
-    store
-        .set("s1:epage:2", b"old2", Some(Duration::from_millis(10)))
-        .await
-        .expect("e2");
-    store.set("s1:epage:3", b"live", None).await.expect("e3");
-    clock.advance(Duration::from_millis(10));
-    let collected_live = store
-        .scan_all(exp_prefix, 2)
-        .await
-        .expect("empty page continuation");
-    assert_eq!(
-        collected_live,
-        vec![("s1:epage:3".to_owned(), b"live".to_vec())]
-    );
+            // Exact-size page boundary on page 1 (limit == total entries).
+            let exact = store.scan(prefix, None, 5).await.expect("exact page");
+            assert_eq!(exact.entries.len(), 5);
+            assert_eq!(exact.next_cursor, None);
 
-    // Error on page two propagates cleanly.
+            // Exact-size page boundary on a continuation page (1 + 4 == 5 entries).
+            let p1 = store.scan(prefix, None, 1).await.expect("boundary p1");
+            assert_eq!(p1.entries.len(), 1);
+            let c1 = p1
+                .next_cursor
+                .expect("ordered scan page 1 of 5 at limit 1 must return continuation cursor");
+            let p2 = store
+                .scan(prefix, Some(&c1), 4)
+                .await
+                .expect("exact continuation page");
+            assert_eq!(p2.entries.len(), 4);
+            assert_eq!(p2.next_cursor, None);
+        }
+        ScanOrder::Unordered => {
+            let collected = store.scan_all(prefix, 2).await.expect("scan_all partial");
+            let got_keys: Vec<String> = collected.into_iter().map(|(k, _)| k).collect();
+            let expected_set: BTreeSet<String> = expected_keys.iter().cloned().collect();
+            let got_set: BTreeSet<String> = got_keys.into_iter().collect();
+            assert_eq!(got_set, expected_set);
+        }
+    }
+}
+
+async fn verify_scan_page2_error<B: KeyValueStore + Clone>(
+    store: &B,
+    prefix: &str,
+    scan_order: ScanOrder,
+) {
+    let mut target_prefix = prefix.to_owned();
+    let mut seeded_keys: Vec<String> = Vec::new();
+
+    match scan_order {
+        ScanOrder::Ordered => {
+            let first = store.scan(prefix, None, 1).await.expect("probe page 1");
+            assert!(
+                first.next_cursor.is_some(),
+                "ordered scan with 5 keys at limit 1 must return a continuation cursor"
+            );
+        }
+        ScanOrder::Unordered => {
+            let mut has_page2 = store
+                .scan(&target_prefix, None, 1)
+                .await
+                .expect("probe page 1")
+                .next_cursor
+                .is_some();
+            if !has_page2 {
+                // Unordered hash-table scans (for example Redis/Valkey SCAN) may return a small
+                // keyset in one round-trip even at COUNT 1. Seed a dedicated multi-page prefix
+                // until page 1 yields a continuation cursor so page-2 error propagation is verified.
+                target_prefix = String::from("s1:scan_mp:");
+                for batch in 0_usize..4 {
+                    let start = batch * 64;
+                    for idx in start..(start + 64) {
+                        let key = format!("{target_prefix}{idx:04}");
+                        store.set(&key, b"v", None).await.expect("seed mp key");
+                        seeded_keys.push(key);
+                    }
+                    if store
+                        .scan(&target_prefix, None, 1)
+                        .await
+                        .expect("probe mp page 1")
+                        .next_cursor
+                        .is_some()
+                    {
+                        has_page2 = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                has_page2,
+                "unordered scan must produce a continuation cursor for page-2 error verification"
+            );
+        }
+    }
+
     let faulty_scan = FaultyStore::new(
         store.clone(),
         FaultSchedule {
@@ -250,10 +505,14 @@ async fn verify_scan_pagination_and_special_chars<B: KeyValueStore + Clone>(
         },
     );
     let err = faulty_scan
-        .scan_all(prefix, 2)
+        .scan_all(&target_prefix, 1)
         .await
         .expect_err("page 2 error");
     assert_eq!(err.backend_kind(), Some(BackendErrorKind::Io));
+
+    for key in seeded_keys {
+        let _ = store.delete(&key).await;
+    }
 }
 
 async fn verify_namespace_isolation<B: KeyValueStore + Clone>(store: &B) {

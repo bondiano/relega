@@ -1132,7 +1132,7 @@ async fn start_voters(
 
 async fn run_cluster_workflow_step(
     node: &ClusterNode,
-    key: ChatKey,
+    key: &ChatKey,
     owner: Owner,
     update_id: i64,
     input: &BookingInput,
@@ -1143,7 +1143,7 @@ async fn run_cluster_workflow_step(
         .propose(
             0,
             ClusterCommand::Admit {
-                key,
+                key: key.clone(),
                 update_id,
                 payload,
             },
@@ -1155,7 +1155,7 @@ async fn run_cluster_workflow_step(
         panic!("expected Admitted, got {admitted:?}");
     };
     let view = node
-        .read_chat_quorum(0, key, DEADLINE)
+        .read_chat_quorum(0, key.clone(), DEADLINE)
         .await
         .expect("read quorum")
         .expect("chat exists");
@@ -1165,7 +1165,15 @@ async fn run_cluster_workflow_step(
         WorkflowState::<BookingData>::decode_bytes(&view.snapshot).expect("decode snapshot")
     };
     let begin = node
-        .propose(0, ClusterCommand::Begin { key, owner, seq }, DEADLINE)
+        .propose(
+            0,
+            ClusterCommand::Begin {
+                key: key.clone(),
+                owner,
+                seq,
+            },
+            DEADLINE,
+        )
         .await
         .expect("begin");
     let Outcome::Begun(ticket) = begin else {
@@ -1209,13 +1217,20 @@ async fn ac_msg5_4_local_restart_and_live_r6_handoff_produce_identical_workflow_
     let pki = generate_cluster_pki("msg5-cluster", &VOTERS);
     let [n1, n2, n3] = start_voters(&dirs, &pki).await;
 
-    let key = ChatKey { bot: 7, chat: 505 };
+    let key = ChatKey::new(7, 505);
     let w1 = Worker { node: 1, boot: 1 };
     let w2 = Worker { node: 2, boot: 1 };
     let w3 = Worker { node: 3, boot: 1 };
 
     let owner1 = match n1
-        .propose(0, ClusterCommand::Claim { key, worker: w1 }, DEADLINE)
+        .propose(
+            0,
+            ClusterCommand::Claim {
+                key: key.clone(),
+                worker: w1,
+            },
+            DEADLINE,
+        )
         .await
         .expect("claim w1")
     {
@@ -1291,15 +1306,15 @@ async fn ac_msg5_4_local_restart_and_live_r6_handoff_produce_identical_workflow_
     };
 
     let _ =
-        run_cluster_workflow_step(&n1, key, owner1, inputs[0].0, &inputs[0].2, inputs[0].1).await;
+        run_cluster_workflow_step(&n1, &key, owner1, inputs[0].0, &inputs[0].2, inputs[0].1).await;
     let cluster_wait =
-        run_cluster_workflow_step(&n1, key, owner1, inputs[1].0, &inputs[1].2, inputs[1].1).await;
+        run_cluster_workflow_step(&n1, &key, owner1, inputs[1].0, &inputs[1].2, inputs[1].1).await;
 
     // Live R6 handoff n1 -> n2 while Waiting at `awaiting_deposit`
     let owner2 = n1
         .handoff(
             0,
-            key,
+            key.clone(),
             owner1,
             w2,
             |snap| {
@@ -1323,7 +1338,7 @@ async fn ac_msg5_4_local_restart_and_live_r6_handoff_produce_identical_workflow_
     };
     let cluster_post_handoff_wait = {
         let view = n2
-            .read_chat_quorum(0, key, DEADLINE)
+            .read_chat_quorum(0, key.clone(), DEADLINE)
             .await
             .expect("quorum read n2")
             .expect("chat");
@@ -1361,11 +1376,11 @@ async fn ac_msg5_4_local_restart_and_live_r6_handoff_produce_identical_workflow_
     };
 
     let cluster_comp =
-        run_cluster_workflow_step(&n2, key, owner2, inputs[2].0, &inputs[2].2, inputs[2].1).await;
+        run_cluster_workflow_step(&n2, &key, owner2, inputs[2].0, &inputs[2].2, inputs[2].1).await;
     let owner3 = n2
         .handoff(
             0,
-            key,
+            key.clone(),
             owner2,
             w3,
             |snap| {
@@ -1406,7 +1421,7 @@ async fn ac_msg5_4_local_restart_and_live_r6_handoff_produce_identical_workflow_
         .0
     };
     let cluster_final =
-        run_cluster_workflow_step(&n3, key, owner3, inputs[3].0, &inputs[3].2, inputs[3].1).await;
+        run_cluster_workflow_step(&n3, &key, owner3, inputs[3].0, &inputs[3].2, inputs[3].1).await;
 
     assert_eq!(local_final.step, cluster_final.step);
     assert_eq!(local_final.status, cluster_final.status);

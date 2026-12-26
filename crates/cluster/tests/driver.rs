@@ -124,7 +124,7 @@ fn durable_promises_fence_delayed_accepts_and_voters_reject_a_second_value() {
     let (id, _) = write(&replica.step(accept(higher, Command::Barrier)));
     replica.step(Event::Persisted(id));
     let alternate = Command::Claim {
-        key: ChatKey { bot: 1, chat: 2 },
+        key: ChatKey::new(1, 2),
         worker: ME,
     };
     assert!(replica.step(accept(higher, alternate)).is_empty());

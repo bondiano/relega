@@ -1,6 +1,6 @@
 # relega-cluster
 
-Relega's replicated protocol and network simulator for chat and domain actors. One process can host replicas for multiple partitions. Each partition has three permanent members, and each chat has one owner authorized to finish a turn. Any member of a partition can propose commands.
+Relega's replicated protocol and network simulator for chat and domain actors. One process can host replicas for multiple partitions. Each partition begins with a configured voter group (`VoterConfig::Single`) and supports two-commit Joint Consensus reconfiguration (`Single(old) -> Joint { old, new } -> Single(new)` for `3->3`, `3->5`, `5->3`) as well as separate consensus-log compaction with `PartitionSnapshot` / `InstallSnapshot`. Each chat has one owner authorized to finish a turn, and any voting member of a partition can propose commands.
 
 [`Replica::step`](src/replica.rs) runs synchronously. The crate depends only on `core` and `alloc`. Simulation requires no Tokio, sockets, files, or wall-clock waiting. See the [execution boundaries](../../docs/architecture.md#cluster) and the [distributed chats protocol](../../docs/decisions/proposed/architecture/distributed-chats.md).
 
@@ -28,8 +28,8 @@ Use `Network::for_entities([1, 2, 3], 8, 2)` for the simulator, `Durable::for_en
 
 | Partition | Address | Duplicate identity |
 | --- | --- | --- |
-| Telegram (default) | `ChatKey { bot, chat }` | `(bot, update_id)` across every chat in the partition |
-| Entity | `ChatKey::entity(namespace, id)` | `(namespace, id, command_id)` |
+| Telegram (default) | `ChatKey { bot, chat, scope }` | `(bot, update_id)` across every chat in the partition |
+| Entity | `ChatKey::entity(namespace, id)` (`scope = ""`) | `(namespace, id, command_id)` |
 
 Allocate a namespace per tenant and entity kind. The two integer fields are preserved exactly. `Command::enqueue(key, command_id, payload)` builds an admission command. Repeating the same ID and bytes returns the original sequence, even after processing. Changed bytes or a changed destination under a bot-scoped receipt produce `ConflictingUpdate`. An admission receipt is separate from the result of a turn.
 
@@ -50,7 +50,7 @@ A single call to [`Replica::step(Event) -> Vec<Action>`](src/protocol.rs) target
 | `Send` | Deliver the packet to the recipient as `Received`, including self-sends. Loss, delay, and duplication are allowed |
 | `Persist` | Atomically write the `Durable` image. Return `Persisted(id)` on success, or `StorageFailed(id)` on failure or uncertain outcome. Throttle incoming traffic while a write is in flight |
 | `Schedule` | Deliver `Timeout(id)` after the specified number of ticks. Late timers from finished rounds are safe |
-| `Applied` | Update local state. To answer your own command, wait for `local: true` and inspect `outcome`. Only `Admitted(seq)` confirms admission. A rejection may also occupy a log slot |
+| `Applied` | Update local state. To answer your own command, wait for `local: true` and inspect `outcome`. `Admitted(seq)` confirms new admission and `Duplicate(seq)` confirms an already-committed duplicate. A rejection may also occupy a log slot |
 | `Retry` | The command did not enter consensus. Either the proposer is busy or recovery lacks sufficient evidence. Re-check state before retrying |
 | `Halted` | Stop the replica. On restart, call `Replica::open` with the persisted image and a new `boot`. Initializing an empty disk under an old identity is forbidden |
 
@@ -65,8 +65,8 @@ When an owner failure is suspected, the driver proposes `Recover`. The [replica]
 - [Topology](tests/topology.rs) covers 100 nodes, correlated machine crashes across multiple partitions, and divergent majorities on opposite sides of a network split.
 - [Registration scenarios](../../tests/distributed_chats/main.rs) verify DSL transitions, input during handoff, attempt exhaustion, and both race orderings between `Finish` and `Recover`. Crashing at every step of `Finish` verifies input durability and output integrity.
 
-## Prototype boundaries
+- [Reconfiguration and compaction](tests/reconfig_and_compaction.rs) verify Joint Consensus (`3->3`, `3->5`, `5->3`), `PartitionSnapshot` log compaction preserving voting metadata (`counter`, `promised`, `accepted`), tickets, epochs, and outboxes, and authenticated `InstallSnapshot` catch-up.
 
-Partition membership and routing are configured explicitly. For liveness probing, the owner must belong to the partition trio. Keys hold a bot and chat ID or a namespace and entity ID. Snapshot and outbound intent formats are defined by the application. The simulator keeps the entire log, tickets, and disk images in memory. Log replay does not re-run handlers.
+## Scope boundaries
 
-Planned work includes [peer discovery and candidate selection](../../docs/roadmap/runtime.md#r5), an [on-disk log](../../docs/roadmap/storage.md#s6), a [TCP driver with mutual TLS](../../docs/decisions/proposed/architecture/distributed-chats.md#wire), and [cross-process handoff](../../docs/roadmap/runtime.md#r6). The quorum commits outbound intents. Sending the request to Telegram and resolving ambiguous outcomes remain a [separate problem](../../docs/decisions/proposed/architecture/distributed-chats.md#effects).
+The simulator keeps virtual disks and logs in memory and runs without Tokio, sockets, or clocks. Live multi-process TCP+mTLS execution, `fsync` disk persistence, SWIM/HRW placement, chunked `InstallSnapshot`, opt-in auto-migration, and `DM4` external delivery live in [`relega-cluster-net`](../cluster-net/src/lib.rs); Telegram webhook/polling cluster ingress lives in [`relega-cluster-telegram`](../cluster-telegram/README.md). See the [Joint Consensus & compaction ADR](../../docs/decisions/accepted/architecture/cluster-reconfig-compaction.md).

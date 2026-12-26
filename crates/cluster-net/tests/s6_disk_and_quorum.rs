@@ -311,8 +311,11 @@ async fn ac_s6_2_s6_3_s6_5_partition_unknown_atomic_finish_and_entity_reopen() {
         Outcome::Admitted(1)
     );
     assert_eq!(
-        n3.propose(0, cmd.clone(), DEADLINE).await.expect("dup"),
-        Outcome::Admitted(1)
+        n3.propose(0, cmd.clone(), DEADLINE)
+            .await
+            .expect("dup")
+            .admitted_seq(),
+        Some(1)
     );
     assert_eq!(
         n3.propose(
@@ -442,7 +445,7 @@ async fn ac_s6_2_s6_3_s6_5_partition_unknown_atomic_finish_and_entity_reopen() {
     let [r1, r2, r3] = start_trio(&dirs, &pki, true).await;
     assert_eq!(
         r1.propose(0, cmd, DEADLINE).await.expect("reopen dup"),
-        Outcome::Admitted(1)
+        Outcome::Duplicate(1)
     );
     let reopened_view = r2
         .read_chat_quorum(0, key(5), DEADLINE)

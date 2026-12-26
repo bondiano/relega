@@ -13,13 +13,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use relega_core::messaging::{AckStatus, AdmissionLevel, DeliveryPolicy, GapReport};
+pub use relega_storage::TurnFailure;
 use relega_storage::{
-    AdmitDueReport, AdmitOutcome, AdmitRequest, Clock, DueOccurrence, DurableActor,
-    DurableEffectId, DurableError, DurableReceipt, EffectStatus, InboxEntry, LatePolicy,
-    OutboxRecord, ReconcileAction, Recurrence, SCHEDULE_INBOX_CODEC, ScheduleOp, ScheduleRecord,
-    ScheduleSpec, ScheduledCommandEnvelope, StorageError, StreamCheckpoint, StreamEvent,
-    SubscriptionPoll, SystemClock, TurnCommit, TurnCommitKind, compute_advance_plan,
-    decode_missed_policy, encode_missed_policy,
+    AdmitDueReport, AdmitOutcome, AdmitRequest, BackendErrorKind, CheckpointState, Clock,
+    CompactionReport, DueOccurrence, DurableActor, DurableEffectId, DurableError, DurableHost,
+    DurableReceipt, EffectStatus, InboxEntry, LatePolicy, OutboxRecord, PruneBoundaryPlan,
+    ReconcileAction, Recurrence, ReplaySnapshot, RetentionPolicy, SCHEDULE_INBOX_CODEC, ScheduleOp,
+    ScheduleRecord, ScheduleSpec, ScheduledCommandEnvelope, StorageError, StreamCheckpoint,
+    StreamEvent, StreamRevisionGuard, SubInFlightTracker, SubscriberRetentionMode,
+    SubscriptionPoll, SystemClock, TurnCommit, TurnCommitKind, VerifiedCheckpoint,
+    compute_advance_plan, compute_prune_boundary, decode_missed_policy, encode_missed_policy,
+    validate_checkpoint_promotion, validate_stream_guard_facts,
 };
 use rusqlite::{
     Connection, Error as SqlError, OptionalExtension, Result as SqlResult, Row, Transaction,
@@ -27,25 +31,6 @@ use rusqlite::{
 };
 
 use crate::kv::{configure_connection, map_sqlite_err};
-
-/// Parameters for recording a transient turn execution failure (`AC-MSG2.4`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TurnFailure<'a> {
-    /// Target actor address.
-    pub address: &'a str,
-    /// Expected head inbox sequence number.
-    pub expected_seq: u64,
-    /// Fenced owner identifier.
-    pub owner_id: &'a str,
-    /// Fenced owner epoch.
-    pub owner_epoch: u64,
-    /// Redacted diagnostic cause (bounded on write).
-    pub safe_cause: &'a str,
-    /// Backoff delay before the next retry attempt.
-    pub backoff: Duration,
-    /// Maximum allowed attempts before pausing this address.
-    pub max_attempts: u32,
-}
 
 struct ReceiptRow {
     address: String,
@@ -82,6 +67,14 @@ pub enum CrashPoint {
     AfterScheduleAdmitCommit,
     /// Hard-abort process immediately after baseline `S4` CAS claim commits, before execution.
     AfterS4ClaimBeforeExecute,
+    /// Hard-abort process inside `S8` checkpoint staging immediately before `COMMIT` (`AC-S8.3`).
+    BeforeCheckpointInstall,
+    /// Hard-abort process immediately after `S8` staging checkpoint commits, before verification/promotion (`AC-S8.3`).
+    AfterCheckpointInstallBeforePromote,
+    /// Hard-abort process immediately after `S8` checkpoint promotion commits, before pruning (`AC-S8.3`).
+    AfterCheckpointPromoteBeforePrune,
+    /// Hard-abort process during `S8` batched pruning after the first batch commits (`AC-S8.3`).
+    DuringPrune,
 }
 
 /// File-backed SQLite WAL host implementing `S7`, `MSG2`, and `MSG3`.
@@ -90,13 +83,7 @@ pub struct SqliteDurableHost<C = SystemClock> {
     conn: Arc<Mutex<Connection>>,
     clock: C,
     crash_point: Arc<Mutex<Option<CrashPoint>>>,
-    in_flight_subs: Arc<Mutex<BTreeMap<(String, String), SubInFlight>>>,
-}
-
-#[derive(Default)]
-struct SubInFlight {
-    delivered: BTreeSet<u64>,
-    buffered_acks: BTreeSet<u64>,
+    in_flight_subs: Arc<Mutex<BTreeMap<(String, String), SubInFlightTracker>>>,
 }
 
 impl<C> fmt::Debug for SqliteDurableHost<C> {
@@ -460,6 +447,18 @@ impl<C: Clock> SqliteDurableHost<C> {
         commit: TurnCommit,
         schedule_ops: &[ScheduleOp],
     ) -> Result<AckStatus, DurableError> {
+        self.complete_turn_guarded(commit, schedule_ops, None)
+    }
+
+    /// Transaction 2 (`Completion` + `MSG5` timers + `S8` per-address stream revision CAS):
+    /// atomically verifies owner/epoch/revision/head and optional expected stream revision (`AC-S8.1`).
+    pub fn complete_turn_guarded(
+        &self,
+        commit: TurnCommit,
+        schedule_ops: &[ScheduleOp],
+        stream_guard: Option<&StreamRevisionGuard>,
+    ) -> Result<AckStatus, DurableError> {
+        validate_stream_guard_facts(stream_guard, &commit.kind)?;
         let now = self.now_i64();
         let expires_at = commit.receipt_ttl.map(|ttl| {
             let add = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
@@ -503,6 +502,16 @@ impl<C: Clock> SqliteDurableHost<C> {
         };
         if i64_to_u64(head_seq) != commit.expected_seq {
             return Err(DurableError::SequenceMismatch);
+        }
+
+        if let Some(sg) = stream_guard {
+            let actual = stream_revision_tx(&tx, &sg.stream_id)?;
+            if actual != sg.expected_revision {
+                return Err(DurableError::StreamRevisionConflict {
+                    expected: sg.expected_revision,
+                    actual,
+                });
+            }
         }
 
         let (status, status_str, cached_outcome) = apply_turn_commit_tx(
@@ -1017,8 +1026,11 @@ impl<C: Clock> SqliteDurableHost<C> {
         stream_id: &str,
         limit: usize,
     ) -> Result<SubscriptionPoll, DurableError> {
-        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
-        let (acked_pos, max_in_flight): (i64, i64) = conn
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(map_sqlite_err)?;
+        let (acked_pos, max_in_flight): (i64, i64) = tx
             .query_row(
                 "SELECT acked_pos, max_in_flight FROM durable_subscriptions
                  WHERE subscription_id = ?1 AND stream_id = ?2",
@@ -1039,28 +1051,29 @@ impl<C: Clock> SqliteDurableHost<C> {
         let state = in_flight_map
             .entry((sub_id.to_owned(), stream_id.to_owned()))
             .or_default();
-        let available = inflight_cap.saturating_sub(state.delivered.len());
+        let available = state.available_slots(inflight_cap);
         if available == 0 {
             return Err(DurableError::InFlightLimit);
         }
 
-        let Some(meta) = load_stream_meta(&conn, stream_id)? else {
+        let Some(meta) = load_stream_meta(&tx, stream_id)? else {
             return Ok(SubscriptionPoll::Events(Vec::new()));
         };
         let earliest_u64 = i64_to_u64(meta.earliest);
         let latest_u64 = i64_to_u64(meta.latest);
         if earliest_u64 > 0 && expected_next < earliest_u64 {
+            let checkpoint = verified_sqlite_gap_checkpoint(&tx, stream_id, meta)?;
             return Ok(SubscriptionPoll::Gap {
                 report: GapReport {
                     expected_next,
                     earliest_available: earliest_u64,
                     latest_position: latest_u64,
                 },
-                checkpoint: meta.into_checkpoint(),
+                checkpoint,
             });
         }
 
-        let mut stmt = conn
+        let mut stmt = tx
             .prepare(
                 "SELECT stream_id, pos, address, turn_seq, schema_version, fact_bytes
                  FROM durable_stream WHERE stream_id = ?1 AND pos >= ?2 ORDER BY pos ASC",
@@ -1082,11 +1095,10 @@ impl<C: Clock> SqliteDurableHost<C> {
             .map_err(map_sqlite_err)?;
         for row in rows {
             let ev = row.map_err(map_sqlite_err)?;
-            if state.delivered.contains(&ev.position) || state.buffered_acks.contains(&ev.position)
-            {
+            if !state.is_deliverable(ev.position) {
                 continue;
             }
-            state.delivered.insert(ev.position);
+            state.mark_delivered(ev.position);
             events.push(ev);
             if events.len() >= cap {
                 break;
@@ -1117,7 +1129,7 @@ impl<C: Clock> SqliteDurableHost<C> {
             .optional()
             .map_err(map_sqlite_err)?
             .ok_or(DurableError::NotFound)?;
-        let mut acked = i64_to_u64(cur);
+        let acked = i64_to_u64(cur);
         if position <= acked {
             tx.commit().map_err(map_sqlite_err)?;
             return Ok(acked);
@@ -1130,19 +1142,15 @@ impl<C: Clock> SqliteDurableHost<C> {
         let state = in_flight_map
             .entry((sub_id.to_owned(), stream_id.to_owned()))
             .or_default();
-        state.delivered.remove(&position);
-        state.buffered_acks.insert(position);
-        while state.buffered_acks.remove(&(acked + 1)) {
-            acked += 1;
-        }
+        let next_acked = state.ack(acked, position);
         tx.execute(
             "UPDATE durable_subscriptions SET acked_pos = ?3
              WHERE subscription_id = ?1 AND stream_id = ?2",
-            params![sub_id, stream_id, u64_to_i64(acked)],
+            params![sub_id, stream_id, u64_to_i64(next_acked)],
         )
         .map_err(map_sqlite_err)?;
         tx.commit().map_err(map_sqlite_err)?;
-        Ok(acked)
+        Ok(next_acked)
     }
 
     /// Compact stream events strictly older than `retain_from_pos` while persisting
@@ -1231,24 +1239,28 @@ impl<C: Clock> SqliteDurableHost<C> {
         after_pos: u64,
         limit: usize,
     ) -> Result<SubscriptionPoll, DurableError> {
-        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(map_sqlite_err)?;
         let expected_next = after_pos.saturating_add(1);
-        let Some(meta) = load_stream_meta(&conn, stream_id)? else {
+        let Some(meta) = load_stream_meta(&tx, stream_id)? else {
             return Ok(SubscriptionPoll::Events(Vec::new()));
         };
         let earliest_u64 = i64_to_u64(meta.earliest);
         let latest_u64 = i64_to_u64(meta.latest);
         if earliest_u64 > 0 && expected_next < earliest_u64 {
+            let checkpoint = verified_sqlite_gap_checkpoint(&tx, stream_id, meta)?;
             return Ok(SubscriptionPoll::Gap {
                 report: GapReport {
                     expected_next,
                     earliest_available: earliest_u64,
                     latest_position: latest_u64,
                 },
-                checkpoint: meta.into_checkpoint(),
+                checkpoint,
             });
         }
-        let mut stmt = conn
+        let mut stmt = tx
             .prepare(
                 "SELECT stream_id, pos, address, turn_seq, schema_version, fact_bytes
                  FROM durable_stream WHERE stream_id = ?1 AND pos >= ?2 ORDER BY pos ASC LIMIT ?3",
@@ -1276,6 +1288,332 @@ impl<C: Clock> SqliteDurableHost<C> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(map_sqlite_err)?;
         Ok(SubscriptionPoll::Events(events))
+    }
+
+    /// Inspect current monotonic stream revision (`0` if stream is empty) (`AC-S8.1`).
+    pub fn stream_revision(&self, stream_id: &str) -> Result<u64, DurableError> {
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let latest: Option<i64> = conn
+            .query_row(
+                "SELECT latest_pos FROM durable_stream_meta WHERE stream_id = ?1",
+                params![stream_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+        Ok(latest.map_or(0, i64_to_u64))
+    }
+
+    /// Phase 1 of safe compaction (`AC-S8.3`): write a CRC32-protected staging checkpoint
+    /// before verification and promotion.
+    pub fn install_staging_checkpoint(
+        &self,
+        stream_id: &str,
+        position: u64,
+        schema_version: u32,
+        snapshot: Vec<u8>,
+    ) -> Result<VerifiedCheckpoint, DurableError> {
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        let prev_gen: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(generation), 0) FROM durable_stream_checkpoints WHERE stream_id = ?1",
+                params![stream_id],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_err)?;
+        let generation = i64_to_u64(prev_gen).saturating_add(1);
+        let cp = VerifiedCheckpoint::new(
+            stream_id,
+            generation,
+            position,
+            schema_version,
+            snapshot,
+            CheckpointState::Staging,
+        );
+        tx.execute(
+            "INSERT INTO durable_stream_checkpoints
+             (stream_id, generation, position, schema_version, snapshot, crc32, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'staging')",
+            params![
+                cp.stream_id,
+                u64_to_i64(cp.generation),
+                u64_to_i64(cp.position),
+                cp.schema_version,
+                cp.snapshot,
+                i64::from(cp.crc32),
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+        self.maybe_crash(CrashPoint::BeforeCheckpointInstall);
+        tx.commit().map_err(map_sqlite_err)?;
+        self.maybe_crash(CrashPoint::AfterCheckpointInstallBeforePromote);
+        Ok(cp)
+    }
+
+    /// Phase 2 of safe compaction (`AC-S8.3`): read back the staging checkpoint, verify its
+    /// `Staging` state, monotonic position, CRC32, decodeability via `verify_snapshot`, and
+    /// suffix continuity, then atomically promote it to `Active` while retaining at most the
+    /// latest 2 `Superseded` checkpoints for fallback.
+    pub fn verify_and_promote_checkpoint<F>(
+        &self,
+        stream_id: &str,
+        generation: u64,
+        verify_snapshot: F,
+    ) -> Result<VerifiedCheckpoint, DurableError>
+    where
+        F: Fn(u32, &[u8]) -> Result<(), String>,
+    {
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        let staged: VerifiedCheckpoint = tx
+            .query_row(
+                "SELECT stream_id, generation, position, schema_version, snapshot, crc32, state
+                 FROM durable_stream_checkpoints WHERE stream_id = ?1 AND generation = ?2",
+                params![stream_id, u64_to_i64(generation)],
+                row_to_checkpoint,
+            )
+            .optional()
+            .map_err(map_sqlite_err)?
+            .ok_or(DurableError::NotFound)?;
+        let latest = stream_revision_tx(&tx, stream_id)?;
+        let active_pos: Option<u64> = tx
+            .query_row(
+                "SELECT MAX(position) FROM durable_stream_checkpoints
+                 WHERE stream_id = ?1 AND state = 'active'",
+                params![stream_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .map_err(map_sqlite_err)?
+            .map(|p| {
+                u64::try_from(p).map_err(|_| {
+                    StorageError::backend(
+                        BackendErrorKind::Corruption,
+                        format!("negative active checkpoint position: {p}"),
+                    )
+                })
+            })
+            .transpose()?;
+        validate_checkpoint_promotion(&staged, active_pos, latest)?;
+        verify_snapshot(staged.schema_version, &staged.snapshot)
+            .map_err(DurableError::CheckpointInvalid)?;
+        verify_suffix_contiguous_tx(&tx, stream_id, staged.position, latest)?;
+
+        tx.execute(
+            "UPDATE durable_stream_checkpoints SET state = 'superseded'
+             WHERE stream_id = ?1 AND state = 'active'",
+            params![stream_id],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.execute(
+            "UPDATE durable_stream_checkpoints SET state = 'active'
+             WHERE stream_id = ?1 AND generation = ?2",
+            params![stream_id, u64_to_i64(generation)],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.execute(
+            "DELETE FROM durable_stream_checkpoints
+             WHERE stream_id = ?1
+               AND state = 'superseded'
+               AND generation NOT IN (
+                   SELECT generation FROM durable_stream_checkpoints
+                   WHERE stream_id = ?1 AND state = 'superseded'
+                   ORDER BY generation DESC
+                   LIMIT 2
+               )",
+            params![stream_id],
+        )
+        .map_err(map_sqlite_err)?;
+
+        let earliest: i64 = tx
+            .query_row(
+                "SELECT COALESCE(earliest_pos, 1) FROM durable_stream_meta WHERE stream_id = ?1",
+                params![stream_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?
+            .unwrap_or(1);
+        tx.execute(
+            "INSERT INTO durable_stream_meta
+             (stream_id, earliest_pos, latest_pos, checkpoint_pos, checkpoint_schema, checkpoint_snapshot)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(stream_id) DO UPDATE SET
+               checkpoint_pos = excluded.checkpoint_pos,
+               checkpoint_schema = excluded.checkpoint_schema,
+               checkpoint_snapshot = excluded.checkpoint_snapshot",
+            params![
+                stream_id,
+                earliest,
+                u64_to_i64(latest),
+                u64_to_i64(staged.position),
+                staged.schema_version,
+                staged.snapshot,
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+
+        tx.commit().map_err(map_sqlite_err)?;
+        self.maybe_crash(CrashPoint::AfterCheckpointPromoteBeforePrune);
+        Ok(VerifiedCheckpoint {
+            state: CheckpointState::Active,
+            ..staged
+        })
+    }
+
+    /// Phase 3 of safe compaction (`AC-S8.3`): prune stream facts strictly below
+    /// `retain_from_pos` in bounded batches, recomputing retention boundaries and
+    /// verifying active checkpoint integrity inside EVERY `BEGIN IMMEDIATE` transaction.
+    pub fn prune_stream_with_policy(
+        &self,
+        stream_id: &str,
+        retain_from_pos: u64,
+        policy: RetentionPolicy,
+    ) -> Result<CompactionReport, DurableError> {
+        let batch_limit = policy.prune_batch_size.max(1);
+        let mut total_pruned = 0usize;
+        let mut any_retained_by_audit = false;
+        let mut any_retained_by_subscribers = false;
+
+        loop {
+            let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+
+            let (active_cp, plan) =
+                compute_sqlite_prune_boundary(&tx, stream_id, retain_from_pos, policy)?;
+            any_retained_by_audit |= plan.retained_by_audit;
+            any_retained_by_subscribers |= plan.retained_by_subscribers;
+            let effective = plan.effective_retain_from;
+
+            let batch_positions: Vec<i64> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT pos FROM durable_stream
+                         WHERE stream_id = ?1 AND pos < ?2
+                         ORDER BY pos ASC LIMIT ?3",
+                    )
+                    .map_err(map_sqlite_err)?;
+                stmt.query_map(
+                    params![stream_id, u64_to_i64(effective), usize_to_i64(batch_limit)],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(map_sqlite_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sqlite_err)?
+            };
+            if batch_positions.is_empty() {
+                let cur_earliest: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(MIN(pos), ?2) FROM durable_stream WHERE stream_id = ?1",
+                        params![stream_id, u64_to_i64(effective)],
+                        |r| r.get(0),
+                    )
+                    .map_err(map_sqlite_err)?;
+                tx.execute(
+                    "UPDATE durable_stream_meta SET earliest_pos = MAX(earliest_pos, ?2) WHERE stream_id = ?1",
+                    params![stream_id, cur_earliest],
+                )
+                .map_err(map_sqlite_err)?;
+                let persisted_earliest: i64 = tx
+                    .query_row(
+                        "SELECT earliest_pos FROM durable_stream_meta WHERE stream_id = ?1",
+                        params![stream_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)?
+                    .unwrap_or(cur_earliest);
+                tx.commit().map_err(map_sqlite_err)?;
+                return Ok(CompactionReport {
+                    checkpoint_generation: active_cp.generation,
+                    checkpoint_position: active_cp.position,
+                    pruned_events: total_pruned,
+                    earliest_pos: i64_to_u64(persisted_earliest),
+                    retained_by_audit: any_retained_by_audit,
+                    retained_by_subscribers: any_retained_by_subscribers,
+                });
+            }
+            let max_in_batch = *batch_positions.last().expect("non-empty batch");
+            let deleted = tx
+                .execute(
+                    "DELETE FROM durable_stream WHERE stream_id = ?1 AND pos <= ?2",
+                    params![stream_id, max_in_batch],
+                )
+                .map_err(map_sqlite_err)?;
+            let next_earliest: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MIN(pos), ?2) FROM durable_stream WHERE stream_id = ?1",
+                    params![stream_id, max_in_batch.saturating_add(1)],
+                    |r| r.get(0),
+                )
+                .map_err(map_sqlite_err)?;
+            tx.execute(
+                "UPDATE durable_stream_meta SET earliest_pos = MAX(earliest_pos, ?2) WHERE stream_id = ?1",
+                params![stream_id, next_earliest],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+            drop(conn);
+            total_pruned += deleted;
+            self.maybe_crash(CrashPoint::DuringPrune);
+        }
+    }
+
+    /// Load all persisted checkpoint generations for `stream_id` (`AC-S8.2`).
+    pub fn load_checkpoints(
+        &self,
+        stream_id: &str,
+    ) -> Result<Vec<VerifiedCheckpoint>, DurableError> {
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        load_checkpoints_conn(&conn, stream_id)
+    }
+
+    /// Load `(earliest_pos, latest_pos, events)` atomically inside one SQLite read
+    /// transaction (`AC-S8.2`).
+    pub fn load_stream_range(
+        &self,
+        stream_id: &str,
+    ) -> Result<(u64, u64, Vec<StreamEvent>), DurableError> {
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(map_sqlite_err)?;
+        let Some(meta) = load_stream_meta(&tx, stream_id)? else {
+            return Ok((0, 0, Vec::new()));
+        };
+        let events = load_stream_events_conn(&tx, stream_id)?;
+        Ok((i64_to_u64(meta.earliest), i64_to_u64(meta.latest), events))
+    }
+
+    /// Atomically load checkpoints, stream bounds, and retained events from one
+    /// consistent SQLite WAL read transaction (`AC-S8.2`).
+    pub fn load_replay_snapshot(&self, stream_id: &str) -> Result<ReplaySnapshot, DurableError> {
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(map_sqlite_err)?;
+        let checkpoints = load_checkpoints_conn(&tx, stream_id)?;
+        let Some(meta) = load_stream_meta(&tx, stream_id)? else {
+            return Ok(ReplaySnapshot {
+                checkpoints,
+                earliest_pos: 0,
+                latest_pos: 0,
+                events: Vec::new(),
+            });
+        };
+        let events = load_stream_events_conn(&tx, stream_id)?;
+        Ok(ReplaySnapshot {
+            checkpoints,
+            earliest_pos: i64_to_u64(meta.earliest),
+            latest_pos: i64_to_u64(meta.latest),
+            events,
+        })
     }
 
     /// Inspect stored domain operational key payload (`AC-S7.2`).
@@ -1819,6 +2157,19 @@ CREATE TABLE IF NOT EXISTS durable_ingress_cursor (
     source_stream TEXT PRIMARY KEY NOT NULL,
     confirmed_offset INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS durable_stream_checkpoints (
+    stream_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    schema_version INTEGER NOT NULL,
+    snapshot BLOB NOT NULL,
+    crc32 INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('staging', 'active', 'superseded')),
+    PRIMARY KEY (stream_id, generation)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_durable_stream_checkpoints_one_active
+    ON durable_stream_checkpoints(stream_id)
+    WHERE state = 'active';
 CREATE TABLE IF NOT EXISTS durable_timers (
     schedule_id TEXT PRIMARY KEY NOT NULL,
     generation INTEGER NOT NULL,
@@ -2132,4 +2483,770 @@ fn row_to_schedule(r: &Row<'_>) -> SqlResult<ScheduleRecord> {
         active: active_i64 != 0,
         unknown_handler_preserved: unknown_i64 != 0,
     })
+}
+
+fn verify_suffix_contiguous_tx(
+    tx: &Transaction<'_>,
+    stream_id: &str,
+    checkpoint_pos: u64,
+    latest: u64,
+) -> Result<(), DurableError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT pos FROM durable_stream WHERE stream_id = ?1 AND pos > ?2 ORDER BY pos ASC",
+        )
+        .map_err(map_sqlite_err)?;
+    let mut expected = checkpoint_pos.saturating_add(1);
+    let rows = stmt
+        .query_map(params![stream_id, u64_to_i64(checkpoint_pos)], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map_err(map_sqlite_err)?;
+    for row in rows {
+        let pos = i64_to_u64(row.map_err(map_sqlite_err)?);
+        if pos != expected {
+            return Err(DurableError::CheckpointInvalid(format!(
+                "suffix gap before promotion: expected {expected}, found {pos}"
+            )));
+        }
+        expected = expected.saturating_add(1);
+    }
+    if expected <= latest {
+        return Err(DurableError::CheckpointInvalid(format!(
+            "incomplete suffix before promotion: expected through {latest}, reached {}",
+            expected.saturating_sub(1)
+        )));
+    }
+    Ok(())
+}
+
+fn load_checkpoints_conn(
+    conn: &Connection,
+    stream_id: &str,
+) -> Result<Vec<VerifiedCheckpoint>, DurableError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT stream_id, generation, position, schema_version, snapshot, crc32, state
+             FROM durable_stream_checkpoints WHERE stream_id = ?1 ORDER BY generation ASC",
+        )
+        .map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map(params![stream_id], row_to_checkpoint)
+        .map_err(map_sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sqlite_err)?;
+    Ok(rows)
+}
+
+fn load_stream_events_conn(
+    conn: &Connection,
+    stream_id: &str,
+) -> Result<Vec<StreamEvent>, DurableError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT stream_id, pos, address, turn_seq, schema_version, fact_bytes
+             FROM durable_stream WHERE stream_id = ?1 ORDER BY pos ASC",
+        )
+        .map_err(map_sqlite_err)?;
+    let events = stmt
+        .query_map(params![stream_id], |r| {
+            Ok(StreamEvent {
+                stream_id: r.get(0)?,
+                position: i64_to_u64(r.get(1)?),
+                address: r.get(2)?,
+                turn_seq: i64_to_u64(r.get(3)?),
+                schema_version: r.get(4)?,
+                payload: r.get(5)?,
+            })
+        })
+        .map_err(map_sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sqlite_err)?;
+    Ok(events)
+}
+
+fn verified_sqlite_gap_checkpoint(
+    conn: &Connection,
+    stream_id: &str,
+    meta: StreamMetaRow,
+) -> Result<Option<StreamCheckpoint>, DurableError> {
+    let active_cp: Option<VerifiedCheckpoint> = conn
+        .query_row(
+            "SELECT stream_id, generation, position, schema_version, snapshot, crc32, state
+             FROM durable_stream_checkpoints
+             WHERE stream_id = ?1 AND state = 'active'
+             ORDER BY generation DESC LIMIT 1",
+            params![stream_id],
+            row_to_checkpoint,
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+    if let Some(active) = active_cp {
+        if !active.verify_integrity() {
+            return Err(DurableError::Storage(StorageError::backend(
+                BackendErrorKind::Corruption,
+                format!(
+                    "active checkpoint generation {} for stream {stream_id:?} failed CRC32 verification on gap resync",
+                    active.generation
+                ),
+            )));
+        }
+        let expected_cp = active.to_stream_checkpoint();
+        if let Some(meta_cp) = meta.into_checkpoint()
+            && meta_cp != expected_cp
+        {
+            return Err(DurableError::Storage(StorageError::backend(
+                BackendErrorKind::Corruption,
+                format!(
+                    "stream metadata checkpoint disagrees with verified active checkpoint for {stream_id:?}"
+                ),
+            )));
+        }
+        return Ok(Some(expected_cp));
+    }
+    Ok(meta.into_checkpoint())
+}
+
+fn compute_sqlite_prune_boundary(
+    tx: &Transaction<'_>,
+    stream_id: &str,
+    retain_from_pos: u64,
+    policy: RetentionPolicy,
+) -> Result<(VerifiedCheckpoint, PruneBoundaryPlan), DurableError> {
+    let active_cp: VerifiedCheckpoint = tx
+        .query_row(
+            "SELECT stream_id, generation, position, schema_version, snapshot, crc32, state
+             FROM durable_stream_checkpoints
+             WHERE stream_id = ?1 AND state = 'active'
+             ORDER BY generation DESC LIMIT 1",
+            params![stream_id],
+            row_to_checkpoint,
+        )
+        .optional()
+        .map_err(map_sqlite_err)?
+        .ok_or_else(|| {
+            DurableError::CheckpointInvalid(String::from(
+                "cannot prune stream before a verified active checkpoint is installed",
+            ))
+        })?;
+    if !active_cp.verify_integrity() {
+        return Err(DurableError::CheckpointInvalid(String::from(
+            "active checkpoint CRC32 integrity failed before prune",
+        )));
+    }
+    let min_sub_acked: Option<u64> = match policy.subscriber_mode {
+        SubscriberRetentionMode::BlockActive => tx
+            .query_row(
+                "SELECT MIN(acked_pos) FROM durable_subscriptions WHERE stream_id = ?1",
+                params![stream_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .map_err(map_sqlite_err)?
+            .map(i64_to_u64),
+        SubscriberRetentionMode::AllowResyncWithCheckpoint => None,
+    };
+    let plan = compute_prune_boundary(active_cp.position, retain_from_pos, policy, min_sub_acked);
+    Ok((active_cp, plan))
+}
+
+fn stream_revision_tx(tx: &Transaction<'_>, stream_id: &str) -> Result<u64, DurableError> {
+    let latest: Option<i64> = tx
+        .query_row(
+            "SELECT latest_pos FROM durable_stream_meta WHERE stream_id = ?1",
+            params![stream_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+    Ok(latest.map_or(0, i64_to_u64))
+}
+
+fn row_to_checkpoint(r: &Row<'_>) -> SqlResult<VerifiedCheckpoint> {
+    let stream_id: String = r.get(0)?;
+    let gen_i64: i64 = r.get(1)?;
+    let generation = u64::try_from(gen_i64).map_err(|_| {
+        SqlError::FromSqlConversionFailure(
+            1,
+            SqlType::Integer,
+            Box::new(StorageError::backend(
+                BackendErrorKind::Corruption,
+                format!("negative checkpoint generation: {gen_i64}"),
+            )),
+        )
+    })?;
+    let pos_i64: i64 = r.get(2)?;
+    let position = u64::try_from(pos_i64).map_err(|_| {
+        SqlError::FromSqlConversionFailure(
+            2,
+            SqlType::Integer,
+            Box::new(StorageError::backend(
+                BackendErrorKind::Corruption,
+                format!("negative checkpoint position: {pos_i64}"),
+            )),
+        )
+    })?;
+    let schema_version: u32 = r.get(3)?;
+    let snapshot: Vec<u8> = r.get(4)?;
+    let crc_i64: i64 = r.get(5)?;
+    let crc32 = u32::try_from(crc_i64).map_err(|_| {
+        SqlError::FromSqlConversionFailure(
+            5,
+            SqlType::Integer,
+            Box::new(StorageError::backend(
+                BackendErrorKind::Corruption,
+                format!("out-of-range checkpoint crc32: {crc_i64}"),
+            )),
+        )
+    })?;
+    let state_str: String = r.get(6)?;
+    let state = match state_str.as_str() {
+        "staging" => CheckpointState::Staging,
+        "active" => CheckpointState::Active,
+        "superseded" => CheckpointState::Superseded,
+        other => {
+            return Err(SqlError::FromSqlConversionFailure(
+                6,
+                SqlType::Text,
+                Box::new(StorageError::backend(
+                    BackendErrorKind::Corruption,
+                    format!("unknown checkpoint state: {other:?}"),
+                )),
+            ));
+        }
+    };
+    Ok(VerifiedCheckpoint {
+        stream_id,
+        generation,
+        position,
+        schema_version,
+        snapshot,
+        crc32,
+        state,
+    })
+}
+
+/// Async [`DurableHost`] adapter over [`SqliteDurableHost`].
+///
+/// # Blocking
+/// Every returned future is lazy (constructing and dropping a future without polling
+/// performs zero database side effects) and executes synchronous SQLite WAL I/O on the
+/// polling thread once `.await`ed. Callers running on latency-sensitive async executors
+/// with large batches or slow disks should dispatch calls onto a dedicated blocking pool.
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "futures must stay lazy so dropping an unpolled DurableHost future executes zero side effects"
+)]
+impl<C: Clock> DurableHost for SqliteDurableHost<C> {
+    async fn claim_owner(
+        &self,
+        address: &str,
+        owner_id: &str,
+        epoch: u64,
+    ) -> Result<DurableActor, DurableError> {
+        self.claim_owner(address, owner_id, epoch)
+    }
+
+    async fn admit(&self, req: &AdmitRequest) -> Result<AdmitOutcome, DurableError> {
+        self.admit(req)
+    }
+
+    async fn peek_head(&self, address: &str) -> Result<Option<InboxEntry>, DurableError> {
+        self.peek_head(address)
+    }
+
+    async fn actor(&self, address: &str) -> Result<Option<DurableActor>, DurableError> {
+        self.actor(address)
+    }
+
+    async fn receipt(&self, receipt_key: &str) -> Result<Option<DurableReceipt>, DurableError> {
+        self.receipt(receipt_key)
+    }
+
+    async fn complete_turn_guarded(
+        &self,
+        commit: TurnCommit,
+        schedule_ops: &[ScheduleOp],
+        stream_guard: Option<&StreamRevisionGuard>,
+    ) -> Result<AckStatus, DurableError> {
+        self.complete_turn_guarded(commit, schedule_ops, stream_guard)
+    }
+
+    async fn record_turn_failure(
+        &self,
+        failure: &TurnFailure<'_>,
+    ) -> Result<InboxEntry, DurableError> {
+        self.record_turn_failure(failure)
+    }
+
+    async fn manual_retry_head(
+        &self,
+        address: &str,
+        authorized: bool,
+    ) -> Result<InboxEntry, DurableError> {
+        self.manual_retry_head(address, authorized)
+    }
+
+    async fn claim_next_effect(
+        &self,
+        address: &str,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> Result<Option<OutboxRecord>, DurableError> {
+        self.claim_next_effect(address, owner_id, owner_epoch)
+    }
+
+    async fn mark_effect_delivered(
+        &self,
+        id: &DurableEffectId,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> Result<(), DurableError> {
+        self.mark_effect_delivered(id, owner_id, owner_epoch)
+    }
+
+    async fn mark_effect_unknown(
+        &self,
+        id: &DurableEffectId,
+        owner_id: &str,
+        owner_epoch: u64,
+        safe_cause: &str,
+    ) -> Result<(), DurableError> {
+        self.mark_effect_unknown(id, owner_id, owner_epoch, safe_cause)
+    }
+
+    async fn mark_effect_retry_or_fail(
+        &self,
+        id: &DurableEffectId,
+        owner_id: &str,
+        owner_epoch: u64,
+        safe_cause: &str,
+        retry_after: Option<Duration>,
+        max_attempts: u32,
+    ) -> Result<EffectStatus, DurableError> {
+        self.mark_effect_retry_or_fail(
+            id,
+            owner_id,
+            owner_epoch,
+            safe_cause,
+            retry_after,
+            max_attempts,
+        )
+    }
+
+    async fn reconcile_unknown(
+        &self,
+        id: &DurableEffectId,
+        action: ReconcileAction,
+        authorized: bool,
+    ) -> Result<EffectStatus, DurableError> {
+        self.reconcile_unknown(id, action, authorized)
+    }
+
+    async fn outbox_for(&self, address: &str) -> Result<Vec<OutboxRecord>, DurableError> {
+        self.outbox_for(address)
+    }
+
+    async fn confirm_source_offset(
+        &self,
+        source_stream: &str,
+        confirmed_offset: i64,
+    ) -> Result<(), DurableError> {
+        self.confirm_source_offset(source_stream, confirmed_offset)
+    }
+
+    async fn confirmed_source_offset(&self, source_stream: &str) -> Result<i64, DurableError> {
+        self.confirmed_source_offset(source_stream)
+    }
+
+    async fn prune_completed_receipts(&self) -> Result<usize, DurableError> {
+        self.prune_completed_receipts()
+    }
+
+    async fn register_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        max_in_flight: usize,
+    ) -> Result<u64, DurableError> {
+        self.register_subscription(sub_id, stream_id, max_in_flight)
+    }
+
+    async fn poll_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        limit: usize,
+    ) -> Result<SubscriptionPoll, DurableError> {
+        self.poll_subscription(sub_id, stream_id, limit)
+    }
+
+    async fn ack_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        position: u64,
+    ) -> Result<u64, DurableError> {
+        self.ack_subscription(sub_id, stream_id, position)
+    }
+
+    async fn resync_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        checkpoint_pos: u64,
+    ) -> Result<(), DurableError> {
+        self.resync_subscription(sub_id, stream_id, checkpoint_pos)
+    }
+
+    async fn read_stream_after(
+        &self,
+        stream_id: &str,
+        after_pos: u64,
+        limit: usize,
+    ) -> Result<SubscriptionPoll, DurableError> {
+        self.read_stream_after(stream_id, after_pos, limit)
+    }
+
+    async fn stream_revision(&self, stream_id: &str) -> Result<u64, DurableError> {
+        self.stream_revision(stream_id)
+    }
+
+    async fn install_staging_checkpoint(
+        &self,
+        stream_id: &str,
+        position: u64,
+        schema_version: u32,
+        snapshot: Vec<u8>,
+    ) -> Result<VerifiedCheckpoint, DurableError> {
+        self.install_staging_checkpoint(stream_id, position, schema_version, snapshot)
+    }
+
+    async fn verify_and_promote_checkpoint<F>(
+        &self,
+        stream_id: &str,
+        generation: u64,
+        verify_snapshot: F,
+    ) -> Result<VerifiedCheckpoint, DurableError>
+    where
+        F: Fn(u32, &[u8]) -> Result<(), String> + Send,
+    {
+        self.verify_and_promote_checkpoint(stream_id, generation, verify_snapshot)
+    }
+
+    async fn prune_stream_with_policy(
+        &self,
+        stream_id: &str,
+        retain_from_pos: u64,
+        policy: RetentionPolicy,
+    ) -> Result<CompactionReport, DurableError> {
+        self.prune_stream_with_policy(stream_id, retain_from_pos, policy)
+    }
+
+    async fn load_checkpoints(
+        &self,
+        stream_id: &str,
+    ) -> Result<Vec<VerifiedCheckpoint>, DurableError> {
+        self.load_checkpoints(stream_id)
+    }
+
+    async fn load_stream_range(
+        &self,
+        stream_id: &str,
+    ) -> Result<(u64, u64, Vec<StreamEvent>), DurableError> {
+        self.load_stream_range(stream_id)
+    }
+
+    async fn load_replay_snapshot(&self, stream_id: &str) -> Result<ReplaySnapshot, DurableError> {
+        self.load_replay_snapshot(stream_id)
+    }
+
+    async fn upsert_schedule(&self, spec: &ScheduleSpec) -> Result<ScheduleRecord, DurableError> {
+        self.upsert_schedule(spec)
+    }
+
+    async fn cancel_schedule(&self, schedule_id: &str) -> Result<bool, DurableError> {
+        self.cancel_schedule(schedule_id)
+    }
+
+    async fn schedule(&self, schedule_id: &str) -> Result<Option<ScheduleRecord>, DurableError> {
+        self.schedule(schedule_id)
+    }
+
+    async fn list_pending_schedules(&self) -> Result<Vec<ScheduleRecord>, DurableError> {
+        self.list_pending_schedules()
+    }
+
+    async fn claim_due_s4(
+        &self,
+        schedule_id: &str,
+        expected_generation: u64,
+        expected_next_run_ms: u64,
+    ) -> Result<Vec<DueOccurrence>, DurableError> {
+        self.claim_due_s4(schedule_id, expected_generation, expected_next_run_ms)
+    }
+
+    async fn admit_due_msg5(
+        &self,
+        known_handlers: Option<&BTreeSet<String>>,
+    ) -> Result<AdmitDueReport, DurableError> {
+        self.admit_due_msg5(known_handlers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use relega_storage::{FactSpec, ManualClock};
+
+    use super::*;
+
+    fn commit_one(host: &SqliteDurableHost<ManualClock>, addr: &str, stream: &str, seq: u64) {
+        let req = AdmitRequest {
+            address: addr.to_owned(),
+            receipt_key: format!("rk:{seq}"),
+            codec: String::from("json"),
+            payload: format!("{seq}").into_bytes(),
+            policy: DeliveryPolicy::EffectivelyOnce,
+            source_id: None,
+            source_stream: None,
+            inbox_capacity: 16,
+        };
+        host.admit(&req).expect("admit");
+        let guard = StreamRevisionGuard::new(stream, seq - 1);
+        host.complete_turn_guarded(
+            TurnCommit {
+                address: addr.to_owned(),
+                expected_seq: seq,
+                expected_revision: seq - 1,
+                owner_id: String::from("w1"),
+                owner_epoch: 1,
+                kind: TurnCommitKind::Commit {
+                    schema_version: 1,
+                    next_snapshot: Vec::new(),
+                    cached_reply: None,
+                    operation_key: None,
+                    facts: vec![FactSpec {
+                        stream_id: stream.to_owned(),
+                        schema_version: 1,
+                        payload: format!("ev-{seq}").into_bytes(),
+                    }],
+                    effects: Vec::new(),
+                },
+                receipt_ttl: None,
+            },
+            &[],
+            Some(&guard),
+        )
+        .expect("commit");
+    }
+
+    #[test]
+    fn sqlite_durable_host_lazy_futures_perform_zero_mutations_until_polled() {
+        let host =
+            SqliteDurableHost::open_in_memory_with_clock(ManualClock::new(1_000)).expect("open");
+        let req = AdmitRequest {
+            address: String::from("a:1"),
+            receipt_key: String::from("r:1"),
+            codec: String::from("json"),
+            payload: b"hello".to_vec(),
+            policy: DeliveryPolicy::EffectivelyOnce,
+            source_id: None,
+            source_stream: None,
+            inbox_capacity: 4,
+        };
+        let sched = ScheduleSpec::one_shot("s1", "a:1", "h1", b"p".to_vec(), 2_000);
+
+        drop(DurableHost::claim_owner(&host, "a:1", "w1", 1));
+        drop(DurableHost::admit(&host, &req));
+        drop(DurableHost::confirm_source_offset(&host, "tg:1", 42));
+        drop(DurableHost::register_subscription(
+            &host, "sub", "es:a:1", 4,
+        ));
+        drop(DurableHost::install_staging_checkpoint(
+            &host,
+            "es:a:1",
+            1,
+            1,
+            b"snap".to_vec(),
+        ));
+        drop(DurableHost::upsert_schedule(&host, &sched));
+
+        assert!(host.actor("a:1").expect("actor").is_none());
+        assert!(host.peek_head("a:1").expect("head").is_none());
+        assert!(host.receipt("r:1").expect("receipt").is_none());
+        assert_eq!(host.confirmed_source_offset("tg:1").expect("off"), 0);
+        assert!(host.load_checkpoints("es:a:1").expect("cps").is_empty());
+        assert!(host.list_pending_schedules().expect("scheds").is_empty());
+        assert_eq!(
+            host.poll_subscription("sub", "es:a:1", 4),
+            Err(DurableError::NotFound)
+        );
+    }
+
+    #[test]
+    fn sqlite_row_to_checkpoint_and_schema_constraints_fail_closed() {
+        let host =
+            SqliteDurableHost::open_in_memory_with_clock(ManualClock::new(1_000)).expect("open");
+        let conn = host.conn.lock().unwrap_or_else(PoisonError::into_inner);
+
+        // CHECK constraint rejects unknown state on fresh schema.
+        assert!(
+            conn.execute(
+                "INSERT INTO durable_stream_checkpoints
+                 (stream_id, generation, position, schema_version, snapshot, crc32, state)
+                 VALUES ('es:c', 1, 1, 1, X'01', 0, 'bogus')",
+                [],
+            )
+            .is_err()
+        );
+
+        // Partial unique index rejects two active rows for the same stream.
+        conn.execute(
+            "INSERT INTO durable_stream_checkpoints
+             (stream_id, generation, position, schema_version, snapshot, crc32, state)
+             VALUES ('es:c', 1, 1, 1, X'01', 0, 'active')",
+            [],
+        )
+        .expect("first active");
+        assert!(
+            conn.execute(
+                "INSERT INTO durable_stream_checkpoints
+                 (stream_id, generation, position, schema_version, snapshot, crc32, state)
+                 VALUES ('es:c', 2, 2, 1, X'02', 0, 'active')",
+                [],
+            )
+            .is_err()
+        );
+
+        // Negative generation, negative position, and out-of-range crc32 fail closed with Corruption.
+        for (stream, gen_v, pos_v, crc_v) in [
+            ("es:bad-gen", -1_i64, 1_i64, 0_i64),
+            ("es:bad-pos", 1_i64, -5_i64, 0_i64),
+            ("es:bad-crc-neg", 1_i64, 1_i64, -1_i64),
+            ("es:bad-crc-hi", 1_i64, 1_i64, i64::from(u32::MAX) + 1),
+        ] {
+            conn.execute(
+                "INSERT INTO durable_stream_checkpoints
+                 (stream_id, generation, position, schema_version, snapshot, crc32, state)
+                 VALUES (?1, ?2, ?3, 1, X'01', ?4, 'staging')",
+                params![stream, gen_v, pos_v, crc_v],
+            )
+            .expect("insert corrupt row");
+            let err = load_checkpoints_conn(&conn, stream).expect_err("must reject corrupt row");
+            assert!(
+                matches!(
+                    err,
+                    DurableError::Storage(ref se) if se.backend_kind() == Some(BackendErrorKind::Corruption)
+                ),
+                "expected Corruption for {stream}, got {err:?}"
+            );
+        }
+
+        // Legacy unconstrained table with unknown state string must also fail closed with Corruption.
+        let legacy = Connection::open_in_memory().expect("legacy conn");
+        legacy
+            .execute_batch(
+                "CREATE TABLE durable_stream_checkpoints (
+                    stream_id TEXT NOT NULL,
+                    generation INTEGER NOT NULL,
+                    position INTEGER NOT NULL,
+                    schema_version INTEGER NOT NULL,
+                    snapshot BLOB NOT NULL,
+                    crc32 INTEGER NOT NULL,
+                    state TEXT NOT NULL
+                );
+                INSERT INTO durable_stream_checkpoints
+                VALUES ('es:legacy', 1, 1, 1, X'01', 0, 'corrupt_state');",
+            )
+            .expect("seed legacy");
+        let err = load_checkpoints_conn(&legacy, "es:legacy").expect_err("unknown state");
+        assert!(matches!(
+            err,
+            DurableError::Storage(ref se) if se.backend_kind() == Some(BackendErrorKind::Corruption)
+        ));
+    }
+
+    #[test]
+    fn sqlite_bounds_superseded_checkpoints_and_verifies_msg3_gap_crc32_and_empty_earliest() {
+        let host =
+            SqliteDurableHost::open_in_memory_with_clock(ManualClock::new(1_000)).expect("open");
+        let addr = "acct:bound";
+        let stream = "es:acct:bound";
+        host.claim_owner(addr, "w1", 1).expect("claim");
+
+        for seq in 1..=5 {
+            commit_one(&host, addr, stream, seq);
+            let cp = host
+                .install_staging_checkpoint(stream, seq, 1, format!("snap-{seq}").into_bytes())
+                .expect("stage");
+            host.verify_and_promote_checkpoint(stream, cp.generation, |_, _| Ok(()))
+                .expect("promote");
+        }
+        let cps = host.load_checkpoints(stream).expect("load cps");
+        let gens: Vec<(u64, CheckpointState)> =
+            cps.iter().map(|c| (c.generation, c.state)).collect();
+        assert_eq!(
+            gens,
+            vec![
+                (3, CheckpointState::Superseded),
+                (4, CheckpointState::Superseded),
+                (5, CheckpointState::Active),
+            ]
+        );
+
+        // Register lagging sub and prune all 5 events (`earliest_pos` becomes 6, stream now empty).
+        host.register_subscription("lag", stream, 4).expect("reg");
+        let r1 = host
+            .prune_stream_with_policy(
+                stream,
+                6,
+                RetentionPolicy {
+                    audit_retain_from: None,
+                    subscriber_mode: SubscriberRetentionMode::AllowResyncWithCheckpoint,
+                    prune_batch_size: 2,
+                },
+            )
+            .expect("prune all");
+        assert_eq!(r1.pruned_events, 5);
+        assert_eq!(r1.earliest_pos, 6);
+
+        // Pruning again with a lower audit_retain_from on the now-empty stream must NEVER regress earliest_pos!
+        let r2 = host
+            .prune_stream_with_policy(
+                stream,
+                6,
+                RetentionPolicy {
+                    audit_retain_from: Some(2),
+                    subscriber_mode: SubscriberRetentionMode::AllowResyncWithCheckpoint,
+                    prune_batch_size: 2,
+                },
+            )
+            .expect("re-prune empty");
+        assert_eq!(r2.pruned_events, 0);
+        assert_eq!(r2.earliest_pos, 6);
+
+        // Tamper with active checkpoint snapshot in SQLite -> MSG3 gap resync must fail closed with Corruption!
+        {
+            let conn = host.conn.lock().unwrap_or_else(PoisonError::into_inner);
+            conn.execute(
+                "UPDATE durable_stream_checkpoints SET snapshot = X'BAD0'
+                 WHERE stream_id = ?1 AND state = 'active'",
+                params![stream],
+            )
+            .expect("tamper");
+        }
+        let poll_err = host
+            .poll_subscription("lag", stream, 4)
+            .expect_err("tampered active checkpoint on poll gap");
+        assert!(matches!(
+            poll_err,
+            DurableError::Storage(ref se) if se.backend_kind() == Some(BackendErrorKind::Corruption)
+        ));
+        let read_err = host
+            .read_stream_after(stream, 0, 4)
+            .expect_err("tampered active checkpoint on read_stream_after gap");
+        assert!(matches!(
+            read_err,
+            DurableError::Storage(ref se) if se.backend_kind() == Some(BackendErrorKind::Corruption)
+        ));
+    }
 }

@@ -8,7 +8,7 @@ use relega_cluster::{
     Action, Chat, ChatKey, Command, NodeId, Outcome, Owner, Rejection, Ticket, Worker,
 };
 
-const KEY: ChatKey = ChatKey { bot: 10, chat: 20 };
+const KEY: ChatKey = ChatKey::new(10, 20);
 const A: Worker = Worker { node: 1, boot: 1 };
 const B: Worker = Worker { node: 2, boot: 1 };
 const C: Worker = Worker { node: 3, boot: 1 };
@@ -70,7 +70,7 @@ impl Fixture {
             .replica(0, self.via)
             .expect("online voter")
             .machine()
-            .chat(KEY)
+            .chat(&KEY)
             .expect("existing chat")
     }
 
@@ -118,7 +118,7 @@ impl Fixture {
             update_id,
             payload: body.as_bytes().to_vec(),
         }) {
-            Outcome::Admitted(seq) => Ok(seq),
+            Outcome::Admitted(seq) | Outcome::Duplicate(seq) => Ok(seq),
             Outcome::Rejected(reason) => Err(reason),
             other => panic!("unexpected admission outcome {other:?}"),
         }
@@ -141,7 +141,7 @@ impl Fixture {
             Pass => (profile, None),
         };
         Some((
-            ticket,
+            ticket.clone(),
             Command::Finish {
                 ticket,
                 snapshot: next.encode(),
@@ -293,11 +293,11 @@ fn failed_turn_cancels_the_move_and_exhaustion_preserves_the_head() {
     let a = chat.claim(A).expect("first claim");
     let slow = chat.begin(a, 1).expect("slow turn");
     assert!(chat.drain(a, B));
-    let resumed = chat.fail(slow.0).expect("timed out");
+    let resumed = chat.fail(slow.0.clone()).expect("timed out");
     assert_eq!(chat.activate(a, 0, B), None);
     let retry = chat.begin(resumed, 1).expect("retry on A");
     assert!(!chat.finish(&slow));
-    let paused = chat.fail(retry.0).expect("failed");
+    let paused = chat.fail(retry.0.clone()).expect("failed");
     assert_eq!(
         chat.apply(&Command::Begin {
             key: KEY,
@@ -362,7 +362,7 @@ fn recovery_and_finish_in_either_order_commit_one_transition_and_one_intent() {
             chat.net.sync(0, A.node);
             assert!(chat.net.run(512));
             let recovered = chat.net.replica(0, A.node).expect("restarted A");
-            assert_eq!(recovered.machine().chat(KEY), Some(chat.state()));
+            assert_eq!(recovered.machine().chat(&KEY), Some(chat.state()));
         }
     }
 }

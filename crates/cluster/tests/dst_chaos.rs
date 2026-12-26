@@ -117,7 +117,7 @@ impl InvariantOracle {
                     &cur[..live_log.len()],
                     "DST seed={seed} step={step}: live log not a prefix of disk log on voter {node}"
                 );
-                let mut replayed_live = Machine::for_entities(8, 3);
+                let mut replayed_live = Machine::for_entities_with_voters(8, 3, VOTERS);
                 for cmd in live_log {
                     replayed_live.apply(cmd);
                 }
@@ -129,26 +129,27 @@ impl InvariantOracle {
             }
 
             // 4. Actor ownership, inbox, and outbox safety invariants (matching TLA+ spec).
-            for (&key, chat) in replayed_disk.chats() {
+            for (key, chat) in replayed_disk.chats() {
                 if let Some(owner) = chat.owner {
-                    let prev_epoch = self.max_epoch.get(&key).copied().unwrap_or(0);
+                    let prev_epoch = self.max_epoch.get(key).copied().unwrap_or(0);
                     assert!(
                         owner.epoch >= prev_epoch || cur.len() < self.longest_log_len(),
                         "DST seed={seed} step={step}: epoch regressed on {key:?}"
                     );
                     if cur.len() == self.longest_log_len() {
-                        self.max_epoch.insert(key, owner.epoch.max(prev_epoch));
+                        self.max_epoch
+                            .insert(key.clone(), owner.epoch.max(prev_epoch));
                     }
                 }
-                let prev_done = self.max_done.get(&key).copied().unwrap_or(0);
+                let prev_done = self.max_done.get(key).copied().unwrap_or(0);
                 if cur.len() == self.longest_log_len() {
                     assert!(
                         chat.done >= prev_done,
                         "DST seed={seed} step={step}: done regressed on {key:?}"
                     );
-                    self.max_done.insert(key, chat.done);
+                    self.max_done.insert(key.clone(), chat.done);
                 }
-                if let Some(ticket) = chat.running {
+                if let Some(ticket) = &chat.running {
                     assert_eq!(
                         Some(ticket.owner()),
                         chat.owner,
@@ -205,14 +206,14 @@ fn run_dst_seed(seed: u64) {
             let voter_idx = rng.range(3);
             if !crashed[voter_idx] {
                 let voter = VOTERS[voter_idx];
-                let key = keys[rng.range(keys.len())];
+                let key = &keys[rng.range(keys.len())];
                 let maybe_chat = net
                     .replica(0, voter)
                     .and_then(|r| r.machine().chat(key))
                     .cloned();
                 let cmd = choose_chaos_command(
                     &mut rng,
-                    key,
+                    key.clone(),
                     live_workers[voter_idx],
                     &live_workers,
                     maybe_chat.as_ref(),
@@ -341,7 +342,7 @@ fn choose_chaos_command(
         0 | 1 => {
             let id = *next_cmd_id;
             *next_cmd_id += 1;
-            submitted_ids.entry(key).or_default().push(id);
+            submitted_ids.entry(key.clone()).or_default().push(id);
             Command::enqueue(key, id, format!("msg-{id}").into_bytes())
         }
         2 => {
@@ -382,10 +383,10 @@ fn choose_chaos_command(
         }
         5 => {
             if let Some(c) = chat
-                && let Some(ticket) = c.running
+                && let Some(ticket) = &c.running
             {
                 Command::Finish {
-                    ticket,
+                    ticket: ticket.clone(),
                     snapshot: format!("done={}", ticket.seq()).into_bytes(),
                     intents: vec![format!("out-{}", ticket.seq()).into_bytes()],
                 }
@@ -606,11 +607,11 @@ fn exhaustive_bfs_model_check_over_real_replica_proves_agreement_and_single_owne
 
     let key = ChatKey::entity(1, 1);
     let claim1 = Command::Claim {
-        key,
+        key: key.clone(),
         worker: Worker { node: 1, boot: 1 },
     };
     let claim2 = Command::Claim {
-        key,
+        key: key.clone(),
         worker: Worker { node: 2, boot: 1 },
     };
 
@@ -650,7 +651,7 @@ fn exhaustive_bfs_model_check_over_real_replica_proves_agreement_and_single_owne
                 for cmd in disk.log() {
                     m.apply(cmd);
                 }
-                let chat = m.chat(key).expect("claimed");
+                let chat = m.chat(&key).expect("claimed");
                 let owner = chat.owner.expect("owner assigned");
                 assert_eq!(owner.epoch, 1);
             }
