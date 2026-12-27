@@ -416,7 +416,7 @@ async fn restaurant_eight_ui_and_graph_snapshots() {
         "booking_address_street_frame_en",
         window_frame(&render_address_street_frame(
             &AddressState {
-                city: String::from("Springfield"),
+                city: Some(String::from("Springfield")),
                 ..AddressState::default()
             },
             "en",
@@ -427,7 +427,7 @@ async fn restaurant_eight_ui_and_graph_snapshots() {
         "booking_address_street_frame_ru",
         window_frame(&render_address_street_frame(
             &AddressState {
-                city: String::from("Спрингфилд"),
+                city: Some(String::from("Спрингфилд")),
                 ..AddressState::default()
             },
             "ru",

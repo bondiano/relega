@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use relega_flow::RadioChoice;
+use relega_flow::dialog::RadioChoice as _;
 use relega_storage::{
     DedupError, DynKeyValueStore, KeyValueStore, OperationLedger, StorageError, scoped_key,
 };
@@ -39,47 +41,37 @@ pub struct GuestProfile {
 }
 
 /// Seating zone inside the restaurant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(RadioChoice, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Zone {
     /// Outdoor terrace.
+    #[choice("terrace", label = "zone.terrace")]
     Terrace,
     /// Main dining hall.
+    #[choice("hall", label = "zone.hall")]
     Hall,
     /// Private VIP room.
+    #[choice("vip", label = "zone.vip")]
     Vip,
 }
 
 impl Zone {
     /// Stable wire/widget identifier for this seating zone (`AC-E3.4`).
     #[must_use]
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::Terrace => "terrace",
-            Self::Hall => "hall",
-            Self::Vip => "vip",
-        }
+    pub fn id(self) -> &'static str {
+        self.choice_id()
     }
 
     /// Translation key under `[zone]` in `locales/*.toml`.
     #[must_use]
-    pub const fn i18n_key(self) -> &'static str {
-        match self {
-            Self::Terrace => "zone.terrace",
-            Self::Hall => "zone.hall",
-            Self::Vip => "zone.vip",
-        }
+    pub fn i18n_key(self) -> &'static str {
+        self.choice_label_key()
     }
 
     /// Parse a zone ID case-insensitively.
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "terrace" => Some(Self::Terrace),
-            "hall" => Some(Self::Hall),
-            "vip" => Some(Self::Vip),
-            _ => None,
-        }
+        Self::from_choice_id(raw.trim().to_ascii_lowercase().as_str())
     }
 }
 

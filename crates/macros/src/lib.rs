@@ -1,6 +1,10 @@
-//! Derive macros for Relega scenes, persistent flow steps, and typed bot commands.
+//! Derive and declarative macros for Relega scenes, persistent flow steps,
+//! typed bot commands, dialog forms, radio choices, and strongly typed dialogs.
 
 mod bot_commands;
+mod dialog_dsl;
+mod dialog_form;
+mod radio_choice;
 
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -262,6 +266,7 @@ fn expand(input: TokenStream) -> Result<TokenStream, Error> {
 /// # pub mod relega_flow {
 /// #     pub trait FlowStep: Copy + Eq + core::hash::Hash + Send + Sync + 'static {
 /// #         const ALL_STEPS: &'static [Self];
+/// #         const WIRE_NAMES: &'static [&'static str] = &[];
 /// #         fn wire_name(self) -> &'static str;
 /// #         fn from_wire_name(name: &str) -> Option<Self>;
 /// #     }
@@ -428,10 +433,12 @@ fn extract_step_wire_name(variant_attrs: &[Group], variant_span: Span) -> Result
 fn expand_flow_step(input: TokenStream) -> Result<TokenStream, Error> {
     let mut tokens = input.into_iter().peekable();
     let crate_path = flow_step_crate(&mut tokens)?;
-    if tokens.next_if(|t| is_ident(Some(t), "pub")).is_some() {
-        let _ = tokens.next_if(
+    let mut vis = TokenStream::new();
+    if let Some(public) = tokens.next_if(|t| is_ident(Some(t), "pub")) {
+        vis.extend([public]);
+        vis.extend(tokens.next_if(
             |t| matches!(t, TokenTree::Group(g) if g.delimiter() == Delimiter::Parenthesis),
-        );
+        ));
     }
     let kind = tokens.next();
     if !is_ident(kind.as_ref(), "enum") {
@@ -455,6 +462,7 @@ fn expand_flow_step(input: TokenStream) -> Result<TokenStream, Error> {
 
     let mut seen_names = BTreeSet::new();
     let mut all_list = String::new();
+    let mut wire_names = String::new();
     let mut to_wire_arms = String::new();
     let mut from_wire_arms = String::new();
     let mut items = body.stream().into_iter().peekable();
@@ -488,6 +496,7 @@ fn expand_flow_step(input: TokenStream) -> Result<TokenStream, Error> {
         }
         let escaped = format!("{wire:?}");
         let _ = write!(all_list, "Self::{variant},");
+        let _ = write!(wire_names, "{escaped},");
         let _ = write!(to_wire_arms, "Self::{variant} => {escaped},");
         let _ = write!(
             from_wire_arms,
@@ -500,9 +509,17 @@ fn expand_flow_step(input: TokenStream) -> Result<TokenStream, Error> {
     }
 
     format!(
-        "impl {crate_path}::FlowStep for {name} {{
+        "impl {name} {{
+             #[doc = \"Compile-time stable wire name for this step.\"]
+             #[must_use]
+             {vis} const fn wire_name_const(self) -> &'static str {{
+                 match self {{ {to_wire_arms} }}
+             }}
+         }}
+         impl {crate_path}::FlowStep for {name} {{
              const ALL_STEPS: &'static [Self] = &[{all_list}];
-             fn wire_name(self) -> &'static str {{ match self {{ {to_wire_arms} }} }}
+             const WIRE_NAMES: &'static [&'static str] = &[{wire_names}];
+             fn wire_name(self) -> &'static str {{ self.wire_name_const() }}
              fn from_wire_name(name: &str) -> ::core::option::Option<Self> {{
                  match name {{
                      {from_wire_arms}
@@ -667,4 +684,49 @@ fn expand_flow_step(input: TokenStream) -> Result<TokenStream, Error> {
 pub fn derive_bot_commands(input: TokenStream) -> TokenStream {
     bot_commands::expand_bot_commands(input)
         .unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Derive `relega_flow::dialog::RadioChoice` and `RadioField` for a unit enum bound to
+/// a `radio` widget (`widget radio("zone", bind = state.zone)`).
+///
+/// Every variant must carry `#[choice("wire_id")]` or `#[choice("wire_id", label = "i18n.key")]`.
+/// Wire IDs are checked at compile time to be non-empty, unique, and free of `:`, `@`, or NUL.
+#[proc_macro_derive(RadioChoice, attributes(choice))]
+pub fn derive_radio_choice(input: TokenStream) -> TokenStream {
+    radio_choice::expand_radio_choice(input)
+        .unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Derive a compile-time-verified linear form dialog (`DialogForm` + `DialogSpec` +
+/// `<Name>Step` + `<Name>Draft` + typestate `<Name>DialogBuilder`).
+///
+/// Enforces at compile time:
+/// - non-empty refactor-safe `#[step("wire", ask = "...", err = "...")]` names with no `:`, `.`, `@`;
+/// - 64-byte Telegram `callback_data` budget (including `@zzz` headroom and `n:back` / confirm);
+/// - `args(earlier_field)` references only fields declared earlier in the form;
+/// - complete, non-`Option` validated struct passed to `summary`, `on_confirm`, `on_done`,
+///   and parent `on_sub_result`;
+/// - typestate enforcement requiring `.summary(...).on_confirm(...)` when `confirm(...)` is declared;
+/// - infallible `.finish()` without `.build().expect(...)`.
+#[proc_macro_derive(DialogForm, attributes(form, step))]
+pub fn derive_dialog_form(input: TokenStream) -> TokenStream {
+    dialog_form::expand_dialog_form(input)
+        .unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Declare a compile-time-verified interactive graph dialog (`dialog!` v2).
+///
+/// Enforces at compile time:
+/// 1. Scoped navigation `Nav<Step, Sub>` preventing jumps to foreign steps or unattached subdialogs.
+/// 2. Per-window typed action enums `<Win>Act` (or `Infallible` when no `on` handlers exist)
+///    with typed `ActionArg` decoding and `dead_code` detection for unrendered buttons.
+/// 3. Exhaustive `FlowStep` coverage (either generating the enum inline or emitting an
+///    exhaustive `#[deny(unreachable_patterns)]` match on an existing `FlowStep` enum).
+/// 4. Compile-time `const` validation of all IDs, widget uniqueness, 64-byte callback budgets,
+///    and cross-module nested subdialog budgets (`assert_sub_fits::<Sub>(ID)`).
+/// 5. Declarative `bind = state.<field>` on prompts and widgets via `FieldSlot`, `CounterField`,
+///    `RadioChoice`/`RadioField`, and `MultiSelectField`.
+#[proc_macro]
+pub fn dialog(input: TokenStream) -> TokenStream {
+    dialog_dsl::expand_dialog_dsl(input).unwrap_or_else(|(span, message)| diagnostic(span, message))
 }

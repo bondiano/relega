@@ -19,10 +19,15 @@ use relega_core::router::{Router, bot_commands, bot_commands_for, command};
 use relega_core::scope::TurnScope;
 use relega_core::translate::Translator;
 use relega_flow::dialog::render::format_callback_data;
-use relega_flow::dialog::types::{DialogBuildError, DialogButton, DialogCtx, RenderedWindow};
-use relega_flow::dialog::widget::{SelectItem, counter_for, multiselect_for, radio_for};
-use relega_flow::dialog::{Dialog, DialogApp, DialogHandle, FormDialog, Window};
-use relega_flow::{BotCommands, CommandOutcome, FlowError, FlowStep, WaitInput, dialog};
+use relega_flow::dialog::types::{DialogBuildError, DialogCtx, RenderedWindow};
+use relega_flow::dialog::widget::SelectItem;
+use relega_flow::dialog::{
+    ConfirmOutcome, Dialog, DialogApp, DialogEnv, DialogHandle, DialogSpec, EmailInput, FormDialog,
+    FormDialogOf, Nav, NonEmptyText, PhoneInput, Window,
+};
+use relega_flow::{
+    BotCommands, CommandOutcome, DialogForm, FlowError, FlowStep, RadioChoice, WaitInput, dialog,
+};
 use relega_storage::{ManualClock, MemoryStore};
 use relega_types::model::Update;
 use relega_types::target::ChatTarget;
@@ -210,7 +215,7 @@ enum WizardStep {
     Confirm,
 }
 
-fn build_test_wizard() -> Dialog<WizardState, Client<FakeApi>, (), String> {
+fn wizard_translator() -> MapTranslator {
     let mut dict = BTreeMap::new();
     dict.insert(("en", "ask_name"), "Enter name:");
     dict.insert(("en", "bad_name"), "Too short");
@@ -218,72 +223,66 @@ fn build_test_wizard() -> Dialog<WizardState, Client<FakeApi>, (), String> {
     dict.insert(("ru", "bad_name"), "Слишком коротко");
     dict.insert(("en", "labels.stale"), "Stale!");
     dict.insert(("ru", "labels.stale"), "Устарело!");
-    let translator = MapTranslator(dict);
+    MapTranslator(dict)
+}
 
-    dialog! {
-        id: "wiz",
-        steps: WizardStep,
-        initial: WizardStep::Name,
-        state: |_| WizardState {
+dialog! {
+    fn build_test_wizard(api: Client<FakeApi>, err: String) -> WizardState (
+        id = "wiz",
+        spec = TestWizard,
+        mod_name = test_wiz,
+        step = WizardStep,
+        initial = Name,
+        init = |_| WizardState {
             count: 2,
             tier: String::from("pro"),
             ..WizardState::default()
         },
-        i18n: translator,
-
-        prompt WizardStep::Name => {
-            key: "ask_name",
-            validate: |raw| {
+        i18n = wizard_translator(),
+    ) {
+        prompt Name {
+            ask: "ask_name",
+            parse: |raw| {
                 let s = raw.trim();
                 (s.len() >= 2).then(|| s.to_owned())
             },
-            error: "bad_name",
-            apply: |st: &mut WizardState, name| st.name = name,
-            next: WizardStep::Options,
+            err: "bad_name",
+            bind: state.name,
+            next: Options,
         }
 
-        window WizardStep::Options => {
-            render: |st: &WizardState, _| RenderedWindow::new(
-                RichText::plain(format!("Options for {} (count={})", st.name, st.count)),
-                vec![vec![DialogButton::back("Back")]],
-            ),
-            widgets: [
-                counter_for("cnt", 1, 5, 1, |s: &WizardState| s.count, |s, v| s.count = v),
-                radio_for(
-                    "tier",
-                    |_| vec![SelectItem::new("basic", "Basic"), SelectItem::new("pro", "Pro")],
-                    |s: &WizardState| Some(s.tier.clone()),
-                    |s, picked| picked.clone_into(&mut s.tier),
-                ),
-                multiselect_for(
-                    "tags",
-                    |_| vec![SelectItem::new("a", "A"), SelectItem::new("b", "B")],
-                    0,
-                    2,
-                    WizardStep::Confirm,
-                    |s: &WizardState| s.tags.as_slice(),
-                    |s, vals| s.tags = vals,
-                ),
-            ],
+        window Options {
+            text_fn: |st, _| format!("Options for {} (count={})", st.name, st.count);
+            back;
+            widget counter("cnt", 1..=5, step = 1, bind = state.count);
+            widget radio(
+                "tier",
+                items = |_| vec![SelectItem::new("basic", "Basic"), SelectItem::new("pro", "Pro")],
+                bind = state.tier,
+            );
+            widget multiselect(
+                "tags",
+                0..=2,
+                items = |_| vec![SelectItem::new("a", "A"), SelectItem::new("b", "B")],
+                bind = state.tags,
+                next = Confirm,
+            );
         }
 
-        window WizardStep::Confirm => {
-            render: |st: &WizardState, _| RenderedWindow::new(
-                RichText::plain(format!(
-                    "Confirm: {} {} {} [{}]",
-                    st.name,
-                    st.count,
-                    st.tier,
-                    st.tags.join(",")
-                )),
-                vec![
-                    vec![DialogButton::done("Finish")],
-                    vec![DialogButton::back("Back")],
-                ],
-            ),
+        window Confirm {
+            text_fn: |st, _| format!(
+                "Confirm: {} {} {} [{}]",
+                st.name,
+                st.count,
+                st.tier,
+                st.tags.join(",")
+            );
+            buttons: [
+                done("Finish"),
+                back,
+            ];
         }
     }
-    .expect("build wizard")
 }
 
 type TestHandle = DialogHandle<Client<FakeApi>, (), String>;
@@ -781,32 +780,37 @@ async fn dialog_app_accepts_typed_bot_commands_aliases_and_matchers() {
     );
 }
 
-#[tokio::test]
-async fn dialog_app_unified_bot_commands_with_dyn_client_and_cancel_all() {
-    let dyn_dlg: Dialog<WizardState, DynClient, (), String> = dialog! {
-        id: "wiz",
-        steps: WizardStep,
-        initial: WizardStep::Name,
-        state: |_| WizardState::default(),
-        i18n: MapTranslator(BTreeMap::from([
+dialog! {
+    fn dyn_wizard_dialog(api: DynClient, err: String) -> WizardState (
+        id = "wiz",
+        spec = DynWizard,
+        mod_name = dyn_wiz,
+        step = WizardStep,
+        initial = Name,
+        i18n = MapTranslator(BTreeMap::from([
             (("en", "ask_name"), "Enter name:"),
             (("en", "bad_name"), "Too short"),
         ])),
-        prompt WizardStep::Name => {
-            key: "ask_name",
-            validate: |raw| (raw.trim().len() >= 2).then(|| raw.trim().to_owned()),
-            error: "bad_name",
-            apply: |st: &mut WizardState, name| st.name = name,
-            next: WizardStep::Options,
+    ) {
+        prompt Name {
+            ask: "ask_name",
+            parse: |raw| (raw.trim().len() >= 2).then(|| raw.trim().to_owned()),
+            err: "bad_name",
+            bind: state.name,
+            next: Options,
         }
-        window WizardStep::Options => {
-            render: |_, _| RenderedWindow::new(RichText::plain("opts"), vec![]),
+        window Options {
+            text: "opts";
         }
-        window WizardStep::Confirm => {
-            render: |_, _| RenderedWindow::new(RichText::plain("ok"), vec![]),
+        window Confirm {
+            text: "ok";
         }
     }
-    .expect("dyn dialog");
+}
+
+#[tokio::test]
+async fn dialog_app_unified_bot_commands_with_dyn_client_and_cancel_all() {
+    let dyn_dlg = dyn_wizard_dialog();
 
     let clock = ManualClock::new(1_000);
     let store = relega_storage::DynKeyValueStore::new(MemoryStore::new(clock.clone()));
@@ -821,7 +825,7 @@ async fn dialog_app_unified_bot_commands_with_dyn_client_and_cancel_all() {
         .on_commands(
             |cmd: AppCmd, ctx, dialogs: DialogHandle<DynClient, (), String>| async move {
                 match cmd {
-                    AppCmd::Wiz => dialogs.start(&ctx, "wiz").await?,
+                    AppCmd::Wiz => dialogs.start_spec::<DynWizard>(&ctx).await?,
                     AppCmd::Cancel => {
                         let _ = dialogs.cancel_all(&ctx).await?;
                     }
@@ -865,4 +869,274 @@ async fn dialog_app_unified_bot_commands_with_dyn_client_and_cancel_all() {
             .expect("after cancel"),
         Outcome::Unmatched
     );
+}
+
+// ---------------------------------------------------------------------------
+// `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`, `DialogEnv`, typed `dialog!`
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct DemoEnv {
+    i18n: MapTranslator,
+    reject_once: Arc<AtomicUsize>,
+    committed: Arc<Mutex<Vec<ContactForm>>>,
+    notified: Arc<Mutex<Vec<String>>>,
+}
+
+impl DialogEnv for DemoEnv {
+    type Translator = MapTranslator;
+
+    const BACK_KEY: &'static str = "back";
+
+    fn translator(&self) -> &MapTranslator {
+        &self.i18n
+    }
+}
+
+#[derive(DialogForm, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[form(
+    id = "contact",
+    env = DemoEnv,
+    confirm(step = "confirm", btn = "confirm_btn")
+)]
+struct ContactForm {
+    #[form(init = |ctx| format!("{}:{}", ctx.bot_key, ctx.session_key))]
+    op_id: String,
+    #[step("name", ask = "ask_name", err = "bad_name")]
+    name: NonEmptyText,
+    #[step("phone", ask = "ask_phone", args(name), err = "bad_phone")]
+    phone: PhoneInput,
+    #[step("email", ask = "ask_email", err = "bad_email")]
+    email: EmailInput,
+}
+
+fn contact_dialog() -> FormDialogOf<ContactForm, Client<FakeApi>, DemoEnv, String> {
+    ContactForm::dialog()
+        .summary(|c, _| format!("Check: {} | {} | {}", c.name, c.phone, c.email))
+        .on_confirm(|c, ctx| async move {
+            if ctx.deps.reject_once.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Ok(ConfirmOutcome::Reject(String::from("retry_confirm")));
+            }
+            ctx.deps.committed.lock().expect("committed").push(c);
+            Ok(ConfirmOutcome::Done)
+        })
+        .on_done(|c, ctx| async move {
+            ctx.deps
+                .notified
+                .lock()
+                .expect("notified")
+                .push(format!("{}@{}", c.name, c.op_id));
+            Ok(())
+        })
+        .finish()
+}
+
+fn demo_env() -> DemoEnv {
+    DemoEnv {
+        i18n: MapTranslator(BTreeMap::from([
+            (("en", "ask_name"), "Name?"),
+            (("en", "bad_name"), "Empty name"),
+            (("en", "ask_phone"), "Phone?"),
+            (("en", "bad_phone"), "Bad phone"),
+            (("en", "ask_email"), "Email?"),
+            (("en", "bad_email"), "Bad email"),
+            (("en", "confirm_btn"), "Confirm!"),
+            (("en", "retry_confirm"), "Try confirming once more"),
+            (("en", "back"), "Back"),
+        ])),
+        reject_once: Arc::new(AtomicUsize::new(0)),
+        committed: Arc::new(Mutex::new(Vec::new())),
+        notified: Arc::new(Mutex::new(Vec::new())),
+    }
+}
+
+fn demo_ctx(
+    api: &FakeApi,
+    env: &DemoEnv,
+    cb_id: Option<&str>,
+    msg_id: Option<i64>,
+) -> DialogCtx<Client<FakeApi>, DemoEnv> {
+    DialogCtx {
+        api: api.client(),
+        deps: env.clone(),
+        scope: TurnScope::new(),
+        target: ChatTarget::new(10),
+        user_id: Some(1),
+        callback_query_id: cb_id.map(ToOwned::to_owned),
+        pressed_message_id: msg_id,
+        incoming_is_user_message: cb_id.is_none(),
+        locale: String::from("en"),
+        bot_key: String::from("bot"),
+        session_key: String::from("cs:10:1"),
+    }
+}
+
+#[tokio::test]
+async fn derive_dialog_form_validates_inputs_soft_rejects_and_delivers_complete_struct() {
+    let env = demo_env();
+    let dlg = contact_dialog();
+    assert_eq!(ContactForm::ID, "contact");
+
+    let api = FakeApi::default();
+    let clock = ManualClock::new(1_000);
+    let store = MemoryStore::new(clock.clone());
+    let app = DialogApp::with_kv(store, clock, "bot")
+        .dialog(&dlg)
+        .expect("attach contact")
+        .build();
+
+    app.start_spec::<ContactForm>(&demo_ctx(&api, &env, None, None))
+        .await
+        .expect("start contact");
+    assert_eq!(api.last_text().as_deref(), Some("Name?"));
+
+    // Invalid empty name -> rejected
+    let _ = app
+        .registry()
+        .dispatch_input(
+            &demo_ctx(&api, &env, None, None),
+            "cs:10:1",
+            "u1",
+            WaitInput::Text(String::from("   ")),
+        )
+        .await
+        .expect("blank name");
+    assert_eq!(api.last_text().as_deref(), Some("Name?\nEmpty name"));
+
+    // Valid name -> phone -> invalid phone -> valid phone -> email -> confirm
+    for (uid, txt) in [
+        ("u2", "Ada"),
+        ("u3", "not-a-phone"),
+        ("u4", "+15551234567"),
+        ("u5", "ada@example.com"),
+    ] {
+        let _ = app
+            .registry()
+            .dispatch_input(
+                &demo_ctx(&api, &env, None, None),
+                "cs:10:1",
+                uid,
+                WaitInput::Text(txt.to_owned()),
+            )
+            .await
+            .expect(uid);
+    }
+    assert_eq!(
+        api.last_text().as_deref(),
+        Some("Check: Ada | +15551234567 | ada@example.com")
+    );
+
+    // First confirm soft-rejects with localized banner
+    let confirm_btn = api.button_data_by_label("Confirm!").expect("confirm btn");
+    let _ = app
+        .registry()
+        .dispatch_input(
+            &demo_ctx(&api, &env, Some("cb1"), Some(1)),
+            "cs:10:1",
+            "u6",
+            WaitInput::Callback {
+                id: String::from("cb1"),
+                data: confirm_btn,
+            },
+        )
+        .await
+        .expect("soft reject");
+    assert_eq!(
+        api.last_text().as_deref(),
+        Some("Check: Ada | +15551234567 | ada@example.com\nTry confirming once more")
+    );
+    assert!(env.committed.lock().expect("committed").is_empty());
+
+    // Second confirm commits complete `ContactForm` and fires `on_done`
+    let confirm_btn2 = api.button_data_by_label("Confirm!").expect("confirm btn 2");
+    let _ = app
+        .registry()
+        .dispatch_input(
+            &demo_ctx(&api, &env, Some("cb2"), Some(1)),
+            "cs:10:1",
+            "u7",
+            WaitInput::Callback {
+                id: String::from("cb2"),
+                data: confirm_btn2,
+            },
+        )
+        .await
+        .expect("commit");
+
+    let committed = env.committed.lock().expect("committed").clone();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].name.as_str(), "Ada");
+    assert_eq!(committed[0].phone.as_str(), "+15551234567");
+    assert_eq!(committed[0].email.as_str(), "ada@example.com");
+    assert_eq!(committed[0].op_id, "bot:cs:10:1");
+    assert_eq!(
+        env.notified.lock().expect("notified").as_slice(),
+        &[String::from("Ada@bot:cs:10:1")]
+    );
+}
+
+#[derive(RadioChoice, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum PlanTier {
+    #[default]
+    #[choice("free", label = "Free")]
+    Free,
+    #[choice("pro", label = "Pro")]
+    Pro,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct PlanState {
+    tier: PlanTier,
+    picked_code: Option<u32>,
+}
+
+dialog! {
+    fn plan_dialog(api: Client<FakeApi>, err: String) -> PlanState (
+        id = "plan",
+        spec = PlanDialogSpec,
+        mod_name = plan_ui,
+        step = enum PlanStep,
+        initial = Choose,
+    ) {
+        window Choose("choose") {
+            view: |st, ui| {
+                ui.text(format!("Plan: {:?} ({:?})", st.tier, st.picked_code));
+                ui.btn_action("Pick 42", plan_ui::ChooseAct::Pick(42));
+            };
+            widget radio("tier", bind = state.tier);
+            on sync pick(code: u32) => |st, code| {
+                st.picked_code = Some(code);
+                Nav::goto(PlanStep::Done)
+            };
+        }
+
+        window Done("done") {
+            text_fn: |st, _| format!("Final: {:?} #{}", st.tier, st.picked_code.unwrap_or(0));
+            back;
+        }
+    }
+}
+
+#[tokio::test]
+async fn radio_choice_derive_and_typed_action_arg_work_end_to_end() {
+    let dlg = plan_dialog();
+    let api = FakeApi::default();
+    let clock = ManualClock::new(1_000);
+    let store = MemoryStore::new(clock.clone());
+    let app = DialogApp::with_kv(store, clock, "bot")
+        .dialog(&dlg)
+        .expect("attach plan")
+        .build();
+
+    app.start_spec::<PlanDialogSpec>(&make_ctx(&api, "en", None, None))
+        .await
+        .expect("start plan");
+
+    let pro_btn = api.button_data_by_label("○ Pro").expect("pro radio");
+    send_cb(&app, &api, "en", "cb-pro", pro_btn).await;
+    assert_eq!(api.last_text().as_deref(), Some("Plan: Pro (None)"));
+
+    let pick_btn = api.button_data_by_label("Pick 42").expect("pick 42");
+    send_cb(&app, &api, "en", "cb-pick", pick_btn).await;
+    assert_eq!(api.last_text().as_deref(), Some("Final: Pro #42"));
 }

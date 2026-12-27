@@ -8,6 +8,7 @@ pub mod dsl;
 pub mod engine;
 pub mod form;
 pub mod render;
+pub mod typed;
 pub mod types;
 pub mod widget;
 
@@ -56,11 +57,19 @@ pub use engine::{FatalRenderError, MAX_RENDER_REVISION, SubFrame, dialog_wait_ki
 pub use form::{FormDialog, PromptWindow};
 pub use relega_client::DynClient;
 pub use relega_core::command::CommandTrigger;
+pub use relega_macros::{DialogForm, RadioChoice, dialog};
 pub use render::{
     CallbackScope, DIALOG_CALLBACK_SCHEME, ParsedDialogCallback, REVISION_HEADROOM_TOKEN,
     RenderError, RenderOutcome, RenderStrategy, build_markup_with_widgets, decode_base36,
     encode_base36, format_callback_data, pack_widget_button_callback, parse_callback_data,
     render_window_with_widgets,
+};
+pub use typed::{
+    ActionArg, ConfirmOutcome, ConfirmUi, CounterField, DialogEnv, DialogForm, DialogInput,
+    DialogSpec, EmailInput, FieldSlot, FormDialogOf, FormReady, IntoConfirmOutcome,
+    MultiSelectField, Nav, NeedsConfirmCommit, NeedsConfirmView, NoTranslator, NonEmptyText,
+    PhoneInput, RadioChoice, RadioField, SpecDialog, SubDialogKey, TypedButton, WindowAction,
+    WindowUi,
 };
 pub use types::{
     ActionEvent as DialogActionEvent, DialogAction as Action, DialogApi as Api,
@@ -424,6 +433,25 @@ where
                 Box::pin(async move { Ok(action) })
             }),
         );
+        self
+    }
+
+    /// Register a raw `TypedActionFn` click handler for `action_id` (used by typed `dialog!` expansion).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn on_click_raw<H>(mut self, action_id: impl Into<String>, handler: H) -> Self
+    where
+        H: for<'a> Fn(
+                State,
+                ActionEvent,
+                &'a DialogCtx<A, D>,
+            ) -> FlowFuture<'a, Result<DialogAction<State>, E>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.action_handlers
+            .insert(action_id.into(), Arc::new(handler));
         self
     }
 
@@ -1011,6 +1039,17 @@ where
             encode_state: encode,
             decode_or_initial,
         })
+    }
+
+    /// Finalize a compile-time-verified dialog produced by `#[derive(DialogForm)]` or `dialog!`.
+    ///
+    /// Every [`DialogBuildError`] condition has already been statically verified via proc-macro
+    /// and `const` checks before this method is reached.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn build_verified(self) -> Dialog<State, A, D, E> {
+        self.build()
+            .expect("compile-time validated dialog must build cleanly")
     }
 
     fn build_decode_or_initial(&self) -> DecodeOrInitFn<State, A, D> {
@@ -1944,6 +1983,14 @@ where
         start(&self.registry, ctx, dialog_id).await
     }
 
+    /// Start (or resume) an attached dialog identified by its compile-time [`DialogSpec`] type.
+    pub async fn start_spec<S: DialogSpec>(
+        &self,
+        ctx: &DialogCtx<A, D>,
+    ) -> Result<(), FlowError<E>> {
+        start(&self.registry, ctx, S::ID).await
+    }
+
     /// Re-render one open dialog in place.
     pub async fn refresh(
         &self,
@@ -1951,6 +1998,14 @@ where
         dialog_id: &str,
     ) -> Result<bool, FlowError<E>> {
         refresh(&self.registry, ctx, dialog_id).await
+    }
+
+    /// Re-render one open dialog identified by its [`DialogSpec`] type in place.
+    pub async fn refresh_spec<S: DialogSpec>(
+        &self,
+        ctx: &DialogCtx<A, D>,
+    ) -> Result<bool, FlowError<E>> {
+        refresh(&self.registry, ctx, S::ID).await
     }
 
     /// Re-render every active dialog for `ctx.session_key` in place.
@@ -1967,6 +2022,14 @@ where
         restart(&self.registry, ctx, dialog_id).await
     }
 
+    /// Cancel any existing instance and restart the dialog identified by [`DialogSpec`] cleanly.
+    pub async fn restart_spec<S: DialogSpec>(
+        &self,
+        ctx: &DialogCtx<A, D>,
+    ) -> Result<(), FlowError<E>> {
+        restart(&self.registry, ctx, S::ID).await
+    }
+
     /// Cancel one active dialog by ID, clearing its inline keyboard.
     pub async fn cancel(
         &self,
@@ -1974,6 +2037,14 @@ where
         dialog_id: &str,
     ) -> Result<bool, FlowError<E>> {
         cancel(&self.registry, ctx, dialog_id).await
+    }
+
+    /// Cancel one active dialog identified by [`DialogSpec`], clearing its inline keyboard.
+    pub async fn cancel_spec<S: DialogSpec>(
+        &self,
+        ctx: &DialogCtx<A, D>,
+    ) -> Result<bool, FlowError<E>> {
+        cancel(&self.registry, ctx, S::ID).await
     }
 
     /// Cancel every active dialog for `ctx.session_key`, clearing active inline keyboards

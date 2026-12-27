@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use relega_flow::dialog::ActionArg;
 use relega_i18n::Catalog;
 
 use crate::i18n::Locale;
@@ -10,6 +11,16 @@ use crate::i18n::Locale;
 /// Menu category identifier.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CategoryId(pub String);
+
+impl ActionArg for CategoryId {
+    fn encode_action_arg(&self) -> String {
+        self.0.clone()
+    }
+
+    fn decode_action_arg(raw: &str) -> Option<Self> {
+        (!raw.is_empty()).then(|| Self(raw.to_owned()))
+    }
+}
 
 /// Localized menu category.
 #[derive(Clone, Debug, PartialEq, Eq)]

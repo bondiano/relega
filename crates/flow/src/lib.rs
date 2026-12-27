@@ -51,6 +51,8 @@ pub use relega_core::command::{BotCommands, CommandOutcome, CommandTrigger};
 #[cfg(feature = "telegram")]
 pub use relega_macros::BotCommands;
 pub use relega_macros::FlowStep;
+#[cfg(feature = "dialog")]
+pub use relega_macros::{DialogForm, RadioChoice, dialog};
 pub use step::{DynStep, FlowStep, StepId};
 pub use store::{
     DynFlowStore, FlowStore, FlowStoreError, KvFlowStore, SaveOutcome, StoredFlowRecord,

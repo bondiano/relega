@@ -20,6 +20,7 @@ use relega_types::target::ChatTarget;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::dialog::typed::DialogEnv;
 use crate::engine::{FlowBuildError, FlowFuture};
 use crate::instance::canonical_session_key;
 use crate::step::{DynStep, FlowStep};
@@ -1730,6 +1731,28 @@ impl<A, D> DialogCtx<A, D> {
             &self.target,
         );
         self.api.send_message(req).await
+    }
+}
+
+impl<A, D: DialogEnv> DialogCtx<A, D> {
+    /// Translate `key` using the environment's [`Translator`] for this turn's active locale.
+    #[must_use]
+    pub fn t(&self, key: &str) -> String {
+        self.deps.translator().translate(&self.locale, key, &[])
+    }
+
+    /// Translate `key` interpolating `{placeholder}` values from `args`.
+    #[must_use]
+    pub fn t_args(&self, key: &str, args: &[(&str, &str)]) -> String {
+        self.deps.translator().translate(&self.locale, key, args)
+    }
+
+    /// Pluralizing translation for `count` using the environment's [`Translator`].
+    #[must_use]
+    pub fn tn(&self, key: &str, count: i64) -> String {
+        self.deps
+            .translator()
+            .translate_count(&self.locale, key, count, &[])
     }
 }
 

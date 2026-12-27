@@ -1,26 +1,23 @@
 //! `D4`/`D5` live-message dialogs for the Bella Vista Restaurant example:
-//! - [`registration_dialog`]: `FormDialog` guest registration committing `S3` unique profile before `Done`
-//! - [`menu_dialog`]: `dialog!` live-DB menu categories, paged dishes, and deleted-dish recovery
-//! - [`address_subdialog`]: reusable embedded `FormDialog` delivery address (`city` -> `street`)
-//! - [`booking_dialog`]: `dialog!` table reservation with typed `FlowStep` windows, state-bound
-//!   widgets (`counter_for`, `radio_for`, `multiselect_for`), `paged_select_sync`, dining-hall
-//!   `photo` media transition, embedded `delivery_address` subdialog, and `S3` commit + [`CrashHook`].
+//! - [`registration_dialog`]: `#[derive(DialogForm)]` guest registration committing `S3` unique profile before `Done`
+//! - [`menu_dialog`]: typed `dialog!` live-DB menu categories, paged dishes, and deleted-dish recovery
+//! - [`address_subdialog`]: reusable embedded `#[derive(DialogForm)]` delivery address (`city` -> `street`)
+//! - [`booking_dialog`]: typed `dialog!` table reservation with scoped `Nav`, `WindowUi`,
+//!   bound widgets (`counter`, `#[derive(RadioChoice)]` `radio`, `multiselect`, `paged_select`),
+//!   dining-hall `photo` media transition, embedded `Address` subdialog, and `S3` commit + [`CrashHook`].
 
+use std::fmt::Display;
 use std::process::abort;
 
-use relega_client::{DynClient, Execute};
+use relega_client::{ClientError, DynClient, Execute};
 use relega_core::format::RichText;
 use relega_core::wait::{is_valid_email, parse_phone};
 use relega_flow::dialog::types::{
-    DialogAction, DialogButton, DialogCtx, DialogMedia, Labels, RenderCtx, RenderedWindow,
-    ShowMode, WidgetRenderCtx,
+    DialogCtx, DialogMedia, Labels, RenderCtx, RenderedWindow, ShowMode, WidgetRenderCtx,
 };
-use relega_flow::dialog::widget::{
-    CalendarDate, SelectItem, counter_for, multiselect_for, paged_select_ctx, paged_select_sync,
-    radio_for,
-};
-use relega_flow::dialog::{Dialog, FormDialog, refresh_all};
-use relega_flow::{FlowError, FlowRegistry, FlowStep, FlowStore, dialog};
+use relega_flow::dialog::widget::{CalendarDate, SelectItem};
+use relega_flow::dialog::{DialogEnv, FormDialogOf, Nav, TypedButton, refresh_all};
+use relega_flow::{DialogForm, FlowError, FlowRegistry, FlowStore, dialog};
 use relega_i18n::Catalog;
 use relega_storage::Clock;
 use serde::{Deserialize, Serialize};
@@ -28,7 +25,7 @@ use thiserror::Error;
 
 use crate::db::{BookingRecord, DbError, GuestProfile, RestaurantDb, Zone};
 use crate::i18n::{Locale, commands_for_locale, restaurant_catalog};
-use crate::menu::{Category, CategoryId, Dish, MenuCatalog};
+use crate::menu::{Category, CategoryId, MenuCatalog};
 
 /// Application error returned by restaurant dialog handlers and hooks.
 #[derive(Debug, Error)]
@@ -42,6 +39,12 @@ pub enum RestaurantError {
     /// Required field was unexpectedly missing at confirmation time.
     #[error("incomplete dialog state: missing {0}")]
     Incomplete(&'static str),
+}
+
+impl<E: Display> From<ClientError<E>> for RestaurantError {
+    fn from(err: ClientError<E>) -> Self {
+        Self::Api(err.to_string())
+    }
 }
 
 /// Optional deterministic OS `abort()` crash hook exercised by the `AC-D2.6` / `parity.md#restaurant` crash matrix.
@@ -69,6 +72,16 @@ pub struct RestaurantDeps {
     pub i18n: Catalog,
     /// Optional OS `abort()` crash hook for child-process crash-matrix tests.
     pub crash: Option<CrashHook>,
+}
+
+impl DialogEnv for RestaurantDeps {
+    type Translator = Catalog;
+
+    const BACK_KEY: &'static str = "common.back";
+
+    fn translator(&self) -> &Catalog {
+        &self.i18n
+    }
 }
 
 impl RestaurantDeps {
@@ -214,165 +227,75 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// 1. Guest Registration Dialog (`D4`, `FormDialog` + typed `FlowStep`)
+// 1. Guest Registration Dialog (`#[derive(DialogForm)]`)
 // ---------------------------------------------------------------------------
 
-/// Typed windows of [`registration_dialog`].
-#[derive(FlowStep, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RegStep {
-    /// Ask guest display name.
-    #[step("name")]
-    Name,
-    /// Ask guest phone number.
-    #[step("phone")]
-    Phone,
-    /// Ask guest email address.
-    #[step("email")]
-    Email,
-    /// Confirm profile details and commit under `S3`.
-    #[step("confirm")]
-    Confirm,
-}
-
-/// Persistent state for [`registration_dialog`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RegistrationState {
+/// Completed guest registration form compiled into a linear dialog with confirm step.
+#[derive(DialogForm, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[form(
+    id = "register",
+    env = RestaurantDeps,
+    step_enum = RegStep,
+    draft = RegistrationState,
+    confirm(step = "confirm", btn = "reg.confirm_btn")
+)]
+pub struct Registration {
     /// Deterministic registration ID used for the `S3` operational key.
+    #[form(init = |ctx| format!("{}:{}", ctx.bot_key, ctx.session_key))]
     pub reg_id: String,
     /// Entered guest name.
-    pub name: Option<String>,
+    #[step("name", ask = "reg.ask_name", err = "reg.invalid_name", parse = parse_guest_name)]
+    pub name: String,
     /// Entered guest phone.
-    pub phone: Option<String>,
+    #[step("phone", ask = "reg.ask_phone", err = "reg.invalid_phone", parse = parse_phone)]
+    pub phone: String,
     /// Entered guest email.
-    pub email: Option<String>,
+    #[step("email", ask = "reg.ask_email", err = "reg.invalid_email", parse = parse_email)]
+    pub email: String,
 }
 
-impl Default for RegistrationState {
-    fn default() -> Self {
-        Self {
-            reg_id: String::from("reg-default"),
-            name: None,
-            phone: None,
-            email: None,
-        }
-    }
-}
-
-fn render_registration_confirm(st: &RegistrationState, rctx: &RenderCtx<'_>) -> RenderedWindow {
-    let body = format!(
-        "{}\n{} | {} | {}",
-        rctx.t("reg.confirm_title"),
-        st.name.as_deref().unwrap_or(""),
-        st.phone.as_deref().unwrap_or(""),
-        st.email.as_deref().unwrap_or("")
-    );
-    RenderedWindow::new(
-        RichText::plain(body),
-        vec![
-            vec![DialogButton::action(rctx.t("reg.confirm_btn"), "confirm")],
-            vec![DialogButton::back(rctx.t("common.back"))],
-        ],
-    )
-}
-
-async fn commit_registration(
-    st: RegistrationState,
-    ctx: RestaurantCtx,
-) -> Result<DialogAction<RegistrationState>, RestaurantError> {
-    let name = st.name.clone().ok_or(RestaurantError::Incomplete("name"))?;
-    let phone = st
-        .phone
-        .clone()
-        .ok_or(RestaurantError::Incomplete("phone"))?;
-    let email = st
-        .email
-        .clone()
-        .ok_or(RestaurantError::Incomplete("email"))?;
+async fn commit_registration(reg: Registration, ctx: RestaurantCtx) -> Result<(), RestaurantError> {
     let profile = GuestProfile {
         bot_key: ctx.bot_key.clone(),
         session_key: ctx.session_key.clone(),
-        operation_key: registration_operation_key(&st.reg_id),
-        name,
-        phone,
-        email,
+        operation_key: registration_operation_key(&reg.reg_id),
+        name: reg.name,
+        phone: reg.phone,
+        email: reg.email,
         locale: Locale::from_code(&ctx.locale),
     };
     // S3 idempotent commit BEFORE returning `Done` (`AC-D2.6`).
     let _ = ctx.deps.db.commit_profile_once(&profile).await?;
-    Ok(DialogAction::done(st))
+    Ok(())
 }
 
-/// Build the `D4` live-message guest registration [`Dialog`].
+/// Build the `D4` live-message guest registration [`Dialog`](relega_flow::dialog::Dialog).
 #[must_use]
-pub fn registration_dialog() -> Dialog<RegistrationState, DynClient, RestaurantDeps, RestaurantError>
-{
-    FormDialog::new("register", |ctx| RegistrationState {
-        reg_id: format!("{}:{}", ctx.bot_key, ctx.session_key),
-        ..RegistrationState::default()
-    })
-    .steps::<RegStep>()
-    .i18n_from_deps(|deps: &RestaurantDeps| &deps.i18n)
-    .back_key("common.back")
-    .field(
-        RegStep::Name,
-        "reg.ask_name",
-        parse_guest_name,
-        "reg.invalid_name",
-        |st, name| st.name = Some(name),
-    )
-    .field(
-        RegStep::Phone,
-        "reg.ask_phone",
-        parse_phone,
-        "reg.invalid_phone",
-        |st, phone| st.phone = Some(phone),
-    )
-    .field(
-        RegStep::Email,
-        "reg.ask_email",
-        parse_email,
-        "reg.invalid_email",
-        |st, email| st.email = Some(email),
-    )
-    .confirm_window(
-        RegStep::Confirm,
-        "confirm",
-        render_registration_confirm,
-        commit_registration,
-    )
-    .on_done_async(|st, ctx: RestaurantCtx| async move {
-        let name = st.name.as_deref().unwrap_or("");
-        let msg = ctx
-            .deps
-            .i18n
-            .translate(&ctx.locale, "reg.complete", &[("name", name)]);
-        let _ = ctx
-            .send_text(msg)
-            .await
-            .map_err(|e| RestaurantError::Api(e.to_string()))?;
-        Ok(())
-    })
-    .build()
-    .expect("registration dialog must build cleanly")
+pub fn registration_dialog()
+-> FormDialogOf<Registration, DynClient, RestaurantDeps, RestaurantError> {
+    Registration::dialog()
+        .summary(|r, t| {
+            format!(
+                "{}\n{} | {} | {}",
+                t.t("reg.confirm_title"),
+                r.name,
+                r.phone,
+                r.email
+            )
+        })
+        .on_confirm(commit_registration)
+        .on_done(|r, ctx| async move {
+            let _ = ctx
+                .send_text(ctx.t_args("reg.complete", &[("name", &r.name)]))
+                .await?;
+            Ok(())
+        })
+        .finish()
 }
 
 // ---------------------------------------------------------------------------
-// 2. Live-DB Menu Dialog (`D4`/`D5`, `dialog!` + typed `MenuStep`)
+// 2. Live-DB Menu Dialog (typed `dialog!` v2)
 // ---------------------------------------------------------------------------
-
-/// Typed windows of [`menu_dialog`].
-#[derive(FlowStep, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MenuStep {
-    /// Overview of all menu categories.
-    #[step("categories")]
-    Categories,
-    /// Paged list of dishes inside a chosen category.
-    #[step("items")]
-    Items,
-    /// Single dish detail screen with deleted-dish recovery.
-    #[step("item")]
-    Item,
-}
 
 /// Persistent navigation state for [`menu_dialog`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,58 +306,52 @@ pub struct MenuState {
     pub dish_id: Option<String>,
 }
 
-fn render_menu_categories_ctx(categories: &[Category], rctx: &RenderCtx<'_>) -> RenderedWindow {
-    let loc = Locale::from_code(rctx.locale());
-    let mut rows: Vec<Vec<DialogButton>> = categories
-        .chunks(2)
-        .map(|pair| {
-            pair.iter()
-                .map(|cat| {
-                    let count = i64::try_from(cat.advertised_count).unwrap_or(i64::MAX);
-                    let count_lbl = rctx.tn("menu.category_items", count);
-                    let label = format!("{} {} ({count_lbl})", cat.emoji, cat.title(loc));
-                    DialogButton::action_arg(label, "cat", cat.id.0.clone())
-                })
-                .collect()
-        })
-        .collect();
-    rows.push(vec![DialogButton::noop(
-        rctx.t("menu.reservations_section"),
-    )]);
-    rows.push(vec![DialogButton::done_as(
-        rctx.t("menu.make_reservation"),
-        "book",
-    )]);
-    rows.push(vec![DialogButton::done_as(
-        rctx.t("menu.my_bookings"),
-        "bookings",
-    )]);
-    RenderedWindow::new(
+fn render_menu_categories_ui(categories: &[Category], ui: &mut menu::CategoriesUi<'_>) {
+    let loc = Locale::from_code(ui.locale());
+    for pair in categories.chunks(2) {
+        let buttons: Vec<_> = pair
+            .iter()
+            .map(|cat| {
+                let count = i64::try_from(cat.advertised_count).unwrap_or(i64::MAX);
+                let count_lbl = ui.tn("menu.category_items", count);
+                let label = format!("{} {} ({count_lbl})", cat.emoji, cat.title(loc));
+                TypedButton::action(label, menu::CategoriesAct::Cat(cat.id.clone()))
+            })
+            .collect();
+        ui.row(buttons);
+    }
+    ui.btn_noop(ui.t("menu.reservations_section"));
+    ui.btn_done_as(ui.t("menu.make_reservation"), "book");
+    ui.btn_done_as(ui.t("menu.my_bookings"), "bookings");
+    ui.rich_text(
         RichText::new()
-            .bold(rctx.t("menu.title"))
-            .text(format!("\n\n{}", rctx.t("menu.categories_header"))),
-        rows,
-    )
+            .bold(ui.t("menu.title"))
+            .text(format!("\n\n{}", ui.t("menu.categories_header"))),
+    );
 }
 
-fn render_menu_items_ctx(category_title: &str, rctx: &RenderCtx<'_>) -> RenderedWindow {
-    let title = rctx.t_args("menu.category_title", &[("category", category_title)]);
-    RenderedWindow::new(
-        RichText::new().bold(title),
-        vec![vec![DialogButton::back(rctx.t("common.back_categories"))]],
-    )
-}
-
-fn render_menu_dish_ctx(dish: Option<&Dish>, rctx: &RenderCtx<'_>) -> RenderedWindow {
-    let loc = Locale::from_code(rctx.locale());
-    let body = match dish {
-        Some(d) => format!("{} — {}", d.name(loc), d.price_display()),
-        None => rctx.t("menu.dish_not_found"),
-    };
-    RenderedWindow::new(
-        RichText::plain(body),
-        vec![vec![DialogButton::back(rctx.t("common.back"))]],
-    )
+fn menu_dishes_items(
+    st: &MenuState,
+    ctx: &RestaurantCtx,
+    wctx: &WidgetRenderCtx<'_, MenuState>,
+) -> Vec<SelectItem> {
+    let loc = Locale::from_code(wctx.locale);
+    let cat_id = CategoryId(
+        st.category_id
+            .clone()
+            .unwrap_or_else(|| String::from("Appetizers")),
+    );
+    ctx.deps
+        .menu
+        .dishes_in(&cat_id)
+        .into_iter()
+        .map(|d| {
+            SelectItem::new(
+                d.id.clone(),
+                format!("{} ({})", d.name(loc), d.price_display()),
+            )
+        })
+        .collect()
 }
 
 /// Pure renderer for the Menu categories frame (snapshot-testable without Telegram, `T3`).
@@ -446,7 +363,9 @@ pub fn render_menu_categories_frame(
 ) -> RenderedWindow {
     let labels = Labels::from_translator(i18n, locale);
     let rctx = RenderCtx::for_test(locale, &labels).with_translator(i18n);
-    render_menu_categories_ctx(categories, &rctx)
+    let mut ui = menu::CategoriesUi::new(&rctx, RestaurantDeps::BACK_KEY);
+    render_menu_categories_ui(categories, &mut ui);
+    ui.finish()
 }
 
 /// Pure renderer for the Menu items frame (snapshot-testable without Telegram, `T3`).
@@ -458,108 +377,83 @@ pub fn render_menu_items_frame(
 ) -> RenderedWindow {
     let labels = Labels::from_translator(i18n, locale);
     let rctx = RenderCtx::for_test(locale, &labels).with_translator(i18n);
-    render_menu_items_ctx(category_title, &rctx)
+    let mut ui = menu::ItemsUi::new(&rctx, RestaurantDeps::BACK_KEY);
+    ui.rich_text(
+        RichText::new().bold(rctx.t_args("menu.category_title", &[("category", category_title)])),
+    );
+    ui.btn_back_key("common.back_categories");
+    ui.finish()
 }
 
-/// Build the `D4`/`D5` live-DB Menu [`Dialog`] using `dialog!`, typed [`MenuStep`],
-/// live `load_sync` loaders, and context-aware `paged_select_ctx`.
-#[must_use]
-pub fn menu_dialog() -> Dialog<MenuState, DynClient, RestaurantDeps, RestaurantError> {
-    dialog! {
-        id: "menu",
-        steps: MenuStep,
-        initial: MenuStep::Categories,
-        state: |_| MenuState::default(),
-        i18n_from_deps: |deps: &RestaurantDeps| &deps.i18n,
-
-        window MenuStep::Categories => {
-            load_sync: |_, ctx: &RestaurantCtx| Ok(ctx.deps.menu.categories()),
-            render: |_, categories: &Vec<Category>, rctx| render_menu_categories_ctx(categories, rctx),
-            on_click_sync "cat" => |mut st: MenuState, arg| {
-                st.category_id = arg;
-                DialogAction::goto(MenuStep::Items, st)
-            },
+dialog! {
+    /// Build the `D4`/`D5` live-DB Menu [`Dialog`](relega_flow::dialog::Dialog).
+    #[must_use]
+    pub fn menu_dialog(env: RestaurantDeps, api: DynClient, err: RestaurantError) -> MenuState (
+        id = "menu",
+        spec = Menu,
+        step = pub enum MenuStep,
+        initial = Categories,
+    ) {
+        window Categories("categories") {
+            load: |_, ctx| Ok(ctx.deps.menu.categories());
+            view: |_, categories, ui| render_menu_categories_ui(categories, ui);
+            on sync cat(id: CategoryId) => |st, id| {
+                st.category_id = Some(id.0);
+                Nav::goto(MenuStep::Items)
+            };
         }
 
-        window MenuStep::Items => {
-            load_sync: |st: &MenuState, ctx: &RestaurantCtx| {
+        window Items("items") {
+            back: "common.back_categories";
+            load: |st, ctx| {
                 let loc = Locale::from_code(&ctx.locale);
                 let cat_id = st.category_id.as_deref().unwrap_or("Appetizers");
                 Ok(ctx.deps.menu.category_title(cat_id, loc))
-            },
-            render: |_, cat_title: &String, rctx| render_menu_items_ctx(cat_title, rctx),
-            widgets: [
-                paged_select_ctx(
-                    "list",
-                    |st: &MenuState, ctx: &RestaurantCtx, wctx| {
-                        let loc = Locale::from_code(wctx.locale);
-                        let cat_id = CategoryId(
-                            st.category_id
-                                .clone()
-                                .unwrap_or_else(|| String::from("Appetizers")),
-                        );
-                        ctx.deps
-                            .menu
-                            .dishes_in(&cat_id)
-                            .into_iter()
-                            .map(|d| {
-                                SelectItem::new(
-                                    d.id.clone(),
-                                    format!("{} ({})", d.name(loc), d.price_display()),
-                                )
-                            })
-                            .collect()
-                    },
-                    4,
-                    1,
-                    |mut st: MenuState, dish_id| {
-                        st.dish_id = Some(dish_id);
-                        DialogAction::goto(MenuStep::Item, st)
-                    },
-                ),
-            ],
+            };
+            text_fn: |_, cat_title, rctx| {
+                RichText::new().bold(rctx.t_args("menu.category_title", &[("category", cat_title)]))
+            };
+            widget paged_select("list", page = 4, cols = 1) {
+                items_ctx: menu_dishes_items,
+                bind: state.dish_id,
+                next: Item,
+            };
         }
 
-        window MenuStep::Item => {
-            // Live DB lookup on every render/refresh — detects dishes removed mid-session.
-            load_sync: |st: &MenuState, ctx: &RestaurantCtx| {
-                Ok(ctx.deps.menu.dish(st.dish_id.as_deref().unwrap_or("")))
-            },
-            render: |_, dish: &Option<Dish>, rctx| render_menu_dish_ctx(dish.as_ref(), rctx),
+        window Item("item") {
+            back;
+            load: |st, ctx| Ok(ctx.deps.menu.dish(st.dish_id.as_deref().unwrap_or("")));
+            text_fn: |_, dish, rctx| {
+                let loc = Locale::from_code(rctx.locale());
+                match dish {
+                    Some(d) => format!("{} — {}", d.name(loc), d.price_display()),
+                    None => rctx.t("menu.dish_not_found"),
+                }
+            };
         }
     }
-    .expect("menu dialog must build cleanly")
 }
 
 // ---------------------------------------------------------------------------
-// 3. Reusable Embedded Delivery Address Subdialog (`D5`, `FormDialog`)
+// 3. Reusable Embedded Delivery Address Subdialog (`#[derive(DialogForm)]`)
 // ---------------------------------------------------------------------------
 
-/// Typed windows of [`address_subdialog`].
-#[derive(FlowStep, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AddressStep {
-    /// Ask delivery city.
-    #[step("city")]
-    City,
-    /// Ask street and house number.
-    #[step("street")]
-    Street,
-}
-
-/// Persistent state for [`address_subdialog`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AddressState {
+/// Reusable delivery address form (`city` -> `street`) embedded into [`booking_dialog`].
+#[derive(DialogForm, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[form(
+    id = "delivery_address",
+    env = RestaurantDeps,
+    step_enum = AddressStep,
+    draft = AddressState,
+    back_on_first
+)]
+pub struct Address {
     /// Entered delivery city.
+    #[step("city", ask = "address.ask_city", err = "address.invalid_city", parse = parse_non_empty)]
     pub city: String,
     /// Entered street and house number.
+    #[step("street", ask = "address.ask_street", args(city), err = "address.invalid_street", parse = parse_non_empty)]
     pub street: String,
-}
-
-fn render_address_street_ctx(state: &AddressState, rctx: &RenderCtx<'_>) -> RenderedWindow {
-    RenderedWindow::new(
-        RichText::plain(rctx.prompt_text_args("address.ask_street", &[("city", &state.city)])),
-        vec![vec![DialogButton::back(rctx.t("common.back"))]],
-    )
 }
 
 /// Pure renderer for the address `street` screen (matches Telega's `booking_address_street_frame_{en,ru}`).
@@ -571,61 +465,18 @@ pub fn render_address_street_frame(
 ) -> RenderedWindow {
     let labels = Labels::from_translator(i18n, locale);
     let rctx = RenderCtx::for_test(locale, &labels).with_translator(i18n);
-    render_address_street_ctx(state, &rctx)
+    Address::render_step(AddressStep::Street, state, &rctx)
 }
 
 /// Build the reusable embedded `delivery_address` subdialog (`city` -> `street`, `D5`).
 #[must_use]
-pub fn address_subdialog() -> Dialog<AddressState, DynClient, RestaurantDeps, RestaurantError> {
-    FormDialog::new("delivery_address", |_| AddressState::default())
-        .steps::<AddressStep>()
-        .i18n_from_deps(|deps: &RestaurantDeps| &deps.i18n)
-        .back_key("common.back")
-        .with_back_on_first()
-        .field(
-            AddressStep::City,
-            "address.ask_city",
-            parse_non_empty,
-            "address.invalid_city",
-            |st, city| st.city = city,
-        )
-        .field_with(
-            AddressStep::Street,
-            |st, rctx| rctx.prompt_text_args("address.ask_street", &[("city", &st.city)]),
-            parse_non_empty,
-            "address.invalid_street",
-            |st, street| st.street = street,
-        )
-        .build()
-        .expect("address subdialog must build cleanly")
+pub fn address_subdialog() -> FormDialogOf<Address, DynClient, RestaurantDeps, RestaurantError> {
+    Address::dialog().finish()
 }
 
 // ---------------------------------------------------------------------------
-// 4. Table Booking Dialog (`D4` + `D5` + `dialog!` + state-bound widgets)
+// 4. Table Booking Dialog (typed `dialog!` v2 + bound widgets + `Address` subdialog)
 // ---------------------------------------------------------------------------
-
-/// Typed windows of [`booking_dialog`].
-#[derive(FlowStep, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BookStep {
-    /// Enter validated booking date (`YYYY-MM-DD`).
-    #[step("date")]
-    Date,
-    /// Pick evening time slot from paged 2-column grid.
-    #[step("time")]
-    Time,
-    /// Step guest count (`1..=12`).
-    #[step("guests")]
-    Guests,
-    /// Pick seating zone (`radio_for`) and optional extras (`multiselect_for`).
-    #[step("prefs")]
-    Prefs,
-    /// Preview dining hall photo (`text <-> media` transition).
-    #[step("photo")]
-    Photo,
-    /// Review and confirm booking under unique `S3` operational key.
-    #[step("confirm")]
-    Confirm,
-}
 
 /// The 12 restaurant evening time slots (`17:00`..`22:30`) paged 6 per page (`D5`).
 pub const TIME_SLOTS: &[&str] = &[
@@ -669,49 +520,42 @@ impl Default for BookingState {
     }
 }
 
-fn render_booking_confirm_ctx(state: &BookingState, rctx: &RenderCtx<'_>) -> RenderedWindow {
+fn render_booking_confirm_ui(state: &BookingState, ui: &mut booking::ConfirmUi<'_>) {
     let guests_s = state.guests.to_string();
-    let zone_str = rctx.t(state.zone.i18n_key());
+    let zone_str = ui.t(state.zone.i18n_key());
     let mut lines = vec![
-        rctx.t("booking.confirm_header"),
+        ui.t("booking.confirm_header"),
         String::new(),
-        rctx.t_args("booking.field_date", &[("date", &state.date)]),
-        rctx.t_args("booking.field_time", &[("time", &state.time_slot)]),
-        rctx.t_args("booking.field_guests", &[("guests", &guests_s)]),
-        rctx.t_args("booking.field_zone", &[("zone", &zone_str)]),
+        ui.t_args("booking.field_date", &[("date", &state.date)]),
+        ui.t_args("booking.field_time", &[("time", &state.time_slot)]),
+        ui.t_args("booking.field_guests", &[("guests", &guests_s)]),
+        ui.t_args("booking.field_zone", &[("zone", &zone_str)]),
     ];
     if !state.extras.is_empty() {
         let extras_str = state
             .extras
             .iter()
-            .map(|id| rctx.t(&format!("extra.{id}")))
+            .map(|id| ui.t(&format!("extra.{id}")))
             .collect::<Vec<_>>()
             .join(", ");
-        lines.push(rctx.t_args("booking.field_extras", &[("extras", &extras_str)]));
+        lines.push(ui.t_args("booking.field_extras", &[("extras", &extras_str)]));
     }
     if let Some(addr) = &state.delivery_address {
-        lines.push(rctx.t_args("booking.field_delivery", &[("address", addr)]));
+        lines.push(ui.t_args("booking.field_delivery", &[("address", addr)]));
     }
-    lines.push(rctx.t("booking.field_restaurant"));
+    lines.push(ui.t("booking.field_restaurant"));
     lines.push(String::new());
-    lines.push(rctx.t("booking.confirm_footer"));
+    lines.push(ui.t("booking.confirm_footer"));
 
-    RenderedWindow::new(
-        RichText::plain(lines.join("\n")),
-        vec![
-            vec![DialogButton::action(rctx.t("booking.btn_confirm"), "book")],
-            vec![DialogButton::start_sub_as(
-                rctx.t("booking.btn_address"),
-                "address",
-                "delivery_address",
-            )],
-            vec![DialogButton::goto(
-                rctx.t("booking.btn_photo"),
-                BookStep::Photo,
-            )],
-            vec![DialogButton::back(rctx.t("common.back"))],
-        ],
-    )
+    ui.text(lines.join("\n"));
+    ui.btn_action(ui.t("booking.btn_confirm"), booking::ConfirmAct::Book);
+    ui.btn_sub_as(
+        ui.t("booking.btn_address"),
+        "address",
+        booking::Sub::Address,
+    );
+    ui.btn_goto(ui.t("booking.btn_photo"), BookStep::Photo);
+    ui.btn_back();
 }
 
 /// Pure renderer for the Booking `confirm` screen (matches Telega's `booking_confirm_frame_{en,ru}`).
@@ -723,14 +567,9 @@ pub fn render_booking_confirm_frame(
 ) -> RenderedWindow {
     let labels = Labels::from_translator(i18n, locale);
     let rctx = RenderCtx::for_test(locale, &labels).with_translator(i18n);
-    render_booking_confirm_ctx(state, &rctx)
-}
-
-fn zone_select_items(wctx: &WidgetRenderCtx<'_, BookingState>) -> Vec<SelectItem> {
-    [Zone::Terrace, Zone::Hall, Zone::Vip]
-        .into_iter()
-        .map(|z| SelectItem::new(z.id(), wctx.t(z.i18n_key())))
-        .collect()
+    let mut ui = booking::ConfirmUi::new(&rctx, RestaurantDeps::BACK_KEY);
+    render_booking_confirm_ui(state, &mut ui);
+    ui.finish()
 }
 
 fn extra_select_items(wctx: &WidgetRenderCtx<'_, BookingState>) -> Vec<SelectItem> {
@@ -745,9 +584,9 @@ fn extra_select_items(wctx: &WidgetRenderCtx<'_, BookingState>) -> Vec<SelectIte
 }
 
 async fn confirm_booking(
-    st: BookingState,
+    st: &mut BookingState,
     ctx: RestaurantCtx,
-) -> Result<DialogAction<BookingState>, RestaurantError> {
+) -> Result<booking::Nav, RestaurantError> {
     if st.date.is_empty() {
         return Err(RestaurantError::Incomplete("date"));
     }
@@ -786,7 +625,7 @@ async fn confirm_booking(
     ctx.deps
         .maybe_abort(CrashHook::AfterDomainCommitBeforeFormDelete);
 
-    Ok(DialogAction::done(st))
+    Ok(Nav::done())
 }
 
 async fn notify_booking_confirmed(
@@ -794,147 +633,80 @@ async fn notify_booking_confirmed(
     ctx: RestaurantCtx,
 ) -> Result<(), RestaurantError> {
     ctx.deps.maybe_abort(CrashHook::AfterFormDeleteBeforeNotify);
-    let msg = ctx.deps.i18n.translate(
-        &ctx.locale,
+    let msg = ctx.t_args(
         "booking.confirmed",
         &[("date", &st.date), ("time", &st.time_slot)],
     );
-    let _ = ctx
-        .send_text(msg)
-        .await
-        .map_err(|e| RestaurantError::Api(e.to_string()))?;
+    let _ = ctx.send_text(msg).await?;
     Ok(())
 }
 
-fn render_booking_time(st: &BookingState, rctx: &RenderCtx<'_>) -> RenderedWindow {
-    RenderedWindow::new(
-        RichText::plain(rctx.t_args("booking.ask_time", &[("date", &st.date)])),
-        vec![vec![DialogButton::back(rctx.t("common.back"))]],
-    )
-}
-
-fn render_booking_guests(_: &BookingState, rctx: &RenderCtx<'_>) -> RenderedWindow {
-    RenderedWindow::new(
-        RichText::plain(rctx.t("booking.ask_guests")),
-        vec![
-            vec![DialogButton::goto_as(
-                rctx.t("booking.guests_continue"),
-                "next",
-                BookStep::Prefs,
-            )],
-            vec![DialogButton::back(rctx.t("common.back"))],
-        ],
-    )
-}
-
-fn render_booking_prefs(_: &BookingState, rctx: &RenderCtx<'_>) -> RenderedWindow {
-    RenderedWindow::new(
-        RichText::plain(rctx.t("booking.ask_prefs")),
-        vec![vec![DialogButton::back(rctx.t("common.back"))]],
-    )
-}
-
-fn render_booking_photo(_: &BookingState, rctx: &RenderCtx<'_>) -> RenderedWindow {
-    RenderedWindow::new(
-        RichText::plain(rctx.t("booking.photo_caption")),
-        vec![vec![DialogButton::back(rctx.t("common.back"))]],
-    )
-    .with_media(DialogMedia::photo("bella_vista_hall_photo"))
-}
-
-/// Build the `D4`/`D5` Table Booking [`Dialog`] using `dialog!`, typed [`BookStep`],
-/// state-bound widgets (`counter_for`, `radio_for`, `multiselect_for`), `paged_select_sync`,
-/// built-in navigation buttons, embedded `delivery_address` subdialog, and `S3` commit + [`CrashHook`].
-#[must_use]
-pub fn booking_dialog() -> Dialog<BookingState, DynClient, RestaurantDeps, RestaurantError> {
-    let address_sub = address_subdialog();
-
-    dialog! {
-        id: "booking",
-        steps: BookStep,
-        initial: BookStep::Date,
-        state: |ctx: &RestaurantCtx| BookingState {
+dialog! {
+    /// Build the `D4`/`D5` Table Booking [`Dialog`](relega_flow::dialog::Dialog).
+    #[must_use]
+    pub fn booking_dialog(env: RestaurantDeps, api: DynClient, err: RestaurantError) -> BookingState (
+        id = "booking",
+        spec = Booking,
+        step = pub enum BookStep,
+        initial = Date,
+        ttl = 600s,
+        show_mode = ShowMode::EditLive,
+        init = |ctx| BookingState {
             booking_id: ctx.deps.next_booking_id(&ctx.bot_key, &ctx.session_key),
             ..BookingState::default()
         },
-        ttl_ms: 600_000,
-        show_mode: ShowMode::EditLive,
-        i18n_from_deps: |deps: &RestaurantDeps| &deps.i18n,
-
-        prompt BookStep::Date => {
-            key: "booking.ask_date",
-            validate: |raw| CalendarDate::parse_iso(raw.trim()).map(CalendarDate::to_iso),
-            error: "booking.invalid_date",
-            apply: |st: &mut BookingState, date| st.date = date,
-            next: BookStep::Time,
-        }
-
-        window BookStep::Time => {
-            render: render_booking_time,
-            widgets: [
-                paged_select_sync(
-                    "slot",
-                    |_| TIME_SLOTS.iter().map(|&s| SelectItem::new(s, s)).collect(),
-                    6,
-                    2,
-                    |mut st: BookingState, slot| {
-                        st.time_slot = slot;
-                        DialogAction::goto(BookStep::Guests, st)
-                    },
-                ),
-            ],
-        }
-
-        window BookStep::Guests => {
-            render: render_booking_guests,
-            widgets: [
-                counter_for(
-                    "n", 1, 12, 1,
-                    |st: &BookingState| i64::from(st.guests),
-                    |st: &mut BookingState, n| st.guests = u8::try_from(n.clamp(1, 12)).unwrap_or(2),
-                ),
-            ],
-        }
-
-        window BookStep::Prefs => {
-            render: render_booking_prefs,
-            widgets: [
-                radio_for(
-                    "zone",
-                    zone_select_items,
-                    |st: &BookingState| Some(st.zone.id().to_owned()),
-                    |st: &mut BookingState, picked| {
-                        if let Some(zone) = Zone::parse(picked) {
-                            st.zone = zone;
-                        }
-                    },
-                ),
-                multiselect_for(
-                    "extras",
-                    extra_select_items,
-                    0, 3,
-                    BookStep::Confirm,
-                    |st: &BookingState| st.extras.as_slice(),
-                    |st: &mut BookingState, values| st.extras = values,
-                ),
-            ],
-        }
-
-        window BookStep::Photo => {
-            render: render_booking_photo,
-        }
-
-        window BookStep::Confirm => {
-            render: render_booking_confirm_ctx,
-            on_click "book" => confirm_booking,
-        }
-
-        subdialog &address_sub => |_, _| AddressState::default(),
-        on_sub_result BookStep::Confirm, &address_sub => sync |mut st: BookingState, addr| {
-            st.delivery_address = Some(format!("{}, {}", addr.city, addr.street));
-            DialogAction::stay(st)
+        subs = {
+            Address => address_subdialog(),
         },
-        on_done: notify_booking_confirmed,
+        on_done = notify_booking_confirmed,
+    ) {
+        prompt Date("date") {
+            ask: "booking.ask_date",
+            err: "booking.invalid_date",
+            parse: |raw| CalendarDate::parse_iso(raw.trim()).map(CalendarDate::to_iso),
+            bind: state.date,
+            next: Time,
+        }
+
+        window Time("time") {
+            back;
+            text: "booking.ask_time", args(date);
+            widget paged_select("slot", page = 6, cols = 2) {
+                items: |_| TIME_SLOTS.iter().map(|&s| SelectItem::new(s, s)).collect(),
+                bind: state.time_slot,
+                next: Guests,
+            };
+        }
+
+        window Guests("guests") {
+            text: "booking.ask_guests";
+            buttons: [
+                goto("booking.guests_continue" as "next" => Prefs),
+                back,
+            ];
+            widget counter("n", 1..=12, step = 1, bind = state.guests);
+        }
+
+        window Prefs("prefs") {
+            back;
+            text: "booking.ask_prefs";
+            widget radio("zone", bind = state.zone);
+            widget multiselect("extras", 0..=3, items = extra_select_items, bind = state.extras, next = Confirm);
+        }
+
+        window Photo("photo") {
+            back;
+            text: "booking.photo_caption";
+            media: DialogMedia::photo("bella_vista_hall_photo");
+        }
+
+        window Confirm("confirm") {
+            view: render_booking_confirm_ui;
+            on book => confirm_booking;
+            on_sub sync Address => |st, addr| {
+                st.delivery_address = Some(format!("{}, {}", addr.city, addr.street));
+                Nav::stay()
+            };
+        }
     }
-    .expect("booking dialog must build cleanly")
 }

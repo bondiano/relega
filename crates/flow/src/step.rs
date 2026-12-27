@@ -16,6 +16,9 @@ pub trait FlowStep: Copy + Eq + Hash + Send + Sync + 'static {
     /// All declared step variants in definition order.
     const ALL_STEPS: &'static [Self];
 
+    /// Stable wire names in definition order (populated automatically by `#[derive(FlowStep)]`).
+    const WIRE_NAMES: &'static [&'static str] = &[];
+
     /// Stable wire name persisted to storage for this step.
     fn wire_name(self) -> &'static str;
 

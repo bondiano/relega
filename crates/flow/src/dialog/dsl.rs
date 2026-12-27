@@ -1,200 +1,327 @@
-//! Compact declarative `dialog!` macro expanding directly onto the typed
-//! [`crate::dialog::Dialog`] builder without hidden allocations or proc macros.
+//! Compile-time-verified dialog DSLs (`#[derive(DialogForm)]`, `#[derive(RadioChoice)]`,
+//! and the typed [`dialog!`] macro).
+//!
+//! # Compile-time safety guarantees
+//!
+//! Every guarantee below is verified by `compile_fail` doctests:
+//!
+//! ## `#[derive(DialogForm)]`
+//!
+//! 1. Forms with zero `#[step(...)]` fields fail to compile:
+//! ```compile_fail
+//! use relega_flow::DialogForm;
+//! use serde::{Deserialize, Serialize};
+//! #[derive(DialogForm, Clone, Debug, Serialize, Deserialize)]
+//! #[form(id = "empty")]
+//! struct EmptyForm {
+//!     #[form(default)]
+//!     meta: String,
+//! }
+//! ```
+//!
+//! 2. Duplicate step wire names fail to compile:
+//! ```compile_fail
+//! use relega_flow::DialogForm;
+//! use relega_flow::dialog::NonEmptyText;
+//! use serde::{Deserialize, Serialize};
+//! #[derive(DialogForm, Clone, Debug, Serialize, Deserialize)]
+//! #[form(id = "dup")]
+//! struct DupForm {
+//!     #[step("same", ask = "a", err = "e")]
+//!     a: NonEmptyText,
+//!     #[step("same", ask = "b", err = "e")]
+//!     b: NonEmptyText,
+//! }
+//! ```
+//!
+//! 3. Reserved characters (`:`, `.`, `@`) in form or step IDs fail to compile:
+//! ```compile_fail
+//! use relega_flow::DialogForm;
+//! use relega_flow::dialog::NonEmptyText;
+//! use serde::{Deserialize, Serialize};
+//! #[derive(DialogForm, Clone, Debug, Serialize, Deserialize)]
+//! #[form(id = "bad:id")]
+//! struct BadIdForm {
+//!     #[step("a", ask = "a", err = "e")]
+//!     a: NonEmptyText,
+//! }
+//! ```
+//!
+//! 4. Exceeding Telegram's 64-byte `callback_data` budget fails to compile:
+//! ```compile_fail
+//! use relega_flow::DialogForm;
+//! use relega_flow::dialog::NonEmptyText;
+//! use serde::{Deserialize, Serialize};
+//! #[derive(DialogForm, Clone, Debug, Serialize, Deserialize)]
+//! #[form(id = "very_long_dialog_identifier_exceeding_budget")]
+//! struct TooLongForm {
+//!     #[step("and_a_very_long_window_step_name", ask = "a", err = "e")]
+//!     a: NonEmptyText,
+//! }
+//! ```
+//!
+//! 5. Forward references in `args(...)` fail to compile:
+//! ```compile_fail
+//! use relega_flow::DialogForm;
+//! use relega_flow::dialog::NonEmptyText;
+//! use serde::{Deserialize, Serialize};
+//! #[derive(DialogForm, Clone, Debug, Serialize, Deserialize)]
+//! #[form(id = "fwd")]
+//! struct ForwardArgForm {
+//!     #[step("city", ask = "ask_city", args(street), err = "e")]
+//!     city: NonEmptyText,
+//!     #[step("street", ask = "ask_street", err = "e")]
+//!     street: NonEmptyText,
+//! }
+//! ```
+//!
+//! 6. Typestate blocks `.finish()` when `confirm(...)` is declared without `.summary(...)` / `.on_confirm(...)`:
+//! ```compile_fail
+//! use relega_flow::DialogForm;
+//! use relega_flow::dialog::{DynClient, FormDialogOf, NonEmptyText};
+//! use serde::{Deserialize, Serialize};
+//! #[derive(DialogForm, Clone, Debug, Serialize, Deserialize)]
+//! #[form(id = "need_confirm", confirm(step = "confirm", btn = "ok"))]
+//! struct NeedConfirm {
+//!     #[step("name", ask = "a", err = "e")]
+//!     name: NonEmptyText,
+//! }
+//! fn build() -> FormDialogOf<NeedConfirm, DynClient, (), String> {
+//!     NeedConfirm::dialog().finish()
+//! }
+//! ```
+//!
+//! 7. Forms without `confirm(...)` do not expose `.on_confirm(...)`:
+//! ```compile_fail
+//! use relega_flow::DialogForm;
+//! use relega_flow::dialog::{DynClient, FormDialogOf, NonEmptyText};
+//! use serde::{Deserialize, Serialize};
+//! #[derive(DialogForm, Clone, Debug, Serialize, Deserialize)]
+//! #[form(id = "no_confirm")]
+//! struct NoConfirm {
+//!     #[step("name", ask = "a", err = "e")]
+//!     name: NonEmptyText,
+//! }
+//! fn build() -> FormDialogOf<NoConfirm, DynClient, (), String> {
+//!     NoConfirm::dialog().on_confirm(|_, _| async { Ok(()) }).finish()
+//! }
+//! ```
+//!
+//! ## `#[derive(RadioChoice)]`
+//!
+//! 8. Duplicate wire IDs fail to compile:
+//! ```compile_fail
+//! use relega_flow::RadioChoice;
+//! #[derive(RadioChoice, Clone, Copy, PartialEq, Eq)]
+//! enum BadChoice {
+//!     #[choice("dup")]
+//!     A,
+//!     #[choice("dup")]
+//!     B,
+//! }
+//! ```
+//!
+//! ## Typed `dialog!` v2 (all 5 pillars)
+//!
+//! 9. Scoped `Nav`: jumping to a foreign `FlowStep` enum fails to compile:
+//! ```compile_fail,E0308
+//! use relega_flow::{FlowStep, dialog};
+//! use relega_flow::dialog::{DynClient, Nav};
+//! use serde::{Deserialize, Serialize};
+//! #[derive(FlowStep, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+//! enum OtherStep {
+//!     #[step("other")]
+//!     Other,
+//! }
+//! #[derive(Clone, Default, Serialize, Deserialize)]
+//! struct St;
+//! dialog! {
+//!     fn bad_nav(api: DynClient, err: String) -> St (
+//!         id = "bad_nav",
+//!         step = enum MyStep,
+//!         initial = A,
+//!     ) {
+//!         window A("a") {
+//!             view: |_, ui| { ui.btn_action("Go", bad_nav::AAct::Go); };
+//!             on sync go => |_| Nav::goto(OtherStep::Other);
+//!         }
+//!     }
+//! }
+//! # fn main() {}
+//! ```
+//!
+//! 10. Scoped `Sub`: referencing an unattached subdialog in `on_sub` fails to compile:
+//! ```compile_fail
+//! use relega_flow::dialog;
+//! use relega_flow::dialog::DynClient;
+//! use serde::{Deserialize, Serialize};
+//! #[derive(Clone, Default, Serialize, Deserialize)]
+//! struct St;
+//! dialog! {
+//!     fn bad_sub(api: DynClient, err: String) -> St (
+//!         id = "bad_sub",
+//!         step = enum MyStep,
+//!         initial = A,
+//!     ) {
+//!         window A("a") {
+//!             text: "hi";
+//!             on_sub sync MissingSub => |_, _| relega_flow::dialog::Nav::stay();
+//!         }
+//!     }
+//! }
+//! # fn main() {}
+//! ```
+//!
+//! 11. Typed `Act = Infallible`: calling `ui.btn_action(...)` on a window with no `on` handlers fails:
+//! ```compile_fail,E0308
+//! use relega_flow::dialog;
+//! use relega_flow::dialog::DynClient;
+//! use serde::{Deserialize, Serialize};
+//! #[derive(Clone, Default, Serialize, Deserialize)]
+//! struct St;
+//! dialog! {
+//!     fn no_act(api: DynClient, err: String) -> St (
+//!         id = "no_act",
+//!         step = enum MyStep,
+//!         initial = A,
+//!     ) {
+//!         window A("a") {
+//!             view: |_, ui| {
+//!                 ui.btn_action("Nope", "nope");
+//!             };
+//!         }
+//!     }
+//! }
+//! # fn main() {}
+//! ```
+//!
+//! 12. `dead_code` catches an `on <action>` handler whose button is never rendered:
+//! ```compile_fail
+//! #![deny(dead_code)]
+//! use relega_flow::dialog;
+//! use relega_flow::dialog::{DynClient, Nav};
+//! use serde::{Deserialize, Serialize};
+//! #[derive(Clone, Default, Serialize, Deserialize)]
+//! struct St;
+//! dialog! {
+//!     fn orphan_act(api: DynClient, err: String) -> St (
+//!         id = "orphan_act",
+//!         step = enum MyStep,
+//!         initial = A,
+//!     ) {
+//!         window A("a") {
+//!             text: "hi";
+//!             on sync orphan => |_| Nav::stay();
+//!         }
+//!     }
+//! }
+//! fn main() { let _ = orphan_act(); }
+//! ```
+//!
+//! 13. Exhaustiveness: omitting a variant of an existing `FlowStep` enum fails (`E0004`):
+//! ```compile_fail,E0004
+//! use relega_flow::{FlowStep, dialog};
+//! use relega_flow::dialog::DynClient;
+//! use serde::{Deserialize, Serialize};
+//! #[derive(FlowStep, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+//! enum Two {
+//!     #[step("a")]
+//!     A,
+//!     #[step("b")]
+//!     B,
+//! }
+//! #[derive(Clone, Default, Serialize, Deserialize)]
+//! struct St;
+//! dialog! {
+//!     fn missing_step(api: DynClient, err: String) -> St (
+//!         id = "missing",
+//!         step = Two,
+//!         initial = A,
+//!     ) {
+//!         window A {
+//!             text: "only a";
+//!         }
+//!     }
+//! }
+//! # fn main() {}
+//! ```
+//!
+//! 14. Compile-time `const` 64-byte nested subdialog budget check (`assert_sub_fits`):
+//! ```compile_fail,E0080
+//! use relega_flow::{DialogForm, dialog};
+//! use relega_flow::dialog::{DynClient, FormDialogOf, NonEmptyText};
+//! use serde::{Deserialize, Serialize};
+//! #[derive(DialogForm, Clone, Debug, Serialize, Deserialize)]
+//! #[form(id = "sub_with_a_very_long_id_name")]
+//! struct LongSub {
+//!     #[step("long_sub_window_step", ask = "a", err = "e")]
+//!     field: NonEmptyText,
+//! }
+//! fn long_sub() -> FormDialogOf<LongSub, DynClient, (), String> {
+//!     LongSub::dialog().finish()
+//! }
+//! #[derive(Clone, Default, Serialize, Deserialize)]
+//! struct ParentSt;
+//! dialog! {
+//!     fn long_parent(api: DynClient, err: String) -> ParentSt (
+//!         id = "parent_with_long_id",
+//!         step = enum PStep,
+//!         initial = Home,
+//!         subs = {
+//!             LongSub => long_sub(),
+//!         },
+//!     ) {
+//!         window Home("home") {
+//!             text: "hi";
+//!         }
+//!     }
+//! }
+//! # fn main() {}
+//! ```
+//!
+//! 15. Duplicate widget ID on the same window fails at compile time:
+//! ```compile_fail
+//! use relega_flow::dialog;
+//! use relega_flow::dialog::DynClient;
+//! use serde::{Deserialize, Serialize};
+//! #[derive(Clone, Default, Serialize, Deserialize)]
+//! struct St { a: u8, b: u8 }
+//! dialog! {
+//!     fn dup_widget(api: DynClient, err: String) -> St (
+//!         id = "dup_w",
+//!         step = enum WStep,
+//!         initial = Home,
+//!     ) {
+//!         window Home("home") {
+//!             text: "hi";
+//!             widget counter("same", 1..=5, step = 1, bind = state.a);
+//!             widget counter("same", 1..=5, step = 1, bind = state.b);
+//!         }
+//!     }
+//! }
+//! # fn main() {}
+//! ```
+//!
+//! 16. `bind = state.<field>` enforces field trait bounds (cannot bind `counter` to `String`):
+//! ```compile_fail,E0277
+//! use relega_flow::dialog;
+//! use relega_flow::dialog::DynClient;
+//! use serde::{Deserialize, Serialize};
+//! #[derive(Clone, Default, Serialize, Deserialize)]
+//! struct St { not_a_number: String }
+//! dialog! {
+//!     fn bad_bind(api: DynClient, err: String) -> St (
+//!         id = "bad_bind",
+//!         step = enum BStep,
+//!         initial = Home,
+//!     ) {
+//!         window Home("home") {
+//!             text: "hi";
+//!             widget counter("n", 1..=5, step = 1, bind = state.not_a_number);
+//!         }
+//!     }
+//! }
+//! # fn main() {}
+//! ```
 
-/// Build a validated [`crate::dialog::Dialog`] using a compact declarative syntax.
-///
-/// Expands directly onto a single chained [`crate::dialog::Dialog::builder`],
-/// [`crate::dialog::Window`], and [`crate::dialog::PromptWindow`] expression so full
-/// bidirectional type inference, `#[derive(FlowStep)]` exhaustiveness checks, and
-/// build-time callback budget checks run identically to the builder API.
-///
-/// # Supported clauses
-///
-/// Header (in order):
-/// - `id: <expr>,`
-/// - `steps: <FlowStepType>,` *(optional; checks every variant has a window at `build`)*
-/// - `initial: <window_id_expr>,`
-/// - `state: <init_closure>,`
-///
-/// Body (any order):
-/// - `ttl_ms: <u64_expr>,` / `ttl: <Duration_expr>,`
-/// - `show_mode: <ShowMode_expr>,`
-/// - `i18n: <translator_expr>,` / `i18n_from_deps: <project_closure>,`
-/// - `labels: <labels_closure>,`
-/// - `prompt <window_id> => { key: <expr>, validate: <parse_fn>, error: <err_key>, apply: <apply_fn>, next: <next_id> [or finish: true], [back: <key>,] [show_mode: <mode>,] }`
-/// - `window <window_id> => { render: <render_fn>, ... }` (or `load_sync: <fn>, render: <fn>,` or `load: <fn>, render: <fn>,` plus optional `show_mode`, `widgets: [...]`, `on_click "id" => <fn>`, `on_click_arg "id" => <fn>`, `on_click_sync "id" => <fn>`, `on_action: <fn>`, `on_action_sync: <fn>`, `on_text: <fn>`, `on_text_sync: <fn>`, `on_message: <fn>`)
-/// - `subdialog <sub_expr> => <init_closure>,`
-/// - `on_sub_result <window_id>, <sub_expr> => sync <handler>,`
-/// - `on_sub_result <window_id>, <sub_expr> => <async_handler>,`
-/// - `on_done: <async_handler>,`
-#[macro_export]
-macro_rules! dialog {
-    (
-        id: $id:expr,
-        steps: $step_ty:ty,
-        initial: $initial:expr,
-        state: $init_state:expr,
-        $($rest:tt)*
-    ) => {
-        $crate::__dialog_body!(
-            $crate::dialog::Dialog::typed::<$step_ty, _>($id, $initial, $init_state);
-            $($rest)*
-        )
-    };
-    (
-        id: $id:expr,
-        initial: $initial:expr,
-        state: $init_state:expr,
-        $($rest:tt)*
-    ) => {
-        $crate::__dialog_body!(
-            $crate::dialog::Dialog::builder($id, $init_state).initial($initial);
-            $($rest)*
-        )
-    };
-}
-
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __dialog_body {
-    ($acc:expr;) => {
-        $acc.build()
-    };
-    ($acc:expr; ttl_ms: $ttl:expr, $($rest:tt)*) => {
-        $crate::__dialog_body!($acc.ttl_ms($ttl); $($rest)*)
-    };
-    ($acc:expr; ttl: $ttl:expr, $($rest:tt)*) => {
-        $crate::__dialog_body!($acc.ttl($ttl); $($rest)*)
-    };
-    ($acc:expr; show_mode: $mode:expr, $($rest:tt)*) => {
-        $crate::__dialog_body!($acc.show_mode($mode); $($rest)*)
-    };
-    ($acc:expr; i18n: $tr:expr, $($rest:tt)*) => {
-        $crate::__dialog_body!($acc.i18n($tr); $($rest)*)
-    };
-    ($acc:expr; i18n_from_deps: $proj:expr, $($rest:tt)*) => {
-        $crate::__dialog_body!($acc.i18n_from_deps($proj); $($rest)*)
-    };
-    ($acc:expr; labels: $labels:expr, $($rest:tt)*) => {
-        $crate::__dialog_body!($acc.labels($labels); $($rest)*)
-    };
-    ($acc:expr; prompt $wid:expr => { $($pbody:tt)* } $(,)? $($rest:tt)*) => {
-        $crate::__dialog_body!(
-            $acc.window($crate::__dialog_prompt!($wid; $($pbody)*));
-            $($rest)*
-        )
-    };
-    ($acc:expr; window $wid:expr => { $($wbody:tt)* } $(,)? $($rest:tt)*) => {
-        $crate::__dialog_body!(
-            $acc.window($crate::__dialog_window!($wid; $($wbody)*));
-            $($rest)*
-        )
-    };
-    ($acc:expr; subdialog $sub:expr => $init:expr, $($rest:tt)*) => {
-        $crate::__dialog_body!($acc.subdialog($sub, $init); $($rest)*)
-    };
-    ($acc:expr; on_sub_result $wid:expr, $sub:expr => sync $handler:expr, $($rest:tt)*) => {
-        $crate::__dialog_body!($acc.on_sub_result_sync($wid, $sub, $handler); $($rest)*)
-    };
-    ($acc:expr; on_sub_result $wid:expr, $sub:expr => $handler:expr, $($rest:tt)*) => {
-        $crate::__dialog_body!($acc.on_sub_result_async($wid, $sub, $handler); $($rest)*)
-    };
-    ($acc:expr; on_done: $handler:expr $(, $($rest:tt)*)?) => {
-        $crate::__dialog_body!($acc.on_done_async($handler); $($($rest)*)?)
-    };
-}
-
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __dialog_prompt {
-    ($wid:expr; key: $key:expr, $($rest:tt)*) => {
-        $crate::__dialog_prompt_rest!($crate::dialog::Window::prompt($wid, $key); $($rest)*)
-    };
-    ($wid:expr; prompt_with: $render:expr, $($rest:tt)*) => {
-        $crate::__dialog_prompt_rest!($crate::dialog::Window::prompt_with($wid, $render); $($rest)*)
-    };
-}
-
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __dialog_prompt_rest {
-    ($acc:expr;) => {
-        $acc.build()
-    };
-    ($acc:expr; back: $key:expr $(, $($rest:tt)*)?) => {
-        $crate::__dialog_prompt_rest!($acc.with_back($key); $($($rest)*)?)
-    };
-    ($acc:expr; show_mode: $mode:expr $(, $($rest:tt)*)?) => {
-        $crate::__dialog_prompt_rest!($acc.show_mode($mode); $($($rest)*)?)
-    };
-    ($acc:expr; validate: $parse:expr, error: $err:expr, apply: $apply:expr $(, $($rest:tt)*)?) => {
-        $crate::__dialog_prompt_rest!($acc.validate($parse, $err, $apply); $($($rest)*)?)
-    };
-    ($acc:expr; next: $next:expr $(, $($rest:tt)*)?) => {
-        $crate::__dialog_prompt_rest!($acc.next($next); $($($rest)*)?)
-    };
-    ($acc:expr; finish: true $(, $($rest:tt)*)?) => {
-        $crate::__dialog_prompt_rest!($acc.finish(); $($($rest)*)?)
-    };
-}
-
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __dialog_window {
-    ($wid:expr; load_sync: $load:expr, render: $render:expr $(, $($rest:tt)*)?) => {
-        $crate::__dialog_window_rest!(
-            $crate::dialog::Window::derived($wid, $load, $render);
-            $($($rest)*)?
-        )
-    };
-    ($wid:expr; load: $load:expr, render: $render:expr $(, $($rest:tt)*)?) => {
-        $crate::__dialog_window_rest!(
-            $crate::dialog::Window::loaded($wid, $load, $render);
-            $($($rest)*)?
-        )
-    };
-    ($wid:expr; render: $render:expr $(, $($rest:tt)*)?) => {
-        $crate::__dialog_window_rest!(
-            $crate::dialog::Window::view($wid, $render);
-            $($($rest)*)?
-        )
-    };
-}
-
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __dialog_window_rest {
-    ($acc:expr;) => {
-        $acc
-    };
-    ($acc:expr; show_mode: $mode:expr $(, $($rest:tt)*)?) => {
-        $crate::__dialog_window_rest!($acc.show_mode($mode); $($($rest)*)?)
-    };
-    ($acc:expr; widgets: [ $($widget:expr),* $(,)? ] $(, $($rest:tt)*)?) => {
-        $crate::__dialog_window_rest!($acc $(.widget($widget))*; $($($rest)*)?)
-    };
-    ($acc:expr; on_click $act:literal => $handler:expr $(, $($rest:tt)*)?) => {
-        $crate::__dialog_window_rest!($acc.on_click($act, $handler); $($($rest)*)?)
-    };
-    ($acc:expr; on_click_arg $act:literal => $handler:expr $(, $($rest:tt)*)?) => {
-        $crate::__dialog_window_rest!($acc.on_click_arg($act, $handler); $($($rest)*)?)
-    };
-    ($acc:expr; on_click_sync $act:literal => $handler:expr $(, $($rest:tt)*)?) => {
-        $crate::__dialog_window_rest!($acc.on_click_sync($act, $handler); $($($rest)*)?)
-    };
-    ($acc:expr; on_action: $handler:expr $(, $($rest:tt)*)?) => {
-        $crate::__dialog_window_rest!($acc.on_action_async($handler); $($($rest)*)?)
-    };
-    ($acc:expr; on_action_sync: $handler:expr $(, $($rest:tt)*)?) => {
-        $crate::__dialog_window_rest!($acc.on_action_sync($handler); $($($rest)*)?)
-    };
-    ($acc:expr; on_text: $handler:expr $(, $($rest:tt)*)?) => {
-        $crate::__dialog_window_rest!($acc.on_text_async($handler); $($($rest)*)?)
-    };
-    ($acc:expr; on_text_sync: $handler:expr $(, $($rest:tt)*)?) => {
-        $crate::__dialog_window_rest!($acc.on_text_sync($handler); $($($rest)*)?)
-    };
-    ($acc:expr; on_message: $handler:expr $(, $($rest:tt)*)?) => {
-        $crate::__dialog_window_rest!($acc.on_message_async($handler); $($($rest)*)?)
-    };
-}
+pub use relega_macros::{DialogForm, RadioChoice, dialog};

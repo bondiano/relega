@@ -19,8 +19,8 @@ use relega_i18n::telegram::resolve_telegram_locale;
 use relega_reqwest::telegram;
 use relega_restaurant::db::RestaurantDb;
 use relega_restaurant::dialogs::{
-    RestaurantCtx, RestaurantDeps, RestaurantError, booking_dialog, menu_dialog,
-    open_bookings_list, registration_dialog, switch_language,
+    Booking, Menu, Registration, RestaurantCtx, RestaurantDeps, RestaurantError, booking_dialog,
+    menu_dialog, open_bookings_list, registration_dialog, switch_language,
 };
 use relega_restaurant::i18n::{Locale, RestaurantCommand, startup_commands};
 use relega_sqlite::SqliteStore;
@@ -74,13 +74,13 @@ async fn handle_command(
 ) -> Result<CommandOutcome, FlowError<RestaurantError>> {
     match cmd {
         RestaurantCommand::Start | RestaurantCommand::Menu => {
-            dialogs.start(&ctx, "menu").await?;
+            dialogs.start_spec::<Menu>(&ctx).await?;
         }
         RestaurantCommand::Register => {
-            dialogs.start(&ctx, "register").await?;
+            dialogs.start_spec::<Registration>(&ctx).await?;
         }
         RestaurantCommand::Book => {
-            dialogs.start(&ctx, "booking").await?;
+            dialogs.start_spec::<Booking>(&ctx).await?;
         }
         RestaurantCommand::Cancel => {
             let _ = dialogs.cancel_all(&ctx).await?;
