@@ -1,139 +1,168 @@
-//! Runnable offline demo exercising the `D4`/`D5` restaurant registration, menu, and booking dialogs.
+//! Runnable Bella Vista Restaurant Telegram bot using SQLite persistence,
+//! RU/EN localization, `#[derive(BotCommands)]`, `DialogApp` live-message dialogs,
+//! and long polling.
+//!
+//! Run with `BOT_TOKEN=<token> cargo run -p relega-restaurant` (optional
+//! `RESTAURANT_DB=bella-vista.sqlite`).
 
-use std::future::Future;
-use std::io;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::env;
+use std::error::Error;
 
-use relega_client::{Client, Transport};
+use relega_client::{DynClient, Execute};
+use relega_core::bot::{Bot, Program};
+use relega_core::command::CommandArgsError;
 use relega_core::scope::TurnScope;
 use relega_flow::dialog::types::DialogCtx;
-use relega_flow::dialog::{attach_on_command, start};
-use relega_flow::{FlowEngine, FlowRegistry, KvFlowStore, WaitInput};
+use relega_flow::dialog::{DialogApp, DialogHandle};
+use relega_flow::{CommandOutcome, FlowError};
+use relega_i18n::telegram::resolve_telegram_locale;
+use relega_reqwest::telegram;
 use relega_restaurant::db::RestaurantDb;
 use relega_restaurant::dialogs::{
-    RestaurantDeps, booking_dialog, menu_dialog, open_bookings_list, registration_dialog,
-    switch_language,
+    RestaurantCtx, RestaurantDeps, RestaurantError, booking_dialog, menu_dialog,
+    open_bookings_list, registration_dialog, switch_language,
 };
-use relega_restaurant::i18n::Locale;
-use relega_storage::{ManualClock, MemoryStore};
-use relega_types::target::ChatTarget;
-use serde_json::{Value, json};
+use relega_restaurant::i18n::{Locale, RestaurantCommand, startup_commands};
+use relega_sqlite::SqliteStore;
+use relega_storage::SystemClock;
+use relega_tokio::{Polling, Registry};
+use relega_types::model::Update;
+use relega_types::update_info::UpdateKind;
+use tokio::signal::ctrl_c;
 
-#[derive(Clone, Default)]
-struct DemoBotApi {
-    next_id: Arc<AtomicI64>,
-    sent_texts: Arc<Mutex<Vec<String>>>,
+const BOT_KEY: &str = "bella-vista";
+
+type RestaurantDialogs = DialogHandle<DynClient, RestaurantDeps, RestaurantError>;
+
+#[derive(Clone)]
+struct BotAppDeps {
+    api: DynClient,
+    restaurant: RestaurantDeps,
 }
 
-impl Transport for DemoBotApi {
-    type Error = io::Error;
-
-    fn post_json(
+impl BotAppDeps {
+    async fn dialog_ctx(
         &self,
-        method: &'static str,
-        body: Vec<u8>,
-    ) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send {
-        let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        if let Some(txt) = parsed.get("text").and_then(Value::as_str)
-            && matches!(method, "sendMessage" | "editMessageText")
-        {
-            self.sent_texts
-                .lock()
-                .expect("sent_texts")
-                .push(format!("[{method}] {txt}"));
-        }
-        let result = match method {
-            "answerCallbackQuery" | "deleteMessage" | "setMyCommands" => json!(true),
-            _ => {
-                let id = parsed
-                    .get("message_id")
-                    .and_then(Value::as_i64)
-                    .unwrap_or_else(|| self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
-                json!({"message_id": id, "date": 1, "chat": {"id": 100, "type": "private"}})
-            }
-        };
-        let bytes = json!({"ok": true, "result": result})
-            .to_string()
-            .into_bytes();
-        async move { Ok(bytes) }
+        update: &Update,
+        scope: TurnScope,
+        session_key: &str,
+    ) -> Option<RestaurantCtx> {
+        let stored = self
+            .restaurant
+            .db
+            .locale_for(BOT_KEY, session_key)
+            .await
+            .ok()
+            .flatten()
+            .map(Locale::code);
+        let locale = resolve_telegram_locale(&self.restaurant.i18n, stored, update);
+        DialogCtx::from_update(
+            self.api.clone(),
+            self.restaurant.clone(),
+            update,
+            scope,
+            locale,
+            BOT_KEY,
+        )
     }
 }
 
+async fn handle_command(
+    cmd: RestaurantCommand,
+    ctx: RestaurantCtx,
+    dialogs: RestaurantDialogs,
+) -> Result<CommandOutcome, FlowError<RestaurantError>> {
+    match cmd {
+        RestaurantCommand::Start | RestaurantCommand::Menu => {
+            dialogs.start(&ctx, "menu").await?;
+        }
+        RestaurantCommand::Register => {
+            dialogs.start(&ctx, "register").await?;
+        }
+        RestaurantCommand::Book => {
+            dialogs.start(&ctx, "booking").await?;
+        }
+        RestaurantCommand::Cancel => {
+            let _ = dialogs.cancel_all(&ctx).await?;
+        }
+        RestaurantCommand::Bookings => {
+            let loc = Locale::from_code(&ctx.locale);
+            let text =
+                open_bookings_list(&ctx.deps.db, &ctx.deps.i18n, BOT_KEY, &ctx.session_key, loc)
+                    .await
+                    .map_err(|err| FlowError::Step(RestaurantError::Db(err)))?;
+            let _ = ctx
+                .send_text(text)
+                .await
+                .map_err(|err| FlowError::Step(RestaurantError::Api(err.to_string())))?;
+        }
+        RestaurantCommand::Lang(requested) => {
+            let target = requested.unwrap_or_else(|| Locale::from_code(&ctx.locale).toggle());
+            let _ = switch_language(dialogs.registry(), &ctx, target).await?;
+        }
+    }
+    Ok(CommandOutcome::Handled)
+}
+
+async fn handle_command_error(
+    err: CommandArgsError,
+    ctx: RestaurantCtx,
+    _dialogs: RestaurantDialogs,
+) -> Result<CommandOutcome, FlowError<RestaurantError>> {
+    let _ = ctx
+        .send_text(err.to_string())
+        .await
+        .map_err(|api_err| FlowError::Step(RestaurantError::Api(api_err.to_string())))?;
+    Ok(CommandOutcome::Handled)
+}
+
 #[tokio::main]
-async fn main() {
-    let api = DemoBotApi::default();
-    let clock = ManualClock::new(1_000);
-    let store = MemoryStore::new(clock.clone());
+async fn main() -> Result<(), Box<dyn Error>> {
+    let token = env::var("BOT_TOKEN")?;
+    let db_path = env::var("RESTAURANT_DB").unwrap_or_else(|_| String::from("bella-vista.sqlite"));
+
+    let api = telegram(token)?;
+    let store = SqliteStore::open(&db_path)?;
     let db = RestaurantDb::new(store.clone());
-    let deps = RestaurantDeps::new(db.clone());
-    let engine = Arc::new(FlowEngine::new(KvFlowStore::new(store), clock));
-    let mut reg = FlowRegistry::new(engine, "bella-vista");
+    let restaurant = RestaurantDeps::new(db);
 
-    let reg_dlg =
-        registration_dialog::<Client<DemoBotApi>, MemoryStore<ManualClock>>(Arc::clone(&deps.i18n));
-    let menu_dlg = menu_dialog::<Client<DemoBotApi>, MemoryStore<ManualClock>>(
-        Arc::clone(&deps.i18n),
-        Arc::clone(&deps.menu),
-    );
-    let book_dlg =
-        booking_dialog::<Client<DemoBotApi>, MemoryStore<ManualClock>>(Arc::clone(&deps.i18n));
-    attach_on_command(&mut reg, "register", &reg_dlg).expect("attach register");
-    attach_on_command(&mut reg, "menu", &menu_dlg).expect("attach menu");
-    attach_on_command(&mut reg, "book", &book_dlg).expect("attach book");
-    reg.register_cancel_command("cancel");
+    for req in startup_commands(&restaurant.i18n) {
+        let _ = api.execute(req).await?;
+    }
 
-    let make_ctx = |locale: &str| DialogCtx {
-        api: Client::new(api.clone()),
-        deps: deps.clone(),
-        scope: TurnScope::new(),
-        target: ChatTarget::new(100),
-        user_id: Some(42),
-        callback_query_id: None,
-        pressed_message_id: None,
-        incoming_is_user_message: true,
-        locale: locale.to_owned(),
-        bot_key: String::from("bella-vista"),
-        session_key: String::from("cs:100:42"),
-    };
+    let dialogs = DialogApp::with_kv(store, SystemClock, BOT_KEY)
+        .dialog(&registration_dialog())?
+        .dialog(&menu_dialog())?
+        .dialog(&booking_dialog())?
+        .build();
 
-    start(&reg, &make_ctx("en"), "menu")
-        .await
-        .expect("open menu");
-    let _ = switch_language(&reg, &make_ctx("en"), Locale::from_code("ru"))
-        .await
-        .expect("switch language to ru");
-    let _ = reg
-        .dispatch_input(
-            &make_ctx("ru"),
-            "cs:100:42",
-            "u1",
-            WaitInput::Command {
-                name: String::from("cancel"),
-                args: String::new(),
+    let dialog_plugin = dialogs
+        .plugin(
+            |deps: BotAppDeps, update, scope, _bot, session_key| async move {
+                deps.dialog_ctx(&update, scope, &session_key).await
             },
         )
-        .await
-        .expect("cancel active menu");
-    let _ = reg
-        .dispatch_input(
-            &make_ctx("ru"),
-            "cs:100:42",
-            "u2",
-            WaitInput::Command {
-                name: String::from("register"),
-                args: String::new(),
-            },
-        )
-        .await
-        .expect("register");
+        .on_commands_with_error(handle_command, handle_command_error);
 
-    let list = open_bookings_list(&db, &deps.i18n, "bella-vista", "cs:100:42", Locale::Ru)
-        .await
-        .expect("bookings list");
-    println!("Bookings status (RU): {list}");
-    println!(
-        "Rendered {} live dialog frames.",
-        api.sent_texts.lock().expect("lock").len()
-    );
+    let program = Bot::new(BotAppDeps {
+        api: api.clone().into_dyn(),
+        restaurant,
+    })
+    .plugin(dialog_plugin);
+
+    let actors = Registry::new(program, || ()).start()?;
+    let mut running = Polling::new(api, actors)
+        .allowed_updates([UpdateKind::Message, UpdateKind::CallbackQuery])
+        .on_start(|me| println!("Bella Vista Restaurant bot polling as {}", me.first_name))
+        .start()?;
+
+    tokio::select! {
+        outcome = running.wait() => outcome?,
+        signal = ctrl_c() => {
+            running.stop();
+            running.wait().await?;
+            signal?;
+        }
+    }
+    Ok(())
 }

@@ -32,7 +32,7 @@ Run steps 3–5 on the pinned schema. CI only needs a local server. [Running rea
 
 ### First persistence check after R1
 
-While admin work is underway, pull read and compare-and-set from [S1](storage.md#s1) and key, versioning, and codec from [S2](storage.md#s2). One SQLite file and two sequential process runs are enough.
+**Partial (single-user SQLite registration restart + stale-owner fencing in [`sqlite_kv.rs`](../../crates/sqlite/tests/sqlite_kv.rs), schema version/migration/conflict separation in [`storage.rs`](../../crates/storage/tests/storage.rs), and `A4` real OS process web restart in [`examples/webrooms/src/tests.rs`](../../examples/webrooms/src/tests.rs) are verified; two-member group isolation and `by_chat` shared confirmation across SQLite restart remain).** Uses read and compare-and-set from [S1](storage.md#s1) and key, versioning, and codec from [S2](storage.md#s2). One SQLite file and two sequential process runs are enough.
 
 1. In one group, two members start [registration](../../tests/scenes.rs). The first enters "Anya"; the second is still choosing a name. Wait for both sessions to persist and the prompt "Save name Anya?" to appear.
 2. Stop the process, reopen the same file, and reply "yes" as the first member. Verify "Done", the saved name, and the second member's unchanged step.
@@ -61,6 +61,8 @@ This proves recovery **between turns**. [Chat migration to another machine](clus
 
 ## M3. Mid-turn crashes and load handling
 
+**Partial (`C6`, `R3`, `R4`, `S1`–`S4`, `S7`, `MSG2`, polling gap `[41, 43, 44]` in [`durable_s7_msg2_msg3.rs`](../../crates/sqlite/tests/durable_s7_msg2_msg3.rs), and Example 09 webhook in [`examples/webhook`](../../examples/webhook/README.md), [`r4_webhook.rs`](../../crates/axum/tests/r4_webhook.rs), and [`r4_webhook_durable.rs`](../../crates/sqlite/tests/r4_webhook_durable.rs) are implemented; Example 08 group bot, multi-member/`by_chat` registration SQLite restart, and bot-level `C6`+`T2` load/broadcast check remain).**
+
 **Kill the process while handling the "yes" reply.** Building on the [between-turns check](#registration), wire in [S3](storage.md#s3) tickets and the [S7](storage.md#s7) log. Using the [T2 harness](testing.md#t2), terminate the process at each point in the [crash matrix](storage.md#s7). After each restart, compare form state, profile row count, queue state, send intents, and requests the server actually received.
 
 | Next | Load or failure check |
@@ -76,6 +78,8 @@ This proves recovery **between turns**. [Chat migration to another machine](clus
 
 ## M4. Booking survives restart
 
+**Implemented (`D2`–`D5`, `E3`, `T3`, `P5`–`P6`, and all 8 steps + 8 UI/graph snapshots of Restaurant 06 verified in [`examples/restaurant/tests/restaurant_m4_acceptance.rs`](../../examples/restaurant/tests/restaurant_m4_acceptance.rs) plus 56 core snapshots in [`t3_snapshots.rs`](../../crates/testing/tests/t3_snapshots.rs)).**
+
 1. **Data first.** On [D2](dialogs.md#d2) and [D3](dialogs.md#d3), complete registration, pick a date, go back, and change the answer. After recovery, the user keeps the same flow instance and history. Another group member sees their own form.
 2. **Then one window.** With the first [D4](dialogs.md#d4) screen, build the [T3 driver](testing.md#t3). Run the same path through the driver and through a real `Program`. Compare state, message IDs, and outbound calls. After replacing a message, old buttons do nothing.
 3. **Nested form.** Add [D5](dialogs.md#d5) and [E3](ecosystem.md#e3). Switch language, choose a time on page two, and kill the process inside the address form. After restart, return to the parent window and confirm the booking twice.
@@ -85,6 +89,8 @@ This proves recovery **between turns**. [Chat migration to another machine](clus
 <a id="m5"></a>
 
 ## M5. Store, companion crates, and release
+
+**Partial (`E1`–`E2` / Store 10, `E4`–`E5`, `T3` 56+8 snapshots, `S5.1`–`S5.2`, and 10/11 parity examples implemented; remaining: `S5.3` `D2` recovery across PostgreSQL/Redis/Valkey in CI, Example 08 carryover from `M3`, and final `T4` release checks).**
 
 | What to finish | Proof of readiness |
 | --- | --- |

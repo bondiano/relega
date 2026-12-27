@@ -862,4 +862,70 @@ mod telegram_tests {
         assert_eq!(upper_req.language_code.as_deref(), Some("ru"));
         assert_eq!(upper_req.commands[0].description, "Забронировать столик");
     }
+
+    #[test]
+    fn ac_p4_2_catalog_command_localizer_integrates_with_command_sync_config() {
+        use std::sync::Arc;
+
+        use relega_core::metadata::{
+            CommandCatalog, CommandScopeConfig, CommandSpec, CommandSyncConfig, CommandSyncOp,
+        };
+        use relega_i18n::telegram::CatalogCommandLocalizer;
+        use relega_types::model::{BotCommandScope, BotCommandScopeAllGroupChats};
+
+        let mut cat = Catalog::new("en");
+        cat.add_locale(
+            "en",
+            [
+                ("commands.start", "Start EN"),
+                ("commands.help", "Help EN"),
+                ("commands.unregistered", "Must never appear"),
+            ],
+        )
+        .expect("en");
+        cat.add_locale("ru", [("commands.start", "Старт RU")])
+            .expect("ru");
+
+        let catalog = CommandCatalog::from_specs([
+            CommandSpec::from_raw("/Start", "Default Start"),
+            CommandSpec::from_raw("help", "Default Help"),
+            CommandSpec::from_raw("admin", "Admin Only"),
+        ]);
+        let localizer = CatalogCommandLocalizer::new(Arc::new(cat), "commands.");
+        let sync = CommandSyncConfig::new()
+            .locales([Some(String::from("en")), Some(String::from("ru"))])
+            .scopes([
+                CommandScopeConfig::default_scope(),
+                CommandScopeConfig::for_scope(BotCommandScope::AllGroupChats(
+                    BotCommandScopeAllGroupChats::new(),
+                ))
+                .exclude(["admin"]),
+            ]);
+
+        let ops = sync.plan(&catalog, Some(&localizer));
+        assert_eq!(ops.len(), 4);
+        // Russian default scope: `start` translated, `help` falls back via `Catalog` to `"Help EN"`,
+        // `admin` has no translation key -> keeps `"Admin Only"`, and `"unregistered"` is never fabricated!
+        let CommandSyncOp::Set {
+            commands,
+            language_code,
+            ..
+        } = &ops[1]
+        else {
+            panic!("expected Set op");
+        };
+        assert_eq!(language_code.as_deref(), Some("ru"));
+        let pairs: Vec<(&str, &str)> = commands
+            .iter()
+            .map(|c| (c.command.as_str(), c.description.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("admin", "Admin Only"),
+                ("help", "Help EN"),
+                ("start", "Старт RU"),
+            ]
+        );
+    }
 }

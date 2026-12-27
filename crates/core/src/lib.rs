@@ -23,6 +23,8 @@ pub mod bot;
 #[cfg(feature = "cbor")]
 pub mod cbor;
 #[cfg(feature = "telegram")]
+pub mod command;
+#[cfg(feature = "telegram")]
 pub mod deep_link;
 pub mod domain;
 #[cfg(feature = "telegram")]
@@ -43,6 +45,7 @@ pub mod scene;
 pub mod scope;
 #[cfg(feature = "telegram")]
 pub mod session;
+pub mod translate;
 #[cfg(feature = "telegram")]
 pub mod update;
 pub mod wait;

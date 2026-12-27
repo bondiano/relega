@@ -46,8 +46,13 @@ pub use registry::{
 };
 #[cfg(feature = "telegram")]
 pub use registry::{FlowRegistryPlugin, TelegramFlowCtx};
+#[cfg(feature = "telegram")]
+pub use relega_core::command::{BotCommands, CommandOutcome, CommandTrigger};
+#[cfg(feature = "telegram")]
+pub use relega_macros::BotCommands;
 pub use relega_macros::FlowStep;
 pub use step::{DynStep, FlowStep, StepId};
 pub use store::{
-    FlowStore, FlowStoreError, KvFlowStore, SaveOutcome, StoredFlowRecord, flow_storage_key,
+    DynFlowStore, FlowStore, FlowStoreError, KvFlowStore, SaveOutcome, StoredFlowRecord,
+    flow_storage_key,
 };

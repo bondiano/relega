@@ -15,16 +15,18 @@ relega-client.workspace = true
 relega-core = { workspace = true, features = ["std", "telegram"] }
 relega-flow = { workspace = true, features = ["dialog"] }
 relega-i18n = { workspace = true, features = ["telegram"] }
+relega-reqwest.workspace = true
+relega-sqlite.workspace = true
 relega-storage.workspace = true
+relega-tokio = { workspace = true, features = ["telegram"] }
 relega-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 
 [dev-dependencies]
 insta.workspace = true
 pretty_assertions.workspace = true
-relega-sqlite.workspace = true
 relega-testing = { workspace = true, features = ["dialog"] }
 tempfile.workspace = true

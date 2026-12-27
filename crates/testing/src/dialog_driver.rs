@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use relega_client::Client;
 use relega_core::bot::{Bot, Change, ChatActor, Context, Outcome, Plugin, Program};
+use relega_core::command::CommandTrigger;
 use relega_core::scope::TurnScope;
 use relega_core::session::by_chat;
 use relega_core::update::UpdateView;
@@ -393,19 +394,23 @@ pub struct DialogDriver<
     custom_runner: Option<Box<dyn DriverRunner<E>>>,
 }
 
-impl<State, D, E>
-    DialogDriver<State, Client<Mock>, D, E, KvFlowStore<MemoryStore<ManualClock>>, ManualClock>
+impl<State, A, D, E>
+    DialogDriver<State, A, D, E, KvFlowStore<MemoryStore<ManualClock>>, ManualClock>
 where
     State: Send + Sync + 'static,
+    A: DialogApi + Clone + From<Client<Mock>> + 'static,
     D: Clone + Send + Sync + 'static,
     E: fmt::Debug + Send + 'static,
 {
     /// Construct a fresh offline driver backed by [`interactive_client`], [`MemoryStore`], and [`ManualClock`].
-    pub fn new(dialog: Dialog<State, Client<Mock>, D, E>, deps: D) -> Result<Self, DriverError<E>> {
+    ///
+    /// Works directly with both `Dialog<State, Client<Mock>, D, E>` and type-erased
+    /// `Dialog<State, DynClient, D, E>`.
+    pub fn new(dialog: Dialog<State, A, D, E>, deps: D) -> Result<Self, DriverError<E>> {
         let (client, calls) = interactive_client();
         let clock = ManualClock::new(1_000);
         let store = KvFlowStore::new(MemoryStore::new(clock.clone()));
-        Self::with_store_and_client(dialog, deps, client, calls, store, clock)
+        Self::with_store_and_client(dialog, deps, A::from(client), calls, store, clock)
     }
 }
 
@@ -423,7 +428,7 @@ where
     pub fn with_store_and_client(
         dialog: Dialog<State, A, D, E>,
         deps: D,
-        api: A,
+        api: impl Into<A>,
         calls: Calls,
         store: Store,
         clock: Clk,
@@ -439,7 +444,7 @@ where
             dialog,
             engine,
             registry: Arc::new(registry),
-            api,
+            api: api.into(),
             calls,
             deps,
             bot_key,
@@ -510,15 +515,19 @@ where
         driver
     }
 
-    /// Register a slash cancel command (for example `"cancel"` or `"/cancel"`) on the
-    /// driver's [`FlowRegistry`] so [`Self::send_command`] cancels active dialogs.
+    /// Register a slash cancel command (a typed `#[derive(BotCommands)]` variant including
+    /// its aliases, a [`CommandMatcher`](relega_core::router::CommandMatcher), or a plain
+    /// command name such as `"cancel"`) on the driver's [`FlowRegistry`] so
+    /// [`Self::send_command`] cancels active dialogs.
     ///
     /// When constructed via [`Self::for_program`], register cancel commands on the
     /// [`FlowRegistry`] before sharing it inside the [`Program`].
     #[must_use]
-    pub fn with_cancel_command(mut self, command: impl Into<String>) -> Self {
+    pub fn with_cancel_command(mut self, command: impl CommandTrigger) -> Self {
         if let Some(reg) = Arc::get_mut(&mut self.registry) {
-            reg.register_cancel_command(command);
+            for name in command.into_trigger_command_names() {
+                reg.register_cancel_command(name);
+            }
         }
         self
     }
@@ -897,6 +906,7 @@ where
         let data = self.resolve_label_current(msg_id, label, None)?;
         Ok(ButtonHandle {
             label: label.to_owned(),
+            chat_id: self.chat_id,
             message_id: msg_id,
             callback_data: data,
         })
@@ -1063,7 +1073,12 @@ where
             if let Some(owner) = session_owner {
                 self.last_message_by_session.insert(owner.clone(), mid);
             }
-            if let Some(buttons) = extract_inline_buttons_from_body(&call.body, mid) {
+            let chat_id = call
+                .body
+                .get("chat_id")
+                .and_then(Value::as_i64)
+                .unwrap_or(self.chat_id);
+            if let Some(buttons) = extract_inline_buttons_from_body(&call.body, chat_id, mid) {
                 self.current_keyboard_by_message
                     .insert(mid, buttons.clone());
                 let history = self.historical_keyboards_by_message.entry(mid).or_default();
@@ -1170,6 +1185,20 @@ fn button_matches_action(callback_data: &str, action_id: &str, arg: Option<&str>
         let short_widget_action = format!("{widget_id}:{cmd}");
         return (action_id == full_widget_action || action_id == short_widget_action)
             && widget_arg.as_deref() == arg;
+    }
+    if parsed.event.action_id == "n"
+        && let Some(nav_token) = parsed.event.arg.as_deref()
+    {
+        let full_nav = format!("n:{nav_token}");
+        if arg.is_none() && (action_id == full_nav || action_id == nav_token) {
+            return true;
+        }
+        if let Some(target) = nav_token.strip_prefix("to:")
+            && arg.is_none()
+            && action_id == target
+        {
+            return true;
+        }
     }
     parsed.event.action_id == action_id && parsed.event.arg.as_deref() == arg
 }

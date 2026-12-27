@@ -41,6 +41,8 @@ pub mod chat_action;
 mod contract;
 #[cfg(feature = "std")]
 pub mod download;
+#[cfg(feature = "std")]
+mod dyn_client;
 mod error;
 mod files;
 mod independent;
@@ -58,6 +60,8 @@ pub mod stream;
 mod validate;
 
 pub use album::{Album, AlbumError, AlbumInput, BuiltAlbum};
+#[cfg(feature = "std")]
+pub use dyn_client::{DynClient, DynTransport, DynTransportError};
 pub use error::{ApiErrorKind, Outcome, TransportErrorKind};
 pub use files::{
     Attached, FileSource, InputFile, InputSource, Multipart, StreamError, WithRule,
@@ -298,6 +302,16 @@ impl<T> Client<T> {
         self.pipeline
             .as_deref()
             .map_or_else(RetryPolicy::none, |p| p.retry_policy)
+    }
+
+    /// Erase this client's concrete transport behind [`DynClient`], preserving any
+    /// configured transformers and retry policy.
+    #[must_use]
+    pub fn into_dyn(self) -> DynClient
+    where
+        T: Transport + Send + 'static,
+    {
+        DynClient::from_client(self)
     }
 }
 

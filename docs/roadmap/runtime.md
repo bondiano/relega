@@ -66,9 +66,9 @@ A registry ticket means the event entered a queue. Awaiting it reports the outco
 | Local rejection | No handler starts for this submission. The source cursor cannot pass an unadmitted item |
 | Local enqueue | Capacity is reserved. A crash can lose work already acknowledged to the source |
 | Local ticket completes | Release the slot once. A successful handler result says nothing about a browser receiving its reply |
-| Planned durable admission | [SQLite](storage.md#s7) or [quorum](storage.md#s6) commits the input and ticket before source confirmation. Redelivery after a lost response finds the same sequence |
-| Planned durable completion | Restart exposes either the unfinished input or the whole committed result with its intents. An effect can still be pending |
-| Planned delivery attempt | After an ambiguous send, surface `Unknown`. Retry only with evidence of safe repetition or reconcile with the receiver |
+| Durable admission (`S7`/`S6`) | [SQLite](storage.md#s7), [PostgreSQL](storage.md#s5), or [quorum](storage.md#s6) commits the input and ticket before source confirmation. Redelivery after a lost response finds the same sequence |
+| Durable completion (`S7`/`S6`) | Restart exposes either the unfinished input or the whole committed result with its intents. An effect can still be pending |
+| Delivery attempt (`MSG2`/`DM4`) | After an ambiguous send, surface `Unknown`. Retry only with evidence of safe repetition or reconcile with the receiver |
 
 Use the [acknowledgment definitions](../messaging.md#acknowledgments) in every adapter test. The durable rows require collecting intents before I/O. Existing handlers that call an external service directly need their own operation keys.
 
@@ -109,7 +109,7 @@ The [standalone Echo 00 consumer](../../tests/standalone/echo/) runs outside the
 
 ## R4. Webhook and API calls in HTTP responses
 
-**Implemented (explicit `allowed_updates` parity; automatic [P4](plugins.md#p4) narrowing follows P4) · M3 · requires [C2](client.md#c2), [C3](client.md#c3), [P4](plugins.md#p4), [R1](#r1), [R3](#r3).** Framework-agnostic webhook core lives in [`crates/tokio/src/webhook.rs`](../../crates/tokio/src/webhook.rs), the thin Axum 0.8 adapter lives in [`crates/axum`](../../crates/axum/src/lib.rs), and the embedded-app example lives in [`examples/webhook`](../../examples/webhook/src/main.rs), verified end-to-end (including all 29 `P1` variants, `C1` empty/ambiguous/unknown fixtures, real TCP HTTP, zero-byte `401`, chunked `413`, deadline race, `LoggedWebhookResponder` outbox path, and real child-process crash recovery) in [`r4_webhook.rs`](../../crates/axum/tests/r4_webhook.rs) and [`r4_webhook_durable.rs`](../../crates/sqlite/tests/r4_webhook_durable.rs). The core does not embed an HTTP server.
+**Implemented (including automatic [P4](plugins.md#p4) `allowed_updates` narrowing via `WebhookHandle::setup` and command publication via `WebhookHandle::setup_with_commands`, verified in [`p3_p4_p7_runtime.rs`](../../crates/tokio/tests/p3_p4_p7_runtime.rs)) · M3 · requires [C2](client.md#c2), [C3](client.md#c3), [P4](plugins.md#p4), [R1](#r1), [R3](#r3).** Framework-agnostic webhook core lives in [`crates/tokio/src/webhook.rs`](../../crates/tokio/src/webhook.rs), the thin Axum 0.8 adapter lives in [`crates/axum`](../../crates/axum/src/lib.rs), and the embedded-app example lives in [`examples/webhook`](../../examples/webhook/src/main.rs), verified end-to-end (including all 29 `P1` variants, `C1` empty/ambiguous/unknown fixtures, real TCP HTTP, zero-byte `401`, chunked `413`, deadline race, `LoggedWebhookResponder` outbox path, and real child-process crash recovery) in [`r4_webhook.rs`](../../crates/axum/tests/r4_webhook.rs) and [`r4_webhook_durable.rs`](../../crates/sqlite/tests/r4_webhook_durable.rs). The core does not embed an HTTP server.
 
 **AC**
 

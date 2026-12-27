@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use relega_storage::{DedupError, KeyValueStore, OperationLedger, StorageError};
+use relega_storage::{
+    DedupError, DynKeyValueStore, KeyValueStore, OperationLedger, StorageError, scoped_key,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -128,16 +130,17 @@ pub enum DbError {
 
 /// Domain repository for restaurant profiles, bookings, and user locale preferences.
 #[derive(Clone, Debug)]
-pub struct RestaurantDb<B> {
-    store: B,
-    ledger: OperationLedger<B>,
+pub struct RestaurantDb {
+    store: DynKeyValueStore,
+    ledger: OperationLedger<DynKeyValueStore>,
     instance_nonce: u64,
     booking_seq: Arc<AtomicU64>,
 }
 
-impl<B: Clone> RestaurantDb<B> {
+impl RestaurantDb {
     /// Wrap any `S1` [`KeyValueStore`] as the restaurant domain database.
-    pub fn new(store: B) -> Self {
+    pub fn new<B: KeyValueStore + 'static>(store: B) -> Self {
+        let store = DynKeyValueStore::new(store);
         let ledger = OperationLedger::new(store.clone());
         let instance_nonce = DB_INSTANCE_NONCE.fetch_add(1, Ordering::Relaxed);
         Self {
@@ -149,16 +152,17 @@ impl<B: Clone> RestaurantDb<B> {
     }
 
     /// Borrow the underlying key-value store.
-    pub const fn store(&self) -> &B {
+    #[must_use]
+    pub const fn store(&self) -> &DynKeyValueStore {
         &self.store
     }
 
     /// Mint a unique `booking_id` for a new booking dialog instance.
     ///
     /// Combines a nanosecond timestamp, OS process ID, per-instance nonce, and a shared
-    /// monotonic sequence counter so successive `/book` sessions for the same
-    /// `(bot_key, session_key)` never share an `S3` operational key (even across restarts),
-    /// while retries of the same dialog instance reuse its persisted `booking_id`.
+    /// monotonic sequence counter so successive `/book` sessions never share an `S3`
+    /// operational key (even across restarts), while retries of the same dialog instance
+    /// reuse its persisted `booking_id`.
     #[must_use]
     pub fn next_booking_id(&self, bot_key: &str, session_key: &str) -> String {
         let seq = self.booking_seq.fetch_add(1, Ordering::Relaxed);
@@ -166,56 +170,38 @@ impl<B: Clone> RestaurantDb<B> {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let pid = process::id();
+        let prefix = scoped_key("book", &[bot_key, session_key]);
         format!(
-            "book:{}:{bot_key}:{}:{session_key}:{ts_nanos:x}-{pid:x}-{}-{seq}",
-            bot_key.len(),
-            session_key.len(),
-            self.instance_nonce,
+            "{prefix}:{ts_nanos:x}-{pid:x}-{}-{seq}",
+            self.instance_nonce
         )
     }
 }
 
 fn profile_key(bot_key: &str, session_key: &str) -> String {
-    format!(
-        "rest:profile:{}:{bot_key}:{}:{session_key}",
-        bot_key.len(),
-        session_key.len()
-    )
+    scoped_key("rest:profile", &[bot_key, session_key])
 }
 
 fn locale_key(bot_key: &str, session_key: &str) -> String {
-    format!(
-        "rest:locale:{}:{bot_key}:{}:{session_key}",
-        bot_key.len(),
-        session_key.len()
-    )
-}
-
-fn booking_key(bot_key: &str, session_key: &str, booking_id: &str) -> String {
-    format!(
-        "rest:booking:{}:{bot_key}:{}:{session_key}:{booking_id}",
-        bot_key.len(),
-        session_key.len()
-    )
+    scoped_key("rest:locale", &[bot_key, session_key])
 }
 
 fn booking_prefix(bot_key: &str, session_key: &str) -> String {
-    format!(
-        "rest:booking:{}:{bot_key}:{}:{session_key}:",
-        bot_key.len(),
-        session_key.len()
-    )
+    format!("{}:", scoped_key("rest:booking", &[bot_key, session_key]))
+}
+
+fn booking_key(bot_key: &str, session_key: &str, booking_id: &str) -> String {
+    format!("{}{booking_id}", booking_prefix(bot_key, session_key))
 }
 
 fn booking_op_prefix(bot_key: &str, session_key: &str) -> String {
     format!(
-        "op:booking_confirm:book:{}:{bot_key}:{}:{session_key}:",
-        bot_key.len(),
-        session_key.len()
+        "op:booking_confirm:{}:",
+        scoped_key("book", &[bot_key, session_key])
     )
 }
 
-impl<B: KeyValueStore + Clone> RestaurantDb<B> {
+impl RestaurantDb {
     /// Persist a user's chosen UI locale (`AC-E3.4`).
     pub async fn set_locale(
         &self,
@@ -234,44 +220,32 @@ impl<B: KeyValueStore + Clone> RestaurantDb<B> {
         bot_key: &str,
         session_key: &str,
     ) -> Result<Option<Locale>, DbError> {
-        let key = locale_key(bot_key, session_key);
-        let Some(bytes) = self.store.get(&key).await? else {
+        let Some(bytes) = self.store.get(&locale_key(bot_key, session_key)).await? else {
             return Ok(None);
         };
-        let raw = String::from_utf8_lossy(&bytes);
-        Ok(Some(Locale::from_code(&raw)))
+        Ok(Some(Locale::from_code(&String::from_utf8_lossy(&bytes))))
     }
 
     /// Commit a guest profile at most once under `profile.operation_key` (`S3`).
     ///
-    /// **Eventual-repair invariant:** [`OperationLedger::commit_once`] writes the
-    /// authoritative `op:<operation_key>` ledger row first, followed by the secondary
-    /// `rest:profile:...` lookup key. If a process crashes between the two writes,
-    /// retrying `commit_profile_once` replays the already-committed ledger bytes into
-    /// the secondary key idempotently, and [`Self::profile_for`] also lazily repairs a
-    /// missing secondary index row whenever the authoritative `op:` key exists.
-    ///
-    /// Returns `(committed_profile, already_existed)`.
+    /// **Eventual-repair invariant:** commits the authoritative `op:<operation_key>` ledger
+    /// row first, then writes the secondary `rest:profile:...` lookup key. Both retries and
+    /// [`Self::profile_for`] lazily repair a missing secondary row after a mid-write crash.
     pub async fn commit_profile_once(
         &self,
         profile: &GuestProfile,
     ) -> Result<(GuestProfile, bool), DbError> {
-        let payload = serde_json::to_vec(profile).map_err(|e| DbError::Codec(e.to_string()))?;
-        let (stored_bytes, existed) = self
+        let (committed, existed) = self
             .ledger
-            .commit_once(&profile.operation_key, &payload)
+            .commit_json_once(&profile.operation_key, profile)
             .await?;
-        let committed: GuestProfile =
-            serde_json::from_slice(&stored_bytes).map_err(|e| DbError::Codec(e.to_string()))?;
+        let bytes = serde_json::to_vec(&committed).map_err(|e| DbError::Codec(e.to_string()))?;
         let key = profile_key(&committed.bot_key, &committed.session_key);
-        let _ = self.store.set(&key, &stored_bytes, None).await?;
+        let _ = self.store.set(&key, &bytes, None).await?;
         Ok((committed, existed))
     }
 
     /// Load the guest profile belonging exclusively to `(bot_key, session_key)`.
-    ///
-    /// Lazily repairs the secondary `rest:profile:...` index row if the authoritative
-    /// `op:guest_register:...` `S3` ledger record already committed prior to a crash.
     pub async fn profile_for(
         &self,
         bot_key: &str,
@@ -283,60 +257,52 @@ impl<B: KeyValueStore + Clone> RestaurantDb<B> {
                 serde_json::from_slice(&bytes).map_err(|e| DbError::Codec(e.to_string()))?;
             return Ok(Some(profile));
         }
-        let op_key = format!("op:guest_register:{bot_key}:{session_key}");
-        let Some(bytes) = self.store.get(&op_key).await? else {
+        let op_key = format!("guest_register:{bot_key}:{session_key}");
+        let Some(profile) = self.ledger.get_json::<GuestProfile>(&op_key).await? else {
             return Ok(None);
         };
-        let profile: GuestProfile =
-            serde_json::from_slice(&bytes).map_err(|e| DbError::Codec(e.to_string()))?;
         if profile.bot_key != bot_key || profile.session_key != session_key {
             return Ok(None);
         }
+        let bytes = serde_json::to_vec(&profile).map_err(|e| DbError::Codec(e.to_string()))?;
         let _ = self.store.set(&key, &bytes, None).await?;
         Ok(Some(profile))
     }
 
     /// Commit a table booking at most once under `booking.operation_key` (`S3`).
     ///
-    /// **Eventual-repair invariant:** [`OperationLedger::commit_once`] commits the
-    /// authoritative `op:<operation_key>` ledger row first, then updates the secondary
-    /// `rest:booking:...` index key. If a process crashes between those two writes,
-    /// retrying `commit_booking_once` repairs the index key idempotently with the
-    /// original committed bytes, and both [`Self::bookings_for`] and
-    /// [`Self::booking_by_operation_key`] lazily repair any missing index row on read.
-    ///
-    /// Returns `(committed_booking, already_existed)`.
+    /// **Eventual-repair invariant:** commits the authoritative `op:<operation_key>` ledger
+    /// row first, then updates the secondary `rest:booking:...` index key. Both retries and
+    /// read helpers ([`Self::bookings_for`], [`Self::booking_by_operation_key`]) lazily repair
+    /// missing index rows after a mid-write crash.
     pub async fn commit_booking_once(
         &self,
         booking: &BookingRecord,
     ) -> Result<(BookingRecord, bool), DbError> {
-        let payload = serde_json::to_vec(booking).map_err(|e| DbError::Codec(e.to_string()))?;
-        let (stored_bytes, existed) = self
+        let (committed, existed) = self
             .ledger
-            .commit_once(&booking.operation_key, &payload)
+            .commit_json_once(&booking.operation_key, booking)
             .await?;
-        let committed: BookingRecord =
-            serde_json::from_slice(&stored_bytes).map_err(|e| DbError::Codec(e.to_string()))?;
+        let bytes = serde_json::to_vec(&committed).map_err(|e| DbError::Codec(e.to_string()))?;
         let key = booking_key(
             &committed.bot_key,
             &committed.session_key,
             &committed.booking_id,
         );
-        let _ = self.store.set(&key, &stored_bytes, None).await?;
+        let _ = self.store.set(&key, &bytes, None).await?;
         Ok((committed, existed))
     }
 
     /// List bookings belonging exclusively to `(bot_key, session_key)`.
-    ///
-    /// Lazily repairs any missing secondary index key when an authoritative
-    /// `op:booking_confirm:...` ledger record for `(bot_key, session_key)` exists.
     pub async fn bookings_for(
         &self,
         bot_key: &str,
         session_key: &str,
     ) -> Result<Vec<BookingRecord>, DbError> {
-        let prefix = booking_prefix(bot_key, session_key);
-        let rows = self.store.scan_all(&prefix, 64).await?;
+        let rows = self
+            .store
+            .scan_all(&booking_prefix(bot_key, session_key), 64)
+            .await?;
         let mut by_id: BTreeMap<String, BookingRecord> = BTreeMap::new();
         for (_, bytes) in rows {
             let rec: BookingRecord =
@@ -344,8 +310,10 @@ impl<B: KeyValueStore + Clone> RestaurantDb<B> {
             by_id.insert(rec.booking_id.clone(), rec);
         }
 
-        let op_prefix = booking_op_prefix(bot_key, session_key);
-        let ledger_rows = self.store.scan_all(&op_prefix, 64).await?;
+        let ledger_rows = self
+            .store
+            .scan_all(&booking_op_prefix(bot_key, session_key), 64)
+            .await?;
         for (_, bytes) in ledger_rows {
             let rec: BookingRecord =
                 serde_json::from_slice(&bytes).map_err(|e| DbError::Codec(e.to_string()))?;
@@ -363,20 +331,16 @@ impl<B: KeyValueStore + Clone> RestaurantDb<B> {
     }
 
     /// Look up a committed booking status directly by its `S3` `operation_key` (`AC-D2.6`).
-    ///
-    /// Lazily repairs the secondary `rest:booking:...` index key if absent.
     pub async fn booking_by_operation_key(
         &self,
         operation_key: &str,
     ) -> Result<Option<BookingRecord>, DbError> {
-        let key = format!("op:{operation_key}");
-        let Some(bytes) = self.store.get(&key).await? else {
+        let Some(rec) = self.ledger.get_json::<BookingRecord>(operation_key).await? else {
             return Ok(None);
         };
-        let rec: BookingRecord =
-            serde_json::from_slice(&bytes).map_err(|e| DbError::Codec(e.to_string()))?;
         let idx_key = booking_key(&rec.bot_key, &rec.session_key, &rec.booking_id);
         if self.store.get(&idx_key).await?.is_none() {
+            let bytes = serde_json::to_vec(&rec).map_err(|e| DbError::Codec(e.to_string()))?;
             let _ = self.store.set(&idx_key, &bytes, None).await?;
         }
         Ok(Some(rec))

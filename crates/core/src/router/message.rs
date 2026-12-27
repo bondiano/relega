@@ -28,10 +28,11 @@ use relega_types::model::{
     Video, VideoNote, Voice, WebAppData, WidgetQuery,
 };
 use relega_types::update_info::{UpdateEvent, UpdateKind};
-use thiserror::Error;
 
 #[cfg(feature = "std")]
 use crate::album::IncomingAlbum;
+pub use crate::command::CommandArgsError;
+use crate::command::{BotCommands, parse_command_arg};
 use crate::deep_link::extract_start_payload;
 use crate::keyboard::CallbackCodec;
 use crate::metadata::{CommandSpec, PluginMeta};
@@ -89,36 +90,6 @@ impl<T> Deref for Callback<T> {
     fn deref(&self) -> &Self::Target {
         &self.data
     }
-}
-
-/// Errors produced when parsing typed command arguments (`AC-P2.5`).
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[non_exhaustive]
-pub enum CommandArgsError {
-    /// Command was invoked without the required argument (for example `/limit`).
-    #[error("missing required argument for `/{command}`")]
-    MissingArgument {
-        /// Normalized command name.
-        command: String,
-    },
-    /// Argument failed `FromStr` parsing (for example `/limit abc`).
-    #[error("invalid argument `{raw}` for `/{command}`: {reason}")]
-    InvalidArgument {
-        /// Normalized command name.
-        command: String,
-        /// Raw argument token supplied by the user.
-        raw: String,
-        /// Error text returned by `T::from_str`.
-        reason: String,
-    },
-    /// Additional unexpected tokens followed the argument (for example `/limit 5 extra`).
-    #[error("unexpected extra argument `{extra}` for `/{command}`")]
-    UnexpectedExtraArgs {
-        /// Normalized command name.
-        command: String,
-        /// First unexpected trailing token.
-        extra: String,
-    },
 }
 
 /// Result of a regex text match (`AC-P2.3`, requires `feature = "regex"`).
@@ -195,6 +166,12 @@ pub struct CommandMatcher {
 }
 
 impl CommandMatcher {
+    /// Command names (primary followed by aliases, without leading `/`) matched by this matcher.
+    #[must_use]
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
     /// Attach a menu description collected at assembly time for `setMyCommands` (`AC-P4.1`).
     #[must_use]
     pub fn description(mut self, description: impl Into<String>) -> Self {
@@ -319,26 +296,7 @@ where
         if !parsed.matches_name(&self.name) || !parsed.matches_bot(self.bot_username.as_deref()) {
             return None;
         }
-        let mut parts = parsed.args.split_whitespace();
-        let Some(first) = parts.next() else {
-            return Some(Err(CommandArgsError::MissingArgument {
-                command: self.name.clone(),
-            }));
-        };
-        if let Some(extra) = parts.next() {
-            return Some(Err(CommandArgsError::UnexpectedExtraArgs {
-                command: self.name.clone(),
-                extra: extra.to_owned(),
-            }));
-        }
-        match first.parse::<T>() {
-            Ok(value) => Some(Ok(value)),
-            Err(err) => Some(Err(CommandArgsError::InvalidArgument {
-                command: self.name.clone(),
-                raw: first.to_owned(),
-                reason: err.to_string(),
-            })),
-        }
+        Some(parse_command_arg::<T>(&self.name, parsed.args))
     }
 
     fn label(&self) -> Option<String> {
@@ -382,6 +340,60 @@ where
         bot_username: Some(username.strip_prefix('@').unwrap_or(username).to_owned()),
         description: None,
         _ty: PhantomData,
+    }
+}
+
+/// Statically typed matcher dispatching any command in a [`BotCommands`] enum.
+///
+/// Produces `None` when the update is not a command, does not match any variant of `C`,
+/// or targets a different `@bot`. Produces `Some(Ok(C))` for valid commands and
+/// `Some(Err(CommandArgsError))` when a known command has invalid arguments, pairing
+/// directly with [`crate::router::Router::on_result`].
+///
+/// Automatically exports [`BotCommands::command_specs`] into [`PluginMeta`] for startup
+/// `setMyCommands` discovery and narrows `allowed_updates` to [`UpdateKind::Message`].
+#[derive(Debug, Clone)]
+pub struct BotCommandsMatcher<C> {
+    bot_username: Option<String>,
+    _cmd: PhantomData<fn() -> C>,
+}
+
+impl<C: BotCommands> Matcher<Update> for BotCommandsMatcher<C> {
+    type Output = Result<C, CommandArgsError>;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Self::Output> {
+        C::parse_message(message_of(ctx.message)?, self.bot_username.as_deref())
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("bot_commands".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        let mut meta = PluginMeta::for_kind(UpdateKind::Message);
+        for spec in C::command_specs() {
+            meta = meta.with_command(spec);
+        }
+        meta
+    }
+}
+
+/// Match any slash command defined by `C: BotCommands`.
+#[must_use]
+pub const fn bot_commands<C: BotCommands>() -> BotCommandsMatcher<C> {
+    BotCommandsMatcher {
+        bot_username: None,
+        _cmd: PhantomData,
+    }
+}
+
+/// Match any slash command defined by `C: BotCommands`, also accepting `/cmd@username`.
+#[must_use]
+pub fn bot_commands_for<C: BotCommands>(username: impl AsRef<str>) -> BotCommandsMatcher<C> {
+    let raw = username.as_ref();
+    BotCommandsMatcher {
+        bot_username: Some(raw.strip_prefix('@').unwrap_or(raw).to_owned()),
+        _cmd: PhantomData,
     }
 }
 

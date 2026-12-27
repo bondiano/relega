@@ -1,6 +1,7 @@
 //! Mutable restaurant menu catalog backing the `D4`/`D5` Menu Dialog.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use relega_i18n::Catalog;
 
@@ -68,19 +69,27 @@ impl Dish {
     }
 }
 
-/// Mutable in-memory restaurant menu catalog supporting category/dish lookup and live deletion.
-#[derive(Clone, Debug, Default)]
-pub struct MenuCatalog {
+#[derive(Debug, Default)]
+struct MenuCatalogInner {
     category_order: Vec<CategoryId>,
     categories: BTreeMap<CategoryId, Category>,
     dishes: BTreeMap<String, Dish>,
+}
+
+/// Shared mutable in-memory restaurant menu catalog supporting category/dish lookup and live deletion.
+///
+/// Cloning is `O(1)` and shares live mutations (such as [`Self::remove_dish`]) across dialog handles
+/// without exposing `Arc<Mutex<_>>` in application code.
+#[derive(Clone, Debug, Default)]
+pub struct MenuCatalog {
+    inner: Arc<Mutex<MenuCatalogInner>>,
 }
 
 impl MenuCatalog {
     /// Seed the Bella Vista menu matching Telega's 6 categories plus live dishes.
     #[must_use]
     pub fn sample() -> Self {
-        let mut catalog = Self::default();
+        let mut inner = MenuCatalogInner::default();
         let specs = [
             ("Appetizers", "🥗", "Appetizers", "Закуски", 8),
             ("Main Courses", "🍖", "Main Courses", "Основные блюда", 12),
@@ -91,8 +100,8 @@ impl MenuCatalog {
         ];
         for (id, emoji, en, ru, count) in specs {
             let cid = CategoryId(id.to_owned());
-            catalog.category_order.push(cid.clone());
-            catalog.categories.insert(
+            inner.category_order.push(cid.clone());
+            inner.categories.insert(
                 cid.clone(),
                 Category {
                     id: cid,
@@ -104,6 +113,9 @@ impl MenuCatalog {
             );
         }
 
+        let catalog = Self {
+            inner: Arc::new(Mutex::new(inner)),
+        };
         catalog.add_dish(
             "bruschetta",
             "Appetizers",
@@ -163,45 +175,54 @@ impl MenuCatalog {
         catalog
     }
 
-    fn add_dish(
-        &mut self,
-        id: &str,
-        category: &str,
-        name_en: &str,
-        name_ru: &str,
-        price_cents: u32,
-    ) {
-        self.dishes.insert(
-            id.to_owned(),
-            Dish {
-                id: id.to_owned(),
-                category: CategoryId(category.to_owned()),
-                name_en: name_en.to_owned(),
-                name_ru: name_ru.to_owned(),
-                price_cents,
-            },
-        );
+    fn add_dish(&self, id: &str, category: &str, name_en: &str, name_ru: &str, price_cents: u32) {
+        self.inner
+            .lock()
+            .expect("menu catalog lock poisoned")
+            .dishes
+            .insert(
+                id.to_owned(),
+                Dish {
+                    id: id.to_owned(),
+                    category: CategoryId(category.to_owned()),
+                    name_en: name_en.to_owned(),
+                    name_ru: name_ru.to_owned(),
+                    price_cents,
+                },
+            );
     }
 
     /// List all menu categories in display order.
     #[must_use]
     pub fn categories(&self) -> Vec<Category> {
-        self.category_order
+        let guard = self.inner.lock().expect("menu catalog lock poisoned");
+        guard
+            .category_order
             .iter()
-            .filter_map(|id| self.categories.get(id).cloned())
+            .filter_map(|id| guard.categories.get(id).cloned())
             .collect()
     }
 
     /// Look up one category by ID.
     #[must_use]
     pub fn category(&self, id: &str) -> Option<Category> {
-        self.categories.get(&CategoryId(id.to_owned())).cloned()
+        let guard = self.inner.lock().expect("menu catalog lock poisoned");
+        guard.categories.get(&CategoryId(id.to_owned())).cloned()
+    }
+
+    /// Return localized display title for category `id`, falling back to `id` if missing.
+    #[must_use]
+    pub fn category_title(&self, id: &str, locale: Locale) -> String {
+        self.category(id)
+            .map_or_else(|| id.to_owned(), |cat| cat.title(locale).to_owned())
     }
 
     /// List dishes belonging to `category` in deterministic ID order.
     #[must_use]
     pub fn dishes_in(&self, category: &CategoryId) -> Vec<Dish> {
-        self.dishes
+        let guard = self.inner.lock().expect("menu catalog lock poisoned");
+        guard
+            .dishes
             .values()
             .filter(|dish| &dish.category == category)
             .cloned()
@@ -211,18 +232,24 @@ impl MenuCatalog {
     /// Look up a single dish by ID.
     #[must_use]
     pub fn dish(&self, dish_id: &str) -> Option<Dish> {
-        self.dishes.get(dish_id).cloned()
+        let guard = self.inner.lock().expect("menu catalog lock poisoned");
+        guard.dishes.get(dish_id).cloned()
     }
 
     /// Remove a dish from the catalog (simulating a DB edit between screen renders).
-    pub fn remove_dish(&mut self, dish_id: &str) -> bool {
-        self.dishes.remove(dish_id).is_some()
+    pub fn remove_dish(&self, dish_id: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("menu catalog lock poisoned")
+            .dishes
+            .remove(dish_id)
+            .is_some()
     }
 
     /// Render a single dish summary, or a localized missing-dish explanation (`parity.md#restaurant` step 2).
     #[must_use]
     pub fn render_dish(&self, dish_id: &str, locale: Locale, i18n: &Catalog) -> String {
-        match self.dishes.get(dish_id) {
+        match self.dish(dish_id) {
             Some(dish) => format!("{} — {}", dish.name(locale), dish.price_display()),
             None => i18n.translate(locale.code(), "menu.dish_not_found", &[]),
         }

@@ -35,6 +35,9 @@ pub const DIALOG_CALLBACK_SCHEME: &str = "dlg:";
 /// Widget action-ID prefix reserved inside dialog callbacks (`w:<widget_id>:<cmd>`).
 pub const WIDGET_ACTION_PREFIX: &str = "w:";
 
+/// Built-in navigation action-ID prefix reserved inside dialog callbacks (`n:<cmd>[:<target>]`).
+pub const NAV_ACTION_PREFIX: &str = "n:";
+
 /// Encode a positive render revision as compact lowercase base36 (`1 -> "1"`, `35 -> "z"`, `36 -> "10"`).
 #[must_use]
 pub fn encode_base36(mut value: u64) -> String {
@@ -266,6 +269,7 @@ impl RenderOutcome {
 enum ButtonOrigin {
     Window,
     Widget,
+    BuiltInNav,
 }
 
 fn validate_action_id(
@@ -292,6 +296,11 @@ fn validate_action_id(
                     "action id 'w' and prefix 'w:' are reserved for widgets",
                 ));
             }
+            if action_id == "n" || action_id.starts_with(NAV_ACTION_PREFIX) {
+                return Err(invalid(
+                    "action id 'n' and prefix 'n:' are reserved for built-in navigation",
+                ));
+            }
             if action_id.contains(':') || action_id.contains('@') {
                 return Err(invalid("window action id must not contain ':' or '@'"));
             }
@@ -314,6 +323,11 @@ fn validate_action_id(
                 return Err(invalid(
                     "widget id and command must be non-empty and must not contain ':' or '@'",
                 ));
+            }
+        }
+        ButtonOrigin::BuiltInNav => {
+            if action_id != "n" {
+                return Err(invalid("built-in navigation action id must be 'n'"));
             }
         }
     }
@@ -448,7 +462,54 @@ fn build_button(
         DialogButton::Url { text, url } => Ok(inline_url(text.clone(), url.clone())),
         DialogButton::WebApp { text, url } => Ok(inline_web_app(text.clone(), url.clone())),
         DialogButton::Noop { text } => Ok(inline_copy_text(text.clone(), text.clone())),
+        DialogButton::Back { text } => build_nav_button(scope, text, "back"),
+        DialogButton::Goto { text, target, .. } => {
+            if target.is_empty()
+                || target.contains(':')
+                || target.contains('.')
+                || target.contains('@')
+            {
+                return Err(RenderError::InvalidButton {
+                    window: scope.window_id.to_owned(),
+                    button: text.clone(),
+                    action_id: format!("n:to:{target}"),
+                    reason: "goto target must be non-empty and must not contain ':', '.', or '@'",
+                });
+            }
+            build_nav_button(scope, text, &format!("to:{target}"))
+        }
+        DialogButton::StartSub { text, sub_id, .. } => {
+            if sub_id.is_empty()
+                || sub_id.contains(':')
+                || sub_id.contains('.')
+                || sub_id.contains('@')
+            {
+                return Err(RenderError::InvalidButton {
+                    window: scope.window_id.to_owned(),
+                    button: text.clone(),
+                    action_id: format!("n:sub:{sub_id}"),
+                    reason: "subdialog id must be non-empty and must not contain ':', '.', or '@'",
+                });
+            }
+            build_nav_button(scope, text, &format!("sub:{sub_id}"))
+        }
+        DialogButton::Done { text, .. } => build_nav_button(scope, text, "done"),
     }
+}
+
+fn build_nav_button(
+    scope: CallbackScope<'_>,
+    text: &str,
+    nav_token: &str,
+) -> Result<InlineKeyboardButton, RenderError> {
+    let data = pack_scoped_button(scope, ButtonOrigin::BuiltInNav, text, "n", Some(nav_token))?;
+    let bytes = data.len();
+    inline_raw_callback(text.to_owned(), data).map_err(|_| RenderError::CallbackDataTooLong {
+        window: scope.window_id.to_owned(),
+        button: text.to_owned(),
+        action_id: format!("n:{nav_token}"),
+        bytes,
+    })
 }
 
 /// Delivery strategy for replacing vs editing a live dialog message.

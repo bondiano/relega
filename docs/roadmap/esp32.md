@@ -40,11 +40,14 @@ cargo room-c6
 
 For the room library alone, run `cargo build --locked -p relega-room --target riscv32imc-unknown-none-elf --release` for C3 or substitute `riscv32imac-unknown-none-elf` for C6. The [Xtensa toolchain](../../README.md#building-for-esp32) has a separate CI check. Cross-compilation leaves execution on each physical chip unverified.
 
-[CI](../../.github/workflows/ci.yml) also builds the Sans-I/O protocol library. Its simulated disks and log grow in memory. A successful build establishes target compatibility. Running even one voter requires a measured memory budget and a way to compact its log.
+[CI](../../.github/workflows/ci.yml) also cross-builds `relega-cluster`, `relega-core --no-default-features --features cbor`, `relega-device` (`FlashStore` + MQTT 5 QoS 1), and `relega-room --features cbor` for ESP32-C3, ESP32-C6, and Classic ESP32 (Xtensa). A successful build establishes target compatibility, not on-board execution or power-loss recovery. Running even one voter requires a measured memory budget and active log compaction.
 
 ```sh
 cargo build --locked --release -p relega-cluster --target riscv32imc-unknown-none-elf --target riscv32imac-unknown-none-elf
+cargo build --locked --release -p relega-core --no-default-features --features cbor --target riscv32imc-unknown-none-elf --target riscv32imac-unknown-none-elf
+cargo build --locked --release -p relega-device --target riscv32imc-unknown-none-elf --target riscv32imac-unknown-none-elf
 cargo +esp build --locked --release -p relega-cluster --target xtensa-esp32-none-elf -Zbuild-std=core,alloc
+cargo +esp build --locked --release -p relega-device --target xtensa-esp32-none-elf -Zbuild-std=core,alloc
 ```
 
 <a id="h1"></a>
@@ -87,7 +90,7 @@ cargo +esp build --locked --release -p relega-cluster --target xtensa-esp32-none
 
 ## H4. Device WebSocket client and power-loss recovery
 
-**Planned · prereq [H1](#h1).** The browser example already has a server. A board still needs an SDK adapter for the socket handshake, framing, reconnects and bounded I/O. Exercise the following separately from the Telegram polling path.
+**Partial (host two-slot `FlashStore` verified in [`crates/device/src/flash.rs`](../../crates/device/src/flash.rs) and cross-built for ESP32-C3/C6/Xtensa; physical board WebSocket SDK adapter and hardware power-cut tests open) · prereq [H1](#h1).** The browser example already has a server. A board still needs an SDK adapter for the socket handshake, framing, reconnects and bounded I/O. Exercise the following separately from the Telegram polling path.
 
 1. Connect the device to a test server. Decode complete text frames, including a fragmented one, and reject oversized input before it reaches `on_text`. Test a slow writer without growing a queue indefinitely.
 2. Disconnect the network during confirmation. Keep the actor alive, reconnect, and finish the same form. Check that a connection change does not add a visit.
@@ -97,7 +100,7 @@ cargo +esp build --locked --release -p relega-cluster --target xtensa-esp32-none
 
 ### Bounded flash recovery
 
-**Planned for H4 and H5.** Start with one address, one producer and one outstanding fact as in the [sensor example](../../examples/room/examples/device.rs). Add a durable host around the pure decision. The RAM-only `Entity` has no restore operation.
+**Partial (`FlashStore` implemented and host-tested in [`crates/device/src/flash.rs`](../../crates/device/src/flash.rs) and [`mqtt5_and_cross_version.rs`](../../crates/device/tests/mqtt5_and_cross_version.rs); physical board power-cut runs open for H4 and H5).** Start with one address, one producer and one outstanding fact as in the [sensor example](../../examples/room/examples/device.rs). Add a durable host around the pure decision. The RAM-only `Entity` has no restore operation.
 
 1. Limit the encoded record size, available flash pages and write rate. Store the schema version, generation, address, producer identity and ID high-water mark, aggregate state, latest command and outcome (including refusal), and any pending output with its stable ID. A remote producer persists its ID and request together before sending. Never reuse an ID on reboot or wraparound.
 2. Write a complete checksummed generation to the inactive slot and verify it before acknowledging a local commit. Keep the prior valid slot intact while writing its replacement. Alternate slots only after a successful durable write. On ESP-IDF, use a bounded blob per slot and explicit [NVS commit](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/storage/nvs_flash.html). Avoid assumptions about atomic updates across keys. Bare-metal firmware supplies its own flash driver and erase layout.
@@ -108,7 +111,7 @@ cargo +esp build --locked --release -p relega-cluster --target xtensa-esp32-none
 
 ## H5. MQTT 5 and recovery after disconnection
 
-**Planned · requires [H1](#h1), [bounded flash recovery](#flash) and the [MSG4 format and fixtures](messaging.md#msg4).** This hardware run also certifies the [MQTT transport profile](messaging.md#profiles). Test an Edge publisher and a Remote command producer against a broker and an application receiver. Keep MQTT and the board SDK outside the core.
+**Partial (`#![no_std]` Sans-I/O MQTT 5 QoS 1 engine and `FlashStore` implemented and host-verified in [`crates/device/src/mqtt5.rs`](../../crates/device/src/mqtt5.rs) and [`mqtt5_and_cross_version.rs`](../../crates/device/tests/mqtt5_and_cross_version.rs), cross-built for ESP32-C3/C6/Xtensa; physical hardware run open) · requires [H1](#h1), [bounded flash recovery](#flash) and the [MSG4 format and fixtures](messaging.md#msg4).** The hardware run certifies the [MQTT transport profile](messaging.md#profiles) on real silicon. Test an Edge publisher and a Remote command producer against a broker and an application receiver. Keep MQTT and the board SDK outside the core.
 
 1. Bind authenticated devices to allowed addresses and topics. Bound packet bytes, in-flight messages and offline storage. Reject excess commands before admission. Reserve QoS 0 for disposable signals such as current temperature.
 2. Use [MQTT 5 QoS 1](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html) for retryable commands and facts. A successful publisher `PUBACK` confirms the broker hop. Retain the output until a matching [application acknowledgment](../messaging.md#acknowledgments) confirms the receiver's commit. Carry the original application ID across new MQTT packet IDs and connections.

@@ -13,6 +13,7 @@ Relega now targets [Bot API 10.5](../../codegen/api.json) (pinned in [`codegen/s
 - **Bot API 10.5 additions & breaking changes ([C7](client.md#c7)):** `getMe` returns `BotFullInfo` instead of `User` (including `Polling::on_start(&BotFullInfo)`); 10 bot-only fields moved off `User` onto `BotFullInfo`; new idempotent method `setMySettings` (194 methods / 997 method fields / 426 types); `WriteAccessAllowed.inviter` added; `RichBlockExpandableBlockQuotation` and `InputRichBlockExpandableBlockQuotation` replace `text` with `blocks` (legacy 10.4 payloads emit a clear migration error).
 - **Spec-faithful dual returns ([C4](client.md#c4)):** all 7 `Message | Boolean` edit/score methods decode both variants via `MessageOrBoolean` rather than only `Message`.
 - **Rust client extensions.** [C3](client.md#c3), [C5](client.md#c5) and [C6](client.md#c6) cover runtime-agnostic `ByteStream` uploads and bounded downloads (`DownloadBody` / `FileDownload`), `Outcome::{Transient, Permanent, Unknown}` request error classification, independent `RetryOn::{Never, OnlyIdempotent, Always}` for 5xx vs transport drops, `Pacing::{Burst, Smooth}` on `RequestQueue` and `Broadcast`, and pre-serialization numeric `Request::target_chat_id()` including multipart requests.
+- **In-place dialog revision guard ([D4](dialogs.md#d4), [T3](t3-snapshot-parity.md)).** Dialog callback payloads embed a mandatory compact base36 render revision (`dlg:<dialog>:<window>@<rev>:<action>[:<arg>]`, reserving 4 bytes `@zzz` at build time) so stale clicks are rejected even after in-place `editMessageText` updates on the same `message_id`.
 
 The [actor core and WebSocket bot](agents.md), [delivery contracts](messaging.md) and [SQLite recovery](storage.md#s7) have their own acceptance checks. The Telegram matrix still counts 11 upstream examples.
 
@@ -47,7 +48,7 @@ The middle column gives paths relative to `src/telega/` without `.gleam`, except
 | [E2](ecosystem.md#e2) | `payments` | `payments`, `paid_media` |
 | [E5](ecosystem.md#e5) | `reactions` | `reactions` |
 
-Track separately the [code generator](https://github.com/bondiano/telega-gleam/tree/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/codegen), the [window test helper](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/test/telega/dialog_driver.gleam), 56 core snapshots, and 8 example snapshots. `telega_ets_ffi.erl` and `telega_process_ffi.erl` map to [R1](runtime.md#r1), [R3](runtime.md#r3), and [S1](storage.md#s1). In Rust, verify owner lifetime, cleanup, and isolation. Forced type casts, PIDs, and BEAM garbage collection do not port directly.
+Track separately the [code generator](https://github.com/bondiano/telega-gleam/tree/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/codegen), the [window test helper](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/test/telega/dialog_driver.gleam), [56 core snapshots](t3-snapshot-parity.md), and [8 example snapshots](../../examples/restaurant/tests/restaurant_m4_acceptance.rs). `telega_ets_ffi.erl` and `telega_process_ffi.erl` map to [R1](runtime.md#r1), [R3](runtime.md#r3), and [S1](storage.md#s1). In Rust, verify owner lifetime, cleanup, and isolation. Forced type casts, PIDs, and BEAM garbage collection do not port directly.
 
 <a id="packages"></a>
 

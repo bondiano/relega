@@ -6,15 +6,13 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, abort};
-use std::sync::{Arc, Mutex};
 
 use insta::assert_snapshot;
 use pretty_assertions::assert_eq;
 use relega_core::messaging::AckStatus;
 use relega_flow::dialog::engine::dialog_flow_name;
 use relega_flow::dialog::render::format_callback_data;
-use relega_flow::dialog::types::{DialogCtx, widget_store_key};
-use relega_flow::dialog::widget::{multiselect_values, radio_value};
+use relega_flow::dialog::types::DialogCtx;
 use relega_flow::{
     ConfirmAdmitOutcome, ConfirmCommand, DurableFlowDecision, DurableFlowDriver, FlowInstance,
     JsonCodec, KvFlowStore, WaitKind,
@@ -27,7 +25,8 @@ use relega_restaurant::dialogs::{
     render_menu_items_frame, switch_language,
 };
 use relega_restaurant::i18n::{
-    Locale, commands_for_locale, load_catalog_from_dir, restaurant_catalog, startup_commands,
+    Locale, RestaurantCommand, commands_for_locale, load_catalog_from_dir, restaurant_catalog,
+    startup_commands,
 };
 use relega_restaurant::menu::MenuCatalog;
 use relega_sqlite::{CrashPoint, SqliteDurableHost, SqliteStore};
@@ -129,7 +128,6 @@ fn snapshot_sample_booking() -> BookingState {
         zone: Zone::Terrace,
         extras: vec![String::from("birthday_cake"), String::from("flowers")],
         delivery_address: Some(String::from("Springfield, Evergreen Terrace 742")),
-        error_key: None,
     }
 }
 
@@ -184,7 +182,7 @@ async fn run_mid_address_subdialog_crash(db_path: &str) {
     let deps = RestaurantDeps::new(db.clone());
     let (client, calls) = media_client();
     let mut driver = DialogDriver::with_store_and_client(
-        booking_dialog(Arc::clone(&deps.i18n)),
+        booking_dialog(),
         deps.clone(),
         client.clone(),
         calls,
@@ -201,8 +199,14 @@ async fn run_mid_address_subdialog_crash(db_path: &str) {
     driver.send_text("2026-12-25").await.expect("enter date");
 
     // Persist RU locale in SQLite, update bot commands, and refresh the active dialog.
-    let lang_ctx =
-        DialogCtx::background(client, deps, ChatTarget::new(CHAT_ID), "en", BOT_KEY, &sk_a);
+    let lang_ctx = DialogCtx::background(
+        client.into_dyn(),
+        deps,
+        ChatTarget::new(CHAT_ID),
+        "en",
+        BOT_KEY,
+        &sk_a,
+    );
     let refreshed = switch_language(driver.registry(), &lang_ctx, Locale::Ru)
         .await
         .expect("switch language to ru");
@@ -266,7 +270,7 @@ async fn run_dialog_confirm_crash(db_path: &str, hook: CrashHook) {
         interactive_response(call, idx)
     });
     let mut driver = DialogDriver::with_store_and_client(
-        booking_dialog(Arc::clone(&deps.i18n)),
+        booking_dialog(),
         deps,
         client,
         calls,
@@ -343,7 +347,7 @@ async fn seed_booking_dialog_to_confirm(db_path: &Path) -> (String, String, i64)
     let (client, calls) = interactive_client();
 
     let mut ui = DialogDriver::with_store_and_client(
-        booking_dialog(Arc::clone(&deps.i18n)),
+        booking_dialog(),
         deps,
         client,
         calls,
@@ -447,13 +451,16 @@ async fn restaurant_eight_ui_and_graph_snapshots() {
     );
 
     // 7-8. booking_dialog_graph (probed for full connected graph) & menu_dialog_graph
-    let clock = ManualClock::new(1_000);
-    let mem = MemoryStore::new(clock);
-    let deps = RestaurantDeps::new(RestaurantDb::new(mem));
-    let graph_i18n = Arc::clone(&deps.i18n);
-    let graph_menu = Arc::clone(&deps.menu);
+    let deps = RestaurantDeps::new(RestaurantDb::new(MemoryStore::new(ManualClock::new(1_000))));
     let (client, _calls) = text_client();
-    let probe_ctx = DialogCtx::background(client, deps, ChatTarget::new(1), "en", BOT_KEY, "s");
+    let probe_ctx = DialogCtx::background(
+        client.into_dyn(),
+        deps,
+        ChatTarget::new(1),
+        "en",
+        BOT_KEY,
+        "s",
+    );
 
     let seeded_confirm_state = BookingState {
         booking_id: String::from("b-graph"),
@@ -469,7 +476,7 @@ async fn restaurant_eight_ui_and_graph_snapshots() {
         String::from("Moscow"),
         String::from("Tverskaya 1"),
     ];
-    let book_dlg = booking_dialog(Arc::clone(&graph_i18n));
+    let book_dlg = booking_dialog();
     let book_graph = of_dialog_probing(
         &book_dlg,
         &probe_ctx,
@@ -486,7 +493,7 @@ async fn restaurant_eight_ui_and_graph_snapshots() {
     assert!(!book_graph.truncated);
     assert_snapshot!("booking_dialog_graph", to_mermaid(&book_graph));
 
-    let menu_dlg = menu_dialog(graph_i18n, graph_menu);
+    let menu_dlg = menu_dialog();
     let menu_graph = of_dialog(&menu_dlg, &probe_ctx).await;
     assert_snapshot!("menu_dialog_graph", to_mermaid(&menu_graph));
 }
@@ -518,7 +525,7 @@ async fn parity_restaurant_step_4_os_abort_mid_address_subdialog() {
     let deps2 = RestaurantDeps::new(db2);
     let (client2, calls2) = media_client();
     let mut resumed_ui = DialogDriver::with_store_and_client(
-        booking_dialog(Arc::clone(&deps2.i18n)),
+        booking_dialog(),
         deps2,
         client2,
         calls2,
@@ -588,9 +595,9 @@ async fn parity_restaurant_steps_1_to_5_and_8_sqlite_restart_suite() {
     let kv = SqliteStore::open_with_table_and_clock(&db_path, "relega_kv", clock.clone())
         .expect("open sqlite");
     let db = RestaurantDb::new(kv.clone());
-    let i18n = Arc::new(restaurant_catalog());
-    let menu = Arc::new(Mutex::new(MenuCatalog::sample()));
-    let deps = RestaurantDeps::with_catalog(db.clone(), Arc::clone(&menu), Arc::clone(&i18n));
+    let i18n = restaurant_catalog();
+    let menu = MenuCatalog::sample();
+    let deps = RestaurantDeps::with_catalog(db.clone(), menu.clone(), i18n.clone());
 
     let sk_a = session_key(CHAT_ID, USER_A);
     let sk_b = session_key(CHAT_ID, USER_B);
@@ -603,7 +610,7 @@ async fn parity_restaurant_steps_1_to_5_and_8_sqlite_restart_suite() {
 
     let (client, calls) = text_client();
     let mut reg_ui = DialogDriver::with_store_and_client(
-        registration_dialog(Arc::clone(&i18n)),
+        registration_dialog(),
         deps.clone(),
         client,
         calls,
@@ -664,7 +671,7 @@ async fn parity_restaurant_steps_1_to_5_and_8_sqlite_restart_suite() {
         .expect("set loc");
     let (m_client, m_calls) = text_client();
     let mut menu_ui = DialogDriver::with_store_and_client(
-        menu_dialog(Arc::clone(&i18n), Arc::clone(&menu)),
+        menu_dialog(),
         deps.clone(),
         m_client,
         m_calls,
@@ -688,7 +695,7 @@ async fn parity_restaurant_steps_1_to_5_and_8_sqlite_restart_suite() {
     assert!(menu_ui.transcript().contains("Лосось на гриле — $24.00"));
 
     // Delete dish from live DB between renders and refresh!
-    assert!(menu.lock().expect("menu lock").remove_dish("salmon"));
+    assert!(menu.remove_dish("salmon"));
     assert!(menu_ui.refresh().await.expect("refresh deleted dish"));
     assert!(
         menu_ui
@@ -724,7 +731,7 @@ async fn parity_restaurant_steps_1_to_5_and_8_sqlite_restart_suite() {
     let old_photo_btn;
     {
         let mut book_ui = DialogDriver::with_store_and_client(
-            booking_dialog(Arc::clone(&i18n)),
+            booking_dialog(),
             deps.clone(),
             b_client.clone(),
             b_calls.clone(),
@@ -756,7 +763,7 @@ async fn parity_restaurant_steps_1_to_5_and_8_sqlite_restart_suite() {
         // Must persist locale, call `setMyCommands`, and translate the active error banner in place.
         let before_err_switch = b_calls.len();
         let err_lang_ctx = DialogCtx::background(
-            b_client.clone(),
+            b_client.clone().into_dyn(),
             deps.clone(),
             ChatTarget::new(CHAT_ID),
             "en",
@@ -779,18 +786,18 @@ async fn parity_restaurant_steps_1_to_5_and_8_sqlite_restart_suite() {
         );
         assert_eq!(
             book_ui
-                .state()
+                .instance_data()
                 .await
-                .expect("st")
+                .expect("d")
                 .expect("some")
-                .error_key
+                .validation_error
                 .as_deref(),
             Some("booking.invalid_date")
         );
 
         // Switch back to EN to verify EN stale toast and EN -> RU widget switch on `prefs`.
         let back_en_ctx = DialogCtx::background(
-            b_client.clone(),
+            b_client.clone().into_dyn(),
             deps.clone(),
             ChatTarget::new(CHAT_ID),
             "ru",
@@ -842,7 +849,7 @@ async fn parity_restaurant_steps_1_to_5_and_8_sqlite_restart_suite() {
 
         let before_prefs_switch = b_calls.len();
         let prefs_lang_ctx = DialogCtx::background(
-            b_client.clone(),
+            b_client.clone().into_dyn(),
             deps.clone(),
             ChatTarget::new(CHAT_ID),
             "en",
@@ -878,22 +885,11 @@ async fn parity_restaurant_steps_1_to_5_and_8_sqlite_restart_suite() {
         book_ui.set_locale("ru");
         assert!(book_ui.refresh().await.expect("sync ru prefs keyboard"));
 
-        // Verify entered date AND stable action IDs in persisted widget stores remained intact!
-        assert_eq!(
-            book_ui.state().await.expect("st").expect("some").date,
-            "2026-12-25"
-        );
-        let inst_data = book_ui.instance_data().await.expect("d").expect("active");
-        let zone_store = inst_data
-            .widget_stores
-            .get(&widget_store_key("prefs", "zone"))
-            .expect("zone widget store");
-        assert_eq!(radio_value(zone_store), Some("terrace"));
-        let extras_store = inst_data
-            .widget_stores
-            .get(&widget_store_key("prefs", "extras"))
-            .expect("extras widget store");
-        assert_eq!(multiselect_values(extras_store), vec!["birthday_cake"]);
+        // Verify entered date AND stable domain IDs in persisted booking state remained intact!
+        let persisted_state = book_ui.state().await.expect("st").expect("some");
+        assert_eq!(persisted_state.date, "2026-12-25");
+        assert_eq!(persisted_state.zone, Zone::Terrace);
+        assert_eq!(persisted_state.extras, vec!["birthday_cake"]);
 
         // E3 AC 4: pressing the stale button now returns the Russian stale toast!
         book_ui
@@ -967,7 +963,7 @@ async fn parity_restaurant_steps_1_to_5_and_8_sqlite_restart_suite() {
     assert_eq!(persisted_locale, Locale::Ru);
     let deps2 = RestaurantDeps::new(db2.clone());
     let mut resumed_ui = DialogDriver::with_store_and_client(
-        booking_dialog(Arc::clone(&deps2.i18n)),
+        booking_dialog(),
         deps2,
         b_client,
         b_calls.clone(),
@@ -978,7 +974,7 @@ async fn parity_restaurant_steps_1_to_5_and_8_sqlite_restart_suite() {
     .in_chat(CHAT_ID)
     .as_user(USER_A)
     .with_locale(persisted_locale.code())
-    .with_cancel_command("cancel")
+    .with_cancel_command(RestaurantCommand::Cancel)
     .with_starting_update_id(500);
 
     assert_eq!(
@@ -1208,7 +1204,7 @@ async fn parity_restaurant_steps_6_and_7_os_crash_matrix_and_msg5_race() {
         let deps = RestaurantDeps::new(db.clone());
         let (client, calls) = interactive_client();
         let mut ui = DialogDriver::with_store_and_client(
-            booking_dialog(Arc::clone(&deps.i18n)),
+            booking_dialog(),
             deps,
             client,
             calls.clone(),
@@ -1285,10 +1281,10 @@ async fn parity_restaurant_steps_6_and_7_os_crash_matrix_and_msg5_race() {
             .expect("reopen 2");
         let db = RestaurantDb::new(kv.clone());
         let deps = RestaurantDeps::new(db.clone());
-        let i18n = Arc::clone(&deps.i18n);
+        let i18n = deps.i18n.clone();
         let (client, calls) = interactive_client();
         let mut ui = DialogDriver::with_store_and_client(
-            booking_dialog(Arc::clone(&i18n)),
+            booking_dialog(),
             deps,
             client,
             calls,
@@ -1357,10 +1353,10 @@ async fn parity_restaurant_steps_6_and_7_os_crash_matrix_and_msg5_race() {
             .expect("reopen 3");
         let db = RestaurantDb::new(kv.clone());
         let deps = RestaurantDeps::new(db.clone());
-        let i18n = Arc::clone(&deps.i18n);
+        let i18n = deps.i18n.clone();
         let (client, calls) = interactive_client();
         let mut ui = DialogDriver::with_store_and_client(
-            booking_dialog(Arc::clone(&i18n)),
+            booking_dialog(),
             deps,
             client,
             calls,
@@ -1424,7 +1420,6 @@ async fn parity_restaurant_steps_6_and_7_os_crash_matrix_and_msg5_race() {
                 zone: Zone::Terrace,
                 extras: vec![String::from("birthday_cake")],
                 delivery_address: None,
-                error_key: None,
             },
             25_000,
             Some(600_000),

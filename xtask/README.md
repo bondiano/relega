@@ -9,7 +9,7 @@ See [the command reference](../docs/dx.md#cargo-relega-command-reference) for ar
 ## Boundaries and dependencies
 
 - The harness has no workspace dependencies. [`src/graph.rs`](src/graph.rs) checks internal dependency edges and resolves each consumer separately, including the portable room, core and runtime without Telegram.
-- The graph permits the `xtask` binary and the [WebSocket example](../examples/webchat/README.md).
+- The graph permits binaries only in `xtask`, [`relega-webchat`](../examples/webchat/README.md), [`relega-webrooms`](../examples/webrooms/README.md), [`relega-discord`](../examples/discord/README.md), [`relega-restaurant`](../examples/restaurant/README.md), [`relega-store`](../examples/store/README.md), and [`relega-webhook-example`](../examples/webhook/README.md) (`relega-webhook`).
 - Before spawning child `cargo` commands, `CARGO_PKG_NAME` is removed from the environment so third-party subcommands (`cargo-machete`, `cargo-deny`) parse arguments cleanly.
 
 ## Modules
@@ -25,7 +25,7 @@ See [the command reference](../docs/dx.md#cargo-relega-command-reference) for ar
 | [`src/api_check.rs`](src/api_check.rs) | Checks version agreement across the schema, metadata, generated tables, client and README, and verifies the schema digest against `codegen/source.json` |
 | [`src/api_diff.rs`](src/api_diff.rs) | Offline semantic diff between two local Bot API schema snapshots (`cargo relega api-diff`) |
 | [`src/api_watch.rs`](src/api_watch.rs) | Scheduled upstream check separating Telegram changelog updates from spec-provider lag and download failures (`cargo relega api-watch`) |
-| [`src/style.rs`](src/style.rs) | Checks `no-iife`, `totality` in `crates/types/src/` and CI workflow invariants |
+| [`src/style.rs`](src/style.rs) | Checks `no-iife`, two-arm wildcard `match` (`--fix`), `totality` in `crates/types/src/`, and CI workflow invariants |
 
 ## Verification
 
@@ -40,11 +40,11 @@ cargo relega check
 
 | Command | Actual coverage |
 | --- | --- |
-| `test agents` | Core without default features, the registry's `events` test without defaults, room and cluster tests, web chat, then facade tests `dsl` and `scenes` |
+| `test agents` | Core without default features, the registry's `events` test without defaults, room and cluster tests, CBOR wire/device fixtures, `relega-device`, `relega-webchat`, `relega-webrooms` (plain and `--features durable`), `relega-discord` (plain and `--features durable`), then facade tests `dsl` and `scenes` |
 | `test cluster` | [Replica simulator](../crates/cluster/README.md), live TCP+mTLS [`relega-cluster-net`](../crates/cluster-net/src/lib.rs), [`relega-cluster-telegram`](../crates/cluster-telegram/README.md), and [chat migration](../tests/distributed_chats/main.rs) with default facade features disabled. The [room replication test](../examples/room/tests/replication.rs) belongs to `test agents` |
 | `test backends` | Live Docker verification of [`relega-postgres`](../crates/postgres/README.md) (PostgreSQL 17, including S7/S8.3 child-process crash matrix) and [`relega-redis`](../crates/redis/README.md) (Redis 7.4 and Valkey 8 separately) with zero skips |
 | `tla` | Exhaustive TLC model checking across `RelegaConsensus.tla`, `RelegaOwnershipHandoff.tla`, and `RelegaReconfigCompaction.tla` (`3->3`/`3->5`/`5->3`) |
 | `bench` | Release-mode post-R6 actor load, isolation, and auto-migration benchmarks (`crates/cluster-net/tests/post_r6_bench.rs`) |
-| `check` | Run `lint`, `cargo test --workspace --locked` and `doc`. The latter denies Rustdoc warnings. Independent feature suites, `test backends`, `tla`, `bench`, [board builds](../docs/roadmap/esp32.md#h0) and Markdown links run separately |
+| `check` | Run `lint`, `cargo test --workspace --locked`, opt-in feature suites (`cbor-fixtures`, `relega-flow` default/`dialog`, `relega-testing/dialog`, `relega-i18n` default/`telegram`, `relega/regex`, `durable`), and `doc` (denying Rustdoc warnings). `test backends`, `tla`, `bench`, [board builds](../docs/roadmap/esp32.md#h0) and Markdown links run separately |
 
 `api-watch` uses upstream network access and runs independently of `check`.

@@ -1,26 +1,45 @@
 //! Bilingual RU/EN localization for the restaurant example backed by [`relega_i18n::Catalog`] (`E3`).
 
 use std::path::Path;
+use std::str::FromStr;
 
 use relega_client::requests::SetMyCommands;
+use relega_flow::BotCommands;
 use relega_flow::dialog::types::Labels;
 use relega_i18n::telegram::{build_set_my_commands, build_set_my_commands_for_locale};
 use relega_i18n::{Catalog, I18nError};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 const EN_TOML: &str = include_str!("../locales/en.toml");
 const RU_TOML: &str = include_str!("../locales/ru.toml");
 
+/// Typed slash commands supported by the Bella Vista Restaurant bot.
+#[derive(BotCommands, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestaurantCommand {
+    /// Open Bella Vista Restaurant
+    Start,
+    /// Browse the menu
+    Menu,
+    /// Reserve a table
+    Book,
+    /// View my reservations
+    Bookings,
+    /// Register guest profile
+    Register,
+    /// Switch language (EN/RU)
+    Lang(Option<Locale>),
+    /// Cancel active dialog
+    Cancel,
+}
+
 /// Restaurant bot command menu descriptors translated via `cmd.*` keys (`AC-E3.4`).
-pub const RESTAURANT_COMMANDS: &[(&str, &str)] = &[
-    ("start", "Open Bella Vista Restaurant"),
-    ("menu", "Browse the menu"),
-    ("book", "Reserve a table"),
-    ("bookings", "View my reservations"),
-    ("register", "Register guest profile"),
-    ("lang", "Switch language (EN/RU)"),
-    ("cancel", "Cancel active dialog"),
-];
+pub const RESTAURANT_COMMANDS: &[(&str, &str)] = RestaurantCommand::DESCRIPTIONS;
+
+/// Error returned when parsing an unsupported [`Locale`] code via [`FromStr`].
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("unsupported locale `{0}` (expected `en` or `ru`)")]
+pub struct ParseLocaleError(pub String);
 
 /// Supported restaurant UI locales.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -52,6 +71,30 @@ impl Locale {
             Self::En
         }
     }
+
+    /// Toggle between English and Russian.
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::En => Self::Ru,
+            Self::Ru => Self::En,
+        }
+    }
+}
+
+impl FromStr for Locale {
+    type Err = ParseLocaleError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower == "en" || lower.starts_with("en-") || lower.starts_with("en_") {
+            Ok(Self::En)
+        } else if lower == "ru" || lower.starts_with("ru-") || lower.starts_with("ru_") {
+            Ok(Self::Ru)
+        } else {
+            Err(ParseLocaleError(raw.trim().to_owned()))
+        }
+    }
 }
 
 /// Build the embedded restaurant [`Catalog`] from `locales/en.toml` and `locales/ru.toml`.
@@ -77,37 +120,7 @@ pub fn load_catalog_from_dir(dir: &Path) -> Result<Catalog, I18nError> {
 /// Build localized dialog engine & widget [`Labels`] for `locale` (`AC-D5.5`, `AC-E3.4`).
 #[must_use]
 pub fn dialog_labels(catalog: &Catalog, locale: &str) -> Labels {
-    let mut labels = Labels::default_labels();
-    labels.prev = catalog.translate(locale, "labels.prev", &[]);
-    labels.next = catalog.translate(locale, "labels.next", &[]);
-    labels.done = catalog.translate(locale, "labels.done", &[]);
-    labels.stale = catalog.translate(locale, "labels.stale", &[]);
-    if Locale::from_code(locale) == Locale::Ru {
-        labels.weekdays = [
-            String::from("Пн"),
-            String::from("Вт"),
-            String::from("Ср"),
-            String::from("Чт"),
-            String::from("Пт"),
-            String::from("Сб"),
-            String::from("Вс"),
-        ];
-        labels.months = [
-            String::from("Январь"),
-            String::from("Февраль"),
-            String::from("Март"),
-            String::from("Апрель"),
-            String::from("Май"),
-            String::from("Июнь"),
-            String::from("Июль"),
-            String::from("Август"),
-            String::from("Сентябрь"),
-            String::from("Октябрь"),
-            String::from("Ноябрь"),
-            String::from("Декабрь"),
-        ];
-    }
-    labels
+    Labels::from_translator(catalog, locale)
 }
 
 /// Build startup `setMyCommands` requests for all restaurant locales (`AC-E3.4`).

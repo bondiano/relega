@@ -70,7 +70,7 @@ const roadmap = [
     status: "simulated",
     deps: ["DM1", "DM2"],
     path: "docs/roadmap/domains.md",
-    detail: "В симуляторе исполнитель предлагает результат, а реплики применяют его в одном порядке. Подтверждать очередной внешний эффект может только текущий владелец.",
+    detail: "В симуляторе исполнитель предлагает результат, а реплики применяют его в одном порядке. Подтверждать очередной внешний эффект может только текущий владелец. Явная компакция лога (Event::Compact) и прунинг квитанций (Command::PruneReceipts) реализованы в S8.5; живые диски и внешняя доставка проверены в DM4 и S6.",
   },
   {
     id: "DM4",
@@ -150,7 +150,7 @@ const roadmap = [
     status: "done",
     deps: ["C2", "C3", "P4", "R1", "R3"],
     path: "docs/roadmap/runtime.md",
-    detail: "В режиме Logged сервер отвечает HTTP 200 после записи входа. Прямой вызов API в ответе доступен в режиме InMemory. Список обновлений задают явно, автоматический вывод относится к P4.",
+    detail: "В режиме Logged сервер отвечает HTTP 200 только после записи входа. Прямой вызов API в ответе доступен в режиме InMemory. Автоматический вывод allowed_updates и публикация команд из P4 работают через WebhookHandle::setup и setup_with_commands (r4_webhook.rs, r4_webhook_durable.rs, p3_p4_p7_runtime.rs).",
   },
   {
     id: "R5",
@@ -206,7 +206,7 @@ const roadmap = [
     status: "partial",
     deps: ["S1"],
     path: "docs/roadmap/storage.md",
-    detail: "Реализованы relega-postgres (KV и транзакционный PostgresDurableHost с краш-матрицей S7/S8.3 и фенсингом владельцев) и relega-redis (Redis 7.4 и Valkey 8 отдельно), подтверждённые через cargo relega test backends. Остаётся прогнать восстановление Flow (relega-flow / D2) на всех трёх бэкендах.",
+    detail: "Реализованы relega-postgres (KV и транзакционный PostgresDurableHost с краш-матрицей S7/S8.3 и фенсингом владельцев) и relega-redis (Redis 7.4 и Valkey 8 отдельно), подтверждённые через cargo relega test backends. Остаётся добавить восстановление Flow (relega-flow / D2) в сьюты бэкендов и подключить cargo relega test backends в CI.",
   },
   {
     id: "S6",
@@ -238,7 +238,7 @@ const roadmap = [
     status: "done",
     deps: ["A1"],
     path: "docs/roadmap/esp32.md",
-    detail: "Ядро комнаты работает без стандартной библиотеки Rust. Тесты на компьютере и сборки для ESP32-C3 и C6 покрывают подготовку к испытаниям на плате.",
+    detail: "Ядро комнаты, CBOR (relega-core), relega-device (FlashStore + MQTT 5), relega-cluster и Telegram-пример работают без стандартной библиотеки Rust и кросс-собираются в CI под ESP32-C3, ESP32-C6 и Classic ESP32 (Xtensa).",
   },
   {
     id: "H1",
@@ -331,26 +331,26 @@ const roadmap = [
   {
     id: "P2",
     title: "Маршрутизация в плагинах",
-    status: "partial",
+    status: "done",
     deps: ["P1"],
     path: "docs/roadmap/plugins.md",
-    detail: "Маршруты уже можно собирать в группы и подключать к программе. Осталось проверить порядок вложенных веток и передачу события следующему обработчику.",
+    detail: "Реализованы порядок объявления, вложенные группы с Pass/Handled/Set/Err, полный набор матчеров и комбинаторов AND/OR/NOT, типизированные аргументы команд FromStr, диагностика RouteMatch и обновлённый DSL сцен #[scene(name)] + impl_scene! (p2_p3_routing_middleware.rs, compile_fail.rs, migration-from-telega.md).",
   },
   {
     id: "P3",
     title: "Данные запроса и права",
-    status: "partial",
+    status: "done",
     deps: ["P2", "R1"],
     path: "docs/roadmap/plugins.md",
-    detail: "Сервисы, состояние сессии и данные одного события живут разное время. Требуется проверить, что отказ в доступе останавливает обработку и сохраняет прежний шаг.",
+    detail: "Разделены сервисы Provides<T>, сессия State<S> и данные одного обновления TurnScope/Grant<T>. Реализованы Registry::early_filter, catch_panic, таймауты, rate limiter и кэшируемая/свежая проверка ролей getChatMember (p2_p3_routing_middleware.rs, p3_p4_p7_runtime.rs, compile_fail.rs).",
   },
   {
     id: "P4",
     title: "Команды и подписка на события",
-    status: "planned",
+    status: "done",
     deps: ["P2", "R2"],
     path: "docs/roadmap/plugins.md",
-    detail: "Собирать описание команд из плагинов при создании бота. Из него можно будет получить меню и список allowed_updates для опроса и вебхука.",
+    detail: "Метаданные PluginMeta собираются при сборке плагинов без обхода реестра на каждом сообщении. Поддержаны opt-in setMyCommands с локалями relega-i18n и статический вывод allowed_updates для Polling и Webhook R4 (p3_p4_p7_runtime.rs, e3_i18n.rs).",
   },
   {
     id: "P5",
@@ -371,10 +371,10 @@ const roadmap = [
   {
     id: "P7",
     title: "Альбомы и действия в чате",
-    status: "planned",
+    status: "done",
     deps: ["C3", "P1", "R1"],
     path: "docs/roadmap/plugins.md",
-    detail: "Собирать части альбома по идентификатору и владельцу. Проверить два одновременных альбома, отмену и запоздалое срабатывание таймера.",
+    detail: "Реализованы валидация исходящих альбомов, opt-in сборка входящих медиагрупп с изоляцией чатов, обходом для D1 wait и долговечным режимом S7 SQLite (p7_logged_albums.rs), а также ChatActionGuard/typing_layer с повтором раз в 4 с и таргетингом топиков (p3_p4_p7_runtime.rs).",
   },
   {
     id: "C1",
@@ -435,18 +435,18 @@ const roadmap = [
   {
     id: "E1",
     title: "Глубокие ссылки и inline-запросы",
-    status: "planned",
+    status: "done",
     deps: ["P1", "P4", "C1"],
     path: "docs/roadmap/ecosystem.md",
-    detail: "Разобрать параметры запуска бота и обработать поиск из строки ввода. Проверить некорректные данные ссылки и выбор результата.",
+    detail: "Реализованы deep links start/startgroup/startapp с явным именем или getMe/GetMeCache, base64url payload, упорядоченные билдеры InlineResults, пагинация InlinePage и chosen_inline_result (examples/store/tests/store_e1_e2.rs).",
   },
   {
     id: "E2",
     title: "Платежи, Stars и платные медиа",
-    status: "planned",
+    status: "done",
     deps: ["P1", "P3", "D1", "S3"],
     path: "docs/roadmap/ecosystem.md",
-    detail: "Связать оплату с заказом и сохранить её идентификатор. Повтор уведомления об оплате должен выдать товар только один раз.",
+    detail: "Реализован магазин примера 10 (examples/store): счета XTR и фиат, доставка, приоритет C6 для pre_checkout_query в окне 10 с, идемпотентная выдача в SQLite S7 с Unknown-эффектами, баланс/возвраты Stars и sendPaidMedia (store_e1_e2.rs).",
   },
   {
     id: "E3",
@@ -459,18 +459,18 @@ const roadmap = [
   {
     id: "E4",
     title: "Доверенные данные Mini Apps",
-    status: "planned",
+    status: "done",
     deps: ["C1", "P1"],
     path: "docs/roadmap/ecosystem.md",
-    detail: "Разделить разбор входных полей и проверку их подлинности. Обработчик должен отклонять изменённые и просроченные данные.",
+    detail: "Реализован крейт relega-webapp: граница типов InitData и VerifiedInitData с compile-fail проверкой, верификация BotSecretVerifier (HMAC-SHA256) и ThirdPartyVerifier (Ed25519), замороженные часы, скрытие секретов, answer_web_app_query и web_app_data (e4_webapp.rs).",
   },
   {
     id: "E5",
     title: "Реакции и специальные события",
-    status: "partial",
+    status: "done",
     deps: ["P1", "P4", "C4"],
     path: "docs/roadmap/ecosystem.md",
-    detail: "В схеме уже есть типы событий. Нужно связать их с маршрутами плагинов и проверять, какие обновления получит бот при выбранной подписке.",
+    detail: "Реализованы типизированные реакции (emoji, custom emoji, paid, Other), маршрутизация всех 29 спецсобытий и сьюта Bot API 10.4 для HTML-виджетов, подарков и полей TON (tests/e5_reactions_and_104.rs).",
   },
   {
     id: "T1",
@@ -478,7 +478,7 @@ const roadmap = [
     status: "done",
     deps: ["B0", "R2"],
     path: "docs/roadmap/testing.md",
-    detail: "Тестовый диалог вызывает настоящую программу и записывает запросы к API. Можно проверить состояние и получателя после каждого сообщения.",
+    detail: "Тестовый диалог вызывает настоящую программу, записывает запросы к API, проверяет состояние и получателя и поддерживает клики по подписям кнопок click(\"Yes\") и capture_button (AC-T1.8).",
   },
   {
     id: "T2",
@@ -486,7 +486,7 @@ const roadmap = [
     status: "partial",
     deps: ["R1", "S1"],
     path: "docs/roadmap/testing.md",
-    detail: "Стенд уже позволяет остановить обработку одного ключа и наблюдать за другим. Для полной проверки нужны сценарии нагрузки с управляемым временем и отказами адаптеров.",
+    detail: "Реализованы rig/Gate/PollHarness, кросс-бэкендный verify_kv_backend, OS-краш-матрицы S7/R4/S4/MSG5/S8/M4, HTTP streaming в r4_webhook.rs, виртуальные часы и замер 20 000 ключей в cargo relega bench. Остались ботовой прогон C6+T2, пример 08, масштаб 100 000 ключей, бэкенды в CI и аппаратные замеры ESP32.",
   },
   {
     id: "T3",
@@ -502,7 +502,7 @@ const roadmap = [
     status: "partial",
     deps: [],
     path: "docs/roadmap/testing.md",
-    detail: "Для всех направлений действуют проверки сборки, документации и тестов в CI. Перед выпуском ещё нужно подтвердить совместимость пакетов и воспроизводимость примеров.",
+    detail: "Изоляция фич (AC-T4.3), линтеры, CI и 10 из 11 примеров паритета уже проходят офлайн. Перед выпуском M5 остаются пример 08, прогон S5.3 в CI, дополнительные внешние сборки клиента/адаптеров и эксплуатационные гайды.",
   },
   {
     id: "M0",
@@ -531,10 +531,10 @@ const roadmap = [
   {
     id: "M2",
     title: "Модуль администратора",
-    status: "partial",
+    status: "done",
     deps: ["C3", "C5", "P2", "P3", "P4", "P5", "P6", "P7", "D1"],
     path: "docs/roadmap/releases.md",
-    detail: "В прототипе удаление подтверждают командой. Для завершения этапа нужны кнопки, проверка отзыва прав и защита от повторного удаления.",
+    detail: "Реализованы и проверены P2–P7, D1, C3, C5, T1.8: кнопочное подтверждение очистки в admin_feature с отзывом прав, /cancel и защитой от повторов, плюс примеры 01–05 и 07 (m2_examples_acceptance.rs, p2_p3_routing_middleware.rs, p3_p4_p7_runtime.rs).",
   },
   {
     id: "M3",
@@ -542,7 +542,7 @@ const roadmap = [
     status: "partial",
     deps: ["C6", "R3", "S1", "S2", "S3", "S7", "R4", "S4", "T2"],
     path: "docs/roadmap/releases.md",
-    detail: "Отдельные проверки покрывают SQLite, вебхук и планировщик. Осталось пройти весь сценарий регистрации при сбое во время обработки, перегрузке и остановке сервиса.",
+    detail: "Проверены S1–S4, S7, MSG2, C6, R3, R4, пропуск батча поллинга [41, 43, 44] и пример 09 вебхука (examples/webhook, r4_webhook.rs, r4_webhook_durable.rs). Остались групповой бот 08, двухпользовательский/by_chat рестарт регистрации и ботовой прогон C6+T2.",
   },
   {
     id: "M4",
@@ -555,10 +555,10 @@ const roadmap = [
   {
     id: "M5",
     title: "Совместимость с Telega",
-    status: "planned",
+    status: "partial",
     deps: ["S5", "E1", "E2", "E4", "E5", "T4"],
     path: "docs/roadmap/releases.md",
-    detail: "Воспроизвести 11 сценариев, описать осознанные отличия и проверить установку пакетов за пределами рабочего пространства.",
+    detail: "Готовы магазин 10 (E1–E2), Mini Apps (E4), реакции и Bot API 10.4 (E5), 56+8 снапшотов (T3), S5.1–S5.2 и 10 из 11 примеров паритета. Остались D2-прогон на PostgreSQL/Redis/Valkey в CI (S5.3), пример 08 из M3 и финальные проверки T4.",
   },
   {
     id: "CL1",

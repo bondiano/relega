@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use relega_client::reply::apply_send_message_target;
 use relega_client::requests::{
     AnswerCallbackQuery, DeleteMessage, EditMessageMedia, EditMessageReplyMarkup, EditMessageText,
     MessageOrBoolean, SendAnimation, SendDocument, SendMessage, SendPhoto, SendVideo,
@@ -11,6 +12,7 @@ use relega_client::requests::{
 use relega_client::{ApiErrorKind, ClientError, Execute, Outcome};
 use relega_core::format::RichText;
 use relega_core::scope::TurnScope;
+use relega_core::translate::Translator;
 use relega_core::update::UpdateView;
 use relega_types::ChatId;
 use relega_types::model::{MaybeInaccessibleMessage, Message, Update};
@@ -20,6 +22,65 @@ use thiserror::Error;
 
 use crate::engine::{FlowBuildError, FlowFuture};
 use crate::instance::canonical_session_key;
+use crate::step::{DynStep, FlowStep};
+
+/// Window identifier accepted by dialog builders, windows, navigation buttons, and actions.
+///
+/// Implemented for string slices (`&str`, `String`), [`DynStep`], and every typed
+/// `#[derive(FlowStep)]` enum so string-based and strongly typed dialogs share one engine.
+pub trait WindowId: Sized {
+    /// Stable wire identifier for this window.
+    fn window_wire_name(&self) -> &str;
+
+    /// Consume this identifier into an owned wire name without extra allocation when already owned.
+    fn into_window_wire_name(self) -> String {
+        self.window_wire_name().to_owned()
+    }
+}
+
+impl<T: FlowStep> WindowId for T {
+    fn window_wire_name(&self) -> &str {
+        (*self).wire_name()
+    }
+}
+
+impl WindowId for &str {
+    fn window_wire_name(&self) -> &str {
+        self
+    }
+}
+
+impl WindowId for String {
+    fn window_wire_name(&self) -> &str {
+        self.as_str()
+    }
+
+    fn into_window_wire_name(self) -> String {
+        self
+    }
+}
+
+impl WindowId for &String {
+    fn window_wire_name(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl WindowId for DynStep {
+    fn window_wire_name(&self) -> &str {
+        self.as_str()
+    }
+
+    fn into_window_wire_name(self) -> String {
+        self.0
+    }
+}
+
+impl WindowId for &DynStep {
+    fn window_wire_name(&self) -> &str {
+        self.as_str()
+    }
+}
 
 /// Visible output of a strictly pure window `render(&State, &Data, &RenderCtx)` (`D4`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,6 +233,40 @@ pub enum DialogButton {
         /// Visible label text.
         text: String,
     },
+    /// Built-in navigation button returning one step in dialog history (`n:back`),
+    /// handled automatically by the dialog engine without writing an `on_action` arm.
+    Back {
+        /// Visible button text.
+        text: String,
+    },
+    /// Built-in navigation button jumping to `target` in the current namespace (`n:to:<target>`),
+    /// handled automatically by the dialog engine and validated against the rendered screen.
+    Goto {
+        /// Visible button text.
+        text: String,
+        /// Target window wire identifier.
+        target: String,
+        /// Optional snapshot/graph label override (defaults to `target` when `None`).
+        label: Option<String>,
+    },
+    /// Built-in navigation button launching an attached child subdialog (`n:sub:<sub_id>`),
+    /// handled automatically by the dialog engine and validated against the rendered screen.
+    StartSub {
+        /// Visible button text.
+        text: String,
+        /// Attached subdialog identifier.
+        sub_id: String,
+        /// Optional snapshot/graph label override (defaults to `sub_id` when `None`).
+        label: Option<String>,
+    },
+    /// Built-in navigation button completing the current dialog or subdialog (`n:done`),
+    /// handled automatically by the dialog engine and validated against the rendered screen.
+    Done {
+        /// Visible button text.
+        text: String,
+        /// Optional snapshot/graph label override (defaults to `"done"` when `None`).
+        label: Option<String>,
+    },
 }
 
 impl DialogButton {
@@ -222,6 +317,94 @@ impl DialogButton {
         Self::Noop { text: text.into() }
     }
 
+    /// Construct a built-in [`Self::Back`] navigation button.
+    #[must_use]
+    pub fn back(text: impl Into<String>) -> Self {
+        Self::Back { text: text.into() }
+    }
+
+    /// Construct a built-in [`Self::Goto`] navigation button targeting `target`.
+    #[must_use]
+    pub fn goto(text: impl Into<String>, target: impl WindowId) -> Self {
+        Self::Goto {
+            text: text.into(),
+            target: target.into_window_wire_name(),
+            label: None,
+        }
+    }
+
+    /// Construct a built-in [`Self::Goto`] button with an explicit snapshot/graph `label`.
+    #[must_use]
+    pub fn goto_as(
+        text: impl Into<String>,
+        label: impl Into<String>,
+        target: impl WindowId,
+    ) -> Self {
+        Self::Goto {
+            text: text.into(),
+            target: target.into_window_wire_name(),
+            label: Some(label.into()),
+        }
+    }
+
+    /// Construct a built-in [`Self::StartSub`] navigation button launching `sub_id`.
+    #[must_use]
+    pub fn start_sub(text: impl Into<String>, sub_id: impl Into<String>) -> Self {
+        Self::StartSub {
+            text: text.into(),
+            sub_id: sub_id.into(),
+            label: None,
+        }
+    }
+
+    /// Construct a built-in [`Self::StartSub`] button with an explicit snapshot/graph `label`.
+    #[must_use]
+    pub fn start_sub_as(
+        text: impl Into<String>,
+        label: impl Into<String>,
+        sub_id: impl Into<String>,
+    ) -> Self {
+        Self::StartSub {
+            text: text.into(),
+            sub_id: sub_id.into(),
+            label: Some(label.into()),
+        }
+    }
+
+    /// Construct a built-in [`Self::Done`] navigation button.
+    #[must_use]
+    pub fn done(text: impl Into<String>) -> Self {
+        Self::Done {
+            text: text.into(),
+            label: None,
+        }
+    }
+
+    /// Construct a built-in [`Self::Done`] button with an explicit snapshot/graph `label`.
+    #[must_use]
+    pub fn done_as(text: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::Done {
+            text: text.into(),
+            label: Some(label.into()),
+        }
+    }
+
+    /// Built-in navigation token persisted in `DialogInstanceData::allowed_nav` for forge resistance.
+    #[must_use]
+    pub fn nav_token(&self) -> Option<String> {
+        match self {
+            Self::Back { .. } => Some(String::from("back")),
+            Self::Goto { target, .. } => Some(format!("to:{target}")),
+            Self::StartSub { sub_id, .. } => Some(format!("sub:{sub_id}")),
+            Self::Done { .. } => Some(String::from("done")),
+            Self::Action { .. }
+            | Self::ActionArg { .. }
+            | Self::Url { .. }
+            | Self::WebApp { .. }
+            | Self::Noop { .. } => None,
+        }
+    }
+
     /// Borrow the visible label text of this button.
     #[must_use]
     pub fn text(&self) -> &str {
@@ -230,7 +413,11 @@ impl DialogButton {
             | Self::ActionArg { text, .. }
             | Self::Url { text, .. }
             | Self::WebApp { text, .. }
-            | Self::Noop { text } => text.as_str(),
+            | Self::Noop { text }
+            | Self::Back { text }
+            | Self::Goto { text, .. }
+            | Self::StartSub { text, .. }
+            | Self::Done { text, .. } => text.as_str(),
         }
     }
 }
@@ -253,6 +440,15 @@ pub enum ShowMode {
 pub enum DialogAction<State> {
     /// Re-render the current window in place without growing history.
     Stay(State),
+    /// Re-render the current window with a persisted validation error key or message.
+    ///
+    /// Automatically cleared on the next non-reject transition or action.
+    Reject {
+        /// Preserved or updated state.
+        state: State,
+        /// Translation key or plain-text error banner rendered via [`RenderCtx::validation_error`].
+        error: String,
+    },
     /// Push current window onto history and open `window_id` with `state`.
     Goto {
         /// Target window identifier within the current dialog/subdialog namespace.
@@ -288,10 +484,18 @@ impl<State> DialogAction<State> {
         Self::Stay(state)
     }
 
+    /// Stay on the current window and display a validation `error` (translation key or plain text).
+    pub fn reject(state: State, error: impl Into<String>) -> Self {
+        Self::Reject {
+            state,
+            error: error.into(),
+        }
+    }
+
     /// Navigate to `window_id` with `state`.
-    pub fn goto(window_id: impl Into<String>, state: State) -> Self {
+    pub fn goto(window_id: impl WindowId, state: State) -> Self {
         Self::Goto {
-            window_id: window_id.into(),
+            window_id: window_id.into_window_wire_name(),
             state,
         }
     }
@@ -335,6 +539,10 @@ impl<State> DialogAction<State> {
     fn map_state_ref<T>(self, f: &mut impl FnMut(State) -> T) -> DialogAction<T> {
         match self {
             Self::Stay(s) => DialogAction::Stay(f(s)),
+            Self::Reject { state, error } => DialogAction::Reject {
+                state: f(state),
+                error,
+            },
             Self::Goto { window_id, state } => DialogAction::Goto {
                 window_id,
                 state: f(state),
@@ -555,6 +763,67 @@ impl Labels {
             stale: String::from("⏳"),
         }
     }
+
+    /// Built-in localized defaults for common language codes (currently `"ru"` and English fallback).
+    #[must_use]
+    pub fn for_locale(locale: &str) -> Self {
+        let mut labels = Self::default_labels();
+        let lang = locale
+            .trim()
+            .split(['-', '_'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if lang == "ru" {
+            labels.weekdays = [
+                String::from("Пн"),
+                String::from("Вт"),
+                String::from("Ср"),
+                String::from("Чт"),
+                String::from("Пт"),
+                String::from("Сб"),
+                String::from("Вс"),
+            ];
+            labels.months = [
+                String::from("Январь"),
+                String::from("Февраль"),
+                String::from("Март"),
+                String::from("Апрель"),
+                String::from("Май"),
+                String::from("Июнь"),
+                String::from("Июль"),
+                String::from("Август"),
+                String::from("Сентябрь"),
+                String::from("Октябрь"),
+                String::from("Ноябрь"),
+                String::from("Декабрь"),
+            ];
+        }
+        labels
+    }
+
+    /// Build localized labels from a [`Translator`] catalog, overriding `labels.prev`,
+    /// `labels.next`, `labels.page_info`, `labels.done`, and `labels.stale` when present.
+    #[must_use]
+    pub fn from_translator(translator: &(impl Translator + ?Sized), locale: &str) -> Self {
+        let mut labels = Self::for_locale(locale);
+        if let Some(prev) = translator.lookup(locale, "labels.prev") {
+            prev.clone_into(&mut labels.prev);
+        }
+        if let Some(next) = translator.lookup(locale, "labels.next") {
+            next.clone_into(&mut labels.next);
+        }
+        if let Some(page_info) = translator.lookup(locale, "labels.page_info") {
+            page_info.clone_into(&mut labels.page_info);
+        }
+        if let Some(done) = translator.lookup(locale, "labels.done") {
+            done.clone_into(&mut labels.done);
+        }
+        if let Some(stale) = translator.lookup(locale, "labels.stale") {
+            stale.clone_into(&mut labels.stale);
+        }
+        labels
+    }
 }
 
 /// Per-widget private key-value store persisted under `__dialog_widget:<window_id>:<widget_id>` (`AC-D5.2`).
@@ -611,12 +880,27 @@ pub fn widget_store_key(window_id: &str, widget_id: &str) -> String {
 ///
 /// Deliberately carries **no** Telegram client, database handle, or async hooks so
 /// every window can be snapshot-tested offline without mocks or actors.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RenderCtx<'a> {
     locale: &'a str,
     labels: &'a Labels,
     stores: BTreeMap<String, WidgetStore>,
     namespace: Option<String>,
+    translator: Option<&'a dyn Translator>,
+    validation_error: Option<&'a str>,
+}
+
+impl fmt::Debug for RenderCtx<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RenderCtx")
+            .field("locale", &self.locale)
+            .field("labels", &self.labels)
+            .field("stores", &self.stores)
+            .field("namespace", &self.namespace)
+            .field("has_translator", &self.translator.is_some())
+            .field("validation_error", &self.validation_error)
+            .finish()
+    }
 }
 
 impl<'a> RenderCtx<'a> {
@@ -632,6 +916,8 @@ impl<'a> RenderCtx<'a> {
             labels,
             stores,
             namespace: None,
+            translator: None,
+            validation_error: None,
         }
     }
 
@@ -643,7 +929,30 @@ impl<'a> RenderCtx<'a> {
             labels,
             stores: BTreeMap::new(),
             namespace: None,
+            translator: None,
+            validation_error: None,
         }
+    }
+
+    /// Attach a read-only [`Translator`] for [`Self::t`], [`Self::t_args`], and [`Self::tn`].
+    #[must_use]
+    pub fn with_translator(mut self, translator: &'a dyn Translator) -> Self {
+        self.translator = Some(translator);
+        self
+    }
+
+    /// Attach an optional read-only [`Translator`].
+    #[must_use]
+    pub fn with_optional_translator(mut self, translator: Option<&'a dyn Translator>) -> Self {
+        self.translator = translator;
+        self
+    }
+
+    /// Attach the active window's persisted validation error key or message.
+    #[must_use]
+    pub const fn with_validation_error(mut self, error: Option<&'a str>) -> Self {
+        self.validation_error = error;
+        self
     }
 
     /// Scope [`Self::widget_store`] lookups to an active subdialog `namespace` (`AC-D5.2`).
@@ -671,6 +980,65 @@ impl<'a> RenderCtx<'a> {
     #[must_use]
     pub const fn labels(&self) -> &'a Labels {
         self.labels
+    }
+
+    /// Translate `key` using the attached [`Translator`] (returns `key` unchanged if none attached).
+    #[must_use]
+    pub fn t(&self, key: &str) -> String {
+        self.t_args(key, &[])
+    }
+
+    /// Translate `key` interpolating `{placeholder}` values from `args`.
+    #[must_use]
+    pub fn t_args(&self, key: &str, args: &[(&str, &str)]) -> String {
+        match self.translator {
+            Some(tr) => tr.translate(self.locale, key, args),
+            None => key.to_owned(),
+        }
+    }
+
+    /// Pluralizing translation for `count` using the attached [`Translator`].
+    #[must_use]
+    pub fn tn(&self, key: &str, count: i64) -> String {
+        self.tn_args(key, count, &[])
+    }
+
+    /// Pluralizing translation for `count` with additional interpolation `args`.
+    #[must_use]
+    pub fn tn_args(&self, key: &str, count: i64, args: &[(&str, &str)]) -> String {
+        match self.translator {
+            Some(tr) => tr.translate_count(self.locale, key, count, args),
+            None => key.to_owned(),
+        }
+    }
+
+    /// Raw validation error key or message attached via [`DialogAction::Reject`], if any.
+    #[must_use]
+    pub const fn validation_error(&self) -> Option<&'a str> {
+        self.validation_error
+    }
+
+    /// Localized validation error text (translated if a [`Translator`] is attached), if any.
+    #[must_use]
+    pub fn validation_error_text(&self) -> Option<String> {
+        self.validation_error.map(|err| self.t(err))
+    }
+
+    /// Translate `prompt_key` and append [`Self::validation_error_text`] on a new line if present.
+    #[must_use]
+    pub fn prompt_text(&self, prompt_key: &str) -> String {
+        self.prompt_text_args(prompt_key, &[])
+    }
+
+    /// Translate `prompt_key` with `args` and append [`Self::validation_error_text`] if present.
+    #[must_use]
+    pub fn prompt_text_args(&self, prompt_key: &str, args: &[(&str, &str)]) -> String {
+        let mut text = self.t_args(prompt_key, args);
+        if let Some(err) = self.validation_error_text() {
+            text.push('\n');
+            text.push_str(&err);
+        }
+        text
     }
 
     /// Read a widget's persisted store scoped to `(window_id, widget_id)` (`AC-D5.2`).
@@ -701,8 +1069,8 @@ fn resolve_namespaced_window(namespace: Option<&str>, window_id: &str) -> String
     }
 }
 
-/// Context passed into a managed widget's `render` and `on_event` callbacks (`D5`).
-#[derive(Clone, Debug)]
+/// Context passed into a managed widget's `render` callback (`D5`).
+#[derive(Clone)]
 pub struct WidgetRenderCtx<'a, State> {
     /// Current window state.
     pub state: &'a State,
@@ -712,6 +1080,70 @@ pub struct WidgetRenderCtx<'a, State> {
     pub labels: &'a Labels,
     /// Active locale.
     pub locale: &'a str,
+    /// Optional read-only [`Translator`] attached to the enclosing dialog.
+    pub translator: Option<&'a dyn Translator>,
+}
+
+impl<State: fmt::Debug> fmt::Debug for WidgetRenderCtx<'_, State> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WidgetRenderCtx")
+            .field("state", &self.state)
+            .field("store", &self.store)
+            .field("labels", &self.labels)
+            .field("locale", &self.locale)
+            .field("has_translator", &self.translator.is_some())
+            .finish()
+    }
+}
+
+impl<'a, State> WidgetRenderCtx<'a, State> {
+    /// Construct a pure widget render context without a translator.
+    #[must_use]
+    pub const fn new(
+        state: &'a State,
+        store: &'a WidgetStore,
+        labels: &'a Labels,
+        locale: &'a str,
+    ) -> Self {
+        Self {
+            state,
+            store,
+            labels,
+            locale,
+            translator: None,
+        }
+    }
+
+    /// Attach an optional [`Translator`] to this widget render context.
+    #[must_use]
+    pub fn with_translator(mut self, translator: Option<&'a dyn Translator>) -> Self {
+        self.translator = translator;
+        self
+    }
+
+    /// Translate `key` using the dialog's attached [`Translator`].
+    #[must_use]
+    pub fn t(&self, key: &str) -> String {
+        self.t_args(key, &[])
+    }
+
+    /// Translate `key` with `{placeholder}` interpolation `args`.
+    #[must_use]
+    pub fn t_args(&self, key: &str, args: &[(&str, &str)]) -> String {
+        match self.translator {
+            Some(tr) => tr.translate(self.locale, key, args),
+            None => key.to_owned(),
+        }
+    }
+
+    /// Pluralizing translation for `count`.
+    #[must_use]
+    pub fn tn(&self, key: &str, count: i64) -> String {
+        match self.translator {
+            Some(tr) => tr.translate_count(self.locale, key, count, &[]),
+            None => key.to_owned(),
+        }
+    }
 }
 
 /// Context passed into a managed widget's `on_event` handler (`D5`).
@@ -724,6 +1156,22 @@ pub struct WidgetEventCtx<'a, State, A, D> {
     pub labels: &'a Labels,
     /// Active dialog turn context (for accessing dependencies, `TurnScope`, toast/alert).
     pub ctx: &'a DialogCtx<A, D>,
+    /// Optional read-only [`Translator`] attached to the enclosing dialog.
+    pub translator: Option<&'a dyn Translator>,
+}
+
+impl<State, A, D> WidgetEventCtx<'_, State, A, D> {
+    /// Borrow a [`WidgetRenderCtx`] matching this event's state, store, labels, locale, and translator.
+    #[must_use]
+    pub fn render_ctx(&self) -> WidgetRenderCtx<'_, State> {
+        WidgetRenderCtx {
+            state: &self.state,
+            store: &self.store,
+            labels: self.labels,
+            locale: &self.ctx.locale,
+            translator: self.translator,
+        }
+    }
 }
 
 /// Decision returned by a managed widget's `on_event` handler (`D5`).
@@ -732,6 +1180,8 @@ pub struct WidgetEventCtx<'a, State, A, D> {
 pub enum WidgetResult<State> {
     /// Persist the updated [`WidgetStore`] and re-render the current window in place.
     StoreUpdated(WidgetStore),
+    /// Persist the updated dialog `State` and re-render the current window in place.
+    StateUpdated(State),
     /// Emit a [`DialogAction`] outward (for example `Goto` on item pick or `multiselect` confirm).
     Emit(DialogAction<State>),
 }
@@ -739,6 +1189,11 @@ pub enum WidgetResult<State> {
 /// Pure button-row render closure owned by a [`KeyboardWidget`].
 pub type WidgetRenderFn<State> =
     Arc<dyn Fn(&WidgetRenderCtx<'_, State>) -> Vec<Vec<DialogButton>> + Send + Sync>;
+
+/// Context-aware button-row render closure reading live dependencies from [`DialogCtx`].
+pub type WidgetCtxRenderFn<State, A, D> = Arc<
+    dyn Fn(&WidgetRenderCtx<'_, State>, &DialogCtx<A, D>) -> Vec<Vec<DialogButton>> + Send + Sync,
+>;
 
 /// Event callback owned by a [`KeyboardWidget`].
 pub type WidgetEventFn<State, A, D, E> = Arc<
@@ -757,6 +1212,8 @@ pub struct KeyboardWidget<State, A, D, E> {
     pub id: String,
     /// Pure button-row renderer appended after the window's own rows.
     pub render: WidgetRenderFn<State>,
+    /// Optional context-aware button-row renderer overriding [`Self::render`] when live deps are needed.
+    pub render_with_ctx: Option<WidgetCtxRenderFn<State, A, D>>,
     /// Event handler invoked on `w:<widget_id>:<cmd>[:<arg>]` presses.
     pub on_event: WidgetEventFn<State, A, D, E>,
     /// Window IDs this widget may emit `Goto` to (validated at `DialogBuilder::build`).
@@ -765,11 +1222,28 @@ pub struct KeyboardWidget<State, A, D, E> {
     pub static_actions: Vec<String>,
 }
 
+impl<State, A, D, E> KeyboardWidget<State, A, D, E> {
+    /// Render this widget's button rows using [`Self::render_with_ctx`] when configured,
+    /// falling back to the pure [`Self::render`] callback.
+    #[must_use]
+    pub fn render_rows(
+        &self,
+        wctx: &WidgetRenderCtx<'_, State>,
+        ctx: &DialogCtx<A, D>,
+    ) -> Vec<Vec<DialogButton>> {
+        match &self.render_with_ctx {
+            Some(ctx_render) => (ctx_render)(wctx, ctx),
+            None => (self.render)(wctx),
+        }
+    }
+}
+
 impl<State, A, D, E> Clone for KeyboardWidget<State, A, D, E> {
     fn clone(&self) -> Self {
         Self {
             id: self.id.clone(),
             render: Arc::clone(&self.render),
+            render_with_ctx: self.render_with_ctx.clone(),
             on_event: Arc::clone(&self.on_event),
             goto_targets: self.goto_targets.clone(),
             static_actions: self.static_actions.clone(),
@@ -812,6 +1286,12 @@ pub enum DialogBuildError {
     #[error("unknown initial window `{id}`")]
     UnknownInitialWindow {
         /// Missing or unregistered initial window ID.
+        id: String,
+    },
+    /// A typed [`FlowStep`] variant declared for this dialog has no registered window.
+    #[error("missing window for declared step `{id}`")]
+    MissingWindow {
+        /// Unregistered step wire ID.
         id: String,
     },
     /// A widget target, `on_sub_result`, `on_message`, or `show_mode` referenced an unknown window.
@@ -1237,6 +1717,19 @@ impl<A, D> DialogCtx<A, D> {
         }
         stashed.dirty = true;
         self.scope.insert(stashed);
+    }
+
+    /// Send a plain text message to this dialog's active [`ChatTarget`] (preserving topic
+    /// and business connection bindings).
+    pub async fn send_text(&self, text: impl Into<String>) -> Result<Message, A::Error>
+    where
+        A: DialogApi,
+    {
+        let req = apply_send_message_target(
+            SendMessage::new(self.target.chat_id.clone(), text.into()),
+            &self.target,
+        );
+        self.api.send_message(req).await
     }
 }
 

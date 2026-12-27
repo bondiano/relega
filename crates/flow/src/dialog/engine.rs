@@ -1,10 +1,11 @@
 //! Compiled dialog execution engine (`D4`, `D5`): compiles a `CompiledDialog` into a
 //! persistent `Flow<DynStep, DialogInstanceData, DialogCtx<A, D>, E, String>`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use relega_core::scope::TurnScope;
+use relega_core::translate::Translator;
 use serde::{Deserialize, Serialize};
 
 use crate::dialog::render::{
@@ -114,6 +115,13 @@ pub struct DialogInstanceData {
     /// Wire ID of the window currently rendered on Telegram (recovery/diagnostic metadata).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered_window: Option<String>,
+    /// Validation error key or message attached via [`DialogAction::Reject`], cleared on next transition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_error: Option<String>,
+    /// Built-in navigation tokens rendered on the live message (`"back"`, `"to:<win>"`,
+    /// `"sub:<id>"`, `"done"`), preventing forged `n:` callbacks from skipping windows.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub allowed_nav: BTreeSet<String>,
 }
 
 /// Type-erased async data loader + pure window renderer pair (`D4`).
@@ -184,6 +192,41 @@ pub type LabelsFn<A, D> = Arc<dyn Fn(&DialogCtx<A, D>) -> Labels + Send + Sync>;
 
 /// Type-erased initial state factory.
 pub type InitialEncodedFn<A, D> = Arc<dyn Fn(&DialogCtx<A, D>) -> String + Send + Sync>;
+
+/// Borrowed translator reference returned by [`CtxTranslatorFn`].
+pub type DynTranslator<'a> = &'a dyn Translator;
+
+/// Per-turn translator projection stored on [`CompiledDialog`].
+pub type CtxTranslatorFn<A, D> =
+    Arc<dyn for<'a> Fn(&'a DialogCtx<A, D>) -> DynTranslator<'a> + Send + Sync>;
+
+/// Translator source attached to a [`CompiledDialog`] for `RenderCtx::t` / `WidgetRenderCtx::t`.
+pub enum DialogTranslator<A, D> {
+    /// Owned shared translator configured via `DialogBuilder::i18n`.
+    Owned(Arc<dyn Translator>),
+    /// Borrowed translator projected from `&DialogCtx<A, D>` via `DialogBuilder::i18n_from_deps`.
+    FromCtx(CtxTranslatorFn<A, D>),
+}
+
+impl<A, D> Clone for DialogTranslator<A, D> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Owned(tr) => Self::Owned(Arc::clone(tr)),
+            Self::FromCtx(proj) => Self::FromCtx(Arc::clone(proj)),
+        }
+    }
+}
+
+impl<A, D> DialogTranslator<A, D> {
+    /// Borrow the active [`Translator`] for `ctx`.
+    #[must_use]
+    pub fn resolve<'a>(&'a self, ctx: &'a DialogCtx<A, D>) -> &'a dyn Translator {
+        match self {
+            Self::Owned(tr) => tr.as_ref(),
+            Self::FromCtx(proj) => (proj)(ctx),
+        }
+    }
+}
 
 /// Type-erased compiled window stored inside [`CompiledDialog`].
 pub struct ErasedWindow<A, D, E> {
@@ -259,8 +302,18 @@ pub struct CompiledDialog<A, D, E> {
     pub ttl_ms: Option<u64>,
     /// Per-turn localized labels resolver.
     pub labels: LabelsFn<A, D>,
+    /// Optional translator attached via `DialogBuilder::i18n` or `i18n_from_deps`.
+    pub translator: Option<DialogTranslator<A, D>>,
     /// Dialog-level default [`ShowMode`].
     pub show_mode: ShowMode,
+}
+
+impl<A, D, E> CompiledDialog<A, D, E> {
+    /// Borrow the active [`Translator`] for `ctx`, if one was configured on this dialog.
+    #[must_use]
+    pub fn translator_for<'a>(&'a self, ctx: &'a DialogCtx<A, D>) -> Option<&'a dyn Translator> {
+        self.translator.as_ref().map(|tr| tr.resolve(ctx))
+    }
 }
 
 impl<A, D, E> Clone for CompiledDialog<A, D, E> {
@@ -274,6 +327,7 @@ impl<A, D, E> Clone for CompiledDialog<A, D, E> {
             subs: self.subs.clone(),
             ttl_ms: self.ttl_ms,
             labels: Arc::clone(&self.labels),
+            translator: self.translator.clone(),
             show_mode: self.show_mode,
         }
     }
@@ -595,6 +649,10 @@ where
         return Ok(StepDecision::wait(inst, dialog_wait_kind(&dialog.id)));
     }
 
+    if parsed.event.action_id == "n" {
+        return handle_nav_event(dialog, ctx, guard, inst, parsed.event.arg.as_deref()).await;
+    }
+
     if let Some((widget_id, cmd, arg)) = parse_widget_event(&parsed.event) {
         let invocation = WidgetEventInvocation {
             widget_id: &widget_id,
@@ -609,6 +667,70 @@ where
     let action = (window.on_action)(state, parsed.event, ctx).await?;
     let _ = flush_scoped_widget_mutations(ctx, &mut inst.data);
     guard.sync(Some(&window.id), &inst.data);
+    let ac = ActionCtx {
+        dialog,
+        ctx,
+        rollback: &rollback,
+        turn: TurnKind::Callback,
+    };
+    apply_action(ac, guard, inst, action, ActionOrigin::Current).await
+}
+
+async fn handle_nav_event<A, D, E>(
+    dialog: &CompiledDialog<A, D, E>,
+    ctx: &DialogCtx<A, D>,
+    guard: &mut DialogScopeGuard,
+    inst: FlowInstance<DialogInstanceData>,
+    nav_token: Option<&str>,
+) -> Result<StepDecision<DynStep, DialogInstanceData, String>, E>
+where
+    A: DialogApi + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+{
+    let Some(token) = nav_token else {
+        let labels = (dialog.labels)(ctx);
+        let _ = answer_toast(ctx, labels.stale).await;
+        return Ok(StepDecision::wait(inst, dialog_wait_kind(&dialog.id)));
+    };
+    if !inst.data.allowed_nav.contains(token) {
+        let labels = (dialog.labels)(ctx);
+        let _ = answer_toast(ctx, labels.stale).await;
+        return Ok(StepDecision::wait(inst, dialog_wait_kind(&dialog.id)));
+    }
+
+    let state = inst.data.state.clone();
+    let active_sub = active_sub_id(&inst.data);
+    let action = if token == "back" {
+        DialogAction::Back(state)
+    } else if token == "done" {
+        DialogAction::Done(state)
+    } else if let Some(target) = token.strip_prefix("to:") {
+        let resolved = match active_sub {
+            Some(ns) => format!("{ns}{SUB_SEPARATOR}{target}"),
+            None => target.to_owned(),
+        };
+        DialogAction::Goto {
+            window_id: resolved,
+            state,
+        }
+    } else if let Some(sub_id) = token.strip_prefix("sub:") {
+        let resolved = match active_sub {
+            Some(ns) => format!("{ns}{SUB_SEPARATOR}{sub_id}"),
+            None => sub_id.to_owned(),
+        };
+        DialogAction::StartSub {
+            sub_id: resolved,
+            args: BTreeMap::new(),
+            state,
+        }
+    } else {
+        let labels = (dialog.labels)(ctx);
+        let _ = answer_toast(ctx, labels.stale).await;
+        return Ok(StepDecision::wait(inst, dialog_wait_kind(&dialog.id)));
+    };
+
+    let rollback = inst.clone();
     let ac = ActionCtx {
         dialog,
         ctx,
@@ -646,11 +768,13 @@ where
         .cloned()
         .unwrap_or_default();
     let labels = (dialog.labels)(ctx);
+    let translator = dialog.translator_for(ctx);
     let wctx = WidgetEventCtx {
         state: inst.data.state.clone(),
         store: prev_store.clone(),
         labels: &labels,
         ctx,
+        translator,
     };
     let widget_res = (widget.on_event)(wctx, event.cmd, event.arg).await?;
     let scoped_changed = flush_scoped_widget_mutations(ctx, &mut inst.data);
@@ -666,6 +790,16 @@ where
             } else {
                 inst.data.widget_stores.insert(key, updated_store);
             }
+            guard.sync(Some(&window.id), &inst.data);
+            render_in_place_and_park(dialog, window, ctx, guard, inst, TurnKind::Callback).await
+        }
+        WidgetResult::StateUpdated(updated_state) => {
+            if updated_state == inst.data.state && !scoped_changed {
+                let _ = answer_callback_once(ctx).await;
+                return Ok(StepDecision::wait(inst, dialog_wait_kind(&dialog.id)));
+            }
+            inst.data.state = updated_state;
+            inst.data.validation_error = None;
             guard.sync(Some(&window.id), &inst.data);
             render_in_place_and_park(dialog, window, ctx, guard, inst, TurnKind::Callback).await
         }
@@ -822,6 +956,29 @@ where
             }
             DialogAction::Stay(state) => {
                 inst.data.state = state;
+                inst.data.validation_error = None;
+                match origin {
+                    ActionOrigin::Current => {
+                        guard.sync(Some(&inst.step), &inst.data);
+                        if let Some(window) = ac.dialog.windows.get(&inst.step) {
+                            render_in_place_and_park(
+                                ac.dialog, window, ac.ctx, guard, inst, ac.turn,
+                            )
+                            .await
+                        } else {
+                            let _ = ac.ctx.scope.remove::<PendingShowMode>();
+                            finish_wait(ac.ctx, inst, &ac.dialog.id, ac.turn).await
+                        }
+                    }
+                    ActionOrigin::SubReturn { return_window } => {
+                        transition_to_window(ac, guard, inst, return_window, TransitionStep::Jump)
+                            .await
+                    }
+                }
+            }
+            DialogAction::Reject { state, error } => {
+                inst.data.state = state;
+                inst.data.validation_error = Some(error);
                 match origin {
                     ActionOrigin::Current => {
                         guard.sync(Some(&inst.step), &inst.data);
@@ -842,10 +999,15 @@ where
                 }
             }
             DialogAction::Goto { window_id, state } => {
+                inst.data.validation_error = None;
                 apply_goto_action(ac, guard, inst, window_id, state, origin).await
             }
-            DialogAction::Back(state) => apply_back_action(ac, guard, inst, state, origin).await,
+            DialogAction::Back(state) => {
+                inst.data.validation_error = None;
+                apply_back_action(ac, guard, inst, state, origin).await
+            }
             DialogAction::Done(state) => {
+                inst.data.validation_error = None;
                 if let Some(sub_id) = active_sub_id(&inst.data).map(ToOwned::to_owned) {
                     finish_top_sub(ac, guard, inst, &sub_id, state).await
                 } else {
@@ -859,6 +1021,7 @@ where
                 args,
                 state,
             } => {
+                inst.data.validation_error = None;
                 let return_window = match origin {
                     ActionOrigin::Current => inst.step.clone(),
                     ActionOrigin::SubReturn { return_window } => return_window,
@@ -1103,8 +1266,11 @@ where
 {
     guard.sync(Some(&window.id), &inst.data);
     let labels = (dialog.labels)(ctx);
+    let translator = dialog.translator_for(ctx);
     let render_ctx = RenderCtx::new(&ctx.locale, &labels, inst.data.widget_stores.clone())
-        .with_namespace(active_sub_id(&inst.data).map(ToOwned::to_owned));
+        .with_namespace(active_sub_id(&inst.data).map(ToOwned::to_owned))
+        .with_optional_translator(translator)
+        .with_validation_error(inst.data.validation_error.as_deref());
 
     let rendered = match (window.load_and_render)(&inst.data.state, ctx, &render_ctx).await {
         Ok(win) => win,
@@ -1113,6 +1279,13 @@ where
             return RenderAttempt::LoaderFailed(err);
         }
     };
+
+    let allowed_nav: BTreeSet<String> = rendered
+        .buttons
+        .iter()
+        .flatten()
+        .filter_map(DialogButton::nav_token)
+        .collect();
 
     // Keep widget-authored rows separate from window-authored buttons for strict namespace validation.
     let mut widget_rows: Vec<Vec<DialogButton>> = Vec::new();
@@ -1123,8 +1296,9 @@ where
             store: &store,
             labels: &labels,
             locale: &ctx.locale,
+            translator,
         };
-        widget_rows.extend((widget.render)(&wctx));
+        widget_rows.extend(widget.render_rows(&wctx, ctx));
     }
 
     let strategy = resolve_render_strategy(dialog, window, ctx);
@@ -1146,6 +1320,7 @@ where
             inst.data.live_message = Some(live.with_chat_id(ctx.target.chat_id.clone()));
             inst.data.render_revision = candidate_rev;
             inst.data.rendered_window = Some(window.id.clone());
+            inst.data.allowed_nav = allowed_nav;
             inst.data.last_render_error = None;
             RenderAttempt::Rendered
         }
@@ -1154,6 +1329,7 @@ where
             inst.data.live_message = Some(live.with_chat_id(ctx.target.chat_id.clone()));
             inst.data.render_revision = prev_rev;
             inst.data.rendered_window = Some(window.id.clone());
+            inst.data.allowed_nav = allowed_nav;
             inst.data.last_render_error = None;
             RenderAttempt::Rendered
         }

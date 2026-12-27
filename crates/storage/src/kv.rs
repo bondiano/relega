@@ -1,7 +1,10 @@
 //! Unified key-value storage contract (`S1`), in-memory backend, namespaces, and fault wrapper.
 
+use std::any::Any;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::future::{Future, ready};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -727,3 +730,181 @@ pub(crate) fn validate_key(key: &str) -> Result<(), StorageError> {
     }
     Ok(())
 }
+
+type KvFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, StorageError>> + Send + 'a>>;
+
+trait ErasedKeyValueStore: Send + Sync {
+    fn get<'a>(&'a self, key: &'a str) -> KvFuture<'a, Option<Vec<u8>>>;
+    fn get_versioned<'a>(&'a self, key: &'a str) -> KvFuture<'a, Option<StoredValue>>;
+    fn set<'a>(
+        &'a self,
+        key: &'a str,
+        value: &'a [u8],
+        ttl: Option<Duration>,
+    ) -> KvFuture<'a, Version>;
+    fn delete<'a>(&'a self, key: &'a str) -> KvFuture<'a, bool>;
+    fn compare_and_delete<'a>(&'a self, key: &'a str, expected: Version) -> KvFuture<'a, bool>;
+    fn compare_and_set<'a>(
+        &'a self,
+        key: &'a str,
+        expected: CasExpected,
+        next: &'a [u8],
+        ttl: Option<Duration>,
+    ) -> KvFuture<'a, CasOutcome>;
+    fn scan<'a>(
+        &'a self,
+        prefix: &'a str,
+        cursor: Option<&'a str>,
+        limit: usize,
+    ) -> KvFuture<'a, ScanPage>;
+    fn scan_all<'a>(
+        &'a self,
+        prefix: &'a str,
+        page_size: usize,
+    ) -> KvFuture<'a, Vec<(String, Vec<u8>)>>;
+}
+
+impl<B: KeyValueStore + 'static> ErasedKeyValueStore for B {
+    fn get<'a>(&'a self, key: &'a str) -> KvFuture<'a, Option<Vec<u8>>> {
+        Box::pin(KeyValueStore::get(self, key))
+    }
+
+    fn get_versioned<'a>(&'a self, key: &'a str) -> KvFuture<'a, Option<StoredValue>> {
+        Box::pin(KeyValueStore::get_versioned(self, key))
+    }
+
+    fn set<'a>(
+        &'a self,
+        key: &'a str,
+        value: &'a [u8],
+        ttl: Option<Duration>,
+    ) -> KvFuture<'a, Version> {
+        Box::pin(KeyValueStore::set(self, key, value, ttl))
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> KvFuture<'a, bool> {
+        Box::pin(KeyValueStore::delete(self, key))
+    }
+
+    fn compare_and_delete<'a>(&'a self, key: &'a str, expected: Version) -> KvFuture<'a, bool> {
+        Box::pin(KeyValueStore::compare_and_delete(self, key, expected))
+    }
+
+    fn compare_and_set<'a>(
+        &'a self,
+        key: &'a str,
+        expected: CasExpected,
+        next: &'a [u8],
+        ttl: Option<Duration>,
+    ) -> KvFuture<'a, CasOutcome> {
+        Box::pin(KeyValueStore::compare_and_set(
+            self, key, expected, next, ttl,
+        ))
+    }
+
+    fn scan<'a>(
+        &'a self,
+        prefix: &'a str,
+        cursor: Option<&'a str>,
+        limit: usize,
+    ) -> KvFuture<'a, ScanPage> {
+        Box::pin(KeyValueStore::scan(self, prefix, cursor, limit))
+    }
+
+    fn scan_all<'a>(
+        &'a self,
+        prefix: &'a str,
+        page_size: usize,
+    ) -> KvFuture<'a, Vec<(String, Vec<u8>)>> {
+        Box::pin(KeyValueStore::scan_all(self, prefix, page_size))
+    }
+}
+
+/// Cheaply cloneable, type-erased [`KeyValueStore`] handle hiding the concrete storage
+/// backend (`MemoryStore`, SQLite, PostgreSQL, Redis/Valkey) behind an internal [`Arc`].
+#[derive(Clone)]
+pub struct DynKeyValueStore {
+    inner: Arc<dyn ErasedKeyValueStore>,
+}
+
+impl DynKeyValueStore {
+    /// Erase any [`KeyValueStore`] behind a [`DynKeyValueStore`].
+    ///
+    /// Passing an already-erased [`DynKeyValueStore`] reuses its existing [`Arc`]
+    /// without adding another layer of indirection.
+    #[must_use]
+    pub fn new<B: KeyValueStore + 'static>(store: B) -> Self {
+        let any: &dyn Any = &store;
+        if let Some(existing) = any.downcast_ref::<Self>() {
+            return existing.clone();
+        }
+        Self {
+            inner: Arc::new(store),
+        }
+    }
+}
+
+impl fmt::Debug for DynKeyValueStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynKeyValueStore").finish_non_exhaustive()
+    }
+}
+
+impl KeyValueStore for DynKeyValueStore {
+    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        self.inner.get(key).await
+    }
+
+    async fn get_versioned(&self, key: &str) -> Result<Option<StoredValue>, StorageError> {
+        self.inner.get_versioned(key).await
+    }
+
+    async fn set(
+        &self,
+        key: &str,
+        value: &[u8],
+        ttl: Option<Duration>,
+    ) -> Result<Version, StorageError> {
+        self.inner.set(key, value, ttl).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<bool, StorageError> {
+        self.inner.delete(key).await
+    }
+
+    async fn compare_and_delete(&self, key: &str, expected: Version) -> Result<bool, StorageError> {
+        self.inner.compare_and_delete(key, expected).await
+    }
+
+    async fn compare_and_set(
+        &self,
+        key: &str,
+        expected: CasExpected,
+        next: &[u8],
+        ttl: Option<Duration>,
+    ) -> Result<CasOutcome, StorageError> {
+        self.inner.compare_and_set(key, expected, next, ttl).await
+    }
+
+    async fn scan(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<ScanPage, StorageError> {
+        self.inner.scan(prefix, cursor, limit).await
+    }
+
+    async fn scan_all(
+        &self,
+        prefix: &str,
+        page_size: usize,
+    ) -> Result<Vec<(String, Vec<u8>)>, StorageError> {
+        self.inner.scan_all(prefix, page_size).await
+    }
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<DynKeyValueStore>();
+};

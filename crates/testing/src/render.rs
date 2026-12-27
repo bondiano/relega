@@ -224,5 +224,19 @@ fn dialog_button_cell(button: &DialogButton) -> String {
         DialogButton::Url { text, url } => format!("[ {text} ](url:{url})"),
         DialogButton::WebApp { text, url } => format!("[ {text} ](web_app:{url})"),
         DialogButton::Noop { text } => format!("[ {text} ](noop)"),
+        DialogButton::Back { text } => format!("[ {text} ](back)"),
+        DialogButton::Goto {
+            text,
+            target,
+            label,
+        } => format!("[ {text} ]({})", label.as_deref().unwrap_or(target)),
+        DialogButton::StartSub {
+            text,
+            sub_id,
+            label,
+        } => format!("[ {text} ]({})", label.as_deref().unwrap_or(sub_id)),
+        DialogButton::Done { text, label } => {
+            format!("[ {text} ]({})", label.as_deref().unwrap_or("done"))
+        }
     }
 }

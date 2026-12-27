@@ -1,4 +1,6 @@
-//! Derive macros for Relega scenes and persistent flow steps.
+//! Derive macros for Relega scenes, persistent flow steps, and typed bot commands.
+
+mod bot_commands;
 
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -82,13 +84,13 @@ fn diagnostic(span: Span, message: &str) -> TokenStream {
     .collect()
 }
 
-fn is_ident(token: Option<&TokenTree>, name: &str) -> bool {
+pub(crate) fn is_ident(token: Option<&TokenTree>, name: &str) -> bool {
     matches!(token, Some(TokenTree::Ident(ident)) if ident.to_string() == name)
 }
 
 // Attribute arguments and variant payloads arrive as groups. Their internal
 // commas, types and punctuation never participate in the outer grammar.
-fn attributes(tokens: &mut Tokens) -> impl Iterator<Item = Group> {
+pub(crate) fn attributes(tokens: &mut Tokens) -> impl Iterator<Item = Group> {
     from_fn(|| {
         tokens.next_if(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == '#'))?;
         match tokens.next()? {
@@ -343,11 +345,22 @@ fn flow_step_crate(tokens: &mut Tokens) -> Result<String, Error> {
     Ok(path.unwrap_or_else(|| "::relega_flow".into()))
 }
 
-fn parse_string_literal(token: &TokenTree) -> Result<String, Error> {
+pub(crate) fn parse_string_literal(token: &TokenTree) -> Result<String, Error> {
     let TokenTree::Literal(lit) = token else {
         return Err((token.span(), "expected a string literal"));
     };
     let raw = lit.to_string();
+    if let Some(after_r) = raw.strip_prefix('r') {
+        let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
+        let rest = &after_r[hashes..];
+        let suffix_len = 1 + hashes;
+        if rest.starts_with('"')
+            && rest.len() > suffix_len
+            && rest.ends_with(&raw[1..=hashes + 1].chars().rev().collect::<String>())
+        {
+            return Ok(rest[1..rest.len() - suffix_len].to_owned());
+        }
+    }
     let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
         return Err((lit.span(), "expected a plain double-quoted string literal"));
     };
@@ -357,9 +370,12 @@ fn parse_string_literal(token: &TokenTree) -> Result<String, Error> {
         if ch == '\\' {
             match chars.next() {
                 Some('"') => out.push('"'),
+                Some('\'') => out.push('\''),
                 Some('\\') => out.push('\\'),
                 Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
                 Some('t') => out.push('\t'),
+                Some('0') => out.push('\0'),
                 _ => {
                     return Err((lit.span(), "unsupported escape sequence in string literal"));
                 }
@@ -497,4 +513,158 @@ fn expand_flow_step(input: TokenStream) -> Result<TokenStream, Error> {
     )
     .parse()
     .map_err(|_| (name.span(), "could not generate FlowStep implementation"))
+}
+
+/// Derive `relega_core::command::BotCommands` for a typed Telegram slash-command enum.
+///
+/// Unifies command matching, typed `FromStr` argument parsing, and `setMyCommands`
+/// descriptions in a single enum.
+///
+/// Enum-level `#[command(...)]` options:
+/// - `crate = path`: override the crate path (defaults to `::relega_core`; use
+///   `#[command(crate = relega)]` when depending only on the umbrella `relega` crate).
+/// - `rename_rule = "snake_case" | "lowercase"`: derive default command names from
+///   variant identifiers (defaults to `"snake_case"`).
+///
+/// Variant-level options:
+/// - Doc comments (`/// ...`) become the command's menu description in `DESCRIPTIONS`.
+/// - `#[command(name = "...")]`: override the derived command name.
+/// - `#[command(description = "...")]`: override the doc-comment description.
+/// - `#[command(alias = "...")]`: register additional matching command names (repeatable).
+/// - `#[command(hide)]`: parse the command normally but omit it from `DESCRIPTIONS`.
+/// - `#[command(rest)]`: on a single-field tuple variant, pass the entire trimmed remainder
+///   of the arguments into `FromStr` instead of splitting by whitespace.
+///
+/// Variant shapes:
+/// - Unit (`Start`): matches `/start` (ignoring any trailing arguments).
+/// - Single-field tuple (`Limit(u32)` or `Lang(Option<Locale>)`): parses one required or
+///   optional whitespace-delimited token (or the whole remainder with `#[command(rest)]`).
+/// - Multi-field tuple (`Move(i64, u32, Option<String>)`): parses whitespace-delimited
+///   arguments in order; required arguments must precede optional `Option<T>` arguments.
+///
+/// ```
+/// # pub mod relega_core {
+/// #     pub mod command {
+/// #         use core::str::{FromStr, SplitWhitespace};
+/// #         #[derive(Debug, Clone, PartialEq, Eq)]
+/// #         pub enum CommandArgsError { Missing(String), Invalid(String), Extra(String) }
+/// #         pub trait BotCommands: Sized + Send + 'static {
+/// #             const DESCRIPTIONS: &'static [(&'static str, &'static str)];
+/// #             fn command_name(&self) -> &'static str;
+/// #             fn command_names(&self) -> &'static [&'static str];
+/// #             fn parse_command(name: &str, args: &str) -> Option<Result<Self, CommandArgsError>>;
+/// #         }
+/// #         pub fn normalize_cmd_buf<'a>(name: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
+/// #             let s = name.strip_prefix('/').unwrap_or(name);
+/// #             if s.is_empty() || s.len() > 32 || !s.is_ascii() { return None; }
+/// #             for (d, &b) in buf.iter_mut().zip(s.as_bytes()) { *d = b.to_ascii_lowercase(); }
+/// #             core::str::from_utf8(&buf[..s.len()]).ok()
+/// #         }
+/// #         pub fn parse_command_arg<T: FromStr>(cmd: &str, args: &str) -> Result<T, CommandArgsError> {
+/// #             let mut p = args.split_whitespace();
+/// #             let v = parse_next_arg::<T>(cmd, &mut p)?;
+/// #             ensure_no_extra_args(cmd, &mut p)?;
+/// #             Ok(v)
+/// #         }
+/// #         pub fn parse_optional_command_arg<T: FromStr>(cmd: &str, args: &str) -> Result<Option<T>, CommandArgsError> {
+/// #             let mut p = args.split_whitespace();
+/// #             let v = parse_next_optional_arg::<T>(cmd, &mut p)?;
+/// #             ensure_no_extra_args(cmd, &mut p)?;
+/// #             Ok(v)
+/// #         }
+/// #         pub fn parse_rest_arg<T: FromStr>(cmd: &str, args: &str) -> Result<T, CommandArgsError> {
+/// #             let t = args.trim();
+/// #             if t.is_empty() { return Err(CommandArgsError::Missing(cmd.into())); }
+/// #             t.parse().map_err(|_| CommandArgsError::Invalid(t.into()))
+/// #         }
+/// #         pub fn parse_next_arg<T: FromStr>(cmd: &str, p: &mut SplitWhitespace<'_>) -> Result<T, CommandArgsError> {
+/// #             let t = p.next().ok_or_else(|| CommandArgsError::Missing(cmd.into()))?;
+/// #             t.parse().map_err(|_| CommandArgsError::Invalid(t.into()))
+/// #         }
+/// #         pub fn parse_next_optional_arg<T: FromStr>(_cmd: &str, p: &mut SplitWhitespace<'_>) -> Result<Option<T>, CommandArgsError> {
+/// #             match p.next() {
+/// #                 None => Ok(None),
+/// #                 Some(t) => t.parse().map(Some).map_err(|_| CommandArgsError::Invalid(t.into())),
+/// #             }
+/// #         }
+/// #         pub fn ensure_no_extra_args(_cmd: &str, p: &mut SplitWhitespace<'_>) -> Result<(), CommandArgsError> {
+/// #             if let Some(e) = p.next() { return Err(CommandArgsError::Extra(e.into())); }
+/// #             Ok(())
+/// #         }
+/// #     }
+/// # }
+/// use relega_core::command::BotCommands as _;
+/// use relega_macros::BotCommands;
+///
+/// #[derive(BotCommands, Debug, PartialEq, Eq)]
+/// #[command(crate = relega_core)]
+/// enum Cmd {
+///     /// Open main menu
+///     #[command(alias = "h")]
+///     Start,
+///     /// Switch UI language
+///     Lang(Option<String>),
+///     /// Echo the full rest of the line
+///     #[command(rest)]
+///     Say(String),
+///     /// Hidden admin command
+///     #[command(hide)]
+///     DebugDump,
+/// }
+///
+/// fn main() {
+///     assert_eq!(Cmd::DESCRIPTIONS, &[
+///         ("start", "Open main menu"),
+///         ("lang", "Switch UI language"),
+///         ("say", "Echo the full rest of the line"),
+///     ]);
+///     assert_eq!(Cmd::Start.command_name(), "start");
+///     assert_eq!(Cmd::Start.command_names(), &["start", "h"]);
+///     assert_eq!(Cmd::Lang(None).command_name(), "lang");
+///     assert_eq!(Cmd::parse_command("START", ""), Some(Ok(Cmd::Start)));
+///     assert_eq!(Cmd::parse_command("h", ""), Some(Ok(Cmd::Start)));
+///     assert_eq!(Cmd::parse_command("lang", ""), Some(Ok(Cmd::Lang(None))));
+///     assert_eq!(Cmd::parse_command("lang", "ru"), Some(Ok(Cmd::Lang(Some("ru".into())))));
+///     assert_eq!(Cmd::parse_command("say", "hello world"), Some(Ok(Cmd::Say("hello world".into()))));
+///     assert_eq!(Cmd::parse_command("debug_dump", ""), Some(Ok(Cmd::DebugDump)));
+///     assert_eq!(Cmd::parse_command("unknown", ""), None);
+/// }
+/// ```
+///
+/// Duplicate command names fail at compile time:
+///
+/// ```compile_fail
+/// use relega_macros::BotCommands;
+/// #[derive(BotCommands)]
+/// enum Dup {
+///     Start,
+///     #[command(name = "start")]
+///     Other,
+/// }
+/// ```
+///
+/// Invalid Telegram command names fail at compile time:
+///
+/// ```compile_fail
+/// use relega_macros::BotCommands;
+/// #[derive(BotCommands)]
+/// enum BadName {
+///     #[command(name = "bad-name")]
+///     Bad,
+/// }
+/// ```
+///
+/// Struct variants fail at compile time:
+///
+/// ```compile_fail
+/// use relega_macros::BotCommands;
+/// #[derive(BotCommands)]
+/// enum BadShape {
+///     Start { id: u32 },
+/// }
+/// ```
+#[proc_macro_derive(BotCommands, attributes(command))]
+pub fn derive_bot_commands(input: TokenStream) -> TokenStream {
+    bot_commands::expand_bot_commands(input)
+        .unwrap_or_else(|(span, message)| diagnostic(span, message))
 }

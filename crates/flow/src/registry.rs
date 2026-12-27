@@ -62,6 +62,31 @@ impl FlowTrigger {
         Self::Command(name.into().trim_start_matches('/').to_ascii_lowercase())
     }
 
+    /// Command trigger matching any of the supplied command names or aliases
+    /// (case-insensitive, leading `/` stripped).
+    pub fn commands<I, S>(names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut normalized: Vec<String> = names
+            .into_iter()
+            .map(|name| name.into().trim_start_matches('/').to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect();
+        match normalized.len() {
+            0 => Self::CallableOnly,
+            1 => Self::Command(normalized.pop().unwrap_or_default()),
+            _ => Self::matcher(move |input| {
+                matches!(
+                    input,
+                    WaitInput::Command { name, .. }
+                        if normalized.iter().any(|expected| name.eq_ignore_ascii_case(expected))
+                )
+            }),
+        }
+    }
+
     /// Custom matcher trigger matching any incoming [`WaitInput`].
     pub fn matcher<F>(f: F) -> Self
     where
@@ -762,7 +787,7 @@ where
             .await
     }
 
-    async fn dispatch_input_with_guard(
+    pub(crate) async fn dispatch_input_with_guard(
         &self,
         ctx: &Ctx,
         session_key: &str,

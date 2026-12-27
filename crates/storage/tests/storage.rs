@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use relega_storage::conformance::verify_kv_backend;
 use relega_storage::{
-    BackendErrorKind, CasExpected, CasOutcome, CodecError, CorruptDataPolicy, DedupError,
-    DedupScope, EvictStatus, FailureLog, FailureMode, FaultSchedule, FaultyStore, KeyValueStore,
-    ManualClock, ManualReplayer, MemoryStore, NamespacedStore, OperationLedger, OwnerEpoch,
-    PersistPolicy, ReadFailurePolicy, ReplayOutcome, ReservationStore, ReserveOutcome, ScanPage,
-    SessionCodec, SessionError, SessionScope, SharedStore, StorageError, StoreKey, StoredValue,
-    Version, VersionedSessionStore, validate_table_name,
+    BackendErrorKind, CasExpected, CasOutcome, Clock, CodecError, CorruptDataPolicy, DedupError,
+    DedupScope, DynClock, DynKeyValueStore, EvictStatus, FailureLog, FailureMode, FaultSchedule,
+    FaultyStore, KeyValueStore, ManualClock, ManualReplayer, MemoryStore, NamespacedStore,
+    OperationLedger, OwnerEpoch, PersistPolicy, ReadFailurePolicy, ReplayOutcome, ReservationStore,
+    ReserveOutcome, ScanPage, SessionCodec, SessionError, SessionScope, SharedStore, StorageError,
+    StoreKey, StoredValue, Version, VersionedSessionStore, validate_table_name,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -798,4 +798,23 @@ async fn namespaced_store_preserves_opaque_backend_cursors_across_empty_pages() 
     let ns = NamespacedStore::new(OpaqueCursorStore, "bot:1").expect("ns");
     let entries = ns.scan_all("user:", 10).await.expect("scan_all");
     assert_eq!(entries, vec![(String::from("user:42"), b"alice".to_vec())]);
+}
+
+#[tokio::test]
+async fn dyn_kv_store_passes_full_s1_conformance_and_dyn_clock_tracks_advances() {
+    let clock = ManualClock::new(10_000);
+    let dyn_clock = DynClock::new(clock.clone());
+    assert_eq!(dyn_clock.now_ms(), 10_000);
+    clock.advance(Duration::from_millis(500));
+    assert_eq!(dyn_clock.now_ms(), 10_500);
+    let dyn_clock_rewrapped = DynClock::new(dyn_clock);
+    assert_eq!(dyn_clock_rewrapped.now_ms(), 10_500);
+
+    let store = DynKeyValueStore::new(MemoryStore::new(clock.clone()));
+    verify_kv_backend(&store, &clock).await;
+
+    // Re-wrapping an already-erased DynKeyValueStore preserves shared state.
+    let rewrapped = DynKeyValueStore::new(store.clone());
+    let _ = rewrapped.set("k", b"v", None).await.expect("set");
+    assert_eq!(store.get("k").await.expect("get"), Some(b"v".to_vec()));
 }

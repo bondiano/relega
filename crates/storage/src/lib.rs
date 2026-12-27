@@ -17,7 +17,7 @@ pub mod schedule;
 pub mod session;
 pub mod workflow;
 
-pub use clock::{Clock, ManualClock, SystemClock};
+pub use clock::{Clock, DynClock, ManualClock, SystemClock};
 pub use conformance::ScanOrder;
 pub use dedup::{
     DedupError, DedupScope, FailureLog, FailureMode, FailureRecord, LeaseToken, ManualReplayer,
@@ -36,8 +36,8 @@ pub use event_sourcing::{
     compute_prune_boundary, crc32_ieee, replay_aggregate, validate_checkpoint_promotion,
 };
 pub use kv::{
-    BackendErrorKind, CasExpected, CasOutcome, FaultSchedule, FaultyStore, KeyValueStore,
-    MemoryStore, NamespacedStore, ScanPage, StorageError, StoredValue, Version,
+    BackendErrorKind, CasExpected, CasOutcome, DynKeyValueStore, FaultSchedule, FaultyStore,
+    KeyValueStore, MemoryStore, NamespacedStore, ScanPage, StorageError, StoredValue, Version,
     validate_table_name,
 };
 pub use schedule::{

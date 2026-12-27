@@ -6,7 +6,7 @@
 
 All methods are available independently of high-level helpers via [C4](client.md#c4). A separate module is justified when it eliminates boilerplate or prevents a specific bug. Localization, Mini App verification, and transport attach independently of one another. The [standalone web chat](agents.md#a2) uses a browser and WebSocket directly. The Mini App checks in [E4](#e4) apply only to Telegram launch data.
 
-The planned [Discord adapter](agents.md#a5) has a separate acceptance scenario. It shares the registration scene and actor registry. Its own adapter selects guild, channel, and user keys and handles replies to messages and interactions. Discord support is independent of Telegram parity.
+The standalone [Discord adapter](agents.md#a5) has a separate acceptance scenario (verified offline; pending opt-in live token smoke check). It shares the registration scene and actor registry. Its own adapter selects guild, channel, and user keys and handles replies to messages and interactions. Discord support is independent of Telegram parity.
 
 <a id="e1"></a>
 

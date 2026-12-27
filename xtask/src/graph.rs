@@ -685,7 +685,10 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                     | "relega-core"
                     | "relega-flow"
                     | "relega-i18n"
+                    | "relega-reqwest"
+                    | "relega-sqlite"
                     | "relega-storage"
+                    | "relega-tokio"
                     | "relega-types"
                     | "serde"
                     | "serde_json"
@@ -693,7 +696,7 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                     | "tokio"
             ) | (
                 "dev",
-                "insta" | "pretty_assertions" | "relega-sqlite" | "relega-testing" | "tempfile"
+                "insta" | "pretty_assertions" | "relega-testing" | "tempfile"
             )
         )),
         "relega-store" => Some(matches!(

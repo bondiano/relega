@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dialog::types::{
     ActionEvent, DialogAction, DialogButton, DialogCtx, KeyboardWidget, Labels, WidgetEventCtx,
-    WidgetRenderCtx, WidgetResult, WidgetStore,
+    WidgetRenderCtx, WidgetResult, WidgetStore, WindowId,
 };
 use crate::engine::FlowFuture;
 
@@ -150,6 +150,7 @@ where
             let page = clamp_page(current_page_or(wctx.store, initial_page), pages);
             pager_row(&id_render, page, pages, wctx.labels)
         }),
+        render_with_ctx: None,
         on_event: Arc::new(move |wctx: WidgetEventCtx<'_, State, A, D>, cmd, _arg| {
             let pages = page_count((total_event)(&wctx.state), page_size);
             let next_store = turn_page(&wctx.store, cmd, pages, initial_page);
@@ -217,6 +218,7 @@ where
             let offered = (items_render)(wctx.state, wctx.locale);
             item_grid(&offered, &id_render, columns)
         }),
+        render_with_ctx: None,
         on_event: Arc::new(move |wctx: WidgetEventCtx<'_, State, A, D>, cmd, arg| {
             let items = Arc::clone(&items);
             let on_selected = Arc::clone(&on_selected);
@@ -285,6 +287,7 @@ where
                 })
                 .collect()
         }),
+        render_with_ctx: None,
         on_event: Arc::new(move |wctx: WidgetEventCtx<'_, State, A, D>, cmd, arg| {
             let next_store = if cmd == "pick"
                 && let Some(item_id) = arg
@@ -324,7 +327,7 @@ pub fn multiselect<State, A, D, E, ItemsFn>(
     items: ItemsFn,
     min: usize,
     max: usize,
-    done_window: impl Into<String>,
+    done_window: impl WindowId,
 ) -> KeyboardWidget<State, A, D, E>
 where
     State: Send + Sync + 'static,
@@ -344,7 +347,7 @@ pub fn multiselect_with_initial<State, A, D, E, ItemsFn>(
     min: usize,
     max: usize,
     initial_selected: Vec<String>,
-    done_window: impl Into<String>,
+    done_window: impl WindowId,
 ) -> KeyboardWidget<State, A, D, E>
 where
     State: Send + Sync + 'static,
@@ -354,7 +357,7 @@ where
     ItemsFn: Fn(&State, &str) -> Vec<SelectItem> + Send + Sync + 'static,
 {
     let id = id.into();
-    let done_window = done_window.into();
+    let done_window = done_window.into_window_wire_name();
     let items = Arc::new(items);
     let initial = Arc::new(initial_selected);
     let id_render = id.clone();
@@ -375,6 +378,7 @@ where
             let selected = offered_multiselect_values(wctx.store, &initial_render, &offered);
             render_multiselect_rows(&id_render, offered, &selected, min, max, wctx.labels)
         }),
+        render_with_ctx: None,
         on_event: Arc::new(move |wctx: WidgetEventCtx<'_, State, A, D>, cmd, arg| {
             let done_target = done_event.clone();
             let has_initial = !initial_event.is_empty();
@@ -609,6 +613,7 @@ where
             rows.extend(pager_row(&id_render, page, pages, wctx.labels));
             rows
         }),
+        render_with_ctx: None,
         on_event: Arc::new(move |wctx: WidgetEventCtx<'_, State, A, D>, cmd, arg| {
             let items = Arc::clone(&items);
             let on_selected = Arc::clone(&on_selected);
@@ -702,6 +707,7 @@ where
                 })
                 .collect()
         }),
+        render_with_ctx: None,
         on_event: Arc::new(move |wctx: WidgetEventCtx<'_, State, A, D>, cmd, arg| {
             let items = Arc::clone(&items);
             let actions = Arc::clone(&actions);
@@ -770,6 +776,7 @@ where
                 ),
             ]]
         }),
+        render_with_ctx: None,
         on_event: Arc::new(move |wctx: WidgetEventCtx<'_, State, A, D>, cmd, _arg| {
             let current = counter_value(&wctx.store, initial).clamp(low, high);
             let next_store = match cmd {
@@ -989,6 +996,7 @@ where
             rows.extend(calendar_day_rows(&id_render, year, month, from, to));
             rows
         }),
+        render_with_ctx: None,
         on_event: Arc::new(move |wctx: WidgetEventCtx<'_, State, A, D>, cmd, arg| {
             let on_picked = Arc::clone(&on_picked);
             let cmd = cmd.to_owned();
@@ -1201,4 +1209,440 @@ fn pager_row(
         DialogButton::noop(info),
         DialogButton::action(labels.next.clone(), widget_action_id(widget_id, "next")),
     ]]
+}
+
+// ---------------------------------------------------------------------------
+// State-bound, synchronous, and context-aware widget builders
+// ---------------------------------------------------------------------------
+
+/// Numeric stepper widget (`−  2  +`) bound directly to a field on `State`.
+///
+/// Reads the current value via `get` and writes clamped changes directly back via `set`,
+/// keeping `State` as the single source of truth without manual `WidgetStore` reads.
+pub fn counter_for<State, A, D, E, Get, Set>(
+    id: impl Into<String>,
+    min: i64,
+    max: i64,
+    step: i64,
+    get: Get,
+    set: Set,
+) -> KeyboardWidget<State, A, D, E>
+where
+    State: Send + Sync + 'static,
+    A: Send + Sync + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+    Get: Fn(&State) -> i64 + Send + Sync + 'static,
+    Set: Fn(&mut State, i64) + Send + Sync + 'static,
+{
+    let id = id.into();
+    let (low, high) = if min <= max { (min, max) } else { (max, min) };
+    let step = step.saturating_abs().max(1);
+    let get = Arc::new(get);
+    let set = Arc::new(set);
+    let get_render = Arc::clone(&get);
+    let id_render = id.clone();
+    let static_actions = vec![widget_action_id(&id, "dec"), widget_action_id(&id, "inc")];
+
+    KeyboardWidget {
+        id,
+        render: Arc::new(move |wctx: &WidgetRenderCtx<'_, State>| {
+            let value = (get_render)(wctx.state).clamp(low, high);
+            vec![vec![
+                DialogButton::action(
+                    wctx.labels.decrement.clone(),
+                    widget_action_id(&id_render, "dec"),
+                ),
+                DialogButton::noop(value.to_string()),
+                DialogButton::action(
+                    wctx.labels.increment.clone(),
+                    widget_action_id(&id_render, "inc"),
+                ),
+            ]]
+        }),
+        render_with_ctx: None,
+        on_event: Arc::new(
+            move |mut wctx: WidgetEventCtx<'_, State, A, D>, cmd, _arg| {
+                let current = (get)(&wctx.state).clamp(low, high);
+                let next = match cmd {
+                    "dec" => current.saturating_sub(step).clamp(low, high),
+                    "inc" => current.saturating_add(step).clamp(low, high),
+                    _ => current,
+                };
+                if next != current {
+                    (set)(&mut wctx.state, next);
+                }
+                let updated = wctx.state;
+                Box::pin(async move { Ok(WidgetResult::StateUpdated(updated)) })
+            },
+        ),
+        goto_targets: Vec::new(),
+        static_actions,
+    }
+}
+
+/// Single-choice radio widget bound directly to a field on `State`.
+///
+/// `items` receives [`WidgetRenderCtx`] (providing `wctx.t(...)` and `wctx.locale`).
+/// Forged or removed item IDs are ignored without mutating `State`.
+pub fn radio_for<State, A, D, E, ItemsFn, Get, Set>(
+    id: impl Into<String>,
+    items: ItemsFn,
+    get: Get,
+    set: Set,
+) -> KeyboardWidget<State, A, D, E>
+where
+    State: Send + Sync + 'static,
+    A: Send + Sync + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+    ItemsFn: Fn(&WidgetRenderCtx<'_, State>) -> Vec<SelectItem> + Send + Sync + 'static,
+    Get: Fn(&State) -> Option<String> + Send + Sync + 'static,
+    Set: Fn(&mut State, &str) + Send + Sync + 'static,
+{
+    let id = id.into();
+    let items = Arc::new(items);
+    let get = Arc::new(get);
+    let set = Arc::new(set);
+    let id_render = id.clone();
+    let items_render = Arc::clone(&items);
+    let get_render = Arc::clone(&get);
+    let static_actions = vec![widget_action_id_with_arg(&id, "pick", "x")];
+
+    KeyboardWidget {
+        id,
+        render: Arc::new(move |wctx: &WidgetRenderCtx<'_, State>| {
+            let selected = (get_render)(wctx.state);
+            let offered = (items_render)(wctx);
+            offered
+                .into_iter()
+                .map(|item| {
+                    let mark = if selected.as_deref() == Some(item.id.as_str()) {
+                        &wctx.labels.checked
+                    } else {
+                        &wctx.labels.unchecked
+                    };
+                    vec![DialogButton::action_arg(
+                        format!("{mark}{}", item.label),
+                        widget_action_id(&id_render, "pick"),
+                        item.id,
+                    )]
+                })
+                .collect()
+        }),
+        render_with_ctx: None,
+        on_event: Arc::new(move |mut wctx: WidgetEventCtx<'_, State, A, D>, cmd, arg| {
+            let offered = (items)(&wctx.render_ctx());
+            if cmd == "pick"
+                && let Some(item_id) = arg
+                && offered.iter().any(|it| it.id == item_id)
+            {
+                (set)(&mut wctx.state, item_id);
+            }
+            let updated = wctx.state;
+            Box::pin(async move { Ok(WidgetResult::StateUpdated(updated)) })
+        }),
+        goto_targets: Vec::new(),
+        static_actions,
+    }
+}
+
+/// Multi-choice checkbox widget bound directly to a `Vec<String>` selection on `State`.
+///
+/// Prunes removed items automatically, enforces `min..=max` bounds, and transitions to
+/// `done_window` when `done` is pressed with a valid count.
+pub fn multiselect_for<State, A, D, E, ItemsFn, Get, Set>(
+    id: impl Into<String>,
+    items: ItemsFn,
+    min: usize,
+    max: usize,
+    done_window: impl WindowId,
+    get: Get,
+    set: Set,
+) -> KeyboardWidget<State, A, D, E>
+where
+    State: Send + Sync + 'static,
+    A: Send + Sync + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+    ItemsFn: Fn(&WidgetRenderCtx<'_, State>) -> Vec<SelectItem> + Send + Sync + 'static,
+    Get: Fn(&State) -> &[String] + Send + Sync + 'static,
+    Set: Fn(&mut State, Vec<String>) + Send + Sync + 'static,
+{
+    let id = id.into();
+    let done_window = done_window.into_window_wire_name();
+    let items = Arc::new(items);
+    let get = Arc::new(get);
+    let set = Arc::new(set);
+    let id_render = id.clone();
+    let items_render = Arc::clone(&items);
+    let get_render = Arc::clone(&get);
+    let done_event = done_window.clone();
+    let static_actions = vec![
+        widget_action_id_with_arg(&id, "tgl", "x"),
+        widget_action_id(&id, "done"),
+    ];
+
+    KeyboardWidget {
+        id,
+        render: Arc::new(move |wctx: &WidgetRenderCtx<'_, State>| {
+            let offered = (items_render)(wctx);
+            let selected = filter_offered_ids((get_render)(wctx.state), &offered);
+            render_multiselect_rows(&id_render, offered, &selected, min, max, wctx.labels)
+        }),
+        render_with_ctx: None,
+        on_event: Arc::new(move |mut wctx: WidgetEventCtx<'_, State, A, D>, cmd, arg| {
+            let offered = (items)(&wctx.render_ctx());
+            let mut values = filter_offered_ids((get)(&wctx.state), &offered);
+            let result = match (cmd, arg) {
+                ("tgl", Some(item_id)) => {
+                    if offered.iter().any(|it| it.id == item_id) {
+                        if let Some(pos) = values.iter().position(|v| v == item_id) {
+                            values.remove(pos);
+                        } else if values.len() < max {
+                            values.push(item_id.to_owned());
+                        }
+                        (set)(&mut wctx.state, values);
+                    }
+                    WidgetResult::StateUpdated(wctx.state)
+                }
+                ("done", _) => {
+                    let count = values.len();
+                    (set)(&mut wctx.state, values);
+                    if within_bounds(count, min, max) {
+                        WidgetResult::Emit(DialogAction::goto(done_event.as_str(), wctx.state))
+                    } else {
+                        WidgetResult::StateUpdated(wctx.state)
+                    }
+                }
+                _ => WidgetResult::StateUpdated(wctx.state),
+            };
+            Box::pin(async move { Ok(result) })
+        }),
+        goto_targets: vec![done_window],
+        static_actions,
+    }
+}
+
+fn filter_offered_ids(raw: &[String], offered: &[SelectItem]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for id in raw {
+        if offered.iter().any(|it| it.id == *id) && !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
+/// Synchronous one-shot item grid without `Box::pin`, receiving [`WidgetRenderCtx`] for `items`.
+pub fn select_sync<State, A, D, E, ItemsFn, OnSelected>(
+    id: impl Into<String>,
+    items: ItemsFn,
+    columns: usize,
+    on_selected: OnSelected,
+) -> KeyboardWidget<State, A, D, E>
+where
+    State: Send + Sync + 'static,
+    A: Send + Sync + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+    ItemsFn: Fn(&WidgetRenderCtx<'_, State>) -> Vec<SelectItem> + Send + Sync + 'static,
+    OnSelected: Fn(State, String) -> DialogAction<State> + Send + Sync + 'static,
+{
+    let id = id.into();
+    let items = Arc::new(items);
+    let on_selected = Arc::new(on_selected);
+    let id_render = id.clone();
+    let items_render = Arc::clone(&items);
+    let static_actions = vec![widget_action_id_with_arg(&id, "pick", "x")];
+
+    KeyboardWidget {
+        id,
+        render: Arc::new(move |wctx: &WidgetRenderCtx<'_, State>| {
+            let offered = (items_render)(wctx);
+            item_grid(&offered, &id_render, columns)
+        }),
+        render_with_ctx: None,
+        on_event: Arc::new(move |wctx: WidgetEventCtx<'_, State, A, D>, cmd, arg| {
+            let offered = (items)(&wctx.render_ctx());
+            let result = if cmd == "pick"
+                && let Some(item_id) = arg
+                && offered.iter().any(|it| it.id == item_id)
+            {
+                WidgetResult::Emit((on_selected)(wctx.state, item_id.to_owned()))
+            } else {
+                WidgetResult::StoreUpdated(wctx.store)
+            };
+            Box::pin(async move { Ok(result) })
+        }),
+        goto_targets: Vec::new(),
+        static_actions,
+    }
+}
+
+/// Synchronous paged item grid without `Box::pin`, receiving [`WidgetRenderCtx`] for `items`.
+pub fn paged_select_sync<State, A, D, E, ItemsFn, OnSelected>(
+    id: impl Into<String>,
+    items: ItemsFn,
+    page_size: usize,
+    columns: usize,
+    on_selected: OnSelected,
+) -> KeyboardWidget<State, A, D, E>
+where
+    State: Send + Sync + 'static,
+    A: Send + Sync + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+    ItemsFn: Fn(&WidgetRenderCtx<'_, State>) -> Vec<SelectItem> + Send + Sync + 'static,
+    OnSelected: Fn(State, String) -> DialogAction<State> + Send + Sync + 'static,
+{
+    let id = id.into();
+    let items = Arc::new(items);
+    let on_selected = Arc::new(on_selected);
+    let id_render = id.clone();
+    let items_render = Arc::clone(&items);
+    let static_actions = vec![
+        widget_action_id_with_arg(&id, "pick", "x"),
+        widget_action_id(&id, "prev"),
+        widget_action_id(&id, "next"),
+    ];
+
+    KeyboardWidget {
+        id,
+        render: Arc::new(move |wctx: &WidgetRenderCtx<'_, State>| {
+            let all = (items_render)(wctx);
+            render_paged_select_rows(
+                &all,
+                &id_render,
+                page_size,
+                columns,
+                wctx.store,
+                wctx.labels,
+            )
+        }),
+        render_with_ctx: None,
+        on_event: Arc::new(move |wctx: WidgetEventCtx<'_, State, A, D>, cmd, arg| {
+            let all = (items)(&wctx.render_ctx());
+            let result = handle_paged_select_sync_event(
+                wctx,
+                cmd,
+                arg,
+                &all,
+                page_size,
+                on_selected.as_ref(),
+            );
+            Box::pin(async move { Ok(result) })
+        }),
+        goto_targets: Vec::new(),
+        static_actions,
+    }
+}
+
+/// Paged item grid reading live items from `&DialogCtx<A, D>` (such as a live DB or catalog)
+/// without capturing external `Arc`/`Mutex` handles into the widget closure.
+pub fn paged_select_ctx<State, A, D, E, ItemsFn, OnSelected>(
+    id: impl Into<String>,
+    items: ItemsFn,
+    page_size: usize,
+    columns: usize,
+    on_selected: OnSelected,
+) -> KeyboardWidget<State, A, D, E>
+where
+    State: Send + Sync + 'static,
+    A: Send + Sync + 'static,
+    D: Send + Sync + 'static,
+    E: Send + 'static,
+    ItemsFn: Fn(&State, &DialogCtx<A, D>, &WidgetRenderCtx<'_, State>) -> Vec<SelectItem>
+        + Send
+        + Sync
+        + 'static,
+    OnSelected: Fn(State, String) -> DialogAction<State> + Send + Sync + 'static,
+{
+    let id = id.into();
+    let items = Arc::new(items);
+    let on_selected = Arc::new(on_selected);
+    let id_render = id.clone();
+    let items_render = Arc::clone(&items);
+    let static_actions = vec![
+        widget_action_id_with_arg(&id, "pick", "x"),
+        widget_action_id(&id, "prev"),
+        widget_action_id(&id, "next"),
+    ];
+
+    KeyboardWidget {
+        id,
+        render: Arc::new(|_| Vec::new()),
+        render_with_ctx: Some(Arc::new(
+            move |wctx: &WidgetRenderCtx<'_, State>, ctx: &DialogCtx<A, D>| {
+                let all = (items_render)(wctx.state, ctx, wctx);
+                render_paged_select_rows(
+                    &all,
+                    &id_render,
+                    page_size,
+                    columns,
+                    wctx.store,
+                    wctx.labels,
+                )
+            },
+        )),
+        on_event: Arc::new(move |wctx: WidgetEventCtx<'_, State, A, D>, cmd, arg| {
+            let rctx = wctx.render_ctx();
+            let all = (items)(&wctx.state, wctx.ctx, &rctx);
+            let result = handle_paged_select_sync_event(
+                wctx,
+                cmd,
+                arg,
+                &all,
+                page_size,
+                on_selected.as_ref(),
+            );
+            Box::pin(async move { Ok(result) })
+        }),
+        goto_targets: Vec::new(),
+        static_actions,
+    }
+}
+
+fn render_paged_select_rows(
+    all: &[SelectItem],
+    widget_id: &str,
+    page_size: usize,
+    columns: usize,
+    store: &WidgetStore,
+    labels: &Labels,
+) -> Vec<Vec<DialogButton>> {
+    let effective_size = page_size.max(1);
+    let pages = page_count(all.len(), effective_size);
+    let page = clamp_page(current_page(store), pages);
+    let slice: Vec<SelectItem> = all
+        .iter()
+        .skip(page.saturating_mul(effective_size))
+        .take(effective_size)
+        .cloned()
+        .collect();
+    let mut rows = item_grid(&slice, widget_id, columns);
+    rows.extend(pager_row(widget_id, page, pages, labels));
+    rows
+}
+
+fn handle_paged_select_sync_event<State, A, D>(
+    wctx: WidgetEventCtx<'_, State, A, D>,
+    cmd: &str,
+    arg: Option<&str>,
+    all: &[SelectItem],
+    page_size: usize,
+    on_selected: &impl Fn(State, String) -> DialogAction<State>,
+) -> WidgetResult<State> {
+    if cmd == "pick" {
+        if let Some(item_id) = arg
+            && all.iter().any(|it| it.id == item_id)
+        {
+            WidgetResult::Emit((on_selected)(wctx.state, item_id.to_owned()))
+        } else {
+            WidgetResult::StoreUpdated(wctx.store)
+        }
+    } else {
+        let pages = page_count(all.len(), page_size.max(1));
+        WidgetResult::StoreUpdated(turn_page(&wctx.store, cmd, pages, 0))
+    }
 }

@@ -20,14 +20,14 @@ Each ADR states the problem, the decision, the alternatives considered, and the 
 | [Cluster protocol core](accepted/architecture/cluster-core.md) | Sans-I/O design and deterministic network simulation. Physical storage and a real network driver are outside this guarantee |
 | [Joint Consensus reconfiguration and compaction](accepted/architecture/cluster-reconfig-compaction.md) | Two-commit Joint Consensus (`Single -> Joint -> Single`), separate consensus-log compaction preserving voting metadata/tickets/epochs, and authenticated chunked `InstallSnapshot` |
 
-## Proposed
+## Implemented design specs (retained under `proposed/` for stable links)
 
-| Proposal | Boundary under review | Evidence needed |
+| Spec | Scope | Implementation & verification status |
 | --- | --- | --- |
-| [Durable turns](proposed/architecture/durable-turns.md) | Durable intake, atomic decision, outbox, ambiguous sends and replay | [SQLite crash suite](../roadmap/storage.md#s7), [delivery tests](../roadmap/messaging.md#msg2) and separate certification per host |
-| [Leaderless distributed chats](proposed/architecture/distributed-chats.md) | Peer protocol, quorum admission, fenced ownership and cross-process migration | [Three real processes](../roadmap/cluster.md#disk), partitions and lost acknowledgments during handoff |
+| [Durable turns](proposed/architecture/durable-turns.md) | Durable intake, atomic decision, outbox, ambiguous sends and replay | **Implemented** on SQLite (`SqliteDurableHost`, [`S7`](../roadmap/storage.md#s7), [`MSG2`–`MSG3`](../roadmap/messaging.md), [`MSG5`](../roadmap/messaging.md#msg5), [`S8`](../roadmap/storage.md#s8)) and PostgreSQL 17 (`PostgresDurableHost`, [`S5`](../roadmap/storage.md#s5)) with OS child-process crash suites; physical ESP32 flash power-loss runs (`H4`–`H5`) remain separate |
+| [Leaderless distributed chats](proposed/architecture/distributed-chats.md) | Peer protocol, quorum admission, fenced ownership and cross-process migration | **Implemented & formally verified** in [`relega-cluster-net`](../../crates/cluster-net/src/lib.rs) (`S6`, `R5`, `R6`, `DM4`, Joint Consensus `Reconfigure`, chunked `InstallSnapshot`) and [`relega-cluster-telegram`](../../crates/cluster-telegram/README.md), checked by TLC (>105M states), 64-seed DST, BFS, and Jepsen linearizability |
 
-The two proposals share an admission boundary. Single-host recovery can be implemented before live replication. Current polling follows the [in-memory rules](accepted/architecture/polling.md).
+Both specs share the same admission boundary. Direct `Registry` polling continues to follow the [in-memory rules](accepted/architecture/polling.md) unless opt-in durable (`S7`) or cluster (`S6`) ingress is configured.
 
 ## Rejected
 

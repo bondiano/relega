@@ -1,6 +1,10 @@
 //! Pluggable [`FlowStore`] persistence contract and [`KvFlowStore`] adapter over `S1` [`KeyValueStore`].
 
+use std::any::Any;
+use std::fmt;
 use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use relega_storage::{CasExpected, CasOutcome, KeyValueStore, StorageError, Version};
@@ -253,3 +257,225 @@ impl<B: KeyValueStore> FlowStore for KvFlowStore<B> {
             .collect())
     }
 }
+
+type FlowStoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, FlowStoreError>> + Send + 'a>>;
+
+trait ErasedFlowStore: Send + Sync {
+    fn load_raw<'a>(
+        &'a self,
+        bot_key: &'a str,
+        session_key: &'a str,
+        flow_name: &'a str,
+    ) -> FlowStoreFuture<'a, Option<StoredFlowRecord>>;
+    fn save_raw<'a>(
+        &'a self,
+        bot_key: &'a str,
+        session_key: &'a str,
+        flow_name: &'a str,
+        expected: Option<Version>,
+        bytes: &'a [u8],
+    ) -> FlowStoreFuture<'a, SaveOutcome>;
+    fn put_raw<'a>(
+        &'a self,
+        bot_key: &'a str,
+        session_key: &'a str,
+        flow_name: &'a str,
+        bytes: &'a [u8],
+    ) -> FlowStoreFuture<'a, Version>;
+    fn delete<'a>(
+        &'a self,
+        bot_key: &'a str,
+        session_key: &'a str,
+        flow_name: &'a str,
+    ) -> FlowStoreFuture<'a, bool>;
+    fn delete_if_version<'a>(
+        &'a self,
+        bot_key: &'a str,
+        session_key: &'a str,
+        flow_name: &'a str,
+        expected: Version,
+    ) -> FlowStoreFuture<'a, bool>;
+    fn list_for_session<'a>(
+        &'a self,
+        bot_key: &'a str,
+        session_key: &'a str,
+    ) -> FlowStoreFuture<'a, Vec<(String, Vec<u8>)>>;
+}
+
+impl<S: FlowStore + 'static> ErasedFlowStore for S {
+    fn load_raw<'a>(
+        &'a self,
+        bot_key: &'a str,
+        session_key: &'a str,
+        flow_name: &'a str,
+    ) -> FlowStoreFuture<'a, Option<StoredFlowRecord>> {
+        Box::pin(FlowStore::load_raw(self, bot_key, session_key, flow_name))
+    }
+
+    fn save_raw<'a>(
+        &'a self,
+        bot_key: &'a str,
+        session_key: &'a str,
+        flow_name: &'a str,
+        expected: Option<Version>,
+        bytes: &'a [u8],
+    ) -> FlowStoreFuture<'a, SaveOutcome> {
+        Box::pin(FlowStore::save_raw(
+            self,
+            bot_key,
+            session_key,
+            flow_name,
+            expected,
+            bytes,
+        ))
+    }
+
+    fn put_raw<'a>(
+        &'a self,
+        bot_key: &'a str,
+        session_key: &'a str,
+        flow_name: &'a str,
+        bytes: &'a [u8],
+    ) -> FlowStoreFuture<'a, Version> {
+        Box::pin(FlowStore::put_raw(
+            self,
+            bot_key,
+            session_key,
+            flow_name,
+            bytes,
+        ))
+    }
+
+    fn delete<'a>(
+        &'a self,
+        bot_key: &'a str,
+        session_key: &'a str,
+        flow_name: &'a str,
+    ) -> FlowStoreFuture<'a, bool> {
+        Box::pin(FlowStore::delete(self, bot_key, session_key, flow_name))
+    }
+
+    fn delete_if_version<'a>(
+        &'a self,
+        bot_key: &'a str,
+        session_key: &'a str,
+        flow_name: &'a str,
+        expected: Version,
+    ) -> FlowStoreFuture<'a, bool> {
+        Box::pin(FlowStore::delete_if_version(
+            self,
+            bot_key,
+            session_key,
+            flow_name,
+            expected,
+        ))
+    }
+
+    fn list_for_session<'a>(
+        &'a self,
+        bot_key: &'a str,
+        session_key: &'a str,
+    ) -> FlowStoreFuture<'a, Vec<(String, Vec<u8>)>> {
+        Box::pin(FlowStore::list_for_session(self, bot_key, session_key))
+    }
+}
+
+/// Cheaply cloneable, type-erased [`FlowStore`] handle hiding the concrete storage backend
+/// behind an internal [`Arc`].
+#[derive(Clone)]
+pub struct DynFlowStore {
+    inner: Arc<dyn ErasedFlowStore>,
+}
+
+impl DynFlowStore {
+    /// Erase any [`FlowStore`] behind a [`DynFlowStore`].
+    ///
+    /// Passing an already-erased [`DynFlowStore`] reuses its existing [`Arc`] without
+    /// adding another layer of indirection.
+    #[must_use]
+    pub fn new<S: FlowStore + 'static>(store: S) -> Self {
+        let any: &dyn Any = &store;
+        if let Some(existing) = any.downcast_ref::<Self>() {
+            return existing.clone();
+        }
+        Self {
+            inner: Arc::new(store),
+        }
+    }
+}
+
+impl fmt::Debug for DynFlowStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynFlowStore").finish_non_exhaustive()
+    }
+}
+
+impl FlowStore for DynFlowStore {
+    async fn load_raw(
+        &self,
+        bot_key: &str,
+        session_key: &str,
+        flow_name: &str,
+    ) -> Result<Option<StoredFlowRecord>, FlowStoreError> {
+        self.inner.load_raw(bot_key, session_key, flow_name).await
+    }
+
+    async fn save_raw(
+        &self,
+        bot_key: &str,
+        session_key: &str,
+        flow_name: &str,
+        expected: Option<Version>,
+        bytes: &[u8],
+    ) -> Result<SaveOutcome, FlowStoreError> {
+        self.inner
+            .save_raw(bot_key, session_key, flow_name, expected, bytes)
+            .await
+    }
+
+    async fn put_raw(
+        &self,
+        bot_key: &str,
+        session_key: &str,
+        flow_name: &str,
+        bytes: &[u8],
+    ) -> Result<Version, FlowStoreError> {
+        self.inner
+            .put_raw(bot_key, session_key, flow_name, bytes)
+            .await
+    }
+
+    async fn delete(
+        &self,
+        bot_key: &str,
+        session_key: &str,
+        flow_name: &str,
+    ) -> Result<bool, FlowStoreError> {
+        self.inner.delete(bot_key, session_key, flow_name).await
+    }
+
+    async fn delete_if_version(
+        &self,
+        bot_key: &str,
+        session_key: &str,
+        flow_name: &str,
+        expected: Version,
+    ) -> Result<bool, FlowStoreError> {
+        self.inner
+            .delete_if_version(bot_key, session_key, flow_name, expected)
+            .await
+    }
+
+    async fn list_for_session(
+        &self,
+        bot_key: &str,
+        session_key: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, FlowStoreError> {
+        self.inner.list_for_session(bot_key, session_key).await
+    }
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<DynFlowStore>();
+};

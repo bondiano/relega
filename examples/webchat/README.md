@@ -23,7 +23,7 @@ The [client](index.html) stores an opaque conversation ID in session storage. Th
 
 Up to 256 sessions live in RAM. The registry evicts idle actors after 30 minutes. Eviction or process exit discards the session. The [replication example](../room/tests/replication.rs) exercises a separate host with explicit command IDs.
 
-Reconnect selects an existing actor if it is still alive. The ID carries no position in a reply history. If a visit reply disappears, the client has no way to fetch that reply or safely retry the visit. [A4](../../docs/roadmap/agents.md#a4) tracks two additions to the protocol. A command ID identifies a retry, and a subscription cursor identifies the last reply the client applied.
+Reconnect selects an existing actor if it is still alive. The ID carries no position in a reply history. If a visit reply disappears, the client has no way to fetch that reply or safely retry the visit. Authenticated rooms (`A3`) and full recovery across disconnects, process restarts, and cluster handoff (`A4`)—adding `command_id` deduplication, `last_cursor` replay, and `Gap` resync—are implemented in [`examples/webrooms`](../webrooms/README.md).
 
 ## Verify
 

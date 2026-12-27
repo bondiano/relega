@@ -28,7 +28,7 @@ A local `Entity<K, A>` keeps one pending fact and the last command receipt. New 
 
 A [scene](dialogs.md#d1) answers a different question. It decides how the current dialog should respond to input. In the [web example](agents.md#a2), the name form and the counter share a conversation. A visit must leave the pending name confirmation intact. The browser path calls the aggregate directly for each `/visit`. To test command-ID deduplication, use the [device input](../../examples/room/examples/device.rs) or the replicated path.
 
-Calling `evolve` does not keep a history. [S8](storage.md#s8) will compare rebuilding the room from committed facts with loading a checkpoint and applying only later facts. Neither path should send the visitor another greeting.
+Calling `evolve` does not keep a history. [S8](storage.md#s8) verifies that rebuilding the room from committed facts matches loading a verified CRC32 checkpoint and applying only later facts without resending greetings or effects.
 
 <a id="dm3"></a>
 
@@ -45,7 +45,7 @@ Calling `evolve` does not keep a history. [S8](storage.md#s8) will compare rebui
 
 The [replication test](../../examples/room/tests/replication.rs) applies visits of 3 and 2, moves the room between workers and restarts a simulated voter. The final count is 5 on each replica. Run `cargo relega test agents` for the room and adapters, then `cargo relega test cluster` for the underlying protocol.
 
-Within a partition, the default constructors preserve Telegram's bot-wide `(bot, update_id)` receipt scope. In entity mode the scope is `(namespace, entity_id, command_id)`. The stored receipt identifies the admission sequence. It survives intent acknowledgment in the simulator but cannot reproduce a cached application reply. Retention is unbounded in this prototype. Budget and compact the log and receipts before deploying a replica to a constrained host. The bounded local receipt in [DM2](#dm2) has a shorter lifetime.
+Within a partition, the default constructors preserve Telegram's bot-wide `(bot, update_id)` receipt scope. In entity mode the scope is `(namespace, entity_id, command_id)`. The stored receipt identifies the admission sequence; it survives intent acknowledgment until explicitly pruned and does not cache application replies. Replica log compaction (`Event::Compact` / `PartitionSnapshot` / `InstallSnapshot`), deterministic completed-receipt pruning (`Command::PruneReceipts`, preserving every unfinished inbox entry), and snapshot entry caps (`MAX_SNAPSHOT_ENTRIES`) are implemented and verified in [S8.5](storage.md#s8) ([`reconfig_and_compaction.rs`](../../crates/cluster/tests/reconfig_and_compaction.rs) and [`cluster-net/tests/reconfig_and_compaction.rs`](../../crates/cluster-net/tests/reconfig_and_compaction.rs)). Tune explicit pruning and memory budgets before deploying a voter to a constrained host. The bounded local receipt in [DM2](#dm2) has a shorter lifetime.
 
 <a id="dm4"></a>
 

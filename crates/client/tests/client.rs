@@ -609,3 +609,157 @@ fn target_chat_id_and_rule_are_available_before_serialization_including_multipar
     assert_eq!(attached.target_chat_id(), Some(88));
     assert_eq!(attached.queue_rule(), Some("uploads"));
 }
+
+#[cfg(feature = "std")]
+mod dyn_client_tests {
+    use super::*;
+    use relega_client::requests::{SendPhoto, SetMyCommands};
+    use relega_client::{
+        DynClient, DynTransport, InputFile, Multipart, ParseMode, TransportErrorKind,
+    };
+
+    type RecordedCalls = Arc<Mutex<Vec<(&'static str, bool, Value)>>>;
+
+    #[derive(Clone, Default)]
+    struct MultipartOkTransport {
+        seen: RecordedCalls,
+    }
+
+    impl Transport for MultipartOkTransport {
+        type Error = io::Error;
+
+        fn post_json(
+            &self,
+            method: &'static str,
+            body: Vec<u8>,
+        ) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send {
+            let parsed: Value = serde_json::from_slice(&body).expect("json body");
+            self.seen
+                .lock()
+                .expect("seen")
+                .push((method, false, parsed));
+            let resp = if method == "setMyCommands" {
+                json!({"ok": true, "result": true})
+            } else {
+                json!({"ok": true, "result": message()})
+            };
+            ready(Ok(resp.to_string().into_bytes()))
+        }
+
+        fn post_multipart(
+            &self,
+            method: &'static str,
+            form: Multipart,
+        ) -> Option<impl Future<Output = Result<Vec<u8>, Self::Error>> + Send> {
+            let parsed: Value = serde_json::from_slice(&form.parameters).expect("multipart json");
+            self.seen.lock().expect("seen").push((method, true, parsed));
+            Some(ready(Ok(json!({"ok": true, "result": message()})
+                .to_string()
+                .into_bytes())))
+        }
+    }
+
+    struct SecretFailingTransport;
+
+    impl Transport for SecretFailingTransport {
+        type Error = io::Error;
+
+        fn error_message(_cause: &Self::Error) -> String {
+            String::from("upstream 503")
+        }
+
+        fn is_transient(_cause: &Self::Error) -> bool {
+            false
+        }
+
+        fn error_kind(_cause: &Self::Error) -> TransportErrorKind {
+            TransportErrorKind::ServerError
+        }
+
+        fn post_json(
+            &self,
+            _method: &'static str,
+            _body: Vec<u8>,
+        ) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send {
+            ready(Err(io::Error::other(
+                "https://api.telegram.org/botSECRET_TOKEN_999/sendMessage failed",
+            )))
+        }
+    }
+
+    #[test]
+    fn dyn_client_preserves_pipeline_multipart_and_rewrap() {
+        let raw = MultipartOkTransport::default();
+        let seen = Arc::clone(&raw.seen);
+        let dyn_client: DynClient = Client::new(raw)
+            .with_default_parse_mode(ParseMode::Html)
+            .into_dyn();
+        let msg =
+            complete(dyn_client.execute(SendMessage::new(7, "<b>hi</b>"))).expect("sendMessage");
+        assert_eq!(msg.message_id, 41);
+        assert!(
+            complete(dyn_client.execute(SetMyCommands::new(Vec::new()))).expect("setMyCommands")
+        );
+        let _ = complete(dyn_client.execute(SendPhoto::new(7, InputFile::bytes("a.jpg", [1, 2]))))
+            .expect("sendPhoto");
+
+        let recorded = seen.lock().expect("seen");
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].0, "sendMessage");
+        assert!(!recorded[0].1);
+        assert_eq!(recorded[0].2["parse_mode"], "HTML");
+        assert_eq!(recorded[1].0, "setMyCommands");
+        assert_eq!(recorded[2].0, "sendPhoto");
+        assert!(recorded[2].1);
+
+        let rewrapped = DynClient::new(DynTransport::new(DynTransport::new(
+            MultipartOkTransport::default(),
+        )));
+        assert_eq!(
+            complete(rewrapped.execute(SendMessage::new(7, "ok")))
+                .expect("rewrapped")
+                .message_id,
+            41
+        );
+    }
+
+    #[test]
+    fn dyn_client_preserves_multipart_unsupported_and_redacted_transport_errors() {
+        let json_only: DynClient = Client::new(SecretFailingTransport).into();
+        let mp_err = complete(json_only.execute(SendPhoto::new(7, InputFile::bytes("a.jpg", [1]))))
+            .expect_err("multipart unsupported");
+        assert!(matches!(
+            mp_err,
+            ClientError::MultipartUnsupported {
+                method: "sendPhoto"
+            }
+        ));
+
+        let err =
+            complete(json_only.execute(SendMessage::new(7, "hi"))).expect_err("transport err");
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(
+            !display.contains("SECRET_TOKEN_999"),
+            "display leaked: {display}"
+        );
+        assert!(!debug.contains("SECRET_TOKEN_999"), "debug leaked: {debug}");
+        match err {
+            ClientError::Transport {
+                message,
+                transient,
+                kind,
+                cause,
+                ..
+            } => {
+                assert_eq!(message, "upstream 503");
+                assert!(!transient);
+                assert_eq!(kind, TransportErrorKind::ServerError);
+                assert_eq!(cause.message(), "upstream 503");
+                assert!(!format!("{cause:?}").contains("SECRET_TOKEN_999"));
+                assert!(cause.cause().to_string().contains("SECRET_TOKEN_999"));
+            }
+            other => panic!("expected transport error, got {other:?}"),
+        }
+    }
+}

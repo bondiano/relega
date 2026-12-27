@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use relega_core::scope::TurnScope;
+use relega_core::translate::Translator;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use thiserror::Error;
 use toml::{Table as TomlTable, Value as TomlValue};
@@ -247,12 +248,26 @@ const fn east_slavic_category(count: i64) -> PluralCategory {
     }
 }
 
-/// Flat-keyed localization catalog supporting memory, JSON, TOML, and directory loading (`E3`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Catalog {
+struct CatalogInner {
     default_locale: String,
     locales: BTreeMap<String, BTreeMap<String, String>>,
     fallbacks: BTreeMap<String, Vec<String>>,
+}
+
+/// Flat-keyed localization catalog supporting memory, JSON, TOML, and directory loading (`E3`).
+///
+/// Cloning is `O(1)` via copy-on-write internal sharing so catalogs can be passed by value
+/// across dialogs and handlers without wrapping in `Arc`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Catalog {
+    inner: Arc<CatalogInner>,
+}
+
+impl AsRef<Self> for Catalog {
+    fn as_ref(&self) -> &Self {
+        self
+    }
 }
 
 impl Catalog {
@@ -262,29 +277,31 @@ impl Catalog {
     #[must_use]
     pub fn new(default_locale: impl Into<String>) -> Self {
         Self {
-            default_locale: normalize_locale_tag(&default_locale.into()),
-            locales: BTreeMap::new(),
-            fallbacks: BTreeMap::new(),
+            inner: Arc::new(CatalogInner {
+                default_locale: normalize_locale_tag(&default_locale.into()),
+                locales: BTreeMap::new(),
+                fallbacks: BTreeMap::new(),
+            }),
         }
     }
 
     /// Borrow the configured default locale.
     #[must_use]
     pub fn default_locale(&self) -> &str {
-        &self.default_locale
+        &self.inner.default_locale
     }
 
     /// Return all registered locale identifiers in deterministic sorted order.
     #[must_use]
     pub fn locales(&self) -> Vec<&str> {
-        self.locales.keys().map(String::as_str).collect()
+        self.inner.locales.keys().map(String::as_str).collect()
     }
 
     /// Return `true` if `locale` (after BCP-47 normalization) has a registered translation table.
     #[must_use]
     pub fn has_locale(&self, locale: &str) -> bool {
         let normalized = normalize_locale_tag(locale);
-        self.locales.contains_key(&normalized)
+        self.inner.locales.contains_key(&normalized)
     }
 
     /// Register an explicit fallback chain for `locale`.
@@ -304,7 +321,9 @@ impl Catalog {
                 .map(|tag| normalize_locale_tag(&tag.into()))
                 .filter(|tag| !tag.is_empty())
                 .collect();
-            self.fallbacks.insert(locale, normalized_chain);
+            Arc::make_mut(&mut self.inner)
+                .fallbacks
+                .insert(locale, normalized_chain);
         }
         self
     }
@@ -351,7 +370,10 @@ impl Catalog {
         V: Into<String>,
     {
         let locale = normalize_locale_tag(&locale.into());
-        let table = self.locales.entry(locale).or_default();
+        let table = Arc::make_mut(&mut self.inner)
+            .locales
+            .entry(locale)
+            .or_default();
         for (k, v) in entries {
             table.insert(k.into(), v.into());
         }
@@ -440,7 +462,7 @@ impl Catalog {
                     .map(normalize_locale_tag)
                     .filter(|s| !s.is_empty())
             })
-            .unwrap_or_else(|| self.default_locale.clone())
+            .unwrap_or_else(|| self.inner.default_locale.clone())
     }
 
     /// Compute the deterministic, cycle-free fallback chain for `locale` (`AC-E3.2`).
@@ -470,7 +492,7 @@ impl Catalog {
                 queue.push_back(base);
             }
 
-            if let Some(extra) = self.fallbacks.get(&current) {
+            if let Some(extra) = self.inner.fallbacks.get(&current) {
                 for next in extra {
                     if !visited.contains(next) {
                         queue.push_back(next.clone());
@@ -479,8 +501,10 @@ impl Catalog {
             }
         }
 
-        if !self.default_locale.is_empty() && visited.insert(self.default_locale.clone()) {
-            chain.push(self.default_locale.clone());
+        if !self.inner.default_locale.is_empty()
+            && visited.insert(self.inner.default_locale.clone())
+        {
+            chain.push(self.inner.default_locale.clone());
         }
         chain
     }
@@ -489,7 +513,7 @@ impl Catalog {
     #[must_use]
     pub fn lookup(&self, locale: &str, key: &str) -> Option<&str> {
         for candidate in self.fallback_chain(locale) {
-            if let Some(table) = self.locales.get(&candidate)
+            if let Some(table) = self.inner.locales.get(&candidate)
                 && let Some(template) = table.get(key)
             {
                 return Some(template.as_str());
@@ -534,7 +558,7 @@ impl Catalog {
 
         let other_key = format!("{key}.other");
         for candidate in self.fallback_chain(locale) {
-            let Some(table) = self.locales.get(&candidate) else {
+            let Some(table) = self.inner.locales.get(&candidate) else {
                 continue;
             };
             let category = plural_category(&candidate, count);
@@ -582,10 +606,14 @@ impl Catalog {
         path: Option<&Path>,
     ) -> Result<(), I18nError> {
         let locale = normalize_locale_tag(locale);
-        if let Some(existing) = self.locales.get(&locale) {
+        if let Some(existing) = self.inner.locales.get(&locale) {
             check_no_key_collisions(existing, &entries, &locale, path)?;
         }
-        self.locales.entry(locale).or_default().extend(entries);
+        Arc::make_mut(&mut self.inner)
+            .locales
+            .entry(locale)
+            .or_default()
+            .extend(entries);
         Ok(())
     }
 
@@ -664,7 +692,7 @@ impl Catalog {
                 FileFormat::Json => parse_json_entries(&locale, &content, Some(&path))?,
             };
 
-            if let Some(existing) = self.locales.get(&locale) {
+            if let Some(existing) = self.inner.locales.get(&locale) {
                 check_no_key_collisions(existing, &entries, &locale, Some(&path))?;
             }
             if let Some(existing) = staged.get(&locale) {
@@ -673,10 +701,31 @@ impl Catalog {
             staged.entry(locale).or_default().extend(entries);
         }
 
+        let inner = Arc::make_mut(&mut self.inner);
         for (locale, entries) in staged {
-            self.locales.entry(locale).or_default().extend(entries);
+            inner.locales.entry(locale).or_default().extend(entries);
         }
         Ok(self)
+    }
+}
+
+impl Translator for Catalog {
+    fn lookup(&self, locale: &str, key: &str) -> Option<&str> {
+        Self::lookup(self, locale, key)
+    }
+
+    fn translate(&self, locale: &str, key: &str, args: &[(&str, &str)]) -> String {
+        Self::translate(self, locale, key, args)
+    }
+
+    fn translate_count(
+        &self,
+        locale: &str,
+        key: &str,
+        count: i64,
+        args: &[(&str, &str)],
+    ) -> String {
+        Self::translate_count(self, locale, key, count, args)
     }
 }
 
@@ -939,18 +988,18 @@ fn interpolate(template: &str, args: &[(&str, &str)]) -> String {
 
 #[derive(Clone, Debug)]
 struct ScopeI18nState {
-    catalog: Arc<Catalog>,
+    catalog: Catalog,
     locale: String,
 }
 
 /// Bind `catalog` and resolved `locale` to the current update's [`TurnScope`].
 ///
-/// `locale` is canonicalized to BCP-47 form. The binding lives strictly inside `scope`
-/// and vanishes when the turn ends, ensuring zero leakage between consecutive updates
-/// (`AC-E3.2`).
-pub fn enter_scope(scope: &TurnScope, catalog: Arc<Catalog>, locale: impl Into<String>) {
+/// Accepts [`Catalog`], `&Catalog`, or `Arc<Catalog>`. `locale` is canonicalized to BCP-47
+/// form. The binding lives strictly inside `scope` and vanishes when the turn ends,
+/// ensuring zero leakage between consecutive updates (`AC-E3.2`).
+pub fn enter_scope(scope: &TurnScope, catalog: impl AsRef<Catalog>, locale: impl Into<String>) {
     scope.insert(ScopeI18nState {
-        catalog,
+        catalog: catalog.as_ref().clone(),
         locale: normalize_locale_tag(&locale.into()),
     });
 }
@@ -996,9 +1045,50 @@ pub fn tn_in(scope: &TurnScope, key: &str, count: i64, args: &[(&str, &str)]) ->
 #[cfg(feature = "telegram")]
 pub mod telegram {
     use relega_client::requests::SetMyCommands;
+    use relega_core::metadata::CommandLocalizer;
     use relega_types::model::{BotCommand, BotCommandScope, Update};
 
     use crate::{Catalog, normalize_locale_tag};
+
+    /// Adapter exposing a [`Catalog`] as a [`CommandLocalizer`] under a key prefix such as
+    /// `"commands."` (`AC-P4.2`, `E3`).
+    ///
+    /// Returns `None` when no translation key exists in the catalog, ensuring missing
+    /// commands are never fabricated and fallback resolution falls back cleanly to the
+    /// command's registered description (`AC-P4.1`, `AC-P4.2`).
+    #[derive(Clone, Debug)]
+    pub struct CatalogCommandLocalizer {
+        catalog: Catalog,
+        key_prefix: String,
+    }
+
+    impl CatalogCommandLocalizer {
+        /// Wrap `catalog` looking up keys at `"{key_prefix}{command}"`.
+        ///
+        /// Accepts [`Catalog`], `&Catalog`, or `Arc<Catalog>`.
+        #[must_use]
+        pub fn new(catalog: impl AsRef<Catalog>, key_prefix: impl Into<String>) -> Self {
+            Self {
+                catalog: catalog.as_ref().clone(),
+                key_prefix: key_prefix.into(),
+            }
+        }
+    }
+
+    impl CommandLocalizer for CatalogCommandLocalizer {
+        fn translate(&self, locale: &str, command: &str) -> Option<String> {
+            let key = format!("{}{}", self.key_prefix, command);
+            self.catalog.lookup(locale, &key).map(str::to_owned)
+        }
+    }
+
+    impl CommandLocalizer for Catalog {
+        fn translate(&self, locale: &str, command: &str) -> Option<String> {
+            self.lookup(locale, command)
+                .or_else(|| self.lookup(locale, &format!("commands.{command}")))
+                .map(str::to_owned)
+        }
+    }
 
     /// Extract the incoming sender's Telegram `language_code`, if present on `update`.
     #[must_use]
@@ -1019,14 +1109,44 @@ pub mod telegram {
                     .as_deref()
                     .and_then(|m| m.from.as_deref())
             })
+            .or_else(|| {
+                update
+                    .edited_business_message
+                    .as_deref()
+                    .and_then(|m| m.from.as_deref())
+            })
+            .or_else(|| {
+                update
+                    .guest_message
+                    .as_deref()
+                    .and_then(|m| m.from.as_deref())
+            })
+            .or_else(|| update.business_connection.as_deref().map(|c| &c.user))
+            .or_else(|| {
+                update
+                    .message_reaction
+                    .as_deref()
+                    .and_then(|r| r.user.as_deref())
+            })
             .or_else(|| update.callback_query.as_deref().map(|q| &q.from))
             .or_else(|| update.inline_query.as_deref().map(|q| &q.from))
             .or_else(|| update.chosen_inline_result.as_deref().map(|r| &r.from))
+            .or_else(|| update.widget_query.as_deref().map(|q| &q.from))
+            .or_else(|| update.shared_widget_query.as_deref().map(|q| &q.from))
             .or_else(|| update.shipping_query.as_deref().map(|q| &q.from))
             .or_else(|| update.pre_checkout_query.as_deref().map(|q| &q.from))
+            .or_else(|| update.purchased_paid_media.as_deref().map(|p| &p.from))
+            .or_else(|| {
+                update
+                    .poll_answer
+                    .as_deref()
+                    .and_then(|a| a.user.as_deref())
+            })
             .or_else(|| update.my_chat_member.as_deref().map(|m| &m.from))
             .or_else(|| update.chat_member.as_deref().map(|m| &m.from))
-            .or_else(|| update.chat_join_request.as_deref().map(|r| &r.from))?;
+            .or_else(|| update.chat_join_request.as_deref().map(|r| &r.from))
+            .or_else(|| update.managed_bot.as_deref().map(|m| &m.user))
+            .or_else(|| update.subscription.as_deref().map(|s| &s.user))?;
         user.language_code.as_deref()
     }
 

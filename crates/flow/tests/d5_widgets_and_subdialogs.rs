@@ -338,6 +338,7 @@ fn build_widget_lab() -> Dialog<WidgetLabState, Client<MockBotApi>, (), String> 
                     widget_action_id("star", "flip"),
                 )]]
             }),
+            render_with_ctx: None,
             on_event: Arc::new(|wctx: WidgetEventCtx<'_, WidgetLabState, _, _>, cmd, _| {
                 Box::pin(async move {
                     if cmd == "flip" {
@@ -1982,12 +1983,7 @@ fn strict_calendar_parse_extreme_years_and_calendar_noop_buttons() {
     );
     let labels = Labels::default_labels();
     let store = WidgetStore::new();
-    let rows = (cal_w.render)(&WidgetRenderCtx {
-        state: &0_u32,
-        store: &store,
-        labels: &labels,
-        locale: "en",
-    });
+    let rows = (cal_w.render)(&WidgetRenderCtx::new(&0_u32, &store, &labels, "en"));
     assert!(matches!(rows[0][1], DialogButton::Noop { .. }));
     assert!(
         rows[1]

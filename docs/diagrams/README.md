@@ -4,7 +4,7 @@
 
 This directory contains two complementary sets of verified process diagrams:
 
-1. **Formal TLA+ / TLC State-Machine & Trace Diagrams (`tla/`)** — extracted directly from TLC model-checking dumps (`tlc2.TLC -dump dot,actionlabels,colorize`) of [`specs/tla/RelegaConsensus.tla`](../../specs/tla/RelegaConsensus.tla) and [`specs/tla/RelegaOwnershipHandoff.tla`](../../specs/tla/RelegaOwnershipHandoff.tla) via [`specs/tla/export_diagrams.py`](../../specs/tla/export_diagrams.py). Every node count and transition edge corresponds to actual TLC-reachable states and actions.
+1. **Formal TLA+ / TLC State-Machine & Trace Diagrams (`tla/`)** — extracted directly from TLC model-checking dumps (`tlc2.TLC -dump dot,actionlabels,colorize`) of [`specs/tla/RelegaConsensus.tla`](../../specs/tla/RelegaConsensus.tla) and [`specs/tla/RelegaOwnershipHandoff.tla`](../../specs/tla/RelegaOwnershipHandoff.tla) via [`specs/tla/export_diagrams.py`](../../specs/tla/export_diagrams.py). Every node count and transition edge corresponds to actual TLC-reachable states and actions. (See [`specs/tla/README.md`](../../specs/tla/README.md) for the full >105M-state TLC suite, which also includes [`RelegaReconfigCompaction.tla`](../../specs/tla/RelegaReconfigCompaction.tla) across `3->3`, `3->5`, and `5->3` Joint Consensus configs.)
 2. **D2 Architecture & Process Sequence Diagrams (`d2/`)** — source-verified `.d2` diagrams rendered to both `.svg` and `.png` covering every runtime, storage, consensus, handoff, and channel process in Relega.
 
 ## 1. TLA+ / TLC Formal Process Diagrams (`tla/`)

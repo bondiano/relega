@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
+use relega_core::translate::Translator;
 use relega_flow::dialog::Dialog;
 use relega_flow::dialog::engine::{CompiledDialog, ErasedWindow, SUB_SEPARATOR};
 use relega_flow::dialog::types::{
@@ -137,6 +138,7 @@ where
 {
     let compiled = dialog.compiled();
     let labels = (compiled.labels)(ctx);
+    let translator = compiled.translator_for(ctx);
     let mut parent_states = vec![(compiled.initial_encoded)(ctx)];
     for st in states {
         let encoded = dialog.encode_state(st);
@@ -152,6 +154,7 @@ where
         probe_window(
             ctx,
             &labels,
+            translator,
             win,
             &parent_states,
             texts,
@@ -166,6 +169,7 @@ where
         compiled,
         ctx,
         &labels,
+        translator,
         &sub_windows,
         texts,
         &mut budget,
@@ -208,10 +212,15 @@ fn partition_windows<A, D, E>(
     (own_windows, sub_windows)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal graph probing helper threads shared context, labels, translator, and budget"
+)]
 async fn probe_subdialogs<A, D, E>(
     compiled: &CompiledDialog<A, D, E>,
     ctx: &DialogCtx<A, D>,
     labels: &Labels,
+    translator: Option<&dyn Translator>,
     sub_windows: &[&ErasedWindow<A, D, E>],
     texts: &[String],
     budget: &mut ProbeBudget,
@@ -244,6 +253,7 @@ where
             probe_window(
                 ctx,
                 labels,
+                translator,
                 win,
                 &fresh_states,
                 texts,
@@ -368,9 +378,14 @@ enum Transition {
     },
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal graph probing helper threads shared context, labels, translator, and budget"
+)]
 async fn probe_window<A, D, E>(
     ctx: &DialogCtx<A, D>,
     labels: &Labels,
+    translator: Option<&dyn Translator>,
     window: &ErasedWindow<A, D, E>,
     states: &[String],
     texts: &[String],
@@ -386,7 +401,9 @@ async fn probe_window<A, D, E>(
         if !budget.consume() {
             return;
         }
-        let rctx = RenderCtx::for_test(&ctx.locale, labels).with_namespace(namespace.clone());
+        let rctx = RenderCtx::for_test(&ctx.locale, labels)
+            .with_namespace(namespace.clone())
+            .with_optional_translator(translator);
         let Ok(rendered) = (window.load_and_render)(state, ctx, &rctx).await else {
             continue;
         };
@@ -399,15 +416,16 @@ async fn probe_window<A, D, E>(
                 store: &store,
                 labels,
                 locale: &ctx.locale,
+                translator,
             };
-            buttons.extend((widget.render)(&wctx).into_iter().flatten());
+            buttons.extend(widget.render_rows(&wctx, ctx).into_iter().flatten());
         }
 
         for btn in buttons {
             if !budget.consume() {
                 return;
             }
-            probe_button(ctx, labels, window, state, btn, out).await;
+            probe_button(ctx, labels, translator, window, state, btn, out).await;
         }
 
         if let Some(on_text) = &window.on_text {
@@ -426,6 +444,7 @@ async fn probe_window<A, D, E>(
 async fn probe_button<A, D, E>(
     ctx: &DialogCtx<A, D>,
     labels: &Labels,
+    translator: Option<&dyn Translator>,
     window: &ErasedWindow<A, D, E>,
     state: &str,
     button: DialogButton,
@@ -437,10 +456,23 @@ async fn probe_button<A, D, E>(
 {
     match button {
         DialogButton::Action { action_id, .. } => {
-            probe_action(ctx, labels, window, state, &action_id, None, out).await;
+            probe_action(
+                ctx, labels, translator, window, state, &action_id, None, out,
+            )
+            .await;
         }
         DialogButton::ActionArg { action_id, arg, .. } => {
-            probe_action(ctx, labels, window, state, &action_id, Some(&arg), out).await;
+            probe_action(
+                ctx,
+                labels,
+                translator,
+                window,
+                state,
+                &action_id,
+                Some(&arg),
+                out,
+            )
+            .await;
         }
         DialogButton::Url { text, url } | DialogButton::WebApp { text, url } => {
             out.push(Transition::ToExternal {
@@ -450,12 +482,55 @@ async fn probe_button<A, D, E>(
             });
         }
         DialogButton::Noop { .. } => {}
+        DialogButton::Back { .. } => {
+            out.push(Transition::ToBack {
+                from: window.id.clone(),
+                label: String::from("back"),
+            });
+        }
+        DialogButton::Goto { target, label, .. } => {
+            let resolved = match split_namespace(&window.id).0 {
+                Some(ns) => format!("{ns}{SUB_SEPARATOR}{target}"),
+                None => target.clone(),
+            };
+            out.push(Transition::ToWindow {
+                from: window.id.clone(),
+                to: resolved,
+                label: label.unwrap_or(target),
+                state: state.to_owned(),
+            });
+        }
+        DialogButton::StartSub { sub_id, label, .. } => {
+            let resolved = match split_namespace(&window.id).0 {
+                Some(ns) => format!("{ns}{SUB_SEPARATOR}{sub_id}"),
+                None => sub_id.clone(),
+            };
+            out.push(Transition::ToSub {
+                from: window.id.clone(),
+                sub_id: resolved,
+                label: label.unwrap_or(sub_id),
+                args: BTreeMap::new(),
+                state: state.to_owned(),
+            });
+        }
+        DialogButton::Done { label, .. } => {
+            out.push(Transition::ToDone {
+                from: window.id.clone(),
+                label: label.unwrap_or_else(|| String::from("done")),
+                state: state.to_owned(),
+            });
+        }
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal graph probing helper threads shared context, labels, translator, and output"
+)]
 async fn probe_action<A, D, E>(
     ctx: &DialogCtx<A, D>,
     labels: &Labels,
+    translator: Option<&dyn Translator>,
     window: &ErasedWindow<A, D, E>,
     state: &str,
     action_id: &str,
@@ -473,9 +548,10 @@ async fn probe_action<A, D, E>(
                 store: WidgetStore::new(),
                 labels,
                 ctx,
+                translator,
             };
             match (widget.on_event)(wctx, cmd, arg).await {
-                Ok(WidgetResult::StoreUpdated(_)) => {
+                Ok(WidgetResult::StoreUpdated(_) | WidgetResult::StateUpdated(_)) => {
                     out.push(Transition::SelfLoop {
                         from: window.id.clone(),
                         label: format!("widget:{widget_id}"),
@@ -512,7 +588,7 @@ fn collect_action_transitions(
     out: &mut Vec<Transition>,
 ) {
     match action {
-        DialogAction::Stay(_) => out.push(Transition::SelfLoop {
+        DialogAction::Stay(_) | DialogAction::Reject { .. } => out.push(Transition::SelfLoop {
             from: from.to_owned(),
             label: label.to_owned(),
         }),

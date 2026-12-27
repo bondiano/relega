@@ -36,7 +36,7 @@
 
 **Цель фреймворка.** Запускать одни и те же типизированные прикладные решения в локальном акторе, на микроконтроллере и за реплицируемым инбоксом. Приложение владеет состоянием, событиями и ключами. Хост владеет порядком выполнения и восстановлением после сбоев. Каждый канал переводит входящие события в эти ключи и маршрутизирует ответы нужному получателю.
 
-**Сквозная проверка (подтверждена для `MSG1`/`S7`/`MSG2`/`A4`/`DM4`/`A5`).** Два продюсера в комнате независимо шлют ID `1` (`MSG1`), потеря ответа с рестартом процесса возвращает сохранённую квитанцию без второго хода (`S7`/`MSG2`/`A4`/`A5`), а неоднозначная внешняя отправка остаётся видимой как `Unknown` отдельно от квитанции (`DM4`/`A5`). Следующие сквозные цели: Telegram-вебхуки (`R4`), фоновые задачи и долговечные воркфлоу (`S4`/`MSG5`/`D2`), а также испытания на реальной плате ESP32 (`H1`-`H5`).
+**Сквозная проверка (подтверждена для `MSG1`-`MSG3`/`MSG5`, `S1`-`S4`/`S6`-`S8`, `R1`-`R6`, `DM1`-`DM4`, `A1`-`A5`, `C1`-`C7`, `P1`-`P7`, `D1`-`D5`, `E1`-`E5`, `T1`/`T3`, `M0`-`M2`/`M4`).** Два продюсера в комнате независимо шлют ID `1` (`MSG1`), потеря ответа с рестартом процесса возвращает сохранённую квитанцию без второго хода (`S7`/`MSG2`/`A4`/`A5`/`R4`), расписания и воркфлоу разрешают гонки с отменой и переживают локальный рестарт и живой `R6` handoff (`S4`/`MSG5`), неоднозначная внешняя отправка остаётся видимой как `Unknown` отдельно от квитанции (`DM4`/`A5`/`E2`), а ресторанный диалог (`M4`) восстанавливается посреди вложенной формы и подтверждения после реальных OS-крашей (`D2`-`D5`/`E3`/`T3`). Следующие сквозные цели: завершение `M3` (`08-group-bot`, многопользовательский/`by_chat` рестарт регистрации и ботовой прогон `C6`+`T2`), завершение `M5` (прогон `D2` в `S5.3` на PostgreSQL/Redis/Valkey в CI и финальные проверки `T4`), live smoke test Discord (`A5.5`) и испытания на физической плате ESP32 (`H1`-`H5`).
 
 ### Обозначения статусов
 
@@ -68,22 +68,22 @@
 | Возможность | Подтверждено сейчас | Что осталось доказать |
 | --- | --- | --- |
 | [Агенты и каналы](#track-agents) | **Реализовано (`A1`-`A4`); `A5` частично.** Типизированные события, очереди по ключам, Telegram-регистрация, WebSocket-демо (`A2`), авторизованные комнаты с ботом (`A3`), восстановление через SQLite + живой кластер (`A4`) и автономный Discord-адаптер (`A5`) на фикстурах без зависимостей Telegram. | Прогнать опциональный live smoke test (`ac_a5_5_live_discord_smoke`) с реальным `DISCORD_BOT_TOKEN` перед объявлением live-точек входа. |
-| [Адресуемые домены](#track-domains) | **Реализовано (`DM1`-`DM2`, `DM4`; `DM3` симулировано).** Чистый агрегат комнаты, скоупы квитанций сущностей и внешняя доставка через два шлюза с `Unknown`-сверкой. | Ограничить и сжимать консенсус-лог и квитанции (`AC-DM3.5`). |
-| [Сообщения и доставка](#track-messaging) | **Реализовано (`MSG1`, `MSG3`; `MSG2`, `MSG4` частично).** Мульти-продюсерный `MessageHost`, долговечный SQLite intake/outbox + polling/браузер, возобновляемые потоки фактов с gap-ресинхронизацией, сертифицированные профили HTTP/WS и TCP+mTLS. | Добавить вебхук (`R4`), профили CBOR/MQTT (`H5`) и долговечные воркфлоу (`MSG5`). |
-| [Персистентность](#track-storage) | **Реализовано (`S1`-`S4`, `S6`-`S8`); `S5` частично (остался прогон `D2` на бэкендах для `M5`).** Версионированные снапшоты с фенсингом, SQLite WAL + `synchronous=FULL` двухтранзакционный intake/commit с реальными краш-тестами, фоновые задачи (`S4`), PostgreSQL 17 (KV + транзакционный `PostgresDurableHost` с краш-матрицей `S7`/`S8.3`) + Redis 7.4 + Valkey 8 (`S5`), опциональный event sourcing и двухфазная компакция (`S8`), а также реплицируемый журнал партиций с компакцией (`S6`/`S8.5`). | Прогнать восстановление персистентного `Flow` (`D2` / `relega-flow`) на PostgreSQL, Redis и Valkey в `cargo relega test backends` и подключить команду в CI. |
-| [ESP32](#track-esp32) | **Собирается.** Переносимая комната и Telegram-пример имеют раздельные кросс-сборки. | Замерить память на железе и отрубить питание на ожидающей команде до заявлений о восстановлении с flash. |
+| [Адресуемые домены](#track-domains) | **Реализовано (`DM1`-`DM2`, `DM4`; `DM3` симулировано с компакцией и `Command::PruneReceipts` из `S8.5`).** Чистый агрегат комнаты, скоупы квитанций сущностей, явная компакция лога и прунинг квитанций, внешняя доставка через два шлюза с `Unknown`-сверкой. | Подобрать бюджеты автоматического прунинга до запуска голосующей реплики на хосте с жёсткими лимитами памяти. |
+| [Сообщения и доставка](#track-messaging) | **Реализовано (`MSG1`-`MSG3`, `MSG5`); `MSG4` частично.** Мульти-продюсерный `MessageHost`, долговечный SQLite/PostgreSQL intake/outbox + polling/вебхук (`R4`)/браузер (`A4`), возобновляемые потоки фактов с gap-ресинхронизацией, долговечные расписания и воркфлоу (`MSG5`), сертифицированные профили HTTP/WS, CBOR (`RLCB`), TCP+mTLS и хост-сертифицированный MQTT 5 QoS 1. | Сертифицировать профиль MQTT 5 QoS 1 на физической плате ESP32 (`H5`). |
+| [Персистентность](#track-storage) | **Реализовано (`S1`-`S4`, `S6`-`S8`); `S5` частично.** Версионированные снапшоты с фенсингом, SQLite WAL + `synchronous=FULL` двухтранзакционный intake/commit с реальными краш-тестами, фоновые задачи (`S4`), PostgreSQL 17 (KV + транзакционный `PostgresDurableHost` с краш-матрицей `S7`/`S8.3`) + Redis 7.4 + Valkey 8 (`S5`), опциональный event sourcing и двухфазная компакция (`S8`), а также реплицируемый журнал партиций с компакцией (`S6`/`S8.5`). | Прогнать восстановление персистентного `Flow` (`D2` / `relega-flow`) на PostgreSQL, Redis и Valkey в `cargo relega test backends` и подключить команду в CI. |
+| [ESP32](#track-esp32) | **Кросс-собирается (`H0`); `H4`-`H5` частично на хосте (`relega-device`); `H1`-`H3` запланировано.** Переносимая комната, CBOR (`relega-core`), `#![no_std]` `FlashStore` + MQTT 5 QoS 1 (`relega-device`), кластерное ядро и Telegram-пример собираются под ESP32-C3, ESP32-C6 и Classic ESP32 (Xtensa) в CI. | Выполнить прогоны на физических платах (`H1`-`H5`), замерить память на железе и отрубить питание на ожидающей команде до заявлений о восстановлении с flash. |
 | [Распределение](#track-cluster) | **Реализовано и формально верифицировано (`S6`, `R5`, `R6`, `DM4`, `S8.5`, `Reconfigure`, Telegram-ингресс, авто-миграция, TLA+/DST/Linearizability).** Живые процессы по TCP+mTLS на реальных дисках (`relega-cluster-net`), SWIM/HRW, Joint Consensus `Reconfigure` (`3->3`/`3->5`/`5->3`), компакция консенсус-лога с аутентифицированным чанкованным `InstallSnapshot`, кластерные Telegram Webhook/Polling (`relega-cluster-telegram`), опциональный `AutoMigrationController`, замеры `cargo relega bench`, TLC (>105M состояний), 64-seed DST, BFS model checker и Jepsen Wing–Gong linearizability. | Держать авто-миграцию выключенной по умолчанию до калибровки порогов под конкретный боевой профиль нагрузки. |
-| [Воркфлоу и диалоги](#track-dialogs) | **Частично (`D1` реализован; `D2` с открытыми замечаниями ревью; `D3`-`D5` запланированы).** Неблокирующие короткие `wait`-матчеры, miss policy, `ChoicePrompt`, одноадресные таймеры Tokio и DSL сцен `#[scene(name)]` + `impl_scene!` (`D1`), а также крейт `relega-flow`, `#[derive(FlowStep)]`, `DurableFlowDriver` и пример ресторана с краш-матрицей SQLite (`D2`). | Закрыть блокеры ревью по `D2` и реализовать `D3`-`D5`. |
-| [Плагины и экосистема Telegram](#track-plugins) | **Реализовано (`P1`-`P7`, `E1`-`E5`, `T1.8`, `M2`).** Полный роутер и `impl_scene!` DSL, middleware/rate-limit/roles, автопубликация команд и вывод `allowed_updates` на Polling и Webhook (`R4`), `RichText`/streaming, клавиатуры/кодек/клики по меткам, исходящие/входящие альбомы (включая `S7` logged mode) и `ChatActionGuard`, Deep Links + Inline (`E1`), Stars/платежи/платные медиа в `examples/store` (`E2`), локализация `relega-i18n` (`E3`), Mini Apps `relega-webapp` (`E4`), реакции, все 29 спецсобытий и сьюта Bot API 10.4 (`E5`). | Завершить `M3` (полные сценарии `T2`/`08`/`09`), `M4` (`D3`-`D5` + `T3`) и финальную сверку паритета `M5` (`S5` с `D2` + `T4`). |
+| [Воркфлоу и диалоги](#track-dialogs) | **Реализовано (`D1`-`D5`, `E3`, `T3`, `M4`).** Неблокирующие короткие `wait`-матчеры, miss policy, `ChoicePrompt`, одноадресные таймеры Tokio и `#[scene(name)]` + `impl_scene!` (`D1`), персистентный `Flow` + `DurableFlowDriver` + гонки `MSG5` (`D2`), мультифлоу-реестр, композиция, subflow и fork/join (`D3`), движок живого сообщения `Dialog` с обязательной ревизией `@<rev>` (`D4`), 9 видов виджетов и двухуровневые субдиалоги (`D5`), `relega-i18n` (`E3`), `DialogDriver`/DOT+Mermaid/56 базовых + 8 ресторанных `insta`-снапшотов (`T3`) и полный 8-шаговый ресторан `06` ([`examples/restaurant`](../examples/restaurant/README.md)) с OS-крашами в шаге 4 и шагах 6-7. | Прогнать восстановление персистентного `Flow` (`D2`) на внешних адаптерах PostgreSQL/Redis/Valkey в `S5.3` / `M5`. |
+| [Плагины и экосистема Telegram](#track-plugins) | **Реализовано (`C1`-`C7`, `P1`-`P7`, `E1`-`E5`, `T1`, `M1a`, `M1b`, `M2`, `M4`).** Клиент Bot API 10.5 с `reqwest`/`ureq` и очередью/рассылкой, все 29 обновлений, роутер и `impl_scene!` DSL, middleware/rate-limit/roles, автопубликация команд и статический вывод `allowed_updates` на Polling и Webhook (`R4`), `RichText`/streaming + `AC-P5.5` logged effects, клавиатуры/кодек/клики по меткам, альбомы (включая `S7` logged mode) и `ChatActionGuard`, Deep Links + Inline (`E1`), Stars/платежи/платные медиа в [`examples/store`](../examples/store/README.md) (`E2`), локализация `relega-i18n` (`E3`), Mini Apps `relega-webapp` (`E4`), реакции и сьюта Bot API 10.4 (`E5`). | Закрыть `M3` (`08-group-bot`, многопользовательский/`by_chat` рестарт регистрации и ботовой прогон `C6`+`T2`) и `M5` (`S5.3` `D2` в CI + финальные проверки `T4`). |
 
 ### Архитектурные решения (ADR)
 
-| Область | Принятые решения | Предложенные расширения |
+| Область | Принято и реализовано | Открытые расширения и операционные ворота |
 | --- | --- | --- |
-| Программа | [Статические плагины и сцены](decisions/accepted/architecture/static-bot.md), [доменные решения](decisions/accepted/architecture/domain.md), [переносимое ядро (`no_std`)](decisions/accepted/architecture/esp32.md) | [Контракты операций и идентичности продюсеров (`MSG1`)](#msg1) |
-| Локальный хост | [Один владелец на активный ключ](decisions/accepted/architecture/session-actors.md), [in-memory polling](decisions/accepted/architecture/polling.md) | [Долговечный приём и завершение ходов](decisions/proposed/architecture/durable-turns.md) с отдельным статусом отправки |
-| Репликация | [Sans-I/O протокол и симулятор](decisions/accepted/architecture/cluster-core.md), [Joint Consensus `Reconfigure` и компакция](decisions/accepted/architecture/cluster-reconfig-compaction.md) | [Живые узлы](decisions/proposed/architecture/distributed-chats.md), реальный диск, обнаружение пиров и миграция с фенсингом эпох |
-| Telegram | [Кодогенерация модели](decisions/accepted/architecture/bot-api.md), [автономный клиент](decisions/accepted/architecture/client.md), [HTTP-адаптеры](decisions/accepted/architecture/http-transports.md), [сценарный DSL](decisions/accepted/testing/conversation.md) | [Релизные проверки](#track-releases) для внешних потребителей и новых адаптеров |
+| Программа | [Статические плагины и сцены](decisions/accepted/architecture/static-bot.md), [доменные решения](decisions/accepted/architecture/domain.md), [переносимое ядро (`no_std`)](decisions/accepted/architecture/esp32.md), [мульти-продюсерные операции (`MSG1`)](#msg1) | Аппаратные прогоны на платах ESP32 (`H1`-`H5`) |
+| Локальный хост | [Один владелец на активный ключ](decisions/accepted/architecture/session-actors.md), [поллинг](decisions/accepted/architecture/polling.md), [долговечный приём и завершение ходов (`S7`/`MSG2`/`MSG3`/`MSG5`/`S8`)](decisions/proposed/architecture/durable-turns.md) на SQLite и PostgreSQL | Прогон `D2` Flow на внешних бэкендах в CI (`S5.3`) и пример `08-group-bot` (`M3`) |
+| Репликация | [Sans-I/O протокол и симулятор](decisions/accepted/architecture/cluster-core.md), [Joint Consensus `Reconfigure` и компакция](decisions/accepted/architecture/cluster-reconfig-compaction.md), [живой TCP+mTLS кластер (`S6`/`R5`/`R6`/`DM4`)](decisions/proposed/architecture/distributed-chats.md) | Калибровка порогов перед включением `AutoMigrationController` по умолчанию |
+| Telegram | [Кодогенерация модели](decisions/accepted/architecture/bot-api.md), [автономный клиент](decisions/accepted/architecture/client.md), [HTTP-адаптеры](decisions/accepted/architecture/http-transports.md), [сценарный DSL](decisions/accepted/testing/conversation.md), `M0`-`M2`/`M4`/`E1`-`E5` | [Финальные релизные проверки (`T4`)](#m5) и live smoke test Discord (`A5.5`) |
 
 ---
 
@@ -91,17 +91,17 @@
 
 ## 3. Порядок разработки и граф зависимостей
 
-Ниже приведена рекомендуемая последовательность для следующих сквозных проверок. На каждом шаге должны оставаться рабочими [сборка без Telegram (`A1`)](#a1), [кросс-компиляция под ESP32 (`H0`)](#h0) и существующие точки входа Telegram. Репликацию на реальных процессах можно вести параллельно с работой над SQLite.
+Ниже приведена последовательность сквозных проверок фреймворка и их текущий статус. На каждом шаге остаются рабочими [сборка без Telegram (`A1`)](#a1), [кросс-компиляция под ESP32 (`H0`)](#h0) и существующие точки входа Telegram. Этапы 1-4 и 6-7 реализованы на хосте и в кластере; следующие активные цели: завершение `M3` (`08-group-bot` и ботовой `T2`), завершение `M5` (`S5.3` `D2` в CI и `T4`) и аппаратные прогоны этапа 5 на платах ESP32 (`H1`-`H5`).
 
-| Порядок | Задачи и зависимости | Доказательство для перехода дальше |
-| --- | --- | --- |
-| 1. Сообщения | [`MSG1`](#msg1) поверх [`DM1`-`DM2`](#dm1) и [`A1`](#a1) | Различать `Tell`, `Ask`, `Query` и `Signal`. Два аутентифицированных продюсера безопасно используют один и тот же числовой ID. Таймаут не отменяет уже принятую команду. |
-| 2. Персистентность | [`S1`](#s1) и [`S2`](#s2) (версионированные снапшоты), [`S3`](#s3) (резервации), [`S7`](#s7) (атомарный приём и завершение) | Продолжить [регистрацию](#registration) в новом процессе. Убить процесс ещё раз после приёма и восстановить поставленное в очередь подтверждение. Отклонить устаревших писателей. |
-| 3. Надёжная доставка | [`MSG2`](#msg2), [`T2`](#t2) и SQLite outbox | Восстановить тот же ответ или отказ. Дедуплицировать повторный эффект на способном к этому получателе. Сохранить `Unknown` после неоднозначной неидемпотентной отправки. |
-| 4. События | [`MSG3`](#msg3) (публикация и подписки), опционально [`S8`](#s8) (event sourcing) | Независимые читатели восстанавливаются по курсору. Отстающий читатель фиксирует разрыв (gap). Прогон чекпоинта и хвоста даёт исходное состояние без повторной отправки эффектов. |
-| 5. Встраиваемая работа | [`H1`-`H5`](#h1) и выбранные профили [`MSG4`](#msg4) | Работать офлайн, ограничивать записи во flash, пережить отключение питания и переподключиться по WebSocket или MQTT. Проверять подтверждения брокера и приложения раздельно. |
-| 6. Распределение | [`S6`](#s6), [`R5`](#r5), [`R6`](#r6), [`DM4`](#dm4) и [`MSG4`](#msg4) | Меньшинство не может принимать работу. Новый владелец продолжает ту же последовательность и эффекты. Предыдущая эпоха не может зафиксировать или отбросить намерение. |
-| 7. Воркфлоу | [`S4`](#s4), [`MSG5`](#msg5) и [`D2`](#d2) | Отыграть гонку между срабатыванием таймера и отменой. Продолжить [бронирование (`06`)](#restaurant) с нужного шага, включая явную компенсацию при сбое downstream-сервиса. |
+| Порядок | Статус | Задачи и зависимости | Доказательство для перехода дальше |
+| --- | --- | --- | --- |
+| 1. Сообщения | **Реализовано** | [`MSG1`](#msg1) поверх [`DM1`-`DM2`](#dm1) и [`A1`](#a1) | Различать `Tell`, `Ask`, `Query` и `Signal`. Два аутентифицированных продюсера безопасно используют один и тот же числовой ID. Таймаут не отменяет уже принятую команду. |
+| 2. Персистентность | **Реализовано** (`#registration` частично) | [`S1`](#s1) и [`S2`](#s2) (версионированные снапшоты), [`S3`](#s3) (резервации), [`S7`](#s7) (атомарный приём и завершение) | Продолжить [регистрацию](#registration) в новом процессе. Убить процесс ещё раз после приёма и восстановить поставленное в очередь подтверждение. Отклонить устаревших писателей. |
+| 3. Надёжная доставка | **Реализовано** (`T2` частично) | [`MSG2`](#msg2), [`T2`](#t2) и SQLite outbox | Восстановить тот же ответ или отказ. Дедуплицировать повторный эффект на способном к этому получателе. Сохранить `Unknown` после неоднозначной неидемпотентной отправки. |
+| 4. События | **Реализовано** | [`MSG3`](#msg3) (публикация и подписки), опционально [`S8`](#s8) (event sourcing) | Независимые читатели восстанавливаются по курсору. Отстающий читатель фиксирует разрыв (gap). Прогон чекпоинта и хвоста даёт исходное состояние без повторной отправки эффектов. |
+| 5. Встраиваемая работа | **Частично на хосте** (плата открыта) | [`H1`-`H5`](#h1) и выбранные профили [`MSG4`](#msg4) | Работать офлайн, ограничивать записи во flash, пережить отключение питания и переподключиться по WebSocket или MQTT. Проверять подтверждения брокера и приложения раздельно. |
+| 6. Распределение | **Реализовано** | [`S6`](#s6), [`R5`](#r5), [`R6`](#r6), [`DM4`](#dm4) и [`MSG4`](#msg4) | Меньшинство не может принимать работу. Новый владелец продолжает ту же последовательность и эффекты. Предыдущая эпоха не может зафиксировать или отбросить намерение. |
+| 7. Воркфлоу | **Реализовано** | [`S4`](#s4), [`MSG5`](#msg5) и [`D2`](#d2) | Отыграть гонку между срабатыванием таймера и отменой. Продолжить [бронирование (`06`)](#restaurant) с нужного шага, включая явную компенсацию при сбое downstream-сервиса. |
 
 ### Граф зависимостей между вехами фреймворка и адаптеров
 
@@ -151,13 +151,13 @@ flowchart TD
 | [`A5`](#a5) | Адаптер Discord | Частично | Новый канал | `A1`, `A2` | [agents.md](roadmap/agents.md#a5) |
 | [`DM1`](#dm1) | Адресация комнаты независимо от владельца | Реализовано | Ядро | `B0` | [domains.md](roadmap/domains.md#dm1) |
 | [`DM2`](#dm2) | Принятие решения по команде и применение факта | Реализовано | Локально | `DM1` | [domains.md](roadmap/domains.md#dm2) |
-| [`DM3`](#dm3) | Репликация команд и подтверждение отложенных эффектов | Симулировано | Симулятор | `DM1`, `DM2` | [domains.md](roadmap/domains.md#dm3) |
+| [`DM3`](#dm3) | Репликация команд и подтверждение отложенных эффектов | Симулировано (`S8.5` компакция и `PruneReceipts` реализованы; живые диски в `DM4`/`S6`) | Симулятор | `DM1`, `DM2` | [domains.md](roadmap/domains.md#dm3) |
 | [`DM4`](#dm4) | Внешняя доставка за пределы симулятора | Реализовано | Распределение | `DM3`, `S6`, `R5` | [domains.md](roadmap/domains.md#dm4) |
 | [`MSG1`](#msg1) | Операции и идентичность продюсера | Реализовано | Этап 1 | `A1`, `DM1`, `DM2` | [messaging.md](roadmap/messaging.md#msg1) |
-| [`MSG2`](#msg2) | Надёжные команды и внешняя доставка | Частично | Этап 3 / M3 | `MSG1`, `S2`, `S3`, `S7` | [messaging.md](roadmap/messaging.md#msg2) |
+| [`MSG2`](#msg2) | Надёжные команды и внешняя доставка | Реализовано | Этап 3 / M3 | `MSG1`, `S2`, `S3`, `S7` | [messaging.md](roadmap/messaging.md#msg2) |
 | [`MSG3`](#msg3) | Публикация, подписки и возобновление по курсору | Реализовано | Этап 4 | `MSG2` | [messaging.md](roadmap/messaging.md#msg3) |
-| [`MSG4`](#msg4) | Совместимость транспортов и кодеков | Частично | Этапы 5-6 | `MSG1` | [messaging.md](roadmap/messaging.md#msg4) |
-| [`MSG5`](#msg5) | Долговечные расписания и воркфлоу | Запланировано | Этап 7 | `S4`, `MSG2` | [messaging.md](roadmap/messaging.md#msg5) |
+| [`MSG4`](#msg4) | Совместимость транспортов и кодеков | Частично (JSON/WS, CBOR `RLCB`, TCP+mTLS, `MSG4.5` и host MQTT 5 готовы; осталась плата `H5`) | Этапы 5-6 | `MSG1` | [messaging.md](roadmap/messaging.md#msg4) |
+| [`MSG5`](#msg5) | Долговечные расписания и воркфлоу | Реализовано | Этап 7 | `S4`, `MSG2` | [messaging.md](roadmap/messaging.md#msg5) |
 | [`R1`](#r1) | Один владелец на активный ключ | Реализовано | M1b | `A1` (`P1` для Telegram) | [runtime.md](roadmap/runtime.md#r1) |
 | [`R2`](#r2) | Запуск и long polling | Реализовано | M1b | `C1`, `C2`, `R1` | [runtime.md](roadmap/runtime.md#r2) |
 | [`R3`](#r3) | Супервизия, наблюдаемость и graceful shutdown | Реализовано | M3 | `R1`, `R2` | [runtime.md](roadmap/runtime.md#r3) |
@@ -168,7 +168,7 @@ flowchart TD
 | [`S2`](#s2) | Версионирование сессий и общий `Store` | Реализовано | M3 | `S1`, `R1` | [storage.md](roadmap/storage.md#s2) |
 | [`S3`](#s3) | Дедупликация, журнал ошибок и ручной replay | Реализовано | M3 | `S1`, `R1`, `P3` | [storage.md](roadmap/storage.md#s3) |
 | [`S4`](#s4) | Одноразовые и периодические задачи (`jobs`) | Реализовано | M3 | `S1`, `S2`, `R1` | [storage.md](roadmap/storage.md#s4) |
-| [`S5`](#s5) | PostgreSQL, Redis и совместимые серверы | Частично (`S5.1`–`S5.2` + `S7`/`S8` PG готовы; `D2` после `M4`) | M5 | `S1` | [storage.md](roadmap/storage.md#s5) |
+| [`S5`](#s5) | PostgreSQL, Redis и совместимые серверы | Частично (`S5.1`-`S5.2` + `S7`/`S8` PG готовы; остались `D2`-прогон в `S5.3` и CI) | M5 | `S1` | [storage.md](roadmap/storage.md#s5) |
 | [`S6`](#s6) | Реплицируемый журнал партиций на реальных дисках | Реализовано | Кластер 1 | `B0` | [storage.md](roadmap/storage.md#s6) |
 | [`S7`](#s7) | Однопроцессный intake и восстановление на SQLite | Реализовано | Ранний M3 | `R2`, `S1`, `S2`, `S3` | [storage.md](roadmap/storage.md#s7) |
 | [`S8`](#s8) | Опциональный event sourcing и безопасная компакция | Реализовано | Этап 4 | `DM2`, `S7` | [storage.md](roadmap/storage.md#s8) |
@@ -176,13 +176,13 @@ flowchart TD
 | [`H1`](#h1) | Выполнение на плате без сети | Запланировано | ESP32 1 | `H0` | [esp32.md](roadmap/esp32.md#h1) |
 | [`H2`](#h2) | HTTPS для запросов Bot API с платы | Запланировано | ESP32 2 | `H0` | [esp32.md](roadmap/esp32.md#h2) |
 | [`H3`](#h3) | Команды Telegram и восстановление Wi-Fi на плате | Запланировано | ESP32 3 | `H1`, `H2` | [esp32.md](roadmap/esp32.md#h3) |
-| [`H4`](#h4) | WebSocket-клиент на плате и flash-восстановление | Запланировано | ESP32 4 | `H1` | [esp32.md](roadmap/esp32.md#h4) |
-| [`H5`](#h5) | MQTT 5 QoS 1 и восстановление после разрыва | Запланировано | ESP32 5 | `H1`, [flash](#flash), `MSG4` | [esp32.md](roadmap/esp32.md#h5) |
-| [`D1`](#d1) | Сцены и короткое ожидание события (`wait`) | Реализовано (`AC-D1.1`–`D1.5`, `#[scene(name)]` + `impl_scene!` DSL) | M2 | `A1`, `R1` (`P1`, `P2` для Telegram) | [dialogs.md](roadmap/dialogs.md#d1) |
-| [`D2`](#d2) | Персистентный `Flow` | Частично (`relega-flow` + `examples/restaurant` в коде; открыты замечания ревью) | M4 | `S1`, `S2`, `P1` (`S3` для броней) | [dialogs.md](roadmap/dialogs.md#d2) |
-| [`D3`](#d3) | Несколько флоу, композиция и навигация | Запланировано | M4 | `D2`, `P2`, `P6` | [dialogs.md](roadmap/dialogs.md#d3) |
-| [`D4`](#d4) | Окна и одно живое сообщение (`Dialog`) | Запланировано | M4 | `D2`, `D3`, `P5`, `P6` | [dialogs.md](roadmap/dialogs.md#d4) |
-| [`D5`](#d5) | Виджеты и вложенные диалоги | Запланировано | M4 | `D4` | [dialogs.md](roadmap/dialogs.md#d5) |
+| [`H4`](#h4) | WebSocket-клиент на плате и flash-восстановление | Частично (`FlashStore` на хосте; плата `H4` открыта) | ESP32 4 | `H1` | [esp32.md](roadmap/esp32.md#h4) |
+| [`H5`](#h5) | MQTT 5 QoS 1 и восстановление после разрыва | Частично (`MQTT 5` + `FlashStore` на хосте; плата `H5` открыта) | ESP32 5 | `H1`, [flash](#flash), `MSG4` | [esp32.md](roadmap/esp32.md#h5) |
+| [`D1`](#d1) | Сцены и короткое ожидание события (`wait`) | Реализовано (`AC-D1.1`-`D1.5`, `#[scene(name)]` + `impl_scene!` DSL) | M2 | `A1`, `R1` (`P1`, `P2` для Telegram) | [dialogs.md](roadmap/dialogs.md#d1) |
+| [`D2`](#d2) | Персистентный `Flow` | Реализовано (`relega-flow`, `#[derive(FlowStep)]`, `DurableFlowDriver`, `MSG5`, SQLite краш-матрица) | M4 | `S1`, `S2`, `P1` (`S3` для броней) | [dialogs.md](roadmap/dialogs.md#d2) |
+| [`D3`](#d3) | Несколько флоу, композиция и навигация | Реализовано | M4 | `D2`, `P2`, `P6` | [dialogs.md](roadmap/dialogs.md#d3) |
+| [`D4`](#d4) | Окна и одно живое сообщение (`Dialog`) | Реализовано | M4 | `D2`, `D3`, `P5`, `P6` | [dialogs.md](roadmap/dialogs.md#d4) |
+| [`D5`](#d5) | Виджеты и вложенные диалоги | Реализовано | M4 | `D4` | [dialogs.md](roadmap/dialogs.md#d5) |
 | [`P1`](#p1) | Все 29 типов обновлений и целевая адресация ответа | Реализовано | M1b | `C4` | [plugins.md](roadmap/plugins.md#p1) |
 | [`P2`](#p2) | Роутер как обычный плагин | Реализовано | M2 | `P1` | [plugins.md](roadmap/plugins.md#p2) |
 | [`P3`](#p3) | Общее middleware, данные обновления и права | Реализовано | M2 | `P2` (`R1` для раннего отказа) | [plugins.md](roadmap/plugins.md#p3) |
@@ -204,15 +204,15 @@ flowchart TD
 | [`E5`](#e5) | Реакции, спецсобытия и Bot API 10.4 | Реализовано | M5 | `P1`, `P4`, `C4` | [ecosystem.md](roadmap/ecosystem.md#e5) |
 | [`T1`](#t1) | Conversation DSL, изолированные хендлеры и вывод типов | Реализовано (включая `AC-T1.8` клики) | M1b / M2 | `B0` (`R2` для сети) | [testing.md](roadmap/testing.md#t1) |
 | [`T2`](#t2) | Рантайм-стенд, виртуальные часы и fault-тесты | Частично | M3 (`rig` в M1b) | `R1`, `S1` | [testing.md](roadmap/testing.md#t2) |
-| [`T3`](#t3) | Драйвер диалогов, снапшоты и графы | Запланировано | M4 | `D2`, первый экран `D4` | [testing.md](roadmap/testing.md#t3) |
-| [`T4`](#t4) | Критерии релиза и сопровождение | Частично | M5 (на каждом этапе) | Все треки | [testing.md](roadmap/testing.md#t4) |
+| [`T3`](#t3) | Драйвер диалогов, снапшоты и графы | Реализовано (56 базовых + 8 ресторанных `insta`-снапшотов) | M4 | `D2`, первый экран `D4` | [testing.md](roadmap/testing.md#t3) |
+| [`T4`](#t4) | Критерии релиза и сопровождение | Частично (`AC-T4.3` изоляция фич закрыта в CI) | M5 (на каждом этапе) | Все треки | [testing.md](roadmap/testing.md#t4) |
 | [`M0`](#m0) | Prototype (локальная маршрутизация, сцены, админка) | Реализовано | M0 | нет | [roadmap.md](roadmap.md#telegram) |
 | [`M1a`](#m1a) | Generated API (194 метода, 997 полей, 29 обновлений) | Реализовано | M1a | `C1`, `C4` | [roadmap.md](roadmap.md#telegram) |
 | [`M1b`](#m1b) | Echo 00 в тестах и внешнем процессе (Bot API 10.5) | Реализовано | M1b | `C2`, `C7`, `P1`, `R1`-`R2`, `T1`, часть `C5`/`T2` | [releases.md](roadmap/releases.md#m1b) |
 | [`M2`](#m2) | Admin-модуль как подключаемый плагин | Реализовано | M2 | `C3`, `C5`, `P2`-`P7`, `D1`, `T1.8` | [releases.md](roadmap/releases.md#m2) |
-| [`M3`](#m3) | Эксплуатация, сбои посреди хода и нагрузка | Частично | M3 | `C6`, `R3`, `R4`, `S1`-`S4`, `S7` (готово); `T2` | [releases.md](roadmap/releases.md#m3) |
-| [`M4`](#m4) | Бронирование ресторана переживает рестарт | Частично (`D2` база, `E3`) | M4 | `D2`-`D5`, `E3`, `T3` | [releases.md](roadmap/releases.md#m4) |
-| [`M5`](#m5) | Магазин, крейты-компаньоны и паритет с Telega | Частично (`E1`-`E2`, `E4`-`E5` готовы; остались `S5`/`D2` и `T3`/`T4`) | M5 | `S5`, `E1`-`E2`, `E4`-`E5`, `T4` | [releases.md](roadmap/releases.md#m5) |
+| [`M3`](#m3) | Эксплуатация, сбои посреди хода и нагрузка | Частично (`C6`, `R3`, `R4`, `S1`-`S4`, `S7`, `MSG2`, поллинг `[41, 43, 44]` и `09` готовы; остались `08` и ботовой `C6`+`T2`) | M3 | `C6`, `R3`, `R4`, `S1`-`S4`, `S7`, `MSG2`, `T2` | [releases.md](roadmap/releases.md#m3) |
+| [`M4`](#m4) | Бронирование ресторана переживает рестарт | Реализовано (ресторан `06`, 8/8 шагов с OS-крашами, 56+8 снапшотов) | M4 | `D2`-`D5`, `E3`, `T3` | [releases.md](roadmap/releases.md#m4) |
+| [`M5`](#m5) | Магазин, крейты-компаньоны и паритет с Telega | Частично (`E1`-`E2`, `E4`-`E5`, `T3`, 10/11 ботов готовы; остались `S5.3` `D2`+CI, `08-group-bot` и `T4`) | M5 | `S5`, `E1`-`E2`, `E4`-`E5`, `T3`, `T4` | [releases.md](roadmap/releases.md#m5) |
 
 ---
 
@@ -232,9 +232,9 @@ flowchart TD
 ### Канальные и платформенные проверки
 
 - **WebSocket.** Сохранять [`A2`](#a2) запускаемым без учётных записей. Авторизованные многопользовательские комнаты ([`A3`](#a3)) и полное восстановление через SQLite + живой кластер ([`A4`](#a4)) реализованы в [`examples/webrooms`](../examples/webrooms/README.md).
-- **Telegram.** [`M1b`](#m1b) и [`M2`](#m2) подтверждены на Bot API 10.5 (`Echo 00`, `admin_feature` с кнопочным подтверждением, `P1`-`P7`, `D1`, `T1.8`, примеры `01`-`05`/`07`), а также реализованы `E1`-`E5` (`examples/store`, `relega-i18n`, `relega-webapp`, реакции и Bot API 10.4). Следующие вехи: завершение [`M3`](#m3) (нагрузка/краш-сценарии `08`-`09`) и [`M4`](#m4) (`D3`-`D5`, `T3`).
+- **Telegram.** [`M0`](#m0), [`M1a`](#m1a), [`M1b`](#m1b), [`M2`](#m2) и [`M4`](#m4) подтверждены на Bot API 10.5 (`10/11` ботов паритета проходят офлайн: `00`-`07`, `09`, `10`), а также реализованы `E1`-`E5` (`examples/store`, `relega-i18n`, `relega-webapp`, реакции и Bot API 10.4), `R3`-`R4`, `S1`-`S4`, `S7`-`S8`. Оставшиеся задачи Telegram: закрыть [`M3`](#m3) (`08-group-bot`, многопользовательский/`by_chat` рестарт регистрации и ботовой прогон `C6`+`T2`) и [`M5`](#m5) (`S5.3` `D2` в CI и финальные проверки `T4`).
 - **Discord.** [`A5`](#a5) реализован в [`examples/discord`](../examples/discord/README.md) без зависимостей Telegram (`cargo relega graph`), переиспользует `Profile::step`, проверяет ключи `(guild, channel, user)` / DM / shared channel, реконнект Gateway и долговечный outbox (`Unknown`); опциональный live smoke test ждёт запуска с `DISCORD_BOT_TOKEN` и `DISCORD_TEST_CHANNEL_ID`.
-- **ESP32.** Режимы [Standalone, Edge и Remote](#esp32-roles) определяют владельца каждого решения. Целевую конфигурацию сервера и наблюдения устройства хранить раздельно. Голосующий узел кластера на плате не требуется.
+- **ESP32.** Режимы [Standalone, Edge и Remote](#esp32-roles) определяют владельца каждого решения. Целевую конфигурацию сервера и наблюдения устройства хранить раздельно. Голосующий узел кластера на плате не требуется. `relega-device` (`FlashStore` + MQTT 5 QoS 1) и CBOR (`relega-core`) проходят хост-тесты и кросс-компилируются под C3/C6/Xtensa; аппаратные испытания на платах (`H1`-`H5`) открыты.
 
 ---
 
@@ -248,14 +248,16 @@ flowchart TD
 
 | Команда | Что проверяет | Граница доказательства |
 | --- | --- | --- |
-| `cargo relega test agents` | [Прикладные события](../crates/core/tests/agents.rs), [очереди](../crates/tokio/tests/events.rs), [комнату](../examples/room/), [браузер](../examples/webchat/), [комнаты и восстановление (`A3`/`A4`)](../examples/webrooms/), [Discord (`A5`)](../examples/discord/), симулятор и [Telegram-сцену](../tests/scenes.rs). | Автономные loopback/SQLite/fixture тесты без реальных токенов Telegram и Discord. |
-| `cargo relega test cluster` | [Сетевые сбои](../crates/cluster/tests/network.rs), [64-seed DST + BFS model checker](../crates/cluster/tests/dst_chaos.rs), [живой TCP+mTLS кластер `relega-cluster-net` и Jepsen linearizability](../crates/cluster-net/tests/distributed_verification.rs), [handoff чатов](../tests/distributed_chats/main.rs). | Loopback-процессы на локальном диске; TLA+/TLC запускается командой `cargo relega tla`. |
-| `cargo relega test runtime` | [Поллинг и локальный HTTP](../crates/tokio/tests/poll_http.rs), [ключи](../crates/tokio/tests/session_keys.rs), частичный допуск и остановку. | Очереди в памяти, нет восстановления после рестарта. |
+| `cargo relega test agents` | [Прикладные события](../crates/core/tests/agents.rs), [CBOR](../crates/core/tests/cbor_wire.rs), [устройство MQTT5/FlashStore](../crates/device/tests/mqtt5_and_cross_version.rs), [очереди](../crates/tokio/tests/events.rs), [комнату](../examples/room/), [браузер](../examples/webchat/), [комнаты и восстановление (`A3`/`A4`)](../examples/webrooms/), [Discord (`A5`)](../examples/discord/), симулятор и [Telegram-сцену](../tests/scenes.rs). | Автономные loopback/SQLite/fixture тесты без реальных токенов Telegram и Discord; тесты устройства идут на хосте. |
+| `cargo relega test cluster` | [Сетевые сбои](../crates/cluster/tests/network.rs), [64-seed DST + BFS model checker](../crates/cluster/tests/dst_chaos.rs), [живой TCP+mTLS кластер `relega-cluster-net`, Reconfigure/Compaction и Jepsen linearizability](../crates/cluster-net/tests/distributed_verification.rs), [кластерный Telegram-ингресс](../crates/cluster-telegram/tests/cluster_telegram.rs), [handoff чатов](../tests/distributed_chats/main.rs). | Loopback-процессы на локальном диске; TLA+/TLC запускается командой `cargo relega tla`. |
+| `cargo relega test runtime` | [Поллинг и локальный HTTP](../crates/tokio/tests/poll_http.rs), [ключи](../crates/tokio/tests/session_keys.rs), [супервизию](../crates/tokio/tests/supervision.rs), [`D1` waits](../crates/tokio/tests/d1_waits.rs), [`P3`/`P4`/`P7` рантайм](../crates/tokio/tests/p3_p4_p7_runtime.rs) и [`C6` очередь/рассылку](../crates/tokio/tests/queue_broadcast.rs). | Локальные тесты `relega-tokio`; долговечные сьюты SQLite/Axum/Flow входят в `cargo relega check`. |
 | `cargo relega test client` и `cargo relega test http` | [Типизированные запросы](../crates/client/README.md), [reqwest](../crates/reqwest/README.md) и [ureq](../crates/ureq/README.md): multipart, скачивания и ошибки. | Моки и loopback-серверы. Состояние [ретраев и рассылок](../crates/client/README.md#outbound) локально в процессе. |
-| `cargo relega test testing` | [Админку](../examples/admin_feature/admin.rs), регистрацию, [P1-обновления](../tests/p1_updates.rs), [compile-fail](../tests/compile_fail.rs), [утверждения диалогов](../crates/testing/README.md) и [стенд конкурентных владельцев](../crates/testing/tests/rig.rs). | Состояние и исходящие запросы проверяются в одном процессе. |
+| `cargo relega test testing` | [Админку](../examples/admin_feature/admin.rs), регистрацию, [P1-обновления](../tests/p1_updates.rs), [P2/P3 роутинг и middleware](../tests/p2_p3_routing_middleware.rs), [P5/P6 ответы и клавиатуры](../tests/p5_p6_replies_and_keyboards.rs), [E5 реакции и 10.4](../tests/e5_reactions_and_104.rs), [compile-fail](../tests/compile_fail.rs), [утверждения диалогов](../crates/testing/README.md), [стенд конкурентных владельцев](../crates/testing/tests/rig.rs) и [T3 56 снапшотов](../crates/testing/tests/t3_snapshots.rs). | Состояние и исходящие запросы проверяются в одном процессе. |
 | `cargo relega test consumer` | [Автономный Echo 00](../tests/standalone/echo/) вне воркспейса на Bot API 10.5 с локальным HTTP-поллингом и остановкой по `SIGINT`. | Loopback Bot API сервер, без реального токена. |
-| `cargo room-c3` и `cargo room-c6` | [Адаптер устройства](../examples/room/examples/device.rs) и переносимую комнату. | Нужны целевые тулчейны; Xtensa и Telegram-сборки описаны в [`H0`](#h0). |
-| `cargo relega check` | [Граф крейтов](../xtask/src/graph.rs), кодогенерацию, линтеры, тесты воркспейса и строгий Rustdoc. | Кросс-сборки и внешний потребитель проверяются отдельными командами. |
+| `cargo relega test backends` | [S5 PostgreSQL 17](../crates/postgres/tests/postgres_s5.rs) (`KV` + `PostgresDurableHost` с краш-матрицей `S7`/`S8.3`), [Redis 7.4 и отдельный Valkey 8](../crates/redis/tests/redis_s5.rs). | Требует Docker или `RELEGA_PG_URL`/`RELEGA_REDIS_URL`/`RELEGA_VALKEY_URL`; без тихих пропусков. |
+| `cargo relega tla` и `cargo relega bench` | [Формальные спецификации TLC](../specs/tla/README.md) (>105M состояний) и release-замеры нагрузки/авто-миграции после `R6`. | Локальный JVM/TLC и loopback release-бенчмарк. |
+| `cargo room-c3` и `cargo room-c6` | [Адаптер устройства](../examples/room/examples/device.rs) и переносимую комнату (плюс `relega-core` CBOR, `relega-device` и `relega-cluster` в CI). | Нужны целевые тулчейны; Xtensa и Telegram-сборки описаны в [`H0`](#h0). |
+| `cargo relega check` | [Граф крейтов](../xtask/src/graph.rs), кодогенерацию, линтеры, изоляцию фич, тесты всего воркспейса (включая SQLite `S1`-`S4`/`S7`-`S8`/`R4`/`P5`/`P7`, `relega-axum`, `relega-flow`, `relega-i18n`, `relega-webapp`, `examples/restaurant`, `examples/store`, `examples/webhook`, `m2_examples_acceptance`) и строгий Rustdoc. | Кросс-сборки ESP32, внешние бэкенды, TLC и внешний потребитель проверяются отдельными командами. |
 
 Для ручной проверки браузерного агента запускается `cargo run --locked -p relega-webchat` по сценарию из [`A2`](#a2). Базовый тест [админ-панели](../tests/dsl/conversation.rs) проверяет, что отказ второму пользователю не сбрасывает загрузку первого:
 
@@ -408,7 +410,7 @@ conversation()
 - [x] **AC-DM3.2 (Постановка в очередь, симуляция):** `ChatKey::entity(namespace, id)` и `Command::enqueue` позволяют двум комнатам начинать с ID `1`; повтор с тем же payload возвращает исходный `seq`, с другим payload отклоняется как конфликт.
 - [x] **AC-DM3.3 (Коммит и подтверждение эффектов, симуляция):** `Finish` атомарно записывает снапшот, завершённый `seq` и упорядоченные намерения. `Command::Ack` снимает только первое ожидающее намерение по точному `seq` и индексу и только от текущего владельца; после handoff старый владелец или внеочередной `Ack` отклоняются.
 - [x] **AC-DM3.4 (Репликация визитов, симуляция):** Визиты `3` и `2` с переносом комнаты между воркерами и рестартом симулированного голосующего сходятся к итогу `5` на всех репликах (`cargo relega test agents` и `cargo relega test cluster`).
-- [ ] **AC-DM3.5 (Бюджет и компакция перед реальным деплоем):** Ограничить и сжимать лог и квитанции до выкатки реплики на хост с ограниченными ресурсами.
+- [x] **AC-DM3.5 (Бюджет и компакция лога и квитанций):** Реализованы и проверены в [`S8.5`](#s8) компакция консенсус-лога (`Event::Compact` / `PartitionSnapshot` / `InstallSnapshot`), детерминированный прунинг завершённых квитанций с защитой незавершённого инбокса (`Command::PruneReceipts`) и потолок числа записей в снапшоте (`MAX_SNAPSHOT_ENTRIES`) в [`crates/cluster/tests/reconfig_and_compaction.rs`](../crates/cluster/tests/reconfig_and_compaction.rs) и [`crates/cluster-net/tests/reconfig_and_compaction.rs`](../crates/cluster-net/tests/reconfig_and_compaction.rs). (Сам `DM3` описывает Sans-I/O симулятор; реальные диски и внешняя доставка проверены в [`DM4`](#dm4) и [`S6`](#s6); автоматическую политику бюджета памяти подбирают перед запуском голосующего на ограниченном хосте.)
 
 <a id="dm4"></a>
 
@@ -472,7 +474,7 @@ conversation()
 
 ### MSG2. Надёжные команды и внешняя доставка
 
-**Статус:** Частично (реализованы memory/SQLite двухтранзакционный хост, outbox с `Unknown`, бэкофф, durable Telegram polling и [браузерное восстановление (`A4`)](#a4); остался перенос на [`R4`](#r4)) · **Майлстоун:** Этап 3 / M3 · **Зависимости:** [`MSG1`](#msg1), [`S2`](#s2), [`S3`](#s3), [`S7`](#s7) · **Код:** [`durable.rs`](../crates/storage/src/durable.rs), [`sqlite/durable.rs`](../crates/sqlite/src/durable.rs), [`examples/webrooms/src/persistence.rs`](../examples/webrooms/src/persistence.rs), [`durable_s7_msg2_msg3.rs`](../crates/sqlite/tests/durable_s7_msg2_msg3.rs)
+**Статус:** Реализовано (memory/SQLite/PostgreSQL двухтранзакционный хост, outbox с `Unknown`, бэкофф, durable Telegram polling, [браузерное восстановление (`A4`)](#a4) и долговечный вебхук [`R4`](#r4)) · **Майлстоун:** Этап 3 / M3 · **Зависимости:** [`MSG1`](#msg1), [`S2`](#s2), [`S3`](#s3), [`S7`](#s7) · **Код:** [`durable.rs`](../crates/storage/src/durable.rs), [`sqlite/durable.rs`](../crates/sqlite/src/durable.rs), [`webhook.rs`](../crates/tokio/src/webhook.rs), [`crates/axum`](../crates/axum/src/lib.rs), [`examples/webrooms/src/persistence.rs`](../examples/webrooms/src/persistence.rs), [`durable_s7_msg2_msg3.rs`](../crates/sqlite/tests/durable_s7_msg2_msg3.rs), [`r4_webhook_durable.rs`](../crates/sqlite/tests/r4_webhook_durable.rs)
 
 **Критерии приёмки (AC):**
 - [x] **AC-MSG2.1 (Память против диска и отказ политик):** Одна команда прогоняется на `MemoryDurableHost` и `SqliteDurableHost`; `BestEffort` явно отклоняется из долговечного бэклога (`ac_msg2_1_memory_vs_disk_and_policy_rejection`).
@@ -570,9 +572,9 @@ conversation()
 | Локальный отказ | Хендлер не запускается. Курсор источника не может пройти мимо непринятого элемента. |
 | Локальная постановка в очередь | Квота зарезервирована. Падение процесса может потерять работу, уже подтверждённую источнику. |
 | Завершение локального тикета | Слот освобождается ровно один раз. Успех хендлера не доказывает, что браузер получил ответ. |
-| Долговечный приём (план) | [`S7` (SQLite)](#s7) или [`S6` (кворум)](#s6) фиксируют вход и тикет до подтверждения источнику. Повтор после потери ответа находит тот же `seq`. |
-| Долговечное завершение (план) | Рестарт видит либо незавершённый вход, либо весь зафиксированный результат с намерениями; отдельный эффект ещё может ждать отправки. |
-| Попытка доставки (план) | После неоднозначной отправки наружу выходит `Unknown`. Повтор допустим только при доказательстве безопасности или после сверки с получателем. |
+| Долговечный приём (`S7`/`S6`) | [`S7` (SQLite)](#s7), [`S5` (PostgreSQL)](#s5) или [`S6` (кворум)](#s6) фиксируют вход и тикет до подтверждения источнику. Повтор после потери ответа находит тот же `seq`. |
+| Долговечное завершение (`S7`/`S6`) | Рестарт видит либо незавершённый вход, либо весь зафиксированный результат с намерениями; отдельный эффект ещё может ждать отправки. |
+| Попытка доставки (`MSG2`/`DM4`) | После неоднозначной отправки наружу выходит `Unknown`. Повтор допустим только при доказательстве безопасности или после сверки с получателем. |
 
 <a id="r2"></a>
 
@@ -626,7 +628,7 @@ conversation()
 | `GET /healthz` (путь настраивается) | Тот же статус и JSON, что в [`R3`](#r3). |
 
 **Критерии приёмки (AC):**
-- [x] **AC-R4.1 (Регистрация `setWebhook` и проверка секрета):** Консистентные URL и path, явный или CSPRNG-сгенерированный секрет, IP, сертификат, `max_connections`, явный `allowed_updates` (совпадает с поллингом; автовывод подписок будет подключён вместе с [`P4`](#p4)) и явный `drop_pending_updates`; отмена `setup()` освобождает claim, взаимное исключение с поллингом, нормализация C1 empty/ambiguous/unknown (`future_event.x = 7`) и всех 29 видов `P1`, constant-time проверка секрета до чтения тела, редактирование секрета из `Debug`/`Display` (`ac_r4_1_set_webhook_registration_cancel_safety_secret_redaction_and_all_29_p1_kinds`).
+- [x] **AC-R4.1 (Регистрация `setWebhook` и проверка секрета):** Консистентные URL и path, явный или CSPRNG-сгенерированный секрет, IP, сертификат, `max_connections`, автоматический вывод `allowed_updates` и публикация команд через [`P4`](#p4) (`WebhookHandle::setup` / `setup_with_commands`, проверено в [`p3_p4_p7_runtime.rs`](../crates/tokio/tests/p3_p4_p7_runtime.rs)) и явный `drop_pending_updates`; отмена `setup()` освобождает claim, взаимное исключение с поллингом, нормализация C1 empty/ambiguous/unknown (`future_event.x = 7`) и всех 29 видов `P1`, constant-time проверка секрета до чтения тела, редактирование секрета из `Debug`/`Display` (`ac_r4_1_set_webhook_registration_cancel_safety_secret_redaction_and_all_29_p1_kinds`).
 - [x] **AC-R4.2 (Реальный HTTP-тест всех строк таблицы):** Реальный TCP-сервер Axum: `bytes_read == 0` на `401` (отсутствующий и неверный секрет), лимит тела `413` в т.ч. для chunked без `Content-Length`, чужие роуты, `/readyz`, `NoKey -> 200` в logged mode, насыщение очереди с различием `503` (новое) и `200` (подтверждённый дубликат), `503` на shutdown и телеметрия `RuntimeEvent::WebhookOutcome` (`ac_r4_2_real_http_table_zero_bytes_on_401_chunked_413_and_full_queue_dup_vs_new`).
 - [x] **AC-R4.3 (Оптимизация webhook reply):** По умолчанию вызовы идут через клиент (проверено); при явном `AckBoundary::InMemory { allow_webhook_reply: true }` допускается ровно один подходящий JSON POST (`answerCallbackQuery`, `deleteMessage`, `setMessageReaction`, `sendChatAction` и явный fire-and-forget текст); второй вызов, файл и вызов, требующий результата, идут через обычный клиент (`ac_r4_3_webhook_reply_default_off_five_eligible_methods_and_fallback_rules`).
 - [x] **AC-R4.4 (Гонка дедлайна и запрет `message_id = -1`):** Атомарный слот гарантирует ровно один путь в гонке с дедлайном и изоляцию слота при конкурентном дубликате `update_id`; таймаут отдаёт пустой `200` с продолжением в фоне; возвращается `WebhookSendOutcome::UnconfirmedInResponse` без фейкового `message_id = -1` (`ac_r4_4_deadline_race_concurrent_dup_and_timeout_continues_in_background`).
@@ -656,7 +658,7 @@ Tokio-драйвер TCP + mTLS (`relega-cluster-net`) подключён к San
 
 **Критерии приёмки (AC):**
 - [x] **AC-R6.1 (Миграция регистрации без простоя соседей):** На `A` запускается регистрация (`"Anya"` -> `"Save name Anya?"`), чат мигрирует на `B`, ответ `"yes"` через `A` сохраняется на `B` с одним `"Done"`, пока второй пользователь на `A` продолжает работу без остановки.
-- [x] **AC-R6.2 (Приём во время handoff):** События, поступающие до, во время `Drain` и после `Activate` через разные узлы, сохраняют непрерывный `seq`, инвариантность партиции и порядок исполнения на `B` (включая симуляцию полного инбокса). *(Отложенная миграция для in-memory `D1` `wait` применима после закрытия `D1`.)*
+- [x] **AC-R6.2 (Приём во время handoff):** События, поступающие до, во время `Drain` и после `Activate` через разные узлы, сохраняют непрерывный `seq`, инвариантность партиции и порядок исполнения на `B` (включая симуляцию полного инбокса). Для in-memory коротких ожиданий [`D1`](#d1) плановая миграция откладывается.
 - [x] **AC-R6.3 (`Abort` и защита от устаревших эпох):** Несовместимая схема на `B` выполняет `Abort` с повышением эпохи; поздний `Activate` отклоняется как `Stale`; цикл `A -> B -> A` фенсит старый грант `A`; проверен `Command::Fail` на живом узле с сохранением головы очереди.
 - [x] **AC-R6.4 (Полная матрица сбоев протокола):** Реальный краш OS-дочернего процесса при `Activate` с восстановлением кворумом и обе ветки гонки `Finish` vs `Recover` проверены в `r5_r6_network_and_handoff.rs` (в дополнение к полной матрице `tests/distributed_chats/main.rs`); неопределённые неидемпотентные отправки фиксируют `Unknown` без автоповтора.
 
@@ -688,8 +690,9 @@ Tokio-драйвер TCP + mTLS (`relega-cluster-net`) подключён к San
 | --- | --- | --- |
 | **Memory** | Только живой владелец; падение процесса теряет работу и квитанции | Текущий реестр и локальная сущность; проверка квот и выселения без диска |
 | **SQLite** | Один хост и одна БД для [двух транзакций (`S7`)](#s7) | Первая долговечная цель: WAL на локальном файле, включённый и проверенный `synchronous=FULL` на каждом писателе, проверка ошибок при коммите; рестарт процесса и потеря питания на целевой ФС проверяются раздельно |
-| **PostgreSQL** | Несколько воркеров с общей транзакционной БД | Следующая SQL-цель: повтор всего краш-набора [`S7`](#s7) с независимыми соединениями и устаревшими владельцами до заявления долговечных ходов |
-| **Flash** | Одно устройство, ограниченное локальное состояние и ожидающая работа | Плановые [тесты на плате (`H4`/`H5`)](#flash): восстановление целой версионированной записи после потери питания, ограничение write amplification, отказ при отсутствии безопасного слота |
+| **PostgreSQL** | Несколько воркеров с общей транзакционной БД | Реализовано (`relega-postgres`, `cargo relega test backends`): покрывает `PostgresKvStore` (`S1`/`S2`/`S4`/`S5`) и многозаписный `PostgresDurableHost` (`S7`/`MSG2`/`MSG3`/`MSG5`/`S8`) на живом PostgreSQL 17 с независимыми соединениями, фенсингом устаревших владельцев и OS child-process краш-матрицами `S7`/`S8.3` |
+| **Redis / Valkey** | KV-хранилище паритета с нативным TTL и атомарным Lua CAS | Реализовано (`relega-redis`, `cargo relega test backends`): проверено на живом Redis 7.4 и отдельным прогоном на живом Valkey 8 без пропусков; изолировано от минимального и PostgreSQL-графов |
+| **Flash** | Одно устройство, ограниченное локальное состояние и ожидающая работа | Хост-модель `FlashStore` реализована в `crates/device`; аппаратные [тесты на плате (`H4`/`H5`)](#flash) открыты |
 | **Replicated** | Одна партиция, три независимых голосующих, кворум 2 из 3 | [`S6`](#s6) реализован (`relega-cluster-net`, TCP+mTLS, `fsync`); локальный бэкап БД не восстанавливает полномочия потерянного голосующего |
 
 <a id="s1"></a>
@@ -750,14 +753,14 @@ Tokio-драйвер TCP + mTLS (`relega-cluster-net`) подключён к San
 
 ### S5. PostgreSQL, Redis и совместимые серверы
 
-**Статус:** Частично (`S5.1`–`S5.2`, `T2`/`S2`/`S4`/`MSG5` и краш-матрица `S7`/`S8.3` на PostgreSQL готовы; проверка `D2` Flow после выхода `M4`) · **Зависимости:** [`S1`](#s1) · **Код:** [`crates/postgres`](../crates/postgres/README.md), [`crates/redis`](../crates/redis/README.md), [`xtask/src/backends.rs`](../xtask/src/backends.rs), [`postgres_s5.rs`](../crates/postgres/tests/postgres_s5.rs), [`redis_s5.rs`](../crates/redis/tests/redis_s5.rs)
+**Статус:** Частично (`S5.1`-`S5.2`, `T2`/`S2`/`S4`/`MSG5` и краш-матрица `S7`/`S8.3` на PostgreSQL готовы; остались проверка `D2` Flow на всех трёх бэкендах и CI) · **Зависимости:** [`S1`](#s1) · **Код:** [`crates/postgres`](../crates/postgres/README.md), [`crates/redis`](../crates/redis/README.md), [`xtask/src/backends.rs`](../xtask/src/backends.rs), [`postgres_s5.rs`](../crates/postgres/tests/postgres_s5.rs), [`redis_s5.rs`](../crates/redis/tests/redis_s5.rs)
 
 Подключаемые крейты `relega-postgres` (`tokio-postgres`) и `relega-redis` (`redis` с атомарным Lua 5.1 CAS) изолированы взаимоисключающими правилами `Build::PostgresBackend` / `Build::RedisBackend` в [`xtask/src/graph.rs`](../xtask/src/graph.rs). Полный живой прогон без пропусков выполняется командой `cargo relega test backends`.
 
 **Критерии приёмки (AC):**
 - [x] **AC-S5.1 (PostgreSQL):** Миграция на пустой и существующей БД, лимит идентификаторов PostgreSQL 63 байта (`NAMEDATALEN`), пользовательские имена таблиц, идемпотентная ремиграция, конкурентный CAS с двух соединений, rollback транзакции, истечение по TTL при чтении и индексный префиксный `scan`; отдельно проверен многозаписный `PostgresDurableHost` с реальными OS child-process краш-тестами `S7`/`S8.3`, фенсингом владельцев, `MSG2`, `MSG3`, `MSG5` (включая гонку отмены расписания) и `S8` в [`postgres_s5.rs`](../crates/postgres/tests/postgres_s5.rs).
 - [x] **AC-S5.2 (Redis / Valkey):** Нативный `PX` TTL (включая безопасный clamp `Duration::MAX` и `Duration::ZERO`), атомарный Lua CAS, многостраничный `SCAN` с непрозрачным курсором, экранированием спецсимволов и дедупликацией при рехэше, восстановление после разрыва соединения (с поколенческим фенсингом) и таймауты в [`redis_s5.rs`](../crates/redis/tests/redis_s5.rs). Совместимость с Valkey 8 подтверждена отдельным прогоном против контейнера `valkey/valkey:8-alpine`.
-- [ ] **AC-S5.3 (Полный проверочный прогон):** Для PostgreSQL 17, Redis 7.4 и Valkey 8 через `cargo relega test backends` без пропусков проходят [`S1`](#s1), реальный [`T2`](#t2) (`Registry::keyed_with_loader` поверх бэкенда, backpressure, рестарт и `FailureLog`/`ManualReplayer`), конкурентный счётчик [`S2`](#s2), два планировщика [`S4`](#s4) (`run_after` и периодический `run_every`) и восстановление `MSG5` `WorkflowMachine` поверх `VersionedSessionStore`. **Осталось для закрытия `S5.3`:** прогнать восстановление [`D2`](#d2) Flow DSL после выхода `M4` и добавить `cargo relega test backends` в CI. Ни один драйвер не попадает в минимальный или соседний граф (`cargo relega graph`).
+- [ ] **AC-S5.3 (Полный проверочный прогон):** Для PostgreSQL 17, Redis 7.4 и Valkey 8 через `cargo relega test backends` без пропусков проходят [`S1`](#s1), реальный [`T2`](#t2) (`Registry::keyed_with_loader` поверх бэкенда, backpressure, рестарт и `FailureLog`/`ManualReplayer`), конкурентный счётчик [`S2`](#s2), два планировщика [`S4`](#s4) (`run_after` и периодический `run_every`) и восстановление `MSG5` `WorkflowMachine` поверх `VersionedSessionStore`. **Осталось для закрытия `S5.3`:** добавить прогон восстановления [`D2`](#d2) `relega-flow` на PostgreSQL, Redis и Valkey в `postgres_s5.rs`/`redis_s5.rs` и подключить `cargo relega test backends` в CI. Ни один драйвер не попадает в минимальный или соседний граф (`cargo relega graph`).
 
 <a id="s6"></a>
 
@@ -951,7 +954,7 @@ Tokio-драйвер TCP + mTLS (`relega-cluster-net`) подключён к San
 
 **Критерии приёмки (AC):**
 - [x] **AC-H0.1 (Хост-тесты и сборка без `std`):** Проходят `cargo relega test agents` и `cargo test --locked -p relega --no-default-features --example esp32`.
-- [x] **AC-H0.2 (Кросс-компиляция всех трёх таргетов):** В CI собираются `relega-room`, `esp32` и `relega-cluster` для ESP32-C3, ESP32-C6 и Classic ESP32 (Xtensa `-Zbuild-std=core,alloc`).
+- [x] **AC-H0.2 (Кросс-компиляция всех трёх таргетов):** В CI собираются `relega-room`, `esp32`, `relega-cluster`, `relega-core --no-default-features --features cbor` и `relega-device` для ESP32-C3, ESP32-C6 и Classic ESP32 (Xtensa `-Zbuild-std=core,alloc`).
 
 <a id="h1"></a>
 
@@ -998,7 +1001,7 @@ Tokio-драйвер TCP + mTLS (`relega-cluster-net`) подключён к San
 
 ### H4. WebSocket-клиент на плате и восстановление после потери питания
 
-**Статус:** Запланировано · **Зависимости:** [`H1`](#h1)
+**Статус:** Частично (двухслотовый `FlashStore` проверен на хосте в [`crates/device/src/flash.rs`](../crates/device/src/flash.rs) и кросс-собирается под ESP32-C3/C6/Xtensa; SDK-адаптер WebSocket на плате и аппаратные тесты обрыва питания открыты) · **Зависимости:** [`H1`](#h1)
 
 SDK-адаптер на плате для WebSocket-рукопожатия, фрейминга, реконнектов и ограниченного I/O (отдельно от поллинга Telegram).
 
@@ -1011,7 +1014,7 @@ SDK-адаптер на плате для WebSocket-рукопожатия, фр
 
 #### Подзадача `H4`/`H5`: Ограниченное восстановление с flash (Bounded flash recovery)
 
-Долговечная обёртка вокруг чистого решения для 1 адреса, 1 продюсера и 1 ожидающего факта (у RAM-сущности `Entity` нет восстановления).
+**Статус:** Частично (`#![no_std]` `FlashStore` с чередованием двух слотов и CRC32 проверен на хосте в [`crates/device/src/flash.rs`](../crates/device/src/flash.rs) и [`mqtt5_and_cross_version.rs`](../crates/device/tests/mqtt5_and_cross_version.rs); физические тесты обрыва питания на плате открыты). Долговечная обёртка вокруг чистого решения для 1 адреса, 1 продюсера и 1 ожидающего факта (у RAM-сущности `Entity` нет восстановления).
 
 - [ ] **AC-FLASH.1 (Формат и бюджет записи):** Ограничены размер закодированной записи, число flash-страниц и частота записей. Хранятся версия схемы, поколение, адрес, идентичность продюсера и верхняя граница ID, состояние агрегата, последняя команда и исход (включая отказ), ожидающий выход со стабильным ID. Remote-продюсер пишет ID и запрос вместе до отправки; ID никогда не переиспользуется после ребута или переполнения.
 - [ ] **AC-FLASH.2 (Чередование слотов с контрольной суммой):** Полное поколение с чексуммой пишется в неактивный слот и проверяется до подтверждения локального коммита, не трогая предыдущий валидный слот (на ESP-IDF: ограниченный blob на слот и явный NVS commit без опоры на атомарность между ключами; на bare-metal собственный драйвер и схема стирания).
@@ -1022,7 +1025,7 @@ SDK-адаптер на плате для WebSocket-рукопожатия, фр
 
 ### H5. MQTT 5 и восстановление после разрыва
 
-**Статус:** Запланировано · **Зависимости:** [`H1`](#h1), [Bounded flash recovery](#flash), [`MSG4`](#msg4) (сертифицирует профиль MQTT)
+**Статус:** Частично (`#![no_std]` Sans-I/O движок MQTT 5 QoS 1 и `FlashStore` реализованы и проверены на хосте в [`crates/device/src/mqtt5.rs`](../crates/device/src/mqtt5.rs) и [`mqtt5_and_cross_version.rs`](../crates/device/tests/mqtt5_and_cross_version.rs) с кросс-сборкой под ESP32-C3/C6/Xtensa; аппаратный прогон на плате открыт) · **Зависимости:** [`H1`](#h1), [Bounded flash recovery](#flash), [`MSG4`](#msg4) (сертифицирует профиль MQTT на железе)
 
 Тестирует Edge-издателя и Remote-продюсера команд через брокер и прикладного получателя (MQTT и SDK платы остаются вне ядра).
 
@@ -1162,11 +1165,11 @@ SDK-адаптер на плате для WebSocket-рукопожатия, фр
 `UpdateView` разделяет `Initiator`, `SessionKey` и `ReplyTarget`.
 
 **Критерии приёмки (AC):**
-- [x] **AC-P1.1 (Все 29 вариантов и краевые JSON):** Для каждого из 29 полей [матрицы обновлений](#parity-updates) есть JSON-фикстура, распознанный вариант, проверка payload и валидной цели ответа. Синтетическое 30-е поле ломает регенерацию без явной обработки. Неизвестные виды идут в `Unknown` с сырым объектом (`future_event.x = 7`), пустое событие даёт ошибку, два известных поля дают ошибку неоднозначности, лишнее поле внутри известного события не ломает декодирование. (В `M3` повторить на ингрессе вебхуков [`R4`](#r4).)
+- [x] **AC-P1.1 (Все 29 вариантов и краевые JSON):** Для каждого из 29 полей [матрицы обновлений](#parity-updates) есть JSON-фикстура, распознанный вариант, проверка payload и валидной цели ответа. Синтетическое 30-е поле ломает регенерацию без явной обработки. Неизвестные виды идут в `Unknown` с сырым объектом (`future_event.x = 7`), пустое событие даёт ошибку, два известных поля дают ошибку неоднозначности, лишнее поле внутри известного события не ломает декодирование. Проверено на поллинге (`R2`) и на ингрессе вебхуков ([`R4`](#r4), [`r4_webhook.rs`](../crates/axum/tests/r4_webhook.rs)).
 - [x] **AC-P1.2 (Автор, чат и чатлесс-события):** Для сообщений приоритет автора `sender_chat -> from -> chat`; для колбэков это нажавший пользователь. И доступные, и недоступные сообщения дают чат. Ключ пользователя на событии без чата не даёт права слать ему личное сообщение. У анонимного опроса нет общего синтетического пользователя между ботами.
 - [x] **AC-P1.3 (Топики и business connections):** Обычный reply-тред в группе не выставляет `message_thread_id`; форум-топики, DM-топики и `business_connection_id` пробрасываются везде, где метод принимает параметр (из сообщения, колбэка и фоновой задачи). При обязательной, но неизвестной цели выполняется 0 сетевых вызовов.
 - [x] **AC-P1.4 (Парсинг команд и подписей UTF-16):** Команды распознаются по entity `bot_command` на offset 0, даже после другой сущности. Проверены регистр, `@other_bot`, табы, переводы строк, аргументы с эмодзи и битые границы UTF-16. `caption` и её сущности хранятся отдельно от `text`. Сырой `Update` доступен низкоуровневым плагинам.
-- [x] **AC-P1.5 (Режимы кнопок Telegram 10.5):** При наличии только `inline_message_id` доступны ответ на колбэк и редактирование inline-сообщения, но `chat_id` для `sendMessage` не выводится из ID автора. Привязка подтверждения к конкретным чату и сообщению отклоняет действие без этой привязки. (Повторить с правами и реальной кнопкой в [`P6`](#p6).)
+- [x] **AC-P1.5 (Режимы кнопок Telegram 10.5):** При наличии только `inline_message_id` доступны ответ на колбэк и редактирование inline-сообщения, но `chat_id` для `sendMessage` не выводится из ID автора. Привязка подтверждения к конкретным чату и сообщению отклоняет действие без этой привязки. Повторено с правами и реальными кнопками в [`P6`](#p6).
 
 <a id="p2"></a>
 
@@ -1480,31 +1483,31 @@ HTML-виджеты Telegram идут по проводу и имеют отде
 
 ### T2. Рантайм-стенд, виртуальные часы и fault-тесты
 
-**Статус:** Частично (`M3`; конкурентный `rig`, `Gate` и `PollHarness` под фичей `tokio` реализованы в `M1b`) · **Зависимости:** [`R1`](#r1), [`S1`](#s1) · **Код:** [`rig.rs`](../crates/testing/src/rig.rs), [`gate.rs`](../crates/testing/src/gate.rs), [`rig` tests](../crates/testing/tests/rig.rs)
+**Статус:** Частично (`M3`; конкурентный `rig`, `Gate`, `PollHarness`, кросс-бэкендный `verify_kv_backend`, OS-краш-матрицы `S7`/`R4`/`S4`/`MSG5`/`S8`/`A4`/`M4`, реальный HTTP streaming в `r4_webhook.rs`, виртуальные часы `D1`/`P7`/`C6` и профиль нагрузки 20 000 ключей в `cargo relega bench` реализованы; остались ботовой прогон `C6`+`T2`, `08-group-bot`, масштаб 100 000 ключей, `S5.3` в CI и аппаратные замеры `H1`/`H4`/`H5`) · **Зависимости:** [`R1`](#r1), [`S1`](#s1) · **Код:** [`rig.rs`](../crates/testing/src/rig.rs), [`gate.rs`](../crates/testing/src/gate.rs), [`rig` tests](../crates/testing/tests/rig.rs), [`post_r6_bench.rs`](../crates/cluster-net/tests/post_r6_bench.rs)
 
 `Message.date` (`at(...)`) и часы таймеров рантайма управляются независимо.
 
 #### Обязательные сценарии применения стенда `T2`
 
-| Трек / этап | Первая обязательная проверка на стенде |
-| --- | --- |
-| [`MSG1`](#msg1) операции | Таймаут `Ask` во время работы команды, получение исхода по ID; `Query` не меняет состояние; отброшенный `Signal` не создаёт долговечной работы. |
-| [`MSG2`](#msg2) квитанции | Краш после приёма и после коммита, повтор той же команды и смена payload; раздельный подсчёт решений, коммитов и исходящих записей. |
-| [`MSG3`](#msg3) + [`A4`](#a4) | Потеря ack курсора, реконнект во время live-публикации, принудительный retention gap; порядок, дедупликация и перепроверка прав. |
-| [`MSG4`](#msg4) + [`H5`](#h5) | Остановка после `PUBACK` брокера, рестарт устройства, восстановление команды; потеря прикладного ack и подсчёт изменений у получателя. |
-| [`MSG5`](#msg5) + [`D2`](#d2) | Двойная доставка таймера истёкшего ожидания после старта нового ожидания: завершить форму может только текущая попытка. |
-| [`DM4`](#dm4) доставка | Остановка воркера после приёма операции получателем, но до записи ack в журнал; инспекция получателя и восстановленного outbox. |
-| [`H1`](#h1), [`H4`](#h4) плата | Реальные замеры загрузки, реконнекта и обрыва питания фиксируются отдельно от хост-тестов и кросс-сборки. |
-| [`A3`](#a3) комнаты | Пауза одного читателя сокета при продолжении записи другим: границы очереди, очистка при разрыве, доставка здоровым читателям. |
-| `M1b` (`R1`/`R2`, готово) | Пауза одного хода на `Gate` и ожидание второго с тем же селектором ключей в тестах и поллинге. |
-| `M2` (`D1`/`P7`) | Управление таймерами (`advance`, отдельно от `at`): прокрутка часов за дедлайн старого wait/альбома не сбрасывает новые wait и продлённые альбомы. |
-| Ранний `M3` (`S7`) | На регистрации раздельно проверяются состояние сессии, число строк БД, число HTTP-запросов и известный исход отправки; убийство процесса на каждой границе. |
+| Трек / этап | Статус | Первая обязательная проверка на стенде |
+| --- | --- | --- |
+| [`MSG1`](#msg1) операции | Готово | Таймаут `Ask` во время работы команды, получение исхода по ID; `Query` не меняет состояние; отброшенный `Signal` не создаёт долговечной работы. |
+| [`MSG2`](#msg2) квитанции | Готово | Краш после приёма и после коммита, повтор той же команды и смена payload; раздельный подсчёт решений, коммитов и исходящих записей. |
+| [`MSG3`](#msg3) + [`A4`](#a4) | Готово | Потеря ack курсора, реконнект во время live-публикации, принудительный retention gap; порядок, дедупликация и перепроверка прав. |
+| [`MSG4`](#msg4) + [`H5`](#h5) | Хост готов, плата открыта | Остановка после `PUBACK` брокера, рестарт устройства, восстановление команды; потеря прикладного ack и подсчёт изменений у получателя. |
+| [`MSG5`](#msg5) + [`D2`](#d2) | Готово | Двойная доставка таймера истёкшего ожидания после старта нового ожидания: завершить форму может только текущая попытка. |
+| [`DM4`](#dm4) доставка | Готово | Остановка воркера после приёма операции получателем, но до записи ack в журнал; инспекция получателя и восстановленного outbox. |
+| [`H1`](#h1), [`H4`](#h4) плата | Открыто | Реальные замеры загрузки, реконнекта и обрыва питания фиксируются отдельно от хост-тестов и кросс-сборки. |
+| [`A3`](#a3) комнаты | Готово | Пауза одного читателя сокета при продолжении записи другим: границы очереди, очистка при разрыве, доставка здоровым читателям. |
+| `M1b` (`R1`/`R2`) | Готово | Пауза одного хода на `Gate` и ожидание второго с тем же селектором ключей в тестах и поллинге. |
+| `M2` (`D1`/`P7`) | Готово | Управление таймерами (`advance`, отдельно от `at`): прокрутка часов за дедлайн старого wait/альбома не сбрасывает новые wait и продлённые альбомы. |
+| Ранний `M3` (`S7`) | Готово | На регистрации раздельно проверяются состояние сессии, число строк БД, число HTTP-запросов и известный исход отправки; убийство процесса на каждой границе. |
 
 **Критерии приёмки (AC):**
-- [ ] **AC-T2.1 (Граница подтверждений и барьеры, частично готово в `M1b`):** Покрыты все строки [границы подтверждений](#ack); после shutdown нет зависаний и утекших пермитов; барьеры доказывают реальный старт хендлера; преднамеренно общая очередь ловит блокировку второго чата. (Часть `M1b` с `Gate`/`rig` готова; долговечные строки закрываются в `M3`.)
-- [ ] **AC-T2.2 (Мульти-бэкенд `S1` и рестарт процессов):** Единый набор `S1` на каждом поддержанном бэкенде; реальное закрытие первого процесса и открытие файла/БД вторым; конкурентные записи, ошибки миграции, джобы, failure log, replay после потери ответа; для каждого теста восстановления фиксируются запись на диске, ответ клиенту и счётчик у получателя.
-- [ ] **AC-T2.3 (Вебхуки, поллинг и запрет `sleep`):** Реальный HTTP streaming, лимиты тела и гонки ответов вебхука; shutdown поллинга посреди батча; стабы медленных/падающих/`429` внешних сервисов; запрет фиксированных `sleep` как доказательства отсутствия эффекта.
-- [ ] **AC-T2.4 (Профиль нагрузки как в Telega):** 1 000 ключей при 200 мс, затем 20 000 простаивающих ключей (и масштабирование до 100 000 на выделенном стенде). Замеры `p50`/`p95`/`p99`, пиковой глубины очередей, активных задач и памяти до/после выселения; после дренажа 0 живых владельцев (без слепого копирования порогов BEAM в Rust CI).
+- [x] **AC-T2.1 (Граница подтверждений и барьеры):** Покрыты все строки [границы подтверждений](#ack): `Gate`/`rig` в [`rig.rs`](../crates/testing/tests/rig.rs) плюс долговечные границы в [`durable_s7_msg2_msg3.rs`](../crates/sqlite/tests/durable_s7_msg2_msg3.rs), [`r4_webhook_durable.rs`](../crates/sqlite/tests/r4_webhook_durable.rs) и [`s6_disk_and_quorum.rs`](../crates/cluster-net/tests/s6_disk_and_quorum.rs); после shutdown нет зависаний и утекших пермитов; преднамеренно общая очередь ловит блокировку второго чата.
+- [ ] **AC-T2.2 (Мульти-бэкенд `S1` и рестарт процессов):** `verify_kv_backend` проходит на Memory, SQLite, PostgreSQL 17, Redis 7.4 и Valkey 8, а реальные OS-краши проверены на SQLite и PostgreSQL; для закрытия осталось подключить `D2` и `cargo relega test backends` в CI ([`S5.3`](#s5)).
+- [x] **AC-T2.3 (Вебхуки, поллинг и запрет `sleep`):** Реальный HTTP streaming, chunked `413`, `bytes_read == 0` на `401` и гонки ответов проверены в [`r4_webhook.rs`](../crates/axum/tests/r4_webhook.rs) и [`r4_webhook_durable.rs`](../crates/sqlite/tests/r4_webhook_durable.rs); shutdown поллинга посреди батча и стабы с `429`/таймаутами проверены без фиксированных `sleep` ([`poll_http.rs`](../crates/tokio/tests/poll_http.rs), [`queue_broadcast.rs`](../crates/tokio/tests/queue_broadcast.rs)).
+- [ ] **AC-T2.4 (Профиль нагрузки как в Telega):** Базовый профиль 1 000 активных + 20 000 простаивающих ключей со сбросом до 0 живых владельцев замерен в `cargo relega bench` ([`post_r6_bench.rs`](../crates/cluster-net/tests/post_r6_bench.rs)); для закрытия остаются ботовой прогон `C6` `Burst` vs `Smooth` (`M3`), пример `08-group-bot` и масштабирование до 100 000 ключей на выделенном стенде.
 
 <a id="t3"></a>
 
@@ -1527,12 +1530,12 @@ HTML-виджеты Telegram идут по проводу и имеют отде
 **Статус:** Частично (`M5`, соблюдается на каждом майлстоуне) · **Проверки:** [dx.md](dx.md), [ci.yml](../.github/workflows/ci.yml)
 
 **Критерии приёмки (AC):**
-- [ ] **AC-T4.1 (Поведение и контрпримеры):** Каждый пример и тест до текущего майлстоуна проходит без живого токена; у каждого риска потери данных, нарушения прав или неверной цели есть контрпример, падающий при удалении проверки.
-- [ ] **AC-T4.2 (Обратная совместимость контрактов):** Изменения спеки, публичных типов, формата колбэков, ключа сессии или схемы сопровождаются тестами старого и нового форматов, заметками по миграции и процедурой безопасного дренажа активных диалогов при отказе от старого формата.
-- [ ] **AC-T4.3 (Изоляция фич):** Независимое разрешение `--no-default-features` для ядра, комнаты, рантайма и веб-приложения; компиляция комнаты под оба RISC-V ESP32 без Telegram, веба и Tokio; проверка normal и build рёбер через `cargo tree`; компиляция потребителя со смешанными фичами без искажения типа события веб-программы.
-- [ ] **AC-T4.4 (Чистая сборка и аудит зависимостей):** Из чистого внешнего проекта собираются автономный клиент, минимальный бот и бот с выбранными адаптерами на MSRV и закреплённом Rust; у крейтов есть README и лицензии; нет зависимости от соседнего чекаута Telega; проверены normal/dev/build/renamed зависимости; моки не попадают в обычную сборку.
+- [ ] **AC-T4.1 (Поведение и контрпримеры):** 10 из 11 ботов паритета (`00`-`07`, `09`, `10`) проходят офлайн без живого токена; остался пример `08-group-bot`; у каждого риска потери данных, нарушения прав или неверной цели есть контрпример.
+- [ ] **AC-T4.2 (Обратная совместимость контрактов):** Изменения спеки (`10.4 -> 10.5`, `api-diff`, `PORTING.md`), миграции схем `S2`/`S8` и `migration-from-telega.md` покрыты; перед релизом `M5` оформить процедуру безопасного дренажа активных диалогов при смене формата.
+- [x] **AC-T4.3 (Изоляция фич):** Подтверждено и проверяется в CI (`cargo relega graph`, `cargo relega lint` с `--no-default-features` и проверкой всех фич, кросс-сборки ESP32-C3/C6/Xtensa для `relega-room`, `relega-cluster`, `relega-core --features cbor` и `relega-device`).
+- [ ] **AC-T4.4 (Чистая сборка и аудит зависимостей):** `Echo 00` вне воркспейса проходит на закреплённом Rust и MSRV `1.100.0`, `cargo machete` и `cargo deny` работают в CI; для релиза `M5` добавить чистые внешние сборки автономного клиента, минимального бота и бота с адаптерами и финализировать README/лицензии всех публикуемых крейтов.
 - [ ] **AC-T4.5 (Эксплуатационные руководства):** Краткие гайды для поллинга и вебхуков (от env-переменных до первого события), TLS, readiness probes, shutdown, обновлений, восстановления БД, ручного replay, запуска в контейнерах и systemd на собственном хосте приложения с ограничениями многопроцессного запуска.
-- [ ] **AC-T4.6 (Технический выход `M5`):** Проходят `cargo relega check`, выбранные наборы внешних адаптеров, тесты потребителей и все сценарии [матрицы паритета](#track-parity); релиз поставляется со списком поддержанных версий и документированных отличий от ревизии `f29d114` (живые запросы к Telegram идут отдельно от воспроизводимой офлайн-сьюты).
+- [ ] **AC-T4.6 (Технический выход `M5`):** Проходят `cargo relega check`, `cargo relega test backends` в CI, тесты потребителей и все 11 сценариев [матрицы паритета](#track-parity); релиз поставляется со списком поддержанных версий и документированных отличий от ревизии `f29d114` (живые запросы к Telegram идут отдельно от воспроизводимой офлайн-сьюты).
 
 ---
 
@@ -1575,14 +1578,14 @@ HTML-виджеты Telegram идут по проводу и имеют отде
 
 ### Промежуточная веха: первая проверка персистентности после `R1`
 
-**Статус:** Запланировано (можно вести параллельно с `M2`) · **Зависимости:** `get`/`compare_and_set` из [`S1`](#s1) + ключ, версионирование и кодек из [`S2`](#s2)
+**Статус:** Частично (рестарт регистрации одного пользователя на SQLite + фенсинг владельца, версионирование/миграции и веб-рестарт `A4` проверены; остались двухпользовательский групповой сценарий и `by_chat` подтверждение через рестарт SQLite) · **Зависимости:** `get`/`compare_and_set` из [`S1`](#s1) + ключ, версионирование и кодек из [`S2`](#s2)
 
 Доказывает восстановление **между ходами** на одном файле SQLite и двух последовательных запусках процесса (тот же формат сессий нужен для миграции в кластере [`R6`](#r6)):
-- [ ] 1. В одной группе два участника запускают [регистрацию](../tests/scenes.rs): первый вводит `"Anya"` и видит `"Save name Anya?"`, второй выбирает имя; обе сессии сохранены на диск.
-- [ ] 2. Остановить процесс, открыть тот же файл во втором процессе, ответить `"yes"` от первого участника -> `"Done"`, сохранённое имя и неизменный шаг второго участника.
+- [ ] 1. В одной группе два участника запускают [регистрацию](../tests/scenes.rs): первый вводит `"Anya"` и видит `"Save name Anya?"`, второй выбирает имя; обе сессии сохранены на диск. *(Для одного пользователя проверено в [`ac_s2_sqlite_registration_survives_restart_and_fences_stale_owner`](../crates/sqlite/tests/sqlite_kv.rs); остался двухпользовательский групповой тест.)*
+- [ ] 2. Остановить процесс, открыть тот же файл во втором процессе, ответить `"yes"` от первого участника -> `"Done"`, сохранённое имя и неизменный шаг второго участника. *(Одиночный рестарт проверен в [`sqlite_kv.rs`](../crates/sqlite/tests/sqlite_kv.rs); осталась проверка второго участника в одной группе.)*
 - [ ] 3. В отдельном прогоне с `by_chat` первый вводит имя, после рестарта второй подтверждает -> оба читают один сохранённый результат.
-- [ ] 4. Повторить чтение со старой и неизвестной версиями схемы (провал миграции не портит запись); под конкурентными записями различить устаревшую версию, потерю владения и ошибку диска.
-- [ ] 5. Для [`A4`](#a4) повторить рестарт на веб-диалоге с новым сокетом и восстановлением шага без локальной истории браузера.
+- [x] 4. Повторить чтение со старой и неизвестной версиями схемы (провал миграции не портит запись); под конкурентными записями различить устаревшую версию, потерю владения и ошибку диска ([`storage.rs`](../crates/storage/tests/storage.rs), [`sqlite_kv.rs`](../crates/sqlite/tests/sqlite_kv.rs)).
+- [x] 5. Для [`A4`](#a4) повторить рестарт на веб-диалоге с новым сокетом и восстановлением шага без локальной истории браузера ([`ac_a4_1_real_os_process_restart_restores_pending_name_without_persisting_sockets`](../examples/webrooms/src/tests.rs)).
 
 <a id="m2"></a>
 
@@ -1600,35 +1603,35 @@ HTML-виджеты Telegram идут по проводу и имеют отде
 <a id="m3"></a>
 
 ### M3. Эксплуатация: сбои посреди хода и нагрузка
-**Статус:** Частично · **Состав:** [`C6`](#c6), [`R3`](#r3), [`R4`](#r4), [`S1`-`S4`](#s1), [`S7`](#s7) (готово); [`MSG2`](#msg2), [`T2`](#t2) (частично)
+**Статус:** Частично · **Состав:** [`C6`](#c6), [`R3`](#r3), [`R4`](#r4), [`S1`-`S4`](#s1), [`S7`](#s7), [`MSG2`](#msg2) (готово); [`T2`](#t2) (частично); пример `08-group-bot` (открыт)
 
 Убийство процесса во время обработки `"yes"` в каждой точке [матрицы крашей `S7`](#s7) на стенде `T2` с раздельной сверкой состояния формы, строк БД, очереди, намерений и фактических запросов к серверу.
 
-- [ ] **Поллинг и пропуск батча (`R2` + `S7`):** на `[41, 43, 44]` убить процесс после обработки `44`, пока `43` ждёт ёмкость; повтор `44` находит тикет даже после обычного окна ретеншна; курсор сдвигается только после допуска `43`.
-- [ ] **Вебхук ([пример 09](#parity-examples), `R3` + `R4`):** встраивание рядом с другим маршрутом, торможение записи на диск, потеря HTTP-ответа -> `503` при неподтверждённом приёме, `200` для уже принятого дубля, shutdown с активным запросом и проверка состояния после рестарта.
-- [ ] **Групповой бот ([пример 08](#parity-examples), `S1` + `S2` + `S4`):** личный/групповой/глобальный счётчики, напоминание переживает рестарт, два воркера не захватывают одну задачу одновременно.
-- [ ] **Рассылка и нагрузка (`C6` + `R3` + `T2`):** сравнение интерактивной задержки (база, `Burst`, `Smooth`) через бота; остановка рассылки останавливает ленивый источник, будит ожидающих и освобождает память получателей при drop отчёта.
-- [ ] **Критерий выхода `M3`:** каждое принятое событие имеет исход или явную причину ожидания; при потере ответа после доменного коммита ([`MSG2`](#msg2)) после рестарта квитанция остаётся `Committed`, outbox-эффект остаётся `Unknown` до сверки, дубликат не создаёт второй профиль и второе намерение.
+- [x] **Поллинг и пропуск батча (`R2` + `S7`):** на `[41, 43, 44]` тикет `44` удерживается за пропуском `43` поверх истёкшего TTL и рестарта, дедуплицирует `[43, 44]` и сдвигает курсор на `45` только после допуска `43` ([`ac_s7_4_polling_retains_ticket_44_past_gap_43_across_restart_until_offset_45`](../crates/sqlite/tests/durable_s7_msg2_msg3.rs) и кластерный поллинг в [`cluster_telegram.rs`](../crates/cluster-telegram/tests/cluster_telegram.rs)).
+- [x] **Вебхук ([пример 09](#parity-examples), `R3` + `R4`):** встраивание рядом с `/status` в [`examples/webhook`](../examples/webhook/README.md), торможение записи на диск, потеря HTTP-ответа -> `503` при неподтверждённом приёме, `200` для уже принятого дубля, OS-краши и shutdown с проверкой состояния после рестарта ([`r4_webhook.rs`](../crates/axum/tests/r4_webhook.rs), [`r4_webhook_durable.rs`](../crates/sqlite/tests/r4_webhook_durable.rs)).
+- [ ] **Групповой бот ([пример 08](#parity-examples), `S1` + `S2` + `S4`):** личный/групповой/глобальный счётчики (`2`/`5`/`9`), напоминание переживает рестарт, два воркера не захватывают одну задачу одновременно. *(Отдельные примитивы `SharedStore` и `Scheduler` с `/remind` через OS-рестарт готовы в [`s4_msg5_schedules.rs`](../crates/sqlite/tests/s4_msg5_schedules.rs); остался сквозной пример `08-group-bot`.)*
+- [ ] **Рассылка и нагрузка (`C6` + `R3` + `T2`):** сравнение интерактивной задержки (база, `Burst`, `Smooth`) через полного бота; остановка рассылки останавливает ленивый источник, будит ожидающих и освобождает память получателей при drop отчёта. *(Виртуальные часы `C6` проверены в [`queue_broadcast.rs`](../crates/tokio/tests/queue_broadcast.rs), профиль 20 000 ключей замерен в `cargo relega bench`; остался сквозной прогон через бота.)*
+- [ ] **Критерий выхода `M3`:** `S7` краш-матрица, `MSG2` потерянный ответ (`Unknown`), поллинг `[41, 43, 44]` и вебхук `09` подтверждены; для закрытия `M3` остаются пример `08-group-bot`, групповой/`by_chat` рестарт [регистрации](#registration) и сквозной ботовой прогон `C6`+`T2`.
 
 <a id="m4"></a>
 
 ### M4. Бронирование ресторана переживает рестарт
-**Статус:** Частично · **Состав:** [`D2`](#d2) (частично); [`D3`-`D5`](#d3), [`E3`](#e3), [`T3`](#t3)
+**Статус:** Реализовано · **Состав:** [`D2`-`D5`](#d2), [`E3`](#e3), [`T3`](#t3), [`P5`-`P6`](#p5) · **Тесты:** [`examples/restaurant/tests/restaurant_m4_acceptance.rs`](../examples/restaurant/tests/restaurant_m4_acceptance.rs), [`t3_snapshots.rs`](../crates/testing/tests/t3_snapshots.rs), [`d2_flow.rs`](../crates/flow/tests/d2_flow.rs)-[`d5_widgets_and_subdialogs.rs`](../crates/flow/tests/d5_widgets_and_subdialogs.rs), [`e3_i18n.rs`](../crates/i18n/tests/e3_i18n.rs)
 
-- [ ] **Шаг 1 (Данные `D2` + `D3`):** регистрация, выбор даты, возврат `Back`, смена ответа; после рестарта сохраняются инстанс и история; другой участник группы видит свою форму.
-- [ ] **Шаг 2 (Одно окно `D4` + драйвер `T3`):** один путь прогоняется через `DialogDriver` и реальную `Program` с совпадением состояния, `message_id` и вызовов; после замены сообщения старые кнопки ничего не делают.
-- [ ] **Шаг 3 (Вложенная форма `D5` + `E3`):** смена языка, выбор слота на странице 2, убийство процесса внутри формы адреса, возврат на родительское окно после рестарта и двойное подтверждение брони.
-- [ ] **Критерий выхода `M4`:** в [ресторане 06](#restaurant) двойная доставка подтверждения создаёт ровно 1 бронь; снапшоты и графы показывают `Back`, устаревшие клики и продолжение после рестарта.
+- [x] **Шаг 1 (Данные `D2` + `D3`):** регистрация, выбор даты, возврат `Back`, смена ответа; после рестарта сохраняются инстанс и история; другой участник группы видит свою форму.
+- [x] **Шаг 2 (Одно окно `D4` + драйвер `T3`):** один путь прогоняется через `DialogDriver` и реальную `Program` с совпадением состояния, `message_id` и вызовов; после замены сообщения и после правок на месте (`@<rev>`) старые кнопки ничего не делают.
+- [x] **Шаг 3 (Вложенная форма `D5` + `E3`):** смена языка (с обновлением `setMyCommands`, текстов, кнопок и виджетов), выбор слота на странице 2, реальный OS-краш `abort()` дочернего процесса внутри формы адреса (`parity_restaurant_step_4_os_abort_mid_address_subdialog`), возврат на родительское окно после рестарта и двойное подтверждение брони.
+- [x] **Критерий выхода `M4`:** в [ресторане 06](#restaurant) пройдены все 8 шагов (включая OS-краш-матрицу шагов 6-7 и гонку `MSG5`), двойная доставка подтверждения создаёт ровно 1 бронь, подтверждены все 56 базовых ([`t3-snapshot-parity.md`](roadmap/t3-snapshot-parity.md)) и 8 ресторанных `insta`-снапшотов (включая полный `booking_dialog_graph`).
 
 <a id="m5"></a>
 
 ### M5. Магазин, крейты-компаньоны и паритет с Telega
-**Статус:** Частично · **Состав:** [`E1`-`E2`](#e1), [`E4`-`E5`](#e4) (готово); [`S5`](#s5) (частично); [`T3`](#t3), [`T4`](#t4)
+**Статус:** Частично · **Состав:** [`E1`-`E2`](#e1), [`E4`-`E5`](#e4), [`T3`](#t3) (готово); [`S5`](#s5), [`T4`](#t4) (частично)
 
 - [x] **Магазин и Stars (`E1` + `E2`, примеры `04` и `10`):** поиск по deep link до последней страницы, донат Stars и покупка ([`examples/store`](../examples/store/README.md), [`store_e1_e2.rs`](../examples/store/tests/store_e1_e2.rs)); отказ pre-checkout не выдаёт товар; дубль квитанции не выдаёт вторую копию; durable-возвраты проверены отдельно.
 - [x] **Mini Apps и спецсобытия (`E4` + `E5`):** верификация Mini App (`relega-webapp`) до выдачи доверенных данных; реакции, все 29 спецсобытий и HTML-виджеты Bot API 10.4 с проверкой подписок, целей ответа и неизвестных вариантов ([`e4_webapp.rs`](../crates/webapp/tests/e4_webapp.rs), [`e5_reactions_and_104.rs`](../tests/e5_reactions_and_104.rs)).
-- [ ] **Внешние хранилища (`S5`):** прогон сьюты `S5` (включая `D2` после `M4`) и планировщика на PostgreSQL и Redis с отчётом версий и возможностей (недоступный сервер оставляет задачу открытой; для долговечных ходов нужна отдельная сьюта `S7`).
-- [ ] **Сверка паритета и релиз (`T3` + `T4` + [Parity](#track-parity)):** сверены все 66+ модулей, 9 пакетов-компаньонов, 56 снапшотов и 11 ботов против `f29d114`; каждое отличие имеет причину и тест; чистая внешняя сборка клиента, минимального бота и бота с адаптерами.
+- [ ] **Внешние хранилища (`S5`):** `S5.1`-`S5.2`, `S1`/`T2`/`S2`/`S4`/`MSG5` и краш-матрица `S7`/`S8` на PostgreSQL 17/Redis 7.4/Valkey 8 проходят в `cargo relega test backends`; осталось добавить восстановление `D2` (`relega-flow`) в `postgres_s5.rs`/`redis_s5.rs` и подключить `cargo relega test backends` в CI.
+- [ ] **Сверка паритета и релиз (`T3` + `T4` + [Parity](#track-parity)):** 56 базовых + 8 ресторанных снапшотов (`T3`) и 10 из 11 ботов (`00`-`07`, `09`, `10`) подтверждены; остались `08-group-bot`, чистые внешние сборки клиента/минимального бота/бота с адаптерами и финальный аудит отличий от `f29d114`.
 - [ ] **Критерий выхода `M5`:** приложены отчёты верификации, матрица поддерживаемых версий, гайды по апгрейду и восстановлению; готовность кластера и плат заявляется строго по их собственным сьютам.
 
 ---
@@ -1646,6 +1649,7 @@ HTML-виджеты Telegram идут по проводу и имеют отде
 1. **Bot API 10.5 (`C7`, коммит спецификации `dec1bc21faace4d2b34469f0a1d72fe730c8bb8a`):** `getMe` возвращает `BotFullInfo` вместо `User` (включая `Polling::on_start(&BotFullInfo)`); 10 бот-полей перенесены с `User` на `BotFullInfo`; добавлен идемпотентный `setMySettings` (194 метода / 997 полей / 426 типов); добавлен `WriteAccessAllowed.inviter`; `RichBlockExpandableBlockQuotation` и `InputRichBlockExpandableBlockQuotation` заменили `text` на `blocks`.
 2. **Точные дуальные ответы (`C4`):** все 7 методов `Message | Boolean` декодируют обе ветви через `MessageOrBoolean` (а не только `Message`).
 3. **Расширения Rust-клиента (`C3`, `C5`, `C6`):** runtime-agnostic `ByteStream`, ограниченные скачивания `DownloadBody`/`FileDownload`, `Outcome::{Transient, Permanent, Unknown}`, раздельные `RetryOn::{Never, OnlyIdempotent, Always}` для `5xx` и обрывов, `Pacing::{Burst, Smooth}` и pre-serialization `Request::target_chat_id()` включая multipart.
+4. **Обязательная ревизия `@<rev>` в колбэках диалогов (`D4`, [`t3-snapshot-parity.md`](roadmap/t3-snapshot-parity.md)):** каждый `dlg:` payload включает компактную base36-ревизию рендера (`dlg:<dialog>:<window>@<rev>:<action>[:<arg>]`, резерв 4 байт `@zzz` при сборке), чтобы отбрасывать устаревшие клики даже после правок на месте `editMessageText` с тем же `message_id`.
 
 ### Покрытие 66+ исходных модулей и тестовых сьют Telega
 
@@ -1719,25 +1723,25 @@ HTML-виджеты Telegram идут по проводу и имеют отде
 | `03-conversation-bot` | [`M2`](#m2) | [x] Готово | Сбор имени в изолированном хендлере, цепочке команд и полном боте; `/help` и `/cancel` работают посреди формы ([`m2_examples_acceptance.rs`](../tests/m2_examples_acceptance.rs)). |
 | `04-keyboard-bot` | [`M2`](#m2) -> [`M5`](#m5) | [x] Готово | В `M2`: reply/inline клавиатуры, форматирование, лимит 5 событий за 3 с ([`m2_examples_acceptance.rs`](../tests/m2_examples_acceptance.rs)). В `M5`: поиск и Stars ([`examples/store`](../examples/store/tests/store_e1_e2.rs)). |
 | `05-media-group-bot` | [`M2`](#m2) | [x] Готово | 1 URL шлёт фото, несколько URL шлют альбом; отсутствующий URL, сбой скачивания и нечитаемый файл дают разные исходы ([`m2_examples_acceptance.rs`](../tests/m2_examples_acceptance.rs)). |
-| `06-restaurant-booking` | [`M4`](#m4) | [ ] В работе | Полный [8-шаговый сценарий ниже](#restaurant) и UI-снапшоты (`D2` и `E3` готовы; в работе `D3`-`D5`). |
+| `06-restaurant-booking` | [`M4`](#m4) | [x] Готово | Полный [8-шаговый сценарий ниже](#restaurant), реальные OS-краши и все 8 ресторанных + 56 базовых UI-снапшотов ([`restaurant_m4_acceptance.rs`](../examples/restaurant/tests/restaurant_m4_acceptance.rs)). |
 | `07-streaming-bot` | [`M2`](#m2) | [x] Готово | Воспроизводимый поток чанков, промежуточный текст, правки, переполнение и финал без хвостового курсора ([`m2_examples_acceptance.rs`](../tests/m2_examples_acceptance.rs)). |
 | `08-group-bot` | [`M3`](#m3) | [ ] План | Личный/групповой/глобальный счётчики (`2`/`5`/`9`), `/remind` срабатывает после рестарта. |
-| `09-webhook-wisp` | [`M3`](#m3) | [ ] В работе | Монтирование рядом с другими HTTP-маршрутами, секрет, health probe, backpressure, дубликат и graceful shutdown (`examples/webhook` + `relega-axum`). |
+| `09-webhook-wisp` | [`M3`](#m3) | [x] Готово | Монтирование рядом с другими HTTP-маршрутами, секрет, health probe, backpressure, дубликат, OS-краши и graceful shutdown ([`examples/webhook`](../examples/webhook/README.md), [`r4_webhook.rs`](../crates/axum/tests/r4_webhook.rs), [`r4_webhook_durable.rs`](../crates/sqlite/tests/r4_webhook_durable.rs)). |
 | `10-inline-and-payments` | [`M5`](#m5) | [x] Готово | Пагинированный поиск до последней страницы, счёт, отказ и приём pre-checkout, дубль квитанции, одна выдача и возврат ([`examples/store`](../examples/store/tests/store_e1_e2.rs)). |
 
 <a id="restaurant"></a>
 
 ### Полный сценарий приёмки ресторана `06` после рестарта (`M4`)
 
-Прогоняется на временной SQLite-БД с виртуальными часами и офлайн-клиентом:
-- [ ] **1. Регистрация и изоляция:** новый пользователь открывает список броней до регистрации (видит промпт), вводит невалидные имя, телефон и email, исправляет -> ровно 1 профиль; второй пользователь в том же чате не видит чужие данные.
-- [ ] **2. Язык и меню из БД:** смена языка, переход категория -> блюдо, удаление блюда в тестовой БД и `refresh` -> пояснение на выбранном языке, возврат в категорию работает.
-- [ ] **3. Форма `/book`:** исправление даты, выбор времени на 2-й странице, числа гостей, зоны и нескольких предпочтений; переход на фото и обратно; сохранение старого `message_id` и payload кнопки.
-- [ ] **4. Краш внутри вложенной формы адреса:** на подтверждении открыть субформу адреса, ввести город и убить процесс до ввода улицы; после рестарта на том же файле следующий ввод завершает дочернюю форму; на родительском экране видны город, улица, слот, гости, предпочтения и язык.
-- [ ] **5. Защита от устаревших кликов и дублей:** клик по старому сообщению и клик от другого пользователя дают `0` броней, текущее окно остаётся рабочим для владельца; двойная доставка валидного подтверждения даёт ровно `1` бронь в БД и 1 подтверждение клиенту.
-- [ ] **6. Краш ДО коммита брони:** после рестарта `0` броней, экран подтверждения всё ещё открыт, сообщение об успехе не отправлено; повторное подтверждение создаёт `1` бронь.
-- [ ] **7. Краши ПОСЛЕ коммита и потеря ответа отправки:** два отдельных прогона (краш после коммита брони до удаления формы; краш после удаления формы до отправки уведомления) -> после рестарта ровно `1` бронь, статус виден по операционному ключу [`S3`](#s3); при потере ответа отправки ([`S7`](#s7)) бронь остаётся зафиксированной, уведомление получает статус `Unknown`.
-- [ ] **8. Отмена `/cancel`:** бронь не создаётся, кнопки закрытой формы не срабатывают.
+Подтверждено в [`examples/restaurant/tests/restaurant_m4_acceptance.rs`](../examples/restaurant/tests/restaurant_m4_acceptance.rs) на временной SQLite-БД с `ManualClock`, офлайн-клиентом и реальными OS child-process `abort()` крашами:
+- [x] **1. Регистрация и изоляция:** новый пользователь открывает список броней до регистрации (видит промпт), вводит невалидные имя, телефон и email, исправляет -> ровно 1 профиль; второй пользователь в том же чате не видит чужие данные (`parity_restaurant_steps_1_to_5_and_8_sqlite_restart_suite`).
+- [x] **2. Язык и меню из БД:** смена языка, переход категория -> блюдо, удаление блюда в тестовой БД и `refresh` -> пояснение на выбранном языке, возврат в категорию работает (`parity_restaurant_steps_1_to_5_and_8_sqlite_restart_suite`).
+- [x] **3. Форма `/book`:** исправление даты, выбор времени на 2-й странице, числа гостей, зоны и нескольких предпочтений; переход на фото и обратно; сохранение старого `message_id` и payload кнопки (`parity_restaurant_steps_1_to_5_and_8_sqlite_restart_suite`).
+- [x] **4. Краш внутри вложенной формы адреса:** на подтверждении открыть субформу адреса, ввести город и убить реальный OS-процесс `abort()` до ввода улицы; после рестарта на том же файле следующий ввод завершает дочернюю форму; на родительском экране видны город, улица, слот, гости, предпочтения и язык (`parity_restaurant_step_4_os_abort_mid_address_subdialog`).
+- [x] **5. Защита от устаревших кликов и дублей:** клик по старому сообщению и клик от другого пользователя дают `0` броней, текущее окно остаётся рабочим для владельца; двойная доставка валидного подтверждения даёт ровно `1` бронь в БД и 1 подтверждение клиенту (`parity_restaurant_steps_1_to_5_and_8_sqlite_restart_suite`).
+- [x] **6. Краш ДО коммита брони:** после реального OS-краша и рестарта `0` броней, экран подтверждения всё ещё открыт, сообщение об успехе не отправлено; повторное подтверждение создаёт `1` бронь (`parity_restaurant_steps_6_and_7_os_crash_matrix_and_msg5_race`).
+- [x] **7. Краши ПОСЛЕ коммита и потеря ответа отправки:** два отдельных прогона с реальными OS-крашами (после коммита брони до удаления формы; после удаления формы до отправки уведомления) -> после рестарта ровно `1` бронь, статус виден по операционному ключу [`S3`](#s3); при потере ответа отправки ([`S7`](#s7)) бронь остаётся зафиксированной, уведомление получает статус `Unknown` (`parity_restaurant_steps_6_and_7_os_crash_matrix_and_msg5_race`).
+- [x] **8. Отмена `/cancel`:** бронь не создаётся, кнопки закрытой формы не срабатывают (`parity_restaurant_steps_1_to_5_and_8_sqlite_restart_suite`).
 
 ### Процедура обновления базовой линии паритета
 

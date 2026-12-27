@@ -2,22 +2,24 @@
 
 [Overview](../README.md) · [Architecture](architecture.md) · [Operations](#operations) · [Identity](#envelope) · [Transports](#transports) · [Delivery](#delivery) · [Acknowledgments](#acknowledgments) · [Recovery](#recovery) · [Roadmap](roadmap/messaging.md)
 
-**What can I rely on today?** A live registry serializes events by key. A local entity recognizes its most recent command. The cluster simulator can recover a chosen input after a virtual crash. No shipped host restores a conversation from disk. The operation names, delivery policies and wire acknowledgments below are design proposals. Each table identifies the existing behavior they build on.
+**What can I rely on today?** Direct in-memory actors serialize events per key in RAM, while opt-in durable hosts (`SqliteDurableHost` and `PostgresDurableHost`) and the live TCP+mTLS cluster (`relega-cluster-net`) persist admissions, completions, fact streams, schedules, and outbox `Unknown` records across real OS process crashes. Each row below states what a specific host proves and where its boundary ends.
 
 | Current entry point | What success proves | What can still go wrong |
 | --- | --- | --- |
-| [Core actor](../crates/core/README.md) | The caller ran a turn against an in-memory session | A handler can perform I/O before returning a transition. A failure cannot undo that I/O |
-| [Tokio registry](../crates/tokio/README.md) | Admission puts work under a key's local owner. Awaiting a ticket observes the turn outcome | A process exit loses queued work. Eviction removes idle state. A ticket is local to this process |
-| [Telegram polling](decisions/accepted/architecture/polling.md) | The next offset reflects the prefix admitted locally | A crash after Telegram confirms the prefix can lose work that never finished |
-| [Web chat](../examples/webchat/README.md) | A new socket with the same demo ID can reach a live conversation | Repeating a line submits another turn. Reloading the page gives no proof the last reply arrived |
-| [Local entity](decisions/accepted/architecture/domain.md) | `Submission::Committed` applies a fact and keeps it pending in RAM | A reset loses the receipt and fact. Initializing a new entity from the count alone cannot recover them |
-| [Cluster simulator](../crates/cluster/README.md) | `Outcome::Admitted` records a sequence in the simulated machine. `Finish` advances the snapshot and queues intents | Virtual disk and peer failures exercise the protocol. There is no live transport, physical disk or external delivery worker |
+| [Core actor](../crates/core/README.md) | The caller ran a turn against an in-memory session (`MSG1` `MessageHost` handles multi-producer identity in `no_std`) | A handler can perform I/O before returning a transition. A failure cannot undo that I/O |
+| [Tokio registry](../crates/tokio/README.md) | Admission puts work under a key's local owner. Awaiting a ticket observes the turn outcome | Direct in-memory queues lose work on process exit; eviction removes idle RAM state |
+| [Telegram polling](decisions/accepted/architecture/polling.md) (`R2`) & [Axum webhook](../crates/axum/README.md) (`R4`) | In memory mode, offset / HTTP 200 confirms local enqueue. In logged mode (`S7`/`S6`), offset / HTTP 200 confirms durable or quorum commit | In-memory mode loses admitted work on crash. Logged mode prevents silent loss; lost outbound replies still require `Unknown` reconciliation |
+| [Web chat (`A2`)](../examples/webchat/README.md) & [WebRooms (`A3`/`A4`)](../examples/webrooms/README.md) | `webchat` resumes a live actor across reconnects; `webrooms` v2 authenticates, persists via SQLite or live cluster, and replays `MSG3` cursors (`Gap` on compaction) | `webchat` is anonymous RAM-only; `webrooms` requires `--features durable` (SQLite) or `ClusterNode` to survive process restarts |
+| [Discord adapter (`A5`)](../examples/discord/README.md) | Offline fixtures verify key isolation, Gateway reconnect, and durable SQLite `Unknown` outbox tracking with zero Telegram deps | Opt-in live Discord smoke check (`ac_a5_5_live_discord_smoke`) awaits a real bot token run |
+| [Local entity](decisions/accepted/architecture/domain.md) & [`relega-device`](../crates/device/README.md) | `Entity` applies a fact in RAM; `FlashStore` + MQTT 5 QoS 1 verify two-slot CRC32 recovery and `PUBACK` vs app-ack separation on host and cross-build for ESP32 | RAM-only `Entity` loses state on reset; `relega-device` awaits physical ESP32 power-loss runs (`H1`–`H5`) |
+| [SQLite (`S7`/`S8`)](../crates/sqlite/src/durable.rs) & [PostgreSQL (`S5`/`S7`/`S8`)](../crates/postgres/README.md) durable hosts | Two-transaction intake (`Tx1`) and completion (`Tx2`) commit state, receipts, `MSG3` streams, `MSG5` schedules, and outbox effects atomically across OS crashes | External non-idempotent receivers can still lose a response after execution, leaving the effect `Unknown` until reconciled |
+| [Cluster simulator](../crates/cluster/README.md) & [live TCP+mTLS cluster (`S6`/`R5`/`R6`/`DM4`)](../crates/cluster-net/src/lib.rs) | Quorum-ordered `fsync` disks (`DiskReplicaStore`), Joint Consensus `Reconfigure`, chunked `InstallSnapshot`, fenced handoff, and `DM4` external delivery claims | Minority partitions refuse new admissions (`Unknown` on timeout); non-idempotent receivers still require reconciliation on lost responses |
 
 <a id="operations"></a>
 
 ## What is the caller asking for?
 
-The proposed operations describe intent independently of sockets, brokers and storage. Use a typed application command for a change and a past-tense fact for something that has already happened.
+The operation contracts in [`relega_core::messaging`](../crates/core/src/messaging.rs) (`MSG1`) describe intent independently of sockets, brokers and storage. Use a typed application command for a change and a past-tense fact for something that has already happened.
 
 | Operation | Example | Completion and retry rule |
 | --- | --- | --- |
@@ -29,7 +31,7 @@ The proposed operations describe intent independently of sockets, brokers and st
 | `Signal` | Show typing or transient presence | Allow loss, coalescing and expiry. A stale signal must never create a durable business change |
 | `Schedule` | Cancel an unpaid reservation when it expires | Persist the target, command and due time. Give each occurrence its own stable ID and route it through normal admission |
 
-Today a [plugin](../crates/core/src/bot.rs) can handle an application event and an [aggregate](../crates/core/src/domain.rs) can decide a command. There is no common RPC client, subscription service or durable scheduler yet. See [MSG1–MSG5](roadmap/messaging.md) for the tests that would establish those contracts.
+[`MessageHost`](../crates/core/src/messaging.rs) implements `Tell`, `Ask`, `Query`, `Signal`, and multi-producer deduplication in `no_std`; [`relega-storage`](../crates/storage/src/durable.rs), [`relega-sqlite`](../crates/sqlite/src/durable.rs), [`relega-postgres`](../crates/postgres/src/durable.rs), and [`relega-cluster-net`](../crates/cluster-net/src/lib.rs) implement durable `MSG2` outboxes, `MSG3` subscriptions/cursors, `S4`/`MSG5` schedules and workflows, and `S8` event-sourced replay. See [MSG1–MSG5](roadmap/messaging.md) for the acceptance criteria and remaining hardware certification (`MSG4`/`H5`).
 
 <a id="envelope"></a>
 
@@ -40,11 +42,12 @@ An address identifies the state that must change. A reply target identifies wher
 | Scope | Identity in use today | Limits |
 | --- | --- | --- |
 | Local `Envelope<K, T>` | `(Address { namespace, id }, command_id)` plus a typed payload | One increasing `i64` command stream per address. The last success or rejection is cached. Equal ID with changed command conflicts, older IDs are stale. A pending fact blocks a newer command |
-| Entity partition | `(namespace, entity_id, command_id)` | [Simulated admission](../crates/cluster/src/chat.rs) compares the original destination and payload bytes. Retries reuse their original sequence |
-| Telegram partition | `(bot_id, update_id)` within the routing scope | Preserve the source ID even when two users share a chat. A changed destination or payload conflicts. Local polling has no durable receipt table |
-| Browser demo | Conversation key only | A reconnect can reuse a key. Each submitted text line is a fresh event |
+| Multi-producer `MessageEnvelope` (`MSG1`) | `(target, producer_id, message_id)` with `ProducerCounter` and `AuthPrincipal` | Implemented in [`crates/core/src/messaging.rs`](../crates/core/src/messaging.rs) and durable hosts (`SqliteDurableHost`, `PostgresDurableHost`). Preserves legacy scopes via explicit `ReceiptScopeMigration` |
+| Entity partition (`DM3`/`DM4`) | `(namespace, entity_id, command_id)` | [Cluster state machine](../crates/cluster/src/chat.rs) and [`relega-cluster-net`](../crates/cluster-net/src/lib.rs) compare destination and payload bytes; retries reuse their original sequence; completed receipts prune via `Command::PruneReceipts` |
+| Telegram partition (`R2`/`R4`/`S6`/`S7`) | `(bot_id, update_id)` within the routing scope | Preserve the source ID even when two users share a chat. A changed destination or payload conflicts. Local in-memory polling has no durable receipt table; opt-in `S7` SQLite and `S6` cluster ingress persist receipts |
+| Browser clients (`A2`/`A3`/`A4`) | `webchat`: conversation key only; `webrooms` v2: authenticated `(scope, command_id)` + `last_cursor` | `webchat` submits each line as a fresh event; `webrooms` v2 preserves `>2^53` integer string IDs and deduplicates across reconnects, restarts, and cluster handoff |
 
-**Proposed multi-producer envelope.** Carry a format version, target address, authenticated source, message ID, operation, payload type and schema version, and payload. Optional correlation identifies a conversation or request. Causation identifies the immediate parent message. Keep reply routing and deadlines separate. Neither correlation nor a session key identifies a unique command.
+**Multi-producer envelope (`MSG1`).** Carries a format version, target address, authenticated source, message ID, operation, payload type and schema version, and payload. Optional correlation identifies a conversation or request. Causation identifies the immediate parent message. Keep reply routing and deadlines separate. Neither correlation nor a session key identifies a unique command.
 
 Deduplicate by `(target, source, message_id)` within an application. Bind the operation and immutable content to the receipt. An identical retry observes the same sequence and stored outcome, including a business rejection. Reusing an ID with different content returns a conflict. An adapter with a stronger source-wide ID, such as Telegram, also checks the destination under that identity. Preserve existing ID scopes through a versioned migration before accepting multiple independent producers.
 
@@ -56,16 +59,16 @@ For a device, persist the next counter and any unsent command together before tr
 
 ## Choosing a transport
 
-| Link | Available today | Proposed next step |
+| Link | Available today | Remaining certification / notes |
 | --- | --- | --- |
-| In process | Typed Rust values, direct execution or a bounded Tokio queue per key | Reuse the same outcome tests against durable hosts |
-| Browser ↔ server | [Axum WebSocket demo](../examples/webchat/) with UTF-8 text on loopback | Authenticated WSS, versioned JSON, event IDs, status lookup, resume and explicit limits. [Ping and pong](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.5.2) only probe the connection |
-| Telegram ↔ host | Bot API HTTP calls and long polling | Webhooks with an explicit admission rule, plus opt-in durable polling. [Telegram confirms updates](https://core.telegram.org/bots/api#getupdates) when called with a higher offset |
-| HTTP clients and other channels | Application-specific adapters can call the local API | HTTP commands and queries with identity and deadlines. A [Discord adapter](roadmap/agents.md#a5) maps channel or interaction replies separately from actor keys |
-| Device ↔ gateway | Host tests and cross-built room logic | WSS or MQTT 5 QoS 1 with a separate application receipt. [MQTT acknowledgments](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901234) cover a protocol hop. Duplicate publications are possible |
-| Peer ↔ peer | Deterministic packets and virtual storage in the simulator | [Length-bounded frames over mutually authenticated TLS over TCP](decisions/proposed/architecture/distributed-chats.md#wire). A socket write cannot replace a quorum decision |
+| In process | Typed Rust values, direct execution, bounded Tokio queue per key, and `MemoryDurableHost` / `SqliteDurableHost` / `PostgresDurableHost` | Wire `D2` Flow backend recovery into `cargo relega test backends` and CI (`S5.3`) |
+| Browser ↔ server | [Anonymous WebChat (`A2`)](../examples/webchat/README.md) and [authenticated WebRooms v2 (`A3`/`A4`)](../examples/webrooms/README.md) with `HttpOnly`/`Bearer`, `command_id`, `last_cursor`, `Gap`, SQLite, and live cluster handoff | **Certified (`AC-MSG4.1`).** [Ping and pong](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.5.2) only probe the connection |
+| Telegram ↔ host | Bot API 10.5 HTTP (`reqwest`/`ureq`), long polling (`R2`, incl. durable `S7` and cluster `S6`), and [Axum webhooks (`R4`)](../crates/axum/README.md) with explicit `AckBoundary` | [Telegram confirms updates](https://core.telegram.org/bots/api#getupdates) when called with a higher offset; logged webhook mode replies `200` only after commit |
+| Other channels | [Standalone Discord adapter (`A5`)](../examples/discord/README.md) mapping channel/interaction `ReplyTarget`s separately from actor keys with optional SQLite `Unknown` outbox | Offline verified; opt-in live token smoke test (`ac_a5_5_live_discord_smoke`) awaits a real Discord bot token |
+| Device ↔ gateway | Bounded canonical CBOR (`RLCB`, [`crates/core/src/cbor.rs`](../crates/core/src/cbor.rs)) and `#![no_std]` Sans-I/O MQTT 5 QoS 1 + `FlashStore` ([`crates/device`](../crates/device/README.md)) cross-built for ESP32-C3/C6/Xtensa | CBOR certified (`AC-MSG4.2`); MQTT 5 host-certified (`AC-MSG4.3`), pending physical ESP32 hardware runs (`H1`–`H5`). [MQTT `PUBACK`](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901234) covers only the broker hop |
+| Peer ↔ peer | Deterministic simulator (`relega-cluster`) and live length-bounded TCP+mTLS voters ([`relega-cluster-net`](../crates/cluster-net/src/lib.rs)) with `fsync` disks and chunked `InstallSnapshot` | **Certified (`AC-MSG4.4`).** A socket write cannot replace a quorum decision |
 
-Use JSON for inspectable public messages and bounded [CBOR](https://www.rfc-editor.org/rfc/rfc8949.html#section-4.2.1) for compact frames in the proposed wire profiles. Specify integer ranges, byte limits, schema negotiation and deterministic encoding wherever bytes identify retries. The [room simulation](../examples/room/tests/replication.rs) has its own small byte format. Its bytes and the demo's text lines are local example formats.
+JSON (`webrooms` v2) and canonical [CBOR](https://www.rfc-editor.org/rfc/rfc8949.html#section-4.2.1) (`RLCB` via `cbor4ii`, `no_std`) enforce integer ranges, pre-allocation byte limits, schema versioning, and fail-closed rejection of unknown versions (`AC-MSG4.5`). The [room simulation](../examples/room/tests/replication.rs) and [webchat](../examples/webchat/README.md) also retain small example formats.
 
 A broker such as NATS JetStream, QUIC links or a UART/SPI bridge can be evaluated behind adapters when an application needs them. None is a prerequisite for the core, a selected dependency or a current backend.
 
@@ -73,9 +76,11 @@ A broker such as NATS JetStream, QUIC links or a UART/SPI bridge can be evaluate
 
 ## Choosing a delivery policy
 
-| Proposed policy | Suitable traffic | Cost and guarantee |
+Implemented in [`DeliveryPolicy`](../crates/core/src/messaging.rs) and enforced by [`DurableHost`](../crates/storage/src/durable.rs) (`SqliteDurableHost`, `PostgresDurableHost`) and [`relega-cluster-net`](../crates/cluster-net/src/delivery.rs):
+
+| Policy | Suitable traffic | Cost and guarantee |
 | --- | --- | --- |
-| `BestEffort` | Presence, typing, replaceable telemetry | No automatic retry or recovery promise. A bounded queue may reject or drop the signal |
+| `BestEffort` | Presence, typing, replaceable telemetry | No automatic retry or recovery promise. A bounded queue may reject or drop the signal; durable backlogs reject `BestEffort` explicitly |
 | `AtLeastOnce` | Retryable commands, publications and jobs | Retain work and retry until the required acknowledgment, subject to availability, retention and retry limits. Duplicates are possible. Exhausted work remains visible for repair |
 | `EffectivelyOnce` | Default target for durable domain mutations | Combine redelivery, stable identity, an atomic state change and a saved outcome. The same command changes state at most once while its receipt is valid. Execution attempts can repeat |
 
@@ -87,7 +92,7 @@ Receipt retention must cover the longest supported offline and retry interval. K
 
 ## What does an acknowledgment mean?
 
-These are **proposed protocol terms**, separate from existing Rust enum variants. A command can have one outcome and several effects with different outcomes.
+Implemented in [`AckStatus`](../crates/core/src/messaging.rs) and tracked separately from per-effect [`EffectStatus`](../crates/storage/src/durable.rs) / [`ClaimState`](../crates/cluster-net/src/delivery.rs). A command can have one outcome and several effects with different outcomes.
 
 | Status | Evidence | Caller action |
 | --- | --- | --- |
@@ -97,7 +102,7 @@ These are **proposed protocol terms**, separate from existing Rust enum variants
 | `Delivered` | A named receiver accepted one effect and its acknowledgment was recorded | Advance only that effect. End-user reading or further processing requires separate evidence |
 | `Unknown` | A send may have reached the receiver, but its outcome cannot be established | Look up the result, retry with a supported idempotency key or reconcile before another non-idempotent send |
 
-A full queue, failed authentication or malformed input can prevent admission altogether. If the admission reply is lost, the caller cannot infer refusal. Retry the original identity or look up its status. A storage error during processing leaves previously accepted work recoverable under the proposed durable contract.
+A full queue, failed authentication or malformed input can prevent admission altogether. If the admission reply is lost, the caller cannot infer refusal. Retry the original identity or look up its status. A storage error during processing leaves previously accepted work recoverable under the durable turn contract.
 
 <a id="recovery"></a>
 
@@ -105,14 +110,14 @@ A full queue, failed authentication or malformed input can prevent admission alt
 
 | Requirement | Storage choice | Recovery rule |
 | --- | --- | --- |
-| A form during a live session | Current in-memory actor | A reconnect may reach the same owner. Eviction or shutdown starts a fresh session |
-| A resumable form | Planned versioned snapshot | Restore application state, step, key and schema. An input acknowledged only in RAM can still disappear |
-| An acknowledged command must finish | Planned SQLite first, then PostgreSQL or a replicated partition | Record input before durable admission. Commit the decision separately with receipt, progress and outbox. Resume unfinished work in order |
-| An audit trail or rebuildable projection | Optional event history with snapshots | Load a checked snapshot and apply the retained tail via `evolve`. Keep subscriber progress and pending effects independent of state reconstruction |
-| An offline device | Planned bounded flash record | Restore one complete generation with identity, counter, state, receipt and pending work. A remote client persists its unsent requests while the server owns authoritative state |
+| A form during a live session | Direct in-memory actor (`Registry`) | A reconnect may reach the same owner. Eviction or shutdown starts a fresh session |
+| A resumable form between turns | [`VersionedSessionStore`](../crates/storage/src/session.rs) (`S2`) and [`relega-flow`](../crates/flow/README.md) (`D2`–`D5`) | Restores application state, step, key, owner epoch, and schema version across SQLite, PostgreSQL, or Redis/Valkey. An input acknowledged only in RAM can still disappear |
+| An acknowledged command must finish | [`SqliteDurableHost`](../crates/sqlite/src/durable.rs) (`S7`), [`PostgresDurableHost`](../crates/postgres/src/durable.rs) (`S5`), or [`relega-cluster-net`](../crates/cluster-net/src/lib.rs) (`S6`) | Records input before durable/quorum admission. Commits the decision separately with receipt, progress, schedules, and outbox. Resumes unfinished work in order across OS crashes |
+| An audit trail or rebuildable projection | Optional [`S8` event sourcing](../crates/storage/src/event_sourcing.rs) with CRC32 checkpoints | Loads a verified checkpoint and applies the retained tail via `evolve` without resending effects. Keeps subscriber progress and pending effects independent |
+| An offline device | [`relega-device` `FlashStore`](../crates/device/src/flash.rs) (`H4`/`H5`, host-verified; board power-cut tests open) | Restores the newest complete checksummed generation across alternating slots with identity, counter, state, receipt, and pending work |
 
-**Example 1 — a lost reply.** In today's demo, submitting `/visit` twice counts two visits. In the proposed durable profile the client persists command 42, then retries 42 after a disconnect. If admission was recorded, the host returns the original sequence. If the turn committed, it returns the recorded count. A new deliberate visit uses 43. The same distinction applies when a worker moves.
+**Example 1 — a lost reply.** In the anonymous `webchat` demo (`A2`), submitting `/visit` twice counts two visits. In the durable `webrooms` v2 profile (`A4`/`S7`/`MSG2`), the client persists `command_id` 42 and retries 42 after a disconnect or restart. If admission was recorded, the host returns the original sequence (`Accepted`); if the turn committed, it returns the recorded outcome (`Committed`). A new deliberate visit uses 43. The same distinction applies across a live cluster handoff (`R6`).
 
-**Example 2 — a lost send response.** A booking commits once. A worker posts the confirmation and the connection drops. The [Telegram sendMessage contract](https://core.telegram.org/bots/api#sendmessage) has no general caller-supplied idempotency key. Keep the booking, mark that effect `Unknown` and reconcile. Blindly sending again can produce two messages. The current [client](../crates/client/README.md#retry) can already classify an ambiguous send as `Outcome::Unknown`. It has no persistent outbox to track reconciliation.
+**Example 2 — a lost send response.** A booking commits once. A worker posts the confirmation and the connection drops. The [Telegram sendMessage contract](https://core.telegram.org/bots/api#sendmessage) has no general caller-supplied idempotency key. Keep the booking, mark that outbox effect `Unknown` (`EffectStatus::Unknown` / `ClaimState::Unknown`), block dependent sends (`BlockedByUnknown`), and require authorized reconciliation (`reconcile_unknown`). Both [`relega-client`](../crates/client/README.md#retry) (`Outcome::Unknown`) and the durable outboxes in `SqliteDurableHost`, `PostgresDurableHost`, `relega-cluster-net`, `examples/restaurant`, `examples/store`, and `examples/discord` enforce this separation.
 
-For the exact writes, recovery points and limitations, see the [durable turn proposal](decisions/proposed/architecture/durable-turns.md), [storage profiles](roadmap/storage.md#backends) and [device roles](roadmap/esp32.md#roles).
+For the exact writes, recovery points and limitations, see the [durable turn spec](decisions/proposed/architecture/durable-turns.md), [storage profiles](roadmap/storage.md#backends) and [device roles](roadmap/esp32.md#roles).

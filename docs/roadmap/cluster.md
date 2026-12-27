@@ -8,11 +8,11 @@ The [room counter](../../examples/room/tests/replication.rs) compares local exec
 
 ## Scope of the simulator
 
-The [local actor registry](runtime.md#r1) accepts application-defined keys. The [simulator](../../crates/cluster/README.md#entity-partitions-and-delivery) supports numeric entity addresses and Telegram chat addresses. Each partition tracks duplicate commands per entity or duplicate Telegram updates per bot. There is no global receipt lookup. The [WebSocket example](agents.md#a2) still runs in one process. Its reconnect behavior proves that a live owner can outlast a connection.
+The [local actor registry](runtime.md#r1) accepts application-defined keys. The [simulator](../../crates/cluster/README.md#entity-partitions-and-delivery) supports numeric entity addresses and Telegram chat addresses. Each partition tracks duplicate commands per entity or duplicate Telegram updates per bot. There is no global receipt lookup. The [WebSocket example](agents.md#a2) runs in one process and proves that a live owner can outlast a connection; [authenticated rooms with recovery](agents.md#a4) run across SQLite and the live TCP+mTLS cluster.
 
-The [entity-mode test](domains.md#dm3) exercises ordered delivery in simulation. Commit an intent, hand off the room and attempt to acknowledge it from the previous owner. The old epoch is stale. Only the current owner can remove the head intent with its exact sequence and index. Checking a real receiver is a separate [DM4](domains.md#dm4) milestone.
+The [entity-mode test](domains.md#dm3) exercises ordered delivery in simulation. Commit an intent, hand off the room and attempt to acknowledge it from the previous owner. The old epoch is stale. Only the current owner can remove the head intent with its exact sequence and index. Live multi-gateway delivery against a real receiver is implemented in [DM4](domains.md#dm4).
 
-For [A4](agents.md#a4), first version the partition key and receipt format. Route the same conversation through two gateways and retry a message after reconnecting. A matching retry finds the original ticket. Two independent conversations starting at event 1 must each get a turn. Keep the current connection at the gateway while the worker moves. Repeat with two producers using event 1 in the same room. The [producer identity](domains.md#dm1) must survive encoding, retries and routing. A gateway restart must never turn a retry into a new command.
+In [A4](agents.md#a4) ([`examples/webrooms`](../../examples/webrooms/README.md)), versioned partition keys and receipts route one conversation across two gateways and three live voters with retries after reconnect, independent conversations starting at event 1, and two producers reusing event 1 in one room while preserving producer identity across encoding, retries, handoff, and gateway restarts.
 
 ## What Is Reproducible Today
 

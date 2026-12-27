@@ -657,12 +657,7 @@ fn t3_dialog_pure_frame_snapshots() {
     // Widget frames (7 snapshots): pager, select, radio (default & picked),
     // multiselect (below min & valid), paged_select page 2.
     let render_w = |w: KeyboardWidget<(), (), (), ()>, store: WidgetStore, title: &str| {
-        let wctx = WidgetRenderCtx {
-            state: &(),
-            store: &store,
-            labels: &labels,
-            locale: "en",
-        };
+        let wctx = WidgetRenderCtx::new(&(), &store, &labels, "en");
         let rows = (w.render)(&wctx);
         window_frame(&RenderedWindow::new(RichText::plain(title), rows))
     };

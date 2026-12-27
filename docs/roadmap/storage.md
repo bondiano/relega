@@ -104,7 +104,7 @@ The update closure may be retried on conflict. Sending messages or issuing invoi
 
 ## S5. PostgreSQL, Redis, and compatible servers
 
-**Partial (`S5.1`–`S5.2` + `S1`/`T2`/`S2`/`S4`/`MSG5` workflow & PostgreSQL `S7`/`S8` crash parity implemented; `D2` Flow backend recovery run pending for `M5`) · M5 · requires [S1](#s1).** Opt-in crates [`crates/postgres`](../../crates/postgres/README.md) (`tokio-postgres`) and [`crates/redis`](../../crates/redis/README.md) (`redis` with Lua 5.1 CAS) are isolated in mutually exclusive `Build::PostgresBackend` / `Build::RedisBackend` checks via [`xtask/src/graph.rs`](../../xtask/src/graph.rs) and verified without silent skips via `cargo relega test backends` (`postgres_s5.rs`, `redis_s5.rs`) against live PostgreSQL 17, Redis 7.4, and a dedicated Valkey 8 run.
+**Partial (`S5.1`–`S5.2` + `S1`/`T2`/`S2`/`S4`/`MSG5` workflow & PostgreSQL `S7`/`S8` crash parity implemented; `D2` Flow backend recovery wiring and CI job pending for `M5`) · M5 · requires [S1](#s1).** Opt-in crates [`crates/postgres`](../../crates/postgres/README.md) (`tokio-postgres`) and [`crates/redis`](../../crates/redis/README.md) (`redis` with Lua 5.1 CAS) are isolated in mutually exclusive `Build::PostgresBackend` / `Build::RedisBackend` checks via [`xtask/src/graph.rs`](../../xtask/src/graph.rs) and verified without silent skips via `cargo relega test backends` (`postgres_s5.rs`, `redis_s5.rs`) against live PostgreSQL 17, Redis 7.4, and a dedicated Valkey 8 run.
 
 **AC**
 

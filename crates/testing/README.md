@@ -148,7 +148,7 @@ See [rig tests](tests/rig.rs) for polling with `start_polling`, key-selector par
 
 ## Scope
 
-- The [button conversation](tests/conversation.rs) uses `SendMessage::keyboard` and handles callbacks in a plain `Plugin`. The Telegram `Router` currently matches `Update.message` only. For a custom event, drive [the actor directly](../core/tests/agents.rs) or use a [loopback client](../../examples/webchat/src/tests.rs).
+- The Telegram `Router` matches all 29 Bot API update kinds (messages, commands, `FromStr` command args, callbacks, inline queries, `chosen_inline_result`, payments, `web_app_data`, reactions, polls, membership, boosts, business events, and widgets) in strict declaration order; the [button conversation](tests/conversation.rs) and [`tests/p2_p3_routing_middleware.rs`](../../tests/p2_p3_routing_middleware.rs) exercise both `Router` and plain `Plugin` handlers. For a custom event, drive [the actor directly](../core/tests/agents.rs) or use a [loopback client](../../examples/webchat/src/tests.rs).
 - The mock logs attempts before choosing a response. An observed request may have failed. Assert the error or outcome and the session separately. Recovery and delivery require checks at the [store and receiver](../../docs/roadmap/testing.md#t2).
 - For an isolated plugin, call `run_plugin(&plugin, &session, &deps, &update)` (or async `call_plugin`) with [`Factory`](src/factory.rs) and inspect `Change` and the call log. For pure transitions, call `Profile::step` directly.
 - Conversations drive actors sequentially in memory. Enable `features = ["tokio"]` for concurrent [`rig`](src/rig.rs) tests (mailboxes, barriers, and idle eviction).

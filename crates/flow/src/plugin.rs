@@ -4,9 +4,11 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use relega_core::bot::{Change, Context, Plugin};
+use relega_core::metadata::PluginMeta;
 use relega_core::update::UpdateView;
 use relega_storage::{Clock, SessionCodec};
 use relega_types::model::Update;
+use relega_types::update_info::UpdateKind;
 
 use crate::engine::{Flow, FlowEngine, FlowError, FlowOutcome, FlowTarget, StepGuardFactory};
 use crate::instance::{WaitInput, canonical_session_key};
@@ -76,6 +78,10 @@ where
     Clk: Clock + 'static,
     InitData: Fn(&Update) -> Data + Send + Sync + 'static,
 {
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kinds([UpdateKind::Message, UpdateKind::CallbackQuery])
+    }
+
     async fn handle(&self, ctx: Context<'_, S, Deps, Update>) -> Result<Change<S>, FlowError<Err>> {
         let Ok(view) = UpdateView::parse(ctx.update) else {
             return Ok(Change::Pass);

@@ -45,7 +45,10 @@ mod wait_choice;
 #[cfg(feature = "axum")]
 pub use relega_axum as axum;
 pub use relega_client as client;
+#[cfg(feature = "std")]
+pub use relega_client::DynClient;
 pub use relega_core::album;
+pub use relega_core::command::{self, BotCommands, CommandOutcome, CommandTrigger};
 pub use relega_core::deep_link;
 pub use relega_core::format;
 pub use relega_core::keyboard;
@@ -58,13 +61,14 @@ pub use relega_core::scene::Scene;
 #[cfg(feature = "std")]
 pub use relega_core::scope;
 pub use relega_core::session;
+pub use relega_core::translate;
 pub use relega_core::update;
 pub use relega_core::{Error, bot, domain, impl_scene, parse_allowed_updates, router, scene, wait};
 #[cfg(feature = "flow")]
 pub use relega_flow as flow;
 #[cfg(feature = "i18n")]
 pub use relega_i18n as i18n;
-pub use relega_macros::Scene;
+pub use relega_macros::{BotCommands, Scene};
 #[cfg(feature = "reqwest")]
 pub use relega_reqwest::{ReqwestTransport, Telegram, TransportError as ReqwestError, telegram};
 #[cfg(feature = "tokio")]

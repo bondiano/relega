@@ -8,10 +8,10 @@ const layers = [
       ['WebChat и WebRooms', 'В WebChat состояние привязано к диалогу, а соединение служит для ответа. WebRooms проверяет доступ и разделяет общий адрес комнаты и личный адрес участника. После разрыва клиент передаёт last_cursor.', 'examples/webrooms/README.md'],
       ['Discord', 'Gateway передаёт сообщения и взаимодействия. Для участника ключ состоит из сервера, канала и пользователя. В личных сообщениях сервера нет. ReplyTarget различает сообщение, ответ на взаимодействие и обновление компонента.', 'examples/discord/README.md'],
       ['Устройство ESP32', 'Прошивка передаёт текст или команду без объекта Telegram. В режиме MQTT подтверждение PUBACK доказывает приём брокером. Окончательный результат даёт отдельный ответ приложения.', 'crates/device/src/mqtt5.rs'],
-      ['Клиент Bot API', 'relega-types содержит сгенерированные типы. relega-client собирает типизированный запрос и разбирает результат. relega-http проверяет параметры для асинхронного reqwest и синхронного ureq. Фасад relega объединяет API бота и Telegram.', 'crates/client/README.md'],
+      ['Клиент Bot API и экосистема', 'relega-types содержит сгенерированные типы Bot API 10.5. relega-client собирает все 194 типизированных запроса, inline, платежи и реакции. relega-http проверяет параметры для reqwest и ureq. relega-webapp проверяет подписи Mini Apps, а фасад relega объединяет API бота и Telegram.', 'crates/client/README.md'],
     ],
-    files: ['src/lib.rs','crates/types/README.md','crates/http/README.md','crates/reqwest/README.md','crates/ureq/README.md','crates/axum/src/lib.rs','crates/device/README.md'],
-    tasks: ['A2','A3','A4','A5','R2','R4','C1','MSG4','H5'], flows: ['telegram','web','discord','device'], proof: 'ingress'
+    files: ['src/lib.rs','crates/types/README.md','crates/http/README.md','crates/reqwest/README.md','crates/ureq/README.md','crates/axum/src/lib.rs','crates/webapp/README.md','crates/device/README.md','examples/store/README.md'],
+    tasks: ['A2','A3','A4','A5','R2','R4','C1','MSG4','H5','E1','E2','E4','E5'], flows: ['telegram','web','discord','device'], proof: 'ingress'
   },
   {
     id: 'runtime', title: 'Рантайм', sub: 'relega-tokio', icon: 'runtime',
@@ -30,13 +30,13 @@ const layers = [
     summary: 'Приложение описывает событие, состояние и правила перехода. Одна программа может обслуживать много акторов, у каждого своё состояние.',
     points: [
       ['Program и Actor', 'Actor::receive передаёт событие программе. Change::Pass передаёт управление дальше, Handled завершает ход, Set заменяет состояние. Ошибка сохраняет прежнее состояние, но уже отправленное сообщение отозвать нельзя.', 'crates/core/src/bot.rs'],
-      ['Router, плагины и сцены', 'Плагины соединены в типизированную цепочку. Сцена хранит текущий шаг в значении состояния. В Profile команда /name начинает регистрацию, имя переводит к подтверждению, yes сохраняет имя, no возвращает к вводу.', 'examples/shared/profile.rs'],
+      ['Router, плагины, сцены и диалоги', 'Плагины соединены в типизированную цепочку (P2–P7, D1) с middleware, правами и статическим выводом allowed_updates. Сцена хранит текущий шаг в состоянии, а relega-flow и relega-i18n добавляют персистентные флоу, живые окна Dialog с ревизией @<rev>, 9 виджетов, субдиалоги и локализацию (D2–D5, E3, M4).', 'crates/flow/README.md'],
       ['Адрес и доменная команда', 'Address задаёт пространство имён и ID сущности. Агрегат комнаты решает, принять ли Visit. Функция decide выдаёт событие Visited или отказ, а evolve применяет факт к состоянию без ввода-вывода.', 'crates/core/src/domain.rs'],
       ['Сообщения и повторы', 'Tell запрашивает приём, Ask ожидает результат, Query читает без записи, Signal допускает потерю. Идентификатор продюсера позволяет двум источникам независимо послать команду № 1. Повтор с изменённым содержимым конфликтует с квитанцией.', 'crates/core/src/messaging.rs'],
-      ['Независимость от канала', 'Без дополнительных возможностей ядро работает с no_std и alloc. Типы Telegram и кодек CBOR подключаются отдельно. Сборка для датчика обходится без HTTP и Tokio.', 'crates/core/README.md'],
+      ['Независимость от канала', 'Без дополнительных возможностей ядро работает с no_std и alloc. Типы Telegram, regex и кодек CBOR подключаются отдельно. Сборка для датчика обходится без HTTP и Tokio.', 'crates/core/README.md'],
     ],
-    files: ['crates/core/src/scene.rs','crates/core/src/router.rs','crates/macros/README.md','examples/room/src/lib.rs','crates/testing/README.md'],
-    tasks: ['DM1','DM2','MSG1','P2','D1','D2','D4','T1'], flows: ['telegram','identity','schedule'], proof: 'identity'
+    files: ['crates/core/src/scene.rs','crates/core/src/router.rs','crates/flow/README.md','crates/i18n/README.md','crates/macros/README.md','examples/room/src/lib.rs','examples/restaurant/README.md','crates/testing/README.md'],
+    tasks: ['DM1','DM2','MSG1','P2','P3','P4','P5','P6','P7','D1','D2','D3','D4','D5','E3','T1','T3'], flows: ['telegram','identity','schedule'], proof: 'identity'
   },
   {
     id: 'storage', title: 'Хранилище', sub: 'relega-storage', icon: 'database',
@@ -217,7 +217,7 @@ const checks = [
   ['handoff','Передача ключа','Смена владельца, возврат к прежнему узлу и гонка завершения с восстановлением.','crates/cluster-net/tests/r5_r6_network_and_handoff.rs','cluster-net --test r5_r6_network_and_handoff',5],
   ['external','Доставка из кластера','Отправка после переноса, устранение дублей, два шлюза и ручная сверка.','crates/cluster-net/tests/dm4_external_delivery.rs','cluster-net --test dm4_external_delivery',3],
   ['distributed','Сбои на узлах','Разрыв связей, проверка согласованности истории операций и сравнение наблюдаемого поведения с трассой модели TLA+.','crates/cluster-net/tests/distributed_verification.rs','cluster-net --test distributed_verification',5],
-  ['process','Долгий процесс','Бронирование, повтор подтверждения и компенсация. Проверка примитивов MSG5 не закрывает весь диалог M4.','crates/cluster-net/tests/msg5_workflows_and_handoff.rs','cluster-net --test msg5_workflows_and_handoff',3],
+  ['process','Долгий процесс','Бронирование, повтор подтверждения и компенсация в кластере (MSG5). Ресторанный диалог M4 проверен отдельно в examples/restaurant.','crates/cluster-net/tests/msg5_workflows_and_handoff.rs','cluster-net --test msg5_workflows_and_handoff',3],
 ].map(([id,title,detail,path,command,passed])=>({id,title,detail,path,command:'cargo test --locked -p relega'+(id==='scene'?' ':'-')+command,passed}))
 
 const taskChecks = {
