@@ -366,6 +366,29 @@ fn emit_validation(out: &mut String, fields: &[Parameter<'_>], wire: &str, ephem
     if wire == "sendGift" {
         rules.push("validate::gift(self.chat_id.is_some(), self.user_id.is_some())");
     }
+    if wire == "sendMediaGroup" {
+        rules.push("validate::send_media_group(&self.media)");
+    }
+    if wire == "answerShippingQuery" {
+        rules.push("validate::shipping_query(self.ok, self.shipping_options.as_deref(), self.error_message.as_deref())");
+    }
+    if wire == "answerPreCheckoutQuery" {
+        rules.push("validate::pre_checkout_query(self.ok, self.error_message.as_deref())");
+    }
+    if matches!(wire, "sendInvoice" | "createInvoiceLink") {
+        rules.push(
+            "validate::invoice(&self.currency, self.provider_token.as_deref(), &self.prices)",
+        );
+    }
+    if wire == "setMessageReaction" {
+        rules.push("validate::set_message_reaction(self.reaction.as_deref())");
+    }
+    if wire == "answerInlineQuery" {
+        rules.push("validate::inline_query(&self.results)");
+    }
+    if wire == "sendPaidMedia" {
+        rules.push("validate::send_paid_media(self.star_count, &self.media)");
+    }
     if let Some((last, rest)) = rules.split_last() {
         out.push_str("fn validate(&self) -> Result<(), &'static str> {\n");
         for rule in rest {

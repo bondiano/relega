@@ -1,8 +1,16 @@
-//! Typed handler parameters. Extraction is synchronous and side-effect free.
+//! Typed handler parameters, conditions, and middleware contracts.
+//! Extraction is synchronous and side-effect free.
 
-use super::Routable;
+use core::cell::Cell;
+use core::fmt;
+use core::marker::PhantomData;
+use core::ops::Deref;
+
+use super::{Next, Proceed, ResultOf, Routable};
 
 use crate::bot::{Context, DefaultEvent, Provides};
+#[cfg(feature = "std")]
+use crate::scope::TurnScope;
 #[cfg(feature = "std")]
 use crate::wait::WaitHandle;
 
@@ -15,9 +23,51 @@ pub struct Res<T>(pub T);
 #[derive(Debug, Clone, Copy)]
 pub struct State<S>(pub S);
 
-/// Proof supplied by the successful authorization of this particular update.
-#[derive(Debug)]
-pub struct Grant<G>(pub G);
+/// Proof supplied by the successful authorization of this particular update (`AC-P3.3`).
+///
+/// `Grant<G>` is `Send` (so handlers can own it across `.await` points) and deliberately
+/// `!Sync`, `!Clone`, and non-serializable with a private inner value. Attempting to store
+/// a `Grant<G>` inside any session `S: Sync` or service container `D: Sync` fails at compile
+/// time. Borrow the proof via [`Self::get`] or [`Deref`].
+pub struct Grant<G> {
+    proof: G,
+    _not_sync: PhantomData<Cell<()>>,
+}
+
+impl<G> Grant<G> {
+    pub(crate) const fn new(proof: G) -> Self {
+        Self {
+            proof,
+            _not_sync: PhantomData,
+        }
+    }
+
+    /// Borrow the authorization proof carried by this grant.
+    #[must_use]
+    pub const fn get(&self) -> &G {
+        &self.proof
+    }
+}
+
+impl<G> Deref for Grant<G> {
+    type Target = G;
+
+    fn deref(&self) -> &Self::Target {
+        &self.proof
+    }
+}
+
+impl<G> AsRef<G> for Grant<G> {
+    fn as_ref(&self) -> &G {
+        &self.proof
+    }
+}
+
+impl<G: fmt::Debug> fmt::Debug for Grant<G> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Grant").field(&self.proof).finish()
+    }
+}
 
 /// Prepare a parameter for a selected route. Implementations must not perform
 /// effects. Authorization follows selection and may still reject this request.
@@ -53,11 +103,171 @@ impl<U: Routable, S, D> FromContext<S, D, U> for WaitHandle<S, D, U> {
     }
 }
 
-/// A group condition can inspect the message and optionally request a typed
-/// parameter. The marker is inferred from the function signature.
+/// Context borrowed by a [`Predicate`] or [`super::Matcher`] during route selection.
+pub struct MatchContext<'a, U: Routable + ?Sized = DefaultEvent> {
+    /// Borrowed routable payload (the full `&Update` for Telegram, or `&U::Message` for custom events).
+    pub message: &'a U::Message,
+    /// Per-turn scope carrying assembled albums and early-filter facts (`std`).
+    #[cfg(feature = "std")]
+    pub scope: &'a TurnScope,
+}
+
+impl<'a, U: Routable> MatchContext<'a, U> {
+    /// Construct a [`MatchContext`] for evaluating matchers and predicates.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub const fn new(message: &'a U::Message, scope: &'a TurnScope) -> Self {
+        Self { message, scope }
+    }
+
+    /// Construct a [`MatchContext`] for evaluating matchers and predicates (`no_std`).
+    #[cfg(not(feature = "std"))]
+    #[must_use]
+    pub const fn new(message: &'a U::Message) -> Self {
+        Self { message }
+    }
+}
+
+/// Marker distinguishing zero-arg function predicates (such as `private`, `is_reply`) from predicate structs.
+#[doc(hidden)]
+pub struct ZeroArgPredicateMarker;
+
+/// Composable boolean predicate over a routable payload with short-circuiting
+/// [`and`](PredicateExt::and), [`or`](PredicateExt::or), and [`not`](PredicateExt::not) (`AC-P2.3`).
+pub trait Predicate<U: Routable = DefaultEvent, Marker = ()>: Send + Sync {
+    /// Evaluate whether the incoming payload satisfies this condition.
+    fn matches(&self, ctx: &MatchContext<'_, U>) -> bool;
+}
+
+impl<U: Routable, P: Predicate<U, ()>, F> Predicate<U, ZeroArgPredicateMarker> for F
+where
+    F: Fn() -> P + Send + Sync,
+{
+    fn matches(&self, ctx: &MatchContext<'_, U>) -> bool {
+        self().matches(ctx)
+    }
+}
+
+/// Short-circuiting logical conjunction of two [`Predicate`]s (`AC-P2.3`).
+#[derive(Debug, Clone, Copy)]
+pub struct AndPredicate<A, B, U = DefaultEvent, MA = (), MB = ()>(
+    pub A,
+    pub B,
+    PhantomData<fn(U, MA, MB)>,
+);
+
+impl<U: Routable, MA, MB, A: Predicate<U, MA>, B: Predicate<U, MB>> Predicate<U, ()>
+    for AndPredicate<A, B, U, MA, MB>
+{
+    fn matches(&self, ctx: &MatchContext<'_, U>) -> bool {
+        self.0.matches(ctx) && self.1.matches(ctx)
+    }
+}
+
+/// Short-circuiting logical disjunction of two [`Predicate`]s (`AC-P2.3`).
+#[derive(Debug, Clone, Copy)]
+pub struct OrPredicate<A, B, U = DefaultEvent, MA = (), MB = ()>(
+    pub A,
+    pub B,
+    PhantomData<fn(U, MA, MB)>,
+);
+
+impl<U: Routable, MA, MB, A: Predicate<U, MA>, B: Predicate<U, MB>> Predicate<U, ()>
+    for OrPredicate<A, B, U, MA, MB>
+{
+    fn matches(&self, ctx: &MatchContext<'_, U>) -> bool {
+        self.0.matches(ctx) || self.1.matches(ctx)
+    }
+}
+
+/// Logical negation of a [`Predicate`] (`AC-P2.3`).
+#[derive(Debug, Clone, Copy)]
+pub struct NotPredicate<A, U = DefaultEvent, MA = ()>(pub A, PhantomData<fn(U, MA)>);
+
+impl<U: Routable, MA, A: Predicate<U, MA>> Predicate<U, ()> for NotPredicate<A, U, MA> {
+    fn matches(&self, ctx: &MatchContext<'_, U>) -> bool {
+        !self.0.matches(ctx)
+    }
+}
+
+/// Wrap any plain closure `Fn(&U::Message) -> bool` as a composable [`Predicate`].
+#[derive(Debug, Clone, Copy)]
+pub struct FnPredicate<F>(pub F);
+
+impl<U: Routable, F: Fn(&U::Message) -> bool + Send + Sync> Predicate<U, ()> for FnPredicate<F> {
+    fn matches(&self, ctx: &MatchContext<'_, U>) -> bool {
+        (self.0)(ctx.message)
+    }
+}
+
+/// Extension combinators for [`Predicate`] types (`AC-P2.3`).
+pub trait PredicateExt<U: Routable, MA>: Predicate<U, MA> + Sized {
+    /// Combine two predicates with short-circuiting `AND`.
+    fn and<MB, B: Predicate<U, MB>>(self, other: B) -> AndPredicate<Self, B, U, MA, MB> {
+        AndPredicate(self, other, PhantomData)
+    }
+
+    /// Combine two predicates with short-circuiting `OR`.
+    fn or<MB, B: Predicate<U, MB>>(self, other: B) -> OrPredicate<Self, B, U, MA, MB> {
+        OrPredicate(self, other, PhantomData)
+    }
+
+    /// Negate this predicate.
+    fn not(self) -> NotPredicate<Self, U, MA> {
+        NotPredicate(self, PhantomData)
+    }
+}
+
+impl<U: Routable, MA, P: Predicate<U, MA> + Sized> PredicateExt<U, MA> for P {}
+
+/// Combine two predicates with short-circuiting `AND` (`AC-P2.3`).
+pub const fn and<U: Routable, MA, MB, A: Predicate<U, MA>, B: Predicate<U, MB>>(
+    left: A,
+    right: B,
+) -> AndPredicate<A, B, U, MA, MB> {
+    AndPredicate(left, right, PhantomData)
+}
+
+/// Combine two predicates with short-circuiting `OR` (`AC-P2.3`).
+pub const fn or<U: Routable, MA, MB, A: Predicate<U, MA>, B: Predicate<U, MB>>(
+    left: A,
+    right: B,
+) -> OrPredicate<A, B, U, MA, MB> {
+    OrPredicate(left, right, PhantomData)
+}
+
+/// Negate a [`Predicate`] (`AC-P2.3`).
+pub const fn not<U: Routable, MA, A: Predicate<U, MA>>(predicate: A) -> NotPredicate<A, U, MA> {
+    NotPredicate(predicate, PhantomData)
+}
+
+/// Wrap a custom predicate closure so it composes with [`and`], [`or`], [`not`], and [`super::MatcherExt::when`].
+pub const fn predicate<M: ?Sized, F: Fn(&M) -> bool + Send + Sync>(check: F) -> FnPredicate<F> {
+    FnPredicate(check)
+}
+
+/// Marker distinguishing [`Predicate`] implementations from closure [`Condition`]s.
+#[doc(hidden)]
+pub struct PredicateMarker<M>(PhantomData<fn(M)>);
+
+/// A group condition can inspect the payload (or be a [`Predicate`]) and optionally
+/// request a typed parameter. The marker is inferred from the function signature.
 pub trait Condition<S, D, Marker, U: Routable = DefaultEvent>: Send + Sync {
     /// Return false to skip the entire group before matching routes.
     fn accepts(&self, ctx: &Context<'_, S, D, U>, message: &U::Message) -> bool;
+}
+
+impl<U: Routable, S, D, PM, P: Predicate<U, PM>> Condition<S, D, PredicateMarker<PM>, U> for P {
+    fn accepts(&self, ctx: &Context<'_, S, D, U>, message: &U::Message) -> bool {
+        #[cfg(feature = "std")]
+        let match_ctx = MatchContext::new(message, &ctx.scope);
+        #[cfg(not(feature = "std"))]
+        let match_ctx = {
+            let _ = ctx;
+            MatchContext::new(message)
+        };
+        self.matches(&match_ctx)
+    }
 }
 
 impl<U: Routable, S, D, C> Condition<S, D, (), U> for C
@@ -78,6 +288,76 @@ where
     }
 }
 
+/// Reusable, statically dispatched middleware layer compatible with [`super::Router::layer`] (`P3`).
+///
+/// Unlike bare closures, struct types implementing `Middleware` work polymorphically across
+/// any selected route plan and grant type with zero dynamic dispatch or future boxing.
+pub trait Middleware<S, E, D, U: Routable = DefaultEvent>: Send + Sync {
+    /// Parameters extracted synchronously once a route in the wrapped group matches.
+    type Extracted: FromContext<S, D, U>;
+
+    /// Wrap execution of the matched continuation `next`.
+    fn call<N: Next<S, E>>(
+        &self,
+        extracted: Self::Extracted,
+        next: N,
+    ) -> impl Future<Output = ResultOf<S, E>> + Send;
+}
+
+/// Marker distinguishing [`Middleware`] structs from closure/function layers.
+#[doc(hidden)]
+pub struct MiddlewareMarker;
+
+/// Unified adapter trait accepting either an `async fn(X, impl Next<S, E>)` or a [`Middleware`]
+/// struct in [`super::Router::layer`].
+pub trait RouteLayer<S, E, D, G, P, U: Routable, Marker>: Send + Sync {
+    /// Synchronous context parameters extracted after a route matches.
+    type Extracted: FromContext<S, D, U>;
+
+    /// Invoke the layer around `next`.
+    fn run(
+        &self,
+        extracted: Self::Extracted,
+        next: Proceed<P, G>,
+    ) -> impl Future<Output = ResultOf<S, E>> + Send;
+}
+
+impl<S, E, D, G, P, U, X, L, F> RouteLayer<S, E, D, G, P, U, (X,)> for L
+where
+    U: Routable,
+    X: FromContext<S, D, U>,
+    L: Fn(X, Proceed<P, G>) -> F + Send + Sync,
+    F: Future<Output = ResultOf<S, E>> + Send,
+{
+    type Extracted = X;
+
+    fn run(
+        &self,
+        extracted: X,
+        next: Proceed<P, G>,
+    ) -> impl Future<Output = ResultOf<S, E>> + Send {
+        self(extracted, next)
+    }
+}
+
+impl<S, E, D, G, P, U, M> RouteLayer<S, E, D, G, P, U, MiddlewareMarker> for M
+where
+    U: Routable,
+    G: Send,
+    P: super::plan::Run<S, E, G>,
+    M: Middleware<S, E, D, U>,
+{
+    type Extracted = M::Extracted;
+
+    fn run(
+        &self,
+        extracted: M::Extracted,
+        next: Proceed<P, G>,
+    ) -> impl Future<Output = ResultOf<S, E>> + Send {
+        self.call(extracted, next)
+    }
+}
+
 /// A function converted to a typed route. The marker distinguishes functions
 /// with a grant from plain functions. Its type is inferred at registration.
 #[diagnostic::on_unimplemented(
@@ -85,8 +365,10 @@ where
     note = "expected an async function taking the event, an optional Grant<G>, then extracted parameters"
 )]
 pub trait Handler<I, G, Args, Marker>: Send + Sync {
+    /// Output produced when [`Self::Task`] completes.
+    type Output;
     /// The concrete future returned by this function.
-    type Task: Future + Send;
+    type Task: Future<Output = Self::Output> + Send;
 
     /// Invoke the handler once, after selection and authorization.
     fn call(&self, input: I, grant: G, args: Args) -> Self::Task;
@@ -113,6 +395,7 @@ macro_rules! handler {
             H: Fn(I, $($arg),*) -> F + Send + Sync,
             F: IntoFuture<IntoFuture: Send>,
         {
+            type Output = F::Output;
             type Task = F::IntoFuture;
 
             fn call(&self, input: I, (): (), ($($param,)*): ($($arg,)*)) -> Self::Task {
@@ -125,10 +408,11 @@ macro_rules! handler {
             H: Fn(I, Grant<G>, $($arg),*) -> F + Send + Sync,
             F: IntoFuture<IntoFuture: Send>,
         {
+            type Output = F::Output;
             type Task = F::IntoFuture;
 
             fn call(&self, input: I, grant: G, ($($param,)*): ($($arg,)*)) -> Self::Task {
-                self(input, Grant(grant), $( $param ),*).into_future()
+                self(input, Grant::new(grant), $( $param ),*).into_future()
             }
         }
     };

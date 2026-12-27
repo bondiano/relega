@@ -31,8 +31,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(feature = "telegram")]
 use relega_types::model::{
-    Audio, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, PhotoSize, Update,
-    Video, Voice,
+    Audio, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, PhotoSize,
+    SuccessfulPayment, Update, Video, Voice,
 };
 #[cfg(feature = "telegram")]
 use relega_types::update_info::UpdateEvent;
@@ -246,6 +246,27 @@ pub fn is_valid_email(input: &str) -> bool {
         && !domain.starts_with('.')
         && !domain.ends_with('.')
         && !domain.contains("..")
+}
+
+/// Validate and trim a phone string (optional leading `+`, ASCII digits, spaces,
+/// hyphens, or parentheses, containing 7..=15 digits).
+#[must_use]
+pub fn parse_phone(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let valid_chars = trimmed.chars().enumerate().all(|(i, c)| {
+        c.is_ascii_digit() || matches!(c, ' ' | '-' | '(' | ')') || (i == 0 && c == '+')
+    });
+    let digit_count = trimmed.chars().filter(char::is_ascii_digit).count();
+    (valid_chars && (7..=15).contains(&digit_count)).then(|| String::from(trimmed))
+}
+
+/// Pure-Rust phone number format check matching [`parse_phone`].
+#[must_use]
+pub fn is_valid_phone(raw: &str) -> bool {
+    parse_phone(raw).is_some()
 }
 
 /// Command matched by [`wait_commands`].
@@ -859,6 +880,32 @@ pub fn wait_for_map<T: 'static>(
     extract: impl Fn(&Update) -> Option<T> + Send + Sync + 'static,
 ) -> WaitSpec<Update, T, impl Fn(&Update) -> Option<T> + Send + Sync> {
     WaitSpec::new(extract, telegram_wait_bypass)
+}
+
+/// Wait for a `successful_payment` matching exact `expected_payload`, `expected_currency`,
+/// and `expected_total_amount` (`AC-E2.4`).
+///
+/// Foreign orders, mismatched payloads, or wrong amounts do not match and leave the wait open
+/// while `shipping_query` and `pre_checkout_query` bypass to the router as usual.
+#[cfg(feature = "telegram")]
+pub fn wait_successful_payment(
+    expected_payload: impl Into<String>,
+    expected_currency: impl Into<String>,
+    expected_total_amount: i64,
+) -> WaitSpec<Update, SuccessfulPayment, impl Fn(&Update) -> Option<SuccessfulPayment> + Send + Sync>
+{
+    let expected_payload = expected_payload.into();
+    let expected_currency = expected_currency.into();
+    WaitSpec::new(
+        move |update: &Update| {
+            let payment = fresh_message(update)?.successful_payment.as_deref()?;
+            let matches = payment.invoice_payload == expected_payload
+                && payment.currency.eq_ignore_ascii_case(&expected_currency)
+                && payment.total_amount == expected_total_amount;
+            matches.then(|| payment.clone())
+        },
+        telegram_wait_bypass,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1829,7 +1876,24 @@ where
     D: Sync + 'static,
     M: Send + Sync + 'static,
 {
-    let turn_scope = TurnScope::new();
+    run_turn_with_wait_in_scope(cell, session, program, update, TurnScope::new()).await
+}
+
+/// Execute one actor turn using a pre-seeded [`TurnScope`] (for early-filter facts or assembled albums, `P3`, `P7`).
+#[cfg(feature = "std")]
+pub async fn run_turn_with_wait_in_scope<S, E, D, M>(
+    cell: Arc<TurnWaitCell>,
+    session: &S,
+    program: &impl Program<S, E, D, M>,
+    update: &M,
+    turn_scope: TurnScope,
+) -> (Result<Change<S>, E>, Option<ActiveWait>, WaitStepKind)
+where
+    S: Send + Sync + 'static,
+    E: Send + 'static,
+    D: Sync + 'static,
+    M: Send + Sync + 'static,
+{
     let ctx = Context::with_wait_and_scope(
         session,
         program.dependencies(),

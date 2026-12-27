@@ -46,7 +46,7 @@ This proves recovery **between turns**. [Chat migration to another machine](clus
 
 ## M2. Admin feature as a pluggable module
 
-**Verify deletion first.** In the [current example](../../examples/admin_feature/admin.rs), confirmation arrives as a command with a revision. At M2 the same flow uses a button. Count clear-operation calls separately from user replies.
+**Implemented (`P2`–`P7`, `D1`, `C3`, `C5`, `T1.8`).** Verified in [`examples/admin_feature/admin.rs`](../../examples/admin_feature/admin.rs), [`tests/dsl/`](../../tests/dsl/main.rs), [`tests/p2_p3_routing_middleware.rs`](../../tests/p2_p3_routing_middleware.rs), [`crates/tokio/tests/p3_p4_p7_runtime.rs`](../../crates/tokio/tests/p3_p4_p7_runtime.rs), [`crates/sqlite/tests/p7_logged_albums.rs`](../../crates/sqlite/tests/p7_logged_albums.rs), and [`tests/m2_examples_acceptance.rs`](../../tests/m2_examples_acceptance.rs). Confirmation uses typed inline buttons and `CallbackCodec`, counting clear operations separately from user replies.
 
 | Step | What to combine | Exit criterion |
 | --- | --- | --- |

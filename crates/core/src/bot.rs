@@ -6,11 +6,12 @@ use std::sync::Arc;
 use core::future::ready;
 use core::marker::PhantomData;
 
+use crate::metadata::PluginMeta;
 #[cfg(feature = "std")]
 use crate::scope::TurnScope;
 use crate::wait::WaitScope;
 #[cfg(feature = "std")]
-use crate::wait::{WaitAttemptId, WaitHandle, WaitSlot, WaitStepKind, run_turn_with_wait};
+use crate::wait::{WaitAttemptId, WaitHandle, WaitSlot, WaitStepKind, run_turn_with_wait_in_scope};
 
 /// Event assumed by the legacy bot API when the Telegram adapter is enabled.
 /// Specify the event explicitly for a portable program.
@@ -184,6 +185,14 @@ pub trait Plugin<S, E, D, M = DefaultEvent>: Send + Sync {
         ctx: Context<'_, S, D, M>,
     ) -> impl Future<Output = Result<Change<S>, E>> + Send;
 
+    /// Static assembly-time metadata (`allowed_updates` interest and command specs, `P4`).
+    ///
+    /// Defaults to [`PluginMeta::opaque`] so custom hand-written plugins that inspect raw
+    /// updates never suffer accidental `allowed_updates` narrowing.
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::opaque()
+    }
+
     /// Convert a feature's own error to the application's common error.
     fn map_error<T>(self, map: impl Fn(E) -> T + Send + Sync + 'static) -> impl Plugin<S, T, D, M>
     where
@@ -231,6 +240,10 @@ impl<
         }
         result
     }
+
+    fn metadata(&self) -> PluginMeta {
+        self.0.metadata()
+    }
 }
 
 // Keep sibling futures in alternate states of one async function. The frame
@@ -256,6 +269,14 @@ macro_rules! plugin_group {
                     }
                 )+
                 Ok(Change::Pass)
+            }
+
+            fn metadata(&self) -> PluginMeta {
+                let mut meta = PluginMeta::empty();
+                $(
+                    meta = meta.union(self.$index.metadata());
+                )+
+                meta
             }
         }
     };
@@ -299,6 +320,11 @@ pub trait Program<S, E, D, M = DefaultEvent>: Send + Sync {
         self.dispatch(ctx.session, ctx.update)
     }
 
+    /// Static assembly-time metadata collected across all installed plugins (`P4`).
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::opaque()
+    }
+
     /// Attach a plugin. Its types are checked at the registration site.
     fn plugin<P: Plugin<S, E, D, M>>(self, plugin: P) -> impl Program<S, E, D, M>
     where
@@ -330,6 +356,10 @@ impl<S: Send, E: Send, D: Send + Sync, M> Program<S, E, D, M> for Bot<S, E, D, M
         M: Sync,
     {
         ready(Ok(Change::Pass))
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::empty()
     }
 }
 
@@ -364,6 +394,10 @@ impl<S: Sync, E, D: Sync, M: Sync, B: Program<S, E, D, M>, P: Plugin<S, E, D, M>
             claimed => return Ok(claimed),
         }
         self.1.handle(ctx).await
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        self.0.metadata().union(self.1.metadata())
     }
 }
 
@@ -457,7 +491,8 @@ impl<S, M> Actor<S, M> {
     {
         #[cfg(feature = "std")]
         {
-            self.receive_inner(program, update, None).await
+            self.receive_inner(program, update, None, TurnScope::new())
+                .await
         }
         #[cfg(not(feature = "std"))]
         {
@@ -486,7 +521,25 @@ impl<S, M> Actor<S, M> {
         D: Sync + 'static,
         M: Send + Sync + 'static,
     {
-        self.receive_inner(program, update, Some(now_ms)).await
+        self.receive_inner(program, update, Some(now_ms), TurnScope::new())
+            .await
+    }
+
+    /// Run one turn with a caller-supplied [`TurnScope`] (for early-filter facts or assembled albums).
+    #[cfg(feature = "std")]
+    pub async fn receive_with_scope<E, D>(
+        &mut self,
+        program: &impl Program<S, E, D, M>,
+        update: &M,
+        scope: TurnScope,
+    ) -> Result<Outcome, E>
+    where
+        S: Send + Sync + 'static,
+        E: Send + 'static,
+        D: Sync + 'static,
+        M: Send + Sync + 'static,
+    {
+        self.receive_inner(program, update, None, scope).await
     }
 
     #[cfg(feature = "std")]
@@ -495,6 +548,7 @@ impl<S, M> Actor<S, M> {
         program: &impl Program<S, E, D, M>,
         update: &M,
         now_ms: Option<u64>,
+        scope: TurnScope,
     ) -> Result<Outcome, E>
     where
         S: Send + Sync + 'static,
@@ -509,7 +563,7 @@ impl<S, M> Actor<S, M> {
             disarmed: false,
         };
         let (result, returned_wait, step_kind) =
-            run_turn_with_wait(cell, &self.session, program, update).await;
+            run_turn_with_wait_in_scope(cell, &self.session, program, update, scope).await;
         guard.disarmed = true;
         drop(guard);
         match result {

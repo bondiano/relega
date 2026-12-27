@@ -19,12 +19,14 @@ use crate::complete;
 use crate::factory::{self, Factory};
 use crate::mock::{self, Call, Calls, MockClient, RecordedCall};
 
-/// Captured inline button handle storing the rendered `(message_id, callback_data)` so a test
-/// can replay clicks against an older message version with a fresh `callback_query.id` (`T1`).
+/// Captured inline button handle storing the rendered `(chat_id, message_id, callback_data)` so a
+/// test can replay clicks against an older message version with a fresh `callback_query.id` (`T1`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ButtonHandle {
     /// Visible label of the captured button.
     pub label: String,
+    /// Telegram `chat_id` where the button was rendered.
+    pub chat_id: i64,
     /// Telegram `message_id` carrying this button.
     pub message_id: i64,
     /// Exact `callback_data` encoded on the button.
@@ -209,8 +211,8 @@ impl<S, R> Conversation<S, R> {
         self
     }
 
-    /// Capture a button `(message_id, callback_data)` from the current turn's rendered keyboard
-    /// into `slot` so a later turn can click the old version via [`Self::click_captured`] (`T1`).
+    /// Capture a button `(chat_id, message_id, callback_data)` from the current turn's rendered
+    /// keyboard into `slot` so a later turn can click the old version via [`Self::click_captured`] (`T1`).
     #[track_caller]
     pub fn capture_button(mut self, label: impl Into<String>, slot: &ButtonSlot) -> Self {
         let turn = self
@@ -219,6 +221,24 @@ impl<S, R> Conversation<S, R> {
             .expect("send an update before capturing a button");
         turn.captures
             .push((label.into(), None, slot.clone(), Location::caller()));
+        self
+    }
+
+    /// Capture the `index`-th (0-based) button matching `label` from the current turn's
+    /// rendered keyboard into `slot` (`T1`).
+    #[track_caller]
+    pub fn capture_button_nth(
+        mut self,
+        label: impl Into<String>,
+        index: usize,
+        slot: &ButtonSlot,
+    ) -> Self {
+        let turn = self
+            .turns
+            .last_mut()
+            .expect("send an update before capturing a button");
+        turn.captures
+            .push((label.into(), Some(index), slot.clone(), Location::caller()));
         self
     }
 
@@ -409,7 +429,7 @@ where
     where
         S: Send + Sync + 'static,
     {
-        let (client, calls) = mock::message_client();
+        let (client, calls) = mock::interactive_client();
         self.run_with(&build(client), init, &calls)
     }
 
@@ -539,7 +559,7 @@ fn resolve_turn_action(
             ))
         }
         TurnAction::ClickCaptured {
-            factory,
+            mut factory,
             update_id,
             slot,
         } => {
@@ -549,7 +569,8 @@ fn resolve_turn_action(
                     index + 1,
                 ))
             })?;
-            let chat_id = factory.chat_id;
+            let chat_id = handle.chat_id;
+            factory.chat_id = chat_id;
             Ok((
                 factory.callback_on_message(update_id, handle.message_id, handle.callback_data),
                 Some(chat_id),
@@ -566,6 +587,19 @@ pub(crate) fn is_keyboard_bearing_method(method: &str) -> bool {
             | "sendVideo"
             | "sendAnimation"
             | "sendDocument"
+            | "sendAudio"
+            | "sendVoice"
+            | "sendSticker"
+            | "sendDice"
+            | "sendPoll"
+            | "sendLocation"
+            | "sendVenue"
+            | "sendContact"
+            | "sendGame"
+            | "sendInvoice"
+            | "sendPaidMedia"
+            | "sendWidget"
+            | "sendSharedWidget"
             | "editMessageText"
             | "editMessageCaption"
             | "editMessageMedia"
@@ -576,12 +610,30 @@ pub(crate) fn is_keyboard_bearing_method(method: &str) -> bool {
 pub(crate) fn is_message_send_method(method: &str) -> bool {
     matches!(
         method,
-        "sendMessage" | "sendPhoto" | "sendVideo" | "sendAnimation" | "sendDocument"
+        "sendMessage"
+            | "sendPhoto"
+            | "sendVideo"
+            | "sendAnimation"
+            | "sendDocument"
+            | "sendAudio"
+            | "sendVoice"
+            | "sendSticker"
+            | "sendDice"
+            | "sendPoll"
+            | "sendLocation"
+            | "sendVenue"
+            | "sendContact"
+            | "sendGame"
+            | "sendInvoice"
+            | "sendPaidMedia"
+            | "sendWidget"
+            | "sendSharedWidget"
     )
 }
 
 pub(crate) fn extract_inline_buttons_from_body(
     body: &Value,
+    chat_id: i64,
     message_id: i64,
 ) -> Option<Vec<ButtonHandle>> {
     let rows = body
@@ -598,6 +650,7 @@ pub(crate) fn extract_inline_buttons_from_body(
                 ) {
                     buttons.push(ButtonHandle {
                         label: text.to_owned(),
+                        chat_id,
                         message_id,
                         callback_data: data.to_owned(),
                     });
@@ -650,7 +703,7 @@ fn update_chat_keyboards(
                     .saturating_add(1)
             });
         last_updated_chat = Some(chat_id);
-        if let Some(buttons) = extract_inline_buttons_from_body(&call.body, message_id) {
+        if let Some(buttons) = extract_inline_buttons_from_body(&call.body, chat_id, message_id) {
             keyboards_by_chat.insert(chat_id, (message_id, buttons));
         } else if is_message_send_method(call.method)
             || keyboards_by_chat

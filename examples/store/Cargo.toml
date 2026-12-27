@@ -1,0 +1,29 @@
+[package]
+name = "relega-store"
+description = "Example 10: Telegram inline catalog, Stars/fiat payments, C6 pre-checkout priority, and durable fulfillment"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+relega-client = { workspace = true, default-features = false, features = ["std"] }
+relega-core = { workspace = true, features = ["std", "telegram"] }
+relega-sqlite.workspace = true
+relega-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+relega-testing.workspace = true
+relega-tokio = { workspace = true, features = ["telegram"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }

@@ -11,13 +11,19 @@ use std::{
 use relega_client::{
     ClientError, Execute,
     model::{BotFullInfo, Update},
-    requests::{DeleteWebhook, GetMe, GetUpdates, GetWebhookInfo},
-    update_info::UpdateKind,
+    requests::{DeleteMyCommands, DeleteWebhook, GetMe, GetUpdates, GetWebhookInfo, SetMyCommands},
+    update_info::{UPDATE_FIELDS, UpdateKind},
 };
 use relega_core::bot::Program;
+use relega_core::metadata::{
+    CommandCatalog, CommandLocalizer, CommandSyncConfig, PluginMeta, UpdateInterest,
+    is_telegram_opt_in_update,
+};
+use relega_core::scope::TurnScope;
 use thiserror::Error;
 use tokio::{runtime::Handle, sync::watch, task::JoinHandle, time::sleep};
 
+use crate::commands::{CommandSyncError, publish_commands};
 use crate::webhook::IngressFuture;
 use crate::{Actors, ConfigError, Initialize, Registry, RejectReason};
 
@@ -104,9 +110,15 @@ pub trait DurableIngress: Send + Sync + 'static {
     }
 }
 
-/// Terminal failures delivered once by [`Running::wait`].
+/// Terminal failures returned by [`Polling::start`] or delivered once by [`Running::wait`].
 #[derive(Debug, Error)]
 pub enum PollError<X> {
+    /// Configuration or registry-claim validation failed before contacting Telegram.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// Opt-in startup command synchronization (`setMyCommands` / `deleteMyCommands`) failed (`AC-P4.2`).
+    #[error(transparent)]
+    Commands(#[from] CommandSyncError<X>),
     /// An API call failed permanently.
     #[error("Telegram polling failed: {0}")]
     Api(X),
@@ -194,11 +206,76 @@ struct Settings {
     timeout: u32,
     interval: Option<Duration>,
     allowed: Option<Vec<String>>,
+    extra_allowed: Vec<UpdateKind>,
     drop_pending: bool,
     grace: Duration,
     durable: Option<Arc<dyn DurableIngress>>,
     ingress_only: bool,
     retry_unknown: bool,
+    command_sync: Option<CommandSyncConfig>,
+    command_localizer: Option<Arc<dyn CommandLocalizer>>,
+}
+
+/// Resolve effective `allowed_updates` for polling or webhook (`AC-P4.3`).
+///
+/// - Explicit override always wins verbatim.
+/// - Statically known `Kinds(set)` unions `extra` and narrows the subscription.
+/// - `Opaque` disables narrowing:
+///   - When no opt-in Telegram update kinds (`chat_member`, `message_reaction`,
+///     `message_reaction_count`) were requested anywhere in the program or `extra`, emits
+///     `Some(vec![])` so Telegram resets any previously narrow subscription to its default set.
+///   - When any opt-in kind was requested, emits every default Telegram update field plus
+///     those requested opt-in kinds so narrowing stays disabled **without** silently dropping
+///     opt-in updates.
+/// - `Empty` emits `Some(extra)` when `extra` is non-empty, or `None` when empty.
+pub(crate) fn resolve_allowed_updates(
+    explicit_override: Option<Vec<String>>,
+    meta: &PluginMeta,
+    extra: &[UpdateKind],
+) -> Option<Vec<String>> {
+    if let Some(override_list) = explicit_override {
+        return Some(override_list);
+    }
+    let mut opt_in = meta.opt_in_updates.clone();
+    for &kind in extra {
+        if is_telegram_opt_in_update(kind) {
+            opt_in.insert(kind);
+        }
+    }
+    match meta
+        .update_interest
+        .clone()
+        .with_extra(extra.iter().copied())
+    {
+        UpdateInterest::Empty => None,
+        UpdateInterest::Kinds(set) => {
+            let mut names: Vec<String> = set
+                .into_iter()
+                .map(|kind| kind.as_str().to_owned())
+                .collect();
+            names.sort();
+            names.dedup();
+            Some(names)
+        }
+        UpdateInterest::Opaque => {
+            if opt_in.is_empty() {
+                Some(Vec::new())
+            } else {
+                let mut names: Vec<String> = UPDATE_FIELDS
+                    .iter()
+                    .filter(|&&field| {
+                        UpdateKind::from_field_name(field).is_none_or(|kind| {
+                            !is_telegram_opt_in_update(kind) || opt_in.contains(&kind)
+                        })
+                    })
+                    .map(|&field| field.to_owned())
+                    .collect();
+                names.sort();
+                names.dedup();
+                Some(names)
+            }
+        }
+    }
 }
 
 /// A typed source of Telegram updates. The managed client and a custom
@@ -213,6 +290,16 @@ pub trait Source: Send + Sync + 'static {
         drop_pending: bool,
     ) -> impl Future<Output = Result<Option<BotFullInfo>, PollError<Self::Error>>> + Send;
 
+    /// Execute opt-in startup command synchronization before `on_start` (`AC-P4.1`, `AC-P4.2`).
+    fn sync_commands(
+        &self,
+        _catalog: &CommandCatalog,
+        _config: &CommandSyncConfig,
+        _localizer: Option<&dyn CommandLocalizer>,
+    ) -> impl Future<Output = Result<(), PollError<Self::Error>>> + Send {
+        ready(Ok(()))
+    }
+
     /// Fetch one batch with an already computed offset and capacity.
     fn fetch(
         &self,
@@ -226,13 +313,21 @@ pub trait Source: Send + Sync + 'static {
     fn recover(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send;
 }
 
-/// The Bot API operations needed for managed startup and webhook recovery.
+/// The Bot API operations needed for managed startup and webhook recovery (without opt-in command sync).
 #[doc(hidden)]
 pub struct Managed<A>(A);
+
+/// Managed Bot API source with opt-in `P4` command-menu synchronization enabled.
+#[doc(hidden)]
+pub struct SyncManaged<A>(A);
 
 /// An application-managed feed that only needs the generated `GetUpdates` request.
 #[doc(hidden)]
 pub struct Feed<A, F>(A, F);
+
+/// Application-managed feed with opt-in `P4` command-menu synchronization enabled.
+#[doc(hidden)]
+pub struct SyncFeed<A, F>(A, F);
 
 impl<A, X> Source for Managed<A>
 where
@@ -250,22 +345,7 @@ where
         &self,
         drop_pending: bool,
     ) -> Result<Option<BotFullInfo>, PollError<Self::Error>> {
-        let me = self.0.execute(GetMe::new()).await.map_err(PollError::Api)?;
-        let mut delete = DeleteWebhook::new();
-        if drop_pending {
-            delete = delete.drop_pending_updates(true);
-        }
-        let deleted = self.0.execute(delete).await.map_err(|error| {
-            if drop_pending {
-                PollError::DropPending(error)
-            } else {
-                PollError::Api(error)
-            }
-        })?;
-        if !deleted {
-            return Err(PollError::Webhook);
-        }
-        Ok(Some(me))
+        prepare_managed(&self.0, drop_pending).await
     }
 
     fn fetch(
@@ -276,36 +356,122 @@ where
     }
 
     fn retry(&self, error: &Self::Error) -> Retry {
-        match error {
-            ClientError::Telegram { code: 409, .. } => Retry::Conflict,
-            ClientError::Telegram {
-                code: 429,
-                parameters,
-                ..
-            } => parameters
-                .as_ref()
-                .and_then(|p| p.retry_after)
-                .and_then(|s| u64::try_from(s).ok())
-                .map_or(Retry::Backoff, |s| {
-                    Retry::After(Duration::from_secs(s.max(1)))
-                }),
-            ClientError::Transport {
-                transient: true, ..
-            }
-            | ClientError::Telegram {
-                code: 500..=599, ..
-            } => Retry::Backoff,
-            _ => Retry::Stop,
-        }
+        retry_client_error(error)
     }
 
     async fn recover(&self) -> Result<bool, Self::Error> {
-        let webhook = self.0.execute(GetWebhookInfo::new()).await?;
-        if webhook.url.is_empty() {
-            return Ok(false);
-        }
-        self.0.execute(DeleteWebhook::new()).await
+        recover_managed(&self.0).await
     }
+}
+
+impl<A, X> Source for SyncManaged<A>
+where
+    A: Execute<GetMe, Error = ClientError<X>>
+        + Execute<DeleteWebhook, Error = ClientError<X>>
+        + Execute<GetWebhookInfo, Error = ClientError<X>>
+        + Execute<GetUpdates, Error = ClientError<X>>
+        + Execute<SetMyCommands, Error = ClientError<X>>
+        + Execute<DeleteMyCommands, Error = ClientError<X>>
+        + Send
+        + 'static,
+    X: Send + 'static,
+{
+    type Error = ClientError<X>;
+
+    async fn prepare(
+        &self,
+        drop_pending: bool,
+    ) -> Result<Option<BotFullInfo>, PollError<Self::Error>> {
+        prepare_managed(&self.0, drop_pending).await
+    }
+
+    async fn sync_commands(
+        &self,
+        catalog: &CommandCatalog,
+        config: &CommandSyncConfig,
+        localizer: Option<&dyn CommandLocalizer>,
+    ) -> Result<(), PollError<Self::Error>> {
+        let _ = publish_commands(&self.0, catalog, config, localizer)
+            .await
+            .map_err(PollError::Commands)?;
+        Ok(())
+    }
+
+    fn fetch(
+        &self,
+        request: GetUpdates,
+    ) -> impl Future<Output = Result<Vec<Update>, Self::Error>> + Send {
+        self.0.execute(request)
+    }
+
+    fn retry(&self, error: &Self::Error) -> Retry {
+        retry_client_error(error)
+    }
+
+    async fn recover(&self) -> Result<bool, Self::Error> {
+        recover_managed(&self.0).await
+    }
+}
+
+async fn prepare_managed<A, X>(
+    api: &A,
+    drop_pending: bool,
+) -> Result<Option<BotFullInfo>, PollError<ClientError<X>>>
+where
+    A: Execute<GetMe, Error = ClientError<X>> + Execute<DeleteWebhook, Error = ClientError<X>>,
+{
+    let me = api.execute(GetMe::new()).await.map_err(PollError::Api)?;
+    let mut delete = DeleteWebhook::new();
+    if drop_pending {
+        delete = delete.drop_pending_updates(true);
+    }
+    let deleted = api.execute(delete).await.map_err(|error| {
+        if drop_pending {
+            PollError::DropPending(error)
+        } else {
+            PollError::Api(error)
+        }
+    })?;
+    if !deleted {
+        return Err(PollError::Webhook);
+    }
+    Ok(Some(me))
+}
+
+fn retry_client_error<X>(error: &ClientError<X>) -> Retry {
+    match error {
+        ClientError::Telegram { code: 409, .. } => Retry::Conflict,
+        ClientError::Telegram {
+            code: 429,
+            parameters,
+            ..
+        } => parameters
+            .as_ref()
+            .and_then(|p| p.retry_after)
+            .and_then(|s| u64::try_from(s).ok())
+            .map_or(Retry::Backoff, |s| {
+                Retry::After(Duration::from_secs(s.max(1)))
+            }),
+        ClientError::Transport {
+            transient: true, ..
+        }
+        | ClientError::Telegram {
+            code: 500..=599, ..
+        } => Retry::Backoff,
+        _ => Retry::Stop,
+    }
+}
+
+async fn recover_managed<A, X>(api: &A) -> Result<bool, ClientError<X>>
+where
+    A: Execute<GetWebhookInfo, Error = ClientError<X>>
+        + Execute<DeleteWebhook, Error = ClientError<X>>,
+{
+    let webhook = api.execute(GetWebhookInfo::new()).await?;
+    if webhook.url.is_empty() {
+        return Ok(false);
+    }
+    api.execute(DeleteWebhook::new()).await
 }
 
 impl<A, F> Source for Feed<A, F>
@@ -321,6 +487,53 @@ where
         _: bool,
     ) -> impl Future<Output = Result<Option<BotFullInfo>, PollError<Self::Error>>> + Send {
         ready(Ok(None))
+    }
+
+    fn fetch(
+        &self,
+        request: GetUpdates,
+    ) -> impl Future<Output = Result<Vec<Update>, Self::Error>> + Send {
+        self.0.execute(request)
+    }
+
+    fn retry(&self, error: &Self::Error) -> Retry {
+        (self.1)(error)
+    }
+
+    fn recover(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        ready(Ok(false))
+    }
+}
+
+impl<A, F> Source for SyncFeed<A, F>
+where
+    A: Execute<GetUpdates>
+        + Execute<SetMyCommands, Error = <A as Execute<GetUpdates>>::Error>
+        + Execute<DeleteMyCommands, Error = <A as Execute<GetUpdates>>::Error>
+        + Send
+        + 'static,
+    <A as Execute<GetUpdates>>::Error: Send + 'static,
+    F: Fn(&<A as Execute<GetUpdates>>::Error) -> Retry + Send + Sync + 'static,
+{
+    type Error = <A as Execute<GetUpdates>>::Error;
+
+    fn prepare(
+        &self,
+        _: bool,
+    ) -> impl Future<Output = Result<Option<BotFullInfo>, PollError<Self::Error>>> + Send {
+        ready(Ok(None))
+    }
+
+    async fn sync_commands(
+        &self,
+        catalog: &CommandCatalog,
+        config: &CommandSyncConfig,
+        localizer: Option<&dyn CommandLocalizer>,
+    ) -> Result<(), PollError<Self::Error>> {
+        let _ = publish_commands(&self.0, catalog, config, localizer)
+            .await
+            .map_err(PollError::Commands)?;
+        Ok(())
     }
 
     fn fetch(
@@ -387,11 +600,14 @@ impl<A, B> Polling<A, B> {
                 timeout: 30,
                 interval: None,
                 allowed: None,
+                extra_allowed: Vec::new(),
                 drop_pending: false,
                 grace: Duration::from_secs(5),
                 durable: None,
                 ingress_only: false,
                 retry_unknown: false,
+                command_sync: None,
+                command_localizer: None,
             },
             start_hook: |_| {},
             stop_hook: |_| {},
@@ -425,9 +641,33 @@ impl<A, B, Start, Stop> Polling<A, B, Start, Stop> {
         self
     }
 
-    /// Send an explicit subscription. An empty list resets Telegram's previous filter.
+    /// Send an explicit `allowed_updates` override, bypassing static inference (`AC-P4.3`).
+    /// An empty list resets Telegram's previous filter.
     pub fn allowed_updates(mut self, kinds: impl IntoIterator<Item = UpdateKind>) -> Self {
-        self.settings.allowed = Some(kinds.into_iter().map(|k| k.as_str().to_owned()).collect());
+        let mut names: Vec<String> = kinds.into_iter().map(|k| k.as_str().to_owned()).collect();
+        names.sort();
+        names.dedup();
+        self.settings.allowed = Some(names);
+        self
+    }
+
+    /// Alias for [`Self::allowed_updates`] explicitly highlighting override intent (`AC-P4.3`).
+    pub fn allowed_updates_override(self, kinds: impl IntoIterator<Item = UpdateKind>) -> Self {
+        self.allowed_updates(kinds)
+    }
+
+    /// Add extra [`UpdateKind`]s to the statically inferred subscription (`AC-P4.3`).
+    ///
+    /// Has no effect on narrowing if an opaque/fallback/filtered/unknown branch already disabled
+    /// automatic narrowing, while preserving explicitly requested opt-in Telegram update kinds.
+    pub fn extra_allowed_updates(mut self, kinds: impl IntoIterator<Item = UpdateKind>) -> Self {
+        self.settings.extra_allowed.extend(kinds);
+        self
+    }
+
+    /// Attach a [`CommandLocalizer`] (for example `relega_i18n::Catalog`) for localized command menus (`AC-P4.2`).
+    pub fn command_localizer(mut self, localizer: impl CommandLocalizer + 'static) -> Self {
+        self.settings.command_localizer = Some(Arc::new(localizer));
         self
     }
 
@@ -480,6 +720,59 @@ impl<A, B, Start, Stop> Polling<A, B, Start, Stop> {
     }
 }
 
+impl<A, B, Start, Stop> Polling<Managed<A>, B, Start, Stop> {
+    /// Enable opt-in startup command publication via `setMyCommands` before `on_start` (`AC-P4.1`, `AC-P4.2`).
+    ///
+    /// Only bots that opt into command synchronization need `Execute<SetMyCommands>` and
+    /// `Execute<DeleteMyCommands>` on `api`.
+    pub fn sync_commands(
+        mut self,
+        config: CommandSyncConfig,
+    ) -> Polling<SyncManaged<A>, B, Start, Stop> {
+        self.settings.command_sync = Some(config);
+        Polling {
+            api: SyncManaged(self.api.0),
+            actors: self.actors,
+            settings: self.settings,
+            start_hook: self.start_hook,
+            stop_hook: self.stop_hook,
+        }
+    }
+}
+
+impl<A, B, Start, Stop> Polling<SyncManaged<A>, B, Start, Stop> {
+    /// Update the opt-in startup command publication configuration (`AC-P4.1`, `AC-P4.2`).
+    pub fn sync_commands(mut self, config: CommandSyncConfig) -> Self {
+        self.settings.command_sync = Some(config);
+        self
+    }
+}
+
+impl<A, F, B, Start, Stop> Polling<Feed<A, F>, B, Start, Stop> {
+    /// Enable opt-in startup command publication on a custom `from_updates` feed (`AC-P4.1`, `AC-P4.2`).
+    pub fn sync_commands(
+        mut self,
+        config: CommandSyncConfig,
+    ) -> Polling<SyncFeed<A, F>, B, Start, Stop> {
+        self.settings.command_sync = Some(config);
+        Polling {
+            api: SyncFeed(self.api.0, self.api.1),
+            actors: self.actors,
+            settings: self.settings,
+            start_hook: self.start_hook,
+            stop_hook: self.stop_hook,
+        }
+    }
+}
+
+impl<A, F, B, Start, Stop> Polling<SyncFeed<A, F>, B, Start, Stop> {
+    /// Update the opt-in startup command publication configuration (`AC-P4.1`, `AC-P4.2`).
+    pub fn sync_commands(mut self, config: CommandSyncConfig) -> Self {
+        self.settings.command_sync = Some(config);
+        self
+    }
+}
+
 impl<A, P, I, R, K, S, E, D, Start, Stop>
     Polling<A, Actors<Registry<P, I, R>, K, S, E, D>, Start, Stop>
 where
@@ -494,13 +787,17 @@ where
     Start: FnOnce(&BotFullInfo) + Send + 'static,
     Stop: FnOnce(Status) + Send + 'static,
 {
-    /// Start one polling loop on the caller's runtime. Configuration errors
-    /// return synchronously. Network and handler lifecycle errors go to the handle.
+    /// Start one polling loop on the caller's runtime (`R2`, `P4`).
+    ///
+    /// Configuration errors return synchronously. Managed startup (`getMe`, `deleteWebhook`,
+    /// opt-in `setMyCommands`, `on_start`) runs in [`Status::Starting`]; any terminal startup
+    /// error aborts before `on_start`, shuts down `actors`, transitions to [`Status::Failed`],
+    /// invokes `on_stop(Status::Failed)`, and surfaces from [`Running::wait`].
     pub fn start(self) -> Result<Running<A::Error>, ConfigError> {
         let Self {
             api,
             actors,
-            settings,
+            mut settings,
             start_hook,
             stop_hook,
         } = self;
@@ -512,6 +809,11 @@ where
         }
         let runtime = Handle::try_current().map_err(|_| ConfigError::MissingRuntime)?;
         actors.claim_poller()?;
+
+        let meta = actors.program_metadata();
+        settings.allowed =
+            resolve_allowed_updates(settings.allowed.take(), &meta, &settings.extra_allowed);
+
         let (stop, mut shutdown) = watch::channel(());
         let (state, progress) = watch::channel(Progress {
             status: Status::Starting,
@@ -522,7 +824,7 @@ where
                 biased;
                 _ = shutdown.changed() => Ok(()),
                 () = actors.closing() => Ok(()),
-                result = actors.poll(&api, &settings, start_hook, &state) => result,
+                result = actors.poll(&api, &settings, &meta, start_hook, &state) => result,
             };
             let drained = actors.shutdown(settings.grace).await;
             let result = result.and(if drained {
@@ -576,24 +878,30 @@ where
         &self,
         api: &A,
         options: &Settings,
+        meta: &PluginMeta,
         start: impl FnOnce(&BotFullInfo) + Send,
         state: &watch::Sender<Progress>,
     ) -> Result<(), PollError<A::Error>> {
         let mut delays = Backoff::default();
-        loop {
+        let bot_info = loop {
             match api.prepare(options.drop_pending).await {
-                Ok(me) => {
-                    if let Some(me) = me {
-                        start(&me);
-                    }
-                    break;
-                }
+                Ok(me) => break me,
                 Err(PollError::Api(error)) => match api.retry(&error) {
                     Retry::Stop | Retry::Conflict => return Err(PollError::Api(error)),
                     policy => delays.pause(policy).await,
                 },
                 Err(fatal) => return Err(fatal),
             }
+        };
+
+        if let Some(sync_cfg) = &options.command_sync {
+            let catalog = meta.command_catalog();
+            api.sync_commands(&catalog, sync_cfg, options.command_localizer.as_deref())
+                .await?;
+        }
+
+        if let Some(me) = &bot_info {
+            start(me);
         }
         state.send_modify(|p| p.status = Status::Running);
         let interval = options.interval.unwrap_or(if options.timeout == 0 {
@@ -665,6 +973,7 @@ where
         options: &Settings,
     ) -> Result<(), PollError<X>> {
         enum PendingItem<K> {
+            Skipped,
             IngressOnly {
                 blocking_key: String,
                 update: Box<Update>,
@@ -673,13 +982,15 @@ where
                 actor_key: K,
                 ingress_key: Option<String>,
                 update: Box<Update>,
+                scope: TurnScope,
             },
         }
 
         impl<K: Eq + Hash> PendingItem<K> {
-            const fn update(&self) -> &Update {
+            fn update(&self) -> Option<&Update> {
                 match self {
-                    Self::IngressOnly { update, .. } | Self::Actor { update, .. } => update,
+                    Self::Skipped => None,
+                    Self::IngressOnly { update, .. } | Self::Actor { update, .. } => Some(update),
                 }
             }
 
@@ -689,6 +1000,7 @@ where
                 blocked_actors: &HashSet<K>,
             ) -> bool {
                 match self {
+                    Self::Skipped => false,
                     Self::IngressOnly { blocking_key, .. } => blocked_keys.contains(blocking_key),
                     Self::Actor {
                         actor_key,
@@ -711,6 +1023,7 @@ where
                 K: Clone,
             {
                 match self {
+                    Self::Skipped => {}
                     Self::IngressOnly { blocking_key, .. } => {
                         blocked_keys.insert(blocking_key.clone());
                     }
@@ -736,6 +1049,10 @@ where
         for (index, update) in updates.into_iter().enumerate() {
             let id = update.update_id;
             let next = id.checked_add(1).ok_or(PollError::Overflow { index })?;
+            let Some(scope) = self.run_early_filters(&update) else {
+                pending.push((next, Some(PendingItem::Skipped)));
+                continue;
+            };
             let ingress_key = durable.and_then(|ingress| ingress.blocking_key(&update));
             let item = if options.ingress_only
                 && let Some(blocking_key) = ingress_key
@@ -754,6 +1071,7 @@ where
                     actor_key,
                     ingress_key,
                     update: Box::new(update),
+                    scope,
                 }
             };
             pending.push((next, Some(item)));
@@ -769,13 +1087,19 @@ where
                 let Some(item) = entry.take() else {
                     continue;
                 };
+                if matches!(item, PendingItem::Skipped) {
+                    advanced = true;
+                    continue;
+                }
                 if item.is_blocked(&blocked_keys, &blocked_actors) {
                     *entry = Some(item);
                     continue;
                 }
-                if let Some(ingress) = durable {
-                    let id = item.update().update_id;
-                    match ingress.admit(item.update()).await {
+                if let Some(ingress) = durable
+                    && let Some(update_ref) = item.update()
+                {
+                    let id = update_ref.update_id;
+                    match ingress.admit(update_ref).await {
                         Ok(IngressAdmission::Accepted) => {
                             if options.ingress_only {
                                 advanced = true;
@@ -812,14 +1136,15 @@ where
                     }
                 }
                 match item {
-                    PendingItem::IngressOnly { .. } => {
+                    PendingItem::Skipped | PendingItem::IngressOnly { .. } => {
                         advanced = true;
                     }
                     PendingItem::Actor {
                         actor_key,
                         ingress_key,
                         update,
-                    } => match self.admit(actor_key.clone(), update) {
+                        scope,
+                    } => match self.admit_with_scope(actor_key.clone(), update, scope.clone()) {
                         Ok(ticket) => {
                             drop(ticket);
                             advanced = true;
@@ -837,6 +1162,7 @@ where
                                         actor_key,
                                         ingress_key,
                                         update: rejected.update,
+                                        scope,
                                     });
                                     break;
                                 }
@@ -852,6 +1178,7 @@ where
                                 actor_key,
                                 ingress_key,
                                 update: rejected.update,
+                                scope,
                             });
                         }
                     },

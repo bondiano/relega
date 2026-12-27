@@ -14,8 +14,8 @@ use relega_types::{ChatId, RenderedText};
 
 use crate::requests::{
     AnswerCallbackQuery, EditMessageReplyMarkup, EditMessageText, ForwardMessage, MessageOrBoolean,
-    ReplyMarkup, SendDice, SendDocument, SendMediaGroup, SendMessage, SendPhoto, SendPoll,
-    SendSticker,
+    ReplyMarkup, SendDice, SendDocument, SendInvoice, SendMediaGroup, SendMessage, SendPaidMedia,
+    SendPhoto, SendPoll, SendSticker,
 };
 use crate::{Album, AlbumError, Execute, FileSource, InputFile};
 
@@ -245,6 +245,29 @@ impl<'a, A> Reply<'a, A> {
             sent.push(self.rendered(&rendered).await?);
         }
         Ok(sent)
+    }
+
+    /// Send a Telegram invoice (`SendInvoice`) addressed to this reply target (`AC-P5.1`, `AC-E2.1`).
+    pub async fn invoice(&self, mut request: SendInvoice) -> Result<Message, A::Error>
+    where
+        A: Execute<SendInvoice>,
+    {
+        request.chat_id = self.target.chat_id.clone();
+        request.message_thread_id = self.target.message_thread_id;
+        request.direct_messages_topic_id = self.target.direct_messages_topic_id;
+        self.api.execute(request).await
+    }
+
+    /// Send paid media (`SendPaidMedia`) addressed to this reply target (`AC-P5.1`, `AC-E2.5`).
+    pub async fn paid_media(&self, mut request: SendPaidMedia) -> Result<Message, A::Error>
+    where
+        A: Execute<SendPaidMedia>,
+    {
+        request.chat_id = self.target.chat_id.clone();
+        request.message_thread_id = self.target.message_thread_id;
+        request.direct_messages_topic_id = self.target.direct_messages_topic_id;
+        request.business_connection_id = self.target.business_connection_id.clone();
+        self.api.execute(request).await
     }
 
     /// Quote `source_message_id` when present, or degrade cleanly to a regular send when `None` (`AC-P5.1`).

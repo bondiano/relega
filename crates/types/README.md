@@ -23,6 +23,10 @@ Telegram Bot API 10.5 models for `no_std` with `alloc`. The [core](../core/READM
 
 `Update::event()` distinguishes [empty, unknown and ambiguous events](tests/update_event.rs). These are Telegram wire shapes. Applications choose their own actor keys. `method_info::is_idempotent` returns `false` for unknown methods and guides [client retries](../client/README.md#retry). It keeps no record of calls.
 
+## Schema coverage vs. bot feature access
+
+Having a type or method in the pinned Bot API 10.5 schema verifies **offline wire shape and JSON serialization/deserialization** (for example HTML widgets, unique gifts, business account gifts, TON wallet fields, and rich quotes). It does **not** imply that a specific bot token has live Telegram permission or platform enablement for that feature — Telegram still enforces per-bot and per-account feature access at delivery time.
+
 ## Verification
 
 ```sh

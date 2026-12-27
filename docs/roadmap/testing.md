@@ -36,9 +36,9 @@ Run `cargo relega test agents` for the [portable core and WebSocket example](age
 
 <a id="click"></a>
 
-### Label-based clicks for admin · M2
+### Label-based clicks for admin · M2 · Implemented
 
-With [P6](plugins.md#p6), add a step like `click("Yes")` to `conversation()`. Pull `message_id` from the mock response and `callback_data` from the rendered keyboard. Switch author with `as_user`. If no button matches or two match, display available labels and require disambiguation. Capturing a button handle allows clicking the old version after an edit with a fresh query ID. Keep `send_callback` for forged payloads. The [window driver](#t3) builds on the same mechanism.
+Implemented in [`crates/testing/src/conversation.rs`](../../crates/testing/src/conversation.rs) and verified in [`crates/testing/tests/conversation.rs`](../../crates/testing/tests/conversation.rs) and [`tests/dsl/conversation.rs`](../../tests/dsl/conversation.rs): `click("Yes")`, `click_nth`, `capture_button` / `capture_button_nth`, `click_captured` (fresh `query_id` after edit), `as_user`, 0/>=2 diagnostics listing available labels, and `send_callback` for forged payloads. The [window driver](#t3) builds on the same mechanism.
 
 <a id="t2"></a>
 

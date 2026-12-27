@@ -10,7 +10,7 @@ Disable default features to build without Telegram. Use `Bot::new(dependencies).
 
 The [counter test](tests/agents.rs) drives an actor directly, including a rejected write, overflow and expiration. The [router](src/router.rs) and [scenes](src/scene.rs) work with application events. For a bounded queue and one actor per key, see [`Registry::keyed`](../tokio/README.md#application-events).
 
-For routed events, implement `Routable` to borrow the payload used by matchers. Use `Router::for_event()` or `impl_scene! { Form on Input { ... } }`. A plugin that handles the entire event directly can read `ctx.update`. Pure `impl_scene! { Form on &str => String { ... } }` transitions need neither a router nor an actor.
+For routed events, implement `Routable` to borrow the payload used by matchers. Use `Router::for_event()` or `impl_scene! { Form on Input { ... } }` (with optional `Form as "name" on Input`, wildcard `_ => { ... }` rules, and `matcher => ok_fn else on_err` for `on_result`). A plugin that handles the entire event directly can read `ctx.update`. Pure `impl_scene! { Form on &str => String { ... } }` transitions need neither a router nor an actor.
 
 ## Commands and facts
 

@@ -209,14 +209,180 @@ impl Factory {
 
     /// Create an inline query, which has a sender but no chat.
     pub fn inline_query(&self, id: i64, query: impl Into<String>) -> Update {
+        self.inline_query_with_offset(id, query, "")
+    }
+
+    /// Create an inline query with an explicit pagination `offset` (`E1`).
+    pub fn inline_query_with_offset(
+        &self,
+        id: i64,
+        query: impl Into<String>,
+        offset: impl Into<String>,
+    ) -> Update {
         from_value(json!({
             "update_id": id,
             "inline_query": {
                 "id": format!("test_inline_query_{id}"), "from": self.sender(),
-                "query": query.into(), "offset": ""
+                "query": query.into(), "offset": offset.into()
             }
         }))
         .expect("valid inline query fixture")
+    }
+
+    /// Create a `chosen_inline_result` update (`E1`).
+    pub fn chosen_inline_result(
+        &self,
+        id: i64,
+        result_id: impl Into<String>,
+        query: impl Into<String>,
+    ) -> Update {
+        from_value(json!({
+            "update_id": id,
+            "chosen_inline_result": {
+                "result_id": result_id.into(),
+                "from": self.sender(),
+                "query": query.into()
+            }
+        }))
+        .expect("valid chosen_inline_result fixture")
+    }
+
+    /// Create a photo message belonging to an album (`media_group_id`) (`P7`).
+    pub fn media_group_photo(
+        &self,
+        id: i64,
+        media_group_id: impl Into<String>,
+        file_id: impl Into<String>,
+        caption: Option<&str>,
+    ) -> Update {
+        let mut msg = self.envelope(id);
+        msg.media_group_id = Some(media_group_id.into());
+        msg.photo = Some(vec![photo_size(file_id)]);
+        msg.caption = caption.map(str::to_owned);
+        update(id, msg)
+    }
+
+    /// Create a `shipping_query` update (`E2`).
+    pub fn shipping_query(&self, id: i64, payload: impl Into<String>) -> Update {
+        from_value(json!({
+            "update_id": id,
+            "shipping_query": {
+                "id": format!("ship_{id}"),
+                "from": self.sender(),
+                "invoice_payload": payload.into(),
+                "shipping_address": {
+                    "country_code": "US",
+                    "state": "CA",
+                    "city": "San Francisco",
+                    "street_line1": "1 Market St",
+                    "street_line2": "",
+                    "post_code": "94105"
+                }
+            }
+        }))
+        .expect("valid shipping_query fixture")
+    }
+
+    /// Create a `pre_checkout_query` update (`E2`).
+    pub fn pre_checkout_query(
+        &self,
+        id: i64,
+        currency: impl Into<String>,
+        total_amount: i64,
+        payload: impl Into<String>,
+    ) -> Update {
+        from_value(json!({
+            "update_id": id,
+            "pre_checkout_query": {
+                "id": format!("pcq_{id}"),
+                "from": self.sender(),
+                "currency": currency.into(),
+                "total_amount": total_amount,
+                "invoice_payload": payload.into()
+            }
+        }))
+        .expect("valid pre_checkout_query fixture")
+    }
+
+    /// Create a message carrying `successful_payment` (`E2`).
+    pub fn successful_payment(
+        &self,
+        id: i64,
+        currency: impl Into<String>,
+        total_amount: i64,
+        payload: impl Into<String>,
+        telegram_charge_id: impl Into<String>,
+        provider_charge_id: impl Into<String>,
+    ) -> Update {
+        let mut msg = self.envelope(id);
+        msg.successful_payment = Some(
+            from_value(json!({
+                "currency": currency.into(),
+                "total_amount": total_amount,
+                "invoice_payload": payload.into(),
+                "telegram_payment_charge_id": telegram_charge_id.into(),
+                "provider_payment_charge_id": provider_charge_id.into()
+            }))
+            .expect("valid successful_payment fixture"),
+        );
+        update(id, msg)
+    }
+
+    /// Create a `purchased_paid_media` update (`E2`).
+    pub fn purchased_paid_media(&self, id: i64, payload: impl Into<String>) -> Update {
+        from_value(json!({
+            "update_id": id,
+            "purchased_paid_media": {
+                "from": self.sender(),
+                "paid_media_payload": payload.into()
+            }
+        }))
+        .expect("valid purchased_paid_media fixture")
+    }
+
+    /// Create a message carrying Mini App `web_app_data` (`E4`).
+    pub fn web_app_data(
+        &self,
+        id: i64,
+        button_text: impl Into<String>,
+        data: impl Into<String>,
+    ) -> Update {
+        let mut msg = self.envelope(id);
+        msg.web_app_data = Some(
+            from_value(json!({
+                "data": data.into(),
+                "button_text": button_text.into()
+            }))
+            .expect("valid web_app_data fixture"),
+        );
+        update(id, msg)
+    }
+
+    /// Create a `message_reaction` update (`E5`).
+    pub fn message_reaction(
+        &self,
+        id: i64,
+        message_id: i64,
+        old_emojis: &[&str],
+        new_emojis: &[&str],
+    ) -> Update {
+        let to_json = |list: &[&str]| -> Vec<Value> {
+            list.iter()
+                .map(|e| json!({ "type": "emoji", "emoji": e }))
+                .collect()
+        };
+        from_value(json!({
+            "update_id": id,
+            "message_reaction": {
+                "chat": { "id": self.chat_id, "type": self.chat_type },
+                "message_id": message_id,
+                "user": self.sender(),
+                "date": self.date,
+                "old_reaction": to_json(old_emojis),
+                "new_reaction": to_json(new_emojis)
+            }
+        }))
+        .expect("valid message_reaction fixture")
     }
 }
 

@@ -14,13 +14,20 @@
 
 #[cfg(feature = "telegram")]
 pub mod broadcast;
+#[cfg(feature = "telegram")]
+pub mod chat_action;
+#[cfg(feature = "telegram")]
+pub mod commands;
 pub mod jobs;
 #[cfg(feature = "telegram")]
 mod polling;
 #[cfg(feature = "telegram")]
 pub mod queue;
 mod registry;
+#[cfg(feature = "telegram")]
+pub mod roles;
 mod telemetry;
+pub mod timeout;
 #[cfg(feature = "telegram")]
 pub mod webhook;
 
@@ -39,9 +46,16 @@ use tokio::sync::mpsc::Receiver;
 use tokio::time::{Instant, sleep};
 
 #[cfg(feature = "telegram")]
+pub use chat_action::{ChatActionGuard, ChatActionLayer, chat_action_layer, typing_layer};
+#[cfg(feature = "telegram")]
+pub use commands::{CommandSyncError, publish_commands};
+#[cfg(feature = "telegram")]
 pub use polling::{
     DurableIngress, IngressAdmission, PollError, Polling, Progress, Retry, Running, Source, Status,
 };
+#[cfg(feature = "telegram")]
+pub use roles::{RoleChecker, RoleDenied, RoleGrant, RoleGuardLayer, RoleTarget, role_guard};
+pub use timeout::{TimeoutLayer, handler_timeout};
 #[cfg(feature = "telegram")]
 pub use webhook::{
     AckBoundary, DEFAULT_HEALTH_PROBE_TIMEOUT, DEFAULT_MAX_BODY_BYTES, DEFAULT_REPLY_TIMEOUT,
@@ -57,8 +71,9 @@ pub use jobs::{
     SchedulerShutdownReport,
 };
 pub use registry::{
-    Actors, ConfigError, DEFAULT_MAX_RESTARTS, DEFAULT_RESTART_WINDOW, Initialize, Registry,
-    RejectReason, Rejected, RestartBudget, Ticket, TurnError, Unfinished, UnfinishedReason,
+    Actors, ConfigError, DEFAULT_MAX_RESTARTS, DEFAULT_RESTART_WINDOW, EarlyAction, Initialize,
+    Registry, RejectReason, Rejected, RestartBudget, Ticket, TurnError, Unfinished,
+    UnfinishedReason,
 };
 #[doc(hidden)]
 pub use registry::{Fresh, Loader};

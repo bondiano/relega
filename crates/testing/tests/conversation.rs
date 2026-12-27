@@ -564,3 +564,244 @@ fn isolated_plugin_and_stub_client_cover_body_matching_delays_and_drops() {
         77
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end AC-T1.8 acceptance test covering click, click_nth, capture, edit replay, as_user, and diagnostics"
+)]
+fn ac_t1_8_label_clicks_disambiguation_capture_replay_as_user_and_forged_callbacks() {
+    use std::sync::{Arc, Mutex};
+
+    use relega_client::requests::{AnswerCallbackQuery, EditMessageText};
+    use relega_testing::ButtonSlot;
+    use relega_types::model::{
+        InlineKeyboardButton, InlineKeyboardMarkup, MaybeInaccessibleMessage,
+    };
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct SeenClick {
+        query_id: String,
+        chat_id: Option<i64>,
+        user_id: i64,
+        message_id: Option<i64>,
+        data: String,
+    }
+
+    struct ClickBot {
+        api: MockClient,
+        seen: Arc<Mutex<Vec<SeenClick>>>,
+    }
+
+    impl Plugin<(), Failure, ClickBot> for ClickBot {
+        async fn handle(&self, ctx: Context<'_, (), ClickBot>) -> Result<Change<()>, Failure> {
+            if let Some(cb) = &ctx.update.callback_query {
+                let data = cb.data.clone().unwrap_or_default();
+                let mid = cb.message.as_deref().map(|m| match m {
+                    MaybeInaccessibleMessage::Message(msg) => msg.message_id,
+                    MaybeInaccessibleMessage::Inaccessible(msg) => msg.message_id,
+                    _ => 0,
+                });
+                ctx.deps.seen.lock().expect("seen").push(SeenClick {
+                    query_id: cb.id.clone(),
+                    chat_id: by_chat(ctx.update),
+                    user_id: cb.from.id,
+                    message_id: mid,
+                    data: data.clone(),
+                });
+                ctx.deps
+                    .api
+                    .execute(AnswerCallbackQuery::new(cb.id.clone()).text(data.clone()))
+                    .await?;
+                if data == "yes:v1"
+                    && let Some(message_id) = mid
+                {
+                    let kb_v2 = InlineKeyboardMarkup::new(vec![vec![
+                        InlineKeyboardButton::new("Confirm").callback_data("confirm:v2"),
+                    ]]);
+                    let chat_id = by_chat(ctx.update).unwrap_or(cb.from.id);
+                    ctx.deps
+                        .api
+                        .execute(
+                            EditMessageText::new()
+                                .text("Edited")
+                                .chat_id(chat_id)
+                                .message_id(message_id)
+                                .reply_markup(kb_v2),
+                        )
+                        .await?;
+                }
+                return Ok(Change::Handled);
+            }
+            let Some(msg) = ctx.update.message.as_deref() else {
+                return Ok(Change::Pass);
+            };
+            match msg.text.as_deref() {
+                Some("/ask") => {
+                    let kb = InlineKeyboardMarkup::new(vec![
+                        vec![
+                            InlineKeyboardButton::new("Yes").callback_data("yes:v1"),
+                            InlineKeyboardButton::new("No").callback_data("no:v1"),
+                        ],
+                        vec![
+                            InlineKeyboardButton::new("Pick").callback_data("pick:0"),
+                            InlineKeyboardButton::new("Pick").callback_data("pick:1"),
+                        ],
+                    ]);
+                    ctx.deps
+                        .api
+                        .execute(SendMessage::in_context(msg, "Choose").keyboard(kb))
+                        .await?;
+                    Ok(Change::Handled)
+                }
+                _ => Ok(Change::Pass),
+            }
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (api, calls) = mock::interactive_client();
+    let bot = Bot::new(ClickBot {
+        api: api.clone(),
+        seen: Arc::clone(&seen),
+    })
+    .plugin(ClickBot {
+        api,
+        seen: Arc::clone(&seen),
+    });
+
+    let old_yes = ButtonSlot::new();
+    let second_pick = ButtonSlot::new();
+    conversation()
+        .in_chat(-50, "supergroup")
+        .as_user(101)
+        .send("/ask")
+        .capture_button("Yes", &old_yes)
+        .capture_button_nth("Pick", 1, &second_pick)
+        // Disambiguate duplicate label via click_nth
+        .click_nth("Pick", 1)
+        .expect_api_call("answerCallbackQuery", "pick:1")
+        // Switch author via as_user and click unique label -> edits keyboard to v2
+        .as_user(202)
+        .click("Yes")
+        .expect_api_call("answerCallbackQuery", "yes:v1")
+        .expect_api_call("editMessageText", "Edited")
+        // Click the new edited button
+        .click("Confirm")
+        .expect_api_call("answerCallbackQuery", "confirm:v2")
+        // Replay captured old button after edit with fresh query_id and another author
+        .as_user(303)
+        .click_captured(&old_yes)
+        .expect_api_call("answerCallbackQuery", "yes:v1")
+        .click_captured(&second_pick)
+        .expect_api_call("answerCallbackQuery", "pick:1")
+        // Raw forged callback payload still works via send_callback
+        .send_callback("forged:payload")
+        .expect_api_call("answerCallbackQuery", "forged:payload")
+        .run_with(&bot, || (), &calls);
+
+    let captured_yes = old_yes.get().expect("captured Yes");
+    assert_eq!(captured_yes.chat_id, -50);
+    assert_eq!(captured_yes.message_id, 1);
+    assert_eq!(captured_yes.callback_data, "yes:v1");
+
+    let recorded = seen.lock().expect("seen").clone();
+    assert_eq!(recorded.len(), 6);
+    assert_eq!(recorded[0].user_id, 101);
+    assert_eq!(recorded[0].data, "pick:1");
+    assert_eq!(recorded[1].user_id, 202);
+    assert_eq!(recorded[1].message_id, Some(1));
+    assert_eq!(recorded[3].user_id, 303);
+    assert_eq!(recorded[3].message_id, Some(1));
+    assert_ne!(
+        recorded[1].query_id, recorded[3].query_id,
+        "replayed captured button click must carry a fresh query_id"
+    );
+    assert_eq!(recorded[5].data, "forged:payload");
+
+    // 0 matches diagnostic lists available labels.
+    let (api_miss, calls_miss) = mock::interactive_client();
+    let bot_miss = Bot::new(ClickBot {
+        api: api_miss.clone(),
+        seen: Arc::new(Mutex::new(Vec::new())),
+    })
+    .plugin(ClickBot {
+        api: api_miss,
+        seen: Arc::new(Mutex::new(Vec::new())),
+    });
+    let err_zero = complete(conversation().send("/ask").click("Missing").try_run_with(
+        &bot_miss,
+        || (),
+        &calls_miss,
+    ))
+    .expect_err("0 matches must fail")
+    .to_string();
+    assert!(
+        err_zero.contains("no button with label \"Missing\""),
+        "{err_zero}"
+    );
+    assert!(err_zero.contains("\"Yes\""), "{err_zero}");
+    assert!(err_zero.contains("\"Pick\""), "{err_zero}");
+
+    // >=2 matches diagnostic lists available labels and suggests click_nth.
+    let err_ambig = complete(conversation().send("/ask").click("Pick").try_run_with(
+        &bot_miss,
+        || (),
+        &calls_miss,
+    ))
+    .expect_err("ambiguous label must fail")
+    .to_string();
+    assert!(
+        err_ambig.contains("ambiguous button label \"Pick\" matched 2 buttons"),
+        "{err_ambig}"
+    );
+    assert!(err_ambig.contains("click_nth"), "{err_ambig}");
+    assert!(err_ambig.contains("\"Yes\""), "{err_ambig}");
+
+    // Out-of-range click_nth diagnostic lists count and available labels.
+    let err_oob = complete(
+        conversation()
+            .send("/ask")
+            .click_nth("Pick", 2)
+            .try_run_with(&bot_miss, || (), &calls_miss),
+    )
+    .expect_err("out-of-range occurrence must fail")
+    .to_string();
+    assert!(
+        err_oob.contains("occurrence 2 not found (matched 2"),
+        "{err_oob}"
+    );
+    assert!(err_oob.contains("\"Pick\""), "{err_oob}");
+
+    // `click_captured` preserves the captured button's original `chat_id` even after `in_chat` changes.
+    let (api_chat, calls_chat) = mock::interactive_client();
+    let seen_chats = Arc::new(Mutex::new(Vec::new()));
+    let bot_chat = Bot::new(ClickBot {
+        api: api_chat.clone(),
+        seen: Arc::clone(&seen_chats),
+    })
+    .plugin(ClickBot {
+        api: api_chat,
+        seen: Arc::clone(&seen_chats),
+    });
+    let captured_in_10 = ButtonSlot::new();
+    conversation()
+        .in_chat(10, "private")
+        .as_user(101)
+        .send("/ask")
+        .capture_button("Yes", &captured_in_10)
+        .in_chat(99, "supergroup")
+        .click_captured(&captured_in_10)
+        .run_with(&bot_chat, || (), &calls_chat);
+    let captured_click = seen_chats
+        .lock()
+        .expect("seen")
+        .last()
+        .cloned()
+        .expect("captured click");
+    assert_eq!(captured_click.chat_id, Some(10));
+    assert_eq!(captured_click.message_id, Some(1));
+    assert_eq!(captured_click.data, "yes:v1");
+    // Verify the captured handle itself records chat 10 (not chat 99).
+    assert_eq!(captured_in_10.get().expect("handle").chat_id, 10);
+}

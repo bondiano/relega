@@ -19,12 +19,13 @@ use std::time::Duration;
 
 use relega_client::model::{BotFullInfo, Message, Update};
 use relega_client::requests::{
-    AnswerCallbackQuery, DeleteMessage, GetMe, SendChatAction, SendMessage, SetMessageReaction,
-    SetWebhook,
+    AnswerCallbackQuery, DeleteMessage, DeleteMyCommands, GetMe, SendChatAction, SendMessage,
+    SetMessageReaction, SetMyCommands, SetWebhook,
 };
 use relega_client::update_info::UpdateKind;
 use relega_client::{ClientError, Execute, InputFile, Request};
 use relega_core::bot::Program;
+use relega_core::metadata::{CommandLocalizer, CommandSyncConfig};
 use relega_core::scope::TurnScope;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -34,6 +35,8 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, timeout};
 use tracing::warn;
 
+use crate::commands::{CommandSyncError, publish_commands};
+use crate::polling::resolve_allowed_updates;
 use crate::registry::IntakeCapacity;
 use crate::{
     Actors, ConfigError, HealthStatus, IngressAdmission, Initialize, Registry, RejectReason,
@@ -218,8 +221,14 @@ pub struct WebhookConfig {
     pub certificate: Option<InputFile>,
     /// Optional maximum simultaneous HTTPS connections (`1..=100`).
     pub max_connections: Option<i64>,
-    /// Explicit `allowed_updates` subscription list matching polling (`P4`).
+    /// Explicit `allowed_updates` override bypassing static inference (`AC-P4.3`).
     pub allowed_updates: Option<Vec<UpdateKind>>,
+    /// Extra update kinds unioned with statically inferred `allowed_updates` (`AC-P4.3`).
+    pub extra_allowed_updates: Vec<UpdateKind>,
+    /// Opt-in startup command synchronization via `setMyCommands` / `deleteMyCommands` (`AC-P4.1`, `AC-P4.2`).
+    pub command_sync: Option<CommandSyncConfig>,
+    /// Optional command localizer (for example `relega_i18n::Catalog`) for localized command menus (`AC-P4.2`).
+    pub command_localizer: Option<Arc<dyn CommandLocalizer>>,
     /// Explicit opt-in to drop pending updates during `setWebhook` (default `false`).
     pub drop_pending_updates: bool,
     /// Maximum accepted HTTP request body size in bytes (default `4_000_000`).
@@ -255,6 +264,9 @@ impl fmt::Debug for WebhookConfig {
             .field("has_certificate", &self.certificate.is_some())
             .field("max_connections", &self.max_connections)
             .field("allowed_updates", &self.allowed_updates)
+            .field("extra_allowed_updates", &self.extra_allowed_updates)
+            .field("has_command_sync", &self.command_sync.is_some())
+            .field("has_command_localizer", &self.command_localizer.is_some())
             .field("drop_pending_updates", &self.drop_pending_updates)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("health_probe_timeout", &self.health_probe_timeout)
@@ -282,6 +294,9 @@ impl WebhookConfig {
             certificate: None,
             max_connections: None,
             allowed_updates: None,
+            extra_allowed_updates: Vec::new(),
+            command_sync: None,
+            command_localizer: None,
             drop_pending_updates: false,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             health_probe_timeout: DEFAULT_HEALTH_PROBE_TIMEOUT,
@@ -332,6 +347,35 @@ impl WebhookConfig {
     #[must_use]
     pub fn allowed_updates(mut self, kinds: impl IntoIterator<Item = UpdateKind>) -> Self {
         self.allowed_updates = Some(kinds.into_iter().collect());
+        self
+    }
+
+    /// Alias for [`Self::allowed_updates`] explicitly highlighting override intent (`AC-P4.3`).
+    #[must_use]
+    pub fn allowed_updates_override(self, kinds: impl IntoIterator<Item = UpdateKind>) -> Self {
+        self.allowed_updates(kinds)
+    }
+
+    /// Add extra [`UpdateKind`]s to the statically inferred subscription (`AC-P4.3`).
+    ///
+    /// Has no effect if an opaque/fallback/filtered/unknown branch already disabled narrowing.
+    #[must_use]
+    pub fn extra_allowed_updates(mut self, kinds: impl IntoIterator<Item = UpdateKind>) -> Self {
+        self.extra_allowed_updates.extend(kinds);
+        self
+    }
+
+    /// Enable opt-in startup command publication via `setMyCommands` before `on_start` (`AC-P4.1`, `AC-P4.2`).
+    #[must_use]
+    pub fn sync_commands(mut self, config: CommandSyncConfig) -> Self {
+        self.command_sync = Some(config);
+        self
+    }
+
+    /// Attach a [`CommandLocalizer`] (for example `relega_i18n::Catalog`) for localized command menus (`AC-P4.2`).
+    #[must_use]
+    pub fn command_localizer(mut self, localizer: impl CommandLocalizer + 'static) -> Self {
+        self.command_localizer = Some(Arc::new(localizer));
         self
     }
 
@@ -478,6 +522,9 @@ impl WebhookConfig {
             certificate: self.certificate,
             max_connections: self.max_connections,
             allowed_updates,
+            extra_allowed_updates: self.extra_allowed_updates,
+            command_sync: self.command_sync,
+            command_localizer: self.command_localizer,
             drop_pending_updates: self.drop_pending_updates,
             max_body_bytes: self.max_body_bytes,
             health_probe_timeout: self.health_probe_timeout,
@@ -497,6 +544,9 @@ struct ResolvedWebhookConfig {
     certificate: Option<InputFile>,
     max_connections: Option<i64>,
     allowed_updates: Option<Vec<String>>,
+    extra_allowed_updates: Vec<UpdateKind>,
+    command_sync: Option<CommandSyncConfig>,
+    command_localizer: Option<Arc<dyn CommandLocalizer>>,
     drop_pending_updates: bool,
     max_body_bytes: usize,
     health_probe_timeout: Duration,
@@ -514,6 +564,9 @@ pub enum WebhookSetupError<X> {
     /// Telegram `getMe` or `setWebhook` API call failed.
     #[error("Telegram webhook setup failed: {0}")]
     Api(ClientError<X>),
+    /// Opt-in startup command synchronization (`setMyCommands` / `deleteMyCommands`) failed (`AC-P4.2`).
+    #[error(transparent)]
+    Commands(#[from] CommandSyncError<ClientError<X>>),
     /// Telegram `setWebhook` returned `false`.
     #[error("setWebhook returned false")]
     Rejected,
@@ -1066,6 +1119,28 @@ where
     }
 }
 
+fn build_set_webhook_request(
+    resolved: &ResolvedWebhookConfig,
+    effective_allowed: Option<Vec<String>>,
+) -> SetWebhook {
+    let mut req = SetWebhook::new(resolved.webhook_url.clone())
+        .secret_token(resolved.secret_token.as_str())
+        .drop_pending_updates(resolved.drop_pending_updates);
+    if let Some(ip) = &resolved.ip_address {
+        req = req.ip_address(ip.clone());
+    }
+    if let Some(cert) = &resolved.certificate {
+        req = req.certificate(cert.clone());
+    }
+    if let Some(max) = resolved.max_connections {
+        req = req.max_connections(max);
+    }
+    if let Some(allowed) = effective_allowed {
+        req = req.allowed_updates(allowed);
+    }
+    req
+}
+
 struct WebhookClaimGuard<P, I, R, K, S, E, D>
 where
     P: Program<S, E, D, Update> + 'static,
@@ -1137,7 +1212,10 @@ where
     }
 
     /// Validate config, claim exclusive intake on `actors`, fetch bot info (`getMe`),
-    /// register `setWebhook` with Telegram, invoke `on_start`, and open webhook intake (`AC-R4.1`).
+    /// register `setWebhook` with Telegram, invoke `on_start`, and open webhook intake (`AC-R4.1`, `AC-P4.3`).
+    ///
+    /// Requires only `Execute<GetMe> + Execute<SetWebhook>`. For opt-in startup command
+    /// publication (`setMyCommands`), use [`Self::setup_with_commands`].
     ///
     /// Releases the intake claim automatically if any startup stage fails OR if the
     /// returned future is dropped/cancelled mid-await.
@@ -1156,31 +1234,88 @@ where
     {
         let resolved = config.validate_and_resolve()?;
         actors.claim_webhook()?;
-        // RAII guard ensures cancellation (dropping this future during any `.await`)
-        // releases the registry intake claim automatically.
         let guard = WebhookClaimGuard {
             actors: Some(actors),
         };
+
+        let meta = guard
+            .actors
+            .as_ref()
+            .expect("guard holds actors")
+            .program_metadata();
+        let effective_allowed = resolve_allowed_updates(
+            resolved.allowed_updates.clone(),
+            &meta,
+            &resolved.extra_allowed_updates,
+        );
 
         let me = api
             .execute(GetMe::new())
             .await
             .map_err(WebhookSetupError::Api)?;
-        let mut req = SetWebhook::new(resolved.webhook_url.clone())
-            .secret_token(resolved.secret_token.as_str())
-            .drop_pending_updates(resolved.drop_pending_updates);
-        if let Some(ip) = &resolved.ip_address {
-            req = req.ip_address(ip.clone());
+        let req = build_set_webhook_request(&resolved, effective_allowed);
+        let ok = api.execute(req).await.map_err(WebhookSetupError::Api)?;
+        if !ok {
+            return Err(WebhookSetupError::Rejected);
         }
-        if let Some(cert) = &resolved.certificate {
-            req = req.certificate(cert.clone());
-        }
-        if let Some(max) = resolved.max_connections {
-            req = req.max_connections(max);
-        }
-        if let Some(allowed) = &resolved.allowed_updates {
-            req = req.allowed_updates(allowed.clone());
-        }
+        on_start(&me).await;
+
+        let actors = guard.disarm();
+        Ok(Self::from_resolved(actors, resolved, Some(me)))
+    }
+
+    /// Validate config, claim exclusive intake on `actors`, fetch bot info (`getMe`),
+    /// publish opt-in command menus (`setMyCommands` before `on_start`), register `setWebhook`,
+    /// invoke `on_start`, and open webhook intake (`AC-R4.1`, `AC-P4.2`, `AC-P4.3`).
+    ///
+    /// Releases the intake claim automatically if any startup stage fails OR if the
+    /// returned future is dropped/cancelled mid-await.
+    pub async fn setup_with_commands<A, X, OnStart, StartFut>(
+        api: &A,
+        actors: Actors<Registry<P, I, R, Update>, K, S, E, D, Update>,
+        config: WebhookConfig,
+        on_start: OnStart,
+    ) -> Result<Self, WebhookSetupError<X>>
+    where
+        A: Execute<GetMe, Error = ClientError<X>>
+            + Execute<SetWebhook, Error = ClientError<X>>
+            + Execute<SetMyCommands, Error = ClientError<X>>
+            + Execute<DeleteMyCommands, Error = ClientError<X>>
+            + Sync,
+        OnStart: FnOnce(&BotFullInfo) -> StartFut,
+        StartFut: Future<Output = ()>,
+    {
+        let resolved = config.validate_and_resolve()?;
+        actors.claim_webhook()?;
+        let guard = WebhookClaimGuard {
+            actors: Some(actors),
+        };
+
+        let meta = guard
+            .actors
+            .as_ref()
+            .expect("guard holds actors")
+            .program_metadata();
+        let effective_allowed = resolve_allowed_updates(
+            resolved.allowed_updates.clone(),
+            &meta,
+            &resolved.extra_allowed_updates,
+        );
+
+        let me = api
+            .execute(GetMe::new())
+            .await
+            .map_err(WebhookSetupError::Api)?;
+        let sync_cfg = resolved.command_sync.clone().unwrap_or_default();
+        let catalog = meta.command_catalog();
+        let _ = publish_commands(
+            api,
+            &catalog,
+            &sync_cfg,
+            resolved.command_localizer.as_deref(),
+        )
+        .await?;
+        let req = build_set_webhook_request(&resolved, effective_allowed);
         let ok = api.execute(req).await.map_err(WebhookSetupError::Api)?;
         if !ok {
             return Err(WebhookSetupError::Rejected);

@@ -21,7 +21,7 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use conformance::ScanOrder;
 pub use dedup::{
     DedupError, DedupScope, FailureLog, FailureMode, FailureRecord, LeaseToken, ManualReplayer,
-    OperationLedger, ReplayOutcome, ReplayReport, ReservationStore, ReserveOutcome,
+    OperationLedger, ReplayOutcome, ReplayReport, ReservationStore, ReserveOutcome, scoped_key,
 };
 pub use durable::{
     AdmitOutcome, AdmitRequest, DurableActor, DurableEffectId, DurableError, DurableHost,

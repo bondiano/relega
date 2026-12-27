@@ -9,18 +9,29 @@ use proc_macro::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenSt
 
 /// Derive `relega::scene::Scene` and a fieldless `<Name>Stage` enum.
 ///
-/// Use `#[scene(crate = alias)]` to select a renamed Relega facade.
-/// The scene must be a non-generic enum without explicit discriminants.
+/// Optional `#[scene(...)]` attributes:
+/// - `#[scene(name = "admin_media")]` sets `Scene::NAME` used by `impl_scene!`
+///   for `RouteMatch` diagnostics and tracing (defaults to the enum name).
+/// - `#[scene(crate = alias)]` selects a renamed Relega facade.
+///
+/// Options can be combined in one attribute (`#[scene(name = "media", crate = alias)]`)
+/// or written across separate attributes. The scene must be a non-generic enum
+/// without explicit discriminants.
 ///
 /// ```
 /// # extern crate self as relega;
 /// # pub mod scene {
-/// #     pub trait Scene { type Stage; fn stage(&self) -> Self::Stage; }
+/// #     pub trait Scene {
+/// #         const NAME: &'static str = "";
+/// #         type Stage;
+/// #         fn stage(&self) -> Self::Stage;
+/// #     }
 /// # }
 /// # use scene::Scene;
 /// use relega_macros::Scene;
 ///
 /// #[derive(Scene, Default)]
+/// #[scene(name = "admin_media")]
 /// enum Media {
 ///     #[default]
 ///     Idle,
@@ -29,6 +40,7 @@ use proc_macro::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenSt
 /// }
 ///
 /// fn main() {
+///     assert_eq!(Media::NAME, "admin_media");
 ///     assert_eq!(Media::default().stage(), MediaStage::Idle);
 ///     let state = Media::Upload { album: "Summer".into() };
 ///     assert_eq!(state.stage(), MediaStage::Upload);
@@ -41,6 +53,13 @@ use proc_macro::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenSt
 /// use relega_macros::Scene;
 /// #[derive(Scene)]
 /// struct NotAnEnum;
+/// ```
+///
+/// ```compile_fail
+/// use relega_macros::Scene;
+/// #[derive(Scene)]
+/// #[scene(name = "")]
+/// enum EmptyName { Idle }
 /// ```
 #[proc_macro_derive(Scene, attributes(scene))]
 pub fn derive_scene(input: TokenStream) -> TokenStream {
@@ -79,37 +98,87 @@ fn attributes(tokens: &mut Tokens) -> impl Iterator<Item = Group> {
     })
 }
 
-fn facade(tokens: &mut Tokens) -> Result<String, Error> {
+struct SceneOptions {
+    facade: String,
+    name: Option<String>,
+}
+
+fn scene_options(tokens: &mut Tokens) -> Result<SceneOptions, Error> {
     let mut path = None;
+    let mut scene_name = None;
     for attr in attributes(tokens) {
         let mut args = attr.stream().into_iter();
         if !is_ident(args.next().as_ref(), "scene") {
             continue;
         }
-        let invalid = (attr.span(), "expected #[scene(crate = path)]");
+        let invalid = (
+            attr.span(),
+            "expected #[scene(name = \"...\" | crate = path)]",
+        );
         let Some(TokenTree::Group(options)) = args.next() else {
             return Err(invalid);
         };
-        let mut options = options.stream().into_iter();
-        if !is_ident(options.next().as_ref(), "crate")
-            || !matches!(options.next(), Some(TokenTree::Punct(p)) if p.as_char() == '=')
-        {
+        if options.delimiter() != Delimiter::Parenthesis || args.next().is_some() {
             return Err(invalid);
         }
-        let name: TokenStream = options.collect();
-        if name.is_empty() || args.next().is_some() {
+        let mut items = options.stream().into_iter().peekable();
+        if items.peek().is_none() {
             return Err(invalid);
         }
-        if path.replace(name.to_string()).is_some() {
-            return Err((attr.span(), "duplicate #[scene(crate = ...)]"));
+        while let Some(key) = items.next() {
+            if !matches!(items.next(), Some(TokenTree::Punct(p)) if p.as_char() == '=') {
+                return Err(invalid);
+            }
+            if is_ident(Some(&key), "crate") {
+                let mut collected = TokenStream::new();
+                while let Some(next) = items.peek() {
+                    if matches!(next, TokenTree::Punct(p) if p.as_char() == ',') {
+                        break;
+                    }
+                    if let Some(tok) = items.next() {
+                        collected.extend([tok]);
+                    }
+                }
+                if collected.is_empty() {
+                    return Err(invalid);
+                }
+                if path.replace(collected.to_string()).is_some() {
+                    return Err((attr.span(), "duplicate #[scene(crate = ...)]"));
+                }
+            } else if is_ident(Some(&key), "name") {
+                let Some(val) = items.next() else {
+                    return Err(invalid);
+                };
+                let parsed = parse_string_literal(&val)?;
+                if parsed.trim().is_empty() || parsed.contains('\0') {
+                    return Err((
+                        val.span(),
+                        "#[scene(name = \"...\")] must be non-empty and contain no NUL bytes",
+                    ));
+                }
+                if scene_name.replace(parsed).is_some() {
+                    return Err((attr.span(), "duplicate #[scene(name = ...)]"));
+                }
+            } else {
+                return Err(invalid);
+            }
+            if let Some(sep) = items.next()
+                && !matches!(sep, TokenTree::Punct(p) if p.as_char() == ',')
+            {
+                return Err(invalid);
+            }
         }
     }
-    Ok(path.unwrap_or_else(|| "::relega".into()))
+    Ok(SceneOptions {
+        facade: path.unwrap_or_else(|| "::relega".into()),
+        name: scene_name,
+    })
 }
 
 fn expand(input: TokenStream) -> Result<TokenStream, Error> {
     let mut tokens = input.into_iter().peekable();
-    let facade = facade(&mut tokens)?;
+    let options = scene_options(&mut tokens)?;
+    let facade = options.facade;
     let mut vis = TokenStream::new();
     if let Some(public) = tokens.next_if(|t| is_ident(Some(t), "pub")) {
         vis.extend([public]);
@@ -162,11 +231,16 @@ fn expand(input: TokenStream) -> Result<TokenStream, Error> {
     if variants.is_empty() {
         return Err((name.span(), "Scene needs at least one variant"));
     }
+    let scene_name = options
+        .name
+        .unwrap_or_else(|| name.to_string().trim_start_matches("r#").to_owned());
+    let scene_name_lit = Literal::string(&scene_name).to_string();
     format!(
         "#[doc = \"Routing key for {name}.\"]
          #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
          {vis} enum {stage} {{ {variants} }}
          impl {facade}::scene::Scene for {name} {{
+             const NAME: &'static str = {scene_name_lit};
              type Stage = {stage};
              fn stage(&self) -> {stage} {{ match self {{ {arms} }} }}
          }}"
@@ -271,17 +345,11 @@ fn flow_step_crate(tokens: &mut Tokens) -> Result<String, Error> {
 
 fn parse_string_literal(token: &TokenTree) -> Result<String, Error> {
     let TokenTree::Literal(lit) = token else {
-        return Err((
-            token.span(),
-            "expected a string literal in #[step(\"...\")]",
-        ));
+        return Err((token.span(), "expected a string literal"));
     };
     let raw = lit.to_string();
     let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
-        return Err((
-            lit.span(),
-            "expected a plain double-quoted string literal in #[step(\"...\")]",
-        ));
+        return Err((lit.span(), "expected a plain double-quoted string literal"));
     };
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
@@ -293,10 +361,7 @@ fn parse_string_literal(token: &TokenTree) -> Result<String, Error> {
                 Some('n') => out.push('\n'),
                 Some('t') => out.push('\t'),
                 _ => {
-                    return Err((
-                        lit.span(),
-                        "unsupported escape sequence in #[step(\"...\")]",
-                    ));
+                    return Err((lit.span(), "unsupported escape sequence in string literal"));
                 }
             }
         } else {

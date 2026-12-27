@@ -567,13 +567,13 @@ fn utf16_command_parsing_and_caption_separation() {
     assert!(!parsed.matches_bot(None));
 
     assert_eq!(
-        command_for("limit", "my_bot")(&msg),
+        command_for("limit", "my_bot").match_message(&msg),
         Some(Command {
             args: "5 🌊".into()
         })
     );
-    assert_eq!(command_for("limit", "other_bot")(&msg), None);
-    assert_eq!(command("limit")(&msg), None);
+    assert_eq!(command_for("limit", "other_bot").match_message(&msg), None);
+    assert_eq!(command("limit").match_message(&msg), None);
 
     // Invalid UTF-16 boundary splitting an emoji inside a bot_command entity fails cleanly.
     let bad_utf16: Message = from_value(json!({
@@ -583,7 +583,7 @@ fn utf16_command_parsing_and_caption_separation() {
     }))
     .expect("bad utf16");
     assert_eq!(parse_command(&bad_utf16), None);
-    assert_eq!(command("🌊")(&bad_utf16), None);
+    assert_eq!(command("🌊").match_message(&bad_utf16), None);
 
     // Out-of-bounds entity length fails cleanly.
     let oob: Message = from_value(json!({
@@ -618,9 +618,9 @@ fn utf16_command_parsing_and_caption_separation() {
     assert_eq!(cap_view.entities[1].kind, "bold");
 
     let msg_ref = view.message().expect("message");
-    assert_eq!(text(msg_ref), None);
-    assert_eq!(command("start")(msg_ref), None);
-    let matched_caption = caption(msg_ref).expect("caption matcher");
+    assert_eq!(text().match_message(msg_ref), None);
+    assert_eq!(command("start").match_message(msg_ref), None);
+    let matched_caption = caption().match_message(msg_ref).expect("caption matcher");
     assert_eq!(matched_caption.text, "/start bold 🌊");
     assert_eq!(matched_caption.entities.len(), 2);
 

@@ -5,8 +5,7 @@
 
 use relega::bot::{Bot, Change, Program};
 use relega::client::{Execute, requests::SendMessage};
-use relega::model::Message;
-use relega::router::{Command, Router, command};
+use relega::router::{Command, Router, allow_chats, command};
 
 /// Build once after initializing the heap and the network.
 pub fn status_bot<A>(api: &A, chat_id: i64) -> impl Program<(), A::Error, ()> + '_
@@ -20,7 +19,7 @@ where
                 .await?;
             Ok(Change::Handled)
         })
-        .run_if(move |msg: &Message| msg.chat.id == chat_id);
+        .run_if(allow_chats([chat_id]));
     Bot::new(()).plugin(status)
 }
 

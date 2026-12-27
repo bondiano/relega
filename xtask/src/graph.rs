@@ -49,6 +49,7 @@ const ALLOWED_CORE_RUNTIME_DEPS: &[&str] = &[
     "cbor4ii",
     "dynosaur",
     "miette",
+    "regex",
     "secrecy",
     "serde",
     "serde_json",
@@ -76,6 +77,8 @@ pub(super) fn check() -> Result<()> {
     let minimal = &["--no-default-features"][..];
     let dialog_only = &["--no-default-features", "--features", "dialog"][..];
     let i18n_only = &["--no-default-features", "--features", "i18n"][..];
+    let webapp_only = &["--no-default-features", "--features", "webapp"][..];
+    let regex_only = &["--no-default-features", "--features", "regex"][..];
     let testing_dialog = &["--features", "dialog"][..];
     let tokio_only = &["--no-default-features", "--features", "tokio"][..];
     let ureq_only = &["--no-default-features", "--features", "ureq"][..];
@@ -83,6 +86,9 @@ pub(super) fn check() -> Result<()> {
         ("relega", minimal, Build::Portable),
         ("relega", dialog_only, Build::Portable),
         ("relega", i18n_only, Build::Portable),
+        ("relega", webapp_only, Build::WebApp),
+        ("relega", regex_only, Build::Portable),
+        ("relega-webapp", &[], Build::WebApp),
         ("relega-client", &[], Build::Portable),
         ("relega-cluster", &[], Build::Portable),
         ("relega-core", &[], Build::Portable),
@@ -146,6 +152,7 @@ enum Build {
     WebChat,
     Discord,
     Portable,
+    WebApp,
     DefaultFacade,
     Runtime,
     Axum,
@@ -221,6 +228,11 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             "cluster Telegram bridge leaked into {build:?} build: {package} -> relega-cluster-telegram"
         );
     }
+    if !matches!(build, Build::WebApp) && names.contains("relega-webapp") {
+        bail!(
+            "Mini App verification crate leaked into {build:?} build: {package} -> relega-webapp"
+        );
+    }
     Ok(())
 }
 
@@ -237,7 +249,7 @@ const FORBIDDEN_RUNTIME_HTTP: &[&str] = &[
 
 fn forbidden_transitive(build: Build) -> &'static [&'static str] {
     match build {
-        Build::Actors | Build::Portable => &[
+        Build::Actors | Build::Portable | Build::WebApp => &[
             "relega-http",
             "relega-ureq",
             "ureq",
@@ -355,6 +367,7 @@ fn check_binary_targets(from: &str, targets: &[Target], errors: &mut Vec<String>
         "relega-webrooms" => &["relega-webrooms"],
         "relega-discord" => &["relega-discord"],
         "relega-restaurant" => &["relega-restaurant"],
+        "relega-store" => &["relega-store"],
         "relega-webhook-example" => &["relega-webhook"],
         _ => &[],
     };
@@ -429,6 +442,23 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                 "dev",
                 "axum" | "rcgen" | "relega-axum" | "tempfile" | "tokio"
             )
+        )),
+        "relega-webapp" => Some(matches!(
+            (kind, to),
+            (
+                "normal",
+                "ed25519-dalek"
+                    | "hmac"
+                    | "relega-client"
+                    | "relega-types"
+                    | "secrecy"
+                    | "serde"
+                    | "serde_json"
+                    | "sha2"
+                    | "subtle"
+                    | "thiserror"
+                    | "tracing"
+            ) | ("dev", "pretty_assertions" | "relega-testing" | "tokio")
         )),
         _ => permitted_example(from, to, kind, optional),
     }
@@ -580,6 +610,10 @@ fn permitted_runtime_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "declarative dependency allowlist covering every example crate in the workspace"
+)]
 fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option<bool> {
     match from {
         "relega-room" => Some(matches!(
@@ -662,6 +696,22 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                 "insta" | "pretty_assertions" | "relega-sqlite" | "relega-testing" | "tempfile"
             )
         )),
+        "relega-store" => Some(matches!(
+            (kind, to),
+            (
+                "normal",
+                "relega-client"
+                    | "relega-core"
+                    | "relega-sqlite"
+                    | "relega-storage"
+                    | "serde"
+                    | "serde_json"
+                    | "thiserror"
+            ) | (
+                "dev",
+                "pretty_assertions" | "relega-testing" | "relega-tokio" | "tempfile" | "tokio"
+            )
+        )),
         _ => None,
     }
 }
@@ -695,6 +745,7 @@ fn permitted(
                         | "relega-reqwest"
                         | "relega-ureq"
                         | "relega-tokio"
+                        | "relega-webapp"
                 )
                 && kind == "normal"
                 && optional)
@@ -750,6 +801,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-storage"
             | "relega-flow"
             | "relega-i18n"
+            | "relega-webapp"
             | "relega-sqlite"
             | "relega-postgres"
             | "relega-redis"
@@ -759,6 +811,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-webrooms"
             | "relega-discord"
             | "relega-restaurant"
+            | "relega-store"
             | "relega-webhook-example" => &[],
             "relega-core" | "relega-client" => &["relega-types"],
             "relega-http" => &["relega-client"],

@@ -59,6 +59,10 @@ name = "resilience"
 required-features = ["telegram"]
 
 [[test]]
+name = "p3_p4_p7_runtime"
+required-features = ["telegram"]
+
+[[test]]
 name = "session_keys"
 required-features = ["telegram"]
 

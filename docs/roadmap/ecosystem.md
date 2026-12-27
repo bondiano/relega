@@ -12,7 +12,7 @@ The planned [Discord adapter](agents.md#a5) has a separate acceptance scenario. 
 
 ## E1. Deep Links and Inline Mode
 
-**Planned · M5 · prereq [P1](plugins.md#p1), [P4](plugins.md#p4), [C1](client.md#c1).** Example: open an item card from a deep link and share it in another chat via inline search. API sketch:
+**Implemented ([`crates/core/src/deep_link.rs`](../../crates/core/src/deep_link.rs), [`crates/client/src/inline.rs`](../../crates/client/src/inline.rs), [`src/deep_link_api.rs`](../../src/deep_link_api.rs), and [`examples/store/tests/store_e1_e2.rs`](../../examples/store/tests/store_e1_e2.rs)) · M5 · prereq [P1](plugins.md#p1), [P4](plugins.md#p4), [C1](client.md#c1).** Supports `start`/`startgroup`/`startapp` deep links (explicit username and `getMe`/`GetMeCache`), base64url payloads, ordered `InlineResults` builders, `InlinePage` pagination, and `chosen_inline_result`.
 
 ```rust
 let link = DeepLink::start(bot_name, ProductId(42).encode()?)?;
@@ -30,7 +30,7 @@ api.execute(page.answer(query.id).personal(true)).await?;
 
 ## E2. Payments, Stars, and Paid Media
 
-**Planned · M5 · prereq [P1](plugins.md#p1), [P3](plugins.md#p3), [D1](dialogs.md#d1), [S3](storage.md#s3).** Port [shop 10](https://github.com/bondiano/telega-gleam/tree/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/examples/10-inline-and-payments). Tests use synthetic orders, responses, and receipts. Per the [Telegram Stars contract](https://core.telegram.org/bots/payments-stars), approving pre-checkout does not yet authorize fulfilling the item.
+**Implemented ([`crates/client/src/payments.rs`](../../crates/client/src/payments.rs), [`examples/store`](../../examples/store/README.md), and [`examples/store/tests/store_e1_e2.rs`](../../examples/store/tests/store_e1_e2.rs)) · M5 · prereq [P1](plugins.md#p1), [P3](plugins.md#p3), [D1](dialogs.md#d1), [S3](storage.md#s3).** Ports [shop 10](https://github.com/bondiano/telega-gleam/tree/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/examples/10-inline-and-payments) with XTR/fiat invoices, pre-send shipping/pre-checkout validation, `C6`-prioritized 10-second `pre_checkout_query` routing during active `wait_successful_payment` waits, `S7` SQLite durable idempotent fulfillment + `EffectStatus::Unknown` outbox isolation across restarts, Stars balance/history/idempotent refunds/subscriptions, and paid media. Per the [Telegram Stars contract](https://core.telegram.org/bots/payments-stars), approving pre-checkout does not yet authorize fulfilling the item.
 
 | Stage | AC |
 | --- | --- |
@@ -60,7 +60,7 @@ Keep the API log and test database for success, rejection, duplicate delivery, e
 
 ## E4. Mini Apps and Trusted Data
 
-**Planned · M5 · prereq [C1](client.md#c1), [P1](plugins.md#p1).** Separate parsing and verification at the type level. Use maintained libraries and official [Telegram validation](https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app) and [third-party validation](https://core.telegram.org/bots/webapps#validating-data-for-third-party-use) formats. Reference package: [`telega_webapp`](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/telega_webapp/src/telega_webapp.gleam).
+**Implemented ([`crates/webapp`](../../crates/webapp/README.md), [`crates/webapp/tests/e4_webapp.rs`](../../crates/webapp/tests/e4_webapp.rs), and [`tests/compile_fail.rs`](../../tests/compile_fail.rs)) · M5 · prereq [C1](client.md#c1), [P1](plugins.md#p1).** Enforces a compile-time `InitData` vs `VerifiedInitData` trust boundary with `BotSecretVerifier` (HMAC-SHA256) and `ThirdPartyVerifier` (Ed25519 production/test keys), frozen-clock freshness checks, secret/raw-payload redaction in errors and traces, `answer_web_app_query`, and `web_app_data` matching. Reference package: [`telega_webapp`](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/telega_webapp/src/telega_webapp.gleam).
 
 **Trust boundary sketch**
 
@@ -80,7 +80,7 @@ open_account(verified.user()?).await?;
 
 ## E5. Reactions, Specialized Events, and Bot API 10.4
 
-**Partial · M5 · prereq [P1](plugins.md#p1), [P4](plugins.md#p4), methods from [C4](client.md#c4).** Telegram HTML widgets travel over the wire protocol; dialog window widgets in [D5](dialogs.md#d5) have a separate lifecycle and test suite.
+**Implemented ([`crates/core/src/reactions.rs`](../../crates/core/src/reactions.rs), [`crates/client/src/reactions.rs`](../../crates/client/src/reactions.rs), [`crates/core/src/router/message.rs`](../../crates/core/src/router/message.rs), [`tests/e5_reactions_and_104.rs`](../../tests/e5_reactions_and_104.rs), [`crates/types/README.md`](../../crates/types/README.md), and [`crates/client/README.md`](../../crates/client/README.md)) · M5 · prereq [P1](plugins.md#p1), [P4](plugins.md#p4), methods from [C4](client.md#c4).** Telegram HTML widgets travel over the wire protocol; dialog window widgets in [D5](dialogs.md#d5) have a separate lifecycle and test suite.
 
 **AC**
 

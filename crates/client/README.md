@@ -146,6 +146,8 @@ For a simple list, `broadcast_text(api, ids, "News")` uses the default rule. Bro
 
 To mock a handler, implementing only the required `Execute<R>` is enough. To verify actual JSON wire payloads, pass a test `Transport` to `Client::new`. The transport owns the token, returns the response body—including Telegram errors with `retry_after`—and must not log private URLs. By default, the client hides the underlying transport error cause when formatting. An adapter may supply a safe summary via `Transport::error_message`. The original error remains accessible by matching `ClientError::Transport { cause, .. }`.
 
+**Offline schema checks vs. live feature access:** Offline client and contract tests verify request validation, wire JSON/multipart encoding, and response decoding against the pinned Bot API 10.5 specification (including widgets, unique gifts, paid media, and reactions). Passing offline shape checks does not imply that a given bot account has live Telegram access or enablement for restricted platform features; live delivery remains subject to Telegram's server-side checks.
+
 - [Single-method mock, addressing, and Bot API 10.5 requests](tests/client.rs)
 - [13 examples from Telega tests](tests/telega_api.rs)
 - [Files, albums, MIME validation, and bounded downloads](tests/files.rs)

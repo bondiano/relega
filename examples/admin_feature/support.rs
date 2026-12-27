@@ -9,8 +9,10 @@ use relega::client::Execute;
 use relega::client::requests::{
     AnswerCallbackQuery, EditMessageReplyMarkup, MessageOrBoolean, SendMessage,
 };
-use relega::model::{Message, Update};
+use relega::model::{InlineKeyboardMarkup, MaybeInaccessibleMessage, Message, Update};
+use relega::reply::{answer_alert_scoped, answer_toast_scoped};
 use relega::router::FromContext;
+use relega::scope::TurnScope;
 pub(crate) use relega_testing::complete;
 use relega_testing::factory::Factory;
 use relega_testing::mock::{self, Call, MockClient};
@@ -74,7 +76,7 @@ impl Default for Api {
             if call.body["text"] == "fail" {
                 mock::error_response(403, "delivery failed")
             } else {
-                mock::message_response(call, index)
+                mock::interactive_response(call, index)
             }
         };
         Self::new(mock::stateful_client(respond).0)
@@ -140,22 +142,61 @@ impl Execute<EditMessageReplyMarkup> for Api {
 /// A custom extractor captures the reply destination and small shared handles.
 pub(crate) struct Chat {
     pub(crate) sender: i64,
+    pub(crate) id: i64,
     pub(crate) update_id: i64,
     pub(crate) date: i64,
+    pub(crate) callback_id: Option<String>,
+    pub(crate) callback_message_id: Option<i64>,
+    scope: TurnScope,
     api: Api,
     collection: Arc<Mutex<Option<i64>>>,
     target: SendMessage,
 }
 
 impl FromContext<Media, Services> for Chat {
-    fn from_context(ctx: &Context<'_, Media, Services>, msg: &Message) -> Self {
+    fn from_context(ctx: &Context<'_, Media, Services>, update: &Update) -> Self {
+        let (sender, chat_id, date, callback_id, callback_message_id, target) =
+            if let Some(msg) = update.message.as_deref() {
+                (
+                    msg.from.as_ref().map_or(0, |user| user.id),
+                    msg.chat.id,
+                    msg.date,
+                    None,
+                    None,
+                    SendMessage::in_context(msg, ""),
+                )
+            } else if let Some(cb) = update.callback_query.as_deref() {
+                let (cid, mid, cb_date) = match cb.message.as_deref() {
+                    Some(MaybeInaccessibleMessage::Message(m)) => {
+                        (m.chat.id, Some(m.message_id), m.date)
+                    }
+                    Some(MaybeInaccessibleMessage::Inaccessible(m)) => {
+                        (m.chat.id, Some(m.message_id), m.date)
+                    }
+                    _ => (cb.from.id, None, 0),
+                };
+                (
+                    cb.from.id,
+                    cid,
+                    cb_date,
+                    Some(cb.id.clone()),
+                    mid,
+                    SendMessage::new(cid, ""),
+                )
+            } else {
+                (0, 0, 0, None, None, SendMessage::new(0, ""))
+            };
         Self {
-            sender: msg.from.as_ref().map_or(0, |user| user.id),
+            sender,
+            id: chat_id,
             update_id: ctx.update.update_id,
-            date: msg.date,
+            date,
+            callback_id,
+            callback_message_id,
+            scope: ctx.scope().clone(),
             api: ctx.deps.api.clone(),
             collection: ctx.deps.collection.clone(),
-            target: SendMessage::in_context(msg, ""),
+            target,
         }
     }
 }
@@ -170,16 +211,56 @@ impl Chat {
         })
     }
 
-    pub(crate) async fn send(&self, text: impl Into<String>) -> Result<(), Failure> {
+    pub(crate) async fn send(&self, text: impl Into<String>) -> Result<Message, Failure> {
         let mut request = self.target.clone();
         request.text = text.into();
-        self.api.execute(request).await?;
-        Ok(())
+        self.api.execute(request).await
+    }
+
+    pub(crate) async fn send_with_keyboard(
+        &self,
+        text: impl Into<String>,
+        keyboard: InlineKeyboardMarkup,
+    ) -> Result<Message, Failure> {
+        let mut request = self.target.clone();
+        request.text = text.into();
+        request = request.reply_markup(keyboard);
+        self.api.execute(request).await
     }
 
     pub(crate) async fn reply(self, text: impl Into<String>) -> Turn {
         self.send(text).await?;
         Ok(Change::Handled)
+    }
+
+    pub(crate) async fn answer_toast(&self, text: impl Into<String>) -> Result<(), Failure> {
+        if let Some(id) = self.callback_id.as_deref() {
+            let _ = answer_toast_scoped(&self.api, &self.scope, id, text).await?;
+        } else {
+            self.send(text).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn answer_alert(&self, text: impl Into<String>) -> Result<(), Failure> {
+        if let Some(id) = self.callback_id.as_deref() {
+            let _ = answer_alert_scoped(&self.api, &self.scope, id, text).await?;
+        } else {
+            self.send(text).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn clear_markup(&self, message_id: i64) -> Result<(), Failure> {
+        let _ = self
+            .api
+            .execute(
+                EditMessageReplyMarkup::new()
+                    .chat_id(self.id)
+                    .message_id(message_id),
+            )
+            .await?;
+        Ok(())
     }
 
     pub(crate) fn typing(&self) -> Typing {
@@ -218,4 +299,24 @@ pub(crate) fn incoming(id: i64, sender: i64, kind: &str, body: &str) -> Update {
         date: 10,
     }
     .text(id, body)
+}
+
+#[allow(
+    dead_code,
+    reason = "used by the runnable admin_feature binary and tests/dsl confirmation checks"
+)]
+pub(crate) fn callback_click(
+    id: i64,
+    sender: i64,
+    message_id: i64,
+    date: i64,
+    payload: &str,
+) -> Update {
+    Factory {
+        user_id: sender,
+        chat_id: 20,
+        chat_type: "private".into(),
+        date,
+    }
+    .callback_on_message(id, message_id, payload)
 }

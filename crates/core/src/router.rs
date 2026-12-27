@@ -1,5 +1,5 @@
-//! Statically dispatched message routes. Matching prepares one owned continuation.
-//! Only the selected route can run a policy, middleware or an async handler.
+//! Statically dispatched routes. Matching prepares one owned continuation.
+//! Only the selected route can run a policy, middleware, or an async handler.
 
 mod handler;
 #[cfg(feature = "telegram")]
@@ -8,9 +8,10 @@ mod message;
 #[doc(hidden)]
 pub mod plan;
 
+use alloc::string::String;
 use core::marker::PhantomData;
 
-use plan::{At, Authorized, Chain, Empty, Filter, Layer, Route, Run, Select};
+use plan::{At, Authorized, Chain, Empty, Filter, Layer, Named, Route, Run, Select, SplitRoute};
 
 // Each selected plan owns its callbacks. Without pointer atomics, clone the
 // callback itself (usually a zero-sized function item) instead of an Arc.
@@ -20,15 +21,55 @@ use alloc::sync::Arc as Stored;
 type Stored<T> = T;
 
 use crate::bot::{Change, Context, DefaultEvent, Plugin};
+use crate::metadata::PluginMeta;
 use crate::scene::Scene;
 
 #[cfg(feature = "std")]
 pub use crate::wait::WaitHandle;
-pub use handler::{Condition, FromContext, Grant, Handler, Res, State};
+pub use handler::{
+    AndPredicate, Condition, FnPredicate, FromContext, Grant, Handler, MatchContext, Middleware,
+    NotPredicate, OrPredicate, Predicate, PredicateExt, Res, RouteLayer, State, and, not, or,
+    predicate,
+};
+#[cfg(all(feature = "telegram", feature = "std"))]
+pub use message::{AlbumMatcher, album};
 #[cfg(feature = "telegram")]
 pub use message::{
-    Caption, Command, Photo, Text, caption, command, command_for, exact, photo, private, text,
+    AnimationMatcher, AudioMatcher, AutoForwardPredicate, BusinessConnectionMatcher,
+    BusinessMessageMatcher, Callback, CallbackCodecMatcher, CallbackDecodeMatcher,
+    CallbackPrefixMatcher, CallbackQueryMatcher, Caption, CaptionEntityPredicate, CaptionMatcher,
+    ChannelPostMatcher, ChannelPredicate, ChatAllowlist, ChatBoostMatcher, ChatJoinRequestMatcher,
+    ChatMemberMatcher, ChatTypePredicate, ChosenInlineResultMatcher, Command, CommandArgsError,
+    CommandArgsMatcher, CommandMatcher, ContactMatcher, DeepLinkStart, DeepLinkStartMatcher,
+    DeletedBusinessMessagesMatcher, DiceMatcher, DocumentMatcher, EditedBusinessMessageMatcher,
+    EditedChannelPostMatcher, EditedMessageMatcher, ExactMatcher, FallbackMatcher, FilteredMatcher,
+    ForwardPredicate, GroupPredicate, GuestMessageMatcher, HasMediaPredicate, InlineQueryMatcher,
+    LocationMatcher, ManagedBotMatcher, MessageFnMatcher, MessageReactionCountMatcher,
+    MessageReactionMatcher, MyChatMemberMatcher, Photo, PhotoMatcher, PollAnswerMatcher,
+    PollMatcher, PollMessageMatcher, PreCheckoutQueryMatcher, PrefixMatcher, PrivatePredicate,
+    PurchasedPaidMediaMatcher, ReactionCustomEmojiMatcher, ReactionEmojiMatcher,
+    RemovedChatBoostMatcher, ReplyPredicate, SharedWidgetQueryMatcher, ShippingQueryMatcher,
+    SpoilerPredicate, StickerMatcher, StoppedMessageGenerationMatcher, SubscriptionMatcher,
+    SubstringMatcher, SuccessfulPaymentMatcher, SuffixMatcher, SupergroupPredicate, Text,
+    TextEntityPredicate, TextMatcher, TopicPredicate, UnknownUpdateMatcher, UserAllowlist,
+    VenueMatcher, ViaBotPredicate, VideoMatcher, VideoNoteMatcher, VoiceMatcher, WebAppDataMatcher,
+    WidgetQueryMatcher, allow_chats, allow_users, animation, audio, business_connection,
+    business_message, callback, callback_codec, callback_prefix, callback_query, caption, channel,
+    channel_post, chat_boost, chat_join_request, chat_member, chat_type, chosen_inline_result,
+    command, command_args, command_args_for, command_for, commands, commands_for, contact,
+    deep_link_start, deep_link_start_for, deleted_business_messages, dice, document,
+    edited_business_message, edited_channel_post, edited_message, exact, fallback, filtered, group,
+    guest_message, has_caption_entity, has_entity, has_media, has_spoiler, in_topic, inline_query,
+    is_auto_forward, is_forward, is_reply, is_topic, is_via_bot, location, managed_bot,
+    message_reaction, message_reaction_count, my_chat_member, on_message, photo, poll, poll_answer,
+    poll_message, pre_checkout_query, prefix, private, purchased_paid_media, reaction_custom_emoji,
+    reaction_emoji, removed_chat_boost, shared_widget_query, shipping_query, sticker,
+    stopped_message_generation, subscription, substring, successful_payment, suffix, supergroup,
+    text, unknown, venue, via_bot, video, video_note, voice, web_app_data, widget_query,
 };
+#[cfg(all(feature = "telegram", feature = "regex"))]
+pub use message::{RegexMatch, RegexMatcher, regex};
+pub use plan::RouteMatch;
 
 /// Borrow the payload exposed to matchers, policies and extractors.
 /// Return `None` to pass the entire event to the next plugin. A plugin that
@@ -47,6 +88,137 @@ impl Routable for () {
         Some(self)
     }
 }
+
+/// Marker distinguishing plain closure matchers from struct and token-fn matchers.
+#[doc(hidden)]
+pub struct ClosureMatcherMarker;
+
+/// Marker distinguishing zero-arg function matchers (such as `text`, `photo`, `album`) from struct matchers.
+#[doc(hidden)]
+pub struct ZeroArgMatcherMarker;
+
+/// Statically typed event matcher carrying optional assembly-time metadata (`P2`, `P4`).
+///
+/// Built-in Telegram matchers report exact [`PluginMeta`] for `allowed_updates` inference
+/// and command menu discovery. Plain closures `Fn(&U::Message) -> Option<I>` automatically
+/// implement `Matcher<U, ClosureMatcherMarker>` as opaque (disabling automatic `allowed_updates`
+/// narrowing per `AC-P4.3`).
+pub trait Matcher<U: Routable = DefaultEvent, Marker = ()>: Send + Sync {
+    /// Owned payload extracted when this matcher succeeds.
+    type Output: Send;
+
+    /// Extract the payload for a matching incoming event.
+    fn extract(&self, ctx: &MatchContext<'_, U>) -> Option<Self::Output>;
+
+    /// Optional diagnostic label surfaced in [`RouteMatch`].
+    fn label(&self) -> Option<String> {
+        None
+    }
+
+    /// Static assembly-time metadata (update-kind requirements and command descriptions).
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::opaque()
+    }
+}
+
+impl<U: Routable, I: Send, F> Matcher<U, ClosureMatcherMarker> for F
+where
+    F: Fn(&U::Message) -> Option<I> + Send + Sync,
+{
+    type Output = I;
+
+    fn extract(&self, ctx: &MatchContext<'_, U>) -> Option<I> {
+        self(ctx.message)
+    }
+}
+
+impl<U: Routable, M: Matcher<U, ()>, F> Matcher<U, ZeroArgMatcherMarker> for F
+where
+    F: Fn() -> M + Send + Sync,
+{
+    type Output = M::Output;
+
+    fn extract(&self, ctx: &MatchContext<'_, U>) -> Option<Self::Output> {
+        self().extract(ctx)
+    }
+
+    fn label(&self) -> Option<String> {
+        self().label()
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        self().metadata()
+    }
+}
+
+/// Short-circuiting `AND` combinator pairing a [`Matcher`] with a [`Predicate`] (`AC-P2.3`).
+///
+/// The matcher runs first; if it returns `None`, the predicate is not evaluated.
+#[derive(Debug, Clone, Copy)]
+pub struct GuardedMatcher<M, P, MM = (), PM = ()>(pub M, pub P, PhantomData<fn(MM, PM)>);
+
+impl<U: Routable, MM, PM, M: Matcher<U, MM>, P: Predicate<U, PM>> Matcher<U, ()>
+    for GuardedMatcher<M, P, MM, PM>
+{
+    type Output = M::Output;
+
+    fn extract(&self, ctx: &MatchContext<'_, U>) -> Option<Self::Output> {
+        let output = self.0.extract(ctx)?;
+        self.1.matches(ctx).then_some(output)
+    }
+
+    fn label(&self) -> Option<String> {
+        self.0.label()
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        self.0.metadata()
+    }
+}
+
+/// Short-circuiting `OR` combinator trying two matchers of identical output in order (`AC-P2.3`).
+///
+/// The second matcher is skipped whenever the first matches.
+#[derive(Debug, Clone, Copy)]
+pub struct OrMatcher<A, B, MA = (), MB = ()>(pub A, pub B, PhantomData<fn(MA, MB)>);
+
+impl<U: Routable, MA, MB, A, B> Matcher<U, ()> for OrMatcher<A, B, MA, MB>
+where
+    A: Matcher<U, MA>,
+    B: Matcher<U, MB, Output = A::Output>,
+{
+    type Output = A::Output;
+
+    fn extract(&self, ctx: &MatchContext<'_, U>) -> Option<Self::Output> {
+        self.0.extract(ctx).or_else(|| self.1.extract(ctx))
+    }
+
+    fn label(&self) -> Option<String> {
+        self.0.label().or_else(|| self.1.label())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        self.0.metadata().union(self.1.metadata())
+    }
+}
+
+/// Extension combinators on any [`Matcher`] (`AC-P2.3`).
+pub trait MatcherExt<U: Routable, MM>: Matcher<U, MM> + Sized {
+    /// Require `predicate` to hold after this matcher succeeds (short-circuiting `AND`).
+    fn when<PM, P: Predicate<U, PM>>(self, predicate: P) -> GuardedMatcher<Self, P, MM, PM> {
+        GuardedMatcher(self, predicate, PhantomData)
+    }
+
+    /// Try `other` when this matcher does not match (short-circuiting `OR`).
+    fn or_else_match<MB, B: Matcher<U, MB, Output = Self::Output>>(
+        self,
+        other: B,
+    ) -> OrMatcher<Self, B, MM, MB> {
+        OrMatcher(self, other, PhantomData)
+    }
+}
+
+impl<U: Routable, MM, M: Matcher<U, MM> + Sized> MatcherExt<U, MM> for M {}
 
 /// Authorization either issues a capability for one call or supplies a reason for denial.
 #[derive(Debug)]
@@ -79,13 +251,15 @@ pub trait Next<S, E>: Send {
 #[must_use = "call next.run().await to run the selected handler"]
 pub struct Proceed<P, G>(P, G);
 
-/// A message router is a single [`Plugin`] once all required grants are supplied.
-/// Register specific routes before broad ones. Each wrapper scopes only the
-/// routes registered so far. The last wrapper runs first. A selected handler's
-/// [`Change::Pass`] resumes at the next plugin, not at another route in this group.
+/// A statically dispatched router that acts as a single [`Plugin`] once all required
+/// grants are supplied.
 ///
-/// On targets without pointer atomics, handlers, layers and authorization
-/// callbacks must implement `Clone`. They are cloned only for a matching route.
+/// Register specific routes before broad ones (declaration order wins). Each wrapper
+/// scopes only the routes registered so far. The last wrapper runs first. A selected
+/// handler's [`Change::Pass`] resumes at the next plugin, not at another route in this group.
+///
+/// On targets without pointer atomics, handlers, layers and authorization callbacks must
+/// implement `Clone`. They are cloned only for a matching route.
 ///
 /// ```
 /// use relega_core::bot::{Change, Plugin};
@@ -139,15 +313,15 @@ impl<S, E, D, G, R, U> Router<S, E, D, G, R, U> {
 }
 
 impl<S, E, D, G> Router<S, E, D, G> {
-    /// Start a group for the default event. Telegram matchers infer `&Message`
-    /// even when the first matcher is an unannotated closure.
+    /// Start a group for the default event (full Telegram `Update`
+    /// when `feature = "telegram"` is enabled).
     pub const fn new() -> Self {
         Self::for_event()
     }
 }
 
 impl<S, E, D, G, U> Router<S, E, D, G, Empty, U> {
-    /// Start a group for an application event implementing [Routable].
+    /// Start a group for an application event implementing [`Routable`].
     /// The enclosing plugin can infer the event type.
     pub const fn for_event() -> Self {
         Self::wrap(Empty)
@@ -169,29 +343,96 @@ impl<S, E, D, G: Send, U: Routable, R: Select<S, E, D, G, U>> Router<S, E, D, G,
         Router::wrap(Chain(self.routes, other.routes))
     }
 
-    /// Append a matcher and an async function. The handler receives its matched
+    /// Name this group for [`RouteMatch`] diagnostics and structured tracing (`P2`).
+    pub fn named(self, name: impl Into<String>) -> Router<S, E, D, G, Named<R>, U> {
+        Router::wrap(Named(self.routes, name.into()))
+    }
+
+    /// Build and mount a named child group inline (Telega `scope` counterpart, `P2`).
+    pub fn scope<T: Select<S, E, D, G, U>>(
+        self,
+        name: impl Into<String>,
+        build: impl FnOnce(Router<S, E, D, G, Empty, U>) -> Router<S, E, D, G, T, U>,
+    ) -> Router<S, E, D, G, Chain<R, Named<T>>, U> {
+        self.mount(build(Router::for_event()).named(name))
+    }
+
+    /// Append a [`Matcher`] and an async handler. The handler receives its matched
     /// event, an optional [`Grant`], then [`FromContext`] parameters.
-    pub fn on<I, X, H, A, M>(
+    pub fn on<I, X, H, A, M, XM>(
         self,
         extract: X,
         handler: H,
     ) -> Router<S, E, D, G, impl Select<S, E, D, G, U>, U>
     where
-        X: Fn(&U::Message) -> Option<I> + Send + Sync,
+        X: Matcher<U, XM, Output = I>,
         I: Send,
-        H: Handler<I, G, A, M, Task: Future<Output = ResultOf<S, E>>>,
+        H: Handler<I, G, A, M, Output = ResultOf<S, E>>,
         Stored<H>: Clone,
         A: FromContext<S, D, U>,
     {
         self.mount(Router::wrap(Route(
             extract,
             Stored::<H>::from(handler),
-            PhantomData::<fn(I, A, M)>,
+            None,
+            PhantomData::<fn(I, A, M, XM)>,
+        )))
+    }
+
+    /// Append a [`Matcher`] and handler with an explicit diagnostic leaf label (`P2`).
+    pub fn on_named<I, X, H, A, M, XM>(
+        self,
+        leaf: impl Into<String>,
+        extract: X,
+        handler: H,
+    ) -> Router<S, E, D, G, impl Select<S, E, D, G, U>, U>
+    where
+        X: Matcher<U, XM, Output = I>,
+        I: Send,
+        H: Handler<I, G, A, M, Output = ResultOf<S, E>>,
+        Stored<H>: Clone,
+        A: FromContext<S, D, U>,
+    {
+        self.mount(Router::wrap(Route(
+            extract,
+            Stored::<H>::from(handler),
+            Some(leaf.into()),
+            PhantomData::<fn(I, A, M, XM)>,
+        )))
+    }
+
+    /// Append a fallible matcher (such as typed command arguments `command_args::<T>`)
+    /// with separate success and invalid-input handlers (`AC-P2.5`).
+    ///
+    /// When `extract` returns `None` (for example `/limit@other_bot 5`), dispatch passes
+    /// through to the next route. When it returns `Some(Err(err))`, `on_invalid` runs
+    /// without mutating session state unless it explicitly returns `Change::Set`.
+    pub fn on_result<T, Err, X, H1, H2, A1, A2, M1, M2, XM>(
+        self,
+        extract: X,
+        on_ok: H1,
+        on_invalid: H2,
+    ) -> Router<S, E, D, G, impl Select<S, E, D, G, U>, U>
+    where
+        X: Matcher<U, XM, Output = Result<T, Err>>,
+        T: Send,
+        Err: Send,
+        H1: Handler<T, G, A1, M1, Output = ResultOf<S, E>>,
+        H2: Handler<Err, (), A2, M2, Output = ResultOf<S, E>>,
+        Stored<(H1, H2)>: Clone,
+        A1: FromContext<S, D, U>,
+        A2: FromContext<S, D, U>,
+    {
+        self.mount(Router::wrap(SplitRoute(
+            extract,
+            Stored::<(H1, H2)>::from((on_ok, on_invalid)),
+            None,
+            PhantomData::<fn(T, Err, A1, A2, M1, M2, XM)>,
         )))
     }
 
     /// Test a cheap condition once for the entire group, before selecting a route.
-    /// Conditions take `&U::Message` and optionally one [`FromContext`] parameter.
+    /// Conditions may be a [`Predicate`], `Fn(&U::Message) -> bool`, or `Fn(&U::Message, X) -> bool`.
     pub fn run_if<C: Condition<S, D, M, U>, M>(
         self,
         condition: C,
@@ -207,13 +448,11 @@ impl<S, E, D, G: Send, U: Routable, R: Select<S, E, D, G, U>> Router<S, E, D, G,
         Router::wrap(At(self.routes, stage))
     }
 
-    /// Wrap a matched handler. The layer can inspect the result or return early.
-    pub fn layer<X, L, F>(self, layer: L) -> Router<S, E, D, G, Layer<R, L, X>, U>
+    /// Wrap a matched handler with either a function layer or a reusable [`Middleware`] struct.
+    pub fn layer<L, Marker>(self, layer: L) -> Router<S, E, D, G, impl Select<S, E, D, G, U>, U>
     where
-        X: FromContext<S, D, U>,
-        L: Fn(X, Proceed<R::Plan, G>) -> F + Send + Sync,
+        L: RouteLayer<S, E, D, G, R::Plan, U, Marker>,
         Stored<L>: Clone,
-        F: Future<Output = ResultOf<S, E>> + Send,
     {
         Router::wrap(Layer(self.routes, Stored::<L>::from(layer), PhantomData))
     }
@@ -229,7 +468,7 @@ impl<S, E, D, G: Send, U: Routable, R: Select<S, E, D, G, U>> Router<S, E, D, G,
         X: FromContext<S, D, U>,
         C: Fn(X) -> F + Send + Sync,
         F: Future<Output = Result<Access<G, Reason>, E>> + Send,
-        H: Handler<Reason, (), A, M, Task: Future<Output = ResultOf<S, E>>>,
+        H: Handler<Reason, (), A, M, Output = ResultOf<S, E>>,
         Stored<(C, H)>: Clone,
         A: FromContext<S, D, U>,
     {
@@ -252,5 +491,9 @@ impl<S: Sync, E, D: Sync, U: Routable + Sync, R: Select<S, E, D, (), U>> Plugin<
             Some(plan) => plan.run(()).await,
             None => Ok(Change::Pass),
         }
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        self.routes.metadata()
     }
 }

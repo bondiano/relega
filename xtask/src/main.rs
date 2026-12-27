@@ -210,6 +210,16 @@ fn check() -> Result<()> {
         "test",
         "--locked",
         "-p",
+        "relega",
+        "--features",
+        "regex",
+        "--test",
+        "p2_p3_routing_middleware",
+    ])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
         "relega-webrooms",
         "-p",
         "relega-discord",
@@ -267,6 +277,18 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
                 "relega-testing",
                 "--features",
                 "dialog",
+            ])?;
+            cargo(&[
+                "test",
+                "--locked",
+                "-p",
+                "relega",
+                "--features",
+                "regex",
+                "--test",
+                "p2_p3_routing_middleware",
+                "--test",
+                "e5_reactions_and_104",
             ])?;
             cargo(&[
                 "test",
@@ -390,7 +412,9 @@ fn lint() -> Result<()> {
     ] {
         cargo(&["check", "--locked", "-p", package, "--no-default-features"])?;
     }
-    for feature in ["flow", "dialog", "i18n", "tokio", "axum", "ureq"] {
+    for feature in [
+        "regex", "flow", "dialog", "i18n", "webapp", "tokio", "axum", "ureq",
+    ] {
         cargo(&[
             "check",
             "--locked",
@@ -466,8 +490,9 @@ fn doc() -> Result<()> {
             "relega",
             "--no-default-features",
             "--features",
-            "dialog,i18n",
+            "dialog,i18n,webapp",
         ],
+        &["doc", "--locked", "--no-deps", "-p", "relega-webapp"],
     ] {
         cargo_doc(&flags, args)?;
     }

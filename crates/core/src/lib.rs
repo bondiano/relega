@@ -17,15 +17,26 @@
 
 extern crate alloc;
 
+#[cfg(feature = "telegram")]
+pub mod album;
 pub mod bot;
 #[cfg(feature = "cbor")]
 pub mod cbor;
+#[cfg(feature = "telegram")]
+pub mod deep_link;
 pub mod domain;
 #[cfg(feature = "telegram")]
 pub mod format;
 #[cfg(feature = "telegram")]
 pub mod keyboard;
 pub mod messaging;
+pub mod metadata;
+pub mod middleware;
+pub mod rate_limit;
+#[cfg(feature = "telegram")]
+pub mod reactions;
+#[cfg(feature = "telegram")]
+pub mod roles;
 pub mod router;
 pub mod scene;
 #[cfg(feature = "std")]

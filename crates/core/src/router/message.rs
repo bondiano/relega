@@ -1,12 +1,47 @@
-//! Matchers for Telegram messages. Only a successful match owns a payload.
+//! Telegram update matchers and predicates (`P2`, `P4`, `P7`, `E1`, `E2`, `E4`, `E5`).
+//!
+//! Only a successful match clones or owns its payload. Built-in matchers declare exact
+//! [`UpdateKind`] requirements for static `allowed_updates` inference (`AC-P4.3`).
+//! Zero-argument matchers and predicates (`text`, `photo`, `album`, `private`, ...) are
+//! exported as zero-arg `pub fn()` constructors that also implement `Matcher` / `Predicate`
+//! directly, so both `.on(text, ...)` and `.on(text(), ...)` work without shadowing local
+//! variables like `let text = ...`.
 
 use alloc::borrow::ToOwned;
-use alloc::string::String;
+use alloc::collections::BTreeSet;
+use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
+use core::marker::PhantomData;
+use core::ops::Deref;
+use core::str::FromStr;
 
-use relega_types::model::{Message, MessageEntity};
+#[cfg(feature = "regex")]
+use regex::{Error as RegexError, Regex};
+use relega_types::model::{
+    Animation, Audio, BotSubscriptionUpdated, BusinessConnection, BusinessMessagesDeleted,
+    CallbackQuery, Chat, ChatBoostRemoved, ChatBoostUpdated, ChatJoinRequest, ChatMemberUpdated,
+    ChosenInlineResult, Contact, Dice, Document, InlineQuery, Location, ManagedBotUpdated,
+    MaybeInaccessibleMessage, Message, MessageEntity, MessageGenerationStopped,
+    MessageReactionCountUpdated, MessageReactionUpdated, PaidMediaPurchased, Poll, PollAnswer,
+    PreCheckoutQuery, SharedWidgetQuery, ShippingQuery, Sticker, SuccessfulPayment, Update, Venue,
+    Video, VideoNote, Voice, WebAppData, WidgetQuery,
+};
+use relega_types::update_info::{UpdateEvent, UpdateKind};
+use thiserror::Error;
 
-use crate::update::parse_command;
+#[cfg(feature = "std")]
+use crate::album::IncomingAlbum;
+use crate::deep_link::extract_start_payload;
+use crate::keyboard::CallbackCodec;
+use crate::metadata::{CommandSpec, PluginMeta};
+use crate::reactions::ReactionDiff;
+use crate::router::{MatchContext, Matcher, Predicate};
+use crate::update::{Initiator, UpdateView, parse_command};
+
+// ---------------------------------------------------------------------------
+// Core payload types
+// ---------------------------------------------------------------------------
 
 /// A leading Telegram command matched by name and optional bot address.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,9 +70,73 @@ pub struct Photo {
     pub file_id: String,
 }
 
-/// Accept only messages sent in a private chat.
-pub fn private(message: &Message) -> bool {
-    message.chat.kind == "private"
+/// A validated deep-link payload extracted from `/start` or `/start@bot` (`AC-E1.1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeepLinkStart(pub String);
+
+/// A matched callback query carrying both the raw [`CallbackQuery`] and its decoded typed payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Callback<T> {
+    /// Original Telegram callback query (`id`, `from`, `message`, `inline_message_id`, `data`).
+    pub query: CallbackQuery,
+    /// Decoded application payload.
+    pub data: T,
+}
+
+impl<T> Deref for Callback<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+/// Errors produced when parsing typed command arguments (`AC-P2.5`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum CommandArgsError {
+    /// Command was invoked without the required argument (for example `/limit`).
+    #[error("missing required argument for `/{command}`")]
+    MissingArgument {
+        /// Normalized command name.
+        command: String,
+    },
+    /// Argument failed `FromStr` parsing (for example `/limit abc`).
+    #[error("invalid argument `{raw}` for `/{command}`: {reason}")]
+    InvalidArgument {
+        /// Normalized command name.
+        command: String,
+        /// Raw argument token supplied by the user.
+        raw: String,
+        /// Error text returned by `T::from_str`.
+        reason: String,
+    },
+    /// Additional unexpected tokens followed the argument (for example `/limit 5 extra`).
+    #[error("unexpected extra argument `{extra}` for `/{command}`")]
+    UnexpectedExtraArgs {
+        /// Normalized command name.
+        command: String,
+        /// First unexpected trailing token.
+        extra: String,
+    },
+}
+
+/// Result of a regex text match (`AC-P2.3`, requires `feature = "regex"`).
+#[cfg(feature = "regex")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegexMatch {
+    /// Full matched message text.
+    pub text: String,
+    /// Capture groups (`captures[0]` is the full regex match).
+    pub captures: Vec<Option<String>>,
+}
+
+// ---------------------------------------------------------------------------
+// Internal message helpers
+// ---------------------------------------------------------------------------
+
+fn message_of(update: &Update) -> Option<&Message> {
+    update.message.as_deref()
 }
 
 fn has_command_entity(message: &Message) -> bool {
@@ -48,34 +147,6 @@ fn has_command_entity(message: &Message) -> bool {
     })
 }
 
-/// Match a bare command such as `/media`. The slash in `name` is optional.
-/// Use [`command_for`] to also accept a command addressed to a specific bot.
-pub fn command(name: &str) -> impl Fn(&Message) -> Option<Command> {
-    command_matcher(name, None)
-}
-
-/// Match `/name` and `/name@username` ignoring ASCII case.
-/// The leading slash in `name` and the at sign in `username` are optional.
-pub fn command_for<'a>(
-    name: &'a str,
-    username: &'a str,
-) -> impl Fn(&Message) -> Option<Command> + 'a {
-    command_matcher(name, Some(username.strip_prefix('@').unwrap_or(username)))
-}
-
-fn command_matcher<'a>(
-    name: &'a str,
-    username: Option<&'a str>,
-) -> impl Fn(&Message) -> Option<Command> + 'a {
-    let name = name.strip_prefix('/').unwrap_or(name);
-    move |message| {
-        let parsed = parse_command(message)?;
-        (parsed.matches_name(name) && parsed.matches_bot(username)).then(|| Command {
-            args: parsed.args.to_owned(),
-        })
-    }
-}
-
 fn plain_text(message: &Message) -> Option<&str> {
     if has_command_entity(message) {
         return None;
@@ -83,28 +154,1698 @@ fn plain_text(message: &Message) -> Option<&str> {
     message.text.as_deref()
 }
 
+fn update_chat(update: &Update) -> Option<&Chat> {
+    let view = UpdateView::parse(update).ok()?;
+    match view.event() {
+        UpdateEvent::Message(m)
+        | UpdateEvent::EditedMessage(m)
+        | UpdateEvent::ChannelPost(m)
+        | UpdateEvent::EditedChannelPost(m)
+        | UpdateEvent::BusinessMessage(m)
+        | UpdateEvent::EditedBusinessMessage(m)
+        | UpdateEvent::GuestMessage(m) => Some(&m.chat),
+        UpdateEvent::CallbackQuery(q) => match q.message.as_deref() {
+            Some(MaybeInaccessibleMessage::Message(m)) => Some(&m.chat),
+            Some(MaybeInaccessibleMessage::Inaccessible(m)) => Some(&m.chat),
+            _ => None,
+        },
+        UpdateEvent::MessageReaction(r) => Some(&r.chat),
+        UpdateEvent::MessageReactionCount(r) => Some(&r.chat),
+        UpdateEvent::MyChatMember(m) | UpdateEvent::ChatMember(m) => Some(&m.chat),
+        UpdateEvent::ChatJoinRequest(r) => Some(&r.chat),
+        UpdateEvent::ChatBoost(b) => Some(&b.chat),
+        UpdateEvent::RemovedChatBoost(b) => Some(&b.chat),
+        UpdateEvent::DeletedBusinessMessages(d) => Some(&d.chat),
+        UpdateEvent::WidgetQuery(q) => q.chat.as_deref(),
+        UpdateEvent::StoppedMessageGeneration(g) => Some(&g.chat),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command matchers (`AC-P2.3`, `AC-P2.5`, `AC-P4.1`)
+// ---------------------------------------------------------------------------
+
+/// Matcher for one or more command names (aliases) with optional `@bot` targeting and description.
+#[derive(Debug, Clone)]
+pub struct CommandMatcher {
+    names: Vec<String>,
+    bot_username: Option<String>,
+    description: Option<String>,
+}
+
+impl CommandMatcher {
+    /// Attach a menu description collected at assembly time for `setMyCommands` (`AC-P4.1`).
+    #[must_use]
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// Match this command against a single [`Message`] directly.
+    #[must_use]
+    pub fn match_message(&self, message: &Message) -> Option<Command> {
+        let parsed = parse_command(message)?;
+        let name_ok = self.names.iter().any(|name| parsed.matches_name(name));
+        let bot_ok = parsed.matches_bot(self.bot_username.as_deref());
+        (name_ok && bot_ok).then(|| Command {
+            args: parsed.args.to_owned(),
+        })
+    }
+}
+
+impl Matcher<Update> for CommandMatcher {
+    type Output = Command;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Command> {
+        self.match_message(message_of(ctx.message)?)
+    }
+
+    fn label(&self) -> Option<String> {
+        self.names.first().cloned()
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        let mut meta = PluginMeta::for_kind(UpdateKind::Message);
+        if let Some(desc) = &self.description
+            && let Some(primary) = self.names.first()
+        {
+            meta = meta.with_command(CommandSpec::from_raw(primary, desc));
+        }
+        meta
+    }
+}
+
+/// Match a bare command such as `/media`. The leading slash in `name` is optional.
+#[must_use]
+pub fn command(name: &str) -> CommandMatcher {
+    CommandMatcher {
+        names: vec![name.strip_prefix('/').unwrap_or(name).to_owned()],
+        bot_username: None,
+        description: None,
+    }
+}
+
+/// Match `/name` and `/name@username` ignoring ASCII case.
+#[must_use]
+pub fn command_for(name: &str, username: &str) -> CommandMatcher {
+    CommandMatcher {
+        names: vec![name.strip_prefix('/').unwrap_or(name).to_owned()],
+        bot_username: Some(username.strip_prefix('@').unwrap_or(username).to_owned()),
+        description: None,
+    }
+}
+
+/// Match any of the supplied command aliases (for example `["help", "h"]`) (`AC-P2.3`).
+#[must_use]
+pub fn commands<'a>(aliases: impl IntoIterator<Item = &'a str>) -> CommandMatcher {
+    CommandMatcher {
+        names: aliases
+            .into_iter()
+            .map(|name| name.strip_prefix('/').unwrap_or(name).to_owned())
+            .collect(),
+        bot_username: None,
+        description: None,
+    }
+}
+
+/// Match any of the supplied command aliases addressed optionally to `@username` (`AC-P2.3`).
+#[must_use]
+pub fn commands_for<'a>(
+    aliases: impl IntoIterator<Item = &'a str>,
+    username: &str,
+) -> CommandMatcher {
+    CommandMatcher {
+        names: aliases
+            .into_iter()
+            .map(|name| name.strip_prefix('/').unwrap_or(name).to_owned())
+            .collect(),
+        bot_username: Some(username.strip_prefix('@').unwrap_or(username).to_owned()),
+        description: None,
+    }
+}
+
+/// Typed `FromStr` command argument matcher (`AC-P2.5`).
+///
+/// Produces `None` when the command does not match or targets another bot (`/limit@other_bot 5`).
+/// Produces `Some(Ok(T))` for a single valid argument, and `Some(Err(CommandArgsError))` for
+/// missing, invalid, or extra arguments.
+#[derive(Debug, Clone)]
+pub struct CommandArgsMatcher<T> {
+    name: String,
+    bot_username: Option<String>,
+    description: Option<String>,
+    _ty: PhantomData<fn() -> T>,
+}
+
+impl<T> CommandArgsMatcher<T> {
+    /// Attach a menu description collected at assembly time for `setMyCommands` (`AC-P4.1`).
+    #[must_use]
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+}
+
+impl<T> Matcher<Update> for CommandArgsMatcher<T>
+where
+    T: FromStr + Send + 'static,
+    T::Err: ToString,
+{
+    type Output = Result<T, CommandArgsError>;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Self::Output> {
+        let parsed = parse_command(message_of(ctx.message)?)?;
+        if !parsed.matches_name(&self.name) || !parsed.matches_bot(self.bot_username.as_deref()) {
+            return None;
+        }
+        let mut parts = parsed.args.split_whitespace();
+        let Some(first) = parts.next() else {
+            return Some(Err(CommandArgsError::MissingArgument {
+                command: self.name.clone(),
+            }));
+        };
+        if let Some(extra) = parts.next() {
+            return Some(Err(CommandArgsError::UnexpectedExtraArgs {
+                command: self.name.clone(),
+                extra: extra.to_owned(),
+            }));
+        }
+        match first.parse::<T>() {
+            Ok(value) => Some(Ok(value)),
+            Err(err) => Some(Err(CommandArgsError::InvalidArgument {
+                command: self.name.clone(),
+                raw: first.to_owned(),
+                reason: err.to_string(),
+            })),
+        }
+    }
+
+    fn label(&self) -> Option<String> {
+        Some(self.name.clone())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        let mut meta = PluginMeta::for_kind(UpdateKind::Message);
+        if let Some(desc) = &self.description {
+            meta = meta.with_command(CommandSpec::from_raw(&self.name, desc));
+        }
+        meta
+    }
+}
+
+/// Match `/name <arg>` and parse `<arg>` with `FromStr` (`AC-P2.5`).
+#[must_use]
+pub fn command_args<T: FromStr + Send + 'static>(name: &str) -> CommandArgsMatcher<T>
+where
+    T::Err: ToString,
+{
+    CommandArgsMatcher {
+        name: name.strip_prefix('/').unwrap_or(name).to_owned(),
+        bot_username: None,
+        description: None,
+        _ty: PhantomData,
+    }
+}
+
+/// Match `/name <arg>` or `/name@username <arg>` and parse `<arg>` with `FromStr` (`AC-P2.5`).
+#[must_use]
+pub fn command_args_for<T: FromStr + Send + 'static>(
+    name: &str,
+    username: &str,
+) -> CommandArgsMatcher<T>
+where
+    T::Err: ToString,
+{
+    CommandArgsMatcher {
+        name: name.strip_prefix('/').unwrap_or(name).to_owned(),
+        bot_username: Some(username.strip_prefix('@').unwrap_or(username).to_owned()),
+        description: None,
+        _ty: PhantomData,
+    }
+}
+
+/// Matcher extracting a validated `/start <payload>` deep link (`AC-E1.1`).
+#[derive(Debug, Clone)]
+pub struct DeepLinkStartMatcher {
+    bot_username: Option<String>,
+    description: Option<String>,
+}
+
+impl DeepLinkStartMatcher {
+    /// Attach a menu description for `/start`.
+    #[must_use]
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+}
+
+impl Matcher<Update> for DeepLinkStartMatcher {
+    type Output = DeepLinkStart;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<DeepLinkStart> {
+        let payload =
+            extract_start_payload(message_of(ctx.message)?, self.bot_username.as_deref())?;
+        Some(DeepLinkStart(payload.to_owned()))
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("deep_link:start".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        let mut meta = PluginMeta::for_kind(UpdateKind::Message);
+        if let Some(desc) = &self.description {
+            meta = meta.with_command(CommandSpec::from_raw("start", desc));
+        }
+        meta
+    }
+}
+
+/// Match `/start <payload>` carrying a validated deep-link payload (`AC-E1.1`).
+#[must_use]
+pub const fn deep_link_start() -> DeepLinkStartMatcher {
+    DeepLinkStartMatcher {
+        bot_username: None,
+        description: None,
+    }
+}
+
+/// Match `/start <payload>` or `/start@username <payload>` carrying a validated deep-link payload (`AC-E1.1`).
+#[must_use]
+pub fn deep_link_start_for(username: &str) -> DeepLinkStartMatcher {
+    DeepLinkStartMatcher {
+        bot_username: Some(username.strip_prefix('@').unwrap_or(username).to_owned()),
+        description: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text, caption, regex, and custom `&Message` matchers (`AC-P2.3`)
+// ---------------------------------------------------------------------------
+
+/// Matcher for plain text messages without a leading `bot_command` entity.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TextMatcher;
+
+impl TextMatcher {
+    /// Match plain text directly against a [`Message`].
+    #[must_use]
+    pub fn match_message(self, message: &Message) -> Option<Text> {
+        plain_text(message).map(|value| Text(value.to_owned()))
+    }
+}
+
+impl Matcher<Update> for TextMatcher {
+    type Output = Text;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Text> {
+        self.match_message(message_of(ctx.message)?)
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("text".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::Message)
+    }
+}
+
 /// Match text without a leading command, preserving all original whitespace.
-pub fn text(message: &Message) -> Option<Text> {
-    plain_text(message).map(|value| Text(value.to_owned()))
+pub const fn text() -> TextMatcher {
+    TextMatcher
+}
+
+/// Case-sensitive exact plain-text matcher.
+#[derive(Debug, Clone)]
+pub struct ExactMatcher(String);
+
+impl ExactMatcher {
+    /// Match directly against a [`Message`].
+    #[must_use]
+    pub fn match_message(&self, message: &Message) -> Option<Text> {
+        (plain_text(message)? == self.0).then(|| Text(self.0.clone()))
+    }
+}
+
+impl Matcher<Update> for ExactMatcher {
+    type Output = Text;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Text> {
+        self.match_message(message_of(ctx.message)?)
+    }
+
+    fn label(&self) -> Option<String> {
+        Some(self.0.clone())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::Message)
+    }
 }
 
 /// Match a case-sensitive literal without a leading command entity.
-pub fn exact(value: &str) -> impl Fn(&Message) -> Option<Text> {
-    move |message| (plain_text(message)? == value).then(|| Text(value.to_owned()))
+#[must_use]
+pub fn exact(value: &str) -> ExactMatcher {
+    ExactMatcher(value.to_owned())
+}
+
+/// Plain-text prefix matcher (`AC-P2.3`).
+#[derive(Debug, Clone)]
+pub struct PrefixMatcher(String);
+
+impl Matcher<Update> for PrefixMatcher {
+    type Output = Text;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Text> {
+        let body = plain_text(message_of(ctx.message)?)?;
+        body.starts_with(&self.0).then(|| Text(body.to_owned()))
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("prefix".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::Message)
+    }
+}
+
+/// Match plain text starting with `value` (`AC-P2.3`).
+#[must_use]
+pub fn prefix(value: &str) -> PrefixMatcher {
+    PrefixMatcher(value.to_owned())
+}
+
+/// Plain-text suffix matcher (`AC-P2.3`).
+#[derive(Debug, Clone)]
+pub struct SuffixMatcher(String);
+
+impl Matcher<Update> for SuffixMatcher {
+    type Output = Text;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Text> {
+        let body = plain_text(message_of(ctx.message)?)?;
+        body.ends_with(&self.0).then(|| Text(body.to_owned()))
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("suffix".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::Message)
+    }
+}
+
+/// Match plain text ending with `value` (`AC-P2.3`).
+#[must_use]
+pub fn suffix(value: &str) -> SuffixMatcher {
+    SuffixMatcher(value.to_owned())
+}
+
+/// Plain-text substring matcher (`AC-P2.3`).
+#[derive(Debug, Clone)]
+pub struct SubstringMatcher(String);
+
+impl Matcher<Update> for SubstringMatcher {
+    type Output = Text;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Text> {
+        let body = plain_text(message_of(ctx.message)?)?;
+        body.contains(&self.0).then(|| Text(body.to_owned()))
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("substring".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::Message)
+    }
+}
+
+/// Match plain text containing `value` (`AC-P2.3`).
+#[must_use]
+pub fn substring(value: &str) -> SubstringMatcher {
+    SubstringMatcher(value.to_owned())
+}
+
+/// Compiled regular-expression matcher over plain text (`AC-P2.3`, requires `feature = "regex"`).
+#[cfg(feature = "regex")]
+#[derive(Debug, Clone)]
+pub struct RegexMatcher {
+    regex: Regex,
+}
+
+#[cfg(feature = "regex")]
+impl RegexMatcher {
+    /// Compile a regular expression pattern.
+    pub fn try_new(pattern: &str) -> Result<Self, RegexError> {
+        Ok(Self {
+            regex: Regex::new(pattern)?,
+        })
+    }
+
+    /// Wrap an already-compiled [`Regex`].
+    #[must_use]
+    pub const fn from_regex(regex: Regex) -> Self {
+        Self { regex }
+    }
+}
+
+#[cfg(feature = "regex")]
+impl Matcher<Update> for RegexMatcher {
+    type Output = RegexMatch;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<RegexMatch> {
+        let body = plain_text(message_of(ctx.message)?)?;
+        let caps = self.regex.captures(body)?;
+        let captures = caps
+            .iter()
+            .map(|cap| cap.map(|m| m.as_str().to_owned()))
+            .collect();
+        Some(RegexMatch {
+            text: body.to_owned(),
+            captures,
+        })
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("regex".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::Message)
+    }
+}
+
+/// Compile a regular expression matcher over plain message text (`AC-P2.3`).
+#[cfg(feature = "regex")]
+pub fn regex(pattern: &str) -> Result<RegexMatcher, RegexError> {
+    RegexMatcher::try_new(pattern)
+}
+
+/// Matcher for media captions and caption entities, separate from message text.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CaptionMatcher;
+
+impl CaptionMatcher {
+    /// Match a media caption and its caption entities against a single [`Message`] directly.
+    #[must_use]
+    pub fn match_message(self, message: &Message) -> Option<Caption> {
+        let body = message.caption.as_deref()?;
+        Some(Caption {
+            text: body.to_owned(),
+            entities: message.caption_entities.clone().unwrap_or_default(),
+        })
+    }
+}
+
+impl Matcher<Update> for CaptionMatcher {
+    type Output = Caption;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Caption> {
+        self.match_message(message_of(ctx.message)?)
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("caption".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::Message)
+    }
 }
 
 /// Match a media caption together with its caption entities, never falling back to `text`.
-pub fn caption(message: &Message) -> Option<Caption> {
-    let text = message.caption.as_deref()?;
-    Some(Caption {
-        text: text.to_owned(),
-        entities: message.caption_entities.clone().unwrap_or_default(),
-    })
+pub const fn caption() -> CaptionMatcher {
+    CaptionMatcher
+}
+
+/// Custom closure matcher inspecting `&Message`.
+///
+/// Marks `UpdateInterest::Opaque` by default per `AC-P4.3` ("any opaque custom matcher
+/// disables automatic narrowing"). Call [`Self::narrow_to_message`] if you explicitly
+/// want to opt back into `UpdateKind::Message` narrowing.
+#[derive(Debug, Clone, Copy)]
+pub struct MessageFnMatcher<F> {
+    extract: F,
+    narrow: bool,
+}
+
+impl<F> MessageFnMatcher<F> {
+    /// Explicitly opt this `&Message` matcher into narrowing to `UpdateKind::Message`.
+    #[must_use]
+    pub const fn narrow_to_message(mut self) -> Self {
+        self.narrow = true;
+        self
+    }
+}
+
+impl<I: Send, F: Fn(&Message) -> Option<I> + Send + Sync> Matcher<Update> for MessageFnMatcher<F> {
+    type Output = I;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<I> {
+        (self.extract)(message_of(ctx.message)?)
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("custom_message".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        if self.narrow {
+            PluginMeta::for_kind(UpdateKind::Message)
+        } else {
+            PluginMeta::opaque()
+        }
+    }
+}
+
+/// Ergonomic adapter wrapping a custom closure `|msg: &Message| -> Option<I>` (`AC-P2.3`, `AC-P4.3`).
+pub const fn on_message<I: Send, F: Fn(&Message) -> Option<I> + Send + Sync>(
+    extract: F,
+) -> MessageFnMatcher<F> {
+    MessageFnMatcher {
+        extract,
+        narrow: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Media, WebAppData, SuccessfulPayment, and Assembled Album matchers
+// ---------------------------------------------------------------------------
+
+/// Matcher extracting the largest photo size from a message.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PhotoMatcher;
+
+impl PhotoMatcher {
+    /// Match directly against a [`Message`].
+    #[must_use]
+    pub fn match_message(self, message: &Message) -> Option<Photo> {
+        Some(Photo {
+            file_id: message.photo.as_ref()?.last()?.file_id.clone(),
+        })
+    }
+}
+
+impl Matcher<Update> for PhotoMatcher {
+    type Output = Photo;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Photo> {
+        self.match_message(message_of(ctx.message)?)
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("photo".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::Message)
+    }
 }
 
 /// Match a photo with at least one size. Only the final file identifier is cloned.
-pub fn photo(message: &Message) -> Option<Photo> {
-    Some(Photo {
-        file_id: message.photo.as_ref()?.last()?.file_id.clone(),
-    })
+pub const fn photo() -> PhotoMatcher {
+    PhotoMatcher
+}
+
+macro_rules! message_field_matcher {
+    (boxed, $struct_name:ident, $fn_name:ident, $field:ident, $out:ty, $label:literal, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Debug, Clone, Copy, Default)]
+        pub struct $struct_name;
+
+        impl Matcher<Update> for $struct_name {
+            type Output = $out;
+
+            fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<$out> {
+                message_of(ctx.message)?.$field.as_deref().cloned()
+            }
+
+            fn label(&self) -> Option<String> {
+                Some($label.to_owned())
+            }
+
+            fn metadata(&self) -> PluginMeta {
+                PluginMeta::for_kind(UpdateKind::Message)
+            }
+        }
+
+        #[doc = $doc]
+        pub const fn $fn_name() -> $struct_name {
+            $struct_name
+        }
+    };
+    (direct, $struct_name:ident, $fn_name:ident, $field:ident, $out:ty, $label:literal, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Debug, Clone, Copy, Default)]
+        pub struct $struct_name;
+
+        impl Matcher<Update> for $struct_name {
+            type Output = $out;
+
+            fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<$out> {
+                message_of(ctx.message)?.$field.clone()
+            }
+
+            fn label(&self) -> Option<String> {
+                Some($label.to_owned())
+            }
+
+            fn metadata(&self) -> PluginMeta {
+                PluginMeta::for_kind(UpdateKind::Message)
+            }
+        }
+
+        #[doc = $doc]
+        pub const fn $fn_name() -> $struct_name {
+            $struct_name
+        }
+    };
+}
+
+message_field_matcher!(
+    boxed,
+    VideoMatcher,
+    video,
+    video,
+    Video,
+    "video",
+    "Match a video message (`AC-P2.3`)."
+);
+message_field_matcher!(
+    boxed,
+    AudioMatcher,
+    audio,
+    audio,
+    Audio,
+    "audio",
+    "Match an audio message (`AC-P2.3`)."
+);
+message_field_matcher!(
+    direct,
+    VoiceMatcher,
+    voice,
+    voice,
+    Voice,
+    "voice",
+    "Match a voice note message (`AC-P2.3`)."
+);
+message_field_matcher!(
+    boxed,
+    DocumentMatcher,
+    document,
+    document,
+    Document,
+    "document",
+    "Match a document message (`AC-P2.3`)."
+);
+message_field_matcher!(
+    boxed,
+    AnimationMatcher,
+    animation,
+    animation,
+    Animation,
+    "animation",
+    "Match an animation (GIF) message (`AC-P2.3`)."
+);
+message_field_matcher!(
+    boxed,
+    StickerMatcher,
+    sticker,
+    sticker,
+    Sticker,
+    "sticker",
+    "Match a sticker message (`AC-P2.3`)."
+);
+message_field_matcher!(
+    boxed,
+    VideoNoteMatcher,
+    video_note,
+    video_note,
+    VideoNote,
+    "video_note",
+    "Match a video note message (`AC-P2.3`)."
+);
+message_field_matcher!(
+    direct,
+    ContactMatcher,
+    contact,
+    contact,
+    Contact,
+    "contact",
+    "Match a contact message (`AC-P2.3`)."
+);
+message_field_matcher!(
+    direct,
+    LocationMatcher,
+    location,
+    location,
+    Location,
+    "location",
+    "Match a location message (`AC-P2.3`)."
+);
+message_field_matcher!(
+    boxed,
+    VenueMatcher,
+    venue,
+    venue,
+    Venue,
+    "venue",
+    "Match a venue message (`AC-P2.3`)."
+);
+message_field_matcher!(
+    direct,
+    DiceMatcher,
+    dice,
+    dice,
+    Dice,
+    "dice",
+    "Match a dice message (`AC-P2.3`)."
+);
+message_field_matcher!(
+    boxed,
+    PollMessageMatcher,
+    poll_message,
+    poll,
+    Poll,
+    "poll_message",
+    "Match a message carrying a poll (`AC-P2.3`)."
+);
+message_field_matcher!(
+    direct,
+    WebAppDataMatcher,
+    web_app_data,
+    web_app_data,
+    WebAppData,
+    "web_app_data",
+    "Match `message.web_app_data` sent by a Telegram Mini App (`AC-E4.3`)."
+);
+message_field_matcher!(
+    boxed,
+    SuccessfulPaymentMatcher,
+    successful_payment,
+    successful_payment,
+    SuccessfulPayment,
+    "successful_payment",
+    "Match `message.successful_payment` receipts (`AC-E2.4`)."
+);
+
+/// Matcher extracting an assembled [`IncomingAlbum`] attached to [`crate::scope::TurnScope`] (`AC-P7.2`).
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AlbumMatcher;
+
+#[cfg(feature = "std")]
+impl Matcher<Update> for AlbumMatcher {
+    type Output = IncomingAlbum;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<IncomingAlbum> {
+        ctx.scope.get::<IncomingAlbum>()
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("album".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::Message)
+    }
+}
+
+/// Match an assembled incoming media group stored in [`crate::scope::TurnScope`] (`AC-P7.2`).
+#[cfg(feature = "std")]
+pub const fn album() -> AlbumMatcher {
+    AlbumMatcher
+}
+
+// ---------------------------------------------------------------------------
+// Callback query matchers (`AC-P2.3`, `P6`, `M2`)
+// ---------------------------------------------------------------------------
+
+/// Matcher for any `callback_query` update.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CallbackQueryMatcher;
+
+impl Matcher<Update> for CallbackQueryMatcher {
+    type Output = CallbackQuery;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<CallbackQuery> {
+        ctx.message.callback_query.as_deref().cloned()
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("callback_query".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::CallbackQuery)
+    }
+}
+
+/// Match any incoming `callback_query`.
+pub const fn callback_query() -> CallbackQueryMatcher {
+    CallbackQueryMatcher
+}
+
+/// Matcher for `callback_query.data` starting with a given prefix (`AC-P2.3`).
+#[derive(Debug, Clone)]
+pub struct CallbackPrefixMatcher(String);
+
+impl Matcher<Update> for CallbackPrefixMatcher {
+    type Output = CallbackQuery;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<CallbackQuery> {
+        let query = ctx.message.callback_query.as_deref()?;
+        let data = query.data.as_deref()?;
+        data.starts_with(&self.0).then(|| query.clone())
+    }
+
+    fn label(&self) -> Option<String> {
+        Some(self.0.clone())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::CallbackQuery)
+    }
+}
+
+/// Match callback queries whose `data` starts with `prefix` (`AC-P2.3`).
+#[must_use]
+pub fn callback_prefix(prefix: &str) -> CallbackPrefixMatcher {
+    CallbackPrefixMatcher(prefix.to_owned())
+}
+
+/// Typed callback matcher decoding `callback_query.data` with a function `Fn(&str) -> Option<T>`.
+#[derive(Debug, Clone, Copy)]
+pub struct CallbackDecodeMatcher<F, T> {
+    decode: F,
+    _ty: PhantomData<fn() -> T>,
+}
+
+impl<T: Send, F: Fn(&str) -> Option<T> + Send + Sync> Matcher<Update>
+    for CallbackDecodeMatcher<F, T>
+{
+    type Output = Callback<T>;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Callback<T>> {
+        let query = ctx.message.callback_query.as_deref()?;
+        let raw = query.data.as_deref()?;
+        let data = (self.decode)(raw)?;
+        Some(Callback {
+            query: query.clone(),
+            data,
+        })
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("callback".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::CallbackQuery)
+    }
+}
+
+/// Match and decode a callback query using `decode(&str) -> Option<T>` (`AC-P2.3`, `M2`).
+pub const fn callback<T: Send, F: Fn(&str) -> Option<T> + Send + Sync>(
+    decode: F,
+) -> CallbackDecodeMatcher<F, T> {
+    CallbackDecodeMatcher {
+        decode,
+        _ty: PhantomData,
+    }
+}
+
+/// Typed callback matcher backed by a [`CallbackCodec<T>`].
+#[derive(Clone)]
+pub struct CallbackCodecMatcher<T> {
+    codec: CallbackCodec<T>,
+}
+
+impl<T: Send + Sync + 'static> Matcher<Update> for CallbackCodecMatcher<T> {
+    type Output = Callback<T>;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Callback<T>> {
+        let query = ctx.message.callback_query.as_deref()?;
+        let raw = query.data.as_deref()?;
+        let data = self.codec.unpack(raw).ok()?;
+        Some(Callback {
+            query: query.clone(),
+            data,
+        })
+    }
+
+    fn label(&self) -> Option<String> {
+        Some(self.codec.prefix())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::CallbackQuery)
+    }
+}
+
+/// Match and decode a callback query using a validated [`CallbackCodec<T>`] (`P6`).
+#[must_use]
+pub const fn callback_codec<T: Send + Sync + 'static>(
+    codec: CallbackCodec<T>,
+) -> CallbackCodecMatcher<T> {
+    CallbackCodecMatcher { codec }
+}
+
+// ---------------------------------------------------------------------------
+// All 29 Telegram Update family matchers (`E1`, `E2`, `E5.1`, `E5.2`, `P4.3`)
+// ---------------------------------------------------------------------------
+
+macro_rules! update_field_matcher {
+    ($struct_name:ident, $fn_name:ident, $field:ident, $kind:ident, $out:ty, $label:literal, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Debug, Clone, Copy, Default)]
+        pub struct $struct_name;
+
+        impl Matcher<Update> for $struct_name {
+            type Output = $out;
+
+            fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<$out> {
+                ctx.message.$field.as_deref().cloned()
+            }
+
+            fn label(&self) -> Option<String> {
+                Some($label.to_owned())
+            }
+
+            fn metadata(&self) -> PluginMeta {
+                PluginMeta::for_kind(UpdateKind::$kind)
+            }
+        }
+
+        #[doc = $doc]
+        pub const fn $fn_name() -> $struct_name {
+            $struct_name
+        }
+    };
+}
+
+update_field_matcher!(
+    EditedMessageMatcher,
+    edited_message,
+    edited_message,
+    EditedMessage,
+    Message,
+    "edited_message",
+    "Match an `edited_message` update."
+);
+update_field_matcher!(
+    ChannelPostMatcher,
+    channel_post,
+    channel_post,
+    ChannelPost,
+    Message,
+    "channel_post",
+    "Match a `channel_post` update."
+);
+update_field_matcher!(
+    EditedChannelPostMatcher,
+    edited_channel_post,
+    edited_channel_post,
+    EditedChannelPost,
+    Message,
+    "edited_channel_post",
+    "Match an `edited_channel_post` update."
+);
+update_field_matcher!(
+    BusinessConnectionMatcher,
+    business_connection,
+    business_connection,
+    BusinessConnection,
+    BusinessConnection,
+    "business_connection",
+    "Match a `business_connection` update (`AC-E5.2`)."
+);
+update_field_matcher!(
+    BusinessMessageMatcher,
+    business_message,
+    business_message,
+    BusinessMessage,
+    Message,
+    "business_message",
+    "Match a `business_message` update (`AC-E5.2`)."
+);
+update_field_matcher!(
+    EditedBusinessMessageMatcher,
+    edited_business_message,
+    edited_business_message,
+    EditedBusinessMessage,
+    Message,
+    "edited_business_message",
+    "Match an `edited_business_message` update (`AC-E5.2`)."
+);
+update_field_matcher!(
+    DeletedBusinessMessagesMatcher,
+    deleted_business_messages,
+    deleted_business_messages,
+    DeletedBusinessMessages,
+    BusinessMessagesDeleted,
+    "deleted_business_messages",
+    "Match a `deleted_business_messages` update (`AC-E5.2`)."
+);
+update_field_matcher!(
+    GuestMessageMatcher,
+    guest_message,
+    guest_message,
+    GuestMessage,
+    Message,
+    "guest_message",
+    "Match a `guest_message` update (`AC-E5.2`)."
+);
+update_field_matcher!(
+    MessageReactionMatcher,
+    message_reaction,
+    message_reaction,
+    MessageReaction,
+    MessageReactionUpdated,
+    "message_reaction",
+    "Match a `message_reaction` update (`AC-E5.1`)."
+);
+update_field_matcher!(
+    MessageReactionCountMatcher,
+    message_reaction_count,
+    message_reaction_count,
+    MessageReactionCount,
+    MessageReactionCountUpdated,
+    "message_reaction_count",
+    "Match a `message_reaction_count` update (`AC-E5.1`)."
+);
+update_field_matcher!(
+    InlineQueryMatcher,
+    inline_query,
+    inline_query,
+    InlineQuery,
+    InlineQuery,
+    "inline_query",
+    "Match an `inline_query` update (`AC-E1.2`)."
+);
+update_field_matcher!(
+    ChosenInlineResultMatcher,
+    chosen_inline_result,
+    chosen_inline_result,
+    ChosenInlineResult,
+    ChosenInlineResult,
+    "chosen_inline_result",
+    "Match a `chosen_inline_result` update (`AC-E1.2`)."
+);
+update_field_matcher!(
+    WidgetQueryMatcher,
+    widget_query,
+    widget_query,
+    WidgetQuery,
+    WidgetQuery,
+    "widget_query",
+    "Match a `widget_query` update (`AC-E5.3`)."
+);
+update_field_matcher!(
+    SharedWidgetQueryMatcher,
+    shared_widget_query,
+    shared_widget_query,
+    SharedWidgetQuery,
+    SharedWidgetQuery,
+    "shared_widget_query",
+    "Match a `shared_widget_query` update (`AC-E5.3`)."
+);
+update_field_matcher!(
+    ShippingQueryMatcher,
+    shipping_query,
+    shipping_query,
+    ShippingQuery,
+    ShippingQuery,
+    "shipping_query",
+    "Match a `shipping_query` update (`AC-E2.2`)."
+);
+update_field_matcher!(
+    PreCheckoutQueryMatcher,
+    pre_checkout_query,
+    pre_checkout_query,
+    PreCheckoutQuery,
+    PreCheckoutQuery,
+    "pre_checkout_query",
+    "Match a `pre_checkout_query` update (`AC-E2.3`)."
+);
+update_field_matcher!(
+    PurchasedPaidMediaMatcher,
+    purchased_paid_media,
+    purchased_paid_media,
+    PurchasedPaidMedia,
+    PaidMediaPurchased,
+    "purchased_paid_media",
+    "Match a `purchased_paid_media` update (`AC-E2.5`)."
+);
+update_field_matcher!(
+    PollMatcher,
+    poll,
+    poll,
+    Poll,
+    Poll,
+    "poll",
+    "Match a `poll` update (`AC-E5.2`)."
+);
+update_field_matcher!(
+    PollAnswerMatcher,
+    poll_answer,
+    poll_answer,
+    PollAnswer,
+    PollAnswer,
+    "poll_answer",
+    "Match a `poll_answer` update (`AC-E5.2`)."
+);
+update_field_matcher!(
+    MyChatMemberMatcher,
+    my_chat_member,
+    my_chat_member,
+    MyChatMember,
+    ChatMemberUpdated,
+    "my_chat_member",
+    "Match a `my_chat_member` update (`AC-E5.2`)."
+);
+update_field_matcher!(
+    ChatMemberMatcher,
+    chat_member,
+    chat_member,
+    ChatMember,
+    ChatMemberUpdated,
+    "chat_member",
+    "Match a `chat_member` update (`AC-E5.2`)."
+);
+update_field_matcher!(
+    ChatJoinRequestMatcher,
+    chat_join_request,
+    chat_join_request,
+    ChatJoinRequest,
+    ChatJoinRequest,
+    "chat_join_request",
+    "Match a `chat_join_request` update (`AC-E5.2`)."
+);
+update_field_matcher!(
+    ChatBoostMatcher,
+    chat_boost,
+    chat_boost,
+    ChatBoost,
+    ChatBoostUpdated,
+    "chat_boost",
+    "Match a `chat_boost` update (`AC-E5.2`)."
+);
+update_field_matcher!(
+    RemovedChatBoostMatcher,
+    removed_chat_boost,
+    removed_chat_boost,
+    RemovedChatBoost,
+    ChatBoostRemoved,
+    "removed_chat_boost",
+    "Match a `removed_chat_boost` update (`AC-E5.2`)."
+);
+update_field_matcher!(
+    ManagedBotMatcher,
+    managed_bot,
+    managed_bot,
+    ManagedBot,
+    ManagedBotUpdated,
+    "managed_bot",
+    "Match a `managed_bot` update (`AC-E5.2`)."
+);
+update_field_matcher!(
+    SubscriptionMatcher,
+    subscription,
+    subscription,
+    Subscription,
+    BotSubscriptionUpdated,
+    "subscription",
+    "Match a `subscription` update (`AC-E5.2`)."
+);
+update_field_matcher!(
+    StoppedMessageGenerationMatcher,
+    stopped_message_generation,
+    stopped_message_generation,
+    StoppedMessageGeneration,
+    MessageGenerationStopped,
+    "stopped_message_generation",
+    "Match a `stopped_message_generation` update (`AC-E5.2`)."
+);
+
+/// Match a `message_reaction` update that newly added `emoji` (`AC-E5.1`).
+#[derive(Debug, Clone)]
+pub struct ReactionEmojiMatcher(String);
+
+impl Matcher<Update> for ReactionEmojiMatcher {
+    type Output = MessageReactionUpdated;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<MessageReactionUpdated> {
+        let reaction = ctx.message.message_reaction.as_deref()?;
+        ReactionDiff::from_update(reaction)
+            .added_emoji(&self.0)
+            .then(|| reaction.clone())
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("reaction_emoji".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::MessageReaction)
+    }
+}
+
+/// Match a `message_reaction` update that newly added `emoji` (for example `"👍"`) (`AC-E5.1`).
+#[must_use]
+pub fn reaction_emoji(emoji: &str) -> ReactionEmojiMatcher {
+    ReactionEmojiMatcher(emoji.to_owned())
+}
+
+/// Match a `message_reaction` update that newly added `custom_emoji_id` (`AC-E5.1`).
+#[derive(Debug, Clone)]
+pub struct ReactionCustomEmojiMatcher(String);
+
+impl Matcher<Update> for ReactionCustomEmojiMatcher {
+    type Output = MessageReactionUpdated;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<MessageReactionUpdated> {
+        let reaction = ctx.message.message_reaction.as_deref()?;
+        ReactionDiff::from_update(reaction)
+            .added_custom_emoji(&self.0)
+            .then(|| reaction.clone())
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("reaction_custom_emoji".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::MessageReaction)
+    }
+}
+
+/// Match a `message_reaction` update that newly added `custom_emoji_id` (`AC-E5.1`).
+#[must_use]
+pub fn reaction_custom_emoji(custom_emoji_id: &str) -> ReactionCustomEmojiMatcher {
+    ReactionCustomEmojiMatcher(custom_emoji_id.to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Opaque catch-all matchers (`AC-P4.3`)
+// ---------------------------------------------------------------------------
+
+/// Catch-all matcher matching any Telegram [`Update`]. Disables automatic `allowed_updates` narrowing (`AC-P4.3`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FallbackMatcher;
+
+impl Matcher<Update> for FallbackMatcher {
+    type Output = Update;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Update> {
+        Some(ctx.message.clone())
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("fallback".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::opaque()
+    }
+}
+
+/// Catch-all fallback matcher accepting any update (disables `allowed_updates` narrowing, `AC-P4.3`).
+pub const fn fallback() -> FallbackMatcher {
+    FallbackMatcher
+}
+
+/// Opaque predicate-based matcher disabling automatic `allowed_updates` narrowing (`AC-P4.3`).
+#[derive(Debug, Clone, Copy)]
+pub struct FilteredMatcher<P, PM = ()>(P, PhantomData<fn(PM)>);
+
+impl<PM, P: Predicate<Update, PM>> Matcher<Update> for FilteredMatcher<P, PM> {
+    type Output = Update;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Update> {
+        self.0.matches(ctx).then(|| ctx.message.clone())
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("filtered".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::opaque()
+    }
+}
+
+/// Match any update satisfying `predicate` (disables `allowed_updates` narrowing, `AC-P4.3`).
+pub const fn filtered<PM, P: Predicate<Update, PM>>(predicate: P) -> FilteredMatcher<P, PM> {
+    FilteredMatcher(predicate, PhantomData)
+}
+
+/// Matcher matching future unrecognized wire update variants (`UpdateEvent::Unknown`, `AC-P4.3`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnknownUpdateMatcher;
+
+impl Matcher<Update> for UnknownUpdateMatcher {
+    type Output = Update;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Update> {
+        matches!(ctx.message.event(), Ok(UpdateEvent::Unknown(_))).then(|| ctx.message.clone())
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("unknown".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::opaque()
+    }
+}
+
+/// Match unknown/future Telegram update variants (disables `allowed_updates` narrowing, `AC-P4.3`).
+pub const fn unknown() -> UnknownUpdateMatcher {
+    UnknownUpdateMatcher
+}
+
+// ---------------------------------------------------------------------------
+// Composable Predicates (`AC-P2.3`)
+// ---------------------------------------------------------------------------
+
+/// Predicate matching updates originating from a chat of a specific Telegram `type`.
+#[derive(Debug, Clone)]
+pub struct ChatTypePredicate(String);
+
+impl Predicate<Update> for ChatTypePredicate {
+    fn matches(&self, ctx: &MatchContext<'_, Update>) -> bool {
+        update_chat(ctx.message).is_some_and(|chat| chat.kind == self.0)
+    }
+}
+
+/// Match updates whose chat has `chat.kind == kind` (`"private"`, `"group"`, `"supergroup"`, `"channel"`).
+#[must_use]
+pub fn chat_type(kind: &str) -> ChatTypePredicate {
+    ChatTypePredicate(kind.to_owned())
+}
+
+/// Unit predicate matching private-chat updates (messages, callbacks, reactions, etc.).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrivatePredicate;
+
+impl Predicate<Update> for PrivatePredicate {
+    fn matches(&self, ctx: &MatchContext<'_, Update>) -> bool {
+        update_chat(ctx.message).is_some_and(|chat| chat.kind == "private")
+    }
+}
+
+/// Accept only updates from a private chat (`AC-P2.3`, `M2`).
+pub const fn private() -> PrivatePredicate {
+    PrivatePredicate
+}
+
+/// Unit predicate matching `"group"` chats.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GroupPredicate;
+
+impl Predicate<Update> for GroupPredicate {
+    fn matches(&self, ctx: &MatchContext<'_, Update>) -> bool {
+        update_chat(ctx.message).is_some_and(|chat| chat.kind == "group")
+    }
+}
+
+/// Accept only updates from a basic group chat (`AC-P2.3`).
+pub const fn group() -> GroupPredicate {
+    GroupPredicate
+}
+
+/// Unit predicate matching `"supergroup"` chats.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SupergroupPredicate;
+
+impl Predicate<Update> for SupergroupPredicate {
+    fn matches(&self, ctx: &MatchContext<'_, Update>) -> bool {
+        update_chat(ctx.message).is_some_and(|chat| chat.kind == "supergroup")
+    }
+}
+
+/// Accept only updates from a supergroup chat (`AC-P2.3`).
+pub const fn supergroup() -> SupergroupPredicate {
+    SupergroupPredicate
+}
+
+/// Unit predicate matching `"channel"` chats.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChannelPredicate;
+
+impl Predicate<Update> for ChannelPredicate {
+    fn matches(&self, ctx: &MatchContext<'_, Update>) -> bool {
+        update_chat(ctx.message).is_some_and(|chat| chat.kind == "channel")
+    }
+}
+
+/// Accept only updates from a channel (`AC-P2.3`).
+pub const fn channel() -> ChannelPredicate {
+    ChannelPredicate
+}
+
+/// Predicate matching updates whose chat ID is in an allowlist (`AC-P2.3`).
+#[derive(Debug, Clone)]
+pub struct ChatAllowlist(BTreeSet<i64>);
+
+impl Predicate<Update> for ChatAllowlist {
+    fn matches(&self, ctx: &MatchContext<'_, Update>) -> bool {
+        update_chat(ctx.message).is_some_and(|chat| self.0.contains(&chat.id))
+    }
+}
+
+/// Accept only updates belonging to one of the listed chat IDs (`AC-P2.3`).
+#[must_use]
+pub fn allow_chats(ids: impl IntoIterator<Item = i64>) -> ChatAllowlist {
+    ChatAllowlist(ids.into_iter().collect())
+}
+
+/// Predicate matching updates initiated by a user ID in an allowlist (`AC-P2.3`).
+#[derive(Debug, Clone)]
+pub struct UserAllowlist(BTreeSet<i64>);
+
+impl Predicate<Update> for UserAllowlist {
+    fn matches(&self, ctx: &MatchContext<'_, Update>) -> bool {
+        UpdateView::parse(ctx.message)
+            .ok()
+            .and_then(|view| view.initiator())
+            .and_then(Initiator::user_id)
+            .is_some_and(|uid| self.0.contains(&uid))
+    }
+}
+
+/// Accept only updates initiated by one of the listed user IDs (`AC-P2.3`).
+#[must_use]
+pub fn allow_users(ids: impl IntoIterator<Item = i64>) -> UserAllowlist {
+    UserAllowlist(ids.into_iter().collect())
+}
+
+fn any_message_of(update: &Update) -> Option<&Message> {
+    update
+        .message
+        .as_deref()
+        .or(update.edited_message.as_deref())
+        .or(update.channel_post.as_deref())
+        .or(update.edited_channel_post.as_deref())
+        .or(update.business_message.as_deref())
+        .or(update.edited_business_message.as_deref())
+        .or(update.guest_message.as_deref())
+}
+
+/// Predicate matching forum topic messages (optionally for a specific `message_thread_id`) (`AC-P2.3`).
+#[derive(Debug, Clone, Copy)]
+pub struct TopicPredicate(Option<i64>);
+
+impl Predicate<Update> for TopicPredicate {
+    fn matches(&self, ctx: &MatchContext<'_, Update>) -> bool {
+        let Some(msg) = any_message_of(ctx.message) else {
+            return false;
+        };
+        if msg.is_topic_message != Some(true) {
+            return false;
+        }
+        match self.0 {
+            Some(expected) => msg.message_thread_id == Some(expected),
+            None => msg.message_thread_id.is_some(),
+        }
+    }
+}
+
+/// Accept only forum topic messages in `thread_id` (`AC-P2.3`).
+#[must_use]
+pub const fn in_topic(thread_id: i64) -> TopicPredicate {
+    TopicPredicate(Some(thread_id))
+}
+
+/// Accept any forum topic message (`is_topic_message == Some(true)` and `message_thread_id.is_some()`) (`AC-P2.3`).
+pub const fn is_topic() -> TopicPredicate {
+    TopicPredicate(None)
+}
+
+/// Predicate matching reply messages (`reply_to_message` or `external_reply`) (`AC-P2.3`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReplyPredicate;
+
+impl Predicate<Update> for ReplyPredicate {
+    fn matches(&self, ctx: &MatchContext<'_, Update>) -> bool {
+        any_message_of(ctx.message)
+            .is_some_and(|m| m.reply_to_message.is_some() || m.external_reply.is_some())
+    }
+}
+
+/// Accept only messages replying to another message (`AC-P2.3`).
+pub const fn is_reply() -> ReplyPredicate {
+    ReplyPredicate
+}
+
+/// Predicate matching forwarded messages (`forward_origin.is_some()`) (`AC-P2.3`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ForwardPredicate;
+
+impl Predicate<Update> for ForwardPredicate {
+    fn matches(&self, ctx: &MatchContext<'_, Update>) -> bool {
+        any_message_of(ctx.message).is_some_and(|m| m.forward_origin.is_some())
+    }
+}
+
+/// Accept only forwarded messages (`AC-P2.3`).
+pub const fn is_forward() -> ForwardPredicate {
+    ForwardPredicate
+}
+
+/// Predicate matching channel posts automatically forwarded into a linked discussion group (`AC-P2.3`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AutoForwardPredicate;
+
+impl Predicate<Update> for AutoForwardPredicate {
+    fn matches(&self, ctx: &MatchContext<'_, Update>) -> bool {
+        any_message_of(ctx.message).is_some_and(|m| m.is_automatic_forward == Some(true))
+    }
+}
+
+/// Accept only automatically forwarded messages (`AC-P2.3`).
+pub const fn is_auto_forward() -> AutoForwardPredicate {
+    AutoForwardPredicate
+}
+
+/// Predicate matching messages with media spoilers or spoiler text/caption entities (`AC-P2.3`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpoilerPredicate;
+
+impl Predicate<Update> for SpoilerPredicate {
+    fn matches(&self, ctx: &MatchContext<'_, Update>) -> bool {
+        let Some(msg) = any_message_of(ctx.message) else {
+            return false;
+        };
+        if msg.has_media_spoiler == Some(true) {
+            return true;
+        }
+        let text_spoiler = msg
+            .entities
+            .as_deref()
+            .is_some_and(|es| es.iter().any(|e| e.kind == "spoiler"));
+        let caption_spoiler = msg
+            .caption_entities
+            .as_deref()
+            .is_some_and(|es| es.iter().any(|e| e.kind == "spoiler"));
+        text_spoiler || caption_spoiler
+    }
+}
+
+/// Accept messages carrying a media spoiler or spoiler entity (`AC-P2.3`).
+pub const fn has_spoiler() -> SpoilerPredicate {
+    SpoilerPredicate
+}
+
+/// Predicate matching messages sent via an inline bot (optionally filtered by bot user ID) (`AC-P2.3`).
+#[derive(Debug, Clone, Copy)]
+pub struct ViaBotPredicate(Option<i64>);
+
+impl Predicate<Update> for ViaBotPredicate {
+    fn matches(&self, ctx: &MatchContext<'_, Update>) -> bool {
+        let Some(bot) = any_message_of(ctx.message).and_then(|m| m.via_bot.as_deref()) else {
+            return false;
+        };
+        self.0.is_none_or(|expected| bot.id == expected)
+    }
+}
+
+/// Accept messages sent via the inline bot with user ID `bot_id` (`AC-P2.3`).
+#[must_use]
+pub const fn via_bot(bot_id: i64) -> ViaBotPredicate {
+    ViaBotPredicate(Some(bot_id))
+}
+
+/// Accept messages sent via any inline bot (`AC-P2.3`).
+pub const fn is_via_bot() -> ViaBotPredicate {
+    ViaBotPredicate(None)
+}
+
+/// Predicate matching messages containing any media payload (`AC-P2.3`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HasMediaPredicate;
+
+impl Predicate<Update> for HasMediaPredicate {
+    fn matches(&self, ctx: &MatchContext<'_, Update>) -> bool {
+        any_message_of(ctx.message).is_some_and(|m| {
+            m.photo.is_some()
+                || m.video.is_some()
+                || m.audio.is_some()
+                || m.voice.is_some()
+                || m.document.is_some()
+                || m.animation.is_some()
+                || m.sticker.is_some()
+                || m.video_note.is_some()
+                || m.paid_media.is_some()
+        })
+    }
+}
+
+/// Accept messages carrying any Telegram media attachment (`AC-P2.3`).
+pub const fn has_media() -> HasMediaPredicate {
+    HasMediaPredicate
+}
+
+/// Predicate matching messages whose text entities include a specific entity type (`AC-P2.3`).
+#[derive(Debug, Clone)]
+pub struct TextEntityPredicate(String);
+
+impl Predicate<Update> for TextEntityPredicate {
+    fn matches(&self, ctx: &MatchContext<'_, Update>) -> bool {
+        any_message_of(ctx.message)
+            .and_then(|m| m.entities.as_deref())
+            .is_some_and(|entities| entities.iter().any(|e| e.kind == self.0))
+    }
+}
+
+/// Accept messages containing a text `MessageEntity` of `kind` (never inspects `caption_entities`) (`AC-P2.3`).
+#[must_use]
+pub fn has_entity(kind: &str) -> TextEntityPredicate {
+    TextEntityPredicate(kind.to_owned())
+}
+
+/// Predicate matching messages whose caption entities include a specific entity type (`AC-P2.3`).
+#[derive(Debug, Clone)]
+pub struct CaptionEntityPredicate(String);
+
+impl Predicate<Update> for CaptionEntityPredicate {
+    fn matches(&self, ctx: &MatchContext<'_, Update>) -> bool {
+        any_message_of(ctx.message)
+            .and_then(|m| m.caption_entities.as_deref())
+            .is_some_and(|entities| entities.iter().any(|e| e.kind == self.0))
+    }
+}
+
+/// Accept messages containing a caption `MessageEntity` of `kind` (never inspects `entities`) (`AC-P2.3`).
+#[must_use]
+pub fn has_caption_entity(kind: &str) -> CaptionEntityPredicate {
+    CaptionEntityPredicate(kind.to_owned())
 }

@@ -17,10 +17,20 @@ use std::{
 
 #[cfg(feature = "telegram")]
 use relega_client::model::Update;
-use relega_core::bot::{Change, DefaultEvent, Outcome, Program};
-use relega_core::wait::{
-    ActiveWait, WaitAttemptId, WaitSettlement, WaitSlot, WaitStepKind, run_turn_with_wait,
+#[cfg(feature = "telegram")]
+use relega_core::album::{
+    AlbumBuffer, AlbumConfig, AlbumKey, AlbumSender, AlbumShutdown, AlbumTimer, IncomingAlbum,
 };
+use relega_core::bot::{Change, DefaultEvent, Outcome, Program};
+use relega_core::metadata::PluginMeta;
+use relega_core::scope::TurnScope;
+#[cfg(feature = "telegram")]
+use relega_core::update::Initiator;
+use relega_core::wait::{
+    ActiveWait, WaitAttemptId, WaitSettlement, WaitSlot, WaitStepKind, run_turn_with_wait_in_scope,
+};
+#[cfg(feature = "telegram")]
+use serde_json::{from_value, json};
 use thiserror::Error;
 use tokio::{
     runtime::Handle,
@@ -212,8 +222,21 @@ pub enum TurnError<E> {
     ActorStopped,
 }
 
+/// Decision returned by a pre-actor early filter (`AC-P3.1`).
+///
+/// Early filters run before spawning an actor or loading a session. Returning
+/// [`Self::Stop`] aborts all subsequent early filters and skips actor dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EarlyAction {
+    /// Proceed to the next early filter and, if all continue, admit into the actor.
+    Continue,
+    /// Stop processing this update immediately without spawning an actor or loading a session.
+    Stop,
+}
+
 type ResultOf<E> = Result<Outcome, TurnError<E>>;
 type PreparedTurn<S, E, M> = (Command<S, E, M>, Ticket<E>);
+type EarlyFilterFn<P, M> = Arc<dyn Fn(&M, &P, &mut TurnScope) -> EarlyAction + Send + Sync>;
 type ShutdownFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 type ShutdownHookFn = Box<dyn FnOnce() -> ShutdownFuture + Send>;
 type ShutdownHook = Mutex<Option<ShutdownHookFn>>;
@@ -222,6 +245,14 @@ type UnfinishedHook<M> = Arc<dyn Fn(Unfinished<M>) + Send + Sync>;
 /// Completion of one admitted turn. Dropping this handle only stops observing it.
 #[must_use = "await the ticket to observe the turn, or explicitly drop it for fire-and-forget"]
 pub struct Ticket<E>(oneshot::Receiver<ResultOf<E>>);
+
+impl<E> Ticket<E> {
+    fn ready(result: ResultOf<E>) -> Self {
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(result);
+        Self(rx)
+    }
+}
 
 impl<E> fmt::Debug for Ticket<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -305,6 +336,9 @@ pub struct Registry<P, I, R = DefaultKey, M = DefaultEvent> {
     init: I,
     route: R,
     limits: Limits,
+    early_filters: Vec<EarlyFilterFn<P, M>>,
+    #[cfg(feature = "telegram")]
+    media_groups: Option<AlbumConfig>,
     on_shutdown: ShutdownHook,
     on_unfinished: Option<UnfinishedHook<M>>,
     event: PhantomData<fn(&M)>,
@@ -355,6 +389,9 @@ impl<P, I, R, M> Registry<P, I, R, M> {
             init,
             route,
             limits: Limits::default(),
+            early_filters: Vec::new(),
+            #[cfg(feature = "telegram")]
+            media_groups: None,
             on_shutdown: Mutex::new(None),
             on_unfinished: None,
             event: PhantomData,
@@ -371,10 +408,42 @@ impl<P, I, R, M> Registry<P, I, R, M> {
             init: self.init,
             route,
             limits: self.limits,
+            early_filters: self.early_filters,
+            #[cfg(feature = "telegram")]
+            media_groups: self.media_groups,
             on_shutdown: self.on_shutdown,
             on_unfinished: self.on_unfinished,
             event: PhantomData,
         }
+    }
+
+    /// Register a pre-actor early filter invoked before spawning an actor or loading a session (`AC-P3.1`).
+    ///
+    /// Filters run in registration order and share a fresh [`TurnScope`] that is passed
+    /// into the actor turn on [`EarlyAction::Continue`]. Returning [`EarlyAction::Stop`]
+    /// aborts all subsequent filters and skips actor dispatch.
+    pub fn early_filter<S, E, D, F>(mut self, filter: F) -> Self
+    where
+        P: Program<S, E, D, M>,
+        F: Fn(&M, &D, &mut TurnScope) -> EarlyAction + Send + Sync + 'static,
+    {
+        self.early_filters
+            .push(Arc::new(move |event, program, scope| {
+                filter(event, program.dependencies(), scope)
+            }));
+        self
+    }
+
+    /// Enable opt-in inbound Telegram media-group (`album`) assembly (`AC-P7.2`).
+    ///
+    /// Fragments sharing `(chat_id, media_group_id, sender)` are buffered inside the actor
+    /// with a sliding debounce window and delivered via [`TurnScope`] to the `album` matcher.
+    /// When a `D1` single-item wait is active on the actor, photos bypass buffering and arrive
+    /// individually.
+    #[cfg(feature = "telegram")]
+    pub const fn media_groups(mut self, config: AlbumConfig) -> Self {
+        self.media_groups = Some(config);
+        self
     }
 
     /// Maximum pending turns per key, excluding the current turn. Default 32.
@@ -634,7 +703,7 @@ struct Entry<S, E, M> {
 }
 
 enum Command<S, E, M> {
-    Turn(Arc<M>, oneshot::Sender<ResultOf<E>>, Permit),
+    Turn(Arc<M>, TurnScope, oneshot::Sender<ResultOf<E>>, Permit),
     Read(fn(&S) -> S, oneshot::Sender<S>),
 }
 
@@ -884,13 +953,39 @@ where
         }
     }
 
+    /// Static assembly-time metadata collected from the installed [`Program`] (`P4`).
+    #[must_use]
+    pub fn program_metadata(&self) -> PluginMeta {
+        self.config.program.metadata()
+    }
+
     /// Compute the configured key without creating an actor.
     pub fn key(&self, update: &M) -> Option<K> {
         (self.config.route)(update)
     }
 
+    pub(crate) fn run_early_filters(&self, update: &M) -> Option<TurnScope> {
+        let mut scope = TurnScope::new();
+        for filter in &self.config.early_filters {
+            if filter(update, &self.config.program, &mut scope) == EarlyAction::Stop {
+                return None;
+            }
+        }
+        Some(scope)
+    }
+
     /// Admit without waiting for another handler or for any queue to drain.
     pub fn try_dispatch(&self, update: M) -> Result<Ticket<E>, Rejected<M>> {
+        if self.is_closed() {
+            self.emit_rejection(RejectReason::Closed);
+            return Err(Rejected {
+                update: Box::new(update),
+                reason: RejectReason::Closed,
+            });
+        }
+        let Some(scope) = self.run_early_filters(&update) else {
+            return Ok(Ticket::ready(Ok(Outcome::Unmatched)));
+        };
         let Some(key) = self.key(&update) else {
             self.emit_rejection(RejectReason::NoKey);
             return Err(Rejected {
@@ -898,7 +993,7 @@ where
                 reason: RejectReason::NoKey,
             });
         };
-        self.admit(key, Box::new(update))
+        self.admit_with_scope(key, Box::new(update), scope)
     }
 
     fn emit_rejection(&self, reason: RejectReason) {
@@ -911,7 +1006,11 @@ where
             });
     }
 
-    fn prepare_turn(&self, update: Box<M>) -> Result<PreparedTurn<S, E, M>, Rejected<M>> {
+    fn prepare_turn(
+        &self,
+        update: Box<M>,
+        scope: TurnScope,
+    ) -> Result<PreparedTurn<S, E, M>, Rejected<M>> {
         let Ok(slot) = Arc::clone(&self.shared.permits).try_acquire_owned() else {
             return Err(Rejected {
                 update,
@@ -924,13 +1023,38 @@ where
         };
         let (reply, result) = oneshot::channel();
         Ok((
-            Command::Turn(Arc::from(update), reply, permit),
+            Command::Turn(Arc::from(update), scope, reply, permit),
             Ticket(result),
         ))
     }
 
-    pub(crate) fn admit(&self, key: K, update: Box<M>) -> Result<Ticket<E>, Rejected<M>> {
-        let outcome = self.admit_locked(key, update);
+    #[cfg(feature = "telegram")]
+    pub(crate) fn admit_with_scope(
+        &self,
+        key: K,
+        update: Box<M>,
+        scope: TurnScope,
+    ) -> Result<Ticket<E>, Rejected<M>> {
+        self.admit_inner(key, update, scope)
+    }
+
+    #[cfg(not(feature = "telegram"))]
+    fn admit_with_scope(
+        &self,
+        key: K,
+        update: Box<M>,
+        scope: TurnScope,
+    ) -> Result<Ticket<E>, Rejected<M>> {
+        self.admit_inner(key, update, scope)
+    }
+
+    fn admit_inner(
+        &self,
+        key: K,
+        update: Box<M>,
+        scope: TurnScope,
+    ) -> Result<Ticket<E>, Rejected<M>> {
+        let outcome = self.admit_locked(key, update, scope);
         match outcome {
             Ok((ticket, spawned_active)) => {
                 if let Some(active_actors) = spawned_active {
@@ -951,6 +1075,7 @@ where
         &self,
         key: K,
         update: Box<M>,
+        scope: TurnScope,
     ) -> Result<(Ticket<E>, Option<usize>), Rejected<M>> {
         let mut slots = self.shared.lock();
         if slots.closed {
@@ -973,7 +1098,7 @@ where
         if let Some(entry) = slots.entries.get(&key) {
             match entry.sender.try_reserve() {
                 Ok(space) => {
-                    let (command, ticket) = self.prepare_turn(update)?;
+                    let (command, ticket) = self.prepare_turn(update, scope)?;
                     space.send(command);
                     return Ok((ticket, None));
                 }
@@ -994,7 +1119,7 @@ where
                 reason: RejectReason::ActorLimit,
             });
         }
-        let (first, ticket) = self.prepare_turn(update)?;
+        let (first, ticket) = self.prepare_turn(update, scope)?;
         let (sender, receiver) = mpsc::channel(self.config.limits.mailbox);
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
         let self_control = control_tx.downgrade();
@@ -1431,7 +1556,7 @@ async fn await_turn<S: 'static, E: 'static>(
 fn fail_queued_commands<S, E, M>(queue: &mut mpsc::Receiver<Command<S, E, M>>) {
     queue.close();
     while let Ok(command) = queue.try_recv() {
-        if let Command::Turn(_, tx, permit) = command {
+        if let Command::Turn(_, _, tx, permit) = command {
             drop(permit);
             let _ = tx.send(Err(TurnError::ActorStopped));
         }
@@ -1444,7 +1569,7 @@ fn handoff_queued_commands<P, I, R, S, E, M>(
 ) {
     queue.close();
     while let Ok(command) = queue.try_recv() {
-        if let Command::Turn(update, tx, permit) = command {
+        if let Command::Turn(update, _, tx, permit) = command {
             config.notify_unfinished(Unfinished {
                 event: update,
                 reason: UnfinishedReason::QueuedAtShutdown,
@@ -1460,7 +1585,7 @@ fn handoff_command<P, I, R, S, E, M>(
     command: Command<S, E, M>,
     reason: UnfinishedReason,
 ) {
-    if let Command::Turn(update, tx, permit) = command {
+    if let Command::Turn(update, _, tx, permit) = command {
         config.notify_unfinished(Unfinished {
             event: update,
             reason,
@@ -1532,16 +1657,145 @@ enum LoopControl {
 enum ActorEvent<S, E, M> {
     Control(ControlCommand),
     Queue(Command<S, E, M>),
+    QueueClosed,
+    #[cfg(feature = "telegram")]
+    AlbumFlush(AlbumTimer),
+}
+
+#[cfg(feature = "telegram")]
+struct ActorAlbumState {
+    buffer: AlbumBuffer,
+    origin: Instant,
+    scopes: HashMap<AlbumKey, TurnScope>,
+}
+
+#[cfg(feature = "telegram")]
+impl ActorAlbumState {
+    fn new(config: AlbumConfig) -> Self {
+        Self {
+            buffer: AlbumBuffer::new(config),
+            origin: Instant::now(),
+            scopes: HashMap::new(),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn next_timer(&self) -> Option<(Instant, AlbumTimer)> {
+        let timer = self.buffer.next_timer()?;
+        let due = self
+            .origin
+            .checked_add(Duration::from_millis(timer.deadline_ms))?;
+        Some((due, timer))
+    }
+
+    fn take_scope_for(&mut self, album: &IncomingAlbum) -> TurnScope {
+        let sender = match album.sender {
+            Initiator::User(id) => AlbumSender::User(id),
+            Initiator::Chat(id) => AlbumSender::Chat(id),
+        };
+        let key = AlbumKey {
+            chat_id: album.chat_id,
+            media_group_id: album.media_group_id.clone(),
+            sender,
+        };
+        self.scopes.remove(&key).unwrap_or_default()
+    }
+
+    fn fire_timer(&mut self, timer: &AlbumTimer) -> Option<(IncomingAlbum, TurnScope)> {
+        let album = self.buffer.on_timer(&timer.key, timer.generation)?;
+        let scope = self.scopes.remove(&timer.key).unwrap_or_default();
+        Some((album, scope))
+    }
+
+    fn take_all(&mut self) -> Vec<(IncomingAlbum, TurnScope)> {
+        let albums = self.buffer.drain_all();
+        albums
+            .into_iter()
+            .map(|album| {
+                let scope = self.take_scope_for(&album);
+                (album, scope)
+            })
+            .collect()
+    }
+}
+
+#[cfg(feature = "telegram")]
+fn album_lead_event<M: 'static>(album: &IncomingAlbum) -> Option<Arc<M>> {
+    let lead_msg = album.first()?.clone();
+    let mut synthetic: Update = from_value(json!({ "update_id": album.lead_update_id })).ok()?;
+    synthetic.message = Some(Box::new(lead_msg));
+    let boxed: Box<dyn Any> = Box::new(synthetic);
+    let concrete: Box<M> = boxed.downcast::<M>().ok()?;
+    Some(Arc::from(concrete))
 }
 
 async fn drain_join_set<T: 'static>(set: &mut JoinSet<T>) {
     while set.join_next().await.is_some() {}
 }
 
+fn retire_closed_queue<P, I, R, K, S, E, M>(task: &mut ActorTask<P, I, R, K, S, E, M>)
+where
+    K: Eq + Hash + Clone,
+{
+    let reason = task
+        .shared
+        .upgrade()
+        .map_or(ActorExitReason::Shutdown, |shared| {
+            if shared.lock().closed {
+                ActorExitReason::Shutdown
+            } else {
+                ActorExitReason::ChannelClosed
+            }
+        });
+    task.lease.retire_with(false, reason);
+}
+
+fn retire_force_stopped<P, I, R, K, S, E, M>(task: &mut ActorTask<P, I, R, K, S, E, M>)
+where
+    K: Eq + Hash + Clone,
+{
+    handoff_queued_commands(&task.config, &mut task.queue);
+    task.lease.retire_with(false, ActorExitReason::Shutdown);
+}
+
+#[cfg(feature = "telegram")]
+async fn recv_with_album_deadline<P, I, R, K, S, E, M>(
+    task: &mut ActorTask<P, I, R, K, S, E, M>,
+    album_due: Instant,
+    timer: AlbumTimer,
+) -> Option<ActorEvent<S, E, M>>
+where
+    K: Eq + Hash + Clone,
+{
+    let received = tokio::select! {
+        biased;
+        () = wait_force_stop(&mut task.force_stop) => {
+            retire_force_stopped(task);
+            return None;
+        }
+        () = sleep_until(album_due) => {
+            return Some(ActorEvent::AlbumFlush(timer));
+        }
+        Some(ctrl) = task.control.recv() => {
+            return Some(ActorEvent::Control(ctrl));
+        }
+        message = task.queue.recv() => message,
+    };
+    let Some(command) = received else {
+        return Some(ActorEvent::QueueClosed);
+    };
+    task.changed.send_replace(());
+    Some(ActorEvent::Queue(command))
+}
+
 async fn next_event<P, I, R, K, S, E, M>(
     task: &mut ActorTask<P, I, R, K, S, E, M>,
     next: &mut Option<Command<S, E, M>>,
     idle_deadline: &mut Option<Instant>,
+    #[cfg(feature = "telegram")] album_state: Option<&ActorAlbumState>,
 ) -> Option<ActorEvent<S, E, M>>
 where
     K: Eq + Hash + Clone,
@@ -1554,8 +1808,7 @@ where
                 UnfinishedReason::QueuedAtShutdown,
             );
         }
-        handoff_queued_commands(&task.config, &mut task.queue);
-        task.lease.retire_with(false, ActorExitReason::Shutdown);
+        retire_force_stopped(task);
         return None;
     }
     if idle_deadline.is_none_or(|deadline| Instant::now() < deadline)
@@ -1567,22 +1820,34 @@ where
         return Some(ActorEvent::Queue(command));
     }
     loop {
-        let deadline = task.config.limits.idle.and_then(|delay| {
-            if let Some(existing) = *idle_deadline {
-                Some(existing)
-            } else {
-                let computed = Instant::now().checked_add(delay);
-                *idle_deadline = computed;
-                computed
-            }
-        });
+        #[cfg(feature = "telegram")]
+        if let Some((album_due, timer)) = album_state.and_then(ActorAlbumState::next_timer) {
+            return recv_with_album_deadline(task, album_due, timer).await;
+        }
+        #[cfg(feature = "telegram")]
+        let has_open_albums = album_state.is_some_and(|s| !s.buffer.is_empty());
+        #[cfg(not(feature = "telegram"))]
+        let has_open_albums = false;
+
+        let deadline = if has_open_albums {
+            None
+        } else {
+            task.config.limits.idle.and_then(|delay| {
+                if let Some(existing) = *idle_deadline {
+                    Some(existing)
+                } else {
+                    let computed = Instant::now().checked_add(delay);
+                    *idle_deadline = computed;
+                    computed
+                }
+            })
+        };
         let received = match deadline {
             Some(deadline) => {
                 tokio::select! {
                     biased;
                     () = wait_force_stop(&mut task.force_stop) => {
-                        handoff_queued_commands(&task.config, &mut task.queue);
-                        task.lease.retire_with(false, ActorExitReason::Shutdown);
+                        retire_force_stopped(task);
                         return None;
                     }
                     message = task.queue.recv() => message,
@@ -1601,8 +1866,7 @@ where
                 tokio::select! {
                     biased;
                     () = wait_force_stop(&mut task.force_stop) => {
-                        handoff_queued_commands(&task.config, &mut task.queue);
-                        task.lease.retire_with(false, ActorExitReason::Shutdown);
+                        retire_force_stopped(task);
                         return None;
                     }
                     Some(ctrl) = task.control.recv() => {
@@ -1613,18 +1877,7 @@ where
             }
         };
         let Some(command) = received else {
-            let reason = task
-                .shared
-                .upgrade()
-                .map_or(ActorExitReason::Shutdown, |shared| {
-                    if shared.lock().closed {
-                        ActorExitReason::Shutdown
-                    } else {
-                        ActorExitReason::ChannelClosed
-                    }
-                });
-            task.lease.retire_with(false, reason);
-            return None;
+            return Some(ActorEvent::QueueClosed);
         };
         task.changed.send_replace(());
         return Some(ActorEvent::Queue(command));
@@ -1633,7 +1886,7 @@ where
 
 fn handle_turn_panic<P, I, R, K, S, E, M>(
     task: &mut ActorTask<P, I, R, K, S, E, M>,
-    tx: oneshot::Sender<ResultOf<E>>,
+    reply: Option<oneshot::Sender<ResultOf<E>>>,
     permit: Permit,
     duration: Duration,
 ) -> LoopControl
@@ -1641,7 +1894,9 @@ where
     K: Eq + Hash + Clone,
 {
     drop(permit);
-    let _ = tx.send(Err(TurnError::ActorStopped));
+    if let Some(tx) = reply {
+        let _ = tx.send(Err(TurnError::ActorStopped));
+    }
     let remaining = task.shared.upgrade().map_or(0, |shared| shared.in_flight());
     task.telemetry.emit(&RuntimeEvent::TurnFinished {
         outcome: TurnOutcomeKind::Panicked,
@@ -1759,7 +2014,7 @@ fn finish_force_stop<P, I, R, K, S, E, M>(
     timer: &mut WaitTimerGuard,
     prev_attempt: Option<WaitAttemptId>,
     update: Arc<M>,
-    tx: oneshot::Sender<ResultOf<E>>,
+    reply: Option<oneshot::Sender<ResultOf<E>>>,
     permit: Permit,
 ) -> LoopControl
 where
@@ -1772,19 +2027,26 @@ where
         reason: UnfinishedReason::InFlightTimeout,
     });
     drop(permit);
-    let _ = tx.send(Err(TurnError::ActorStopped));
+    if let Some(tx) = reply {
+        let _ = tx.send(Err(TurnError::ActorStopped));
+    }
     handoff_queued_commands(&task.config, &mut task.queue);
     task.lease.retire_with(false, ActorExitReason::Shutdown);
     LoopControl::Stop
 }
 
+struct ActorState<S> {
+    session: Arc<S>,
+    wait_slot: WaitSlot,
+    timer: WaitTimerGuard,
+}
+
 async fn run_turn<P, I, R, K, S, E, D, M>(
     task: &mut ActorTask<P, I, R, K, S, E, M>,
-    session: &mut Arc<S>,
-    wait_slot: &mut WaitSlot,
-    timer: &mut WaitTimerGuard,
+    state: &mut ActorState<S>,
     update: Arc<M>,
-    tx: oneshot::Sender<ResultOf<E>>,
+    scope: TurnScope,
+    reply: Option<oneshot::Sender<ResultOf<E>>>,
     permit: Permit,
 ) -> LoopControl
 where
@@ -1804,17 +2066,20 @@ where
         queue_depth: task.queue.len(),
     });
 
-    timer.expire_if_due(wait_slot, &task.telemetry);
-    let (prev_attempt, cell, _expired) = wait_slot.prepare_turn(None);
+    state
+        .timer
+        .expire_if_due(&mut state.wait_slot, &task.telemetry);
+    let (prev_attempt, cell, _expired) = state.wait_slot.prepare_turn(None);
 
     let mut turn_set = JoinSet::new();
     let cfg = Arc::clone(&task.config);
-    let current = Arc::clone(session);
+    let current = Arc::clone(&state.session);
     let event = Arc::clone(&update);
     let span = info_span!("relega.turn");
     turn_set.spawn_on(
         async move {
-            run_turn_with_wait(cell, current.as_ref(), &cfg.program, event.as_ref()).await
+            run_turn_with_wait_in_scope(cell, current.as_ref(), &cfg.program, event.as_ref(), scope)
+                .await
         }
         .instrument(span),
         &task.runtime,
@@ -1823,7 +2088,15 @@ where
     match await_turn(&mut turn_set, task.config.limits.turn, &mut task.force_stop).await {
         TurnStep::ForceStopped => {
             turn_set.abort_all();
-            finish_force_stop(task, wait_slot, timer, prev_attempt, update, tx, permit)
+            finish_force_stop(
+                task,
+                &mut state.wait_slot,
+                &mut state.timer,
+                prev_attempt,
+                update,
+                reply,
+                permit,
+            )
         }
         TurnStep::TimedOut => {
             turn_set.abort_all();
@@ -1833,39 +2106,294 @@ where
                 () = drain_join_set(&mut turn_set) => false,
             };
             if force_stopped {
-                return finish_force_stop(task, wait_slot, timer, prev_attempt, update, tx, permit);
+                return finish_force_stop(
+                    task,
+                    &mut state.wait_slot,
+                    &mut state.timer,
+                    prev_attempt,
+                    update,
+                    reply,
+                    permit,
+                );
             }
-            let _ = wait_slot.settle_turn(false, prev_attempt, None, WaitStepKind::NoWait);
-            if !wait_slot.is_active() {
-                timer.cancel();
+            let _ = state
+                .wait_slot
+                .settle_turn(false, prev_attempt, None, WaitStepKind::NoWait);
+            if !state.wait_slot.is_active() {
+                state.timer.cancel();
             }
             drop(permit);
-            let _ = tx.send(Err(TurnError::Timeout));
+            if let Some(tx) = reply {
+                let _ = tx.send(Err(TurnError::Timeout));
+            }
             emit_turn_finished(task, TurnOutcomeKind::Timeout, started_at.elapsed());
             LoopControl::Continue
         }
         TurnStep::Completed(completed) => {
             let (outcome, kind) = settle_completed_turn(
                 task,
-                session,
-                wait_slot,
-                timer,
+                &mut state.session,
+                &mut state.wait_slot,
+                &mut state.timer,
                 update.as_ref(),
                 prev_attempt,
                 completed,
             );
             drop(permit);
-            let _ = tx.send(outcome);
+            if let Some(tx) = reply {
+                let _ = tx.send(outcome);
+            }
             emit_turn_finished(task, kind, started_at.elapsed());
             LoopControl::Continue
         }
         TurnStep::Panicked => {
-            let _ = wait_slot.settle_turn(false, prev_attempt, None, WaitStepKind::NoWait);
-            if !wait_slot.is_active() {
-                timer.cancel();
+            let _ = state
+                .wait_slot
+                .settle_turn(false, prev_attempt, None, WaitStepKind::NoWait);
+            if !state.wait_slot.is_active() {
+                state.timer.cancel();
             }
-            handle_turn_panic(task, tx, permit, started_at.elapsed())
+            handle_turn_panic(task, reply, permit, started_at.elapsed())
         }
+    }
+}
+
+#[cfg(feature = "telegram")]
+async fn acquire_album_permit<P, I, R, K, S, E, M>(
+    task: &mut ActorTask<P, I, R, K, S, E, M>,
+) -> Option<Permit>
+where
+    K: Eq + Hash + Clone,
+{
+    let shared = task.shared.upgrade()?;
+    let slot = tokio::select! {
+        biased;
+        () = wait_force_stop(&mut task.force_stop) => return None,
+        res = Arc::clone(&shared.permits).acquire_owned() => res.ok()?,
+    };
+    Some(Permit {
+        slot: Some(slot),
+        changed: task.changed.clone(),
+    })
+}
+
+#[cfg(feature = "telegram")]
+async fn dispatch_assembled_albums<P, I, R, K, S, E, D, M>(
+    task: &mut ActorTask<P, I, R, K, S, E, M>,
+    state: &mut ActorState<S>,
+    albums: Vec<(IncomingAlbum, TurnScope)>,
+    mut initial_permit: Option<Permit>,
+) -> LoopControl
+where
+    P: Program<S, E, D, M> + 'static,
+    I: Initialize<K, S, E> + 'static,
+    R: Send + Sync + 'static,
+    K: Eq + Hash + Clone + Send + 'static,
+    S: Send + Sync + 'static,
+    E: Send + 'static,
+    D: Sync + 'static,
+    M: Send + Sync + 'static,
+{
+    let mut iter = albums.into_iter();
+    while let Some((album, scope)) = iter.next() {
+        let Some(lead_event) = album_lead_event::<M>(&album) else {
+            continue;
+        };
+        let permit = if let Some(permit) = initial_permit.take() {
+            permit
+        } else {
+            let Some(permit) = acquire_album_permit(task).await else {
+                task.config.notify_unfinished(Unfinished {
+                    event: lead_event,
+                    reason: UnfinishedReason::QueuedAtShutdown,
+                });
+                for (rest_album, _) in iter {
+                    if let Some(ev) = album_lead_event::<M>(&rest_album) {
+                        task.config.notify_unfinished(Unfinished {
+                            event: ev,
+                            reason: UnfinishedReason::QueuedAtShutdown,
+                        });
+                    }
+                }
+                retire_force_stopped(task);
+                return LoopControl::Stop;
+            };
+            permit
+        };
+        scope.insert(album);
+        if matches!(
+            run_turn(task, state, lead_event, scope, None, permit).await,
+            LoopControl::Stop
+        ) {
+            return LoopControl::Stop;
+        }
+    }
+    LoopControl::Continue
+}
+
+fn handle_control_command<S>(
+    ctrl: ControlCommand,
+    state: &mut ActorState<S>,
+    telemetry: &Telemetry,
+) {
+    match ctrl {
+        ControlCommand::CancelWait(tx) => {
+            state.timer.expire_if_due(&mut state.wait_slot, telemetry);
+            let cancelled = state.wait_slot.cancel();
+            if cancelled {
+                state.timer.cancel();
+                telemetry.emit(&RuntimeEvent::WaitCancelled);
+            }
+            let _ = tx.send(cancelled);
+        }
+        ControlCommand::CancelWaitAttempt(attempt_id, tx) => {
+            state.timer.expire_if_due(&mut state.wait_slot, telemetry);
+            let cancelled = state.wait_slot.expire_attempt(attempt_id);
+            if cancelled {
+                state.timer.cancel();
+                telemetry.emit(&RuntimeEvent::WaitCancelled);
+            }
+            let _ = tx.send(cancelled);
+        }
+        ControlCommand::ActiveWait(tx) => {
+            state.timer.expire_if_due(&mut state.wait_slot, telemetry);
+            let _ = tx.send(state.wait_slot.active_attempt());
+        }
+        ControlCommand::WaitTimeout(attempt_id) => {
+            if state.wait_slot.expire_attempt(attempt_id) {
+                state.timer.cancel();
+                telemetry.emit(&RuntimeEvent::WaitTimedOut);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "telegram")]
+fn try_buffer_album_part<S, M: 'static>(
+    album_state: &mut Option<ActorAlbumState>,
+    state: &mut ActorState<S>,
+    telemetry: &Telemetry,
+    update: &M,
+    scope: &mut Option<TurnScope>,
+) -> Option<Vec<(IncomingAlbum, TurnScope)>> {
+    let albums = album_state.as_mut()?;
+    let tg_update = (update as &dyn Any).downcast_ref::<Update>()?;
+    let msg = tg_update.message.as_deref()?;
+    if msg.media_group_id.as_deref().is_none_or(str::is_empty) {
+        return None;
+    }
+    state.timer.expire_if_due(&mut state.wait_slot, telemetry);
+    // During a D1 single-item wait, media-group photos arrive individually (`AC-P7.2`).
+    if state.wait_slot.is_active() {
+        return None;
+    }
+    let outcome = albums
+        .buffer
+        .push(tg_update.update_id, msg.clone(), albums.now_ms())?;
+    let lead_scope = scope.take().unwrap_or_default();
+    if let Some(timer) = &outcome.timer {
+        albums.scopes.entry(timer.key.clone()).or_insert(lead_scope);
+    } else if outcome.flushed.len() == 1
+        && outcome.flushed[0].media_group_id.as_str()
+            == msg.media_group_id.as_deref().unwrap_or_default()
+        && outcome.flushed[0].len() == 1
+    {
+        // Single-part immediate flush (max_parts_per_group == 1): keep the incoming scope directly.
+        return Some(
+            outcome
+                .flushed
+                .into_iter()
+                .map(|album| (album, lead_scope.clone()))
+                .collect(),
+        );
+    }
+    let flushed = outcome
+        .flushed
+        .into_iter()
+        .map(|album| {
+            let saved = albums.take_scope_for(&album);
+            (album, saved)
+        })
+        .collect();
+    Some(flushed)
+}
+
+async fn load_initial_session<P, I, R, K, S, E, M>(
+    task: &mut ActorTask<P, I, R, K, S, E, M>,
+    first: Command<S, E, M>,
+) -> Option<(Arc<S>, Command<S, E, M>)>
+where
+    P: Send + Sync + 'static,
+    I: Initialize<K, S, E> + 'static,
+    R: Send + Sync + 'static,
+    K: Eq + Hash + Clone + Send + 'static,
+    S: Send + Sync + 'static,
+    E: Send + 'static,
+    M: Send + Sync + 'static,
+{
+    match run_init(
+        &task.config,
+        &task.runtime,
+        task.lease.key.clone(),
+        &mut task.force_stop,
+    )
+    .await
+    {
+        InitStep::Loaded(initial) => Some((Arc::new(initial), first)),
+        InitStep::ForceStopped => {
+            task.lease.retire_with(false, ActorExitReason::Shutdown);
+            handoff_command(&task.config, first, UnfinishedReason::InFlightTimeout);
+            handoff_queued_commands(&task.config, &mut task.queue);
+            None
+        }
+        InitStep::Failed {
+            error: init_err,
+            timed_out,
+        } => {
+            task.lease.retire_with(false, ActorExitReason::InitFailed);
+            task.telemetry.emit(&RuntimeEvent::InitFailed { timed_out });
+            if let Command::Turn(update, _, reply, permit) = first {
+                error!(
+                    update_id = update_id(update.as_ref()),
+                    "session initialization failed"
+                );
+                drop(permit);
+                let _ = reply.send(Err(init_err));
+            }
+            fail_queued_commands(&mut task.queue);
+            None
+        }
+    }
+}
+
+#[cfg(feature = "telegram")]
+async fn flush_albums_on_close<P, I, R, K, S, E, D, M>(
+    task: &mut ActorTask<P, I, R, K, S, E, M>,
+    state: &mut ActorState<S>,
+    album_state: &mut Option<ActorAlbumState>,
+) -> LoopControl
+where
+    P: Program<S, E, D, M> + 'static,
+    I: Initialize<K, S, E> + 'static,
+    R: Send + Sync + 'static,
+    K: Eq + Hash + Clone + Send + 'static,
+    S: Send + Sync + 'static,
+    E: Send + 'static,
+    D: Sync + 'static,
+    M: Send + Sync + 'static,
+{
+    if *task.force_stop.borrow() {
+        return LoopControl::Continue;
+    }
+    let Some(albums) = album_state.as_mut() else {
+        return LoopControl::Continue;
+    };
+    if albums.buffer.config().shutdown == AlbumShutdown::Flush {
+        let remaining = albums.take_all();
+        dispatch_assembled_albums(task, state, remaining, None).await
+    } else {
+        let _ = albums.take_all();
+        LoopControl::Continue
     }
 }
 
@@ -1882,89 +2410,86 @@ async fn run_actor<P, I, R, K, S, E, D, M>(
     D: Sync + 'static,
     M: Send + Sync + 'static,
 {
-    let mut session = match run_init(
-        &task.config,
-        &task.runtime,
-        task.lease.key.clone(),
-        &mut task.force_stop,
+    let Some((initial, first)) = load_initial_session(&mut task, first).await else {
+        return;
+    };
+
+    let mut state = ActorState {
+        session: initial,
+        wait_slot: WaitSlot::new(),
+        timer: WaitTimerGuard::new(),
+    };
+    #[cfg(feature = "telegram")]
+    let mut album_state = task.config.media_groups.map(ActorAlbumState::new);
+    let mut idle_deadline: Option<Instant> = None;
+    let mut next = Some(first);
+    while let Some(event) = next_event(
+        &mut task,
+        &mut next,
+        &mut idle_deadline,
+        #[cfg(feature = "telegram")]
+        album_state.as_ref(),
     )
     .await
     {
-        InitStep::Loaded(initial) => Arc::new(initial),
-        InitStep::ForceStopped => {
-            task.lease.retire_with(false, ActorExitReason::Shutdown);
-            handoff_command(&task.config, first, UnfinishedReason::InFlightTimeout);
-            handoff_queued_commands(&task.config, &mut task.queue);
-            return;
-        }
-        InitStep::Failed {
-            error: init_err,
-            timed_out,
-        } => {
-            task.lease.retire_with(false, ActorExitReason::InitFailed);
-            task.telemetry.emit(&RuntimeEvent::InitFailed { timed_out });
-            if let Command::Turn(update, reply, permit) = first {
-                error!(
-                    update_id = update_id(update.as_ref()),
-                    "session initialization failed"
-                );
-                drop(permit);
-                let _ = reply.send(Err(init_err));
-            }
-            fail_queued_commands(&mut task.queue);
-            return;
-        }
-    };
-
-    let mut wait_slot = WaitSlot::new();
-    let mut timer = WaitTimerGuard::new();
-    let mut idle_deadline: Option<Instant> = None;
-    let mut next = Some(first);
-    while let Some(event) = next_event(&mut task, &mut next, &mut idle_deadline).await {
         match event {
-            ActorEvent::Control(ControlCommand::CancelWait(tx)) => {
-                timer.expire_if_due(&mut wait_slot, &task.telemetry);
-                let cancelled = wait_slot.cancel();
-                if cancelled {
-                    timer.cancel();
-                    task.telemetry.emit(&RuntimeEvent::WaitCancelled);
+            ActorEvent::Control(ctrl) => handle_control_command(ctrl, &mut state, &task.telemetry),
+            ActorEvent::QueueClosed => {
+                #[cfg(feature = "telegram")]
+                if matches!(
+                    flush_albums_on_close(&mut task, &mut state, &mut album_state).await,
+                    LoopControl::Stop
+                ) {
+                    return;
                 }
-                let _ = tx.send(cancelled);
+                retire_closed_queue(&mut task);
+                return;
             }
-            ActorEvent::Control(ControlCommand::CancelWaitAttempt(attempt_id, tx)) => {
-                timer.expire_if_due(&mut wait_slot, &task.telemetry);
-                let cancelled = wait_slot.expire_attempt(attempt_id);
-                if cancelled {
-                    timer.cancel();
-                    task.telemetry.emit(&RuntimeEvent::WaitCancelled);
-                }
-                let _ = tx.send(cancelled);
-            }
-            ActorEvent::Control(ControlCommand::ActiveWait(tx)) => {
-                timer.expire_if_due(&mut wait_slot, &task.telemetry);
-                let _ = tx.send(wait_slot.active_attempt());
-            }
-            ActorEvent::Control(ControlCommand::WaitTimeout(attempt_id)) => {
-                if wait_slot.expire_attempt(attempt_id) {
-                    timer.cancel();
-                    task.telemetry.emit(&RuntimeEvent::WaitTimedOut);
+            #[cfg(feature = "telegram")]
+            ActorEvent::AlbumFlush(timer) => {
+                if let Some(albums) = album_state.as_mut()
+                    && let Some(flushed) = albums.fire_timer(&timer)
+                {
+                    if matches!(
+                        dispatch_assembled_albums(&mut task, &mut state, vec![flushed], None).await,
+                        LoopControl::Stop
+                    ) {
+                        return;
+                    }
+                    idle_deadline = None;
                 }
             }
             ActorEvent::Queue(Command::Read(copy, tx)) => {
-                let _ = tx.send(copy(session.as_ref()));
+                let _ = tx.send(copy(state.session.as_ref()));
             }
-            ActorEvent::Queue(Command::Turn(update, tx, permit)) => {
+            ActorEvent::Queue(Command::Turn(update, scope, tx, permit)) => {
+                #[cfg(feature = "telegram")]
+                let mut scope_opt = Some(scope);
+                #[cfg(feature = "telegram")]
+                if let Some(flushed) = try_buffer_album_part(
+                    &mut album_state,
+                    &mut state,
+                    &task.telemetry,
+                    update.as_ref(),
+                    &mut scope_opt,
+                ) {
+                    let _ = tx.send(Ok(Outcome::Handled));
+                    if flushed.is_empty() {
+                        drop(permit);
+                    } else if matches!(
+                        dispatch_assembled_albums(&mut task, &mut state, flushed, Some(permit))
+                            .await,
+                        LoopControl::Stop
+                    ) {
+                        return;
+                    }
+                    idle_deadline = None;
+                    continue;
+                }
+                #[cfg(feature = "telegram")]
+                let scope = scope_opt.unwrap_or_default();
                 if matches!(
-                    run_turn(
-                        &mut task,
-                        &mut session,
-                        &mut wait_slot,
-                        &mut timer,
-                        update,
-                        tx,
-                        permit,
-                    )
-                    .await,
+                    run_turn(&mut task, &mut state, update, scope, Some(tx), permit).await,
                     LoopControl::Stop
                 ) {
                     return;

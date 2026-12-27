@@ -36,6 +36,7 @@ use core::fmt;
 use core::future::Ready;
 
 mod album;
+pub mod chat_action;
 #[cfg(test)]
 mod contract;
 #[cfg(feature = "std")]
@@ -43,8 +44,11 @@ pub mod download;
 mod error;
 mod files;
 mod independent;
+pub mod inline;
 #[cfg(feature = "std")]
 pub mod middleware;
+pub mod payments;
+pub mod reactions;
 pub mod reply;
 #[path = "generated.rs"]
 pub mod requests;
@@ -71,8 +75,8 @@ use relega_types::target::{
     CallbackTarget, ChatTarget, EditTarget, MissingChatTarget, ReplyTarget,
 };
 use requests::{
-    AnswerCallbackQuery, EditMessageCaption, EditMessageReplyMarkup, EditMessageText, GetUpdates,
-    SendChatAction, SendMediaGroup, SendMessage, SendPhoto,
+    AnswerCallbackQuery, EditMessageCaption, EditMessageReplyMarkup, EditMessageText,
+    EditMessageWidgetData, GetUpdates, SendChatAction, SendMediaGroup, SendMessage, SendPhoto,
 };
 #[cfg(feature = "std")]
 use retry::{Jitter, Pipeline, RetryPolicy, Sleeper, run_with_retry, unbox_error};
@@ -726,6 +730,26 @@ impl EditMessageReplyMarkup {
             } => Self {
                 inline_message_id: Some(inline_message_id.clone()),
                 business_connection_id: business_connection_id.clone(),
+                ..Self::new()
+            },
+            _ => Self::new(),
+        }
+    }
+}
+
+impl EditMessageWidgetData {
+    /// Edit widget data on a chat message or an inline message from an [`EditTarget`] (`AC-E5.3`).
+    pub fn for_target(target: &EditTarget) -> Self {
+        match target {
+            EditTarget::ChatMessage(binding) => Self {
+                chat_id: Some(binding.chat.chat_id.clone()),
+                message_id: Some(binding.message_id),
+                ..Self::new()
+            },
+            EditTarget::Inline {
+                inline_message_id, ..
+            } => Self {
+                inline_message_id: Some(inline_message_id.clone()),
                 ..Self::new()
             },
             _ => Self::new(),

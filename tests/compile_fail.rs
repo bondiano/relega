@@ -85,10 +85,15 @@ impl Drop for TempDir {
     }
 }
 
-fn compile_case(name: &str, code: &str) -> Vec<Diagnostic> {
+fn compile_case_with_features(name: &str, features: &[&str], code: &str) -> Vec<Diagnostic> {
     let root = workspace_root();
     let temp = TempDir::new(name);
     let target_dir = root.join("target/compile-fail-cache");
+    let features_list = features
+        .iter()
+        .map(|f| format!("{f:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let manifest = format!(
         r#"[package]
 name = "compile_fail_{name}"
@@ -96,7 +101,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-relega = {{ path = {root:?}, default-features = false }}
+relega = {{ path = {root:?}, default-features = false, features = [{features_list}] }}
 "#
     );
     fs::write(temp.path().join("Cargo.toml"), manifest).expect("write manifest");
@@ -170,8 +175,18 @@ fn line_of(code: &str, marker: &str) -> u64 {
 }
 
 fn assert_diagnostic(name: &str, code: &str, expected_marker: &str, expected_hints: &[&str]) {
+    assert_diagnostic_with_features(name, &[], code, expected_marker, expected_hints);
+}
+
+fn assert_diagnostic_with_features(
+    name: &str,
+    features: &[&str],
+    code: &str,
+    expected_marker: &str,
+    expected_hints: &[&str],
+) {
     let expected_line = line_of(code, expected_marker);
-    let errors = compile_case(name, code);
+    let errors = compile_case_with_features(name, features, code);
     let combined: String = errors
         .iter()
         .map(|d| format!("{}\n{}", d.message, d.rendered))
@@ -195,6 +210,10 @@ fn assert_diagnostic(name: &str, code: &str, expected_marker: &str, expected_hin
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "consolidated compile-fail diagnostic suite covering registration, grants, and webapp trust boundary"
+)]
 fn registration_compile_fail_diagnostics_point_to_call_site() {
     // 1. Missing service (`Provides<T>`).
     assert_diagnostic(
@@ -290,6 +309,69 @@ pub fn build() {
 ",
         "REGISTER_HERE",
         &["cannot install"],
+    );
+
+    // 6. Mismatched session type at plugin registration (`AC-P2.4`).
+    assert_diagnostic(
+        "mismatched_session",
+        r"
+use relega::bot::{Bot, Change, Context, Plugin, Program};
+pub struct SessionA;
+pub struct SessionB;
+struct Feature;
+impl Plugin<SessionA, (), ()> for Feature {
+    async fn handle(&self, _: Context<'_, SessionA, ()>) -> Result<Change<SessionA>, ()> {
+        Ok(Change::Pass)
+    }
+}
+pub fn build() {
+    let _ = Bot::<SessionB, (), _>::new(()).plugin(Feature); // REGISTER_HERE
+}
+",
+        "REGISTER_HERE",
+        &["cannot install", "SessionB"],
+    );
+
+    // 7. Storing `Grant<T>` inside a session struct fails `Sync` bound (`AC-P3.3`).
+    assert_diagnostic(
+        "grant_in_session",
+        r"
+use relega::bot::{Bot, Change, Context, Plugin, Program};
+use relega::router::Grant;
+pub struct Admin;
+pub struct BadSession {
+    pub leaked: Option<Grant<Admin>>,
+}
+struct Feature;
+impl Plugin<BadSession, (), ()> for Feature {
+    async fn handle(&self, _: Context<'_, BadSession, ()>) -> Result<Change<BadSession>, ()> {
+        Ok(Change::Pass)
+    }
+}
+pub fn build() {
+    let _ = Bot::<BadSession, (), _>::new(()).plugin(Feature); // REGISTER_HERE
+}
+",
+        "REGISTER_HERE",
+        &["Sync"],
+    );
+
+    // 8. Passing unverified `InitData` where `VerifiedInitData` is required fails (`AC-E4.1`).
+    assert_diagnostic_with_features(
+        "unverified_init_data",
+        &["webapp"],
+        r"
+use relega::webapp::{InitData, VerifiedInitData};
+fn protected(verified: &VerifiedInitData) -> i64 {
+    verified.auth_date()
+}
+pub fn attempt(raw: &str) -> i64 {
+    let unverified = InitData::parse(raw).unwrap();
+    protected(&unverified) // TRUST_BOUNDARY_HERE
+}
+",
+        "TRUST_BOUNDARY_HERE",
+        &["VerifiedInitData", "InitData"],
     );
 }
 

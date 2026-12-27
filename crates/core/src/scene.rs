@@ -5,6 +5,11 @@ use crate::bot::Change;
 /// A scene separates the active step from the data it carries.
 /// Derive it on a session enum with `#[derive(Scene)]` from the Relega facade.
 pub trait Scene {
+    /// Default diagnostic group name for this scene (`#[scene(name = "...")]` or the enum name).
+    ///
+    /// An empty string omits the scene-level group segment from [`crate::router::RouteMatch`].
+    const NAME: &'static str = "";
+
     /// A lightweight key for selecting the current group of routes.
     type Stage: Copy + Eq + Send + Sync;
 
@@ -143,30 +148,57 @@ macro_rules! scene {
 /// ```
 ///
 /// `impl_scene! { Form { ... } }` is a router expression for an enum with
-/// `#[derive(Scene)]`. Each block is active only in that stage. Append routes
-/// for shared commands, then apply `.layer`, `.authorize` and `.run_if` to the group.
-/// Use `impl_scene! { Form on Input { ... } }` to route an application-defined
-/// [event](crate::router::Routable). The shorter form uses the default event.
+/// `#[derive(Scene)]`. Each stage block is active only in that stage and
+/// automatically adds its stage name to [`crate::router::RouteMatch`] (for
+/// example `admin_media/ConfirmClear`). The outer scene group name defaults to
+/// [`Scene::NAME`] (from `#[scene(name = "...")]` or the enum name) and can be
+/// overridden inline with `impl_scene! { Form as "custom" { ... } }`.
+///
+/// Inside a stage block (or a stage-independent `_ => { ... }` block sharing the
+/// same group [`crate::router::Grant`]):
+/// - `matcher => handler` registers a regular route (`.on`).
+/// - `matcher => ok_fn else err_handler` and
+///   `matcher => { Ok => ok_handler, Err => err_handler }` register a fallible
+///   route (`.on_result`, such as `command_args::<T>` + `usage_reply`).
+///
+/// Use `impl_scene! { Form on Input { ... } }` or
+/// `impl_scene! { Form as "custom" on Input { ... } }` to route an
+/// application-defined [event](crate::router::Routable). The shorter forms use
+/// the default event.
 #[macro_export]
 macro_rules! impl_scene {
-    ($state:ident { $($routes:tt)* }) => {
-        $crate::impl_scene! { $state on $crate::bot::DefaultEvent { $($routes)* } }
+    ($state:ident { $($blocks:tt)+ }) => {
+        $crate::impl_scene!(@router
+            $state,
+            <$state as $crate::scene::Scene>::NAME,
+            $crate::bot::DefaultEvent,
+            { $($blocks)+ }
+        )
     };
-    (
-        $state:ident on $input:ty {
-            $( $stage:ident => {
-                $( $matcher:expr => $handler:expr ),+ $(,)?
-            } ),+ $(,)?
-        }
-    ) => {{
-        type __RelegaStage = <$state as $crate::scene::Scene>::Stage;
-        $crate::router::Router::<$state, _, _, _, _, $input>::for_event()
-            $(.mount(
-                $crate::router::Router::<$state, _, _, _, _, $input>::for_event()
-                    $(.on($matcher, $handler))+
-                    .in_stage(__RelegaStage::$stage)
-            ))+
-    }};
+    ($state:ident as $name:literal { $($blocks:tt)+ }) => {
+        $crate::impl_scene!(@router
+            $state,
+            $name,
+            $crate::bot::DefaultEvent,
+            { $($blocks)+ }
+        )
+    };
+    ($state:ident as $name:literal on $input:ty { $($blocks:tt)+ }) => {
+        $crate::impl_scene!(@router
+            $state,
+            $name,
+            $input,
+            { $($blocks)+ }
+        )
+    };
+    ($state:ident on $input:ty { $($blocks:tt)+ }) => {
+        $crate::impl_scene!(@router
+            $state,
+            <$state as $crate::scene::Scene>::NAME,
+            $input,
+            { $($blocks)+ }
+        )
+    };
     (
         $vis:vis $state:ident on $event:ty => $effect:ty {
             $( $source:ident $({ $($fields:tt)* })? $(( $($tuple:tt)* ))? => {
@@ -187,6 +219,67 @@ macro_rules! impl_scene {
             }
         }
     };
+    (@router $state:ident, $name:expr, $input:ty, { $($blocks:tt)+ }) => {{
+        $crate::impl_scene!(@blocks
+            ($crate::router::Router::<$state, _, _, _, _, $input>::for_event()),
+            $state,
+            $input,
+            $($blocks)+
+        )
+        .named($name)
+    }};
+    (@blocks ($router:expr), $state:ident, $input:ty,) => {
+        $router
+    };
+    (@blocks ($router:expr), $state:ident, $input:ty, _ => { $($rules:tt)+ } $(, $($rest:tt)*)?) => {
+        $crate::impl_scene!(@blocks
+            ($router.mount(
+                $crate::impl_scene!(@rules
+                    ($crate::router::Router::<$state, _, _, _, _, $input>::for_event())
+                    $($rules)+
+                )
+            )),
+            $state,
+            $input,
+            $($($rest)*)?
+        )
+    };
+    (@blocks ($router:expr), $state:ident, $input:ty, $stage:ident => { $($rules:tt)+ } $(, $($rest:tt)*)?) => {
+        $crate::impl_scene!(@blocks
+            ($router.mount(
+                $crate::impl_scene!(@rules
+                    ($crate::router::Router::<$state, _, _, _, _, $input>::for_event())
+                    $($rules)+
+                )
+                .named(stringify!($stage))
+                .in_stage(<$state as $crate::scene::Scene>::Stage::$stage)
+            )),
+            $state,
+            $input,
+            $($($rest)*)?
+        )
+    };
+    (@rules ($router:expr)) => {
+        $router
+    };
+    (@rules ($router:expr) $matcher:expr => { Ok => $ok:expr, Err => $err:expr $(,)? } $(, $($rest:tt)*)?) => {
+        $crate::impl_scene!(@rules
+            ($router.on_result($matcher, $ok, $err))
+            $($($rest)*)?
+        )
+    };
+    (@rules ($router:expr) $matcher:expr => $ok:ident else $err:expr $(, $($rest:tt)*)?) => {
+        $crate::impl_scene!(@rules
+            ($router.on_result($matcher, $ok, $err))
+            $($($rest)*)?
+        )
+    };
+    (@rules ($router:expr) $matcher:expr => $handler:expr $(, $($rest:tt)*)?) => {
+        $crate::impl_scene!(@rules
+            ($router.on($matcher, $handler))
+            $($($rest)*)?
+        )
+    };
     (@match $value:tt { $($arms:tt)* }) => {
         match $value {
             $($arms)*
@@ -195,6 +288,6 @@ macro_rules! impl_scene {
         }
     };
     ($($invalid:tt)*) => {
-        compile_error!("impl_scene! expects `Name { Stage => { matcher => handler } }`, `Name on Input { ... }` or `Name on Event => Effect { Stage => { pattern => transition } }`");
+        compile_error!("impl_scene! expects `Name [as \"group\"] [on Input] { Stage | _ => { matcher => handler [else on_err] } }` or `Name on Event => Effect { Stage => { pattern => transition } }`");
     };
 }

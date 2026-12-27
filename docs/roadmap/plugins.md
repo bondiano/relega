@@ -2,11 +2,11 @@
 
 [Roadmap](../roadmap.md) · [Parity with Telega](parity.md)
 
-[Working admin feature](../../examples/admin_feature/admin.rs) · [Static composition model](../decisions/accepted/architecture/static-bot.md) · [Telega router](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/router.gleam)
+[Working admin feature](../../examples/admin_feature/admin.rs) · [Migrating from Telega](../migration-from-telega.md) · [Static composition model](../decisions/accepted/architecture/static-bot.md) · [Telega router](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/router.gleam)
 
 The [agent core](agents.md#a1) takes an application event `M` as the last type parameter of `Bot`, `Program`, `Plugin`, and `Context`. The plugin receives a borrowed event in `ctx.update`. Keep the three-parameter Telegram API and its `Update` default. A [web plugin](agents.md#a2) can convert its event to a scene input and perform the resulting effect without a generated message.
 
-For Telegram, `Router::new()` and `impl_scene! { Form { ... } }` infer `Update`. For an application event use `Router::for_event()` or `impl_scene! { Form on Input { ... } }`. To use the router, implement [`Routable`](../../crates/core/src/router.rs) to select the data that matchers inspect. Returning `None` skips this router and passes the event to the next plugin, as the [counter expiration test](../../crates/core/tests/agents.rs) demonstrates. A plugin that handles the event directly can omit this trait. Telegram-specific extractors such as `photo` remain in the Telegram build.
+For Telegram, `Router::new()` and `impl_scene! { Form { ... } }` infer `Update`. For an application event use `Router::for_event()` or `impl_scene! { Form on Input { ... } }`. `#[derive(Scene)]` populates `Scene::NAME` from `#[scene(name = "...")]` (defaulting to the enum name); `impl_scene!` applies that group name automatically, adds each stage segment to `RouteMatch` (for example `admin_media/ConfirmClear`), accepts an inline override via `impl_scene! { Form as "custom" { ... } }`, supports stage-independent `_ => { ... }` rules sharing the group's `Grant`, and supports fallible `on_result` arms via `matcher => ok_fn else err_handler` or `matcher => { Ok => ok_handler, Err => err_handler }`. To use the router, implement [`Routable`](../../crates/core/src/router.rs) to select the data that matchers inspect. Returning `None` skips this router and passes the event to the next plugin, as the [counter expiration test](../../crates/core/tests/agents.rs) demonstrates. A plugin that handles the event directly can omit this trait. Telegram-specific extractors such as `photo` remain in the Telegram build.
 
 A plugin can call a service immediately. If a later call fails, keeping the previous actor state cannot undo the first call. For a retryable business operation, route a stable command to the [domain owner](domains.md#dm1) and keep live handles such as reply queues out of its data. The proposed [durable turn](../decisions/proposed/architecture/durable-turns.md#commit) records the decision and outgoing work together. Existing handlers keep their current execution order.
 
@@ -65,7 +65,7 @@ The final branch matches only its own prefix when a click reaches it. It sits ou
 
 ## P2. Router as a regular plugin
 
-**Partial · M2 · requires [P1](#p1).** Keep `.plugin`, tuples, `.mount`, `.on`, and `.run_if`. Verify the porting of `compose / merge / append / branch / scope` by combined outcome and execution order. Named groups must surface the selected leaf and handler name in diagnostics.
+**Implemented ([`crates/core/src/router.rs`](../../crates/core/src/router.rs), [`crates/core/src/router/message.rs`](../../crates/core/src/router/message.rs), [`src/command_args.rs`](../../src/command_args.rs), [`docs/migration-from-telega.md`](../migration-from-telega.md), [`tests/p2_p3_routing_middleware.rs`](../../tests/p2_p3_routing_middleware.rs), and [`tests/compile_fail.rs`](../../tests/compile_fail.rs)) · M2 · requires [P1](#p1).** Keeps `.plugin`, tuples, `.mount`, `.on`, `.on_named`, `.on_result`, `.scope`, `.named`, and `.run_if`. Verifies the porting of `compose / merge / append / branch / scope` by combined outcome and execution order, declaration-order semantics, combinators, typed `FromStr` command arguments, and named-group `RouteMatch` diagnostics surfacing the selected leaf and handler name.
 
 **AC**
 
@@ -79,7 +79,7 @@ The final branch matches only its own prefix when a click reaches it. It sits ou
 
 ## P3. Shared middleware, per-update data, and permissions
 
-**Partial · M2 · requires [P2](#p2); [R1](runtime.md#r1) for early rejection.** Separate three lifetimes: services live with the app, sessions live across messages, and check facts belong to a single update. An example of a typed access proof already exists in [`save_photo`](../../examples/admin_feature/admin.rs).
+**Implemented ([`crates/core/src/middleware.rs`](../../crates/core/src/middleware.rs), [`crates/core/src/roles.rs`](../../crates/core/src/roles.rs), [`crates/core/src/rate_limit.rs`](../../crates/core/src/rate_limit.rs), [`crates/tokio/src/registry.rs`](../../crates/tokio/src/registry.rs), [`crates/tokio/src/roles.rs`](../../crates/tokio/src/roles.rs), [`crates/tokio/src/timeout.rs`](../../crates/tokio/src/timeout.rs), [`tests/p2_p3_routing_middleware.rs`](../../tests/p2_p3_routing_middleware.rs), [`crates/tokio/tests/p3_p4_p7_runtime.rs`](../../crates/tokio/tests/p3_p4_p7_runtime.rs), and [`tests/compile_fail.rs`](../../tests/compile_fail.rs)) · M2 · requires [P2](#p2); [R1](runtime.md#r1) for early rejection.** Separates services (`Provides<T>`), sessions (`State<S>`), and per-update facts (`TurnScope` / `!Sync` `Grant<T>`), with pre-actor `Registry::early_filter`, panic recovery (`catch_panic`), timeouts, rate limiting, and cached/fresh `getChatMember` role checks.
 
 **AC**
 
@@ -92,7 +92,7 @@ The final branch matches only its own prefix when a click reaches it. It sits ou
 
 ## P4. Command metadata and update subscription
 
-**Planned · M2 · requires [P2](#p2), [R2](runtime.md#r2).** Collect metadata while assembling plugins. Regular static dispatch must not traverse a description registry on every message.
+**Implemented ([`crates/core/src/metadata.rs`](../../crates/core/src/metadata.rs), [`crates/tokio/src/commands.rs`](../../crates/tokio/src/commands.rs), [`crates/tokio/src/polling.rs`](../../crates/tokio/src/polling.rs), [`crates/tokio/src/webhook.rs`](../../crates/tokio/src/webhook.rs), [`crates/i18n/tests/e3_i18n.rs`](../../crates/i18n/tests/e3_i18n.rs), and [`crates/tokio/tests/p3_p4_p7_runtime.rs`](../../crates/tokio/tests/p3_p4_p7_runtime.rs)) · M2 · requires [P2](#p2), [R2](runtime.md#r2).** Metadata is collected at plugin-assembly time with zero per-message registry traversal; supports opt-in startup `setMyCommands` (2 locales × 2 scopes with `relega-i18n`, surfacing errors before `on_start`) and static `allowed_updates` narrowing, override, and opaque restart reset on both Polling and `R4` Webhooks.
 
 **AC**
 
@@ -140,7 +140,7 @@ chat.reply(body).await?;
 
 ## P7. Albums and chat actions
 
-**Planned · M2 · requires [C3](client.md#c3), [P1](#p1), [R1](runtime.md#r1).**
+**Implemented ([`crates/core/src/album.rs`](../../crates/core/src/album.rs), [`crates/client/src/chat_action.rs`](../../crates/client/src/chat_action.rs), [`crates/tokio/src/chat_action.rs`](../../crates/tokio/src/chat_action.rs), [`crates/tokio/src/registry.rs`](../../crates/tokio/src/registry.rs), [`crates/tokio/tests/p3_p4_p7_runtime.rs`](../../crates/tokio/tests/p3_p4_p7_runtime.rs), and [`crates/sqlite/tests/p7_logged_albums.rs`](../../crates/sqlite/tests/p7_logged_albums.rs)) · M2 · requires [C3](client.md#c3), [P1](#p1), [R1](runtime.md#r1).** Outbound albums validate bounds and composition before reading files; opt-in inbound album assembly runs inside per-key actors (with cross-chat/sender isolation, sliding windows, `D1` wait bypass, shutdown policies, and `S7` SQLite restart recovery); `ChatActionGuard` / `typing_layer` fires immediately, repeats every 4 s, stops on every exit path, and preserves forum topic and business targeting.
 
 **AC**
 

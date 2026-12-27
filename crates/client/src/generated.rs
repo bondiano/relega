@@ -291,6 +291,9 @@ impl AnswerInlineQuery {
 impl Request for AnswerInlineQuery {
     const METHOD: &'static str = "answerInlineQuery";
     type Output = bool;
+    fn validate(&self) -> Result<(), &'static str> {
+        validate::inline_query(&self.results)
+    }
 }
 
 /// [`answerPreCheckoutQuery`](https://core.telegram.org/bots/api#answerprecheckoutquery).
@@ -329,6 +332,9 @@ impl AnswerPreCheckoutQuery {
 impl Request for AnswerPreCheckoutQuery {
     const METHOD: &'static str = "answerPreCheckoutQuery";
     type Output = bool;
+    fn validate(&self) -> Result<(), &'static str> {
+        validate::pre_checkout_query(self.ok, self.error_message.as_deref())
+    }
 }
 
 /// [`answerShippingQuery`](https://core.telegram.org/bots/api#answershippingquery).
@@ -377,6 +383,13 @@ impl AnswerShippingQuery {
 impl Request for AnswerShippingQuery {
     const METHOD: &'static str = "answerShippingQuery";
     type Output = bool;
+    fn validate(&self) -> Result<(), &'static str> {
+        validate::shipping_query(
+            self.ok,
+            self.shipping_options.as_deref(),
+            self.error_message.as_deref(),
+        )
+    }
 }
 
 /// [`answerWebAppQuery`](https://core.telegram.org/bots/api#answerwebappquery).
@@ -1420,6 +1433,9 @@ impl CreateInvoiceLink {
 impl Request for CreateInvoiceLink {
     const METHOD: &'static str = "createInvoiceLink";
     type Output = String;
+    fn validate(&self) -> Result<(), &'static str> {
+        validate::invoice(&self.currency, self.provider_token.as_deref(), &self.prices)
+    }
 }
 
 /// [`createNewStickerSet`](https://core.telegram.org/bots/api#createnewstickerset).
@@ -7940,6 +7956,9 @@ impl SendInvoice {
 impl Request for SendInvoice {
     const METHOD: &'static str = "sendInvoice";
     type Output = model::Message;
+    fn validate(&self) -> Result<(), &'static str> {
+        validate::invoice(&self.currency, self.provider_token.as_deref(), &self.prices)
+    }
     fn target_chat_id(&self) -> Option<i64> {
         match self.chat_id {
             ChatId::Id(id) => Some(id),
@@ -8602,6 +8621,9 @@ impl SendMediaGroup {
 impl Request for SendMediaGroup {
     const METHOD: &'static str = "sendMediaGroup";
     type Output = Vec<model::Message>;
+    fn validate(&self) -> Result<(), &'static str> {
+        validate::send_media_group(&self.media)
+    }
     fn target_chat_id(&self) -> Option<i64> {
         match self.chat_id {
             ChatId::Id(id) => Some(id),
@@ -9091,6 +9113,9 @@ impl SendPaidMedia {
 impl Request for SendPaidMedia {
     const METHOD: &'static str = "sendPaidMedia";
     type Output = model::Message;
+    fn validate(&self) -> Result<(), &'static str> {
+        validate::send_paid_media(self.star_count, &self.media)
+    }
     fn target_chat_id(&self) -> Option<i64> {
         match self.chat_id {
             ChatId::Id(id) => Some(id),
@@ -12276,6 +12301,9 @@ impl SetMessageReaction {
 impl Request for SetMessageReaction {
     const METHOD: &'static str = "setMessageReaction";
     type Output = bool;
+    fn validate(&self) -> Result<(), &'static str> {
+        validate::set_message_reaction(self.reaction.as_deref())
+    }
     fn target_chat_id(&self) -> Option<i64> {
         match self.chat_id {
             ChatId::Id(id) => Some(id),

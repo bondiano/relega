@@ -33,6 +33,10 @@
 extern crate alloc;
 
 #[cfg(feature = "std")]
+pub mod command_args;
+#[cfg(feature = "std")]
+pub mod deep_link_api;
+#[cfg(feature = "std")]
 pub mod reply;
 mod text_scene;
 #[cfg(feature = "std")]
@@ -41,8 +45,15 @@ mod wait_choice;
 #[cfg(feature = "axum")]
 pub use relega_axum as axum;
 pub use relega_client as client;
+pub use relega_core::album;
+pub use relega_core::deep_link;
 pub use relega_core::format;
 pub use relega_core::keyboard;
+pub use relega_core::metadata;
+pub use relega_core::middleware;
+pub use relega_core::rate_limit;
+pub use relega_core::reactions;
+pub use relega_core::roles;
 pub use relega_core::scene::Scene;
 #[cfg(feature = "std")]
 pub use relega_core::scope;
@@ -66,6 +77,8 @@ pub use relega_types::{
 pub use relega_ureq::{
     Telegram as SyncTelegram, TransportError as UreqError, UreqTransport, telegram as telegram_sync,
 };
+#[cfg(feature = "webapp")]
+pub use relega_webapp as webapp;
 pub use text_scene::{text_scene, text_scene_with};
 #[cfg(feature = "std")]
 pub use wait_choice::ChoicePrompt;

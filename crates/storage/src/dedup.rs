@@ -1,8 +1,10 @@
 //! Atomic event reservations, failure log, manual replay, and operational-key ledger (`S3`).
 
+use std::fmt::Write as _;
 use std::future::Future;
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -614,6 +616,19 @@ fn map_outage(mode: FailureMode, err: StorageError) -> Result<ReserveOutcome, De
     }
 }
 
+/// Build an injection-safe length-prefixed composite key under `namespace`.
+///
+/// Each component is encoded as `:<byte_len>:<value>` so keys containing `:`
+/// characters can never collide across segment boundaries.
+#[must_use]
+pub fn scoped_key(namespace: &str, parts: &[&str]) -> String {
+    let mut out = String::from(namespace);
+    for part in parts {
+        let _ = write!(out, ":{}:{part}", part.len());
+    }
+    out
+}
+
 /// Domain operational-key ledger preventing duplicate external/domain mutations
 /// across crash replay (`AC-S3.5`).
 #[derive(Clone, Debug)]
@@ -650,5 +665,32 @@ impl<B: KeyValueStore> OperationLedger<B> {
                 Ok((stored, true))
             }
         }
+    }
+
+    /// JSON-encoded variant of [`Self::commit_once`] returning `(committed_value, already_existed)`.
+    pub async fn commit_json_once<T: Serialize + DeserializeOwned>(
+        &self,
+        operation_key: &str,
+        value: &T,
+    ) -> Result<(T, bool), DedupError> {
+        let payload = serde_json::to_vec(value).map_err(|e| DedupError::Corrupt(e.to_string()))?;
+        let (stored_bytes, existed) = self.commit_once(operation_key, &payload).await?;
+        let committed: T = serde_json::from_slice(&stored_bytes)
+            .map_err(|e| DedupError::Corrupt(e.to_string()))?;
+        Ok((committed, existed))
+    }
+
+    /// Look up a previously committed JSON payload by `operation_key`.
+    pub async fn get_json<T: DeserializeOwned>(
+        &self,
+        operation_key: &str,
+    ) -> Result<Option<T>, DedupError> {
+        let key = format!("op:{operation_key}");
+        let Some(bytes) = self.backend.get(&key).await? else {
+            return Ok(None);
+        };
+        let decoded: T =
+            serde_json::from_slice(&bytes).map_err(|e| DedupError::Corrupt(e.to_string()))?;
+        Ok(Some(decoded))
     }
 }

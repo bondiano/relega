@@ -9,16 +9,16 @@ use thiserror::Error;
 use tracing::warn;
 
 use relega_types::method_info::BOT_API_VERSION;
-use relega_types::model::{Message, Update};
+use relega_types::model::Update;
 use relega_types::update_info::UpdateKind;
 
 use crate::router::Routable;
 
 impl Routable for Update {
-    type Message = Message;
+    type Message = Update;
 
-    fn message(&self) -> Option<&Message> {
-        self.message.as_deref()
+    fn message(&self) -> Option<&Update> {
+        Some(self)
     }
 }
 

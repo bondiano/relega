@@ -409,13 +409,13 @@ fn message_initiator(message: &Message) -> Initiator {
 }
 
 impl<S, D> FromContext<S, D, Update> for ReplyTarget {
-    fn from_context(ctx: &Context<'_, S, D, Update>, _: &Message) -> Self {
+    fn from_context(ctx: &Context<'_, S, D, Update>, _: &Update) -> Self {
         UpdateView::parse(ctx.update).map_or(Self::None, |view| view.reply_target())
     }
 }
 
 impl<S, D> FromContext<S, D, Update> for Option<ChatTarget> {
-    fn from_context(ctx: &Context<'_, S, D, Update>, _: &Message) -> Self {
+    fn from_context(ctx: &Context<'_, S, D, Update>, _: &Update) -> Self {
         UpdateView::parse(ctx.update)
             .ok()
             .and_then(|view| view.chat_target())
@@ -423,7 +423,7 @@ impl<S, D> FromContext<S, D, Update> for Option<ChatTarget> {
 }
 
 impl<S, D> FromContext<S, D, Update> for Option<Initiator> {
-    fn from_context(ctx: &Context<'_, S, D, Update>, _: &Message) -> Self {
+    fn from_context(ctx: &Context<'_, S, D, Update>, _: &Update) -> Self {
         UpdateView::parse(ctx.update)
             .ok()
             .and_then(|view| view.initiator())

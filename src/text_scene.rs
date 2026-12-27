@@ -4,7 +4,9 @@ use alloc::string::String;
 
 use relega_client::{Execute, requests::SendMessage};
 use relega_core::bot::{Change, Context, Plugin};
+use relega_core::metadata::PluginMeta;
 use relega_core::scene::Transition;
+use relega_types::update_info::UpdateKind;
 
 /// Match ordinary text messages and send one plain-text response per claimed turn.
 ///
@@ -77,6 +79,10 @@ where
     C: Fn(&D) -> &A + Send + Sync,
     F: Fn(&S, &str) -> Transition<S, R> + Send + Sync,
 {
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::Message)
+    }
+
     async fn handle(&self, ctx: Context<'_, S, D>) -> Result<Change<S>, A::Error> {
         let Some(msg) = ctx.update.message.as_deref() else {
             return Ok(Change::Pass);

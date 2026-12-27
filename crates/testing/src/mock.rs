@@ -222,7 +222,7 @@ pub fn message_response(call: &Call, index: usize) -> Value {
             };
             ok_response(json!({
                 "message_id": index + 1, "date": 1, "chat": chat, "text": call.body["text"],
-                "reply_markup": call.body["reply_markup"],
+                "reply_markup": message_reply_markup(&call.body),
                 "message_thread_id": call.body["message_thread_id"],
                 "business_connection_id": call.body["business_connection_id"]
             }))
@@ -230,6 +230,13 @@ pub fn message_response(call: &Call, index: usize) -> Value {
         "copyMessage" => ok_response(json!({"message_id": index + 1})),
         _ => error_response(404, &format!("unscripted method {}", call.method)),
     }
+}
+
+fn message_reply_markup(body: &Value) -> Value {
+    body.get("reply_markup")
+        .filter(|markup| markup.get("inline_keyboard").is_some())
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 fn chat_from_body(body: &Value) -> Result<Value, Value> {
@@ -275,6 +282,67 @@ fn has_callback_reply_target(body: &Value) -> bool {
             .is_some_and(|id| !id.is_empty())
 }
 
+fn mock_send_message_response(body: &Value, next_id: i64) -> Value {
+    let chat = match chat_from_body(body) {
+        Ok(chat) => chat,
+        Err(_) if has_callback_reply_target(body) => json!({ "id": 1, "type": "private" }),
+        Err(err) => return err,
+    };
+    ok_response(json!({
+        "message_id": next_id,
+        "date": 1,
+        "chat": chat,
+        "text": body.get("text").cloned().unwrap_or(Value::Null),
+        "caption": body.get("caption").cloned().unwrap_or(Value::Null),
+        "reply_markup": message_reply_markup(body),
+        "message_thread_id": body.get("message_thread_id").cloned().unwrap_or(Value::Null),
+        "business_connection_id": body.get("business_connection_id").cloned().unwrap_or(Value::Null)
+    }))
+}
+
+fn mock_edit_message_response(body: &Value, next_id: i64) -> Value {
+    if body.get("inline_message_id").is_some() {
+        return bool_response();
+    }
+    let chat = match chat_from_body(body) {
+        Ok(chat) => chat,
+        Err(err) => return err,
+    };
+    let message_id = body
+        .get("message_id")
+        .and_then(Value::as_i64)
+        .unwrap_or(next_id);
+    ok_response(json!({
+        "message_id": message_id,
+        "date": 1,
+        "chat": chat,
+        "text": body.get("text").cloned().unwrap_or(Value::Null),
+        "caption": body.get("caption").cloned().unwrap_or(Value::Null),
+        "reply_markup": message_reply_markup(body),
+    }))
+}
+
+fn mock_get_me_response() -> Value {
+    ok_response(json!({
+        "id": 1,
+        "is_bot": true,
+        "first_name": "MockBot",
+        "username": "mock_bot",
+        "can_join_groups": true,
+        "can_read_all_group_messages": false,
+        "supports_guest_queries": false,
+        "supports_inline_queries": true,
+        "needs_inline_query_location": false,
+        "can_connect_to_business": false,
+        "has_main_web_app": false,
+        "has_topics_enabled": false,
+        "allows_users_to_create_topics": false,
+        "has_topic_sidebar": false,
+        "can_manage_bots": false,
+        "supports_join_request_queries": false
+    }))
+}
+
 /// Extended offline response handler covering text, media, edits, deletions,
 /// callback answers, dice, polls, stickers, forwards, and albums (`P5`, `P6`, `D4`, `T3`).
 ///
@@ -285,51 +353,15 @@ pub fn interactive_response(call: &Call, index: usize) -> Value {
     let next_id = i64::try_from(index).unwrap_or(0).saturating_add(1);
     match call.method {
         "sendMessage" | "sendPhoto" | "sendVideo" | "sendAnimation" | "sendDocument"
-        | "sendDice" | "sendPoll" | "sendSticker" | "forwardMessage" => {
-            let chat = match chat_from_body(&call.body) {
-                Ok(chat) => chat,
-                Err(_) if has_callback_reply_target(&call.body) => {
-                    json!({ "id": 1, "type": "private" })
-                }
-                Err(err) => return err,
-            };
-            ok_response(json!({
-                "message_id": next_id,
-                "date": 1,
-                "chat": chat,
-                "text": call.body.get("text").cloned().unwrap_or(Value::Null),
-                "caption": call.body.get("caption").cloned().unwrap_or(Value::Null),
-                "reply_markup": call.body.get("reply_markup").cloned().unwrap_or(Value::Null),
-                "message_thread_id": call.body.get("message_thread_id").cloned().unwrap_or(Value::Null),
-                "business_connection_id": call.body.get("business_connection_id").cloned().unwrap_or(Value::Null)
-            }))
+        | "sendAudio" | "sendVoice" | "sendDice" | "sendPoll" | "sendSticker" | "sendLocation"
+        | "sendVenue" | "sendContact" | "sendGame" | "sendInvoice" | "sendPaidMedia"
+        | "sendWidget" | "sendSharedWidget" | "forwardMessage" => {
+            mock_send_message_response(&call.body, next_id)
         }
         "editMessageText"
         | "editMessageMedia"
         | "editMessageReplyMarkup"
-        | "editMessageCaption" => {
-            if call.body.get("inline_message_id").is_some() {
-                bool_response()
-            } else {
-                let chat = match chat_from_body(&call.body) {
-                    Ok(chat) => chat,
-                    Err(err) => return err,
-                };
-                let message_id = call
-                    .body
-                    .get("message_id")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(next_id);
-                ok_response(json!({
-                    "message_id": message_id,
-                    "date": 1,
-                    "chat": chat,
-                    "text": call.body.get("text").cloned().unwrap_or(Value::Null),
-                    "caption": call.body.get("caption").cloned().unwrap_or(Value::Null),
-                    "reply_markup": call.body.get("reply_markup").cloned().unwrap_or(Value::Null),
-                }))
-            }
-        }
+        | "editMessageCaption" => mock_edit_message_response(&call.body, next_id),
         "sendMediaGroup" => {
             let chat = match chat_from_body(&call.body) {
                 Ok(chat) => chat,
@@ -354,13 +386,48 @@ pub fn interactive_response(call: &Call, index: usize) -> Value {
             }
             ok_response(json!({"message_id": next_id}))
         }
-        "deleteMessage" | "sendChatAction" => {
+        "deleteMessage" | "sendChatAction" | "setMessageReaction" => {
             if let Err(err) = chat_from_body(&call.body) {
                 return err;
             }
             bool_response()
         }
-        "answerCallbackQuery" | "setMyCommands" => bool_response(),
+        "getMe" => mock_get_me_response(),
+        "getChatMember" => {
+            if let Err(err) = chat_from_body(&call.body) {
+                return err;
+            }
+            let user_id = call
+                .body
+                .get("user_id")
+                .and_then(Value::as_i64)
+                .unwrap_or(1);
+            ok_response(json!({
+                "status": "member",
+                "user": { "id": user_id, "is_bot": false, "first_name": "Member" }
+            }))
+        }
+        "createInvoiceLink" => ok_response(json!(format!("https://t.me/$mock_invoice_{next_id}"))),
+        "answerWebAppQuery" => {
+            ok_response(json!({ "inline_message_id": format!("inline_{next_id}") }))
+        }
+        "getMyStarBalance" => ok_response(json!({ "amount": 1000, "nanostar_amount": 0 })),
+        "getStarTransactions" => ok_response(json!({ "transactions": [] })),
+        "getChatShareThemeBackdrops" => ok_response(json!({ "backdrops": [] })),
+        "answerCallbackQuery"
+        | "setMyCommands"
+        | "deleteMyCommands"
+        | "setWebhook"
+        | "deleteWebhook"
+        | "answerInlineQuery"
+        | "answerShippingQuery"
+        | "answerPreCheckoutQuery"
+        | "refundStarPayment"
+        | "editUserStarSubscription"
+        | "answerWidgetQuery"
+        | "editMessageWidgetData"
+        | "editSharedWidgetData"
+        | "deleteBusinessAccountGift" => bool_response(),
         _ => error_response(404, &format!("unscripted method {}", call.method)),
     }
 }
