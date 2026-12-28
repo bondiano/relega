@@ -1,4 +1,4 @@
-//! Ergonomic Bot API reply, edit, quote, forward, ephemeral, and callback-answer helpers (`P5`, `P6`).
+//! Ergonomic Bot API reply, edit, quote, forward, ephemeral, and callback-answer helpers.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -20,7 +20,7 @@ use crate::requests::{
 use crate::{Album, AlbumError, Execute, FileSource, InputFile};
 
 /// Apply [`ChatTarget`] destination fields (`chat_id`, forum topic, DM topic, business connection)
-/// to a [`SendMessage`] without fabricating reply threads on regular replies (`P1`, `AC-P5.1`).
+/// to a [`SendMessage`] without fabricating reply threads on regular replies.
 #[must_use]
 pub fn apply_send_message_target(mut req: SendMessage, target: &ChatTarget) -> SendMessage {
     req.chat_id = Some(target.chat_id.clone());
@@ -32,7 +32,7 @@ pub fn apply_send_message_target(mut req: SendMessage, target: &ChatTarget) -> S
 }
 
 /// Apply [`RenderedText`] onto a [`SendMessage`], guaranteeing `parse_mode` and `entities`
-/// are never sent together (`AC-P5.2`).
+/// are never sent together.
 ///
 /// For [`RenderedText::Entities`], `entities` is always set to `Some(...)` (even when empty)
 /// so a `DefaultParseMode` transformer never injects `parse_mode` onto raw unescaped text.
@@ -54,7 +54,7 @@ pub fn apply_rendered_to_send(mut req: SendMessage, rendered: &RenderedText) -> 
 }
 
 /// Apply [`RenderedText`] onto an [`EditMessageText`], guaranteeing `parse_mode` and `entities`
-/// are never sent together (`AC-P5.2`).
+/// are never sent together.
 ///
 /// For [`RenderedText::Entities`], `entities` is always set to `Some(...)` (even when empty)
 /// so a `DefaultParseMode` transformer never injects `parse_mode` onto raw unescaped text.
@@ -127,7 +127,7 @@ pub fn apply_edit_markup_target(
     req
 }
 
-/// Scoped reply helper bound to a concrete [`ChatTarget`] and Bot API executor `A` (`AC-P5.1`).
+/// Scoped reply helper bound to a concrete [`ChatTarget`] and Bot API executor `A`.
 ///
 /// Every method is lazy (`async fn`): dropping a future without awaiting it sends zero requests.
 #[derive(Debug, Clone)]
@@ -190,7 +190,7 @@ impl<'a, A> Reply<'a, A> {
         self.api.execute(req).await
     }
 
-    /// Send a [`RenderedText`] document (either `parse_mode` or `entities`, never both, `AC-P5.2`).
+    /// Send a [`RenderedText`] document (either `parse_mode` or `entities`, never both).
     pub async fn rendered(&self, content: &RenderedText) -> Result<Message, A::Error>
     where
         A: Execute<SendMessage>,
@@ -216,7 +216,7 @@ impl<'a, A> Reply<'a, A> {
             .await
     }
 
-    /// Send pre-split plain text chunks in order (`AC-P5.3`).
+    /// Send pre-split plain text chunks in order.
     pub async fn long_text(
         &self,
         chunks: impl IntoIterator<Item = String>,
@@ -231,7 +231,7 @@ impl<'a, A> Reply<'a, A> {
         Ok(sent)
     }
 
-    /// Send pre-split `(text, entities)` chunks in order (`AC-P5.3`).
+    /// Send pre-split `(text, entities)` chunks in order.
     pub async fn long_entities(
         &self,
         chunks: impl IntoIterator<Item = (String, Vec<MessageEntity>)>,
@@ -247,7 +247,7 @@ impl<'a, A> Reply<'a, A> {
         Ok(sent)
     }
 
-    /// Send a Telegram invoice (`SendInvoice`) addressed to this reply target (`AC-P5.1`, `AC-E2.1`).
+    /// Send a Telegram invoice (`SendInvoice`) addressed to this reply target.
     pub async fn invoice(&self, mut request: SendInvoice) -> Result<Message, A::Error>
     where
         A: Execute<SendInvoice>,
@@ -258,7 +258,7 @@ impl<'a, A> Reply<'a, A> {
         self.api.execute(request).await
     }
 
-    /// Send paid media (`SendPaidMedia`) addressed to this reply target (`AC-P5.1`, `AC-E2.5`).
+    /// Send paid media (`SendPaidMedia`) addressed to this reply target.
     pub async fn paid_media(&self, mut request: SendPaidMedia) -> Result<Message, A::Error>
     where
         A: Execute<SendPaidMedia>,
@@ -270,7 +270,7 @@ impl<'a, A> Reply<'a, A> {
         self.api.execute(request).await
     }
 
-    /// Quote `source_message_id` when present, or degrade cleanly to a regular send when `None` (`AC-P5.1`).
+    /// Quote `source_message_id` when present, or degrade cleanly to a regular send when `None`.
     pub async fn quote(
         &self,
         source_message_id: Option<i64>,
@@ -286,7 +286,7 @@ impl<'a, A> Reply<'a, A> {
         self.api.execute(req).await
     }
 
-    /// Forward `message_id` from `from_chat_id` into this target chat (`AC-P5.1`).
+    /// Forward `message_id` from `from_chat_id` into this target chat.
     pub async fn forward(
         &self,
         from_chat_id: impl Into<ChatId>,
@@ -301,7 +301,7 @@ impl<'a, A> Reply<'a, A> {
         self.api.execute(req).await
     }
 
-    /// Edit plain text (and optional inline keyboard) on `message_id` (`AC-P5.1`).
+    /// Edit plain text (and optional inline keyboard) on `message_id`.
     pub async fn edit_text(
         &self,
         message_id: i64,
@@ -342,7 +342,7 @@ impl<'a, A> Reply<'a, A> {
         self.api.execute(req).await
     }
 
-    /// Replace or clear the inline keyboard on `message_id` without resending text (`AC-P5.1`, `AC-P6.3`).
+    /// Replace or clear the inline keyboard on `message_id` without resending text.
     pub async fn edit_markup(
         &self,
         message_id: i64,
@@ -360,7 +360,7 @@ impl<'a, A> Reply<'a, A> {
         self.api.execute(req).await
     }
 
-    /// Send an animated dice (`sendDice`, `AC-P5.1`).
+    /// Send an animated dice (`sendDice`).
     pub async fn dice(&self, emoji: Option<&str>) -> Result<Message, A::Error>
     where
         A: Execute<SendDice>,
@@ -376,7 +376,7 @@ impl<'a, A> Reply<'a, A> {
         self.api.execute(req).await
     }
 
-    /// Send a poll (`sendPoll`, `AC-P5.1`).
+    /// Send a poll (`sendPoll`).
     pub async fn poll(
         &self,
         question: impl Into<String>,
@@ -393,7 +393,7 @@ impl<'a, A> Reply<'a, A> {
         self.api.execute(req).await
     }
 
-    /// Send a sticker by file ID, URL, or raw upload (`sendSticker`, `AC-P5.1`).
+    /// Send a sticker by file ID, URL, or raw upload (`sendSticker`).
     pub async fn sticker(&self, sticker: impl Into<FileSource>) -> Result<Message, A::Error>
     where
         A: Execute<SendSticker>,
@@ -406,7 +406,7 @@ impl<'a, A> Reply<'a, A> {
         self.api.execute(req).await
     }
 
-    /// Send a photo by file ID, URL, or [`InputFile`] with an optional caption (`AC-P5.1`).
+    /// Send a photo by file ID, URL, or [`InputFile`] with an optional caption.
     pub async fn photo(
         &self,
         photo: impl Into<FileSource>,
@@ -422,7 +422,7 @@ impl<'a, A> Reply<'a, A> {
         self.api.execute(req).await
     }
 
-    /// Send a photo uploaded from raw in-memory bytes (`AC-P5.1`).
+    /// Send a photo uploaded from raw in-memory bytes.
     pub async fn photo_bytes(
         &self,
         filename: impl Into<String>,
@@ -435,7 +435,7 @@ impl<'a, A> Reply<'a, A> {
         self.photo(InputFile::bytes(filename, bytes), caption).await
     }
 
-    /// Send a document by file URL, file ID, or [`InputFile`] (`AC-P5.1`).
+    /// Send a document by file URL, file ID, or [`InputFile`].
     pub async fn document(
         &self,
         document: impl Into<FileSource>,
@@ -455,7 +455,7 @@ impl<'a, A> Reply<'a, A> {
         self.api.execute(req).await
     }
 
-    /// Validate and send a media album (`sendMediaGroup`, `AC-P5.1`).
+    /// Validate and send a media album (`sendMediaGroup`).
     pub async fn album(&self, album: Album) -> Result<Result<Vec<Message>, A::Error>, AlbumError>
     where
         A: Execute<SendMediaGroup>,
@@ -465,7 +465,7 @@ impl<'a, A> Reply<'a, A> {
         Ok(self.api.execute(req).await)
     }
 
-    /// Send an ephemeral text message visible only to `receiver_user_id` (`AC-P6.4`).
+    /// Send an ephemeral text message visible only to `receiver_user_id`.
     pub async fn ephemeral_text_to_user(
         &self,
         receiver_user_id: i64,
@@ -480,7 +480,7 @@ impl<'a, A> Reply<'a, A> {
         self.api.execute(req).await
     }
 
-    /// Send an ephemeral text reply to a callback query (`AC-P6.4`).
+    /// Send an ephemeral text reply to a callback query.
     pub async fn ephemeral_text_for_callback(
         &self,
         callback_query_id: impl Into<String>,
@@ -492,7 +492,7 @@ impl<'a, A> Reply<'a, A> {
         ephemeral_text_for_callback(self.api, callback_query_id, text).await
     }
 
-    /// Send an ephemeral photo visible only to `receiver_user_id` (`AC-P6.4`).
+    /// Send an ephemeral photo visible only to `receiver_user_id`.
     pub async fn ephemeral_photo_to_user(
         &self,
         receiver_user_id: i64,
@@ -511,7 +511,7 @@ impl<'a, A> Reply<'a, A> {
         self.api.execute(req).await
     }
 
-    /// Send an ephemeral photo reply to a callback query (`AC-P6.4`).
+    /// Send an ephemeral photo reply to a callback query.
     pub async fn ephemeral_photo_for_callback(
         &self,
         callback_query_id: impl Into<String>,
@@ -525,7 +525,7 @@ impl<'a, A> Reply<'a, A> {
     }
 }
 
-/// Send an ephemeral text reply to a callback query without requiring a [`ChatTarget`] (`AC-P6.4`).
+/// Send an ephemeral text reply to a callback query without requiring a [`ChatTarget`].
 pub async fn ephemeral_text_for_callback<A>(
     api: &A,
     callback_query_id: impl Into<String>,
@@ -538,7 +538,7 @@ where
         .await
 }
 
-/// Send an ephemeral photo reply to a callback query without requiring a [`ChatTarget`] (`AC-P6.4`).
+/// Send an ephemeral photo reply to a callback query without requiring a [`ChatTarget`].
 pub async fn ephemeral_photo_for_callback<A>(
     api: &A,
     callback_query_id: impl Into<String>,
@@ -555,7 +555,7 @@ where
     api.execute(req).await
 }
 
-/// Answer a callback query with a short toast strip (`show_alert: false`, `AC-P6.3`).
+/// Answer a callback query with a short toast strip (`show_alert: false`).
 pub async fn answer_toast<A>(
     api: &A,
     callback_query_id: impl Into<String>,
@@ -572,7 +572,7 @@ where
     .await
 }
 
-/// Answer a callback query with a modal alert dialog (`show_alert: true`, `AC-P6.3`).
+/// Answer a callback query with a modal alert dialog (`show_alert: true`).
 pub async fn answer_alert<A>(
     api: &A,
     callback_query_id: impl Into<String>,
@@ -589,7 +589,7 @@ where
     .await
 }
 
-/// Answer a callback query quietly (stops button spinner without text, `AC-P6.3`).
+/// Answer a callback query quietly (stops button spinner without text).
 pub async fn answer_quietly<A>(
     api: &A,
     callback_query_id: impl Into<String>,

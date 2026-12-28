@@ -165,7 +165,7 @@ impl Factory {
         self.callback_on_message(id, id, data)
     }
 
-    /// Press a callback button attached to a specific `message_id` in this chat (`T1`, `T3`).
+    /// Press a callback button attached to a specific `message_id` in this chat.
     pub fn callback_on_message(&self, id: i64, message_id: i64, data: impl Into<String>) -> Update {
         from_value(json!({
             "update_id": id,
@@ -178,7 +178,7 @@ impl Factory {
         .expect("valid callback query fixture")
     }
 
-    /// Send a geographic location message in this chat (`D4`).
+    /// Send a geographic location message in this chat.
     pub fn location(&self, id: i64, latitude: f64, longitude: f64) -> Update {
         let mut msg = self.envelope(id);
         msg.location = Some(
@@ -212,7 +212,7 @@ impl Factory {
         self.inline_query_with_offset(id, query, "")
     }
 
-    /// Create an inline query with an explicit pagination `offset` (`E1`).
+    /// Create an inline query with an explicit pagination `offset`.
     pub fn inline_query_with_offset(
         &self,
         id: i64,
@@ -229,7 +229,7 @@ impl Factory {
         .expect("valid inline query fixture")
     }
 
-    /// Create a `chosen_inline_result` update (`E1`).
+    /// Create a `chosen_inline_result` update from this sender.
     pub fn chosen_inline_result(
         &self,
         id: i64,
@@ -247,7 +247,7 @@ impl Factory {
         .expect("valid chosen_inline_result fixture")
     }
 
-    /// Create a photo message belonging to an album (`media_group_id`) (`P7`).
+    /// Create a photo message belonging to an album (`media_group_id`).
     pub fn media_group_photo(
         &self,
         id: i64,
@@ -262,7 +262,7 @@ impl Factory {
         update(id, msg)
     }
 
-    /// Create a `shipping_query` update (`E2`).
+    /// Create a `shipping_query` update with a sample US shipping address.
     pub fn shipping_query(&self, id: i64, payload: impl Into<String>) -> Update {
         from_value(json!({
             "update_id": id,
@@ -283,7 +283,7 @@ impl Factory {
         .expect("valid shipping_query fixture")
     }
 
-    /// Create a `pre_checkout_query` update (`E2`).
+    /// Create a `pre_checkout_query` update for `currency`, `total_amount`, and `payload`.
     pub fn pre_checkout_query(
         &self,
         id: i64,
@@ -304,7 +304,7 @@ impl Factory {
         .expect("valid pre_checkout_query fixture")
     }
 
-    /// Create a message carrying `successful_payment` (`E2`).
+    /// Create a message carrying `successful_payment` with Telegram and provider charge IDs.
     pub fn successful_payment(
         &self,
         id: i64,
@@ -328,7 +328,7 @@ impl Factory {
         update(id, msg)
     }
 
-    /// Create a `purchased_paid_media` update (`E2`).
+    /// Create a `purchased_paid_media` update from this sender.
     pub fn purchased_paid_media(&self, id: i64, payload: impl Into<String>) -> Update {
         from_value(json!({
             "update_id": id,
@@ -340,7 +340,7 @@ impl Factory {
         .expect("valid purchased_paid_media fixture")
     }
 
-    /// Create a message carrying Mini App `web_app_data` (`E4`).
+    /// Create a message carrying Mini App `web_app_data`.
     pub fn web_app_data(
         &self,
         id: i64,
@@ -358,7 +358,7 @@ impl Factory {
         update(id, msg)
     }
 
-    /// Create a `message_reaction` update (`E5`).
+    /// Create a `message_reaction` update transitioning from `old_emojis` to `new_emojis`.
     pub fn message_reaction(
         &self,
         id: i64,

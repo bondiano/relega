@@ -1,4 +1,5 @@
-//! Example 09 (`R4`): mounting a Relega Telegram webhook alongside existing Axum routes.
+//! Embedded Telegram webhook mounted alongside existing Axum routes, a
+//! structured JSON `/healthz` probe, and graceful `SIGINT` actor drain.
 
 use std::env;
 use std::error::Error;
@@ -10,12 +11,14 @@ use std::time::Duration;
 use axum::Router;
 use axum::routing::get;
 use relega::axum::webhook_router;
-use relega::bot::{Bot, Change, Context, Plugin, Program};
+use relega::bot::{Bot, Change, Context, Program, Provides};
 use relega::model::{Message, Update};
+use relega::router::{FromContext, Res, Router as BotRouter, State, Text, text};
 use relega::runtime::{
     AckBoundary, Registry, SecretToken, WebhookConfig, WebhookHandle, WebhookReplyHub,
     WebhookResponder, by_chat_and_sender,
 };
+use relega::target::ChatTarget;
 use relega_client::Execute;
 use relega_client::requests::SendMessage;
 use tokio::net::TcpListener;
@@ -28,36 +31,47 @@ pub struct CounterSession {
     pub handled: u64,
 }
 
-struct EchoWebhookPlugin<A> {
+#[derive(Clone)]
+struct WebhookDeps<A> {
     responder: WebhookResponder<A>,
 }
 
-impl<A> Plugin<CounterSession, A::Error, (), Update> for EchoWebhookPlugin<A>
+impl<A> Provides<WebhookResponder<A>> for WebhookDeps<A> {
+    fn provide(&self) -> &WebhookResponder<A> {
+        &self.responder
+    }
+}
+
+struct UpdateId(i64);
+
+impl<S, D: Sync> FromContext<S, D, Update> for UpdateId {
+    fn from_context(ctx: &Context<'_, S, D, Update>, _update: &Update) -> Self {
+        Self(ctx.update.update_id)
+    }
+}
+
+async fn echo_webhook<A>(
+    Text(body): Text,
+    State(mut session): State<CounterSession>,
+    Res(responder): Res<WebhookResponder<A>>,
+    UpdateId(update_id): UpdateId,
+    target: Option<ChatTarget>,
+) -> Result<Change<CounterSession>, A::Error>
 where
     A: Execute<SendMessage> + Clone + Send + Sync + 'static,
     A::Error: Send + 'static,
 {
-    async fn handle(
-        &self,
-        ctx: Context<'_, CounterSession, (), Update>,
-    ) -> Result<Change<CounterSession>, A::Error> {
-        let Some(msg) = ctx.update.message.as_ref() else {
-            return Ok(Change::Pass);
-        };
-        let Some(text) = msg.text.as_deref() else {
-            return Ok(Change::Pass);
-        };
-        let mut next = ctx.session.clone();
-        next.handled += 1;
-        let _ = self
-            .responder
-            .send_text_fire_and_forget(
-                ctx.update.update_id,
-                SendMessage::new(msg.chat.id, format!("echo #{}: {text}", next.handled)),
-            )
-            .await?;
-        Ok(Change::Set(next))
-    }
+    let Some(chat) = target else {
+        return Ok(Change::Pass);
+    };
+    session.handled += 1;
+    let _ = responder
+        .send_text_fire_and_forget(
+            update_id,
+            SendMessage::to_target(&chat, format!("echo #{}: {body}", session.handled)),
+        )
+        .await?;
+    Ok(Change::Set(session))
 }
 
 /// Build an existing Axum application with its own `/status` endpoint and merged Relega webhook.
@@ -73,9 +87,13 @@ where
     A::Error: Send + 'static,
 {
     let hub = WebhookReplyHub::new();
-    let program = Bot::new(()).plugin(EchoWebhookPlugin {
+    let deps = WebhookDeps {
         responder: WebhookResponder::new(api, hub.clone()),
-    });
+    };
+    let echo = BotRouter::new()
+        .named("webhook_echo")
+        .on(text, echo_webhook);
+    let program = Bot::new(deps).plugin(echo);
     let actors = Registry::new(program, CounterSession::default)
         .session_key(by_chat_and_sender)
         .start()?;
@@ -156,7 +174,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn example_09_embeds_webhook_alongside_app_routes() {
+    async fn embeds_webhook_alongside_app_routes() {
         let secret = SecretToken::try_new("top-secret-09").expect("valid secret");
         let config = WebhookConfig::new("https://bot.example.com", "/telegram/webhook")
             .health_path("/healthz")
@@ -177,7 +195,7 @@ mod tests {
         let body = res.into_body().collect().await.expect("body").to_bytes();
         assert_eq!(&body[..], b"app-ok");
 
-        // 2. Health probe responds with R3 JSON.
+        // 2. Health probe responds with structured JSON status.
         let health = app
             .clone()
             .oneshot(Request::get("/healthz").body(Body::empty()).expect("req"))

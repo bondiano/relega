@@ -1,4 +1,4 @@
-//! Sans-I/O per-sender inbound rate limiting and concurrency slot guards (`P3`: `AC-P3.2`).
+//! Sans-I/O per-sender inbound rate limiting and concurrency slot guards.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use core::time::Duration;
@@ -6,7 +6,7 @@ use core::time::Duration;
 /// Default maximum number of distinct sender buckets retained in memory.
 pub const DEFAULT_MAX_RATE_LIMIT_BUCKETS: usize = 10_000;
 
-/// Configuration for a sliding-window per-sender rate limiter (`AC-P3.2`).
+/// Configuration for a sliding-window per-sender rate limiter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RateLimitConfig {
     /// Maximum accepted events per sender within [`Self::window`].
@@ -76,7 +76,7 @@ struct SenderBucket {
     in_flight: usize,
 }
 
-/// Deterministic sans-I/O per-sender rate & concurrency limiter (`AC-P3.2`).
+/// Deterministic sans-I/O per-sender rate and concurrency limiter.
 #[derive(Clone, Debug)]
 pub struct RateLimiter<K = i64> {
     config: RateLimitConfig,
@@ -172,7 +172,7 @@ impl<K: Ord + Clone> RateLimiter<K> {
         RateLimitDecision::Allowed
     }
 
-    /// Release one in-flight slot for `key` (`AC-P3.2`).
+    /// Release one in-flight slot for `key`, removing the bucket if it is now completely idle.
     pub fn release_in_flight(&mut self, key: &K) {
         if let Some(bucket) = self.buckets.get_mut(key) {
             bucket.in_flight = bucket.in_flight.saturating_sub(1);

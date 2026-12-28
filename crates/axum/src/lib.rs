@@ -1,10 +1,10 @@
-//! Thin Axum 0.8 adapter for Relega's framework-agnostic Telegram webhook core (`R4`).
+//! Thin Axum 0.8 adapter for Relega's framework-agnostic Telegram webhook core.
 //!
 //! Mounts `POST {webhook.path()}` and `GET {webhook.health_path()}` as an
 //! [`axum::Router`] that composes cleanly via [`Router::merge`] with an
 //! application's existing routes (passing unmatched endpoints through untouched).
 //!
-//! Security & streaming guarantees (`AC-R4.1`, `AC-R4.2`):
+//! Security & streaming guarantees:
 //! - Verifies `X-Telegram-Bot-Api-Secret-Token` in constant time **before**
 //!   reading a single byte from the incoming HTTP body stream (`401`, zero bytes read).
 //! - Streams body frames incrementally and enforces [`WebhookHandle::max_body_bytes`]
@@ -65,7 +65,12 @@ where
         )
 }
 
-/// Process a single raw Axum HTTP [`Request`] against `webhook` (`AC-R4.1`, `AC-R4.2`).
+/// Process a single raw Axum HTTP [`Request`] against `webhook`.
+///
+/// Validates `X-Telegram-Bot-Api-Secret-Token` in constant time before polling
+/// any body frame (`401` on mismatch), rejects oversized bodies both by
+/// `Content-Length` header and incrementally while streaming chunks (`413`),
+/// and forwards valid payloads to [`WebhookHandle::handle_body`].
 ///
 /// Useful both behind [`webhook_router`] and when embedding directly into a
 /// custom Axum handler or Tower service.

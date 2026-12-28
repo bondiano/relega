@@ -1,5 +1,5 @@
 //! Web-framework-agnostic Telegram webhook intake, `setWebhook` registration,
-//! atomic webhook-reply capture, and durable/logged acknowledgment boundaries (`R4`, `AC-MSG2.5`).
+//! atomic webhook-reply capture, and durable/logged acknowledgment boundaries.
 //!
 //! This module contains zero HTTP server or web-framework dependencies. Concrete
 //! adapters (such as `relega-axum`) validate the secret header before reading the
@@ -46,7 +46,7 @@ use crate::{
 /// Object-safe boxed future returned by async ingress hooks ([`WebhookIngress`], [`crate::DurableIngress`]).
 pub type IngressFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Durable intake bridge dedicated to logged-mode Telegram webhooks (`AC-R4.2`, `AC-R4.5`, `AC-MSG2.5`).
+/// Durable intake bridge dedicated to logged-mode Telegram webhooks.
 ///
 /// Unlike polling [`crate::DurableIngress`], webhooks do not maintain an `offset` cursor
 /// and MUST make a capacity-aware, duplicate-first admission decision:
@@ -75,7 +75,7 @@ pub trait WebhookIngress: Send + Sync + 'static {
     }
 }
 
-/// Durable outbound intent-log sink used in logged webhook mode (`AC-R4.5`).
+/// Durable outbound intent-log sink used in logged webhook mode.
 ///
 /// In logged mode, every outbound Bot API call is recorded exclusively through
 /// this sink (into `durable_outbox`) instead of using webhook reply or direct
@@ -99,7 +99,7 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 4_000_000;
 /// Default maximum time to wait for a single webhook-reply capture before returning empty `200`.
 pub const DEFAULT_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Default health probe timeout matching the `R3` baseline (1 s).
+/// Default health probe timeout (1 s).
 pub const DEFAULT_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Validated Telegram webhook secret token (`[A-Za-z0-9_-]{1..=256}`) redacted from logs.
@@ -171,7 +171,7 @@ impl fmt::Display for SecretToken {
     }
 }
 
-/// Explicit acknowledgment boundary governing webhook HTTP `200` semantics (`AC-R4.5`).
+/// Explicit acknowledgment boundary governing webhook HTTP `200` semantics.
 #[derive(Clone)]
 pub enum AckBoundary {
     /// Local volatile actor queue (`200` means enqueued in RAM).
@@ -184,7 +184,7 @@ pub enum AckBoundary {
     /// Logged durable ingress with local actor dispatch (`200` is impossible before durable
     /// commit; webhook reply is forbidden).
     Logged(Arc<dyn WebhookIngress>),
-    /// Ingress-only cluster mode (`R4 + S6`): commits directly into the replicated cluster
+    /// Ingress-only cluster mode: commits directly into the replicated cluster
     /// log without dispatching into local in-memory actors (cluster workers own and execute
     /// chats asynchronously). Webhook reply is forbidden.
     ClusterLogged(Arc<dyn WebhookIngress>),
@@ -205,13 +205,13 @@ impl fmt::Debug for AckBoundary {
     }
 }
 
-/// Configuration for registering and serving a Telegram webhook (`AC-R4.1`–`AC-R4.5`).
+/// Configuration for registering and serving a Telegram webhook.
 pub struct WebhookConfig {
     /// Public base URL (for example `"https://bot.example.com"`).
     pub public_url: String,
     /// Mount path for incoming Telegram updates (for example `"/telegram/webhook"`).
     pub path: String,
-    /// Mount path for the `R3` health check endpoint (default `"/healthz"`).
+    /// Mount path for the health check endpoint (default `"/healthz"`).
     pub health_path: String,
     /// Explicit secret token (`None` generates a random CSPRNG secret on setup/build).
     pub secret_token: Option<SecretToken>,
@@ -221,13 +221,13 @@ pub struct WebhookConfig {
     pub certificate: Option<InputFile>,
     /// Optional maximum simultaneous HTTPS connections (`1..=100`).
     pub max_connections: Option<i64>,
-    /// Explicit `allowed_updates` override bypassing static inference (`AC-P4.3`).
+    /// Explicit `allowed_updates` override bypassing static inference.
     pub allowed_updates: Option<Vec<UpdateKind>>,
-    /// Extra update kinds unioned with statically inferred `allowed_updates` (`AC-P4.3`).
+    /// Extra update kinds unioned with statically inferred `allowed_updates`.
     pub extra_allowed_updates: Vec<UpdateKind>,
-    /// Opt-in startup command synchronization via `setMyCommands` / `deleteMyCommands` (`AC-P4.1`, `AC-P4.2`).
+    /// Opt-in startup command synchronization via `setMyCommands` / `deleteMyCommands`.
     pub command_sync: Option<CommandSyncConfig>,
-    /// Optional command localizer (for example `relega_i18n::Catalog`) for localized command menus (`AC-P4.2`).
+    /// Optional command localizer (for example `relega_i18n::Catalog`) for localized command menus.
     pub command_localizer: Option<Arc<dyn CommandLocalizer>>,
     /// Explicit opt-in to drop pending updates during `setWebhook` (default `false`).
     pub drop_pending_updates: bool,
@@ -283,7 +283,7 @@ impl WebhookConfig {
     /// Start configuring a webhook for `public_url` and `path`.
     ///
     /// Webhook reply is disabled by default; enabling it requires explicitly choosing
-    /// [`AckBoundary::InMemory`] via [`Self::ack_boundary`] (`AC-R4.5`).
+    /// [`AckBoundary::InMemory`] via [`Self::ack_boundary`].
     pub fn new(public_url: impl Into<String>, path: impl Into<String>) -> Self {
         Self {
             public_url: public_url.into(),
@@ -350,13 +350,13 @@ impl WebhookConfig {
         self
     }
 
-    /// Alias for [`Self::allowed_updates`] explicitly highlighting override intent (`AC-P4.3`).
+    /// Alias for [`Self::allowed_updates`] explicitly highlighting override intent.
     #[must_use]
     pub fn allowed_updates_override(self, kinds: impl IntoIterator<Item = UpdateKind>) -> Self {
         self.allowed_updates(kinds)
     }
 
-    /// Add extra [`UpdateKind`]s to the statically inferred subscription (`AC-P4.3`).
+    /// Add extra [`UpdateKind`]s to the statically inferred subscription.
     ///
     /// Has no effect if an opaque/fallback/filtered/unknown branch already disabled narrowing.
     #[must_use]
@@ -365,14 +365,14 @@ impl WebhookConfig {
         self
     }
 
-    /// Enable opt-in startup command publication via `setMyCommands` before `on_start` (`AC-P4.1`, `AC-P4.2`).
+    /// Enable opt-in startup command publication via `setMyCommands` before `on_start`.
     #[must_use]
     pub fn sync_commands(mut self, config: CommandSyncConfig) -> Self {
         self.command_sync = Some(config);
         self
     }
 
-    /// Attach a [`CommandLocalizer`] (for example `relega_i18n::Catalog`) for localized command menus (`AC-P4.2`).
+    /// Attach a [`CommandLocalizer`] (for example `relega_i18n::Catalog`) for localized command menus.
     #[must_use]
     pub fn command_localizer(mut self, localizer: impl CommandLocalizer + 'static) -> Self {
         self.command_localizer = Some(Arc::new(localizer));
@@ -414,7 +414,7 @@ impl WebhookConfig {
         self
     }
 
-    /// Explicitly select the acknowledgment boundary (`AC-R4.5`).
+    /// Explicitly select the acknowledgment boundary.
     ///
     /// Enabling webhook reply requires explicitly passing
     /// `AckBoundary::InMemory { allow_webhook_reply: true }`.
@@ -445,7 +445,7 @@ impl WebhookConfig {
         self
     }
 
-    /// Enable ingress-only cluster durable ingress (`R4 + S6`): commits into the cluster log
+    /// Enable ingress-only cluster durable ingress: commits into the cluster log
     /// without local actor dispatch (`200` only after quorum commit or confirmed duplicate;
     /// webhook reply forbidden).
     #[must_use]
@@ -555,7 +555,7 @@ struct ResolvedWebhookConfig {
     reply_hub: WebhookReplyHub,
 }
 
-/// Errors returned while registering and opening Telegram webhook intake (`AC-R4.1`).
+/// Errors returned while registering and opening Telegram webhook intake.
 #[derive(Debug, Error)]
 pub enum WebhookSetupError<X> {
     /// Configuration or registry-claim failure before calling Telegram.
@@ -564,7 +564,7 @@ pub enum WebhookSetupError<X> {
     /// Telegram `getMe` or `setWebhook` API call failed.
     #[error("Telegram webhook setup failed: {0}")]
     Api(ClientError<X>),
-    /// Opt-in startup command synchronization (`setMyCommands` / `deleteMyCommands`) failed (`AC-P4.2`).
+    /// Opt-in startup command synchronization (`setMyCommands` / `deleteMyCommands`) failed.
     #[error(transparent)]
     Commands(#[from] CommandSyncError<ClientError<X>>),
     /// Telegram `setWebhook` returned `false`.
@@ -603,11 +603,11 @@ impl WebhookResponse {
     }
 }
 
-/// Explicit outcome of a webhook-reply-eligible call (`AC-R4.3`, `AC-R4.4`).
+/// Explicit outcome of a webhook-reply-eligible call.
 ///
 /// Fire-and-forget webhook replies return [`Self::UnconfirmedInResponse`] rather
 /// than fabricating a fake `Message` with `message_id = -1`, making it impossible
-/// for an unconfirmed send to become a `D4` dialog window address.
+/// for an unconfirmed send to become a dialog window address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WebhookSendOutcome<T> {
     /// Captured atomically into the webhook HTTP `200` JSON response body.
@@ -676,7 +676,7 @@ impl WebhookReplySlot {
     }
 }
 
-/// Shared per-update table of open single-use webhook-reply capture slots (`AC-R4.3`, `AC-R4.4`).
+/// Shared per-update table of open single-use webhook-reply capture slots.
 #[derive(Clone, Default)]
 pub struct WebhookReplyHub {
     slots: Arc<Mutex<HashMap<i64, Arc<WebhookReplySlot>>>>,
@@ -739,7 +739,7 @@ impl WebhookReplyHub {
 }
 
 /// Logged-mode outbound responder that routes **every** Bot API call exclusively
-/// through an [`OutboundIntentSink`] (`AC-R4.5`), making direct unlogged HTTP calls
+/// through an [`OutboundIntentSink`], making direct unlogged HTTP calls
 /// and webhook-reply capture impossible during turn execution.
 #[derive(Clone)]
 pub struct LoggedWebhookResponder {
@@ -786,7 +786,7 @@ impl Drop for SlotCleanupGuard {
     }
 }
 
-/// Typed outbound client wrapper supporting opt-in single-call webhook reply (`AC-R4.3`, `AC-R4.4`).
+/// Typed outbound client wrapper supporting opt-in single-call webhook reply.
 ///
 /// Regular [`Self::execute`] calls (including `SendMessage`, file uploads, and any call needing
 /// a confirmed result) ALWAYS go through the underlying Bot API client. Only the five explicit
@@ -864,7 +864,7 @@ impl<A> WebhookResponder<A> {
         self.try_webhook_or_client(update_id, request).await
     }
 
-    /// Explicit fire-and-forget text send eligible for webhook reply (`AC-R4.3`, `AC-R4.4`).
+    /// Explicit fire-and-forget text send eligible for webhook reply.
     ///
     /// Returns [`WebhookSendOutcome::UnconfirmedInResponse`] when captured into the
     /// HTTP `200` body (never fabricating a fake `Message { message_id: -1 }`), or
@@ -883,7 +883,7 @@ impl<A> WebhookResponder<A> {
     /// Eligible webhook-reply helper for `answerCallbackQuery` honoring
     /// [`TurnScope::bypass_webhook_reply`] and recording `request.callback_query_id`
     /// as answered in `scope` upon successful capture or confirmed `true` response
-    /// so later middleware or dialog auto-answer skips a duplicate call (`AC-P6.3`).
+    /// so later middleware or dialog auto-answer skips a duplicate call.
     pub async fn answer_callback_query_in(
         &self,
         scope: &TurnScope,
@@ -948,7 +948,7 @@ impl<A> WebhookResponder<A> {
             .await
     }
 
-    /// Explicit fire-and-forget text send honoring [`TurnScope::bypass_webhook_reply`] (`AC-D4.3`).
+    /// Explicit fire-and-forget text send honoring [`TurnScope::bypass_webhook_reply`].
     pub async fn send_text_fire_and_forget_in(
         &self,
         scope: &TurnScope,
@@ -1009,7 +1009,7 @@ where
     type Error = A::Error;
 
     async fn execute(&self, request: R) -> Result<R::Output, Self::Error> {
-        // Operations needing typed results (such as `message_id`) always bypass webhook reply (`AC-D4.3`).
+        // Operations needing typed results (such as `message_id`) always bypass webhook reply.
         self.api.execute(request).await
     }
 }
@@ -1028,7 +1028,7 @@ fn serialize_webhook_reply<R: Request + Serialize>(request: &R) -> Option<Vec<u8
 pub type TelegramActors<P, I, R, K, S, E, D> =
     Actors<Registry<P, I, R, Update>, K, S, E, D, Update>;
 
-/// Framework-agnostic handle serving Telegram webhook intake and `/healthz` probes (`R4`).
+/// Framework-agnostic handle serving Telegram webhook intake and `/healthz` probes.
 pub struct WebhookHandle<P, I, R, K, S, E, D>
 where
     P: Program<S, E, D, Update> + 'static,
@@ -1201,7 +1201,7 @@ where
     /// Open unmanaged webhook intake on `actors` without calling Telegram `setWebhook`.
     ///
     /// Useful for tests, offline deployments, or externally registered webhooks.
-    /// Still validates config, claims exclusive intake on `actors`, and enforces all `R4` rules.
+    /// Still validates config, claims exclusive intake on `actors`, and enforces all webhook rules.
     pub fn new(
         actors: Actors<Registry<P, I, R, Update>, K, S, E, D, Update>,
         config: WebhookConfig,
@@ -1212,7 +1212,7 @@ where
     }
 
     /// Validate config, claim exclusive intake on `actors`, fetch bot info (`getMe`),
-    /// register `setWebhook` with Telegram, invoke `on_start`, and open webhook intake (`AC-R4.1`, `AC-P4.3`).
+    /// register `setWebhook` with Telegram, invoke `on_start`, and open webhook intake.
     ///
     /// Requires only `Execute<GetMe> + Execute<SetWebhook>`. For opt-in startup command
     /// publication (`setMyCommands`), use [`Self::setup_with_commands`].
@@ -1266,7 +1266,7 @@ where
 
     /// Validate config, claim exclusive intake on `actors`, fetch bot info (`getMe`),
     /// publish opt-in command menus (`setMyCommands` before `on_start`), register `setWebhook`,
-    /// invoke `on_start`, and open webhook intake (`AC-R4.1`, `AC-P4.2`, `AC-P4.3`).
+    /// invoke `on_start`, and open webhook intake.
     ///
     /// Releases the intake claim automatically if any startup stage fails OR if the
     /// returned future is dropped/cancelled mid-await.
@@ -1389,13 +1389,13 @@ where
     }
 
     /// Verify Telegram's `X-Telegram-Bot-Api-Secret-Token` header in constant time
-    /// **before** reading any bytes from the request body stream (`AC-R4.1`, `AC-R4.2`).
+    /// **before** reading any bytes from the request body stream.
     pub fn verify_secret(&self, header_value: Option<&str>) -> bool {
         header_value
             .is_some_and(|candidate| self.inner.secret_token.verify_constant_time(candidate))
     }
 
-    /// Produce the `R3` health check HTTP status code and JSON body (`AC-R4.2`).
+    /// Produce the health check HTTP status code and JSON body.
     pub async fn health(&self) -> WebhookResponse {
         let started = Instant::now();
         let mut report = self
@@ -1435,7 +1435,7 @@ where
     }
 
     /// Emit a low-cardinality [`RuntimeEvent::WebhookOutcome`] for early adapter
-    /// rejections (such as `401` invalid secret or `413` streaming body limit) (`R3`).
+    /// rejections (such as `401` invalid secret or `413` streaming body limit).
     pub fn record_http_rejection(&self, status_code: u16) {
         self.inner
             .actors
@@ -1459,7 +1459,7 @@ where
             self.record_http_rejection(400);
             return WebhookResponse::empty(400);
         };
-        // Apply identical C1/P1 normalization to polling: reject empty/ambiguous updates,
+        // Apply identical update normalization to polling: reject empty/ambiguous updates,
         // accept all 29 known update kinds and unknown future event payloads.
         if update.event().is_err() {
             self.record_http_rejection(400);

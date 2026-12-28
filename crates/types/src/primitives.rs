@@ -78,8 +78,8 @@ impl fmt::Display for ParseMode {
     }
 }
 
-/// Output of rendering structured text, guaranteeing `parse_mode` and `entities`
-/// are never sent together (`AC-P5.2`).
+/// Output of rendering structured text, enforcing at the type level that Bot API
+/// `parse_mode` markup and positional `entities` are mutually exclusive.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum RenderedText {
     /// Escaped/formatted wire text paired with a Bot API `parse_mode` (zero `entities`).

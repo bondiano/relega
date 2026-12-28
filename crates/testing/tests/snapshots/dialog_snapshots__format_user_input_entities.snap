@@ -1,0 +1,7 @@
+---
+source: crates/testing/tests/dialog_snapshots.rs
+expression: entities_frame(&user_input)
+---
+text: Search: *_[]()~`>#+-=|{}.!<b>&
+---
+[8..30) bold

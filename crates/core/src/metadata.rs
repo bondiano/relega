@@ -1,4 +1,4 @@
-//! Static assembly-time plugin metadata: `allowed_updates` inference and command catalogs (`P4`).
+//! Static assembly-time plugin metadata: `allowed_updates` inference and command catalogs.
 //!
 //! Metadata is collected once while assembling plugins or starting an intake driver.
 //! Regular static dispatch never traverses this metadata on incoming updates.
@@ -39,7 +39,7 @@ pub const fn is_telegram_opt_in_update(kind: UpdateKind) -> bool {
     )
 }
 
-/// Static summary of which Telegram update kinds a plugin branch may inspect (`AC-P4.3`).
+/// Static summary of which Telegram update kinds a plugin branch may inspect.
 #[cfg(feature = "telegram")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum UpdateInterest {
@@ -73,7 +73,7 @@ impl UpdateInterest {
         }
     }
 
-    /// Combine two sibling branches (`AC-P4.3`).
+    /// Combine two sibling branches.
     ///
     /// Empty branches have no effect. Once either side is [`Self::Opaque`], the
     /// result stays [`Self::Opaque`] and extra kinds cannot re-enable narrowing.
@@ -115,7 +115,7 @@ impl UpdateInterest {
     }
 }
 
-/// Validation errors for bot command names and descriptions (`AC-P4.1`).
+/// Validation errors for bot command names and descriptions.
 #[cfg(feature = "telegram")]
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
@@ -143,7 +143,7 @@ pub enum CommandMetaError {
 }
 
 /// Normalize a raw command name (trim whitespace, strip leading `/`, ASCII-lowercase)
-/// and validate Telegram's `1..=32` `[a-z0-9_]` contract (`AC-P4.1`).
+/// and validate Telegram's `1..=32` `[a-z0-9_]` contract.
 #[cfg(feature = "telegram")]
 pub fn normalize_command_name(raw: &str) -> Result<String, CommandMetaError> {
     let trimmed = raw.trim();
@@ -162,7 +162,7 @@ pub fn normalize_command_name(raw: &str) -> Result<String, CommandMetaError> {
     Ok(normalized)
 }
 
-/// A single described bot command collected from a router or plugin (`AC-P4.1`).
+/// A single described bot command collected from a router or plugin.
 #[cfg(feature = "telegram")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandSpec {
@@ -203,7 +203,7 @@ impl CommandSpec {
     }
 }
 
-/// Assembly-time metadata aggregated across plugins and routers (`P4`).
+/// Assembly-time metadata aggregated across plugins and routers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PluginMeta {
     #[cfg(feature = "telegram")]
@@ -336,7 +336,7 @@ impl PluginMeta {
             .collect()
     }
 
-    /// Return the normalized command catalog ready for startup publishing (`AC-P4.1`).
+    /// Return the normalized command catalog ready for startup publishing.
     #[cfg(feature = "telegram")]
     #[must_use]
     pub fn command_catalog(&self) -> CommandCatalog {
@@ -346,7 +346,7 @@ impl PluginMeta {
     }
 }
 
-/// Deduplicated, normalized, alphabetically sorted command catalog (`AC-P4.1`).
+/// Deduplicated, normalized, alphabetically sorted command catalog.
 #[cfg(feature = "telegram")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommandCatalog {
@@ -385,7 +385,7 @@ impl CommandCatalog {
     }
 }
 
-/// Optional localization adapter for command menu publishing (`AC-P4.2`, `E3`).
+/// Optional localization adapter for command menu publishing.
 ///
 /// Implemented by `relega-i18n` so `relega-tokio` can localize `setMyCommands` without
 /// depending directly on `relega-i18n`.
@@ -399,7 +399,7 @@ pub trait CommandLocalizer: Send + Sync {
     fn translate(&self, locale: &str, command: &str) -> Option<String>;
 }
 
-/// One Telegram Bot API command-menu scope entry for startup publication (`AC-P4.2`).
+/// One Telegram Bot API command-menu scope entry for startup publication.
 #[cfg(feature = "telegram")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandScopeConfig {
@@ -507,7 +507,7 @@ impl CommandScopeConfig {
     }
 }
 
-/// Concrete startup publication operation produced by [`CommandSyncConfig::plan`] (`AC-P4.1`, `AC-P4.2`).
+/// Concrete startup publication operation produced by [`CommandSyncConfig::plan`].
 #[cfg(feature = "telegram")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandSyncOp {
@@ -529,7 +529,7 @@ pub enum CommandSyncOp {
     },
 }
 
-/// Opt-in configuration for startup command menu synchronization (`AC-P4.1`, `AC-P4.2`).
+/// Opt-in configuration for startup command menu synchronization.
 #[cfg(feature = "telegram")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandSyncConfig {

@@ -1,6 +1,6 @@
 # relega-types
 
-[Project](../../README.md) · [Architecture](../../docs/architecture.md) · [Code generator](../../codegen/README.md)
+[Project](../../README.md) · [Architecture](../../docs/architecture.md) · [Telegram Guide](../../docs/telegram-guide.md) · [Code generator](../../codegen/README.md)
 
 Telegram Bot API 10.5 models for `no_std` with `alloc`. The [core](../core/README.md) only needs these models when its `telegram` feature is enabled.
 
@@ -18,7 +18,8 @@ Telegram Bot API 10.5 models for `no_std` with `alloc`. The [core](../core/READM
 | [`model`](src/generated/types.rs) | All 426 generated Bot API 10.5 structs and enums (including migration-aware diagnostics for legacy 10.4 payloads) |
 | [`method_info`](src/generated/method_info.rs) | List of 194 methods and fail-closed idempotency table for retry policies |
 | [`update_info`](src/generated/update_info.rs) | `UpdateKind`, `Update::event()`, and borrowed `UpdateEvent` across 29 update kinds. Unknown fields are preserved in `Update.extra` |
-| [`primitives`](src/primitives.rs) | Hand-written `ChatId` and the constant-tag trait `TaggedVariant` |
+| [`primitives`](src/primitives.rs) | Hand-written `ChatId`, `ParseMode`, `RenderedText`, and the constant-tag trait `TaggedVariant` |
+| [`target`](src/target.rs) | Normalized reply and edit destinations (`ChatTarget`, `MessageBinding`, `EditTarget`, `CallbackTarget`, `WidgetTarget`, `ReplyTarget`) that never fabricate private chat targets for chatless updates |
 | [`codec`](src/codec.rs) | Internal panic-free `serde` adapters for single tagged fields |
 
 `Update::event()` distinguishes [empty, unknown and ambiguous events](tests/update_event.rs). These are Telegram wire shapes. Applications choose their own actor keys. `method_info::is_idempotent` returns `false` for unknown methods and guides [client retries](../client/README.md#retry). It keeps no record of calls.

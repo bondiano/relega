@@ -1,4 +1,4 @@
-//! Durable step-driven workflow/saga primitives (`MSG5`: `AC-MSG5.3`, `AC-MSG5.4`).
+//! Durable step-driven workflow/saga primitives.
 //!
 //! Workflows are pure, serializable state machines whose snapshots contain only
 //! named steps, versioned data, deterministic pending command/correlation IDs,
@@ -7,7 +7,7 @@
 //!
 //! Because all waiting state lives in serialized bytes, a waiting workflow
 //! releases its worker immediately and resumes identically after either a local
-//! `SqliteDurableHost` process restart or a live `ClusterNode` `R6` handoff.
+//! `SqliteDurableHost` process restart or a live `ClusterNode` ownership handoff.
 
 use std::collections::BTreeSet;
 
@@ -37,7 +37,7 @@ pub enum WorkflowStatus {
 /// Deterministic outbound command emitted by a workflow step to another independent owner.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingCommand {
-    /// Stable deduplication key preserved across restarts, retries, and `R6` handoffs.
+    /// Stable deduplication key preserved across restarts, retries, and ownership handoffs.
     pub command_id: String,
     /// Target owner address (independent service/actor).
     pub target_owner: String,
@@ -206,7 +206,7 @@ pub struct WorkflowDecision<D> {
 }
 
 /// Pure, replay-safe workflow transition contract executable identically on
-/// `SqliteDurableHost` and `ClusterNode` (`AC-MSG5.3`, `AC-MSG5.4`).
+/// `SqliteDurableHost`, `PostgresDurableHost`, and `ClusterNode`.
 pub trait WorkflowMachine {
     /// Persisted domain data stored inside [`WorkflowState`].
     type Data: Clone + Serialize + DeserializeOwned;

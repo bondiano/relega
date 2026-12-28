@@ -1,4 +1,4 @@
-//! Type-safe outbound reaction helpers forbidding unsupported `paid` reactions (`E5`: `AC-E5.1`).
+//! Type-safe outbound reaction helpers forbidding unsupported `paid` reactions.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -8,7 +8,7 @@ use relega_types::model::{ReactionType, ReactionTypeCustomEmoji, ReactionTypeEmo
 
 use crate::requests::SetMessageReaction;
 
-/// Reaction kinds valid for outbound `setMessageReaction` calls (`AC-E5.1`).
+/// Reaction kinds valid for outbound `setMessageReaction` calls.
 ///
 /// Deliberately omits `ReactionType::Paid`, which Telegram accepts on incoming updates
 /// (`message_reaction`) but forbids bots from sending via `setMessageReaction`.
@@ -49,7 +49,7 @@ impl From<SupportedReaction> for ReactionType {
     }
 }
 
-/// Build a [`SetMessageReaction`] request with one or more supported reactions (`AC-E5.1`).
+/// Build a [`SetMessageReaction`] request with one or more supported reactions.
 #[must_use]
 pub fn set_reactions(
     chat_id: impl Into<ChatId>,
@@ -63,7 +63,7 @@ pub fn set_reactions(
     SetMessageReaction::new(chat_id, message_id).reaction(items)
 }
 
-/// Build a [`SetMessageReaction`] request setting a single supported reaction (`AC-E5.1`).
+/// Build a [`SetMessageReaction`] request setting a single supported reaction.
 #[must_use]
 pub fn set_reaction(
     chat_id: impl Into<ChatId>,
@@ -73,7 +73,7 @@ pub fn set_reaction(
     set_reactions(chat_id, message_id, [reaction])
 }
 
-/// Build a [`SetMessageReaction`] request clearing the bot's reactions on a message (`AC-E5.1`).
+/// Build a [`SetMessageReaction`] request clearing the bot's reactions on a message.
 #[must_use]
 pub fn clear_reactions(chat_id: impl Into<ChatId>, message_id: i64) -> SetMessageReaction {
     SetMessageReaction::new(chat_id, message_id).reaction(Vec::new())

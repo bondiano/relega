@@ -1,4 +1,4 @@
-//! Integration test for the standalone opt-in adapters consumer (`T4`).
+//! Integration test for the standalone opt-in adapters consumer.
 
 use relega_standalone_adapters_bot::verify_selected_adapters;
 

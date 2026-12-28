@@ -1,6 +1,7 @@
-//! PostgreSQL storage backend (`S5`) implementing [`relega_storage::KeyValueStore`]
-//! (`S1`–`S4`) and the full multi-record transactional [`relega_storage::DurableHost`]
-//! (`S7`, `MSG2`, `MSG3`, `MSG5`, `S8`).
+//! PostgreSQL storage backend implementing [`relega_storage::KeyValueStore`] and the
+//! multi-record transactional [`relega_storage::DurableHost`] (two-transaction durable
+//! turns, outbox delivery, stream subscriptions, schedules, and two-phase checkpoint
+//! compaction).
 //!
 //! Uses a lightweight connection pool built directly on `tokio-postgres` so multiple
 //! independent connections can run concurrent CAS, schedules, and durable turns without

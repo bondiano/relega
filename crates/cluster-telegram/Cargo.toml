@@ -1,6 +1,6 @@
 [package]
 name = "relega-cluster-telegram"
-description = "Cluster Telegram webhook (R4 + S6) and single-receiver polling (R2 + S6) ingress bridge over relega-cluster-net"
+description = "Cluster Telegram webhook and single-receiver polling ingress bridge over relega-cluster-net"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

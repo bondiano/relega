@@ -1,5 +1,5 @@
 //! Verifies that Cargo feature unification with default `relega` does not affect
-//! a custom-event web actor in the same consumer crate (`T4`).
+//! a custom-event web actor in the same consumer crate.
 
 use relega::bot::Outcome;
 use relega::model::Update;

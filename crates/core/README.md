@@ -1,6 +1,6 @@
 # relega-core
 
-[Project](../../README.md) · [Architecture](../../docs/architecture.md) · [Roadmap](../../docs/roadmap.md)
+[Project](../../README.md) · [Architecture](../../docs/architecture.md) · [Telegram Guide](../../docs/telegram-guide.md) · [Messaging](../../docs/messaging.md)
 
 Use `relega-core` to define a stateful agent with your own Rust types. A shared [`Program<S, E, D, M>`](src/bot.rs) handles events of type `M`. Each `Actor<S, M>` owns a separate state of type `S`. The core works with `no_std` and `alloc` and leaves scheduling, storage and I/O to the application.
 
@@ -18,24 +18,27 @@ The [domain module](src/domain.rs) defines a stable `Address<K>`, typed envelope
 
 `Entity::submit` returning `Submission::Committed` means the state and pending fact changed in RAM. The same ID and payload return `Duplicate` or the original refusal. Changing that payload gives `Conflict`, and older IDs give `Stale`. A new command returns `Pending` until the application acknowledges the outgoing fact with its matching address and ID. A reset discards the receipt and fact.
 
-For multi-producer identity and operation contracts (`MSG1`), [`messaging`](src/messaging.rs) provides `#![no_std]` `Tell`/`Ask`/`Query`/`Signal`, `ProducerId`, `ProducerCounter`, `MessageEnvelope`, `ReceiptScopeMigration`, `SignalQueue`, and `MessageHost`. Enable the `cbor` feature for bounded canonical RFC 8949 binary frames (`RLCB`, [`cbor.rs`](src/cbor.rs)), and see [`docs/messaging.md`](../../docs/messaging.md#delivery) for durable SQLite/PostgreSQL and cluster hosts.
+For multi-producer identity and delivery semantics, [`messaging`](src/messaging.rs) provides `#![no_std]` `Tell`/`Ask`/`Query`/`Signal`, `ProducerId`, `ProducerCounter`, `MessageEnvelope`, `ReceiptScopeMigration`, `SignalQueue`, and `MessageHost`. Enable the `cbor` feature for bounded canonical RFC 8949 binary frames (`RLCB`, [`cbor.rs`](src/cbor.rs)), and see [`docs/messaging.md`](../../docs/messaging.md#delivery) for durable SQLite/PostgreSQL and cluster hosts.
 
 ## Telegram bindings
 
-The default `telegram` feature supplies `Update` as the default event, `ChatActor<S>` as an alias for `Actor<S, Update>`, and static `allowed_updates` + command metadata (`metadata.rs`, `P4`). Existing `Router::new()` and `impl_scene! { Form { ... } }` matchers infer `&Update` and cover all 29 Bot API update kinds (`P1`–`P2`, `E5`), composable middleware/rate-limit/roles (`middleware.rs`, `rate_limit.rs`, `roles.rs`, `P3`), short nonblocking waits (`wait.rs`, `D1`), `RichText` formatting (`format.rs`, `P5`), keyboards and 64-byte `CallbackCodec` (`keyboard.rs`, `P6`), inbound/outbound album validation (`album.rs`, `P7`), deep links (`deep_link.rs`, `E1`), and typed reactions (`reactions.rs`, `E5`). The [registration example](../../tests/scenes.rs) uses the [same scene](../../examples/shared/profile.rs) as the WebSocket example.
+The default `telegram` feature supplies `Update` as the default event, `ChatActor<S>` as an alias for `Actor<S, Update>`, and static `allowed_updates` plus command-catalog metadata ([`metadata.rs`](src/metadata.rs)). `Router::new()` and `impl_scene! { Form { ... } }` matchers infer `&Update` and cover all 29 Bot API update kinds, composable middleware/rate-limit/roles ([`middleware.rs`](src/middleware.rs), [`rate_limit.rs`](src/rate_limit.rs), [`roles.rs`](src/roles.rs)), short nonblocking waits ([`wait.rs`](src/wait.rs)), `RichText` formatting and UTF-16 chunk splitting ([`format.rs`](src/format.rs)), reply/inline keyboards and 64-byte `CallbackCodec` ([`keyboard.rs`](src/keyboard.rs)), inbound/outbound album validation ([`album.rs`](src/album.rs)), deep links ([`deep_link.rs`](src/deep_link.rs)), and typed reaction diffs ([`reactions.rs`](src/reactions.rs)). The [registration example](../../tests/scenes.rs) uses the [same scene](../../examples/shared/profile.rs) as the WebSocket example.
 
 [`session`](src/session.rs) provides `by_chat_and_sender`, `by_chat`, and `by_user`. [`update`](src/update.rs) provides `UpdateView`, separating `Initiator`, `SessionKey`, and `ReplyTarget` (with `ChatTarget`, `EditTarget`, `CallbackTarget`, and `MessageBinding` from `relega-types`), plus UTF-16 `parse_command` and separate `caption` matching. For both the [registry](../tokio/README.md) and the [testing DSL](../testing/README.md), choose a selector via `.session_key(...)`. The session key and reply target are independent.
 
-## Boundaries and dependencies
+## Feature flags & boundaries
 
-- [`relega-types`](../types/README.md) is optional and enabled by `telegram`; `cbor4ii` (`no_std`) is enabled by `cbor`; `regex` is enabled by `regex`.
-- The standalone core has zero runtime dependencies without default features. [Graph checks](../../xtask/src/graph.rs) exclude HTTP clients, web frameworks and storage adapters from this crate.
+- **`default = ["std", "telegram"]`**: enables `TurnScope` (`std`) and Telegram `Update` bindings (`relega-types`).
+- **`cbor`**: enables bounded canonical RFC 8949 wire codecs (`cbor4ii`, `no_std`).
+- **`regex`**: enables regex text/caption/callback matchers.
+- Without default features, `relega-core` compiles in `#![no_std]` with `alloc` and zero runtime dependencies. [Graph checks](../../xtask/src/graph.rs) exclude HTTP clients, web frameworks, and storage adapters from this crate.
 
 ## Verification
 
 ```sh
 cargo relega test agents
 cargo relega test core
+cargo test --locked -p relega-core --no-default-features --features cbor
 cargo test --locked -p relega --test dsl --test scenes
 cargo run --locked --example admin_feature
 ```

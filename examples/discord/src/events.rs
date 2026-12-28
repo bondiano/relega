@@ -1,8 +1,9 @@
-//! Typed Discord event mapping and reply context extraction (`AC-A5.1`).
+//! Typed Discord event mapping and reply context extraction.
 //!
 //! Incoming `twilight_model` Gateway payloads are translated into [`DiscordEvent`]:
-//! the portable scene only ever sees `scene_input` (`&str`), while [`ReplyTarget`]
-//! remains owned by the Discord adapter to select the right REST/interaction response.
+//! the portable scene only ever sees `scene_input` (`&str`), bot-authored messages
+//! and interactions are dropped to prevent self-loops, and [`ReplyTarget`] stays
+//! owned by the Discord adapter to select the right REST or interaction response.
 
 use serde::{Deserialize, Serialize};
 use twilight_model::application::interaction::InteractionData;
@@ -27,7 +28,8 @@ pub enum ReplyButtons {
     ConfirmYesNo,
 }
 
-/// Originating Discord response target preserved strictly inside the adapter (`AC-A5.1`).
+/// Originating Discord response target preserved strictly inside the adapter so
+/// channel messages, slash commands, and button interactions use their native response path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReplyTarget {
     /// Respond by posting a reply message into the originating channel.
@@ -87,7 +89,10 @@ pub struct OutboundReply {
     pub buttons: ReplyButtons,
 }
 
-/// Typed application event routed into `Registry::keyed` (`AC-A5.1`).
+/// Typed application event routed into `Registry::keyed` and durable storage.
+///
+/// Pairs a stable Discord snowflake `event_id` and [`DiscordSessionKey`] with the
+/// pure text `scene_input` and adapter-private [`ReplyTarget`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscordEvent {
     /// Stable Discord snowflake event identifier (`msg:<id>` or `int:<id>`).

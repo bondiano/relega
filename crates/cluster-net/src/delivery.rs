@@ -1,4 +1,4 @@
-//! External delivery worker beyond the simulator (`DM4`).
+//! External delivery worker with real-disk pre-send claims and `Unknown` reconciliation.
 //!
 //! Persists pre-send claims to real disk ([`DiskClaimLog`]), preserves the permanent
 //! delivery identifier `(ChatKey, seq, index)` across owner handoffs, retries safely
@@ -15,7 +15,7 @@ use thiserror::Error;
 use crate::disk::{ClaimState, DiskClaimLog, DiskError};
 use crate::node::{ClusterError, ClusterNode};
 
-/// Permanent delivery identifier preserved across retries and owner changes (`AC-DM4.2`).
+/// Permanent delivery identifier preserved across retries and owner changes.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DeliveryId {
     /// Target chat / entity key.
@@ -37,7 +37,7 @@ pub enum DeliveryOutcome {
     Rejected(String),
 }
 
-/// External sink receiving committed outbox intents from the cluster (`DM4`).
+/// External sink receiving committed outbox intents from the cluster.
 pub trait EffectReceiver: Send + Sync {
     /// True ONLY if this receiver durably deduplicates retries by [`DeliveryId`].
     fn supports_dedup(&self) -> bool;
@@ -63,7 +63,7 @@ pub enum DeliveryError {
     /// Head intent is stuck in `Unknown` and blocks dependent deliveries until reconciled.
     #[error("delivery blocked by Unknown effect {0:?}")]
     BlockedByUnknown(DeliveryId),
-    /// Stale owner attempted to acknowledge an intent after handoff (`AC-DM4.2`).
+    /// Stale owner attempted to acknowledge an intent after handoff.
     #[error("stale owner rejected on cluster Ack")]
     StaleOwner,
     /// Unauthorized operator reconciliation attempt.
@@ -71,7 +71,7 @@ pub enum DeliveryError {
     Unauthorized,
 }
 
-/// Operator reconciliation decision after verifying external receiver state (`AC-DM4.2`).
+/// Operator reconciliation decision after verifying external receiver state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reconciliation {
     /// Operator confirmed the external receiver applied the intent; mark delivered and `Ack`.
@@ -80,7 +80,7 @@ pub enum Reconciliation {
     NotDeliveredReset,
 }
 
-/// Authorization decision for an operator reconciliation request (`AC-DM4.2`).
+/// Authorization decision for an operator reconciliation request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReconciliationAuth {
     /// Caller is authorized to reconcile `Unknown` deliveries.
@@ -89,7 +89,7 @@ pub enum ReconciliationAuth {
     Denied,
 }
 
-/// Operator reconciliation request for an ambiguous (`Unknown`) delivery (`AC-DM4.2`).
+/// Operator reconciliation request for an ambiguous (`Unknown`) delivery.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReconcileRequest {
     /// Partition shard index hosting the entity.
@@ -240,7 +240,7 @@ impl ExternalDeliveryWorker {
             .cloned())
     }
 
-    /// Reconcile an `Unknown` effect after operator verification (`AC-DM4.2`).
+    /// Reconcile an `Unknown` effect after operator verification.
     pub async fn reconcile_unknown(
         &self,
         node: &ClusterNode,

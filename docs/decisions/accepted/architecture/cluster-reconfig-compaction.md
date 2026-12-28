@@ -1,13 +1,13 @@
 # Joint Consensus Reconfiguration and Consensus-Log Compaction
 
-**Status — accepted and implemented in `relega-cluster` and `relega-cluster-net`.** [All decisions](../../README.md) · [Sans-I/O cluster core](cluster-core.md) · [Networked mode proposal](../../proposed/architecture/distributed-chats.md) · [Cluster roadmap](../../../roadmap/cluster.md#load)
+**Status — accepted and implemented in `relega-cluster` and `relega-cluster-net`.** [All decisions](../../README.md) · [Sans-I/O cluster core](cluster-core.md) · [Networked mode spec](../../proposed/architecture/distributed-chats.md) · [Cluster guide](../../../cluster.md)
 
 ## Problem
 
-The initial replicated partition prototype fixed each partition to a static three-voter set and kept the entire consensus log in memory and on disk. Production clusters need two capabilities that a domain checkpoint ([`S8`](../../../roadmap/storage.md#s8)) cannot provide on its own:
+The initial replicated partition prototype fixed each partition to a static three-voter set and kept the entire consensus log in memory and on disk. Production clusters need two capabilities that a [domain event-sourcing checkpoint](../../../storage.md#8-event-sourcing-and-safe-two-phase-compaction) cannot provide on its own:
 
 1. **Voter replacement and scaling (`Reconfigure`):** replacing a failed voter (`3 -> 3`), growing quorum size (`3 -> 5`), or shrinking (`5 -> 3`) without ever allowing two disjoint majorities to choose conflicting commands for the same slot.
-2. **Bounded consensus-log compaction (`AC-S8.5`):** truncating decided log prefixes while preserving every protocol invariant — monotonic ballot `counter`, `promised` and `accepted` votes, active admission tickets, owner epochs, pending inboxes, and pending outbox intents — and catching up lagging or newly joining voters safely.
+2. **Bounded consensus-log compaction:** truncating decided log prefixes while preserving every protocol invariant — monotonic ballot `counter`, `promised` and `accepted` votes, active admission tickets, owner epochs, pending inboxes, and pending outbox intents — and catching up lagging or newly joining voters safely.
 
 ## Decision
 
@@ -22,7 +22,7 @@ Because every `old` majority intersects every `Joint` quorum and every `Joint` q
 
 ### 2. Separate Consensus-Log Compaction and Authenticated `InstallSnapshot`
 
-Log compaction runs independently of domain [`S8`](../../../roadmap/storage.md#s8) checkpoints via `Event::Compact(up_to_slot)` / `ClusterNode::compact_shard`:
+Log compaction runs independently of [domain event-sourcing checkpoints](../../../storage.md#8-event-sourcing-and-safe-two-phase-compaction) via `Event::Compact(up_to_slot)` / `ClusterNode::compact_shard`:
 
 - **Full `PartitionSnapshot`:** captures `base_slot`, `config_version`, `VoterConfig`, and the complete `Machine` state (active chat states, owner epochs, in-flight turn permits, inboxes, outbox intents, and retained admission tickets).
 - **Voting metadata preserved:** `Replica::compact` and `Replica::install_snapshot` preserve the replica's local monotonic ballot `counter`, active `promised`, and active `accepted` slot votes on disk (`fsync` + atomic rename) before releasing replies.
@@ -33,7 +33,7 @@ Log compaction runs independently of domain [`S8`](../../../roadmap/storage.md#s
 
 **Lamport Section 2.3 single-commit `Reconfigure`.** Requires pausing slot `s + 1` until an out-of-band barrier proves a majority of `new` persisted the snapshot through `s`. Two-commit Joint Consensus reuses the existing multi-slot Paxos path and proves quorum overlap directly inside the log.
 
-**Truncating the consensus log using domain `S8` checkpoints.** A domain checkpoint omits ballot promises, accepted votes, admission tickets, owner epochs, and pending outbox intents, so it cannot safely restore a voter.
+**Truncating the consensus log using domain event-sourcing checkpoints.** A domain checkpoint omits ballot promises, accepted votes, admission tickets, owner epochs, and pending outbox intents, so it cannot safely restore a voter.
 
 **Allowing any mTLS peer to push higher-`config_version` `InstallSnapshot`.** Lets a compromised or misconfigured non-voting worker or evicted ex-voter hijack cluster membership with a single fabricated frame. Requiring membership in `self.machine.config()` (with joining nodes booting via `Durable::joining(node, old_voters)` and continuing voters serving catch-up) closes this attack surface cleanly.
 

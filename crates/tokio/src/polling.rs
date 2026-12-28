@@ -73,7 +73,7 @@ pub enum Retry {
     Conflict,
 }
 
-/// Result of durably admitting one Telegram update before confirming ingress (`S7`, `R4`).
+/// Result of durably admitting one Telegram update before confirming ingress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IngressAdmission {
     /// Newly recorded on disk; dispatch to the actor registry.
@@ -88,7 +88,7 @@ pub enum IngressAdmission {
     Unknown,
 }
 
-/// Optional durable intake bridge for `S7` and `R2 + S6` logged-mode Telegram polling.
+/// Optional durable intake bridge for logged-mode and cluster-backed Telegram polling.
 pub trait DurableIngress: Send + Sync + 'static {
     /// Atomically persist `update` and its `(bot_id, update_id)` receipt before confirming ingress.
     fn admit<'a>(
@@ -116,7 +116,7 @@ pub enum PollError<X> {
     /// Configuration or registry-claim validation failed before contacting Telegram.
     #[error(transparent)]
     Config(#[from] ConfigError),
-    /// Opt-in startup command synchronization (`setMyCommands` / `deleteMyCommands`) failed (`AC-P4.2`).
+    /// Opt-in startup command synchronization (`setMyCommands` / `deleteMyCommands`) failed.
     #[error(transparent)]
     Commands(#[from] CommandSyncError<X>),
     /// An API call failed permanently.
@@ -216,7 +216,7 @@ struct Settings {
     command_localizer: Option<Arc<dyn CommandLocalizer>>,
 }
 
-/// Resolve effective `allowed_updates` for polling or webhook (`AC-P4.3`).
+/// Resolve effective `allowed_updates` for polling or webhook startup.
 ///
 /// - Explicit override always wins verbatim.
 /// - Statically known `Kinds(set)` unions `extra` and narrows the subscription.
@@ -290,7 +290,7 @@ pub trait Source: Send + Sync + 'static {
         drop_pending: bool,
     ) -> impl Future<Output = Result<Option<BotFullInfo>, PollError<Self::Error>>> + Send;
 
-    /// Execute opt-in startup command synchronization before `on_start` (`AC-P4.1`, `AC-P4.2`).
+    /// Execute opt-in startup command synchronization before `on_start`.
     fn sync_commands(
         &self,
         _catalog: &CommandCatalog,
@@ -317,7 +317,7 @@ pub trait Source: Send + Sync + 'static {
 #[doc(hidden)]
 pub struct Managed<A>(A);
 
-/// Managed Bot API source with opt-in `P4` command-menu synchronization enabled.
+/// Managed Bot API source with opt-in startup command-menu synchronization enabled.
 #[doc(hidden)]
 pub struct SyncManaged<A>(A);
 
@@ -325,7 +325,7 @@ pub struct SyncManaged<A>(A);
 #[doc(hidden)]
 pub struct Feed<A, F>(A, F);
 
-/// Application-managed feed with opt-in `P4` command-menu synchronization enabled.
+/// Application-managed feed with opt-in startup command-menu synchronization enabled.
 #[doc(hidden)]
 pub struct SyncFeed<A, F>(A, F);
 
@@ -641,7 +641,7 @@ impl<A, B, Start, Stop> Polling<A, B, Start, Stop> {
         self
     }
 
-    /// Send an explicit `allowed_updates` override, bypassing static inference (`AC-P4.3`).
+    /// Send an explicit `allowed_updates` override, bypassing static inference.
     /// An empty list resets Telegram's previous filter.
     pub fn allowed_updates(mut self, kinds: impl IntoIterator<Item = UpdateKind>) -> Self {
         let mut names: Vec<String> = kinds.into_iter().map(|k| k.as_str().to_owned()).collect();
@@ -651,12 +651,12 @@ impl<A, B, Start, Stop> Polling<A, B, Start, Stop> {
         self
     }
 
-    /// Alias for [`Self::allowed_updates`] explicitly highlighting override intent (`AC-P4.3`).
+    /// Alias for [`Self::allowed_updates`] explicitly highlighting override intent.
     pub fn allowed_updates_override(self, kinds: impl IntoIterator<Item = UpdateKind>) -> Self {
         self.allowed_updates(kinds)
     }
 
-    /// Add extra [`UpdateKind`]s to the statically inferred subscription (`AC-P4.3`).
+    /// Add extra [`UpdateKind`]s to the statically inferred subscription.
     ///
     /// Has no effect on narrowing if an opaque/fallback/filtered/unknown branch already disabled
     /// automatic narrowing, while preserving explicitly requested opt-in Telegram update kinds.
@@ -665,13 +665,13 @@ impl<A, B, Start, Stop> Polling<A, B, Start, Stop> {
         self
     }
 
-    /// Attach a [`CommandLocalizer`] (for example `relega_i18n::Catalog`) for localized command menus (`AC-P4.2`).
+    /// Attach a [`CommandLocalizer`] (for example `relega_i18n::Catalog`) for localized command menus.
     pub fn command_localizer(mut self, localizer: impl CommandLocalizer + 'static) -> Self {
         self.settings.command_localizer = Some(Arc::new(localizer));
         self
     }
 
-    /// Attach an opt-in durable ingress store (`S7`) so polling advances `offset`
+    /// Attach an opt-in durable ingress store so polling advances `offset`
     /// only after durable admission and deduplicates redelivered updates across restarts.
     pub fn durable_ingress(mut self, ingress: impl DurableIngress) -> Self {
         self.settings.durable = Some(Arc::new(ingress));
@@ -680,7 +680,7 @@ impl<A, B, Start, Stop> Polling<A, B, Start, Stop> {
         self
     }
 
-    /// Attach an opt-in cluster durable ingress (`R2 + S6`): the single poller owns only
+    /// Attach an opt-in cluster durable ingress: the single poller owns only
     /// the bot cursor, never dispatches into local actors or claims chat ownership, waits
     /// with backoff when a chat's cluster inbox is full, and retries transient `Unknown`
     /// quorum outcomes idempotently by original `update_id`.
@@ -721,7 +721,7 @@ impl<A, B, Start, Stop> Polling<A, B, Start, Stop> {
 }
 
 impl<A, B, Start, Stop> Polling<Managed<A>, B, Start, Stop> {
-    /// Enable opt-in startup command publication via `setMyCommands` before `on_start` (`AC-P4.1`, `AC-P4.2`).
+    /// Enable opt-in startup command publication via `setMyCommands` before `on_start`.
     ///
     /// Only bots that opt into command synchronization need `Execute<SetMyCommands>` and
     /// `Execute<DeleteMyCommands>` on `api`.
@@ -741,7 +741,7 @@ impl<A, B, Start, Stop> Polling<Managed<A>, B, Start, Stop> {
 }
 
 impl<A, B, Start, Stop> Polling<SyncManaged<A>, B, Start, Stop> {
-    /// Update the opt-in startup command publication configuration (`AC-P4.1`, `AC-P4.2`).
+    /// Update the opt-in startup command publication configuration.
     pub fn sync_commands(mut self, config: CommandSyncConfig) -> Self {
         self.settings.command_sync = Some(config);
         self
@@ -749,7 +749,7 @@ impl<A, B, Start, Stop> Polling<SyncManaged<A>, B, Start, Stop> {
 }
 
 impl<A, F, B, Start, Stop> Polling<Feed<A, F>, B, Start, Stop> {
-    /// Enable opt-in startup command publication on a custom `from_updates` feed (`AC-P4.1`, `AC-P4.2`).
+    /// Enable opt-in startup command publication on a custom `from_updates` feed.
     pub fn sync_commands(
         mut self,
         config: CommandSyncConfig,
@@ -766,7 +766,7 @@ impl<A, F, B, Start, Stop> Polling<Feed<A, F>, B, Start, Stop> {
 }
 
 impl<A, F, B, Start, Stop> Polling<SyncFeed<A, F>, B, Start, Stop> {
-    /// Update the opt-in startup command publication configuration (`AC-P4.1`, `AC-P4.2`).
+    /// Update the opt-in startup command publication configuration.
     pub fn sync_commands(mut self, config: CommandSyncConfig) -> Self {
         self.settings.command_sync = Some(config);
         self
@@ -787,7 +787,7 @@ where
     Start: FnOnce(&BotFullInfo) + Send + 'static,
     Stop: FnOnce(Status) + Send + 'static,
 {
-    /// Start one polling loop on the caller's runtime (`R2`, `P4`).
+    /// Start one polling loop on the caller's runtime.
     ///
     /// Configuration errors return synchronously. Managed startup (`getMe`, `deleteWebhook`,
     /// opt-in `setMyCommands`, `on_start`) runs in [`Status::Starting`]; any terminal startup

@@ -1,6 +1,6 @@
 [package]
 name = "relega-restaurant"
-description = "M4 Dialogs & Ecosystem restaurant example: D4/D5 live-message dialogs, widgets, embedded address subdialog, S3/MSG5 crash matrix, and E3 RU/EN i18n"
+description = "Bella Vista restaurant booking example with live-message dialogs, widgets, nested address subdialog, SQLite crash recovery, and RU/EN localization"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

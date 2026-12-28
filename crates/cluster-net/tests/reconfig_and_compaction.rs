@@ -2,7 +2,7 @@
 //! (`3 -> 3` replacement, `3 -> 5` scaling, `5 -> 3` shrinking), alive evicted-voter
 //! `"not_voter"` + worker failover, `Joint` dual-majority blocking & restart, consensus-log
 //! compaction with wire-chunked `InstallSnapshot` catch-up, real OS process crash boundaries
-//! preserving `AC-S8.5` voting metadata, and forged `InstallSnapshot` security rejections.
+//! preserving voting metadata (`counter`, `promised`, `accepted`), and forged `InstallSnapshot` security rejections.
 
 mod common;
 
@@ -136,8 +136,8 @@ async fn send_raw_mtls_frames(
     clippy::too_many_lines,
     reason = "end-to-end live TCP+mTLS Joint Consensus 3->3, 3->5, and 5->3 with alive evicted voter and worker failover"
 )]
-async fn ac_s8_5_live_joint_consensus_three_to_three_three_to_five_and_five_to_three_with_worker_failover()
- {
+async fn live_joint_consensus_three_to_three_three_to_five_and_five_to_three_with_worker_failover()
+{
     let temp = TempDir::new().expect("tempdir");
     let pki = generate_cluster_pki("reconf-cluster", &[1, 2, 3, 4, 5, 6, 7, 8]);
     let init_voters = vec![1_u64, 2, 3];
@@ -421,7 +421,7 @@ async fn ac_s8_5_live_joint_consensus_three_to_three_three_to_five_and_five_to_t
     clippy::too_many_lines,
     reason = "verifies Joint dual-majority blocking, crash/restart during Joint, and lost-old-majority non-reconfiguration"
 )]
-async fn ac_s8_5_live_joint_dual_majority_blocking_restart_during_joint_and_lost_old_majority() {
+async fn live_joint_dual_majority_blocking_restart_during_joint_and_lost_old_majority() {
     let temp = TempDir::new().expect("tempdir");
     let pki = generate_cluster_pki("joint-safety", &[1, 2, 3, 4, 5]);
     let init = vec![1_u64, 2, 3];
@@ -601,8 +601,7 @@ async fn ac_s8_5_live_joint_dual_majority_blocking_restart_during_joint_and_lost
     clippy::too_many_lines,
     reason = "end-to-end live chunked InstallSnapshot catch-up into joining voter followed by ReconfigureFinalize voting"
 )]
-async fn ac_s8_5_live_chunked_install_snapshot_into_joining_voter_then_reconfigure_finalize_and_vote()
- {
+async fn live_chunked_install_snapshot_into_joining_voter_then_reconfigure_finalize_and_vote() {
     let temp = TempDir::new().expect("tempdir");
     let pki = generate_cluster_pki("snap-join", &[1, 2, 3, 4]);
     let init = vec![1_u64, 2, 3];
@@ -767,7 +766,7 @@ async fn ac_s8_5_live_chunked_install_snapshot_into_joining_voter_then_reconfigu
     clippy::too_many_lines,
     reason = "live TCP+mTLS security test verifying worker and evicted-voter InstallSnapshot forgeries are rejected"
 )]
-async fn ac_s8_5_security_worker_and_evicted_voter_forged_install_snapshot_rejected() {
+async fn security_worker_and_evicted_voter_forged_install_snapshot_rejected() {
     let temp = TempDir::new().expect("tempdir");
     let pki = generate_cluster_pki("sec-cluster", &[1, 2, 3, 4, 5]);
     let init = vec![1_u64, 2, 3];
@@ -988,7 +987,7 @@ fn child_compaction_crash_helper() {
     clippy::too_many_lines,
     reason = "verifies all 3 real OS crash boundaries preserving active ticket, epoch, counter, promised, and accepted"
 )]
-fn ac_s8_5_real_process_crash_boundaries_during_consensus_compaction() {
+fn real_process_crash_boundaries_during_consensus_compaction() {
     let key = ChatKey::entity(10, 7);
     let owner = Owner {
         worker: Worker { node: 1, boot: 1 },
@@ -1138,7 +1137,7 @@ fn ac_s8_5_real_process_crash_boundaries_during_consensus_compaction() {
     clippy::too_many_lines,
     reason = "end-to-end live compaction + chunked InstallSnapshot + ticket/receipt preservation"
 )]
-async fn ac_s8_5_live_compaction_chunked_install_snapshot_preserves_tickets_epochs_and_receipts() {
+async fn live_compaction_chunked_install_snapshot_preserves_tickets_epochs_and_receipts() {
     let temp = TempDir::new().expect("tempdir");
     let pki = generate_cluster_pki("compact-cluster", &[1, 2, 3, 4]);
     let voters = vec![1_u64, 2, 3];

@@ -1,4 +1,7 @@
-//! Mutable restaurant menu catalog backing the `D4`/`D5` Menu Dialog.
+//! Mutable restaurant menu catalog backing the live-DB Menu Dialog.
+//!
+//! Supports concurrent category/dish lookups and live dish deletion between
+//! renders so dialog refresh paths can surface missing-item explanations cleanly.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -257,7 +260,8 @@ impl MenuCatalog {
             .is_some()
     }
 
-    /// Render a single dish summary, or a localized missing-dish explanation (`parity.md#restaurant` step 2).
+    /// Render a single dish summary, or a localized missing-dish explanation when
+    /// the dish was removed from the catalog between renders.
     #[must_use]
     pub fn render_dish(&self, dish_id: &str, locale: Locale, i18n: &Catalog) -> String {
         match self.dish(dish_id) {

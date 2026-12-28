@@ -1,4 +1,4 @@
-//! Unit and integration tests for C3: explicit file sources, albums, MIME validation,
+//! Unit and integration tests for explicit file sources, albums, MIME validation,
 //! one-shot stream non-replayability, and bounded downloads without network I/O.
 
 use std::env;
@@ -35,7 +35,10 @@ impl TempDir {
     fn new(label: &str) -> Self {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("relega-client-c3-{label}-{}-{id}", process::id()));
+        let path = env::temp_dir().join(format!(
+            "relega-client-files-{label}-{}-{id}",
+            process::id()
+        ));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp dir");
         Self(path)

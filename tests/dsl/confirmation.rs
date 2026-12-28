@@ -1,4 +1,4 @@
-//! Exercise button confirmation as a real second turn of the shared M2 admin feature.
+//! Exercise button confirmation as a real second turn of the shared admin feature.
 
 use relega::bot::{Bot, ChatActor, Outcome, Program};
 

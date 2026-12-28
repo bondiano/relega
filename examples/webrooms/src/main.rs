@@ -1,6 +1,6 @@
-//! Authenticated multi-user WebSocket rooms (`A3` + `A4`, unified `v = 2`) with
-//! a bot participant, isolated private forms, durable SQLite `S7`/`MSG2`/`MSG3`
-//! recovery, and optional live cluster handoff (`R5`/`R6`/`DM3`).
+//! Authenticated multi-user WebSocket rooms (`v = 2`) with a registered bot
+//! participant, isolated per-user private forms, resumable cursor replay,
+//! optional SQLite WAL recovery, and optional live 3-voter cluster handoff.
 //!
 //! Runs on loopback without Telegram dependencies. Rooms own membership,
 //! monotonic ordering, bounded history, and visits; private bot dialogs live on
@@ -300,7 +300,9 @@ async fn revoke_member(
     }
 }
 
-/// Authenticated sequence fetch for disconnected browsers (`AC-A4.4` & `AC-A4.3`).
+/// Authenticated sequence fetch (`GET /rooms/{room_id}/events`) for disconnected browsers.
+///
+/// Requires active room membership and returns `403 Forbidden` after revocation.
 async fn room_events(
     State(state): State<AppState>,
     Path(room_id): Path<String>,

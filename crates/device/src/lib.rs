@@ -1,11 +1,14 @@
-//! Portable `#![no_std]` device persistence and transport profiles (`AC-MSG4.3`, `H5`).
+//! Portable `#![no_std]` + `alloc` device persistence and MQTT 5.0 transport profiles.
 //!
-//! - [`flash`]: Bounded two-slot checksummed flash store (`AC-FLASH`) with atomic
-//!   inactive-slot writes, generation alternation, torn-write recovery, and strict
-//!   schema-version refusal.
+//! - [`flash`]: Bounded two-slot CRC32-checksummed flash store (`RLFL`) with atomic
+//!   inactive-slot writes, read-back verification, generation alternation, torn-write
+//!   recovery, write-budget limits, and fail-closed refusal of unsupported schemas or
+//!   unrecoverable double-slot corruption.
 //! - [`mqtt5`]: Sans-I/O MQTT 5.0 `QoS` 1 packet codec and device/gateway session
-//!   engine separating broker `PUBACK` from application commit acknowledgments
-//!   while carrying canonical `RLCB` CBOR envelopes across reconnects and reboots.
+//!   engine enforcing pre-allocation byte bounds, separating broker `PUBACK` from
+//!   application commit acknowledgments (`WireFrame::Ack`), enforcing [`TopicAcl`] and
+//!   backend capability guards, and carrying canonical `RLCB` CBOR envelopes across
+//!   reconnects and reboots.
 
 #![no_std]
 

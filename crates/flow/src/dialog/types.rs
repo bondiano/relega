@@ -1,4 +1,4 @@
-//! Shared pure types, `RenderCtx`, `WidgetStore`, `DialogCtx`, and API client contract for `D4`/`D5`.
+//! Shared pure types, `RenderCtx`, `WidgetStore`, `DialogCtx`, and API client contract for live-message dialogs.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -83,7 +83,7 @@ impl WindowId for &DynStep {
     }
 }
 
-/// Visible output of a strictly pure window `render(&State, &Data, &RenderCtx)` (`D4`).
+/// Visible output of a strictly pure window `render(&State, &Data, &RenderCtx)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderedWindow {
     /// Formatted message text (or media caption when [`Self::media`] is `Some`).
@@ -113,7 +113,7 @@ impl RenderedWindow {
     }
 }
 
-/// Media attachment supported by dialog windows (`AC-D4.2`: URL or Telegram `file_id`).
+/// Media attachment supported by dialog windows (URL or Telegram `file_id`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DialogMedia {
     /// Photo sent via `sendPhoto` / edited via `editMessageMedia`.
@@ -196,7 +196,7 @@ impl DialogMedia {
     }
 }
 
-/// Interactive or inert inline button rendered inside a [`RenderedWindow`] (`AC-D4.1`).
+/// Interactive or inert inline button rendered inside a [`RenderedWindow`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DialogButton {
     /// Action button encoded as `dlg:<dialog>:<window>@<rev>:<action_id>`.
@@ -423,7 +423,7 @@ impl DialogButton {
     }
 }
 
-/// Display policy deciding whether a dialog edits or replaces its live message (`AC-D4.2`).
+/// Display policy deciding whether a dialog edits or replaces its live message.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShowMode {
     /// Always edit the tracked live message in place (default).
@@ -435,7 +435,7 @@ pub enum ShowMode {
     AlwaysResend,
 }
 
-/// Control decision returned by dialog window handlers (`D4`, `D5`).
+/// Control decision returned by dialog window handlers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum DialogAction<State> {
@@ -461,7 +461,7 @@ pub enum DialogAction<State> {
     Back(State),
     /// Finish the dialog (or return typed state from an active subdialog to its parent).
     Done(State),
-    /// Enter an attached child subdialog sharing the parent's live message, storage, and TTL (`D5`).
+    /// Enter an attached child subdialog sharing the parent's live message, storage, and TTL.
     StartSub {
         /// Attached subdialog identifier.
         sub_id: String,
@@ -567,7 +567,7 @@ impl<State> DialogAction<State> {
     }
 }
 
-/// Parsed inline button press delivered to a window's `on_action` handler (`AC-D4.1`).
+/// Parsed inline button press delivered to a window's `on_action` handler.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionEvent {
     /// Action identifier from the callback payload.
@@ -576,7 +576,7 @@ pub struct ActionEvent {
     pub arg: Option<String>,
 }
 
-/// Non-text incoming message delivered to a window's `on_message` handler (`AC-D4.1`).
+/// Non-text incoming message delivered to a window's `on_message` handler.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum MessageInput {
@@ -633,7 +633,7 @@ pub enum MessageInput {
     },
 }
 
-/// Kind of the currently tracked live dialog message (`AC-D4.2`).
+/// Kind of the currently tracked live dialog message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageKind {
@@ -686,7 +686,7 @@ impl LiveMessage {
     }
 }
 
-/// Localized engine & widget labels (`AC-D4.4`, `AC-D5.5`).
+/// Localized engine & widget labels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Labels {
     /// Previous page / month button label.
@@ -827,7 +827,7 @@ impl Labels {
     }
 }
 
-/// Per-widget private key-value store persisted under `__dialog_widget:<window_id>:<widget_id>` (`AC-D5.2`).
+/// Per-widget private key-value store persisted under `__dialog_widget:<window_id>:<widget_id>`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WidgetStore {
     entries: BTreeMap<String, String>,
@@ -871,13 +871,13 @@ impl WidgetStore {
     }
 }
 
-/// Storage key scoping a widget store within a dialog instance (`AC-D5.2`).
+/// Storage key scoping a widget store within a dialog instance.
 #[must_use]
 pub fn widget_store_key(window_id: &str, widget_id: &str) -> String {
     format!("__dialog_widget:{window_id}:{widget_id}")
 }
 
-/// Strictly pure read-only render context passed to every window `render(&State, &Data, &RenderCtx)` (`D4`).
+/// Strictly pure read-only render context passed to every window `render(&State, &Data, &RenderCtx)`.
 ///
 /// Deliberately carries **no** Telegram client, database handle, or async hooks so
 /// every window can be snapshot-tested offline without mocks or actors.
@@ -922,7 +922,7 @@ impl<'a> RenderCtx<'a> {
         }
     }
 
-    /// Construct an empty pure render context for offline snapshot tests (`T3`).
+    /// Construct an empty pure render context for offline snapshot tests.
     #[must_use]
     pub const fn for_test(locale: &'a str, labels: &'a Labels) -> Self {
         Self {
@@ -956,7 +956,7 @@ impl<'a> RenderCtx<'a> {
         self
     }
 
-    /// Scope [`Self::widget_store`] lookups to an active subdialog `namespace` (`AC-D5.2`).
+    /// Scope [`Self::widget_store`] lookups to an active subdialog `namespace`.
     #[must_use]
     pub fn with_namespace(mut self, namespace: Option<String>) -> Self {
         self.namespace = namespace;
@@ -1042,7 +1042,7 @@ impl<'a> RenderCtx<'a> {
         text
     }
 
-    /// Read a widget's persisted store scoped to `(window_id, widget_id)` (`AC-D5.2`).
+    /// Read a widget's persisted store scoped to `(window_id, widget_id)`.
     ///
     /// Automatically applies the active subdialog namespace when running inside an
     /// embedded subdialog so reusable child windows stay isolated from parent windows.
@@ -1070,7 +1070,7 @@ fn resolve_namespaced_window(namespace: Option<&str>, window_id: &str) -> String
     }
 }
 
-/// Context passed into a managed widget's `render` callback (`D5`).
+/// Context passed into a managed widget's `render` callback.
 #[derive(Clone)]
 pub struct WidgetRenderCtx<'a, State> {
     /// Current window state.
@@ -1147,7 +1147,7 @@ impl<'a, State> WidgetRenderCtx<'a, State> {
     }
 }
 
-/// Context passed into a managed widget's `on_event` handler (`D5`).
+/// Context passed into a managed widget's `on_event` handler.
 pub struct WidgetEventCtx<'a, State, A, D> {
     /// Current window state.
     pub state: State,
@@ -1175,7 +1175,7 @@ impl<State, A, D> WidgetEventCtx<'_, State, A, D> {
     }
 }
 
-/// Decision returned by a managed widget's `on_event` handler (`D5`).
+/// Decision returned by a managed widget's `on_event` handler.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum WidgetResult<State> {
@@ -1207,7 +1207,7 @@ pub type WidgetEventFn<State, A, D, E> = Arc<
         + Sync,
 >;
 
-/// Managed keyboard widget attached to a dialog window (`D5`).
+/// Managed keyboard widget attached to a dialog window.
 pub struct KeyboardWidget<State, A, D, E> {
     /// Widget identifier unique within its window (must not contain `:` or `@`).
     pub id: String,
@@ -1262,7 +1262,7 @@ impl<State, A, D, E> fmt::Debug for KeyboardWidget<State, A, D, E> {
     }
 }
 
-/// Validation errors returned by `DialogBuilder::build` (`AC-D5.3`).
+/// Validation errors returned by `DialogBuilder::build`.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DialogBuildError {
@@ -1355,7 +1355,7 @@ pub enum DialogBuildError {
         /// Subdialog ID.
         sub: String,
     },
-    /// Static target or direct jump attempted to cross into another window namespace (`AC-D5.4`).
+    /// Static target or direct jump attempted to cross into another window namespace.
     #[error("cross-namespace window target `{target}` is forbidden from `{from}`")]
     CrossNamespaceJump {
         /// Source window.
@@ -1368,7 +1368,7 @@ pub enum DialogBuildError {
     FlowBuild(#[from] FlowBuildError),
 }
 
-/// Classification contract for Telegram Bot API errors encountered during dialog rendering (`AC-D4.3`).
+/// Classification contract for Telegram Bot API errors encountered during dialog rendering.
 pub trait DialogApiError: fmt::Display + fmt::Debug + Send + Sync + 'static {
     /// Returns `true` when Telegram reported `"message is not modified"`.
     fn is_message_not_modified(&self) -> bool;
@@ -1401,12 +1401,12 @@ impl<E: fmt::Display + fmt::Debug + Send + Sync + 'static> DialogApiError for Cl
     }
 }
 
-/// Bot API executor contract required by the dialog renderer (`D4`).
+/// Bot API executor contract required by the dialog renderer.
 ///
 /// Automatically implemented for any `relega_client::Client<T>` (including `MockClient`)
 /// and `Arc<A>` wrapping a `DialogApi`.
 pub trait DialogApi: Send + Sync {
-    /// Underlying API error type carrying Telegram classification (`AC-D4.3`).
+    /// Underlying API error type carrying Telegram classification.
     type Error: DialogApiError;
 
     /// Execute `sendMessage`.
@@ -1514,7 +1514,7 @@ where
     }
 }
 
-/// Owned turn context passed to dialog loaders, action handlers, and completion hooks (`D4`).
+/// Owned turn context passed to dialog loaders, action handlers, and completion hooks.
 #[derive(Clone)]
 pub struct DialogCtx<A, D = ()> {
     /// Bot API client implementing [`DialogApi`].
@@ -1529,11 +1529,11 @@ pub struct DialogCtx<A, D = ()> {
     pub user_id: Option<i64>,
     /// Active callback query ID when handling an inline button click.
     pub callback_query_id: Option<String>,
-    /// Message ID carrying the pressed inline button, when available (`AC-D4.4`).
+    /// Message ID carrying the pressed inline button, when available.
     pub pressed_message_id: Option<i64>,
     /// Whether this turn originated from an incoming user message (drives `ResendOnUserMessage`).
     pub incoming_is_user_message: bool,
-    /// Resolved active locale for this turn (`E3`, `AC-D5.5`).
+    /// Resolved active locale for this turn.
     pub locale: String,
     /// Bot namespace key.
     pub bot_key: String,
@@ -1618,7 +1618,7 @@ impl<A, D> DialogCtx<A, D> {
         })
     }
 
-    /// Build a background [`DialogCtx`] for out-of-band `dialog::refresh` calls (`AC-D3.1`, `AC-D4.2`).
+    /// Build a background [`DialogCtx`] for out-of-band `dialog::refresh` calls.
     ///
     /// Sets `incoming_is_user_message = false` so `ResendOnUserMessage` edits in place.
     #[must_use]
@@ -1645,7 +1645,7 @@ impl<A, D> DialogCtx<A, D> {
         }
     }
 
-    /// Read a persisted widget store stashed on this turn's [`TurnScope`] (`AC-D5.2`).
+    /// Read a persisted widget store stashed on this turn's [`TurnScope`].
     ///
     /// Automatically scopes lookups to the active subdialog namespace when inside a child dialog.
     #[must_use]
@@ -1662,7 +1662,7 @@ impl<A, D> DialogCtx<A, D> {
             .unwrap_or_default()
     }
 
-    /// Programmatically replace or restore a widget's persisted [`WidgetStore`] (`AC-D5.2`).
+    /// Programmatically replace or restore a widget's persisted [`WidgetStore`].
     ///
     /// Automatically scoped by the active subdialog namespace; visible immediately to
     /// subsequent [`Self::widget_store`] calls in the same turn and persisted atomically
@@ -1680,7 +1680,7 @@ impl<A, D> DialogCtx<A, D> {
         self.scope.insert(stashed);
     }
 
-    /// Reset a single widget's persisted [`WidgetStore`] back to empty (`AC-D5.2`).
+    /// Reset a single widget's persisted [`WidgetStore`] back to empty.
     ///
     /// Automatically scoped by the active subdialog namespace and applied atomically
     /// when the handler succeeds.
@@ -1688,7 +1688,7 @@ impl<A, D> DialogCtx<A, D> {
         self.set_widget_store(window_id, widget_id, WidgetStore::new());
     }
 
-    /// Reset every persisted widget store belonging to `window_id` (`AC-D5.2`).
+    /// Reset every persisted widget store belonging to `window_id`.
     ///
     /// Automatically scoped by the active subdialog namespace without affecting sibling
     /// windows or parent/child subdialog namespaces.

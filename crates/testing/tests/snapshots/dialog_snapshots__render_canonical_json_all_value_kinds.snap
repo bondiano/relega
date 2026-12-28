@@ -1,0 +1,18 @@
+---
+source: crates/testing/tests/dialog_snapshots.rs
+expression: canonical
+---
+{
+  "alpha": {
+    "nested_a": null,
+    "nested_b": true
+  },
+  "empty_list": [],
+  "empty_object": {},
+  "list": [
+    1.5,
+    2.0
+  ],
+  "text": "line\n\"quoted\"",
+  "zebra": 1
+}

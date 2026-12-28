@@ -1,4 +1,4 @@
-//! Reusable short `wait` matchers, miss policy, and single-owner wait slots (`D1`).
+//! Reusable short `wait` matchers, miss policy, and single-owner wait slots.
 //!
 //! All declarative [`WaitSpec`] matchers, [`TextPattern`], [`WaitNumber`],
 //! [`is_valid_email`], and [`ChoiceSpec`] work under `#![no_std]` with `alloc`.
@@ -46,7 +46,7 @@ use crate::scope::TurnScope;
 #[cfg(feature = "telegram")]
 use crate::update::{UpdateView, parse_command};
 
-/// Monotonic per-actor identifier assigned to each armed short `wait` (`AC-D1.4`).
+/// Monotonic per-actor identifier assigned to each armed short `wait`.
 ///
 /// Late timeout notifications carry the [`WaitAttemptId`] of the attempt that
 /// scheduled them so they can never cancel a newer wait.
@@ -322,7 +322,7 @@ impl<T> ChoiceOption<T> {
     }
 }
 
-/// Pure, runtime-agnostic choice specification mapping button indices to domain values (`AC-D1.2`).
+/// Pure, runtime-agnostic choice specification mapping button indices to domain values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChoiceSpec<T> {
     prefix: String,
@@ -430,7 +430,7 @@ pub struct ChoiceSelection<T> {
     pub callback_query_id: String,
 }
 
-/// Telegram bypass classifier (`AC-D1.3`): fresh commands, `shipping_query`, and
+/// Telegram bypass classifier: fresh commands, `shipping_query`, and
 /// `pre_checkout_query` pass through to the router unless consumed by the wait itself.
 #[cfg(feature = "telegram")]
 #[must_use]
@@ -446,7 +446,7 @@ pub fn telegram_wait_bypass(update: &Update) -> bool {
 }
 
 /// Declarative event extractor reusable across pure `#![no_std]` scenes and
-/// continuation-based short waits (`AC-D1.2`).
+/// continuation-based short waits.
 pub struct WaitSpec<M, T, F = fn(&M) -> Option<T>> {
     extract: F,
     bypass: fn(&M) -> bool,
@@ -576,7 +576,7 @@ pub fn matching<M: 'static, T: 'static>(
 }
 
 // ---------------------------------------------------------------------------
-// Telegram wait constructors (`AC-D1.2`, `AC-D1.3`)
+// Telegram wait constructors
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "telegram")]
@@ -717,7 +717,7 @@ pub fn wait_hears(
 /// Wait for any non-command fresh Telegram [`Message`] (including text, media, and captions).
 ///
 /// Commands and `edited_message` updates are excluded so commands pass through to the
-/// router (`AC-D1.2`, `AC-D1.3`).
+/// router.
 #[cfg(feature = "telegram")]
 pub fn wait_message() -> WaitSpec<Update, Message, impl Fn(&Update) -> Option<Message> + Send + Sync>
 {
@@ -812,7 +812,7 @@ pub fn wait_voice() -> WaitSpec<Update, Voice, impl Fn(&Update) -> Option<Voice>
     )
 }
 
-/// Wait for a numeric plain-text reply within inclusive `[min, max]` bounds (`AC-D1.2`).
+/// Wait for a numeric plain-text reply within inclusive `[min, max]` bounds.
 #[cfg(feature = "telegram")]
 pub fn wait_number<T: WaitNumber>(
     min: Option<T>,
@@ -827,7 +827,7 @@ pub fn wait_number<T: WaitNumber>(
     )
 }
 
-/// Wait for a valid email address in a plain-text message (`AC-D1.2`).
+/// Wait for a valid email address in a plain-text message.
 #[cfg(feature = "telegram")]
 pub fn wait_email() -> WaitSpec<Update, String, impl Fn(&Update) -> Option<String> + Send + Sync> {
     WaitSpec::new(
@@ -839,7 +839,7 @@ pub fn wait_email() -> WaitSpec<Update, String, impl Fn(&Update) -> Option<Strin
     )
 }
 
-/// Wait for a callback selecting one option from `spec`, returning its domain value (`AC-D1.2`).
+/// Wait for a callback selecting one option from `spec`, returning its domain value.
 #[cfg(feature = "telegram")]
 pub fn wait_choice<T: Clone + Send + Sync + 'static>(
     spec: ChoiceSpec<T>,
@@ -863,7 +863,7 @@ pub fn wait_choice<T: Clone + Send + Sync + 'static>(
     )
 }
 
-/// Wait for a Telegram update satisfying a custom predicate (`AC-D1.2`).
+/// Wait for a Telegram update satisfying a custom predicate.
 #[cfg(feature = "telegram")]
 pub fn wait_for(
     check: impl Fn(&Update) -> bool + Send + Sync + 'static,
@@ -874,7 +874,7 @@ pub fn wait_for(
     )
 }
 
-/// Wait for a Telegram update mapped by a custom extractor (`AC-D1.2`).
+/// Wait for a Telegram update mapped by a custom extractor.
 #[cfg(feature = "telegram")]
 pub fn wait_for_map<T: 'static>(
     extract: impl Fn(&Update) -> Option<T> + Send + Sync + 'static,
@@ -883,7 +883,7 @@ pub fn wait_for_map<T: 'static>(
 }
 
 /// Wait for a `successful_payment` matching exact `expected_payload`, `expected_currency`,
-/// and `expected_total_amount` (`AC-E2.4`).
+/// and `expected_total_amount`.
 ///
 /// Foreign orders, mismatched payloads, or wrong amounts do not match and leave the wait open
 /// while `shipping_query` and `pre_checkout_query` bypass to the router as usual.
@@ -1199,7 +1199,7 @@ where
     D: Sync + 'static,
     M: Send + Sync + 'static,
 {
-    /// Attach an optional miss-policy handler (`AC-D1.3`) that runs on unexpected
+    /// Attach an optional miss-policy handler that runs on unexpected
     /// regular input while keeping the wait active.
     ///
     /// Events matching the wait's bypass rule (for Telegram: commands,
@@ -1283,7 +1283,7 @@ enum RawWaitDirective {
 pub enum WaitArmError {
     /// Handle came from a detached [`Context::new`] with no owning actor turn.
     Detached,
-    /// Persistent flow step is executing; short in-memory waits are forbidden (`AC-D3.4`).
+    /// Persistent flow step is executing; short in-memory waits are forbidden.
     ForbiddenInPersistentStep,
 }
 
@@ -1302,7 +1302,7 @@ impl fmt::Display for WaitArmError {
 #[cfg(feature = "std")]
 impl CoreError for WaitArmError {}
 
-/// RAII guard installed while a persistent flow step executes (`AC-D3.4`).
+/// RAII guard installed while a persistent flow step executes.
 ///
 /// While active, any attempt to arm a short in-memory wait via [`WaitHandle::arm`]
 /// or [`WaitHandle::try_arm`] is rejected and recorded so the persistent flow engine
@@ -1490,7 +1490,7 @@ impl TurnWaitCell {
     }
 }
 
-/// Turn-scoped handle for arming or cancelling a short in-memory `wait` (`AC-D1.4`, `AC-D1.5`).
+/// Turn-scoped handle for arming or cancelling a short in-memory `wait`.
 ///
 /// Typed with the actor's `(S, D, M)` so arming a wait with mismatched session,
 /// dependency, or event types is rejected at compile time. Obtain from
@@ -1529,7 +1529,7 @@ impl<S, D, M> WaitHandle<S, D, M> {
     ///
     /// # Errors
     /// Returns [`WaitArmError::Detached`] if the handle was created outside an actor turn
-    /// or [`WaitArmError::ForbiddenInPersistentStep`] if invoked inside a persistent flow step (`AC-D3.4`).
+    /// or [`WaitArmError::ForbiddenInPersistentStep`] if invoked inside a persistent flow step.
     pub fn try_arm<E>(&self, plan: WaitPlan<S, E, D, M>) -> Result<(), WaitArmError>
     where
         S: Send + Sync + 'static,
@@ -1554,7 +1554,7 @@ impl<S, D, M> WaitHandle<S, D, M> {
     /// Returns immediately without blocking the actor; the directive takes effect
     /// only if the current turn completes with `Ok(_)`. When called inside a
     /// persistent flow step, the short wait is NOT installed and the violation is
-    /// recorded for [`PersistentStepGuard::take_violation`] (`AC-D3.4`).
+    /// recorded for [`PersistentStepGuard::take_violation`].
     pub fn arm<E>(&self, plan: WaitPlan<S, E, D, M>)
     where
         S: Send + Sync + 'static,
@@ -1565,7 +1565,7 @@ impl<S, D, M> WaitHandle<S, D, M> {
         let _ = self.try_arm(plan);
     }
 
-    /// Enter a RAII guard forbidding short waits for the duration of a persistent flow step (`AC-D3.4`).
+    /// Enter a RAII guard forbidding short waits for the duration of a persistent flow step.
     #[must_use]
     pub fn enter_persistent_step(&self) -> PersistentStepGuard {
         if let Some(cell) = &self.cell {
@@ -1660,7 +1660,7 @@ pub enum WaitSettlement {
     },
 }
 
-/// Single-owner state machine managing an actor's active short `wait` (`AC-D1.4`).
+/// Single-owner state machine managing an actor's active short `wait`.
 ///
 /// Embedded inside [`crate::bot::Actor`] and reused directly by `relega-tokio`
 /// actor tasks so direct tests and live Tokio registries obey identical rules.
@@ -1726,7 +1726,7 @@ impl WaitSlot {
         None
     }
 
-    /// Expire only if the currently active wait matches `attempt_id` (`AC-D1.4`).
+    /// Expire only if the currently active wait matches `attempt_id`.
     ///
     /// Returns `true` if that exact attempt was active and removed, or `false`
     /// if it was already completed, cancelled, or displaced by a newer attempt.
@@ -1743,7 +1743,7 @@ impl WaitSlot {
         }
     }
 
-    /// Cancel any active wait immediately (external cancel by key, `AC-D1.4`).
+    /// Cancel any active wait immediately (external cancel by key).
     ///
     /// Returns `true` if an active wait was cancelled.
     pub fn cancel(&mut self) -> bool {
@@ -1788,7 +1788,7 @@ impl WaitSlot {
         if !succeeded {
             // Failed, timed-out, or panicked turn never commits a new wait or cancel.
             // Preserve an unmatched wait that was merely bypassed or missed (even when
-            // the turn task was aborted on timeout or panicked mid-dispatch, `AC-D1.3`).
+            // the turn task was aborted on timeout or panicked mid-dispatch).
             if let Some(wait) = preserved_wait {
                 self.active = Some(wait);
             }
@@ -1862,7 +1862,7 @@ where
 }
 
 /// Execute one actor turn against any pre-stashed wait in `cell` and `program`,
-/// implementing the `D1` matcher, bypass, and miss-policy order (`AC-D1.2`, `AC-D1.3`).
+/// enforcing matcher, bypass, and miss-policy evaluation order.
 #[cfg(feature = "std")]
 pub async fn run_turn_with_wait<S, E, D, M>(
     cell: Arc<TurnWaitCell>,
@@ -1879,7 +1879,7 @@ where
     run_turn_with_wait_in_scope(cell, session, program, update, TurnScope::new()).await
 }
 
-/// Execute one actor turn using a pre-seeded [`TurnScope`] (for early-filter facts or assembled albums, `P3`, `P7`).
+/// Execute one actor turn using a pre-seeded [`TurnScope`] (carrying early-filter facts or assembled albums).
 #[cfg(feature = "std")]
 pub async fn run_turn_with_wait_in_scope<S, E, D, M>(
     cell: Arc<TurnWaitCell>,
@@ -1930,7 +1930,7 @@ where
         WaitMatch::Missed(runner) => {
             if (bypass)(update) {
                 // Re-stash the active wait synchronously BEFORE awaiting the bypassed
-                // handler so turn_timeout, panic, or task abort cannot lose it (`AC-D1.3`).
+                // handler so turn_timeout, panic, or task abort cannot lose it.
                 // `WaitSlot::settle_turn` is the sole consumer of `stashed_wait` afterward.
                 let restored =
                     restore_active_wait(attempt_id, runner, miss, bypass, timeout, deadline_ms);
@@ -1965,7 +1965,7 @@ where
                 (result, None, WaitStepKind::MissedHandled)
             } else {
                 // Unexpected ordinary input stays unhandled and does NOT fall through
-                // to lower plugins (`AC-D1.3`).
+                // to lower plugins.
                 let restored =
                     restore_active_wait(attempt_id, runner, None, bypass, timeout, deadline_ms);
                 cell.stash_wait(restored);

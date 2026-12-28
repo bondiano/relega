@@ -34,4 +34,4 @@ Tests and the registry use the [same key selectors](../architecture/session-acto
 
 ## Consequences
 
-Scenarios are deterministic, and sessions need neither `Clone` nor serialization. A reply assertion observes an attempted request in the mock log. Check the handler outcome and session separately. The [WebSocket tests](../../../../examples/webchat/src/tests.rs) exercise actual socket routing. The [T2 harness plan](../../../roadmap/testing.md#t2) covers scheduling, disk recovery and independent receiver observations. Side effects spawned in the background without awaiting can fall outside the checked turn.
+Scenarios are deterministic, and sessions need neither `Clone` nor serialization. A reply assertion observes an attempted request in the mock log. Check the handler outcome and session separately. The [WebSocket tests](../../../../examples/webchat/src/tests.rs) exercise actual socket routing. The [Testing Guide](../../../testing.md) covers scheduling, disk recovery, and independent receiver observations. Side effects spawned in the background without awaiting can fall outside the checked turn.

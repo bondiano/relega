@@ -1,6 +1,6 @@
 # relega-tokio
 
-A local actor registry and supervision runtime for [Relega](../../README.md). Each active key has one task, one bounded FIFO queue, and one `Actor<S, M>` with restart budgets, health probes, structured telemetry (`R3`), `D1` wait timers, and `S4` background `Scheduler`/`JobRunner`. All actors share the same program. The application owns Tokio and shutdown signals. The default `telegram` feature also provides long polling (`R2`), framework-agnostic webhook core (`R4`), outbound `RequestQueue`/`Broadcast` (`C6`), `RoleChecker` (`P3`), command sync + static `allowed_updates` (`P4`), inbound album assembly & `ChatActionGuard` (`P7`), and Telegram session selectors.
+A local actor registry and supervision runtime for [Relega](../../README.md). Each active key has one task, one bounded FIFO queue, and one `Actor<S, M>` with restart budgets, health probes, structured telemetry, short-lived in-memory `wait` timers, and a persistent background `Scheduler`/`JobRunner`. All actors share the same program. The application owns Tokio and shutdown signals. The default `telegram` feature also provides long polling, a framework-agnostic webhook core, outbound `RequestQueue`/`Broadcast`, `RoleChecker`, startup command-menu sync and static `allowed_updates` inference, inbound album assembly, `ChatActionGuard`, and Telegram session selectors.
 
 [ADR on session ownership](../../docs/decisions/accepted/architecture/session-actors.md) · [ADR on polling acknowledgment](../../docs/decisions/accepted/architecture/polling.md)
 
@@ -104,7 +104,7 @@ Defaults are `offset = 0`, `timeout = 30` seconds, and `limit = 100`. Request si
 2. While 43 waits, 49 stays behind it. Only one batch is held in memory; no re-fetch happens and 44 is not dispatched again.
 3. Once 43 is admitted, the cursor becomes 45; once 49 is admitted, it becomes 50. Only then does the next poll begin. The loop does not wait for all handlers to finish.
 
-After a crash in default in-memory mode, an admitted update can be lost or an already executed side effect can be repeated; critical operations require an application-level idempotency key. For crash-safe intake, opt into `Polling::durable_ingress` (backed by [`SqliteDurableHost`](../sqlite/src/durable.rs) (`S7`) and verified across restarts for the `[41, 43, 44]` gap in [`durable_s7_msg2_msg3.rs`](../sqlite/tests/durable_s7_msg2_msg3.rs)) or `Polling::cluster_ingress` (backed by [`relega-cluster-telegram`](../cluster-telegram/README.md) (`S6`)). See the [acknowledgment boundary](../../docs/roadmap/runtime.md#ack).
+After a crash in default in-memory mode, an admitted update can be lost or an already executed side effect can be repeated; critical operations require an application-level idempotency key. For crash-safe intake, opt into `Polling::durable_ingress` (backed by [`SqliteDurableHost`](../sqlite/src/durable.rs) and verified across restarts for the `[41, 43, 44]` gap in [`durable_turns.rs`](../sqlite/tests/durable_turns.rs)) or `Polling::cluster_ingress` (backed by [`relega-cluster-telegram`](../cluster-telegram/README.md)). See the [acknowledgment boundary](../../docs/telegram-guide.md#ack).
 
 ### Errors and shutdown
 

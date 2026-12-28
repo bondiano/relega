@@ -1,5 +1,5 @@
 //! Persistent [`FlowInstance`] data model, wait kinds, scratch data, dual-deadline
-//! expiration, and fail-closed versioned envelope encoding (`AC-D2.1`, `AC-D2.4`).
+//! expiration, and fail-closed versioned envelope encoding.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::marker::PhantomData;
@@ -20,7 +20,7 @@ use relega_types::model::{Message, Update};
 /// Current envelope format version written for persisted [`FlowInstance`] records.
 pub const FLOW_ENVELOPE_VERSION: u32 = 1;
 
-/// Maximum number of recently consumed delivery IDs retained per instance (`AC-D2.2`).
+/// Maximum number of recently consumed delivery IDs retained per instance for deduplication.
 pub const RECENT_DELIVERY_CAP: usize = 16;
 
 /// Errors returned when encoding or decoding a persisted [`FlowInstance`].
@@ -30,7 +30,7 @@ pub enum FlowCodecError {
     /// Stored bytes were not valid UTF-8 JSON or did not match the envelope structure.
     #[error("corrupt flow instance JSON: {0}")]
     CorruptJson(String),
-    /// Envelope version was written by a newer incompatible build (`AC-D2.1`).
+    /// Envelope version was written by a newer incompatible build.
     #[error("unsupported future flow envelope version {found} (max supported {max_supported})")]
     UnsupportedEnvelopeVersion {
         /// Envelope version found on disk.
@@ -78,7 +78,7 @@ where
     }
 }
 
-/// Persisted expectation describing which input type can wake a waiting step (`AC-D2.2`).
+/// Persisted expectation describing which input type can wake a waiting step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WaitKind {
     /// Accept any non-pending input.
@@ -474,7 +474,7 @@ pub fn canonical_session_key(key: &SessionKey) -> String {
     }
 }
 
-/// Step-local scratch state cleared on step transitions and `reset_to` (`AC-D2.1`, `AC-D2.2`).
+/// Step-local scratch state cleared on step transitions and `reset_to`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StepScratch {
     /// Current input for this step (`Pending` on first entry or after re-wait clears prior reply).
@@ -493,7 +493,7 @@ pub struct StepScratch {
 
 impl StepScratch {
     /// Clear the current step input back to [`WaitInput::Pending`], keeping attempt counters
-    /// and step-local scratch entries intact across re-waits on the same step (`AC-D2.2`).
+    /// and step-local scratch entries intact across re-waits on the same step.
     pub fn clear_input(&mut self) {
         self.input = WaitInput::Pending;
     }
@@ -530,7 +530,7 @@ impl StepScratch {
     }
 }
 
-/// Saved parent frame on [`FlowInstance::call_stack`] (persisted for `D3` subflows).
+/// Saved parent frame on [`FlowInstance::call_stack`] persisted across nested subflows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CallFrame {
     /// Parent flow name.
@@ -547,7 +547,7 @@ pub struct CallFrame {
     pub saved_history: Vec<String>,
 }
 
-/// Persisted child subflow runtime cursor embedded inside the parent envelope (`AC-D3.5`).
+/// Persisted child subflow runtime cursor embedded inside the parent envelope.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SubflowRuntimeState {
     /// Registered child subflow attachment name in the parent flow.
@@ -601,7 +601,7 @@ impl SubflowRuntimeState {
     }
 }
 
-/// Persisted fork/join state executing branches in declared order (Telega parity, `AC-D3.6`).
+/// Persisted fork/join state executing branches in declared order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ParallelState {
     /// Remaining branch step wire names in declared execution order.
@@ -616,7 +616,7 @@ pub struct ParallelState {
 
 /// Lightweight envelope metadata decoded without knowing the flow's concrete data type `D`.
 ///
-/// Used by `FlowRegistry` (`AC-D3.2`) to rank waiting flows by `updated_at_ms` and
+/// Used by `FlowRegistry` to rank waiting flows by `updated_at_ms` and
 /// check expiration/wait compatibility before routing to the winning flow.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct EnvelopeHeader {
@@ -673,7 +673,7 @@ impl EnvelopeHeader {
         serde_json::from_value(raw).map_err(|err| FlowCodecError::CorruptJson(err.to_string()))
     }
 
-    /// Dual-deadline logical expiration check matching [`FlowInstance::is_expired`] (`AC-D2.4`).
+    /// Dual-deadline logical expiration check matching [`FlowInstance::is_expired`].
     #[must_use]
     pub const fn is_expired(&self, now_ms: u64) -> bool {
         let ttl_expired = match self.ttl_ms {
@@ -688,7 +688,7 @@ impl EnvelopeHeader {
     }
 }
 
-/// Complete persistent flow instance (`AC-D2.1`, `AC-D2.4`).
+/// Complete persistent flow instance.
 ///
 /// Contains only serializable data and stable identifiers — never closures,
 /// live sockets, or suspended futures.
@@ -714,21 +714,21 @@ pub struct FlowInstance<D> {
     pub scratch: StepScratch,
     /// Previously visited non-routing step wire names (empty on start and after `reset_to`).
     pub history: Vec<String>,
-    /// Nested subflow call stack (persisted for `D3` subflow recovery).
+    /// Nested subflow call stack persisted for restart-safe subflow recovery.
     pub call_stack: Vec<CallFrame>,
-    /// Active child subflow cursor when suspended inside a subflow (`AC-D3.5`).
+    /// Active child subflow cursor when suspended inside a subflow.
     pub subflow_state: Option<SubflowRuntimeState>,
-    /// Active sequential fork/join progress, if any (`AC-D3.6`).
+    /// Active sequential fork/join progress, if any.
     pub parallel_state: Option<ParallelState>,
-    /// Collected fork/join branch results preserved across routing steps onto the join step (`AC-D3.6`).
+    /// Collected fork/join branch results preserved across routing steps onto the join step.
     pub parallel_results: BTreeMap<String, Value>,
     /// Expected input kind while parked on a step (`None` before first wait).
     pub wait_kind: Option<WaitKind>,
     /// Monotonic wait-attempt counter incremented each time a step parks on a wait.
     pub attempt_seq: u64,
-    /// Stable attempt token checked before applying replies or delayed timeouts (`AC-D2.7`).
+    /// Stable attempt token checked before applying replies or delayed timeouts.
     pub attempt_token: String,
-    /// Bounded ring of recently applied delivery IDs preventing duplicate transitions (`AC-D2.2`).
+    /// Bounded ring of recently applied delivery IDs preventing duplicate transitions.
     pub recent_deliveries: VecDeque<String>,
     /// Creation timestamp in milliseconds (immutable; activity never extends total TTL).
     pub created_at_ms: u64,
@@ -785,7 +785,7 @@ impl<D> FlowInstance<D> {
         }
     }
 
-    /// Check Telega dual-deadline logical expiration (`AC-D2.4`):
+    /// Check dual-deadline logical expiration:
     /// expires strictly when `now - created_at > ttl` OR `now > wait_timeout_at`.
     ///
     /// Exact equality (`now - created_at == ttl` or `now == wait_timeout_at`) is
@@ -810,7 +810,7 @@ impl<D> FlowInstance<D> {
         self.attempt_token.clone()
     }
 
-    /// Whether `delivery_id` was already applied to this instance (`AC-D2.2`).
+    /// Whether `delivery_id` was already applied to this instance.
     #[must_use]
     pub fn has_seen_delivery(&self, delivery_id: &str) -> bool {
         self.recent_deliveries
@@ -836,7 +836,7 @@ impl<D> FlowInstance<D> {
         &self.scratch.input
     }
 
-    /// Borrow collected fork/join branch results stored on the join step (`AC-D3.6`).
+    /// Borrow collected fork/join branch results stored on the join step.
     #[must_use]
     pub fn parallel_results(&self) -> Option<&BTreeMap<String, Value>> {
         (!self.parallel_results.is_empty()).then_some(&self.parallel_results)
@@ -872,7 +872,7 @@ struct PersistedEnvelope {
     wait_timeout_at_ms: Option<u64>,
 }
 
-/// Encode `instance` into versioned JSON bytes using `codec` (`AC-D2.1`).
+/// Encode `instance` into versioned JSON bytes using `codec`.
 pub fn encode_instance<D, C>(
     instance: &FlowInstance<D>,
     codec: &C,
@@ -908,7 +908,7 @@ where
     serde_json::to_vec(&envelope).map_err(|err| FlowCodecError::Encode(err.to_string()))
 }
 
-/// Decode versioned JSON bytes into a [`FlowInstance`] using `codec` (`AC-D2.1`).
+/// Decode versioned JSON bytes into a [`FlowInstance`] using `codec`.
 ///
 /// Checks both `envelope_version` and `data_version` **before** constructing any
 /// partial instance so a newer incompatible build is never partially read.

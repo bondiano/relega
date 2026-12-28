@@ -39,5 +39,5 @@ name = "rig"
 required-features = ["tokio"]
 
 [[test]]
-name = "t3_snapshots"
+name = "dialog_snapshots"
 required-features = ["dialog"]

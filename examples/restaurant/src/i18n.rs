@@ -1,4 +1,7 @@
-//! Bilingual RU/EN localization for the restaurant example backed by [`relega_i18n::Catalog`] (`E3`).
+//! Bilingual RU/EN localization for the restaurant example backed by [`relega_i18n::Catalog`].
+//!
+//! Supplies localized UI copy, plural forms, dialog widget [`Labels`], and
+//! per-locale Telegram `setMyCommands` descriptors from `locales/*.toml`.
 
 use std::path::Path;
 use std::str::FromStr;
@@ -33,7 +36,7 @@ pub enum RestaurantCommand {
     Cancel,
 }
 
-/// Restaurant bot command menu descriptors translated via `cmd.*` keys (`AC-E3.4`).
+/// Restaurant bot command menu descriptors whose localized descriptions resolve via `cmd.*` keys.
 pub const RESTAURANT_COMMANDS: &[(&str, &str)] = RestaurantCommand::DESCRIPTIONS;
 
 /// Error returned when parsing an unsupported [`Locale`] code via [`FromStr`].
@@ -110,26 +113,26 @@ pub fn restaurant_catalog() -> Catalog {
     catalog
 }
 
-/// Load the restaurant [`Catalog`] directly from a locales directory on disk (`AC-E3.1`).
+/// Load the restaurant [`Catalog`] directly from a `locales/` directory on disk.
 pub fn load_catalog_from_dir(dir: &Path) -> Result<Catalog, I18nError> {
     let mut catalog = Catalog::new("en");
     catalog.load_dir(dir)?;
     Ok(catalog)
 }
 
-/// Build localized dialog engine & widget [`Labels`] for `locale` (`AC-D5.5`, `AC-E3.4`).
+/// Build localized dialog engine and widget [`Labels`] (navigation, pagination, stale toasts) for `locale`.
 #[must_use]
 pub fn dialog_labels(catalog: &Catalog, locale: &str) -> Labels {
     Labels::from_translator(catalog, locale)
 }
 
-/// Build startup `setMyCommands` requests for all restaurant locales (`AC-E3.4`).
+/// Build startup `setMyCommands` requests covering the default locale plus every catalog locale.
 #[must_use]
 pub fn startup_commands(catalog: &Catalog) -> Vec<SetMyCommands> {
     build_set_my_commands(catalog, RESTAURANT_COMMANDS, "cmd.", None)
 }
 
-/// Build a localized `setMyCommands` request for one `locale` (`AC-E3.4`).
+/// Build a localized `setMyCommands` request scoped to `locale` for live language switching.
 #[must_use]
 pub fn commands_for_locale(catalog: &Catalog, locale: &str) -> SetMyCommands {
     build_set_my_commands_for_locale(

@@ -1,6 +1,6 @@
 # A pure aggregate with separate execution hosts
 
-**Status — accepted for the portable aggregate, local entity and simulated worker.** [Decision index](../../README.md) · [Room](../../../../examples/room/README.md) · [Domain roadmap](../../../roadmap/domains.md)
+**Status — accepted for the portable aggregate, local entity and simulated worker.** [Decision index](../../README.md) · [Room](../../../../examples/room/README.md) · [Cluster guide](../../../cluster.md)
 
 ## Problem
 
@@ -30,4 +30,4 @@ The [Rivet room](https://alchemy.run/rivet/tutorial/part-1/) gives the example a
 
 The [device entry points](../../../../examples/room/examples/device.rs) accept text or sensor input. The counter can use fixed-size values. A pending publication applies backpressure to the next command. A stale acknowledgment cannot retire a different fact.
 
-The local entity loses its receipt on reset. An older command becomes stale as soon as a newer receipt replaces it. The simulated partition retains admission sequences and ordered intents, without a general cached reply API. Multiple independent producers, restart recovery and externally confirmed delivery need the [proposed durable turn](../../proposed/architecture/durable-turns.md) and [messaging work](../../../roadmap/messaging.md).
+The local entity loses its receipt on reset. An older command becomes stale as soon as a newer receipt replaces it. The simulated partition retains admission sequences and ordered intents, without a general cached reply API. Multiple independent producers, restart recovery, and externally confirmed delivery are covered by [durable turns](../../proposed/architecture/durable-turns.md) and the [messaging guide](../../../messaging.md).

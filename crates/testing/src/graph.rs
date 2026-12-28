@@ -1,4 +1,4 @@
-//! Deterministic navigation graph export for flows and dialogs (`T3`: `AC-T3.4`).
+//! Deterministic navigation graph export for flows and dialogs.
 //!
 //! - [`of_flow`] / [`of_flow_metadata`] builds the declarative skeleton of a
 //!   [`Flow`] purely from metadata without running any handler or effect.
@@ -30,7 +30,9 @@ const MAX_MERGED_LABELS: usize = 4;
 const DEFAULT_MAX_PROBES: usize = 1024;
 const MAX_SUBFLOW_DEPTH: usize = 3;
 
-/// Renderer-independent navigation graph with deterministically sorted nodes and edges (`AC-T3.4`).
+/// Renderer-independent navigation graph with deterministically sorted nodes,
+/// deduplicated and merged edges, probe-limit truncation flag, and unreachable
+/// node diagnostics.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Graph {
     /// Dialog or flow name.
@@ -106,7 +108,7 @@ pub fn default_texts() -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Dialog graph probing (`AC-T3.4`)
+// Dialog graph probing
 // ---------------------------------------------------------------------------
 
 /// Probe a [`Dialog`] using its initial state, [`default_texts`], and the default probe limit.
@@ -123,7 +125,11 @@ where
 }
 
 /// Probe a [`Dialog`] across its initial state plus `states`, feeding `texts` to text windows,
-/// bounded by `max_probes` (`AC-T3.4`).
+/// bounded by `max_probes`.
+///
+/// Cycles terminate cleanly without hanging; hitting `max_probes` sets [`Graph::truncated`] to
+/// `true`, and windows unreachable from `__entry` along discovered edges are listed in
+/// [`Graph::unreached`].
 pub async fn of_dialog_probing<State, A, D, E>(
     dialog: &Dialog<State, A, D, E>,
     ctx: &DialogCtx<A, D>,
@@ -824,11 +830,13 @@ fn split_namespace(id: &str) -> (Option<&str>, &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Declarative Flow graph (`AC-T3.4`, `AC-D3.6`)
+// Declarative Flow graph
 // ---------------------------------------------------------------------------
 
 /// Build the declarative navigation graph of a [`Flow`] without executing any
-/// handler or side effect (`AC-T3.4`).
+/// step handler or side effect.
+///
+/// Steps without declared outgoing transitions are classified as [`NodeKind::Opaque`].
 #[must_use]
 pub fn of_flow<Step, D, Ctx, E, Out>(flow: &Flow<Step, D, Ctx, E, Out>) -> Graph
 where
@@ -837,7 +845,10 @@ where
     of_flow_metadata(&flow.graph_metadata())
 }
 
-/// Build the declarative navigation graph directly from [`FlowGraphMetadata`] (`AC-T3.4`).
+/// Build the declarative navigation graph directly from [`FlowGraphMetadata`].
+///
+/// Expands nested subflows up to depth 3, setting [`Graph::truncated`] when
+/// deeper subflows are present.
 #[must_use]
 pub fn of_flow_metadata(meta: &FlowGraphMetadata) -> Graph {
     let (mut nodes, mut edges, truncated) = metadata_graph(meta, "", None, MAX_SUBFLOW_DEPTH);
@@ -1198,10 +1209,12 @@ const fn node_rank(kind: NodeKind) -> u8 {
 }
 
 // ---------------------------------------------------------------------------
-// DOT & Mermaid renderers (`AC-T3.4`)
+// DOT & Mermaid renderers
 // ---------------------------------------------------------------------------
 
-/// Render a [`Graph`] as deterministic Graphviz DOT (`AC-T3.4`).
+/// Render a [`Graph`] as deterministic Graphviz DOT, escaping labels, grouping
+/// subdialog/subflow clusters, styling unreachable nodes, and emitting
+/// `// unreached:` and `// truncated:` annotations when applicable.
 #[must_use]
 pub fn to_dot(graph: &Graph) -> String {
     let unreached_set: BTreeSet<&str> = graph.unreached.iter().map(String::as_str).collect();
@@ -1263,7 +1276,9 @@ pub fn to_dot(graph: &Graph) -> String {
     out
 }
 
-/// Render a [`Graph`] as a deterministic Mermaid `flowchart LR` (`AC-T3.4`).
+/// Render a [`Graph`] as a deterministic Mermaid `flowchart LR`, assigning safe
+/// synthetic node IDs, escaping pipe/newline characters, styling unreachable nodes,
+/// and emitting `%% unreached:` and `%% truncated:` annotations when applicable.
 #[must_use]
 pub fn to_mermaid(graph: &Graph) -> String {
     let mut ids: BTreeMap<&str, String> = BTreeMap::new();

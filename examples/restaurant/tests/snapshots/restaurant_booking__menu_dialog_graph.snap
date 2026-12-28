@@ -1,0 +1,17 @@
+---
+source: examples/restaurant/tests/restaurant_booking.rs
+expression: to_mermaid(&menu_graph)
+---
+flowchart LR
+  n0(["menu"])
+  n1["categories"]
+  n2["item"]
+  n3["items"]
+  n4(["back"])
+  n5(["done"])
+  n0 -->|"start"| n1
+  n1 -->|"book, bookings"| n5
+  n1 -->|"cat"| n3
+  n2 -.->|"back"| n4
+  n3 -.->|"back"| n4
+  n3 -->|"list:pick"| n2

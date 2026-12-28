@@ -1,4 +1,9 @@
-//! Redis / Valkey implementation of [`relega_storage::KeyValueStore`] (`AC-S5.2`).
+//! Redis / Valkey implementation of [`relega_storage::KeyValueStore`].
+//!
+//! Stores an 8-byte big-endian version header inline with every value so Lua 5.1 scripts
+//! execute compare-and-set and compare-and-delete atomically without 53-bit float precision
+//! loss. Connection drops and command timeouts invalidate the cached multiplexed connection
+//! under a monotonic generation counter and surface as `BackendErrorKind::Unavailable` or `Io`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -546,7 +551,7 @@ impl KeyValueStore for RedisKvStore {
 }
 
 /// Escape Redis `SCAN MATCH` glob metacharacters (`\`, `*`, `?`, `[`, `]`) so literal
-/// prefixes containing special characters never act as wildcards (`AC-S5.2`).
+/// prefixes containing special characters never act as wildcards.
 #[must_use]
 pub fn escape_redis_glob(literal: &str) -> String {
     let mut escaped = String::with_capacity(literal.len() + 8);

@@ -1,4 +1,4 @@
-//! External backend test orchestration (`cargo relega test backends`, `AC-S5.3`).
+//! External backend test orchestration (`cargo relega test backends`).
 //!
 //! Runs the full PostgreSQL, Redis, and separate Valkey verification suites with zero
 //! skipped tests. Honors explicit `RELEGA_PG_URL`, `RELEGA_REDIS_URL`, and
@@ -56,7 +56,7 @@ pub(super) fn run() -> Result<()> {
         &mut owned,
     )?;
 
-    eprintln!("=== Running S5 PostgreSQL suite ===");
+    eprintln!("=== Running PostgreSQL integration suite ===");
     run_cargo_with_env(
         &[
             "test",
@@ -64,7 +64,7 @@ pub(super) fn run() -> Result<()> {
             "-p",
             "relega-postgres",
             "--test",
-            "postgres_s5",
+            "postgres_integration",
             "--",
             "--ignored",
             "--nocapture",
@@ -72,7 +72,7 @@ pub(super) fn run() -> Result<()> {
         &[("RELEGA_PG_URL", &pg_url)],
     )?;
 
-    eprintln!("=== Running S5 Redis suite ===");
+    eprintln!("=== Running Redis integration suite ===");
     run_cargo_with_env(
         &[
             "test",
@@ -80,7 +80,7 @@ pub(super) fn run() -> Result<()> {
             "-p",
             "relega-redis",
             "--test",
-            "redis_s5",
+            "redis_integration",
             "--",
             "--ignored",
             "--nocapture",
@@ -91,7 +91,7 @@ pub(super) fn run() -> Result<()> {
         ],
     )?;
 
-    eprintln!("=== Running S5 Valkey compatibility suite (separate run) ===");
+    eprintln!("=== Running Valkey compatibility suite (separate run) ===");
     run_cargo_with_env(
         &[
             "test",
@@ -99,7 +99,7 @@ pub(super) fn run() -> Result<()> {
             "-p",
             "relega-redis",
             "--test",
-            "redis_s5",
+            "redis_integration",
             "--",
             "--ignored",
             "--nocapture",

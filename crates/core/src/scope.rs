@@ -1,4 +1,4 @@
-//! Per-update shared turn scope for callback answering, webhook-reply bypass, and typed request facts (`P3`, `P6`, `R4`, `D4`).
+//! Per-update shared turn scope for callback answering, webhook-reply bypass, and typed request facts.
 
 use core::any::{Any, TypeId};
 use core::fmt;
@@ -18,8 +18,9 @@ struct TurnScopeInner {
 /// Per-update shared state carried by [`Context`] for the duration of a single actor turn.
 ///
 /// Clones point to the same underlying turn state so middleware, plugins, dialogs,
-/// and nested subdialogs observe the exact same callback-answer flag (`P6`),
-/// webhook-reply bypass guard (`R4`), and typed per-update values (`P3`, `D4.5`, `E3`).
+/// and nested subdialogs observe the exact same callback-answer flag,
+/// webhook-reply bypass guard, and typed per-update values (such as locale state or
+/// early-filter facts).
 /// Every constructed handle (including [`Self::default`] and [`Self::detached`]) is backed
 /// by a live per-turn cell.
 #[derive(Clone)]
@@ -41,7 +42,8 @@ impl fmt::Debug for TurnScope {
     }
 }
 
-/// RAII guard disabling webhook-reply claiming for the enclosed scope (`R4`, `AC-D4.3`, `AC-P5.4`).
+/// RAII guard disabling webhook-reply claiming for the enclosed scope so outbound Bot API
+/// calls return real `message_id` values (required for live-message dialogs and text streaming).
 pub struct WebhookReplyBypassGuard {
     inner: Option<Arc<Mutex<TurnScopeInner>>>,
 }
@@ -63,7 +65,7 @@ impl Drop for WebhookReplyBypassGuard {
     }
 }
 
-/// RAII claim guard for the single per-turn `answerCallbackQuery` slot (`AC-P6.3`).
+/// RAII claim guard for the single per-turn `answerCallbackQuery` slot.
 ///
 /// Call [`Self::commit`] once `answerCallbackQuery` succeeds. If dropped without committing
 /// (due to an API error or future cancellation), the claim is released so a retry or fallback
@@ -121,7 +123,7 @@ impl TurnScope {
         self.inner.is_some()
     }
 
-    /// Record that `callback_query_id` has been answered during this turn (`AC-P6.3`).
+    /// Record that `callback_query_id` has been answered during this turn.
     pub fn mark_callback_answered(&self, callback_query_id: &str) {
         if let Some(inner) = &self.inner {
             let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -129,7 +131,7 @@ impl TurnScope {
         }
     }
 
-    /// Returns `true` if `callback_query_id` was already answered during this turn (`AC-P6.3`).
+    /// Returns `true` if `callback_query_id` was already answered during this turn.
     #[must_use]
     pub fn is_callback_answered(&self, callback_query_id: &str) -> bool {
         let Some(inner) = &self.inner else {
@@ -142,7 +144,8 @@ impl TurnScope {
     /// Atomically claim the single answer slot for `callback_query_id`.
     ///
     /// Returns `true` on the first call for this `callback_query_id` and `false` on any
-    /// subsequent attempt during the same turn (`AC-P6.3`, `AC-D4.4`, `AC-D5.5`).
+    /// subsequent attempt during the same turn (preventing duplicate answers across
+    /// handlers, dialogs, nested subdialogs, and automatic fallbacks).
     #[must_use]
     pub fn try_claim_callback_answer(&self, callback_query_id: &str) -> bool {
         let Some(inner) = &self.inner else {
@@ -161,7 +164,7 @@ impl TurnScope {
     /// Returns `Some(claim)` on the first claim for `callback_query_id` and `None` when
     /// another answer already holds or committed the slot during this turn. Call
     /// [`CallbackAnswerClaim::commit`] after `answerCallbackQuery` succeeds; dropping the
-    /// guard without committing releases the slot for retry or fallback (`AC-P6.3`).
+    /// guard without committing releases the slot for retry or fallback.
     #[must_use]
     pub fn try_claim_callback_answer_guard(
         &self,
@@ -182,7 +185,7 @@ impl TurnScope {
     }
 
     /// Temporarily bypass webhook-reply claiming so Bot API calls return real `message_id`s
-    /// (`AC-D4.3`, `AC-P5.4`).
+    /// (for example during dialog window creation or text streaming).
     #[must_use]
     pub fn bypass_webhook_reply(&self) -> WebhookReplyBypassGuard {
         if let Some(inner) = &self.inner {
@@ -204,7 +207,7 @@ impl TurnScope {
         guard.webhook_reply_bypass_depth > 0
     }
 
-    /// Insert a typed per-update value (last write wins, `AC-P3.1`).
+    /// Insert a typed per-update value (last write wins for a given type `T`).
     pub fn insert<T: Send + Sync + 'static>(&self, value: T) {
         if let Some(inner) = &self.inner {
             let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);

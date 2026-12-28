@@ -1,4 +1,8 @@
-//! Telegram Deep Link helpers backed by `getMe` / [`relega_client::middleware::GetMeCache`] (`AC-E1.1`).
+//! Telegram Deep Link helpers backed by `getMe` (compatible with
+//! [`relega_client::middleware::GetMeCache`]).
+//!
+//! All helpers validate payloads locally before issuing `getMe`, so invalid or
+//! oversized payloads fail without making a network request.
 
 use alloc::string::String;
 use core::error::Error;
@@ -10,7 +14,7 @@ use relega_core::deep_link::{
     DeepLink, DeepLinkError, DeepLinkKind, encode_payload_bytes, validate_payload,
 };
 
-/// Failure returned when resolving a bot's username via `getMe` and building a deep link (`AC-E1.1`).
+/// Failure returned when resolving a bot's username via `getMe` and building a deep link.
 #[derive(Debug)]
 pub enum BotDeepLinkError<E> {
     /// Calling `getMe` failed.
@@ -62,7 +66,7 @@ async fn resolve_bot_username<A: Execute<GetMe>>(
 }
 
 /// Build a Telegram [`DeepLink`] using the username returned by `api.execute(GetMe::new())`
-/// (which may be a cached [`relega_client::middleware::GetMeCache`] wrapper, `AC-E1.1`).
+/// (which may be wrapped with [`relega_client::middleware::GetMeCache`] to avoid repeated lookups).
 ///
 /// Validates `payload` locally before issuing `getMe`, so invalid payloads make zero network calls.
 ///
@@ -82,7 +86,7 @@ where
     Ok(DeepLink::new(kind, &username, payload)?)
 }
 
-/// Build a base64url-encoded Telegram [`DeepLink`] from raw bytes using `getMe` (`AC-E1.1`).
+/// Build a base64url-encoded Telegram [`DeepLink`] from raw bytes using `getMe`.
 ///
 /// Encodes and validates `bytes` locally before issuing `getMe`, so oversized or empty
 /// payloads make zero network calls.

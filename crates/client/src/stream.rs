@@ -1,4 +1,4 @@
-//! Runtime-agnostic throttled text streaming with overflow rollover (`AC-P5.4`).
+//! Runtime-agnostic throttled text streaming with overflow rollover.
 //!
 //! Creates a message (or edits an existing placeholder), throttles intermediate edits
 //! via [`StreamClock`], flushes buffered edits on a real async timer even when the
@@ -42,7 +42,7 @@ pub const DEFAULT_STREAM_CURSOR: &str = "▌";
 
 /// Error classification used by [`stream_text`] and [`stream_into`] to decide whether an
 /// intermediate edit failure is transient (safe to swallow while streaming continues) or
-/// permanent (must abort streaming and surface immediately) (`AC-P5.4`).
+/// permanent (must abort streaming and surface immediately).
 pub trait StreamError {
     /// Returns `true` when this error is transient (such as 429 flood control, a transient
     /// 5xx or network error on an idempotent edit, or a full outbound queue).
@@ -55,13 +55,13 @@ impl<E> StreamError for ClientError<E> {
     }
 }
 
-/// Monotonic millisecond clock and timer controlling [`stream_text`] edit throttling (`AC-P5.4`).
+/// Monotonic millisecond clock and timer controlling [`stream_text`] edit throttling.
 pub trait StreamClock: Send + Sync {
     /// Current monotonic timestamp in milliseconds.
     fn now_ms(&self) -> u64;
 
     /// Wait asynchronously for `ms` milliseconds so throttled buffered edits flush even when
-    /// the chunk producer pauses (`AC-P5.4`).
+    /// the chunk producer pauses.
     ///
     /// Dropping the returned future must cancel the timer immediately.
     fn sleep_ms(&self, ms: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
@@ -195,7 +195,7 @@ fn take_ready_wakers(state: &mut ManualClockState) -> Vec<Waker> {
 }
 
 /// Deterministic manual [`StreamClock`] with timer waking and cancellation tracking
-/// for zero-sleep streaming tests (`AC-P5.4`).
+/// for zero-sleep streaming tests.
 #[cfg(feature = "std")]
 #[derive(Debug, Clone, Default)]
 pub struct ManualStreamClock {
@@ -356,7 +356,7 @@ impl StreamConfig {
     }
 }
 
-/// Stream chunks into a newly sent message that edits in place and rolls over on overflow (`AC-P5.4`).
+/// Stream chunks into a newly sent message that edits in place and rolls over on overflow.
 ///
 /// - An empty stream (or only empty/whitespace chunks) sends **zero** requests and returns `Ok(None)`.
 /// - Initial send, permanent intermediate edit, and final edit errors surface to the caller;
@@ -380,7 +380,7 @@ where
     stream_impl(api, target, None, chunks, clock, config).await
 }
 
-/// Stream chunks into an existing placeholder `message_id` (`AC-P5.4`).
+/// Stream chunks into an existing placeholder `message_id`.
 ///
 /// If the very first edit on `message_id` fails (even with a transient error), the error
 /// surfaces immediately to the caller.
@@ -581,7 +581,7 @@ where
 
     match state.message_id {
         None => {
-            // Initial send failure MUST surface (`AC-P5.4`).
+            // Initial send failure MUST surface so callers know no message was created.
             let req = apply_send_message_target(
                 SendMessage::new(target.chat_id.clone(), frame.clone()),
                 target,
@@ -608,7 +608,7 @@ where
                 }
                 Err(err) => {
                     // Initial edit on a placeholder (`stream_into`) and permanent intermediate
-                    // errors MUST surface immediately (`AC-P5.4`).
+                    // errors MUST surface immediately.
                     if !state.had_successful_render || !err.is_transient() {
                         return Err(err);
                     }

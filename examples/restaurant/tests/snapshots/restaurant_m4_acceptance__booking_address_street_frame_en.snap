@@ -1,9 +1,0 @@
----
-source: examples/restaurant/tests/restaurant_m4_acceptance.rs
-expression: "window_frame(&render_address_street_frame(&AddressState\n{ city: String::from(\"Springfield\"), ..AddressState::default() }, \"en\",\n&i18n))"
----
-parse_mode: HTML
----
-🛣️ Springfield — got it. Now the street and house number:
----
-[ ‹ Back ](back)

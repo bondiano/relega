@@ -1,6 +1,8 @@
 # Porting Bot API from Telega
 
-Based on [Telega in Gleam, revision f29d114](https://github.com/bondiano/telega-gleam/tree/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/) (Bot API 10.4, archived in [`codegen/snapshots/10.4.json`](../../codegen/snapshots/10.4.json)). Relega now targets [Bot API 10.5](../../codegen/api.json) (pinned in [`codegen/source.json`](../../codegen/source.json)).
+[Migration Guide](../../docs/migration-from-telega.md) · [`relega-client`](README.md)
+
+Based on [Telega in Gleam, revision f29d114](https://github.com/bondiano/telega-gleam/tree/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/) (Bot API 10.4, archived in [`codegen/snapshots/10.4.json`](../../codegen/snapshots/10.4.json)). Relega targets [Bot API 10.5](../../codegen/api.json) (pinned in [`codegen/source.json`](../../codegen/source.json)).
 
 | Telega (10.4 baseline) | Relega (Bot API 10.5) |
 | --- | --- |

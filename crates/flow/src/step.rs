@@ -1,4 +1,4 @@
-//! Refactor-safe on-disk step keys (`D2`, `D3`, `D4`).
+//! Refactor-safe on-disk step keys decoupled from Rust enum variant names.
 
 use core::fmt;
 use core::hash::Hash;
@@ -26,8 +26,8 @@ pub trait FlowStep: Copy + Eq + Hash + Send + Sync + 'static {
     fn from_wire_name(name: &str) -> Option<Self>;
 }
 
-/// Dynamic string-backed step key for embedded namespaced subflows (`D3`),
-/// composed flows (`D3`), and compiled dialogs (`D4`/`D5`).
+/// Dynamic string-backed step key for embedded namespaced subflows,
+/// composed flows, and compiled dialogs.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct DynStep(pub String);

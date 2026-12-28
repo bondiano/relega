@@ -1,4 +1,4 @@
-//! Live Tokio TCP + mutual TLS cluster node (`S6`, `R5`, `R6`, `S8.5`).
+//! Live Tokio TCP + mutual TLS cluster node.
 //!
 //! Runs real `Replica` instances backed by `fsync`ed [`DiskReplicaStore`] files on
 //! voting nodes, non-voting worker processes (`NodeRole::Worker`), SWIM peer discovery,
@@ -86,7 +86,7 @@ pub enum ClusterError {
         /// Safe diagnostic detail.
         message: String,
     },
-    /// Proposal timed out or lost quorum; caller MUST resolve by original identity (`AC-S6.2`).
+    /// Proposal timed out or lost quorum; caller MUST resolve by original identity.
     #[error("uncertain outcome (timeout or lost quorum)")]
     Unknown,
     /// Requested shard is not configured on this node.
@@ -101,7 +101,7 @@ pub enum ClusterError {
     /// Replica halted due to disk failure or node shutdown.
     #[error("cluster node halted")]
     Halted,
-    /// Schema mismatch, in-flight timeout, or candidate refusal aborted handoff (`AC-R6.3`).
+    /// Schema mismatch, in-flight timeout, or candidate refusal aborted handoff.
     #[error("handoff aborted")]
     HandoffAborted,
 }
@@ -119,7 +119,7 @@ pub struct NodeConfig {
     pub voters: Vec<NodeId>,
     /// Shard indices hosted by this node (empty allowed for workers).
     pub shards: Vec<usize>,
-    /// True for entity-scoped receipts (`DM3`); false for Telegram bot-wide receipts.
+    /// True for entity-scoped receipts; false for Telegram bot-wide receipts.
     pub entity_scope: bool,
     /// Per-chat inbox capacity in `relega-cluster`.
     pub capacity: usize,
@@ -133,7 +133,7 @@ pub struct NodeConfig {
     pub seeds: Vec<(NodeId, SocketAddr)>,
     /// Directory storing real voter images and persistent `boot_id`.
     pub data_dir: PathBuf,
-    /// Reject startup if an expected voter image is missing (`AC-S6.4`).
+    /// Reject startup if an expected voter image is missing.
     pub require_existing_disk: bool,
     /// Maximum wire frame payload bytes accepted before allocating.
     pub max_frame_bytes: usize,
@@ -603,7 +603,7 @@ impl ClusterNode {
         }
     }
 
-    /// Fault-injection switch dropping outgoing `Message::Learn` packets (for `AC-S6.1`).
+    /// Fault-injection switch dropping outgoing `Message::Learn` packets (for quorum recovery tests).
     pub fn set_drop_learn(&self, drop_learn: bool) {
         self.inner.drop_learn.store(drop_learn, Ordering::SeqCst);
     }
@@ -850,7 +850,7 @@ impl ClusterNode {
     }
 
     /// Compact the local durable consensus log for `shard` up to `up_to_slot` inclusive,
-    /// returning the new durable `base_slot` once `fsync`ed (`AC-S8.5`).
+    /// returning the new durable `base_slot` once `fsync`ed.
     pub async fn compact_shard(
         &self,
         shard: usize,
@@ -1046,7 +1046,7 @@ impl ClusterNode {
     }
 
     /// Execute a planned handoff (`Drain` -> await in-flight `Finish` -> read snapshot ->
-    /// schema check -> `Activate` or `Abort`) per `distributed-chats.md#handoff` (`AC-R6.1`, `AC-R6.3`).
+    /// schema check -> `Activate` or `Abort`) per `distributed-chats.md#handoff`.
     pub async fn handoff(
         &self,
         shard: usize,

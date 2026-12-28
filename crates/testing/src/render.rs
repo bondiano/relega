@@ -1,4 +1,4 @@
-//! Pure canonicalizers for snapshot testing (`T3`: `AC-T3.3`).
+//! Pure canonicalizers for deterministic snapshot testing.
 //!
 //! Produces stable, token-free, human-readable strings for JSON payloads, Bot API
 //! call transcripts, inline keyboard grids, formatted text frames, UTF-16 entity
@@ -15,7 +15,10 @@ use serde_json::{Error as JsonError, Map, Value};
 use crate::mock::Call;
 
 /// Parse a JSON string and re-serialize it canonically with recursively sorted
-/// object keys and two-space indentation (`AC-T3.3`).
+/// object keys and two-space indentation.
+///
+/// # Errors
+/// Returns [`JsonError`] if `input` is not valid JSON.
 pub fn canonical_json(input: &str) -> Result<String, JsonError> {
     let mut value: Value = serde_json::from_str(input)?;
     value.sort_all_objects();
@@ -47,7 +50,7 @@ pub(crate) fn format_calls_transcript(calls: &[Call], omit_empty_body: bool) -> 
 }
 
 /// Render a numbered, token-free transcript of recorded Bot API calls with
-/// canonically sorted JSON bodies (`AC-T3.3`).
+/// canonically sorted JSON bodies.
 ///
 /// Parameterless requests (`null` or empty JSON object `{}`) omit the body block.
 /// Use [`crate::mock::transcript`] when empty `{}` bodies should be printed explicitly.
@@ -56,22 +59,27 @@ pub fn calls_transcript(calls: &[Call]) -> String {
     format_calls_transcript(calls, true)
 }
 
-/// Render an [`InlineKeyboardMarkup`] as an ASCII grid showing labels and
-/// payloads, one row per line (`AC-T3.3`).
+/// Render an [`InlineKeyboardMarkup`] as an ASCII grid (`[ label ](payload)`)
+/// separated by ` | `, one row per line.
+///
+/// Covers `callback_data`, URLs, Web Apps, copy-text, inline-switch, login URL,
+/// pay, and callback-game buttons.
 #[must_use]
 pub fn keyboard_grid(markup: &InlineKeyboardMarkup) -> String {
     render_grid(&markup.inline_keyboard, button_cell)
 }
 
-/// Render [`RichText`] as a parse-mode frame pinning escaping rules for
-/// `HTML`, `Markdown`, or `MarkdownV2` (`AC-T3.3`).
+/// Render [`RichText`] using its default parse mode as a `parse_mode` header
+/// followed by `---` and the escaped body, pinning escaping rules for `HTML`,
+/// `Markdown`, or `MarkdownV2`.
 #[must_use]
 pub fn formatted_frame(formatted: &RichText) -> String {
     let (text, mode) = formatted.render();
     format!("parse_mode: {}\n---\n{text}", parse_mode_name(mode))
 }
 
-/// Render [`RichText`] under an explicit [`ParseMode`] override (`AC-T3.3`).
+/// Render [`RichText`] under an explicit [`ParseMode`] override as a
+/// `parse_mode` header followed by `---` and the escaped body.
 #[must_use]
 pub fn formatted_frame_as(formatted: &RichText, mode: ParseMode) -> String {
     let text = match mode {
@@ -82,8 +90,9 @@ pub fn formatted_frame_as(formatted: &RichText, mode: ParseMode) -> String {
     format!("parse_mode: {}\n---\n{text}", parse_mode_name(mode))
 }
 
-/// Render [`RichText`] as plain text followed by one half-open UTF-16 entity
-/// range per line (`AC-T3.3`).
+/// Render [`RichText`] as plain text (`text: ...`) followed by `---` and one
+/// half-open UTF-16 entity span (`[offset..end) kind`) per line, including
+/// `url`, `language`, and `custom_emoji_id` metadata when present.
 #[must_use]
 pub fn entities_frame(formatted: &RichText) -> String {
     let (text, entities) = formatted.to_entities();
@@ -96,7 +105,7 @@ pub fn entities_frame(formatted: &RichText) -> String {
 }
 
 /// Render the full visible frame of a pure dialog [`RenderedWindow`] — parse mode,
-/// optional media header, body text, and ASCII button grid (`AC-T3.3`).
+/// optional `media:` header, body text, and ASCII button grid when buttons exist.
 #[cfg(feature = "dialog")]
 #[must_use]
 pub fn window_frame(window: &RenderedWindow) -> String {

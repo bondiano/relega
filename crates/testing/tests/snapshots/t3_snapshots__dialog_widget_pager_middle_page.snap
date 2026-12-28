@@ -1,9 +1,0 @@
----
-source: crates/testing/tests/t3_snapshots.rs
-expression: "render_w(pager(\"p\", 3, |_| 9), pg_store, \"Pager\")"
----
-parse_mode: HTML
----
-Pager
----
-[ ‹ ](w:p:prev) | [ 2/3 ](noop) | [ › ](w:p:next)

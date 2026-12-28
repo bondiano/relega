@@ -1,11 +1,12 @@
 //! Portable `#![no_std]` Sans-I/O MQTT 5.0 `QoS` 1 codec and device/gateway
-//! session engine (`AC-MSG4.3`, `H5`).
+//! session engine.
 //!
 //! Strictly separates broker-hop acknowledgments (`PUBACK`) from application
-//! commit acknowledgments (`WireFrame::Ack`), preserves original application
-//! command IDs across rotating MQTT packet IDs, broker session expiry, and
-//! power cycles (backed by [`FlashStore`]), and enforces topic/address ACLs
-//! and pre-allocation packet byte caps.
+//! commit acknowledgments (`WireFrame::Ack`), validates CBOR and MQTT byte caps
+//! before flash admission or packet-body allocation, preserves original application
+//! command IDs across rotating MQTT packet IDs, broker session expiry, and power
+//! cycles (backed by [`FlashStore`]), and enforces [`TopicAcl`] rules and backend
+//! durability/stream capability guards on the gateway.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
@@ -176,14 +177,14 @@ pub enum Mqtt5Error {
     Cbor(CborWireError),
     /// Underlying flash persistence error.
     Flash(FlashError),
-    /// Requested durability or resumable-stream capability is unavailable (`MSG2`/`MSG3`).
+    /// Requested durability, resumable-stream, or scheduler capability is not configured on this gateway.
     CapabilityRequired(&'static str),
     /// Device pending slot requires explicit reconciliation after a retired/unknown receipt.
     ReconciliationRequired {
         /// Unresolved pending message ID that must be reconciled before sending replacements.
         pending_message_id: u64,
     },
-    /// Underlying `MSG1` host rejected or conflicted with the command.
+    /// Underlying [`MessageHost`] rejected or detected a conflict on the command.
     Message(String),
 }
 
@@ -545,8 +546,14 @@ impl<B: FlashBackend> MqttDeviceClient<B> {
         )
     }
 
-    /// Validate CBOR + MQTT packet size bounds **before** flash admission, then persist
-    /// the new command/fact + incremented counter to flash before returning wire bytes (`H5`).
+    /// Validate CBOR and MQTT packet byte bounds **before** flash admission, then
+    /// commit the pending command/fact and incremented counter to flash before returning
+    /// encoded MQTT `PUBLISH` wire bytes.
+    ///
+    /// Returns [`FlashError::PendingOutputFull`] (wrapped in [`Mqtt5Error::Flash`]) when
+    /// an earlier command is still unacknowledged, or [`Mqtt5Error::ReconciliationRequired`]
+    /// if the pending command received [`AckStatus::Unknown`] and must be reconciled first.
+    /// Oversized commands fail without writing flash or advancing `next_message_id`.
     pub fn queue_reliable_command(
         &mut self,
         operation: WireOperation,
@@ -603,7 +610,12 @@ impl<B: FlashBackend> MqttDeviceClient<B> {
     }
 
     /// Execute and durably record an incoming remote command on an edge-owner device,
-    /// persisting `last_command` and updated `state_bytes` atomically in flash (`H5`).
+    /// persisting `last_command` and updated `state_bytes` atomically in flash.
+    ///
+    /// Replaying the same `(message_id, payload_bytes)` returns
+    /// [`DeviceCommandDecision::Duplicate`] with the cached outcome without invoking
+    /// `decide` again; reusing `message_id` with different payload bytes returns a
+    /// conflict error.
     pub fn apply_remote_command<F>(
         &mut self,
         message_id: u64,
@@ -640,8 +652,12 @@ impl<B: FlashBackend> MqttDeviceClient<B> {
         Ok(DeviceCommandDecision::Executed(outcome))
     }
 
-    /// Reconcile an expired/unknown pending command against receiver state and retire
-    /// the slot before issuing any replacement command (`H5`).
+    /// Reconcile an expired or unknown pending command against authoritative receiver
+    /// state, persisting `reconciled_state_bytes` and retiring the pending slot before
+    /// any replacement command may be queued.
+    ///
+    /// Fails with [`FlashError::MismatchedAckId`] (wrapped in [`Mqtt5Error::Flash`]) if
+    /// `pending_message_id` does not match the currently stored pending output.
     pub fn reconcile_pending(
         &mut self,
         pending_message_id: u64,
@@ -862,8 +878,9 @@ impl<B: FlashBackend> MqttDeviceClient<B> {
     }
 }
 
-/// Optional durable storage bridge (`MSG2`) allowing [`MqttGatewayReceiver`] to
-/// truthfully confirm `Tell { admission: LocalDisk | Quorum }`.
+/// Optional durable storage bridge allowing [`MqttGatewayReceiver`] to persist
+/// commands before confirming [`AdmissionLevel::LocalDisk`] or [`AdmissionLevel::Quorum`]
+/// admission.
 pub trait DurableGatewaySink {
     /// Confirmed durability boundary guaranteed by this sink.
     fn admission_level(&self) -> AdmissionLevel;
@@ -879,8 +896,8 @@ pub trait DurableGatewaySink {
     ) -> Result<u64, Mqtt5Error>;
 }
 
-/// Sans-I/O gateway receiver validating MQTT 5 packets, ACLs, capability guards (`MSG2`/`MSG3`),
-/// and deduplicating via `MessageHost`.
+/// Sans-I/O gateway receiver validating MQTT 5 packets, [`TopicAcl`] rules, and
+/// durability/stream capability guards, deduplicating commands via [`MessageHost`].
 pub struct MqttGatewayReceiver<A: Aggregate> {
     limits: MqttLimits,
     acl: TopicAcl,
@@ -913,8 +930,9 @@ where
 {
     /// Create a RAM-only gateway receiver bound to `acl` and [`MessageHost`].
     ///
-    /// Durable `Tell { admission: LocalDisk | Quorum }` claims are refused until
-    /// an [`MSG2`](DurableGatewaySink) backend is attached via [`Self::with_durable_sink`].
+    /// Durable `Tell { admission: LocalDisk | Quorum }` requests fail closed with
+    /// [`Mqtt5Error::CapabilityRequired`] until a [`DurableGatewaySink`] backend is
+    /// attached via [`Self::with_durable_sink`].
     pub const fn new(limits: MqttLimits, acl: TopicAcl, host: MessageHost<i64, A>) -> Self {
         Self {
             limits,
@@ -927,7 +945,8 @@ where
         }
     }
 
-    /// Create a gateway receiver backed by an explicit `MSG2` durable sink.
+    /// Create a gateway receiver backed by an explicit [`DurableGatewaySink`] for
+    /// durable admission claims.
     pub fn with_durable_sink(
         limits: MqttLimits,
         acl: TopicAcl,
@@ -1145,13 +1164,13 @@ where
             WireOperation::Subscribe | WireOperation::Publish => {
                 if !self.supports_resumable_streams {
                     return Err(Mqtt5Error::CapabilityRequired(
-                        "MSG3 resumable stream capability required",
+                        "resumable stream capability required",
                     ));
                 }
                 Err(Mqtt5Error::MalformedPacket("stream operation unsupported"))
             }
             WireOperation::Schedule => Err(Mqtt5Error::CapabilityRequired(
-                "MSG5 durable scheduler capability required",
+                "durable scheduler capability required",
             )),
             WireOperation::Ask => self.handle_ask_envelope(
                 &principal,
@@ -1249,7 +1268,7 @@ where
             .map_or(AdmissionLevel::Memory, |sink| sink.admission_level());
         if admission > effective_level {
             return Err(Mqtt5Error::CapabilityRequired(
-                "MSG2 durable backend required for requested admission level",
+                "durable backend required for requested admission level",
             ));
         }
         if env.source != auth_client_id {
@@ -1368,9 +1387,9 @@ fn map_message_error<R: fmt::Debug>(err: &MessageError<R>) -> Mqtt5Error {
         MessageError::Conflict => Mqtt5Error::Message(String::from("conflict")),
         MessageError::SpoofedSource => Mqtt5Error::Message(String::from("spoofed_source")),
         MessageError::QueueFull => Mqtt5Error::Message(String::from("queue_full")),
-        MessageError::UnsupportedAdmission(_) => Mqtt5Error::CapabilityRequired(
-            "MSG2 durable backend required for requested admission level",
-        ),
+        MessageError::UnsupportedAdmission(_) => {
+            Mqtt5Error::CapabilityRequired("durable backend required for requested admission level")
+        }
         other => Mqtt5Error::Message(format!("{other:?}")),
     }
 }

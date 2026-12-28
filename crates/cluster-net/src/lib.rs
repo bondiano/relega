@@ -1,4 +1,4 @@
-//! Live Tokio TCP + mutual TLS peer cluster driver (`S6`, `R5`, `R6`, `DM4`).
+//! Live Tokio TCP + mutual TLS peer cluster driver.
 //!
 //! Connects the `#![no_std]` Sans-I/O [`relega_cluster::Replica`] state machine to:
 //! - atomic `fsync`ed disk images ([`disk`]),

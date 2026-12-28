@@ -1,8 +1,8 @@
 # Relega Operations Guide
 
-[Project README](../README.md) · [Architecture](architecture.md) · [Messaging & Recovery](messaging.md) · [DX](dx.md) · [Telega Parity](roadmap/parity.md)
+[Project README](../README.md) · [Architecture](architecture.md) · [Messaging & Recovery](messaging.md) · [Storage](storage.md) · [Telegram Guide](telegram-guide.md) · [DX](dx.md)
 
-Concise deployment, shutdown, upgrade, and recovery playbook covering polling, webhooks, databases, and supervision (`T4`).
+Deployment, shutdown, upgrade, and recovery playbook covering polling, webhooks, databases, and supervision.
 
 ---
 
@@ -14,7 +14,7 @@ Concise deployment, shutdown, upgrade, and recovery playbook covering polling, w
 | --- | --- | --- |
 | `BOT_TOKEN` | Yes | Telegram Bot API token (`123456:ABC...`). Keep out of logs; Relega redacts secrets via `secrecy`. |
 | `BOT_API_BASE_URL` | No | Override Bot API root (for local Bot API servers or tests). Defaults to `https://api.telegram.org`. |
-| `DATABASE_PATH` / `RELEGA_PG_URL` | Optional | Persistent SQLite file path or PostgreSQL connection URI for `S1`–`S4` / `S7` recovery. |
+| `DATABASE_PATH` / `RELEGA_PG_URL` | Optional | Persistent SQLite file path or PostgreSQL connection URI for session, schedule, and durable-turn recovery. |
 
 ### Startup to First Update
 
@@ -23,7 +23,7 @@ Concise deployment, shutdown, upgrade, and recovery playbook covering polling, w
 3. Configure `Polling::new(api, actors)`:
    - `allowed_updates` is derived statically from registered plugins (`Program::metadata()`). Pass `.allowed_updates(...)` only when overriding manually.
    - Opt into startup menu publication with `.sync_commands(CommandSyncConfig::new())`. Failures abort startup before `on_start` runs.
-   - For durable intake (`S7`), attach `.durable_ingress(SqliteDurableHost::open(path)?)` (or `PostgresDurableHost`) so Telegram offsets advance **only after** `Tx1` commits the update and `(bot_id, update_id)` receipt.
+   - For durable intake, attach `.durable_ingress(SqliteDurableHost::open(path)?)` (or `PostgresDurableHost`) so Telegram offsets advance **only after** `Tx1` commits the update and `(bot_id, update_id)` receipt.
 4. `Polling::start()` runs `getMe` (`BotFullInfo`), `deleteWebhook`, optional command sync, `on_start`, and begins long polling.
 
 > **Note:** Calling `deleteWebhook` clears any active webhook on the bot token. Never run polling and webhook workers against the same bot token concurrently.
@@ -52,11 +52,11 @@ relega-axum (`webhook_router` merged with `/healthz` and app routes)
 - **Body size limit:** keep `WebhookConfig::max_body_bytes(...)` bounded (default protects memory before JSON parsing).
 - **Readiness & liveness (`/healthz`):** mount the health probe backed by `Actors::health()`. It returns `200 OK` while accepting work and transitions to `503 Service Unavailable` immediately when graceful shutdown starts, allowing load balancers to stop routing new deliveries before the socket closes.
 - **Admission & HTTP status semantics:**
-  - `200 OK` — update durably admitted (or already present as a duplicate ticket in `S7` mode).
-  - `401 Unauthorized` — missing or mismatched `X-Telegram-Bot-Api-Secret-Token`.
-  - `413 Payload Too Large` — body exceeds `max_body_bytes`.
+  - `200 OK` — update durably admitted (or already present as a duplicate ticket in logged durable mode).
+  - `401 Unauthorized` — missing or mismatched `X-Telegram-Bot-Api-Secret-Token` (zero body bytes read).
+  - `413 Payload Too Large` — body exceeds `max_body_bytes` (rejected while streaming).
   - `503 Service Unavailable` — actor mailbox full, disk write failed, or server draining; Telegram retries later.
-- **Webhook reply trade-off:** `AckBoundary::InMemory { allow_webhook_reply: true }` allows inline HTTP response replies (`WebhookResponder`), but offers no durable intake guarantee. Use `DurableIngress` (no inline webhook reply) whenever losing a turn on crash is unacceptable.
+- **Webhook reply trade-off:** `AckBoundary::InMemory { allow_webhook_reply: true }` allows inline HTTP response replies (`WebhookResponder`), but offers no durable intake guarantee. Use durable logged ingress (no inline webhook reply) whenever losing a turn on crash is unacceptable.
 
 ---
 
@@ -66,7 +66,7 @@ Wire `SIGINT` and `SIGTERM` into one coordinated drain sequence:
 
 1. **Stop intake first:** cancel `Polling` (`running.stop().await`) or stop accepting new webhook HTTP connections (switching `/healthz` to `503`).
 2. **Drain actors with a finite grace window:** `let drained = actors.shutdown(Duration::from_secs(20)).await;`
-   - Any turn still unfinished when the grace deadline expires is handed to `Registry::on_unfinished(...)`. Persist those payloads into `FailureLog` (`S3`) for inspection and single replay after restart.
+   - Any turn still unfinished when the grace deadline expires is handed to `Registry::on_unfinished(...)`. Persist those payloads into `FailureLog` for inspection and single replay after restart.
 3. **Drain background jobs & outbound queues:**
    - `let job_report = scheduler.shutdown(Duration::from_secs(10)).await;` (inspect `unfinished_job_ids` and `timed_out`).
    - `queue.shutdown();` wakes any blocked outbound waiters cleanly with `ClientError::QueueClosed`.
@@ -78,11 +78,11 @@ Match container/systemd stop timeouts (`TimeoutStopSec=35s`, Kubernetes `termina
 
 ## 4. Safe Upgrades & Draining In-Flight Dialogs
 
-### Schema Versioning (`S2` & `D2`)
+### Schema Versioning
 
 - **Sessions (`VersionedSessionStore`):** bump `SessionCodec::CURRENT_VERSION` whenever serialized fields change, and decode older versions in `decode_version(version, raw)`. Unwrapped legacy records decode as `v0`. A failed decode or unknown future version returns `SessionError::Codec` and **preserves the original stored bytes intact** so rolling back does not lose data.
 - **Flows & Dialogs (`relega-flow`):** `FlowInstance` envelopes carry both `envelope_version` and `data_version`, and step identifiers use decoupled wire names (`#[step("wire_name")]`). Never read a newer unsupported version partially.
-- **Callback revisions (`D4`):** dialog callback payloads carry a mandatory base36 render revision (`dlg:<dialog>:<window>@<rev>:<action>`), so buttons rendered before an upgrade cannot mutate a newer state revision.
+- **Callback revisions:** dialog callback payloads carry a mandatory base36 render revision (`dlg:<dialog>:<window>@<rev>:<action>`), so buttons rendered before an upgrade cannot mutate a newer state revision.
 
 ### Draining When Dropping an Old Schema
 
@@ -90,7 +90,7 @@ When removing support for a legacy `SessionCodec` or `Flow` data version:
 
 1. **Deploy dual-read version (`N`):** decode both `v(N-1)` and `vN`, writing `vN` on every transition.
 2. **Drain or migrate remaining `v(N-1)` rows:**
-   - Either wait for the flow's logical `ttl` (`AC-D2.4`) to expire inactive dialogs naturally, OR run a one-off migration scan over `KeyValueStore::scan_all` rewriting remaining `v(N-1)` records via `compare_and_set`.
+   - Either wait for the flow's logical `ttl` (total wall-clock lifetime from creation) to expire inactive dialogs naturally, OR run a one-off migration scan over `KeyValueStore::scan_all` rewriting remaining `v(N-1)` records via `compare_and_set`.
    - For an immediate hard cutover without migration, stop intake, drain active turns, verify zero active `v(N-1)` rows remain (or intentionally archive/reset them), and start the new binary.
 3. **Deploy version `N+1`:** remove the `v(N-1)` decoder branch only after step 2 reaches zero rows.
 
@@ -102,9 +102,9 @@ When removing support for a legacy `SessionCodec` or `Flow` data version:
 
 - Always store the `.sqlite3` file on a local POSIX filesystem (never NFS/SMB). `SqliteStore` and `SqliteDurableHost` enable `WAL` mode and verify `PRAGMA synchronous = FULL` on every connection.
 - Back up live databases using SQLite's online backup API (`sqlite3 bot.db ".backup bot-backup.db"`) rather than copying raw files mid-write; if copying offline, copy `.sqlite3`, `-wal`, and `-shm` together after clean shutdown.
-- After an OS crash (`SIGKILL` or power loss on a barrier-honoring filesystem), restarting the process on the same file replays WAL automatically, restores unfinished `S7` inbox entries in sequence order, and preserves `(bot_id, update_id)` deduplication tickets across gaps.
+- After an OS crash (`SIGKILL` or power loss on a barrier-honoring filesystem), restarting the process on the same file replays WAL automatically, restores unfinished durable inbox entries in sequence order, and preserves `(bot_id, update_id)` deduplication tickets across gaps.
 
-### Reconciling `EffectStatus::Unknown` (`MSG2` / `S7` / `DM4`)
+### Reconciling `EffectStatus::Unknown`
 
 When a network timeout or crash occurs **after** transmitting a non-idempotent API call (such as `sendMessage` or `refundStarPayment`) and **before** recording its response:
 
@@ -112,7 +112,7 @@ When a network timeout or crash occurs **after** transmitting a non-idempotent A
 2. Restarting or redelivering the input **never** auto-resends an `Unknown` effect (`BlockedByUnknown`), preventing duplicate messages or double refunds.
 3. Inspect the receiver/Telegram state (or check the payment/message ledger), then explicitly reconcile the outbox entry (`ReconcileAction::MarkDelivered` or `ReconcileAction::Retry`) before clearing the block.
 
-### Inspecting & Replaying `FailureLog` (`S3`)
+### Inspecting & Replaying `FailureLog`
 
 1. List failed or timed-out turns via `FailureLog::list(...)` (kept strictly outside normal user command routes).
 2. Fix the underlying outage or permission issue.
@@ -130,9 +130,9 @@ When a network timeout or crash occurs **after** transmitting a non-idempotent A
 | Topology | Storage / Coordination | Process Limit | What Survives Crash |
 | --- | --- | --- | --- |
 | Single process + memory | `Registry` (in-memory) | **1 process** | Nothing across restart; best-effort only |
-| Single process + SQLite | `SqliteStore` / `SqliteDurableHost` | **1 bot process** per DB file (`S4` workers may share the file via CAS) | Sessions, counters, reminders, `S7` inbox/outbox/receipts |
-| Multi-worker + PostgreSQL | `PostgresKvStore` / `PostgresDurableHost` | **N workers** sharing one DB with `OwnerEpoch` fencing & CAS | Same as SQLite plus cross-worker failover and shared `S4` claiming |
-| Replicated cluster | `relega-cluster-net` (3 or 5 voters + workers, TCP+mTLS) | **3+ voters** (survives minority failure; 2-of-3 quorum) | Quorum-replicated inbox, snapshots, handoff, and `DM4` external delivery claims |
+| Single process + SQLite | `SqliteStore` / `SqliteDurableHost` | **1 bot process** per DB file (scheduler workers may share the file via CAS) | Sessions, counters, reminders, durable inbox/outbox/receipts |
+| Multi-worker + PostgreSQL | `PostgresKvStore` / `PostgresDurableHost` | **N workers** sharing one DB with `OwnerEpoch` fencing & CAS | Same as SQLite plus cross-worker failover and shared schedule claiming |
+| Replicated cluster | `relega-cluster-net` (3 or 5 voters + workers, TCP+mTLS) | **3+ voters** (survives minority failure; 2-of-3 quorum) | Quorum-replicated inbox, snapshots, handoff, and external delivery claims |
 
 > **Multi-process rule:** Never run two polling loops for the same bot token, and never mount two independent writers without `OwnerEpoch` fencing (`VersionedSessionStore::claim_owner`) or transactional CAS (`PostgresDurableHost` / `ClusterNode`).
 

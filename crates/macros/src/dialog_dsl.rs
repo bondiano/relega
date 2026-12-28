@@ -1,4 +1,4 @@
-//! Implementation of the typed `dialog!` procedural macro (v2).
+//! Implementation of the typed `dialog!` procedural macro.
 //!
 //! Enforces compile-time guarantees across non-linear graph dialogs:
 //! 1. Scoped navigation `Nav<Step, Sub>` (cannot jump to foreign steps or unattached subdialogs).

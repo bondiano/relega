@@ -19,7 +19,8 @@ use crate::scene::Scene;
 #[cfg(feature = "std")]
 use crate::scope::TurnScope;
 
-/// Diagnostic trace of the selected route leaf and handler stored in [`crate::scope::TurnScope`] (`P2`).
+/// Diagnostic trace of the selected route leaf and handler stored in `TurnScope`
+/// when `std` is enabled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteMatch {
     /// Outermost-to-innermost named groups enclosing the matched route.

@@ -1,4 +1,4 @@
-//! Startup command-menu synchronization (`setMyCommands` / `deleteMyCommands`) (`P4`: `AC-P4.1`, `AC-P4.2`).
+//! Startup command-menu synchronization (`setMyCommands` / `deleteMyCommands`).
 
 use relega_client::Execute;
 use relega_client::requests::{DeleteMyCommands, SetMyCommands};
@@ -7,7 +7,7 @@ use relega_core::metadata::{
 };
 use thiserror::Error;
 
-/// Failure returned when startup command publication fails (`AC-P4.2`).
+/// Failure returned when startup command publication fails before `on_start`.
 #[derive(Debug, Error)]
 pub enum CommandSyncError<E> {
     /// Command menu plan violated Telegram validation rules (invalid name, >256-char description, or >100 commands).
@@ -24,7 +24,7 @@ pub enum CommandSyncError<E> {
     },
 }
 
-/// Publish a planned command catalog to Telegram (`AC-P4.1`, `AC-P4.2`).
+/// Publish a planned command catalog to Telegram across configured scopes and locales.
 ///
 /// Validates the plan first and stops on the first error so startup fails before `on_start` runs.
 pub async fn publish_commands<A, E>(

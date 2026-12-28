@@ -1,4 +1,5 @@
-//! Session key namespaces for Discord guilds, direct messages, and shared channels (`AC-A5.2`).
+//! Session key namespaces isolating Discord guild members, direct messages, and
+//! opt-in shared guild channels.
 
 use std::fmt;
 
@@ -12,7 +13,11 @@ pub enum SessionKeyMode {
     SharedChannel,
 }
 
-/// Stable actor key passed to `Registry::keyed` and durable storage (`AC-A5.2`).
+/// Stable actor key passed to `Registry::keyed` and durable storage.
+///
+/// Keeps guild member sessions, DM sessions, and opt-in shared-channel sessions
+/// in disjoint namespaces so identical numeric channel/user snowflakes across DM
+/// and guild contexts never collide.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DiscordSessionKey {
     /// Server conversation isolated to one user inside one channel.
@@ -65,7 +70,7 @@ impl DiscordSessionKey {
         }
     }
 
-    /// Stable address string used by durable SQLite storage (`S7`/`MSG2`).
+    /// Stable canonical address string used as the durable SQLite actor and receipt scope.
     pub fn durable_address(&self) -> String {
         match self {
             Self::GuildMember {

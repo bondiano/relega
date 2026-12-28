@@ -1,17 +1,18 @@
-# One room on a device, in a browser and in a cluster simulation
+# Portable Room Model (Device, WebSocket, and Cluster Simulation)
 
-[Project](../../README.md) · [WebSocket demo](../webchat/README.md) · [Domain roadmap](../../docs/roadmap/domains.md) · [ESP32 setup](../../README.md#building-for-esp32)
+[Project](../../README.md) · [Examples](../README.md) · [WebSocket Demo](../webchat/README.md) · [Cluster](../../docs/cluster.md) · [ESP32 Guide](../../docs/esp32.md)
 
-The [room library](src/lib.rs) uses `no_std` with `alloc`. Its only normal dependency is `relega-core` with default features disabled. There are two independent ways to use it.
+The [room library](src/lib.rs) is `#![no_std]` with `alloc`. Its only normal dependency is `relega-core` with default features disabled. It provides three portable domain building blocks reused across embedded devices, WebSocket servers, and replicated clusters:
 
-* **Conversation.** `RoomBot` handles a complete text frame. It combines the [registration scene](../shared/profile.rs) with a per-conversation `/visit` command. The WebSocket service and the [device example](examples/device.rs) use exactly this plugin. The [Telegram scenario](../../tests/scenes.rs) reuses the registration scene through `text_scene_with`.
-* **Counter.** `Room::decide(&Visit(count))` checks group size and overflow. `Room::evolve(&Visited { total })` applies a fact. A sensor can use this fixed-size model without constructing strings or running an async executor.
+- **Conversation (`RoomBot`, `Session` in `src/lib.rs`):** Handles a complete UTF-8 text frame by combining the shared [registration scene](../shared/profile.rs) with a per-conversation `/visit` command. Both [`examples/webchat`](../webchat/README.md) and the [device adapter](examples/device.rs) run this exact plugin; the [Telegram scenario](../../tests/scenes.rs) reuses the registration scene via `text_scene_with`.
+- **Fixed-size visitor counter (`Room` in `src/lib.rs`):** Pure `Aggregate` where `Room::decide(&Visit(count))` rejects empty groups and `u32` overflow, and `Room::evolve(&Visited { total })` applies the committed fact. A sensor can run this model without allocating strings or starting an async executor.
+- **Multi-member room and isolated private dialog (`GroupRoom`, `PrivateDialog`, `react_as_bot` in `src/group.rs`):** Pure `#![no_std]` room state with owner-managed membership, monotonic sequence numbers, bounded history ring buffer, loop-proof bot participant reactions, and a separate per-user private dialog — reused by [`examples/webrooms`](../webrooms/README.md).
 
-The text path calls the room's decision directly. Every `/visit` is a new arrival, even after a lost reply. The sensor path uses [`Entity::submit`](../../crates/core/src/domain.rs) to distinguish a retry from a new arrival. The two paths have independent state.
+The text path calls `Room::decide` directly: every `/visit` counts a new arrival even if a previous reply was dropped. The sensor path wraps `Room` in [`Entity`](../../crates/core/src/domain.rs) to distinguish retries from new arrivals via explicit command IDs. The two paths keep independent state.
 
-## Firmware integration
+## Firmware Integration (ESP32)
 
-The commands below build the library and the [device adapter](examples/device.rs) as release `rlib` artifacts. Install the [toolchain for your board](../../README.md#building-for-esp32) first.
+The commands below cross-compile the library and [device adapter](examples/device.rs) as release `rlib` artifacts. Install the board toolchain first (see [ESP32 builds](../../docs/esp32.md#builds)).
 
 | Chip | Target | Build |
 | --- | --- | --- |
@@ -19,16 +20,25 @@ The commands below build the library and the [device adapter](examples/device.rs
 | ESP32-C6 | `riscv32imac-unknown-none-elf` | `cargo room-c6` |
 | ESP32 | `xtensa-esp32-none-elf` | `cargo +esp room-esp32` |
 
-For text, allocate one `Actor<Session, Frame>` per active room. Pass each complete UTF-8 input to `on_text` and await the result before the next turn. Set `Frame::send` to a nonblocking enqueue function. If the queue is full, return the reply as an error so the actor retains the previous state. Keep the actor across reconnects. Bound input length and the number of active sessions to the device's memory budget.
+- **Text mode:** Allocate one `Actor<Session, Frame>` per active room. Pass each complete UTF-8 input to `on_text` and await the turn before starting the next. Implement `Frame::send` as a nonblocking enqueue that returns the reply as `Err` when the queue is full so the actor retains its prior state. Keep the actor across reconnects and bound input length and session count to the board's RAM budget. Firmware supplies the allocator, executor, frame decoder, output queue, and any transport (UART or WebSocket/TLS). These builds produce `rlib` libraries and do not link or flash firmware images.
+- **Sensor mode:** Keep one `Entity<i64, Room>` per address. Call `on_arrival` with a strictly increasing `command_id` from a single writer. Retry the same `(command_id, count)` after an uncertain send. Publish the fact returned by `pending()`, and call `acknowledge(&address, command_id)` only once the receiver confirms that fact.
 
-Firmware supplies the allocator, executor, frame decoder and output queue. For a WebSocket connection it also supplies the network stack, handshake, fragmentation handling and any TLS. A UART line works as a local input. The builds do not link or flash a firmware image.
+## Guarantees and Failure Boundaries
 
-For a sensor, keep one `Entity<i64, Room>` per address. Call `on_arrival` with a strictly increasing command ID from one writer. Retry the same ID and count after an uncertain result. Publish the fact returned by `pending()`, and call `acknowledge(&address, command_id)` only when the receiver confirms that fact. One unconfirmed fact blocks further changes. The host retains only the latest receipt, including a rejection. A reset loses the state, receipt and pending fact.
+- **Single unconfirmed fact gate (`tests/portable.rs`):** Submitting ID `42` with count `3` twice keeps `total = 3` and leaves the original pending fact intact. Submitting ID `42` with a different count returns `SubmitError::Conflict`. Submitting ID `45` while `42` is unacknowledged returns `SubmitError::Pending`. After acknowledging `42`, retrying `45` advances the total to `5`, and a late acknowledgment for `42` cannot retire `45`. Rejected commands retain their receipt without emitting a pending fact.
+- **Volatile RAM boundary on `Entity`:** An in-memory `Entity` loses state, receipts, and pending facts on power reset. See [ESP32 ownership roles](../../docs/esp32.md#roles), [`relega-device`](../../crates/device/README.md) for the host-verified `#![no_std]` `FlashStore` + MQTT 5 engine, and [flash persistence](../../docs/esp32.md#flash) for the host-vs-hardware evidence boundary.
+- **CBOR wire compatibility (`tests/cbor_device.rs`):** Verifies the shared golden CBOR wire fixtures decode on the device side and apply cleanly into `Entity<i64, Room>`.
+- **Multi-host replication parity (`tests/replication.rs`):** Runs identical visits through a local `Entity` and a three-voter `Network::for_entities` cluster simulation (`Begin` -> pure `decide`/`evolve` -> `Finish`). Verifies planned ownership handoff before delivery, rejection of stale owner acknowledgments, duplicate retry convergence, and voter crash/restart recovery to the same total (`5`) with zero orphaned outbox entries. Live multi-process TCP+mTLS execution with external delivery lives in [`relega-cluster-net`](../../crates/cluster-net/src/lib.rs); tune explicit log compaction (`Event::Compact`) and receipt pruning (`Command::PruneReceipts`) before placing a voter on a constrained board.
 
-For example, submit ID 42 with count 3 twice. The total stays at 3 and the original fact remains pending. Submitting ID 45 with count 2 returns `Pending`. Acknowledge 42 and retry 45 to reach 5. A late acknowledgment for 42 cannot retire 45. See the [ESP32 roles](../../docs/roadmap/esp32.md#roles) for ownership choices, [`relega-device`](../../crates/device/README.md) for the host-verified `#![no_std]` `FlashStore` + MQTT 5 engine, and [flash tests](../../docs/roadmap/esp32.md#flash) for the remaining physical board power-cut runs.
+## Run and Test
 
-## Check the same decision on two hosts
+```sh
+# All portable, group, CBOR fixture, and cluster simulation tests
+cargo test --locked -p relega-room
 
-Run `cargo test --locked -p relega-room`. The [local tests](tests/portable.rs) check retries, rejections, stale acknowledgments and capacity. The [replication test](tests/replication.rs) runs two visits through a local entity and a three-voter `Network::for_entities`. A worker reads the input and snapshot after `Begin`. `Finish` records the resulting snapshot and pending fact together. The test transfers ownership before delivery, rejects a late acknowledgment and reboots a replica. The final count is five on every host and the acknowledged facts stay retired.
+# Cluster replication parity test only
+cargo test --locked -p relega-room --test replication
 
-The simulator runs on the development machine; explicit log compaction (`Event::Compact`) and receipt pruning (`Command::PruneReceipts`) are implemented in `relega-cluster`, and live multi-process TCP+mTLS execution with `DM4` external delivery lives in [`relega-cluster-net`](../../crates/cluster-net/src/lib.rs). Tune explicit pruning and memory budgets before running a voter on a constrained board.
+# Device CBOR fixture test only
+cargo test --locked -p relega-room --test cbor_device
+```

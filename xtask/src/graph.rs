@@ -690,6 +690,7 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                 "normal",
                 "relega-client"
                     | "relega-core"
+                    | "relega-macros"
                     | "relega-sqlite"
                     | "relega-storage"
                     | "relega-tokio"
@@ -730,6 +731,7 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                 "normal",
                 "relega-client"
                     | "relega-core"
+                    | "relega-macros"
                     | "relega-sqlite"
                     | "relega-storage"
                     | "serde"

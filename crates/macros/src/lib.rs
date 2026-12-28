@@ -255,7 +255,8 @@ fn expand(input: TokenStream) -> Result<TokenStream, Error> {
     .map_err(|_| (name.span(), "could not generate Scene implementation"))
 }
 
-/// Derive `relega_flow::FlowStep` with explicit, refactor-safe on-disk step names (`D2`).
+/// Derive `relega_flow::FlowStep` and `wire_name_const` with explicit, refactor-safe
+/// on-disk step names.
 ///
 /// Every variant of the unit enum **must** carry `#[step("wire_name")]` with a unique,
 /// non-empty string literal so renaming a Rust enum variant can never silently break
@@ -714,7 +715,7 @@ pub fn derive_dialog_form(input: TokenStream) -> TokenStream {
         .unwrap_or_else(|(span, message)| diagnostic(span, message))
 }
 
-/// Declare a compile-time-verified interactive graph dialog (`dialog!` v2).
+/// Declare a compile-time-verified interactive graph dialog.
 ///
 /// Enforces at compile time:
 /// 1. Scoped navigation `Nav<Step, Sub>` preventing jumps to foreign steps or unattached subdialogs.

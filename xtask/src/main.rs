@@ -68,7 +68,7 @@ enum CliCommand {
     Doc,
     /// Run TLA+ / TLC formal model checking on `specs/tla/`
     Tla,
-    /// Run release-mode post-R6 load, auto-migration, and isolation benchmarks
+    /// Run release-mode cluster load, auto-migration, and isolation benchmarks
     Bench,
     /// Run lint, workspace tests, and strict rustdoc checks
     Check,
@@ -96,7 +96,7 @@ enum TestSuite {
     Core,
     /// Test the automation harness, graph rules, style checks, and codegen (`xtask`)
     Xtask,
-    /// Run S5 real-server backend verification suites (PostgreSQL, Redis, and Valkey)
+    /// Run real-server backend verification suites (PostgreSQL, Redis, and Valkey)
     Backends,
 }
 
@@ -214,7 +214,7 @@ fn check() -> Result<()> {
         "--features",
         "regex",
         "--test",
-        "p2_p3_routing_middleware",
+        "routing_and_middleware",
     ])?;
     cargo(&[
         "test",
@@ -286,9 +286,9 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
                 "--features",
                 "regex",
                 "--test",
-                "p2_p3_routing_middleware",
+                "routing_and_middleware",
                 "--test",
-                "e5_reactions_and_104",
+                "reactions_and_api",
             ])?;
             cargo(&[
                 "test",
@@ -300,9 +300,9 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
                 "--test",
                 "scenes",
                 "--test",
-                "p1_updates",
+                "updates",
                 "--test",
-                "p5_p6_replies_and_keyboards",
+                "replies_and_keyboards",
                 "--test",
                 "compile_fail",
                 "--test",

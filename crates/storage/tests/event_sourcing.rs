@@ -1,6 +1,6 @@
 //! Verification tests for `KvScheduleStore`, the unified async `DurableHost` trait,
-//! `S1` unordered/realtime conformance, and optional event sourcing + safe compaction
-//! (`AC-S8.1`..`AC-S8.4`) on `MemoryDurableHost`.
+//! unordered/realtime KV conformance, and optional event sourcing with safe two-phase
+//! compaction on `MemoryDurableHost`.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -185,7 +185,7 @@ impl SnapshotCodec<TrackedAggregate> for FailingDecodeSnapshotCodec {
 }
 
 #[tokio::test]
-async fn s1_conformance_unordered_and_realtime_modes_pass_on_memory_store() {
+async fn kv_conformance_unordered_and_realtime_modes_pass_on_memory_store() {
     let clock = ManualClock::new(10_000);
     let store = MemoryStore::new(clock.clone());
     verify_kv_backend_with(&store, &clock, ScanOrder::Unordered).await;
@@ -283,10 +283,10 @@ async fn kv_schedule_store_cas_competition_and_unknown_handler_preservation() {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "verifies AC-S8.1 concurrent Tx2 stream-revision race, mismatched stream guard rejection, retry idempotence before/after compaction, and refusal non-advance"
+    reason = "verifies concurrent Tx2 stream-revision race, mismatched stream guard rejection, retry idempotence before/after compaction, and refusal non-advance"
 )]
 #[tokio::test]
-async fn ac_s8_1_memory_concurrent_tx2_race_retry_rejection_and_stream_guard_validation() {
+async fn memory_concurrent_tx2_race_retry_rejection_and_stream_guard_validation() {
     let clock = ManualClock::new(1_000);
     let host = MemoryDurableHost::new(clock);
     let addr_a = "acct:race-a";
@@ -583,10 +583,10 @@ async fn ac_s8_1_memory_concurrent_tx2_race_retry_rejection_and_stream_guard_val
 
 #[expect(
     clippy::too_many_lines,
-    reason = "verifies full AC-S8.2 memory lifecycle: 1,000 events, v1->v2 fact & snapshot migration, zero side effects during replay, unknown schemas, strict HistoryGap, corrupt fallback/fail-closed, and compact_verified"
+    reason = "verifies full in-memory replay lifecycle: 1,000 events, v1->v2 fact and snapshot migration, zero side effects during replay, unknown schemas, strict HistoryGap, corrupt fallback/fail-closed, and compact_verified"
 )]
 #[tokio::test]
-async fn ac_s8_2_memory_1000_events_v1_v2_migration_no_side_effects_gap_and_compact_verified() {
+async fn memory_1000_events_v1_v2_migration_no_side_effects_gap_and_compact_verified() {
     let clock = ManualClock::new(10_000);
     let host = MemoryDurableHost::new(clock);
     let addr = "room:counter:1";
@@ -873,7 +873,7 @@ async fn ac_s8_2_memory_1000_events_v1_v2_migration_no_side_effects_gap_and_comp
         range_before
     );
 
-    // 4. UnknownSnapshotSchema AND UnknownFactSchema BOTH fail closed (`AC-S8.2`).
+    // 4. UnknownSnapshotSchema and UnknownFactSchema both fail closed.
     let unknown_cp = VerifiedCheckpoint::new(
         &stream_id,
         99,
@@ -1037,11 +1037,10 @@ async fn ac_s8_2_memory_1000_events_v1_v2_migration_no_side_effects_gap_and_comp
 
 #[expect(
     clippy::too_many_lines,
-    reason = "verifies AC-S8.3 CheckpointInvalid guards, Memory audit_retain_from, BlockActive vs AllowResyncWithCheckpoint, full resync_subscription catch-up, and AC-S8.4 receipt/source-offset/outbox independence"
+    reason = "verifies CheckpointInvalid guards, audit_retain_from, BlockActive vs AllowResyncWithCheckpoint, full resync_subscription catch-up, and receipt/source-offset/outbox independence"
 )]
 #[tokio::test]
-async fn ac_s8_3_and_s8_4_memory_retention_guards_checkpoint_invalid_resync_and_receipt_isolation()
-{
+async fn memory_retention_guards_checkpoint_invalid_resync_and_receipt_isolation() {
     let clock = ManualClock::new(20_000);
     let host = MemoryDurableHost::new(clock.clone());
     let addr = "order:mem:42";
@@ -1161,7 +1160,7 @@ async fn ac_s8_3_and_s8_4_memory_retention_guards_checkpoint_invalid_resync_and_
         .await
         .expect("mark unknown");
 
-    // 1. DurableError::CheckpointInvalid invariants (`AC-S8.3`):
+    // 1. DurableError::CheckpointInvalid invariants:
     //    (a) pruning without any checkpoint fails with CheckpointInvalid.
     assert!(matches!(
         DurableHost::prune_stream_with_policy(&host, &stream_id, 10, RetentionPolicy::default())
@@ -1284,7 +1283,7 @@ async fn ac_s8_3_and_s8_4_memory_retention_guards_checkpoint_invalid_resync_and_
     assert_eq!(audit_capped.pruned_events, 14);
     assert_eq!(audit_capped.earliest_pos, 15);
 
-    // 3. Full `resync_subscription` catch-up (`AC-S8.3`, `AC-MSG3.4`):
+    // 3. Full `resync_subscription` catch-up:
     //    observe Gap + Checkpoint -> apply checkpoint -> resync_subscription -> poll suffix gap-free!
     let poll_gap = DurableHost::poll_subscription(&host, "proj-1", &stream_id, 10)
         .await
@@ -1327,7 +1326,7 @@ async fn ac_s8_3_and_s8_4_memory_retention_guards_checkpoint_invalid_resync_and_
     }
     assert_eq!(proj_state.inner, live.inner);
 
-    // 4. AC-S8.4: `prune_completed_receipts` + `confirm_source_offset` + outbox #10 exact DurableEffectId
+    // 4. `prune_completed_receipts` + `confirm_source_offset` + outbox #10 exact DurableEffectId
     //    survives AFTER event #10 was pruned (`earliest_pos == 15 > 10`)!
     clock.advance(Duration::from_secs(120));
     DurableHost::confirm_source_offset(&host, "tg:bot1", 102)

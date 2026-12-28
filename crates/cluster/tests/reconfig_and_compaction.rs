@@ -1,5 +1,5 @@
 //! Joint Consensus reconfiguration (`ReconfigureJoint` -> `ReconfigureFinalize`),
-//! snapshot-based consensus-log compaction (`AC-S8.5`), `InstallSnapshot` catch-up,
+//! snapshot-based consensus-log compaction, `InstallSnapshot` catch-up,
 //! and explicit `PruneReceipts` tests directly over `#![no_std]` `relega-cluster`.
 
 use std::collections::VecDeque;
@@ -641,7 +641,7 @@ fn step_and_persist(replica: &mut Replica, disk: &mut Durable, event: Event) -> 
 }
 
 #[test]
-fn ac_s8_5_voting_metadata_preserved_across_compact_and_reopen() {
+fn voting_metadata_preserved_across_compact_and_reopen() {
     let mut disk = Durable::for_entities(1, [1, 2, 3], 8, 3);
     let mut replica = Replica::open(Worker { node: 1, boot: 1 }, disk.clone());
     let key = ChatKey::entity(33, 44);
@@ -746,7 +746,7 @@ fn ac_s8_5_voting_metadata_preserved_across_compact_and_reopen() {
 }
 
 #[test]
-fn ac_s8_5_ballot_counter_preserved_across_install_snapshot() {
+fn ballot_counter_preserved_across_install_snapshot() {
     let mut disk = Durable::for_entities(1, [1, 2, 3], 8, 3);
     let mut replica = Replica::open(Worker { node: 1, boot: 1 }, disk.clone());
     let key = ChatKey::entity(33, 45);

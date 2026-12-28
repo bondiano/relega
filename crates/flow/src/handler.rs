@@ -1,5 +1,5 @@
 //! Reusable built-in step handlers for text prompts, validation with retry hints,
-//! callbacks, and auto-continuing messages (`AC-D2.2`).
+//! callbacks, and auto-continuing messages.
 
 use std::sync::Arc;
 
@@ -24,7 +24,7 @@ type ApplyFn<D, Parsed> = Arc<dyn Fn(&mut D, Parsed) + Send + Sync>;
 pub type StepFuture<'a, Step, D, Out, E> = FlowFuture<'a, Result<StepDecision<Step, D, Out>, E>>;
 
 /// Builder for a validated text-input flow step supporting prompt, filter,
-/// validator, attempt counter, retry hint, max attempts, and per-wait timeout (`AC-D2.2`).
+/// validator, attempt counter, retry hint, max attempts, and per-wait timeout.
 #[must_use]
 pub struct TextStep<Step, D, Ctx, E, Parsed = String> {
     prompt: PromptFn<D, Ctx, E>,
@@ -208,7 +208,7 @@ where
 }
 
 /// Build an auto-continuing message step that runs `send_message` and immediately
-/// advances to `next_step` without waiting (`AC-D2.2`).
+/// advances to `next_step` without waiting.
 pub fn message_step<Step, D, Ctx, E, Out, F>(
     send_message: F,
     next_step: Step,
@@ -235,7 +235,7 @@ where
     }
 }
 
-/// Build a callback-button step waiting exclusively for [`WaitKind::Callback`] (`AC-D2.2`).
+/// Build a callback-button step waiting exclusively for [`WaitKind::Callback`].
 pub fn callback_step<Step, D, Ctx, E, Out, P, Handle>(
     prefix: Option<String>,
     timeout_ms: Option<u64>,

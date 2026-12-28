@@ -1,16 +1,37 @@
-//! Shared by the runnable example and the public API integration tests (`M2`, `P2–P7`).
+//! Pluggable admin media-management feature shared by the runnable example and
+//! public API integration tests.
+//!
+//! Demonstrates `#[derive(BotCommands)]`, `#[derive(Scene)]`, `impl_scene!`,
+//! scoped `Router::authorize` with typed `Grant<MediaAdmin>`, audit and typing
+//! middleware, typed `CallbackCodec` revision guards, and fallthrough to sibling
+//! plugins.
 
 use relega::album::IncomingAlbum;
 use relega::bot::{Change, Context, Plugin};
 use relega::keyboard::{CallbackCodec, InlineKeyboard, inline_callback};
 use relega::model::{CallbackQuery, Update};
 use relega::router::{
-    Access, Callback, Command, FromContext, Grant, Next, Photo, Res, Router, State, Text, album,
-    callback_codec, callback_prefix, command, command_for, exact, photo, private,
+    Access, Callback, CommandArgsError, FromContext, Grant, Next, Photo, Res, Router, State, Text,
+    album, bot_commands, bot_commands_for, callback_codec, callback_prefix, exact, photo, private,
 };
-use relega::{Scene, impl_scene};
+use relega::{BotCommands, Scene, impl_scene};
 
 use super::support::{Admins, Audit, Chat, Failure, Services};
+
+#[derive(BotCommands, Debug, PartialEq, Eq)]
+#[command(crate = relega)]
+enum AdminCommand {
+    /// Start uploading media to an optional album name
+    #[command(rest)]
+    Media(Option<String>),
+}
+
+#[derive(BotCommands, Debug, PartialEq, Eq)]
+#[command(crate = relega)]
+enum CancelCommand {
+    /// Cancel the active upload or confirmation
+    Cancel,
+}
 
 #[derive(Scene, Debug, Default, PartialEq, Eq, Clone)]
 #[scene(name = "admin_media")]
@@ -63,7 +84,7 @@ pub(crate) fn admin_feature() -> impl Plugin<Media, Failure, Services> {
     let protected = impl_scene! {
         Media {
             Idle => {
-                command_for("media", "demo_bot") => start_upload,
+                bot_commands_for::<AdminCommand>("demo_bot") => start_upload else ignore_command_args,
                 exact("Remove all") => ask_clear,
             },
             Upload => {
@@ -78,7 +99,7 @@ pub(crate) fn admin_feature() -> impl Plugin<Media, Failure, Services> {
     .layer(typing)
     .authorize(media_access, no_rights)
     .on(callback_codec(clear_no_codec()), cancel_clear)
-    .on(command("cancel"), cancel)
+    .on_result(bot_commands::<CancelCommand>(), cancel, ignore_command_args)
     .layer(audit)
     .run_if(is_admin)
     .run_if(private);
@@ -184,15 +205,24 @@ pub(crate) async fn typing(chat: Chat, next: impl Next<Media, Failure>) -> Turn 
     next.run().await
 }
 
-async fn start_upload(Command { args }: Command, admin: Grant<MediaAdmin>, chat: Chat) -> Turn {
-    if args.is_empty() {
+async fn ignore_command_args(_: CommandArgsError) -> Turn {
+    Ok(Change::Pass)
+}
+
+async fn start_upload(
+    AdminCommand::Media(album): AdminCommand,
+    admin: Grant<MediaAdmin>,
+    chat: Chat,
+) -> Turn {
+    let album = album.unwrap_or_default();
+    if album.is_empty() {
         chat.send("Send a photo").await?;
     } else {
-        chat.send(format!("Send a photo for album \"{args}\""))
+        chat.send(format!("Send a photo for album \"{album}\""))
             .await?;
     }
     Ok(Change::Set(Media::Upload {
-        album: args,
+        album,
         collection_id: admin.collection_id,
         owner: chat.sender,
     }))
@@ -317,7 +347,11 @@ async fn cancel_clear(cb: Callback<i64>, State(state): State<Media>, chat: Chat)
     Ok(Change::Set(Media::Idle))
 }
 
-async fn cancel(_: Command, State(state): State<Media>, chat: Chat) -> Turn {
+async fn cancel(
+    CancelCommand::Cancel: CancelCommand,
+    State(state): State<Media>,
+    chat: Chat,
+) -> Turn {
     if matches!(state, Media::Idle)
         || matches!(
             state,

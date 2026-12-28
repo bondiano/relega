@@ -1,4 +1,4 @@
-//! Versioned session persistence, owner epoch fencing, and shared [`SharedStore`] (`S2`).
+//! Versioned session persistence, owner epoch fencing, and shared [`SharedStore`].
 
 use std::fmt;
 use std::time::Duration;
@@ -185,7 +185,7 @@ struct StoredEnvelope {
     epoch: Option<OwnerEpoch>,
 }
 
-/// Live in-memory session handle attached to one key owner (`S2`).
+/// Live in-memory session handle attached to one key owner.
 pub struct SessionHandle<S> {
     key: String,
     state: S,
@@ -254,7 +254,7 @@ impl<S> SessionHandle<S> {
 }
 
 /// Versioned session persistence driver supporting migrations, write/read policies,
-/// and independent owner-epoch fencing (`S2`).
+/// and independent owner-epoch fencing.
 #[derive(Clone, Debug)]
 pub struct VersionedSessionStore<B, C> {
     backend: B,
@@ -567,7 +567,7 @@ where
     }
 }
 
-/// Typed key namespaces for [`SharedStore`] (`AC-S2.4`).
+/// Typed key namespaces for [`SharedStore`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum StoreKey {
     /// Per-chat shared state (for example group message counter).
@@ -592,7 +592,7 @@ impl StoreKey {
 }
 
 /// Cache-free shared [`KeyValueStore`] wrapper for chat, user, global, and custom
-/// state updated atomically via compare-and-set (`AC-S2.4`).
+/// state updated atomically via compare-and-set.
 #[derive(Clone, Debug)]
 pub struct SharedStore<B> {
     backend: B,

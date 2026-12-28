@@ -1,4 +1,4 @@
-//! Persistent sequential and conditional flow composition (`AC-D3.4`).
+//! Persistent sequential and conditional flow composition.
 //!
 //! Composed flows run their child stages as persisted subflows so intermediate
 //! `Wait` steps and process restarts resume cleanly without skipping stages.
@@ -70,7 +70,7 @@ where
     Ctx: Send + Sync + 'static,
     E: Send + 'static,
 {
-    /// Wrap any typed persistent [`Flow`] as a composable stage (`AC-D3.4`).
+    /// Wrap any typed persistent [`Flow`] as a composable stage.
     ///
     /// `build_initial` derives the stage's initial data from the composed state
     /// (`seed` and all prior stage `outputs`).
@@ -128,7 +128,7 @@ where
     }
 }
 
-/// Compose `stages` into a single persistent sequential [`Flow`] (`AC-D3.4`).
+/// Compose `stages` into a single persistent sequential [`Flow`].
 ///
 /// Stage `i + 1` starts only after stage `i` completes (including across `Wait`
 /// steps and process restarts). Completing the final stage finishes the composed
@@ -178,7 +178,7 @@ where
         .build()
 }
 
-/// Compose two persistent flows behind a runtime `predicate` evaluated on initial state (`AC-D3.4`).
+/// Compose two persistent flows behind a runtime `predicate` evaluated on initial state.
 ///
 /// The chosen branch executes persistently (including `Wait` steps and restarts) and
 /// finishes the composed flow with the branch's serialized output.

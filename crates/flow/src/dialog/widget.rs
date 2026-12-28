@@ -1,4 +1,4 @@
-//! Built-in managed keyboard widgets for dialogs (`D5`: `AC-D5.1`, `AC-D5.2`).
+//! Built-in managed keyboard widgets for live-message dialogs.
 //!
 //! Includes all 8 built-in widgets (`pager`, `select`, `radio`, `multiselect`,
 //! `paged_select`, `list_group`, `counter`, zero-dependency Gregorian `calendar`)
@@ -78,7 +78,7 @@ pub fn widget_action_id(widget_id: &str, cmd: &str) -> String {
 }
 
 /// Encode a widget static action sample including a representative argument (`w:<widget_id>:<cmd>:<arg>`),
-/// used during build-time 64-byte budget checks (`AC-D5.3`).
+/// used during build-time 64-byte budget checks.
 #[must_use]
 pub fn widget_action_id_with_arg(widget_id: &str, cmd: &str, arg: &str) -> String {
     format!("w:{widget_id}:{cmd}:{arg}")
@@ -102,7 +102,7 @@ pub fn parse_widget_event(event: &ActionEvent) -> Option<(String, String, Option
 }
 
 // ---------------------------------------------------------------------------
-// 1. Pager (`AC-D5.1`)
+// 1. Pager
 // ---------------------------------------------------------------------------
 
 /// Page navigation widget (`‹  2/5  ›`). Hidden automatically when all items fit on one page.
@@ -122,7 +122,7 @@ where
 }
 
 /// Page navigation widget starting on `initial_page` (0-based, clamped to valid page range)
-/// until the user navigates (`AC-D5.1`, `AC-D5.2`).
+/// until the user navigates.
 pub fn pager_with_initial<State, A, D, E, TotalFn>(
     id: impl Into<String>,
     page_size: usize,
@@ -178,7 +178,7 @@ pub fn current_page_or(store: &WidgetStore, default_page: usize) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Select (`AC-D5.1`)
+// 2. Select
 // ---------------------------------------------------------------------------
 
 /// One-shot item grid calling `on_selected` when an offered item is pressed.
@@ -241,7 +241,7 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// 3. Radio (`AC-D5.1`)
+// 3. Radio
 // ---------------------------------------------------------------------------
 
 /// Single-choice radio list persisted in the widget store (`labels.checked` / `labels.unchecked`).
@@ -313,7 +313,7 @@ pub fn radio_value(store: &WidgetStore) -> Option<&str> {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Multiselect (`AC-D5.1`)
+// 4. Multiselect
 // ---------------------------------------------------------------------------
 
 /// Multi-choice checkbox widget with `min`/`max` bounds and a conditional confirmation button.
@@ -340,7 +340,7 @@ where
 }
 
 /// Multi-choice checkbox widget pre-seeded with `initial_selected` item IDs until the user
-/// modifies or confirms the selection (`AC-D5.1`, `AC-D5.2`).
+/// modifies or confirms the selection.
 pub fn multiselect_with_initial<State, A, D, E, ItemsFn>(
     id: impl Into<String>,
     items: ItemsFn,
@@ -531,7 +531,7 @@ const fn within_bounds(count: usize, min: usize, max: usize) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Paged Select (`AC-D5.1`)
+// 5. Paged Select
 // ---------------------------------------------------------------------------
 
 /// Combined [`select`] and [`pager`] widget slicing items by `page_size` and rendering
@@ -562,7 +562,7 @@ where
 }
 
 /// Combined [`select`] and [`pager`] widget starting on `initial_page` (0-based, clamped)
-/// until the user navigates (`AC-D5.1`, `AC-D5.2`).
+/// until the user navigates.
 pub fn paged_select_with_initial<State, A, D, E, ItemsFn, OnSelected>(
     id: impl Into<String>,
     items: ItemsFn,
@@ -647,7 +647,7 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// 6. List Group (`AC-D5.1`)
+// 6. List Group
 // ---------------------------------------------------------------------------
 
 /// Renders one row of [`ItemAction`] buttons per offered item (for example `Open | Delete`).
@@ -735,7 +735,7 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// 7. Counter (`AC-D5.1`)
+// 7. Counter
 // ---------------------------------------------------------------------------
 
 /// Numeric stepper widget (`−  2  +`) clamped strictly within `min..=max`.
@@ -815,7 +815,7 @@ pub fn counter_value(store: &WidgetStore, default: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// 8. Zero-dependency Gregorian Calendar (`AC-D5.1`)
+// 8. Zero-dependency Gregorian Calendar
 // ---------------------------------------------------------------------------
 
 /// Validated proleptic Gregorian calendar date (`YYYY-MM-DD`).
@@ -844,7 +844,7 @@ impl CalendarDate {
     }
 
     /// Parse a strict `YYYY-MM-DD` date string (exact 4-2-2 ASCII digits, no signs),
-    /// validating leap-year boundaries (`AC-D5.1`).
+    /// validating leap-year boundaries.
     #[must_use]
     pub fn parse_iso(raw: &str) -> Option<Self> {
         let [y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1] = raw.as_bytes() else {
@@ -935,7 +935,7 @@ pub fn weekday_index(year: i32, month: u8, day: u8) -> usize {
     usize::try_from((zeller + 5) % 7).unwrap_or(0)
 }
 
-/// Month-grid date picker bounded by `[from, to]` with month paging (`AC-D5.1`).
+/// Month-grid date picker bounded by `[from, to]` with month paging.
 ///
 /// Rejects forged or invalid day payloads (for example Feb 29 on a non-leap year or
 /// dates outside `[from, to]`) without mutating state or calling `on_picked`.

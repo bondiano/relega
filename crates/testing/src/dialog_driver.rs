@@ -1,10 +1,11 @@
-//! High-level offline [`DialogDriver`] for testing `D4`/`D5` live-message dialogs (`T3`: `AC-T3.1`, `AC-T3.2`).
+//! High-level offline [`DialogDriver`] for testing live-message dialogs end to end.
 //!
 //! Tracks every rendered message's current and historical keyboard buttons alongside
 //! their original `message_id` and `callback_data`, supports pressing by visible label
 //! (with duplicate-label disambiguation), action ID, raw payload, or an older message
-//! snapshot, and drives real Telegram [`Update`]s through [`Bot`] + [`FlowRegistryPlugin`]
-//! + [`ChatActor`] with optional outer middleware/authorization plugins.
+//! snapshot across both `ShowMode::EditLive` and `ShowMode::AlwaysResend`, and drives
+//! real Telegram [`Update`]s through [`Bot`] + [`FlowRegistryPlugin`] + [`ChatActor`]
+//! with optional outer middleware/authorization plugins and per-session isolation.
 
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
@@ -40,18 +41,18 @@ use crate::mock::{Call, Calls, Mock, interactive_client};
 use crate::render::calls_transcript;
 
 /// Create a recording interactive mock client supporting all dialog text, media, edit,
-/// delete, and callback Bot API methods (`AC-T3.1`).
+/// delete, and callback Bot API methods.
 ///
-/// Semantic alias for [`interactive_client`] matching the `T3` text-dialog client helper.
+/// Semantic alias for [`interactive_client`] for text-dialog tests.
 #[must_use]
 pub fn text_client() -> (Client<Mock>, Calls) {
     interactive_client()
 }
 
 /// Create a recording interactive mock client supporting all dialog media, text, edit,
-/// delete, and callback Bot API methods (`AC-T3.1`).
+/// delete, and callback Bot API methods.
 ///
-/// Semantic alias for [`interactive_client`] matching the `T3` media-dialog client helper.
+/// Semantic alias for [`interactive_client`] for media-dialog tests.
 #[must_use]
 pub fn media_client() -> (Client<Mock>, Calls) {
     interactive_client()
@@ -78,7 +79,8 @@ pub struct DriverDeps<A, D> {
     pub locale: String,
 }
 
-/// Errors returned by [`DialogDriver`] operations (`AC-T3.1`).
+/// Errors returned by [`DialogDriver`] operations, including dialog build/flow failures,
+/// missing or ambiguous inline buttons, and persisted state decode failures.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum DriverError<E> {
@@ -105,7 +107,8 @@ pub enum DriverError<E> {
         /// Available labels on that message.
         available: Vec<String>,
     },
-    /// Multiple buttons share `label`; caller must use [`DialogDriver::press_label_nth`] or [`DialogDriver::press_action`] (`AC-T3.1`).
+    /// Multiple buttons share `label`; disambiguate with [`DialogDriver::press_label_nth`]
+    /// or [`DialogDriver::press_action`].
     AmbiguousLabel {
         /// Duplicate visible label.
         label: String,
@@ -359,7 +362,12 @@ where
     }
 }
 
-/// Offline test driver for a `D4`/`D5` [`Dialog`] (`AC-T3.1`, `AC-T3.2`).
+/// Offline test driver executing a live-message [`Dialog`] through real Telegram
+/// [`Update`]s, [`FlowRegistryPlugin`], and [`ChatActor`].
+///
+/// Records current and historical rendered keyboards per `message_id`, isolates
+/// state and live message IDs per `(chat_id, user_id)` session, and supports
+/// restart-recovery tests by sharing a persistent [`FlowStore`] across driver instances.
 pub struct DialogDriver<
     State,
     A,
@@ -466,7 +474,7 @@ where
 
     /// Construct a driver backed by a caller-assembled [`Program`] and shared [`FlowRegistry`]
     /// so full production middleware, authorization guards, and custom session types execute
-    /// verbatim through [`ChatActor::receive`] (`AC-T3.2`).
+    /// verbatim through [`ChatActor::receive`].
     pub fn for_program<S, BotDeps, P, Init>(
         dialog: Dialog<State, A, D, E>,
         deps: D,
@@ -533,7 +541,10 @@ where
     }
 
     /// Install an outer middleware or authorization [`Plugin`] that runs before
-    /// [`FlowRegistryPlugin`] inside the driver's [`Bot`] pipeline (`AC-T3.2`).
+    /// [`FlowRegistryPlugin`] inside the driver's [`Bot`] pipeline.
+    ///
+    /// Plugins run in registration order; returning a claim (`Change::Handled` or
+    /// `Change::Set`) intercepts the update before it reaches the dialog engine.
     #[must_use]
     pub fn with_plugin<P>(mut self, plugin: P) -> Self
     where
@@ -550,21 +561,21 @@ where
         self
     }
 
-    /// Switch the acting Telegram `user_id` (`AC-T3.1`).
+    /// Switch the acting Telegram `user_id` for subsequent turns and state queries.
     #[must_use]
     pub const fn as_user(mut self, user_id: i64) -> Self {
         self.user_id = user_id;
         self
     }
 
-    /// Switch the acting Telegram `chat_id` (`AC-T3.1`).
+    /// Switch the acting Telegram `chat_id` for subsequent turns and state queries.
     #[must_use]
     pub const fn in_chat(mut self, chat_id: i64) -> Self {
         self.chat_id = chat_id;
         self
     }
 
-    /// Switch the active locale string (`AC-T3.1`, `AC-D5.5`).
+    /// Switch the active locale string (BCP-47 or application key) passed in [`DialogCtx`].
     #[must_use]
     pub fn with_locale(mut self, locale: impl Into<String>) -> Self {
         self.locale = locale.into();
@@ -592,7 +603,8 @@ where
         &self.calls
     }
 
-    /// Render the full recorded Bot API transcript (`AC-T3.3`).
+    /// Render the full recorded Bot API transcript with canonically sorted JSON bodies
+    /// via [`calls_transcript`].
     #[must_use]
     pub fn transcript(&self) -> String {
         calls_transcript(&self.calls.snapshot())
@@ -644,7 +656,7 @@ where
         &self.registry
     }
 
-    /// Current persisted `instance_id`, or `None` if no dialog instance is active (`AC-T3.1`).
+    /// Current persisted `instance_id` for the active session, or `None` if no dialog instance is open.
     pub async fn instance_id(&self) -> Result<Option<String>, DriverError<E>> {
         let Some(raw) = self.load_raw_json().await? else {
             return Ok(None);
@@ -655,7 +667,7 @@ where
             .map(ToOwned::to_owned))
     }
 
-    /// Current persisted [`DialogInstanceData`], or `None` once closed (`AC-T3.1`).
+    /// Current persisted [`DialogInstanceData`] for the active session, or `None` once closed.
     pub async fn instance_data(&self) -> Result<Option<DialogInstanceData>, DriverError<E>> {
         let Some(raw) = self.load_raw_json().await? else {
             return Ok(None);
@@ -665,7 +677,7 @@ where
         Ok(Some(data))
     }
 
-    /// Current decoded typed dialog `State`, or `None` once closed (`AC-T3.1`).
+    /// Current decoded typed dialog `State` for the active session, or `None` once closed.
     pub async fn state(&self) -> Result<Option<State>, DriverError<E>> {
         let Some(data) = self.instance_data().await? else {
             return Ok(None);
@@ -674,7 +686,7 @@ where
         Ok(Some(self.dialog.decode_state(&ctx, &data.state)))
     }
 
-    /// Current persisted step history (`AC-T3.2`).
+    /// Current persisted step history for the active session (empty when no dialog is open).
     pub async fn history(&self) -> Result<Vec<String>, DriverError<E>> {
         let Some(raw) = self.load_raw_json().await? else {
             return Ok(Vec::new());
@@ -701,7 +713,9 @@ where
     }
 
     /// Active live Telegram `message_id` for the current `(chat_id, session_key)`, or `None`
-    /// if no dialog instance is open for this session (`AC-T3.1`).
+    /// if no dialog instance is open for this session.
+    ///
+    /// Never leaks a live message ID belonging to another user or chat.
     pub async fn message_id(&self) -> Result<Option<i64>, DriverError<E>> {
         let Some(data) = self.instance_data().await? else {
             return Ok(None);
@@ -715,7 +729,7 @@ where
             .copied())
     }
 
-    /// Start (or resume) the dialog (`AC-T3.1`).
+    /// Start (or resume) the dialog directly via [`start`] for the current `(chat_id, user_id)`.
     pub async fn start(&mut self) -> Result<(), DriverError<E>> {
         self.begin_turn();
         let ctx = self.make_ctx(true);
@@ -726,8 +740,7 @@ where
     }
 
     /// Dispatch a real Telegram [`Update`] through the driver's [`Program`] and [`ChatActor`],
-    /// honoring outer middleware/guards, [`FlowRegistryPlugin`], and persistent-step wait guards
-    /// (`AC-T3.2`).
+    /// honoring outer middleware/guards, [`FlowRegistryPlugin`], and persistent-step wait guards.
     pub async fn dispatch_update(&mut self, update: Update) -> Result<Outcome, DriverError<E>> {
         self.begin_turn();
         let session_key = UpdateView::parse(&update).map_or_else(
@@ -768,7 +781,7 @@ where
     }
 
     /// Send a real slash command (for example `"/cancel"` or `"/settings"`) through
-    /// [`Update`] / [`UpdateView`] / [`FlowRegistryPlugin`] (`AC-T3.1`, `AC-T3.2`).
+    /// [`Update`] / [`UpdateView`] / [`FlowRegistryPlugin`].
     pub async fn send_command(&mut self, command: impl Into<String>) -> Result<(), DriverError<E>> {
         let id = self.next_update_id_i64();
         let update = self.factory().command(id, command);
@@ -781,7 +794,8 @@ where
         self.send_command(command).await
     }
 
-    /// Refresh the open dialog in place without resetting state (`D4`).
+    /// Refresh the open dialog in place without resetting state, returning `false` when no
+    /// instance is active for the current session.
     pub async fn refresh(&mut self) -> Result<bool, DriverError<E>> {
         self.begin_turn();
         let ctx = self.make_ctx(false);
@@ -791,7 +805,7 @@ where
         Ok(ok)
     }
 
-    /// Cancel any existing instance and restart cleanly from scratch (`D4`).
+    /// Cancel any existing instance for the current session and restart cleanly from scratch.
     pub async fn restart(&mut self) -> Result<(), DriverError<E>> {
         self.begin_turn();
         let ctx = self.make_ctx(true);
@@ -817,7 +831,7 @@ where
         Ok(cancelled)
     }
 
-    /// Send a user text message to the active dialog (`AC-T3.1`).
+    /// Send a user text message to the active dialog through the full update pipeline.
     pub async fn send_text(&mut self, text: impl Into<String>) -> Result<(), DriverError<E>> {
         let id = self.next_update_id_i64();
         let update = self.factory().text(id, text);
@@ -825,7 +839,7 @@ where
         Ok(())
     }
 
-    /// Send a user photo message to the active dialog (`AC-T3.1`).
+    /// Send a user photo message carrying `file_ids` (ordered smallest to largest) to the active dialog.
     pub async fn send_photo(&mut self, file_ids: Vec<String>) -> Result<(), DriverError<E>> {
         let id = self.next_update_id_i64();
         let photos = file_ids.into_iter().map(factory::photo_size).collect();
@@ -834,9 +848,10 @@ where
         Ok(())
     }
 
-    /// Press a button by its exact visible `label` on the current live message (`AC-T3.1`).
+    /// Press a button by its exact visible `label` on the current live message.
     ///
-    /// Fails with [`DriverError::AmbiguousLabel`] if two or more buttons share `label`, and
+    /// Fails with [`DriverError::NoLiveMessage`] if no dialog is open,
+    /// [`DriverError::AmbiguousLabel`] if two or more buttons share `label`, and
     /// [`DriverError::ButtonNotFound`] if the button is not present on the current keyboard.
     pub async fn press(&mut self, label: &str) -> Result<(), DriverError<E>> {
         let msg_id = self.require_live_message_id().await?;
@@ -844,7 +859,8 @@ where
         self.press_data_on_message(msg_id, data).await
     }
 
-    /// Disambiguated label press selecting the zero-based `occurrence` of `label` (`AC-T3.1`).
+    /// Disambiguated label press selecting the zero-based `occurrence` of `label` on the
+    /// current live message.
     pub async fn press_label_nth(
         &mut self,
         label: &str,
@@ -855,11 +871,12 @@ where
         self.press_data_on_message(msg_id, data).await
     }
 
-    /// Press a button by `(action_id, arg)` on the current live message (`AC-T3.1`).
+    /// Press a button by `(action_id, arg)` on the current live message.
     ///
     /// Parses recorded buttons via [`parse_callback_data`] and [`parse_widget_event`], matching
-    /// both window actions (`action_id`) and widget actions (`"w:<widget>:<cmd>"` or
-    /// `"<widget>:<cmd>"`) without substring false-matches.
+    /// window actions (`action_id`), navigation tokens (`"n:<token>"`, `"<token>"`, or `"<target>"`),
+    /// and widget actions (`"w:<widget>:<cmd>"` or `"<widget>:<cmd>"`) without substring false-matches.
+    /// Fails with [`DriverError::ActionNotFound`] if no button matches.
     pub async fn press_action(
         &mut self,
         action_id: &str,
@@ -885,7 +902,7 @@ where
         }
     }
 
-    /// Press a button by exact visible `label` as it was rendered on `message_id` (`AC-T3.1`).
+    /// Press a button by exact visible `label` as it was rendered on `message_id`.
     ///
     /// Searches the latest keyboard rendered on `message_id` first, then falls back to earlier
     /// keyboards rendered on that same `message_id` (supporting stale-button tests under
@@ -900,7 +917,7 @@ where
     }
 
     /// Capture a button handle `(message_id, callback_data)` from the current live message so
-    /// it can be replayed later after an in-place edit or message replacement (`AC-T3.1`).
+    /// it can be replayed later after an in-place edit, message replacement, or user switch.
     pub async fn capture_button(&self, label: &str) -> Result<ButtonHandle, DriverError<E>> {
         let msg_id = self.require_live_message_id().await?;
         let data = self.resolve_label_current(msg_id, label, None)?;
@@ -912,7 +929,8 @@ where
         })
     }
 
-    /// Replay a previously captured [`ButtonHandle`] with a fresh callback query ID (`AC-T3.1`).
+    /// Replay a captured [`ButtonHandle`] with a fresh callback query ID under the driver's
+    /// current `(chat_id, user_id)` context.
     pub async fn press_handle(&mut self, handle: &ButtonHandle) -> Result<(), DriverError<E>> {
         self.press_data_on_message(handle.message_id, handle.callback_data.clone())
             .await
@@ -924,7 +942,7 @@ where
         self.press_data_on_message(msg_id, data).await
     }
 
-    /// Deliver a raw `callback_data` payload originating from a specific `message_id` (`AC-T3.1`).
+    /// Deliver a raw `callback_data` payload originating from a specific `message_id`.
     pub async fn press_data_on_message(
         &mut self,
         message_id: i64,
@@ -948,8 +966,8 @@ where
         format_callback_data(self.dialog.id(), window_id, revision, action_id, arg)
     }
 
-    /// Assert that the previous driver turn was rejected as stale (exactly one toast
-    /// `answerCallbackQuery` with non-empty `text`, and no message send, edit, or deletion) (`AC-T3.1`).
+    /// Assert that the previous driver turn was rejected as stale: exactly one
+    /// `answerCallbackQuery` with non-empty `text`, and zero message sends, edits, or deletions.
     #[track_caller]
     pub fn expect_stale(&self) {
         let calls = self.last_turn_calls();

@@ -1,6 +1,6 @@
 [package]
 name = "relega-sqlite"
-description = "SQLite WAL storage backend (S1-S3) and single-process durable turn host (S7/MSG2/MSG3) for Relega"
+description = "SQLite WAL storage backend and single-process durable turn host for Relega"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

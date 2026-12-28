@@ -1,8 +1,12 @@
 # relega-client
 
+[Project](../../README.md) · [Architecture](../../docs/architecture.md) · [Telegram Guide](../../docs/telegram-guide.md) · [Messaging](../../docs/messaging.md)
+
 Standalone Telegram Bot API 10.5 client. All 194 request types, their parameters, and their outputs are [generated](src/generated.rs) from the [contract](../../codegen/api.json). The crate can be used on its own (including `#![no_std]` with `default-features = false`). Models are exposed as `relega_client::model`, and through the facade the client is available as `relega::client`.
 
 The crate does not pull in an HTTP client or a runtime. For networking, use the async [`relega-reqwest`](../reqwest/README.md) or the synchronous [`relega-ureq`](../ureq/README.md). The facade constructs them with `relega::telegram(token)?` and `relega::telegram_sync(token)?`, respectively. For a custom transport, use `Client::new(transport)`. [ADR on client independence](../../docs/decisions/accepted/architecture/client.md).
+
+In addition to generated requests, the crate provides typed helpers for [`reply`](src/reply.rs), throttled text [`stream`](src/stream.rs), paginated [`inline`](src/inline.rs) results, Stars/fiat [`payments`](src/payments.rs), outbound [`reactions`](src/reactions.rs), and [`chat_action`](src/chat_action.rs) indicators.
 
 ## Calling a method
 
@@ -98,7 +102,7 @@ The synchronous helpers take `DownloadOptions` as the last argument. For custom 
 
 With `std`, chain `.with_transformer(...)`, `.with_default_parse_mode(...)`, or `.with_get_me_cache(...)` (with `.invalidate()`) directly on `Client<T>` without changing its type. Retries require an explicit policy via `.with_retry(policy, sleeper)` (`relega_client::retry`). `RetryPolicy::telega()` allows four attempts in total, a 1 s base delay, a 30 s backoff cap and upper-half jitter. It accepts `retry_after` up to 60 s. Network errors and server errors each default to `RetryOn::OnlyIdempotent` in this profile. `Never` disables the corresponding retries and `Always` can duplicate writes. Rate limits have their own rule. Synchronous code can use `retry::execute_sync_with_retry`.
 
-The [method table](../types/src/generated/method_info.rs) only guides retries. [`sendMessage`](https://core.telegram.org/bots/api#sendmessage) does not take a domain command ID. Direct `Client<T>` calls stay stateless and surface `Outcome::Unknown` to the caller; for durable outbox persistence, `BlockedByUnknown` gating, and authorized reconciliation (`MSG2`/`DM4`), use [`SqliteDurableHost`](../sqlite/src/durable.rs), [`PostgresDurableHost`](../postgres/README.md), or [`relega-cluster-net`](../cluster-net/src/delivery.rs) (see [`p5_logged_effects.rs`](../sqlite/tests/p5_logged_effects.rs) and [`examples/store`](../../examples/store/README.md)).
+The [method table](../types/src/generated/method_info.rs) only guides retries. [`sendMessage`](https://core.telegram.org/bots/api#sendmessage) does not take a domain command ID. Direct `Client<T>` calls stay stateless and surface `Outcome::Unknown` to the caller; for durable outbox persistence, `BlockedByUnknown` gating, and authorized reconciliation (see [Messaging & Delivery](../../docs/messaging.md#delivery) and [Storage](../../docs/storage.md)), use [`SqliteDurableHost`](../sqlite/src/durable.rs), [`PostgresDurableHost`](../postgres/README.md), or [`relega-cluster-net`](../cluster-net/src/delivery.rs) (see [`logged_effects.rs`](../sqlite/tests/logged_effects.rs) and [`examples/store`](../../examples/store/README.md)).
 
 <a id="outbound"></a>
 

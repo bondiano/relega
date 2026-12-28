@@ -1,0 +1,11 @@
+---
+source: crates/testing/tests/dialog_snapshots.rs
+expression: "window_frame(&render_gallery_photo(&SettingsState\n{ photo: String::from(\"file_b\"), ..st }))"
+---
+parse_mode: HTML
+media: photo file_b (spoiler)
+---
+Photo b
+---
+[ A ](pick:a) | [ B ](pick:b)
+[ ‹ Back ](back)

@@ -1,5 +1,9 @@
-//! PostgreSQL implementation of [`relega_storage::DurableHost`] (`S5`, `S7`, `MSG2`,
-//! `MSG3`, `MSG5`, `S8`).
+//! PostgreSQL implementation of [`relega_storage::DurableHost`].
+//!
+//! Executes two-transaction durable turns (`Tx1` atomic intake and receipt reservation;
+//! `Tx2` owner-epoch-fenced snapshot, cursor, outbox intent, fact stream, and schedule
+//! commit), stream subscriptions with bounded in-flight delivery, scheduled job admission,
+//! and two-phase verified checkpoint compaction.
 //!
 //! Uses transaction-scoped `pg_advisory_xact_lock` locks acquired in a single global
 //! canonical order (`addr -> rcpt -> sorted stream -> sorted sched`) inside
@@ -38,7 +42,8 @@ pub const DEFAULT_DURABLE_PREFIX: &str = "durable";
 /// leaving at most 44 bytes for `prefix` under PostgreSQL's 63-byte `NAMEDATALEN` limit.
 const MAX_DURABLE_PREFIX_LEN: usize = PG_MAX_IDENT_LEN - "_stream_checkpoints".len();
 
-/// Deterministic crash-injection points for OS child-process crash-matrix tests (`S7`, `MSG2`, `S8`).
+/// Deterministic crash-injection points for OS child-process crash-matrix verification
+/// across durable turns, outbox claims, and two-phase checkpoint compaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PgCrashPoint {
     /// Hard-abort process inside Transaction 1 immediately before `COMMIT`.
@@ -51,20 +56,21 @@ pub enum PgCrashPoint {
     AfterCompletionCommit,
     /// Hard-abort process immediately after persisting an outbox `Effect claim`, before sending.
     AfterEffectClaim,
-    /// Hard-abort process inside `S8` checkpoint staging immediately before `COMMIT` (`AC-S8.3`).
+    /// Hard-abort process inside checkpoint staging immediately before `COMMIT`.
     BeforeCheckpointInstall,
-    /// Hard-abort process immediately after `S8` staging checkpoint commits, before promotion (`AC-S8.3`).
+    /// Hard-abort process immediately after a staging checkpoint commits, before promotion.
     AfterCheckpointInstallBeforePromote,
-    /// Hard-abort process immediately after `S8` checkpoint promotion commits, before pruning (`AC-S8.3`).
+    /// Hard-abort process immediately after checkpoint promotion commits, before pruning.
     AfterCheckpointPromoteBeforePrune,
-    /// Hard-abort process during `S8` batched pruning after the first batch commits (`AC-S8.3`).
+    /// Hard-abort process during batched stream pruning after the first batch commits.
     DuringPrune,
 }
 
 type SubKey = (String, String);
 type SubTrackerMap = BTreeMap<SubKey, Arc<AsyncMutex<SubInFlightTracker>>>;
 
-/// Multi-connection PostgreSQL host implementing `S7`, `MSG2`, `MSG3`, `MSG5`, and `S8`.
+/// Multi-connection PostgreSQL [`DurableHost`] supporting two-transaction durable turns,
+/// fenced outbox delivery, stream subscriptions, schedules, and two-phase stream compaction.
 #[derive(Clone)]
 pub struct PostgresDurableHost<C = SystemClock> {
     pool: PgPool,

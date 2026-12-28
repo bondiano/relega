@@ -1,4 +1,4 @@
-//! Runs the standalone external consumer matrix outside the workspace boundary (`T1.7`, `T4`).
+//! Runs the standalone external consumer matrix outside the workspace boundary.
 //!
 //! Copies each consumer under `tests/standalone/` into a temporary directory outside
 //! the repository (preventing `.cargo/config.toml` or workspace inheritance), rewrites

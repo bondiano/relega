@@ -1,4 +1,4 @@
-//! Cached `getChatMember` role lookups keyed by `(bot_id, chat_id, user_id)` and router group guards (`P3`: `AC-P3.4`).
+//! Cached `getChatMember` role lookups keyed by `(bot_id, chat_id, user_id)` and router group guards.
 
 use std::future::Future;
 use std::marker::PhantomData;
@@ -14,7 +14,7 @@ use relega_core::router::{Access, Middleware, Next};
 
 pub use relega_core::roles::RoleTarget;
 
-/// Verified chat role proof issued by [`RoleChecker::check_access`] for `Router::authorize` (`AC-P3.4`).
+/// Verified chat role proof issued by [`RoleChecker::check_access`] for `Router::authorize`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoleGrant {
     /// Chat where the role was verified.
@@ -25,7 +25,7 @@ pub struct RoleGrant {
     pub role: Role,
 }
 
-/// Reason a role check or group guard denied access (`AC-P3.4`).
+/// Reason a role check or group guard denied access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoleDenied {
     /// Chat ID when present on the incoming update.
@@ -38,7 +38,7 @@ pub struct RoleDenied {
     pub required: Role,
 }
 
-/// Async role checker over `Execute<GetChatMember>` backed by a shared TTL [`RoleCache`] (`AC-P3.4`).
+/// Async role checker over `Execute<GetChatMember>` backed by a shared TTL [`RoleCache`].
 ///
 /// - Keys entries by `(bot_id, chat_id, user_id)`.
 /// - `TTL == Duration::ZERO` disables caching completely.
@@ -57,7 +57,7 @@ pub struct RoleChecker<A, C = MonotonicClock> {
 
 impl<A> RoleChecker<A, MonotonicClock> {
     /// Create a role checker for `bot_id` using `api` and a monotonic clock with cache `ttl`.
-    /// Passing `Duration::ZERO` disables caching (`AC-P3.4`).
+    /// Passing `Duration::ZERO` disables caching.
     #[must_use]
     pub fn new(bot_id: i64, api: A, ttl: Duration) -> Self {
         Self::with_clock(bot_id, api, ttl, MonotonicClock::new())
@@ -107,7 +107,7 @@ impl<A, C> RoleChecker<A, C> {
             .invalidate(key)
     }
 
-    /// Build a [`RoleGuardLayer`] (`Middleware`) guarding a `Router` group with `getChatMember` (`AC-P3.4`).
+    /// Build a [`RoleGuardLayer`] (`Middleware`) guarding a `Router` group with `getChatMember`.
     pub fn guard_layer<S, E, F, Fut>(
         &self,
         required: Role,
@@ -136,7 +136,7 @@ where
 {
     /// Resolve the member's [`Role`] using `freshness` (`Cached` or `Fresh`).
     ///
-    /// Telegram errors propagate immediately as `Err(A::Error)` and are never cached (`AC-P3.4`).
+    /// Telegram errors propagate immediately as `Err(A::Error)` and are never cached.
     /// In-flight lookups are fenced against concurrent `invalidate()` and `Fresh` updates.
     pub async fn role(
         &self,
@@ -179,7 +179,7 @@ where
         self.role(chat_id, user_id, RoleFreshness::Cached).await
     }
 
-    /// Always query Telegram `getChatMember` directly, bypassing any cached entry (`AC-P3.4`).
+    /// Always query Telegram `getChatMember` directly, bypassing any cached entry.
     pub async fn role_fresh(&self, chat_id: i64, user_id: i64) -> Result<Role, A::Error> {
         self.role(chat_id, user_id, RoleFreshness::Fresh).await
     }
@@ -218,7 +218,7 @@ where
             .await
     }
 
-    /// Evaluate an authorization check for `Router::authorize`, returning [`Access<RoleGrant, RoleDenied>`] (`AC-P3.4`).
+    /// Evaluate an authorization check for `Router::authorize`, returning [`Access<RoleGrant, RoleDenied>`].
     ///
     /// Missing `(chat, user)` targets are denied with zero network calls; Telegram errors propagate as `Err`.
     pub async fn check_access(
@@ -253,7 +253,7 @@ where
     }
 }
 
-/// Router [`Middleware`] group guard enforcing a minimum Telegram chat [`Role`] via `getChatMember` (`AC-P3.4`).
+/// Router [`Middleware`] group guard enforcing a minimum Telegram chat [`Role`] via `getChatMember`.
 ///
 /// Propagates Telegram API errors as `Err(E)` (never granting access on failure) and runs
 /// `on_denied` without calling the inner route when the user lacks `required`.
@@ -294,7 +294,7 @@ where
     }
 }
 
-/// Convenience builder for [`RoleGuardLayer`] that also allows passing an explicit error type (`AC-P3.4`).
+/// Convenience builder for [`RoleGuardLayer`] that also allows passing an explicit error type.
 pub fn role_guard<S, E, A, C, F, Fut>(
     checker: RoleChecker<A, C>,
     required: Role,

@@ -1,5 +1,5 @@
 //! Bounded binary frames (`RLCB`) and deterministic RFC 8949 §4.2.1 CBOR wire
-//! profile (`AC-MSG4.2`, `AC-MSG4.5`).
+//! profile.
 //!
 //! Runs under `#![no_std]` with `alloc` on top of `cbor4ii` so host services
 //! and bare-metal device builds (such as ESP32-C3/C6) share identical canonical
@@ -50,7 +50,7 @@ pub const DEFAULT_MAX_ITEMS: usize = 256;
 /// First integer map key reserved for forward-compatible additive optional extensions.
 ///
 /// Keys in `0..EXTENSION_KEY_START` are core/mandatory keys; unknown keys in
-/// that range fail closed before mutating state (`AC-MSG4.5`).
+/// that range fail closed before mutating state.
 pub const EXTENSION_KEY_START: i64 = 100;
 
 /// Resource and validation bounds applied before allocating body buffers.
@@ -261,7 +261,7 @@ pub enum WireOperation {
     Subscribe,
     /// Disposable `Signal`.
     Signal,
-    /// Scheduled command occurrence (`MSG5`).
+    /// Scheduled command occurrence.
     Schedule,
 }
 
@@ -305,7 +305,7 @@ impl From<WireOperation> for Operation {
     }
 }
 
-/// Wire representation of a multi-producer command/fact envelope (`MSG1`/`MSG4`).
+/// Wire representation of a multi-producer command or fact envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WireEnvelope {
     /// Target entity namespace.
@@ -410,7 +410,7 @@ pub struct WireSignal {
     pub payload: Vec<u8>,
 }
 
-/// Resumable committed fact frame (`MSG3`).
+/// Resumable committed fact frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WireStreamFact {
     /// Stream identifier.
@@ -1276,7 +1276,7 @@ fn value_to_frame(value: CborValue, limits: &FrameLimits) -> Result<WireFrame, C
     Ok(frame)
 }
 
-/// Shared host-and-device golden CBOR wire fixtures (`AC-MSG4.2`, `AC-MSG4.5`).
+/// Shared host-and-device golden CBOR wire fixtures.
 ///
 /// Gated behind `feature = "cbor-fixtures"` so production and bare-metal `cbor`
 /// builds never compile test vectors or assertion helpers.
@@ -1422,7 +1422,7 @@ pub mod fixtures {
 
     /// Run the shared host/device verification suite covering canonical bytes,
     /// integer bounds, nesting limits, unknown versions, truncation, and
-    /// pre-allocation oversize rejection (`AC-MSG4.2`).
+    /// pre-allocation oversize rejection.
     pub fn verify_shared_cbor_suite() -> Result<(), CborWireError> {
         let limits = FrameLimits::default();
 

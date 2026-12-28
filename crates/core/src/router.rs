@@ -99,12 +99,12 @@ pub struct ClosureMatcherMarker;
 #[doc(hidden)]
 pub struct ZeroArgMatcherMarker;
 
-/// Statically typed event matcher carrying optional assembly-time metadata (`P2`, `P4`).
+/// Statically typed event matcher carrying optional assembly-time metadata.
 ///
 /// Built-in Telegram matchers report exact [`PluginMeta`] for `allowed_updates` inference
 /// and command menu discovery. Plain closures `Fn(&U::Message) -> Option<I>` automatically
-/// implement `Matcher<U, ClosureMatcherMarker>` as opaque (disabling automatic `allowed_updates`
-/// narrowing per `AC-P4.3`).
+/// implement `Matcher<U, ClosureMatcherMarker>` as opaque, disabling automatic `allowed_updates`
+/// narrowing so custom handlers never miss updates.
 pub trait Matcher<U: Routable = DefaultEvent, Marker = ()>: Send + Sync {
     /// Owned payload extracted when this matcher succeeds.
     type Output: Send;
@@ -153,7 +153,7 @@ where
     }
 }
 
-/// Short-circuiting `AND` combinator pairing a [`Matcher`] with a [`Predicate`] (`AC-P2.3`).
+/// Short-circuiting `AND` combinator pairing a [`Matcher`] with a [`Predicate`].
 ///
 /// The matcher runs first; if it returns `None`, the predicate is not evaluated.
 #[derive(Debug, Clone, Copy)]
@@ -178,7 +178,7 @@ impl<U: Routable, MM, PM, M: Matcher<U, MM>, P: Predicate<U, PM>> Matcher<U, ()>
     }
 }
 
-/// Short-circuiting `OR` combinator trying two matchers of identical output in order (`AC-P2.3`).
+/// Short-circuiting `OR` combinator trying two matchers of identical output in order.
 ///
 /// The second matcher is skipped whenever the first matches.
 #[derive(Debug, Clone, Copy)]
@@ -204,7 +204,7 @@ where
     }
 }
 
-/// Extension combinators on any [`Matcher`] (`AC-P2.3`).
+/// Extension combinators on any [`Matcher`].
 pub trait MatcherExt<U: Routable, MM>: Matcher<U, MM> + Sized {
     /// Require `predicate` to hold after this matcher succeeds (short-circuiting `AND`).
     fn when<PM, P: Predicate<U, PM>>(self, predicate: P) -> GuardedMatcher<Self, P, MM, PM> {
@@ -345,12 +345,12 @@ impl<S, E, D, G: Send, U: Routable, R: Select<S, E, D, G, U>> Router<S, E, D, G,
         Router::wrap(Chain(self.routes, other.routes))
     }
 
-    /// Name this group for [`RouteMatch`] diagnostics and structured tracing (`P2`).
+    /// Name this group for [`RouteMatch`] diagnostics and structured tracing.
     pub fn named(self, name: impl Into<String>) -> Router<S, E, D, G, Named<R>, U> {
         Router::wrap(Named(self.routes, name.into()))
     }
 
-    /// Build and mount a named child group inline (Telega `scope` counterpart, `P2`).
+    /// Build and mount a named child group inline (equivalent to Telega's `scope`).
     pub fn scope<T: Select<S, E, D, G, U>>(
         self,
         name: impl Into<String>,
@@ -381,7 +381,7 @@ impl<S, E, D, G: Send, U: Routable, R: Select<S, E, D, G, U>> Router<S, E, D, G,
         )))
     }
 
-    /// Append a [`Matcher`] and handler with an explicit diagnostic leaf label (`P2`).
+    /// Append a [`Matcher`] and handler with an explicit diagnostic leaf label.
     pub fn on_named<I, X, H, A, M, XM>(
         self,
         leaf: impl Into<String>,
@@ -404,7 +404,7 @@ impl<S, E, D, G: Send, U: Routable, R: Select<S, E, D, G, U>> Router<S, E, D, G,
     }
 
     /// Append a fallible matcher (such as typed command arguments `command_args::<T>`)
-    /// with separate success and invalid-input handlers (`AC-P2.5`).
+    /// with separate success and invalid-input handlers.
     ///
     /// When `extract` returns `None` (for example `/limit@other_bot 5`), dispatch passes
     /// through to the next route. When it returns `Some(Err(err))`, `on_invalid` runs

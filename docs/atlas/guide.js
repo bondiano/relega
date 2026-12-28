@@ -11,7 +11,7 @@ const layers = [
       ['Клиент Bot API и экосистема', 'relega-types содержит сгенерированные типы Bot API 10.5. relega-client собирает все 194 типизированных запроса, inline, платежи и реакции. relega-http проверяет параметры для reqwest и ureq. relega-webapp проверяет подписи Mini Apps, а фасад relega объединяет API бота и Telegram.', 'crates/client/README.md'],
     ],
     files: ['src/lib.rs','crates/types/README.md','crates/http/README.md','crates/reqwest/README.md','crates/ureq/README.md','crates/axum/src/lib.rs','crates/webapp/README.md','crates/device/README.md','examples/store/README.md'],
-    tasks: ['A2','A3','A4','A5','R2','R4','C1','MSG4','H5','E1','E2','E4','E5'], flows: ['telegram','web','discord','device'], proof: 'ingress'
+    flows: ['telegram','web','discord','device'], proof: 'ingress'
   },
   {
     id: 'runtime', title: 'Рантайм', sub: 'relega-tokio', icon: 'runtime',
@@ -20,23 +20,23 @@ const layers = [
       ['Очередь на ключ', 'Registry::keyed вычисляет ключ и передаёт событие в ограниченную очередь FIFO. Один актор выполняет один ход за раз. Другие ключи могут продолжать работу независимо.', 'crates/tokio/src/registry.rs'],
       ['Приём и результат', 'Локальный Ticket выдаётся после помещения в память. Ожидание показывает результат хода. Если вызывающий перестал ждать, уже принятое событие остаётся в очереди. При перезапуске процесса эта очередь теряется.', 'crates/tokio/README.md'],
       ['Сбои и остановка', 'Политика повторного запуска ограничивает число перезапусков проблемного актора. Когда лимит исчерпан, ключ попадает в карантин. Метрики и health помогают отличить перегрузку от штатной остановки.', 'crates/tokio/tests/supervision.rs'],
-      ['Расписание', 'JobRunner и Scheduler передают задачи обработчику. У базового S4 есть окно между изменением расписания и исполнением. MSG5 связывает приём команды таймера с продвижением расписания в одной транзакции.', 'crates/tokio/src/jobs.rs'],
+      ['Расписание', 'JobRunner и Scheduler передают задачи обработчику. У базового KV-планировщика есть окно между сдвигом расписания и исполнением. Устойчивый хост связывает приём команды таймера с продвижением расписания в одной транзакции.', 'crates/tokio/src/jobs.rs'],
     ],
     files: ['crates/tokio/src/polling.rs','crates/tokio/src/telemetry.rs','crates/testing/tests/rig.rs'],
-    tasks: ['A1','R1','R2','R3','S4','MSG5','T2'], flows: ['telegram','schedule'], proof: 'queues'
+    flows: ['telegram','schedule'], proof: 'queues'
   },
   {
     id: 'core', title: 'Ядро', sub: 'relega-core', icon: 'core',
     summary: 'Приложение описывает событие, состояние и правила перехода. Одна программа может обслуживать много акторов, у каждого своё состояние.',
     points: [
       ['Program и Actor', 'Actor::receive передаёт событие программе. Change::Pass передаёт управление дальше, Handled завершает ход, Set заменяет состояние. Ошибка сохраняет прежнее состояние, но уже отправленное сообщение отозвать нельзя.', 'crates/core/src/bot.rs'],
-      ['Router, плагины, сцены и диалоги', 'Плагины соединены в типизированную цепочку (P2–P7, D1) с middleware, правами и статическим выводом allowed_updates. Сцена хранит текущий шаг в состоянии, а relega-flow и relega-i18n добавляют персистентные флоу, живые окна Dialog с ревизией @<rev>, 9 виджетов, субдиалоги и локализацию (D2–D5, E3, M4).', 'crates/flow/README.md'],
+      ['Router, плагины, сцены и диалоги', 'Плагины соединены в типизированную цепочку с middleware, правами и статическим выводом allowed_updates. Сцена хранит текущий шаг в состоянии, а relega-flow и relega-i18n добавляют персистентные флоу, живые окна Dialog с ревизией @<rev>, 9 виджетов, субдиалоги и локализацию.', 'crates/flow/README.md'],
       ['Адрес и доменная команда', 'Address задаёт пространство имён и ID сущности. Агрегат комнаты решает, принять ли Visit. Функция decide выдаёт событие Visited или отказ, а evolve применяет факт к состоянию без ввода-вывода.', 'crates/core/src/domain.rs'],
       ['Сообщения и повторы', 'Tell запрашивает приём, Ask ожидает результат, Query читает без записи, Signal допускает потерю. Идентификатор продюсера позволяет двум источникам независимо послать команду № 1. Повтор с изменённым содержимым конфликтует с квитанцией.', 'crates/core/src/messaging.rs'],
       ['Независимость от канала', 'Без дополнительных возможностей ядро работает с no_std и alloc. Типы Telegram, regex и кодек CBOR подключаются отдельно. Сборка для датчика обходится без HTTP и Tokio.', 'crates/core/README.md'],
     ],
     files: ['crates/core/src/scene.rs','crates/core/src/router.rs','crates/flow/README.md','crates/i18n/README.md','crates/macros/README.md','examples/room/src/lib.rs','examples/restaurant/README.md','crates/testing/README.md'],
-    tasks: ['DM1','DM2','MSG1','P2','P3','P4','P5','P6','P7','D1','D2','D3','D4','D5','E3','T1','T3'], flows: ['telegram','identity','schedule'], proof: 'identity'
+    flows: ['telegram','identity','schedule'], proof: 'identity'
   },
   {
     id: 'storage', title: 'Хранилище', sub: 'relega-storage', icon: 'database',
@@ -45,12 +45,12 @@ const layers = [
       ['Сессии и версии', 'Store сохраняет ключ, версию схемы и состояние. Условная запись сверяет версию, а эпоха владельца защищает от устаревшего писателя. Резервации и журнал ошибок помогают разобрать повтор.', 'crates/storage/src/session.rs'],
       ['Две транзакции', 'SQLite работает с WAL и synchronous=FULL. Первая транзакция записывает вход и квитанцию. Вторая для головы очереди фиксирует результат, снимок и отложенные действия вместе. При отказе состояние сохраняется, позиция входа продвигается.', 'crates/sqlite/src/durable.rs'],
       ['Исходящие действия', 'Перед отправкой диспетчер резервирует действие из outbox. Потеря ответа после неидемпотентной операции оставляет Unknown. Зависимые действия ждут сверки. Безопасный повтор требует получателя, распознающего ID.', 'crates/storage/src/durable.rs'],
-      ['Поток фактов и восстановление', 'Каждая подписка хранит свой курсор. Подтверждать можно непрерывный префикс. Если нужная история удалена, Gap требует совместимого снимка. Отдельный механизм S8 восстанавливает состояние через evolve, без повторных отправок.', 'crates/storage/src/event_sourcing.rs'],
+      ['Поток фактов и восстановление', 'Каждая подписка хранит свой курсор. Подтверждать можно непрерывный префикс. Если нужная история удалена, Gap требует совместимого снимка. Опциональный event sourcing восстанавливает состояние через evolve, без повторных отправок.', 'crates/storage/src/event_sourcing.rs'],
       ['Задачи и процессы', 'Для возобновления процесса хранят именованный шаг и данные. Ожидание освобождает обработчик. Следующая команда или таймер продолжает процесс, а сбой позднего шага может потребовать отдельной компенсации.', 'crates/storage/src/workflow.rs'],
-      ['Другие хранилища', 'PostgreSQL реализует KeyValueStore и транзакционный DurableHost (включая краш-тесты S7/S8.3), а Redis и Valkey — KeyValueStore с атомарным Lua CAS и нативным TTL. Оба драйвера изолированы от минимального графа и проверяются отдельно через cargo relega test backends.', 'crates/postgres/src/lib.rs'],
+      ['Другие хранилища', 'PostgreSQL реализует KeyValueStore и транзакционный DurableHost (включая краш-тесты отказов процесса и компакции), а Redis и Valkey — KeyValueStore с атомарным Lua CAS и нативным TTL. Оба драйвера изолированы от минимального графа и проверяются отдельно через cargo relega test backends.', 'crates/postgres/src/lib.rs'],
     ],
-    files: ['crates/redis/src/lib.rs','crates/storage/src/schedule.rs','crates/storage/src/dedup.rs','docs/messaging.md'],
-    tasks: ['S1','S2','S3','S4','S5','S7','S8','MSG2','MSG3','MSG5'], flows: ['durable','unknown','web','schedule'], proof: 'commit'
+    files: ['crates/redis/src/lib.rs','crates/storage/src/schedule.rs','crates/storage/src/dedup.rs','docs/messaging.md','docs/storage.md'],
+    flows: ['durable','unknown','web','schedule'], proof: 'commit'
   },
   {
     id: 'cluster', title: 'Кластер', sub: 'relega-cluster', icon: 'network',
@@ -62,8 +62,8 @@ const layers = [
       ['Смена владельца', 'Drain останавливает запуск новых ходов у прежнего владельца. Activate передаёт право следующему с новой эпохой. При аварии Recover ограждает старые билеты. Очередь и снимок остаются в журнале, сокет и выполняющаяся задача остаются на своём узле.', 'crates/cluster/src/chat.rs'],
       ['Доставка вне кластера', 'DiskClaimLog фиксирует попытку перед вызовом получателя. DeliveryId объединяет ключ, номер входа и индекс эффекта. Получатель без защиты от дублей требует сверки при потере ответа.', 'crates/cluster-net/src/delivery.rs'],
     ],
-    files: ['crates/cluster/tests/reconfig_and_compaction.rs','crates/cluster-net/src/node.rs','crates/cluster-telegram/src/lib.rs','crates/cluster/src/sim.rs','specs/tla/README.md','xtask/src/graph.rs'],
-    tasks: ['S6','R5','R6','DM3','DM4','CL1','CL2','CL3'], flows: ['quorum','handoff','unknown'], proof: 'votes'
+    files: ['crates/cluster/tests/reconfig_and_compaction.rs','crates/cluster-net/src/node.rs','crates/cluster-telegram/src/lib.rs','crates/cluster/src/sim.rs','specs/tla/README.md','docs/cluster.md'],
+    flows: ['quorum','handoff','unknown'], proof: 'votes'
   },
 ]
 
@@ -93,7 +93,7 @@ const modes = [
 // Illustrative routes. A step names the participating layer and its observable boundary.
 const flows = [
   {
-    id:'telegram',title:'Сообщение в Telegram',proof:'scene',tasks:['R1','R2','D1'],
+    id:'telegram',title:'Сообщение в Telegram',proof:'scene',
     steps:[
       ['channels','Приходит команда /name','В личном чате пользователь начинает регистрацию. Клиент получает Update через getUpdates. Адаптер читает текст и определяет, куда отправить ответ.','getUpdates → Update'],
       ['runtime','Выбирается очередь','По умолчанию ключ складывается из чата и отправителя. Registry ставит событие в очередь этого ключа. Ticket подтверждает приём в память.','(chat, sender) → Registry'],
@@ -104,7 +104,7 @@ const flows = [
     ],
   },
   {
-    id:'durable',title:'Вебхук и запись в SQLite',proof:'webhook',tasks:['R4','S7','MSG2'],
+    id:'durable',title:'Вебхук и запись в SQLite',proof:'webhook',
     steps:[
       ['channels','Axum получает запрос','В режиме Logged адаптер проверяет секрет вебхука, размер и формат тела запроса. Невалидный запрос не доходит до обработчика.','POST → Update'],
       ['storage','Фиксируется вход','Первая транзакция сохраняет вход и квитанцию. Повтор с тем же ID и содержимым находит прежний результат. Сбой после фиксации сохраняет команду для обработки.','Tx1 · admit'],
@@ -115,7 +115,7 @@ const flows = [
     ],
   },
   {
-    id:'unknown',title:'Потерянный ответ',proof:'commit',tasks:['MSG2','DM4'],
+    id:'unknown',title:'Потерянный ответ',proof:'commit',
     steps:[
       ['storage','Результат уже сохранён','Команда завершена. Первое действие в исходящей очереди готово к отправке. Квитанция команды и статус действия независимы.','Committed · outbox[0]'],
       ['storage','Отправка резервируется','Хост фиксирует попытку до обращения к получателю. Это оставляет след даже при аварийном завершении процесса.','claim_next_effect'],
@@ -125,7 +125,7 @@ const flows = [
     ],
   },
   {
-    id:'web',title:'Возврат в WebRooms',proof:'rooms',tasks:['A3','A4','MSG3'],
+    id:'web',title:'Возврат в WebRooms',proof:'rooms',
     steps:[
       ['channels','Браузер подключается снова','Сервер проверяет сессию, Origin и членство в комнате. Клиент сообщает последнюю подтверждённую позицию в протоколе WebSocket v2.','v = 2 · last_cursor'],
       ['core','Выбирается адрес','Общая комната и личный диалог участника имеют разные адреса. Переподключение меняет сокет, но оставляет адрес прежним.','room ≠ (room, user)'],
@@ -135,7 +135,7 @@ const flows = [
     ],
   },
   {
-    id:'identity',title:'Два источника и один ID',proof:'identity',tasks:['DM1','DM2','MSG1'],
+    id:'identity',title:'Два источника и один ID',proof:'identity',
     steps:[
       ['channels','Два счётчика отправляют Visit','Датчики A и B независимо присвоили первой команде номер 1. В обоих случаях адрес назначения указывает на одну комнату.','A / 1 · B / 1'],
       ['core','Учитывается отправитель','Область квитанции включает идентичность источника. Команды различны. Агрегат принимает оба визита и применяет два события Visited.','0 → 1 → 2'],
@@ -144,7 +144,7 @@ const flows = [
     ],
   },
   {
-    id:'quorum',title:'Решение кворума',proof:'votes',tasks:['S6','R5'],
+    id:'quorum',title:'Решение кворума',proof:'votes',
     steps:[
       ['cluster','Начинается раунд','Для позиции журнала инициатор выбирает номер раунда и рассылает Prepare. Протокол выдаёт действия, сетью занимается драйвер.','Prepare → 3 узла'],
       ['cluster','Записываются обещания','Узел фиксирует обещание на диске перед зависимым ответом. В Promise он сообщает о ранее принятом значении, если оно есть.','fsync → Promise'],
@@ -154,7 +154,7 @@ const flows = [
     ],
   },
   {
-    id:'handoff',title:'Смена владельца',proof:'handoff',tasks:['R5','R6','DM4'],
+    id:'handoff',title:'Смена владельца',proof:'handoff',
     steps:[
       ['cluster','Узел A владеет ключом','Claim зафиксирован в журнале. Старый обработчик начал ход в первой эпохе. Владение не определяется одной лишь доступностью узла.','Claim → Begin · epoch 1'],
       ['cluster','Начинается перенос','Drain останавливает запуск новых ходов у A. Входы продолжают приниматься. При штатном переносе после завершения хода срабатывает Activate.','Drain(A → B)'],
@@ -164,16 +164,16 @@ const flows = [
     ],
   },
   {
-    id:'schedule',title:'Таймер и отмена',proof:'schedule',tasks:['S4','MSG5','D2'],
+    id:'schedule',title:'Таймер и отмена',proof:'schedule',
     steps:[
       ['runtime','Наступает дедлайн','Планировщик видит задачу с ближайшим сроком. В то же время пользователь пытается её отменить.','due ↔ cancel'],
-      ['storage','Побеждает одна операция','В MSG5 приём команды и перенос срока записываются атомарно. Если первой зафиксирована отмена, команда не появится. Здесь первым сработал таймер.','admit + advance'],
+      ['storage','Побеждает одна операция','При атомарном запуске по расписанию приём команды и перенос срока записываются в одной транзакции. Если первой зафиксирована отмена, команда не появится. Здесь первым сработал таймер.','admit + advance'],
       ['core','Процесс продолжает шаг','Программа загружает имя шага и данные процесса. Для нового хода ей не нужен сохранённый Future. Повтор сопоставляется с тем же срабатыванием.','WorkflowMachine → step'],
-      ['storage','После сбоя','Новый процесс находит принятый вход или его результат. Базовый S4 отдельно от MSG5 допускает потерю срабатывания после продвижения срока.','restart → resume'],
+      ['storage','После сбоя','Новый процесс находит принятый вход или его результат. Базовый KV-планировщик отдельно от устойчивого хоста допускает потерю срабатывания после продвижения срока.','restart → resume'],
     ],
   },
   {
-    id:'device',title:'ESP32 и MQTT',proof:'mqtt',tasks:['H4','H5','MSG4'],
+    id:'device',title:'ESP32 и MQTT',proof:'mqtt',
     steps:[
       ['core','Появляется наблюдение','Локальный агрегат применяет команду и получает факт. Пока он ожидает подтверждения, у Entity нет места для следующего факта.','Visit → Visited'],
       ['channels','Готовится пакет','Движок проверяет размер CBOR и MQTT. FlashStore пишет в неактивный слот и сверяет контрольную сумму. Сбой записи моделируется в памяти.','CBOR → FlashStore'],
@@ -182,7 +182,7 @@ const flows = [
     ],
   },
   {
-    id:'discord',title:'Взаимодействие в Discord',proof:'discord',tasks:['A5','MSG2'],
+    id:'discord',title:'Взаимодействие в Discord',proof:'discord',
     steps:[
       ['channels','Gateway присылает событие','Пример распознаёт MESSAGE_CREATE или INTERACTION_CREATE. Ответ на кнопку и сообщение в канале адресуются по-разному.','Gateway → DiscordEvent'],
       ['channels','Вычисляется ключ','В группе ключ включает сервер, канал и пользователя. Для общего состояния можно явно выбрать пару сервера и канала.','GuildMember · ReplyTarget'],
@@ -196,45 +196,29 @@ const flows = [
 const checks = [
   // id, name, what was exercised, source, cargo arguments, number of passing tests
   ['scene','Регистрация в Telegram','Общая сцена для независимых акторов, отказ API и отмена во время отправки. Проверка выполняется без настоящего бота.','tests/scenes.rs','--test scenes',8],
-  ['ingress','Входящий вебхук','Секрет, ограничения тела, ошибки HTTP и режим обработки Axum.','crates/axum/tests/r4_webhook.rs','axum --test r4_webhook',4],
+  ['ingress','Входящий вебхук','Секрет, ограничения тела, ошибки HTTP и режим обработки Axum.','crates/axum/tests/webhook.rs','axum --test webhook',5],
   ['poll','Long polling','Локальный HTTP-сервер проверяет опрос Telegram и передачу обновлений обработчикам.','crates/tokio/tests/poll_http.rs','tokio --test poll_http',4],
   ['client','Повтор запроса клиента','Порядок преобразований запроса, правила повтора и обработка ошибок транспорта.','crates/client/tests/middleware_retry.rs','client --test middleware_retry',8],
   ['queues','Очереди по ключу','Порядок FIFO, отказ при переполнении и независимый прогресс другой очереди.','crates/tokio/tests/events.rs','tokio --test events',2],
   ['supervision','Перезапуск и карантин','Бюджет перезапусков, доступность соседних ключей и состояние хоста.','crates/tokio/tests/supervision.rs','tokio --test supervision',8],
   ['identity','Идентичность команды','Одинаковые номера команд у разных источников, повтор, конфликт и границы операций.','crates/core/tests/messaging.rs','core --test messaging',5],
   ['store','Версии и сессии','Условные записи в SQLite, восстановление регистрации, защита от устаревшего владельца и журнал ошибок.','crates/sqlite/tests/sqlite_kv.rs','sqlite --test sqlite_kv',3],
-  ['webhook','Вебхук с журналом','Задержка записи, остановка процесса и восстановление отправки из outbox.','crates/sqlite/tests/r4_webhook_durable.rs','sqlite --test r4_webhook_durable',1],
-  ['commit','Приём, отправка и подписки','Сбои на границах транзакций, Unknown, независимые курсоры и восстановление после Gap.','crates/sqlite/tests/durable_s7_msg2_msg3.rs','sqlite --test durable_s7_msg2_msg3',8],
-  ['schedule','Таймер против отмены','Искусственные часы, сбой между операциями и атомарный приём команды таймера.','crates/sqlite/tests/s4_msg5_schedules.rs','sqlite --test s4_msg5_schedules',4],
-  ['replay','Состояние из журнала','Полная история и снимок с хвостом событий, конфликт версий и восстановление при прерывании сжатия.','crates/sqlite/tests/s8_event_sourcing.rs','sqlite --test s8_event_sourcing',3],
+  ['webhook','Вебхук с журналом','Задержка записи, остановка процесса и восстановление отправки из outbox.','crates/sqlite/tests/webhook_durable.rs','sqlite --test webhook_durable',1],
+  ['commit','Приём, отправка и подписки','Сбои на границах транзакций, Unknown, независимые курсоры и восстановление после Gap.','crates/sqlite/tests/durable_turns.rs','sqlite --test durable_turns',8],
+  ['schedule','Таймер против отмены','Искусственные часы, сбой между операциями и атомарный приём команды таймера.','crates/sqlite/tests/schedules.rs','sqlite --test schedules',4],
+  ['replay','Состояние из журнала','Полная история и снимок с хвостом событий, конфликт версий и восстановление при прерывании сжатия.','crates/sqlite/tests/event_sourcing.rs','sqlite --test event_sourcing',3],
   ['mqtt','MQTT и память устройства','Обмен MQTT, подтверждения и проверка возможностей. Запуск на компьютере, испытание физической платы в него не входит.','crates/device/tests/mqtt5_and_cross_version.rs','device --test mqtt5_and_cross_version',5],
   ['discord','Discord и потеря ответа','Подготовленные события, адрес ответа, переподключение и SQLite. Запрос к реальному Discord пропущен.','examples/discord/src/tests.rs','discord --features durable --bin relega-discord',4],
   ['webchat','Смена соединения WebChat','Повторное подключение, одновременные соединения, фильтрация фреймов и разделение диалогов.','examples/webchat/src/tests.rs','webchat --bin relega-webchat',4],
-  ['wire','Смена реплик на диске','Локальный кластер меняет состав, растёт с трёх до пяти узлов и передаёт отставшей реплике снимок частями. Проверяется авария процесса во время сжатия.','crates/cluster-net/tests/reconfig_and_compaction.rs','cluster-net --test reconfig_and_compaction',4],
+  ['wire','Смена реплик на диске','Локальный кластер меняет состав, растёт с трёх до пяти узлов и передаёт отставшей реплике снимок частями. Проверяется авария процесса во время сжатия.','crates/cluster-net/tests/reconfig_and_compaction.rs','cluster-net --test reconfig_and_compaction',6],
   ['joint','Перенос и сжатие журнала','Смена состава с двойным большинством, рост с трёх до пяти реплик и восстановление из снимка в симуляторе.','crates/cluster/tests/reconfig_and_compaction.rs','cluster --test reconfig_and_compaction',3],
   ['rooms','История WebRooms','Повтор команды после рестарта, отзыв доступа, разрыв курсора и перенос между шлюзами.','examples/webrooms/src/tests.rs','webrooms --features durable --tests',10],
-  ['votes','Кворум и запись на диск','Три локальных узла, потеря большинства, перезапуск и догоняющая репликация. В проверке повтора после разделения сети сравнивается номер входа. Для первой записи и повтора он одинаковый.','crates/cluster-net/tests/s6_disk_and_quorum.rs','cluster-net --test s6_disk_and_quorum',6],
-  ['handoff','Передача ключа','Смена владельца, возврат к прежнему узлу и гонка завершения с восстановлением.','crates/cluster-net/tests/r5_r6_network_and_handoff.rs','cluster-net --test r5_r6_network_and_handoff',5],
-  ['external','Доставка из кластера','Отправка после переноса, устранение дублей, два шлюза и ручная сверка.','crates/cluster-net/tests/dm4_external_delivery.rs','cluster-net --test dm4_external_delivery',3],
+  ['votes','Кворум и запись на диск','Три локальных узла, потеря большинства, перезапуск и догоняющая репликация. В проверке повтора после разделения сети сравнивается номер входа. Для первой записи и повтора он одинаковый.','crates/cluster-net/tests/disk_and_quorum.rs','cluster-net --test disk_and_quorum',6],
+  ['handoff','Передача ключа','Смена владельца, возврат к прежнему узлу и гонка завершения с восстановлением.','crates/cluster-net/tests/network_and_handoff.rs','cluster-net --test network_and_handoff',5],
+  ['external','Доставка из кластера','Отправка после переноса, устранение дублей, два шлюза и ручная сверка.','crates/cluster-net/tests/external_delivery.rs','cluster-net --test external_delivery',3],
   ['distributed','Сбои на узлах','Разрыв связей, проверка согласованности истории операций и сравнение наблюдаемого поведения с трассой модели TLA+.','crates/cluster-net/tests/distributed_verification.rs','cluster-net --test distributed_verification',5],
-  ['process','Долгий процесс','Бронирование, повтор подтверждения и компенсация в кластере (MSG5). Ресторанный диалог M4 проверен отдельно в examples/restaurant.','crates/cluster-net/tests/msg5_workflows_and_handoff.rs','cluster-net --test msg5_workflows_and_handoff',3],
+  ['process','Долгий процесс','Бронирование, повтор подтверждения и компенсация в кластере. Ресторанный диалог проверен отдельно в examples/restaurant.','crates/cluster-net/tests/workflows_and_handoff.rs','cluster-net --test workflows_and_handoff',3],
 ].map(([id,title,detail,path,command,passed])=>({id,title,detail,path,command:'cargo test --locked -p relega'+(id==='scene'?' ':'-')+command,passed}))
-
-const taskChecks = {
-  A1:['queues'], A2:['webchat'], A3:['rooms'], A4:['rooms'], A5:['discord'],
-  DM1:['identity'], DM2:['identity'], DM3:['joint'], DM4:['external'],
-  MSG1:['identity'], MSG2:['commit','webhook'], MSG3:['commit','rooms'], MSG4:['mqtt','rooms'], MSG5:['schedule','process'],
-  R1:['queues'], R2:['poll','commit'], R3:['supervision','store'], R4:['ingress','webhook'], R5:['handoff','distributed'], R6:['handoff','process'],
-  S1:['store'], S2:['store'], S3:['store'], S4:['schedule'], S6:['votes'], S7:['commit'], S8:['replay','wire'],
-  D1:['scene'], H5:['mqtt'], C5:['client'], T2:['supervision'], CL3:['joint','wire'],
-}
-
-const trackNames = {
-  B:'Базовые проверки', A:'Агенты и адаптеры', DM:'Доменные команды', MSG:'Сообщения и доставка', R:'Рантайм и приём',
-  S:'Хранение и восстановление', H:'Устройства ESP32', D:'Сцены и диалоги', P:'Плагины и ответы',
-  C:'Клиент Bot API', E:'Возможности Telegram', T:'Тестирование', M:'Релизы Telegram', CL:'Развитие кластера',
-}
-const statusNames = {done:'Реализовано', partial:'Частично', planned:'В плане', simulated:'Симуляция'}
 
 
 // Columns are participants in a particular example, not global protocol stages.

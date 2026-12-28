@@ -1,4 +1,4 @@
-//! Mutual TLS 1.3 configuration and peer certificate node-identity extraction (`R5`).
+//! Mutual TLS 1.3 configuration and peer certificate node-identity extraction.
 
 use std::fmt;
 use std::str;

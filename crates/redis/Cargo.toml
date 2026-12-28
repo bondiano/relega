@@ -1,6 +1,6 @@
 [package]
 name = "relega-redis"
-description = "Redis and Valkey key-value storage backend (S5) with native TTL, atomic Lua CAS, and opaque-cursor SCAN"
+description = "Redis and Valkey key-value storage backend with native TTL, atomic Lua CAS, and opaque-cursor SCAN"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -20,7 +20,7 @@ use crate::factory::{self, Factory};
 use crate::mock::{self, Call, Calls, MockClient, RecordedCall};
 
 /// Captured inline button handle storing the rendered `(chat_id, message_id, callback_data)` so a
-/// test can replay clicks against an older message version with a fresh `callback_query.id` (`T1`).
+/// test can replay clicks against an older message version with a fresh `callback_query.id`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ButtonHandle {
     /// Visible label of the captured button.
@@ -33,7 +33,7 @@ pub struct ButtonHandle {
     pub callback_data: String,
 }
 
-/// Shared cell capturing a [`ButtonHandle`] during a scripted [`Conversation`] turn (`T1`).
+/// Shared cell capturing a [`ButtonHandle`] during a scripted [`Conversation`] turn.
 #[derive(Clone, Debug, Default)]
 pub struct ButtonSlot(Arc<Mutex<Option<ButtonHandle>>>);
 
@@ -169,11 +169,13 @@ impl<S, R> Conversation<S, R> {
     }
 
     /// Click an inline button by its exact visible label from the most recently rendered
-    /// keyboard, pulling `message_id` from the mock response and `callback_data` from the
-    /// rendered markup (`T1`, `AC-P6.5`).
+    /// keyboard in the current chat, pulling `message_id` from the mock response and
+    /// `callback_data` from the rendered markup.
     ///
-    /// Fails if zero buttons or two or more buttons share `label`, listing all available
-    /// labels so the caller can disambiguate via [`Self::click_nth`].
+    /// Failed API calls do not overwrite tracked keyboards; deleting a message or sending
+    /// a reply without inline markup clears the tracked keyboard for that chat. Fails if
+    /// zero buttons or two or more buttons share `label`, listing all available labels so
+    /// the caller can disambiguate via [`Self::click_nth`].
     #[track_caller]
     pub fn click(mut self, label: impl Into<String>) -> Self {
         let update_id = self.next_id;
@@ -212,7 +214,9 @@ impl<S, R> Conversation<S, R> {
     }
 
     /// Capture a button `(chat_id, message_id, callback_data)` from the current turn's rendered
-    /// keyboard into `slot` so a later turn can click the old version via [`Self::click_captured`] (`T1`).
+    /// keyboard into `slot` so a later turn can click the old version via [`Self::click_captured`].
+    ///
+    /// Panics if called before any update has been added to the conversation.
     #[track_caller]
     pub fn capture_button(mut self, label: impl Into<String>, slot: &ButtonSlot) -> Self {
         let turn = self
@@ -225,7 +229,9 @@ impl<S, R> Conversation<S, R> {
     }
 
     /// Capture the `index`-th (0-based) button matching `label` from the current turn's
-    /// rendered keyboard into `slot` (`T1`).
+    /// rendered keyboard into `slot`.
+    ///
+    /// Panics if called before any update has been added to the conversation.
     #[track_caller]
     pub fn capture_button_nth(
         mut self,
@@ -242,8 +248,11 @@ impl<S, R> Conversation<S, R> {
         self
     }
 
-    /// Click a previously captured button handle with a fresh `callback_query.id` and the
-    /// current [`Self::as_user`] / [`Self::in_chat`] sender (`T1`, `AC-P6.5`).
+    /// Click a previously captured button handle with a fresh `callback_query.id`,
+    /// preserving the captured `chat_id` and `message_id` under the current
+    /// [`Self::as_user`] sender.
+    ///
+    /// Fails the turn if `slot` has not been populated by an earlier capture.
     #[track_caller]
     pub fn click_captured(mut self, slot: &ButtonSlot) -> Self {
         let update_id = self.next_id;

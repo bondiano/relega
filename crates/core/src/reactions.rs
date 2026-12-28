@@ -1,4 +1,4 @@
-//! Typed reaction diffing, count deltas, totals, and sorting helpers (`E5`: `AC-E5.1`).
+//! Typed reaction diffing, count deltas, totals, and sorting helpers.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -8,7 +8,7 @@ use relega_types::model::{
     Chat, MessageReactionCountUpdated, MessageReactionUpdated, ReactionCount, ReactionType, User,
 };
 
-/// Canonical key distinguishing emoji, custom emoji, and paid reactions (`AC-E5.1`).
+/// Canonical key distinguishing emoji, custom emoji, and paid reactions.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ReactionKey {
@@ -35,7 +35,7 @@ impl ReactionKey {
     }
 }
 
-/// Computed diff of one [`MessageReactionUpdated`] event (`AC-E5.1`).
+/// Computed diff of one [`MessageReactionUpdated`] event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReactionDiff<'a> {
     /// Target chat where the reaction changed.
@@ -131,7 +131,7 @@ impl<'a> ReactionDiff<'a> {
     }
 }
 
-/// Signed count change for one reaction type between two snapshots (`AC-E5.1`).
+/// Signed count change for one reaction type between two snapshots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReactionCountDelta {
     /// Reaction identity.
@@ -144,7 +144,7 @@ pub struct ReactionCountDelta {
     pub delta: i64,
 }
 
-/// Summary helpers over [`MessageReactionCountUpdated`] (`AC-E5.1`).
+/// Summary helpers over [`MessageReactionCountUpdated`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReactionCountSummary<'a> {
     /// Source update.
@@ -189,7 +189,7 @@ impl<'a> ReactionCountSummary<'a> {
         items
     }
 
-    /// Compute signed deltas relative to a previous reaction-count list (`AC-E5.1`).
+    /// Compute signed deltas relative to a previous reaction-count list, omitting zero changes.
     #[must_use]
     pub fn deltas_since(&self, previous: &[ReactionCount]) -> Vec<ReactionCountDelta> {
         let mut prev_map: BTreeMap<ReactionKey, i64> = BTreeMap::new();

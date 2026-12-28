@@ -3,7 +3,6 @@ const byId = (list,id) => list.find(item => item.id === id)
 const nav = [
   ['map','layers','Карта системы','Карта'],
   ['flows','route','Сценарии','Сценарии'],
-  ['plan','roadmap','План развития','План'],
   ['checks','checks','Проверки','Проверки'],
 ]
 const page = $('#page')
@@ -15,7 +14,6 @@ let storyView = 'links'
 let scale = 1, dx = 0, dy = 0
 let expanded = false
 let autoplay = false, timer, toastTimer
-let planStatus = '', track = ''
 let searchItems = []
 let searchIndex = 0
 
@@ -25,7 +23,6 @@ const back = (href='#map', text='Карта системы') => `<a class="back"
 const primary = (href,label) => `<a class="primary" href="${href}">${icon('play',18)}${label}</a>`
 const row = (href, glyph, title, extra='') => `<a class="link-row" href="${href}"><span class="row-glyph">${icon(glyph,21)}</span><span>${title}</span>${extra}${icon('right',17)}</a>`
 const source = path => `<a class="source" href="../../${path}" target="_blank" rel="noopener">${icon(/\.md$/.test(path)?'file':'code',17)}<span>${path}</span>${icon('open',16)}</a>`
-const tasks = ids => `<div class="refs">${ids.map(id=>`<a href="#plan/${id}" title="${byId(roadmap,id).title}">${id}</a>`).join('')}</div>`
 const flowRow = id => row('#flows/'+id, 'route', byId(flows,id).title)
 const proofLink = id => row('#checks/'+id,'checks',byId(checks,id).title)
 const layerLink = id => `<a class="layer-link ${id}" href="#layer/${id}">${icon(byId(layers,id).icon,17)}${byId(layers,id).title}</a>`
@@ -54,7 +51,6 @@ function layerNotes(layer) {
       </details>`).join('')}
     </div>
     <h2>Сценарии</h2>${layer.flows.map(flowRow).join('')}
-    <h2>В плане развития</h2>${tasks(layer.tasks)}
     <h2>Проверка</h2>${proofLink(layer.proof)}
     <h2>Файлы проекта</h2>${layer.files.map(source).join('')}
   </div>`
@@ -95,7 +91,6 @@ function story() {
       <button type="button" class="primary" data-action="${last?'restart':'next'}">${last?'Сначала':'Дальше'}${icon(last?'repeat':'arrow',18)}</button>
     </div>
     <h2>Как это проверить</h2>${proofLink(flow.proof)}
-    ${tasks(flow.tasks)}
   </div>`
 }
 
@@ -191,48 +186,20 @@ function chooseStep(next,play=false) {
   }
 }
 
-function planList() {
-  const matches = roadmap.filter(t => (!planStatus || t.status===planStatus) && (!track || t.id.match(/^[A-Z]+/)[0]===track))
-  return `<div class="list-count" role="status">Задач в списке · ${matches.length}</div>`+
-    (matches.map(({id,title,status,detail,deps,path})=>`<details class="record" id="task-${id}">
-      <summary><span class="reference">${id}</span><strong>${title}</strong><span class="status ${status}">${statusNames[status]}</span>${icon('right',17)}</summary>
-      <div class="record-copy"><p>${detail}</p>
-        ${deps.length ? `<div class="related"><b>Зависимости</b>${tasks(deps)}</div>` : ''}
-        ${source(path)}
-        ${(taskChecks[id] || []).map(proofLink).join('')}
-        ${flows.filter(f=>f.tasks.includes(id)).map(f=>flowRow(f.id)).join('')}
-      </div>
-    </details>`).join('') || `<div class="no-results">У этого направления нет задач с выбранным статусом.<button class="back" data-action="clear">Сбросить фильтры</button></div>`)
-}
-
-function plan() {
-  return `<article class="directory">
-    <h1>План развития</h1>
-    <p class="lead">Задачи, их зависимости и условия готовности. Статусы сверены с кодом и описаниями треков. CL1–CL3 обозначают следующие шаги кластера на этой карте.</p>
-    <div class="filters">
-      <div class="statuses">${Object.entries({'':'Все',...statusNames}).map(([id,label])=>`<button type="button" data-status="${id}" aria-pressed="${id===planStatus}">${label}</button>`).join('')}</div>
-      <select aria-label="Направление" id="track"><option value="">Все направления</option>${Object.entries(trackNames).map(([id,label])=>`<option value="${id}" ${id===track?'selected':''}>${id} · ${label}</option>`).join('')}</select>
-    </div>
-    <div id="records">${planList()}</div>
-    ${source('docs/roadmap-full.md')}
-  </article>`
-}
-
 function proofs() {
   return `<article class="directory">
     <h1>Проверки</h1>
     <p class="lead">Выборка локальных тестов Relega. Раскройте строку, чтобы увидеть исходник и команду для запуска из корня проекта.</p>
-    <p class="notice">Снимок на 26 декабря 2026 года. Проверки используют локальные процессы и модели отказов. Внешние API Telegram и Discord, а также физическая плата ESP32 в этот прогон не входят.</p>
+    <p class="notice">Проверки используют локальные процессы и модели отказов. Внешние API Telegram и Discord, а также физическая плата ESP32 в этот прогон не входят.</p>
     <div id="records">${checks.map(({id,title,detail,path,command,passed})=>`<details class="record check" id="test-${id}">
       <summary>${icon(passed?'checks':'warning',21)}<strong>${title}</strong><span class="status ${passed?'done':'partial'}">${passed?'Пройдено · '+passed:'Нет результата'}</span>${icon('right',17)}</summary>
       <div class="record-copy"><p>${detail}</p>${source(path)}
       <div class="command"><code>${command}</code>${action('copy','Скопировать команду','copy')}</div>
-      ${tasks(Object.keys(taskChecks).filter(key=>taskChecks[key].includes(id)))}
       ${flows.filter(f=>f.proof===id).map(f=>flowRow(f.id)).join('')}</div>
     </details>`).join('')}</div>
     <h2>Другие способы проверки</h2>
     <p>Тесты на Rust проверяют реализацию. Модели TLA+ описывают протокол и его инварианты. Диаграммы D2 показывают последовательности вызовов.</p>
-    ${['specs/tla/README.md','docs/diagrams/README.md','xtask/src/graph.rs','docs/dx.md'].map(source).join('')}
+    ${['specs/tla/README.md','docs/diagrams/README.md','xtask/src/graph.rs','docs/dx.md','docs/testing.md'].map(source).join('')}
   </article>`
 }
 
@@ -259,11 +226,10 @@ function render() {
   $('#navigation').innerHTML = nav.map(([key,glyph,label,short])=>`<a href="#${key}" ${key===section?'aria-current="page"':''}>${icon(glyph,18)}<span>${label}</span><span class="short">${short}</span></a>`).join('')
   expanded=false
   page.className = ''
-  if(section==='plan'||section==='checks') {
-    if(section==='plan' && id) planStatus = track = ''
-    page.innerHTML = section==='plan' ? plan() : proofs()
+  if(section==='checks') {
+    page.innerHTML = proofs()
     window.scrollTo(0,0)
-    if(id) openRecord((section==='plan'?'task-':'test-')+id)
+    if(id) openRecord('test-'+id)
   } else {
     const overview = !(layer || mode || section==='flows')
     const html = layer ? layerNotes(layer) : mode ? modeNotes(mode) : flow ? story() : section==='flows' ? flowList() : home()
@@ -295,7 +261,6 @@ const index = [
   ...modes.map(m=>[m.title,'Режим','#mode/'+m.id,m.summary]),
   ...flows.map(f=>[f.title,'Сценарий','#flows/'+f.id,f.steps.flat().join(' ')]),
   ...layers.flatMap(l=>l.points.map(([title,text,path],i)=>[title,l.title,`#layer/${l.id}/${i}`,text+' '+path])),
-  ...roadmap.map(t=>[t.id+' · '+t.title,'План','#plan/'+t.id,t.detail]),
   ...checks.map(c=>[c.title,'Тест','#checks/'+c.id,c.detail+' '+c.path]),
 ]
 function search() {
@@ -308,7 +273,7 @@ function search() {
   }).filter(item=>item.rank<4).sort((a,b)=>a.rank-b.rank).slice(0,query?index.length:9)
   $('#hits').innerHTML = searchItems.length ? searchItems.map(({title,type,url},i)=>
     `<a href="${url}" class="hit" aria-selected="${i===0}"><span>${title}</span><small>${type}</small></a>`).join('') :
-    '<div class="no-results">Ничего не найдено. Попробуйте «очередь», MSG2 или SQLite.</div>'
+    '<div class="no-results">Ничего не найдено. Попробуйте «очередь», outbox или SQLite.</div>'
   $('#hits').scrollTop = 0
 }
 function showSearch() {
@@ -347,15 +312,6 @@ const actions = {
   reset:()=>zoom(1,true),
   expand:fullScreen,
   copy:copyCommand,
-  clear:()=>{planStatus=track='';page.innerHTML=plan()},
-}
-
-function refreshPlan() {
-  history.replaceState(null,'','#plan')
-  for (const btn of document.querySelectorAll('[data-status]')) {
-    btn.setAttribute('aria-pressed',String(btn.getAttribute('data-status')===planStatus))
-  }
-  $('#records').innerHTML = planList()
 }
 
 let drag, moved = false
@@ -394,17 +350,11 @@ document.addEventListener('click', e=>{
   } else if(data.layer) {
     if(!moved) follow('#layer/'+data.layer)
   } else if(data.step!==undefined) {if(!moved || !target.closest('.drawing')) chooseStep(Number(data.step))}
-  else if(data.status!==undefined) {
-    planStatus = data.status
-    refreshPlan()
-  } else if(target instanceof HTMLAnchorElement && target.matches('a[href^="#"]') && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+  else if(target instanceof HTMLAnchorElement && target.matches('a[href^="#"]') && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
     e.preventDefault()
     if(searchDialog.open) searchDialog.close()
     follow(target.hash)
   }
-})
-page.addEventListener('change',e=>{
-  if(e.target.id==='track') {track=e.target.value;refreshPlan()}
 })
 document.addEventListener('keydown',e=>{
   if(e.isComposing) return

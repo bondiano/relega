@@ -1,5 +1,5 @@
 //! Telegram Deep Links (`start`, `startgroup`, `startapp`), alphabet/length checks,
-//! URL-safe base64 payload encoding, and `/start` extraction (`E1`: `AC-E1.1`).
+//! URL-safe base64 payload encoding, and `/start` extraction.
 //!
 //! A decoded payload or ID from a deep link identifies a target only and never grants
 //! authorization by itself.
@@ -15,12 +15,12 @@ use thiserror::Error;
 
 use crate::update::parse_command;
 
-/// Telegram maximum length in ASCII characters for a deep link payload (`AC-E1.1`).
+/// Telegram maximum length in ASCII characters for a deep link payload (`64`).
 pub const MAX_DEEP_LINK_PAYLOAD_LEN: usize = 64;
 /// Maximum raw byte length that encodes into 64 unpadded URL-safe base64 characters (`48 * 4 / 3 = 64`).
 pub const MAX_ENCODED_RAW_BYTES: usize = 48;
 
-/// Deep-link entry point parameter (`AC-E1.1`).
+/// Deep-link entry point parameter (`start`, `startgroup`, or `startapp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DeepLinkKind {
     /// Private chat start parameter (`https://t.me/<bot>?start=<payload>`).
@@ -43,7 +43,7 @@ impl DeepLinkKind {
     }
 }
 
-/// Validation and encoding/decoding failures for Telegram deep links (`AC-E1.1`).
+/// Validation and encoding/decoding failures for Telegram deep links.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DeepLinkError {
@@ -94,8 +94,8 @@ pub fn validate_bot_username(raw: &str) -> Result<&str, DeepLinkError> {
     Ok(trimmed)
 }
 
-/// Validate a raw Telegram deep-link payload against Telega/Telegram rules:
-/// length `1..=64`, alphabet `[A-Za-z0-9_-]` (`AC-E1.1`).
+/// Validate a raw Telegram deep-link payload against Telegram's rules:
+/// length `1..=64`, alphabet `[A-Za-z0-9_-]`.
 pub fn validate_payload(payload: &str) -> Result<(), DeepLinkError> {
     if payload.is_empty() {
         return Err(DeepLinkError::EmptyPayload);
@@ -117,7 +117,7 @@ pub fn validate_payload(payload: &str) -> Result<(), DeepLinkError> {
 const B64URL_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-/// Encode `bytes` (`1..=48` bytes) into unpadded RFC 4648 URL-safe base64 (`1..=64` chars) (`AC-E1.1`).
+/// Encode `bytes` (`1..=48` bytes) into unpadded RFC 4648 URL-safe base64 (`1..=64` chars).
 pub fn encode_payload_bytes(bytes: &[u8]) -> Result<String, DeepLinkError> {
     if bytes.is_empty() {
         return Err(DeepLinkError::EmptyPayload);
@@ -150,7 +150,7 @@ pub fn encode_payload_bytes(bytes: &[u8]) -> Result<String, DeepLinkError> {
     Ok(out)
 }
 
-/// Encode a UTF-8 string (including Unicode) into a valid unpadded base64url deep-link payload (`AC-E1.1`).
+/// Encode a UTF-8 string (including Unicode) into a valid unpadded base64url deep-link payload.
 pub fn encode_payload_str(value: &str) -> Result<String, DeepLinkError> {
     encode_payload_bytes(value.as_bytes())
 }
@@ -166,7 +166,7 @@ const fn b64url_val(byte: u8) -> Option<u8> {
     }
 }
 
-/// Decode an unpadded RFC 4648 URL-safe base64 deep-link payload back to raw bytes (`AC-E1.1`).
+/// Decode an unpadded RFC 4648 URL-safe base64 deep-link payload back to raw bytes.
 ///
 /// Rejects empty inputs, payloads > 64 chars, invalid characters/padding, length `4k + 1`,
 /// and non-canonical trailing bits.
@@ -219,13 +219,13 @@ pub fn decode_payload_bytes(encoded: &str) -> Result<Vec<u8>, DeepLinkError> {
     Ok(out)
 }
 
-/// Decode a base64url deep-link payload back to UTF-8 text (`AC-E1.1`).
+/// Decode a base64url deep-link payload back to UTF-8 text.
 pub fn decode_payload_str(encoded: &str) -> Result<String, DeepLinkError> {
     let bytes = decode_payload_bytes(encoded)?;
     String::from_utf8(bytes).map_err(|_| DeepLinkError::InvalidUtf8)
 }
 
-/// Validated Telegram deep link (`https://t.me/<bot>?<kind>=<payload>`) (`AC-E1.1`).
+/// Validated Telegram deep link (`https://t.me/<bot>?<kind>=<payload>`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DeepLink {
     kind: DeepLinkKind,
@@ -252,17 +252,17 @@ impl DeepLink {
         })
     }
 
-    /// Build a `?start=<payload>` deep link (`AC-E1.1`).
+    /// Build a `?start=<payload>` deep link.
     pub fn start(bot_username: &str, payload: &str) -> Result<Self, DeepLinkError> {
         Self::new(DeepLinkKind::Start, bot_username, payload)
     }
 
-    /// Build a `?startgroup=<payload>` deep link (`AC-E1.1`).
+    /// Build a `?startgroup=<payload>` deep link.
     pub fn startgroup(bot_username: &str, payload: &str) -> Result<Self, DeepLinkError> {
         Self::new(DeepLinkKind::StartGroup, bot_username, payload)
     }
 
-    /// Build a `?startapp=<payload>` deep link (`AC-E1.1`).
+    /// Build a `?startapp=<payload>` deep link.
     pub fn startapp(bot_username: &str, payload: &str) -> Result<Self, DeepLinkError> {
         Self::new(DeepLinkKind::StartApp, bot_username, payload)
     }
@@ -318,7 +318,7 @@ impl fmt::Display for DeepLink {
     }
 }
 
-/// Extract a validated `/start` (or `/start@bot`) deep-link payload using P1 `parse_command` (`AC-E1.1`).
+/// Extract a validated `/start` (or `/start@bot`) deep-link payload using UTF-16 [`parse_command`].
 ///
 /// Returns `None` if the message is not a `/start` command, targets another bot, has no payload,
 /// or carries an invalid deep-link payload.

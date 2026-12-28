@@ -1,0 +1,17 @@
+---
+source: crates/testing/tests/dialog_snapshots.rs
+expression: "formatted_frame_as(&report, ParseMode::MarkdownV2)"
+---
+parse_mode: MarkdownV2
+---
+*📊 Daily Report*
+
+__Statistics:__
+• Users: `1234`
+• Messages: `5678`
+
+||Secret data||
+[Details & more](https://example.com?a=1&b=2)
+```gleam
+let x = 42
+```

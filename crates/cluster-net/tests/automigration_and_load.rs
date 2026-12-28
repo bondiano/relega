@@ -1,4 +1,4 @@
-//! Fast deterministic tests for post-`R6` opt-in auto-migration and load/isolation mechanics.
+//! Fast deterministic tests for opt-in auto-migration and load/isolation mechanics.
 //!
 //! Covers:
 //! - Disabled by default (manual/graceful-drain handoff only until opted in).
@@ -145,7 +145,7 @@ async fn start_cluster_with_workers(
 }
 
 #[tokio::test]
-async fn post_r6_automigration_opt_in_default_ignores_spikes_and_external_io_bottlenecks() {
+async fn automigration_opt_in_default_ignores_spikes_and_external_io_bottlenecks() {
     let key = ChatKey::entity(100, 1);
     let t0 = Instant::now();
 
@@ -251,7 +251,7 @@ async fn post_r6_automigration_opt_in_default_ignores_spikes_and_external_io_bot
 }
 
 #[test]
-fn post_r6_queue_wait_snapshot_limit_heavy_selection_and_bounded_chat_tracking() {
+fn queue_wait_snapshot_limit_heavy_selection_and_bounded_chat_tracking() {
     let t0 = Instant::now();
     let bounded = AutoMigrationController::new(AutoMigrationConfig {
         enabled: true,
@@ -325,7 +325,7 @@ fn post_r6_queue_wait_snapshot_limit_heavy_selection_and_bounded_chat_tracking()
     clippy::too_many_lines,
     reason = "end-to-end verification of candidate refusal, reservation, Abort rollback, in-flight exclusivity, cooldown, and HRW move-back"
 )]
-async fn post_r6_refusal_reservation_rollback_in_flight_guard_cooldown_and_move_back() {
+async fn refusal_reservation_rollback_in_flight_guard_cooldown_and_move_back() {
     let temp = TempDir::new().expect("tempdir");
     let (voters, workers, _) = start_cluster_with_workers("automig-r6", &temp, &[4, 5]).await;
     let [n1, n2, n3]: [ClusterNode; 3] = voters.try_into().expect("3 voters");
@@ -688,7 +688,7 @@ async fn post_r6_refusal_reservation_rollback_in_flight_guard_cooldown_and_move_
     clippy::too_many_lines,
     reason = "verifies real candidate restart rollback with mid-handoff admit, unauthorized reservation rejection, and node-wide exclusivity"
 )]
-async fn post_r6_candidate_restart_rollback_reservation_auth_and_node_wide_exclusivity() {
+async fn candidate_restart_rollback_reservation_auth_and_node_wide_exclusivity() {
     let temp = TempDir::new().expect("tempdir");
     let (voters, workers, pki) = start_cluster_with_workers("automig-sec", &temp, &[4]).await;
     let [n1, n2, n3]: [ClusterNode; 3] = voters.try_into().expect("3 voters");
@@ -1087,7 +1087,7 @@ fn spawn_sibling_producer(
     clippy::too_many_lines,
     reason = "compares shared runtime, dedicated OS thread, and separate OS process isolation over live TCP+mTLS"
 )]
-async fn post_r6_isolation_thread_vs_separate_os_process_reduces_sibling_queue_wait() {
+async fn isolation_thread_vs_separate_os_process_reduces_sibling_queue_wait() {
     // Compare sibling chat p99 queue wait under a single-worker Tokio runtime using identical
     // channel-stamped sibling arrivals when heavy video CPU work runs (A) inline on the shared
     // runtime, (B) on a dedicated OS thread, and (C) in a separate OS worker process over TCP+mTLS.

@@ -1,5 +1,5 @@
 //! Transport-agnostic localization catalogs, fallback chains, pluralization,
-//! per-turn [`TurnScope`] bindings, and optional Telegram helpers (`E3`).
+//! per-turn [`TurnScope`] bindings, and optional Telegram helpers.
 //!
 //! By default this crate has **zero Telegram dependencies**: dictionaries,
 //! locale resolution, pluralization, and `TurnScope` helpers work identically
@@ -21,7 +21,7 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use thiserror::Error;
 use toml::{Table as TomlTable, Value as TomlValue};
 
-/// Errors raised while loading or building a [`Catalog`] (`AC-E3.1`).
+/// Errors raised while loading or building a [`Catalog`].
 ///
 /// Every variant preserves the originating file path and/or key when available.
 #[derive(Debug, Error)]
@@ -124,7 +124,7 @@ fn fmt_opt_key(key: Option<&str>) -> String {
     }
 }
 
-/// Supported baseline CLDR plural categories (`AC-E3.3`).
+/// Supported baseline CLDR plural categories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PluralCategory {
     /// Singular (`1`, and `21, 31, ...` in East Slavic).
@@ -206,7 +206,7 @@ fn push_ascii_lower(out: &mut String, text: &str) {
     }
 }
 
-/// Compute the plural category for `count` in `locale` (`AC-E3.3`).
+/// Compute the plural category for `count` in `locale`.
 ///
 /// Normalizes `locale` before extracting its primary language subtag. Supports East
 /// Slavic (`ru`, `uk`, `be`) `one`/`few`/`many` rules and the baseline English
@@ -255,7 +255,7 @@ struct CatalogInner {
     fallbacks: BTreeMap<String, Vec<String>>,
 }
 
-/// Flat-keyed localization catalog supporting memory, JSON, TOML, and directory loading (`E3`).
+/// Flat-keyed localization catalog supporting memory, JSON, TOML, and directory loading.
 ///
 /// Cloning is `O(1)` via copy-on-write internal sharing so catalogs can be passed by value
 /// across dialogs and handlers without wrapping in `Arc`.
@@ -308,7 +308,7 @@ impl Catalog {
     ///
     /// Locale tags in both `locale` and `chain` are canonicalized to BCP-47 form.
     /// Configured fallbacks are traversed after the exact locale and its base language,
-    /// before `default_locale`, with cycle protection (`AC-E3.2`).
+    /// before `default_locale`, with cycle protection.
     pub fn with_fallback(
         &mut self,
         locale: impl Into<String>,
@@ -328,7 +328,7 @@ impl Catalog {
         self
     }
 
-    /// Insert entries for `locale`, failing on any duplicate key collision (`AC-E3.1`).
+    /// Insert entries for `locale`, failing with [`I18nError::KeyCollision`] on any duplicate key.
     ///
     /// `locale` is canonicalized to BCP-47 form. Use [`Self::merge_locale`] when deliberately
     /// overriding existing translations.
@@ -380,12 +380,12 @@ impl Catalog {
         self
     }
 
-    /// Parse a JSON translation object and insert it into `locale`, failing on collisions (`AC-E3.1`).
+    /// Parse a JSON translation object and insert it into `locale`, failing on duplicate keys.
     pub fn add_json(&mut self, locale: &str, content: &str) -> Result<&mut Self, I18nError> {
         self.add_json_with_path(locale, content, None)
     }
 
-    /// Read and parse a JSON file into `locale`, preserving the file path in any error (`AC-E3.1`).
+    /// Read and parse a JSON file into `locale`, preserving the file path in any [`I18nError`].
     pub fn add_json_file(
         &mut self,
         locale: &str,
@@ -399,12 +399,12 @@ impl Catalog {
         self.add_json_with_path(locale, &content, Some(path))
     }
 
-    /// Parse a TOML translation table and insert it into `locale`, failing on collisions (`AC-E3.1`).
+    /// Parse a TOML translation table and insert it into `locale`, failing on duplicate keys.
     pub fn add_toml(&mut self, locale: &str, content: &str) -> Result<&mut Self, I18nError> {
         self.add_toml_with_path(locale, content, None)
     }
 
-    /// Read and parse a TOML file into `locale`, preserving the file path in any error (`AC-E3.1`).
+    /// Read and parse a TOML file into `locale`, preserving the file path in any [`I18nError`].
     pub fn add_toml_file(
         &mut self,
         locale: &str,
@@ -418,7 +418,7 @@ impl Catalog {
         self.add_toml_with_path(locale, &content, Some(path))
     }
 
-    /// Load all `.toml` and `.json` files in `dir` in sorted filename order (`AC-E3.1`).
+    /// Load all `.toml` and `.json` files in `dir` in sorted filename order.
     ///
     /// Each file's stem is canonicalized to BCP-47 form (`en.toml` -> `"en"`,
     /// `en_us.json` -> `"en-US"`). Two files mapping to the same normalized locale
@@ -431,21 +431,21 @@ impl Catalog {
         self.load_dir_filtered(dir.as_ref(), DirFilter::All)
     }
 
-    /// Load all `.toml` files in `dir` in sorted filename order (`AC-E3.1`).
+    /// Load all `.toml` files in `dir` in sorted filename order.
     ///
     /// Loading is atomic and validates symlinks identically to [`Self::load_dir`].
     pub fn load_toml_dir(&mut self, dir: impl AsRef<Path>) -> Result<&mut Self, I18nError> {
         self.load_dir_filtered(dir.as_ref(), DirFilter::TomlOnly)
     }
 
-    /// Load all `.json` files in `dir` in sorted filename order (`AC-E3.1`).
+    /// Load all `.json` files in `dir` in sorted filename order.
     ///
     /// Loading is atomic and validates symlinks identically to [`Self::load_dir`].
     pub fn load_json_dir(&mut self, dir: impl AsRef<Path>) -> Result<&mut Self, I18nError> {
         self.load_dir_filtered(dir.as_ref(), DirFilter::JsonOnly)
     }
 
-    /// Resolve the active locale via `session_override -> update_language -> default_locale` (`AC-E3.2`).
+    /// Resolve the active locale via `session_override -> update_language -> default_locale`.
     ///
     /// Non-empty tags are canonicalized to BCP-47 form (for example `"en_US"` -> `"en-US"`).
     #[must_use]
@@ -465,7 +465,7 @@ impl Catalog {
             .unwrap_or_else(|| self.inner.default_locale.clone())
     }
 
-    /// Compute the deterministic, cycle-free fallback chain for `locale` (`AC-E3.2`).
+    /// Compute the deterministic, cycle-free fallback chain for `locale`.
     ///
     /// `locale` is canonicalized to BCP-47 form before traversal.
     /// Order: exact `locale` -> base language (`en-US` -> `en`) -> configured custom fallbacks
@@ -522,7 +522,7 @@ impl Catalog {
         None
     }
 
-    /// Translate `key` in `locale`, interpolating `{placeholder}` values from `args` (`AC-E3.1`, `AC-E3.2`).
+    /// Translate `key` in `locale`, interpolating `{placeholder}` values from `args` in a single pass.
     ///
     /// Empty translations (`""`) are preserved as `""`. Missing keys return `key` unchanged.
     #[must_use]
@@ -533,7 +533,7 @@ impl Catalog {
         }
     }
 
-    /// Pluralizing translation for `count` in `locale` (`AC-E3.3`).
+    /// Pluralizing translation for `count` in `locale`.
     ///
     /// Walks [`Self::fallback_chain`] one candidate locale at a time. For each candidate
     /// locale, computes [`plural_category`] using that candidate's plural rules and checks
@@ -983,7 +983,7 @@ fn interpolate(template: &str, args: &[(&str, &str)]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Per-turn TurnScope binding (`AC-E3.2`, `AC-E3.5`)
+// Per-turn TurnScope binding
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
@@ -996,7 +996,7 @@ struct ScopeI18nState {
 ///
 /// Accepts [`Catalog`], `&Catalog`, or `Arc<Catalog>`. `locale` is canonicalized to BCP-47
 /// form. The binding lives strictly inside `scope` and vanishes when the turn ends,
-/// ensuring zero leakage between consecutive updates (`AC-E3.2`).
+/// ensuring zero leakage between consecutive updates.
 pub fn enter_scope(scope: &TurnScope, catalog: impl AsRef<Catalog>, locale: impl Into<String>) {
     scope.insert(ScopeI18nState {
         catalog: catalog.as_ref().clone(),
@@ -1038,7 +1038,7 @@ pub fn tn_in(scope: &TurnScope, key: &str, count: i64, args: &[(&str, &str)]) ->
 }
 
 // ---------------------------------------------------------------------------
-// Optional Telegram adapter helpers (`feature = "telegram"`, `AC-E3.4`)
+// Optional Telegram adapter helpers (`feature = "telegram"`)
 // ---------------------------------------------------------------------------
 
 /// Optional Telegram-specific localization helpers (`user_language_code` and `setMyCommands`).
@@ -1051,11 +1051,11 @@ pub mod telegram {
     use crate::{Catalog, normalize_locale_tag};
 
     /// Adapter exposing a [`Catalog`] as a [`CommandLocalizer`] under a key prefix such as
-    /// `"commands."` (`AC-P4.2`, `E3`).
+    /// `"commands."`.
     ///
     /// Returns `None` when no translation key exists in the catalog, ensuring missing
-    /// commands are never fabricated and fallback resolution falls back cleanly to the
-    /// command's registered description (`AC-P4.1`, `AC-P4.2`).
+    /// commands are never fabricated and fallback resolution keeps each command's
+    /// registered description.
     #[derive(Clone, Debug)]
     pub struct CatalogCommandLocalizer {
         catalog: Catalog,
@@ -1172,7 +1172,7 @@ pub mod telegram {
         }
     }
 
-    /// Build a single localized [`SetMyCommands`] payload for `locale` (`AC-E3.4`).
+    /// Build a single localized [`SetMyCommands`] payload for `locale`.
     ///
     /// Each `(command, fallback_description)` entry looks up `"{key_prefix}{command}"` in
     /// `catalog` for `locale`, keeping `fallback_description` if the key is absent.
@@ -1211,7 +1211,7 @@ pub mod telegram {
         req
     }
 
-    /// Build the complete startup set of [`SetMyCommands`] requests for `catalog` (`AC-E3.4`).
+    /// Build the complete startup set of [`SetMyCommands`] requests for `catalog`.
     ///
     /// Emits the default-locale request first (with `language_code` omitted), followed by one
     /// language-scoped request per registered locale whose tag is a valid two-letter

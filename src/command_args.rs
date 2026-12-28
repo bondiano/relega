@@ -1,4 +1,4 @@
-//! Typed command-argument usage replies (`AC-P2.5`).
+//! Typed command-argument usage replies for [`relega_core::router::Router::on_result`].
 
 use alloc::string::String;
 
@@ -8,13 +8,14 @@ use relega_core::bot::Change;
 use relega_core::router::{CommandArgsError, Handler, Res};
 use relega_types::target::ChatTarget;
 
-/// Build a zero-allocation error handler for [`relega_core::router::Router::on_result`]
-/// that replies with a usage hint when typed command argument parsing fails without
-/// mutating the session (`AC-P2.5`).
+/// Build an error handler for [`relega_core::router::Router::on_result`] that
+/// replies with a formatted usage hint when typed command argument parsing fails.
 ///
-/// Requires `D: Provides<A>` where `A: Execute<SendMessage> + Clone + Send + Sync + 'static`.
+/// Leaves session state untouched by returning [`Change::Handled`]. Requires
+/// `D: Provides<A>` where `A: Execute<SendMessage> + Clone + Send + Sync + 'static`.
 /// Preserves normalized reply targeting (`chat_id`, forum `message_thread_id`, and
-/// `business_connection_id`) via [`SendMessage::to_target`] and returns `Change::Handled`.
+/// `business_connection_id`) via [`SendMessage::to_target`]; if the update has no
+/// [`ChatTarget`], no message is sent and `Ok(Change::Handled)` is returned.
 pub fn usage_reply<S, A, F>(
     format_usage: F,
 ) -> impl Handler<

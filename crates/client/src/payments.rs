@@ -1,5 +1,5 @@
-//! Type-safe builders for Telegram invoices (Stars XTR & fiat), shipping answers,
-//! pre-checkout answers (with `C6` interactive priority tagging), and paid media (`E2`).
+//! Type-safe builders for Telegram invoices (Stars `XTR` & fiat), shipping answers,
+//! pre-checkout answers (with interactive priority-lane tagging), and paid media.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -21,7 +21,7 @@ use crate::requests::{
 };
 use crate::{Request, validate};
 
-/// Validation failure returned by typed payment answer builders (`AC-E2.2`, `AC-E2.3`).
+/// Validation failure returned by typed payment answer builders before dispatch.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("{reason}")]
 pub struct PaymentValidationError {
@@ -40,10 +40,10 @@ impl PaymentValidationError {
     }
 }
 
-/// Default high-priority `C6` request-queue rule name for 10-second checkout responses (`AC-E2.3`).
+/// Default high-priority request-queue rule name for 10-second shipping and pre-checkout responses.
 pub const INTERACTIVE_QUEUE_RULE: &str = "interactive";
 
-/// Telegram Stars (`XTR`) invoice builder (`AC-E2.1`).
+/// Telegram Stars (`XTR`) invoice builder.
 ///
 /// Enforces Telegram's Stars contract by construction: currency is fixed to `"XTR"`,
 /// `provider_token` is always omitted, and exactly one [`LabeledPrice`] is included.
@@ -115,7 +115,7 @@ impl StarsInvoice {
         self
     }
 
-    /// Build a [`SendInvoice`] request returning `Message` (`AC-E2.1`).
+    /// Build a [`SendInvoice`] request returning `Message`.
     #[must_use]
     pub fn to_send_invoice(self, chat_id: impl Into<ChatId>) -> SendInvoice {
         let mut req = SendInvoice::new(
@@ -144,7 +144,7 @@ impl StarsInvoice {
         req
     }
 
-    /// Build a [`CreateInvoiceLink`] request returning `String` URL (`AC-E2.1`).
+    /// Build a [`CreateInvoiceLink`] request returning `String` URL.
     #[must_use]
     pub fn to_invoice_link(self) -> CreateInvoiceLink {
         let mut req = CreateInvoiceLink::new(
@@ -162,7 +162,7 @@ impl StarsInvoice {
     }
 }
 
-/// Standard fiat payment-provider invoice builder (`AC-E2.1`).
+/// Standard fiat payment-provider invoice builder.
 ///
 /// Custom [`fmt::Debug`] redacts `provider_token` so payment credentials never leak into logs.
 #[derive(Clone, PartialEq, Eq)]
@@ -261,7 +261,7 @@ impl FiatInvoice {
         }
     }
 
-    /// Configure optional tip limits in minor currency units (`AC-E2.1`).
+    /// Configure optional tip limits in minor currency units.
     #[must_use]
     pub fn tips(mut self, max_tip_amount: i64, suggested: impl IntoIterator<Item = i64>) -> Self {
         self.max_tip_amount = Some(max_tip_amount);
@@ -322,7 +322,7 @@ impl FiatInvoice {
         self
     }
 
-    /// Request shipping address and enable flexible shipping queries (`AC-E2.1`, `AC-E2.2`).
+    /// Request shipping address and enable flexible shipping queries.
     #[must_use]
     pub const fn require_shipping(mut self, flexible: bool) -> Self {
         self.need_shipping_address = Some(true);
@@ -337,7 +337,7 @@ impl FiatInvoice {
         self
     }
 
-    /// Build a [`SendInvoice`] request returning `Message` (`AC-E2.1`).
+    /// Build a [`SendInvoice`] request returning `Message`.
     #[must_use]
     pub fn to_send_invoice(self, chat_id: impl Into<ChatId>) -> SendInvoice {
         let mut req = SendInvoice::new(
@@ -377,7 +377,7 @@ impl FiatInvoice {
         req
     }
 
-    /// Build a [`CreateInvoiceLink`] request returning `String` URL (`AC-E2.1`).
+    /// Build a [`CreateInvoiceLink`] request returning `String` URL.
     #[must_use]
     pub fn to_invoice_link(self) -> CreateInvoiceLink {
         let mut req = CreateInvoiceLink::new(
@@ -406,7 +406,8 @@ impl FiatInvoice {
     }
 }
 
-/// Mutually exclusive shipping query response builder (`AC-E2.2`).
+/// Mutually exclusive shipping query response builder enforcing non-empty options on approval
+/// and a non-empty error message on rejection.
 pub struct ShippingAnswer;
 
 impl ShippingAnswer {
@@ -448,7 +449,7 @@ impl ShippingAnswer {
         Ok(req)
     }
 
-    /// Approve shipping tagged for the high-priority `C6` interactive queue lane.
+    /// Approve shipping tagged for the high-priority interactive request-queue lane.
     ///
     /// # Errors
     /// Returns [`PaymentValidationError`] if `options` is empty.
@@ -459,7 +460,7 @@ impl ShippingAnswer {
         Ok(Self::ok(shipping_query_id, options)?.with_rule(INTERACTIVE_QUEUE_RULE))
     }
 
-    /// Reject shipping tagged for the high-priority `C6` interactive queue lane.
+    /// Reject shipping tagged for the high-priority interactive request-queue lane.
     ///
     /// # Errors
     /// Returns [`PaymentValidationError`] if `reason` is empty or whitespace-only.
@@ -471,7 +472,8 @@ impl ShippingAnswer {
     }
 }
 
-/// Mutually exclusive `pre_checkout_query` response builder (`AC-E2.3`).
+/// Mutually exclusive `pre_checkout_query` response builder enforcing a non-empty error
+/// message on rejection.
 pub struct PreCheckoutAnswer;
 
 impl PreCheckoutAnswer {
@@ -496,7 +498,7 @@ impl PreCheckoutAnswer {
         Ok(req)
     }
 
-    /// Approve checkout on the high-priority `C6` interactive queue lane (10-second SLA).
+    /// Approve checkout on the high-priority interactive request-queue lane (10-second SLA).
     #[must_use]
     pub fn ok_interactive(
         pre_checkout_query_id: impl Into<String>,
@@ -504,7 +506,7 @@ impl PreCheckoutAnswer {
         Self::ok(pre_checkout_query_id).with_rule(INTERACTIVE_QUEUE_RULE)
     }
 
-    /// Decline checkout on the high-priority `C6` interactive queue lane (10-second SLA).
+    /// Decline checkout on the high-priority interactive request-queue lane (10-second SLA).
     ///
     /// # Errors
     /// Returns [`PaymentValidationError`] if `reason` is empty or whitespace-only.
@@ -516,7 +518,7 @@ impl PreCheckoutAnswer {
     }
 }
 
-/// Builder for `sendPaidMedia` requests with payload binding (`AC-E2.5`).
+/// Builder for `sendPaidMedia` requests with optional developer payload binding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaidMediaBuilder {
     star_count: i64,
@@ -566,7 +568,7 @@ impl PaidMediaBuilder {
         self
     }
 
-    /// Bind an opaque developer `payload` echoed back in `purchased_paid_media` (`AC-E2.5`).
+    /// Bind an opaque developer `payload` echoed back in `purchased_paid_media`.
     #[must_use]
     pub fn payload(mut self, payload: impl Into<String>) -> Self {
         self.payload = Some(payload.into());

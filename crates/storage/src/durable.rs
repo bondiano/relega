@@ -1,5 +1,5 @@
-//! Durable two-transaction turn contracts (`S7`), reliable outbox delivery (`MSG2`),
-//! and resumable event publication/subscriptions (`MSG3`), plus an in-memory reference host.
+//! Durable two-transaction turn contracts, reliable outbox delivery, resumable event
+//! publication/subscriptions, durable schedules, and an in-memory reference host.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
@@ -33,7 +33,7 @@ pub struct DurableEffectId {
     pub index: usize,
 }
 
-/// Lifecycle state of one persisted outbox effect (`MSG2`, `S7`).
+/// Lifecycle state of one persisted outbox effect across claim, retry, and reconciliation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EffectStatus {
     /// Committed at turn completion and waiting to be claimed for delivery.
@@ -84,7 +84,7 @@ pub struct OutboxRecord {
     pub last_error: Option<String>,
 }
 
-/// Persisted actor snapshot and metadata (`S7` `Actor` record).
+/// Persisted actor snapshot and ownership metadata.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DurableActor {
     /// Stable address string.
@@ -103,7 +103,7 @@ pub struct DurableActor {
     pub completed_seq: u64,
 }
 
-/// Persisted inbox entry waiting for turn execution (`S7` `Inbox` record).
+/// Persisted inbox entry waiting for turn execution.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxEntry {
     /// Target address.
@@ -126,7 +126,7 @@ pub struct InboxEntry {
     pub exhausted: bool,
 }
 
-/// Terminal or pending receipt record (`S7` `Receipt` record).
+/// Terminal or pending command admission receipt record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DurableReceipt {
     /// Scoped receipt key.
@@ -185,7 +185,7 @@ pub enum AdmitOutcome {
     },
 }
 
-/// Committed fact appended to a durable stream during Transaction 2 (`MSG3`).
+/// Committed fact appended to a durable stream during Transaction 2.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactSpec {
     /// Target stream identifier.
@@ -196,7 +196,7 @@ pub struct FactSpec {
     pub payload: Vec<u8>,
 }
 
-/// One ordered committed fact stored in a [`MSG3`](relega_core::messaging::Operation::Publish) stream.
+/// One ordered committed fact stored in a [`Publish`](relega_core::messaging::Operation::Publish) stream.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamEvent {
     /// Stream identifier.
@@ -213,7 +213,7 @@ pub struct StreamEvent {
     pub payload: Vec<u8>,
 }
 
-/// Snapshot checkpoint paired with a compaction gap for subscriber resynchronization (`AC-MSG3.4`).
+/// Snapshot checkpoint paired with a compaction gap for subscriber resynchronization.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamCheckpoint {
     /// Stream position covered by `snapshot`. Subscriber resumes from `position + 1`.
@@ -224,7 +224,7 @@ pub struct StreamCheckpoint {
     pub snapshot: Vec<u8>,
 }
 
-/// Result of polling a durable subscription (`MSG3`).
+/// Result of polling a durable stream subscription.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubscriptionPoll {
     /// Next contiguous batch of committed facts within `max_in_flight`.
@@ -268,9 +268,9 @@ pub enum TurnCommitKind {
         next_snapshot: Vec<u8>,
         /// Cached application reply bytes returned on retries.
         cached_reply: Option<Vec<u8>>,
-        /// Optional unique domain operation key guarded atomically inside this commit (`AC-S7.2`).
+        /// Optional unique domain operation key guarded atomically inside this commit.
         operation_key: Option<(String, Vec<u8>)>,
-        /// Committed domain facts appended to `MSG3` streams.
+        /// Committed domain facts appended to durable event streams.
         facts: Vec<FactSpec>,
         /// Ordered outbound effects inserted into the outbox.
         effects: Vec<OutboxSpec>,
@@ -282,7 +282,7 @@ pub enum TurnCommitKind {
     },
 }
 
-/// Operator reconciliation action for an `Unknown` outbound effect (`AC-MSG2.3`).
+/// Operator reconciliation action for an `Unknown` outbound effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReconcileAction {
     /// External receiver confirmed the send landed -> mark `Delivered`.
@@ -293,7 +293,7 @@ pub enum ReconcileAction {
     MarkFailed,
 }
 
-/// Parameters for recording a transient turn execution failure (`AC-MSG2.4`).
+/// Parameters for recording a transient turn execution failure with bounded retry backoff.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnFailure<'a> {
     /// Target actor address.
@@ -312,7 +312,7 @@ pub struct TurnFailure<'a> {
     pub max_attempts: u32,
 }
 
-/// Errors returned by durable host operations (`S7`, `MSG2`, `MSG3`, `S8`).
+/// Errors returned by durable host turn, outbox, subscription, and compaction operations.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DurableError {
@@ -334,7 +334,7 @@ pub enum DurableError {
     /// Expected inbox head sequence or actor state revision did not match.
     #[error("sequence or revision mismatch")]
     SequenceMismatch,
-    /// Expected per-address event stream revision did not match (`AC-S8.1`).
+    /// Expected per-address event stream revision did not match the current stream head.
     #[error("stream revision conflict: expected {expected}, actual {actual}")]
     StreamRevisionConflict {
         /// Revision expected by the writer.
@@ -342,7 +342,7 @@ pub enum DurableError {
         /// Current stream revision persisted in storage.
         actual: u64,
     },
-    /// Checkpoint verification failed before promotion or pruning (`AC-S8.3`).
+    /// Checkpoint verification failed before promotion or pruning.
     #[error("invalid checkpoint: {0}")]
     CheckpointInvalid(String),
     /// Duplicate domain operation key already committed inside this database.
@@ -369,7 +369,7 @@ pub enum DurableError {
 }
 
 /// Validate that every fact in a [`TurnCommitKind::Commit`] targets `stream_guard.stream_id`
-/// whenever a [`StreamRevisionGuard`] is supplied (`AC-S8.1`).
+/// whenever a [`StreamRevisionGuard`] is supplied.
 pub fn validate_stream_guard_facts(
     stream_guard: Option<&StreamRevisionGuard>,
     kind: &TurnCommitKind,
@@ -386,7 +386,7 @@ pub fn validate_stream_guard_facts(
 }
 
 /// Pure in-flight delivery and contiguous-prefix acknowledgment tracker shared by
-/// `MSG3` subscription implementations (`AC-MSG3.2`, `AC-MSG3.3`).
+/// durable stream subscription implementations.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SubInFlightTracker {
     delivered: BTreeSet<u64>,
@@ -421,7 +421,7 @@ impl SubInFlightTracker {
     /// returning the updated contiguous `acked_pos`.
     ///
     /// Out-of-order acknowledgments beyond `acked_pos + 1` are buffered until every
-    /// earlier position in the contiguous prefix is acknowledged (`AC-MSG3.3`).
+    /// earlier position in the contiguous prefix is acknowledged.
     pub fn ack(&mut self, mut acked_pos: u64, position: u64) -> u64 {
         if position <= acked_pos {
             return acked_pos;
@@ -441,7 +441,8 @@ impl SubInFlightTracker {
     }
 }
 
-/// Unified async durable host contract (`S7`, `MSG2`, `MSG3`, `MSG5`, `S8`).
+/// Unified async durable host contract covering two-transaction turns, fenced outbox
+/// delivery, resumable stream subscriptions, durable schedules, and guarded compaction.
 ///
 /// Implemented by [`MemoryDurableHost`], `SqliteDurableHost`, and `PostgresDurableHost`.
 pub trait DurableHost: Send + Sync {
@@ -479,7 +480,7 @@ pub trait DurableHost: Send + Sync {
     ) -> impl Future<Output = Result<Option<DurableReceipt>, DurableError>> + Send;
 
     /// Transaction 2 (`Completion`): atomically verify owner, sequence, revision, and
-    /// optional per-address stream revision guard (`AC-S8.1`), then commit snapshot,
+    /// optional per-address stream revision guard, then commit snapshot,
     /// facts, outbox effects, and schedule mutations.
     fn complete_turn_guarded(
         &self,
@@ -496,13 +497,13 @@ pub trait DurableHost: Send + Sync {
         async move { self.complete_turn_guarded(commit, &[], None).await }
     }
 
-    /// Record a transient execution error on the head inbox entry (`AC-MSG2.4`).
+    /// Record a transient execution error on the head inbox entry with backoff and attempt ceiling.
     fn record_turn_failure(
         &self,
         failure: &TurnFailure<'_>,
     ) -> impl Future<Output = Result<InboxEntry, DurableError>> + Send;
 
-    /// Manually re-enable an exhausted head inbox entry under authorization (`AC-MSG2.4`).
+    /// Manually re-enable an exhausted head inbox entry under operator authorization.
     fn manual_retry_head(
         &self,
         address: &str,
@@ -575,7 +576,7 @@ pub trait DurableHost: Send + Sync {
     /// Prune expired completed receipts not pinned behind an unconfirmed source gap.
     fn prune_completed_receipts(&self) -> impl Future<Output = Result<usize, DurableError>> + Send;
 
-    /// Register or fetch a durable `MSG3` subscription.
+    /// Register or fetch a durable stream subscription.
     fn register_subscription(
         &self,
         sub_id: &str,
@@ -621,7 +622,7 @@ pub trait DurableHost: Send + Sync {
         stream_id: &str,
     ) -> impl Future<Output = Result<u64, DurableError>> + Send;
 
-    /// Phase 1 of safe compaction (`AC-S8.3`): write a staging CRC32-protected checkpoint before promotion.
+    /// Phase 1 of safe compaction: write a staging CRC32-protected checkpoint before promotion.
     fn install_staging_checkpoint(
         &self,
         stream_id: &str,
@@ -630,7 +631,7 @@ pub trait DurableHost: Send + Sync {
         snapshot: Vec<u8>,
     ) -> impl Future<Output = Result<VerifiedCheckpoint, DurableError>> + Send;
 
-    /// Phase 2 of safe compaction (`AC-S8.3`): read back, verify CRC32, run `verify_snapshot`,
+    /// Phase 2 of safe compaction: read back, verify CRC32, run `verify_snapshot`,
     /// verify suffix continuity, and atomically promote `generation` to `Active` while retaining
     /// the prior trusted checkpoint as `Superseded`.
     fn verify_and_promote_checkpoint<F>(
@@ -642,8 +643,8 @@ pub trait DurableHost: Send + Sync {
     where
         F: Fn(u32, &[u8]) -> Result<(), String> + Send;
 
-    /// Phase 3 of safe compaction (`AC-S8.3`): prune facts strictly below `retain_from_pos`
-    /// while respecting active checkpoint coverage, audit floors, and `MSG3` subscriber cursors.
+    /// Phase 3 of safe compaction: prune facts strictly below `retain_from_pos`
+    /// while respecting active checkpoint coverage, audit floors, and active subscriber cursors.
     fn prune_stream_with_policy(
         &self,
         stream_id: &str,
@@ -663,8 +664,8 @@ pub trait DurableHost: Send + Sync {
         stream_id: &str,
     ) -> impl Future<Output = Result<(u64, u64, Vec<StreamEvent>), DurableError>> + Send;
 
-    /// Atomically load checkpoints and retained stream events from one consistent snapshot
-    /// (`AC-S8.2`), preventing torn reads between concurrent compaction and replay.
+    /// Atomically load checkpoints and retained stream events from one consistent snapshot,
+    /// preventing torn reads between concurrent compaction and replay.
     fn load_replay_snapshot(
         &self,
         stream_id: &str,
@@ -681,7 +682,7 @@ pub trait DurableHost: Send + Sync {
         }
     }
 
-    /// Insert or replace a schedule by ID, incrementing its generation (`S4`, `MSG5`).
+    /// Insert or replace a schedule by ID, incrementing its replacement generation.
     fn upsert_schedule(
         &self,
         spec: &ScheduleSpec,
@@ -704,7 +705,7 @@ pub trait DurableHost: Send + Sync {
         &self,
     ) -> impl Future<Output = Result<Vec<ScheduleRecord>, DurableError>> + Send;
 
-    /// Baseline `S4` CAS claim for one schedule.
+    /// Baseline compare-and-set claim for one schedule (non-transactional scheduler mode).
     fn claim_due_s4(
         &self,
         schedule_id: &str,
@@ -712,15 +713,15 @@ pub trait DurableHost: Send + Sync {
         expected_next_run_ms: u64,
     ) -> impl Future<Output = Result<Vec<DueOccurrence>, DurableError>> + Send;
 
-    /// Durable `MSG5` atomic `admit + advance` across due schedules.
+    /// Atomically admit due schedule occurrences into `durable_inbox` and advance schedule rows.
     fn admit_due_msg5(
         &self,
         known_handlers: Option<&BTreeSet<String>>,
     ) -> impl Future<Output = Result<AdmitDueReport, DurableError>> + Send;
 }
 
-/// Deterministic in-memory reference implementation of the `S7`/`MSG2`/`MSG3`
-/// durable host contract (for memory-vs-disk comparison in `AC-MSG2.1`).
+/// Deterministic in-memory reference implementation of [`DurableHost`] for unit tests
+/// and memory-vs-disk behavioral parity comparisons.
 #[derive(Clone)]
 pub struct MemoryDurableHost<C = SystemClock> {
     clock: C,
@@ -895,7 +896,7 @@ impl<C: Clock> MemoryDurableHost<C> {
     }
 
     /// Transaction 2 (in-memory): atomically commit decision, state, facts, outbox, and
-    /// timer/schedule mutations (`MSG5`).
+    /// timer/schedule mutations.
     pub fn complete_turn_with_schedules(
         &self,
         commit: TurnCommit,
@@ -904,7 +905,7 @@ impl<C: Clock> MemoryDurableHost<C> {
         self.complete_turn_guarded(commit, schedule_ops, None)
     }
 
-    /// Transaction 2 (in-memory) with optional per-address stream revision guard (`AC-S8.1`).
+    /// Transaction 2 (in-memory) with optional per-address stream revision guard.
     pub fn complete_turn_guarded(
         &self,
         commit: TurnCommit,
@@ -967,7 +968,7 @@ impl<C: Clock> MemoryDurableHost<C> {
         Ok(status)
     }
 
-    /// Record a transient execution failure on the head inbox entry (`AC-MSG2.4`).
+    /// Record a transient execution failure on the head inbox entry.
     pub fn record_turn_failure(
         &self,
         failure: &TurnFailure<'_>,
@@ -996,7 +997,7 @@ impl<C: Clock> MemoryDurableHost<C> {
         Ok(head.clone())
     }
 
-    /// Manually re-enable an exhausted head entry under authorization (`AC-MSG2.4`).
+    /// Manually re-enable an exhausted head entry under authorization.
     pub fn manual_retry_head(
         &self,
         address: &str,
@@ -1017,7 +1018,7 @@ impl<C: Clock> MemoryDurableHost<C> {
         Ok(head.clone())
     }
 
-    /// Claim the head unresolved outbox effect for `address` (`AC-MSG2.3`).
+    /// Claim the head unresolved outbox effect for `address` under fenced authority.
     pub fn claim_next_effect(
         &self,
         address: &str,
@@ -1204,7 +1205,7 @@ impl<C: Clock> MemoryDurableHost<C> {
         guard.streams.get(stream_id).map_or(0, |s| s.latest_pos)
     }
 
-    /// Phase 1 of safe compaction (`AC-S8.3`): persist a staging CRC32 checkpoint.
+    /// Phase 1 of safe compaction: persist a staging CRC32 checkpoint.
     pub fn install_staging_checkpoint(
         &self,
         stream_id: &str,
@@ -1228,7 +1229,7 @@ impl<C: Clock> MemoryDurableHost<C> {
         cp
     }
 
-    /// Phase 2 of safe compaction (`AC-S8.3`): verify CRC32, decodeability, and suffix continuity,
+    /// Phase 2 of safe compaction: verify CRC32, decodeability, and suffix continuity,
     /// then atomically promote `generation` to `Active` while keeping at most the latest 2
     /// `Superseded` checkpoints for fallback.
     pub fn verify_and_promote_checkpoint<F>(
@@ -1305,8 +1306,8 @@ impl<C: Clock> MemoryDurableHost<C> {
         Ok(promoted)
     }
 
-    /// Phase 3 of safe compaction (`AC-S8.3`): prune facts strictly below `retain_from_pos`
-    /// respecting the verified active checkpoint, audit floor, and active `MSG3` subscriptions.
+    /// Phase 3 of safe compaction: prune facts strictly below `retain_from_pos`
+    /// respecting the verified active checkpoint, audit floor, and active subscriptions.
     pub fn prune_stream_with_policy(
         &self,
         stream_id: &str,
@@ -1393,7 +1394,7 @@ impl<C: Clock> MemoryDurableHost<C> {
         )
     }
 
-    /// Atomically load checkpoints and retained stream history under one lock (`AC-S8.2`).
+    /// Atomically load checkpoints and retained stream history under one lock.
     pub fn load_replay_snapshot(&self, stream_id: &str) -> ReplaySnapshot {
         let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard
@@ -1424,7 +1425,7 @@ impl<C: Clock> MemoryDurableHost<C> {
         false
     }
 
-    /// Insert or replace a schedule by ID, incrementing its generation (`S4`, `MSG5`).
+    /// Insert or replace a schedule by ID, incrementing its replacement generation.
     pub fn upsert_schedule(&self, spec: &ScheduleSpec) -> ScheduleRecord {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         apply_mem_schedule_op(&mut guard, &ScheduleOp::Upsert(spec.clone()));
@@ -1470,7 +1471,7 @@ impl<C: Clock> MemoryDurableHost<C> {
         list
     }
 
-    /// Baseline `S4` CAS claim on the in-memory host, returning all due occurrences for
+    /// Baseline compare-and-set claim on the in-memory host, returning all due occurrences for
     /// this schedule without dropping bounded catch-up entries.
     pub fn claim_due_s4(
         &self,
@@ -1502,8 +1503,8 @@ impl<C: Clock> MemoryDurableHost<C> {
         plan.occurrences
     }
 
-    /// Atomically admit due occurrences per schedule into the in-memory inbox + advance
-    /// schedules (`MSG5`).
+    /// Atomically admit due occurrences per schedule into the in-memory inbox and advance
+    /// schedule rows.
     ///
     /// Deduplicates existing occurrence receipts, validates capacity before mutating
     /// a schedule, and isolates `InboxFull` per schedule so unrelated addresses proceed.
@@ -1648,7 +1649,7 @@ impl<C: Clock> MemoryDurableHost<C> {
         before.saturating_sub(guard.receipts.len())
     }
 
-    /// Register or fetch a subscription (`MSG3`), returning its current `acked_pos` under one lock.
+    /// Register or fetch a stream subscription, returning its current `acked_pos` under one lock.
     pub fn register_subscription(
         &self,
         sub_id: &str,
@@ -1667,7 +1668,7 @@ impl<C: Clock> MemoryDurableHost<C> {
         sub.acked_pos
     }
 
-    /// Poll next events for a subscription or report an explicit compaction gap (`MSG3`).
+    /// Poll next events for a subscription or report an explicit compaction gap.
     pub fn poll_subscription(
         &self,
         sub_id: &str,
@@ -1718,7 +1719,7 @@ impl<C: Clock> MemoryDurableHost<C> {
     }
 
     /// Acknowledge processed stream position, advancing cursor strictly along the
-    /// contiguous prefix (`AC-MSG3.3`).
+    /// contiguous prefix.
     pub fn ack_subscription(
         &self,
         sub_id: &str,
@@ -1734,7 +1735,7 @@ impl<C: Clock> MemoryDurableHost<C> {
         Ok(sub.acked_pos)
     }
 
-    /// Compact history older than `retain_from_pos` with a verified checkpoint (`AC-MSG3.4`).
+    /// Compact history older than `retain_from_pos` with a verified checkpoint.
     pub fn compact_stream(
         &self,
         stream_id: &str,
@@ -2398,7 +2399,7 @@ mod tests {
         assert_eq!(recovered.state, NumAgg(60));
 
         // Promote a clean cp3 @ pos 5, register lagging sub, prune 1..=5, then corrupt cp3:
-        // both replay AND MSG3 gap resync must fail closed!
+        // both replay and subscription gap resync must fail closed.
         let cp3 = host.install_staging_checkpoint(stream, 5, 1, 50_i64.to_be_bytes().to_vec());
         host.verify_and_promote_checkpoint(stream, cp3.generation, |_, _| Ok(()))
             .expect("promote cp3");
@@ -2426,7 +2427,7 @@ mod tests {
 
         let gap_err = host
             .poll_subscription("lagging", stream, 4)
-            .expect_err("tampered active checkpoint must fail closed on MSG3 gap");
+            .expect_err("tampered active checkpoint must fail closed on subscription gap");
         assert!(matches!(
             gap_err,
             DurableError::Storage(ref se) if se.backend_kind() == Some(BackendErrorKind::Corruption)

@@ -1,4 +1,4 @@
-//! Release-mode post-`R6` load experiment & isolation benchmark runner (`cargo relega bench`).
+//! Release-mode cluster actor load, auto-migration, and isolation benchmark runner (`cargo relega bench`).
 
 use miette::Result;
 
@@ -12,7 +12,7 @@ pub(super) fn run() -> Result<()> {
         "-p",
         "relega-cluster-net",
         "--test",
-        "post_r6_bench",
+        "cluster_bench",
         "--",
         "--ignored",
         "--nocapture",

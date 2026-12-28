@@ -1,0 +1,10 @@
+---
+source: crates/testing/tests/dialog_snapshots.rs
+expression: "render_w(radio(\"r\", rad_items, Some(String::from(\"en\"))),\nWidgetStore::new().set(\"value\", \"ru\"), \"Radio picked\")"
+---
+parse_mode: HTML
+---
+Radio picked
+---
+[ ○ English ](w:r:pick:en)
+[ ● Русский ](w:r:pick:ru)

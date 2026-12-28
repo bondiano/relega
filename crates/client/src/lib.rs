@@ -752,7 +752,7 @@ impl EditMessageReplyMarkup {
 }
 
 impl EditMessageWidgetData {
-    /// Edit widget data on a chat message or an inline message from an [`EditTarget`] (`AC-E5.3`).
+    /// Edit widget data on a chat message or an inline message from an [`EditTarget`].
     pub fn for_target(target: &EditTarget) -> Self {
         match target {
             EditTarget::ChatMessage(binding) => Self {

@@ -1,4 +1,4 @@
-//! Runnable offline demonstration of Example 10 (`Store`).
+//! Runnable offline demonstration of the Relega Store bot (`relega-store`).
 
 use relega_core::deep_link::DeepLinkKind;
 use relega_store::StoreState;

@@ -63,7 +63,8 @@ pub(crate) async fn handle_socket(
         close_tx: close_tx.clone(),
     };
 
-    // Atomic authorize + cursor replay + live subscribe inside the room actor (AC-A3.1 & AC-A4.3).
+    // Authorize membership, compute missed cursor replay, and register live fan-out
+    // atomically inside the room actor so no events are lost or reordered across the boundary.
     if let Err(err) = service
         .subscribe_socket(&room_id, subscriber, sub_id.clone(), last_cursor)
         .await

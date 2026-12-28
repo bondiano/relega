@@ -1,4 +1,4 @@
-//! Cluster Telegram webhook (`R4 + S6`) and polling (`R2 + S6`) ingress bridge over
+//! Cluster Telegram webhook and long-polling ingress bridge over
 //! [`relega_cluster_net::ClusterNode`].
 //!
 //! Keeps `relega-cluster-net` completely free of Telegram dependencies while giving
@@ -129,7 +129,7 @@ pub type KeySelectorFn = Arc<dyn Fn(&Update) -> Option<SessionKey> + Send + Sync
 ///
 /// Every ingress node in a cluster MUST use the exact same key-extraction rule across the
 /// redelivery window so retries of the same `update_id` always map to the same partition
-/// and canonical key (`R1`, `R5`).
+/// and canonical key.
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum KeyMode {
@@ -212,7 +212,7 @@ pub fn chat_key_for_update_with_mode(
     mode.chat_key(bot_id, update, include_topic)
 }
 
-/// Cluster-backed [`WebhookIngress`] for `R4 + S6` multi-node Telegram webhook intake.
+/// Cluster-backed [`WebhookIngress`] for multi-node Telegram webhook intake.
 ///
 /// Proposes [`Command::Admit`] directly onto a `ReceiptScope::Bot` partition shard so
 /// any cluster node can receive webhook retries:
@@ -340,7 +340,7 @@ impl WebhookIngress for ClusterWebhookIngress {
     }
 }
 
-/// Cluster-backed [`DurableIngress`] for `R2 + S6` single-receiver Telegram polling.
+/// Cluster-backed [`DurableIngress`] for single-receiver Telegram long polling.
 ///
 /// Owns ONLY the bot's admission cursor (`offset`) and strictly NEVER proposes
 /// [`Command::Claim`] on chats; chat ownership and turn execution belong solely to
@@ -854,7 +854,7 @@ pub struct ExecutedTurn {
 }
 
 /// Cluster worker executing replicated Telegram turns and delivering outbound calls
-/// strictly through the replicated outbox intent log (`DM4` + `Command::Ack`).
+/// strictly through the replicated outbox intent log and [`Command::Ack`].
 #[derive(Clone, Debug)]
 pub struct ClusterTelegramWorker {
     node: ClusterNode,
@@ -1066,7 +1066,7 @@ impl ClusterTelegramWorker {
             .await
     }
 
-    /// Deliver all pending outbox intents for `key` strictly through `delivery` (`DM4`)
+    /// Deliver all pending outbox intents for `key` strictly through `delivery`
     /// and acknowledge each confirmed delivery via [`Command::Ack`].
     pub async fn drain_outbox<R: EffectReceiver>(
         &self,
@@ -1093,7 +1093,7 @@ impl ClusterTelegramWorker {
     }
 
     /// Explicitly reconcile an `Unknown` non-idempotent Telegram delivery after operator
-    /// verification (`DM4`, `R6`, `distributed-chats.md#effects`).
+    /// verification (`distributed-chats.md#effects`).
     pub async fn reconcile_unknown_effect(
         &self,
         delivery: &ExternalDeliveryWorker,

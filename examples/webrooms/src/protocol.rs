@@ -1,9 +1,14 @@
-//! Versioned JSON wire protocol (`v = 2`) and WebSocket close codes for A3/A4 rooms.
+//! Versioned JSON wire protocol (`v = 2`) and WebSocket close codes for authenticated rooms.
+//!
+//! Covers room/private command frames with optional caller-assigned `command_id`,
+//! contiguous cursor acknowledgments, retention-gap signals, durable receipts,
+//! and dedicated close codes (`4003` revoked, `4008` slow consumer, `1001` shutdown).
 
 use relega_room::group::{Author, EventKind, GroupRoom, RoomEvent};
 use serde::{Deserialize, Serialize};
 
-/// Current wire protocol version (unified A3 + A4 recovery protocol).
+/// Current wire protocol version supporting authenticated rooms, command receipts,
+/// and resumable stream replay.
 pub(crate) const PROTOCOL_VERSION: u8 = 2;
 
 /// Maximum UTF-8 WebSocket message/frame size accepted from a client.
@@ -33,9 +38,9 @@ pub(crate) enum Scope {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub(crate) enum ClientFrame {
-    /// Contiguous stream cursor acknowledgment (`MSG3`).
+    /// Contiguous stream cursor acknowledgment advancing durable subscriber progress.
     AckCursor { v: u8, ack_cursor: u64 },
-    /// Room or private command with optional caller-assigned stable `command_id` (`MSG2`).
+    /// Room or private command with optional caller-assigned stable `command_id` for idempotent retry.
     Command {
         v: u8,
         scope: Scope,
@@ -129,7 +134,8 @@ impl From<&RoomEvent> for WireRoomEvent {
     }
 }
 
-/// Explicit retention gap signal requiring snapshot resynchronization (`AC-A4.3`).
+/// Explicit retention gap signal emitted when a reconnecting cursor fell behind
+/// the compacted stream window and full snapshot resynchronization is required.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct WireGap {
     pub(crate) expected_next: u64,
@@ -137,7 +143,7 @@ pub(crate) struct WireGap {
     pub(crate) resync_required: bool,
 }
 
-/// Durable command receipt status (`AC-A4.2`, `MSG2`).
+/// Durable command receipt status distinguishing admission, completion, payload conflict, and rejection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum WireReceiptStatus {
@@ -197,7 +203,8 @@ pub(crate) enum ServerFrame {
         command_id: Option<String>,
         replayed: bool,
     },
-    /// Durable command receipt returned for caller-identified `v = 2` commands (`AC-A4.2`).
+    /// Durable command receipt returned for caller-identified `v = 2` commands,
+    /// allowing clients to distinguish pending admission, committed replay, and payload conflict.
     Receipt {
         v: u8,
         room_id: String,
@@ -322,7 +329,8 @@ pub(crate) struct RoomSummary {
     pub(crate) seq: u64,
 }
 
-/// One committed reply item returned by `GET /rooms/{room_id}/events` (`AC-A4.4`).
+/// One committed event or reply item returned by `GET /rooms/{room_id}/events`
+/// for disconnected clients catching up by sequence number.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct CommittedReply {
     pub(crate) seq: u64,

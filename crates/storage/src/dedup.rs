@@ -1,4 +1,4 @@
-//! Atomic event reservations, failure log, manual replay, and operational-key ledger (`S3`).
+//! Atomic event reservations, failure log, manual replay, and operational-key ledger.
 
 use std::fmt::Write as _;
 use std::future::Future;
@@ -11,7 +11,7 @@ use thiserror::Error;
 use crate::clock::Clock;
 use crate::kv::{CasExpected, CasOutcome, KeyValueStore, StorageError, StoredValue};
 
-/// Scoped deduplication key identifying one logical source delivery (`AC-S3.1`).
+/// Scoped deduplication key identifying one logical source delivery.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DedupScope {
     /// Telegram update scoped by `(bot_id, update_id)`.
@@ -69,7 +69,7 @@ impl DedupScope {
     }
 }
 
-/// Behavior when deduplication storage is unavailable (`AC-S3.2`).
+/// Behavior when deduplication storage is unavailable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailureMode {
     /// Reject processing on backend failure (default for durable operations).
@@ -150,7 +150,12 @@ struct ReservationRecord {
 }
 
 /// Atomic event reservation store supporting lease takeover fencing and
-/// completion-time TTLs (`AC-S3.1`, `AC-S3.2`).
+/// completion-time TTLs.
+///
+/// Concurrent callers racing on the same [`DedupScope`] receive at most one
+/// [`ReserveOutcome::Acquired`] lease; conflicting payloads return
+/// [`ReserveOutcome::Conflict`], expired leases may be taken over with a higher
+/// `lease_epoch` that fences the prior holder, and backend outages honor [`FailureMode`].
 #[derive(Clone, Debug)]
 pub struct ReservationStore<B, C> {
     backend: B,
@@ -419,7 +424,7 @@ impl<B: KeyValueStore, C: Clock> ReservationStore<B, C> {
     }
 }
 
-/// Persisted failure-log entry for an unfinished or failed turn (`AC-S3.3`).
+/// Persisted failure-log entry for an unfinished or failed turn.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailureRecord {
     /// Monotonic numeric failure record ID (used for ordered replay).
@@ -444,7 +449,7 @@ fn failure_key(id: u64) -> String {
 }
 
 /// TTL-bounded failure log with pagination, lookup, idempotent cause updates,
-/// and ordered ID listing (`AC-S3.3`).
+/// and ordered ID listing.
 #[derive(Clone, Debug)]
 pub struct FailureLog<B, C> {
     backend: B,
@@ -540,7 +545,7 @@ pub enum ReplayOutcome {
     Unauthorized,
 }
 
-/// Summary of an operator manual replay batch (`AC-S3.4`).
+/// Summary of an operator manual replay batch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplayReport {
     /// IDs that replayed cleanly and were removed from the log.
@@ -553,7 +558,7 @@ pub struct ReplayReport {
     pub unauthorized: Vec<u64>,
 }
 
-/// Operator-only manual replay runner (`AC-S3.4`), separated from user commands.
+/// Operator-only manual replay runner, separated from user commands.
 pub struct ManualReplayer;
 
 impl ManualReplayer {
@@ -630,7 +635,7 @@ pub fn scoped_key(namespace: &str, parts: &[&str]) -> String {
 }
 
 /// Domain operational-key ledger preventing duplicate external/domain mutations
-/// across crash replay (`AC-S3.5`).
+/// across crash replay.
 #[derive(Clone, Debug)]
 pub struct OperationLedger<B> {
     backend: B,

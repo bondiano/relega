@@ -58,6 +58,6 @@ The initial `offset` is 0; negative values are rejected. `limit` is the smaller 
 
 Pending work is bounded. Once A's queue fills, an already-fetched B can proceed, but new batches wait until the entire tail is admitted. A crash after acknowledging to Telegram can lose an unfinished turn. A crash before acknowledging lets Telegram redeliver an already completed turn. The current mode provides no exactly-once external effect guarantee.
 
-This boundary is verified by [queue admission tests](../../../../crates/tokio/tests/admission.rs), a [local HTTP server](../../../../crates/tokio/tests/poll_http.rs), and [resilience scenarios](../../../../crates/tokio/tests/resilience.rs). Admission through a [durable log](../../../roadmap/runtime.md#ack) is outside the scope of this decision.
+This boundary is verified by [queue admission tests](../../../../crates/tokio/tests/admission.rs), a [local HTTP server](../../../../crates/tokio/tests/poll_http.rs), and [resilience scenarios](../../../../crates/tokio/tests/resilience.rs). Admission through a [durable or cluster log](../../../telegram-guide.md#ack) is outside the scope of this decision.
 
-The [durable admission proposal](../../proposed/architecture/durable-turns.md#admission) changes what must happen before the cursor can advance. [S7](../../../roadmap/storage.md#s7) covers restart with later admitted items behind a gap. These are future storage requirements.
+The [durable admission spec](../../proposed/architecture/durable-turns.md#admission) changes what must happen before the cursor can advance. [Durable polling](../../../storage.md#6-two-transaction-durable-turns-and-outbox) handles restart with later admitted items behind a gap (`Polling::durable_ingress` and `Polling::cluster_ingress`).

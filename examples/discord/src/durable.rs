@@ -1,4 +1,8 @@
-//! Optional SQLite durable adapter (`S7`/`MSG2`, `AC-A5.4`) behind `--features durable`.
+//! Optional SQLite durable adapter behind `--features durable`.
+//!
+//! Persists versioned [`Profile`] snapshots, idempotent command receipts keyed by
+//! Discord event ID, and non-idempotent outbound Discord send effects in
+//! [`SqliteDurableHost`], keeping command commitment orthogonal to remote delivery.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,7 +23,10 @@ use crate::key::DiscordSessionKey;
 use crate::profile::Profile;
 use crate::sender::{DiscordSender, SendError};
 
-/// Snapshot schema version persisted to SQLite in durable mode (`AC-A5.4`).
+/// Snapshot schema version persisted to SQLite in durable mode.
+///
+/// Only pure [`Profile`] domain state is serialized; sockets, tokens, and
+/// Gateway handles never touch disk.
 pub const PROFILE_SCHEMA_VERSION: u32 = 1;
 
 const RECEIPT_TTL: Duration = Duration::from_secs(3600);
@@ -98,7 +105,10 @@ struct CachedCommandReply {
     outcome: String,
 }
 
-/// Orthogonal outbound delivery status reported independently of command commitment (`AC-A5.4`).
+/// Orthogonal outbound delivery status reported independently of command commitment.
+///
+/// A command may be durably committed while its outbound Discord reply is still
+/// pending, retry-scheduled, failed, or [`DeliveryReport::Unknown`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeliveryReport {
     /// Scene did not emit a reply for this input.
@@ -115,7 +125,10 @@ pub enum DeliveryReport {
     Failed(DurableEffectId),
 }
 
-/// Result of handling a [`DiscordEvent`] through [`DurableDiscordAdapter`] (`AC-A5.4`).
+/// Result of handling a [`DiscordEvent`] through [`DurableDiscordAdapter`].
+///
+/// Distinguishes a freshly committed turn from an idempotent replay of an
+/// already-admitted `event_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DurableCommandOutcome {
     /// Fresh command committed atomically to SQLite alongside its outbox effect.
@@ -139,12 +152,14 @@ pub enum DurableCommandOutcome {
     },
 }
 
-/// Durable SQLite-backed Discord adapter (`S7`/`MSG2`, `AC-A5.4`).
+/// Durable SQLite-backed Discord adapter powered by [`SqliteDurableHost`].
 ///
 /// Separates durable command receipts from outbound Discord delivery effects so
-/// replaying an original event after reconnect returns the recorded command outcome,
-/// while a lost response after a remote Discord send remains independently visible
-/// as [`EffectStatus::Unknown`] without auto-resending duplicates.
+/// replaying an original event after reconnect or restart returns the recorded
+/// command outcome without running a second turn, while a lost HTTP response
+/// after a remote Discord send remains independently visible as
+/// [`EffectStatus::Unknown`] and blocks automatic duplicate sends until
+/// explicit authorized reconciliation.
 #[derive(Clone)]
 pub struct DurableDiscordAdapter<S> {
     host: SqliteDurableHost,
@@ -203,7 +218,12 @@ impl<S: DiscordSender> DurableDiscordAdapter<S> {
         Profile::try_from(stored)
     }
 
-    /// Admits, commits, and attempts to deliver one [`DiscordEvent`] (`AC-A5.4`).
+    /// Admits, commits, and attempts to deliver one [`DiscordEvent`].
+    ///
+    /// Replaying the same `event_id` with identical payload returns
+    /// [`DurableCommandOutcome::Replayed`] without executing a second scene turn
+    /// or queuing a duplicate outbox send. Replaying the same `event_id` with a
+    /// different input or destination returns [`AdapterError::Conflict`].
     pub async fn handle_event(
         &self,
         event: &DiscordEvent,
@@ -379,7 +399,10 @@ impl<S: DiscordSender> DurableDiscordAdapter<S> {
         Ok(self.host.outbox_for(&key.durable_address())?)
     }
 
-    /// Explicitly reconcile an `Unknown` effect after checking remote Discord state (`AC-A5.4`).
+    /// Explicitly reconcile an [`EffectStatus::Unknown`] effect after verifying remote Discord state.
+    ///
+    /// Fails unless `authorized` is `true`, ensuring automated retries cannot clear
+    /// ambiguous delivery state without operator confirmation.
     pub fn reconcile_unknown(
         &self,
         id: &DurableEffectId,
@@ -410,7 +433,7 @@ fn build_outbox_effects(
     let effect_bytes =
         serde_json::to_vec(&outbound).map_err(|err| AdapterError::Snapshot(err.to_string()))?;
     // Discord sends do not deduplicate arbitrarily by our effect ID, so `idempotent: false`
-    // ensures an uncertain send stays `Unknown` instead of auto-duplicating messages (`AC-A5.4`).
+    // keeps an uncertain send in `EffectStatus::Unknown` instead of auto-duplicating messages.
     Ok(vec![OutboxSpec {
         target: event.reply_target.destination_label(),
         payload: effect_bytes,

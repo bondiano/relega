@@ -1,4 +1,4 @@
-//! Tests for C5: transformers, error classification, delivery outcomes, and retry policies
+//! Tests for client transformers, error classification, delivery outcomes, and retry policies
 //! using controlled virtual time without real sleeps or network I/O.
 
 use std::collections::VecDeque;

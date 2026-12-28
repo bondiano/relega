@@ -1,4 +1,4 @@
-//! Per-group async handler timeout middleware (`P3`: `AC-P3.2`).
+//! Per-group async handler timeout middleware.
 //!
 //! Dropping the inner continuation on deadline triggers all inner RAII destructors
 //! (such as typing indicators and rate-limit slots) deterministically.
@@ -12,7 +12,7 @@ use relega_core::bot::Change;
 use relega_core::router::{FromContext, Middleware, Next, Routable};
 use tokio::time::timeout;
 
-/// Router [`Middleware`] bounding execution of inner layers and the selected handler (`AC-P3.2`).
+/// Router [`Middleware`] bounding execution of inner layers and the selected handler.
 #[derive(Clone)]
 pub struct TimeoutLayer<X, F> {
     duration: Duration,
@@ -28,7 +28,7 @@ impl<X, F> fmt::Debug for TimeoutLayer<X, F> {
     }
 }
 
-/// Build a [`TimeoutLayer`] that cancels inner execution after `duration` and runs `on_timeout` (`AC-P3.2`).
+/// Build a [`TimeoutLayer`] that cancels inner execution after `duration` and runs `on_timeout`.
 pub const fn handler_timeout<S, E, X, F, Fut>(
     duration: Duration,
     on_timeout: F,

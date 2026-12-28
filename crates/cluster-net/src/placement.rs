@@ -1,4 +1,4 @@
-//! Deterministic HRW placement (`SHA256`) and SWIM-style peer membership (`R5`).
+//! Deterministic HRW placement (`SHA256`) and SWIM-style peer membership.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 pub enum NodeRole {
     /// Participates in Paxos voting AND may also execute actor turns.
     Voter,
-    /// Executes actor turns and handoffs without voting rights (`AC-R5.1`, `AC-R5.4`).
+    /// Executes actor turns and handoffs without voting rights.
     Worker,
 }
 
@@ -103,7 +103,7 @@ pub fn rank_candidates(
 }
 
 /// Thread-safe SWIM membership directory keeping live peer discovery strictly separate
-/// from each partition's consensus voting group (`AC-R5.1`, `AC-S6.4`).
+/// from each partition's consensus voting group.
 ///
 /// Dynamic worker discovery never alters consensus voting groups; per-shard voters only
 /// advance when a committed Joint Consensus `Reconfigure`/`InstallSnapshot` updates a
@@ -228,7 +228,7 @@ impl Membership {
     /// state precedence (`Dead` > `Draining` > `Suspect` > `Alive` at equal incarnation).
     ///
     /// If another node reports `self` as `Suspect`, increments `self`'s incarnation
-    /// and refutes suspicion (`Alive`) (`AC-R5.4`).
+    /// and refutes suspicion (`Alive`).
     pub fn merge_peer(&self, incoming: PeerRecord) -> bool {
         let mut map = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
         if incoming.node_id == self.self_node {

@@ -1,4 +1,4 @@
-//! Portable multi-producer messaging contracts and deterministic in-process host (`MSG1`).
+//! Portable multi-producer messaging contracts and deterministic in-process host.
 //!
 //! Runs under `#![no_std]` with `alloc` and zero runtime, network, or storage
 //! dependencies. Preserves single-stream [`crate::domain::Envelope`] semantics
@@ -533,7 +533,7 @@ impl<A: Aggregate + Default> Default for EntitySlot<A> {
     }
 }
 
-/// Deterministic in-process driver exercising `MSG1` multi-producer identity,
+/// Deterministic in-process driver exercising multi-producer identity,
 /// `Tell`/`Ask`/`Query`/`Signal`, scope migrations, and full-queue retries.
 pub struct MessageHost<K, A: Aggregate> {
     admission_level: AdmissionLevel,

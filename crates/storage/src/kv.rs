@@ -1,4 +1,4 @@
-//! Unified key-value storage contract (`S1`), in-memory backend, namespaces, and fault wrapper.
+//! Unified key-value storage contract, in-memory backend, namespaces, and fault wrapper.
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -142,7 +142,7 @@ pub struct ScanPage {
     pub next_cursor: Option<String>,
 }
 
-/// Unified key-value storage contract (`S1`).
+/// Unified key-value storage contract with versioned CAS/CAD, TTLs, and prefix scans.
 ///
 /// Every implementation must satisfy [`crate::conformance::verify_kv_backend`].
 pub trait KeyValueStore: Send + Sync {
@@ -605,7 +605,8 @@ impl<C: Clock> MemoryStore<C> {
     }
 }
 
-/// Fault-injection schedule for testing backend error propagation (`S1`/`S2`/`S3`).
+/// Fault-injection schedule for testing backend error propagation across KV, session,
+/// and deduplication stores.
 #[derive(Clone, Debug, Default)]
 pub struct FaultSchedule {
     /// Fail `get` / `get_versioned` on the Nth call (1-based).

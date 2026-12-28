@@ -1,4 +1,4 @@
-//! Length-bounded, versioned binary framing for TCP + mTLS peer connections (`R5`, `MSG4`).
+//! Length-bounded, versioned binary framing for TCP + mTLS peer connections.
 //!
 //! Validates magic bytes, wire version, and declared payload length BEFORE
 //! allocating the frame buffer, handles fragmented and coalesced TCP reads,
@@ -142,7 +142,7 @@ pub struct WireChatView {
     pub inbox: Vec<(i64, Vec<u8>)>,
     /// Unacknowledged outbox intents `(seq, index, payload)`.
     pub outbox: Vec<(u64, usize, Vec<u8>)>,
-    /// Retained committed replies indexed by `seq` (`AC-A4.4`).
+    /// Retained committed replies indexed by `seq`.
     pub committed: Vec<(u64, Vec<Vec<u8>>)>,
 }
 

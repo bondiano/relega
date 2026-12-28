@@ -1,10 +1,12 @@
-//! Example 08 (`Group Bot`): personal, group, and global counters (`S1`/`S2`)
-//! plus persisted `/remind` jobs (`S4`) sharing one file-backed SQLite store.
+//! Telegram group bot combining personal (`VersionedSessionStore`), per-group,
+//! and global (`SharedStore`) counters with persisted `/remind` background jobs
+//! (`KvScheduleStore` + `Scheduler`) over one file-backed SQLite store.
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::future::{Future, ready};
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,9 +16,11 @@ use relega_client::model::{
 };
 use relega_client::requests::SendMessage;
 use relega_core::bot::{Bot, Change, Context, Plugin, Program, Provides};
+use relega_core::command::{BotCommands as _, CommandArgsError};
 use relega_core::metadata::{CommandScopeConfig, CommandSyncConfig};
-use relega_core::router::{Command, FromContext, Res, Router, State, Text, command, text};
+use relega_core::router::{FromContext, Res, Router, State, Text, bot_commands, text};
 use relega_core::session::{SessionKey, by_chat_and_sender};
+use relega_macros::BotCommands;
 use relega_sqlite::SqliteStore;
 use relega_storage::{
     Clock, CodecError, KeyValueStore, KvScheduleStore, Recurrence, ScheduleSpec, SessionCodec,
@@ -34,7 +38,7 @@ use thiserror::Error;
 /// Global `SharedStore` counter name shared across every chat.
 pub const GLOBAL_MESSAGES_KEY: &str = "messages";
 
-/// Registered `S4` background job handler name for `/remind`.
+/// Registered background job handler name for persisted `/remind` deliveries.
 pub const REMINDER_HANDLER_NAME: &str = "reminder";
 
 /// Per-user, per-chat session recording how many plain text messages that member sent.
@@ -96,7 +100,7 @@ pub enum GroupBotError<E> {
     Codec(String),
 }
 
-/// Shared services wired into the Example 08 group bot.
+/// Shared services wired into the group bot, backed by one key-value store.
 pub struct GroupDeps<A, S, C = SystemClock> {
     /// Telegram API client (`MockClient` in tests, `relega::Telegram` in production).
     pub api: A,
@@ -168,6 +172,40 @@ pub fn parse_reminder_args(args: &str) -> Option<(u64, String)> {
         return None;
     }
     Some((minutes, text.to_owned()))
+}
+
+/// Parsed arguments for `/remind <minutes> <what>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReminderArgs {
+    /// Positive reminder delay in minutes.
+    pub minutes: u64,
+    /// Non-empty reminder text.
+    pub text: String,
+}
+
+/// Error returned when `/remind` arguments are missing or invalid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+#[error("usage: /remind <minutes> <what>")]
+pub struct ParseReminderArgsError;
+
+impl FromStr for ReminderArgs {
+    type Err = ParseReminderArgsError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let (minutes, text) = parse_reminder_args(raw).ok_or(ParseReminderArgsError)?;
+        Ok(Self { minutes, text })
+    }
+}
+
+/// Typed slash commands supported by the group bot.
+#[derive(BotCommands, Clone, Debug, PartialEq, Eq)]
+#[command(crate = relega_core)]
+pub enum GroupCommand {
+    /// Messages here, and everywhere
+    Stats,
+    /// Remind me later: `/remind <minutes> <what>`.
+    #[command(description = "Remind me later: /remind <minutes> <what>", rest)]
+    Remind(ReminderArgs),
 }
 
 /// Format the canonical storage key for a `(chat_id, user_id)` session.
@@ -245,7 +283,7 @@ where
 }
 
 async fn handle_remind<A, S, C>(
-    cmd: Command,
+    args: ReminderArgs,
     deps: GroupDeps<A, S, C>,
     meta: IncomingMeta,
 ) -> Result<Change<GroupSession>, GroupBotError<A::Error>>
@@ -257,16 +295,6 @@ where
     let Some(msg) = meta.message else {
         return Ok(Change::Pass);
     };
-    let Some((minutes, text)) = parse_reminder_args(&cmd.args) else {
-        deps.api
-            .execute(SendMessage::in_context(
-                &msg,
-                "usage: /remind <minutes> <what>",
-            ))
-            .await
-            .map_err(GroupBotError::Client)?;
-        return Ok(Change::Handled);
-    };
     let user_id = msg.from.as_ref().map_or(msg.chat.id, |u| u.id);
     let key = meta
         .session_key
@@ -275,19 +303,66 @@ where
     let payload = ReminderPayload {
         chat_id: msg.chat.id,
         user_id,
-        text,
+        text: args.text,
     };
     let bytes =
         serde_json::to_vec(&payload).map_err(|err| GroupBotError::Codec(err.to_string()))?;
-    let delay_ms = minutes.saturating_mul(60_000);
+    let delay_ms = args.minutes.saturating_mul(60_000);
     let due_at_ms = deps.clock.now_ms().saturating_add(delay_ms);
     let spec = ScheduleSpec::one_shot(job_id, key, REMINDER_HANDLER_NAME, bytes, due_at_ms);
     deps.schedules.upsert_schedule(&spec).await?;
     deps.api
         .execute(SendMessage::in_context(
             &msg,
-            format!("ok, in {minutes} min"),
+            format!("ok, in {} min", args.minutes),
         ))
+        .await
+        .map_err(GroupBotError::Client)?;
+    Ok(Change::Handled)
+}
+
+async fn handle_command<A, S, C>(
+    cmd: GroupCommand,
+    State(session): State<GroupSession>,
+    Res(deps): Res<GroupDeps<A, S, C>>,
+    meta: IncomingMeta,
+) -> Result<Change<GroupSession>, GroupBotError<A::Error>>
+where
+    A: Execute<SendMessage> + Send + Sync + 'static,
+    S: KeyValueStore + Clone + Send + Sync + 'static,
+    C: Clock + Clone + Send + Sync + 'static,
+{
+    match cmd {
+        GroupCommand::Stats => handle_stats(session, deps, meta).await,
+        GroupCommand::Remind(args) => handle_remind(args, deps, meta).await,
+    }
+}
+
+async fn handle_command_error<A, S, C>(
+    err: CommandArgsError,
+    Res(deps): Res<GroupDeps<A, S, C>>,
+    meta: IncomingMeta,
+) -> Result<Change<GroupSession>, GroupBotError<A::Error>>
+where
+    A: Execute<SendMessage> + Send + Sync + 'static,
+    S: KeyValueStore + Clone + Send + Sync + 'static,
+    C: Clock + Clone + Send + Sync + 'static,
+{
+    let Some(msg) = meta.message else {
+        return Ok(Change::Pass);
+    };
+    let reply = match &err {
+        CommandArgsError::MissingArgument { command }
+        | CommandArgsError::InvalidArgument { command, .. }
+        | CommandArgsError::UnexpectedExtraArgs { command, .. }
+            if command == "remind" =>
+        {
+            String::from("usage: /remind <minutes> <what>")
+        }
+        _ => err.to_string(),
+    };
+    deps.api
+        .execute(SendMessage::in_context(&msg, reply))
         .await
         .map_err(GroupBotError::Client)?;
     Ok(Change::Handled)
@@ -330,7 +405,10 @@ where
     Ok(Change::Set(next))
 }
 
-/// Build the Example 08 router handling `/stats`, `/remind`, and plain text counters.
+/// Build the group bot router handling [`GroupCommand`] (`/stats`, `/remind`) and plain text counters.
+///
+/// `/stats` reads counters without mutating them; non-command text messages
+/// atomically increment personal, per-chat, and global counters.
 pub fn build_group_router<A, S, C>()
 -> impl Plugin<GroupSession, GroupBotError<A::Error>, GroupDeps<A, S, C>, Update>
 where
@@ -341,21 +419,13 @@ where
 {
     Router::new()
         .named("group_bot")
-        .on(
-            command("stats").description("Messages here, and everywhere"),
-            |_cmd: Command,
-             State(session): State<GroupSession>,
-             Res(deps): Res<GroupDeps<A, S, C>>,
-             meta: IncomingMeta| handle_stats(session, deps, meta),
+        .on_result(
+            bot_commands::<GroupCommand>(),
+            handle_command,
+            handle_command_error,
         )
         .on(
-            command("remind").description("Remind me later: /remind <minutes> <what>"),
-            |cmd: Command, Res(deps): Res<GroupDeps<A, S, C>>, meta: IncomingMeta| {
-                handle_remind(cmd, deps, meta)
-            },
-        )
-        .on(
-            text(),
+            text,
             |_text: Text,
              State(session): State<GroupSession>,
              Res(deps): Res<GroupDeps<A, S, C>>,
@@ -363,7 +433,7 @@ where
         )
 }
 
-/// Assemble the complete Example 08 [`Program`] backed by `deps`.
+/// Assemble the complete group bot [`Program`] backed by `deps`.
 pub fn build_group_bot<A, S, C>(
     deps: GroupDeps<A, S, C>,
 ) -> impl Program<GroupSession, GroupBotError<A::Error>, GroupDeps<A, S, C>, Update>
@@ -376,19 +446,19 @@ where
     Bot::new(deps).plugin(build_group_router())
 }
 
-/// Command menu synchronization policy matching Telega Example 08:
-/// private chats see `/remind` and `/stats`; group chats see `/stats`.
+/// Scoped command menu synchronization policy: private chats expose `/remind`
+/// and `/stats`, while group chats expose only `/stats`.
 #[must_use]
 pub fn group_command_sync_config() -> CommandSyncConfig {
     CommandSyncConfig::new().scopes([
         CommandScopeConfig::for_scope(BotCommandScope::AllPrivateChats(
             BotCommandScopeAllPrivateChats::new(),
         ))
-        .only(["remind", "stats"]),
+        .only(GroupCommand::DESCRIPTIONS.iter().map(|(name, _)| *name)),
         CommandScopeConfig::for_scope(BotCommandScope::AllGroupChats(
             BotCommandScopeAllGroupChats::new(),
         ))
-        .only(["stats"]),
+        .only([GroupCommand::Stats.command_name()]),
     ])
 }
 
@@ -556,11 +626,14 @@ impl<A: Clone + Send + Sync + 'static> BackgroundContextFactory<A, ()>
     }
 }
 
-/// Type alias for the Example 08 SQLite-backed [`Scheduler`].
+/// Type alias for the group bot's SQLite-backed [`Scheduler`].
 pub type GroupScheduler<A, C = SystemClock> =
     Scheduler<A, (), ReminderContextFactory<A>, KvScheduleBackend<SqliteStore<C>, C>>;
 
-/// Build an `S4` [`Scheduler`] wired with the `"reminder"` and `"noop"` background handlers.
+/// Build a persistent [`Scheduler`] wired with the `"reminder"` and `"noop"` background handlers.
+///
+/// Due jobs are claimed via compare-and-swap on generation and schedule time so
+/// competing workers sharing one SQLite database never execute the same reminder twice.
 pub fn build_group_scheduler<A, C>(api: A, store: SqliteStore<C>, clock: C) -> GroupScheduler<A, C>
 where
     A: Execute<SendMessage> + Clone + Send + Sync + 'static,

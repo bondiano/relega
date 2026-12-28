@@ -1,5 +1,5 @@
 //! Concurrent key-owner, barrier, polling, and delayed-eviction tests using `relega-testing`'s
-//! public `rig` API (M1b step 5 / part of T2).
+//! public `rig` API.
 
 use std::future::ready;
 use std::hash::Hash;

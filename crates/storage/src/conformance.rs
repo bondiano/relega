@@ -1,4 +1,4 @@
-//! Portable `S1` conformance test suite shared by in-memory, SQLite, PostgreSQL,
+//! Portable key-value conformance test suite shared by in-memory, SQLite, PostgreSQL,
 //! Redis, and Valkey backends.
 
 use std::collections::BTreeSet;
@@ -13,7 +13,7 @@ use crate::kv::{
     NamespacedStore, StorageError, Version,
 };
 
-/// Scan ordering guarantee verified by the `S1` conformance suite.
+/// Scan ordering guarantee verified by the key-value conformance suite.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScanOrder {
     /// Strict ascending lexicographic order and exact page boundaries (Memory, SQLite, PostgreSQL).
@@ -23,12 +23,13 @@ pub enum ScanOrder {
     Unordered,
 }
 
-/// Execute the full `S1` conformance suite (`AC-S1.1`..`AC-S1.4`) against any
-/// [`KeyValueStore`] driven by a deterministic [`ManualClock`] with strict scan ordering.
+/// Execute the full key-value conformance suite (CRUD, TTL expiry, atomic CAS/CAD,
+/// prefix scanning, namespacing, and fault propagation) against any [`KeyValueStore`]
+/// driven by a deterministic [`ManualClock`] with strict scan ordering.
 ///
 /// # Panics
-/// Panics with a diagnostic assertion message if the backend violates any `S1`
-/// contract invariant.
+/// Panics with a diagnostic assertion message if the backend violates any
+/// [`KeyValueStore`] contract invariant.
 pub async fn verify_kv_backend<B>(store: &B, clock: &ManualClock)
 where
     B: KeyValueStore + Clone,
@@ -36,11 +37,11 @@ where
     verify_kv_backend_with(store, clock, ScanOrder::Ordered).await;
 }
 
-/// Execute the `S1` conformance suite with a selectable [`ScanOrder`] driven by `clock`.
+/// Execute the key-value conformance suite with a selectable [`ScanOrder`] driven by `clock`.
 ///
 /// # Panics
-/// Panics with a diagnostic assertion message if the backend violates any `S1`
-/// contract invariant.
+/// Panics with a diagnostic assertion message if the backend violates any
+/// [`KeyValueStore`] contract invariant.
 pub async fn verify_kv_backend_with<B>(store: &B, clock: &ManualClock, scan_order: ScanOrder)
 where
     B: KeyValueStore + Clone,
@@ -56,12 +57,12 @@ where
     verify_kv_backend_driven(store, scan_order, &driver).await;
 }
 
-/// Execute the `S1` conformance suite against a real-clock backend using native server TTLs
-/// (such as Redis or Valkey `PX` expiry) driven by an async `sleep` function.
+/// Execute the key-value conformance suite against a real-clock backend using native
+/// server TTLs (such as Redis or Valkey `PX` expiry) driven by an async `sleep` function.
 ///
 /// # Panics
-/// Panics with a diagnostic assertion message if the backend violates any `S1`
-/// contract invariant.
+/// Panics with a diagnostic assertion message if the backend violates any
+/// [`KeyValueStore`] contract invariant.
 pub async fn verify_kv_backend_realtime<B, F, Fut>(
     store: &B,
     scan_order: ScanOrder,
@@ -284,7 +285,7 @@ async fn verify_cas_race_and_fault<B: KeyValueStore + Clone>(store: &B) {
     assert_eq!(applied, 1);
     assert_eq!(conflicts, 1);
 
-    // Zero-duration CAS expiry (used by S3 ReservationStore::release fencing).
+    // Zero-duration CAS expiry (used by ReservationStore::release fencing).
     let CasOutcome::Applied(zver) = store
         .compare_and_set("s1:zero-ttl", CasExpected::Absent, b"held", None)
         .await

@@ -1,4 +1,4 @@
-//! Telegram [`relega_core::bot::Plugin`] adapter for persistent [`crate::Flow`] instances (`D2`).
+//! Telegram [`relega_core::bot::Plugin`] adapter for persistent [`crate::Flow`] instances.
 
 use std::marker::PhantomData;
 use std::sync::Arc;

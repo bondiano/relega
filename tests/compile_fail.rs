@@ -1,4 +1,4 @@
-//! Verify compiler diagnostic spans and custom hints at the registration site (T1 AC 4).
+//! Verify compiler diagnostic spans and custom hints at the registration site.
 //!
 //! Uses `cargo check --offline --message-format=json` against a tiny temporary crate
 //! with a dedicated cache under `target/compile-fail-cache` so diagnostics are verified
@@ -311,7 +311,7 @@ pub fn build() {
         &["cannot install"],
     );
 
-    // 6. Mismatched session type at plugin registration (`AC-P2.4`).
+    // 6. Mismatched session type at plugin registration.
     assert_diagnostic(
         "mismatched_session",
         r"
@@ -332,7 +332,7 @@ pub fn build() {
         &["cannot install", "SessionB"],
     );
 
-    // 7. Storing `Grant<T>` inside a session struct fails `Sync` bound (`AC-P3.3`).
+    // 7. Storing `Grant<T>` inside a session struct fails `Sync` bound.
     assert_diagnostic(
         "grant_in_session",
         r"
@@ -356,7 +356,7 @@ pub fn build() {
         &["Sync"],
     );
 
-    // 8. Passing unverified `InitData` where `VerifiedInitData` is required fails (`AC-E4.1`).
+    // 8. Passing unverified `InitData` where `VerifiedInitData` is required fails.
     assert_diagnostic_with_features(
         "unverified_init_data",
         &["webapp"],

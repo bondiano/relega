@@ -1,5 +1,5 @@
 //! Multi-flow registry, re-entry policies, conflict resolution, background refresh,
-//! and Telegram [`relega_core::bot::Plugin`] integration (`D3`: `AC-D3.1`–`AC-D3.4`).
+//! and Telegram [`relega_core::bot::Plugin`] integration.
 
 use std::collections::BTreeMap;
 #[cfg(feature = "telegram")]
@@ -34,7 +34,7 @@ use crate::step::StepId;
 use crate::store::{FlowStore, SaveOutcome};
 
 /// Policy governing what happens when a flow is started while an instance for the
-/// same `(bot_key, session_key, flow_name)` is already active (`AC-D3.1`).
+/// same `(bot_key, session_key, flow_name)` is already active.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReentryPolicy {
     /// Keep the active instance and re-run its current step with `Pending` (Telega default).
@@ -46,7 +46,7 @@ pub enum ReentryPolicy {
     RejectIfActive,
 }
 
-/// Trigger predicate used by [`FlowRegistry`] to auto-start a registered flow (`AC-D3.1`).
+/// Trigger predicate used by [`FlowRegistry`] to auto-start a registered flow.
 pub enum FlowTrigger {
     /// Start on slash command `/name` (leading `/` is stripped automatically).
     Command(String),
@@ -107,15 +107,15 @@ impl FlowTrigger {
     }
 }
 
-/// Callback filter predicate narrowing which callback payloads a flow accepts (`AC-D3.2`).
+/// Callback filter predicate narrowing which callback payloads a flow accepts.
 pub type CallbackFilterFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Fallback handler invoked when a callback matches no active waiting flow (for example
-/// buttons belonging to an already-finished dialog, `AC-D3.2`, `AC-D4.4`).
+/// buttons belonging to an already-finished dialog).
 pub type OrphanCallbackHandlerFn<Ctx, E> =
     Arc<dyn for<'a> Fn(&'a Ctx, &'a str, &'a str) -> FlowFuture<'a, Result<(), E>> + Send + Sync>;
 
-/// Callback extracting a per-step [`PersistentStepGuard`] from `Ctx` (`AC-D3.4`).
+/// Callback extracting a per-step [`PersistentStepGuard`] from `Ctx`.
 pub type StepGuardFn<Ctx> = Arc<dyn Fn(&Ctx) -> PersistentStepGuard + Send + Sync>;
 
 /// Observable outcome of [`FlowRegistry::dispatch_input`].
@@ -133,7 +133,7 @@ pub enum DispatchOutcome {
     },
     /// No active flow claimed the callback, and an orphan callback handler handled it.
     OrphanCallbackHandled,
-    /// No trigger, waiting flow, or orphan handler matched; event passes onward (`AC-D3.3`).
+    /// No trigger, waiting flow, or orphan handler matched; event passes onward.
     Ignored,
 }
 
@@ -341,7 +341,7 @@ struct OrphanCallbackEntry<Ctx, E> {
 }
 
 /// Multi-flow registry managing triggers, re-entry policies, conflict resolution,
-/// background updates, and cancellation across heterogeneous persistent flows (`D3`).
+/// background updates, and cancellation across heterogeneous persistent flows.
 pub struct FlowRegistry<Store, Clk, Ctx, E> {
     engine: Arc<FlowEngine<Store, Clk>>,
     bot_key: String,
@@ -373,8 +373,7 @@ where
     }
 
     /// Configure a per-step guard factory forbidding short in-memory waits inside
-    /// persistent steps executed through `call_flow`, `refresh_flow`, or `dispatch_input`
-    /// (`AC-D3.4`).
+    /// persistent steps executed through `call_flow`, `refresh_flow`, or `dispatch_input`.
     pub fn with_step_guard<F>(&mut self, guard: F) -> &mut Self
     where
         F: Fn(&Ctx) -> PersistentStepGuard + Send + Sync + 'static,
@@ -475,7 +474,7 @@ where
         self
     }
 
-    /// Override the [`ReentryPolicy`] for an already-registered flow (`AC-D3.1`).
+    /// Override the [`ReentryPolicy`] for an already-registered flow.
     pub fn with_reentry(&mut self, flow_name: &str, policy: ReentryPolicy) -> &mut Self {
         if let Some(&idx) = self.by_name.get(flow_name) {
             self.entries[idx].reentry = policy;
@@ -484,7 +483,7 @@ where
     }
 
     /// Fallibly override the [`ReentryPolicy`] for an already-registered flow, returning
-    /// [`FlowError::UnknownFlow`] if `flow_name` is not registered (`AC-D3.1`).
+    /// [`FlowError::UnknownFlow`] if `flow_name` is not registered.
     pub fn try_with_reentry(
         &mut self,
         flow_name: &str,
@@ -497,7 +496,7 @@ where
         Ok(self)
     }
 
-    /// Attach a per-flow callback filter predicate without altering sibling flows (`AC-D3.2`, `AC-D3.3`).
+    /// Attach a per-flow callback filter predicate without altering sibling flows.
     pub fn with_callback_filter<F>(&mut self, flow_name: &str, filter: F) -> &mut Self
     where
         F: Fn(&str) -> bool + Send + Sync + 'static,
@@ -509,7 +508,7 @@ where
     }
 
     /// Fallibly attach a per-flow callback filter predicate, returning
-    /// [`FlowError::UnknownFlow`] if `flow_name` is not registered (`AC-D3.2`, `AC-D3.3`).
+    /// [`FlowError::UnknownFlow`] if `flow_name` is not registered.
     pub fn try_with_callback_filter<F>(
         &mut self,
         flow_name: &str,
@@ -525,7 +524,7 @@ where
         Ok(self)
     }
 
-    /// Register a slash command (e.g. `"cancel"`) that cancels all active user flows (`AC-D3.1`).
+    /// Register a slash command (e.g. `"cancel"`) that cancels all active user flows.
     pub fn register_cancel_command(&mut self, command: impl Into<String>) -> &mut Self {
         let cmd = command.into().trim_start_matches('/').to_ascii_lowercase();
         if !self.cancel_commands.contains(&cmd) {
@@ -534,7 +533,7 @@ where
         self
     }
 
-    /// Register an orphan callback fallback handler for finished/closed flows (`AC-D3.2`, `AC-D4.4`).
+    /// Register an orphan callback fallback handler for finished or closed flows.
     pub fn with_orphan_callback_handler<M, H>(&mut self, matches: M, handler: H) -> &mut Self
     where
         M: Fn(&str) -> bool + Send + Sync + 'static,
@@ -550,7 +549,7 @@ where
         self
     }
 
-    /// Explicitly start or re-enter a registered flow by `flow_name` (`AC-D3.1`).
+    /// Explicitly start or re-enter a registered flow by `flow_name`.
     ///
     /// Returns [`FlowError::UnknownFlow`] if `flow_name` is not registered.
     /// Honors the flow's configured [`ReentryPolicy`].
@@ -577,7 +576,7 @@ where
         .await
     }
 
-    /// Re-render an active flow from a background task or caller without resetting state (`AC-D3.1`, `D4`).
+    /// Re-render an active flow from a background task or caller without resetting state.
     ///
     /// Returns `Ok(false)` when no live (unexpired) instance exists for `flow_name`.
     pub async fn refresh_flow(
@@ -598,7 +597,7 @@ where
             .await
     }
 
-    /// Atomically mutate the persisted JSON `data` of an active flow from a background task (`AC-D3.1`).
+    /// Atomically mutate the persisted JSON `data` of an active flow from a background task.
     ///
     /// Validates flow registration, envelope version, `data_version`, and patched JSON schema
     /// before persisting under CAS. Returns `Ok(true)` if an active unexpired instance was
@@ -678,7 +677,7 @@ where
         }
     }
 
-    /// Cancel one specific active flow instance, running its `on_cancel` + `on_exit` hooks (`AC-D3.1`).
+    /// Cancel one specific active flow instance, running its `on_cancel` and `on_exit` hooks.
     pub async fn cancel_instance(
         &self,
         ctx: &Ctx,
@@ -695,7 +694,7 @@ where
             .await
     }
 
-    /// Delete one specific active flow instance without running hooks (`AC-D3.1`).
+    /// Delete one specific active flow instance without running hooks.
     pub async fn cancel_instance_silent(
         &self,
         session_key: &str,
@@ -707,7 +706,7 @@ where
             .await?)
     }
 
-    /// Cancel all active flows for `session_key`, running hooks for registered flows (`AC-D3.1`).
+    /// Cancel all active flows for `session_key`, running hooks for registered flows.
     ///
     /// Attempts to cancel every active flow even if an earlier flow's hook fails or hits a
     /// concurrent `Conflict`, surfacing the first non-conflict error after all remaining flows
@@ -753,7 +752,7 @@ where
         Ok(count)
     }
 
-    /// Delete all active flows for `session_key` without running hooks (`AC-D3.1`).
+    /// Delete all active flows for `session_key` without running hooks.
     pub async fn cancel_user_flows_silent(&self, session_key: &str) -> Result<usize, FlowError<E>> {
         let active = self
             .engine
@@ -774,8 +773,7 @@ where
     }
 
     /// Dispatch one incoming [`WaitInput`] through cancel commands, triggers, active wait
-    /// conflict resolution (`updated_at_ms` DESC, `flow_name` ASC), and orphan callback handlers
-    /// (`AC-D3.1`, `AC-D3.2`, `AC-D3.3`).
+    /// conflict resolution (`updated_at_ms` DESC, `flow_name` ASC), and orphan callback handlers.
     pub async fn dispatch_input(
         &self,
         ctx: &Ctx,
@@ -843,7 +841,7 @@ where
             return Ok(outcome);
         }
 
-        // 4. Orphan callback handlers (e.g., stale button press on a closed dialog, `AC-D3.2`).
+        // 4. Orphan callback handlers (e.g., stale button press on a closed dialog).
         //    Run OUTSIDE persistent-step guard so orphan handlers are never falsely rejected.
         if let WaitInput::Callback { id, data } = &input {
             for orphan in &self.orphan_callbacks {
@@ -894,7 +892,7 @@ where
         for (header, idx) in candidates {
             let entry = &self.entries[idx];
             if header.is_expired(now) {
-                // Clean up expired candidate and yield to the next candidate (`AC-D3.2`).
+                // Clean up expired candidate and yield to the next candidate.
                 let _ = entry
                     .adapter
                     .expire_if_expired(&self.engine, ctx, target)
@@ -1025,7 +1023,7 @@ where
     }
 }
 
-/// Owned Telegram turn context passed into [`FlowRegistryPlugin`] flows (`AC-D3.3`, `AC-D3.4`).
+/// Owned Telegram turn context passed into [`FlowRegistryPlugin`] flows.
 #[cfg(feature = "telegram")]
 #[derive(Clone)]
 pub struct TelegramFlowCtx<S, D> {
@@ -1050,7 +1048,7 @@ pub struct TelegramFlowCtx<S, D> {
 }
 
 /// Telegram [`Plugin`] driving a [`FlowRegistry`] with attachment-order
-/// `Change::Pass` discipline (`AC-D3.3`) and per-step RAII short-wait diagnostics (`AC-D3.4`).
+/// `Change::Pass` discipline and per-step RAII short-wait diagnostics.
 #[cfg(feature = "telegram")]
 pub struct FlowRegistryPlugin<Store, Clk, S, D, Ctx, E, MakeCtx> {
     registry: Arc<FlowRegistry<Store, Clk, Ctx, E>>,

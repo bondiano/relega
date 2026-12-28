@@ -1,5 +1,5 @@
-//! Persistent multi-step flows (`D2`, `D3`) with versioned state, dual deadlines,
-//! `S3` operational-key commits, `MSG5` durable confirm-vs-timeout races, multi-flow
+//! Persistent multi-step flows with versioned state, dual deadlines,
+//! operational-key commits, durable confirm-vs-timeout races, multi-flow
 //! registry, composition, hooks, middleware, subflows, and sequential fork/join.
 //!
 //! Only serializable data and stable identifiers are written to storage; closures

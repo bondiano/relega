@@ -125,7 +125,7 @@ impl<'a, S, D, M> Context<'a, S, D, M> {
     }
 
     /// Obtain a handle for arming or cancelling a short in-memory `wait` on the
-    /// current actor without blocking the receive loop (`D1`).
+    /// current actor without blocking the receive loop.
     #[cfg(feature = "std")]
     #[must_use]
     pub fn wait(&self) -> WaitHandle<S, D, M> {
@@ -185,7 +185,7 @@ pub trait Plugin<S, E, D, M = DefaultEvent>: Send + Sync {
         ctx: Context<'_, S, D, M>,
     ) -> impl Future<Output = Result<Change<S>, E>> + Send;
 
-    /// Static assembly-time metadata (`allowed_updates` interest and command specs, `P4`).
+    /// Static assembly-time metadata (`allowed_updates` interest and command specs).
     ///
     /// Defaults to [`PluginMeta::opaque`] so custom hand-written plugins that inspect raw
     /// updates never suffer accidental `allowed_updates` narrowing.
@@ -320,7 +320,7 @@ pub trait Program<S, E, D, M = DefaultEvent>: Send + Sync {
         self.dispatch(ctx.session, ctx.update)
     }
 
-    /// Static assembly-time metadata collected across all installed plugins (`P4`).
+    /// Static assembly-time metadata collected across all installed plugins.
     fn metadata(&self) -> PluginMeta {
         PluginMeta::opaque()
     }

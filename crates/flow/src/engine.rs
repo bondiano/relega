@@ -1,4 +1,4 @@
-//! Persistent [`Flow`], [`FlowBuilder`], and [`FlowEngine`] execution state machine (`D2`, `D3`).
+//! Persistent [`Flow`], [`FlowBuilder`], and [`FlowEngine`] execution state machine.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -29,7 +29,7 @@ const MAX_GRAPH_SUBFLOW_DEPTH: usize = 4;
 /// Boxed async future returned by flow step handlers and lifecycle hooks.
 pub type FlowFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Factory creating a per-step RAII guard forbidding volatile short waits (`AC-D3.4`).
+/// Factory creating a per-step RAII guard forbidding volatile short waits.
 pub(crate) type StepGuardFactory<'a> = dyn Fn() -> PersistentStepGuard + Send + Sync + 'a;
 
 /// Step handler callback receiving borrowed context and owned [`FlowInstance`].
@@ -42,7 +42,7 @@ pub type StepHandlerFn<Step, D, Ctx, E, Out> = Arc<
         + Sync,
 >;
 
-/// Middleware callback wrapping step execution (`AC-D3.4`).
+/// Middleware callback wrapping step execution.
 pub type StepMiddlewareFn<Step, D, Ctx, E, Out> = Arc<
     dyn for<'a> Fn(
             &'a Ctx,
@@ -53,21 +53,21 @@ pub type StepMiddlewareFn<Step, D, Ctx, E, Out> = Arc<
         + Sync,
 >;
 
-/// Mutable hook invoked when entering or leaving a flow or step (`AC-D3.4`).
+/// Mutable hook invoked when entering or leaving a flow or step.
 pub type MutLifecycleHookFn<D, Ctx, E> = Arc<
     dyn for<'a> Fn(&'a Ctx, FlowInstance<D>) -> FlowFuture<'a, Result<FlowInstance<D>, E>>
         + Send
         + Sync,
 >;
 
-/// Completion hook run **after** the active flow instance has been deleted (`AC-D2.5`).
+/// Completion hook run **after** the active flow instance has been deleted.
 pub type CompleteHookFn<D, Ctx, E, Out> = Arc<
     dyn for<'a> Fn(&'a Ctx, &'a FlowInstance<D>, &'a Out) -> FlowFuture<'a, Result<(), E>>
         + Send
         + Sync,
 >;
 
-/// Lifecycle hook run on timeout or exit **after** the active instance has been deleted (`AC-D2.5`).
+/// Lifecycle hook run on timeout or exit **after** the active instance has been deleted.
 pub type LifecycleHookFn<D, Ctx, E> = Arc<
     dyn for<'a> Fn(&'a Ctx, &'a FlowInstance<D>) -> FlowFuture<'a, Result<(), E>> + Send + Sync,
 >;
@@ -79,7 +79,7 @@ pub type CancelHookFn<D, Ctx, E> = Arc<
         + Sync,
 >;
 
-/// Local step-error handler deciding whether to keep waiting, cancel, or propagate (`AC-D2.5`).
+/// Local step-error handler deciding whether to keep waiting, cancel, or propagate.
 pub type LocalErrorHookFn<D, Ctx, E> = Arc<
     dyn for<'a> Fn(
             &'a Ctx,
@@ -111,7 +111,7 @@ struct StepEntry<Step, D, Ctx, E, Out> {
     on_exit: Option<MutLifecycleHookFn<D, Ctx, E>>,
 }
 
-/// Declarative parallel fork/join specification attached to a trigger step (`AC-D3.6`).
+/// Declarative parallel fork/join specification attached to a trigger step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParallelTriggerSpec {
     /// Step wire name whose entry starts the fork/join.
@@ -122,7 +122,7 @@ pub struct ParallelTriggerSpec {
     pub join_step: String,
 }
 
-/// Target of a declarative graph transition (`AC-D3.6`, `T3`).
+/// Target of a declarative graph transition.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DeclaredTarget {
     /// Transition to another registered step wire name.
@@ -133,7 +133,7 @@ pub enum DeclaredTarget {
     ToCancel,
 }
 
-/// Validated non-executing transition declaration used by `T3` graph export (`AC-D3.6`).
+/// Validated non-executing transition declaration used by graph inspection and diagram export.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeclaredTransition {
     /// Source step wire name.
@@ -142,7 +142,7 @@ pub struct DeclaredTransition {
     pub targets: Vec<DeclaredTarget>,
 }
 
-/// Pure, read-only declarative structure of a [`Flow`] for `T3` graph export (`AC-D3.6`).
+/// Pure, read-only declarative structure of a [`Flow`] for graph inspection and export.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowGraphMetadata {
     /// Flow name.
@@ -161,7 +161,7 @@ pub struct FlowGraphMetadata {
     pub declared_transitions: Vec<DeclaredTransition>,
 }
 
-/// Result of driving one child subflow step inside a parent flow (`AC-D3.5`).
+/// Result of driving one child subflow step inside a parent flow.
 pub(crate) enum SubflowDriveOutcome {
     Waiting {
         state: Box<SubflowRuntimeState>,
@@ -214,7 +214,7 @@ struct SubflowAttachment<D, Ctx, E> {
     map_result: MapSubflowResultFn<D>,
 }
 
-/// Control decision returned by a flow step handler (`AC-D2.2`, `AC-D2.3`, `AC-D3.5`, `AC-D3.6`).
+/// Control decision returned by a flow step handler.
 #[derive(Clone, Debug, PartialEq)]
 #[must_use]
 pub enum FlowAction<Step, Out> {
@@ -227,29 +227,29 @@ pub enum FlowAction<Step, Out> {
     },
     /// Record the current step in `history`, clear `scratch`, and immediately execute `Step`.
     Next(Step),
-    /// Move to `Step` without pushing onto `history` or clearing `history`/`call_stack` (`D3`, `D4`).
+    /// Move to `Step` without pushing onto `history` or clearing `history`/`call_stack`.
     Jump(Step),
     /// Clear `history`, `call_stack`, and `scratch`, and immediately execute `Step`.
     ResetTo(Step),
     /// Return to the previous non-routing step in `history` (or yield `AtBeginning` if empty).
     Back,
-    /// Enter a registered child subflow by name, preserving parent state on `call_stack` (`AC-D3.5`).
+    /// Enter a registered child subflow by name, preserving parent state on `call_stack`.
     EnterSubflow {
         /// Registered subflow name.
         name: String,
         /// Optional JSON arguments passed to `map_args`.
         args: Value,
     },
-    /// Return a JSON result from a child subflow to its parent's `map_result` (`AC-D3.5`).
+    /// Return a JSON result from a child subflow to its parent's `map_result`.
     ReturnFromSubflow(Value),
-    /// Start sequential declared-order fork/join branches ending at `join_at` (`AC-D3.6`).
+    /// Start sequential declared-order fork/join branches ending at `join_at`.
     StartParallel {
         /// Ordered branch steps executed in declared order.
         steps: Vec<Step>,
         /// Step entered once all branches complete.
         join_at: Step,
     },
-    /// Complete one parallel branch with `result`, advancing to the next branch or `join_at` (`AC-D3.6`).
+    /// Complete one parallel branch with `result`, advancing to the next branch or `join_at`.
     CompleteParallelStep {
         /// Branch step just completed.
         step: Step,
@@ -266,7 +266,7 @@ pub enum FlowAction<Step, Out> {
     /// Delete the active instance, then run `on_exit` with an optional exit payload.
     Exit(Option<Out>),
     /// Abort the current turn with a non-application runtime/render validation error without
-    /// advancing or corrupting persisted flow state (`AC-D5.3`).
+    /// advancing or corrupting persisted flow state.
     Fail(String),
 }
 
@@ -347,7 +347,7 @@ impl<Step, D, Out> StepDecision<Step, D, Out> {
         }
     }
 
-    /// Enter registered subflow `name` with optional JSON `args` (`AC-D3.5`).
+    /// Enter registered subflow `name` with optional JSON `args`.
     pub fn enter_subflow(instance: FlowInstance<D>, name: impl Into<String>, args: Value) -> Self {
         Self {
             action: FlowAction::EnterSubflow {
@@ -358,7 +358,7 @@ impl<Step, D, Out> StepDecision<Step, D, Out> {
         }
     }
 
-    /// Return JSON `result` from a child subflow (`AC-D3.5`).
+    /// Return JSON `result` from a child subflow.
     pub const fn return_from_subflow(instance: FlowInstance<D>, result: Value) -> Self {
         Self {
             action: FlowAction::ReturnFromSubflow(result),
@@ -366,7 +366,7 @@ impl<Step, D, Out> StepDecision<Step, D, Out> {
         }
     }
 
-    /// Fork into `steps` in declared order and continue at `join_at` (`AC-D3.6`).
+    /// Fork into `steps` in declared order and continue at `join_at`.
     pub const fn start_parallel(
         instance: FlowInstance<D>,
         steps: Vec<Step>,
@@ -378,7 +378,7 @@ impl<Step, D, Out> StepDecision<Step, D, Out> {
         }
     }
 
-    /// Record `result` for branch `step` and proceed to the next pending branch or join (`AC-D3.6`).
+    /// Record `result` for branch `step` and proceed to the next pending branch or join.
     pub const fn complete_parallel_step(
         instance: FlowInstance<D>,
         step: Step,
@@ -425,7 +425,7 @@ impl<Step, D, Out> StepDecision<Step, D, Out> {
     }
 }
 
-/// Decision returned by a flow's local `on_error` handler (`AC-D2.5`).
+/// Decision returned by a flow's local `on_error` handler.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum FlowErrorAction {
@@ -480,21 +480,21 @@ pub enum FlowOutcome<Step, Out> {
         /// Expired instance ID.
         instance_id: String,
     },
-    /// `Back` was requested while `history` was empty; current step remains active (`AC-D2.3`).
+    /// `Back` was requested while `history` was empty; current step remains active.
     AtBeginning {
         /// Active instance ID.
         instance_id: String,
         /// Current step that remained active.
         step: Step,
     },
-    /// Input did not match the active `WaitKind`, or no active flow existed (`AC-D2.2`).
+    /// Input did not match the active `WaitKind`, or no active flow existed.
     Ignored,
-    /// Delivery ID was already applied to this instance; no second transition ran (`AC-D2.2`).
+    /// Delivery ID was already applied to this instance; no second transition ran.
     Duplicate {
         /// Deduplicated delivery identifier.
         delivery_id: String,
     },
-    /// A delayed timeout carried a stale `(instance_id, attempt_token)` and was ignored (`AC-D2.7`).
+    /// A delayed timeout carried a stale `(instance_id, attempt_token)` and was ignored.
     StaleTimeout,
 }
 
@@ -542,7 +542,7 @@ pub enum FlowBuildError {
     /// A subflow return step was not registered in this flow.
     #[error("subflow return step `{0}` is not registered in this flow")]
     UnknownSubflowReturnStep(String),
-    /// A declarative graph transition referenced an unknown source or target step (`AC-D3.6`).
+    /// A declarative graph transition referenced an unknown source or target step.
     #[error("declared transition references unknown step `{0}`")]
     UnknownDeclaredStep(String),
     /// Per-step middleware or hook attached to an unregistered step.
@@ -563,16 +563,16 @@ pub enum FlowError<E> {
     /// Persisted step wire name is unknown to this flow definition.
     #[error("unknown persisted flow step `{0}`")]
     UnknownStep(String),
-    /// Named flow was not registered in the [`crate::FlowRegistry`] (`AC-D3.1`).
+    /// Named flow was not registered in the [`crate::FlowRegistry`].
     #[error("unknown flow `{0}`")]
     UnknownFlow(String),
-    /// Flow already has an active instance under `ReentryPolicy::RejectIfActive` (`AC-D3.1`).
+    /// Flow already has an active instance under `ReentryPolicy::RejectIfActive`.
     #[error("flow `{flow_name}` is already active for this session")]
     AlreadyActive {
         /// Active flow name.
         flow_name: String,
     },
-    /// A persistent flow step attempted to arm a volatile short `wait` (`AC-D3.4`).
+    /// A persistent flow step attempted to arm a volatile short `wait`.
     #[error("short in-memory wait is forbidden inside persistent flow `{flow_name}` step `{step}`")]
     ShortWaitInPersistentStep {
         /// Flow name executing when the violation occurred.
@@ -580,7 +580,7 @@ pub enum FlowError<E> {
         /// Wire step name executing when the violation occurred.
         step: String,
     },
-    /// Subflow invocation, argument mapping, or result mapping failed (`AC-D3.5`).
+    /// Subflow invocation, argument mapping, or result mapping failed.
     #[error("subflow error: {0}")]
     Subflow(String),
     /// Optimistic CAS conflict against a concurrent update on the same instance.
@@ -598,7 +598,7 @@ pub enum FlowError<E> {
         /// Configured hop limit.
         max_hops: usize,
     },
-    /// Runtime render or button validation failed (for example callback payload > 64 bytes, `AC-D5.3`).
+    /// Runtime render or button validation failed (for example callback payload > 64 bytes).
     #[error("flow render error: {0}")]
     Render(String),
 }
@@ -726,7 +726,7 @@ where
         self
     }
 
-    /// Add a global middleware wrapping every step in registration order (`AC-D3.4`).
+    /// Add a global middleware wrapping every step in registration order.
     #[must_use]
     pub fn middleware<M>(mut self, middleware: M) -> Self
     where
@@ -743,7 +743,7 @@ where
         self
     }
 
-    /// Add a per-step middleware wrapping `step` inside global middlewares (`AC-D3.4`).
+    /// Add a per-step middleware wrapping `step` inside global middlewares.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "builder accepts Copy FlowStep enums and DynStep ergonomically by value"
@@ -767,7 +767,7 @@ where
         self
     }
 
-    /// Register a step-enter hook running before `step`'s middleware and handler (`AC-D3.4`).
+    /// Register a step-enter hook running before `step`'s middleware and handler.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "builder accepts Copy FlowStep enums and DynStep ergonomically by value"
@@ -785,7 +785,7 @@ where
         self
     }
 
-    /// Register a step-exit hook running after `step` returns any non-`Wait` action (`AC-D3.4`).
+    /// Register a step-exit hook running after `step` returns any non-`Wait` action.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "builder accepts Copy FlowStep enums and DynStep ergonomically by value"
@@ -803,7 +803,7 @@ where
         self
     }
 
-    /// Register a binary conditional routing step (does not pollute `history`, `AC-D2.3`, `AC-D3.4`).
+    /// Register a binary conditional routing step (excluded from step `history`).
     #[must_use]
     pub fn conditional<P>(self, from: Step, predicate: P, if_true: Step, if_false: Step) -> Self
     where
@@ -813,7 +813,7 @@ where
         self.multi_conditional(from, vec![(pred, if_true)], if_false)
     }
 
-    /// Register a multi-way conditional routing step (does not pollute `history`, `AC-D2.3`, `AC-D3.4`).
+    /// Register a multi-way conditional routing step (excluded from step `history`).
     #[expect(
         clippy::needless_pass_by_value,
         reason = "builder accepts Copy FlowStep enums and DynStep ergonomically by value"
@@ -835,7 +835,7 @@ where
         self
     }
 
-    /// Register a sequential declared-order fork/join triggered on `trigger_step` (`AC-D3.6`).
+    /// Register a sequential declared-order fork/join triggered on `trigger_step`.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "builder accepts Copy FlowStep enums and DynStep ergonomically by value"
@@ -859,7 +859,7 @@ where
         self
     }
 
-    /// Attach a persistent subflow triggered automatically upon entering `trigger_step` (`AC-D3.5`).
+    /// Attach a persistent subflow triggered automatically upon entering `trigger_step`.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "builder accepts Copy FlowStep enums and DynStep ergonomically by value"
@@ -898,7 +898,7 @@ where
         self
     }
 
-    /// Attach a persistent subflow invoked explicitly via [`FlowAction::EnterSubflow`] (`AC-D3.5`).
+    /// Attach a persistent subflow invoked explicitly via [`FlowAction::EnterSubflow`].
     #[expect(
         clippy::needless_pass_by_value,
         reason = "builder accepts Copy FlowStep enums and DynStep ergonomically by value"
@@ -978,7 +978,7 @@ where
         });
     }
 
-    /// Declare a non-executing transition `from -> to` for `T3` graph export (`AC-D3.6`).
+    /// Declare a non-executing transition `from -> to` for graph inspection and export.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "builder accepts Copy FlowStep enums and DynStep ergonomically by value"
@@ -992,7 +992,7 @@ where
         self
     }
 
-    /// Declare multiple non-executing target steps from `from` for `T3` graph export (`AC-D3.6`).
+    /// Declare multiple non-executing target steps from `from` for graph inspection and export.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "builder accepts Copy FlowStep enums and DynStep ergonomically by value"
@@ -1009,7 +1009,7 @@ where
         self
     }
 
-    /// Declare that `from` may complete the flow for `T3` graph export (`AC-D3.6`).
+    /// Declare that `from` may complete the flow for graph inspection and export.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "builder accepts Copy FlowStep enums and DynStep ergonomically by value"
@@ -1023,7 +1023,7 @@ where
         self
     }
 
-    /// Declare that `from` may cancel the flow for `T3` graph export (`AC-D3.6`).
+    /// Declare that `from` may cancel the flow for graph inspection and export.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "builder accepts Copy FlowStep enums and DynStep ergonomically by value"
@@ -1037,7 +1037,7 @@ where
         self
     }
 
-    /// Set the total flow TTL in milliseconds relative to `created_at_ms` (`AC-D2.4`).
+    /// Set the total flow TTL in milliseconds relative to `created_at_ms`.
     #[must_use]
     pub const fn ttl_ms(mut self, ttl_ms: u64) -> Self {
         self.ttl_ms = Some(ttl_ms);
@@ -1051,7 +1051,7 @@ where
         self
     }
 
-    /// Register `on_flow_enter`, invoked once when a fresh instance starts (`AC-D3.4`).
+    /// Register `on_flow_enter`, invoked once when a fresh instance starts.
     #[must_use]
     pub fn on_flow_enter<H>(mut self, hook: H) -> Self
     where
@@ -1064,7 +1064,7 @@ where
         self
     }
 
-    /// Register `on_flow_leave`, invoked when transferring control into a subflow (`AC-D3.4`).
+    /// Register `on_flow_leave`, invoked when transferring control into a subflow.
     #[must_use]
     pub fn on_flow_leave<H>(mut self, hook: H) -> Self
     where
@@ -1077,7 +1077,7 @@ where
         self
     }
 
-    /// Register `on_complete`, invoked **after** the active instance is deleted (`AC-D2.5`).
+    /// Register `on_complete`, invoked **after** the active instance is deleted.
     #[must_use]
     pub fn on_complete<H>(mut self, hook: H) -> Self
     where
@@ -1090,7 +1090,7 @@ where
         self
     }
 
-    /// Register `on_timeout`, invoked **after** an expired instance is deleted (`AC-D2.4`, `AC-D2.5`).
+    /// Register `on_timeout`, invoked **after** an expired instance is deleted.
     #[must_use]
     pub fn on_timeout<H>(mut self, hook: H) -> Self
     where
@@ -1103,7 +1103,7 @@ where
         self
     }
 
-    /// Register `on_cancel`, invoked **after** the active instance is deleted (`AC-D2.5`).
+    /// Register `on_cancel`, invoked **after** the active instance is deleted.
     #[must_use]
     pub fn on_cancel<H>(mut self, hook: H) -> Self
     where
@@ -1133,7 +1133,7 @@ where
         self
     }
 
-    /// Register a local step-error handler returning [`FlowErrorAction`] (`AC-D2.5`).
+    /// Register a local step-error handler returning [`FlowErrorAction`].
     #[must_use]
     pub fn on_error<H>(mut self, hook: H) -> Self
     where
@@ -1400,7 +1400,7 @@ where
     C: SessionCodec<D>,
 {
     /// Embed all steps, conditionals, and parallel fork/join triggers of `child` directly into
-    /// this dynamic flow under `<namespace>::<step>` (`AC-D3.5`).
+    /// this dynamic flow under `<namespace>::<step>`.
     ///
     /// Preserves child global and per-step middlewares plus `on_step_enter`/`on_step_exit` hooks.
     /// Transitions inside `child` are rewritten into `<namespace>::...`, and child completion,
@@ -1605,7 +1605,7 @@ where
     }
 }
 
-/// Validated, immutable definition of a persistent flow (`D2`, `D3`).
+/// Validated, immutable definition of a persistent flow.
 pub struct Flow<Step, D, Ctx, E, Out = D, C = JsonCodec<D>> {
     name: String,
     initial_step: Step,
@@ -1673,7 +1673,7 @@ impl<Step, D, Ctx, E, Out, C> Flow<Step, D, Ctx, E, Out, C> {
         &self.codec
     }
 
-    /// Declarative transition metadata for `T3` graph export (`AC-D3.6`).
+    /// Declarative transition metadata for graph inspection and export.
     #[must_use]
     pub fn graph_metadata(&self) -> FlowGraphMetadata
     where
@@ -2573,7 +2573,7 @@ where
 
     let decision = (composed_handler)(ctx, inst).await?;
 
-    // `AC-D3.4`: Entering `Wait` or hitting `Back` at beginning MUST NOT fire `on_step_exit`!
+    // Entering `Wait` or hitting `Back` at beginning MUST NOT fire `on_step_exit`.
     let should_fire_exit = match &decision.action {
         FlowAction::Wait { .. } => false,
         FlowAction::Back => decision
@@ -2703,7 +2703,7 @@ enum WriteFence {
     Version(Version),
 }
 
-/// Execution driver pairing a [`FlowStore`] and deterministic [`Clock`] (`D2`, `D3`).
+/// Execution driver pairing a [`FlowStore`] and deterministic [`Clock`].
 pub struct FlowEngine<S, Cl> {
     store: S,
     clock: Cl,
@@ -2895,7 +2895,7 @@ impl<S: FlowStore, Cl: Clock> FlowEngine<S, Cl> {
     }
 
     /// Re-run the currently active step with [`WaitInput::Pending`] without resetting data
-    /// or history (`AC-D3.1`, `D4` `refresh`).
+    /// or history (also used for live-dialog `refresh`).
     ///
     /// Returns `Ok(None)` if no instance is active. If the active instance has expired,
     /// cleans it up and returns `Ok(Some(FlowOutcome::TimedOut { .. }))`.
@@ -3002,7 +3002,7 @@ impl<S: FlowStore, Cl: Clock> FlowEngine<S, Cl> {
         }
     }
 
-    /// Deliver `input` with `delivery_id` to an active flow instance (`AC-D2.2`, `AC-D2.4`).
+    /// Deliver `input` with `delivery_id` to an active flow instance.
     pub async fn resume<Step, D, Ctx, E, Out, C>(
         &self,
         flow: &Flow<Step, D, Ctx, E, Out, C>,
@@ -3062,7 +3062,7 @@ impl<S: FlowStore, Cl: Clock> FlowEngine<S, Cl> {
         let now = self.clock.now_ms();
         let fence = WriteFence::Version(stored.version);
 
-        // Check dual-deadline logical expiration (`AC-D2.4`): delete BEFORE `on_timeout`.
+        // Check dual-deadline logical expiration: delete BEFORE `on_timeout`.
         if instance.is_expired(now) {
             return self.finish_timeout(flow, ctx, &instance, fence).await;
         }
@@ -3089,7 +3089,7 @@ impl<S: FlowStore, Cl: Clock> FlowEngine<S, Cl> {
         Box::pin(self.drive_steps(flow, ctx, instance, fence, step_guard)).await
     }
 
-    /// Process a scheduled timeout occurrence matching `(expected_instance_id, expected_attempt_token)` (`AC-D2.7`).
+    /// Process a scheduled timeout occurrence matching `(expected_instance_id, expected_attempt_token)`.
     ///
     /// Enforces strict `>` dual-deadline expiration so premature deliveries (including exact
     /// deadline equality) return [`FlowOutcome::StaleTimeout`] without expiring a live flow.
@@ -3131,7 +3131,7 @@ impl<S: FlowStore, Cl: Clock> FlowEngine<S, Cl> {
         }
     }
 
-    /// Cancel any currently active flow instance for `(bot_key, session_key)` (`AC-D2.5`).
+    /// Cancel any currently active flow instance for `(bot_key, session_key)`.
     pub async fn cancel<Step, D, Ctx, E, Out, C>(
         &self,
         flow: &Flow<Step, D, Ctx, E, Out, C>,
@@ -3161,7 +3161,7 @@ impl<S: FlowStore, Cl: Clock> FlowEngine<S, Cl> {
         .await
     }
 
-    /// Delete any active flow instance without running `on_cancel` or `on_exit` hooks (`AC-D3.1`).
+    /// Delete any active flow instance without running `on_cancel` or `on_exit` hooks.
     pub async fn cancel_silent(
         &self,
         bot_key: &str,
@@ -3580,7 +3580,7 @@ impl<S: FlowStore, Cl: Clock> FlowEngine<S, Cl> {
                 }
             }
 
-            // Conditional routing steps never pollute `history` (`AC-D2.3`).
+            // Conditional routing steps never pollute `history`.
             if let Some(target) = flow.resolve_conditional(&instance) {
                 target.step_wire_name().clone_into(&mut instance.step);
                 clear_step_transition(&mut instance);

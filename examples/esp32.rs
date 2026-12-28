@@ -3,9 +3,17 @@
 
 #![no_std]
 
+use relega::BotCommands;
 use relega::bot::{Bot, Change, Program};
 use relega::client::{Execute, requests::SendMessage};
-use relega::router::{Command, Router, allow_chats, command};
+use relega::router::{CommandArgsError, Router, allow_chats, bot_commands};
+
+#[derive(BotCommands, Debug, PartialEq, Eq)]
+#[command(crate = relega)]
+enum DeviceCommand {
+    /// Report device status
+    Status,
+}
 
 /// Build once after initializing the heap and the network.
 pub fn status_bot<A>(api: &A, chat_id: i64) -> impl Program<(), A::Error, ()> + '_
@@ -14,11 +22,15 @@ where
     A::Error: Send,
 {
     let status = Router::new()
-        .on(command("status"), move |_: Command| async move {
-            api.execute(SendMessage::new(chat_id, "ESP32 online"))
-                .await?;
-            Ok(Change::Handled)
-        })
+        .on_result(
+            bot_commands::<DeviceCommand>(),
+            move |DeviceCommand::Status| async move {
+                api.execute(SendMessage::new(chat_id, "ESP32 online"))
+                    .await?;
+                Ok(Change::Handled)
+            },
+            |_: CommandArgsError| async { Ok(Change::Pass) },
+        )
         .run_if(allow_chats([chat_id]));
     Bot::new(()).plugin(status)
 }

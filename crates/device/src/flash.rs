@@ -1,8 +1,10 @@
-//! Bounded two-slot checksummed flash recovery (`AC-FLASH`, `H4`, `H5`).
+//! Bounded two-slot checksummed flash recovery (`RLFL`).
 //!
-//! Alternates between two fixed-capacity slots (`A` and `B`), writing a complete
-//! CRC32-verified generation to the inactive slot before flipping the active slot.
-//! An interrupted power cut during a write leaves the prior valid generation intact.
+//! Alternates generations between two fixed-capacity slots (`A` and `B`), writing a
+//! complete CRC32-checksummed image to the inactive slot and verifying it by read-back
+//! before advancing the active slot. A power cut during a write leaves the prior valid
+//! generation intact; double corruption and newer incompatible schemas fail closed
+//! rather than silently resetting a provisioned device counter.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -230,7 +232,7 @@ impl From<FlashIoError> for FlashError {
     }
 }
 
-/// Flash usage counters reported for device budgeting (`AC-FLASH.4`).
+/// Flash wear and size counters tracked since boot for device budgeting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlashStats {
     /// Total committed slot writes performed since boot.
@@ -241,7 +243,12 @@ pub struct FlashStats {
     pub generation: u64,
 }
 
-/// Two-slot alternating checksummed flash store (`AC-FLASH.1..4`).
+/// Two-slot alternating CRC32-checksummed flash store.
+///
+/// Commits always target the inactive slot with read-back CRC verification, enforce
+/// slot capacity and optional write-budget limits, and recover the newest intact
+/// generation across torn writes while failing closed on unsupported schemas or
+/// double-slot corruption.
 #[derive(Debug)]
 pub struct FlashStore<B> {
     backend: B,

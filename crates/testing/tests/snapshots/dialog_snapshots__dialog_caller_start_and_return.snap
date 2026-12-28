@@ -1,0 +1,91 @@
+---
+source: crates/testing/tests/dialog_snapshots.rs
+expression: calls.transcript()
+---
+1. sendMessage
+{
+  "chat_id": 1,
+  "parse_mode": "HTML",
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:alpha:home@1:beta",
+          "text": "OpenBeta"
+        }
+      ]
+    ]
+  },
+  "text": "Alpha 0"
+}
+
+2. sendMessage
+{
+  "chat_id": 1,
+  "parse_mode": "HTML",
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:beta:home@1:done",
+          "text": "DoneBeta"
+        }
+      ]
+    ]
+  },
+  "text": "Beta"
+}
+
+3. editMessageText
+{
+  "chat_id": 1,
+  "message_id": 1,
+  "parse_mode": "HTML",
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:alpha:home@2:beta",
+          "text": "OpenBeta"
+        }
+      ]
+    ]
+  },
+  "text": "Alpha 1"
+}
+
+4. answerCallbackQuery
+{
+  "callback_query_id": "c1",
+  "show_alert": false
+}
+
+5. editMessageText
+{
+  "chat_id": 1,
+  "message_id": 1,
+  "parse_mode": "HTML",
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:alpha:home@3:beta",
+          "text": "OpenBeta"
+        }
+      ]
+    ]
+  },
+  "text": "Alpha 1"
+}
+
+6. answerCallbackQuery
+{
+  "callback_query_id": "c2",
+  "show_alert": false
+}
+
+7. editMessageReplyMarkup
+{
+  "chat_id": 1,
+  "message_id": 2
+}

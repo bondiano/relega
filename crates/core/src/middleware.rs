@@ -1,4 +1,4 @@
-//! Reusable statically-dispatched router middleware layers (`P3`: `AC-P3.2`).
+//! Reusable statically-dispatched router middleware layers.
 //!
 //! Includes panic-catching (`catch_panic`), per-sender rate limiting (`rate_limit`),
 //! error observation/recovery (`on_error`), post-match filtering (`filter_layer`),
@@ -27,7 +27,7 @@ use crate::bot::Change;
 use crate::rate_limit::{RateLimitConfig, RateLimitDecision, RateLimiter};
 use crate::router::{FromContext, Middleware, Next, Routable};
 
-/// Redacted information about a panic caught inside a middleware layer (`AC-P3.2`).
+/// Redacted information about a panic caught inside a middleware layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PanicInfo {
     /// Human-readable panic payload message when it was `&str` or `String`.
@@ -55,7 +55,7 @@ impl fmt::Display for PanicInfo {
     }
 }
 
-/// Future wrapper catching unwind panics during polling without external dependencies (`AC-P3.2`).
+/// Future wrapper catching unwind panics during polling without external dependencies.
 #[cfg(feature = "std")]
 pub struct CatchUnwind<F> {
     inner: F,
@@ -83,7 +83,7 @@ impl<F: Future + Unpin> Future for CatchUnwind<F> {
     }
 }
 
-/// Middleware layer catching panics from inner layers/handlers and converting them into `Err(E)` (`AC-P3.2`).
+/// Middleware layer catching panics from inner layers/handlers and converting them into `Err(E)`.
 ///
 /// Inner `Drop` guards (such as typing indicators and rate-limit slots) run during unwind
 /// before this layer converts the panic into `Err(E)` for outer audit/error layers.
@@ -100,7 +100,7 @@ impl<F> fmt::Debug for CatchPanicLayer<F> {
     }
 }
 
-/// Create a [`CatchPanicLayer`] converting inner panics into application errors `E` (`AC-P3.2`).
+/// Create a [`CatchPanicLayer`] converting inner panics into application errors `E`.
 #[cfg(feature = "std")]
 pub const fn catch_panic<E, F>(on_panic: F) -> CatchPanicLayer<F>
 where
@@ -129,7 +129,7 @@ where
     }
 }
 
-/// Post-match logging middleware emitting structured `tracing` events (`AC-P3.2`).
+/// Post-match logging middleware emitting structured `tracing` events.
 ///
 /// Emits `tracing::debug!` events on host builds with the `telegram` feature enabled;
 /// on minimal `no_std`/portable builds without `tracing` it passes through directly.
@@ -138,7 +138,7 @@ pub struct LoggingLayer {
     name: &'static str,
 }
 
-/// Create a [`LoggingLayer`] emitting `enter` and `leave` events for matched routes (`AC-P3.2`).
+/// Create a [`LoggingLayer`] emitting `enter` and `leave` events for matched routes.
 pub const fn logging(name: &'static str) -> LoggingLayer {
     LoggingLayer { name }
 }
@@ -163,14 +163,14 @@ impl<S, E, D, U: Routable> Middleware<S, E, D, U> for LoggingLayer {
 }
 
 /// Middleware layer that runs an extracted predicate and short-circuits with `Change::Pass`
-/// when rejected (`AC-P3.2`).
+/// when rejected.
 #[derive(Clone)]
 pub struct FilterLayer<X, F> {
     check: F,
     _marker: PhantomData<fn(X)>,
 }
 
-/// Create a post-match filtering layer returning `Change::Pass` when `check` returns `false` (`AC-P3.2`).
+/// Create a post-match filtering layer returning `Change::Pass` when `check` returns `false`.
 pub const fn filter_layer<X, F>(check: F) -> FilterLayer<X, F>
 where
     F: Fn(&X) -> bool + Send + Sync + Clone,
@@ -198,14 +198,14 @@ where
     }
 }
 
-/// Error-handling middleware inspecting or recovering `Err(E)` from inner routes (`AC-P3.2`).
+/// Error-handling middleware inspecting or recovering `Err(E)` from inner routes.
 #[derive(Clone)]
 pub struct ErrorHandlerLayer<X, F> {
     handler: F,
     _marker: PhantomData<fn(X)>,
 }
 
-/// Create an error-handling layer invoked whenever an inner route returns `Err(E)` (`AC-P3.2`).
+/// Create an error-handling layer invoked whenever an inner route returns `Err(E)`.
 pub const fn on_error<S, E, X, F, Fut>(handler: F) -> ErrorHandlerLayer<X, F>
 where
     F: Fn(E, X) -> Fut + Send + Sync + Clone,
@@ -325,7 +325,7 @@ impl<K: Ord + Clone> Drop for SlotReleaseGuard<K> {
     }
 }
 
-/// Shared handle to a per-sender [`RateLimiter`] usable with [`RateLimitLayer`] (`AC-P3.2`).
+/// Shared handle to a per-sender [`RateLimiter`] usable with [`RateLimitLayer`].
 #[cfg(feature = "std")]
 #[derive(Clone, Debug)]
 pub struct SharedRateLimiter<K = i64> {
@@ -378,7 +378,7 @@ impl<K: Ord + Clone> SharedRateLimiter<K> {
     }
 }
 
-/// Per-sender rate limiting and in-flight slot middleware releasing slots via RAII `Drop` (`AC-P3.2`).
+/// Per-sender rate limiting and in-flight slot middleware releasing slots via RAII `Drop`.
 #[cfg(feature = "std")]
 pub struct RateLimitLayer<K, X, C, F> {
     limiter: SharedRateLimiter<K>,
@@ -403,7 +403,7 @@ impl<K, X, C: Clone, F: Clone> Clone for RateLimitLayer<K, X, C, F> {
     }
 }
 
-/// Build a [`RateLimitLayer`] keyed by a value projected from `X: FromContext` (`AC-P3.2`).
+/// Build a [`RateLimitLayer`] keyed by a value projected from `X: FromContext`.
 ///
 /// The in-flight slot guard is held across `next.run().await` and released automatically
 /// on success, error, cancellation, timeout, or panic.

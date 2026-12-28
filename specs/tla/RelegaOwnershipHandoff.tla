@@ -2,7 +2,7 @@
 (*
  * Formal TLA+ specification of Relega's single-owner chat actor lifecycle,
  * live handoff (`Drain`/`Activate`/`Abort`/`Recover`), epoch fencing, and
- * `DM4` external delivery claim / `Unknown` reconciliation protocol
+ * external delivery claim / `Unknown` reconciliation protocol
  * (`crates/cluster/src/chat.rs`, `crates/cluster-net/src/delivery.rs`).
  *)
 
@@ -175,7 +175,7 @@ Recover(to) ==
         committedCount, outbox, claimStatus, deliveredCount
        >>
 
-(* --------------------- DM4 External Delivery & Outbox --------------------- *)
+(* ------------------- External Delivery & Outbox ------------------- *)
 
 \* Step 1: Persist pre-send claim on disk for the head outbox intent before calling receiver.
 ClaimHeadEffect ==

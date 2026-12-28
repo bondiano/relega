@@ -23,7 +23,7 @@ pub struct Res<T>(pub T);
 #[derive(Debug, Clone, Copy)]
 pub struct State<S>(pub S);
 
-/// Proof supplied by the successful authorization of this particular update (`AC-P3.3`).
+/// Proof supplied by the successful authorization of this particular update.
 ///
 /// `Grant<G>` is `Send` (so handlers can own it across `.await` points) and deliberately
 /// `!Sync`, `!Clone`, and non-serializable with a private inner value. Attempting to store
@@ -133,7 +133,7 @@ impl<'a, U: Routable> MatchContext<'a, U> {
 pub struct ZeroArgPredicateMarker;
 
 /// Composable boolean predicate over a routable payload with short-circuiting
-/// [`and`](PredicateExt::and), [`or`](PredicateExt::or), and [`not`](PredicateExt::not) (`AC-P2.3`).
+/// [`and`](PredicateExt::and), [`or`](PredicateExt::or), and [`not`](PredicateExt::not).
 pub trait Predicate<U: Routable = DefaultEvent, Marker = ()>: Send + Sync {
     /// Evaluate whether the incoming payload satisfies this condition.
     fn matches(&self, ctx: &MatchContext<'_, U>) -> bool;
@@ -148,7 +148,7 @@ where
     }
 }
 
-/// Short-circuiting logical conjunction of two [`Predicate`]s (`AC-P2.3`).
+/// Short-circuiting logical conjunction of two [`Predicate`]s.
 #[derive(Debug, Clone, Copy)]
 pub struct AndPredicate<A, B, U = DefaultEvent, MA = (), MB = ()>(
     pub A,
@@ -164,7 +164,7 @@ impl<U: Routable, MA, MB, A: Predicate<U, MA>, B: Predicate<U, MB>> Predicate<U,
     }
 }
 
-/// Short-circuiting logical disjunction of two [`Predicate`]s (`AC-P2.3`).
+/// Short-circuiting logical disjunction of two [`Predicate`]s.
 #[derive(Debug, Clone, Copy)]
 pub struct OrPredicate<A, B, U = DefaultEvent, MA = (), MB = ()>(
     pub A,
@@ -180,7 +180,7 @@ impl<U: Routable, MA, MB, A: Predicate<U, MA>, B: Predicate<U, MB>> Predicate<U,
     }
 }
 
-/// Logical negation of a [`Predicate`] (`AC-P2.3`).
+/// Logical negation of a [`Predicate`].
 #[derive(Debug, Clone, Copy)]
 pub struct NotPredicate<A, U = DefaultEvent, MA = ()>(pub A, PhantomData<fn(U, MA)>);
 
@@ -200,7 +200,7 @@ impl<U: Routable, F: Fn(&U::Message) -> bool + Send + Sync> Predicate<U, ()> for
     }
 }
 
-/// Extension combinators for [`Predicate`] types (`AC-P2.3`).
+/// Extension combinators for [`Predicate`] types.
 pub trait PredicateExt<U: Routable, MA>: Predicate<U, MA> + Sized {
     /// Combine two predicates with short-circuiting `AND`.
     fn and<MB, B: Predicate<U, MB>>(self, other: B) -> AndPredicate<Self, B, U, MA, MB> {
@@ -220,7 +220,7 @@ pub trait PredicateExt<U: Routable, MA>: Predicate<U, MA> + Sized {
 
 impl<U: Routable, MA, P: Predicate<U, MA> + Sized> PredicateExt<U, MA> for P {}
 
-/// Combine two predicates with short-circuiting `AND` (`AC-P2.3`).
+/// Combine two predicates with short-circuiting `AND`.
 pub const fn and<U: Routable, MA, MB, A: Predicate<U, MA>, B: Predicate<U, MB>>(
     left: A,
     right: B,
@@ -228,7 +228,7 @@ pub const fn and<U: Routable, MA, MB, A: Predicate<U, MA>, B: Predicate<U, MB>>(
     AndPredicate(left, right, PhantomData)
 }
 
-/// Combine two predicates with short-circuiting `OR` (`AC-P2.3`).
+/// Combine two predicates with short-circuiting `OR`.
 pub const fn or<U: Routable, MA, MB, A: Predicate<U, MA>, B: Predicate<U, MB>>(
     left: A,
     right: B,
@@ -236,7 +236,7 @@ pub const fn or<U: Routable, MA, MB, A: Predicate<U, MA>, B: Predicate<U, MB>>(
     OrPredicate(left, right, PhantomData)
 }
 
-/// Negate a [`Predicate`] (`AC-P2.3`).
+/// Negate a [`Predicate`].
 pub const fn not<U: Routable, MA, A: Predicate<U, MA>>(predicate: A) -> NotPredicate<A, U, MA> {
     NotPredicate(predicate, PhantomData)
 }
@@ -288,7 +288,7 @@ where
     }
 }
 
-/// Reusable, statically dispatched middleware layer compatible with [`super::Router::layer`] (`P3`).
+/// Reusable, statically dispatched middleware layer compatible with [`super::Router::layer`].
 ///
 /// Unlike bare closures, struct types implementing `Middleware` work polymorphically across
 /// any selected route plan and grant type with zero dynamic dispatch or future boxing.

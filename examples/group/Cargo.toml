@@ -1,6 +1,6 @@
 [package]
 name = "relega-group"
-description = "Example 08: Telegram group bot with personal, group, and global SQLite counters plus persisted S4 reminders"
+description = "Telegram group bot example with personal, group, and global SQLite counters plus persisted reminders"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 relega-client = { workspace = true, default-features = false, features = ["std"] }
 relega-core = { workspace = true, features = ["std", "telegram"] }
+relega-macros.workspace = true
 relega-sqlite.workspace = true
 relega-storage.workspace = true
 relega-tokio = { workspace = true, features = ["telegram"] }

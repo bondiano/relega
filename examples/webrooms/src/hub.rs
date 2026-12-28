@@ -1,6 +1,6 @@
-//! Two-registry room orchestration (`A3` + `A4`): room actors (`room_id`), isolated
-//! private bot actors (`(room_id, user_id)`), bounded fan-out hub, durable SQLite
-//! persistence (`S7`/`MSG2`/`MSG3`), and optional live cluster gateway (`R5`/`R6`/`DM3`).
+//! Two-registry room orchestration: room actors (`room_id`), isolated private
+//! bot actors (`(room_id, user_id)`), non-blocking bounded fan-out hub,
+//! optional SQLite WAL durable persistence, and optional live 3-voter cluster gateway.
 
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
@@ -54,9 +54,9 @@ pub(crate) struct Config {
     pub(crate) room_mailbox_capacity: usize,
     pub(crate) max_in_flight: usize,
     pub(crate) shutdown_grace: Duration,
-    /// Optional SQLite database file path for restart recovery (`AC-A4.1..A4.3`).
+    /// Optional SQLite database file path enabling restart-safe snapshots, receipts, and replay.
     pub(crate) db_path: Option<PathBuf>,
-    /// Optional live cluster node for multi-gateway handoff (`AC-A4.4`).
+    /// Optional live cluster node routing private dialogs across multi-gateway handoff.
     pub(crate) cluster_node: Option<ClusterNode>,
 }
 
@@ -408,7 +408,10 @@ impl fmt::Display for RoomTurnError {
 
 impl Error for RoomTurnError {}
 
-/// Durable receipt returned by `RoomService` for caller-identified commands (`AC-A4.2`).
+/// Durable command receipt returned by `RoomService` for caller-identified commands.
+///
+/// Reflects durable admission (`Accepted`), completed execution (`Committed`),
+/// conflicting payload reuse (`Conflict`), or domain rejection (`Rejected`).
 #[derive(Clone, Debug)]
 pub(crate) struct CommandReceipt {
     pub(crate) status: WireReceiptStatus,
@@ -568,7 +571,7 @@ impl RoomPlugin {
             }
             return Change::Handled;
         }
-        // Replay missed MSG3 events strictly BEFORE subscribing to live fan-out (AC-A4.3).
+        // Replay missed stream events strictly BEFORE registering for live fan-out.
         for (pos, wire_ev) in missed {
             let frame =
                 ServerFrame::room_event(&ctx.update.room_id, &wire_ev.to_domain(), pos, true);
@@ -786,7 +789,7 @@ impl Plugin<PrivateDialog, PrivateTurnError, PrivateDeps, PrivateInput> for Priv
         &self,
         ctx: Context<'_, PrivateDialog, PrivateDeps, PrivateInput>,
     ) -> Result<Change<PrivateDialog>, PrivateTurnError> {
-        // Optional test pause hook right AFTER durable admission (before completion) for AC-A4.2.
+        // Optional test pause hook right AFTER durable admission and before turn completion.
         ctx.deps.durable.maybe_pause_after_admit().await;
 
         let trimmed = ctx.update.text.trim();
@@ -1036,7 +1039,7 @@ impl RoomService {
         let (bot_tx, bot_rx) = mpsc::channel(BOT_QUEUE_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        // Restore previously created rooms from durable storage across process restarts (AC-A4.1).
+        // Restore previously created rooms from durable storage across process restarts.
         for room_id in durable.load_room_ids()? {
             if let Some(restored) = durable.load_room(&room_id)? {
                 directory.insert_restored(Arc::from(room_id), &restored);
@@ -1281,8 +1284,8 @@ impl RoomService {
         if let Some(cluster) = &self.cluster {
             return cluster.prompt(room_id, user).await;
         }
-        // Always read the committed durable snapshot directly so WebSocket reconnects
-        // never stall behind a currently executing or paused private actor turn (AC-A4.2).
+        // Read the committed durable snapshot directly so WebSocket reconnects
+        // never stall behind a currently executing or paused private actor turn.
         self.durable
             .load_private(room_id, user)
             .map_or_else(|_| PrivateDialog::default().prompt(), |d| d.prompt())
@@ -1322,7 +1325,9 @@ impl RoomService {
         rx.await.map_err(|_| RoomTurnError::Stopped)?
     }
 
-    /// Fetch committed events/replies for an authorized room member starting at `from_seq` (`AC-A4.4`).
+    /// Fetch committed room events or private bot replies for an authorized member starting at `from_seq`.
+    ///
+    /// Rejects non-members and revoked members with [`GroupRefusal::NotMember`].
     pub(crate) async fn committed_events_for(
         &self,
         room_id: &Arc<str>,
@@ -1419,14 +1424,14 @@ impl RoomService {
             return Err(RoomTurnError::Refusal(GroupRefusal::NotMember));
         }
 
-        // Multi-gateway cluster path (R5/R6/DM3) for AC-A4.4.
+        // Multi-gateway replicated cluster path for private dialogs.
         if let Some(cluster) = &self.cluster {
             return self
                 .send_private_cluster(cluster, room_id, user, command_id, text)
                 .await;
         }
 
-        // Single-node SQLite S7/MSG2 path (AC-A4.1 / AC-A4.2).
+        // Single-node durable turn path (in-memory or SQLite WAL).
         let explicit_id = command_id.is_some();
         let effective_id = command_id
             .clone()
@@ -1510,7 +1515,10 @@ impl RoomService {
                     status: WireReceiptStatus::Conflict,
                     seq: None,
                     reply: None,
-                    detail: Some("conflicting payload in DM3 entity receipt scope".into()),
+                    detail: Some(
+                        "conflicting payload for existing command_id in entity receipt scope"
+                            .into(),
+                    ),
                 }));
             }
             Err(other) => {
@@ -1598,7 +1606,7 @@ impl RoomService {
         rx.await.map_err(|_| RoomTurnError::Stopped)?
     }
 
-    /// Combined R3 health report across both actor registries.
+    /// Combined health report across both room and private-dialog actor registries.
     pub(crate) async fn health(&self, probe_timeout: Duration) -> HealthReport {
         let rooms = self.rooms.inner.health_box(probe_timeout).await;
         let private = self.private_dialogs.inner.health_box(probe_timeout).await;

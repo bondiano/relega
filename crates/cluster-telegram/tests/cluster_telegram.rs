@@ -1,5 +1,5 @@
-//! Live cluster Telegram Webhook (`R4 + S6`), Polling (`R2 + S6`), key-agreement
-//! (`R1 + R5`), and non-idempotent outbox delivery (`DM4 + R6`) acceptance tests.
+//! Live cluster Telegram webhook, long-polling, key-agreement, and non-idempotent
+//! outbox delivery integration tests.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::{Future, ready};
@@ -680,12 +680,12 @@ fn canonical_key_agreement_shared_chat_user_reply_target_and_sharding() {
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "end-to-end R4+S6 cluster webhook test covering builder orders, HTTP rules, pre-commit stall, post-commit drop failover, full/post-turn dedup, conflict, healthz, and shutdown"
+    reason = "end-to-end cluster webhook test covering builder orders, HTTP rules, pre-commit stall, post-commit drop failover, full/post-turn dedup, conflict, healthz, and shutdown"
 )]
-async fn cluster_webhook_r4_s6_full_lifecycle_failover_http_rules_and_healthz() {
+async fn cluster_webhook_full_lifecycle_failover_http_rules_and_healthz() {
     let temp = TempDir::new().expect("tempdir");
     // Inbox capacity == 1 so update 100 fills chat 500 immediately.
-    let [n1, n2, n3] = start_bot_cluster("tg-webhook-r4s6", &temp, 1, 3).await;
+    let [n1, n2, n3] = start_bot_cluster("tg-webhook-cluster", &temp, 1, 3).await;
     let secret = SecretToken::try_new("cluster-webhook-secret-token").expect("secret");
 
     // 1. BOTH WebhookConfig builder orders MUST reject webhook reply in ClusterLogged mode!
@@ -765,7 +765,7 @@ async fn cluster_webhook_r4_s6_full_lifecycle_failover_http_rules_and_healthz() 
     .expect("handle b");
     let (addr_b, task_b) = spawn_axum(webhook_router(handle_b)).await;
 
-    // 2. R4 HTTP rules against ClusterLogged over real TCP:
+    // 2. Webhook HTTP rules against ClusterLogged over real TCP:
     //    (a) Missing & invalid secret return 401 with ZERO body bytes sent/read!
     for secret_hdr in [
         String::new(),
@@ -1049,12 +1049,12 @@ async fn cluster_webhook_r4_s6_full_lifecycle_failover_http_rules_and_healthz() 
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "end-to-end R2+S6 real loopback HTTP Bot API polling testbed covering delayed 43, restart without offset, chatless blocking_key, Unknown recovery, lower update_id, and Halted exit"
+    reason = "end-to-end real loopback HTTP Bot API polling testbed covering delayed 43, restart without offset, chatless blocking_key, Unknown recovery, lower update_id, and Halted exit"
 )]
-async fn cluster_polling_r2_s6_real_http_testbed_restart_chatless_unknown_lower_id_and_halted() {
+async fn cluster_polling_real_http_testbed_restart_chatless_unknown_lower_id_and_halted() {
     let temp = TempDir::new().expect("tempdir");
     // Inbox capacity == 1 so we can deterministically delay update 43 by pre-filling chat 200.
-    let [n1, n2, n3] = start_bot_cluster("tg-poll-r2s6", &temp, 1, 3).await;
+    let [n1, n2, n3] = start_bot_cluster("tg-poll-cluster", &temp, 1, 3).await;
 
     let u40_blocker = text_update(40, 200, 2, "blocker-in-chat-200");
     let u41 = text_update(41, 100, 1, "first");
@@ -1380,13 +1380,12 @@ async fn cluster_polling_r2_s6_real_http_testbed_restart_chatless_unknown_lower_
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "end-to-end DM4+R6 outbox non-idempotent Bot API receiver, Unknown claim blocking across restart, reconciliation, transitions, and worker Fail/TurnExhausted safety"
+    reason = "end-to-end outbox non-idempotent Bot API receiver, Unknown claim blocking across restart, reconciliation, transitions, and worker Fail/TurnExhausted safety"
 )]
-async fn cluster_outbox_dm4_r6_non_idempotent_receiver_unknown_reconciliation_and_worker_fail_safety()
- {
+async fn cluster_outbox_non_idempotent_receiver_unknown_reconciliation_and_worker_fail_safety() {
     let temp = TempDir::new().expect("tempdir");
     // max_attempts == 2 so we can test Fail recovery AND TurnExhausted cleanly.
-    let [n1, n2, n3] = start_bot_cluster("tg-outbox-dm4r6", &temp, 4, 2).await;
+    let [n1, n2, n3] = start_bot_cluster("tg-outbox-cluster", &temp, 4, 2).await;
     let worker = ClusterTelegramWorker::new(n1.clone(), 0, DEADLINE);
 
     // 1. Corrupt JSON in inbox fails BEFORE Command::Begin -> chat.running stays false (NOT wedged)!

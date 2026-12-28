@@ -26,4 +26,4 @@ The implemented driver is [`sim::Network`](../../../../crates/cluster/src/sim.rs
 
 Event-ordering bugs reproduce without wall-clock waits. The driver is responsible for truthful persistence acknowledgments and executing emitted actions. Simulation does not prove physical disk durability or real-network resilience. [Local polling](polling.md) acknowledges admission into memory; quorum admission and multi-process operation remain in the [proposal](../../proposed/architecture/distributed-chats.md#admission).
 
-The [proposed peer framing](../../proposed/architecture/distributed-chats.md#wire) belongs to a driver. The [simulated acknowledgment](../../../roadmap/domains.md#dm3) tests ordering and ownership without contacting an external recipient.
+The [peer framing design](../../proposed/architecture/distributed-chats.md#wire) belongs to a driver. [Entity-partition acknowledgment](../../../cluster.md#1-addressed-domains-and-pure-aggregates) tests ordering and ownership without contacting an external recipient.

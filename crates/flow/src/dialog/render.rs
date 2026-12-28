@@ -1,5 +1,5 @@
 //! Live-message edit-or-send renderer, mandatory `@<rev>` callback codec,
-//! replacement failure tracking, webhook-reply bypass, and toast/alert helpers (`D4`).
+//! replacement failure tracking, webhook-reply bypass, and toast/alert helpers.
 
 use relega_client::reply::{
     apply_edit_markup_target, apply_edit_text_target, apply_rendered_to_edit,
@@ -80,7 +80,7 @@ pub fn dialog_callback_prefix(dialog_id: &str) -> String {
 }
 
 /// Borrowed addressing scope (`dialog_id`, `window_id`, `revision`) shared across
-/// callback encoding, button validation, and markup building (`D4`, `D5`).
+/// callback encoding, button validation, and markup building.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallbackScope<'a> {
     /// Dialog identifier.
@@ -118,7 +118,7 @@ impl<'a> CallbackScope<'a> {
         }
     }
 
-    /// Validate and encode a window-authored button callback under this scope (`AC-D5.3`).
+    /// Validate and encode a window-authored button callback under this scope.
     pub fn pack_window_button(
         self,
         button_text: &str,
@@ -128,7 +128,7 @@ impl<'a> CallbackScope<'a> {
         pack_scoped_button(self, ButtonOrigin::Window, button_text, action_id, arg)
     }
 
-    /// Validate and encode a widget-authored button callback under this scope (`AC-D5.3`).
+    /// Validate and encode a widget-authored button callback under this scope.
     pub fn pack_widget_button(
         self,
         button_text: &str,
@@ -151,7 +151,7 @@ pub fn format_callback_data(
     CallbackScope::new(dialog_id, window_id, revision).format_data(action_id, arg)
 }
 
-/// Worst-case static callback payload used during build-time validation (`AC-D5.3`),
+/// Worst-case static callback payload used during build-time validation,
 /// reserving 4 bytes (`@zzz`) for the mandatory revision token.
 #[must_use]
 pub fn static_budget_callback_data(dialog_id: &str, window_id: &str, action_id: &str) -> String {
@@ -165,13 +165,13 @@ pub struct ParsedDialogCallback {
     pub dialog_id: String,
     /// Full window identifier (including subdialog prefixes like `outer.inner.win`).
     pub window_id: String,
-    /// Mandatory base36 render revision embedded in the button (`AC-D4.4`).
+    /// Mandatory base36 render revision embedded in the button.
     pub revision: u64,
     /// Parsed action event (`action_id` and optional trailing `arg`).
     pub event: ActionEvent,
 }
 
-/// Parse a dialog callback payload with mandatory `@<base36_rev>` (`AC-D4.4`).
+/// Parse a dialog callback payload with mandatory `@<base36_rev>`.
 ///
 /// Returns `None` for foreign prefixes or malformed payloads (including missing `@<rev>`,
 /// forged `@0`, leading zeros, uppercase base36, or signs).
@@ -204,7 +204,7 @@ pub fn parse_callback_data(data: &str) -> Option<ParsedDialogCallback> {
     })
 }
 
-/// Errors raised while rendering a window to Telegram (`AC-D4.3`, `AC-D5.3`).
+/// Errors raised while rendering a window to Telegram.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RenderError {
@@ -220,7 +220,7 @@ pub enum RenderError {
         /// Human-readable reason.
         reason: &'static str,
     },
-    /// Encoded button callback data exceeded Telegram's 64-byte UTF-8 limit (`AC-D5.3`).
+    /// Encoded button callback data exceeded Telegram's 64-byte UTF-8 limit.
     #[error(
         "callback data for button `{button}` on window `{window}` (action `{action_id}`) is {bytes} bytes (max {TELEGRAM_MAX_CALLBACK_DATA_BYTES})"
     )]
@@ -234,7 +234,7 @@ pub enum RenderError {
         /// Actual UTF-8 byte length.
         bytes: usize,
     },
-    /// Telegram Bot API call failed; `active_message` records which message remains live (`AC-D4.3`).
+    /// Telegram Bot API call failed; `active_message` records which message remains live.
     #[error("telegram render API error on window `{window}`: {message}")]
     Api {
         /// Window identifier.
@@ -246,12 +246,12 @@ pub enum RenderError {
     },
 }
 
-/// Result of a successful [`render_window`] call (`AC-D4.2`, `AC-D4.3`).
+/// Result of a successful [`render_window`] call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenderOutcome {
     /// Live message was sent or edited with the candidate revision (`commit candidate_rev`).
     Updated(LiveMessage),
-    /// Telegram returned `"message is not modified"` (`rollback candidate_rev`, `AC-D4.3`).
+    /// Telegram returned `"message is not modified"` (callers roll back `candidate_rev`).
     NotModified(LiveMessage),
 }
 
@@ -356,7 +356,7 @@ fn pack_scoped_button(
     Ok(data)
 }
 
-/// Validate and pack one window-authored button's callback payload with `@<rev>` (`AC-D5.3`).
+/// Validate and pack one window-authored button's callback payload with `@<rev>`.
 pub fn pack_button_callback(
     dialog_id: &str,
     window_id: &str,
@@ -372,7 +372,7 @@ pub fn pack_button_callback(
     )
 }
 
-/// Validate and pack one widget-authored button's callback payload with `@<rev>` (`AC-D5.3`).
+/// Validate and pack one widget-authored button's callback payload with `@<rev>`.
 pub fn pack_widget_button_callback(
     scope: CallbackScope<'_>,
     button_text: &str,
@@ -382,7 +382,7 @@ pub fn pack_widget_button_callback(
     scope.pack_widget_button(button_text, action_id, arg)
 }
 
-/// Build an [`InlineKeyboardMarkup`] from window-authored `buttons`, validating every button (`AC-D4.1`, `AC-D5.3`).
+/// Build an [`InlineKeyboardMarkup`] from window-authored `buttons`, validating every button.
 pub fn build_markup(
     dialog_id: &str,
     window_id: &str,
@@ -397,7 +397,7 @@ pub fn build_markup(
 }
 
 /// Build an [`InlineKeyboardMarkup`] keeping window-authored buttons and widget-authored rows
-/// strictly separated for namespace validation (`AC-D4.1`, `AC-D5.3`).
+/// strictly separated for namespace validation.
 pub fn build_markup_with_widgets(
     scope: CallbackScope<'_>,
     window_buttons: &[Vec<DialogButton>],
@@ -521,8 +521,8 @@ pub enum RenderStrategy {
     ForceResend,
 }
 
-/// Render `window` into the dialog's single live message following the Telega replacement
-/// profile (`AC-D4.2`, `AC-D4.3`).
+/// Render `window` into the dialog's single live message using the edit-or-replace
+/// delivery rules.
 ///
 /// - `webhook_reply` is bypassed on every fresh `send*` call that needs a real `message_id`.
 /// - `"message is not modified"` returns `Ok(RenderOutcome::NotModified(..))`.
@@ -555,7 +555,7 @@ where
 }
 
 /// Render `window` plus separate widget-authored `widget_buttons` into the dialog's single
-/// live message (`AC-D4.2`, `AC-D4.3`, `AC-D5.3`).
+/// live message.
 pub async fn render_window_with_widgets<A, D>(
     ctx: &DialogCtx<A, D>,
     current: Option<LiveMessage>,
@@ -694,7 +694,7 @@ async fn finish_edit_attempt<A: DialogApi, D>(
     }
 }
 
-/// Remove the inline keyboard from `message_id` when a dialog finishes or cancels (`D4`).
+/// Remove the inline keyboard from `message_id` when a dialog finishes or cancels.
 pub async fn remove_keyboard<A, D>(ctx: &DialogCtx<A, D>, message_id: i64) -> Result<(), A::Error>
 where
     A: DialogApi,
@@ -747,7 +747,7 @@ async fn answer_callback_with<A: DialogApi, D>(
 }
 
 /// Answer the active callback query with a short toast strip (`show_alert: false`),
-/// claiming the single per-turn answer slot in [`relega_core::scope::TurnScope`] (`AC-D4.4`, `AC-D5.5`).
+/// claiming the single per-turn answer slot in [`relega_core::scope::TurnScope`].
 pub async fn answer_toast<A, D>(
     ctx: &DialogCtx<A, D>,
     text: impl Into<String>,
@@ -759,7 +759,7 @@ where
 }
 
 /// Answer the active callback query with a modal alert (`show_alert: true`),
-/// claiming the single per-turn answer slot in [`relega_core::scope::TurnScope`] (`AC-D4.4`, `AC-D5.5`).
+/// claiming the single per-turn answer slot in [`relega_core::scope::TurnScope`].
 pub async fn answer_alert<A, D>(
     ctx: &DialogCtx<A, D>,
     text: impl Into<String>,
@@ -771,7 +771,7 @@ where
 }
 
 /// Automatically answer the active callback query quietly once per turn unless
-/// user code (`answer_toast` / `answer_alert`) already answered it (`AC-D4.4`, `AC-D5.5`).
+/// user code (`answer_toast` / `answer_alert`) already answered it.
 pub async fn answer_callback_once<A, D>(ctx: &DialogCtx<A, D>) -> Result<bool, A::Error>
 where
     A: DialogApi,
@@ -796,7 +796,7 @@ async fn send_fresh<A: DialogApi, D>(
     markup: Option<InlineKeyboardMarkup>,
     active_on_failure: Option<LiveMessage>,
 ) -> Result<RenderOutcome, RenderError> {
-    // Fresh sends require the real Telegram `message_id`, so bypass webhook reply (`AC-D4.3`).
+    // Fresh sends require the real Telegram `message_id`, so bypass webhook reply.
     let _bypass = ctx.scope.bypass_webhook_reply();
     let (sent, kind) = match media {
         None => {

@@ -1,5 +1,5 @@
 //! Sans-I/O inbound media-group (`album`) assembler with sliding-window debounce,
-//! sender isolation, bounded buffers, and optional durable state serialization (`P7`: `AC-P7.2`, `AC-P7.3`).
+//! sender isolation, bounded buffers, and optional durable state serialization.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -20,7 +20,7 @@ pub const DEFAULT_MAX_ALBUM_PARTS: usize = 10;
 /// Default maximum number of concurrently buffered media groups per actor/assembler.
 pub const DEFAULT_MAX_BUFFERED_GROUPS: usize = 32;
 
-/// Behavior when an intake runtime shuts down with open media-group buffers (`AC-P7.2`).
+/// Behavior when an intake runtime shuts down with open media-group buffers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AlbumShutdown {
     /// Flush every open buffered album to the program before stopping (default).
@@ -30,7 +30,7 @@ pub enum AlbumShutdown {
     Drop,
 }
 
-/// Opt-in inbound album assembly configuration (`AC-P7.2`).
+/// Opt-in inbound album assembly configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AlbumConfig {
     /// Sliding window extended by every arriving fragment of the same media group.
@@ -90,7 +90,7 @@ impl AlbumConfig {
     }
 }
 
-/// Sender identity key isolating fragments from distinct senders (`AC-P7.3`).
+/// Sender identity key isolating fragments from distinct senders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum AlbumSender {
     /// Individual user (`Message.from.id`).
@@ -118,7 +118,7 @@ fn sender_of(message: &Message) -> AlbumSender {
     AlbumSender::Chat(message.chat.id)
 }
 
-/// Unique key for one open media group, preventing cross-chat and cross-sender mixing (`AC-P7.2`, `AC-P7.3`).
+/// Unique key for one open media group, preventing cross-chat and cross-sender mixing.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct AlbumKey {
     /// Chat identifier (`Message.chat.id`).
@@ -129,7 +129,7 @@ pub struct AlbumKey {
     pub sender: AlbumSender,
 }
 
-/// An assembled incoming Telegram media group (`AC-P7.2`, `AC-P7.3`).
+/// An assembled incoming Telegram media group.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IncomingAlbum {
     /// Telegram `media_group_id` shared by all messages in this group.
@@ -190,7 +190,7 @@ impl IncomingAlbum {
     }
 }
 
-/// Serializable staged album entry for `S7` logged-mode recovery across restarts (`AC-P7.3`).
+/// Serializable staged album entry for durable logged-mode recovery across restarts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StagedAlbum {
     /// Buffer key isolating `(chat_id, media_group_id, sender)`.
@@ -248,7 +248,7 @@ pub struct AlbumPushOutcome {
     pub timer: Option<AlbumTimer>,
 }
 
-/// Serializable snapshot of all open buffered groups for `S7` logged-mode persistence (`AC-P7.3`).
+/// Serializable snapshot of all open buffered groups for durable logged-mode persistence.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AlbumBufferSnapshot {
     /// Next generation number to assign.
@@ -259,7 +259,7 @@ pub struct AlbumBufferSnapshot {
     pub entries: Vec<StagedAlbum>,
 }
 
-/// Sans-I/O inbound media-group buffer keyed by `(chat_id, media_group_id, sender)` (`AC-P7.2`, `AC-P7.3`).
+/// Sans-I/O inbound media-group buffer keyed by `(chat_id, media_group_id, sender)`.
 #[derive(Clone, Debug)]
 pub struct AlbumBuffer {
     config: AlbumConfig,
@@ -298,7 +298,7 @@ impl AlbumBuffer {
         self.entries.is_empty()
     }
 
-    /// Export a serializable snapshot of all currently staged groups for `S7` durability (`AC-P7.3`).
+    /// Export a serializable snapshot of all currently staged groups for durable persistence.
     #[must_use]
     pub fn snapshot(&self) -> AlbumBufferSnapshot {
         let mut entries: Vec<StagedAlbum> = self.entries.values().cloned().collect();
@@ -310,7 +310,7 @@ impl AlbumBuffer {
         }
     }
 
-    /// Restore a buffer from an `S7` persisted snapshot (`AC-P7.3`).
+    /// Restore a buffer from a persisted snapshot.
     #[must_use]
     pub fn restore(config: AlbumConfig, snapshot: AlbumBufferSnapshot) -> Self {
         let mut entries = BTreeMap::new();
@@ -352,7 +352,7 @@ impl AlbumBuffer {
         let mut flushed = Vec::new();
 
         // Switching to a new media_group_id from the same (chat, sender) immediately flushes
-        // any earlier open media group belonging to that sender (`AC-P7.2`).
+        // any earlier open media group belonging to that sender.
         let previous_keys: Vec<AlbumKey> = self
             .entries
             .keys()
@@ -394,7 +394,7 @@ impl AlbumBuffer {
             });
         }
 
-        // Enforce max concurrent buffered groups by flushing the oldest entry (`AC-P7.2`).
+        // Enforce max concurrent buffered groups by flushing the oldest entry.
         while self.entries.len() >= self.config.max_buffered_groups {
             let oldest_key = self
                 .entries
@@ -440,7 +440,7 @@ impl AlbumBuffer {
         })
     }
 
-    /// Fire a debounce timer for `(key, generation)` (`AC-P7.2`).
+    /// Fire a debounce timer for `(key, generation)`.
     ///
     /// Returns `None` if the group was already flushed or refreshed with a newer generation.
     pub fn on_timer(&mut self, key: &AlbumKey, generation: u64) -> Option<IncomingAlbum> {

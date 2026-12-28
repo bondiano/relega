@@ -1174,7 +1174,7 @@ pub(crate) const fn is_worker_pong(message: &Message) -> bool {
     matches!(message, Message::Probe(Probe::Pong(_)))
 }
 
-/// Respond to a voter's liveness [`Probe::Ping`] from a non-voting worker process (`R5`).
+/// Respond to a voter's liveness [`Probe::Ping`] from a non-voting worker process.
 #[must_use]
 pub fn respond_worker_probe(worker: Worker, message: &Message) -> Option<Message> {
     match *message {

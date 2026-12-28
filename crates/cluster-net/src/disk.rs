@@ -1,5 +1,5 @@
-//! Real-disk atomic persistence for `S6` voter images, monotonic `boot_id` files,
-//! and `DM4` external delivery pre-send claims.
+//! Real-disk atomic persistence for partition voter images, monotonic `boot_id` files,
+//! and external delivery pre-send claims.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -15,7 +15,8 @@ use thiserror::Error;
 
 const MAX_IMAGE_BYTES: usize = DEFAULT_MAX_BYTES * 4;
 
-/// Deterministic disk crash points for real OS child-process `S6` and `S8.5` tests.
+/// Deterministic disk crash points for OS child-process crash-matrix verification
+/// across replica persistence and log compaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskCrashPoint {
     /// Abort before writing any bytes to the temporary image file.
@@ -36,7 +37,7 @@ pub enum DiskError {
     /// Stored image failed CRC32, magic, version, or structural decoding.
     #[error("corrupt or unsupported replica disk image: {0:?}")]
     Codec(CodecError),
-    /// Refused to start an empty voting replica under a reused identity (`AC-S6.4`).
+    /// Refused to start an empty voting replica under a reused identity.
     #[error("refusing to vote with empty disk for existing node identity {0}")]
     EmptyDiskRejoin(NodeId),
     /// Stored image's node, voter set, or receipt scope disagreed with startup config.
@@ -47,7 +48,8 @@ pub enum DiskError {
     Json(#[from] serde_json::Error),
 }
 
-/// Durable single-partition voter storage on a real filesystem (`S6`, `S8.5`).
+/// Durable single-partition voter storage on a real filesystem with CRC32 verification
+/// and atomic temp-file `fsync` + rename + directory `fsync`.
 #[derive(Debug)]
 pub struct DiskReplicaStore {
     dir: PathBuf,
@@ -74,7 +76,7 @@ impl DiskReplicaStore {
     /// Open an existing partition image or bootstrap a fresh voter (or joining node) disk.
     ///
     /// When `require_existing` is `true`, a missing image returns [`DiskError::EmptyDiskRejoin`]
-    /// so a voter that lost its disk can never rejoin with empty promises (`AC-S6.4`).
+    /// so a voter that lost its disk can never rejoin with empty promises.
     #[expect(
         clippy::too_many_arguments,
         reason = "explicit partition bootstrap parameters keep voter config validation self-contained"
@@ -191,7 +193,7 @@ impl DiskReplicaStore {
     }
 }
 
-/// Durable delivery claim state persisted before calling an external receiver (`DM4`).
+/// Durable delivery claim state persisted before calling an external receiver.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClaimState {
     /// Claimed on disk under `owner_epoch` prior to network send.
@@ -212,7 +214,7 @@ pub enum ClaimState {
     },
 }
 
-/// Real-disk durable ledger for `DM4` external delivery claims and `Unknown` states.
+/// Real-disk durable ledger for external delivery claims and `Unknown` states.
 #[derive(Debug)]
 pub struct DiskClaimLog {
     dir: PathBuf,

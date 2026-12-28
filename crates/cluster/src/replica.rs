@@ -85,7 +85,7 @@ struct Pending {
 }
 
 /// Protocol state of one process for one partition with dynamic Joint Consensus
-/// membership and safe snapshot-based log compaction (`AC-S8.5`).
+/// membership and safe snapshot-based log compaction.
 ///
 /// A driver serializes calls to [`Self::step`]. While a write is in flight,
 /// network events wait in FIFO order. Drivers should bound pending traffic.
@@ -502,7 +502,7 @@ impl Replica {
             capacity: self.disk.capacity,
             max_attempts: self.disk.max_attempts,
             log: remaining,
-            // Preserve ballot counter, promised, and accepted for the active next slot (`AC-S8.5`).
+            // Preserve ballot counter, promised, and accepted for the active next slot.
             counter: self.disk.counter,
             promised: self.disk.promised,
             accepted: self.disk.accepted.clone(),

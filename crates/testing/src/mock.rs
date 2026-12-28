@@ -344,11 +344,12 @@ fn mock_get_me_response() -> Value {
 }
 
 /// Extended offline response handler covering text, media, edits, deletions,
-/// callback answers, dice, polls, stickers, forwards, and albums (`P5`, `P6`, `D4`, `T3`).
+/// callback answers, dice, polls, stickers, forwards, albums, payments, widgets,
+/// themes, and Bot API 10.5 queries.
 ///
 /// Methods requiring `chat_id` (when `inline_message_id` and callback ephemeral targets
 /// are absent) return a Telegram 400 `"Bad Request: chat_id is empty"` envelope if
-/// `chat_id` is missing.
+/// `chat_id` is missing; unknown methods return a Telegram 404 envelope.
 pub fn interactive_response(call: &Call, index: usize) -> Value {
     let next_id = i64::try_from(index).unwrap_or(0).saturating_add(1);
     match call.method {

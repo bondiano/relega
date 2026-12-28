@@ -47,13 +47,13 @@ Even if every peer marks A unreachable, that is only a trigger to begin recovery
 
 The proposed driver uses TCP with mutual TLS. Frame each packet with a bounded length, protocol version and message kind. Reject unsupported versions and excessive lengths before allocating the body. Handle short reads and multiple frames in one read. Discard partial frames on disconnect. Bind the sender to the authenticated peer and check cluster, partition and configuration before passing votes to `Replica::step`. A node certificate authenticates a peer. It does not identify the application producer.
 
-The [transport plan](../../../messaging.md#transports) and [MSG4 interoperability tests](../../../roadmap/messaging.md#msg4) cover encoding and compatibility. Keep packet versions independent of the disk image, application payload and session schema. A successful socket write proves neither a persisted vote nor admission. After reconnect, resolve pending operations with their original identities.
+The [transport guide](../../../messaging.md#transports) covers encoding, framing limits, and cross-version compatibility. Keep packet versions independent of the disk image, application payload, and session schema. A successful socket write proves neither a persisted vote nor admission. After reconnect, resolve pending operations with their original identities.
 
 <a id="placement"></a>
 
 ## How we pick a worker
 
-Key `K` consists of the bot ID and the [session key](../../../roadmap/runtime.md#r1). In a private chat this is a single dialog; in a group it may be per-member forms, a shared queue, or forum topics. The [reply target](../../../roadmap/plugins.md#p1) is computed separately. The key-extraction rule version must stay fixed across the entire redelivery window—changing the rule on only a subset of nodes is dangerous because the same `Update` could route to different partitions.
+Key `K` consists of the bot ID and the [session key](../../../../crates/core/src/session.rs). In a private chat this is a single dialog; in a group it may be per-member forms, a shared queue, or forum topics. The [reply target](../../../telegram-guide.md#1-updates-routing-and-commands) is computed separately. The key-extraction rule version must stay fixed across the entire redelivery window—changing the rule on only a subset of nodes is dangerous because the same `Update` could route to different partitions.
 
 For the first prototype, we propose 256 logical partitions. The partition index depends only on the key. One partition holds many chats, each independently migratable. In the initial configuration, each partition has three replicas on distinct machines. On a minimal setup, A, B, and C host every partition; in a larger cluster, different partitions can use different triples.
 
@@ -87,7 +87,7 @@ For the first prototype, we choose [classic Paxos, sections 2–3](https://lampo
 
 **Who runs a round.** The preferred proposer rotates across the three replicas by slot number. If the first is unreachable, the next tries a higher ballot after a jittered delay. This role grants no cluster-wide authority. Progress requires a window long enough for one proposer to complete a round with a majority without contention. Under a `2 + 1` network partition, the minority neither acknowledges admission nor issues turn permits. Two machines requiring two votes can keep running, but losing one halts writes.
 
-**Who votes.** The simulator uses fixed triples by default, and live clusters separate voting replicas from non-voting workers ([R5](../../../roadmap/cluster.md#owners)). Replica replacement and scaling (`3 -> 3`, `3 -> 5`, `5 -> 3`) and consensus-log compaction are defined in the accepted [Joint Consensus reconfiguration and compaction ADR](../../accepted/architecture/cluster-reconfig-compaction.md): membership transitions through two ordered commits (`Single(old) -> Joint { old, new } -> Single(new)`), lagging or joining voters catch up via authenticated chunked `InstallSnapshot` preserving voting metadata, tickets, epochs, and queues, and evicted members stop voting immediately upon finalization. If the old majority is gone, the cluster never auto-forms a replacement quorum from visible peers, and a replica that loses its disk refuses to rejoin under its old identity with empty promises.
+**Who votes.** The simulator uses fixed triples by default, and live clusters separate voting replicas from non-voting workers (see [Cluster Guide](../../../cluster.md#3-live-tcpmtls-cluster-relega-cluster-net)). Replica replacement and scaling (`3 -> 3`, `3 -> 5`, `5 -> 3`) and consensus-log compaction are defined in the accepted [Joint Consensus reconfiguration and compaction ADR](../../accepted/architecture/cluster-reconfig-compaction.md): membership transitions through two ordered commits (`Single(old) -> Joint { old, new } -> Single(new)`), lagging or joining voters catch up via authenticated chunked `InstallSnapshot` preserving voting metadata, tickets, epochs, and queues, and evicted members stop voting immediately upon finalization. If the old majority is gone, the cluster never auto-forms a replacement quorum from visible peers, and a replica that loses its disk refuses to rejoin under its old identity with empty promises.
 
 <a id="admission"></a>
 
@@ -99,7 +99,7 @@ For Telegram, any node computes `K` including the bot identity and submits `Admi
 - **New message.** If space is available, a single command stores the payload, the ticket, and the chat's next `seq`. When the queue is full, it returns `Full` without reserving space. `seq` reflects log admission order—concurrent webhook deliveries may arrive out of the order the user sent them, and [`update_id`](https://core.telegram.org/bots/api#update) can have gaps or jump randomly after a week of inactivity.
 - **Lost reply.** A timeout means an unknown outcome: retry `Admit` with the same identifier. If a work notification is lost, the partition sweep finds chats with `done < tail`, wakes their owners again, and triggers assignment for unowned keys.
 
-The [entity partition](../../../roadmap/domains.md#dm3) instead scopes IDs to an address. Both modes use a single numeric input ID and compare the original bytes. Neither stores an independent producer ID. A multi-producer adapter needs a stable mapping that assigns a distinct number to each producer and command pair across restarts or a versioned receipt format carrying the [full identity](../../../messaging.md#envelope). Never discard a source ID or substitute a worker incarnation for it. Keep routing stable across deployment changes until receipt migration is complete.
+The [entity partition](../../../cluster.md#1-addressed-domains-and-pure-aggregates) instead scopes IDs to an address. Both modes use a single numeric input ID and compare the original bytes. Neither stores an independent producer ID. A multi-producer adapter needs a stable mapping that assigns a distinct number to each producer and command pair across restarts or a versioned receipt format carrying the [full identity](../../../messaging.md#envelope). Never discard a source ID or substitute a worker incarnation for it. Keep routing stable across deployment changes until receipt migration is complete.
 
 | Ingress | Success or confirmed duplicate | No quorum, full queue, or unknown outcome |
 | --- | --- | --- |
@@ -128,7 +128,7 @@ A single partition stores the owner `(node_id, boot_id, epoch)`, schema version 
 
 Every command in the table carries the chat key. In `Finish` and `Fail`, it rides inside the [turn permit](../../../../crates/cluster/src/chat.rs) so two chats on the same node at the same turn number cannot cross-commit each other's results. A, B, and C denote specific process incarnations including `boot_id`. Preconditions are checked when applying commands in log order. After a lost reply, state is verified via a barrier—A must never assume `Activate` failed and resume work on timeout. Evicting an idle actor from memory preserves its epoch and cursor. Until the head message is resolved, later messages never overtake it.
 
-`Admit` and `Finish` implement the two atomic boundaries of [durable turns](durable-turns.md#commit) in the simulator. The prototype stores no cached application reply, timer changes or domain event stream. Replaying a consensus slot applies a protocol command. Rebuilding domain state from facts is a separate [recovery option](../../../roadmap/storage.md#s8).
+`Admit` and `Finish` implement the two atomic boundaries of [durable turns](durable-turns.md#commit) in the simulator. The prototype stores no cached application reply, timer changes, or domain event stream. Replaying a consensus slot applies a protocol command. Rebuilding domain state from facts is a separate [event-sourcing option](../../../storage.md#8-event-sourcing-and-safe-two-phase-compaction).
 
 <a id="handoff"></a>
 
@@ -155,7 +155,7 @@ sequenceDiagram
     B->>J: Finish(B, 8, 2, Saved("Anna"), "Done")
 ```
 
-The snapshot can be pre-shipped directly from A; B validates it against the committed record, including key, schema version, and `done`. If A disappears, B fetches the data from the replicas. Events admitted during the read advance `tail` without invalidating a snapshot at the same `done`. If B rejects the schema version, A runs `Abort`. For a local wait without [durable state](../../../roadmap/dialogs.md#d1), planned handoff waits until the wait finishes. Crash recovery requires durable steps—thread stacks, sockets, and in-flight `Future`s do not migrate.
+The snapshot can be pre-shipped directly from A; B validates it against the committed record, including key, schema version, and `done`. If A disappears, B fetches the data from the replicas. Events admitted during the read advance `tail` without invalidating a snapshot at the same `done`. If B rejects the schema version, A runs `Abort`. For a local wait without [durable flow state](../../../telegram-guide.md#4-choosing-a-multi-step-conversation-mechanism), planned handoff waits until the wait finishes. Crash recovery requires durable steps—thread stacks, sockets, and in-flight `Future`s do not migrate.
 
 ### If A crashes or the link drops
 
@@ -164,7 +164,7 @@ After suspicion is raised, candidate C asks partition replicas for independent o
 - If `Finish` lands in the log before `Recover`, the cursor has already advanced. C re-reads the snapshot and continues from the next event.
 - If `Recover` commits first, C retries the unfinished event `done + 1`. A late `Finish` from A is rejected. The partitioned process may still be computing, but its output can no longer mutate the session.
 - If B disappears before `Activate`, A aborts the handoff. If B disappears after `Activate`, recovery targets B at the new epoch. If quorum is unreachable, wait until it returns.
-- If a handler fails while A is alive, the supervisor submits `Fail`. Even if a `Begin` reply was lost, the supervisor reconciles the active permit against actually running tasks and revokes any orphaned permit. Exhausting retries pauses only that chat, preserving its state and failure reason [for inspection](../../../roadmap/storage.md#s3). Manual retry requires a committed counter reset for that specific event while no turn is active.
+- If a handler fails while A is alive, the supervisor submits `Fail`. Even if a `Begin` reply was lost, the supervisor reconciles the active permit against actually running tasks and revokes any orphaned permit. Exhausting retries pauses only that chat, preserving its state and failure reason [for inspection](../../../storage.md#5-deduplication-failure-log-and-manual-replay). Manual retry requires a committed counter reset for that specific event while no turn is active.
 
 <a id="effects"></a>
 
@@ -188,7 +188,7 @@ Today, `Claim` assigns an actor owner. The simulator has no persisted send claim
 
 **Forward a local queue during migration.** If A acknowledges receipt and vanishes before transferring the sole copy, B never sees the message. Replicating before acknowledgment closes that window.
 
-## Acceptance criteria
+## Verification
 
 [Driver tests](../../../../crates/cluster/tests/driver.rs) cover the persistence boundary. [Network simulation](../../../../crates/cluster/tests/network.rs) covers all nine combinations of initial and replacement voting pairs, recovery of unannounced chosen commands, duplicate packets, and deterministic crash replay at different steps. [Topology tests](../../../../crates/cluster/tests/topology.rs) run 100 nodes with overlapping triples.
 
@@ -198,7 +198,7 @@ Today, `Claim` assigns an actor owner. The simulator has no persisted send claim
 cargo relega test cluster
 ```
 
-The simulator keeps full disk images in memory. Before release, we still need tests for the [on-disk log](../../../roadmap/storage.md#s6), [discovery and placement](../../../roadmap/runtime.md#r5), and [cross-machine migration](../../../roadmap/runtime.md#r6).
+On-disk `fsync` replication, SWIM/HRW placement, live cross-process handoff, Joint Consensus reconfiguration, and external delivery are implemented and verified in [`relega-cluster-net`](../../../../crates/cluster-net/README.md) (see the [Cluster Guide](../../../cluster.md)).
 
 ## Risks and open questions
 

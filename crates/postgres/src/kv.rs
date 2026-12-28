@@ -1,4 +1,4 @@
-//! PostgreSQL implementation of [`relega_storage::KeyValueStore`] (`AC-S5.1`).
+//! PostgreSQL implementation of [`relega_storage::KeyValueStore`].
 //!
 //! Features:
 //! - Validated custom table names (`validate_table_name` plus PostgreSQL's 63-byte
@@ -103,7 +103,7 @@ impl<C: Clock> PostgresKvStore<C> {
         &self.table
     }
 
-    /// Idempotently create the KV table if it does not yet exist (`AC-S5.1`).
+    /// Idempotently create the KV table if it does not yet exist.
     pub async fn migrate(&self) -> Result<(), StorageError> {
         let client = self.pool.checkout().await?;
         let ddl = format!(

@@ -568,9 +568,9 @@ fn isolated_plugin_and_stub_client_cover_body_matching_delays_and_drops() {
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "end-to-end AC-T1.8 acceptance test covering click, click_nth, capture, edit replay, as_user, and diagnostics"
+    reason = "end-to-end test covering click, click_nth, capture, edit replay, as_user, and diagnostics"
 )]
-fn ac_t1_8_label_clicks_disambiguation_capture_replay_as_user_and_forged_callbacks() {
+fn label_clicks_disambiguation_capture_replay_as_user_and_forged_callbacks() {
     use std::sync::{Arc, Mutex};
 
     use relega_client::requests::{AnswerCallbackQuery, EditMessageText};

@@ -17,7 +17,7 @@ use crate::metadata::CommandSpec;
 use crate::router::CommandMatcher;
 use crate::update::parse_command;
 
-/// Errors produced when parsing typed command arguments (`AC-P2.5`).
+/// Errors produced when parsing typed command arguments (missing, malformed, or trailing tokens).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum CommandArgsError {

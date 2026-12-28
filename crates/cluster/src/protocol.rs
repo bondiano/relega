@@ -146,8 +146,8 @@ fn is_majority(group: &[NodeId], responders: &BTreeSet<NodeId>) -> bool {
     count.saturating_mul(2) > group.len()
 }
 
-/// Complete recoverable image of a compacted partition prefix for [`Message::InstallSnapshot`]
-/// (`AC-S8.5`). Preserves all active tickets, owner epochs, inboxes, outboxes, retained
+/// Complete recoverable image of a compacted partition prefix for [`Message::InstallSnapshot`].
+/// Preserves all active tickets, owner epochs, inboxes, outboxes, retained
 /// receipts, and active voter configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartitionSnapshot {
@@ -352,7 +352,7 @@ impl Durable {
         self.base_slot.saturating_add(self.log.len() as u64)
     }
 
-    /// Monotonic local ballot counter reserved on disk (`AC-S8.5`).
+    /// Monotonic local ballot counter reserved on disk across compaction and snapshot installs.
     #[must_use]
     pub const fn counter(&self) -> u64 {
         self.counter
@@ -446,7 +446,7 @@ pub enum Message {
         /// First missing log position.
         slot: u64,
     },
-    /// Transfer a compacted partition snapshot to a lagging or joining replica (`AC-S8.5`).
+    /// Transfer a compacted partition snapshot to a lagging or joining replica.
     InstallSnapshot(PartitionSnapshot),
 }
 
@@ -509,7 +509,7 @@ pub enum Event {
     Sync,
     /// Atomically fold committed log entries up to `up_to_slot` (inclusive) into the local
     /// durable snapshot without dropping active tickets, epochs, queues, receipts, or vote
-    /// metadata (`AC-S8.5`).
+    /// metadata.
     Compact(u64),
 }
 

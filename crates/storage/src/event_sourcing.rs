@@ -1,5 +1,5 @@
 //! Optional event sourcing, pure `evolve`-only replay, CRC32-verifiable multi-generation
-//! checkpoints, and crash-safe guarded compaction (`S8`, `AC-S8.1`..`AC-S8.4`).
+//! checkpoints, and crash-safe guarded two-phase compaction.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -23,13 +23,13 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// Canonical per-address event stream identifier used for optional event sourcing (`S8`).
+/// Canonical per-address event stream identifier used for optional event sourcing.
 #[must_use]
 pub fn address_stream_id(address: &str) -> String {
     format!("es:{address}")
 }
 
-/// Atomic stream-revision precondition checked inside Transaction 2 (`AC-S8.1`).
+/// Atomic stream-revision precondition checked inside Transaction 2.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamRevisionGuard {
     /// Target per-address event stream identifier.
@@ -48,7 +48,7 @@ impl StreamRevisionGuard {
     }
 }
 
-/// Lifecycle phase of a persisted checkpoint generation (`AC-S8.3`).
+/// Lifecycle phase of a persisted checkpoint generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CheckpointState {
     /// Written to durable storage before integrity verification and promotion.
@@ -131,7 +131,7 @@ impl VerifiedCheckpoint {
         ) == self.crc32
     }
 
-    /// Convert into a [`StreamCheckpoint`] for `MSG3` gap resynchronization.
+    /// Convert into a [`StreamCheckpoint`] for subscriber gap resynchronization.
     #[must_use]
     pub fn to_stream_checkpoint(&self) -> StreamCheckpoint {
         StreamCheckpoint {
@@ -142,7 +142,7 @@ impl VerifiedCheckpoint {
     }
 }
 
-/// How compaction treats active `MSG3` subscriptions and projection cursors (`AC-S8.3`).
+/// How compaction treats active stream subscriptions and projection cursors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SubscriberRetentionMode {
     /// Preserve all stream facts still needed by any active subscriber cursor (`acked_pos + 1`).
@@ -153,12 +153,12 @@ pub enum SubscriberRetentionMode {
     AllowResyncWithCheckpoint,
 }
 
-/// Explicit retention boundaries enforced during guarded stream compaction (`AC-S8.3`).
+/// Explicit retention boundaries enforced during guarded stream compaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetentionPolicy {
     /// Optional audit retention floor: facts at or above this position are never pruned.
     pub audit_retain_from: Option<u64>,
-    /// Policy governing active `MSG3` subscriptions and projection cursors.
+    /// Policy governing active stream subscriptions and projection cursors.
     pub subscriber_mode: SubscriberRetentionMode,
     /// Maximum number of stream rows deleted per prune transaction batch.
     pub prune_batch_size: usize,
@@ -174,7 +174,7 @@ impl Default for RetentionPolicy {
     }
 }
 
-/// Computed effective prune boundary and retention attribution for safe compaction (`AC-S8.3`).
+/// Computed effective prune boundary and retention attribution for safe compaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PruneBoundaryPlan {
     /// Exclusive upper bound: facts with `position < effective_retain_from` may be pruned.
@@ -185,9 +185,9 @@ pub struct PruneBoundaryPlan {
     pub retained_by_subscribers: bool,
 }
 
-/// Compute the single-source-of-truth compaction prune boundary (`AC-S8.3`).
+/// Compute the single-source-of-truth compaction prune boundary.
 ///
-/// `min_active_subscriber_acked` is the minimum `acked_pos` across active `MSG3`
+/// `min_active_subscriber_acked` is the minimum `acked_pos` across active stream
 /// subscriptions on the stream (`None` when there are no active subscriptions).
 #[must_use]
 pub fn compute_prune_boundary(
@@ -225,7 +225,7 @@ pub fn compute_prune_boundary(
     }
 }
 
-/// Validate that `staged` is eligible for promotion to `Active` (`AC-S8.3`).
+/// Validate that `staged` is eligible for promotion to `Active`.
 ///
 /// Rejects non-`Staging` checkpoints, corrupt CRC32 checksums, positions beyond
 /// `latest_pos`, and regressions below an existing active checkpoint position.
@@ -262,7 +262,7 @@ pub fn validate_checkpoint_promotion(
     Ok(())
 }
 
-/// Atomic consistent snapshot of checkpoints and stream history for replay (`AC-S8.2`).
+/// Atomic consistent snapshot of checkpoints and stream history for replay.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplaySnapshot {
     /// All persisted checkpoint generations for the stream.
@@ -275,7 +275,7 @@ pub struct ReplaySnapshot {
     pub events: Vec<StreamEvent>,
 }
 
-/// Result of guarded two-phase compaction (`AC-S8.3`).
+/// Result of guarded two-phase compaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactionReport {
     /// Generation of the verified active checkpoint anchoring compaction.
@@ -292,7 +292,7 @@ pub struct CompactionReport {
     pub retained_by_subscribers: bool,
 }
 
-/// Errors produced by event-sourced replay and codec decoding (`AC-S8.2`).
+/// Errors produced by event-sourced replay and codec decoding.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EventSourcingError {
@@ -326,7 +326,7 @@ pub enum EventSourcingError {
     Host(#[from] DurableError),
 }
 
-/// Versioned codec for domain facts replayed via [`Aggregate::evolve`] (`AC-S8.2`).
+/// Versioned codec for domain facts replayed via [`Aggregate::evolve`].
 pub trait FactCodec<E>: Send + Sync {
     /// Schema version written for newly committed facts.
     const CURRENT_VERSION: u32;
@@ -338,7 +338,7 @@ pub trait FactCodec<E>: Send + Sync {
     fn decode_version(&self, version: u32, raw: &[u8]) -> Result<E, EventSourcingError>;
 }
 
-/// Versioned codec for aggregate checkpoint snapshots (`AC-S8.2`).
+/// Versioned codec for aggregate checkpoint snapshots.
 pub trait SnapshotCodec<A>: Send + Sync {
     /// Schema version written for newly installed checkpoints.
     const CURRENT_VERSION: u32;
@@ -350,7 +350,7 @@ pub trait SnapshotCodec<A>: Send + Sync {
     fn decode_version(&self, version: u32, raw: &[u8]) -> Result<A, EventSourcingError>;
 }
 
-/// Outcome of pure `evolve`-only aggregate reconstruction (`AC-S8.2`).
+/// Outcome of pure `evolve`-only aggregate reconstruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplayResult<A> {
     /// Reconstructed aggregate state at `stream_revision`.
@@ -365,7 +365,7 @@ pub struct ReplayResult<A> {
     pub fell_back_from_corrupt_checkpoint: bool,
 }
 
-/// Pure `evolve`-only replay from verified checkpoints and stream facts (`AC-S8.2`).
+/// Pure `evolve`-only replay from verified checkpoints and stream facts.
 ///
 /// Guarantees:
 /// - Never invokes [`Aggregate::decide`], timers, outbox writers, or external I/O.

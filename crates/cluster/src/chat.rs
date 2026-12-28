@@ -203,7 +203,7 @@ pub enum Command {
     /// `Single(new)` once the joint configuration is committed.
     ReconfigureFinalize,
     /// Deterministically prune admission receipts strictly below `up_to_update_id_exclusive`,
-    /// preserving any receipt still referenced by an unfinished inbox item (`AC-S8.4`, `AC-S8.5`).
+    /// preserving any receipt still referenced by an unfinished inbox item.
     PruneReceipts {
         /// Bot or entity namespace.
         bot: u64,
@@ -320,7 +320,7 @@ pub struct Chat {
     /// Committed effects awaiting external dispatch.
     pub outbox: Vec<Intent>,
     /// Committed effects indexed by completed `seq`, retained even after `Ack` so
-    /// authorized clients can fetch committed replies by sequence (`AC-A4.4`).
+    /// authorized clients can fetch committed replies by sequence.
     pub committed: BTreeMap<u64, Vec<Vec<u8>>>,
 }
 

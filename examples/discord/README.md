@@ -1,36 +1,47 @@
-# Relega Discord Adapter (`A5`)
+# Relega Discord Adapter
 
-Standalone Discord adapter running the exact same [`Profile::step`](../shared/profile.rs) registration scene as Telegram ([`tests/scenes.rs`](../../tests/scenes.rs)) and WebSocket ([`examples/webchat`](../webchat/README.md)), with **zero Telegram dependencies**.
+[Project](../../README.md) · [Examples](../README.md) · [Architecture](../../docs/architecture.md) · [Messaging & Recovery](../../docs/messaging.md#recovery) · [Storage](../../docs/storage.md)
 
-## Architecture
+Standalone Discord Gateway and REST adapter running the exact [`Profile::step`](../shared/profile.rs) registration scene shared with Telegram ([`tests/scenes.rs`](../../tests/scenes.rs)) and WebSocket ([`examples/webchat`](../webchat/README.md)), with zero Telegram dependencies.
 
-- **No Telegram or SQLite by default:** Default build depends only on `relega-core` (`--no-default-features`), `relega-tokio` (`--no-default-features`), and `twilight-{model,gateway,http}`. Enforced by `cargo relega graph` (`Build::Discord` forbids Telegram crates, `relega-sqlite`, `relega-storage`, and `rusqlite`).
-- **Event mapping (`src/events.rs`):** Maps `MESSAGE_CREATE` and `INTERACTION_CREATE` (slash commands `/name`, `/cancel` and confirmation buttons `Yes`/`No`) into `DiscordEvent`, passing only pure text to `Profile::step` while keeping `ReplyTarget` (`ChannelMessage`, `InteractionCallback`, `ComponentUpdate`) inside the adapter.
+## Architecture and Modules
+
+- **Dependency isolation:** Default build depends only on `relega-core` (`--no-default-features`), `relega-tokio` (`--no-default-features`), and `twilight-{model,gateway,http}`. `cargo relega graph` verifies that the Discord target excludes Telegram crates, `relega-sqlite`, `relega-storage`, and `rusqlite` unless `--features durable` is enabled.
+- **Event mapping (`src/events.rs`):** Translates `MESSAGE_CREATE` and `INTERACTION_CREATE` (slash commands `/name` and `/cancel`, confirmation buttons `Yes` and `No`) into `DiscordEvent`. Drops bot-authored events to prevent self-loops. Passes pure text to `Profile::step` while keeping `ReplyTarget` (`ChannelMessage`, `InteractionCallback`, `ComponentUpdate`) inside the adapter.
 - **Session key namespaces (`src/key.rs`):**
-  - Default guild mode (`PerMember`): `(guild_id, channel_id, user_id)`
-  - Direct messages: distinct `(channel_id, user_id)` namespace
-  - Opt-in shared mode (`SharedChannel`): `(guild_id, channel_id)`
-- **Durable mode (`--features durable`, `src/durable.rs`):** Optional SQLite (`S7`/`MSG2`) mode backed by `SqliteDurableHost`. Replaying an original event ID after Gateway reconnect returns the recorded command outcome without running a second turn; losing an HTTP response after remote Discord delivery leaves the outbox effect visible as `EffectStatus::Unknown` separately from the committed command receipt and blocks automatic duplicate sends until explicit authorized reconciliation.
+  - Default guild mode (`PerMember`): `(guild_id, channel_id, user_id)` — isolates each member's registration form inside shared channels.
+  - Direct messages: distinct `(channel_id, user_id)` namespace that never collides with guild keys.
+  - Opt-in shared mode (`SharedChannel`): `(guild_id, channel_id)` — multiple members advance one shared form.
+- **Live actor host (`src/adapter.rs`):** Runs `Profile::step` inside `relega_tokio::Registry::keyed`. Dropping and recreating a `GatewayConnection` simulates a Discord Gateway reconnect without losing active actor state.
+- **Outbound delivery (`src/sender.rs`):** `DiscordSender` abstraction backed by `TwilightHttpSender` (`twilight-http`), classifying transport timeouts/resets as ambiguous (`SendError::ResponseLost`), rate limits and 5xx responses as `SendError::Retryable`, and 4xx rejections as `SendError::Permanent`.
+- **Optional durable mode (`--features durable`, `src/durable.rs`):** SQLite-backed `DurableDiscordAdapter` using `SqliteDurableHost`. Separates durable command receipts from outbound Discord delivery effects.
 
-## Running offline tests
+## Guarantees and Failure Boundaries
+
+- **Idempotent event replay (durable mode):** Replaying an original Discord event ID after a Gateway reconnect or process restart returns the recorded command outcome without running a second scene turn or sending a second reply. Replaying the same event ID with different input or target returns `AdapterError::Conflict`.
+- **Ambiguous outbound sends (durable mode):** Discord sends are non-idempotent (`idempotent: false`). If the HTTP response drops after Discord accepts a request, the committed command receipt stays `Committed`, the outbox record transitions to `EffectStatus::Unknown`, and subsequent deliveries return `DeliveryReport::BlockedByUnknown` until explicit authorized reconciliation via `DurableDiscordAdapter::reconcile_unknown`.
+- **Live mode boundary:** Without `--features durable`, actor state lives in RAM and is discarded on process exit; Gateway reconnects preserve live actors while the process stays up.
+
+## Running Offline Tests
 
 ```sh
 # Default build (zero Telegram, zero SQLite)
 cargo test --locked -p relega-discord
 
-# Durable SQLite outbox / replay tests (AC-A5.4)
+# Durable SQLite outbox and replay tests
 cargo test --locked -p relega-discord --features durable
 
+# Verify crate dependency boundaries
 cargo relega graph
 ```
 
-## Running the live bot
+## Running the Live Bot
 
 ```sh
 # Live in-memory actors (zero SQLite)
 DISCORD_BOT_TOKEN="Bot ..." cargo run --locked -p relega-discord
 
-# Durable SQLite S7/MSG2 mode
+# Durable SQLite mode
 DISCORD_BOT_TOKEN="Bot ..." RELEGA_DISCORD_DB=/tmp/discord.sqlite \
   cargo run --locked -p relega-discord --features durable
 ```
@@ -39,11 +50,11 @@ Optional environment variables:
 - `DISCORD_SESSION_MODE=per-member|shared-channel` (default: `per-member`)
 - `RELEGA_DISCORD_DB=/path/to/discord.sqlite` (requires `--features durable`)
 
-## Live smoke test (`AC-A5.5`)
+## Live Smoke Test
 
-Before advertising supported live Discord entry points, run the opt-in live smoke test against a real bot token and test channel:
+Run the opt-in live smoke test against a real bot token and test channel to verify REST credentials and message delivery end to end:
 
 ```sh
 DISCORD_BOT_TOKEN="Bot ..." DISCORD_TEST_CHANNEL_ID=123456789012345678 \
-  cargo test --locked -p relega-discord -- --ignored ac_a5_5_live_discord_smoke
+  cargo test --locked -p relega-discord -- --ignored live_discord_smoke
 ```

@@ -1,0 +1,38 @@
+---
+source: crates/testing/tests/dialog_snapshots.rs
+expression: d.transcript()
+---
+1. sendMessage
+{
+  "chat_id": 1,
+  "parse_mode": "HTML",
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:feed:home@1:bump",
+          "text": "BumpForm"
+        }
+      ]
+    ]
+  },
+  "text": "form=0 db=1"
+}
+
+2. editMessageText
+{
+  "chat_id": 1,
+  "message_id": 1,
+  "parse_mode": "HTML",
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:feed:home@2:bump",
+          "text": "BumpForm"
+        }
+      ]
+    ]
+  },
+  "text": "form=0 db=2"
+}

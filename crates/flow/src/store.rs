@@ -1,4 +1,4 @@
-//! Pluggable [`FlowStore`] persistence contract and [`KvFlowStore`] adapter over `S1` [`KeyValueStore`].
+//! Pluggable [`FlowStore`] persistence contract and [`KvFlowStore`] adapter over [`KeyValueStore`].
 
 use std::any::Any;
 use std::fmt;
@@ -40,11 +40,11 @@ pub enum FlowStoreError {
     InvalidKey,
 }
 
-/// Storage abstraction for persistent flow instances (`D2`).
+/// Storage abstraction for persistent flow instances.
 ///
 /// Logical expiration (`ttl_ms` / `wait_timeout_at_ms`) lives inside the serialized
 /// record rather than as an equal backend TTL so expired records remain readable
-/// until `on_timeout` deletes them (`AC-D2.4`).
+/// until `on_timeout` deletes them.
 pub trait FlowStore: Send + Sync {
     /// Load the active raw record for `(bot_key, session_key, flow_name)`.
     fn load_raw(
@@ -82,7 +82,7 @@ pub trait FlowStore: Send + Sync {
         flow_name: &str,
     ) -> impl Future<Output = Result<bool, FlowStoreError>> + Send;
 
-    /// Atomically delete the active record only if its backend version matches `expected` (`AC-D2.5`).
+    /// Atomically delete the active record only if its backend version matches `expected`.
     ///
     /// Returns `Ok(true)` if the matching version was deleted, or `Ok(false)` if a concurrent
     /// writer already updated or removed the record.
@@ -94,7 +94,7 @@ pub trait FlowStore: Send + Sync {
         expected: Version,
     ) -> impl Future<Output = Result<bool, FlowStoreError>> + Send;
 
-    /// List all active flow records for `(bot_key, session_key)` (used by `D3` multi-flow dispatch).
+    /// List all active flow records for `(bot_key, session_key)` (used by multi-flow dispatch).
     fn list_for_session(
         &self,
         bot_key: &str,
@@ -102,11 +102,11 @@ pub trait FlowStore: Send + Sync {
     ) -> impl Future<Output = Result<Vec<(String, Vec<u8>)>, FlowStoreError>> + Send;
 }
 
-/// [`FlowStore`] backed by any `S1` [`KeyValueStore`] (`MemoryStore`, SQLite, PostgreSQL, Redis).
+/// [`FlowStore`] backed by any [`KeyValueStore`] (`MemoryStore`, SQLite, PostgreSQL, Redis).
 ///
 /// Uses length-delimited keys `flow:<bot_len>:<bot>:<sess_len>:<sess>:<flow_name>`
 /// so two bots or channels never collide. Physical KV TTL defaults to `None` so
-/// expired flows survive long enough for `on_timeout` to execute (`AC-D2.4`).
+/// expired flows survive long enough for `on_timeout` to execute.
 #[derive(Clone, Debug)]
 pub struct KvFlowStore<B> {
     backend: B,
@@ -114,7 +114,7 @@ pub struct KvFlowStore<B> {
 }
 
 impl<B> KvFlowStore<B> {
-    /// Wrap `backend` with zero physical auto-expiration (recommended for `AC-D2.4`).
+    /// Wrap `backend` with zero physical auto-expiration so expired records stay readable for `on_timeout`.
     pub const fn new(backend: B) -> Self {
         Self {
             backend,

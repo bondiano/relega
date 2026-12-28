@@ -1,4 +1,4 @@
-//! Standalone M1b verification: offline conversation assertions and live process
+//! Standalone echo verification: offline conversation assertions and live process
 //! polling against a local Bot API 10.5 server with SIGINT graceful shutdown.
 
 use std::process::{Command, Stdio};

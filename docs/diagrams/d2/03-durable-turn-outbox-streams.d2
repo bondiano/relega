@@ -1,0 +1,34 @@
+direction: down
+shape: sequence_diagram
+
+client_user: "Producer\n[Poll / WS / Discord]"
+cpp_host: "SqliteDurableHost\n[relega-sqlite]"
+db_wal: "SQLite WAL\n[sync=FULL]"
+cpp_worker: "Turn & Outbox\n[relega-storage]"
+ex_sink: "External Sink\n[Bot API / Discord]"
+ops_operator: "Operator\n[Reconcile]"
+
+client_user -> cpp_host: "admit(receipt_key, payload)"
+cpp_host -> db_wal: "Tx1: dedup + insert inbox"
+db_wal -> cpp_host: "Accepted(seq) or Duplicate / Conflict"
+cpp_host -> client_user: "AdmissionLevel::Durable"
+
+cpp_worker -> cpp_host: "complete_turn(TurnCommit)"
+cpp_host -> db_wal: "Tx2: snapshot + receipt + outbox + stream"
+db_wal -> cpp_host: "Committed(seq)"
+
+cpp_worker -> cpp_host: "claim_next_effect(epoch)"
+cpp_host -> db_wal: "persist status=Claimed"
+db_wal -> cpp_worker: "OutboxRecord(DurableEffectId)"
+
+cpp_worker -> ex_sink: "send(payload)"
+ex_sink -> cpp_worker: "200 OK (or dropped response)"
+cpp_worker -> cpp_host: "mark_effect_delivered"
+cpp_worker -> cpp_host: "or mark_effect_unknown"
+cpp_host -> db_wal: "status=Unknown (blocks tail)"
+
+ops_operator -> cpp_host: "reconcile_unknown(id, auth)"
+cpp_host -> db_wal: "ConfirmDelivered / RequeuePending"
+
+client_user -> cpp_host: "poll_subscription(sub_id, cursor)"
+cpp_host -> client_user: "Events or Gap + StreamCheckpoint"

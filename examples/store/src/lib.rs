@@ -1,6 +1,7 @@
-//! Example 10 (`Store`): Telegram inline catalog (`E1`), Stars & fiat payments,
-//! `C6`-prioritized `pre_checkout_query`, `S7` durable idempotent fulfillment,
-//! Stars post-payment operations, and paid media (`E2`).
+//! Offline-verified Telegram Store bot demonstrating deep links, paginated
+//! inline search, Telegram Stars and fiat invoices, priority-queued
+//! `pre_checkout_query` validation, SQLite durable idempotent fulfillment,
+//! Stars post-payment operations, and paid media.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -23,12 +24,14 @@ use relega_client::requests::{
 };
 use relega_client::{ClientError, Execute, Outcome as ClientOutcome, WithRule};
 use relega_core::bot::{Change, Context, Plugin, Provides};
+use relega_core::command::CommandArgsError;
 use relega_core::deep_link::{DeepLink, DeepLinkError, DeepLinkKind};
 use relega_core::messaging::DeliveryPolicy;
 use relega_core::router::{
-    Command, FromContext, Res, Router, chosen_inline_result, command, inline_query,
-    pre_checkout_query, purchased_paid_media, shipping_query, successful_payment,
+    FromContext, Res, Router, bot_commands, chosen_inline_result, inline_query, pre_checkout_query,
+    purchased_paid_media, shipping_query, successful_payment,
 };
+use relega_macros::BotCommands;
 use relega_sqlite::SqliteDurableHost;
 use relega_storage::{
     AdmitOutcome, AdmitRequest, DurableEffectId, DurableError, EffectStatus, OutboxSpec,
@@ -91,7 +94,8 @@ pub struct Order {
     pub status: OrderStatus,
 }
 
-/// Durable snapshot persisted atomically by [`SqliteDurableHost`] (`AC-E2.4`).
+/// Durable snapshot persisted atomically by [`SqliteDurableHost`], recording
+/// orders, fulfilled charge IDs, paid-media unlocks, and refund states.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DurableStoreSnapshot {
     /// Orders indexed by `invoice_payload`.
@@ -106,7 +110,7 @@ pub struct DurableStoreSnapshot {
     pub refunds: BTreeMap<String, RefundStatus>,
 }
 
-/// Status of a Stars refund operation (`AC-E2.5`).
+/// Persisted status of a Stars refund operation guarding against duplicate `refundStarPayment` calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RefundStatus {
     /// Refund intent durably committed and waiting for outbox dispatch.
@@ -120,7 +124,7 @@ pub enum RefundStatus {
     Unknown,
 }
 
-/// Outcome of processing a `successful_payment` turn durably (`AC-E2.4`).
+/// Outcome of processing a `successful_payment` turn durably in SQLite.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaymentTurnOutcome {
     /// Order fulfilled and notification intent persisted atomically in one transaction.
@@ -236,7 +240,8 @@ impl StoreState {
         Some(order)
     }
 
-    /// Validate a `pre_checkout_query` against pending order, buyer, currency, amount, and stock (`AC-E2.3`).
+    /// Validate a `pre_checkout_query` against all five checkout invariants:
+    /// pending order existence, buyer ownership, currency, total amount, and item stock.
     ///
     /// # Errors
     /// Returns a human-readable rejection reason if any check fails.
@@ -267,9 +272,10 @@ impl StoreState {
         Ok(())
     }
 
-    /// Build a deep link to a product SKU (`AC-E1.1`).
+    /// Build a Telegram deep link (`start`, `startgroup`, or `startapp`) to a product SKU.
     ///
-    /// Note: a valid product/order ID in a deep link NEVER grants purchase or admin rights.
+    /// A valid product or order ID in a deep link selects a read-only preview and
+    /// NEVER grants purchase, fulfillment, or admin rights.
     ///
     /// # Errors
     /// Returns [`DeepLinkError`] if `bot_username` or `sku` violates Telegram deep-link rules.
@@ -282,7 +288,7 @@ impl StoreState {
     }
 }
 
-/// Build an XTR Stars [`SendInvoice`] (single price, no `provider_token`, `AC-E2.1`).
+/// Build an XTR Stars [`SendInvoice`] (single labeled price, no `provider_token`, returning `Message`).
 #[must_use]
 pub fn build_stars_invoice(
     chat_id: i64,
@@ -300,7 +306,7 @@ pub fn build_stars_invoice(
     .to_send_invoice(chat_id)
 }
 
-/// Build an XTR Stars [`CreateInvoiceLink`] returning a URL `String` (`AC-E2.1`).
+/// Build an XTR Stars [`CreateInvoiceLink`] (single labeled price, no `provider_token`, returning a URL `String`).
 #[must_use]
 pub fn build_stars_invoice_link(
     item: &CatalogItem,
@@ -317,7 +323,7 @@ pub fn build_stars_invoice_link(
 }
 
 /// Build a full-featured fiat [`SendInvoice`] (multi-price minor units, photo, tips, contact
-/// fields, provider data, flexible shipping, `start_parameter`, inline keyboard, `AC-E2.1`).
+/// fields, provider data, flexible shipping, `start_parameter`, and inline keyboard).
 #[must_use]
 pub fn build_fiat_invoice(
     chat_id: i64,
@@ -355,7 +361,10 @@ pub fn build_fiat_invoice(
     .to_send_invoice(chat_id)
 }
 
-/// Answer an [`InlineQuery`] with paginated [`CatalogItem`] articles using [`InlinePage`] (`AC-E1.2`, `AC-E1.3`).
+/// Answer an [`InlineQuery`] with paginated [`CatalogItem`] articles using [`InlinePage`].
+///
+/// Enforces Telegram's 50-result page cap, validates numeric offsets strictly,
+/// and omits `next_offset` on exact-multiple final pages to avoid empty follow-up queries.
 ///
 /// # Errors
 /// Returns [`StoreError::InlinePage`] on invalid offset/page size or [`StoreError::Api`] on transport error.
@@ -392,7 +401,8 @@ where
     api.execute(req).await.map_err(StoreError::Api)
 }
 
-/// Answer a [`ShippingQuery`] with shipping options or a rejection reason (`AC-E2.2`).
+/// Answer a [`ShippingQuery`] with US shipping options or an explicit rejection reason
+/// on the high-priority interactive queue lane.
 ///
 /// # Errors
 /// Returns [`StoreError::Api`] on Bot API failure.
@@ -431,10 +441,11 @@ where
 }
 
 /// Validate and answer a [`PreCheckoutQuery`] using mutually exclusive approve/reject
-/// on the high-priority `C6` interactive lane (`AC-E2.3`).
+/// on the high-priority interactive queue lane so answers beat bulk backlogs inside
+/// Telegram's 10-second checkout window.
 ///
 /// Approving `pre_checkout_query` NEVER fulfills the order — fulfillment happens ONLY on
-/// `successful_payment` (`AC-E2.4`).
+/// a matching `successful_payment`.
 ///
 /// # Errors
 /// Returns [`StoreError::Api`] on Bot API failure.
@@ -454,8 +465,9 @@ where
     api.execute(req).await.map_err(StoreError::Api)
 }
 
-/// Durable SQLite store coordinator guaranteeing idempotent fulfillment + atomic notification
-/// intent across duplicate deliveries, lost responses, and restarts (`AC-E2.4`, `AC-E2.5`).
+/// Durable SQLite store coordinator guaranteeing idempotent fulfillment,
+/// atomic notification intent, and safe Stars refund tracking across duplicate
+/// deliveries, lost HTTP responses, and process restarts.
 pub struct DurableStore {
     host: SqliteDurableHost,
     address: String,
@@ -581,7 +593,7 @@ impl DurableStore {
         Ok(())
     }
 
-    /// Process a `successful_payment` inside a durable SQLite turn (`AC-E2.4`).
+    /// Process a `successful_payment` inside an atomic durable SQLite turn.
     ///
     /// - Foreign buyer, unknown payload, or mismatched currency/amount leaves the order pending
     ///   and returns [`PaymentTurnOutcome::Mismatch`].
@@ -688,8 +700,9 @@ impl DurableStore {
         })
     }
 
-    /// Execute the next pending outbound notification effect, transitioning ONLY the effect to
-    /// [`EffectStatus::Unknown`] if Telegram drops the response (`AC-E2.4`).
+    /// Execute the next pending outbound notification effect, transitioning ONLY the outbox
+    /// effect to [`EffectStatus::Unknown`] if Telegram drops the response while leaving the
+    /// committed `Paid` order intact.
     ///
     /// # Errors
     /// Returns [`DurableError`] on SQLite failure.
@@ -758,8 +771,8 @@ impl DurableStore {
         }
     }
 
-    /// Record a Stars refund intent atomically in SQLite BEFORE calling `refundStarPayment`,
-    /// then dispatch the outbox effect (`S7`/`MSG2`, `AC-E2.5`).
+    /// Record a Stars refund intent and its non-idempotent outbox effect atomically in SQLite
+    /// BEFORE calling `refundStarPayment`, then dispatch the effect.
     ///
     /// - Repeated calls after completion observe [`RefundStatus::AlreadyRefunded`] without re-sending.
     /// - If the `refundStarPayment` response is lost (`ClientOutcome::Unknown`), the outbox effect
@@ -799,7 +812,7 @@ impl DurableStore {
             });
         }
 
-        // Step 1: Durably commit refund intent + outbox effect BEFORE any external Telegram RPC (`S7`).
+        // Step 1: Durably commit refund intent + outbox effect BEFORE any external Telegram RPC.
         let admitted = self.host.admit(&AdmitRequest {
             address: self.address.clone(),
             receipt_key: receipt_key.to_owned(),
@@ -1019,7 +1032,7 @@ impl DurableStore {
     }
 }
 
-/// Fetch bot Stars balance (`AC-E2.5`).
+/// Fetch the bot's current Telegram Stars balance.
 ///
 /// # Errors
 /// Returns the underlying [`Execute`] error.
@@ -1030,7 +1043,7 @@ where
     api.execute(GetMyStarBalance::new()).await
 }
 
-/// Fetch Stars transaction history (`AC-E2.5`).
+/// Fetch paginated Telegram Stars transaction history.
 ///
 /// # Errors
 /// Returns the underlying [`Execute`] error.
@@ -1052,7 +1065,7 @@ where
     api.execute(req).await
 }
 
-/// Manage a user's Stars subscription (`AC-E2.5`).
+/// Cancel or re-enable a user's Telegram Stars subscription by charge ID.
 ///
 /// # Errors
 /// Returns the underlying [`Execute`] error.
@@ -1073,7 +1086,8 @@ where
     .await
 }
 
-/// Send a paid media bundle bound to `payload` so `purchased_paid_media` links back to it (`AC-E2.5`).
+/// Send a paid media bundle bound to `payload` so subsequent `purchased_paid_media`
+/// updates correlate unambiguously back to the unlocked item.
 ///
 /// # Errors
 /// Returns the underlying [`Execute`] error.
@@ -1099,7 +1113,7 @@ where
 /// Shared dependencies for the Store router plugin.
 #[derive(Clone)]
 pub struct StoreDeps<A> {
-    /// Bot API client (may be wrapped in `relega_tokio::queue::QueuedClient` for `C6` priority!).
+    /// Bot API client (may be wrapped in `relega_tokio::queue::QueuedClient` for interactive priority).
     pub api: A,
     /// Shared catalog/order state.
     pub state: Arc<Mutex<StoreState>>,
@@ -1165,8 +1179,73 @@ where
     Ok(Change::Handled)
 }
 
-/// Build the unified Store [`Plugin`] handling `/start`, inline queries, `chosen_inline_result`,
-/// `shipping_query`, `C6`-prioritized `pre_checkout_query`, `successful_payment`, and `purchased_paid_media` (`E1`, `E2`).
+/// Typed slash commands supported by the Relega Store bot.
+#[derive(BotCommands, Clone, Debug, PartialEq, Eq)]
+#[command(crate = relega_core)]
+pub enum StoreCommand {
+    /// Open the store or preview a catalog SKU from a deep link
+    #[command(rest)]
+    Start(Option<String>),
+}
+
+async fn handle_store_command<A, E>(
+    cmd: StoreCommand,
+    Res(deps): Res<StoreDeps<A>>,
+    IncomingMsg(msg): IncomingMsg,
+) -> Result<Change<()>, StoreError<E>>
+where
+    A: Execute<SendMessage, Error = E>,
+{
+    let Some(msg) = msg else {
+        return Ok(Change::Pass);
+    };
+    let reply = match cmd {
+        StoreCommand::Start(None) => {
+            String::from("Welcome to Relega Store! Use inline mode or /buy.")
+        }
+        // Deep-link payload selects a read-only catalog preview ONLY — never grants purchase or admin rights.
+        StoreCommand::Start(Some(sku)) => {
+            let found = deps
+                .state
+                .lock()
+                .expect("store state")
+                .catalog
+                .iter()
+                .find(|i| i.sku == sku)
+                .map(|i| format!("Preview: {} ({} {})", i.title, i.price, i.currency));
+            found.unwrap_or_else(|| format!("Unknown catalog item: {sku}"))
+        }
+    };
+    let _ = deps
+        .api
+        .execute(SendMessage::in_context(&msg, reply))
+        .await
+        .map_err(StoreError::Api)?;
+    Ok(Change::Handled)
+}
+
+async fn handle_store_command_error<A, E>(
+    err: CommandArgsError,
+    Res(deps): Res<StoreDeps<A>>,
+    IncomingMsg(msg): IncomingMsg,
+) -> Result<Change<()>, StoreError<E>>
+where
+    A: Execute<SendMessage, Error = E>,
+{
+    let Some(msg) = msg else {
+        return Ok(Change::Pass);
+    };
+    let _ = deps
+        .api
+        .execute(SendMessage::in_context(&msg, err.to_string()))
+        .await
+        .map_err(StoreError::Api)?;
+    Ok(Change::Handled)
+}
+
+/// Build the unified Store [`Plugin`] handling [`StoreCommand`] (`/start`), inline queries,
+/// `chosen_inline_result`, `shipping_query`, interactive-priority `pre_checkout_query`,
+/// `successful_payment`, and `purchased_paid_media`.
 pub fn store_plugin<A, E>() -> impl Plugin<(), StoreError<E>, StoreDeps<A>, Update>
 where
     A: Execute<SendMessage, Error = E>
@@ -1181,33 +1260,10 @@ where
 {
     Router::new()
         .named("store")
-        .on(
-            command("start"),
-            |cmd: Command, Res(deps): Res<StoreDeps<A>>, IncomingMsg(msg): IncomingMsg| async move {
-                let Some(msg) = msg else {
-                    return Ok(Change::Pass);
-                };
-                // Deep-link payload selects a catalog preview ONLY — never grants rights (`AC-E1.1`).
-                let reply = if cmd.args.is_empty() {
-                    String::from("Welcome to Relega Store! Use inline mode or /buy.")
-                } else {
-                    let found = deps
-                        .state
-                        .lock()
-                        .expect("store state")
-                        .catalog
-                        .iter()
-                        .find(|i| i.sku == cmd.args)
-                        .map(|i| format!("Preview: {} ({} {})", i.title, i.price, i.currency));
-                    found.unwrap_or_else(|| format!("Unknown catalog item: {}", cmd.args))
-                };
-                let _ = deps
-                    .api
-                    .execute(SendMessage::in_context(&msg, reply))
-                    .await
-                    .map_err(StoreError::Api)?;
-                Ok(Change::Handled)
-            },
+        .on_result(
+            bot_commands::<StoreCommand>(),
+            handle_store_command,
+            handle_store_command_error,
         )
         .on(
             inline_query,

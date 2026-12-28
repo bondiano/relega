@@ -1,10 +1,10 @@
-//! `D4`/`D5` live-message dialogs for the Bella Vista Restaurant example:
-//! - [`registration_dialog`]: `#[derive(DialogForm)]` guest registration committing `S3` unique profile before `Done`
+//! Live-message dialogs for the Bella Vista Restaurant example:
+//! - [`registration_dialog`]: `#[derive(DialogForm)]` guest registration committing a unique profile before `Done`
 //! - [`menu_dialog`]: typed `dialog!` live-DB menu categories, paged dishes, and deleted-dish recovery
 //! - [`address_subdialog`]: reusable embedded `#[derive(DialogForm)]` delivery address (`city` -> `street`)
 //! - [`booking_dialog`]: typed `dialog!` table reservation with scoped `Nav`, `WindowUi`,
 //!   bound widgets (`counter`, `#[derive(RadioChoice)]` `radio`, `multiselect`, `paged_select`),
-//!   dining-hall `photo` media transition, embedded `Address` subdialog, and `S3` commit + [`CrashHook`].
+//!   dining-hall `photo` media transition, embedded `Address` subdialog, and idempotent commit + [`CrashHook`].
 
 use std::fmt::Display;
 use std::process::abort;
@@ -47,12 +47,16 @@ impl<E: Display> From<ClientError<E>> for RestaurantError {
     }
 }
 
-/// Optional deterministic OS `abort()` crash hook exercised by the `AC-D2.6` / `parity.md#restaurant` crash matrix.
+/// Optional deterministic OS `abort()` crash hook for child-process crash-recovery tests.
+///
+/// Arms an abrupt process termination at one of the three persistence boundaries
+/// around booking confirmation so restart tests can verify zero duplicate bookings
+/// and consistent form state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrashHook {
-    /// Crash immediately before committing the booking under its `S3` operational key.
+    /// Crash immediately before committing the booking under its operational key.
     BeforeDomainCommit,
-    /// Crash immediately after committing the booking under its `S3` key, before returning `Done` / deleting the form.
+    /// Crash immediately after committing the booking under its operational key, before returning `Done` / deleting the form.
     AfterDomainCommitBeforeFormDelete,
     /// Crash inside `on_done` (after the active dialog instance was already deleted), before sending the user notification.
     AfterFormDeleteBeforeNotify,
@@ -64,11 +68,11 @@ pub type RestaurantCtx = DialogCtx<DynClient, RestaurantDeps>;
 /// Shared dependencies injected into every restaurant [`DialogCtx`].
 #[derive(Clone)]
 pub struct RestaurantDeps {
-    /// Domain database (`S1` KV + `S3` operational-key ledger).
+    /// Domain database (`KeyValueStore` + `OperationLedger`).
     pub db: RestaurantDb,
     /// Live mutable menu catalog read by `menu_dialog` loaders and widgets.
     pub menu: MenuCatalog,
-    /// `E3` localization catalog loaded from `locales/*.toml` (cheap `Clone`).
+    /// Bilingual RU/EN localization catalog loaded from `locales/*.toml` (cheap `Clone`).
     pub i18n: Catalog,
     /// Optional OS `abort()` crash hook for child-process crash-matrix tests.
     pub crash: Option<CrashHook>,
@@ -127,13 +131,13 @@ impl RestaurantDeps {
     }
 }
 
-/// Deterministic `S3` operational key derived from a booking dialog's unique `booking_id`.
+/// Deterministic operational key derived from a booking dialog's unique `booking_id`.
 #[must_use]
 pub fn booking_operation_key(booking_id: &str) -> String {
     format!("booking_confirm:{booking_id}")
 }
 
-/// Deterministic `S3` operational key derived from a registration dialog's unique `reg_id`.
+/// Deterministic operational key derived from a registration dialog's unique `reg_id`.
 #[must_use]
 pub fn registration_operation_key(reg_id: &str) -> String {
     format!("guest_register:{reg_id}")
@@ -196,7 +200,9 @@ pub async fn open_bookings_list(
 }
 
 /// Persist a user's locale override (`/lang <code>`), update localized Telegram bot
-/// command descriptions via `setMyCommands`, and refresh any active dialogs in place (`AC-E3.4`).
+/// command descriptions via `setMyCommands`, and refresh active dialogs in place
+/// (re-translating open prompts, validation banners, widget labels, and stale toasts
+/// without altering persisted domain selections).
 pub async fn switch_language<Store, Clk>(
     registry: &FlowRegistry<Store, Clk, RestaurantCtx, RestaurantError>,
     ctx: &RestaurantCtx,
@@ -240,7 +246,7 @@ where
     confirm(step = "confirm", btn = "reg.confirm_btn")
 )]
 pub struct Registration {
-    /// Deterministic registration ID used for the `S3` operational key.
+    /// Deterministic registration ID used to derive the idempotent profile operational key.
     #[form(init = |ctx| format!("{}:{}", ctx.bot_key, ctx.session_key))]
     pub reg_id: String,
     /// Entered guest name.
@@ -264,12 +270,13 @@ async fn commit_registration(reg: Registration, ctx: RestaurantCtx) -> Result<()
         email: reg.email,
         locale: Locale::from_code(&ctx.locale),
     };
-    // S3 idempotent commit BEFORE returning `Done` (`AC-D2.6`).
+    // Idempotent ledger commit MUST run before returning `Done` so single-profile
+    // guarantees never depend on `on_done`.
     let _ = ctx.deps.db.commit_profile_once(&profile).await?;
     Ok(())
 }
 
-/// Build the `D4` live-message guest registration [`Dialog`](relega_flow::dialog::Dialog).
+/// Build the live-message guest registration [`Dialog`](relega_flow::dialog::Dialog).
 #[must_use]
 pub fn registration_dialog()
 -> FormDialogOf<Registration, DynClient, RestaurantDeps, RestaurantError> {
@@ -354,7 +361,7 @@ fn menu_dishes_items(
         .collect()
 }
 
-/// Pure renderer for the Menu categories frame (snapshot-testable without Telegram, `T3`).
+/// Pure renderer for the Menu categories frame (snapshot-testable without Telegram).
 #[must_use]
 pub fn render_menu_categories_frame(
     categories: &[Category],
@@ -368,7 +375,7 @@ pub fn render_menu_categories_frame(
     ui.finish()
 }
 
-/// Pure renderer for the Menu items frame (snapshot-testable without Telegram, `T3`).
+/// Pure renderer for the Menu items frame (snapshot-testable without Telegram).
 #[must_use]
 pub fn render_menu_items_frame(
     category_title: &str,
@@ -386,7 +393,7 @@ pub fn render_menu_items_frame(
 }
 
 dialog! {
-    /// Build the `D4`/`D5` live-DB Menu [`Dialog`](relega_flow::dialog::Dialog).
+    /// Build the live-DB Menu [`Dialog`](relega_flow::dialog::Dialog).
     #[must_use]
     pub fn menu_dialog(env: RestaurantDeps, api: DynClient, err: RestaurantError) -> MenuState (
         id = "menu",
@@ -468,7 +475,7 @@ pub fn render_address_street_frame(
     Address::render_step(AddressStep::Street, state, &rctx)
 }
 
-/// Build the reusable embedded `delivery_address` subdialog (`city` -> `street`, `D5`).
+/// Build the reusable embedded `delivery_address` subdialog (`city` -> `street`).
 #[must_use]
 pub fn address_subdialog() -> FormDialogOf<Address, DynClient, RestaurantDeps, RestaurantError> {
     Address::dialog().finish()
@@ -478,7 +485,7 @@ pub fn address_subdialog() -> FormDialogOf<Address, DynClient, RestaurantDeps, R
 // 4. Table Booking Dialog (typed `dialog!` v2 + bound widgets + `Address` subdialog)
 // ---------------------------------------------------------------------------
 
-/// The 12 restaurant evening time slots (`17:00`..`22:30`) paged 6 per page (`D5`).
+/// The 12 restaurant evening time slots (`17:00`..`22:30`), paged 6 per page in [`booking_dialog`].
 pub const TIME_SLOTS: &[&str] = &[
     "17:00", "17:30", "18:00", "18:30", "19:00", "19:30", "20:00", "20:30", "21:00", "21:30",
     "22:00", "22:30",
@@ -487,7 +494,7 @@ pub const TIME_SLOTS: &[&str] = &[
 /// Persistent state for [`booking_dialog`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookingState {
-    /// Stable booking ID used for the `S3` operational key (`booking_confirm:<id>`).
+    /// Stable booking ID used to derive the operational key (`booking_confirm:<id>`).
     pub booking_id: String,
     /// Guest name copied from profile or default.
     pub guest_name: String,
@@ -497,9 +504,9 @@ pub struct BookingState {
     pub time_slot: String,
     /// Guest count (`1..=12`).
     pub guests: u8,
-    /// Chosen seating zone (stored as stable domain enum, `AC-E3.4`).
+    /// Chosen seating zone stored as a locale-independent domain enum.
     pub zone: Zone,
-    /// Stable extra option IDs (language-independent in DB, `AC-E3.4`).
+    /// Stable, locale-independent extra option IDs persisted in the database.
     pub extras: Vec<String>,
     /// Optional cake delivery address returned from `delivery_address` subdialog.
     pub delivery_address: Option<String>,
@@ -619,7 +626,8 @@ async fn confirm_booking(
         delivery_address: st.delivery_address.clone(),
         status: String::from("confirmed"),
     };
-    // `AC-D2.6`: commit under unique `S3` operational key BEFORE returning `Done`!
+    // Commit under the unique operational key BEFORE returning `Done` so a crash
+    // before dialog deletion or notification never creates duplicate bookings.
     let _ = ctx.deps.db.commit_booking_once(&record).await?;
 
     ctx.deps
@@ -642,7 +650,9 @@ async fn notify_booking_confirmed(
 }
 
 dialog! {
-    /// Build the `D4`/`D5` Table Booking [`Dialog`](relega_flow::dialog::Dialog).
+    /// Build the Table Booking [`Dialog`](relega_flow::dialog::Dialog) with paged
+    /// time slots, guest counter, radio zone, multiselect extras, hall photo,
+    /// nested delivery address subdialog, and idempotent confirmation commit.
     #[must_use]
     pub fn booking_dialog(env: RestaurantDeps, api: DynClient, err: RestaurantError) -> BookingState (
         id = "booking",

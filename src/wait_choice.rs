@@ -14,7 +14,8 @@ use relega_core::wait::{ChoiceSelection, ChoiceSpec, MissCallback, WaitCallback,
 use relega_types::model::{Message, Update};
 
 /// Builder sending an inline-keyboard choice message and arming a [`wait_choice`]
-/// continuation that returns the selected domain value (`AC-D1.2`).
+/// continuation that answers the callback query and passes the mapped domain value
+/// to the completion callback.
 ///
 /// If sending the prompt fails, no wait is armed.
 #[must_use]

@@ -2,7 +2,7 @@
 (*
  * Formal TLA+ specification of Relega's Joint Consensus voter reconfiguration
  * (`ReconfigureJoint` -> `ReconfigureFinalize`) and snapshot-based consensus-log
- * compaction (`Compact` + `InstallSnapshot`) (`AC-S8.5` and Post-`R6`).
+ * compaction (`Compact` + `InstallSnapshot`).
  *
  * Model abstraction:
  * - Phase 1 + 2a (`QuorumPropose`) atomically gathers a minimal quorum `Q` of
@@ -321,7 +321,7 @@ HandleLearn(v, val) ==
         /\ UNCHANGED <<diskBaseSlot, diskBaseState, propCount, compactCount, crashCount, crashed, chosen>>
 
 (*
- * Local atomic consensus-log compaction (`AC-S8.5`):
+ * Local atomic consensus-log compaction:
  * Folds committed tail into `diskBaseState[v]`, preserving exact epochs, active tickets,
  * receipts, voter config, AND active `diskPromised`/`diskAccepted` for `NextSlot(v)`.
  *)
@@ -414,7 +414,7 @@ TailMatchesChosen ==
         \A i \in 1..Len(diskTail[v]) :
             diskTail[v][i] \in chosen[diskBaseSlot[v] + i]
 
-\* 3. State equivalence across compaction & InstallSnapshot (`AC-S8.5`):
+\* 3. State equivalence across compaction & InstallSnapshot:
 \*    Reconstructed state (base snapshot + tail) equals exact replay of chosen[1..LastSlot(v)].
 StateEquivalence ==
     \A v \in AllNodes :

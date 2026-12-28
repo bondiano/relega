@@ -1,9 +1,9 @@
-//! Durable persistence (`SqliteDurableHost`: `S7`/`MSG2`/`MSG3`) and live cluster
-//! gateway adapter (`ClusterNode`: `R5`/`R6`/`DM3`) for `examples/webrooms` (`A4`).
+//! Durable persistence (`MemoryDurableHost` or SQLite WAL `SqliteDurableHost`)
+//! and live cluster gateway adapter (`ClusterNode`) for `examples/webrooms`.
 //!
-//! Only versioned pure domain snapshots (`SCHEMA_VERSION = 1`), command receipts,
-//! and committed event streams are ever persisted — zero socket descriptors or live
-//! task handles ever touch disk (`AC-A4.1`).
+//! Only versioned pure domain snapshots (`SNAPSHOT_SCHEMA_VERSION = 1`),
+//! idempotent command receipts, and committed event streams are ever persisted —
+//! zero socket descriptors or live task handles touch disk.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
@@ -31,7 +31,7 @@ use tokio::sync::Notify;
 
 use crate::protocol::{CommittedReply, WireGap, WireRoomEvent};
 
-/// Snapshot schema version persisted to SQLite (`AC-A4.1`).
+/// Snapshot schema version persisted in durable storage (pure domain state only; zero sockets).
 pub(crate) const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 
 const RECEIPT_TTL: Duration = Duration::from_secs(3600);
@@ -81,7 +81,7 @@ struct StoredDirectoryV1 {
     rooms: Vec<String>,
 }
 
-/// Outcome of admitting a durable private or room command (`AC-A4.2`).
+/// Outcome of admitting a durable private or room command by caller-assigned `command_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DurableCommandAdmission {
     /// Freshly admitted on disk at `seq`; caller should execute the turn once.
@@ -94,7 +94,7 @@ pub(crate) enum DurableCommandAdmission {
     Conflict,
 }
 
-/// Replay plan computed atomically inside the room actor before live subscription (`AC-A4.3`).
+/// Replay plan computed atomically inside the room actor before live subscription.
 #[derive(Clone, Debug)]
 pub(crate) enum StreamReplayPlan {
     /// No prior cursor requested; start live delivery from `current_cursor`.
@@ -104,12 +104,12 @@ pub(crate) enum StreamReplayPlan {
         events: Vec<(u64, WireRoomEvent)>,
         current_cursor: u64,
     },
-    /// Requested cursor fell behind the compacted retention window (`AC-A4.3`).
+    /// Requested cursor fell behind the compacted retention window; caller must resync from snapshot.
     Gap { gap: WireGap, current_cursor: u64 },
 }
 
 /// Selectable durable host backend: pure-Rust in-memory by default, or SQLite WAL
-/// (`S7`/`MSG2`/`MSG3`) when built with `--features durable`.
+/// (`SqliteDurableHost`) when built with `--features durable`.
 enum HostBackend {
     Memory(MemoryDurableHost),
     #[cfg(feature = "durable")]
@@ -245,12 +245,12 @@ impl HostBackend {
     }
 }
 
-/// Unified durability layer backing `RoomService` (`S7`, `MSG2`, `MSG3`).
+/// Unified durability layer backing `RoomService` snapshots, command receipts, and stream replay.
 pub(crate) struct DurableStore {
     host: Arc<HostBackend>,
     worker_id: String,
     seq_gen: AtomicU64,
-    /// Deterministic test hook: pauses private turn execution AFTER durable admission (`AC-A4.2`).
+    /// Deterministic test hook: pauses private turn execution right AFTER durable admission.
     pause_private_after_admit: AtomicBool,
     admitted_once: AtomicBool,
     admitted_notify: Notify,
@@ -410,7 +410,7 @@ impl DurableStore {
     }
 
     /// Persist initial or updated [`GroupRoom`] snapshot and optional committed [`RoomEvent`]
-    /// into the room's `MSG3` stream atomically.
+    /// into the room's resumable event stream atomically.
     pub(crate) fn persist_room_transition(
         &self,
         room_id: &str,
@@ -469,7 +469,8 @@ impl DurableStore {
         Ok((seq, cursor))
     }
 
-    /// Admit a room message command by caller-assigned `command_id` (`AC-A4.2`).
+    /// Admit a room message command by caller-assigned `command_id`, returning
+    /// `Pending`, `Committed`, or `Conflict` on duplicate submissions.
     pub(crate) fn check_room_command_receipt(
         &self,
         room_id: &str,
@@ -546,7 +547,7 @@ impl DurableStore {
         self.latest_room_cursor(room_id)
     }
 
-    /// Load a persisted [`PrivateDialog`] snapshot for `(room_id, user)` (`AC-A4.1`).
+    /// Load a persisted [`PrivateDialog`] snapshot for `(room_id, user)` across restarts.
     pub(crate) fn load_private(
         &self,
         room_id: &str,
@@ -582,7 +583,7 @@ impl DurableStore {
             .map(|a| a.snapshot))
     }
 
-    /// Transaction 1: Durably admit a private dialog command (`AC-A4.2`).
+    /// Transaction 1: Durably admit a private dialog command by `command_id` before executing the turn.
     pub(crate) fn admit_private_command(
         &self,
         room_id: &str,
@@ -680,7 +681,7 @@ impl DurableStore {
         Ok(())
     }
 
-    /// Compute the exact `MSG3` replay or gap plan for an authorized subscriber (`AC-A4.3`).
+    /// Compute the exact resumable stream replay or compaction-gap plan for an authorized subscriber.
     pub(crate) fn plan_room_replay(
         &self,
         sub_id: &str,
@@ -721,7 +722,7 @@ impl DurableStore {
         }
     }
 
-    /// Persist a contiguous client cursor acknowledgment (`AC-A4.3`, `MSG3`).
+    /// Persist a contiguous client cursor acknowledgment for resumable replay.
     pub(crate) fn ack_room_cursor(
         &self,
         sub_id: &str,
@@ -733,7 +734,7 @@ impl DurableStore {
         self.host.ack_subscription(sub_id, &stream_id, cursor)
     }
 
-    /// Compact room stream history strictly before `retain_from_pos` (`AC-A4.3`).
+    /// Compact room stream history strictly before `retain_from_pos` with a snapshot checkpoint.
     #[cfg(test)]
     pub(crate) fn compact_room_stream(
         &self,
@@ -750,7 +751,7 @@ impl DurableStore {
             .compact_stream(&room_stream_id(room_id), retain_from_pos, &checkpoint)
     }
 
-    /// Fetch committed room events starting at `from_seq` (`AC-A4.4`).
+    /// Fetch committed room events starting at `from_seq` for disconnected clients.
     pub(crate) fn committed_room_events_from(
         &self,
         room_id: &str,
@@ -784,7 +785,7 @@ impl DurableStore {
         Ok(out)
     }
 
-    /// Fetch committed private bot replies starting at `from_seq` (`AC-A4.4`).
+    /// Fetch committed private bot replies starting at `from_seq` for disconnected clients.
     pub(crate) fn committed_private_replies_from(
         &self,
         room_id: &str,
@@ -821,7 +822,8 @@ impl DurableStore {
     }
 }
 
-/// Live cluster-backed private dialog engine (`R5`/`R6`/`DM3`) used by multi-gateway `AC-A4.4`.
+/// Live 3-voter cluster-backed private dialog engine supporting planned ownership handoff
+/// across independent WebSocket gateways.
 #[derive(Clone)]
 pub(crate) struct ClusterPrivateBackend {
     node: ClusterNode,
@@ -832,7 +834,7 @@ impl ClusterPrivateBackend {
         Self { node }
     }
 
-    /// Deterministic `DM3` entity key for `(room_id, user)` independent of gateway/socket.
+    /// Deterministic replicated entity key for `(room_id, user)` independent of gateway or socket.
     pub(crate) fn chat_key(room_id: &str, user: &str) -> ChatKey {
         // Stable FNV-1a 64-bit hash into positive i64 entity ID.
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -846,7 +848,7 @@ impl ClusterPrivateBackend {
         ChatKey::entity(CLUSTER_PRIVATE_NS, id)
     }
 
-    /// Stable numeric command ID mapping for `DM3` entity receipt scope.
+    /// Stable numeric command ID mapping for replicated entity receipt deduplication.
     pub(crate) fn command_id_i64(command_id: &str) -> i64 {
         if let Ok(n) = command_id.parse::<i64>() {
             return n;
@@ -859,7 +861,7 @@ impl ClusterPrivateBackend {
         i64::try_from(hash & 0x7FFF_FFFF_FFFF_FFFF).unwrap_or(1)
     }
 
-    /// Admit a private command into the live 3-voter cluster (`DM3` entity scope).
+    /// Admit a private command into the live 3-voter cluster under the entity receipt scope.
     pub(crate) async fn admit(
         &self,
         room_id: &str,
@@ -990,7 +992,7 @@ impl ClusterPrivateBackend {
         }
     }
 
-    /// Read quorum-committed replies starting at `from_seq` for a disconnected browser (`AC-A4.4`).
+    /// Read quorum-committed replies starting at `from_seq` for a disconnected browser.
     pub(crate) async fn committed_replies_from(
         &self,
         room_id: &str,

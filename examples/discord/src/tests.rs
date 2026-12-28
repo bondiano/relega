@@ -1,4 +1,5 @@
-//! Fixture, key-isolation, Gateway-reconnect, durable-outbox, and opt-in live smoke tests (`A5`).
+//! Fixture, session-key isolation, Gateway-reconnect, durable-outbox, and opt-in
+//! live Discord smoke tests.
 
 use std::collections::VecDeque;
 use std::env;
@@ -259,7 +260,7 @@ fn button_fixture(
 }
 
 #[test]
-fn ac_a5_1_maps_message_and_interaction_fixtures_preserving_reply_target() {
+fn maps_message_and_interaction_fixtures_preserving_reply_target() {
     let msg = message_fixture(Some(10), 20, 30, 1001, "Anya", false);
     let mapped_msg =
         map_message_create(&msg, SessionKeyMode::PerMember).expect("human message mapped");
@@ -317,10 +318,10 @@ fn ac_a5_1_maps_message_and_interaction_fixtures_preserving_reply_target() {
 }
 
 #[tokio::test]
-async fn ac_a5_2_session_key_isolation_guild_dm_and_shared_channel() {
+async fn session_key_isolation_guild_dm_and_shared_channel() {
     let sender = RecordingSender::new();
     let host = DiscordHost::new(sender.clone()).expect("start live discord host");
-    let gw = host.connect_gateway("gw-a5-2");
+    let gw = host.connect_gateway("gw-isolation");
 
     // Two users (301 and 302) in the SAME guild channel (10, 20) stay isolated under PerMember.
     let u1_start = map_message_create(
@@ -475,7 +476,7 @@ fn mapped_button(
 }
 
 #[tokio::test]
-async fn ac_a5_3_registration_scenario_matches_telegram_and_webchat_across_gateway_reconnect() {
+async fn registration_scenario_matches_telegram_and_webchat_across_gateway_reconnect() {
     let sender = RecordingSender::new();
     let host = DiscordHost::new(sender.clone()).expect("start live discord host");
 
@@ -590,9 +591,9 @@ async fn ac_a5_3_registration_scenario_matches_telegram_and_webchat_across_gatew
 
 #[cfg(feature = "durable")]
 #[tokio::test]
-async fn ac_a5_4_durable_replay_and_lost_remote_send_unknown_visibility() {
+async fn durable_replay_and_lost_remote_send_unknown_visibility() {
     let dir = TempDir::new().expect("tempdir");
-    let db_path = dir.path().join("discord_a5_4.sqlite");
+    let db_path = dir.path().join("discord_durable.sqlite");
     let sender = RecordingSender::new();
 
     let host_v1 = SqliteDurableHost::open(&db_path).expect("open durable sqlite");
@@ -694,7 +695,7 @@ async fn ac_a5_4_durable_replay_and_lost_remote_send_unknown_visibility() {
 
 #[tokio::test]
 #[ignore = "requires DISCORD_BOT_TOKEN and DISCORD_TEST_CHANNEL_ID for live Discord API smoke"]
-async fn ac_a5_5_live_discord_smoke() {
+async fn live_discord_smoke() {
     let token = env::var("DISCORD_BOT_TOKEN").expect("DISCORD_BOT_TOKEN must be set");
     let channel_id: u64 = env::var("DISCORD_TEST_CHANNEL_ID")
         .expect("DISCORD_TEST_CHANNEL_ID must be set")

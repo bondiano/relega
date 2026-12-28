@@ -1,4 +1,5 @@
-//! In-process tests covering MSG1 (AC-MSG1.1..AC-MSG1.5) and DM1.2 multi-producer identity.
+//! In-process tests covering multi-producer identity, delivery operations,
+//! scope migrations, read-only queries, signal coalescing, and full-inbox retries.
 
 use relega_core::domain::{Address, Aggregate, Entity, Envelope, Submission};
 use relega_core::messaging::{
@@ -90,7 +91,7 @@ fn tell_visit(
 }
 
 #[test]
-fn ac_msg1_1_and_dm1_2_independent_producers_reuse_id_1_and_detect_conflicts() {
+fn independent_producers_reuse_id_1_and_detect_conflicts() {
     let mut host = MessageHost::<u64, RoomCounter>::new(AdmissionLevel::LocalDisk, 4, 4);
     let room_a = Address {
         namespace: 1,
@@ -157,7 +158,7 @@ fn ac_msg1_1_and_dm1_2_independent_producers_reuse_id_1_and_detect_conflicts() {
 }
 
 #[test]
-fn ac_msg1_2_legacy_compatibility_explicit_migration_spoofing_and_exhaustion() {
+fn legacy_compatibility_explicit_migration_spoofing_and_exhaustion() {
     let room = Address {
         namespace: 1,
         id: 7,
@@ -238,7 +239,7 @@ fn ac_msg1_2_legacy_compatibility_explicit_migration_spoofing_and_exhaustion() {
 }
 
 #[test]
-fn ac_msg1_3_tell_and_ask_lost_reply_recovery_for_success_and_rejection() {
+fn tell_and_ask_lost_reply_recovery_for_success_and_rejection() {
     let mut host = MessageHost::<u64, RoomCounter>::new(AdmissionLevel::LocalDisk, 4, 4);
     let room = Address {
         namespace: 3,
@@ -319,7 +320,7 @@ fn ac_msg1_3_tell_and_ask_lost_reply_recovery_for_success_and_rejection() {
 }
 
 #[test]
-fn ac_msg1_4_query_read_only_and_signal_coalescing_under_overload() {
+fn query_read_only_and_signal_coalescing_under_overload() {
     let mut host = MessageHost::<u64, RoomCounter>::new(AdmissionLevel::Memory, 2, 2);
     let room = Address {
         namespace: 4,
@@ -378,7 +379,7 @@ fn ac_msg1_4_query_read_only_and_signal_coalescing_under_overload() {
 }
 
 #[test]
-fn ac_msg1_5_order_isolation_and_retry_succeeds_even_when_inbox_is_full() {
+fn order_isolation_and_retry_succeeds_even_when_inbox_is_full() {
     let mut host = MessageHost::<u64, RoomCounter>::new(AdmissionLevel::LocalDisk, 1, 2);
     let room_1 = Address {
         namespace: 5,

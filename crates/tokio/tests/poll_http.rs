@@ -348,7 +348,7 @@ impl Plugin<(), ClientError<TransportError>, P1PollBot> for P1PollBot {
 async fn polling_normalizes_forum_business_inline_callback_and_unknown_updates() {
     timeout(Duration::from_secs(8), exercise_p1_polling())
         .await
-        .expect("P1 polling verification");
+        .expect("polling update normalization verification");
 }
 
 async fn exercise_p1_polling() {

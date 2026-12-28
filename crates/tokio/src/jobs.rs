@@ -1,4 +1,4 @@
-//! Background job runner and `S4` scheduler (`AC-S4.1`–`AC-S4.4`, `R3` telemetry).
+//! Background job runner and persistent scheduler with structured telemetry.
 //!
 //! - [`JobRunner`] runs registered background handlers with a bounded
 //!   context-creation retry budget (Telega baseline: 5 attempts including the
@@ -37,7 +37,7 @@ pub const DEFAULT_CONTEXT_RETRY_ATTEMPTS: u32 = 5;
 /// Default Telega delay between background context creation attempts (60 s).
 pub const DEFAULT_CONTEXT_RETRY_DELAY: Duration = Duration::from_secs(60);
 
-/// Bounded retry policy for transient background context creation failures (`AC-S4.4`).
+/// Bounded retry policy for transient background context creation failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContextRetryPolicy {
     /// Total attempts including the initial try (`>= 1`).
@@ -55,7 +55,7 @@ impl Default for ContextRetryPolicy {
     }
 }
 
-/// Errors produced by background job execution (`AC-S4.4`).
+/// Errors produced by background job execution.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum JobError {
     /// Background jobs cannot block waiting for a user's next interactive message.
@@ -89,7 +89,7 @@ pub type JobFuture = Pin<Box<dyn Future<Output = Result<(), JobError>> + Send>>;
 /// Closure dispatching a session mutation through the key owner (`Actors`).
 pub type OwnerDispatchFn = Arc<dyn Fn(String, Vec<u8>) -> JobFuture + Send + Sync>;
 
-/// Execution context handed to a running background job (`AC-S4.4`).
+/// Execution context handed to a running background job.
 ///
 /// Exposes application services, reply target, and key-owner session dispatch,
 /// while explicitly rejecting interactive waits via [`Self::wait_for_next_message`].
@@ -156,7 +156,7 @@ impl<S, R> BackgroundContext<S, R> {
         (self.dispatch_to_owner)(self.target_key.clone(), mutation_payload).await
     }
 
-    /// Explicitly reject waiting for the next user message inside a background job (`AC-S4.4`).
+    /// Explicitly reject waiting for the next user message inside a background job.
     pub const fn wait_for_next_message(&self) -> Result<(), JobError> {
         Err(JobError::InteractiveWaitDisallowed)
     }
@@ -166,7 +166,7 @@ impl<S, R> BackgroundContext<S, R> {
 pub type ContextCreateFuture<'a, S, R> =
     Pin<Box<dyn Future<Output = Result<(S, R), String>> + Send + 'a>>;
 
-/// Trait constructing [`BackgroundContext`] inputs for each job invocation (`AC-S4.4`).
+/// Trait constructing [`BackgroundContext`] inputs for each job invocation.
 pub trait BackgroundContextFactory<S, R>: Send + Sync + 'static {
     /// Create `(services, reply_target)` for `target_key`. Transient errors are retried
     /// according to [`ContextRetryPolicy`].
@@ -187,7 +187,7 @@ pub struct JobRunOutcome {
     pub result: Result<(), JobError>,
 }
 
-/// Explicit shutdown report returned by [`JobRunner::shutdown`] (`AC-S4.4`).
+/// Explicit shutdown report returned by [`JobRunner::shutdown`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchedulerShutdownReport {
     /// Number of in-flight jobs that completed before the shutdown grace deadline.
@@ -224,7 +224,7 @@ impl Default for RunnerState {
 /// Tokio background job runner supporting named handlers, cancellation before and
 /// during execution (waking retry sleeps and aborting inner handler tasks to full
 /// quiescence), context-creation retries, panic containment, and structured
-/// telemetry (`AC-S4.1`, `AC-S4.3`, `AC-S4.4`, `R3`).
+/// telemetry.
 pub struct JobRunner<S, R, F> {
     factory: Arc<F>,
     retry: ContextRetryPolicy,
@@ -266,12 +266,12 @@ where
         }
     }
 
-    /// Attach a structured [`TelemetrySink`] observing job and shutdown events (`R3`).
+    /// Attach a structured [`TelemetrySink`] observing job and shutdown events.
     pub fn add_telemetry_sink(&self, sink: impl TelemetrySink) -> SinkId {
         self.telemetry.add_sink(sink)
     }
 
-    /// Register a named background job handler (`AC-S4.1`).
+    /// Register a named background job handler.
     pub fn register<H, Fut>(&self, name: impl Into<String>, handler: H)
     where
         H: Fn(BackgroundContext<S, R>) -> Fut + Send + Sync + 'static,
@@ -295,7 +295,7 @@ where
     }
 
     /// Cancel an in-flight job by ID, immediately waking any retry sleep and aborting
-    /// the inner handler task cleanly (`AC-S4.1`).
+    /// the inner handler task cleanly.
     pub fn cancel_running(&self, job_id: &str) -> bool {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = state.running.get(job_id) {
@@ -390,7 +390,7 @@ where
     }
 
     /// Close job intake, await running jobs up to `grace`, and on timeout abort
-    /// inner handler tasks and await full quiescence (`AC-S4.4`).
+    /// inner handler tasks and await full quiescence.
     ///
     /// Concurrent or repeated calls share the same drain state and observe the
     /// identical [`SchedulerShutdownReport`].
@@ -679,7 +679,7 @@ const fn classify_job_result(res: &Result<(), JobError>) -> JobOutcomeKind {
     }
 }
 
-/// Persisted schedule descriptor managed by [`Scheduler`] (`S4`).
+/// Persisted schedule descriptor managed by [`Scheduler`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScheduledJob {
     /// Stable job identifier (replacing by ID increments `generation`).
@@ -734,7 +734,7 @@ pub trait ScheduleBackend: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<ScheduledJob>, String>> + Send;
 }
 
-/// Complete `S4` scheduler runtime combining a pluggable [`ScheduleBackend`] with
+/// Persistent scheduler runtime combining a pluggable [`ScheduleBackend`] with
 /// [`JobRunner`] for `run_after`, `run_every`, replacement by ID, cancellation before
 /// and during execution, CAS claiming, and a controlled-clock background loop.
 pub struct Scheduler<S, R, F, B> {
@@ -778,7 +778,7 @@ where
         &self.backend
     }
 
-    /// Register a named background job handler (`AC-S4.1`).
+    /// Register a named background job handler.
     pub fn register_handler<H, Fut>(&self, name: impl Into<String>, handler: H)
     where
         H: Fn(BackgroundContext<S, R>) -> Fut + Send + Sync + 'static,
@@ -787,7 +787,7 @@ where
         self.runner.register(name, handler);
     }
 
-    /// Schedule (or replace by ID) a one-shot job firing after `delay` (`AC-S4.1`).
+    /// Schedule (or replace by ID) a one-shot job firing after `delay`.
     pub async fn run_after(
         &self,
         job_id: &str,
@@ -803,7 +803,7 @@ where
             .await
     }
 
-    /// Schedule (or replace by ID) a recurring job firing every `interval` (`AC-S4.1`).
+    /// Schedule (or replace by ID) a recurring job firing every `interval`.
     pub async fn run_every(
         &self,
         job_id: &str,
@@ -828,7 +828,7 @@ where
             .await
     }
 
-    /// Cancel a job both in persistent storage (if pending) AND in flight (if executing) (`AC-S4.1`).
+    /// Cancel a job both in persistent storage (if pending) and in flight (if executing).
     ///
     /// Returns `true` if either a pending schedule or a running job was cancelled.
     pub async fn cancel(&self, job_id: &str) -> Result<bool, String> {
@@ -837,7 +837,7 @@ where
         Ok(pending_cancelled || running_cancelled)
     }
 
-    /// List currently pending active jobs ordered by `(next_run_ms, job_id)` (`AC-S4.1`).
+    /// List currently pending active jobs ordered by `(next_run_ms, job_id)`.
     pub async fn list_pending(&self) -> Result<Vec<ScheduledJob>, String> {
         self.backend.list_pending().await
     }

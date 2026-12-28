@@ -1,4 +1,4 @@
-//! SQLite implementation of [`relega_storage::KeyValueStore`] (`S1`).
+//! SQLite implementation of [`relega_storage::KeyValueStore`].
 //!
 //! Configures `WAL` journal mode on file-backed databases, enables and verifies
 //! `PRAGMA synchronous = FULL` on every connection, validates custom table names,
@@ -79,7 +79,7 @@ impl<C: Clock> SqliteStore<C> {
         })
     }
 
-    /// Re-run schema migration idempotently (`AC-S1.4`).
+    /// Re-run schema migration idempotently without disturbing existing rows.
     pub fn migrate(&self) -> Result<(), StorageError> {
         let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         migrate_kv_table(&conn, &self.table)

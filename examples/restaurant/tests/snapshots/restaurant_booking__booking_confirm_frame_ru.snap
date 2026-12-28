@@ -1,0 +1,22 @@
+---
+source: examples/restaurant/tests/restaurant_booking.rs
+expression: "window_frame(&render_booking_confirm_frame(&sample_booking, \"ru\", &i18n))"
+---
+parse_mode: HTML
+---
+🎉 Подтвердите бронь:
+
+📅 Дата: 2024-12-25
+🕐 Время: 19:30
+👥 Гостей: 4
+📍 Зона: 🌿 Терраса
+✨ Пожелания: 🎂 Праздничный торт, 💐 Цветы на стол
+🏠 Доставка торта: Springfield, Evergreen Terrace 742
+🍽️ Ресторан: Bella Vista Restaurant
+
+Мы подберём для вас свободный столик!
+---
+[ ✅ Подтвердить бронь ](book)
+[ 🏠 Указать адрес доставки ](address)
+[ 📷 Посмотреть зал ](photo)
+[ ‹ Назад ](back)

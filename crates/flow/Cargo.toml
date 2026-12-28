@@ -1,6 +1,6 @@
 [package]
 name = "relega-flow"
-description = "Persistent multi-step flows with versioned state, dual deadlines, S3 commits, and MSG5 durable races"
+description = "Persistent multi-step flows, live-message dialogs, dual deadlines, and durable workflow drivers"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

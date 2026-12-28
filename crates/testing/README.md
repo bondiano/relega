@@ -2,7 +2,7 @@
 
 Bot tests without networking, tokens, or timer waits. Add this crate under `[dev-dependencies]`. A conversation feeds real `Update` values into `ChatActor::receive`, running the same plugins, access checks, and middleware as production.
 
-[ADR on conversation test boundaries](../../docs/decisions/accepted/testing/conversation.md)
+[Testing guide](../../docs/testing.md) · [ADR on conversation test boundaries](../../docs/decisions/accepted/testing/conversation.md) · [Telegram bot guide](../../docs/telegram-guide.md)
 
 ## Two-user conversation
 
@@ -51,7 +51,7 @@ Each `send*` starts a new step. Assertions inspect only calls made during that s
 
 ## Sessions and time
 
-`as_user(id)`, `in_chat(id, kind)`, and `at(unix_seconds)` apply to subsequent events. Defaults are private chat `123456789`, user `987654321`, and timestamp `1640995200`. The first `update_id` is 1. Use `at` to test logic based on message dates. It leaves runtime timers and the system clock untouched. See [runtime tests](../../docs/roadmap/testing.md#t2) for independent timer control.
+`as_user(id)`, `in_chat(id, kind)`, and `at(unix_seconds)` apply to subsequent events. Defaults are private chat `123456789`, user `987654321`, and timestamp `1640995200`. The first `update_id` is 1. Use `at` to test logic based on message dates. It leaves runtime timers and the system clock untouched. See the [testing guide](../../docs/testing.md) and [`rig`](src/rig.rs) for independent Tokio timer and concurrency control.
 
 By default, conversations and the actor registry share [`by_chat_and_sender`](../core/src/session.rs). It picks the owner from the event payload. For example, user 7's private message in chat 7 and their inline query land in separate sessions. An empty update or multiple events in one update fails with the step number and reason.
 
@@ -101,7 +101,7 @@ The [`render`](src/render.rs) module provides token-free, byte-deterministic sna
 
 ## Live-message dialog driver and navigation graphs (`dialog` feature)
 
-Enable `features = ["dialog"]` on `relega-testing` to drive `D4`/`D5` dialogs offline through real `Update`s, `Bot` + `FlowRegistryPlugin`, and `ChatActor`, and to export deterministic navigation graphs:
+Enable `features = ["dialog"]` on `relega-testing` to drive live-message dialogs offline through real `Update`s, `Bot` + `FlowRegistryPlugin`, and `ChatActor`, and to export deterministic navigation graphs:
 
 ```rust,ignore
 use relega_testing::dialog_driver::DialogDriver;
@@ -148,8 +148,8 @@ See [rig tests](tests/rig.rs) for polling with `start_polling`, key-selector par
 
 ## Scope
 
-- The Telegram `Router` matches all 29 Bot API update kinds (messages, commands, `FromStr` command args, callbacks, inline queries, `chosen_inline_result`, payments, `web_app_data`, reactions, polls, membership, boosts, business events, and widgets) in strict declaration order; the [button conversation](tests/conversation.rs) and [`tests/p2_p3_routing_middleware.rs`](../../tests/p2_p3_routing_middleware.rs) exercise both `Router` and plain `Plugin` handlers. For a custom event, drive [the actor directly](../core/tests/agents.rs) or use a [loopback client](../../examples/webchat/src/tests.rs).
-- The mock logs attempts before choosing a response. An observed request may have failed. Assert the error or outcome and the session separately. Recovery and delivery require checks at the [store and receiver](../../docs/roadmap/testing.md#t2).
+- The Telegram `Router` matches all 29 Bot API update kinds (messages, commands, `FromStr` command args, callbacks, inline queries, `chosen_inline_result`, payments, `web_app_data`, reactions, polls, membership, boosts, business events, and widgets) in strict declaration order; the [button conversation](tests/conversation.rs) and [`tests/routing_and_middleware.rs`](../../tests/routing_and_middleware.rs) exercise both `Router` and plain `Plugin` handlers. For a custom event, drive [the actor directly](../core/tests/agents.rs) or use a [loopback client](../../examples/webchat/src/tests.rs).
+- The mock logs attempts before choosing a response. An observed request may have failed. Assert the error or outcome and the session separately. Crash recovery and external delivery guarantees require checks at the durable store and receiver directly (see [testing crash recovery](../../docs/testing.md#4-testing-crash-recovery-and-distributed-faults) and [recovery rules](../../docs/messaging.md#recovery)).
 - For an isolated plugin, call `run_plugin(&plugin, &session, &deps, &update)` (or async `call_plugin`) with [`Factory`](src/factory.rs) and inspect `Change` and the call log. For pure transitions, call `Profile::step` directly.
 - Conversations drive actors sequentially in memory. Enable `features = ["tokio"]` for concurrent [`rig`](src/rig.rs) tests (mailboxes, barriers, and idle eviction).
 

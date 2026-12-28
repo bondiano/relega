@@ -1,53 +1,37 @@
-# Bella Vista Restaurant Example (`D4` / `D5` / `E3` / `T3`)
+# Bella Vista Restaurant Bot
 
-Full M4 live-message dialog example ported from Telega's `06-restaurant-booking`
-and hardened with Relega's `S3` operational-key commits, `S7` durable outbox,
-`MSG5` confirm-vs-timeout races, mandatory `@<rev>` callback revision guards,
-`relega-i18n` TOML catalogs, `DialogEnv`, `#[derive(DialogForm)]`,
-`#[derive(RadioChoice)]`, and the compile-time-verified `dialog!` DSL.
+[Project](../../README.md) · [Examples](../README.md) · [Telegram Guide](../../docs/telegram-guide.md) · [Storage](../../docs/storage.md) · [Testing](../../docs/testing.md)
 
-## What is included
+Full-featured Telegram live-message dialog bot built with Relega's `dialog!` DSL, `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`, `DialogEnv`, `relega-i18n` TOML catalogs, SQLite operational-key commits, durable outbox tracking, and `insta` frame and graph snapshots.
 
-- **Guest registration dialog** (`src/dialogs.rs`): `#[derive(DialogForm)]`
-  wizard (`Registration`: `name -> phone -> email -> confirm`) with compile-time
-  64-byte budget checks, typestate confirm wiring, non-`Option` validated state,
-  automatic localized validation banners, built-in `Back` navigation, and `S3`
-  `OperationLedger` profile commit before completion, isolated per user in
-  shared chats.
-- **Live-DB menu dialog** (`src/dialogs.rs`, `src/menu.rs`): typed `dialog!`
-  with generated `MenuStep`, typed `ActionArg` (`CategoryId`) buttons, `load`
-  live DB loaders, localized plural item counts, and `paged_select` (`items_ctx`
-  + `bind: state.dish_id`); deleting a dish between renders shows a localized
-  explanation on refresh and removes the deleted dish when returning to the
-  category list.
-- **Table booking dialog** (`src/dialogs.rs`, `src/db.rs`): typed `dialog!`
-  with generated `BookStep`, scoped `Nav`/`WindowUi`, validated date prompt,
-  12 evening time slots (`17:00..22:30`) paged 6 per page via bound
-  `paged_select`, bound `counter` guest count (`1..=12`), `#[derive(RadioChoice)]`
-  `radio` seating zone (`Zone`), bound `multiselect` extras (including clearing
-  all extras), dining-hall `photo` media transition (`text <-> media`), embedded
-  reusable `#[derive(DialogForm)]` `Address` subdialog (`city -> street`,
-  compile-time `assert_sub_fits` budget check), `/cancel` command wiring, and
-  `confirm` committing under a unique per-booking `S3` operational key before
-  `Nav::done()`.
-- **Bilingual RU/EN localization** (`locales/en.toml`, `locales/ru.toml`,
-  `src/i18n.rs`, `src/dialogs.rs`): cheap-clone `relega_i18n::Catalog` provided
-  once via `DialogEnv` on `RestaurantDeps`, driving copy, errors, widget labels,
-  stale-button replies, Russian plurals, and live `/lang` switching via
-  `switch_language` (`SetMyCommands` + persisted locale + `dialog::refresh_all`).
-- **Runnable SQLite + Polling bot** (`src/main.rs`): wired via `DialogApp`,
-  `DynClient`, `DynKeyValueStore`, unified `#[derive(BotCommands)]` dispatch
-  (`RestaurantCommand`), `SqliteStore`, `relega-reqwest`, and `relega-tokio`
-  with no custom mock transport or generic `where` boilerplate.
-- **M4 Acceptance, Snapshots & Crash Matrix**
-  (`tests/restaurant_m4_acceptance.rs`): all 8 steps of
-  [`parity.md#restaurant`](../../docs/roadmap/parity.md#restaurant) against
-  SQLite with `ManualClock`, real OS child-process `abort()` crash boundaries,
-  plus all 8 `insta` UI and connected Mermaid graph snapshots.
+## Architecture and Modules
 
-## Running
+- **Guest registration dialog (`src/dialogs.rs` — `registration_dialog`):** `#[derive(DialogForm)]` wizard (`Registration`: `name -> phone -> email -> confirm`) with compile-time 64-byte callback budget checks, typestate confirm wiring, non-`Option` validated state, localized validation banners, built-in `Back` navigation, and idempotent `OperationLedger` profile commit before `Done`. State and profiles are isolated per `(bot_key, session_key)` in shared chats.
+- **Live-DB menu dialog (`src/dialogs.rs`, `src/menu.rs` — `menu_dialog`):** Typed `dialog!` with generated `MenuStep`, `ActionArg` (`CategoryId`) buttons, live catalog loaders, localized plural item counts, and `paged_select`. Deleting a dish from `MenuCatalog` between renders displays a localized missing-dish notice on refresh and removes that dish when returning to the category list.
+- **Table booking dialog (`src/dialogs.rs`, `src/db.rs` — `booking_dialog`):** Typed `dialog!` with generated `BookStep`, scoped `Nav`/`WindowUi`, ISO date validation, 12 evening time slots (`17:00..22:30`) paged 6 per page via `paged_select`, guest `counter` (`1..=12`), `#[derive(RadioChoice)]` seating `radio` (`Zone`), `multiselect` extras (including clearing all extras), dining-hall `photo` media transition (`text <-> media`), embedded reusable `#[derive(DialogForm)]` `Address` subdialog (`city -> street` with compile-time `assert_sub_fits` budget check), `/cancel` handling, and idempotent confirmation commit before `Nav::done()`.
+- **Domain repository (`src/db.rs` — `RestaurantDb`):** Wraps `KeyValueStore` and `OperationLedger` with unique per-booking operational keys (`booking_confirm:<booking_id>`). Writes the authoritative ledger row first and lazily repairs secondary lookup indexes on read or retry after a mid-write crash.
+- **Bilingual RU/EN localization (`locales/en.toml`, `locales/ru.toml`, `src/i18n.rs`):** Cheap-clone `relega_i18n::Catalog` exposed via `DialogEnv` on `RestaurantDeps`, driving copy, validation banners, widget labels, stale-button toasts, Russian plurals, startup `setMyCommands`, and live `/lang` switching (`switch_language` persists locale, updates bot commands, and calls `dialog::refresh_all`).
+- **Runnable bot (`src/main.rs`):** Wires `DialogApp`, `DynClient`, `DynKeyValueStore`, `#[derive(BotCommands)]` (`RestaurantCommand`), `SqliteStore`, `relega-reqwest`, and `relega-tokio` polling.
+- **Integration, snapshot, and crash suite (`tests/restaurant_booking.rs`):** Verifies live-DB menu edits, RU/EN live switching, stale/foreign callback guards, `/cancel`, multi-booking key uniqueness, real OS child-process `abort()` crashes, confirm-vs-timeout races, lost notification responses, and all 8 `insta` frame and Mermaid graph snapshots.
+
+## Guarantees and Failure Boundaries
+
+- **Commit before completion:** Both registration and booking commit their `OperationLedger` entry before returning `Done`, so single-booking guarantees never depend on `on_done` running cleanly.
+- **Callback revision and ownership guards:** Every inline callback carries `@<rev>` and is scoped to the owning user and active live message ID; clicks from old messages, other chat members, or closed/cancelled dialogs return a localized stale toast without mutating bookings.
+- **OS crash recovery matrix:**
+  - Crash mid-subdialog (`delivery_address.street`): reopening SQLite restores persisted locale, subdialog step, and parent booking fields cleanly.
+  - Crash before domain commit: zero bookings and zero notifications; retrying confirm creates exactly one booking.
+  - Crash after domain commit, before dialog deletion: booking is already visible in the ledger and bookings list; retrying confirm hits the operational key idempotently and closes the form with still one booking.
+  - Crash after dialog deletion, before notification: booking remains committed, dialog is closed, and replayed confirm clicks return stale.
+  - Lost notification response after remote send (`SqliteDurableHost`): booking receipt and domain operation remain `Committed`, while only the outbox notification enters `EffectStatus::Unknown` and blocks blind duplicate sends (`DurableError::BlockedByUnknown`).
+- **Confirm-vs-timeout race:** Strict `>` timeout comparison resolves ties in favor of an active confirmation; once confirmation wins, the losing timeout produces `StaleAttempt`, and replaying the winning `command_id` returns `AlreadyCompleted` without disturbing a subsequent booking dialog on the same address.
+
+## Run and Test
 
 ```sh
-BOT_TOKEN=<your_bot_token> cargo run -p relega-restaurant
-cargo test -p relega-restaurant
+# Offline integration, snapshot, and crash-matrix tests
+cargo test --locked -p relega-restaurant
+
+# Live Telegram polling bot (optional: RESTAURANT_DB=bella-vista.sqlite)
+BOT_TOKEN=<your_bot_token> cargo run --locked -p relega-restaurant
 ```

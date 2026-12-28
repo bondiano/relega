@@ -1,6 +1,6 @@
 [package]
 name = "relega-postgres"
-description = "PostgreSQL storage backend (S5 KV parity + S7/S8 durable turn host) for Relega"
+description = "PostgreSQL key-value store and transactional durable turn host for Relega"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,5 +1,6 @@
-//! Single-process SQLite durable turn host (`S7`), reliable outbox (`MSG2`),
-//! and resumable event publication/subscriptions (`MSG3`).
+//! Single-process SQLite durable turn host supporting two-transaction turns,
+//! reliable fenced outbox delivery, resumable event subscriptions, durable
+//! schedules, and crash-safe two-phase stream compaction.
 //!
 //! Uses a single file-backed SQLite database in `WAL` mode with verified
 //! `PRAGMA synchronous = FULL` so both transactions (`Admission` and
@@ -48,7 +49,8 @@ struct StreamMetaRow {
     cp_snap: Option<Vec<u8>>,
 }
 
-/// Deterministic crash-injection points for OS child-process crash-matrix tests (`S7`, `MSG2`).
+/// Deterministic crash-injection points for OS child-process crash-matrix verification
+/// across durable turns, outbox claims, schedule admission, and stream compaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrashPoint {
     /// Hard-abort process inside Transaction 1 immediately before `COMMIT`.
@@ -61,23 +63,24 @@ pub enum CrashPoint {
     AfterCompletionCommit,
     /// Hard-abort process immediately after persisting an outbox `Effect claim`, before sending.
     AfterEffectClaim,
-    /// Hard-abort process inside atomic `MSG5` schedule `admit+advance` immediately before `COMMIT`.
+    /// Hard-abort process inside atomic durable schedule `admit+advance` immediately before `COMMIT`.
     BeforeScheduleAdmitCommit,
-    /// Hard-abort process immediately after atomic `MSG5` schedule `admit+advance` commits.
+    /// Hard-abort process immediately after atomic durable schedule `admit+advance` commits.
     AfterScheduleAdmitCommit,
-    /// Hard-abort process immediately after baseline `S4` CAS claim commits, before execution.
+    /// Hard-abort process immediately after a non-transactional schedule CAS claim commits, before execution.
     AfterS4ClaimBeforeExecute,
-    /// Hard-abort process inside `S8` checkpoint staging immediately before `COMMIT` (`AC-S8.3`).
+    /// Hard-abort process inside checkpoint staging immediately before `COMMIT`.
     BeforeCheckpointInstall,
-    /// Hard-abort process immediately after `S8` staging checkpoint commits, before verification/promotion (`AC-S8.3`).
+    /// Hard-abort process immediately after a staging checkpoint commits, before verification/promotion.
     AfterCheckpointInstallBeforePromote,
-    /// Hard-abort process immediately after `S8` checkpoint promotion commits, before pruning (`AC-S8.3`).
+    /// Hard-abort process immediately after checkpoint promotion commits, before pruning.
     AfterCheckpointPromoteBeforePrune,
-    /// Hard-abort process during `S8` batched pruning after the first batch commits (`AC-S8.3`).
+    /// Hard-abort process during batched stream pruning after the first batch commits.
     DuringPrune,
 }
 
-/// File-backed SQLite WAL host implementing `S7`, `MSG2`, and `MSG3`.
+/// File-backed SQLite WAL [`DurableHost`] supporting two-transaction durable turns,
+/// fenced outbox delivery, stream subscriptions, schedules, and two-phase compaction.
 #[derive(Clone)]
 pub struct SqliteDurableHost<C = SystemClock> {
     conn: Arc<Mutex<Connection>>,
@@ -235,7 +238,7 @@ impl<C: Clock> SqliteDurableHost<C> {
     }
 
     /// Transaction 1 (`Admission`): atomically deduplicate, validate inbox quota,
-    /// assign per-address `seq`, and persist inbox + receipt rows (`AC-S7.1`).
+    /// assign per-address `seq`, and persist inbox + receipt rows.
     pub fn admit(&self, req: &AdmitRequest) -> Result<AdmitOutcome, DurableError> {
         if matches!(req.policy, DeliveryPolicy::BestEffort) {
             return Err(DurableError::UnsupportedPolicy(req.policy));
@@ -435,12 +438,12 @@ impl<C: Clock> SqliteDurableHost<C> {
 
     /// Transaction 2 (`Completion`): atomically verify owner/epoch/revision/head,
     /// persist snapshot, optional domain operation key, facts, outbox intents,
-    /// finalize receipt, and dequeue the inbox head (`AC-S7.2`).
+    /// finalize receipt, and dequeue the inbox head.
     pub fn complete_turn(&self, commit: TurnCommit) -> Result<AckStatus, DurableError> {
         self.complete_turn_with_schedules(commit, &[])
     }
 
-    /// Transaction 2 (`Completion` + `MSG5` timers): atomically commit the turn
+    /// Transaction 2 (`Completion` with schedules): atomically commit the turn
     /// alongside schedule upserts/cancellations in one SQLite `BEGIN IMMEDIATE` transaction.
     pub fn complete_turn_with_schedules(
         &self,
@@ -450,8 +453,8 @@ impl<C: Clock> SqliteDurableHost<C> {
         self.complete_turn_guarded(commit, schedule_ops, None)
     }
 
-    /// Transaction 2 (`Completion` + `MSG5` timers + `S8` per-address stream revision CAS):
-    /// atomically verifies owner/epoch/revision/head and optional expected stream revision (`AC-S8.1`).
+    /// Transaction 2 (`Completion` with schedules and stream revision guard):
+    /// atomically verifies owner/epoch/revision/head and optional expected stream revision.
     pub fn complete_turn_guarded(
         &self,
         commit: TurnCommit,
@@ -548,7 +551,7 @@ impl<C: Clock> SqliteDurableHost<C> {
     }
 
     /// Record a transient execution error on the head inbox item with bounded
-    /// backoff and retry budget exhaustion (`AC-MSG2.4`).
+    /// backoff and retry budget exhaustion.
     pub fn record_turn_failure(
         &self,
         failure: &TurnFailure<'_>,
@@ -600,7 +603,7 @@ impl<C: Clock> SqliteDurableHost<C> {
         })
     }
 
-    /// Manually re-enable an exhausted head entry under explicit authorization (`AC-MSG2.4`).
+    /// Manually re-enable an exhausted head entry under explicit authorization.
     pub fn manual_retry_head(
         &self,
         address: &str,
@@ -638,8 +641,7 @@ impl<C: Clock> SqliteDurableHost<C> {
         })
     }
 
-    /// Persist a fenced pre-send `Effect claim` for the head unresolved effect of `address`
-    /// (`AC-S7.3`, `AC-MSG2.3`).
+    /// Persist a fenced pre-send `Effect claim` for the head unresolved effect of `address`.
     ///
     /// If a prior process crashed with a non-idempotent effect in `Claimed` state,
     /// recovery automatically promotes it to `Unknown` and blocks dependent sends
@@ -758,7 +760,7 @@ impl<C: Clock> SqliteDurableHost<C> {
         Ok(())
     }
 
-    /// Record an ambiguous send outcome as `Unknown`, blocking dependent sends (`AC-MSG2.3`).
+    /// Record an ambiguous send outcome as `Unknown`, blocking dependent sends.
     pub fn mark_effect_unknown(
         &self,
         id: &DurableEffectId,
@@ -792,7 +794,7 @@ impl<C: Clock> SqliteDurableHost<C> {
         Ok(())
     }
 
-    /// Record a known retryable or terminal send refusal with bounded backoff (`AC-MSG2.4`).
+    /// Record a known retryable or terminal send refusal with bounded backoff.
     pub fn mark_effect_retry_or_fail(
         &self,
         id: &DurableEffectId,
@@ -852,7 +854,7 @@ impl<C: Clock> SqliteDurableHost<C> {
         Ok(next_status)
     }
 
-    /// Explicitly reconcile an `Unknown` effect under operator authorization (`AC-MSG2.3`).
+    /// Explicitly reconcile an `Unknown` effect under operator authorization.
     pub fn reconcile_unknown(
         &self,
         id: &DurableEffectId,
@@ -907,8 +909,8 @@ impl<C: Clock> SqliteDurableHost<C> {
         Ok(rows)
     }
 
-    /// Record the confirmed ingress offset for `source_stream` (for example Telegram polling
-    /// `offset = 45` in `AC-S7.4`).
+    /// Record the confirmed ingress offset for `source_stream` (for example a contiguous
+    /// Telegram polling offset such as `offset = 45`).
     pub fn confirm_source_offset(
         &self,
         source_stream: &str,
@@ -940,7 +942,7 @@ impl<C: Clock> SqliteDurableHost<C> {
     }
 
     /// Prune completed receipts whose TTL has expired AND whose `source_id` (if any)
-    /// is strictly below the confirmed ingress offset (`AC-S7.3`, `AC-S7.4`).
+    /// is strictly below the confirmed ingress offset.
     ///
     /// Active (`accepted`) receipts and receipts pinned behind an unconfirmed source gap
     /// are NEVER pruned.
@@ -968,7 +970,7 @@ impl<C: Clock> SqliteDurableHost<C> {
         Ok(removed)
     }
 
-    /// Register or fetch a durable `MSG3` subscription.
+    /// Register or fetch a durable stream subscription.
     pub fn register_subscription(
         &self,
         sub_id: &str,
@@ -1019,7 +1021,7 @@ impl<C: Clock> SqliteDurableHost<C> {
     }
 
     /// Poll committed stream facts from a subscription cursor with bounded in-flight
-    /// backpressure and explicit compaction gap detection (`AC-MSG3.1`..`AC-MSG3.4`).
+    /// backpressure and explicit compaction gap detection.
     pub fn poll_subscription(
         &self,
         sub_id: &str,
@@ -1108,7 +1110,7 @@ impl<C: Clock> SqliteDurableHost<C> {
     }
 
     /// Acknowledge processed stream position, advancing durable `acked_pos` strictly
-    /// along the contiguous prefix (out-of-order acks never skip an earlier gap) (`AC-MSG3.3`).
+    /// along the contiguous prefix (out-of-order acks never skip an earlier gap).
     pub fn ack_subscription(
         &self,
         sub_id: &str,
@@ -1154,7 +1156,7 @@ impl<C: Clock> SqliteDurableHost<C> {
     }
 
     /// Compact stream events strictly older than `retain_from_pos` while persisting
-    /// a compatible checkpoint snapshot (`AC-MSG3.4`).
+    /// a compatible checkpoint snapshot.
     pub fn compact_stream(
         &self,
         stream_id: &str,
@@ -1209,7 +1211,7 @@ impl<C: Clock> SqliteDurableHost<C> {
     }
 
     /// Resynchronize a lagging subscription cursor to `checkpoint_pos` after applying
-    /// a gap snapshot (`AC-MSG3.4`).
+    /// a gap snapshot.
     pub fn resync_subscription(
         &self,
         sub_id: &str,
@@ -1232,7 +1234,7 @@ impl<C: Clock> SqliteDurableHost<C> {
     }
 
     /// Fetch committed stream events directly starting after `after_pos` (used for
-    /// authorized cursor replay and `A4` fetch-by-sequence).
+    /// authorized cursor replay and fetch-by-sequence recovery).
     pub fn read_stream_after(
         &self,
         stream_id: &str,
@@ -1290,7 +1292,7 @@ impl<C: Clock> SqliteDurableHost<C> {
         Ok(SubscriptionPoll::Events(events))
     }
 
-    /// Inspect current monotonic stream revision (`0` if stream is empty) (`AC-S8.1`).
+    /// Inspect current monotonic stream revision (`0` if stream is empty).
     pub fn stream_revision(&self, stream_id: &str) -> Result<u64, DurableError> {
         let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         let latest: Option<i64> = conn
@@ -1304,7 +1306,7 @@ impl<C: Clock> SqliteDurableHost<C> {
         Ok(latest.map_or(0, i64_to_u64))
     }
 
-    /// Phase 1 of safe compaction (`AC-S8.3`): write a CRC32-protected staging checkpoint
+    /// Phase 1 of safe compaction: write a CRC32-protected staging checkpoint
     /// before verification and promotion.
     pub fn install_staging_checkpoint(
         &self,
@@ -1353,7 +1355,7 @@ impl<C: Clock> SqliteDurableHost<C> {
         Ok(cp)
     }
 
-    /// Phase 2 of safe compaction (`AC-S8.3`): read back the staging checkpoint, verify its
+    /// Phase 2 of safe compaction: read back the staging checkpoint, verify its
     /// `Staging` state, monotonic position, CRC32, decodeability via `verify_snapshot`, and
     /// suffix continuity, then atomically promote it to `Active` while retaining at most the
     /// latest 2 `Superseded` checkpoints for fallback.
@@ -1465,7 +1467,7 @@ impl<C: Clock> SqliteDurableHost<C> {
         })
     }
 
-    /// Phase 3 of safe compaction (`AC-S8.3`): prune stream facts strictly below
+    /// Phase 3 of safe compaction: prune stream facts strictly below
     /// `retain_from_pos` in bounded batches, recomputing retention boundaries and
     /// verifying active checkpoint integrity inside EVERY `BEGIN IMMEDIATE` transaction.
     pub fn prune_stream_with_policy(
@@ -1565,7 +1567,7 @@ impl<C: Clock> SqliteDurableHost<C> {
         }
     }
 
-    /// Load all persisted checkpoint generations for `stream_id` (`AC-S8.2`).
+    /// Load all persisted checkpoint generations for `stream_id`.
     pub fn load_checkpoints(
         &self,
         stream_id: &str,
@@ -1575,7 +1577,7 @@ impl<C: Clock> SqliteDurableHost<C> {
     }
 
     /// Load `(earliest_pos, latest_pos, events)` atomically inside one SQLite read
-    /// transaction (`AC-S8.2`).
+    /// transaction.
     pub fn load_stream_range(
         &self,
         stream_id: &str,
@@ -1592,7 +1594,7 @@ impl<C: Clock> SqliteDurableHost<C> {
     }
 
     /// Atomically load checkpoints, stream bounds, and retained events from one
-    /// consistent SQLite WAL read transaction (`AC-S8.2`).
+    /// consistent SQLite WAL read transaction.
     pub fn load_replay_snapshot(&self, stream_id: &str) -> Result<ReplaySnapshot, DurableError> {
         let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         let tx = conn
@@ -1616,7 +1618,7 @@ impl<C: Clock> SqliteDurableHost<C> {
         })
     }
 
-    /// Inspect stored domain operational key payload (`AC-S7.2`).
+    /// Inspect stored domain operational key payload.
     pub fn domain_operation(&self, op_key: &str) -> Result<Option<Vec<u8>>, DurableError> {
         let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         conn.query_row(
@@ -1629,7 +1631,7 @@ impl<C: Clock> SqliteDurableHost<C> {
         .map_err(DurableError::Storage)
     }
 
-    /// Insert or replace a schedule by `schedule_id`, incrementing `generation` (`S4`, `MSG5`).
+    /// Insert or replace a schedule by `schedule_id`, incrementing `generation`.
     pub fn upsert_schedule(&self, spec: &ScheduleSpec) -> Result<ScheduleRecord, DurableError> {
         let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         let tx = conn
@@ -1673,7 +1675,7 @@ impl<C: Clock> SqliteDurableHost<C> {
         .map_err(DurableError::Storage)
     }
 
-    /// List all active pending schedules ordered by `(next_run_ms, schedule_id)` (`AC-S4.1`).
+    /// List all active pending schedules ordered by `(next_run_ms, schedule_id)`.
     pub fn list_pending_schedules(&self) -> Result<Vec<ScheduleRecord>, DurableError> {
         let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         let mut stmt = conn
@@ -1693,9 +1695,8 @@ impl<C: Clock> SqliteDurableHost<C> {
         Ok(rows)
     }
 
-    /// Baseline `S4` CAS claim: atomically claim one due schedule by verifying
-    /// `(generation, next_run_ms, active=1)` and advancing `next_run_ms` BEFORE execution
-    /// (`AC-S4.1`, `AC-S4.2`, `AC-S4.3`).
+    /// Non-transactional CAS claim: atomically claim one due schedule by verifying
+    /// `(generation, next_run_ms, active=1)` and advancing `next_run_ms` before execution.
     ///
     /// Returns all due occurrences produced by the schedule's missed-run policy (never
     /// dropping `CatchUpBounded` entries).
@@ -1746,8 +1747,8 @@ impl<C: Clock> SqliteDurableHost<C> {
         Ok(plan.occurrences)
     }
 
-    /// Baseline `S4` poll: claim all currently due schedules whose `handler_name` is known,
-    /// preserving unknown handler records intact for a future compatible deploy (`AC-S4.2`).
+    /// Non-transactional poll: claim all currently due schedules whose `handler_name` is known,
+    /// preserving unknown handler records intact for a future compatible deploy.
     pub fn claim_all_due_s4(
         &self,
         known_handlers: &BTreeSet<String>,
@@ -1790,7 +1791,7 @@ impl<C: Clock> SqliteDurableHost<C> {
         Ok(claimed)
     }
 
-    /// Durable `MSG5` atomic `admit + advance` for one specific `(schedule_id, expected_generation)`.
+    /// Durable atomic `admit + advance` for one specific `(schedule_id, expected_generation)`.
     ///
     /// Races against cancellation or replacement safely: if `schedule_id` was cancelled or
     /// replaced with a newer generation, returns `Ok(Vec::new())` without mutating state.
@@ -1818,7 +1819,7 @@ impl<C: Clock> SqliteDurableHost<C> {
         Ok(admitted)
     }
 
-    /// Durable `MSG5` atomic `admit + advance` across all currently due schedules (`AC-MSG5.1`, `AC-MSG5.2`).
+    /// Durable atomic `admit + advance` across all currently due schedules.
     ///
     /// Runs one atomic `BEGIN IMMEDIATE` transaction **per due schedule** so a full or
     /// paused target inbox (`DurableError::InboxFull`) leaves only that schedule deferred
@@ -3224,7 +3225,7 @@ mod tests {
         assert_eq!(r2.pruned_events, 0);
         assert_eq!(r2.earliest_pos, 6);
 
-        // Tamper with active checkpoint snapshot in SQLite -> MSG3 gap resync must fail closed with Corruption!
+        // Tamper with active checkpoint snapshot in SQLite -> gap resync must fail closed with Corruption.
         {
             let conn = host.conn.lock().unwrap_or_else(PoisonError::into_inner);
             conn.execute(

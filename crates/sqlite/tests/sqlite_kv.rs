@@ -1,4 +1,4 @@
-//! File-backed SQLite S1 conformance, S2 reopen/concurrency, S3, and R3->S3 replay tests.
+//! File-backed SQLite KV conformance, session reopen/concurrency, deduplication, and shutdown handoff replay tests.
 
 use std::env;
 use std::future::{Future, pending, ready};
@@ -66,7 +66,7 @@ impl SessionCodec<RegStep> for RegCodec {
 }
 
 #[tokio::test]
-async fn ac_s1_sqlite_passes_conformance_wal_synchronous_full_reopen_and_two_connections() {
+async fn sqlite_passes_conformance_wal_synchronous_full_reopen_and_two_connections() {
     let dir = tempdir().expect("tempdir");
     let db_path = dir.path().join("kv.sqlite3");
     let clock = ManualClock::new(100_000);
@@ -88,7 +88,7 @@ async fn ac_s1_sqlite_passes_conformance_wal_synchronous_full_reopen_and_two_con
     );
     store.migrate().expect("idempotent re-migration");
 
-    // Full S1 conformance suite on file-backed SQLite.
+    // Full KV conformance suite on file-backed SQLite.
     verify_kv_backend(&store, &clock).await;
 
     // Persist a value, drop store, reopen from disk -> value survives restart.
@@ -134,7 +134,7 @@ async fn ac_s1_sqlite_passes_conformance_wal_synchronous_full_reopen_and_two_con
     assert_eq!(wins, 1);
     assert_eq!(conflicts, 1);
 
-    // SharedStore across two separate SQLite connections: 100 + 100 == 200 (AC-S2.4).
+    // SharedStore across two separate SQLite connections: 100 + 100 == 200.
     let shared_a = SharedStore::new(conn_a);
     let shared_b = SharedStore::new(conn_b);
     let ta = tokio::spawn(async move {
@@ -182,7 +182,7 @@ fn futures_block_cas(
 }
 
 #[tokio::test]
-async fn ac_s2_sqlite_registration_survives_restart_and_fences_stale_owner() {
+async fn sqlite_registration_survives_restart_and_fences_stale_owner() {
     let dir = tempdir().expect("tempdir");
     let db_path = dir.path().join("reg.sqlite3");
 
@@ -291,12 +291,12 @@ impl Plugin<Vec<u64>, &'static str, Arc<Notify>, WorkEvent> for BlockingPlugin {
 }
 
 #[tokio::test]
-async fn ac_r3_3_shutdown_timeout_hands_off_unfinished_to_s3_sqlite_and_replays_once_after_restart()
-{
+async fn shutdown_timeout_hands_off_unfinished_to_sqlite_failure_log_and_replays_once_after_restart()
+ {
     let dir = tempdir().expect("tempdir");
     let db_path = dir.path().join("r3_s3.sqlite3");
 
-    // Process 1: turn times out on shutdown -> on_unfinished records into SQLite S3 FailureLog.
+    // Process 1: turn times out on shutdown -> on_unfinished records into SQLite FailureLog.
     {
         let store = SqliteStore::open(&db_path).expect("open p1");
         let log = FailureLog::new(store, relega_storage::SystemClock);
@@ -382,7 +382,7 @@ async fn ac_r3_3_shutdown_timeout_hands_off_unfinished_to_s3_sqlite_and_replays_
 }
 
 // ============================================================================
-// Registration persistence check after R1 (`docs/roadmap/releases.md#registration`)
+// Registration persistence across restarts and group session key modes
 // ============================================================================
 
 const REG_CHILD_MODE: &str = "RELEGA_REG_RESTART_MODE";
@@ -688,7 +688,7 @@ impl KeyValueStore for FailingKvStore {
     reason = "verifies per-member and by-chat SQLite restarts plus v0/v99 migration and error taxonomy"
 )]
 #[tokio::test]
-async fn ac_m3_registration_two_member_group_isolation_by_chat_restart_and_error_taxonomy() {
+async fn registration_two_member_group_isolation_by_chat_restart_and_error_taxonomy() {
     if let Ok(mode) = env::var(REG_CHILD_MODE) {
         let db = env::var(REG_CHILD_DB).expect("reg child db");
         run_reg_child(&mode, Path::new(&db)).await;
@@ -707,7 +707,7 @@ async fn ac_m3_registration_two_member_group_isolation_by_chat_restart_and_error
         let st = OsCommand::new(&exe)
             .args([
                 "--exact",
-                "ac_m3_registration_two_member_group_isolation_by_chat_restart_and_error_taxonomy",
+                "registration_two_member_group_isolation_by_chat_restart_and_error_taxonomy",
                 "--nocapture",
             ])
             .env(REG_CHILD_MODE, mode)
@@ -726,7 +726,7 @@ async fn ac_m3_registration_two_member_group_isolation_by_chat_restart_and_error
         let st = OsCommand::new(&exe)
             .args([
                 "--exact",
-                "ac_m3_registration_two_member_group_isolation_by_chat_restart_and_error_taxonomy",
+                "registration_two_member_group_isolation_by_chat_restart_and_error_taxonomy",
                 "--nocapture",
             ])
             .env(REG_CHILD_MODE, mode)

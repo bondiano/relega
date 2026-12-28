@@ -1,4 +1,4 @@
-//! Typed Telegram chat actions (`typing`, `upload_photo`, etc.) (`P7`: `AC-P7.4`).
+//! Typed Telegram chat actions (`typing`, `upload_photo`, etc.) and default heartbeat interval.
 
 use core::fmt;
 use core::time::Duration;
@@ -7,10 +7,11 @@ use relega_types::target::ChatTarget;
 
 use crate::requests::SendChatAction;
 
-/// Default repeat interval matching Telega's chat-action heartbeat profile (`AC-P7.4`).
+/// Default repeat interval (4 seconds) for keeping a Telegram chat-action indicator active
+/// (Telegram clears indicators after 5 seconds).
 pub const DEFAULT_CHAT_ACTION_INTERVAL: Duration = Duration::from_secs(4);
 
-/// Strongly typed Telegram `sendChatAction` status indicator (`AC-P7.4`).
+/// Strongly typed Telegram `sendChatAction` status indicator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ChatAction {

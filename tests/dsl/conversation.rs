@@ -1,4 +1,4 @@
-//! Telega-style scripts drive the unified M2 `admin_feature` with real routes, gates,
+//! Conversation scripts driving the unified `admin_feature` with real routes, gates,
 //! middleware, label-based button clicks, and sessions.
 
 use relega::bot::{Bot, Program};

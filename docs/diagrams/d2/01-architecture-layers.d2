@@ -28,7 +28,7 @@ cpp_facade -> cpp_tokio: "Polling, Actors"
 cpp_webrooms -> cpp_room: "GroupRoom, Profile"
 cpp_webrooms -> cpp_tokio: "Registry::keyed"
 cpp_webrooms -> db_sqlite: "SqliteDurableHost\n[feature: durable]"
-cpp_webrooms -> cpp_cnet: "ClusterNode (A4)"
+cpp_webrooms -> cpp_cnet: "ClusterNode"
 
 cpp_discord -> cpp_core: "Profile::step"
 cpp_discord -> cpp_tokio: "Registry::keyed"

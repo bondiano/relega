@@ -1,0 +1,65 @@
+---
+source: crates/testing/tests/dialog_snapshots.rs
+expression: d.transcript()
+---
+1. sendMessage
+{
+  "chat_id": 1,
+  "parse_mode": "HTML",
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:settings:menu@1:lang:en",
+          "text": "EN"
+        },
+        {
+          "callback_data": "dlg:settings:menu@1:lang:ru",
+          "text": "RU"
+        }
+      ],
+      [
+        {
+          "callback_data": "dlg:settings:menu@1:name",
+          "text": "Name"
+        }
+      ],
+      [
+        {
+          "callback_data": "dlg:settings:menu@1:done",
+          "text": "Done"
+        }
+      ]
+    ]
+  },
+  "text": "<b>Settings</b>\nlang: en, name: "
+}
+
+2. deleteMessage
+{
+  "chat_id": 1,
+  "message_id": 1
+}
+
+3. sendMessage
+{
+  "chat_id": 1,
+  "parse_mode": "HTML",
+  "reply_markup": {
+    "inline_keyboard": [
+      [
+        {
+          "callback_data": "dlg:settings:name@2:back",
+          "text": "‹ Back"
+        }
+      ]
+    ]
+  },
+  "text": "Enter your name (current: )"
+}
+
+4. answerCallbackQuery
+{
+  "callback_query_id": "test_callback_query_1",
+  "show_alert": false
+}

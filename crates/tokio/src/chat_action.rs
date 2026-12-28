@@ -1,5 +1,5 @@
 //! Repeating Telegram chat actions (`typing`, `upload_photo`, ...) with immediate fire,
-//! configurable interval (default 4 s), topic/business preservation, and deterministic stop (`P7`: `AC-P7.4`).
+//! configurable interval (default 4 s), topic/business preservation, and deterministic stop.
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
-/// RAII handle keeping a Telegram chat action alive at a fixed interval (`AC-P7.4`).
+/// RAII handle keeping a Telegram chat action alive at a fixed interval.
 ///
 /// The first `sendChatAction` executes immediately during [`Self::start`] (before returning).
 /// Subsequent ticks run on a background Tokio task every `interval` (default 4 s) preserving
@@ -39,7 +39,7 @@ impl fmt::Debug for ChatActionGuard {
 }
 
 impl ChatActionGuard {
-    /// Send `action` to `target` immediately and repeat every `interval` until dropped (`AC-P7.4`).
+    /// Send `action` to `target` immediately and repeat every `interval` until dropped.
     ///
     /// A zero `interval` sends the action once immediately without spawning a repeat task.
     /// Any `sendChatAction` error is ignored so an indicator failure never blocks the handler.
@@ -109,7 +109,7 @@ impl Drop for ChatActionGuard {
 }
 
 /// Router [`Middleware`] running a repeating [`ChatAction`] for the duration of a matched
-/// Telegram route (`AC-P3.2`, `AC-P7.4`).
+/// Telegram route.
 ///
 /// Extracts `Res<A>` (where `D: Provides<A>` and `A: Execute<SendChatAction> + Clone`) and
 /// `Option<ChatTarget>` from the matched update. Chatless updates skip sending chat actions.
@@ -148,13 +148,13 @@ impl<A> ChatActionLayer<A> {
     }
 }
 
-/// Create a `"typing"` middleware layer using the default 4-second interval (`AC-P3.2`, `AC-P7.4`).
+/// Create a `"typing"` middleware layer using the default 4-second interval.
 #[must_use]
 pub const fn typing_layer<A>() -> ChatActionLayer<A> {
     ChatActionLayer::new(ChatAction::Typing)
 }
 
-/// Create a middleware layer for any [`ChatAction`] (`AC-P7.4`).
+/// Create a middleware layer for any [`ChatAction`].
 #[must_use]
 pub const fn chat_action_layer<A>(action: ChatAction, interval: Duration) -> ChatActionLayer<A> {
     ChatActionLayer::new(action).interval(interval)

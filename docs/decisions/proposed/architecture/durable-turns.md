@@ -1,6 +1,6 @@
 # Durable admission, turn completion and external effects
 
-**Status — proposed.** [Decision index](../../README.md) · [Delivery semantics](../../../messaging.md) · [Storage acceptance tests](../../../roadmap/storage.md#s7) · [Distributed host](distributed-chats.md)
+**Status — implemented design spec.** [Decision index](../../README.md) · [Delivery semantics](../../../messaging.md) · [Storage guide](../../../storage.md) · [Distributed host](distributed-chats.md)
 
 ## Problem
 
@@ -31,7 +31,7 @@ A durable application supplies a deterministic decision over state and input. It
 3. For a new input, check quotas, assign the next per-address sequence, reserve the identity and store replayable input with its codec. Update any durable ingress progress covered by this write. A recovered head must be executable without another network delivery.
 4. Commit at the advertised level before reporting `Accepted`. Disk failure, missing quorum or saturation cannot generate a new positive receipt. If the commit reply itself is lost, query by identity before assuming failure.
 
-For [polling](../../../roadmap/runtime.md#r2), advance only the admitted prefix. A later update can finish before a gap closes. Keep its receipt until the source has confirmed that range and the retry horizon has passed. A webhook's HTTP success means intake at the configured level. Neither response promises that a handler has run.
+For [polling](../../../telegram-guide.md#ack), advance only the admitted prefix. A later update can finish before a gap closes. Keep its receipt until the source has confirmed that range and the retry horizon has passed. A webhook's HTTP success means intake at the configured level. Neither response promises that a handler has run.
 
 <a id="commit"></a>
 
@@ -47,7 +47,7 @@ Inside one atomic write, verify the expected head sequence, current owner and ep
 
 A transient execution error retains the input, bounded diagnostic information and retry state. Exhausted work remains visible for repair. Stop later turns on that address until a retry or an explicit recorded terminal disposition resolves the head. Other addresses can proceed. A manual retry uses the original identity. A new business attempt needs a new one.
 
-All writes in a transaction share **one atomic storage boundary**. A separate application database needs a unique operation key, a recoverable protocol or compensation. A sequence of independent key-value writes cannot uphold this decision. See the [record inventory](../../../roadmap/storage.md#records).
+All writes in a transaction share **one atomic storage boundary**. A separate application database needs a unique operation key, a recoverable protocol, or compensation. A sequence of independent key-value writes cannot uphold this decision. See [Storage & Persistence](../../../storage.md#6-two-transaction-durable-turns-and-outbox).
 
 <a id="effects"></a>
 
@@ -67,13 +67,13 @@ Fencing prevents stale storage writes. It cannot retract a packet already sent. 
 
 Use versioned snapshots by default. Persist application data, the step and the completed sequence. Reconstruct handlers and connection bindings locally. Validate schema and identity before use. Migrate with a checked revision and preserve the prior readable generation until the replacement is verified. Quarantine an unsupported schema or corrupted record instead of starting from empty state.
 
-Optional event sourcing records versioned domain facts at completion. Rebuild through `evolve` from the start or from a verified checkpoint plus a contiguous suffix. Never rerun decisions, reschedule jobs or send messages during replay. Restore the inbox, receipts, pending effects, schedule and subscription cursors separately. A replica's consensus log also orders ownership and protocol operations and needs its own [compaction rules](../../../roadmap/storage.md#s8).
+Optional event sourcing records versioned domain facts at completion. Rebuild through `evolve` from the start or from a verified checkpoint plus a contiguous suffix. Never rerun decisions, reschedule jobs, or send messages during replay. Restore the inbox, receipts, pending effects, schedule, and subscription cursors separately. A replica's consensus log also orders ownership and protocol operations and needs its own [compaction rules](../../accepted/architecture/cluster-reconfig-compaction.md).
 
 Bound successful receipts by an advertised retry window and source progress. Keep active reservations, unresolved effects and unconfirmed source gaps. Size retention for offline producers. If a reader falls behind retained history, report the gap and provide a snapshot resynchronization path. A reset of a producer's sequence space requires a new producer identity.
 
 ## Storage profiles
 
-Start with [SQLite](../../../roadmap/storage.md#backends) on one host. Certify the same atomic writes separately on PostgreSQL. A [replicated partition](distributed-chats.md#admission) uses ordered quorum decisions for corresponding boundaries. Its simulated admission receipts need additional outcome data to satisfy this proposal. A [device](../../../roadmap/esp32.md#flash) can use a bounded, recoverable generation for a single writer. A device deciding synchronously may combine intake and completion in one atomic installation if it never acknowledges earlier. An in-memory implementation can exercise the API without promising restart recovery.
+Start with [SQLite](../../../storage.md#backends) on one host. Certify the same atomic writes separately on PostgreSQL. A [replicated partition](distributed-chats.md#admission) uses ordered quorum decisions for corresponding boundaries. A [device](../../../esp32.md#flash) can use a bounded, recoverable generation for a single writer. A device deciding synchronously may combine intake and completion in one atomic installation if it never acknowledges earlier. An in-memory implementation exercises the API without promising restart recovery.
 
 ## Alternatives considered
 
@@ -85,11 +85,11 @@ Start with [SQLite](../../../roadmap/storage.md#backends) on one host. Certify t
 
 **Treat a broker acknowledgment as completion.** A broker can retain the input while the application still has no committed result. Receipt ownership must be explicit at each hop.
 
-## Acceptance criteria
+## Verification
 
-- Kill the host on both sides of each write in [S7](../../../roadmap/storage.md#s7). Retry concurrently, including when full. Verify one sequence and one committed outcome per command, even when evaluation runs more than once. Return the original success or refusal.
+- Kill the host on both sides of each transaction in [SQLite](../../../../crates/sqlite/tests/durable_turns.rs) and [PostgreSQL](../../../../crates/postgres/tests/postgres_integration.rs). Retry concurrently, including when full. Verify one sequence and one committed outcome per command, even when evaluation runs more than once. Return the original success or refusal.
 - Race two epochs and two dispatchers. Only the current turn commits. Test lost acknowledgments against deduplicating and non-idempotent receivers. Recover the same unresolved effect across a handoff.
-- Rebuild from snapshots, migrate an old schema, simulate damaged records and exercise [S8](../../../roadmap/storage.md#s8) before claiming optional replay. Power-cut tests and multi-process tests qualify their own profiles independently.
+- Rebuild from snapshots, migrate an old schema, simulate damaged records, and exercise [two-phase compaction](../../../storage.md#8-event-sourcing-and-safe-two-phase-compaction). Power-cut tests and multi-process tests qualify their own profiles independently.
 
 ## Risks
 

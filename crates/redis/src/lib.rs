@@ -1,4 +1,4 @@
-//! Redis and Valkey key-value storage backend (`AC-S5.2`, `AC-S5.3`).
+//! Redis and Valkey key-value storage backend implementing [`relega_storage::KeyValueStore`].
 //!
 //! Features:
 //! - Native server-enforced millisecond TTL (`PX`), with explicit clearing on overwrite.

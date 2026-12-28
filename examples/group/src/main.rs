@@ -1,4 +1,4 @@
-//! Runnable offline demonstration of Example 08 (`Group Bot`).
+//! Runnable offline demonstration of the Relega group bot (`relega-group`).
 
 use relega_group::{GLOBAL_MESSAGES_KEY, REMINDER_HANDLER_NAME, parse_reminder_args};
 

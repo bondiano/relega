@@ -1,4 +1,4 @@
-//! Declarative live-message Dialogs (`D4`) with managed widgets and nested subdialogs (`D5`).
+//! Declarative live-message Dialogs with managed widgets and nested subdialogs.
 //!
 //! External data loading (`loader`), strictly pure rendering (`render(&State, &Data, &RenderCtx)`),
 //! and Bot API execution (`render_window`) are cleanly separated so every window can be
@@ -137,7 +137,7 @@ type TypedSubResultHook<State, A, D, E> = (
 );
 
 /// Declarative definition of one dialog window separating async data loading, strictly pure
-/// rendering, button/text/media handlers, and managed widgets (`D4`, `D5`).
+/// rendering, button/text/media handlers, and managed widgets.
 pub struct Window<State, A, D, E> {
     id: String,
     load_and_render: TypedLoadAndRenderFn<State, A, D, E>,
@@ -300,7 +300,7 @@ where
     }
 
     /// Construct a window separating an async external `loader(&State, &DialogCtx)` from a
-    /// strictly pure `render(&State, &Data, &RenderCtx)` (`D4`, `AC-D4.1`).
+    /// strictly pure `render(&State, &Data, &RenderCtx)`.
     ///
     /// If `loader` returns `Err`, the dialog keeps its existing entered fields intact.
     pub fn with_data<Data, L, R, H>(id: impl WindowId, loader: L, render: R, on_action: H) -> Self
@@ -455,7 +455,7 @@ where
         self
     }
 
-    /// Accept plain text messages on this window (`AC-D4.1`).
+    /// Accept plain text messages on this window.
     #[must_use]
     pub fn on_text<H>(mut self, handler: H) -> Self
     where
@@ -504,7 +504,7 @@ where
         self
     }
 
-    /// Accept non-text messages (photo, video, voice, audio, location) on this window (`AC-D4.1`).
+    /// Accept non-text messages (photo, video, voice, audio, location) on this window.
     #[must_use]
     pub fn on_message<H>(mut self, handler: H) -> Self
     where
@@ -539,14 +539,14 @@ where
         self
     }
 
-    /// Attach a managed keyboard widget whose rows render after this window's own buttons (`D5`).
+    /// Attach a managed keyboard widget whose rows render after this window's own buttons.
     #[must_use]
     pub fn widget(mut self, widget: KeyboardWidget<State, A, D, E>) -> Self {
         self.widgets.push(widget);
         self
     }
 
-    /// Attach multiple managed keyboard widgets in declaration order (`D5`).
+    /// Attach multiple managed keyboard widgets in declaration order.
     #[must_use]
     pub fn widgets(
         mut self,
@@ -556,7 +556,7 @@ where
         self
     }
 
-    /// Override the dialog's display mode for this window alone (`D4`).
+    /// Override the dialog's display mode for this window alone.
     #[must_use]
     pub const fn show_mode(mut self, mode: ShowMode) -> Self {
         self.show_mode = Some(mode);
@@ -581,7 +581,7 @@ type TypedDoneFn<State, A, D, E> =
 type WindowSubHooksMap<A, D, E> = BTreeMap<String, BTreeMap<String, ErasedSubResultFn<A, D, E>>>;
 
 /// Validated, immutable dialog ready to compile into a persistent flow, attach to a
-/// [`FlowRegistry`], or attach as a reusable child subdialog (`D4`, `D5`).
+/// [`FlowRegistry`], or attach as a reusable child subdialog.
 pub struct Dialog<State, A, D, E> {
     compiled: Arc<CompiledDialog<A, D, E>>,
     encode_state: EncodeStateFn<State>,
@@ -656,13 +656,13 @@ impl<State, A, D, E> Dialog<State, A, D, E> {
         &self.compiled.id
     }
 
-    /// Borrow the type-erased [`CompiledDialog`] (used by `T3` `DialogGraph` and `DialogDriver`).
+    /// Borrow the type-erased [`CompiledDialog`] (used by `DialogGraph` and `DialogDriver`).
     #[must_use]
     pub fn compiled(&self) -> &Arc<CompiledDialog<A, D, E>> {
         &self.compiled
     }
 
-    /// Encode a typed state value using this dialog's state codec (for `T3` probing).
+    /// Encode a typed state value using this dialog's state codec (for graph probing and tests).
     #[must_use]
     pub fn encode_state(&self, state: &State) -> String {
         (self.encode_state)(state)
@@ -685,7 +685,7 @@ impl<State, A, D, E> Dialog<State, A, D, E> {
     }
 }
 
-/// Builder configuring and validating a [`Dialog`] (`D4`, `D5`).
+/// Builder configuring and validating a [`Dialog`].
 pub struct DialogBuilder<State, A, D, E> {
     id: String,
     windows: Vec<Window<State, A, D, E>>,
@@ -734,7 +734,7 @@ where
         self
     }
 
-    /// Set the completion hook invoked once when top-level `Done` executes (`D4`).
+    /// Set the completion hook invoked once when top-level `Done` executes.
     #[must_use]
     pub fn on_done<H>(mut self, handler: H) -> Self
     where
@@ -765,7 +765,7 @@ where
         self
     }
 
-    /// Set the total dialog TTL in milliseconds (`AC-D2.4`, `AC-D5.4`).
+    /// Set the total dialog TTL in milliseconds.
     #[must_use]
     pub const fn ttl_ms(mut self, ttl_ms: u64) -> Self {
         self.ttl_ms = Some(ttl_ms);
@@ -805,7 +805,7 @@ where
         self
     }
 
-    /// Set the localized [`Labels`] factory (`AC-D4.4`, `AC-D5.5`).
+    /// Set the localized [`Labels`] factory.
     #[must_use]
     pub fn labels<F>(mut self, factory: F) -> Self
     where
@@ -815,14 +815,14 @@ where
         self
     }
 
-    /// Set the dialog-level default [`ShowMode`] (`AC-D4.2`).
+    /// Set the dialog-level default [`ShowMode`].
     #[must_use]
     pub const fn show_mode(mut self, mode: ShowMode) -> Self {
         self.show_mode = mode;
         self
     }
 
-    /// Attach a built reusable [`Dialog`] as a child subdialog (supports arbitrary nesting depth, `AC-D5.4`).
+    /// Attach a built reusable [`Dialog`] as a child subdialog (supports arbitrary nesting depth).
     #[must_use]
     pub fn subdialog<SubState, InitFn>(
         mut self,
@@ -855,7 +855,7 @@ where
         self
     }
 
-    /// Register a typed result handler for `(window_id, sub)` invoked when `sub` finishes with `Done` (`AC-D5.4`).
+    /// Register a typed result handler for `(window_id, sub)` invoked when `sub` finishes with `Done`.
     #[must_use]
     pub fn on_sub_result<SubState, H>(
         mut self,
@@ -931,7 +931,7 @@ where
     }
 
     /// Validate all IDs, targets, subdialogs, and 64-byte static callback budgets (including
-    /// `@zzz` revision headroom and full nesting paths), producing an immutable [`Dialog`] (`AC-D5.3`).
+    /// `@zzz` revision headroom and full nesting paths), producing an immutable [`Dialog`].
     pub fn build(self) -> Result<Dialog<State, A, D, E>, DialogBuildError> {
         let own_ids = validate_own_windows(&self.id, &self.windows)?;
         for required in &self.required_steps {
@@ -1563,11 +1563,11 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// Registry attachment & linked dialog lifecycle helpers (`AC-D4.4`, `AC-D4.5`)
+// Registry attachment & linked dialog lifecycle helpers
 // ---------------------------------------------------------------------------
 
 /// Attach `dialog` to `registry` as a callable dialog (started via [`start`]) and wire
-/// its per-dialog callback prefix filter + closed-dialog stale-button orphan handler (`AC-D4.4`).
+/// its per-dialog callback prefix filter + closed-dialog stale-button orphan handler.
 pub fn attach<Store, Clk, State, A, D, E>(
     registry: &mut FlowRegistry<Store, Clk, DialogCtx<A, D>, E>,
     dialog: &Dialog<State, A, D, E>,
@@ -1585,7 +1585,7 @@ where
 /// Attach `dialog` to `registry` triggered by `command` (a typed `#[derive(BotCommands)]`
 /// variant including its aliases, a [`CommandMatcher`](relega_core::router::CommandMatcher),
 /// or a plain command name) and wire its callback filter + closed-dialog stale-button
-/// orphan handler (`AC-D4.4`).
+/// orphan handler.
 pub fn attach_on_command<Store, Clk, State, A, D, E>(
     registry: &mut FlowRegistry<Store, Clk, DialogCtx<A, D>, E>,
     command: impl CommandTrigger,
@@ -1645,7 +1645,7 @@ where
     Ok(())
 }
 
-/// Start (or resume) an attached dialog by `dialog_id` (`D4`, `AC-D4.5`).
+/// Start (or resume) an attached dialog by `dialog_id`.
 ///
 /// When called from inside another dialog's handler, records the calling dialog ID so
 /// the newly opened dialog can later refresh it via [`return_to_caller`], including when
@@ -1692,7 +1692,7 @@ where
     Ok(())
 }
 
-/// Re-render an open dialog (reloading external data) without resetting its form state (`D4`).
+/// Re-render an open dialog (reloading external data) without resetting its form state.
 ///
 /// Returns `Ok(false)` if the dialog is not currently active.
 pub async fn refresh<Store, Clk, A, D, E>(
@@ -1714,7 +1714,7 @@ where
 }
 
 /// Explicitly cancel any existing instance (removing its old keyboard) and start `dialog_id`
-/// from scratch with clean state and widget stores (`D4`).
+/// from scratch with clean state and widget stores.
 pub async fn restart<Store, Clk, A, D, E>(
     registry: &FlowRegistry<Store, Clk, DialogCtx<A, D>, E>,
     ctx: &DialogCtx<A, D>,
@@ -1733,13 +1733,13 @@ where
     start(registry, ctx, dialog_id).await
 }
 
-/// Read the ID of the dialog that opened the currently handled dialog, if any (`AC-D4.5`).
+/// Read the ID of the dialog that opened the currently handled dialog, if any.
 #[must_use]
 pub fn caller<A, D>(ctx: &DialogCtx<A, D>) -> Option<String> {
     caller_from_scope(&ctx.scope)
 }
 
-/// Re-render the calling dialog when returning from a linked dialog (`AC-D4.5`).
+/// Re-render the calling dialog when returning from a linked dialog.
 ///
 /// Returns `Ok(true)` if a live caller dialog existed and was refreshed, `Ok(false)` otherwise.
 pub async fn return_to_caller<Store, Clk, A, D, E>(
@@ -1760,7 +1760,7 @@ where
 }
 
 /// Show a toast notification for the active button click, suppressing the engine's
-/// automatic callback answer (`AC-D4.4`, `AC-D5.5`).
+/// automatic callback answer.
 pub async fn toast<A, D>(ctx: &DialogCtx<A, D>, text: impl Into<String>) -> Result<bool, A::Error>
 where
     A: DialogApi,
@@ -1769,7 +1769,7 @@ where
 }
 
 /// Show a modal alert for the active button click, suppressing the engine's
-/// automatic callback answer (`AC-D4.4`, `AC-D5.5`).
+/// automatic callback answer.
 pub async fn alert<A, D>(ctx: &DialogCtx<A, D>, text: impl Into<String>) -> Result<bool, A::Error>
 where
     A: DialogApi,
@@ -1866,7 +1866,7 @@ where
     D: Send + Sync + 'static,
     E: Send + 'static,
 {
-    /// Create a dialog application backed by any `S1` [`KeyValueStore`] and [`Clock`].
+    /// Create a dialog application backed by any [`KeyValueStore`] and [`Clock`].
     #[must_use]
     pub fn with_kv<B, Clk>(store: B, clock: Clk, bot_key: impl Into<String>) -> Self
     where

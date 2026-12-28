@@ -1,4 +1,4 @@
-//! Ordered inline-result builders and strict offset pagination (`E1`: `AC-E1.2`, `AC-E1.3`).
+//! Ordered inline-result builders and strict offset pagination.
 //!
 //! `answerInlineQuery` never fabricates a `chat_id` and enforces Telegram's 50-result limit.
 
@@ -17,7 +17,7 @@ use thiserror::Error;
 use crate::requests::AnswerInlineQuery;
 use crate::validate::MAX_INLINE_RESULTS;
 
-/// Validation failures for [`InlinePage`] offset and page size (`AC-E1.3`).
+/// Validation failures for [`InlinePage`] offset and page size.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InlinePageError {
@@ -37,7 +37,7 @@ pub enum InlinePageError {
     },
 }
 
-/// Ordered builder for heterogeneous [`InlineQueryResult`] lists (`AC-E1.2`).
+/// Ordered builder for heterogeneous [`InlineQueryResult`] lists.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct InlineResults {
     items: Vec<InlineQueryResult>,
@@ -65,7 +65,7 @@ impl InlineResults {
         )))
     }
 
-    /// Append an [`InlineQueryResultArticle`] with a preview description (`AC-E1.2`).
+    /// Append an [`InlineQueryResultArticle`] with a preview description.
     #[must_use]
     pub fn article_with_description(
         self,
@@ -81,7 +81,7 @@ impl InlineResults {
         self.result(InlineQueryResult::Article(Box::new(article)))
     }
 
-    /// Append an [`InlineQueryResultPhoto`] by URL (`AC-E1.2`).
+    /// Append an [`InlineQueryResultPhoto`] by URL.
     #[must_use]
     pub fn photo(
         self,
@@ -94,7 +94,7 @@ impl InlineResults {
         )))
     }
 
-    /// Append an [`InlineQueryResultPhoto`] with a caption (`AC-E1.2`).
+    /// Append an [`InlineQueryResultPhoto`] with a caption.
     #[must_use]
     pub fn photo_with_caption(
         self,
@@ -108,7 +108,7 @@ impl InlineResults {
         self.result(InlineQueryResult::Photo(Box::new(photo)))
     }
 
-    /// Append an [`InlineQueryResultVideo`] (`AC-E1.2`).
+    /// Append an [`InlineQueryResultVideo`].
     #[must_use]
     pub fn video(
         self,
@@ -129,7 +129,7 @@ impl InlineResults {
         )))
     }
 
-    /// Append an [`InlineQueryResultDocument`] (`AC-E1.2`).
+    /// Append an [`InlineQueryResultDocument`].
     #[must_use]
     pub fn document(
         self,
@@ -148,7 +148,7 @@ impl InlineResults {
         )))
     }
 
-    /// Append an [`InlineQueryResultLocation`] (`AC-E1.2`).
+    /// Append an [`InlineQueryResultLocation`].
     #[must_use]
     pub fn location(
         self,
@@ -162,7 +162,7 @@ impl InlineResults {
         )))
     }
 
-    /// Append any arbitrary typed [`InlineQueryResult`] (`AC-E1.2`).
+    /// Append any arbitrary typed [`InlineQueryResult`].
     #[must_use]
     pub fn result(mut self, result: InlineQueryResult) -> Self {
         self.items.push(result);
@@ -197,7 +197,7 @@ impl IntoIterator for InlineResults {
     }
 }
 
-/// One paginated slice of inline results ready to build [`AnswerInlineQuery`] (`AC-E1.3`).
+/// One paginated slice of inline results ready to build [`AnswerInlineQuery`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct InlinePage {
     items: Vec<InlineQueryResult>,
@@ -206,7 +206,7 @@ pub struct InlinePage {
 }
 
 impl InlinePage {
-    /// Strictly parse a Telegram `inline_query.offset` string (`AC-E1.3`).
+    /// Strictly parse a Telegram `inline_query.offset` string.
     ///
     /// Empty string `""` maps to `0`. Negative numbers, signs, whitespace-only non-empty
     /// strings, or arbitrary garbage return [`InlinePageError::InvalidOffset`].
@@ -225,7 +225,7 @@ impl InlinePage {
             })
     }
 
-    /// Paginate an ordered collection starting at `offset` with `page_size` (`1..=50`) (`AC-E1.3`).
+    /// Paginate an ordered collection starting at `offset` with `page_size` (`1..=50`).
     ///
     /// - 21 items with `page_size = 10` yields pages of `10` (`next_offset = Some("10")`),
     ///   `10` (`next_offset = Some("20")`), and `1` (`next_offset = None`).
@@ -324,7 +324,7 @@ impl InlinePage {
         self.next_offset.as_deref()
     }
 
-    /// Start building an [`AnswerInlineQuery`] request from this page (`AC-E1.2`, `AC-E1.3`).
+    /// Start building an [`AnswerInlineQuery`] request from this page.
     #[must_use]
     pub fn answer(self, inline_query_id: impl Into<String>) -> InlineAnswerBuilder {
         InlineAnswerBuilder {
@@ -339,7 +339,7 @@ impl InlinePage {
     }
 }
 
-/// Fluent builder finishing an [`AnswerInlineQuery`] from an [`InlinePage`] (`AC-E1.2`).
+/// Fluent builder finishing an [`AnswerInlineQuery`] from an [`InlinePage`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct InlineAnswerBuilder {
     request: AnswerInlineQuery,

@@ -1,4 +1,4 @@
-//! Loopback HTTP tests for C3 (blocking ureq): disk paths, reader streams, albums,
+//! Loopback HTTP tests for blocking `ureq` file transfers: disk paths, reader streams, albums,
 //! MIME headers, and bounded streaming downloads with temp-file cleanup.
 
 use std::env;
@@ -30,7 +30,8 @@ impl TempDir {
     fn new(label: &str) -> Self {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("relega-ureq-c3-{label}-{}-{id}", process::id()));
+        let path =
+            env::temp_dir().join(format!("relega-ureq-files-{label}-{}-{id}", process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("temp dir");
         Self(path)

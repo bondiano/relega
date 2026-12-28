@@ -1,4 +1,4 @@
-//! Opt-in post-`R6` auto-migration controller with CPU vs external-I/O separation,
+//! Opt-in auto-migration controller with CPU vs external-I/O separation,
 //! sustained-overload windowing, capacity reservation, rollback on candidate failure,
 //! node-wide & per-chat in-flight exclusivity, cooldown, bounded chat tracking, and
 //! primary HRW move-back.

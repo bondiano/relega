@@ -1,7 +1,7 @@
-//! Telegram update matchers and predicates (`P2`, `P4`, `P7`, `E1`, `E2`, `E4`, `E5`).
+//! Telegram update matchers and predicates.
 //!
 //! Only a successful match clones or owns its payload. Built-in matchers declare exact
-//! [`UpdateKind`] requirements for static `allowed_updates` inference (`AC-P4.3`).
+//! [`UpdateKind`] requirements for static `allowed_updates` inference.
 //! Zero-argument matchers and predicates (`text`, `photo`, `album`, `private`, ...) are
 //! exported as zero-arg `pub fn()` constructors that also implement `Matcher` / `Predicate`
 //! directly, so both `.on(text, ...)` and `.on(text(), ...)` work without shadowing local
@@ -71,7 +71,7 @@ pub struct Photo {
     pub file_id: String,
 }
 
-/// A validated deep-link payload extracted from `/start` or `/start@bot` (`AC-E1.1`).
+/// A validated deep-link payload extracted from `/start` or `/start@bot`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeepLinkStart(pub String);
 
@@ -92,7 +92,7 @@ impl<T> Deref for Callback<T> {
     }
 }
 
-/// Result of a regex text match (`AC-P2.3`, requires `feature = "regex"`).
+/// Result of a regex text match (requires `feature = "regex"`).
 #[cfg(feature = "regex")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegexMatch {
@@ -154,7 +154,7 @@ fn update_chat(update: &Update) -> Option<&Chat> {
 }
 
 // ---------------------------------------------------------------------------
-// Command matchers (`AC-P2.3`, `AC-P2.5`, `AC-P4.1`)
+// Command matchers
 // ---------------------------------------------------------------------------
 
 /// Matcher for one or more command names (aliases) with optional `@bot` targeting and description.
@@ -172,7 +172,7 @@ impl CommandMatcher {
         &self.names
     }
 
-    /// Attach a menu description collected at assembly time for `setMyCommands` (`AC-P4.1`).
+    /// Attach a menu description collected at assembly time for `setMyCommands`.
     #[must_use]
     pub fn description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
@@ -233,7 +233,7 @@ pub fn command_for(name: &str, username: &str) -> CommandMatcher {
     }
 }
 
-/// Match any of the supplied command aliases (for example `["help", "h"]`) (`AC-P2.3`).
+/// Match any of the supplied command aliases (for example `["help", "h"]`).
 #[must_use]
 pub fn commands<'a>(aliases: impl IntoIterator<Item = &'a str>) -> CommandMatcher {
     CommandMatcher {
@@ -246,7 +246,7 @@ pub fn commands<'a>(aliases: impl IntoIterator<Item = &'a str>) -> CommandMatche
     }
 }
 
-/// Match any of the supplied command aliases addressed optionally to `@username` (`AC-P2.3`).
+/// Match any of the supplied command aliases addressed optionally to `@username`.
 #[must_use]
 pub fn commands_for<'a>(
     aliases: impl IntoIterator<Item = &'a str>,
@@ -262,7 +262,7 @@ pub fn commands_for<'a>(
     }
 }
 
-/// Typed `FromStr` command argument matcher (`AC-P2.5`).
+/// Typed `FromStr` command argument matcher.
 ///
 /// Produces `None` when the command does not match or targets another bot (`/limit@other_bot 5`).
 /// Produces `Some(Ok(T))` for a single valid argument, and `Some(Err(CommandArgsError))` for
@@ -276,7 +276,7 @@ pub struct CommandArgsMatcher<T> {
 }
 
 impl<T> CommandArgsMatcher<T> {
-    /// Attach a menu description collected at assembly time for `setMyCommands` (`AC-P4.1`).
+    /// Attach a menu description collected at assembly time for `setMyCommands`.
     #[must_use]
     pub fn description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
@@ -312,7 +312,7 @@ where
     }
 }
 
-/// Match `/name <arg>` and parse `<arg>` with `FromStr` (`AC-P2.5`).
+/// Match `/name <arg>` and parse `<arg>` with `FromStr`.
 #[must_use]
 pub fn command_args<T: FromStr + Send + 'static>(name: &str) -> CommandArgsMatcher<T>
 where
@@ -326,7 +326,7 @@ where
     }
 }
 
-/// Match `/name <arg>` or `/name@username <arg>` and parse `<arg>` with `FromStr` (`AC-P2.5`).
+/// Match `/name <arg>` or `/name@username <arg>` and parse `<arg>` with `FromStr`.
 #[must_use]
 pub fn command_args_for<T: FromStr + Send + 'static>(
     name: &str,
@@ -397,7 +397,7 @@ pub fn bot_commands_for<C: BotCommands>(username: impl AsRef<str>) -> BotCommand
     }
 }
 
-/// Matcher extracting a validated `/start <payload>` deep link (`AC-E1.1`).
+/// Matcher extracting a validated `/start <payload>` deep link.
 #[derive(Debug, Clone)]
 pub struct DeepLinkStartMatcher {
     bot_username: Option<String>,
@@ -435,7 +435,7 @@ impl Matcher<Update> for DeepLinkStartMatcher {
     }
 }
 
-/// Match `/start <payload>` carrying a validated deep-link payload (`AC-E1.1`).
+/// Match `/start <payload>` carrying a validated deep-link payload.
 #[must_use]
 pub const fn deep_link_start() -> DeepLinkStartMatcher {
     DeepLinkStartMatcher {
@@ -444,7 +444,7 @@ pub const fn deep_link_start() -> DeepLinkStartMatcher {
     }
 }
 
-/// Match `/start <payload>` or `/start@username <payload>` carrying a validated deep-link payload (`AC-E1.1`).
+/// Match `/start <payload>` or `/start@username <payload>` carrying a validated deep-link payload.
 #[must_use]
 pub fn deep_link_start_for(username: &str) -> DeepLinkStartMatcher {
     DeepLinkStartMatcher {
@@ -454,7 +454,7 @@ pub fn deep_link_start_for(username: &str) -> DeepLinkStartMatcher {
 }
 
 // ---------------------------------------------------------------------------
-// Text, caption, regex, and custom `&Message` matchers (`AC-P2.3`)
+// Text, caption, regex, and custom `&Message` matchers
 // ---------------------------------------------------------------------------
 
 /// Matcher for plain text messages without a leading `bot_command` entity.
@@ -524,7 +524,7 @@ pub fn exact(value: &str) -> ExactMatcher {
     ExactMatcher(value.to_owned())
 }
 
-/// Plain-text prefix matcher (`AC-P2.3`).
+/// Plain-text prefix matcher.
 #[derive(Debug, Clone)]
 pub struct PrefixMatcher(String);
 
@@ -545,13 +545,13 @@ impl Matcher<Update> for PrefixMatcher {
     }
 }
 
-/// Match plain text starting with `value` (`AC-P2.3`).
+/// Match plain text starting with `value`.
 #[must_use]
 pub fn prefix(value: &str) -> PrefixMatcher {
     PrefixMatcher(value.to_owned())
 }
 
-/// Plain-text suffix matcher (`AC-P2.3`).
+/// Plain-text suffix matcher.
 #[derive(Debug, Clone)]
 pub struct SuffixMatcher(String);
 
@@ -572,13 +572,13 @@ impl Matcher<Update> for SuffixMatcher {
     }
 }
 
-/// Match plain text ending with `value` (`AC-P2.3`).
+/// Match plain text ending with `value`.
 #[must_use]
 pub fn suffix(value: &str) -> SuffixMatcher {
     SuffixMatcher(value.to_owned())
 }
 
-/// Plain-text substring matcher (`AC-P2.3`).
+/// Plain-text substring matcher.
 #[derive(Debug, Clone)]
 pub struct SubstringMatcher(String);
 
@@ -599,13 +599,13 @@ impl Matcher<Update> for SubstringMatcher {
     }
 }
 
-/// Match plain text containing `value` (`AC-P2.3`).
+/// Match plain text containing `value`.
 #[must_use]
 pub fn substring(value: &str) -> SubstringMatcher {
     SubstringMatcher(value.to_owned())
 }
 
-/// Compiled regular-expression matcher over plain text (`AC-P2.3`, requires `feature = "regex"`).
+/// Compiled regular-expression matcher over plain text (requires `feature = "regex"`).
 #[cfg(feature = "regex")]
 #[derive(Debug, Clone)]
 pub struct RegexMatcher {
@@ -654,7 +654,7 @@ impl Matcher<Update> for RegexMatcher {
     }
 }
 
-/// Compile a regular expression matcher over plain message text (`AC-P2.3`).
+/// Compile a regular expression matcher over plain message text.
 #[cfg(feature = "regex")]
 pub fn regex(pattern: &str) -> Result<RegexMatcher, RegexError> {
     RegexMatcher::try_new(pattern)
@@ -699,9 +699,9 @@ pub const fn caption() -> CaptionMatcher {
 
 /// Custom closure matcher inspecting `&Message`.
 ///
-/// Marks `UpdateInterest::Opaque` by default per `AC-P4.3` ("any opaque custom matcher
-/// disables automatic narrowing"). Call [`Self::narrow_to_message`] if you explicitly
-/// want to opt back into `UpdateKind::Message` narrowing.
+/// Marks `UpdateInterest::Opaque` by default because opaque custom matchers
+/// disable automatic `allowed_updates` narrowing. Call [`Self::narrow_to_message`]
+/// if you explicitly want to opt back into `UpdateKind::Message` narrowing.
 #[derive(Debug, Clone, Copy)]
 pub struct MessageFnMatcher<F> {
     extract: F,
@@ -737,7 +737,10 @@ impl<I: Send, F: Fn(&Message) -> Option<I> + Send + Sync> Matcher<Update> for Me
     }
 }
 
-/// Ergonomic adapter wrapping a custom closure `|msg: &Message| -> Option<I>` (`AC-P2.3`, `AC-P4.3`).
+/// Ergonomic adapter wrapping a custom closure `|msg: &Message| -> Option<I>`.
+///
+/// Marks `UpdateInterest::Opaque` by default; call [`MessageFnMatcher::narrow_to_message`]
+/// to opt back into `UpdateKind::Message` narrowing.
 pub const fn on_message<I: Send, F: Fn(&Message) -> Option<I> + Send + Sync>(
     extract: F,
 ) -> MessageFnMatcher<F> {
@@ -848,7 +851,7 @@ message_field_matcher!(
     video,
     Video,
     "video",
-    "Match a video message (`AC-P2.3`)."
+    "Match a video message."
 );
 message_field_matcher!(
     boxed,
@@ -857,7 +860,7 @@ message_field_matcher!(
     audio,
     Audio,
     "audio",
-    "Match an audio message (`AC-P2.3`)."
+    "Match an audio message."
 );
 message_field_matcher!(
     direct,
@@ -866,7 +869,7 @@ message_field_matcher!(
     voice,
     Voice,
     "voice",
-    "Match a voice note message (`AC-P2.3`)."
+    "Match a voice note message."
 );
 message_field_matcher!(
     boxed,
@@ -875,7 +878,7 @@ message_field_matcher!(
     document,
     Document,
     "document",
-    "Match a document message (`AC-P2.3`)."
+    "Match a document message."
 );
 message_field_matcher!(
     boxed,
@@ -884,7 +887,7 @@ message_field_matcher!(
     animation,
     Animation,
     "animation",
-    "Match an animation (GIF) message (`AC-P2.3`)."
+    "Match an animation (GIF) message."
 );
 message_field_matcher!(
     boxed,
@@ -893,7 +896,7 @@ message_field_matcher!(
     sticker,
     Sticker,
     "sticker",
-    "Match a sticker message (`AC-P2.3`)."
+    "Match a sticker message."
 );
 message_field_matcher!(
     boxed,
@@ -902,7 +905,7 @@ message_field_matcher!(
     video_note,
     VideoNote,
     "video_note",
-    "Match a video note message (`AC-P2.3`)."
+    "Match a video note message."
 );
 message_field_matcher!(
     direct,
@@ -911,7 +914,7 @@ message_field_matcher!(
     contact,
     Contact,
     "contact",
-    "Match a contact message (`AC-P2.3`)."
+    "Match a contact message."
 );
 message_field_matcher!(
     direct,
@@ -920,7 +923,7 @@ message_field_matcher!(
     location,
     Location,
     "location",
-    "Match a location message (`AC-P2.3`)."
+    "Match a location message."
 );
 message_field_matcher!(
     boxed,
@@ -929,7 +932,7 @@ message_field_matcher!(
     venue,
     Venue,
     "venue",
-    "Match a venue message (`AC-P2.3`)."
+    "Match a venue message."
 );
 message_field_matcher!(
     direct,
@@ -938,7 +941,7 @@ message_field_matcher!(
     dice,
     Dice,
     "dice",
-    "Match a dice message (`AC-P2.3`)."
+    "Match a dice message."
 );
 message_field_matcher!(
     boxed,
@@ -947,7 +950,7 @@ message_field_matcher!(
     poll,
     Poll,
     "poll_message",
-    "Match a message carrying a poll (`AC-P2.3`)."
+    "Match a message carrying a poll."
 );
 message_field_matcher!(
     direct,
@@ -956,7 +959,7 @@ message_field_matcher!(
     web_app_data,
     WebAppData,
     "web_app_data",
-    "Match `message.web_app_data` sent by a Telegram Mini App (`AC-E4.3`)."
+    "Match `message.web_app_data` sent by a Telegram Mini App."
 );
 message_field_matcher!(
     boxed,
@@ -965,10 +968,10 @@ message_field_matcher!(
     successful_payment,
     SuccessfulPayment,
     "successful_payment",
-    "Match `message.successful_payment` receipts (`AC-E2.4`)."
+    "Match `message.successful_payment` receipts."
 );
 
-/// Matcher extracting an assembled [`IncomingAlbum`] attached to [`crate::scope::TurnScope`] (`AC-P7.2`).
+/// Matcher extracting an assembled [`IncomingAlbum`] attached to [`crate::scope::TurnScope`].
 #[cfg(feature = "std")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AlbumMatcher;
@@ -990,14 +993,14 @@ impl Matcher<Update> for AlbumMatcher {
     }
 }
 
-/// Match an assembled incoming media group stored in [`crate::scope::TurnScope`] (`AC-P7.2`).
+/// Match an assembled incoming media group stored in [`crate::scope::TurnScope`].
 #[cfg(feature = "std")]
 pub const fn album() -> AlbumMatcher {
     AlbumMatcher
 }
 
 // ---------------------------------------------------------------------------
-// Callback query matchers (`AC-P2.3`, `P6`, `M2`)
+// Callback query matchers
 // ---------------------------------------------------------------------------
 
 /// Matcher for any `callback_query` update.
@@ -1025,7 +1028,7 @@ pub const fn callback_query() -> CallbackQueryMatcher {
     CallbackQueryMatcher
 }
 
-/// Matcher for `callback_query.data` starting with a given prefix (`AC-P2.3`).
+/// Matcher for `callback_query.data` starting with a given prefix.
 #[derive(Debug, Clone)]
 pub struct CallbackPrefixMatcher(String);
 
@@ -1047,7 +1050,7 @@ impl Matcher<Update> for CallbackPrefixMatcher {
     }
 }
 
-/// Match callback queries whose `data` starts with `prefix` (`AC-P2.3`).
+/// Match callback queries whose `data` starts with `prefix`.
 #[must_use]
 pub fn callback_prefix(prefix: &str) -> CallbackPrefixMatcher {
     CallbackPrefixMatcher(prefix.to_owned())
@@ -1084,7 +1087,7 @@ impl<T: Send, F: Fn(&str) -> Option<T> + Send + Sync> Matcher<Update>
     }
 }
 
-/// Match and decode a callback query using `decode(&str) -> Option<T>` (`AC-P2.3`, `M2`).
+/// Match and decode a callback query using `decode(&str) -> Option<T>`.
 pub const fn callback<T: Send, F: Fn(&str) -> Option<T> + Send + Sync>(
     decode: F,
 ) -> CallbackDecodeMatcher<F, T> {
@@ -1122,7 +1125,7 @@ impl<T: Send + Sync + 'static> Matcher<Update> for CallbackCodecMatcher<T> {
     }
 }
 
-/// Match and decode a callback query using a validated [`CallbackCodec<T>`] (`P6`).
+/// Match and decode a callback query using a validated [`CallbackCodec<T>`].
 #[must_use]
 pub const fn callback_codec<T: Send + Sync + 'static>(
     codec: CallbackCodec<T>,
@@ -1131,7 +1134,7 @@ pub const fn callback_codec<T: Send + Sync + 'static>(
 }
 
 // ---------------------------------------------------------------------------
-// All 29 Telegram Update family matchers (`E1`, `E2`, `E5.1`, `E5.2`, `P4.3`)
+// All 29 Telegram Update family matchers
 // ---------------------------------------------------------------------------
 
 macro_rules! update_field_matcher {
@@ -1197,7 +1200,7 @@ update_field_matcher!(
     BusinessConnection,
     BusinessConnection,
     "business_connection",
-    "Match a `business_connection` update (`AC-E5.2`)."
+    "Match a `business_connection` update."
 );
 update_field_matcher!(
     BusinessMessageMatcher,
@@ -1206,7 +1209,7 @@ update_field_matcher!(
     BusinessMessage,
     Message,
     "business_message",
-    "Match a `business_message` update (`AC-E5.2`)."
+    "Match a `business_message` update."
 );
 update_field_matcher!(
     EditedBusinessMessageMatcher,
@@ -1215,7 +1218,7 @@ update_field_matcher!(
     EditedBusinessMessage,
     Message,
     "edited_business_message",
-    "Match an `edited_business_message` update (`AC-E5.2`)."
+    "Match an `edited_business_message` update."
 );
 update_field_matcher!(
     DeletedBusinessMessagesMatcher,
@@ -1224,7 +1227,7 @@ update_field_matcher!(
     DeletedBusinessMessages,
     BusinessMessagesDeleted,
     "deleted_business_messages",
-    "Match a `deleted_business_messages` update (`AC-E5.2`)."
+    "Match a `deleted_business_messages` update."
 );
 update_field_matcher!(
     GuestMessageMatcher,
@@ -1233,7 +1236,7 @@ update_field_matcher!(
     GuestMessage,
     Message,
     "guest_message",
-    "Match a `guest_message` update (`AC-E5.2`)."
+    "Match a `guest_message` update."
 );
 update_field_matcher!(
     MessageReactionMatcher,
@@ -1242,7 +1245,7 @@ update_field_matcher!(
     MessageReaction,
     MessageReactionUpdated,
     "message_reaction",
-    "Match a `message_reaction` update (`AC-E5.1`)."
+    "Match a `message_reaction` update."
 );
 update_field_matcher!(
     MessageReactionCountMatcher,
@@ -1251,7 +1254,7 @@ update_field_matcher!(
     MessageReactionCount,
     MessageReactionCountUpdated,
     "message_reaction_count",
-    "Match a `message_reaction_count` update (`AC-E5.1`)."
+    "Match a `message_reaction_count` update."
 );
 update_field_matcher!(
     InlineQueryMatcher,
@@ -1260,7 +1263,7 @@ update_field_matcher!(
     InlineQuery,
     InlineQuery,
     "inline_query",
-    "Match an `inline_query` update (`AC-E1.2`)."
+    "Match an `inline_query` update."
 );
 update_field_matcher!(
     ChosenInlineResultMatcher,
@@ -1269,7 +1272,7 @@ update_field_matcher!(
     ChosenInlineResult,
     ChosenInlineResult,
     "chosen_inline_result",
-    "Match a `chosen_inline_result` update (`AC-E1.2`)."
+    "Match a `chosen_inline_result` update."
 );
 update_field_matcher!(
     WidgetQueryMatcher,
@@ -1278,7 +1281,7 @@ update_field_matcher!(
     WidgetQuery,
     WidgetQuery,
     "widget_query",
-    "Match a `widget_query` update (`AC-E5.3`)."
+    "Match a `widget_query` update."
 );
 update_field_matcher!(
     SharedWidgetQueryMatcher,
@@ -1287,7 +1290,7 @@ update_field_matcher!(
     SharedWidgetQuery,
     SharedWidgetQuery,
     "shared_widget_query",
-    "Match a `shared_widget_query` update (`AC-E5.3`)."
+    "Match a `shared_widget_query` update."
 );
 update_field_matcher!(
     ShippingQueryMatcher,
@@ -1296,7 +1299,7 @@ update_field_matcher!(
     ShippingQuery,
     ShippingQuery,
     "shipping_query",
-    "Match a `shipping_query` update (`AC-E2.2`)."
+    "Match a `shipping_query` update."
 );
 update_field_matcher!(
     PreCheckoutQueryMatcher,
@@ -1305,7 +1308,7 @@ update_field_matcher!(
     PreCheckoutQuery,
     PreCheckoutQuery,
     "pre_checkout_query",
-    "Match a `pre_checkout_query` update (`AC-E2.3`)."
+    "Match a `pre_checkout_query` update."
 );
 update_field_matcher!(
     PurchasedPaidMediaMatcher,
@@ -1314,7 +1317,7 @@ update_field_matcher!(
     PurchasedPaidMedia,
     PaidMediaPurchased,
     "purchased_paid_media",
-    "Match a `purchased_paid_media` update (`AC-E2.5`)."
+    "Match a `purchased_paid_media` update."
 );
 update_field_matcher!(
     PollMatcher,
@@ -1323,7 +1326,7 @@ update_field_matcher!(
     Poll,
     Poll,
     "poll",
-    "Match a `poll` update (`AC-E5.2`)."
+    "Match a `poll` update."
 );
 update_field_matcher!(
     PollAnswerMatcher,
@@ -1332,7 +1335,7 @@ update_field_matcher!(
     PollAnswer,
     PollAnswer,
     "poll_answer",
-    "Match a `poll_answer` update (`AC-E5.2`)."
+    "Match a `poll_answer` update."
 );
 update_field_matcher!(
     MyChatMemberMatcher,
@@ -1341,7 +1344,7 @@ update_field_matcher!(
     MyChatMember,
     ChatMemberUpdated,
     "my_chat_member",
-    "Match a `my_chat_member` update (`AC-E5.2`)."
+    "Match a `my_chat_member` update."
 );
 update_field_matcher!(
     ChatMemberMatcher,
@@ -1350,7 +1353,7 @@ update_field_matcher!(
     ChatMember,
     ChatMemberUpdated,
     "chat_member",
-    "Match a `chat_member` update (`AC-E5.2`)."
+    "Match a `chat_member` update."
 );
 update_field_matcher!(
     ChatJoinRequestMatcher,
@@ -1359,7 +1362,7 @@ update_field_matcher!(
     ChatJoinRequest,
     ChatJoinRequest,
     "chat_join_request",
-    "Match a `chat_join_request` update (`AC-E5.2`)."
+    "Match a `chat_join_request` update."
 );
 update_field_matcher!(
     ChatBoostMatcher,
@@ -1368,7 +1371,7 @@ update_field_matcher!(
     ChatBoost,
     ChatBoostUpdated,
     "chat_boost",
-    "Match a `chat_boost` update (`AC-E5.2`)."
+    "Match a `chat_boost` update."
 );
 update_field_matcher!(
     RemovedChatBoostMatcher,
@@ -1377,7 +1380,7 @@ update_field_matcher!(
     RemovedChatBoost,
     ChatBoostRemoved,
     "removed_chat_boost",
-    "Match a `removed_chat_boost` update (`AC-E5.2`)."
+    "Match a `removed_chat_boost` update."
 );
 update_field_matcher!(
     ManagedBotMatcher,
@@ -1386,7 +1389,7 @@ update_field_matcher!(
     ManagedBot,
     ManagedBotUpdated,
     "managed_bot",
-    "Match a `managed_bot` update (`AC-E5.2`)."
+    "Match a `managed_bot` update."
 );
 update_field_matcher!(
     SubscriptionMatcher,
@@ -1395,7 +1398,7 @@ update_field_matcher!(
     Subscription,
     BotSubscriptionUpdated,
     "subscription",
-    "Match a `subscription` update (`AC-E5.2`)."
+    "Match a `subscription` update."
 );
 update_field_matcher!(
     StoppedMessageGenerationMatcher,
@@ -1404,10 +1407,10 @@ update_field_matcher!(
     StoppedMessageGeneration,
     MessageGenerationStopped,
     "stopped_message_generation",
-    "Match a `stopped_message_generation` update (`AC-E5.2`)."
+    "Match a `stopped_message_generation` update."
 );
 
-/// Match a `message_reaction` update that newly added `emoji` (`AC-E5.1`).
+/// Match a `message_reaction` update that newly added `emoji`.
 #[derive(Debug, Clone)]
 pub struct ReactionEmojiMatcher(String);
 
@@ -1430,13 +1433,13 @@ impl Matcher<Update> for ReactionEmojiMatcher {
     }
 }
 
-/// Match a `message_reaction` update that newly added `emoji` (for example `"👍"`) (`AC-E5.1`).
+/// Match a `message_reaction` update that newly added `emoji` (for example `"👍"`).
 #[must_use]
 pub fn reaction_emoji(emoji: &str) -> ReactionEmojiMatcher {
     ReactionEmojiMatcher(emoji.to_owned())
 }
 
-/// Match a `message_reaction` update that newly added `custom_emoji_id` (`AC-E5.1`).
+/// Match a `message_reaction` update that newly added `custom_emoji_id`.
 #[derive(Debug, Clone)]
 pub struct ReactionCustomEmojiMatcher(String);
 
@@ -1459,17 +1462,17 @@ impl Matcher<Update> for ReactionCustomEmojiMatcher {
     }
 }
 
-/// Match a `message_reaction` update that newly added `custom_emoji_id` (`AC-E5.1`).
+/// Match a `message_reaction` update that newly added `custom_emoji_id`.
 #[must_use]
 pub fn reaction_custom_emoji(custom_emoji_id: &str) -> ReactionCustomEmojiMatcher {
     ReactionCustomEmojiMatcher(custom_emoji_id.to_owned())
 }
 
 // ---------------------------------------------------------------------------
-// Opaque catch-all matchers (`AC-P4.3`)
+// Opaque catch-all matchers
 // ---------------------------------------------------------------------------
 
-/// Catch-all matcher matching any Telegram [`Update`]. Disables automatic `allowed_updates` narrowing (`AC-P4.3`).
+/// Catch-all matcher matching any Telegram [`Update`]. Disables automatic `allowed_updates` narrowing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FallbackMatcher;
 
@@ -1489,12 +1492,12 @@ impl Matcher<Update> for FallbackMatcher {
     }
 }
 
-/// Catch-all fallback matcher accepting any update (disables `allowed_updates` narrowing, `AC-P4.3`).
+/// Catch-all fallback matcher accepting any update (disables `allowed_updates` narrowing).
 pub const fn fallback() -> FallbackMatcher {
     FallbackMatcher
 }
 
-/// Opaque predicate-based matcher disabling automatic `allowed_updates` narrowing (`AC-P4.3`).
+/// Opaque predicate-based matcher disabling automatic `allowed_updates` narrowing.
 #[derive(Debug, Clone, Copy)]
 pub struct FilteredMatcher<P, PM = ()>(P, PhantomData<fn(PM)>);
 
@@ -1514,12 +1517,13 @@ impl<PM, P: Predicate<Update, PM>> Matcher<Update> for FilteredMatcher<P, PM> {
     }
 }
 
-/// Match any update satisfying `predicate` (disables `allowed_updates` narrowing, `AC-P4.3`).
+/// Match any update satisfying `predicate` (disables `allowed_updates` narrowing).
 pub const fn filtered<PM, P: Predicate<Update, PM>>(predicate: P) -> FilteredMatcher<P, PM> {
     FilteredMatcher(predicate, PhantomData)
 }
 
-/// Matcher matching future unrecognized wire update variants (`UpdateEvent::Unknown`, `AC-P4.3`).
+/// Matcher matching future unrecognized wire update variants (`UpdateEvent::Unknown`).
+/// Disables automatic `allowed_updates` narrowing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UnknownUpdateMatcher;
 
@@ -1539,13 +1543,13 @@ impl Matcher<Update> for UnknownUpdateMatcher {
     }
 }
 
-/// Match unknown/future Telegram update variants (disables `allowed_updates` narrowing, `AC-P4.3`).
+/// Match unknown/future Telegram update variants (disables `allowed_updates` narrowing).
 pub const fn unknown() -> UnknownUpdateMatcher {
     UnknownUpdateMatcher
 }
 
 // ---------------------------------------------------------------------------
-// Composable Predicates (`AC-P2.3`)
+// Composable Predicates
 // ---------------------------------------------------------------------------
 
 /// Predicate matching updates originating from a chat of a specific Telegram `type`.
@@ -1574,7 +1578,7 @@ impl Predicate<Update> for PrivatePredicate {
     }
 }
 
-/// Accept only updates from a private chat (`AC-P2.3`, `M2`).
+/// Accept only updates from a private chat.
 pub const fn private() -> PrivatePredicate {
     PrivatePredicate
 }
@@ -1589,7 +1593,7 @@ impl Predicate<Update> for GroupPredicate {
     }
 }
 
-/// Accept only updates from a basic group chat (`AC-P2.3`).
+/// Accept only updates from a basic group chat.
 pub const fn group() -> GroupPredicate {
     GroupPredicate
 }
@@ -1604,7 +1608,7 @@ impl Predicate<Update> for SupergroupPredicate {
     }
 }
 
-/// Accept only updates from a supergroup chat (`AC-P2.3`).
+/// Accept only updates from a supergroup chat.
 pub const fn supergroup() -> SupergroupPredicate {
     SupergroupPredicate
 }
@@ -1619,12 +1623,12 @@ impl Predicate<Update> for ChannelPredicate {
     }
 }
 
-/// Accept only updates from a channel (`AC-P2.3`).
+/// Accept only updates from a channel.
 pub const fn channel() -> ChannelPredicate {
     ChannelPredicate
 }
 
-/// Predicate matching updates whose chat ID is in an allowlist (`AC-P2.3`).
+/// Predicate matching updates whose chat ID is in an allowlist.
 #[derive(Debug, Clone)]
 pub struct ChatAllowlist(BTreeSet<i64>);
 
@@ -1634,13 +1638,13 @@ impl Predicate<Update> for ChatAllowlist {
     }
 }
 
-/// Accept only updates belonging to one of the listed chat IDs (`AC-P2.3`).
+/// Accept only updates belonging to one of the listed chat IDs.
 #[must_use]
 pub fn allow_chats(ids: impl IntoIterator<Item = i64>) -> ChatAllowlist {
     ChatAllowlist(ids.into_iter().collect())
 }
 
-/// Predicate matching updates initiated by a user ID in an allowlist (`AC-P2.3`).
+/// Predicate matching updates initiated by a user ID in an allowlist.
 #[derive(Debug, Clone)]
 pub struct UserAllowlist(BTreeSet<i64>);
 
@@ -1654,7 +1658,7 @@ impl Predicate<Update> for UserAllowlist {
     }
 }
 
-/// Accept only updates initiated by one of the listed user IDs (`AC-P2.3`).
+/// Accept only updates initiated by one of the listed user IDs.
 #[must_use]
 pub fn allow_users(ids: impl IntoIterator<Item = i64>) -> UserAllowlist {
     UserAllowlist(ids.into_iter().collect())
@@ -1672,7 +1676,7 @@ fn any_message_of(update: &Update) -> Option<&Message> {
         .or(update.guest_message.as_deref())
 }
 
-/// Predicate matching forum topic messages (optionally for a specific `message_thread_id`) (`AC-P2.3`).
+/// Predicate matching forum topic messages (optionally for a specific `message_thread_id`).
 #[derive(Debug, Clone, Copy)]
 pub struct TopicPredicate(Option<i64>);
 
@@ -1691,18 +1695,18 @@ impl Predicate<Update> for TopicPredicate {
     }
 }
 
-/// Accept only forum topic messages in `thread_id` (`AC-P2.3`).
+/// Accept only forum topic messages in `thread_id`.
 #[must_use]
 pub const fn in_topic(thread_id: i64) -> TopicPredicate {
     TopicPredicate(Some(thread_id))
 }
 
-/// Accept any forum topic message (`is_topic_message == Some(true)` and `message_thread_id.is_some()`) (`AC-P2.3`).
+/// Accept any forum topic message (`is_topic_message == Some(true)` and `message_thread_id.is_some()`).
 pub const fn is_topic() -> TopicPredicate {
     TopicPredicate(None)
 }
 
-/// Predicate matching reply messages (`reply_to_message` or `external_reply`) (`AC-P2.3`).
+/// Predicate matching reply messages (`reply_to_message` or `external_reply`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ReplyPredicate;
 
@@ -1713,12 +1717,12 @@ impl Predicate<Update> for ReplyPredicate {
     }
 }
 
-/// Accept only messages replying to another message (`AC-P2.3`).
+/// Accept only messages replying to another message.
 pub const fn is_reply() -> ReplyPredicate {
     ReplyPredicate
 }
 
-/// Predicate matching forwarded messages (`forward_origin.is_some()`) (`AC-P2.3`).
+/// Predicate matching forwarded messages (`forward_origin.is_some()`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ForwardPredicate;
 
@@ -1728,12 +1732,12 @@ impl Predicate<Update> for ForwardPredicate {
     }
 }
 
-/// Accept only forwarded messages (`AC-P2.3`).
+/// Accept only forwarded messages.
 pub const fn is_forward() -> ForwardPredicate {
     ForwardPredicate
 }
 
-/// Predicate matching channel posts automatically forwarded into a linked discussion group (`AC-P2.3`).
+/// Predicate matching channel posts automatically forwarded into a linked discussion group.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AutoForwardPredicate;
 
@@ -1743,12 +1747,12 @@ impl Predicate<Update> for AutoForwardPredicate {
     }
 }
 
-/// Accept only automatically forwarded messages (`AC-P2.3`).
+/// Accept only automatically forwarded messages.
 pub const fn is_auto_forward() -> AutoForwardPredicate {
     AutoForwardPredicate
 }
 
-/// Predicate matching messages with media spoilers or spoiler text/caption entities (`AC-P2.3`).
+/// Predicate matching messages with media spoilers or spoiler text/caption entities.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpoilerPredicate;
 
@@ -1772,12 +1776,12 @@ impl Predicate<Update> for SpoilerPredicate {
     }
 }
 
-/// Accept messages carrying a media spoiler or spoiler entity (`AC-P2.3`).
+/// Accept messages carrying a media spoiler or spoiler entity.
 pub const fn has_spoiler() -> SpoilerPredicate {
     SpoilerPredicate
 }
 
-/// Predicate matching messages sent via an inline bot (optionally filtered by bot user ID) (`AC-P2.3`).
+/// Predicate matching messages sent via an inline bot (optionally filtered by bot user ID).
 #[derive(Debug, Clone, Copy)]
 pub struct ViaBotPredicate(Option<i64>);
 
@@ -1790,18 +1794,18 @@ impl Predicate<Update> for ViaBotPredicate {
     }
 }
 
-/// Accept messages sent via the inline bot with user ID `bot_id` (`AC-P2.3`).
+/// Accept messages sent via the inline bot with user ID `bot_id`.
 #[must_use]
 pub const fn via_bot(bot_id: i64) -> ViaBotPredicate {
     ViaBotPredicate(Some(bot_id))
 }
 
-/// Accept messages sent via any inline bot (`AC-P2.3`).
+/// Accept messages sent via any inline bot.
 pub const fn is_via_bot() -> ViaBotPredicate {
     ViaBotPredicate(None)
 }
 
-/// Predicate matching messages containing any media payload (`AC-P2.3`).
+/// Predicate matching messages containing any media payload.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HasMediaPredicate;
 
@@ -1821,12 +1825,12 @@ impl Predicate<Update> for HasMediaPredicate {
     }
 }
 
-/// Accept messages carrying any Telegram media attachment (`AC-P2.3`).
+/// Accept messages carrying any Telegram media attachment.
 pub const fn has_media() -> HasMediaPredicate {
     HasMediaPredicate
 }
 
-/// Predicate matching messages whose text entities include a specific entity type (`AC-P2.3`).
+/// Predicate matching messages whose text entities include a specific entity type.
 #[derive(Debug, Clone)]
 pub struct TextEntityPredicate(String);
 
@@ -1838,13 +1842,13 @@ impl Predicate<Update> for TextEntityPredicate {
     }
 }
 
-/// Accept messages containing a text `MessageEntity` of `kind` (never inspects `caption_entities`) (`AC-P2.3`).
+/// Accept messages containing a text `MessageEntity` of `kind` (never inspects `caption_entities`).
 #[must_use]
 pub fn has_entity(kind: &str) -> TextEntityPredicate {
     TextEntityPredicate(kind.to_owned())
 }
 
-/// Predicate matching messages whose caption entities include a specific entity type (`AC-P2.3`).
+/// Predicate matching messages whose caption entities include a specific entity type.
 #[derive(Debug, Clone)]
 pub struct CaptionEntityPredicate(String);
 
@@ -1856,7 +1860,7 @@ impl Predicate<Update> for CaptionEntityPredicate {
     }
 }
 
-/// Accept messages containing a caption `MessageEntity` of `kind` (never inspects `entities`) (`AC-P2.3`).
+/// Accept messages containing a caption `MessageEntity` of `kind` (never inspects `entities`).
 #[must_use]
 pub fn has_caption_entity(kind: &str) -> CaptionEntityPredicate {
     CaptionEntityPredicate(kind.to_owned())

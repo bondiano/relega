@@ -1,4 +1,4 @@
-//! Chat member roles and sans-I/O TTL caching for `getChatMember` checks (`P3`: `AC-P3.4`).
+//! Chat member roles and sans-I/O TTL caching for `getChatMember` checks.
 
 use alloc::collections::BTreeMap;
 use core::time::Duration;
@@ -10,7 +10,7 @@ use crate::bot::Context;
 use crate::router::FromContext;
 use crate::update::{Initiator, UpdateView};
 
-/// `(chat_id, user_id)` pair extracted from a Telegram [`Update`] for role checks (`AC-P3.4`).
+/// `(chat_id, user_id)` pair extracted from a Telegram [`Update`] for role checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RoleTarget {
     /// Target chat ID.
@@ -38,7 +38,7 @@ impl<S, D> FromContext<S, D, Update> for Option<RoleTarget> {
     }
 }
 
-/// Normalized Telegram chat membership role (`AC-P3.4`).
+/// Normalized Telegram chat membership role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Role {
     /// Chat creator/owner (`ChatMemberOwner`). Implies [`Self::Admin`] and [`Self::Member`].
@@ -69,7 +69,7 @@ impl Role {
         }
     }
 
-    /// Returns `true` when `self` satisfies `required` (`AC-P3.4`).
+    /// Returns `true` when `self` satisfies `required`.
     ///
     /// `Owner` satisfies `Owner`, `Admin`, and `Member`; `Admin` satisfies `Admin` and
     /// `Member` (never `Owner`); other roles match only themselves.
@@ -95,7 +95,7 @@ impl Role {
     }
 }
 
-/// Freshness policy for a role lookup (`AC-P3.4`).
+/// Freshness policy for a role lookup (cached with TTL vs. forced fresh RPC).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RoleFreshness {
     /// Allow returning a non-expired cached role when cache TTL > 0.
@@ -105,7 +105,7 @@ pub enum RoleFreshness {
     Fresh,
 }
 
-/// Cache key scoping a chat member role by `(bot_id, chat_id, user_id)` (`AC-P3.4`).
+/// Cache key scoping a chat member role by `(bot_id, chat_id, user_id)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RoleCacheKey {
     /// Bot account identifier (`BotFullInfo.id`), isolating multi-bot deployments.
@@ -150,7 +150,7 @@ fn ttl_to_ms(ttl: Duration) -> u64 {
     }
 }
 
-/// Sans-I/O TTL role cache keyed by `(bot_id, chat_id, user_id)` (`AC-P3.4`).
+/// Sans-I/O TTL role cache keyed by `(bot_id, chat_id, user_id)`.
 ///
 /// `ttl == Duration::ZERO` disables caching completely. Errors are never inserted;
 /// callers only call [`Self::insert`] / [`Self::insert_if_current`] / [`Self::insert_fresh`]
@@ -171,7 +171,7 @@ impl Default for RoleCache {
 }
 
 impl RoleCache {
-    /// Create a role cache with the given TTL. `Duration::ZERO` disables caching (`AC-P3.4`).
+    /// Create a role cache with the given TTL. `Duration::ZERO` disables caching.
     #[must_use]
     pub fn new(ttl: Duration) -> Self {
         Self {

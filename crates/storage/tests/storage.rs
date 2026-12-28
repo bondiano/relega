@@ -1,4 +1,5 @@
-//! In-memory conformance and contract tests for S1, S2, and S3.
+//! In-memory conformance and contract tests for key-value storage, versioned sessions,
+//! shared stores, deduplication leases, failure logs, and manual replay.
 
 use std::future::{Future, ready};
 use std::sync::Arc;
@@ -76,7 +77,7 @@ impl SessionCodec<ProfileV2> for ProfileCodec {
 }
 
 #[tokio::test]
-async fn ac_s1_memory_passes_full_conformance_suite_and_table_validation() {
+async fn memory_passes_full_conformance_suite_and_table_validation() {
     let clock = ManualClock::new(10_000);
     let store = MemoryStore::new(clock.clone());
     verify_kv_backend(&store, &clock).await;
@@ -88,7 +89,7 @@ async fn ac_s1_memory_passes_full_conformance_suite_and_table_validation() {
 }
 
 #[tokio::test]
-async fn ac_s2_1_persist_policies_dirty_retry_and_eviction_honesty() {
+async fn persist_policies_dirty_retry_and_eviction_honesty() {
     let clock = ManualClock::new(1_000);
     let mem = MemoryStore::new(clock.clone());
     let faulty = FaultyStore::new(mem.clone(), FaultSchedule::default());
@@ -159,7 +160,7 @@ async fn ac_s2_1_persist_policies_dirty_retry_and_eviction_honesty() {
 }
 
 #[tokio::test]
-async fn ac_s2_2_read_failure_policies_channel_isolation_and_corrupt_quarantine() {
+async fn read_failure_policies_channel_isolation_and_corrupt_quarantine() {
     let mem = MemoryStore::new(ManualClock::new(1_000));
     let faulty = FaultyStore::new(mem.clone(), FaultSchedule::default());
     let scope_web = SessionScope::new("reg", "web");
@@ -255,7 +256,7 @@ async fn ac_s2_2_read_failure_policies_channel_isolation_and_corrupt_quarantine(
 }
 
 #[tokio::test]
-async fn ac_s2_3_versioned_migrations_preserve_raw_bytes_on_failure_and_reject_future() {
+async fn versioned_migrations_preserve_raw_bytes_on_failure_and_reject_future() {
     let mem = MemoryStore::new(ManualClock::new(1_000));
     let scope = SessionScope::new("reg", "web");
     let web_store = VersionedSessionStore::new(mem.clone(), scope.clone(), ProfileCodec::default());
@@ -331,7 +332,7 @@ async fn ac_s2_3_versioned_migrations_preserve_raw_bytes_on_failure_and_reject_f
 }
 
 #[tokio::test]
-async fn ac_s2_4_shared_store_concurrent_200_and_backend_errors_do_not_loop() {
+async fn shared_store_concurrent_200_and_backend_errors_do_not_loop() {
     let mem = MemoryStore::new(ManualClock::new(1_000));
     let shared = SharedStore::new(mem.clone());
 
@@ -404,7 +405,7 @@ async fn ac_s2_4_shared_store_concurrent_200_and_backend_errors_do_not_loop() {
 }
 
 #[tokio::test]
-async fn ac_s2_5_owner_epoch_fencing_blocks_stale_writer_before_and_after_new_owner_write() {
+async fn owner_epoch_fencing_blocks_stale_writer_before_and_after_new_owner_write() {
     let mem = MemoryStore::new(ManualClock::new(1_000));
     let sessions = VersionedSessionStore::new(
         mem,
@@ -459,7 +460,7 @@ async fn ac_s2_5_owner_epoch_fencing_blocks_stale_writer_before_and_after_new_ow
 }
 
 #[tokio::test]
-async fn ac_s3_1_atomic_reservations_conflict_completion_ttl_and_release() {
+async fn atomic_reservations_conflict_completion_ttl_and_release() {
     let clock = ManualClock::new(5_000);
     let mem = MemoryStore::new(clock.clone());
     let reservations = ReservationStore::new(mem, clock.clone());
@@ -554,7 +555,7 @@ async fn ac_s3_1_atomic_reservations_conflict_completion_ttl_and_release() {
 }
 
 #[tokio::test]
-async fn ac_s3_2_lease_takeover_fencing_and_outage_modes() {
+async fn lease_takeover_fencing_and_outage_modes() {
     let clock = ManualClock::new(5_000);
     let mem = MemoryStore::new(clock.clone());
     let reservations = ReservationStore::new(mem.clone(), clock.clone());
@@ -646,7 +647,7 @@ async fn ac_s3_2_lease_takeover_fencing_and_outage_modes() {
 }
 
 #[tokio::test]
-async fn ac_s3_3_s3_4_and_s3_5_failure_log_manual_replay_and_operation_key() {
+async fn failure_log_manual_replay_and_operation_key() {
     let clock = ManualClock::new(5_000);
     let mem = MemoryStore::new(clock.clone());
     let log = FailureLog::new(mem.clone(), clock.clone());
@@ -801,7 +802,7 @@ async fn namespaced_store_preserves_opaque_backend_cursors_across_empty_pages() 
 }
 
 #[tokio::test]
-async fn dyn_kv_store_passes_full_s1_conformance_and_dyn_clock_tracks_advances() {
+async fn dyn_kv_store_passes_full_kv_conformance_and_dyn_clock_tracks_advances() {
     let clock = ManualClock::new(10_000);
     let dyn_clock = DynClock::new(clock.clone());
     assert_eq!(dyn_clock.now_ms(), 10_000);

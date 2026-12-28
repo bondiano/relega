@@ -1,4 +1,4 @@
-//! Compiled dialog execution engine (`D4`, `D5`): compiles a `CompiledDialog` into a
+//! Compiled dialog execution engine: compiles a `CompiledDialog` into a
 //! persistent `Flow<DynStep, DialogInstanceData, DialogCtx<A, D>, E, String>`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,7 +51,7 @@ struct AlreadyRenderedWindow {
 }
 
 /// Fatal non-API render validation error (such as >64-byte `callback_data` or reserved
-/// button action ID) recorded on [`TurnScope`] when a window fails markup construction (`AC-D5.3`).
+/// button action ID) recorded on [`TurnScope`] when a window fails markup construction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FatalRenderError(pub String);
 
@@ -62,7 +62,7 @@ pub fn take_fatal_render_error(scope: &TurnScope) -> Option<FatalRenderError> {
 }
 
 /// Wait predicate parked by every open dialog: accepts its own `dlg:<id>:` callbacks and
-/// non-command user messages without hijacking slash commands or foreign callbacks (`AC-D4.1`, `AC-D4.4`).
+/// non-command user messages without hijacking slash commands or foreign callbacks.
 #[must_use]
 pub fn dialog_wait_kind(dialog_id: &str) -> WaitKind {
     WaitKind::AnyOf(vec![
@@ -75,7 +75,7 @@ const fn next_render_revision(prev_rev: u64) -> u64 {
     (prev_rev % MAX_RENDER_REVISION) + 1
 }
 
-/// One active subdialog level persisted on [`DialogInstanceData::sub_stack`] (`AC-D5.4`).
+/// One active subdialog level persisted on [`DialogInstanceData::sub_stack`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubFrame {
     /// Full namespaced subdialog path (e.g. `"address"` or `"outer.inner"`).
@@ -86,15 +86,15 @@ pub struct SubFrame {
     pub saved_state: String,
 }
 
-/// Complete persistent form/dialog state stored inside `FlowInstance<DialogInstanceData>` (`D4`, `D5`).
+/// Complete persistent form/dialog state stored inside `FlowInstance<DialogInstanceData>`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DialogInstanceData {
     /// Encoded user state for the currently active dialog or subdialog level.
     pub state: String,
-    /// Currently tracked single live message (explicitly updated on replacement failures, `AC-D4.3`).
+    /// Currently tracked single live message (explicitly updated on replacement failures).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_message: Option<LiveMessage>,
-    /// Monotonic base36 render revision (`1..=46_655`) embedded as `@<rev>` in button callbacks (`AC-D4.4`).
+    /// Monotonic base36 render revision (`1..=46_655`) embedded as `@<rev>` in button callbacks.
     #[serde(default)]
     pub render_revision: u64,
     /// Most recent render or loader error message (diagnostic only; never wipes entered fields).
@@ -103,10 +103,10 @@ pub struct DialogInstanceData {
     /// Scoped per-widget persistent stores keyed by `__dialog_widget:<window_id>:<widget_id>`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub widget_stores: BTreeMap<String, WidgetStore>,
-    /// Arbitrary-depth stack of active nested subdialogs (top = innermost, `AC-D5.4`, `AC-D5.5`).
+    /// Arbitrary-depth stack of active nested subdialogs (top = innermost).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sub_stack: Vec<SubFrame>,
-    /// Optional calling dialog ID when launched via `dialog::start` from another dialog (`AC-D4.5`).
+    /// Optional calling dialog ID when launched via `dialog::start` from another dialog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<String>,
     /// Initiating Telegram user ID captured on initial start (guards against cross-user clicks under `by_chat`).
@@ -124,7 +124,7 @@ pub struct DialogInstanceData {
     pub allowed_nav: BTreeSet<String>,
 }
 
-/// Type-erased async data loader + pure window renderer pair (`D4`).
+/// Type-erased async data loader + pure window renderer pair.
 pub type ErasedLoadAndRenderFn<A, D, E> = Arc<
     dyn for<'a> Fn(
             &'a str,
@@ -187,7 +187,7 @@ pub type ErasedSubInitFn<A, D> =
 pub type ErasedDoneFn<A, D, E> =
     Arc<dyn for<'a> Fn(String, &'a DialogCtx<A, D>) -> FlowFuture<'a, Result<(), E>> + Send + Sync>;
 
-/// Labels factory resolved per update/locale (`AC-D5.5`).
+/// Labels factory resolved per update/locale.
 pub type LabelsFn<A, D> = Arc<dyn Fn(&DialogCtx<A, D>) -> Labels + Send + Sync>;
 
 /// Type-erased initial state factory.
@@ -284,7 +284,7 @@ impl<A, D> Clone for CompiledSub<A, D> {
 }
 
 /// Validated, type-erased dialog representation ready to compile into a persistent [`Flow`]
-/// or probe with `T3` `DialogGraph`.
+/// or probe with `DialogGraph`.
 pub struct CompiledDialog<A, D, E> {
     /// Unique dialog identifier.
     pub id: String,
@@ -343,7 +343,7 @@ pub fn dialog_flow_name(dialog_id: &str) -> String {
 pub type CompiledDialogFlow<A, D, E> =
     Flow<DynStep, DialogInstanceData, DialogCtx<A, D>, E, String>;
 
-/// Compile a [`CompiledDialog`] into a persistent [`Flow`] (`D4`, `D5`).
+/// Compile a [`CompiledDialog`] into a persistent [`Flow`].
 pub fn compile<A, D, E>(
     dialog: &Arc<CompiledDialog<A, D, E>>,
 ) -> Result<CompiledDialogFlow<A, D, E>, FlowBuildError>
@@ -378,7 +378,7 @@ where
                 Ok(())
             };
             // Answer callback only AFTER `on_done` finishes so `toast`/`alert` inside `on_done`
-            // claims the single per-turn callback answer slot (`AC-D4.4`, `AC-D5.5`).
+            // claims the single per-turn callback answer slot.
             let _ = answer_callback_once(ctx).await;
             res
         })
@@ -396,7 +396,7 @@ where
     });
 
     // Preserve entered fields and keep a live dialog waiting on handler/transition-loader errors,
-    // but propagate errors on initial startup so an unrendered ghost dialog is never parked (`AC-D4.1`).
+    // but propagate errors on initial startup so an unrendered ghost dialog is never parked.
     builder = builder.on_error(|ctx, inst, _err| {
         let has_ever_rendered = inst.data.live_message.is_some() || inst.data.render_revision > 0;
         Box::pin(async move {
@@ -417,7 +417,7 @@ where
 }
 
 /// RAII guard preserving and restoring per-dialog [`TurnScope`] markers across nested
-/// `dialog::start`, `dialog::refresh`, and `return_to_caller` calls (`AC-D4.5`).
+/// `dialog::start`, `dialog::refresh`, and `return_to_caller` calls.
 struct DialogScopeGuard {
     scope: TurnScope,
     dialog_id: String,
@@ -633,7 +633,7 @@ where
         return Ok(StepDecision::wait(inst, dialog_wait_kind(&dialog.id)));
     }
 
-    // Stale & ownership guards (`AC-D4.4`):
+    // Stale & ownership guards:
     // 1. Stale window ID (dialog moved to another window)
     // 2. Stale/missing/cross-chat message ID (older copy, deleted message, or wrong chat)
     // 3. Stale or forged `@0` render revision
@@ -919,7 +919,7 @@ fn is_wrong_owner<A, D>(ctx: &DialogCtx<A, D>, owner_user_id: Option<i64>) -> bo
     )
 }
 
-/// Check whether `target_window` belongs strictly to the current namespace (`AC-D5.4`).
+/// Check whether `target_window` belongs strictly to the current namespace.
 fn is_same_namespace(active_sub: Option<&str>, target_window: &str) -> bool {
     match active_sub {
         None => !target_window.contains(SUB_SEPARATOR),
@@ -1102,7 +1102,7 @@ where
                 }
             };
         }
-        // `AC-D5.4`: `Back` on first window of a subdialog cancels ONLY top level without `on_sub_result`.
+        // `Back` on the first window of a subdialog cancels only the top subdialog without `on_sub_result`.
         return cancel_top_sub(ac, guard, inst, &sub_id).await;
     }
 
@@ -1111,7 +1111,7 @@ where
             if let Some(prev) = inst.history.last().cloned() {
                 transition_to_window(ac, guard, inst, prev, TransitionStep::Back).await
             } else {
-                // `D4` table: `Back` on first window stays cleanly without corrupting state!
+                // `Back` on the first root window stays cleanly without corrupting state.
                 guard.sync(Some(&inst.step), &inst.data);
                 if let Some(window) = ac.dialog.windows.get(&inst.step) {
                     render_in_place_and_park(ac.dialog, window, ac.ctx, guard, inst, ac.turn).await
@@ -1147,7 +1147,7 @@ where
         return finish_wait(ac.ctx, ac.rollback.clone(), &ac.dialog.id, ac.turn).await;
     };
 
-    // Re-entering a child subdialog clears any leftover widget stores from an earlier visit (`AC-D5.2`).
+    // Re-entering a child subdialog clears any leftover widget stores from an earlier visit.
     let store_prefix = format!("__dialog_widget:{sub_id}{SUB_SEPARATOR}");
     inst.data
         .widget_stores
@@ -1160,7 +1160,7 @@ where
         saved_state: parent_state,
     });
     inst.data.state = sub_initial_state;
-    // Jump preserves parent history without pushing child steps onto it (`AC-D5.4`).
+    // Jump preserves parent history without pushing child steps onto it.
     transition_to_window(ac, guard, inst, sub.initial.clone(), TransitionStep::Jump).await
 }
 
@@ -1202,7 +1202,7 @@ where
         .and_then(|win| win.on_sub_result.get(sub_id));
 
     let Some(handler) = handler else {
-        // Returning without a registered `on_sub_result` gracefully re-renders parent window (`AC-D5.5`).
+        // Returning without a registered `on_sub_result` gracefully re-renders the parent window.
         return transition_to_window(ac, guard, inst, return_window, TransitionStep::Jump).await;
     };
 
@@ -1325,7 +1325,7 @@ where
             RenderAttempt::Rendered
         }
         Ok(RenderOutcome::NotModified(live)) => {
-            // Roll back candidate revision so existing live buttons remain clickable (`AC-D4.3`, `AC-D4.4`).
+            // Roll back candidate revision so existing live buttons remain clickable.
             inst.data.live_message = Some(live.with_chat_id(ctx.target.chat_id.clone()));
             inst.data.render_revision = prev_rev;
             inst.data.rendered_window = Some(window.id.clone());
@@ -1374,7 +1374,7 @@ where
             if is_initial_start {
                 return Err(err);
             }
-            // Refresh loader failure on a live dialog preserves existing state & buttons (`AC-D4.1`).
+            // Refresh loader failure on a live dialog preserves existing state & buttons.
             inst.data.last_render_error = Some(String::from("window loader failed"));
             Ok(StepDecision::wait(inst, dialog_wait_kind(&dialog.id)))
         }
@@ -1414,7 +1414,7 @@ where
     match execute_window_render(dialog, window, ctx, guard, &mut inst).await {
         RenderAttempt::Rendered => finish_wait(ctx, inst, &dialog.id, turn).await,
         RenderAttempt::LoaderFailed(_err) => {
-            // Preserve fields and widget updates entered on `Stay` even when loader fails (`AC-D4.1`).
+            // Preserve fields and widget updates entered on `Stay` even when loader fails.
             inst.data.last_render_error = Some(String::from("window loader failed"));
             finish_wait(ctx, inst, &dialog.id, turn).await
         }
@@ -1515,7 +1515,7 @@ fn resolve_render_strategy<A, D, E>(
     window: &ErasedWindow<A, D, E>,
     ctx: &DialogCtx<A, D>,
 ) -> RenderStrategy {
-    // Precedence: `Shown` action override > window `show_mode` > dialog `show_mode` (`D4`).
+    // Precedence: `Shown` action override > window `show_mode` > dialog `show_mode`.
     let mode = ctx
         .scope
         .remove::<PendingShowMode>()
@@ -1536,13 +1536,13 @@ fn resolve_render_strategy<A, D, E>(
     }
 }
 
-/// Read the calling dialog ID stashed on `scope` (`AC-D4.5`).
+/// Read the calling dialog ID stashed on `scope`.
 #[must_use]
 pub fn caller_from_scope(scope: &TurnScope) -> Option<String> {
     scope.get::<StashedCaller>().map(|c| c.0)
 }
 
-/// Read the currently executing dialog ID stashed on `scope` (`AC-D4.5`).
+/// Read the currently executing dialog ID stashed on `scope`.
 #[must_use]
 pub(crate) fn active_dialog_from_scope(scope: &TurnScope) -> Option<String> {
     scope.get::<ActiveDialogMarker>().map(|m| m.0)

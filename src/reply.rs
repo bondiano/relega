@@ -1,5 +1,9 @@
 //! Turn-scoped Telegram callback answering helpers integrating [`relega_core::scope::TurnScope`]
-//! with [`relega_client::reply`] (`AC-P6.3`).
+//! with [`relega_client::reply`].
+//!
+//! Every helper claims the per-turn `answerCallbackQuery` slot in [`TurnScope`] before issuing
+//! the API call, guaranteeing each callback query is answered at most once across handlers,
+//! dialog windows, and automatic fallbacks.
 
 use alloc::string::String;
 
@@ -9,7 +13,7 @@ use relega_client::requests::AnswerCallbackQuery;
 use relega_core::scope::TurnScope;
 
 /// Answer `callback_query_id` with a toast notification, claiming the single per-turn answer slot
-/// in `scope` (`AC-P6.3`).
+/// in `scope`.
 ///
 /// Returns `Ok(false)` without issuing a duplicate API call if `callback_query_id` was already
 /// claimed during this turn. If `answerCallbackQuery` fails or the future is dropped before
@@ -32,7 +36,7 @@ where
 }
 
 /// Answer `callback_query_id` with a modal alert, claiming the single per-turn answer slot
-/// in `scope` (`AC-P6.3`).
+/// in `scope`.
 ///
 /// Returns `Ok(false)` without issuing a duplicate API call if `callback_query_id` was already
 /// claimed during this turn. If `answerCallbackQuery` fails or the future is dropped before
@@ -54,8 +58,7 @@ where
     Ok(ok)
 }
 
-/// Answer `callback_query_id` quietly, claiming the single per-turn answer slot in `scope`
-/// (`AC-P6.3`).
+/// Answer `callback_query_id` quietly, claiming the single per-turn answer slot in `scope`.
 ///
 /// Returns `Ok(false)` without issuing a duplicate API call if `callback_query_id` was already
 /// claimed during this turn. If `answerCallbackQuery` fails or the future is dropped before
@@ -76,8 +79,8 @@ where
     Ok(ok)
 }
 
-/// Answer `callback_query_id` quietly only if no manual toast/alert/quiet answer already ran
-/// during this turn (`AC-P6.3`, `AC-D4.4`, `AC-D5.5`).
+/// Answer `callback_query_id` quietly only if no manual toast, alert, or quiet answer already ran
+/// during this turn (including inside dialog callbacks and nested subdialogs).
 ///
 /// Returns `Ok(true)` if an automatic answer was sent, or `Ok(false)` if suppressed because
 /// the query had already been claimed. If `answerCallbackQuery` fails or the future is dropped

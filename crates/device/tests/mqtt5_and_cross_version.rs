@@ -1,5 +1,5 @@
-//! Host-side MQTT 5 `QoS` 1 + bounded flash power-cycle certification (`AC-MSG4.3`, `AC-FLASH`)
-//! and cross-version interoperability & capability matrix (`AC-MSG4.5`).
+//! Host-side MQTT 5 `QoS` 1, bounded two-slot flash power-cycle recovery,
+//! cross-version wire interoperability, and gateway capability guard tests.
 
 use std::collections::BTreeSet;
 use std::io::Cursor;
@@ -142,7 +142,7 @@ fn provisioned_flash() -> MemoryFlash {
     reason = "end-to-end host certification of oversized refusal, PUBACK/app-ack drops, reboot, and retirement cut"
 )]
 #[test]
-fn ac_msg4_3_separate_puback_loss_app_ack_loss_and_power_cycle_single_visit() {
+fn separate_puback_loss_app_ack_loss_and_power_cycle_single_visit() {
     let mut device = boot_device(provisioned_flash());
     let mut receiver = make_durable_receiver(MqttLimits::default());
 
@@ -159,7 +159,7 @@ fn ac_msg4_3_separate_puback_loss_app_ack_loss_and_power_cycle_single_visit() {
         }
     );
 
-    // Oversized command is rejected BEFORE flash admission (H5 #1); slot and counter stay clean!
+    // Oversized command is rejected BEFORE flash admission; slot and counter stay clean.
     let writes_before = device.store().stats().writes;
     let oversized_err = device
         .queue_reliable_command(
@@ -211,7 +211,7 @@ fn ac_msg4_3_separate_puback_loss_app_ack_loss_and_power_cycle_single_visit() {
         }))
     ));
 
-    // A: Receiver commits 1 visit (backed by MSG2 SQLite), but BOTH PUBACK and app ack are lost.
+    // A: Receiver commits 1 visit (backed by durable SQLite sink), but BOTH PUBACK and app ack are lost.
     let delivery_1: GatewayDelivery = receiver
         .receive_publish(DEVICE_ID, &publish_1, decode_visit, encode_visited)
         .expect("commit first visit");
@@ -293,11 +293,11 @@ fn ac_msg4_3_separate_puback_loss_app_ack_loss_and_power_cycle_single_visit() {
     reason = "end-to-end verification of edge-owner persistence, reconciliation, ACLs, and operation semantics"
 )]
 #[test]
-fn ac_msg4_3_edge_role_reconciliation_acl_and_operation_semantics() {
+fn edge_role_reconciliation_acl_and_operation_semantics() {
     let mut device = boot_device(provisioned_flash());
     let mut receiver = make_durable_receiver(MqttLimits::default());
 
-    // 1. Edge-owner role (H5 #4): persist incoming remote command + deduplicate across power cut.
+    // 1. Edge-owner role: persist incoming remote command + deduplicate across power cut.
     let d1 = device
         .apply_remote_command(10, vec![0, 5], |_state, payload| Ok(payload.to_vec()))
         .expect("exec remote cmd");
@@ -537,7 +537,7 @@ fn ac_msg4_3_edge_role_reconciliation_acl_and_operation_semantics() {
     assert!(sig_delivery.puback.is_none() && sig_delivery.app_ack_publish.is_none());
     assert_eq!(room_visitors(receiver.host()), 3);
 
-    // Reusing message_id=1 (previously Tell(LocalDisk)) with Operation::Ask fails with Conflict.
+    // Reusing message_id=1 (committed as Tell(LocalDisk)) with Operation::Ask fails with Conflict.
     let op_conflict_cbor = encode_frame(
         &WireFrame::Envelope(WireEnvelope {
             target_ns: ROOM_ADDR.namespace,
@@ -576,7 +576,7 @@ fn ac_msg4_3_edge_role_reconciliation_acl_and_operation_semantics() {
 }
 
 #[test]
-fn ac_flash_torn_write_full_partition_and_strict_mqtt5_wire_validation() {
+fn flash_torn_write_full_partition_and_strict_mqtt5_wire_validation() {
     let mut flash = MemoryFlash::new(512);
     let mut store = FlashStore::recover(flash, 1, Some(10)).expect("virgin");
     provision_device_flash(&mut store, 1, ROOM_ADDR, DEVICE_ID, vec![0, 0, 0, 0])
@@ -675,7 +675,7 @@ fn ac_flash_torn_write_full_partition_and_strict_mqtt5_wire_validation() {
     reason = "exercises CBOR, MQTT 5 organic backpressure, and RLNW peer framing vectors in one matrix"
 )]
 #[tokio::test]
-async fn ac_msg4_5_cross_version_compatibility_and_backpressure_matrix() {
+async fn cross_version_compatibility_and_backpressure_matrix() {
     // 1. CBOR RLCB: additive v1 extension compatible; unsupported v2 rejected before mutation.
     let cbor_limits = FrameLimits::with_max_body(256);
     assert_eq!(
@@ -811,11 +811,11 @@ async fn ac_msg4_5_cross_version_compatibility_and_backpressure_matrix() {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "verifies MSG2 durable admission refusal/acceptance and MSG3 resumable stream capability guards"
+    reason = "verifies durable admission refusal/acceptance and resumable stream capability guards"
 )]
 #[test]
-fn ac_msg4_5_durable_requires_msg2_and_resumable_streams_require_msg3() {
-    // 1. RAM-only MqttGatewayReceiver refuses durable Tell(LocalDisk) & Tell(Quorum) without MSG2.
+fn durable_admission_and_resumable_streams_enforce_capability_guards() {
+    // 1. RAM-only MqttGatewayReceiver refuses durable Tell(LocalDisk) and Tell(Quorum).
     let mut ram_gateway = make_memory_receiver(MqttLimits::default());
     let mut device = boot_device(provisioned_flash());
     let (_, _, durable_pub) = device
@@ -875,7 +875,7 @@ fn ac_msg4_5_durable_requires_msg2_and_resumable_streams_require_msg3() {
     ));
     assert_eq!(room_visitors(disk_gateway.host()), 0);
 
-    // Core MessageHost::tell also refuses LocalDisk on a memory-only host without MSG2.
+    // Core MessageHost::tell also refuses LocalDisk on a memory-only host.
     let mut mem_only = MessageHost::<i64, Room>::new(AdmissionLevel::Memory, 4, 4);
     let principal = AuthPrincipal::new(ProducerId::try_new(DEVICE_ID).expect("pid"));
     let durable_env = MessageEnvelope::new(
@@ -897,7 +897,7 @@ fn ac_msg4_5_durable_requires_msg2_and_resumable_streams_require_msg3() {
     );
     assert_eq!(room_visitors(&mem_only), 0);
 
-    // 2. Resumable stream Subscribe refused when MSG3 capability is absent.
+    // 2. Resumable stream Subscribe refused when stream capability is absent.
     let subscribe_cbor = encode_frame(
         &WireFrame::Envelope(WireEnvelope {
             target_ns: ROOM_ADDR.namespace,
@@ -933,7 +933,7 @@ fn ac_msg4_5_durable_requires_msg2_and_resumable_streams_require_msg3() {
         Err(Mqtt5Error::CapabilityRequired(_))
     ));
 
-    // 3. When backed by MSG2 + MSG3 (`SqliteDurableHost`), resumable streams deliver gap + checkpoint.
+    // 3. When backed by `SqliteDurableHost`, resumable streams deliver gap + checkpoint.
     let clock = ManualClock::new(1_000);
     let durable = SqliteDurableHost::open_in_memory_with_clock(clock).expect("sqlite durable");
     durable
@@ -950,7 +950,7 @@ fn ac_msg4_5_durable_requires_msg2_and_resumable_streams_require_msg3() {
             source_stream: None,
             inbox_capacity: 4,
         })
-        .expect("msg2 admit");
+        .expect("durable admit");
     let AdmitOutcome::Accepted { seq, .. } = admitted else {
         panic!("expected fresh admit");
     };

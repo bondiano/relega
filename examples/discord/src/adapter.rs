@@ -1,11 +1,12 @@
-//! Live actor host (`Registry::keyed`) for Discord (`AC-A5.1`..`AC-A5.3`).
+//! Live actor host (`Registry::keyed`) for Discord.
 //!
-//! Runs the exact shared [`Profile::step`] state machine used by Telegram
-//! (`tests/scenes.rs`) and WebSocket (`examples/webchat/src/tests.rs`), while keeping
-//! Gateway sessions, reply targeting, credentials, and HTTP delivery outside `relega-core`.
+//! Runs the shared [`Profile::step`] state machine reused by Telegram
+//! (`tests/scenes.rs`) and WebSocket (`examples/webchat/src/tests.rs`), while
+//! keeping Gateway sessions, reply targeting, credentials, and HTTP delivery
+//! outside `relega-core`.
 //!
 //! Enable the optional `durable` feature for `DurableDiscordAdapter` backed by
-//! `relega-sqlite` (`S7`/`MSG2`, `AC-A5.4`).
+//! `relega-sqlite` with idempotent command receipts and `Unknown` outbox tracking.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -144,7 +145,10 @@ where
     }
 }
 
-/// Live in-memory actor host backed by `relega_tokio::Registry::keyed` (`AC-A5.1`..`AC-A5.3`).
+/// Live in-memory actor host backed by `relega_tokio::Registry::keyed`.
+///
+/// Maps each [`DiscordSessionKey`] to one isolated actor running [`Profile::step`],
+/// preserving live state across [`GatewayConnection`] reconnects for the process lifetime.
 #[derive(Clone)]
 pub struct DiscordHost {
     bus: Arc<dyn DiscordActorBus>,
@@ -167,7 +171,7 @@ impl DiscordHost {
     /// Open a Gateway adapter session attached to this live actor host.
     ///
     /// Dropping and recreating a [`GatewayConnection`] simulates a Discord Gateway
-    /// reconnect while all live actors retain their state (`AC-A5.3`).
+    /// reconnect while all live actors retain their in-memory state.
     pub fn connect_gateway(&self, session_tag: impl Into<String>) -> GatewayConnection {
         GatewayConnection {
             session_tag: session_tag.into(),
@@ -192,7 +196,9 @@ impl DiscordHost {
     }
 }
 
-/// Ephemeral Gateway connection handle referencing a live [`DiscordHost`] (`AC-A5.3`).
+/// Ephemeral Gateway connection handle referencing a live [`DiscordHost`].
+///
+/// Connection drop does not terminate underlying actors in the host registry.
 #[derive(Clone)]
 pub struct GatewayConnection {
     session_tag: String,

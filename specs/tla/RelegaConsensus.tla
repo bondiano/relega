@@ -189,7 +189,7 @@ HandleLearn(v, m) ==
 (*
  * Crash & Restart: A voter crashes and later restarts from its durable disk.
  * In-flight volatile state is lost, but `diskLog`, `diskPromised`, `diskAccepted`
- * MUST remain completely intact (`AC-S6.1`, `AC-S6.4`).
+ * MUST remain completely intact across crashes and restarts.
  *)
 Crash(v) ==
     /\ v \notin crashed

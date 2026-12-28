@@ -1,5 +1,5 @@
-//! Portable durable schedule contracts (`S4`, `MSG5`), missed-run policies,
-//! and deterministic occurrence advancement math driven by [`crate::Clock`].
+//! Portable durable schedule contracts, missed-run policies, and deterministic
+//! occurrence advancement math driven by [`crate::Clock`].
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
@@ -8,11 +8,12 @@ use serde::{Deserialize, Serialize};
 use crate::clock::{Clock, SystemClock};
 use crate::kv::{BackendErrorKind, CasExpected, CasOutcome, KeyValueStore, StorageError};
 
-/// Codec tag written into `durable_inbox.codec` when `MSG5` admits a due schedule
-/// occurrence, preserving `handler_name` and schedule identity for fresh processes.
+/// Codec tag written into `durable_inbox.codec` when a durable host atomically
+/// admits a due schedule occurrence, preserving `handler_name` and schedule identity
+/// for fresh processes.
 pub const SCHEDULE_INBOX_CODEC: &str = "relega.schedule.v1";
 
-/// Serializable inbox envelope written when `MSG5` atomically admits a due schedule.
+/// Serializable inbox envelope written when a durable host atomically admits a due schedule.
 ///
 /// Allows a fresh worker process reading `durable_inbox` to route the admitted
 /// command to the exact registered `handler_name` without side-channel metadata.
@@ -64,7 +65,7 @@ impl ScheduledCommandEnvelope {
     }
 }
 
-/// Outcome of one `MSG5` due-schedule admission sweep across all addresses.
+/// Outcome of one atomic due-schedule admission sweep across all addresses.
 ///
 /// Reports admitted occurrences and addresses deferred due to `InboxFull`
 /// independently so one saturated address never starves unrelated addresses.
@@ -88,10 +89,10 @@ pub enum Recurrence {
     },
 }
 
-/// Policy applied when a one-shot job wakes up after its scheduled `due_at_ms` (`AC-MSG5.2`).
+/// Policy applied when a one-shot job wakes up after its scheduled `due_at_ms`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LatePolicy {
-    /// Fire overdue jobs immediately (`S4` baseline default).
+    /// Fire overdue jobs immediately (default).
     #[default]
     FireImmediately,
     /// Expire without firing if `now_ms > due_at_ms + max_lateness_ms`.
@@ -101,10 +102,10 @@ pub enum LatePolicy {
     },
 }
 
-/// Policy applied when a recurring job recovers after one or more missed intervals (`AC-MSG5.2`).
+/// Policy applied when a recurring job recovers after one or more missed intervals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MissedRunPolicy {
-    /// Fire once for the current tick and skip missed intermediate intervals (zero burst; `S4` default).
+    /// Fire once for the current tick and skip missed intermediate intervals (zero burst; default).
     #[default]
     Skip,
     /// Emit one coalesced catch-up occurrence representing the missed window, then resume on grid.
@@ -141,7 +142,7 @@ pub struct ScheduleSpec {
     pub late_policy: LatePolicy,
     /// Missed-interval policy for recurring schedules.
     pub missed_policy: MissedRunPolicy,
-    /// Inbox capacity enforced when admitting due occurrences in `MSG5` mode.
+    /// Inbox capacity enforced when atomically admitting due occurrences into `durable_inbox`.
     pub inbox_capacity: usize,
 }
 
@@ -207,7 +208,7 @@ impl ScheduleSpec {
         self
     }
 
-    /// Override the inbox capacity used by `MSG5` atomic admission.
+    /// Override the inbox capacity enforced during atomic durable schedule admission.
     #[must_use]
     pub const fn with_inbox_capacity(mut self, capacity: usize) -> Self {
         self.inbox_capacity = capacity;
@@ -227,7 +228,7 @@ pub enum ScheduleOp {
     },
 }
 
-/// Persisted timer record (`S7` / `S4` / `MSG5` `Timer` table row).
+/// Persisted timer record stored by schedule and durable-host backends.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleRecord {
     /// Stable schedule identifier.
@@ -252,7 +253,7 @@ pub struct ScheduleRecord {
     pub late_policy: LatePolicy,
     /// Missed-interval policy for recurring schedules.
     pub missed_policy: MissedRunPolicy,
-    /// Inbox capacity enforced on `MSG5` atomic admit.
+    /// Inbox capacity enforced during atomic durable schedule admission.
     pub inbox_capacity: usize,
     /// `true` while pending/repeating; `false` once completed, expired, or cancelled.
     pub active: bool,
@@ -260,7 +261,7 @@ pub struct ScheduleRecord {
     pub unknown_handler_preserved: bool,
 }
 
-/// One materialized occurrence emitted by claiming (`S4`) or atomically admitting (`MSG5`).
+/// One materialized occurrence emitted by claiming or atomically admitting a due schedule.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DueOccurrence {
     /// Parent schedule ID.
@@ -281,11 +282,11 @@ pub struct DueOccurrence {
     pub payload: Vec<u8>,
     /// Nominal timestamp this occurrence represents.
     pub scheduled_for_ms: u64,
-    /// Assigned durable inbox `seq` in `MSG5` mode (`None` in `S4` baseline mode).
+    /// Assigned durable inbox `seq` when admitted atomically (`None` for KV claim mode).
     pub admitted_seq: Option<u64>,
 }
 
-/// Deterministic receipt key for one schedule occurrence (`AC-MSG5.1`).
+/// Deterministic receipt key for one schedule occurrence (`sched:<id>:gen:<gen>:occ:<seq>`).
 pub fn format_occurrence_id(schedule_id: &str, generation: u64, occurrence_seq: u64) -> String {
     format!("sched:{schedule_id}:gen:{generation}:occ:{occurrence_seq}")
 }
@@ -305,7 +306,7 @@ pub struct AdvancePlan {
     pub expired: bool,
 }
 
-/// Pure deterministic advancement logic shared by in-memory and SQLite schedulers (`AC-MSG5.2`).
+/// Pure deterministic advancement logic shared by in-memory, SQLite, and PostgreSQL schedulers.
 pub fn compute_advance_plan(rec: &ScheduleRecord, now_ms: u64) -> Option<AdvancePlan> {
     if !rec.active || now_ms < rec.next_run_ms {
         return None;
@@ -479,7 +480,7 @@ pub fn decode_missed_policy(raw: &str) -> Result<MissedRunPolicy, StorageError> 
 const KV_SCHEDULE_PREFIX: &str = "sched:job:";
 const KV_SCHEDULE_MAX_CAS_RETRIES: usize = 64;
 
-/// CAS-backed `S4` schedule store implemented purely over [`KeyValueStore`] (`AC-S5.3`).
+/// CAS-backed schedule store implemented purely over [`KeyValueStore`].
 ///
 /// Works uniformly across `MemoryStore`, `SqliteStore`, `PostgresKvStore`, and
 /// `RedisKvStore` (both ordered and unordered `scan`), enabling multi-scheduler CAS

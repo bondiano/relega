@@ -1093,7 +1093,7 @@ fn check_ci_workflow(path: &Path) -> Result<()> {
     check_ci_workflow_str(&yaml)
 }
 
-/// Enforce `T4` release hygiene across root and every `crates/*` manifest:
+/// Enforce release-package hygiene across root and every `crates/*` manifest:
 /// each crate must declare `description`, `license`, and `readme = "README.md"`,
 /// and ship a non-empty `README.md` alongside its `Cargo.toml`.
 fn lint_crate_manifests(repo_root: &Path) -> Result<Vec<String>> {

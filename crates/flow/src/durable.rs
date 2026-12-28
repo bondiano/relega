@@ -1,10 +1,10 @@
-//! Durable `MSG5` flow confirmation & timeout driver over [`relega_storage::DurableHost`] (`AC-D2.6`, `AC-D2.7`).
+//! Durable scheduled flow confirmation & timeout driver over [`relega_storage::DurableHost`].
 //!
 //! Persists the waiting [`FlowInstance`] inside `durable_actors`, schedules its
 //! wait timeout atomically via `ScheduleOp::Upsert`, and resolves the `confirm` vs
 //! `timeout` race inside a single fenced Transaction 2 (`complete_turn_guarded`):
 //! - Verifies exact `(instance_id, attempt_token)` before confirming or expiring.
-//! - Commits the domain booking/profile under a unique `S3` `operation_key` and
+//! - Commits the domain booking/profile under a unique `operation_key` and
 //!   cancels the timeout schedule in the same atomic transaction as deleting the
 //!   active flow and recording the outbound notification in the outbox.
 //! - Retrying a winning `confirm` with the original `command_id` returns the cached
@@ -30,7 +30,7 @@ pub const FLOW_INSTALL_CODEC: &str = "relega.flow.install.v1";
 /// Inbox codec tag for durable flow confirmation commands.
 pub const FLOW_CONFIRM_CODEC: &str = "relega.flow.confirm.v1";
 
-/// Registered `MSG5` handler name for durable flow wait-timeout occurrences.
+/// Registered durable-schedule handler name for flow wait-timeout occurrences.
 pub const FLOW_TIMEOUT_HANDLER: &str = "relega.flow.timeout";
 
 /// Schedule payload codec tag for durable flow timeout occurrences.
@@ -75,14 +75,14 @@ impl DurableFlowSnapshot {
     }
 }
 
-/// Command admitted to confirm a waiting flow step under a unique `S3` `operation_key` (`AC-D2.6`, `AC-D2.7`).
+/// Command admitted to confirm a waiting flow step under a unique `operation_key`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfirmCommand {
     /// Expected active flow instance ID.
     pub instance_id: String,
     /// Expected wait attempt token.
     pub attempt_token: String,
-    /// Unique `S3` domain operation key written atomically before completion.
+    /// Unique domain operation key written atomically before completion.
     pub operation_key: String,
     /// Serialized domain record (for example booking or profile payload).
     pub domain_payload: Vec<u8>,
@@ -94,7 +94,7 @@ pub struct ConfirmCommand {
     pub notification_idempotent: bool,
 }
 
-/// Scheduled timeout payload emitted into `MSG5` schedules.
+/// Scheduled timeout payload emitted into durable schedules.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeoutPayload {
     /// Flow name owning this wait.
@@ -105,7 +105,7 @@ pub struct TimeoutPayload {
     pub attempt_token: String,
 }
 
-/// Durable cached decision recorded in `durable_receipts` (`AC-D2.7`).
+/// Durable cached decision recorded in `durable_receipts`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DurableFlowDecision {
     /// Waiting flow instance was installed and its timeout schedule armed (including
@@ -124,7 +124,7 @@ pub enum DurableFlowDecision {
         /// Committed unique domain operation key.
         operation_key: String,
     },
-    /// Active flow expired strictly past `ttl_ms` or `wait_timeout_at_ms` (`AC-D2.4`) and was deleted.
+    /// Active flow expired strictly past `ttl_ms` or `wait_timeout_at_ms` and was deleted.
     TimedOut {
         /// Expired flow instance ID.
         instance_id: String,
@@ -132,7 +132,7 @@ pub enum DurableFlowDecision {
         attempt_token: String,
     },
     /// Timeout delivery arrived before strict `>` expiration (e.g. exact deadline equality);
-    /// active flow remains alive (`AC-D2.4`).
+    /// active flow remains alive.
     NotYetExpired {
         /// Active flow instance ID.
         instance_id: String,
@@ -152,7 +152,7 @@ pub enum DurableFlowDecision {
     },
 }
 
-/// Result of admitting a `confirm` command by `command_id` (`AC-D2.7`).
+/// Result of admitting a `confirm` command by `command_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmAdmitOutcome {
     /// Newly admitted at `seq` and waiting for turn processing.
@@ -174,7 +174,7 @@ pub enum ConfirmAdmitOutcome {
     },
 }
 
-/// Deterministic `MSG5` driver resolving persistent flow confirmation vs timeout races
+/// Deterministic durable driver resolving persistent flow confirmation vs timeout races
 /// on top of any [`DurableHost`] (`MemoryDurableHost`, `SqliteDurableHost`, `PostgresDurableHost`).
 #[derive(Clone, Debug)]
 pub struct DurableFlowDriver<H, C> {
@@ -221,7 +221,7 @@ impl<H, C> DurableFlowDriver<H, C> {
 }
 
 /// Earliest strict `>` expiration timestamp (`min(created_at + ttl, wait_timeout_at) + 1`)
-/// matching Telega's dual-deadline rule (`AC-D2.4`).
+/// matching the dual-deadline rule.
 fn earliest_expiry_due_ms<D>(instance: &FlowInstance<D>) -> Option<u64> {
     let ttl_bound = instance
         .ttl_ms
@@ -235,7 +235,7 @@ fn earliest_expiry_due_ms<D>(instance: &FlowInstance<D>) -> Option<u64> {
 }
 
 impl<H: DurableHost, C: Clock> DurableFlowDriver<H, C> {
-    /// Persist a waiting [`FlowInstance`] into `address` and atomically arm its `MSG5`
+    /// Persist a waiting [`FlowInstance`] into `address` and atomically arm its durable
     /// timeout schedule at strict `>` expiration (`min(created_at + ttl, wait_timeout_at) + 1`).
     pub async fn install_waiting_flow<D, Codec>(
         &self,
@@ -316,7 +316,7 @@ impl<H: DurableHost, C: Clock> DurableFlowDriver<H, C> {
         Ok(schedule_id)
     }
 
-    /// Admit a `confirm` command under its stable `command_id` (`receipt_key`) (`AC-D2.7`).
+    /// Admit a `confirm` command under its stable `command_id` (`receipt_key`).
     ///
     /// Retrying the same `command_id` after completion immediately returns
     /// [`ConfirmAdmitOutcome::AlreadyCompleted`] with the original recorded outcome.
@@ -357,7 +357,7 @@ impl<H: DurableHost, C: Clock> DurableFlowDriver<H, C> {
         }
     }
 
-    /// Atomically admit all due `MSG5` flow timeout schedules into `durable_inbox`.
+    /// Atomically admit all due scheduled flow timeouts into `durable_inbox`.
     pub async fn admit_due_timeouts(&self) -> Result<usize, DurableFlowError> {
         let mut handlers = BTreeSet::new();
         handlers.insert(String::from(FLOW_TIMEOUT_HANDLER));
@@ -365,8 +365,8 @@ impl<H: DurableHost, C: Clock> DurableFlowDriver<H, C> {
         Ok(report.admitted.len())
     }
 
-    /// Execute the head inbox command (`confirm` or `MSG5` `timeout`) for `address` in one
-    /// atomic Transaction 2 (`AC-D2.6`, `AC-D2.7`).
+    /// Execute the head inbox command (`confirm` or scheduled `timeout`) for `address` in one
+    /// atomic Transaction 2.
     pub async fn process_next<D, Codec>(
         &self,
         address: &str,
@@ -563,7 +563,7 @@ impl<H: DurableHost, C: Clock> DurableFlowDriver<H, C> {
             });
         }
 
-        // Enforce strict `>` dual-deadline (`ttl_ms` OR `wait_timeout_at_ms`, `AC-D2.4`):
+        // Enforce strict `>` dual-deadline (`ttl_ms` OR `wait_timeout_at_ms`):
         // never confirm a logically expired flow!
         let now = self.clock.now_ms();
         if inst.is_expired(now) {
@@ -582,7 +582,7 @@ impl<H: DurableHost, C: Clock> DurableFlowDriver<H, C> {
             };
         }
 
-        // Winning confirm: commit unique S3 operation_key, delete active flow,
+        // Winning confirm: commit unique operation_key, delete active flow,
         // enqueue notification in outbox, and cancel timeout schedule atomically!
         TransitionPlan {
             decision: DurableFlowDecision::Confirmed {

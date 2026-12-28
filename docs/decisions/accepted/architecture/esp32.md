@@ -1,6 +1,6 @@
 # Relega on ESP32 with `no_std` and `alloc`
 
-**Status — accepted and implemented for library builds.** [Build commands](../../../../README.md#building-for-esp32) · [Hardware bring-up plan](../../../roadmap/esp32.md)
+**Status — accepted and implemented for library builds.** [Build commands](../../../../README.md#building-for-esp32) · [Embedded & ESP32 Guide](../../../esp32.md)
 
 ## Problem
 
@@ -36,10 +36,10 @@ The [router](../../../../crates/core/src/router.rs) chooses its storage strategy
 
 ## Consequences
 
-The [command test](../../../../examples/esp32.rs) verifies the recipient and reply text on a host machine. A [dedicated CI job](../../../../.github/workflows/ci.yml) builds both the library and the example in release mode for ESP32, ESP32-C3, and ESP32-C6. Both artifacts are `rlib`s. Firmware image linking, booting, and live Telegram testing belong to [hardware verification](../../../roadmap/esp32.md#h1).
+The [command test](../../../../examples/esp32.rs) verifies the recipient and reply text on a host machine. A [dedicated CI job](../../../../.github/workflows/ci.yml) builds both the library and the example in release mode for ESP32, ESP32-C3, and ESP32-C6. Both artifacts are `rlib`s. Firmware image linking, booting, and live Telegram execution belong to [physical board verification](../../../esp32.md#5-evidence-boundary-host-vs-physical-hardware).
 
 On `target_os = "none"` targets, [core](../../../../crates/core/Cargo.toml) omits `tracing`. An unknown entry in `allowed_updates` still returns `UnknownUpdateKind`. Diagnostic output is the firmware's responsibility.
 
 The shared model costs heap allocation. The transport returns the complete response body in a `Vec<u8>`, and the client allocates typed values during decoding. `GetUpdates::new().limit(1)` caps the update count, but a single response's size still depends on its payload. On C3, cloning captured handler state adds to memory usage. In the example, the closure holds only a client reference and a chat ID.
 
-This decision covers library portability. The [deployment roles](../../../roadmap/esp32.md#roles) place state ownership on the board or server. The device example loses its receipt and pending fact on reset. [Flash recovery](../../../roadmap/esp32.md#flash) and [MQTT delivery](../../../roadmap/esp32.md#h5) require separate board tests before either can provide a persistence guarantee.
+This decision covers library portability. The [deployment roles](../../../esp32.md#roles) place state ownership on the board or server. The device example loses its receipt and pending fact on reset. [Flash recovery](../../../esp32.md#flash) and MQTT delivery are host-verified in [`relega-device`](../../../../crates/device/README.md) and require separate physical board tests before claiming hardware persistence guarantees.

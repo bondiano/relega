@@ -1,6 +1,6 @@
 [package]
 name = "relega-cluster-net"
-description = "Live Tokio TCP+mTLS peer driver, real-disk S6 log, SWIM/HRW R5 cluster, R6 handoff, and DM4 delivery for Relega"
+description = "Live Tokio TCP+mTLS cluster driver, fsync replica disks, SWIM/HRW placement, live handoff, and external delivery for Relega"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -156,7 +156,7 @@ jobs:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Run S5 PostgreSQL 17, Redis 7.4, and Valkey 8 verification suites
+      - name: Run PostgreSQL 17, Redis 7.4, and Valkey 8 verification suites
         env:
           RELEGA_PG_URL: postgres://relega:relega@127.0.0.1:5432/relega_test
           RELEGA_REDIS_URL: redis://127.0.0.1:6379/

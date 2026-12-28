@@ -1,4 +1,8 @@
-//! Real loopback HTTP + WebSocket tests covering AC-A3.1, AC-A3.2, AC-A3.3, and R3 health/shutdown.
+//! Real loopback HTTP + WebSocket tests covering authentication, revocation,
+//! shared room ordering, bot loop prevention, private form isolation, slow-reader
+//! eviction, health/shutdown, durable restart recovery, idempotent retries,
+//! cursor replay with compaction gaps, live 3-voter cluster handoff, and wire
+//! protocol version validation.
 
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "durable")]
@@ -766,7 +770,7 @@ async fn room_http_lifecycle_logout_and_wire_frame_validation() {
 }
 
 // ============================================================================
-// A4 Acceptance Tests (AC-A4.1 .. AC-A4.4 & AC-MSG4.1)
+// Recovery, Idempotent Retries, Resumable Replay, Cluster Handoff, and Wire Versioning
 // ============================================================================
 
 fn optional_test_db_path(dir: &TempDir, file_name: &str) -> Option<PathBuf> {
@@ -775,8 +779,8 @@ fn optional_test_db_path(dir: &TempDir, file_name: &str) -> Option<PathBuf> {
 
 #[cfg(feature = "durable")]
 #[test]
-fn child_a4_restart_writer_helper() {
-    let Ok(db_str) = env::var("RELEGA_A4_CHILD_DB") else {
+fn child_restart_writer_helper() {
+    let Ok(db_str) = env::var("RELEGA_WEBROOMS_CHILD_DB") else {
         return;
     };
     let rt = Runtime::new().expect("rt");
@@ -819,9 +823,9 @@ fn child_a4_restart_writer_helper() {
 
 #[cfg(feature = "durable")]
 #[tokio::test]
-async fn ac_a4_1_real_os_process_restart_restores_pending_name_without_persisting_sockets() {
+async fn real_os_process_restart_restores_pending_name_without_persisting_sockets() {
     let temp = TempDir::new().expect("tempdir");
-    let db_path = temp.path().join("webrooms_a4.sqlite");
+    let db_path = temp.path().join("webrooms_restart.sqlite");
 
     // Process 1 (real OS child process with scrubbed env): enters /name -> Anya and exits.
     let exe = env::current_exe().expect("test exe");
@@ -833,9 +837,9 @@ async fn ac_a4_1_real_os_process_restart_restores_pending_name_without_persistin
             cmd.env("PATH", path);
         }
         cmd.arg("--exact")
-            .arg("tests::child_a4_restart_writer_helper")
+            .arg("tests::child_restart_writer_helper")
             .arg("--nocapture")
-            .env("RELEGA_A4_CHILD_DB", &db_arg)
+            .env("RELEGA_WEBROOMS_CHILD_DB", &db_arg)
             .status()
     })
     .await
@@ -931,20 +935,20 @@ async fn connect_joined_ws(url: &str, bearer: &str) -> WsClient {
 }
 
 #[tokio::test]
-async fn ac_a4_2_retries_after_durable_admission_and_after_commit_conflict_and_isolated_scopes() {
+async fn retries_after_durable_admission_and_after_commit_conflict_and_isolated_scopes() {
     let temp = TempDir::new().expect("tempdir");
     let server = TestServer::start(Config {
-        db_path: optional_test_db_path(&temp, "webrooms_a4_2.sqlite"),
+        db_path: optional_test_db_path(&temp, "webrooms_retries.sqlite"),
         ..Config::default()
     })
     .await;
     let alice = server.login("alice").await;
     let bob = server.login("bob").await;
 
-    // Arm pause hook strictly AFTER durable SQLite admission (before turn completion).
+    // Arm pause hook strictly AFTER durable admission (before turn completion).
     server.service.durable().set_pause_private_after_admit(true);
 
-    // Large >2^53 integer string ID exercises AC-MSG4.1 JS safe-integer preservation too.
+    // Large >2^53 integer string ID exercises JSON safe-integer string preservation.
     let big_id = "9007199254740993";
 
     // Socket 1 sends command and closes immediately after durable admission!
@@ -1051,12 +1055,12 @@ async fn ac_a4_2_retries_after_durable_admission_and_after_commit_conflict_and_i
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "end-to-end AC-A4.3 cursor replay, dropped ack dedup, compaction gap, and revocation check"
+    reason = "end-to-end cursor replay, dropped ack deduplication, compaction gap, and revocation check"
 )]
-async fn ac_a4_3_cursor_replay_before_live_dropped_ack_dedup_compaction_gap_and_revocation() {
+async fn cursor_replay_before_live_dropped_ack_dedup_compaction_gap_and_revocation() {
     let temp = TempDir::new().expect("tempdir");
     let server = TestServer::start(Config {
-        db_path: optional_test_db_path(&temp, "webrooms_a4_3.sqlite"),
+        db_path: optional_test_db_path(&temp, "webrooms_replay.sqlite"),
         ..Config::default()
     })
     .await;
@@ -1255,18 +1259,18 @@ async fn ac_a4_3_cursor_replay_before_live_dropped_ack_dedup_compaction_gap_and_
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "end-to-end AC-A4.4 live 3-voter TCP+mTLS cluster handoff across two webrooms gateways"
+    reason = "end-to-end live 3-voter TCP+mTLS cluster handoff across two webrooms gateways"
 )]
-async fn ac_a4_4_browser_registration_survives_live_r5_r6_handoff_and_authorized_seq_fetch() {
+async fn browser_registration_survives_live_cluster_handoff_and_authorized_seq_fetch() {
     const VOTERS: [NodeId; 3] = [1, 2, 3];
     const CLUSTER_WAIT: Duration = Duration::from_secs(3);
 
     let temp = TempDir::new().expect("tempdir");
-    let pki = generate_cluster_pki("webrooms-a4", &VOTERS);
+    let pki = generate_cluster_pki("webrooms-cluster", &VOTERS);
     let mut nodes = Vec::with_capacity(3);
     for &id in &VOTERS {
         let cfg = NodeConfig::voter(
-            "webrooms-a4",
+            "webrooms-cluster",
             id,
             VOTERS,
             temp.path().join(format!("v{id}")),
@@ -1329,7 +1333,7 @@ async fn ac_a4_4_browser_registration_survives_live_r5_r6_handoff_and_authorized
     }
     assert!(saw_prompt);
 
-    // Step 2: Initiate planned R6 handoff (Drain A -> B) while browser sends "yes" via Gateway A!
+    // Step 2: Initiate planned ownership handoff (Drain A -> B) while browser sends "yes" via Gateway A.
     let key = ClusterPrivateBackend::chat_key("lobby", "alice");
     let view_before = n1
         .read_chat_quorum(0, key.clone(), CLUSTER_WAIT)
@@ -1376,7 +1380,7 @@ async fn ac_a4_4_browser_registration_survives_live_r5_r6_handoff_and_authorized
     );
     drop(ws_a); // Browser disconnects before handoff completes!
 
-    // Step 3: Complete R6 Activate (A -> B) and let Gateway B execute the recovered queued event!
+    // Step 3: Complete Activate (A -> B) and let Gateway B execute the recovered queued event.
     let Outcome::Owned(owner_b) = n2
         .propose(
             0,
@@ -1453,10 +1457,10 @@ async fn ac_a4_4_browser_registration_survives_live_r5_r6_handoff_and_authorized
     }
 }
 
-/// AC-MSG4.5: Unsupported JSON wire version (`v = 3`) sent over the real WebSocket
-/// entry path fails explicitly with `unsupported_version` before mutating room state.
+/// Unsupported JSON wire version (`v = 3`) sent over the real WebSocket entry
+/// path fails explicitly with `unsupported_version` before mutating room state.
 #[tokio::test]
-async fn ac_msg4_5_json_v3_rejected_before_room_mutation() {
+async fn json_v3_rejected_before_room_mutation() {
     let srv = TestServer::start(Config::default()).await;
     let alice = srv.login("alice").await;
     let mut ws = connect_ws(&srv.ws_url("lobby"), "authorization", &alice.bearer).await;

@@ -1,5 +1,5 @@
 //! Structured rich-text formatting, escaping, UTF-16 entity generation, and lossless
-//! 4096-unit message splitting (`P5`: `AC-P5.2`, `AC-P5.3`).
+//! 4096-unit message splitting.
 //!
 //! Works under `#![no_std]` with `alloc` when `feature = "telegram"` is enabled.
 
@@ -58,7 +58,7 @@ enum Segment {
 }
 
 /// Composable formatted Telegram document rendering cleanly to HTML, Markdown,
-/// `MarkdownV2`, or escape-free plain text with UTF-16 [`MessageEntity`] spans (`AC-P5.2`).
+/// `MarkdownV2`, or escape-free plain text with UTF-16 [`MessageEntity`] spans.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RichText {
     segments: Vec<Segment>,
@@ -281,7 +281,7 @@ impl RichText {
         RenderedText::ParseMode { text, parse_mode }
     }
 
-    /// Render as escape-free plain text plus exact UTF-16 [`MessageEntity`] spans (`AC-P5.2`).
+    /// Render as escape-free plain text plus exact UTF-16 [`MessageEntity`] spans.
     ///
     /// Empty spans emit no entity.
     #[must_use]
@@ -293,7 +293,7 @@ impl RichText {
         (plain, entities)
     }
 
-    /// Render as [`RenderedText::Entities`], guaranteeing `parse_mode` is absent (`AC-P5.2`).
+    /// Render as [`RenderedText::Entities`], guaranteeing `parse_mode` is absent.
     #[must_use]
     pub fn to_rendered_entities(&self) -> RenderedText {
         let (text, entities) = self.to_entities();
@@ -301,7 +301,7 @@ impl RichText {
     }
 
     /// Split this document into plain-text + [`MessageEntity`] chunks of at most
-    /// `max_units` UTF-16 code units, recalculating all entity ranges (`AC-P5.3`).
+    /// `max_units` UTF-16 code units, recalculating all entity ranges.
     pub fn split_entities(
         &self,
         max_units: usize,
@@ -331,7 +331,7 @@ impl fmt::Display for RichText {
 }
 
 // ---------------------------------------------------------------------------
-// Shorthand HTML formatters & escapers (Telega parity + AC-P5.2)
+// Shorthand HTML formatters and escapers
 // ---------------------------------------------------------------------------
 
 /// Format `text` as HTML bold.
@@ -425,7 +425,7 @@ pub fn escape_markdown(text: &str) -> String {
     out
 }
 
-/// Escape only `\` and `` ` `` inside Markdown / `MarkdownV2` `code` and `pre` blocks (`AC-P5.2`).
+/// Escape only `\` and `` ` `` inside Markdown / `MarkdownV2` `code` and `pre` blocks.
 #[must_use]
 pub fn escape_markdown_code(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -438,7 +438,7 @@ pub fn escape_markdown_code(text: &str) -> String {
     out
 }
 
-/// Escape only `\` and `)` inside the `(...)` URL slot of `MarkdownV2` links (`AC-P5.2`).
+/// Escape only `\` and `)` inside the `(...)` URL slot of `MarkdownV2` links.
 #[must_use]
 pub fn escape_markdown_url(url: &str) -> String {
     let mut out = String::with_capacity(url.len());
@@ -764,7 +764,7 @@ fn push_simple_entity(
 }
 
 // ---------------------------------------------------------------------------
-// UTF-16 measurement and lossless chunk splitting (`AC-P5.3`)
+// UTF-16 measurement and lossless chunk splitting
 // ---------------------------------------------------------------------------
 
 /// Measure `text` length in Telegram UTF-16 code units (`🌊` = 2).
@@ -773,7 +773,7 @@ pub fn utf16_len(text: &str) -> usize {
     text.chars().map(char::len_utf16).sum()
 }
 
-/// Split `text` losslessly into chunks of at most `max_units` UTF-16 code units (`AC-P5.3`).
+/// Split `text` losslessly into chunks of at most `max_units` UTF-16 code units.
 ///
 /// Prefers splitting right after the last `\n` within the limit, then after the last
 /// whitespace character, then at the last valid scalar value boundary (never splitting
@@ -801,8 +801,7 @@ pub fn split_text_utf16(text: &str, max_units: usize) -> Result<Vec<String>, Spl
 }
 
 /// Split plain `text` with UTF-16 [`MessageEntity`] annotations into chunks of at most
-/// `max_units` UTF-16 code units, recalculating entity offsets and lengths for every chunk
-/// (`AC-P5.3`).
+/// `max_units` UTF-16 code units, recalculating entity offsets and lengths for every chunk.
 ///
 /// Entities spanning a chunk boundary are split cleanly across the adjacent chunks.
 ///

@@ -1,5 +1,5 @@
 //! Telegram Mini Apps (`WebApp`) `initData` parsing, cryptographic verification,
-//! and `answerWebAppQuery` helpers (`E4`: `AC-E4.1`–`AC-E4.3`).
+//! and `answerWebAppQuery` helpers.
 //!
 //! The trust boundary is enforced by the Rust type system:
 //! - [`InitData::parse`] decodes raw query-string payloads into an **unverified** [`InitData`].
@@ -7,10 +7,10 @@
 //!   [`ThirdPartyVerifier::verify_at`] / [`ThirdPartyVerifier::verify`] can promote an
 //!   [`InitData`] into a [`VerifiedInitData`].
 //! - Protected handlers and [`answer_web_app_query`] accept [`VerifiedInitData`], so passing
-//!   an unverified [`InitData`] fails to compile (`AC-E4.1`).
+//!   an unverified [`InitData`] fails to compile.
 //! - Bot tokens, raw `initData` strings, `hash`, and `signature` values are held in
 //!   redacted fields and never appear in `Debug`, `Display`, error messages, or tracing
-//!   events (`AC-E4.3`).
+//!   events.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -46,7 +46,7 @@ pub const TELEGRAM_TEST_PUBLIC_KEY: [u8; 32] = [
     0xa7, 0x71, 0xbc, 0xd8, 0x34, 0x6a, 0x8c, 0x46, 0x15, 0xcb, 0x73, 0x76, 0xed, 0xdf, 0x72, 0xec,
 ];
 
-/// Telegram Mini App environment governing third-party Ed25519 signature verification (`AC-E4.2`).
+/// Telegram Mini App environment governing third-party Ed25519 signature verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WebAppEnvironment {
     /// Production Telegram servers.
@@ -66,7 +66,7 @@ impl WebAppEnvironment {
     }
 }
 
-/// Typed `user` or `receiver` object embedded inside Telegram Mini App `initData` (`AC-E4.1`).
+/// Typed `user` or `receiver` object embedded inside Telegram Mini App `initData`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebAppUser {
     /// Unique Telegram user identifier.
@@ -99,7 +99,7 @@ pub struct WebAppUser {
     pub photo_url: Option<String>,
 }
 
-/// Typed `chat` object embedded inside Telegram Mini App `initData` (`AC-E4.1`).
+/// Typed `chat` object embedded inside Telegram Mini App `initData`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebAppChat {
     /// Unique Telegram chat identifier.
@@ -156,7 +156,7 @@ impl fmt::Debug for InitDataFields {
     }
 }
 
-/// Errors produced when parsing raw Telegram Mini App `initData` (`AC-E4.1`, `AC-E4.3`).
+/// Errors produced when parsing raw Telegram Mini App `initData`.
 ///
 /// Never includes raw `initData`, tokens, hashes, or signatures in formatted output.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -187,7 +187,7 @@ pub enum InitDataError {
     },
 }
 
-/// Parsed but **unverified** Telegram Mini App `initData` (`AC-E4.1`).
+/// Parsed but **unverified** Telegram Mini App `initData`.
 ///
 /// Cannot be converted into [`VerifiedInitData`] without cryptographic verification via
 /// [`BotSecretVerifier`] or [`ThirdPartyVerifier`].
@@ -213,7 +213,7 @@ impl fmt::Debug for InitData {
 
 impl InitData {
     /// Parse a raw URL-encoded Telegram Mini App `initData` string without verifying its
-    /// cryptographic signature (`AC-E4.1`).
+    /// cryptographic signature.
     ///
     /// # Errors
     /// Returns [`InitDataError`] without echoing any raw secret or payload bytes.
@@ -374,7 +374,7 @@ pub enum VerificationMode {
     },
 }
 
-/// Cryptographically verified Telegram Mini App `initData` (`AC-E4.1`–`AC-E4.3`).
+/// Cryptographically verified Telegram Mini App `initData`.
 ///
 /// This type has no public constructor: the ONLY way to obtain a `VerifiedInitData` is
 /// through [`BotSecretVerifier`] or [`ThirdPartyVerifier`].
@@ -462,7 +462,7 @@ impl VerifiedInitData {
     }
 }
 
-/// Freshness and clock-skew policy enforced during `initData` verification (`AC-E4.3`).
+/// Freshness and clock-skew policy enforced during `initData` verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifyPolicy {
     /// Maximum allowed age (`now - auth_date <= max_age_secs`). Default: 86,400 s (24 h).
@@ -520,7 +520,7 @@ impl VerifyPolicy {
     }
 }
 
-/// Cryptographic and freshness verification errors (`AC-E4.2`, `AC-E4.3`).
+/// Cryptographic and freshness verification errors.
 ///
 /// Never exposes bot secrets, raw `initData`, expected hashes, or raw signatures.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -586,7 +586,10 @@ impl VerifyError {
     }
 }
 
-/// Official Telegram `bot-secret` HMAC-SHA256 verifier (`AC-E4.2`).
+/// Official Telegram `bot-secret` HMAC-SHA256 verifier.
+///
+/// Derives the secret key as `HMAC-SHA256("WebAppData", bot_token)` and checks the
+/// payload's `hash` in constant time before validating [`VerifyPolicy`].
 #[derive(Clone)]
 pub struct BotSecretVerifier {
     bot_token: SecretString,
@@ -622,7 +625,7 @@ impl BotSecretVerifier {
     }
 
     /// Parse and verify a raw `initData` query string against an explicit Unix timestamp
-    /// `now_unix_secs` (ideal for frozen-clock tests, `AC-E4.3`).
+    /// `now_unix_secs` (suitable for deterministic or frozen-clock tests).
     ///
     /// # Errors
     /// Returns [`VerifyError`] on parse, cryptographic, or freshness failure.
@@ -636,7 +639,7 @@ impl BotSecretVerifier {
         self.verify_at(&parsed, now_unix_secs, policy)
     }
 
-    /// Verify a parsed [`InitData`] at an explicit Unix timestamp `now_unix_secs` (`AC-E4.2`, `AC-E4.3`).
+    /// Verify a parsed [`InitData`] at an explicit Unix timestamp `now_unix_secs`.
     ///
     /// # Errors
     /// Returns [`VerifyError`] on missing/invalid `hash`, HMAC mismatch, or timestamp policy failure.
@@ -708,7 +711,11 @@ impl BotSecretVerifier {
 }
 
 /// Telegram third-party Ed25519 verifier bound to a specific `bot_id` and
-/// [`WebAppEnvironment`] (`AC-E4.2`).
+/// [`WebAppEnvironment`].
+///
+/// Verifies strict Ed25519 signatures over `"{bot_id}:WebAppData\n..."` using the
+/// environment's official Telegram public key (or a test key via [`Self::with_public_key_bytes`])
+/// before validating [`VerifyPolicy`].
 #[derive(Clone)]
 pub struct ThirdPartyVerifier {
     bot_id: i64,
@@ -795,7 +802,7 @@ impl ThirdPartyVerifier {
         self.verify_at(&parsed, now_unix_secs, policy)
     }
 
-    /// Verify a parsed [`InitData`] at an explicit Unix timestamp `now_unix_secs` (`AC-E4.2`, `AC-E4.3`).
+    /// Verify a parsed [`InitData`] at an explicit Unix timestamp `now_unix_secs`.
     ///
     /// # Errors
     /// Returns [`VerifyError`] on missing/invalid `signature`, Ed25519 mismatch, wrong `bot_id`,
@@ -861,7 +868,7 @@ impl ThirdPartyVerifier {
     }
 }
 
-/// Errors returned by [`answer_web_app_query`] (`AC-E4.3`).
+/// Errors returned by [`answer_web_app_query`].
 #[derive(Debug, Error)]
 pub enum WebAppQueryError<E> {
     /// The verified `initData` did not include a `query_id` (for example Mini App launched via
@@ -874,10 +881,10 @@ pub enum WebAppQueryError<E> {
 }
 
 /// Answer a verified Mini App query via `answerWebAppQuery`, returning Telegram's typed
-/// [`SentWebAppMessage`] (`AC-E4.3`).
+/// [`SentWebAppMessage`].
 ///
 /// Accepting `&VerifiedInitData` enforces at compile time that unverified [`InitData`]
-/// cannot trigger Bot API replies (`AC-E4.1`).
+/// cannot trigger Bot API replies.
 ///
 /// # Errors
 /// Returns [`WebAppQueryError::MissingQueryId`] if `verified` has no `query_id`, or

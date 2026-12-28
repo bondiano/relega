@@ -1,4 +1,4 @@
-//! Virtual-clock Tokio tests covering every AC of C6 (request queue & broadcast).
+//! Virtual-clock Tokio tests covering outbound request queuing, rate pacing, and broadcasts.
 
 use std::future::ready;
 use std::io;
@@ -609,10 +609,10 @@ async fn compares_interactive_latency_control_vs_burst_vs_smooth_under_broadcast
 
 #[expect(
     clippy::too_many_lines,
-    reason = "end-to-end M3 bot-level C6+T2 virtual-clock comparison, lazy cancellation, and report-drop memory release"
+    reason = "end-to-end bot-level virtual-clock comparison of burst vs smooth pacing, lazy cancellation, and report-drop memory release"
 )]
 #[tokio::test(start_paused = true)]
-async fn ac_m3_bot_level_c6_t2_burst_vs_smooth_cancel_waiters_and_report_drop() {
+async fn bot_level_burst_vs_smooth_cancel_waiters_and_report_drop() {
     use relega_client::model::{Message, Update};
 
     struct DropCounter(Arc<AtomicUsize>);

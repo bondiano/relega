@@ -2,7 +2,7 @@
 
 **Status — earlier proposal rejected.** The type-erased handler design was superseded by [static plugin and scene composition](../../accepted/architecture/static-bot.md). The original proposal is preserved below, including its earlier signatures. The [public router](../../../../crates/core/src/router.rs) now implements `Plugin`, and the old test interpreter has been removed.
 
-[Feature example](#proposal) · [Routing](#routing-a-single-update) · [Dialogs](#state-across-messages) · [Client and replies](#bot-api-client-and-replies) · [Telega history](#prior-art-and-decisions-worth-keeping) · [Acceptance criteria](#acceptance-criteria)
+[Feature example](#proposal) · [Routing](#routing-a-single-update) · [Dialogs](#state-across-messages) · [Client and replies](#bot-api-client-and-replies) · [Telega history](#prior-art-and-decisions-worth-keeping) · [Verification criteria](#verification-criteria)
 
 ## Problem
 
@@ -291,7 +291,7 @@ The [feat/features branch test from May 18, 2025](https://github.com/bondiano/te
 | Client, replies, formatting | [Issue #15](https://github.com/bondiano/telega-gleam/issues/15) separates client and context; provides [FetchClient](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/client.gleam#L101-L105) and [reply.text / with_entities](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/reply.gleam#L757-L794) | Keep an independent client, concise replies, and access to full results |
 | Registry and closures | [Migration to ETS](https://github.com/bondiano/telega-gleam/commit/ec20c3290eef5ab438ed122c9a6567442b5231de) already landed. [Erlang documents copying on process spawn](https://www.erlang.org/doc/system/commoncaveats.html) | In Rust, we choose queue ownership and data lifetimes explicitly. Capturing `Arc` extends an object's lifetime; a `move` closure does not deep-copy its contents on its own |
 
-In Relega, the [core](../../../../crates/core/src/lib.rs) currently checks `allowed_updates`. The [roadmap](../../../roadmap.md) calls for two router types and category priorities; this proposal recommends revising both before locking in a public contract.
+In Relega, the [core](../../../../crates/core/src/lib.rs) validates `allowed_updates` statically. The superseded two-router / category-priority design was replaced by a single declaration-order `Router` implementing `Plugin` (see [static composition](../../accepted/architecture/static-bot.md)).
 
 ## Alternatives and trade-offs
 
@@ -305,7 +305,7 @@ In Relega, the [core](../../../../crates/core/src/lib.rs) currently checks `allo
 
 **Macros and type-directed handler parameter extraction.** They shorten signatures, but obscure evaluation order, data provenance, and error locations. Plain functions, extractor values, and a single `Ctx` parameter are enough to start. Introduce seams only where a second implementation or consumer already exists: transport swaps for a test mock, storage swaps for persistence, and one extractor serves both routing and waits. Route registration builds a value with no global registry. Startup returns a handle for stopping ingress and draining active tasks.
 
-## Acceptance criteria
+## Verification criteria
 
 1. **First working bot.** Implement `getMe`, `getUpdates`, `sendMessage`, and `answerCallbackQuery` through the shared client. Drive one event on a mock transport from raw JSON to the outbound request. An echo bot requires only a transport, a token, and a single `.on`. Verify remaining methods against the spec in CI.
 2. **Composition.** Port the [DSL tests](../../../../tests/dsl/main.rs) onto the public API and remove the test interpreter. Keep type checks in `compile_fail` doctests. Add coverage for overlapping branches, local fallback, cancellation, and exact `allowed_updates` derivation.

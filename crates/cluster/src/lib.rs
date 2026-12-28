@@ -1,5 +1,5 @@
 //! Deterministic replication for stateful actors with Joint Consensus reconfiguration
-//! and snapshot-based consensus-log compaction (`AC-S8.5`).
+//! and snapshot-based consensus-log compaction.
 //!
 //! Feed a local replica one [`Event`] at a time. Its [`Action`]s describe work for
 //! an external driver. The [`sim`] driver executes the same protocol in virtual time.

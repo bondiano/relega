@@ -1,4 +1,4 @@
-//! Reply/inline keyboard builders and typed 64-byte callback payload codecs (`P6`: `AC-P6.1`, `AC-P6.2`).
+//! Reply/inline keyboard builders and typed 64-byte callback payload codecs.
 //!
 //! Works under `#![no_std]` with `alloc` when `feature = "telegram"` is enabled.
 
@@ -25,13 +25,13 @@ pub const TELEGRAM_MAX_CALLBACK_DATA_BYTES: usize = 64;
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KeyboardError {
-    /// Grid column width must be at least 1 (`AC-P6.1`).
+    /// Grid column width must be at least 1.
     #[error("keyboard grid column width must be greater than zero")]
     ZeroColumns,
-    /// Callback data payload cannot be empty (`AC-P6.2`).
+    /// Callback data payload cannot be empty.
     #[error("callback_data cannot be empty (must be 1..=64 UTF-8 bytes)")]
     CallbackDataEmpty,
-    /// Callback data payload exceeded Telegram's 64-byte UTF-8 limit (`AC-P6.2`).
+    /// Callback data payload exceeded Telegram's 64-byte UTF-8 limit.
     #[error("callback_data is {bytes} UTF-8 bytes, exceeding Telegram's {max}-byte limit")]
     CallbackDataTooLong {
         /// Encoded byte length.
@@ -66,7 +66,7 @@ fn chunk_grid<T>(items: Vec<T>, columns: usize) -> Result<Vec<Vec<T>>, KeyboardE
     Ok(rows)
 }
 
-/// Validate Telegram's `1..=64` UTF-8 byte limit on `callback_data` (`AC-P6.2`).
+/// Validate Telegram's `1..=64` UTF-8 byte limit on `callback_data`.
 pub fn validate_callback_data(payload: &str) -> Result<(), KeyboardError> {
     let bytes = payload.len();
     if bytes == 0 {
@@ -82,7 +82,7 @@ pub fn validate_callback_data(payload: &str) -> Result<(), KeyboardError> {
 }
 
 // ---------------------------------------------------------------------------
-// Reply Keyboards (`AC-P6.1`)
+// Reply Keyboards
 // ---------------------------------------------------------------------------
 
 /// Reply keyboard builder producing [`ReplyKeyboardMarkup`].
@@ -183,7 +183,7 @@ impl ReplyKeyboard {
         &self.rows
     }
 
-    /// Returns `true` if `text` matches any button label in this reply keyboard (`AC-P6.1`).
+    /// Returns `true` if `text` matches any button label in this reply keyboard.
     #[must_use]
     pub fn matches_text(&self, text: &str) -> bool {
         self.rows.iter().flatten().any(|button| button.text == text)
@@ -377,7 +377,7 @@ pub fn force_reply(placeholder: Option<&str>, selective: bool) -> ForceReply {
 }
 
 // ---------------------------------------------------------------------------
-// Inline Keyboards (`AC-P6.1`)
+// Inline Keyboards
 // ---------------------------------------------------------------------------
 
 /// Inline keyboard builder producing [`InlineKeyboardMarkup`].
@@ -609,14 +609,14 @@ pub fn inline_disabled(label: impl Into<String>) -> InlineKeyboardButton {
 }
 
 // ---------------------------------------------------------------------------
-// Typed Callback Data Codec (`AC-P6.2`)
+// Typed Callback Data Codec
 // ---------------------------------------------------------------------------
 
 type SerializeFn<T> = fn(&T) -> String;
 type DeserializeFn<T> = fn(&str) -> Option<T>;
 
 /// Namespace-scoped callback payload codec enforcing Telegram's 1..=64 UTF-8 byte limit
-/// and exact literal prefix isolation (`AC-P6.2`).
+/// and exact literal prefix isolation.
 pub struct CallbackCodec<T> {
     namespace: String,
     delimiter: String,
@@ -710,7 +710,7 @@ impl<T> CallbackCodec<T> {
             .is_some()
     }
 
-    /// Encode `value` into a validated `1..=64`-byte callback payload (`AC-P6.2`).
+    /// Encode `value` into a validated `1..=64`-byte callback payload.
     pub fn pack(&self, value: &T) -> Result<String, KeyboardError> {
         let encoded = format!(
             "{}{}{}",

@@ -1,8 +1,9 @@
-//! Standalone Discord adapter running Relega's shared registration scene (`A5`).
+//! Standalone Discord adapter running Relega's shared registration scene.
 //!
-//! Builds without Telegram or SQLite dependencies by default (`cargo relega graph`),
-//! runs the exact `examples/shared/profile.rs` state machine used by Telegram and WebSocket,
-//! and supports optional durable SQLite (`S7`/`MSG2`) mode via `--features durable`.
+//! Builds without Telegram or SQLite dependencies by default (enforced by
+//! `cargo relega graph`), runs the exact `examples/shared/profile.rs` state
+//! machine reused by Telegram and WebSocket, and supports optional SQLite
+//! durable receipts and outbox tracking via `--features durable`.
 
 extern crate alloc;
 

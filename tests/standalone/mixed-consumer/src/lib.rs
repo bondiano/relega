@@ -1,4 +1,4 @@
-//! Mixed-feature consumer (`T4` feature-isolation check):
+//! Mixed-feature consumer (feature-isolation check):
 //! depends on BOTH default `relega` (activating `relega-core/telegram` via Cargo feature
 //! unification) AND neutral `relega-core` + `relega-tokio` for an application-defined web
 //! actor, proving Telegram defaults cannot alter the custom event type of a non-Telegram program.

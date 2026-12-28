@@ -1,7 +1,8 @@
-//! Domain database backed by `S1` [`KeyValueStore`] and `S3` [`OperationLedger`].
+//! Domain database backed by [`KeyValueStore`] and [`OperationLedger`].
 //!
-//! All profile and booking commits run under unique operational keys **before**
-//! dialog completion so single-booking guarantees never depend on `on_done` (`AC-D2.6`).
+//! All profile and booking commits execute under unique operational keys
+//! **before** dialog completion so at-most-once booking guarantees hold even if
+//! the process aborts before `on_done` or dialog deletion completes.
 
 use std::collections::BTreeMap;
 use std::process;
@@ -28,7 +29,7 @@ pub struct GuestProfile {
     pub bot_key: String,
     /// Owning user/session key.
     pub session_key: String,
-    /// Unique `S3` operation key guarding this profile registration.
+    /// Unique operational key guarding idempotent profile creation in [`OperationLedger`].
     pub operation_key: String,
     /// Guest display name.
     pub name: String,
@@ -56,7 +57,7 @@ pub enum Zone {
 }
 
 impl Zone {
-    /// Stable wire/widget identifier for this seating zone (`AC-E3.4`).
+    /// Stable, locale-independent wire and widget identifier for this seating zone.
     #[must_use]
     pub fn id(self) -> &'static str {
         self.choice_id()
@@ -75,12 +76,12 @@ impl Zone {
     }
 }
 
-/// Persisted table booking committed under a unique `S3` operational key (`AC-D2.6`).
+/// Persisted table booking committed at most once under a unique [`OperationLedger`] key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookingRecord {
     /// Unique booking identifier derived from the dialog instance.
     pub booking_id: String,
-    /// Unique `S3` operation key guaranteeing at-most-once booking creation.
+    /// Unique operational key guaranteeing at-most-once booking creation across retries and crashes.
     pub operation_key: String,
     /// Bot/application namespace key.
     pub bot_key: String,
@@ -96,7 +97,8 @@ pub struct BookingRecord {
     pub guests: u8,
     /// Chosen seating zone.
     pub zone: Zone,
-    /// Stable extra option IDs (language-independent in DB, `AC-E3.4`).
+    /// Stable, language-independent extra option IDs persisted in the database so
+    /// live locale switches re-render selections without losing or corrupting stored values.
     #[serde(default)]
     pub extras: Vec<String>,
     /// Optional cake delivery address collected via the embedded `delivery_address` subdialog.
@@ -112,7 +114,7 @@ pub enum DbError {
     /// Underlying key-value store failure.
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),
-    /// S3 operational-key ledger failure.
+    /// Operational-key ledger failure.
     #[error("operation ledger error: {0}")]
     Dedup(#[from] DedupError),
     /// JSON serialization/deserialization error.
@@ -130,7 +132,7 @@ pub struct RestaurantDb {
 }
 
 impl RestaurantDb {
-    /// Wrap any `S1` [`KeyValueStore`] as the restaurant domain database.
+    /// Wrap any [`KeyValueStore`] as the restaurant domain database.
     pub fn new<B: KeyValueStore + 'static>(store: B) -> Self {
         let store = DynKeyValueStore::new(store);
         let ledger = OperationLedger::new(store.clone());
@@ -152,7 +154,7 @@ impl RestaurantDb {
     /// Mint a unique `booking_id` for a new booking dialog instance.
     ///
     /// Combines a nanosecond timestamp, OS process ID, per-instance nonce, and a shared
-    /// monotonic sequence counter so successive `/book` sessions never share an `S3`
+    /// monotonic sequence counter so successive `/book` sessions never share an
     /// operational key (even across restarts), while retries of the same dialog instance
     /// reuse its persisted `booking_id`.
     #[must_use]
@@ -194,7 +196,7 @@ fn booking_op_prefix(bot_key: &str, session_key: &str) -> String {
 }
 
 impl RestaurantDb {
-    /// Persist a user's chosen UI locale (`AC-E3.4`).
+    /// Persist a user's chosen UI locale override across sessions and restarts.
     pub async fn set_locale(
         &self,
         bot_key: &str,
@@ -218,7 +220,7 @@ impl RestaurantDb {
         Ok(Some(Locale::from_code(&String::from_utf8_lossy(&bytes))))
     }
 
-    /// Commit a guest profile at most once under `profile.operation_key` (`S3`).
+    /// Commit a guest profile at most once under `profile.operation_key`.
     ///
     /// **Eventual-repair invariant:** commits the authoritative `op:<operation_key>` ledger
     /// row first, then writes the secondary `rest:profile:...` lookup key. Both retries and
@@ -261,7 +263,7 @@ impl RestaurantDb {
         Ok(Some(profile))
     }
 
-    /// Commit a table booking at most once under `booking.operation_key` (`S3`).
+    /// Commit a table booking at most once under `booking.operation_key`.
     ///
     /// **Eventual-repair invariant:** commits the authoritative `op:<operation_key>` ledger
     /// row first, then updates the secondary `rest:booking:...` index key. Both retries and
@@ -322,7 +324,8 @@ impl RestaurantDb {
         Ok(by_id.into_values().collect())
     }
 
-    /// Look up a committed booking status directly by its `S3` `operation_key` (`AC-D2.6`).
+    /// Look up a committed booking directly by its [`OperationLedger`] `operation_key`,
+    /// lazily repairing the secondary `rest:booking:...` index if a crash interrupted the write.
     pub async fn booking_by_operation_key(
         &self,
         operation_key: &str,

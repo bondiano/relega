@@ -1,4 +1,4 @@
-//! Host verification tests for bounded binary frames / CBOR (`AC-MSG4.2`, `AC-MSG4.5`).
+//! Host verification tests for bounded binary frames (`RLCB`) and canonical CBOR.
 
 use pretty_assertions::assert_eq;
 use relega_core::cbor::{
@@ -12,7 +12,7 @@ use relega_core::messaging::{
 };
 
 #[test]
-fn ac_msg4_2_shared_golden_fixtures_round_trip_deterministically() {
+fn shared_golden_fixtures_round_trip_deterministically() {
     fixtures::verify_shared_cbor_suite().expect("shared host/device CBOR suite must pass");
 
     let limits = FrameLimits::default();
@@ -25,7 +25,8 @@ fn ac_msg4_2_shared_golden_fixtures_round_trip_deterministically() {
     let WireFrame::Envelope(env) = decoded else {
         panic!("expected envelope frame");
     };
-    let msg: MessageEnvelope<i64, Vec<u8>> = env.try_into_envelope().expect("convert to MSG1");
+    let msg: MessageEnvelope<i64, Vec<u8>> =
+        env.try_into_envelope().expect("convert to MessageEnvelope");
     assert_eq!(
         msg.target,
         Address {
@@ -48,7 +49,7 @@ fn ac_msg4_2_shared_golden_fixtures_round_trip_deterministically() {
 }
 
 #[test]
-fn ac_msg4_2_integer_ranges_nesting_limits_truncation_and_pre_alloc_oversize() {
+fn integer_ranges_nesting_limits_truncation_and_pre_alloc_oversize() {
     let limits = FrameLimits {
         max_body_bytes: 512,
         max_depth: 4,
@@ -156,7 +157,7 @@ fn ac_msg4_2_integer_ranges_nesting_limits_truncation_and_pre_alloc_oversize() {
 }
 
 #[test]
-fn ac_msg4_2_stream_split_coalesced_and_trailing_bytes() {
+fn stream_split_coalesced_and_trailing_bytes() {
     let limits = FrameLimits::with_max_body(512);
     let f1 = encode_frame(&fixtures::room_visit_envelope(), &limits).expect("f1");
     let f2 = encode_frame(&fixtures::room_committed_ack(), &limits).expect("f2");
@@ -189,7 +190,7 @@ fn ac_msg4_2_stream_split_coalesced_and_trailing_bytes() {
 }
 
 #[test]
-fn ac_msg4_2_all_wire_frame_variants_and_unknown_mandatory_field_rejection() {
+fn all_wire_frame_variants_and_unknown_mandatory_field_rejection() {
     let limits = FrameLimits::default();
     let frames = [
         WireFrame::Envelope(WireEnvelope {

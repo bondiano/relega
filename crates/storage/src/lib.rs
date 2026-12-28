@@ -1,7 +1,8 @@
-//! Portable storage contracts (`S1`), versioned sessions and shared [`SharedStore`]
-//! (`S2`), atomic event reservations and manual replay (`S3`), durable turn hosts
-//! (`S7`/`MSG2`/`MSG3`/`MSG5`), optional event sourcing & safe compaction (`S8`),
-//! and deterministic in-memory backends for testing without external database drivers.
+//! Portable key-value storage contracts, versioned sessions and [`SharedStore`],
+//! atomic event reservations and manual replay, two-transaction [`DurableHost`]
+//! contracts (outbox delivery, stream subscriptions, and durable schedules),
+//! optional event sourcing with safe two-phase compaction, and deterministic
+//! in-memory backends for testing without external database drivers.
 //!
 //! Concrete database drivers (such as `relega-sqlite`, `relega-postgres`, `relega-redis`)
 //! implement [`KeyValueStore`] (and [`DurableHost`] for transactional backends) outside

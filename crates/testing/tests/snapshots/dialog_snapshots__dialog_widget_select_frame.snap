@@ -1,0 +1,10 @@
+---
+source: crates/testing/tests/dialog_snapshots.rs
+expression: "render_w(sel_w, WidgetStore::new(), \"Select\")"
+---
+parse_mode: HTML
+---
+Select
+---
+[ Alpha ](w:s:pick:a) | [ Beta ](w:s:pick:b)
+[ Gamma ](w:s:pick:c)

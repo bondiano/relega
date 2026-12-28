@@ -1,4 +1,4 @@
-//! R3 supervision, health probing, graceful shutdown hooks, and structured telemetry.
+//! Actor supervision, health probing, graceful shutdown hooks, and structured telemetry.
 //!
 //! Uses neutral application events so every check runs both with and without
 //! the `telegram` feature.
@@ -581,7 +581,7 @@ async fn concurrent_turns_keep_telemetry_and_state_isolated() {
 
 #[cfg(feature = "telegram")]
 #[tokio::test(start_paused = true)]
-async fn shutdown_hook_wakes_c6_request_queue_waiters() {
+async fn shutdown_hook_wakes_request_queue_waiters() {
     use relega_tokio::queue::{QueueConfig, QueueReject, RequestQueue};
 
     let queue = RequestQueue::new(

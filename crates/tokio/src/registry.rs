@@ -222,7 +222,7 @@ pub enum TurnError<E> {
     ActorStopped,
 }
 
-/// Decision returned by a pre-actor early filter (`AC-P3.1`).
+/// Decision returned by a pre-actor early filter.
 ///
 /// Early filters run before spawning an actor or loading a session. Returning
 /// [`Self::Stop`] aborts all subsequent early filters and skips actor dispatch.
@@ -417,7 +417,7 @@ impl<P, I, R, M> Registry<P, I, R, M> {
         }
     }
 
-    /// Register a pre-actor early filter invoked before spawning an actor or loading a session (`AC-P3.1`).
+    /// Register a pre-actor early filter invoked before spawning an actor or loading a session.
     ///
     /// Filters run in registration order and share a fresh [`TurnScope`] that is passed
     /// into the actor turn on [`EarlyAction::Continue`]. Returning [`EarlyAction::Stop`]
@@ -434,11 +434,11 @@ impl<P, I, R, M> Registry<P, I, R, M> {
         self
     }
 
-    /// Enable opt-in inbound Telegram media-group (`album`) assembly (`AC-P7.2`).
+    /// Enable opt-in inbound Telegram media-group (`album`) assembly.
     ///
     /// Fragments sharing `(chat_id, media_group_id, sender)` are buffered inside the actor
     /// with a sliding debounce window and delivered via [`TurnScope`] to the `album` matcher.
-    /// When a `D1` single-item wait is active on the actor, photos bypass buffering and arrive
+    /// When a short single-item `wait` is active on the actor, photos bypass buffering and arrive
     /// individually.
     #[cfg(feature = "telegram")]
     pub const fn media_groups(mut self, config: AlbumConfig) -> Self {
@@ -707,7 +707,7 @@ enum Command<S, E, M> {
     Read(fn(&S) -> S, oneshot::Sender<S>),
 }
 
-/// Out-of-band actor control messages that never block on a full turn mailbox (`AC-D1.4`).
+/// Out-of-band actor control messages that never block on a full turn mailbox.
 enum ControlCommand {
     CancelWait(oneshot::Sender<bool>),
     CancelWaitAttempt(WaitAttemptId, oneshot::Sender<bool>),
@@ -953,7 +953,7 @@ where
         }
     }
 
-    /// Static assembly-time metadata collected from the installed [`Program`] (`P4`).
+    /// Static assembly-time metadata collected from the installed [`Program`].
     #[must_use]
     pub fn program_metadata(&self) -> PluginMeta {
         self.config.program.metadata()
@@ -1208,7 +1208,7 @@ where
     }
 
     /// Externally cancel any active short `wait` owned by `key` through the actor's
-    /// single-owner control channel without blocking on a full turn queue (`AC-D1.4`).
+    /// single-owner control channel without blocking on a full turn queue.
     ///
     /// Returns `Ok(true)` if an active wait was cancelled, or `Ok(false)` if the
     /// key has no live actor or no active wait.
@@ -1224,7 +1224,7 @@ where
     }
 
     /// Cancel an active short `wait` owned by `key` only if its attempt ID matches
-    /// `attempt_id` (`AC-D1.4`).
+    /// `attempt_id`.
     pub async fn cancel_wait_attempt(
         &self,
         key: &K,
@@ -1471,7 +1471,7 @@ impl WaitTimerGuard {
     ) {
         self.cancel();
         let Some(deadline) = Instant::now().checked_add(delay) else {
-            // Delay overflows Instant: treat as effectively unbounded without panicking (`AC-D1.4`).
+            // Delay overflows Instant: treat as effectively unbounded without panicking.
             return;
         };
         self.deadline = Some((attempt_id, deadline));
@@ -2283,7 +2283,7 @@ fn try_buffer_album_part<S, M: 'static>(
         return None;
     }
     state.timer.expire_if_due(&mut state.wait_slot, telemetry);
-    // During a D1 single-item wait, media-group photos arrive individually (`AC-P7.2`).
+    // During an active single-item wait, media-group photos arrive individually.
     if state.wait_slot.is_active() {
         return None;
     }

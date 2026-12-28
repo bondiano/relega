@@ -159,7 +159,7 @@ impl ShutdownPhase {
     }
 }
 
-/// Classification of one completed or terminated background job (`S4`, `R3`).
+/// Classification of one completed or terminated background job.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobOutcomeKind {
@@ -259,12 +259,12 @@ pub enum RuntimeEvent {
         /// Admitted turns still in flight at this phase transition.
         remaining_in_flight: usize,
     },
-    /// A background job started executing (`S4`, `R3`).
+    /// A background job started executing.
     JobStarted {
         /// Currently running background jobs after starting this job.
         active_jobs: usize,
     },
-    /// A background job finished, failed, cancelled, or panicked (`S4`, `R3`).
+    /// A background job finished, failed, cancelled, or panicked.
     JobFinished {
         /// Low-cardinality job outcome classification.
         outcome: JobOutcomeKind,
@@ -273,7 +273,7 @@ pub enum RuntimeEvent {
         /// Elapsed wall/virtual execution duration.
         duration: Duration,
     },
-    /// One HTTP webhook request completed with a low-cardinality outcome (`R4`, `R3`).
+    /// One HTTP webhook request completed with a low-cardinality outcome.
     WebhookOutcome {
         /// HTTP status code returned (`200`, `400`, `401`, `413`, `503`).
         status_code: u16,
@@ -282,9 +282,9 @@ pub enum RuntimeEvent {
         /// Whether the HTTP `200` body carried a single webhook-reply API call.
         used_reply: bool,
     },
-    /// A short in-memory `wait` expired via timeout without receiving a matching reply (`D1`).
+    /// A short in-memory `wait` expired via timeout without receiving a matching reply.
     WaitTimedOut,
-    /// A short in-memory `wait` was cancelled inside a handler or externally by key (`D1`).
+    /// A short in-memory `wait` was cancelled inside a handler or externally by key.
     WaitCancelled,
 }
 

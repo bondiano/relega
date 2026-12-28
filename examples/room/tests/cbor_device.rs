@@ -1,5 +1,8 @@
-//! Device-side verification of the shared CBOR wire fixtures (`AC-MSG4.2`)
-//! feeding decoded binary commands directly into the portable `Room` entity.
+//! Device-side verification of the shared golden CBOR wire fixtures.
+//!
+//! Confirms `relega-core`'s `no_std` CBOR decoder accepts the canonical binary
+//! fixture suite and feeds decoded visit commands directly into [`Entity`] over
+//! the portable [`Room`] aggregate.
 
 use relega_core::cbor::{FrameLimits, WireFrame, decode_frame, fixtures};
 use relega_core::domain::{Address, Entity, Envelope, Submission};
