@@ -6,7 +6,8 @@
 //! wire-level chunked `InstallSnapshot` catch-up, capacity reservation RPCs,
 //! periodic `Sync`/`Barrier` recovery, and live cross-process actor handoff.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -23,15 +24,16 @@ use relega_cluster::codec::{
     encode_message, encode_outcome, respond_worker_probe,
 };
 use relega_cluster::{
-    Action, ChatKey, Command, Event, Message, NodeId, Outcome, Owner, Probe, Replica, VoterConfig,
-    Worker,
+    Action, ChatKey, Command, Event, Message, NodeId, Outcome, Owner, Probe, Replica, TimerId,
+    VoterConfig, WalDelta, Worker, WriteId,
 };
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, split};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
 use tokio::task::{JoinSet, spawn_blocking};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::debug;
 
@@ -47,11 +49,91 @@ use crate::wire::{
 };
 
 const TICK_MS: u64 = 25;
+const MAX_GROUP_COMMIT_BATCH: usize = 64;
 const MAX_CHUNK_TRANSFERS: usize = 64;
 const MAX_CHUNK_TRANSFERS_PER_PEER: usize = 8;
 const MAX_TOTAL_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 const CHUNK_TRANSFER_TTL: Duration = Duration::from_secs(30);
 const MAX_REASSEMBLED_PACKET_BYTES: usize = DEFAULT_MAX_BYTES * 4;
+
+/// Live SWIM peer diagnostic view included in [`ClusterTopology`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerTopologyView {
+    /// Stable node identifier.
+    pub node_id: NodeId,
+    /// Monotonic process boot incarnation.
+    pub boot_id: u64,
+    /// Socket address of the peer.
+    pub addr: String,
+    /// Voter or Worker role label.
+    pub role: String,
+    /// SWIM health state label (`Alive`, `Suspect`, `Dead`, `Draining`).
+    pub state: String,
+    /// SWIM incarnation counter.
+    pub incarnation: u64,
+    /// Advertised free capacity score.
+    pub free_capacity: u32,
+}
+
+/// Live consensus and ownership summary for one voter shard hosted on this node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardTopology {
+    /// Partition shard index.
+    pub shard: usize,
+    /// Highest committed slot folded into `.snap`.
+    pub base_slot: u64,
+    /// Highest committed slot durable on this replica.
+    pub last_slot: u64,
+    /// Uncompacted suffix log length (`last_slot - base_slot`).
+    pub log_len: usize,
+    /// Active monotonic voter configuration version.
+    pub config_version: u64,
+    /// Whether this shard is currently in Joint Consensus transition.
+    pub is_joint_config: bool,
+    /// Active voting member IDs.
+    pub voters: Vec<NodeId>,
+    /// Current Multi-Paxos steady-state leader ballot `(counter, node)`, if held locally.
+    pub steady_leader: Option<(u64, NodeId)>,
+    /// Depth of the priority control proposal queue.
+    pub control_queue_len: usize,
+    /// Depth of the admission proposal queue.
+    pub admit_queue_len: usize,
+    /// Whether a consensus proposal is currently in flight on this shard.
+    pub has_active_proposal: bool,
+    /// Number of chats tracked in this shard's state machine.
+    pub chats_count: usize,
+    /// Number of chats currently owned by each worker node ID.
+    pub ownership_by_node: BTreeMap<NodeId, usize>,
+    /// Number of chats currently in `Draining` handoff state.
+    pub draining_chats: usize,
+    /// Total queued inbox items across all chats in this shard.
+    pub total_inbox: usize,
+    /// Total unacknowledged outbox intents across all chats in this shard.
+    pub total_outbox: usize,
+    /// Total retained admission receipts in this shard.
+    pub receipt_count: usize,
+    /// Combined `.snap` + `.wal` disk footprint in bytes.
+    pub disk_bytes: u64,
+}
+
+/// Live diagnostic topology snapshot returned by [`ClusterNode::cluster_topology`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterTopology {
+    /// Cluster identifier.
+    pub cluster_id: String,
+    /// Local node ID.
+    pub node_id: NodeId,
+    /// Local monotonic boot ID.
+    pub boot_id: u64,
+    /// Local role label (`Voter` or `Worker`).
+    pub role: String,
+    /// Local TCP+mTLS listen address.
+    pub listen_addr: String,
+    /// Known SWIM cluster peers.
+    pub peers: Vec<PeerTopologyView>,
+    /// Live diagnostics for every voter shard hosted on this node.
+    pub shards: Vec<ShardTopology>,
+}
 
 /// Authoritative reservation grant returned by a candidate worker for [`ClusterNode::reserve_handoff_on_peer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +221,10 @@ pub struct NodeConfig {
     pub max_frame_bytes: usize,
     /// Reserved limit for concurrent pending `Admit` proposals per shard (control commands bypass).
     pub max_pending_admits: usize,
+    /// Auto-compact voter `.wal` into `.snap` once uncommitted suffix log reaches this count (`0` disables).
+    pub auto_compact_wal_entries: usize,
+    /// Auto-compact voter `.wal` into `.snap` once `.wal` reaches this size in bytes (`0` disables).
+    pub auto_compact_wal_bytes: u64,
     /// Initial free actor capacity advertised in `Hello` / SWIM gossip.
     pub initial_free_capacity: u32,
     /// Capabilities advertised in `Hello` / SWIM gossip.
@@ -172,6 +258,8 @@ impl NodeConfig {
             require_existing_disk: false,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             max_pending_admits: 64,
+            auto_compact_wal_entries: 512,
+            auto_compact_wal_bytes: 2 * 1024 * 1024,
             initial_free_capacity: 100,
             capabilities: vec!["profile/v1".into()],
             tls,
@@ -367,6 +455,7 @@ enum ShardInput {
     },
     LogLen(oneshot::Sender<usize>),
     LocalMeta(oneshot::Sender<(u64, u64, u64, VoterConfig)>),
+    Topology(oneshot::Sender<ShardTopology>),
 }
 
 struct PendingProposal {
@@ -391,6 +480,8 @@ struct NodeInner {
     config_version: u64,
     max_frame_bytes: usize,
     max_pending_admits: usize,
+    auto_compact_wal_entries: usize,
+    auto_compact_wal_bytes: u64,
     listen_addr: SocketAddr,
     membership: Membership,
     tls_acceptor: TlsAcceptor,
@@ -458,6 +549,8 @@ impl ClusterNode {
             config_version: config.config_version,
             max_frame_bytes: config.max_frame_bytes,
             max_pending_admits: config.max_pending_admits.max(1),
+            auto_compact_wal_entries: config.auto_compact_wal_entries,
+            auto_compact_wal_bytes: config.auto_compact_wal_bytes,
             listen_addr,
             membership,
             tls_acceptor: TlsAcceptor::from(server_cfg),
@@ -1213,6 +1306,45 @@ impl ClusterNode {
         last_result.ok_or(ClusterError::Unknown)
     }
 
+    /// Collect a live cluster diagnostic snapshot covering SWIM peers, every local shard's
+    /// Paxos slots, voter config, steady-state leader, proposal queues, disk footprint,
+    /// ownership balance, and in-flight handoffs.
+    pub async fn cluster_topology(&self) -> ClusterTopology {
+        let peers = self
+            .inner
+            .membership
+            .snapshot()
+            .into_iter()
+            .map(|p| PeerTopologyView {
+                node_id: p.node_id,
+                boot_id: p.boot_id,
+                addr: p.addr.to_string(),
+                role: format!("{:?}", p.role),
+                state: format!("{:?}", p.state),
+                incarnation: p.incarnation,
+                free_capacity: p.free_capacity,
+            })
+            .collect();
+        let mut shards = Vec::with_capacity(self.inner.shards.len());
+        for tx in self.inner.shards.values() {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx.send(ShardInput::Topology(reply_tx)).await.is_ok()
+                && let Ok(Ok(view)) = timeout(Duration::from_secs(1), reply_rx).await
+            {
+                shards.push(view);
+            }
+        }
+        ClusterTopology {
+            cluster_id: self.inner.cluster_id.clone(),
+            node_id: self.inner.worker.node,
+            boot_id: self.inner.worker.boot,
+            role: format!("{:?}", self.inner.role),
+            listen_addr: self.inner.listen_addr.to_string(),
+            peers,
+            shards,
+        }
+    }
+
     /// Announce `Draining`, close listeners and peer links, and await full task quiescence.
     pub async fn shutdown(self) {
         self.inner.membership.mark_self_draining();
@@ -1353,6 +1485,72 @@ fn build_chat_view(replica: &Replica, key: &ChatKey) -> Option<WireChatView> {
     })
 }
 
+enum ActiveProposal {
+    Single(PendingProposal),
+    Batch(Vec<PendingProposal>),
+}
+
+impl ActiveProposal {
+    fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Single(p) => p.reply.as_ref().is_none_or(oneshot::Sender::is_closed),
+            Self::Batch(items) => items
+                .iter()
+                .all(|p| p.reply.as_ref().is_none_or(oneshot::Sender::is_closed)),
+        }
+    }
+
+    fn command(&self) -> Command {
+        match self {
+            Self::Single(p) => p.command.clone(),
+            Self::Batch(items) => Command::Batch(items.iter().map(|p| p.command.clone()).collect()),
+        }
+    }
+
+    fn resolve(self, outcome: Outcome) {
+        match self {
+            Self::Single(p) => {
+                if let Some(reply) = p.reply {
+                    let _ = reply.send(Ok(outcome));
+                }
+            }
+            Self::Batch(items) => match outcome {
+                Outcome::Batch(outcomes) => {
+                    for (pending, out) in items.into_iter().zip(outcomes) {
+                        if let Some(reply) = pending.reply {
+                            let _ = reply.send(Ok(out));
+                        }
+                    }
+                }
+                other => {
+                    for pending in items {
+                        if let Some(reply) = pending.reply {
+                            let _ = reply.send(Ok(other.clone()));
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    fn fail(self, make_err: impl Fn() -> ClusterError) {
+        match self {
+            Self::Single(p) => {
+                if let Some(reply) = p.reply {
+                    let _ = reply.send(Err(make_err()));
+                }
+            }
+            Self::Batch(items) => {
+                for pending in items {
+                    if let Some(reply) = pending.reply {
+                        let _ = reply.send(Err(make_err()));
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn pop_next_live_proposal(
     control_queue: &mut VecDeque<PendingProposal>,
     admit_queue: &mut VecDeque<PendingProposal>,
@@ -1368,24 +1566,133 @@ fn pop_next_live_proposal(
     None
 }
 
+fn pop_next_batchable(queue: &mut VecDeque<PendingProposal>) -> Option<PendingProposal> {
+    while let Some(front) = queue.front() {
+        if front.reply.as_ref().is_some_and(oneshot::Sender::is_closed) {
+            let _ = queue.pop_front();
+            continue;
+        }
+        if front.command.is_batchable() {
+            return queue.pop_front();
+        }
+        return None;
+    }
+    None
+}
+
+/// Dequeue either one standalone command or a group-committed [`Command::Batch`] of up to
+/// [`MAX_GROUP_COMMIT_BATCH`] queued batchable commands (preserving control priority).
+fn pop_next_active_proposal(
+    control_queue: &mut VecDeque<PendingProposal>,
+    admit_queue: &mut VecDeque<PendingProposal>,
+) -> Option<(ActiveProposal, Command)> {
+    let first = pop_next_live_proposal(control_queue, admit_queue)?;
+    if !first.command.is_batchable() {
+        let cmd = first.command.clone();
+        return Some((ActiveProposal::Single(first), cmd));
+    }
+    let mut batch = Vec::new();
+    batch.push(first);
+    while batch.len() < MAX_GROUP_COMMIT_BATCH {
+        if let Some(next) = pop_next_batchable(control_queue) {
+            batch.push(next);
+        } else if let Some(next) = pop_next_batchable(admit_queue) {
+            batch.push(next);
+        } else {
+            break;
+        }
+    }
+    if batch.len() == 1 {
+        let only = batch.pop().expect("len == 1");
+        let cmd = only.command.clone();
+        Some((ActiveProposal::Single(only), cmd))
+    } else {
+        let cmds: Vec<Command> = batch.iter().map(|p| p.command.clone()).collect();
+        Some((ActiveProposal::Batch(batch), Command::Batch(cmds)))
+    }
+}
+
+struct PersistJob {
+    id: WriteId,
+    delta: WalDelta,
+    crash_point: Option<DiskCrashPoint>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ShardTimerKind {
+    Replica(TimerId),
+    RetryActive,
+}
+
+#[derive(Default)]
+struct ShardTimerQueue {
+    heap: BinaryHeap<Reverse<(Instant, u64, ShardTimerKind)>>,
+    next_seq: u64,
+    retry_scheduled: bool,
+}
+
+impl ShardTimerQueue {
+    fn schedule_replica(&mut self, id: TimerId, delay: Duration) {
+        let due = Instant::now() + delay;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.heap
+            .push(Reverse((due, self.next_seq, ShardTimerKind::Replica(id))));
+    }
+
+    fn schedule_retry(&mut self, delay: Duration) {
+        if self.retry_scheduled {
+            return;
+        }
+        self.retry_scheduled = true;
+        let due = Instant::now() + delay;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.heap
+            .push(Reverse((due, self.next_seq, ShardTimerKind::RetryActive)));
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.heap.peek().map(|Reverse((at, _, _))| *at)
+    }
+
+    fn pop_due(&mut self, now: Instant) -> Option<ShardTimerKind> {
+        let Reverse((due, _, _)) = *self.heap.peek()?;
+        if due <= now {
+            let Reverse((_, _, kind)) = self.heap.pop()?;
+            if kind == ShardTimerKind::RetryActive {
+                self.retry_scheduled = false;
+            }
+            Some(kind)
+        } else {
+            None
+        }
+    }
+}
+
 struct ShardDriverState {
     control_queue: VecDeque<PendingProposal>,
     admit_queue: VecDeque<PendingProposal>,
-    active_proposal: Option<PendingProposal>,
+    active_proposal: Option<ActiveProposal>,
     compact_waiters: Vec<PendingCompact>,
+    timers: ShardTimerQueue,
+    auto_compact_target: u64,
 }
 
 impl ShardDriverState {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             control_queue: VecDeque::new(),
             admit_queue: VecDeque::new(),
             active_proposal: None,
             compact_waiters: Vec::new(),
+            timers: ShardTimerQueue::default(),
+            auto_compact_target: 0,
         }
     }
 
     fn resolve_compactions(&mut self, base_slot: u64) {
+        if self.auto_compact_target > 0 && base_slot >= self.auto_compact_target {
+            self.auto_compact_target = 0;
+        }
         let mut remaining = Vec::new();
         for waiter in self.compact_waiters.drain(..) {
             if base_slot >= waiter.target_slot {
@@ -1398,10 +1705,8 @@ impl ShardDriverState {
     }
 
     fn fail_proposals_not_voter(&mut self, shard: usize) {
-        if let Some(active) = self.active_proposal.take()
-            && let Some(reply) = active.reply
-        {
-            let _ = reply.send(Err(ClusterError::NotVoter(shard)));
+        if let Some(active) = self.active_proposal.take() {
+            active.fail(|| ClusterError::NotVoter(shard));
         }
         for pending in self
             .control_queue
@@ -1415,10 +1720,8 @@ impl ShardDriverState {
     }
 
     fn halt_all(&mut self) {
-        if let Some(active) = self.active_proposal.take()
-            && let Some(reply) = active.reply
-        {
-            let _ = reply.send(Err(ClusterError::Halted));
+        if let Some(active) = self.active_proposal.take() {
+            active.fail(|| ClusterError::Halted);
         }
         for pending in self
             .control_queue
@@ -1435,6 +1738,65 @@ impl ShardDriverState {
     }
 }
 
+fn enqueue_shard_proposal(
+    node: &NodeInner,
+    shard: usize,
+    command: Command,
+    reply: oneshot::Sender<Result<Outcome, ClusterError>>,
+    replica: &Replica,
+    driver: &mut ShardDriverState,
+) {
+    if !replica.can_vote() {
+        let _ = reply.send(Err(ClusterError::NotVoter(shard)));
+        return;
+    }
+    node.last_activity_ms.fetch_add(1, Ordering::Relaxed);
+    let is_admit = matches!(command, Command::Admit { .. });
+    if is_admit && driver.admit_queue.len() >= node.max_pending_admits {
+        let _ = reply.send(Err(ClusterError::AdmissionBackpressure));
+        return;
+    }
+    let pending = PendingProposal {
+        command,
+        reply: Some(reply),
+    };
+    if is_admit {
+        driver.admit_queue.push_back(pending);
+    } else {
+        driver.control_queue.push_back(pending);
+    }
+}
+
+/// Greedily drain ready `Propose` inputs from `rx` into the shard queues so idle
+/// bursts immediately launch as one `Command::Batch` instead of single-slot rounds.
+fn drain_ready_proposals(
+    rx: &mut mpsc::Receiver<ShardInput>,
+    deferred: &mut VecDeque<ShardInput>,
+    node: &NodeInner,
+    shard: usize,
+    replica: &Replica,
+    driver: &mut ShardDriverState,
+) {
+    let mut drained = 0_usize;
+    while drained < MAX_GROUP_COMMIT_BATCH {
+        match rx.try_recv() {
+            Ok(ShardInput::Propose { command, reply }) => {
+                enqueue_shard_proposal(node, shard, command, reply, replica, driver);
+                drained += 1;
+            }
+            Ok(other) => {
+                deferred.push_back(other);
+                drained += 1;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-task voter shard loop coordinates dedicated WAL writer, timer wheel, and biased select"
+)]
 async fn run_voter_shard(
     node: Arc<NodeInner>,
     shard: usize,
@@ -1445,84 +1807,199 @@ async fn run_voter_shard(
 ) {
     let self_tx = node.shards[&shard].clone();
     let mut driver = ShardDriverState::new();
+    let mut deferred_inputs: VecDeque<ShardInput> = VecDeque::new();
+
+    // Dedicated per-shard blocking disk writer thread: preserves strict FIFO WAL order
+    // and eliminates per-Action::Persist `tokio::spawn` + `spawn_blocking` churn.
+    let (persist_tx, mut persist_rx) = mpsc::unbounded_channel::<PersistJob>();
+    let (persist_done_tx, mut persist_done_rx) = mpsc::unbounded_channel::<Event>();
+    let writer_disk = Arc::clone(&disk);
+    let writer_handle = spawn_blocking(move || {
+        while let Some(job) = persist_rx.blocking_recv() {
+            let ev = match writer_disk.persist(&job.delta, job.crash_point) {
+                Ok(_) => Event::Persisted(job.id),
+                Err(_) => Event::StorageFailed(job.id),
+            };
+            if persist_done_tx.send(ev).is_err() {
+                break;
+            }
+        }
+    });
 
     loop {
         if *shutdown.borrow() {
-            return;
+            break;
         }
-        let next = tokio::select! {
-            biased;
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    return;
-                }
-                continue;
+        let input = if let Ok(ev) = persist_done_rx.try_recv() {
+            ShardInput::Event(ev)
+        } else if let Some(queued) = deferred_inputs.pop_front() {
+            queued
+        } else if let Some(timer_kind) = driver.timers.pop_due(Instant::now()) {
+            match timer_kind {
+                ShardTimerKind::Replica(id) => ShardInput::Event(Event::Timeout(id)),
+                ShardTimerKind::RetryActive => ShardInput::RetryActive,
             }
-            item = rx.recv() => item,
-        };
-        let Some(input) = next else {
-            return;
+        } else if let Some(next_due) = driver.timers.next_deadline() {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                ev = persist_done_rx.recv() => match ev {
+                    Some(ev) => ShardInput::Event(ev),
+                    None => break,
+                },
+                () = sleep_until(next_due) => {
+                    let Some(kind) = driver.timers.pop_due(Instant::now()) else {
+                        continue;
+                    };
+                    match kind {
+                        ShardTimerKind::Replica(id) => ShardInput::Event(Event::Timeout(id)),
+                        ShardTimerKind::RetryActive => ShardInput::RetryActive,
+                    }
+                }
+                item = rx.recv() => match item {
+                    Some(item) => item,
+                    None => break,
+                },
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                ev = persist_done_rx.recv() => match ev {
+                    Some(ev) => ShardInput::Event(ev),
+                    None => break,
+                },
+                item = rx.recv() => match item {
+                    Some(item) => item,
+                    None => break,
+                },
+            }
         };
 
-        let Some(actions) = handle_shard_input(input, &node, shard, &mut replica, &mut driver)
-        else {
+        let Some(actions) = handle_shard_input(
+            input,
+            &mut rx,
+            &mut deferred_inputs,
+            &node,
+            shard,
+            &disk,
+            &mut replica,
+            &mut driver,
+        ) else {
             continue;
         };
 
         if process_replica_actions(
             &node,
             shard,
-            &disk,
+            &persist_tx,
             &self_tx,
+            &mut rx,
+            &mut deferred_inputs,
             actions,
             &mut driver,
             &mut replica,
         ) {
-            return;
+            break;
         }
     }
+
+    drop(persist_tx);
+    let _ = writer_handle.await;
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shard proposal helper coordinates batch draining, deferred queue, and replica state"
+)]
 fn handle_shard_propose(
     node: &NodeInner,
     shard: usize,
     command: Command,
     reply: oneshot::Sender<Result<Outcome, ClusterError>>,
+    rx: &mut mpsc::Receiver<ShardInput>,
+    deferred: &mut VecDeque<ShardInput>,
     replica: &mut Replica,
     driver: &mut ShardDriverState,
 ) -> Option<Vec<Action>> {
-    if !replica.can_vote() {
-        let _ = reply.send(Err(ClusterError::NotVoter(shard)));
-        return None;
-    }
-    node.last_activity_ms.fetch_add(1, Ordering::Relaxed);
-    let is_admit = matches!(command, Command::Admit { .. });
-    if is_admit && driver.admit_queue.len() >= node.max_pending_admits {
-        let _ = reply.send(Err(ClusterError::AdmissionBackpressure));
-        return None;
-    }
-    let pending = PendingProposal {
-        command,
-        reply: Some(reply),
-    };
+    enqueue_shard_proposal(node, shard, command, reply, replica, driver);
     if driver.active_proposal.is_none() {
-        let cmd = pending.command.clone();
-        driver.active_proposal = Some(pending);
+        drain_ready_proposals(rx, deferred, node, shard, replica, driver);
+        let (next, cmd) =
+            pop_next_active_proposal(&mut driver.control_queue, &mut driver.admit_queue)?;
+        driver.active_proposal = Some(next);
         Some(replica.step(Event::Propose(cmd)))
     } else {
-        if is_admit {
-            driver.admit_queue.push_back(pending);
-        } else {
-            driver.control_queue.push_back(pending);
-        }
         None
     }
 }
 
+fn build_shard_topology(
+    shard: usize,
+    disk: &DiskReplicaStore,
+    replica: &Replica,
+    driver: &ShardDriverState,
+) -> ShardTopology {
+    let mut ownership_by_node: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut draining_chats = 0;
+    let mut total_inbox = 0;
+    let mut total_outbox = 0;
+    let mut chats_count = 0;
+    for (_, chat) in replica.machine().chats() {
+        chats_count += 1;
+        if let Some(owner) = chat.owner {
+            *ownership_by_node.entry(owner.worker.node).or_insert(0) += 1;
+        }
+        if chat.draining_to.is_some() {
+            draining_chats += 1;
+        }
+        total_inbox += chat.inbox.len();
+        total_outbox += chat.outbox.len();
+    }
+    ShardTopology {
+        shard,
+        base_slot: replica.base_slot(),
+        last_slot: replica.last_slot(),
+        log_len: replica.log().len(),
+        config_version: replica.config_version(),
+        is_joint_config: replica.config().is_joint(),
+        voters: replica.config().all_voters(),
+        steady_leader: replica.steady_leader().map(|b| (b.counter, b.node)),
+        control_queue_len: driver.control_queue.len(),
+        admit_queue_len: driver.admit_queue.len(),
+        has_active_proposal: driver.active_proposal.is_some(),
+        chats_count,
+        ownership_by_node,
+        draining_chats,
+        total_inbox,
+        total_outbox,
+        receipt_count: replica.machine().receipt_count(),
+        disk_bytes: disk.total_disk_bytes(),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "shard event handler coordinates rx batch draining, deferred inputs, disk metrics, and replica state"
+)]
 fn handle_shard_input(
     input: ShardInput,
+    rx: &mut mpsc::Receiver<ShardInput>,
+    deferred: &mut VecDeque<ShardInput>,
     node: &Arc<NodeInner>,
     shard: usize,
+    disk: &DiskReplicaStore,
     replica: &mut Replica,
     driver: &mut ShardDriverState,
 ) -> Option<Vec<Action>> {
@@ -1544,6 +2021,10 @@ fn handle_shard_input(
             ));
             None
         }
+        ShardInput::Topology(reply) => {
+            let _ = reply.send(build_shard_topology(shard, disk, replica, driver));
+            None
+        }
         ShardInput::Compact { up_to_slot, reply } => {
             let target = up_to_slot.min(replica.last_slot());
             if target <= replica.base_slot() {
@@ -1557,7 +2038,7 @@ fn handle_shard_input(
             Some(replica.step(Event::Compact(target)))
         }
         ShardInput::Propose { command, reply } => {
-            handle_shard_propose(node, shard, command, reply, replica, driver)
+            handle_shard_propose(node, shard, command, reply, rx, deferred, replica, driver)
         }
         ShardInput::BackgroundBarrier => {
             if replica.can_vote()
@@ -1565,10 +2046,10 @@ fn handle_shard_input(
                 && driver.control_queue.is_empty()
                 && driver.admit_queue.is_empty()
             {
-                driver.active_proposal = Some(PendingProposal {
+                driver.active_proposal = Some(ActiveProposal::Single(PendingProposal {
                     command: Command::Barrier,
                     reply: None,
-                });
+                }));
                 Some(replica.step(Event::Propose(Command::Barrier)))
             } else {
                 None
@@ -1580,22 +2061,22 @@ fn handle_shard_input(
                 return None;
             }
             let active = driver.active_proposal.as_ref()?;
-            if active.reply.as_ref().is_none_or(oneshot::Sender::is_closed) {
+            if active.is_cancelled() {
                 driver.active_proposal = None;
-                let next =
-                    pop_next_live_proposal(&mut driver.control_queue, &mut driver.admit_queue)?;
-                let cmd = next.command.clone();
+                drain_ready_proposals(rx, deferred, node, shard, replica, driver);
+                let (next, cmd) =
+                    pop_next_active_proposal(&mut driver.control_queue, &mut driver.admit_queue)?;
                 driver.active_proposal = Some(next);
                 Some(replica.step(Event::Propose(cmd)))
             } else {
-                let cmd = active.command.clone();
+                let cmd = active.command();
                 Some(replica.step(Event::Propose(cmd)))
             }
         }
         ShardInput::Event(ev) => {
             let was_persisted = matches!(ev, Event::Persisted(_));
             let prev_cfg_ver = replica.config_version();
-            let actions = replica.step(ev);
+            let mut actions = replica.step(ev);
             if was_persisted {
                 driver.resolve_compactions(replica.base_slot());
                 if replica.config_version() != prev_cfg_ver {
@@ -1605,6 +2086,19 @@ fn handle_shard_input(
                         replica.config().all_voters(),
                     );
                     spawn_gossip_broadcast(Arc::clone(node));
+                }
+                let entry_trigger = node.auto_compact_wal_entries > 0
+                    && replica.log().len() >= node.auto_compact_wal_entries;
+                let byte_trigger = node.auto_compact_wal_bytes > 0
+                    && disk.wal_bytes() >= node.auto_compact_wal_bytes;
+                if driver.auto_compact_target == 0
+                    && replica.can_vote()
+                    && replica.last_slot() > replica.base_slot()
+                    && (entry_trigger || byte_trigger)
+                {
+                    let target = replica.last_slot();
+                    driver.auto_compact_target = target;
+                    actions.extend(replica.step(Event::Compact(target)));
                 }
             }
             Some(actions)
@@ -1709,11 +2203,17 @@ fn build_chunk_frames(
         .collect()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "replica action dispatcher owns writer channel, timer queue, rx batch draining, and replica state"
+)]
 fn process_replica_actions(
     node: &Arc<NodeInner>,
     shard: usize,
-    disk: &Arc<DiskReplicaStore>,
+    persist_tx: &mpsc::UnboundedSender<PersistJob>,
     self_tx: &mpsc::Sender<ShardInput>,
+    rx: &mut mpsc::Receiver<ShardInput>,
+    deferred: &mut VecDeque<ShardInput>,
     mut actions: Vec<Action>,
     driver: &mut ShardDriverState,
     replica: &mut Replica,
@@ -1721,33 +2221,24 @@ fn process_replica_actions(
     let mut queue: VecDeque<Action> = actions.drain(..).collect();
     while let Some(action) = queue.pop_front() {
         match action {
-            Action::Persist { id, state } => {
+            Action::Persist { id, delta } => {
                 let crash_point = node
                     .disk_crash
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .take();
-                let disk_ref = Arc::clone(disk);
-                let tx = self_tx.clone();
-                tokio::spawn(async move {
-                    let res = spawn_blocking(move || disk_ref.persist(&state, crash_point)).await;
-                    let ev = match res {
-                        Ok(Ok(_)) => Event::Persisted(id),
-                        _ => Event::StorageFailed(id),
-                    };
-                    let _ = tx.send(ShardInput::Event(ev)).await;
+                let _ = persist_tx.send(PersistJob {
+                    id,
+                    delta,
+                    crash_point,
                 });
             }
             Action::Send { to, message } => {
                 dispatch_send_action(node, shard, replica.config_version(), self_tx, to, message);
             }
             Action::Schedule { id, after } => {
-                let tx = self_tx.clone();
                 let delay = Duration::from_millis(after.saturating_mul(TICK_MS));
-                tokio::spawn(async move {
-                    sleep(delay).await;
-                    let _ = tx.send(ShardInput::Event(Event::Timeout(id))).await;
-                });
+                driver.timers.schedule_replica(id, delay);
             }
             Action::Applied {
                 command,
@@ -1755,10 +2246,7 @@ fn process_replica_actions(
                 local,
                 ..
             } => {
-                if matches!(
-                    command,
-                    Command::ReconfigureJoint { .. } | Command::ReconfigureFinalize
-                ) {
+                if command.is_reconfiguration() {
                     node.membership.set_shard_voters(
                         shard,
                         replica.config_version(),
@@ -1767,19 +2255,20 @@ fn process_replica_actions(
                     spawn_gossip_broadcast(Arc::clone(node));
                 }
                 if local {
-                    if let Some(active) = driver.active_proposal.take()
-                        && let Some(reply) = active.reply
-                    {
-                        let _ = reply.send(Ok(outcome));
+                    if let Some(active) = driver.active_proposal.take() {
+                        active.resolve(outcome);
                     }
-                    if !replica.can_vote() {
+                    if replica.can_vote() {
+                        drain_ready_proposals(rx, deferred, node, shard, replica, driver);
+                        if let Some((next, cmd)) = pop_next_active_proposal(
+                            &mut driver.control_queue,
+                            &mut driver.admit_queue,
+                        ) {
+                            driver.active_proposal = Some(next);
+                            queue.extend(replica.step(Event::Propose(cmd)));
+                        }
+                    } else {
                         driver.fail_proposals_not_voter(shard);
-                    } else if let Some(next) =
-                        pop_next_live_proposal(&mut driver.control_queue, &mut driver.admit_queue)
-                    {
-                        let cmd = next.command.clone();
-                        driver.active_proposal = Some(next);
-                        queue.extend(replica.step(Event::Propose(cmd)));
                     }
                 }
             }
@@ -1791,22 +2280,20 @@ fn process_replica_actions(
                 let cancelled = driver
                     .active_proposal
                     .as_ref()
-                    .is_none_or(|a| a.reply.as_ref().is_none_or(oneshot::Sender::is_closed));
+                    .is_none_or(ActiveProposal::is_cancelled);
                 if cancelled {
                     driver.active_proposal = None;
-                    if let Some(next) =
-                        pop_next_live_proposal(&mut driver.control_queue, &mut driver.admit_queue)
+                    drain_ready_proposals(rx, deferred, node, shard, replica, driver);
+                    if let Some((next, cmd)) =
+                        pop_next_active_proposal(&mut driver.control_queue, &mut driver.admit_queue)
                     {
-                        let cmd = next.command.clone();
                         driver.active_proposal = Some(next);
                         queue.extend(replica.step(Event::Propose(cmd)));
                     }
                 } else {
-                    let tx = self_tx.clone();
-                    tokio::spawn(async move {
-                        sleep(Duration::from_millis(TICK_MS * 2)).await;
-                        let _ = tx.send(ShardInput::RetryActive).await;
-                    });
+                    driver
+                        .timers
+                        .schedule_retry(Duration::from_millis(TICK_MS * 2));
                 }
             }
             Action::Halted => {

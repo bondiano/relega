@@ -975,8 +975,8 @@ fn child_compaction_crash_helper() {
     let target = replica.last_slot();
     let actions = replica.step(Event::Compact(target));
     for action in actions {
-        if let Action::Persist { state, .. } = action {
-            let _ = store.persist(&state, Some(point));
+        if let Action::Persist { delta, .. } = action {
+            let _ = store.persist(&delta, Some(point));
         }
     }
     panic!("child should have aborted during compaction at {mode}");
@@ -1016,8 +1016,8 @@ fn real_process_crash_boundaries_during_consensus_compaction() {
             1,
             b"job-1".to_vec(),
         ))) {
-            if let Action::Persist { id, state } = act {
-                store.persist(&state, None).expect("persist counter");
+            if let Action::Persist { id, delta } = act {
+                store.persist(&delta, None).expect("persist counter");
                 let _ = replica.step(Event::Persisted(id));
             }
         }
@@ -1039,8 +1039,8 @@ fn real_process_crash_boundaries_during_consensus_compaction() {
                 from: 2,
                 message: Message::Learn { slot, command: cmd },
             }) {
-                if let Action::Persist { id, state } = act {
-                    store.persist(&state, None).expect("persist pre-crash");
+                if let Action::Persist { id, delta } = act {
+                    store.persist(&delta, None).expect("persist pre-crash");
                     let _ = replica.step(Event::Persisted(id));
                 }
             }
@@ -1054,8 +1054,8 @@ fn real_process_crash_boundaries_during_consensus_compaction() {
                 command: slot4_cmd.clone(),
             },
         }) {
-            if let Action::Persist { id, state } = act {
-                store.persist(&state, None).expect("persist slot4 vote");
+            if let Action::Persist { id, delta } = act {
+                store.persist(&delta, None).expect("persist slot4 vote");
                 let _ = replica.step(Event::Persisted(id));
             }
         }
@@ -1078,9 +1078,12 @@ fn real_process_crash_boundaries_during_consensus_compaction() {
             .expect("spawn child");
         assert!(!status.success(), "child must abort at {mode}");
 
-        // Reopen image: CRC32, active ticket, epoch, counter > 0, promised, and accepted MUST survive!
-        let raw = fs::read(store.image_path()).expect("read image");
-        let loaded = decode_durable(&raw, DEFAULT_MAX_BYTES).expect("valid crc32 durable image");
+        // Reopen snapshot + WAL: CRC32, active ticket, epoch, counter > 0, promised, and accepted MUST survive!
+        let raw_snap = fs::read(store.image_path()).expect("read snap");
+        let _ = decode_durable(&raw_snap, DEFAULT_MAX_BYTES).expect("valid crc32 base snapshot");
+        let (_reopened_store, loaded) =
+            DiskReplicaStore::open(&dir, 0, 1, [1, 2, 3], true, 16, 3, true)
+                .expect("valid crc32 snapshot + wal recovery");
         if mode == "after_rename_before_notify" {
             assert_eq!(loaded.base_slot(), 3);
             assert!(loaded.log().is_empty());

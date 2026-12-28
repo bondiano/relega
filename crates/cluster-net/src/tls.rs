@@ -128,7 +128,7 @@ fn parse_node_id_from_der(der: &[u8]) -> Option<NodeId> {
 }
 
 /// Generate a self-contained ephemeral CA + per-node mTLS certificate bundle for tests.
-#[cfg(any(test, feature = "test-pki"))]
+#[cfg(feature = "test-pki")]
 pub mod test_pki {
     use std::collections::BTreeMap;
 
@@ -183,14 +183,57 @@ pub mod test_pki {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+    };
+    use relega_cluster::NodeId;
     use rustls::pki_types::CertificateDer;
 
-    use super::test_pki::generate_cluster_pki;
-    use super::{build_client_config, build_server_config, extract_verified_node_id};
+    use super::{
+        NodeTlsMaterial, build_client_config, build_server_config, extract_verified_node_id,
+    };
+
+    fn make_unit_pki(cluster_id: &str, nodes: &[NodeId]) -> BTreeMap<NodeId, NodeTlsMaterial> {
+        let ca_key = KeyPair::generate().expect("ca key");
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let mut ca_dn = DistinguishedName::new();
+        ca_dn.push(DnType::CommonName, format!("relega-ca-{cluster_id}"));
+        ca_params.distinguished_name = ca_dn;
+        let ca_cert = ca_params.self_signed(&ca_key).expect("sign ca");
+        let ca_der = ca_cert.der().to_vec();
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let mut out = BTreeMap::new();
+        for &node_id in nodes {
+            let leaf_key = KeyPair::generate().expect("leaf key");
+            let mut params = CertificateParams::new(vec![
+                "localhost".to_owned(),
+                format!("node-{node_id}.{cluster_id}.relega"),
+            ])
+            .expect("leaf params");
+            let mut dn = DistinguishedName::new();
+            dn.push(DnType::CommonName, format!("relega-node-{node_id}.relega"));
+            params.distinguished_name = dn;
+            let leaf_cert = params.signed_by(&leaf_key, &issuer).expect("sign leaf");
+            out.insert(
+                node_id,
+                NodeTlsMaterial {
+                    ca_cert_der: ca_der.clone(),
+                    node_cert_der: leaf_cert.der().to_vec(),
+                    node_key_der: leaf_key.serialize_der(),
+                    server_dns_name: "localhost".to_owned(),
+                },
+            );
+        }
+        out
+    }
 
     #[test]
     fn extracts_exact_node_id_without_asn1_tag_bleed() {
-        let pki = generate_cluster_pki("unit", &[1, 2, 3, 42]);
+        let pki = make_unit_pki("unit", &[1, 2, 3, 42]);
         for (&id, material) in &pki {
             let _ = build_server_config(material).expect("server tls");
             let _ = build_client_config(material).expect("client tls");

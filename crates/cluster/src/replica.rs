@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use crate::codec::is_worker_pong;
 use crate::{
     Action, Ballot, Command, Durable, Event, Machine, Message, NodeId, PartitionSnapshot, TimerId,
-    VoterConfig, Worker, WriteId,
+    VoterConfig, WalDelta, Worker, WriteId,
 };
 
 mod probes;
@@ -80,12 +80,13 @@ enum AfterWrite {
 
 struct Pending {
     id: WriteId,
-    state: Durable,
+    delta: WalDelta,
     after: AfterWrite,
 }
 
-/// Protocol state of one process for one partition with dynamic Joint Consensus
-/// membership and safe snapshot-based log compaction.
+/// Protocol state of one process for one partition with Multi-Paxos steady-state
+/// leader optimization (1-RTT commits), dynamic Joint Consensus membership,
+/// incremental WAL persistence, and safe snapshot-based log compaction.
 ///
 /// A driver serializes calls to [`Self::step`]. While a write is in flight,
 /// network events wait in FIFO order. Drivers should bound pending traffic.
@@ -99,6 +100,11 @@ pub struct Replica {
     probes: probes::Checks,
     sequence: u64,
     halted: bool,
+    /// Volatile Multi-Paxos steady-state ballot established by a Phase 1 `Promise` quorum
+    /// in the current voter configuration (always reset on restart, conflict, Learn, or reconfig).
+    steady_ballot: Option<Ballot>,
+    /// Highest slot at which this incarnation already transmitted `Accept` under `steady_ballot`.
+    last_steady_slot: u64,
 }
 
 impl Replica {
@@ -121,7 +127,16 @@ impl Replica {
             probes: probes::Checks::default(),
             sequence: 0,
             halted: false,
+            steady_ballot: None,
+            last_steady_slot: 0,
         }
+    }
+
+    /// Volatile Multi-Paxos steady-state leader ballot, if this voter currently holds
+    /// a Phase-1 quorum lease for 1-RTT commits.
+    #[must_use]
+    pub const fn steady_leader(&self) -> Option<Ballot> {
+        self.steady_ballot
     }
 
     /// The current process incarnation.
@@ -191,7 +206,7 @@ impl Replica {
                     return out;
                 }
                 let pending = self.pending.take().expect("checked write");
-                self.disk = pending.state;
+                self.disk.apply_delta(pending.delta);
                 match pending.after {
                     AfterWrite::Start => self.transmit(&mut out),
                     AfterWrite::Reply(to, message) => out.push(Action::Send { to, message }),
@@ -248,16 +263,16 @@ impl Replica {
         }
     }
 
-    fn persist(&mut self, state: Durable, after: AfterWrite, out: &mut Vec<Action>) {
+    fn persist(&mut self, delta: WalDelta, after: AfterWrite, out: &mut Vec<Action>) {
         debug_assert!(self.pending.is_none());
         self.sequence += 1;
         let id = WriteId(self.worker, self.sequence);
         self.pending = Some(Pending {
             id,
-            state: state.clone(),
+            delta: delta.clone(),
             after,
         });
-        out.push(Action::Persist { id, state });
+        out.push(Action::Persist { id, delta });
     }
 
     fn broadcast(&self, message: &Message, loopback: bool, out: &mut Vec<Action>) {
@@ -276,19 +291,47 @@ impl Replica {
             out.push(Action::Retry(original));
             return;
         }
-        let mut state = self.disk.clone();
-        let seen = state.promised.map_or(0, |b| b.counter);
-        state.counter = state
+        let slot = self.slot();
+        // Multi-Paxos steady-state fast path (1 RTT, zero Prepare, zero ReserveBallot fsync):
+        // Safe when this live incarnation already holds a Phase 1 Promise quorum at `ballot`
+        // under the current unchanged VoterConfig, `disk.promised == Some(ballot)` is intact,
+        // and we have never sent an Accept for `slot` under `ballot`.
+        if floor == 0
+            && !original.is_reconfiguration()
+            && let Some(ballot) = self.steady_ballot
+            && ballot.node == self.worker.node
+            && self.disk.promised == Some(ballot)
+            && self.disk.accepted.is_none()
+            && slot > self.last_steady_slot
+        {
+            self.last_steady_slot = slot;
+            let value = original.clone();
+            self.round = Some(Round {
+                original,
+                ballot,
+                phase: Phase::Voting(value),
+                replies: BTreeSet::new(),
+                timer: TimerId(self.worker, 0),
+                rejected_by: None,
+            });
+            self.transmit(out);
+            return;
+        }
+
+        // Standard Phase 1 Prepare: reserve a strictly higher ballot on disk before sending.
+        self.steady_ballot = None;
+        let seen = self.disk.promised.map_or(0, |b| b.counter);
+        let counter = self
+            .disk
             .counter
             .max(floor)
             .max(seen)
             .checked_add(1)
             .expect("ballot exhausted");
         let ballot = Ballot {
-            counter: state.counter,
+            counter,
             node: self.worker.node,
         };
-        state.promised = Some(ballot);
         self.round = Some(Round {
             original,
             ballot,
@@ -297,7 +340,15 @@ impl Replica {
             timer: TimerId(self.worker, 0),
             rejected_by: None,
         });
-        self.persist(state, AfterWrite::Start, out);
+        self.persist(
+            WalDelta::ReserveBallot {
+                slot,
+                counter,
+                promised: ballot,
+            },
+            AfterWrite::Start,
+            out,
+        );
     }
 
     fn transmit(&mut self, out: &mut Vec<Action>) {
@@ -355,6 +406,9 @@ impl Replica {
                     && round.ballot == ballot
                     && round.promise(from, accepted, self.machine.config())
                 {
+                    let slot = self.slot();
+                    self.steady_ballot = Some(ballot);
+                    self.last_steady_slot = slot;
                     self.transmit(out);
                 }
             }
@@ -380,6 +434,7 @@ impl Replica {
                     && round.ballot == ballot
                     && promised > ballot
                 {
+                    self.steady_ballot = None;
                     round.rejected_by = round.rejected_by.max(Some(promised));
                 }
             }
@@ -445,40 +500,63 @@ impl Replica {
             });
             return;
         }
-        let mut state = self.disk.clone();
-        state.promised = Some(ballot);
+        if self.steady_ballot.is_some_and(|sb| ballot > sb) {
+            self.steady_ballot = None;
+        }
+        let mut next_accepted = self.disk.accepted.clone();
+        let mut changed = self.disk.promised != Some(ballot);
         let reply = if let Some(command) = value {
-            if let Some((prior, previous)) = &state.accepted
+            if let Some((prior, previous)) = &self.disk.accepted
                 && *prior == ballot
                 && *previous != command
             {
                 return;
             }
-            state.accepted = Some((ballot, command));
+            if self
+                .disk
+                .accepted
+                .as_ref()
+                .is_none_or(|(prior, previous)| *prior != ballot || *previous != command)
+            {
+                next_accepted = Some((ballot, command));
+                changed = true;
+            }
             Message::Accepted { slot, ballot }
         } else {
             Message::Promise {
                 slot,
                 ballot,
-                accepted: state.accepted.clone(),
+                accepted: self.disk.accepted.clone(),
             }
         };
-        if state == self.disk {
+        if changed {
+            self.persist(
+                WalDelta::Vote {
+                    slot,
+                    promised: ballot,
+                    accepted: next_accepted,
+                },
+                AfterWrite::Reply(from, reply),
+                out,
+            );
+        } else {
             out.push(Action::Send {
                 to: from,
                 message: reply,
             });
-        } else {
-            self.persist(state, AfterWrite::Reply(from, reply), out);
         }
     }
 
     fn record(&mut self, command: Command, learned_from: Option<NodeId>, out: &mut Vec<Action>) {
-        let mut state = self.disk.clone();
-        state.log.push(command);
-        state.promised = None;
-        state.accepted = None;
-        self.persist(state, AfterWrite::Chosen { learned_from }, out);
+        if learned_from.is_some() {
+            self.steady_ballot = None;
+        }
+        let slot = self.slot();
+        self.persist(
+            WalDelta::Commit { slot, command },
+            AfterWrite::Chosen { learned_from },
+            out,
+        );
     }
 
     fn compact(&mut self, up_to_slot: u64, out: &mut Vec<Action>) {
@@ -507,7 +585,7 @@ impl Replica {
             promised: self.disk.promised,
             accepted: self.disk.accepted.clone(),
         };
-        self.persist(state, AfterWrite::Compacted, out);
+        self.persist(WalDelta::ReplaceImage(state), AfterWrite::Compacted, out);
     }
 
     fn install_snapshot(
@@ -531,6 +609,7 @@ impl Replica {
         {
             return;
         }
+        self.steady_ballot = None;
         let state = Durable {
             node: self.disk.node,
             base_slot: snapshot.base_slot,
@@ -541,12 +620,16 @@ impl Replica {
             capacity: self.disk.capacity,
             max_attempts: self.disk.max_attempts,
             log: Vec::new(),
-            // Never reset local monotonic ballot counter across snapshot installs.
+            // Preserve both monotonic ballot counter AND monotonic promised ballot across snapshots!
             counter: self.disk.counter,
-            promised: None,
+            promised: self.disk.promised,
             accepted: None,
         };
-        self.persist(state, AfterWrite::SnapshotInstalled { from }, out);
+        self.persist(
+            WalDelta::ReplaceImage(state),
+            AfterWrite::SnapshotInstalled { from },
+            out,
+        );
     }
 
     fn finish_install_snapshot(&mut self, from: NodeId, out: &mut Vec<Action>) {
@@ -568,8 +651,13 @@ impl Replica {
     fn apply(&mut self, learned_from: Option<NodeId>, out: &mut Vec<Action>) {
         let slot = self.slot() - 1;
         let command = self.disk.log.last().expect("newly persisted slot").clone();
+        let prev_cfg_ver = self.machine.config_version();
         let prev_voters = self.machine.config().all_voters();
         let outcome = self.machine.apply(&command);
+        if self.machine.config_version() != prev_cfg_ver {
+            // Voter configuration changed: require fresh Phase 1 Prepare under the new quorum.
+            self.steady_ballot = None;
+        }
         let request = self.round.take().map(|r| r.original);
         // A non-Barrier command adopted and learned from a peer has already committed
         // with its exact outcome; re-proposing it would create a duplicate slot (and a

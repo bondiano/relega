@@ -1,7 +1,7 @@
 //! Exercise the public I/O boundary without a network or an executor.
 
 use relega_cluster::{
-    Action, Ballot, ChatKey, Command, Durable, Event, Message, Replica, Worker, WriteId,
+    Action, Ballot, ChatKey, Command, Durable, Event, Message, Replica, WalDelta, Worker, WriteId,
 };
 
 const ME: Worker = Worker { node: 1, boot: 1 };
@@ -14,11 +14,11 @@ fn disk() -> Durable {
     Durable::new(ME.node, [1, 2, 3], 8, 2)
 }
 
-fn write(actions: &[Action]) -> (WriteId, Durable) {
-    let [Action::Persist { id, state }] = actions else {
+fn write(actions: &[Action]) -> (WriteId, WalDelta) {
+    let [Action::Persist { id, delta }] = actions else {
         panic!("expected exactly one write and no dependent actions: {actions:?}");
     };
-    (*id, state.clone())
+    (*id, delta.clone())
 }
 
 fn prepare(ballot: Ballot) -> Event {
@@ -55,12 +55,19 @@ fn no_promise_or_vote_escapes_before_its_own_durable_confirmation() {
             message: Message::Promise { .. },
             ..
         },
-        Action::Persist { id: vote, state },
+        Action::Persist { id: vote, delta },
     ] = replies.as_slice()
     else {
         panic!("expected a second write after two promises: {replies:?}");
     };
-    assert_eq!(state.accepted(), Some((FIRST, &Command::Barrier)));
+    assert_eq!(
+        delta,
+        &WalDelta::Vote {
+            slot: 1,
+            promised: FIRST,
+            accepted: Some((FIRST, Command::Barrier)),
+        }
+    );
     assert!(replica.step(Event::Persisted(promise)).is_empty());
     assert!(replica.step(Event::StorageFailed(promise)).is_empty());
     assert!(matches!(
@@ -75,8 +82,10 @@ fn no_promise_or_vote_escapes_before_its_own_durable_confirmation() {
 
 #[test]
 fn old_completions_cannot_release_a_restarted_proposers_messages() {
-    let mut replica = Replica::open(ME, disk());
-    let (old, stable) = write(&replica.step(Event::Propose(Command::Barrier)));
+    let mut stable = disk();
+    let mut replica = Replica::open(ME, stable.clone());
+    let (old, delta) = write(&replica.step(Event::Propose(Command::Barrier)));
+    stable.apply_delta(delta);
     let mut restarted = Replica::open(Worker { boot: 2, ..ME }, stable);
     let (new, _) = write(&restarted.step(Event::Propose(Command::Barrier)));
     assert_ne!(old, new);
@@ -110,12 +119,14 @@ fn failed_write_stops_the_voter_even_if_a_success_callback_arrives_late() {
 
 #[test]
 fn durable_promises_fence_delayed_accepts_and_voters_reject_a_second_value() {
-    let mut replica = Replica::open(ME, disk());
+    let mut stable = disk();
+    let mut replica = Replica::open(ME, stable.clone());
     let higher = Ballot {
         counter: 2,
         node: 3,
     };
-    let (_, stable) = write(&replica.step(prepare(higher)));
+    let (_, delta) = write(&replica.step(prepare(higher)));
+    stable.apply_delta(delta);
     let mut replica = Replica::open(Worker { boot: 2, ..ME }, stable);
     assert!(
         matches!(replica.step(accept(FIRST, Command::Barrier)).as_slice(),

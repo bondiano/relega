@@ -42,7 +42,7 @@ pub mod sim;
 pub use chat::*;
 pub use protocol::{
     Action, Ballot, Durable, Event, Message, PartitionSnapshot, Probe, TimerId, VoterConfig,
-    WriteId,
+    WalDelta, WriteId,
 };
 pub use replica::Replica;
 

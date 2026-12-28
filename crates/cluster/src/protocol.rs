@@ -385,6 +385,85 @@ impl Durable {
             )
         }
     }
+
+    /// Apply one incremental [`WalDelta`] in place without cloning the snapshot or log.
+    ///
+    /// Idempotent across WAL replay after crashes between snapshot replacement and WAL truncation.
+    pub fn apply_delta(&mut self, delta: WalDelta) {
+        match delta {
+            WalDelta::ReserveBallot {
+                counter, promised, ..
+            } => {
+                if counter > self.counter {
+                    self.counter = counter;
+                }
+                if self.promised.is_none_or(|p| promised > p) {
+                    self.promised = Some(promised);
+                }
+            }
+            WalDelta::Vote {
+                slot,
+                promised,
+                accepted,
+            } => {
+                if self.promised.is_none_or(|p| promised > p) {
+                    self.promised = Some(promised);
+                }
+                if slot == self.last_slot().saturating_add(1)
+                    && let Some((acc_ballot, cmd)) = accepted
+                    && self
+                        .accepted
+                        .as_ref()
+                        .is_none_or(|(prev, _)| acc_ballot >= *prev)
+                {
+                    self.accepted = Some((acc_ballot, cmd));
+                }
+            }
+            WalDelta::Commit { slot, command } => {
+                if slot == self.last_slot().saturating_add(1) {
+                    self.log.push(command);
+                    // Preserve monotonic `promised` across slots for Multi-Paxos steady-state leader.
+                    self.accepted = None;
+                }
+            }
+            WalDelta::ReplaceImage(image) => {
+                *self = image;
+            }
+        }
+    }
+}
+
+/// Incremental durable mutation emitted by [`crate::Replica`] and appended to the
+/// write-ahead log in `O(1)` without cloning or rewriting the full partition image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WalDelta {
+    /// Reserve a strictly higher local ballot counter and promise it for slots `>= slot`.
+    ReserveBallot {
+        /// Undecided log slot when the ballot was reserved.
+        slot: u64,
+        /// Newly reserved monotonic local ballot counter.
+        counter: u64,
+        /// Newly promised ballot (`(counter, node)`).
+        promised: Ballot,
+    },
+    /// Persist a promise (and optional accepted vote) for `slot`.
+    Vote {
+        /// Target undecided log slot.
+        slot: u64,
+        /// Monotonic promised ballot for slots `>= slot`.
+        promised: Ballot,
+        /// Optional accepted vote for `slot`.
+        accepted: Option<(Ballot, Command)>,
+    },
+    /// Durably commit one chosen command at `slot` (clears `accepted`, keeps `promised`).
+    Commit {
+        /// One-based committed log slot.
+        slot: u64,
+        /// Chosen command for `slot`.
+        command: Command,
+    },
+    /// Atomically replace the full durable base snapshot and log (compaction or `InstallSnapshot`).
+    ReplaceImage(Durable),
 }
 
 /// Authenticated, partition-scoped traffic. Slot numbers start at one.
@@ -523,12 +602,12 @@ pub enum Action {
         /// Owned packet, safe to queue, duplicate or delay.
         message: Message,
     },
-    /// Atomically replace one local image, then return its completion token.
+    /// Atomically persist one incremental WAL mutation (or compacted image), then return its token.
     Persist {
         /// Correlation token.
         id: WriteId,
-        /// Complete durable image including compacted base snapshot and suffix log.
-        state: Durable,
+        /// Incremental WAL delta or compacted image replacement.
+        delta: WalDelta,
     },
     /// Arrange a one-shot timeout. Stale callbacks are harmless.
     Schedule {

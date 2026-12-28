@@ -94,7 +94,7 @@ fn child_disk_crash_helper() {
         other => panic!("unexpected crash mode: {other}"),
     };
     let dir = PathBuf::from(dir_str);
-    let (store, mut durable) =
+    let (store, durable) =
         DiskReplicaStore::open(&dir, 0, 1, VOTERS, true, 16, 3, false).expect("open store");
     // Advance durable state by opening a Replica and proposing a local command so a ballot promise
     // is written through DiskReplicaStore::persist with the armed crash point.
@@ -106,9 +106,8 @@ fn child_disk_crash_helper() {
         b"hello".to_vec(),
     )));
     for action in actions {
-        if let Action::Persist { state, .. } = action {
-            durable = state;
-            let _ = store.persist(&durable, Some(point));
+        if let Action::Persist { delta, .. } = action {
+            let _ = store.persist(&delta, Some(point));
         }
     }
     panic!("child should have aborted at {mode}");
@@ -498,9 +497,12 @@ async fn latency_disk_bytes_and_control_headroom_under_admission_backpressure() 
         assert_eq!(out, Outcome::Admitted(u64::try_from(i).expect("pos")));
     }
     let elapsed = t0.elapsed();
-    let img_bytes = fs::metadata(dirs[0].join("shard_0_node_1.rlci"))
-        .expect("image metadata")
-        .len();
+    let img_bytes = fs::metadata(dirs[0].join("shard_0_node_1.snap"))
+        .expect("snap metadata")
+        .len()
+        + fs::metadata(dirs[0].join("shard_0_node_1.wal"))
+            .expect("wal metadata")
+            .len();
     assert!(
         elapsed < Duration::from_secs(5),
         "10 commits took {elapsed:?}"

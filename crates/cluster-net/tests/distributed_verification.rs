@@ -687,8 +687,8 @@ async fn adversarial_disk_bitflips_truncations_and_wire_frames_never_panic_or_ac
         99,
         b"important-payload".to_vec(),
     ))) {
-        if let Action::Persist { state, .. } = act {
-            durable = state;
+        if let Action::Persist { delta, .. } = act {
+            durable.apply_delta(delta);
             break;
         }
     }

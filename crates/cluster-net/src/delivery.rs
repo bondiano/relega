@@ -6,13 +6,15 @@
 //! explicit operator reconciliation on ambiguous non-idempotent sends.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use relega_cluster::{ChatKey, Command, Outcome, Owner};
 use thiserror::Error;
+use tokio::task::spawn_blocking;
 
-use crate::disk::{ClaimState, DiskClaimLog, DiskError};
+use crate::disk::{ClaimMutation, ClaimState, DiskClaimLog, DiskError};
 use crate::node::{ClusterError, ClusterNode};
 
 /// Permanent delivery identifier preserved across retries and owner changes.
@@ -107,7 +109,6 @@ pub struct ReconcileRequest {
 /// Coordinates real-disk pre-send claims, external delivery, and quorum `Command::Ack`.
 pub struct ExternalDeliveryWorker {
     claims: Arc<DiskClaimLog>,
-    lock: Mutex<()>,
 }
 
 impl ExternalDeliveryWorker {
@@ -116,7 +117,6 @@ impl ExternalDeliveryWorker {
     pub fn new(claims: DiskClaimLog) -> Self {
         Self {
             claims: Arc::new(claims),
-            lock: Mutex::new(()),
         }
     }
 
@@ -125,6 +125,10 @@ impl ExternalDeliveryWorker {
     /// Returns `Ok(Some(id))` if an intent was confirmed and `Ack`ed in the cluster,
     /// `Ok(None)` if the outbox is empty, or `Err(DeliveryError::BlockedByUnknown(id))`
     /// if a non-idempotent send had an ambiguous outcome requiring reconciliation.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "pre-send claim persistence, external send, and post-send reconciliation are kept atomic in sequence"
+    )]
     pub async fn dispatch_head<R: EffectReceiver>(
         &self,
         node: &ClusterNode,
@@ -134,6 +138,12 @@ impl ExternalDeliveryWorker {
         receiver: &R,
         deadline: Duration,
     ) -> Result<Option<DeliveryId>, DeliveryError> {
+        enum PreSendStep {
+            Send,
+            AlreadyDelivered,
+            BlockedByUnknown,
+        }
+
         let Some(view) = node.read_chat_quorum(shard, key.clone(), deadline).await? else {
             return Ok(None);
         };
@@ -146,98 +156,102 @@ impl ExternalDeliveryWorker {
             index: *index,
         };
         let claim_key = DiskClaimLog::claim_key(&key, *seq, *index);
+        let supports_dedup = receiver.supports_dedup();
 
-        // Step 1: Check existing durable claim and persist new claim BEFORE network send.
-        {
-            let guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut map = self.claims.load()?;
-            match map.get(&claim_key).cloned() {
+        // Step 1: Check existing durable claim and append WAL claim on blocking pool BEFORE send.
+        let claims_ref = Arc::clone(&self.claims);
+        let pre_key = claim_key.clone();
+        let owner_epoch = owner.epoch;
+        let pre_step = spawn_blocking(move || {
+            claims_ref.update_atomic(|map| match map.get(&pre_key) {
                 Some(ClaimState::Unknown { .. }) => {
-                    return Err(DeliveryError::BlockedByUnknown(id));
+                    (ClaimMutation::None, PreSendStep::BlockedByUnknown)
                 }
-                Some(ClaimState::Delivered) => {
-                    // Already delivered before a crash prior to cluster Ack -> just Ack!
-                    drop(guard);
-                    return self.ack_cluster(node, shard, id, owner, deadline).await;
-                }
+                Some(ClaimState::Delivered) => (ClaimMutation::None, PreSendStep::AlreadyDelivered),
                 Some(ClaimState::Claimed {
                     idempotent: false, ..
-                }) => {
-                    // Prior process crashed after persisting claim on non-idempotent sink!
-                    map.insert(
-                        claim_key,
+                }) => (
+                    ClaimMutation::Upsert(
+                        pre_key,
                         ClaimState::Unknown {
-                            cause: "unresolved claim after crash on non-idempotent sink".into(),
+                            cause: String::from(
+                                "unresolved claim after crash on non-idempotent sink",
+                            ),
                         },
-                    );
-                    self.claims.save(&map)?;
-                    return Err(DeliveryError::BlockedByUnknown(id));
-                }
+                    ),
+                    PreSendStep::BlockedByUnknown,
+                ),
                 Some(ClaimState::Claimed {
                     attempts,
                     idempotent: true,
                     ..
-                }) => {
-                    map.insert(
-                        claim_key.clone(),
+                }) => (
+                    ClaimMutation::Upsert(
+                        pre_key,
                         ClaimState::Claimed {
-                            owner_epoch: owner.epoch,
+                            owner_epoch,
                             attempts: attempts.saturating_add(1),
                             idempotent: true,
                         },
-                    );
-                    self.claims.save(&map)?;
-                }
-                None => {
-                    map.insert(
-                        claim_key.clone(),
+                    ),
+                    PreSendStep::Send,
+                ),
+                None => (
+                    ClaimMutation::Upsert(
+                        pre_key,
                         ClaimState::Claimed {
-                            owner_epoch: owner.epoch,
+                            owner_epoch,
                             attempts: 1,
-                            idempotent: receiver.supports_dedup(),
+                            idempotent: supports_dedup,
                         },
-                    );
-                    self.claims.save(&map)?;
-                }
+                    ),
+                    PreSendStep::Send,
+                ),
+            })
+        })
+        .await
+        .map_err(|_| DiskError::Io(io::Error::other("claim worker task panicked")))??;
+
+        match pre_step {
+            PreSendStep::BlockedByUnknown => return Err(DeliveryError::BlockedByUnknown(id)),
+            PreSendStep::AlreadyDelivered => {
+                return self.ack_cluster(node, shard, id, owner, deadline).await;
             }
+            PreSendStep::Send => {}
         }
 
         // Step 2: Execute external delivery outside disk lock.
         match receiver.deliver(id.clone(), payload).await {
             DeliveryOutcome::Confirmed => {
-                {
-                    let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    let mut map = self.claims.load()?;
-                    map.insert(claim_key, ClaimState::Delivered);
-                    self.claims.save(&map)?;
-                }
+                let claims_ref = Arc::clone(&self.claims);
+                spawn_blocking(move || claims_ref.upsert(claim_key, ClaimState::Delivered))
+                    .await
+                    .map_err(|_| DiskError::Io(io::Error::other("claim worker task panicked")))??;
                 self.ack_cluster(node, shard, id, owner, deadline).await
             }
             DeliveryOutcome::ResponseLost(reason) => {
-                if receiver.supports_dedup() {
+                if supports_dedup {
                     // Deduplicating receiver -> keep Claimed(idempotent=true) so retry/handoff
                     // safely re-sends using the exact same DeliveryId.
                     return Ok(None);
                 }
-                {
-                    let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    let mut map = self.claims.load()?;
-                    map.insert(claim_key, ClaimState::Unknown { cause: reason });
-                    self.claims.save(&map)?;
-                }
+                let claims_ref = Arc::clone(&self.claims);
+                spawn_blocking(move || {
+                    claims_ref.upsert(claim_key, ClaimState::Unknown { cause: reason })
+                })
+                .await
+                .map_err(|_| DiskError::Io(io::Error::other("claim worker task panicked")))??;
                 Err(DeliveryError::BlockedByUnknown(id))
             }
             DeliveryOutcome::Rejected(_) => Ok(None),
         }
     }
 
-    /// Inspect persisted claim state for `id`.
+    /// Inspect persisted claim state for `id` with zero disk I/O.
     pub fn claim_state(&self, id: &DeliveryId) -> Result<Option<ClaimState>, DeliveryError> {
-        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let map = self.claims.load()?;
-        Ok(map
-            .get(&DiskClaimLog::claim_key(&id.key, id.seq, id.index))
-            .cloned())
+        Ok(self
+            .claims
+            .get(&DiskClaimLog::claim_key(&id.key, id.seq, id.index)))
     }
 
     /// Reconcile an `Unknown` effect after operator verification.
@@ -251,19 +265,16 @@ impl ExternalDeliveryWorker {
             return Err(DeliveryError::Unauthorized);
         }
         let claim_key = DiskClaimLog::claim_key(&req.id.key, req.id.seq, req.id.index);
-        {
-            let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut map = self.claims.load()?;
-            match req.decision {
-                Reconciliation::ConfirmedDelivered => {
-                    map.insert(claim_key, ClaimState::Delivered);
-                }
-                Reconciliation::NotDeliveredReset => {
-                    map.remove(&claim_key);
-                }
+        let decision = req.decision;
+        let claims_ref = Arc::clone(&self.claims);
+        spawn_blocking(move || match decision {
+            Reconciliation::ConfirmedDelivered => {
+                claims_ref.upsert(claim_key, ClaimState::Delivered)
             }
-            self.claims.save(&map)?;
-        }
+            Reconciliation::NotDeliveredReset => claims_ref.remove(claim_key),
+        })
+        .await
+        .map_err(|_| DiskError::Io(io::Error::other("claim worker task panicked")))??;
         if req.decision == Reconciliation::ConfirmedDelivered {
             let _ = self
                 .ack_cluster(node, req.shard, req.id, req.owner, deadline)

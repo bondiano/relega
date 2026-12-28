@@ -165,9 +165,9 @@ impl InvariantOracle {
                         "DST seed={seed} step={step}: running ticket with empty inbox"
                     );
                 }
-                for win in chat.outbox.windows(2) {
+                for (a, b) in chat.outbox.iter().zip(chat.outbox.iter().skip(1)) {
                     assert!(
-                        (win[0].seq, win[0].index) < (win[1].seq, win[1].index),
+                        (a.seq, a.index) < (b.seq, b.index),
                         "DST seed={seed} step={step}: outbox order violated"
                     );
                 }
@@ -397,7 +397,7 @@ fn choose_chaos_command(
         6 => {
             if let Some(c) = chat
                 && let Some(owner) = c.owner
-                && let Some(head) = c.outbox.first()
+                && let Some(head) = c.outbox.front()
             {
                 Command::Ack {
                     key,
@@ -559,8 +559,10 @@ impl RealClusterWorld {
         let from = VOTERS[idx];
         for act in rep.step(event) {
             match act {
-                Action::Persist { id, state } => {
-                    self.pending[idx] = Some((id, state));
+                Action::Persist { id, delta } => {
+                    let mut next_disk = self.disks[idx].clone();
+                    next_disk.apply_delta(delta);
+                    self.pending[idx] = Some((id, next_disk));
                 }
                 Action::Send { to, message } => {
                     self.msgs.insert((from, to, encode_message(&message)));

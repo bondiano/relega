@@ -10,10 +10,14 @@
 pub mod automigrate;
 pub mod delivery;
 pub mod disk;
+#[cfg(feature = "worker")]
+pub mod entity;
 pub mod node;
 pub mod placement;
 pub mod tls;
 pub mod wire;
+#[cfg(feature = "worker")]
+pub mod worker;
 
 pub use automigrate::{
     AutoMigrationConfig, AutoMigrationController, MigrationDecision, TriggerStatus, TurnSample,
@@ -22,8 +26,15 @@ pub use delivery::{
     DeliveryError, DeliveryId, DeliveryOutcome, EffectReceiver, ExternalDeliveryWorker,
     ReconcileRequest, Reconciliation, ReconciliationAuth,
 };
-pub use disk::{ClaimState, DiskClaimLog, DiskCrashPoint, DiskError, DiskReplicaStore};
-pub use node::{ClusterError, ClusterNode, HandoffReservationGrant, NodeConfig};
+pub use disk::{
+    ClaimMutation, ClaimState, DiskClaimLog, DiskCrashPoint, DiskError, DiskReplicaStore,
+};
+#[cfg(feature = "worker")]
+pub use entity::ClusterAggregate;
+pub use node::{
+    ClusterError, ClusterNode, ClusterTopology, HandoffReservationGrant, NodeConfig,
+    PeerTopologyView, ShardTopology,
+};
 pub use placement::{
     Membership, NodeRole, PeerRecord, PeerState, owner_score, rank_candidates, shard_for_key,
 };
@@ -32,3 +43,5 @@ pub use wire::{
     DEFAULT_MAX_FRAME_BYTES, FRAME_MAGIC, RpcBody, RpcResult, WIRE_VERSION, WireChatView,
     WireError, WireFrame,
 };
+#[cfg(feature = "worker")]
+pub use worker::{ClusterOutboxCollector, ClusterStep, ClusterWorkerError, ClusterWorkerHost};

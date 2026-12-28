@@ -212,6 +212,16 @@ pub enum Command {
         /// Exclusive update/command ID threshold below which completed receipts may be pruned.
         up_to_update_id_exclusive: i64,
     },
+    /// Group-committed ordered batch of commands executed atomically in a single consensus slot.
+    Batch(Vec<Self>),
+    /// Deterministically prune acknowledged `committed` reply entries for `key` strictly below
+    /// `up_to_seq_exclusive`, preserving any `seq` still referenced in `outbox`.
+    PruneCommitted {
+        /// Target chat or entity key.
+        key: ChatKey,
+        /// Exclusive turn sequence threshold below which acknowledged committed entries are pruned.
+        up_to_seq_exclusive: u64,
+    },
 }
 
 impl Command {
@@ -224,6 +234,34 @@ impl Command {
             update_id: id,
             payload,
         }
+    }
+
+    /// Whether this command may be safely coalesced into a [`Self::Batch`] group commit.
+    #[must_use]
+    pub const fn is_batchable(&self) -> bool {
+        matches!(
+            self,
+            Self::Admit { .. }
+                | Self::Claim { .. }
+                | Self::Begin { .. }
+                | Self::Finish { .. }
+                | Self::Ack { .. }
+                | Self::Fail { .. }
+                | Self::Drain { .. }
+                | Self::Activate { .. }
+                | Self::Abort { .. }
+                | Self::PruneReceipts { .. }
+                | Self::PruneCommitted { .. }
+        )
+    }
+
+    /// True if this command alters shard voter membership.
+    #[must_use]
+    pub const fn is_reconfiguration(&self) -> bool {
+        matches!(
+            self,
+            Self::ReconfigureJoint { .. } | Self::ReconfigureFinalize
+        )
     }
 }
 
@@ -266,6 +304,10 @@ pub enum Outcome {
     },
     /// Number of completed receipts deterministically pruned.
     ReceiptsPruned(u64),
+    /// Per-command outcomes matching a [`Command::Batch`] in exact submission order.
+    Batch(Vec<Self>),
+    /// Number of acknowledged committed-reply entries pruned by [`Command::PruneCommitted`].
+    CommittedPruned(u64),
     /// No state change.
     Rejected(Rejection),
 }
@@ -317,10 +359,10 @@ pub struct Chat {
     pub snapshot: Vec<u8>,
     /// Unfinished inputs in admission order, including any running turn.
     pub inbox: VecDeque<(i64, Vec<u8>)>,
-    /// Committed effects awaiting external dispatch.
-    pub outbox: Vec<Intent>,
-    /// Committed effects indexed by completed `seq`, retained even after `Ack` so
-    /// authorized clients can fetch committed replies by sequence.
+    /// Committed effects awaiting external dispatch in FIFO order (`O(1)` pop on `Ack`).
+    pub outbox: VecDeque<Intent>,
+    /// Committed effects indexed by completed `seq`, retained even after `Ack` until pruned
+    /// by [`Command::PruneCommitted`] so authorized clients can fetch committed replies by sequence.
     pub committed: BTreeMap<u64, Vec<Vec<u8>>>,
 }
 
@@ -369,10 +411,10 @@ impl Chat {
             Command::Ack { seq, index, .. }
                 if self
                     .outbox
-                    .first()
+                    .front()
                     .is_some_and(|intent| intent.seq == *seq && intent.index == *index) =>
             {
-                self.outbox.remove(0);
+                let _ = self.outbox.pop_front();
                 Outcome::Acknowledged
             }
             Command::Fail { ticket, reason } if self.running.as_ref() == Some(ticket) => {
@@ -615,6 +657,17 @@ impl Machine {
                 entity,
                 up_to_update_id_exclusive,
             } => return self.prune_receipts(*bot, entity.as_ref(), *up_to_update_id_exclusive),
+            Command::Batch(commands) => {
+                let mut outcomes = Vec::with_capacity(commands.len());
+                for inner in commands {
+                    outcomes.push(self.apply(inner));
+                }
+                return Outcome::Batch(outcomes);
+            }
+            Command::PruneCommitted {
+                key,
+                up_to_seq_exclusive,
+            } => return self.prune_committed(key, *up_to_seq_exclusive),
             Command::Begin { key, owner, .. }
             | Command::Ack { key, owner, .. }
             | Command::Drain { key, owner, .. }
@@ -696,6 +749,18 @@ impl Machine {
         });
         let removed = before.saturating_sub(self.receipts.len()) as u64;
         Outcome::ReceiptsPruned(removed)
+    }
+
+    fn prune_committed(&mut self, key: &ChatKey, up_to_seq_exclusive: u64) -> Outcome {
+        let Some(chat) = self.chats.get_mut(key) else {
+            return Outcome::CommittedPruned(0);
+        };
+        let pending_seqs: BTreeSet<u64> = chat.outbox.iter().map(|intent| intent.seq).collect();
+        let before = chat.committed.len();
+        chat.committed
+            .retain(|seq, _| *seq >= up_to_seq_exclusive || pending_seqs.contains(seq));
+        let removed = before.saturating_sub(chat.committed.len()) as u64;
+        Outcome::CommittedPruned(removed)
     }
 
     fn admit(&mut self, key: &ChatKey, update_id: i64, payload: &[u8]) -> Outcome {

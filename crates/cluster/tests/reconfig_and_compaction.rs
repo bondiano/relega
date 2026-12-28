@@ -630,8 +630,8 @@ fn step_and_persist(replica: &mut Replica, disk: &mut Durable, event: Event) -> 
     let mut queue: VecDeque<Action> = replica.step(event).into();
     let mut all = Vec::new();
     while let Some(act) = queue.pop_front() {
-        if let Action::Persist { id, state } = act {
-            *disk = state;
+        if let Action::Persist { id, delta } = act {
+            disk.apply_delta(delta);
             queue.extend(replica.step(Event::Persisted(id)));
         } else {
             all.push(act);
@@ -757,6 +757,7 @@ fn ballot_counter_preserved_across_install_snapshot() {
         Event::Propose(Command::enqueue(key.clone(), 1, b"slot1".to_vec())),
     );
     let saved_counter = disk.counter();
+    let saved_promised = disk.promised();
     assert!(saved_counter > 0);
     // Reopen idle replica (no active in-flight proposal) so InstallSnapshot does not re-propose.
     let mut replica = Replica::open(Worker { node: 1, boot: 2 }, disk.clone());
@@ -789,7 +790,11 @@ fn ballot_counter_preserved_across_install_snapshot() {
         saved_counter,
         "InstallSnapshot must never reset local monotonic ballot counter"
     );
-    assert!(disk.promised().is_none());
+    assert_eq!(
+        disk.promised(),
+        saved_promised,
+        "InstallSnapshot must preserve monotonic promised ballot for Multi-Paxos safety"
+    );
     assert!(disk.accepted().is_none());
 
     // Subsequent local proposal must strictly exceed saved_counter!

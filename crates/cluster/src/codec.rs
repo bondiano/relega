@@ -15,7 +15,9 @@ use crate::chat::{
     Chat, ChatKey, Command, Intent, Machine, Outcome, Owner, Receipt, ReceiptId, ReceiptScope,
     Rejection, Ticket,
 };
-use crate::protocol::{Ballot, Durable, Message, PartitionSnapshot, Probe, TimerId, VoterConfig};
+use crate::protocol::{
+    Ballot, Durable, Message, PartitionSnapshot, Probe, TimerId, VoterConfig, WalDelta,
+};
 use crate::{NodeId, Worker};
 
 /// Magic prefix identifying a versioned [`Durable`] replica image on disk.
@@ -23,10 +25,18 @@ pub const IMAGE_MAGIC: [u8; 4] = *b"RLCI";
 /// Current format version for [`Durable`] disk images (v2: Joint Consensus + snapshots).
 pub const IMAGE_VERSION: u16 = 2;
 
+/// Magic prefix identifying a versioned append-only replica WAL file (`shard_{s}_node_{n}.wal`).
+pub const WAL_MAGIC: [u8; 4] = *b"RLWL";
+/// Current format version for append-only replica WAL files.
+pub const WAL_VERSION: u16 = 2;
+
 /// Magic prefix identifying a versioned cluster protocol packet payload.
 pub const PACKET_MAGIC: [u8; 4] = *b"RLCP";
 /// Current format version for [`Message`] packet payloads (v2: `InstallSnapshot` + `ChatKey.scope`).
 pub const PACKET_VERSION: u16 = 2;
+
+/// Maximum number of commands inside a single [`Command::Batch`] group commit.
+pub const MAX_BATCH_COMMANDS: usize = 1024;
 
 /// Default hard upper bound for a single encoded payload or snapshot (4 MiB).
 pub const DEFAULT_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -404,6 +414,132 @@ pub fn decode_message(bytes: &[u8], max_bytes: usize) -> Result<Message, CodecEr
     Ok(msg)
 }
 
+/// Encode one incremental [`WalDelta`] into a length- and CRC32-framed WAL record:
+/// `[len: u32 BE][body bytes][crc32(body): u32 BE]`.
+#[must_use]
+pub fn encode_wal_frame(delta: &WalDelta) -> Vec<u8> {
+    let body = encode_wal_delta(delta);
+    let mut frame = Vec::with_capacity(body.len() + 8);
+    put_u32(&mut frame, u32::try_from(body.len()).unwrap_or(u32::MAX));
+    frame.extend_from_slice(&body);
+    let checksum = crc32(&body);
+    put_u32(&mut frame, checksum);
+    frame
+}
+
+/// Encode one [`WalDelta`] body (without outer length/CRC framing).
+#[must_use]
+pub fn encode_wal_delta(delta: &WalDelta) -> Vec<u8> {
+    let mut out = Vec::with_capacity(96);
+    match delta {
+        WalDelta::ReserveBallot {
+            slot,
+            counter,
+            promised,
+        } => {
+            out.push(1);
+            put_u64(&mut out, *slot);
+            put_u64(&mut out, *counter);
+            encode_ballot(&mut out, *promised);
+        }
+        WalDelta::Vote {
+            slot,
+            promised,
+            accepted,
+        } => {
+            out.push(2);
+            put_u64(&mut out, *slot);
+            encode_ballot(&mut out, *promised);
+            match accepted {
+                None => out.push(0),
+                Some((ballot, cmd)) => {
+                    out.push(1);
+                    encode_ballot(&mut out, *ballot);
+                    encode_command_into(&mut out, cmd);
+                }
+            }
+        }
+        WalDelta::Commit { slot, command } => {
+            out.push(3);
+            put_u64(&mut out, *slot);
+            encode_command_into(&mut out, command);
+        }
+        WalDelta::ReplaceImage(durable) => {
+            out.push(4);
+            let encoded = encode_durable(durable);
+            put_bytes(&mut out, &encoded);
+        }
+    }
+    out
+}
+
+/// Decode one [`WalDelta`] body validated against `max_bytes`.
+pub fn decode_wal_delta(bytes: &[u8], max_bytes: usize) -> Result<WalDelta, CodecError> {
+    if bytes.len() > max_bytes {
+        return Err(CodecError::Oversized);
+    }
+    let mut rd = Reader::new(bytes, max_bytes);
+    let delta = match rd.get_u8()? {
+        1 => WalDelta::ReserveBallot {
+            slot: rd.get_u64()?,
+            counter: rd.get_u64()?,
+            promised: decode_ballot(&mut rd)?,
+        },
+        2 => {
+            let slot = rd.get_u64()?;
+            let promised = decode_ballot(&mut rd)?;
+            let accepted = match rd.get_u8()? {
+                0 => None,
+                1 => Some((decode_ballot(&mut rd)?, decode_command_from(&mut rd)?)),
+                other => return Err(CodecError::InvalidTag(other)),
+            };
+            WalDelta::Vote {
+                slot,
+                promised,
+                accepted,
+            }
+        }
+        3 => WalDelta::Commit {
+            slot: rd.get_u64()?,
+            command: decode_command_from(&mut rd)?,
+        },
+        4 => {
+            let raw = rd.get_bytes()?;
+            WalDelta::ReplaceImage(decode_durable(&raw, max_bytes)?)
+        }
+        other => return Err(CodecError::InvalidTag(other)),
+    };
+    if !rd.is_empty() {
+        return Err(CodecError::TrailingBytes);
+    }
+    Ok(delta)
+}
+
+/// Decode the next length- and CRC32-framed WAL record from `bytes`, returning
+/// `(delta, consumed_bytes)` on success.
+pub fn decode_wal_frame(bytes: &[u8], max_bytes: usize) -> Result<(WalDelta, usize), CodecError> {
+    if bytes.len() < 8 {
+        return Err(CodecError::Truncated);
+    }
+    let len = usize::try_from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        .map_err(|_| CodecError::Oversized)?;
+    if len == 0 || len > max_bytes {
+        return Err(CodecError::Oversized);
+    }
+    let total = len.checked_add(8).ok_or(CodecError::Oversized)?;
+    if bytes.len() < total {
+        return Err(CodecError::Truncated);
+    }
+    let body = &bytes[4..4 + len];
+    let crc_bytes = &bytes[4 + len..total];
+    let expected = u32::from_be_bytes([crc_bytes[0], crc_bytes[1], crc_bytes[2], crc_bytes[3]]);
+    if crc32(body) != expected {
+        return Err(CodecError::ChecksumMismatch);
+    }
+    let delta = decode_wal_delta(body, max_bytes)?;
+    Ok((delta, total))
+}
+
 /// Encode a single [`Command`].
 #[must_use]
 pub fn encode_command(cmd: &Command) -> Vec<u8> {
@@ -429,19 +565,24 @@ pub fn decode_command(bytes: &[u8], max_bytes: usize) -> Result<Command, CodecEr
 #[must_use]
 pub fn encode_outcome(outcome: &Outcome) -> Vec<u8> {
     let mut out = Vec::with_capacity(48);
+    encode_outcome_into(&mut out, outcome);
+    out
+}
+
+fn encode_outcome_into(out: &mut Vec<u8>, outcome: &Outcome) {
     match outcome {
         Outcome::Barrier => out.push(1),
         Outcome::Admitted(seq) => {
             out.push(2);
-            put_u64(&mut out, *seq);
+            put_u64(out, *seq);
         }
         Outcome::Owned(owner) => {
             out.push(3);
-            encode_owner(&mut out, *owner);
+            encode_owner(out, *owner);
         }
         Outcome::Begun(ticket) => {
             out.push(4);
-            encode_ticket(&mut out, ticket);
+            encode_ticket(out, ticket);
         }
         Outcome::Finished => out.push(5),
         Outcome::Acknowledged => out.push(6),
@@ -457,49 +598,78 @@ pub fn encode_outcome(outcome: &Outcome) -> Vec<u8> {
         }
         Outcome::Duplicate(seq) => {
             out.push(9);
-            put_u64(&mut out, *seq);
+            put_u64(out, *seq);
         }
         Outcome::Reconfigured { config_version } => {
             out.push(10);
-            put_u64(&mut out, *config_version);
+            put_u64(out, *config_version);
         }
         Outcome::ReceiptsPruned(count) => {
             out.push(11);
-            put_u64(&mut out, *count);
+            put_u64(out, *count);
+        }
+        Outcome::Batch(items) => {
+            out.push(12);
+            put_u32(out, u32::try_from(items.len()).unwrap_or(u32::MAX));
+            for item in items {
+                encode_outcome_into(out, item);
+            }
+        }
+        Outcome::CommittedPruned(count) => {
+            out.push(13);
+            put_u64(out, *count);
         }
     }
-    out
 }
 
 /// Decode an [`Outcome`].
 pub fn decode_outcome(bytes: &[u8]) -> Result<Outcome, CodecError> {
     let mut rd = Reader::new(bytes, DEFAULT_MAX_BYTES);
-    let outcome = match rd.get_u8()? {
-        1 => Outcome::Barrier,
-        2 => Outcome::Admitted(rd.get_u64()?),
-        3 => Outcome::Owned(decode_owner(&mut rd)?),
-        4 => Outcome::Begun(decode_ticket(&mut rd)?),
-        5 => Outcome::Finished,
-        6 => Outcome::Acknowledged,
-        7 => Outcome::Draining,
-        8 => Outcome::Rejected(match rd.get_u8()? {
+    let outcome = decode_outcome_from(&mut rd, true)?;
+    if !rd.is_empty() {
+        return Err(CodecError::TrailingBytes);
+    }
+    Ok(outcome)
+}
+
+fn decode_outcome_from(rd: &mut Reader<'_>, allow_batch: bool) -> Result<Outcome, CodecError> {
+    match rd.get_u8()? {
+        1 => Ok(Outcome::Barrier),
+        2 => Ok(Outcome::Admitted(rd.get_u64()?)),
+        3 => Ok(Outcome::Owned(decode_owner(rd)?)),
+        4 => Ok(Outcome::Begun(decode_ticket(rd)?)),
+        5 => Ok(Outcome::Finished),
+        6 => Ok(Outcome::Acknowledged),
+        7 => Ok(Outcome::Draining),
+        8 => Ok(Outcome::Rejected(match rd.get_u8()? {
             1 => Rejection::Full,
             2 => Rejection::ConflictingUpdate,
             3 => Rejection::Stale,
             4 => Rejection::Exhausted,
             other => return Err(CodecError::InvalidTag(other)),
-        }),
-        9 => Outcome::Duplicate(rd.get_u64()?),
-        10 => Outcome::Reconfigured {
+        })),
+        9 => Ok(Outcome::Duplicate(rd.get_u64()?)),
+        10 => Ok(Outcome::Reconfigured {
             config_version: rd.get_u64()?,
-        },
-        11 => Outcome::ReceiptsPruned(rd.get_u64()?),
-        other => return Err(CodecError::InvalidTag(other)),
-    };
-    if !rd.is_empty() {
-        return Err(CodecError::TrailingBytes);
+        }),
+        11 => Ok(Outcome::ReceiptsPruned(rd.get_u64()?)),
+        12 => {
+            if !allow_batch {
+                return Err(CodecError::InvalidTag(12));
+            }
+            let len = usize::try_from(rd.get_u32()?).map_err(|_| CodecError::Oversized)?;
+            if len > MAX_BATCH_COMMANDS {
+                return Err(CodecError::Oversized);
+            }
+            let mut items = Vec::with_capacity(len.min(64));
+            for _ in 0..len {
+                items.push(decode_outcome_from(rd, false)?);
+            }
+            Ok(Outcome::Batch(items))
+        }
+        13 => Ok(Outcome::CommittedPruned(rd.get_u64()?)),
+        other => Err(CodecError::InvalidTag(other)),
     }
-    Ok(outcome)
 }
 
 const fn encode_scope(scope: ReceiptScope) -> u8 {
@@ -739,9 +909,9 @@ fn decode_chat(rd: &mut Reader<'_>) -> Result<Chat, CodecError> {
     if outbox_len > MAX_SNAPSHOT_ENTRIES {
         return Err(CodecError::Oversized);
     }
-    let mut outbox = Vec::with_capacity(outbox_len.min(64));
+    let mut outbox = VecDeque::with_capacity(outbox_len.min(64));
     for _ in 0..outbox_len {
-        outbox.push(Intent {
+        outbox.push_back(Intent {
             seq: rd.get_u64()?,
             index: usize::try_from(rd.get_u64()?).map_err(|_| CodecError::Oversized)?,
             payload: rd.get_bytes()?,
@@ -780,6 +950,10 @@ fn decode_chat(rd: &mut Reader<'_>) -> Result<Chat, CodecError> {
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive tagged binary encoder across all Command variants"
+)]
 fn encode_command_into(out: &mut Vec<u8>, cmd: &Command) {
     match cmd {
         Command::Barrier => out.push(1),
@@ -867,6 +1041,21 @@ fn encode_command_into(out: &mut Vec<u8>, cmd: &Command) {
             encode_opt_entity(out, entity.as_ref());
             put_i64(out, *up_to_update_id_exclusive);
         }
+        Command::Batch(commands) => {
+            out.push(15);
+            put_u32(out, u32::try_from(commands.len()).unwrap_or(u32::MAX));
+            for inner in commands {
+                encode_command_into(out, inner);
+            }
+        }
+        Command::PruneCommitted {
+            key,
+            up_to_seq_exclusive,
+        } => {
+            out.push(16);
+            encode_chat_key(out, key);
+            put_u64(out, *up_to_seq_exclusive);
+        }
     }
 }
 
@@ -906,6 +1095,14 @@ fn encode_opt_entity(out: &mut Vec<u8>, entity: Option<&(i64, String)>) {
 }
 
 fn decode_command_from(rd: &mut Reader<'_>) -> Result<Command, CodecError> {
+    decode_command_inner(rd, true)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive tagged binary decoder across all Command variants"
+)]
+fn decode_command_inner(rd: &mut Reader<'_>, allow_batch: bool) -> Result<Command, CodecError> {
     match rd.get_u8()? {
         1 => Ok(Command::Barrier),
         2 => Ok(Command::Admit {
@@ -989,6 +1186,24 @@ fn decode_command_from(rd: &mut Reader<'_>) -> Result<Command, CodecError> {
                 up_to_update_id_exclusive,
             })
         }
+        15 => {
+            if !allow_batch {
+                return Err(CodecError::InvalidTag(15));
+            }
+            let len = usize::try_from(rd.get_u32()?).map_err(|_| CodecError::Oversized)?;
+            if len > MAX_BATCH_COMMANDS {
+                return Err(CodecError::Oversized);
+            }
+            let mut commands = Vec::with_capacity(len.min(64));
+            for _ in 0..len {
+                commands.push(decode_command_inner(rd, false)?);
+            }
+            Ok(Command::Batch(commands))
+        }
+        16 => Ok(Command::PruneCommitted {
+            key: decode_chat_key(rd)?,
+            up_to_seq_exclusive: rd.get_u64()?,
+        }),
         other => Err(CodecError::InvalidTag(other)),
     }
 }

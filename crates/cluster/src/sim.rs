@@ -9,7 +9,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::mem;
 
-use crate::{Action, Command, Durable, Event, Message, NodeId, Replica, Worker, WriteId};
+use crate::{Action, Command, Durable, Event, Message, NodeId, Replica, WalDelta, Worker, WriteId};
 
 /// Zero-based position of a group in [`Network::partitioned`].
 pub type ShardId = usize;
@@ -25,7 +25,7 @@ type Deadline = (u64, u64);
 #[derive(Clone)]
 enum Job {
     Packet(NodeId, NodeId, Message),
-    Write(Worker, WriteId, Durable),
+    Write(Worker, WriteId, WalDelta),
     Local(Worker, Event),
 }
 
@@ -353,12 +353,14 @@ impl Network {
                     self.dispatch(shard, to, Event::Received { from, message });
                 }
             }
-            Job::Write(worker, id, state) => {
+            Job::Write(worker, id, delta) => {
                 self.hosts
                     .get_mut(&worker.node)
                     .expect("configured voter")
                     .disks
-                    .insert(shard, state);
+                    .get_mut(&shard)
+                    .expect("configured shard")
+                    .apply_delta(delta);
                 self.enqueue(at, (shard, Job::Local(worker, Event::Persisted(id))));
             }
             Job::Local(worker, event) => self.dispatch(shard, worker.node, event),
@@ -376,7 +378,7 @@ impl Network {
         for action in replica.step(event) {
             let (after, job) = match action {
                 Action::Send { to, message } => (1, Job::Packet(node, to, message)),
-                Action::Persist { id, state } => (1, Job::Write(worker, id, state)),
+                Action::Persist { id, delta } => (1, Job::Write(worker, id, delta)),
                 Action::Schedule { id, after } => (after, Job::Local(worker, Event::Timeout(id))),
                 Action::Applied { .. } | Action::Retry(_) | Action::Halted => {
                     self.observations.push((shard, worker, action));
