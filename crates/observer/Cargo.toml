@@ -1,0 +1,37 @@
+[package]
+name = "relega-observer"
+description = "Interactive ratatui BEAM-Observer-style TUI for live Relega actor runtimes, durable hosts, and clusters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "relega-observer"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
+tachyonfx = { version = "0.25", default-features = false, features = ["std-duration"] }
+relega-cluster-net.workspace = true
+relega-core = { workspace = true, features = ["std"] }
+relega-inspect.workspace = true
+relega-storage.workspace = true
+relega-tokio = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

@@ -1,0 +1,36 @@
+[package]
+name = "relega-inspect"
+description = "Embeddable admin HTTP, JSON, and SSE introspection server for Relega actors, durable hosts, and clusters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "query", "tokio"] }
+futures-core = "0.3"
+parking_lot.workspace = true
+relega-cluster-net.workspace = true
+relega-core = { workspace = true, features = ["std"] }
+relega-storage.workspace = true
+relega-tokio = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+http = "1"
+http-body-util = "0.1"
+pretty_assertions.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tower = "0.5"
