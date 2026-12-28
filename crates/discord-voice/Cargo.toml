@@ -1,0 +1,36 @@
+[package]
+name = "relega-discord-voice"
+description = "Pure-Rust Discord Voice Gateway v8 FSM, AEAD RTP transport encryption, DAVE E2EE protocol bridge, and Lavalink v4 client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["discord", "voice", "dave", "lavalink", "relega"]
+categories = ["api-bindings", "multimedia::audio", "network-programming"]
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[features]
+default = ["lavalink"]
+lavalink = ["dep:futures-util", "dep:reqwest", "dep:tokio", "dep:tokio-tungstenite", "dep:url"]
+
+[dependencies]
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
+futures-util = { version = "0.3", features = ["sink"], optional = true }
+relega-discord-types.workspace = true
+reqwest = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"], optional = true }
+tokio-tungstenite = { version = "0.29", features = ["native-tls"], optional = true }
+url = { workspace = true, optional = true }
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

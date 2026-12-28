@@ -15,6 +15,8 @@ pub mod router;
 
 #[cfg(feature = "axum")]
 pub use relega_axum as axum;
+#[cfg(feature = "activities")]
+pub use relega_discord_activities as activities;
 pub use relega_discord_cache as cache;
 pub use relega_discord_client as client;
 #[cfg(feature = "gateway")]
@@ -24,6 +26,8 @@ pub use relega_discord_reqwest as reqwest;
 pub use relega_discord_types as types;
 #[cfg(feature = "ureq")]
 pub use relega_discord_ureq as ureq;
+#[cfg(feature = "voice")]
+pub use relega_discord_voice as voice;
 #[cfg(feature = "dialog")]
 pub use relega_flow::discord_dialog as flow_dialog;
 #[cfg(feature = "i18n")]

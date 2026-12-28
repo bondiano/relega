@@ -435,6 +435,12 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
                 "-p",
                 "relega-discord-cache",
                 "-p",
+                "relega-discord-voice",
+                "-p",
+                "relega-discord-activities",
+                "-p",
+                "relega-cluster-discord",
+                "-p",
                 "relega-discord",
                 "-p",
                 "relega-discord-example",
@@ -656,6 +662,7 @@ fn lint() -> Result<()> {
         "relega-discord-client",
         "relega-discord-ratelimit",
         "relega-discord-gateway",
+        "relega-discord-voice",
         "relega-flow",
         "relega-i18n",
         "relega-testing",
@@ -667,7 +674,19 @@ fn lint() -> Result<()> {
         cargo(&["check", "--locked", "-p", package, "--no-default-features"])?;
     }
     for feature in [
-        "telegram", "discord", "web", "regex", "flow", "dialog", "i18n", "webapp", "tokio", "axum",
+        "telegram",
+        "discord",
+        "discord-voice",
+        "discord-lavalink",
+        "discord-activities",
+        "web",
+        "regex",
+        "flow",
+        "dialog",
+        "i18n",
+        "webapp",
+        "tokio",
+        "axum",
         "ureq",
     ] {
         cargo(&[

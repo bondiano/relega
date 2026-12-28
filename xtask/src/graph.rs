@@ -101,6 +101,10 @@ pub(super) fn check() -> Result<()> {
         ("relega-discord-client", &[], Build::DiscordPortable),
         ("relega-discord-ratelimit", &[], Build::DiscordPortable),
         ("relega-discord-cache", &[], Build::DiscordPortable),
+        ("relega-discord-activities", &[], Build::DiscordPortable),
+        ("relega-discord-voice", minimal, Build::DiscordPortable),
+        ("relega-discord-voice", &[], Build::DiscordRuntime),
+        ("relega-cluster-discord", &[], Build::DiscordRuntime),
         ("relega-discord-ureq", &[], Build::DiscordBlocking),
         ("relega-discord-reqwest", &[], Build::DiscordRuntime),
         ("relega-discord-gateway", &[], Build::DiscordRuntime),
@@ -1125,6 +1129,31 @@ fn permitted(
                     "parking_lot" | "rustc-hash" | "serde" | "serde_json" | "thiserror"
                 ) || (kind == "dev" && matches!(to, "pretty_assertions" | "tokio"))
             }
+            "relega-discord-voice" => {
+                matches!(
+                    to,
+                    "aes-gcm"
+                        | "chacha20poly1305"
+                        | "futures-util"
+                        | "reqwest"
+                        | "serde"
+                        | "serde_json"
+                        | "subtle"
+                        | "thiserror"
+                        | "tokio"
+                        | "tokio-tungstenite"
+                        | "url"
+                ) || (kind == "dev" && matches!(to, "pretty_assertions" | "tokio"))
+            }
+            "relega-discord-activities" => {
+                matches!(to, "serde" | "serde_json" | "sha2" | "thiserror")
+                    || (kind == "dev" && to == "pretty_assertions")
+            }
+            "relega-cluster-discord" => {
+                matches!(to, "serde" | "serde_json" | "thiserror")
+                    || (kind == "dev"
+                        && matches!(to, "pretty_assertions" | "rcgen" | "tempfile" | "tokio"))
+            }
             "relega-discord" => {
                 matches!(to, "parking_lot" | "serde_json" | "thiserror" | "tokio")
                     || (kind == "dev" && matches!(to, "pretty_assertions" | "serde"))
@@ -1186,7 +1215,16 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-webhook-example"
             | "relega-bench" => &[],
             "relega-core" | "relega-telegram-client" => &["relega-telegram-types"],
-            "relega-discord-client" | "relega-discord-gateway" => &["relega-discord-types"],
+            "relega-discord-client"
+            | "relega-discord-gateway"
+            | "relega-discord-voice"
+            | "relega-discord-activities" => &["relega-discord-types"],
+            "relega-cluster-discord" => &[
+                "relega-cluster",
+                "relega-cluster-net",
+                "relega-discord-client",
+                "relega-discord-types",
+            ],
             "relega-discord-ratelimit" => &["relega-discord-client", "relega-discord-types"],
             "relega-discord-http" => &[
                 "relega-discord-client",
@@ -1202,12 +1240,14 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             "relega-discord-cache" => &["relega-discord-types", "relega-storage"],
             "relega-discord" => &[
                 "relega-axum",
+                "relega-discord-activities",
                 "relega-discord-cache",
                 "relega-discord-client",
                 "relega-discord-gateway",
                 "relega-discord-reqwest",
                 "relega-discord-types",
                 "relega-discord-ureq",
+                "relega-discord-voice",
                 "relega-flow",
                 "relega-i18n",
                 "relega-macros",

@@ -21,16 +21,21 @@ ureq = ["dep:relega-discord-ureq"]
 axum = ["dep:relega-axum"]
 i18n = ["dep:relega-i18n"]
 dialog = ["dep:relega-flow"]
+voice = ["dep:relega-discord-voice"]
+lavalink = ["voice", "relega-discord-voice/lavalink"]
+activities = ["dep:relega-discord-activities"]
 
 [dependencies]
 parking_lot.workspace = true
 relega-axum = { workspace = true, default-features = false, features = ["discord"], optional = true }
 relega-discord-cache.workspace = true
+relega-discord-activities = { workspace = true, optional = true }
 relega-discord-client = { workspace = true, features = ["std"] }
 relega-discord-gateway = { workspace = true, optional = true }
 relega-discord-reqwest = { workspace = true, optional = true }
 relega-discord-types.workspace = true
 relega-discord-ureq = { workspace = true, optional = true }
+relega-discord-voice = { workspace = true, optional = true }
 relega-flow = { workspace = true, features = ["discord-dialog"], optional = true }
 relega-i18n = { workspace = true, features = ["discord"], optional = true }
 relega-macros.workspace = true
