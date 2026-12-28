@@ -99,6 +99,12 @@ enum CliCommand {
         #[command(subcommand)]
         suite: Option<BenchSuite>,
     },
+    /// Launch the interactive ratatui BEAM-Observer TUI (`relega-observer`)
+    Inspect {
+        /// Arguments forwarded directly to `relega-observer` (e.g. `--demo`, `--url http://127.0.0.1:9091`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Run lint, workspace tests, and strict rustdoc checks
     Check,
 }
@@ -223,6 +229,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         CliCommand::Tla => tla::run(root())?,
         CliCommand::Bench { suite } => bench::run(suite)?,
+        CliCommand::Inspect { args } => {
+            let mut cmd_args = vec![
+                String::from("run"),
+                String::from("-p"),
+                String::from("relega-observer"),
+                String::from("--bin"),
+                String::from("relega-observer"),
+                String::from("--"),
+            ];
+            cmd_args.extend(args);
+            let refs: Vec<&str> = cmd_args.iter().map(String::as_str).collect();
+            cargo(&refs)?;
+        }
         CliCommand::Check => check()?,
     }
     Ok(ExitCode::SUCCESS)
@@ -316,7 +335,14 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
     match suite {
         None => cargo(&["test", "--workspace", "--locked"]),
         Some(TestSuite::Types) => cargo(&["test", "--locked", "-p", "relega-types"]),
-        Some(TestSuite::Client) => cargo(&["test", "--locked", "-p", "relega-client"]),
+        Some(TestSuite::Client) => cargo(&[
+            "test",
+            "--locked",
+            "-p",
+            "relega-client",
+            "--features",
+            "serde-deserialize",
+        ]),
         Some(TestSuite::Http) => cargo(&[
             "test",
             "--locked",

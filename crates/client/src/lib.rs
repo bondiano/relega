@@ -39,7 +39,7 @@ use std::time::Instant;
 
 mod album;
 pub mod chat_action;
-#[cfg(test)]
+#[cfg(all(test, feature = "serde-deserialize"))]
 mod contract;
 #[cfg(feature = "std")]
 pub mod download;

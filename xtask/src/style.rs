@@ -1,13 +1,16 @@
 //! Pure-Rust static style, totality, and CI workflow invariant checks.
 //!
-//! Enforces four repo-wide guardrails without external script runtimes:
+//! Enforces five repo-wide guardrails without external script runtimes:
 //! 1. **No IIFEs** (`(|| ...)()` / `(move || ...)()`), mirroring `wss-boost`'s style gate.
 //! 2. **No two-arm wildcard `match`** (`match x { A => ..., B => ..., _ => {} }`), which
 //!    must be written with `if let ... else if let ...` (supports `--fix` for pure place
 //!    scrutinees).
-//! 3. **Totality on `relega-types`**, forbidding panic/unwrap/expect macros and methods on
+//! 3. **No `cfg(test)` behavioral branching**: forbids `#[cfg(not(test))]`, `cfg!(...test...)`,
+//!    `#[cfg_attr(...test...)]`, `#[cfg(any(...test...))]`, and `#[cfg(test)]` outside private
+//!    `mod <name>` test modules so production and test code stay identical outside DI/IoC.
+//! 4. **Totality on `relega-types`**, forbidding panic/unwrap/expect macros and methods on
 //!    Telegram Bot API decode and model paths (outside `#[cfg(test)]`).
-//! 4. **CI workflow invariants** in `.github/workflows/ci.yml` (`permissions: contents: read`
+//! 5. **CI workflow invariants** in `.github/workflows/ci.yml` (`permissions: contents: read`
 //!    and concurrency rules that supersede main/PR runs while keeping release tags separate).
 
 use std::ffi::OsStr;
@@ -59,6 +62,9 @@ pub(super) fn run(repo_root: &Path, fix: bool) -> Result<()> {
     let two_arm_findings = lint_no_two_arm_wildcard_match(repo_root, &rs_files)?;
     errors.extend(two_arm_findings);
 
+    let cfg_test_findings = lint_no_cfg_test_branching(repo_root, &rs_files)?;
+    errors.extend(cfg_test_findings);
+
     let types_src = repo_root.join("crates/types/src");
     let totality_findings = lint_totality(repo_root, &types_src)?;
     errors.extend(totality_findings);
@@ -77,7 +83,7 @@ pub(super) fn run(repo_root: &Path, fix: bool) -> Result<()> {
             );
         } else {
             println!(
-                "style OK ({} Rust files checked: no IIFEs, no two-arm wildcard matches, relega-types totality, ci.yml invariants)",
+                "style OK ({} Rust files checked: no IIFEs, no two-arm wildcard matches, no cfg(test) branching, relega-types totality, ci.yml invariants)",
                 rs_files.len()
             );
         }
@@ -1020,6 +1026,296 @@ fn lint_no_two_arm_wildcard_match(repo_root: &Path, files: &[PathBuf]) -> Result
     Ok(findings)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestPredKind {
+    None,
+    PositiveOnly,
+    Negated,
+    Disjunctive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CfgOp {
+    All,
+    Any,
+    Not,
+    Other,
+}
+
+fn classify_cfg_test_predicate(expr: &str) -> TestPredKind {
+    let bytes = expr.as_bytes();
+    let len = bytes.len();
+    let mut stack: Vec<CfgOp> = Vec::new();
+    let mut i = 0;
+    let mut saw_positive = false;
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || b == b',' || b == b'=' {
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            let _ = stack.pop();
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            stack.push(CfgOp::Other);
+            i += 1;
+            continue;
+        }
+        if is_ident_byte(b) {
+            let start = i;
+            while i < len && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let ident = &expr[start..i];
+            let next = skip_space(bytes, i);
+            if next < len && bytes[next] == b'(' {
+                let op = match ident {
+                    "all" => CfgOp::All,
+                    "any" => CfgOp::Any,
+                    "not" => CfgOp::Not,
+                    _ => CfgOp::Other,
+                };
+                stack.push(op);
+                i = next + 1;
+                continue;
+            }
+            // Standalone predicate flag `test` (not `test = "..."`).
+            if ident == "test" && (next >= len || bytes[next] != b'=') {
+                if stack.contains(&CfgOp::Not) {
+                    return TestPredKind::Negated;
+                }
+                if stack.contains(&CfgOp::Any) {
+                    return TestPredKind::Disjunctive;
+                }
+                saw_positive = true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    if saw_positive {
+        TestPredKind::PositiveOnly
+    } else {
+        TestPredKind::None
+    }
+}
+
+/// Returns `true` if `stripped[after_attr..]` (skipping whitespace and chained outer attributes)
+/// starts directly with a private module declaration `mod <ident> {` or `mod <ident>;`.
+fn annotates_private_mod(stripped: &str, mut cursor: usize) -> bool {
+    let bytes = stripped.as_bytes();
+    let len = bytes.len();
+    loop {
+        cursor = skip_space(bytes, cursor);
+        if cursor + 1 < len && bytes[cursor] == b'#' && bytes[cursor + 1] == b'[' {
+            let Some(close) = find_matching_close(bytes, cursor + 1, b'[', b']') else {
+                return false;
+            };
+            cursor = close + 1;
+            continue;
+        }
+        break;
+    }
+    if !stripped[cursor..].starts_with("mod") {
+        return false;
+    }
+    let after_mod = cursor + 3;
+    if after_mod >= len || !bytes[after_mod].is_ascii_whitespace() {
+        return false;
+    }
+    let name_start = skip_space(bytes, after_mod);
+    let mut name_end = name_start;
+    while name_end < len && is_ident_byte(bytes[name_end]) {
+        name_end += 1;
+    }
+    if name_end == name_start {
+        return false;
+    }
+    let after_name = skip_space(bytes, name_end);
+    after_name < len && matches!(bytes[after_name], b'{' | b';')
+}
+
+fn scan_cfg_macro_at(
+    stripped: &str,
+    bytes: &[u8],
+    i: usize,
+    hits: &mut Vec<(usize, &'static str)>,
+) -> Option<usize> {
+    let len = bytes.len();
+    if bytes[i] != b'c'
+        || !stripped[i..].starts_with("cfg")
+        || (i > 0 && is_ident_byte(bytes[i - 1]))
+        || (i + 3 < len && is_ident_byte(bytes[i + 3]))
+    {
+        return None;
+    }
+    let bang = skip_space(bytes, i + 3);
+    if bang >= len || bytes[bang] != b'!' {
+        return None;
+    }
+    let open = skip_space(bytes, bang + 1);
+    let (o, c) = match bytes.get(open) {
+        Some(b'(') => (b'(', b')'),
+        Some(b'[') => (b'[', b']'),
+        Some(b'{') => (b'{', b'}'),
+        _ => return None,
+    };
+    let close = find_matching_close(bytes, open, o, c)?;
+    let inner = &stripped[open + 1..close];
+    if classify_cfg_test_predicate(inner) != TestPredKind::None {
+        hits.push((
+            line_number_at(stripped, i),
+            "`cfg!(...test...)` diverges runtime behavior in tests — inject dependencies (DI/IoC) instead",
+        ));
+    }
+    Some(close + 1)
+}
+
+fn first_top_level_arg(raw_inner: &str) -> &str {
+    let mut depth = 0_usize;
+    for (idx, b) in raw_inner.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return &raw_inner[..idx],
+            _ => {}
+        }
+    }
+    raw_inner
+}
+
+fn classify_cfg_attr_violation(
+    stripped: &str,
+    attr_name: &str,
+    is_inner: bool,
+    kind: TestPredKind,
+    after_bracket: usize,
+) -> Option<&'static str> {
+    if kind == TestPredKind::None {
+        return None;
+    }
+    if attr_name == "cfg_attr" {
+        return Some(
+            "`#[cfg_attr(...test...)]` changes derives/attributes in tests — gate strictly behind an explicit Cargo feature or DI/IoC instead",
+        );
+    }
+    if is_inner {
+        return Some(
+            "`#![cfg(...test...)]` changes module compilation in tests — use a private `#[cfg(test)] mod <name>` module instead",
+        );
+    }
+    match kind {
+        TestPredKind::Negated => Some(
+            "`#[cfg(not(test))]` diverges production behavior from tests — remove test-conditional branching and use DI/IoC instead",
+        ),
+        TestPredKind::Disjunctive => Some(
+            "`#[cfg(any(...test...))]` exposes test-only APIs/impls — gate strictly behind an explicit Cargo feature instead",
+        ),
+        TestPredKind::PositiveOnly => {
+            if annotates_private_mod(stripped, after_bracket) {
+                None
+            } else {
+                Some(
+                    "`#[cfg(test)]` is only allowed on private `mod <name>` test modules — remove test-only fields/methods/statements from production code and use DI/IoC instead",
+                )
+            }
+        }
+        TestPredKind::None => None,
+    }
+}
+
+fn scan_cfg_attribute_at(
+    stripped: &str,
+    bytes: &[u8],
+    i: usize,
+    hits: &mut Vec<(usize, &'static str)>,
+) -> Option<usize> {
+    let len = bytes.len();
+    if bytes[i] != b'#' {
+        return None;
+    }
+    let (is_inner, bracket) = if i + 2 < len && bytes[i + 1] == b'!' && bytes[i + 2] == b'[' {
+        (true, i + 2)
+    } else if i + 1 < len && bytes[i + 1] == b'[' {
+        (false, i + 1)
+    } else {
+        return None;
+    };
+    let close_bracket = find_matching_close(bytes, bracket, b'[', b']')?;
+    let attr_start = skip_space(bytes, bracket + 1);
+    let mut attr_end = attr_start;
+    while attr_end < close_bracket && is_ident_byte(bytes[attr_end]) {
+        attr_end += 1;
+    }
+    let attr_name = &stripped[attr_start..attr_end];
+    if matches!(attr_name, "cfg" | "cfg_attr") {
+        let open_paren = skip_space(bytes, attr_end);
+        if open_paren < close_bracket
+            && bytes[open_paren] == b'('
+            && let Some(close_paren) = find_matching_close(bytes, open_paren, b'(', b')')
+        {
+            let raw_inner = &stripped[open_paren + 1..close_paren];
+            let pred = if attr_name == "cfg_attr" {
+                first_top_level_arg(raw_inner)
+            } else {
+                raw_inner
+            };
+            let kind = classify_cfg_test_predicate(pred);
+            if let Some(reason) =
+                classify_cfg_attr_violation(stripped, attr_name, is_inner, kind, close_bracket + 1)
+            {
+                hits.push((line_number_at(stripped, i), reason));
+            }
+        }
+    }
+    Some(close_bracket + 1)
+}
+
+/// Scan a Rust source file for forbidden test-only compilation branches outside private
+/// `#[cfg(test)] mod <name>` test modules.
+fn find_cfg_test_branching_violations(source: &str) -> Vec<(usize, &'static str)> {
+    let stripped = strip_comments_and_literals(source);
+    let bytes = stripped.as_bytes();
+    let len = bytes.len();
+    let mut hits = Vec::new();
+    let mut i = 0;
+
+    while i < len {
+        if let Some(next) = scan_cfg_macro_at(&stripped, bytes, i, &mut hits)
+            .or_else(|| scan_cfg_attribute_at(&stripped, bytes, i, &mut hits))
+        {
+            i = next;
+        } else {
+            i += 1;
+        }
+    }
+
+    hits
+}
+
+fn lint_no_cfg_test_branching(repo_root: &Path, files: &[PathBuf]) -> Result<Vec<String>> {
+    let mut findings = Vec::new();
+    for file in files {
+        let source = fs::read_to_string(file)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to read {}", file.display()))?;
+        let rel = file.strip_prefix(repo_root).unwrap_or(file);
+        for (line, reason) in find_cfg_test_branching_violations(&source) {
+            let snippet = source
+                .lines()
+                .nth(line.saturating_sub(1))
+                .map_or("", str::trim);
+            findings.push(format!("{}:{line}: {reason} ({snippet})", rel.display()));
+        }
+    }
+    Ok(findings)
+}
+
 /// Remove `#[cfg(test)] mod ... { ... }` blocks from stripped source before totality scanning.
 fn strip_cfg_test_blocks(stripped: &str) -> String {
     let bytes = stripped.as_bytes();
@@ -1359,5 +1655,65 @@ fn duplicate(state: &State) {
         // Impure scrutinee and duplicate bodies are left for manual rewrite.
         assert!(fixed.contains("match next_event()"), "{fixed}");
         assert!(fixed.contains("match state"), "{fixed}");
+    }
+
+    #[test]
+    fn no_cfg_test_branching_forbids_test_flags_outside_private_test_modules() {
+        let allowed = r#"
+#[cfg(feature = "test-pki")]
+pub mod test_pki {}
+
+fn uses_feature_cfg() -> bool {
+    cfg!(feature = "durable")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ok() {}
+}
+
+#[cfg(all(test, feature = "serde-deserialize"))]
+#[allow(dead_code)]
+mod external_tests;
+
+#[cfg(all(test, not(feature = "std")))]
+mod no_std_tests {}
+"#;
+        assert_eq!(find_cfg_test_branching_violations(allowed), vec![]);
+
+        let forbidden = r#"
+struct Service {
+    #[cfg(test)]
+    pause: bool,
+}
+
+#[cfg_attr(any(test, feature = "serde-deserialize"), derive(Deserialize))]
+struct Req;
+
+#[cfg(any(test, feature = "test-pki"))]
+pub mod leaked {}
+
+#[cfg(test)]
+pub mod pub_test_mod {}
+
+impl Service {
+    #[cfg(test)]
+    fn test_only_helper(&self) {}
+
+    fn run(&self) {
+        #[cfg(not(test))]
+        let _ = 1;
+        if cfg!(test) {
+            let _ = 2;
+        }
+    }
+}
+"#;
+        let lines: Vec<usize> = find_cfg_test_branching_violations(forbidden)
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect();
+        assert_eq!(lines, vec![3, 7, 10, 13, 17, 21, 23]);
     }
 }

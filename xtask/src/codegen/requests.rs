@@ -163,14 +163,16 @@ pub(super) fn generate(spec: &RawSpec, floats: &BTreeSet<String>) -> Result<Stri
     }
 
     out.push_str(
-        "#[cfg(test)]\n#[test]\n#[allow(clippy::too_many_lines)]\n\
+        "#[cfg(all(test, feature = \"serde-deserialize\"))]\nmod generated_contract_tests {\n\
+        use super::*;\n\
+        #[test]\n#[allow(clippy::too_many_lines)]\n\
         fn every_request_matches_the_wire_contract() {\n\
         use crate::contract::Contract;\nlet mut spec = Contract::load();\n",
     );
     for name in names {
         let _ = writeln!(out, "spec.check::<{name}>();");
     }
-    out.push_str("spec.finish();\n}\n");
+    out.push_str("spec.finish();\n}\n}\n");
     Ok(out)
 }
 
@@ -249,7 +251,7 @@ fn emit_union(out: &mut String, spec: &RawSpec, raw: &RawField, album: bool) -> 
     );
     out.push_str(
         "#[derive(Debug, Clone, PartialEq, Eq, Serialize)]\n\
-        #[cfg_attr(any(test, feature = \"serde-deserialize\"), derive(serde::Deserialize))]\n",
+        #[cfg_attr(feature = \"serde-deserialize\", derive(serde::Deserialize))]\n",
     );
     if album {
         out.push_str("#[serde(tag = \"type\")]\n");
@@ -340,7 +342,7 @@ fn emit_request(
         out,
         "#[derive({debug}Clone, PartialEq{eq}{default}, Serialize)]"
     );
-    out.push_str("#[cfg_attr(any(test, feature = \"serde-deserialize\"), derive(serde::Deserialize))]\n#[non_exhaustive]\n");
+    out.push_str("#[cfg_attr(feature = \"serde-deserialize\", derive(serde::Deserialize))]\n#[non_exhaustive]\n");
     let _ = writeln!(out, "pub struct {name} {{");
     for field in fields {
         field.emit_field(out);

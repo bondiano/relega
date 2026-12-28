@@ -339,7 +339,7 @@ impl fmt::Debug for InputFile {
     }
 }
 
-#[cfg(any(test, feature = "serde-deserialize"))]
+#[cfg(feature = "serde-deserialize")]
 impl<'de> serde::Deserialize<'de> for InputFile {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(serde::Deserialize)]
@@ -361,7 +361,7 @@ impl<'de> serde::Deserialize<'de> for InputFile {
 
 /// A Bot API `InputFile or String` field. Strings are Telegram references, never local paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(any(test, feature = "serde-deserialize"), derive(serde::Deserialize))]
+#[cfg_attr(feature = "serde-deserialize", derive(serde::Deserialize))]
 #[serde(untagged)]
 pub enum FileSource {
     /// A Telegram file identifier or a URL supported by the method.
