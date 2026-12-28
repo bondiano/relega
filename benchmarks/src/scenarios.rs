@@ -854,7 +854,7 @@ async fn run_s3_group_with_key<F, K>(
 ) -> ScenarioReport
 where
     F: Fn(&Update) -> Option<K> + Send + Sync + 'static,
-    K: Clone + Eq + Hash + Send + 'static,
+    K: Clone + Eq + Hash + Send + Sync + 'static,
 {
     let slow_delay = Duration::from_millis(if quick { 80 } else { 140 });
     let fast_count = if quick { 12 } else { 40 };

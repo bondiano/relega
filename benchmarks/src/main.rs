@@ -1,4 +1,4 @@
-//! CLI runner for Relega internal microbenchmarks (`I1..I9`), end-to-end Telegram bot
+//! CLI runner for Relega internal microbenchmarks (`I1..I10`), end-to-end Telegram bot
 //! scenarios (`S1..S6`), and the standalone local mock Bot API server for third-party
 //! framework comparisons (`teloxide`, `telers`, `paperplane-tg`, `aiogram`, `grammY`, etc.).
 
@@ -32,7 +32,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run internal Relega subsystem microbenchmarks (I1..I9)
+    /// Run internal Relega subsystem microbenchmarks (I1..I10)
     Internal {
         /// Optional substring filter (e.g. "I1", "codec", "registry", "sqlite", "crc32")
         #[arg(long)]
@@ -198,7 +198,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             json,
         } => {
             let rows = run_internal_suite(quick, filter.as_deref()).await;
-            println!("=== Relega Internal Microbenchmarks (I1..I9) ===\n");
+            println!("=== Relega Internal Microbenchmarks (I1..I10) ===\n");
             println!("{}", format_internal_markdown(&rows));
             if let Some(path) = json {
                 write_json(&path, &rows)?;
@@ -230,7 +230,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             json,
         } => {
             let rows = run_internal_suite(quick, None).await;
-            println!("=== Relega Internal Microbenchmarks (I1..I9) ===\n");
+            println!("=== Relega Internal Microbenchmarks (I1..I10) ===\n");
             println!("{}", format_internal_markdown(&rows));
             let reports = run_scenarios(ScenarioOptions {
                 select: ScenarioSelect::All,

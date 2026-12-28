@@ -31,7 +31,9 @@ use relega_core::command::CommandArgsError;
 use relega_core::domain::Aggregate;
 use relega_core::format::{StyledText, TELEGRAM_MAX_TEXT_UTF16};
 use relega_core::messaging::DeliveryPolicy;
-use relega_core::router::{Command, Next, Res, Router, State, bot_commands, command};
+use relega_core::router::{
+    Callback, Command, Next, PathParams, Res, Routable, Router, State, bot_commands, command,
+};
 use relega_core::scope::TurnScope;
 use relega_flow::dialog::render::format_callback_data;
 use relega_flow::dialog::types::{
@@ -41,26 +43,31 @@ use relega_flow::dialog::{Dialog, Window, attach_on_command};
 use relega_flow::{FlowEngine, FlowRegistry, KvFlowStore, WaitInput};
 use relega_i18n::Catalog;
 use relega_macros::BotCommands;
-use relega_sqlite::{SqliteDurableHost, SqliteStore};
+use relega_sqlite::{AsyncSqliteDurableHost, GroupCommitConfig, SqliteDurableHost, SqliteStore};
 use relega_storage::{
-    AdmitRequest, CasExpected, EventSourcedReplayEngine, EventSourcingError, FactCodec, FactSpec,
-    KeyValueStore, ManualClock, MemoryDurableHost, MemoryStore, OutboxSpec, SnapshotCodec,
-    TurnCommit, TurnCommitKind, address_stream_id,
+    AdmitRequest, CasExpected, DurableHost, EventSourcedReplayEngine, EventSourcingError,
+    FactCodec, FactSpec, KeyValueStore, ManualClock, MemoryDurableHost, MemoryStore, OutboxSpec,
+    SnapshotCodec, TurnCommit, TurnCommitKind, address_stream_id,
 };
 use relega_testing::factory::Factory;
 use relega_tokio::queue::{Pacing, PerChatLimits, QueueConfig, QueueRule, RequestQueue};
-use relega_tokio::{EarlyAction, Registry};
+use relega_tokio::{
+    AggregateRunner, CborDurableCodec, DurableCodec, DurableRunnerConfig, EarlyAction,
+    LocalRegistry, Registry,
+};
 use relega_types::target::ChatTarget;
 use relega_webapp::{BotSecretVerifier, VerifyPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Sha256;
 use tempfile::tempdir;
+use tokio::task::JoinSet;
 
 use crate::fixtures::{
     callback_update_json, chat_member_update_json, pre_checkout_update_json,
     rich_message_update_json, text_update_json,
 };
+use crate::http_bench::bench_i10_http_loopback;
 use crate::stats::{InternalBenchRow, current_rss_kib};
 
 /// Execution profile for the internal benchmark suite.
@@ -106,6 +113,9 @@ pub async fn run_internal_suite(quick: bool, filter: Option<&str>) -> Vec<Intern
     }
     if keep("I9") || keep("cluster") || keep("crc32") {
         rows.extend(bench_i9_cluster_codec_and_paxos(quick));
+    }
+    if keep("I10") || keep("http") || keep("hyper") || keep("web") {
+        rows.extend(bench_i10_http_loopback(quick).await);
     }
     rows
 }
@@ -578,7 +588,180 @@ fn bench_i4_router_and_turn_scope(quick: bool) -> Vec<InternalBenchRow> {
         "TurnScope::new + insert + get",
         runs * 2,
         ns_scope,
-        "Arc<Mutex<Vec<(TypeId, Box<dyn Any>)>>>",
+        "lazy OnceLock + Arc<Mutex<Vec<(TypeId, Box<dyn Any>)>>>",
+    ));
+
+    // Indexed O(1) CommandTable (64 and 256 routes) + CallbackPrefixTable + PathTable
+    rows.extend(bench_i4_indexed_routers(rounds, runs));
+
+    rows
+}
+
+struct BenchHttpPath(String);
+
+impl Routable for BenchHttpPath {
+    type Message = str;
+    fn message(&self) -> Option<&str> {
+        Some(&self.0)
+    }
+}
+
+async fn bench_path_handler(
+    params: PathParams,
+    State(count): State<u64>,
+) -> Result<Change<u64>, Infallible> {
+    black_box(params.get("oid"));
+    Ok(Change::Set(count.wrapping_add(1)))
+}
+
+async fn bench_cb_handler(
+    cb: Callback<String>,
+    State(count): State<u64>,
+) -> Result<Change<u64>, Infallible> {
+    black_box(cb.data.len());
+    Ok(Change::Set(count.wrapping_add(1)))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "benchmarks 64/256 CommandTable, 64 PathTable, and 64 CallbackPrefixTable in one group"
+)]
+fn bench_i4_indexed_routers(rounds: usize, runs: usize) -> Vec<InternalBenchRow> {
+    let mut task = TaskContext::from_waker(Waker::noop());
+    let factory = Factory::default();
+    let mut rows = Vec::new();
+
+    // 1. 64-route indexed CommandTable
+    let idx64 = Bot::new(BenchDeps::default()).plugin(Router::new().on_commands(|mut table| {
+        for name in ROUTE_NAMES {
+            table = table.on(name, bench_cmd_handler);
+        }
+        table
+    }));
+    let first_upd = factory.command(1, "r00 arg1");
+    let last_upd = factory.command(2, "r63 arg1");
+    let miss_upd = factory.command(3, "unknown arg1");
+    let idx64_bytes = size_of_val(&idx64.dispatch(&0, &first_upd));
+
+    for (label, upd, expected) in [
+        (
+            "64 routes indexed CommandTable (first hit)",
+            &first_upd,
+            Change::Set(1),
+        ),
+        (
+            "64 routes indexed CommandTable (last hit)",
+            &last_upd,
+            Change::Set(1),
+        ),
+        (
+            "64 routes indexed CommandTable (miss)",
+            &miss_upd,
+            Change::Pass,
+        ),
+    ] {
+        let check = pin!(idx64.dispatch(&0, upd)).poll(&mut task);
+        assert_eq!(check, Poll::Ready(Ok(expected)));
+        let ns = measure_sync(rounds, runs, || {
+            let fut = black_box(&idx64).dispatch(&0, black_box(upd));
+            let _ = black_box(pin!(fut).poll(&mut task));
+        });
+        rows.push(InternalBenchRow::new(
+            "I4-router",
+            label,
+            runs,
+            ns,
+            format!("Future={idx64_bytes}B (O(1) table)"),
+        ));
+    }
+
+    // 2. 256-route indexed CommandTable
+    let idx256 = Bot::new(BenchDeps::default()).plugin(Router::new().on_commands(|mut table| {
+        for i in 0..256_usize {
+            let name = format!("cmd{i:03}");
+            table = table.on(&name, bench_cmd_handler);
+        }
+        table
+    }));
+    let hit256 = factory.command(4, "cmd255 arg1");
+    let idx256_bytes = size_of_val(&idx256.dispatch(&0, &hit256));
+    assert_eq!(
+        pin!(idx256.dispatch(&0, &hit256)).poll(&mut task),
+        Poll::Ready(Ok(Change::Set(1)))
+    );
+    let ns_256 = measure_sync(rounds, runs, || {
+        let fut = black_box(&idx256).dispatch(&0, black_box(&hit256));
+        let _ = black_box(pin!(fut).poll(&mut task));
+    });
+    rows.push(InternalBenchRow::new(
+        "I4-router",
+        "256 routes indexed CommandTable (last hit)",
+        runs,
+        ns_256,
+        format!("Future={idx256_bytes}B (constant size)"),
+    ));
+
+    // 3. 64-route indexed PathTable with params (`/v1/users/{id}/orders/{oid}`)
+    let path_prog = Bot::new(BenchDeps::default()).plugin(Router::for_event().on_paths(
+        |path: &str| Some(path),
+        |mut paths| {
+            for i in 0..63_usize {
+                paths = paths.on(format!("/v1/resource{i:02}/{{id}}"), bench_path_handler);
+            }
+            paths.on("/v1/users/{id}/orders/{oid}", bench_path_handler)
+        },
+    ));
+    let req_path = BenchHttpPath(String::from("/v1/users/42/orders/98765"));
+    let path_bytes = size_of_val(&path_prog.dispatch(&0, &req_path));
+    assert_eq!(
+        pin!(path_prog.dispatch(&0, &req_path)).poll(&mut task),
+        Poll::Ready(Ok(Change::Set(1)))
+    );
+    let ns_path = measure_sync(rounds, runs, || {
+        let fut = black_box(&path_prog).dispatch(&0, black_box(&req_path));
+        let _ = black_box(pin!(fut).poll(&mut task));
+    });
+    rows.push(InternalBenchRow::new(
+        "I4-router",
+        "64 routes indexed PathTable (/v1/users/{id}/orders/{oid})",
+        runs,
+        ns_path,
+        format!("Future={path_bytes}B (zero-unsafe radix)"),
+    ));
+
+    // 4. 64-route indexed CallbackPrefixTable
+    let cb_prog = Bot::new(BenchDeps::default()).plugin(Router::new().on_callback_prefixes(
+        |mut cb_table| {
+            for i in 0..64_usize {
+                cb_table = cb_table.on(format!("act{i:02}:"), bench_cb_handler);
+            }
+            cb_table
+        },
+    ));
+    let cb_upd: Update = serde_json::from_value(callback_update_json(
+        5,
+        100,
+        100,
+        "private",
+        "cb_5",
+        "act63:payload",
+    ))
+    .expect("cb update");
+    let cb_bytes = size_of_val(&cb_prog.dispatch(&0, &cb_upd));
+    assert_eq!(
+        pin!(cb_prog.dispatch(&0, &cb_upd)).poll(&mut task),
+        Poll::Ready(Ok(Change::Set(1)))
+    );
+    let ns_cb = measure_sync(rounds, runs, || {
+        let fut = black_box(&cb_prog).dispatch(&0, black_box(&cb_upd));
+        let _ = black_box(pin!(fut).poll(&mut task));
+    });
+    rows.push(InternalBenchRow::new(
+        "I4-router",
+        "64 routes indexed CallbackPrefixTable (last hit)",
+        runs,
+        ns_cb,
+        format!("Future={cb_bytes}B (PrefixTree)"),
     ));
 
     rows
@@ -603,7 +786,166 @@ async fn bench_i5_registry_runtime(quick: bool) -> Vec<InternalBenchRow> {
     vec![
         bench_i5_registry_dispatch(quick).await,
         bench_i5_registry_early_filter(quick).await,
+        bench_i5_warm_worker_pool_vs_local(quick, false).await,
+        bench_i5_warm_worker_pool_vs_local(quick, true).await,
+        bench_i5_idle_actors_footprint(quick).await,
     ]
+}
+
+struct KeyedCounterPlugin;
+
+impl Plugin<u64, Infallible, (), (u64, u64), u64> for KeyedCounterPlugin {
+    fn handle(
+        &self,
+        ctx: Context<'_, u64, (), (u64, u64)>,
+    ) -> impl Future<Output = Result<Change<u64, u64>, Infallible>> + Send {
+        let next = ctx.session.wrapping_add(ctx.update.1);
+        ready(Ok(Change::SetAndReply(next, next)))
+    }
+}
+
+async fn bench_i5_warm_worker_pool_vs_local(quick: bool, use_local: bool) -> InternalBenchRow {
+    let keys = 512_u64;
+    let total_turns = if quick { 4_000 } else { 50_000 };
+    let workers = if quick { 4 } else { 8 };
+    let per_worker = total_turns / workers;
+
+    if use_local {
+        let actors = LocalRegistry::from_program(
+            Bot::new(()).plugin(KeyedCounterPlugin),
+            |_k: &u64| 0_u64,
+            |ev: &(u64, u64)| Some(ev.0),
+        )
+        .cores(4)
+        .start()
+        .expect("start local");
+        for k in 0..keys {
+            let _ = actors.ask((k, 1)).await.expect("warm");
+        }
+        let started = Instant::now();
+        let mut set = JoinSet::new();
+        for w in 0..workers {
+            let actors = actors.clone();
+            set.spawn(async move {
+                let mut tickets = Vec::with_capacity(64);
+                for i in 0..per_worker {
+                    let k = u64::try_from(w * per_worker + i).unwrap_or(0) % keys;
+                    tickets.push(actors.try_dispatch((k, 1)).expect("admit"));
+                    if tickets.len() >= 64 {
+                        for t in tickets.drain(..) {
+                            let _ = t.await.expect("ok");
+                        }
+                    }
+                }
+                for t in tickets {
+                    let _ = t.await.expect("ok");
+                }
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            res.expect("worker ok");
+        }
+        let elapsed = started.elapsed();
+        let _ = actors.shutdown(Duration::from_secs(5)).await;
+        InternalBenchRow::new(
+            "I5-registry",
+            format!("LocalRegistry warm multi-core ({workers} callers x {keys} keys)"),
+            total_turns,
+            to_ns_per_op(elapsed, total_turns),
+            "4 thread-per-core LocalSet threads",
+        )
+    } else {
+        let actors = Registry::keyed(
+            Bot::new(()).plugin(KeyedCounterPlugin),
+            || 0_u64,
+            |ev: &(u64, u64)| Some(ev.0),
+        )
+        .max_actors(2_048)
+        .max_in_flight(4_096)
+        .start()
+        .expect("start registry");
+        for k in 0..keys {
+            let _ = actors.ask((k, 1)).await.expect("warm");
+        }
+        let started = Instant::now();
+        let mut set = JoinSet::new();
+        for w in 0..workers {
+            let actors = actors.clone();
+            set.spawn(async move {
+                let mut tickets = Vec::with_capacity(64);
+                for i in 0..per_worker {
+                    let k = u64::try_from(w * per_worker + i).unwrap_or(0) % keys;
+                    tickets.push(actors.try_dispatch((k, 1)).expect("admit"));
+                    if tickets.len() >= 64 {
+                        for t in tickets.drain(..) {
+                            let _ = t.await.expect("ok");
+                        }
+                    }
+                }
+                for t in tickets {
+                    let _ = t.await.expect("ok");
+                }
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            res.expect("worker ok");
+        }
+        let elapsed = started.elapsed();
+        let _ = actors.shutdown(Duration::from_secs(5)).await;
+        InternalBenchRow::new(
+            "I5-registry",
+            format!("Registry Worker-Pool warm multi-core ({workers} callers x {keys} keys)"),
+            total_turns,
+            to_ns_per_op(elapsed, total_turns),
+            "sharded RwLock + InFlightBudget + scheduled worker pool",
+        )
+    }
+}
+
+async fn bench_i5_idle_actors_footprint(quick: bool) -> InternalBenchRow {
+    let count: usize = if quick { 5_000 } else { 100_000 };
+    let rss_before = current_rss_kib();
+    let actors = Registry::keyed(
+        Bot::new(()).plugin(KeyedCounterPlugin),
+        || 0_u64,
+        |ev: &(u64, u64)| Some(ev.0),
+    )
+    .max_actors(count + 128)
+    .max_in_flight(2_048)
+    .idle_timeout(None)
+    .start()
+    .expect("start 100k registry");
+
+    let started = Instant::now();
+    let mut tickets = Vec::with_capacity(512);
+    for k in 0..count {
+        let key = u64::try_from(k).expect("u64");
+        tickets.push(actors.try_dispatch((key, 1)).expect("admit"));
+        if tickets.len() >= 512 {
+            for t in tickets.drain(..) {
+                let _ = t.await.expect("ok");
+            }
+        }
+    }
+    for t in tickets {
+        let _ = t.await.expect("ok");
+    }
+    let elapsed = started.elapsed();
+    let rss_after = current_rss_kib();
+    let delta_mib = rss_after.saturating_sub(rss_before) / 1024;
+    let pool_workers = actors.worker_tasks();
+    let _ = actors.shutdown(Duration::from_secs(10)).await;
+
+    InternalBenchRow::new(
+        "I5-registry",
+        format!("Registry scale ({count} live idle actors, 0 idle tasks)"),
+        count,
+        to_ns_per_op(elapsed, count),
+        format!(
+            "+{delta_mib} MiB RSS (peak {} MiB, pool_workers={pool_workers})",
+            rss_after / 1024
+        ),
+    )
 }
 
 async fn bench_i5_registry_dispatch(quick: bool) -> InternalBenchRow {
@@ -1132,8 +1474,186 @@ async fn bench_i8_storage_durability_ladder(quick: bool) -> Vec<InternalBenchRow
         bench_i8_sqlite_kv(dir.path(), quick).await,
         bench_i8_memory_durable(quick),
         bench_i8_sqlite_durable(dir.path(), quick),
+        bench_i8_async_sqlite_group_commit(dir.path(), quick).await,
+        bench_i8_runner_json_vs_cbor(quick, false).await,
+        bench_i8_runner_json_vs_cbor(quick, true).await,
         bench_i8_event_sourced_replay(quick).await,
     ]
+}
+
+async fn bench_i8_async_sqlite_group_commit(dir: &Path, quick: bool) -> InternalBenchRow {
+    let actors_n = if quick { 16_usize } else { 64_usize };
+    let turns_per_actor = if quick { 4_u64 } else { 10_u64 };
+    let total_turns = actors_n * usize::try_from(turns_per_actor).expect("usize");
+    let payload = br#"{"step":"confirm","name":"Anya","guests":4}"#;
+
+    let host = Arc::new(
+        AsyncSqliteDurableHost::open_with_config(
+            dir.join("async_group_commit.db"),
+            GroupCommitConfig {
+                max_batch: 64,
+                linger: Duration::from_micros(200),
+                read_pool_size: 4,
+            },
+        )
+        .expect("open async sqlite"),
+    );
+
+    let started = Instant::now();
+    let mut set = JoinSet::new();
+    for idx in 0..actors_n {
+        let host = Arc::clone(&host);
+        set.spawn(async move {
+            let addr = format!("chat:{idx}");
+            let _ = host.claim_owner(&addr, "worker-1", 1).await.expect("claim");
+            for seq in 1..=turns_per_actor {
+                let _ = host
+                    .admit(&AdmitRequest {
+                        address: addr.clone(),
+                        receipt_key: format!("gc:{idx}:{seq}"),
+                        codec: String::from("cbor"),
+                        payload: payload.to_vec(),
+                        policy: DeliveryPolicy::EffectivelyOnce,
+                        source_id: i64::try_from(seq).ok(),
+                        source_stream: Some(String::from("bench")),
+                        inbox_capacity: 64,
+                    })
+                    .await
+                    .expect("admit");
+                let _ = host
+                    .complete_turn(TurnCommit {
+                        address: addr.clone(),
+                        expected_seq: seq,
+                        expected_revision: seq - 1,
+                        owner_id: String::from("worker-1"),
+                        owner_epoch: 1,
+                        kind: TurnCommitKind::Commit {
+                            schema_version: 1,
+                            next_snapshot: payload.to_vec(),
+                            cached_reply: None,
+                            operation_key: None,
+                            facts: Vec::new(),
+                            effects: vec![OutboxSpec {
+                                target: String::from("telegram:sendMessage"),
+                                payload: b"ok".to_vec(),
+                                idempotent: false,
+                            }],
+                        },
+                        receipt_ttl: None,
+                    })
+                    .await
+                    .expect("complete");
+                if let Some(effect) = host
+                    .claim_next_effect(&addr, "worker-1", 1)
+                    .await
+                    .expect("claim effect")
+                {
+                    host.mark_effect_delivered(&effect.id, "worker-1", 1)
+                        .await
+                        .expect("ack effect");
+                }
+            }
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        res.expect("actor task ok");
+    }
+    let elapsed = started.elapsed();
+    let batches = host.committed_batches();
+    let ops = host.committed_ops();
+    #[expect(clippy::cast_precision_loss, reason = "average batch size display")]
+    let avg_batch = if batches == 0 {
+        0.0
+    } else {
+        ops as f64 / batches as f64
+    };
+    drop(host);
+
+    InternalBenchRow::new(
+        "I8-storage",
+        format!("AsyncSqliteDurableHost group commit ({actors_n} actors, WAL+FULL)"),
+        total_turns,
+        to_ns_per_op(elapsed, total_turns),
+        format!("{batches} fsync batches for {ops} write ops (avg {avg_batch:.1} ops/fsync)"),
+    )
+}
+
+async fn bench_i8_runner_json_vs_cbor(quick: bool, cbor_cached: bool) -> InternalBenchRow {
+    let runs = if quick { 200_u64 } else { 3_000_u64 };
+    let host = Arc::new(MemoryDurableHost::new(ManualClock::new(1_000)));
+    let _ = host
+        .claim_owner("agg:hot", "worker-1", 1)
+        .expect("claim agg");
+
+    let cfg = DurableRunnerConfig {
+        state_cache_capacity: if cbor_cached { 4_096 } else { 0 },
+        ..DurableRunnerConfig::default()
+    };
+
+    if cbor_cached {
+        let runner = AggregateRunner::<_, BenchAgg, _>::cbor(Arc::clone(&host)).with_config(cfg);
+        let cmd_bytes = DurableCodec::<i64, i64, ()>::encode_state(&CborDurableCodec, &1_i64)
+            .expect("cbor cmd");
+        let started = Instant::now();
+        for seq in 1..=runs {
+            let _ = host
+                .admit(&AdmitRequest {
+                    address: String::from("agg:hot"),
+                    receipt_key: format!("cbor:{seq}"),
+                    codec: String::from("cbor"),
+                    payload: cmd_bytes.clone(),
+                    policy: DeliveryPolicy::EffectivelyOnce,
+                    source_id: i64::try_from(seq).ok(),
+                    source_stream: Some(String::from("bench")),
+                    inbox_capacity: 64,
+                })
+                .expect("admit");
+            let _ = runner
+                .step_address("agg:hot", "worker-1", 1)
+                .await
+                .expect("step");
+        }
+        let elapsed = started.elapsed();
+        let n = usize::try_from(runs).expect("usize");
+        InternalBenchRow::new(
+            "I8-storage",
+            "AggregateRunner (CBOR + hot state cache)",
+            n,
+            to_ns_per_op(elapsed, n),
+            "skips actor decode on cache hit + compact CBOR snapshot",
+        )
+    } else {
+        let runner = AggregateRunner::<_, BenchAgg>::json(Arc::clone(&host)).with_config(cfg);
+        let cmd_bytes = serde_json::to_vec(&1_i64).expect("json cmd");
+        let started = Instant::now();
+        for seq in 1..=runs {
+            let _ = host
+                .admit(&AdmitRequest {
+                    address: String::from("agg:hot"),
+                    receipt_key: format!("json:{seq}"),
+                    codec: String::from("json"),
+                    payload: cmd_bytes.clone(),
+                    policy: DeliveryPolicy::EffectivelyOnce,
+                    source_id: i64::try_from(seq).ok(),
+                    source_stream: Some(String::from("bench")),
+                    inbox_capacity: 64,
+                })
+                .expect("admit");
+            let _ = runner
+                .step_address("agg:hot", "worker-1", 1)
+                .await
+                .expect("step");
+        }
+        let elapsed = started.elapsed();
+        let n = usize::try_from(runs).expect("usize");
+        InternalBenchRow::new(
+            "I8-storage",
+            "AggregateRunner (JSON, uncached baseline)",
+            n,
+            to_ns_per_op(elapsed, n),
+            "full host load + JSON state decode every turn",
+        )
+    }
 }
 
 async fn bench_i8_memory_kv(quick: bool) -> InternalBenchRow {

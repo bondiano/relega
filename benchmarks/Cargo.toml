@@ -16,6 +16,10 @@ workspace = true
 axum = { version = "0.8.9", default-features = false, features = ["http1", "query", "tokio"] }
 clap.workspace = true
 hmac.workspace = true
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 relega-axum.workspace = true
 relega-client = { workspace = true, features = ["std"] }
 relega-cluster.workspace = true
@@ -24,10 +28,10 @@ relega-flow = { workspace = true, features = ["dialog"] }
 relega-i18n = { workspace = true, features = ["telegram"] }
 relega-macros.workspace = true
 relega-reqwest.workspace = true
-relega-sqlite.workspace = true
+relega-sqlite = { workspace = true, features = ["tokio"] }
 relega-storage.workspace = true
 relega-testing.workspace = true
-relega-tokio = { workspace = true, features = ["telegram"] }
+relega-tokio = { workspace = true, features = ["telegram", "storage"] }
 relega-types.workspace = true
 relega-webapp.workspace = true
 reqwest.workspace = true
