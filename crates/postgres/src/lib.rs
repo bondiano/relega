@@ -15,5 +15,5 @@ pub use durable::{DEFAULT_DURABLE_PREFIX, PgCrashPoint, PostgresDurableHost};
 pub use kv::{DEFAULT_KV_TABLE, PostgresKvStore};
 pub use pool::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_CONNECTIONS, DEFAULT_QUERY_TIMEOUT, PgPool, PgPoolConfig,
-    PooledClient,
+    PooledClient, StatementCache,
 };

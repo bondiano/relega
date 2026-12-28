@@ -3,8 +3,15 @@
 //! [`relega_storage::DurableHost`] (two-transaction durable turns, fenced outbox
 //! delivery, resumable stream subscriptions, durable schedules, and guarded compaction).
 
+#[cfg(feature = "tokio")]
+pub mod async_durable;
 pub mod durable;
 pub mod kv;
 
+#[cfg(feature = "tokio")]
+pub use async_durable::{
+    AsyncSqliteDurableHost, DEFAULT_GROUP_COMMIT_MAX_BATCH, DEFAULT_READ_POOL_SIZE,
+    GroupCommitConfig,
+};
 pub use durable::{CrashPoint, SqliteDurableHost, TurnFailure};
 pub use kv::SqliteStore;

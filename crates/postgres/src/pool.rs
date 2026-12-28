@@ -1,10 +1,12 @@
 //! Lightweight `tokio-postgres` connection pool with bounded concurrency, timeouts,
 //! optional TLS connectors, health-checked checkout, and driver error tracking.
 
+use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt;
 use std::future::Future;
 use std::io::{Error as IoError, ErrorKind as IoErrorKind};
+use std::mem;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,7 +18,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
-use tokio_postgres::{Client, Error as PgError, NoTls, Socket, connect};
+use tokio_postgres::{Client, Error as PgError, NoTls, Socket, Statement, Transaction, connect};
+
+/// Maximum cached prepared statements retained per pooled PostgreSQL connection.
+const MAX_CACHED_STATEMENTS_PER_CONN: usize = 256;
 
 /// Default timeout for establishing a new PostgreSQL connection.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -90,12 +95,48 @@ pub struct PgPool {
     inner: Arc<PgPoolInner>,
 }
 
+struct CachedClient {
+    client: Client,
+    statements: HashMap<String, Statement>,
+}
+
+/// Per-connection prepared statement cache paired with a [`Transaction`].
+pub struct StatementCache<'a> {
+    map: &'a mut HashMap<String, Statement>,
+}
+
+impl StatementCache<'_> {
+    /// Prepare `sql` on `tx` once per pooled connection and reuse the cached [`Statement`].
+    pub async fn prepare(&mut self, tx: &Transaction<'_>, sql: &str) -> Result<Statement, PgError> {
+        if let Some(stmt) = self.map.get(sql) {
+            return Ok(stmt.clone());
+        }
+        let stmt = tx.prepare(sql).await?;
+        if self.map.len() < MAX_CACHED_STATEMENTS_PER_CONN {
+            self.map.insert(sql.to_owned(), stmt.clone());
+        }
+        Ok(stmt)
+    }
+
+    /// Number of cached prepared statements currently stored for this connection.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Whether no prepared statements have been cached yet on this connection.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
 struct PgPoolInner {
     url: String,
     connect_timeout: Duration,
     query_timeout: Duration,
     permits: Arc<Semaphore>,
-    idle: Mutex<Vec<Client>>,
+    idle: Mutex<Vec<CachedClient>>,
     last_driver_error: Arc<Mutex<Option<String>>>,
     dialer: DialFn,
 }
@@ -110,16 +151,63 @@ impl fmt::Debug for PgPool {
     }
 }
 
-/// Checked-out PostgreSQL client returned to [`PgPool`] automatically on drop.
+/// Checked-out PostgreSQL client returned to [`PgPool`] automatically on drop,
+/// retaining its per-connection prepared statement cache across checkouts.
 pub struct PooledClient {
     pool: Arc<PgPoolInner>,
     client: Option<Client>,
+    statements: HashMap<String, Statement>,
     _permit: OwnedSemaphorePermit,
+}
+
+impl PooledClient {
+    /// Prepare `sql` once on this connection and reuse the cached [`Statement`] across calls.
+    pub async fn prepare_cached(&mut self, sql: &str) -> Result<Statement, PgError> {
+        if let Some(stmt) = self.statements.get(sql) {
+            return Ok(stmt.clone());
+        }
+        let stmt = self
+            .client
+            .as_ref()
+            .expect("pooled client present")
+            .prepare(sql)
+            .await?;
+        if self.statements.len() < MAX_CACHED_STATEMENTS_PER_CONN {
+            self.statements.insert(sql.to_owned(), stmt.clone());
+        }
+        Ok(stmt)
+    }
+
+    /// Begin a transaction while simultaneously borrowing this connection's [`StatementCache`].
+    pub async fn transaction_with_cache(
+        &mut self,
+    ) -> Result<(Transaction<'_>, StatementCache<'_>), PgError> {
+        let tx = self
+            .client
+            .as_mut()
+            .expect("pooled client present")
+            .transaction()
+            .await?;
+        Ok((
+            tx,
+            StatementCache {
+                map: &mut self.statements,
+            },
+        ))
+    }
+
+    /// Number of prepared statements currently cached on this pooled connection.
+    #[must_use]
+    pub fn cached_statement_count(&self) -> usize {
+        self.statements.len()
+    }
 }
 
 impl fmt::Debug for PooledClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PooledClient").finish_non_exhaustive()
+        f.debug_struct("PooledClient")
+            .field("cached_statements", &self.statements.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -142,12 +230,13 @@ impl Drop for PooledClient {
         if let Some(client) = self.client.take()
             && !client.is_closed()
         {
+            let statements = mem::take(&mut self.statements);
             let mut idle = self
                 .pool
                 .idle
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            idle.push(client);
+            idle.push(CachedClient { client, statements });
         }
     }
 }
@@ -199,7 +288,10 @@ impl PgPool {
             connect_timeout: config.connect_timeout,
             query_timeout: config.query_timeout,
             permits: Arc::new(Semaphore::new(cap)),
-            idle: Mutex::new(vec![first]),
+            idle: Mutex::new(vec![CachedClient {
+                client: first,
+                statements: HashMap::new(),
+            }]),
             last_driver_error,
             dialer,
         });
@@ -239,7 +331,7 @@ impl PgPool {
                     .unwrap_or_else(PoisonError::into_inner);
                 let mut found = None;
                 while let Some(c) = idle.pop() {
-                    if !c.is_closed() {
+                    if !c.client.is_closed() {
                         found = Some(c);
                         break;
                     }
@@ -247,14 +339,15 @@ impl PgPool {
                 found
             };
 
-            let Some(client) = candidate else {
+            let Some(cached) = candidate else {
                 break;
             };
 
-            if is_client_healthy(&client, self.inner.query_timeout).await {
+            if is_client_healthy(&cached.client, self.inner.query_timeout).await {
                 return Ok(PooledClient {
                     pool: Arc::clone(&self.inner),
-                    client: Some(client),
+                    client: Some(cached.client),
+                    statements: cached.statements,
                     _permit: permit,
                 });
             }
@@ -271,6 +364,7 @@ impl PgPool {
         Ok(PooledClient {
             pool: Arc::clone(&self.inner),
             client: Some(client),
+            statements: HashMap::new(),
             _permit: permit,
         })
     }

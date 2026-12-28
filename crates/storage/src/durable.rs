@@ -1,8 +1,11 @@
 //! Durable two-transaction turn contracts, reliable outbox delivery, resumable event
 //! publication/subscriptions, durable schedules, and an in-memory reference host.
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -283,7 +286,7 @@ pub enum TurnCommitKind {
 }
 
 /// Operator reconciliation action for an `Unknown` outbound effect.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReconcileAction {
     /// External receiver confirmed the send landed -> mark `Delivered`.
     ConfirmDelivered,
@@ -441,6 +444,80 @@ impl SubInFlightTracker {
     }
 }
 
+/// Diagnostic summary of one `EffectStatus::Unknown` outbox record blocking dependent effects.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnknownEffectInfo {
+    /// Permanent effect identifier `(address, seq, index)`.
+    pub id: DurableEffectId,
+    /// Destination identifier.
+    pub target: String,
+    /// Delivery attempts recorded so far.
+    pub attempts: u32,
+    /// Safe diagnostic error recorded when transitioning to `Unknown`.
+    pub last_error: Option<String>,
+    /// Number of later unfinished effects for the same address blocked behind this record.
+    pub blocked_count: usize,
+}
+
+/// Diagnostic summary of a per-address inbox head paused due to `exhausted == true`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExhaustedInboxInfo {
+    /// Target actor address.
+    pub address: String,
+    /// Head sequence number currently paused.
+    pub seq: u64,
+    /// Scoped receipt identifier of the paused head entry.
+    pub receipt_key: String,
+    /// Attempts recorded before exhausting retry budget.
+    pub attempts: u32,
+    /// Safe redacted diagnostic error from the latest failure.
+    pub last_error: Option<String>,
+    /// Total pending inbox items currently queued for this address.
+    pub pending_count: usize,
+}
+
+/// Diagnostic lag view for one registered durable stream subscription.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionLagInfo {
+    /// Subscriber identifier.
+    pub subscription_id: String,
+    /// Target durable stream identifier.
+    pub stream_id: String,
+    /// Highest contiguous acknowledged position.
+    pub acked_pos: u64,
+    /// Earliest currently retained event position in the stream.
+    pub earliest_pos: u64,
+    /// Latest committed event position in the stream.
+    pub latest_pos: u64,
+    /// Number of committed events behind the stream head (`latest_pos - acked_pos`).
+    pub lag: u64,
+    /// True when compaction overtook `acked_pos + 1` and checkpoint resync is required.
+    pub gap_detected: bool,
+}
+
+/// Unified operator diagnostics snapshot returned by [`DurableHost::durable_diagnostics`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableDiagnostics {
+    /// Total durable actor snapshots stored in this host.
+    pub actors_count: usize,
+    /// Total unfinished entries across all per-address inboxes.
+    pub pending_inbox_total: usize,
+    /// Total `Pending` or `Claimed` outbox records awaiting delivery.
+    pub pending_outbox_total: usize,
+    /// Total permanently `Failed` outbox records.
+    pub failed_outbox_total: usize,
+    /// Unresolved `Unknown` outbox effects blocking subsequent sends.
+    pub unknown_effects: Vec<UnknownEffectInfo>,
+    /// Per-address inbox heads paused because `exhausted == true`.
+    pub exhausted_inboxes: Vec<ExhaustedInboxInfo>,
+    /// Registered stream subscriptions and their current lag.
+    pub subscriptions: Vec<SubscriptionLagInfo>,
+    /// Total retained receipts (accepted + unpruned completed/rejected).
+    pub unpruned_receipts: usize,
+    /// Number of currently active durable schedules.
+    pub active_schedules: usize,
+}
+
 /// Unified async durable host contract covering two-transaction turns, fenced outbox
 /// delivery, resumable stream subscriptions, durable schedules, and guarded compaction.
 ///
@@ -472,6 +549,15 @@ pub trait DurableHost: Send + Sync {
         &self,
         address: &str,
     ) -> impl Future<Output = Result<Option<DurableActor>, DurableError>> + Send;
+
+    /// List persisted actor addresses starting with `prefix` in lexicographical order.
+    fn list_actor_addresses(
+        &self,
+        prefix: &str,
+    ) -> impl Future<Output = Result<Vec<String>, DurableError>> + Send {
+        let _ = prefix;
+        async { Ok(Vec::new()) }
+    }
 
     /// Inspect a receipt by key.
     fn receipt(
@@ -718,6 +804,12 @@ pub trait DurableHost: Send + Sync {
         &self,
         known_handlers: Option<&BTreeSet<String>>,
     ) -> impl Future<Output = Result<AdmitDueReport, DurableError>> + Send;
+
+    /// Collect an operator diagnostics report covering `Unknown` outbox effects,
+    /// exhausted inbox heads, subscription lag, unpruned receipts, and active schedules.
+    fn durable_diagnostics(
+        &self,
+    ) -> impl Future<Output = Result<DurableDiagnostics, DurableError>> + Send;
 }
 
 /// Deterministic in-memory reference implementation of [`DurableHost`] for unit tests
@@ -882,6 +974,17 @@ impl<C: Clock> MemoryDurableHost<C> {
     pub fn actor(&self, address: &str) -> Option<DurableActor> {
         let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.actors.get(address).cloned()
+    }
+
+    /// List persisted actor addresses starting with `prefix` in lexicographical order.
+    pub fn list_actor_addresses(&self, prefix: &str) -> Vec<String> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .actors
+            .keys()
+            .filter(|addr| addr.starts_with(prefix))
+            .cloned()
+            .collect()
     }
 
     /// Inspect a receipt by key.
@@ -1408,23 +1511,6 @@ impl<C: Clock> MemoryDurableHost<C> {
             })
     }
 
-    /// Corrupt a stored checkpoint's snapshot bytes in memory (unit-test only).
-    #[cfg(test)]
-    fn corrupt_checkpoint_for_test(&self, stream_id: &str, generation: u64) -> bool {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(stream) = guard.streams.get_mut(stream_id)
-            && let Some(cp) = stream.checkpoints.get_mut(&generation)
-        {
-            if let Some(first) = cp.snapshot.first_mut() {
-                *first ^= 0xFF;
-            } else {
-                cp.snapshot.push(0xFF);
-            }
-            return true;
-        }
-        false
-    }
-
     /// Insert or replace a schedule by ID, incrementing its replacement generation.
     pub fn upsert_schedule(&self, spec: &ScheduleSpec) -> ScheduleRecord {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1808,6 +1894,87 @@ impl<C: Clock> MemoryDurableHost<C> {
             .collect();
         Ok(SubscriptionPoll::Events(events))
     }
+
+    /// Collect an operator diagnostics snapshot across all inboxes, outboxes,
+    /// subscriptions, receipts, and schedules.
+    #[must_use]
+    pub fn durable_diagnostics(&self) -> DurableDiagnostics {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut diag = DurableDiagnostics {
+            actors_count: guard.actors.len(),
+            unpruned_receipts: guard.receipts.len(),
+            active_schedules: guard.schedules.values().filter(|s| s.active).count(),
+            ..DurableDiagnostics::default()
+        };
+
+        for (address, queue) in &guard.inboxes {
+            diag.pending_inbox_total = diag.pending_inbox_total.saturating_add(queue.len());
+            if let Some(head) = queue.front()
+                && head.exhausted
+            {
+                diag.exhausted_inboxes.push(ExhaustedInboxInfo {
+                    address: address.clone(),
+                    seq: head.seq,
+                    receipt_key: head.receipt_key.clone(),
+                    attempts: head.attempts,
+                    last_error: head.last_error.clone(),
+                    pending_count: queue.len(),
+                });
+            }
+        }
+
+        for records in guard.outbox.values() {
+            for (idx, rec) in records.iter().enumerate() {
+                match rec.status {
+                    EffectStatus::Pending | EffectStatus::Claimed => {
+                        diag.pending_outbox_total = diag.pending_outbox_total.saturating_add(1);
+                    }
+                    EffectStatus::Failed => {
+                        diag.failed_outbox_total = diag.failed_outbox_total.saturating_add(1);
+                    }
+                    EffectStatus::Unknown => {
+                        let blocked_count = records[idx + 1..]
+                            .iter()
+                            .filter(|later| {
+                                matches!(
+                                    later.status,
+                                    EffectStatus::Pending
+                                        | EffectStatus::Claimed
+                                        | EffectStatus::Unknown
+                                )
+                            })
+                            .count();
+                        diag.unknown_effects.push(UnknownEffectInfo {
+                            id: rec.id.clone(),
+                            target: rec.target.clone(),
+                            attempts: rec.attempts,
+                            last_error: rec.last_error.clone(),
+                            blocked_count,
+                        });
+                    }
+                    EffectStatus::Delivered => {}
+                }
+            }
+        }
+
+        for ((subscription_id, stream_id), sub) in &guard.subscriptions {
+            let (earliest_pos, latest_pos) = guard
+                .streams
+                .get(stream_id)
+                .map_or((0, 0), |s| (s.earliest_pos, s.latest_pos));
+            diag.subscriptions.push(SubscriptionLagInfo {
+                subscription_id: subscription_id.clone(),
+                stream_id: stream_id.clone(),
+                acked_pos: sub.acked_pos,
+                earliest_pos,
+                latest_pos,
+                lag: latest_pos.saturating_sub(sub.acked_pos),
+                gap_detected: earliest_pos > sub.acked_pos.saturating_add(1),
+            });
+        }
+
+        diag
+    }
 }
 
 fn verified_mem_gap_checkpoint(
@@ -1969,6 +2136,10 @@ impl<C: Clock> DurableHost for MemoryDurableHost<C> {
 
     async fn actor(&self, address: &str) -> Result<Option<DurableActor>, DurableError> {
         Ok(self.actor(address))
+    }
+
+    async fn list_actor_addresses(&self, prefix: &str) -> Result<Vec<String>, DurableError> {
+        Ok(self.list_actor_addresses(prefix))
     }
 
     async fn receipt(&self, receipt_key: &str) -> Result<Option<DurableReceipt>, DurableError> {
@@ -2205,6 +2376,883 @@ impl<C: Clock> DurableHost for MemoryDurableHost<C> {
     ) -> Result<AdmitDueReport, DurableError> {
         self.admit_due_msg5(known_handlers)
     }
+
+    async fn durable_diagnostics(&self) -> Result<DurableDiagnostics, DurableError> {
+        Ok(self.durable_diagnostics())
+    }
+}
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+type SnapshotVerifier<'a> = &'a (dyn Fn(u32, &[u8]) -> Result<(), String> + Send + Sync + 'a);
+type StreamRange = (u64, u64, Vec<StreamEvent>);
+
+trait ErasedDurableHost: Send + Sync {
+    fn claim_owner<'a>(
+        &'a self,
+        address: &'a str,
+        owner_id: &'a str,
+        epoch: u64,
+    ) -> BoxFuture<'a, Result<DurableActor, DurableError>>;
+    fn admit<'a>(
+        &'a self,
+        req: &'a AdmitRequest,
+    ) -> BoxFuture<'a, Result<AdmitOutcome, DurableError>>;
+    fn peek_head<'a>(
+        &'a self,
+        address: &'a str,
+    ) -> BoxFuture<'a, Result<Option<InboxEntry>, DurableError>>;
+    fn actor<'a>(
+        &'a self,
+        address: &'a str,
+    ) -> BoxFuture<'a, Result<Option<DurableActor>, DurableError>>;
+    fn list_actor_addresses<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<String>, DurableError>>;
+    fn receipt<'a>(
+        &'a self,
+        receipt_key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<DurableReceipt>, DurableError>>;
+    fn complete_turn_guarded<'a>(
+        &'a self,
+        commit: TurnCommit,
+        schedule_ops: &'a [ScheduleOp],
+        stream_guard: Option<&'a StreamRevisionGuard>,
+    ) -> BoxFuture<'a, Result<AckStatus, DurableError>>;
+    fn record_turn_failure<'a>(
+        &'a self,
+        failure: &'a TurnFailure<'a>,
+    ) -> BoxFuture<'a, Result<InboxEntry, DurableError>>;
+    fn manual_retry_head<'a>(
+        &'a self,
+        address: &'a str,
+        authorized: bool,
+    ) -> BoxFuture<'a, Result<InboxEntry, DurableError>>;
+    fn claim_next_effect<'a>(
+        &'a self,
+        address: &'a str,
+        owner_id: &'a str,
+        owner_epoch: u64,
+    ) -> BoxFuture<'a, Result<Option<OutboxRecord>, DurableError>>;
+    fn mark_effect_delivered<'a>(
+        &'a self,
+        id: &'a DurableEffectId,
+        owner_id: &'a str,
+        owner_epoch: u64,
+    ) -> BoxFuture<'a, Result<(), DurableError>>;
+    fn mark_effect_unknown<'a>(
+        &'a self,
+        id: &'a DurableEffectId,
+        owner_id: &'a str,
+        owner_epoch: u64,
+        safe_cause: &'a str,
+    ) -> BoxFuture<'a, Result<(), DurableError>>;
+    fn mark_effect_retry_or_fail<'a>(
+        &'a self,
+        id: &'a DurableEffectId,
+        owner_id: &'a str,
+        owner_epoch: u64,
+        safe_cause: &'a str,
+        retry_after: Option<Duration>,
+        max_attempts: u32,
+    ) -> BoxFuture<'a, Result<EffectStatus, DurableError>>;
+    fn reconcile_unknown<'a>(
+        &'a self,
+        id: &'a DurableEffectId,
+        action: ReconcileAction,
+        authorized: bool,
+    ) -> BoxFuture<'a, Result<EffectStatus, DurableError>>;
+    fn outbox_for<'a>(
+        &'a self,
+        address: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<OutboxRecord>, DurableError>>;
+    fn confirm_source_offset<'a>(
+        &'a self,
+        source_stream: &'a str,
+        confirmed_offset: i64,
+    ) -> BoxFuture<'a, Result<(), DurableError>>;
+    fn confirmed_source_offset<'a>(
+        &'a self,
+        source_stream: &'a str,
+    ) -> BoxFuture<'a, Result<i64, DurableError>>;
+    fn prune_completed_receipts(&self) -> BoxFuture<'_, Result<usize, DurableError>>;
+    fn register_subscription<'a>(
+        &'a self,
+        sub_id: &'a str,
+        stream_id: &'a str,
+        max_in_flight: usize,
+    ) -> BoxFuture<'a, Result<u64, DurableError>>;
+    fn poll_subscription<'a>(
+        &'a self,
+        sub_id: &'a str,
+        stream_id: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<SubscriptionPoll, DurableError>>;
+    fn ack_subscription<'a>(
+        &'a self,
+        sub_id: &'a str,
+        stream_id: &'a str,
+        position: u64,
+    ) -> BoxFuture<'a, Result<u64, DurableError>>;
+    fn resync_subscription<'a>(
+        &'a self,
+        sub_id: &'a str,
+        stream_id: &'a str,
+        checkpoint_pos: u64,
+    ) -> BoxFuture<'a, Result<(), DurableError>>;
+    fn read_stream_after<'a>(
+        &'a self,
+        stream_id: &'a str,
+        after_pos: u64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<SubscriptionPoll, DurableError>>;
+    fn stream_revision<'a>(
+        &'a self,
+        stream_id: &'a str,
+    ) -> BoxFuture<'a, Result<u64, DurableError>>;
+    fn install_staging_checkpoint<'a>(
+        &'a self,
+        stream_id: &'a str,
+        position: u64,
+        schema_version: u32,
+        snapshot: Vec<u8>,
+    ) -> BoxFuture<'a, Result<VerifiedCheckpoint, DurableError>>;
+    fn verify_and_promote_checkpoint<'a>(
+        &'a self,
+        stream_id: &'a str,
+        generation: u64,
+        verify_snapshot: SnapshotVerifier<'a>,
+    ) -> BoxFuture<'a, Result<VerifiedCheckpoint, DurableError>>;
+    fn prune_stream_with_policy<'a>(
+        &'a self,
+        stream_id: &'a str,
+        retain_from_pos: u64,
+        policy: RetentionPolicy,
+    ) -> BoxFuture<'a, Result<CompactionReport, DurableError>>;
+    fn load_checkpoints<'a>(
+        &'a self,
+        stream_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<VerifiedCheckpoint>, DurableError>>;
+    fn load_stream_range<'a>(
+        &'a self,
+        stream_id: &'a str,
+    ) -> BoxFuture<'a, Result<StreamRange, DurableError>>;
+    fn load_replay_snapshot<'a>(
+        &'a self,
+        stream_id: &'a str,
+    ) -> BoxFuture<'a, Result<ReplaySnapshot, DurableError>>;
+    fn upsert_schedule<'a>(
+        &'a self,
+        spec: &'a ScheduleSpec,
+    ) -> BoxFuture<'a, Result<ScheduleRecord, DurableError>>;
+    fn cancel_schedule<'a>(
+        &'a self,
+        schedule_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, DurableError>>;
+    fn schedule<'a>(
+        &'a self,
+        schedule_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ScheduleRecord>, DurableError>>;
+    fn list_pending_schedules(&self) -> BoxFuture<'_, Result<Vec<ScheduleRecord>, DurableError>>;
+    fn claim_due_s4<'a>(
+        &'a self,
+        schedule_id: &'a str,
+        expected_generation: u64,
+        expected_next_run_ms: u64,
+    ) -> BoxFuture<'a, Result<Vec<DueOccurrence>, DurableError>>;
+    fn admit_due_msg5<'a>(
+        &'a self,
+        known_handlers: Option<&'a BTreeSet<String>>,
+    ) -> BoxFuture<'a, Result<AdmitDueReport, DurableError>>;
+    fn durable_diagnostics(&self) -> BoxFuture<'_, Result<DurableDiagnostics, DurableError>>;
+}
+
+impl<H: DurableHost> ErasedDurableHost for H {
+    fn claim_owner<'a>(
+        &'a self,
+        address: &'a str,
+        owner_id: &'a str,
+        epoch: u64,
+    ) -> BoxFuture<'a, Result<DurableActor, DurableError>> {
+        Box::pin(DurableHost::claim_owner(self, address, owner_id, epoch))
+    }
+
+    fn admit<'a>(
+        &'a self,
+        req: &'a AdmitRequest,
+    ) -> BoxFuture<'a, Result<AdmitOutcome, DurableError>> {
+        Box::pin(DurableHost::admit(self, req))
+    }
+
+    fn peek_head<'a>(
+        &'a self,
+        address: &'a str,
+    ) -> BoxFuture<'a, Result<Option<InboxEntry>, DurableError>> {
+        Box::pin(DurableHost::peek_head(self, address))
+    }
+
+    fn actor<'a>(
+        &'a self,
+        address: &'a str,
+    ) -> BoxFuture<'a, Result<Option<DurableActor>, DurableError>> {
+        Box::pin(DurableHost::actor(self, address))
+    }
+
+    fn list_actor_addresses<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<String>, DurableError>> {
+        Box::pin(DurableHost::list_actor_addresses(self, prefix))
+    }
+
+    fn receipt<'a>(
+        &'a self,
+        receipt_key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<DurableReceipt>, DurableError>> {
+        Box::pin(DurableHost::receipt(self, receipt_key))
+    }
+
+    fn complete_turn_guarded<'a>(
+        &'a self,
+        commit: TurnCommit,
+        schedule_ops: &'a [ScheduleOp],
+        stream_guard: Option<&'a StreamRevisionGuard>,
+    ) -> BoxFuture<'a, Result<AckStatus, DurableError>> {
+        Box::pin(DurableHost::complete_turn_guarded(
+            self,
+            commit,
+            schedule_ops,
+            stream_guard,
+        ))
+    }
+
+    fn record_turn_failure<'a>(
+        &'a self,
+        failure: &'a TurnFailure<'a>,
+    ) -> BoxFuture<'a, Result<InboxEntry, DurableError>> {
+        Box::pin(DurableHost::record_turn_failure(self, failure))
+    }
+
+    fn manual_retry_head<'a>(
+        &'a self,
+        address: &'a str,
+        authorized: bool,
+    ) -> BoxFuture<'a, Result<InboxEntry, DurableError>> {
+        Box::pin(DurableHost::manual_retry_head(self, address, authorized))
+    }
+
+    fn claim_next_effect<'a>(
+        &'a self,
+        address: &'a str,
+        owner_id: &'a str,
+        owner_epoch: u64,
+    ) -> BoxFuture<'a, Result<Option<OutboxRecord>, DurableError>> {
+        Box::pin(DurableHost::claim_next_effect(
+            self,
+            address,
+            owner_id,
+            owner_epoch,
+        ))
+    }
+
+    fn mark_effect_delivered<'a>(
+        &'a self,
+        id: &'a DurableEffectId,
+        owner_id: &'a str,
+        owner_epoch: u64,
+    ) -> BoxFuture<'a, Result<(), DurableError>> {
+        Box::pin(DurableHost::mark_effect_delivered(
+            self,
+            id,
+            owner_id,
+            owner_epoch,
+        ))
+    }
+
+    fn mark_effect_unknown<'a>(
+        &'a self,
+        id: &'a DurableEffectId,
+        owner_id: &'a str,
+        owner_epoch: u64,
+        safe_cause: &'a str,
+    ) -> BoxFuture<'a, Result<(), DurableError>> {
+        Box::pin(DurableHost::mark_effect_unknown(
+            self,
+            id,
+            owner_id,
+            owner_epoch,
+            safe_cause,
+        ))
+    }
+
+    fn mark_effect_retry_or_fail<'a>(
+        &'a self,
+        id: &'a DurableEffectId,
+        owner_id: &'a str,
+        owner_epoch: u64,
+        safe_cause: &'a str,
+        retry_after: Option<Duration>,
+        max_attempts: u32,
+    ) -> BoxFuture<'a, Result<EffectStatus, DurableError>> {
+        Box::pin(DurableHost::mark_effect_retry_or_fail(
+            self,
+            id,
+            owner_id,
+            owner_epoch,
+            safe_cause,
+            retry_after,
+            max_attempts,
+        ))
+    }
+
+    fn reconcile_unknown<'a>(
+        &'a self,
+        id: &'a DurableEffectId,
+        action: ReconcileAction,
+        authorized: bool,
+    ) -> BoxFuture<'a, Result<EffectStatus, DurableError>> {
+        Box::pin(DurableHost::reconcile_unknown(self, id, action, authorized))
+    }
+
+    fn outbox_for<'a>(
+        &'a self,
+        address: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<OutboxRecord>, DurableError>> {
+        Box::pin(DurableHost::outbox_for(self, address))
+    }
+
+    fn confirm_source_offset<'a>(
+        &'a self,
+        source_stream: &'a str,
+        confirmed_offset: i64,
+    ) -> BoxFuture<'a, Result<(), DurableError>> {
+        Box::pin(DurableHost::confirm_source_offset(
+            self,
+            source_stream,
+            confirmed_offset,
+        ))
+    }
+
+    fn confirmed_source_offset<'a>(
+        &'a self,
+        source_stream: &'a str,
+    ) -> BoxFuture<'a, Result<i64, DurableError>> {
+        Box::pin(DurableHost::confirmed_source_offset(self, source_stream))
+    }
+
+    fn prune_completed_receipts(&self) -> BoxFuture<'_, Result<usize, DurableError>> {
+        Box::pin(DurableHost::prune_completed_receipts(self))
+    }
+
+    fn register_subscription<'a>(
+        &'a self,
+        sub_id: &'a str,
+        stream_id: &'a str,
+        max_in_flight: usize,
+    ) -> BoxFuture<'a, Result<u64, DurableError>> {
+        Box::pin(DurableHost::register_subscription(
+            self,
+            sub_id,
+            stream_id,
+            max_in_flight,
+        ))
+    }
+
+    fn poll_subscription<'a>(
+        &'a self,
+        sub_id: &'a str,
+        stream_id: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<SubscriptionPoll, DurableError>> {
+        Box::pin(DurableHost::poll_subscription(
+            self, sub_id, stream_id, limit,
+        ))
+    }
+
+    fn ack_subscription<'a>(
+        &'a self,
+        sub_id: &'a str,
+        stream_id: &'a str,
+        position: u64,
+    ) -> BoxFuture<'a, Result<u64, DurableError>> {
+        Box::pin(DurableHost::ack_subscription(
+            self, sub_id, stream_id, position,
+        ))
+    }
+
+    fn resync_subscription<'a>(
+        &'a self,
+        sub_id: &'a str,
+        stream_id: &'a str,
+        checkpoint_pos: u64,
+    ) -> BoxFuture<'a, Result<(), DurableError>> {
+        Box::pin(DurableHost::resync_subscription(
+            self,
+            sub_id,
+            stream_id,
+            checkpoint_pos,
+        ))
+    }
+
+    fn read_stream_after<'a>(
+        &'a self,
+        stream_id: &'a str,
+        after_pos: u64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<SubscriptionPoll, DurableError>> {
+        Box::pin(DurableHost::read_stream_after(
+            self, stream_id, after_pos, limit,
+        ))
+    }
+
+    fn stream_revision<'a>(
+        &'a self,
+        stream_id: &'a str,
+    ) -> BoxFuture<'a, Result<u64, DurableError>> {
+        Box::pin(DurableHost::stream_revision(self, stream_id))
+    }
+
+    fn install_staging_checkpoint<'a>(
+        &'a self,
+        stream_id: &'a str,
+        position: u64,
+        schema_version: u32,
+        snapshot: Vec<u8>,
+    ) -> BoxFuture<'a, Result<VerifiedCheckpoint, DurableError>> {
+        Box::pin(DurableHost::install_staging_checkpoint(
+            self,
+            stream_id,
+            position,
+            schema_version,
+            snapshot,
+        ))
+    }
+
+    fn verify_and_promote_checkpoint<'a>(
+        &'a self,
+        stream_id: &'a str,
+        generation: u64,
+        verify_snapshot: SnapshotVerifier<'a>,
+    ) -> BoxFuture<'a, Result<VerifiedCheckpoint, DurableError>> {
+        Box::pin(DurableHost::verify_and_promote_checkpoint(
+            self,
+            stream_id,
+            generation,
+            verify_snapshot,
+        ))
+    }
+
+    fn prune_stream_with_policy<'a>(
+        &'a self,
+        stream_id: &'a str,
+        retain_from_pos: u64,
+        policy: RetentionPolicy,
+    ) -> BoxFuture<'a, Result<CompactionReport, DurableError>> {
+        Box::pin(DurableHost::prune_stream_with_policy(
+            self,
+            stream_id,
+            retain_from_pos,
+            policy,
+        ))
+    }
+
+    fn load_checkpoints<'a>(
+        &'a self,
+        stream_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<VerifiedCheckpoint>, DurableError>> {
+        Box::pin(DurableHost::load_checkpoints(self, stream_id))
+    }
+
+    fn load_stream_range<'a>(
+        &'a self,
+        stream_id: &'a str,
+    ) -> BoxFuture<'a, Result<StreamRange, DurableError>> {
+        Box::pin(DurableHost::load_stream_range(self, stream_id))
+    }
+
+    fn load_replay_snapshot<'a>(
+        &'a self,
+        stream_id: &'a str,
+    ) -> BoxFuture<'a, Result<ReplaySnapshot, DurableError>> {
+        Box::pin(DurableHost::load_replay_snapshot(self, stream_id))
+    }
+
+    fn upsert_schedule<'a>(
+        &'a self,
+        spec: &'a ScheduleSpec,
+    ) -> BoxFuture<'a, Result<ScheduleRecord, DurableError>> {
+        Box::pin(DurableHost::upsert_schedule(self, spec))
+    }
+
+    fn cancel_schedule<'a>(
+        &'a self,
+        schedule_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, DurableError>> {
+        Box::pin(DurableHost::cancel_schedule(self, schedule_id))
+    }
+
+    fn schedule<'a>(
+        &'a self,
+        schedule_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ScheduleRecord>, DurableError>> {
+        Box::pin(DurableHost::schedule(self, schedule_id))
+    }
+
+    fn list_pending_schedules(&self) -> BoxFuture<'_, Result<Vec<ScheduleRecord>, DurableError>> {
+        Box::pin(DurableHost::list_pending_schedules(self))
+    }
+
+    fn claim_due_s4<'a>(
+        &'a self,
+        schedule_id: &'a str,
+        expected_generation: u64,
+        expected_next_run_ms: u64,
+    ) -> BoxFuture<'a, Result<Vec<DueOccurrence>, DurableError>> {
+        Box::pin(DurableHost::claim_due_s4(
+            self,
+            schedule_id,
+            expected_generation,
+            expected_next_run_ms,
+        ))
+    }
+
+    fn admit_due_msg5<'a>(
+        &'a self,
+        known_handlers: Option<&'a BTreeSet<String>>,
+    ) -> BoxFuture<'a, Result<AdmitDueReport, DurableError>> {
+        Box::pin(DurableHost::admit_due_msg5(self, known_handlers))
+    }
+
+    fn durable_diagnostics(&self) -> BoxFuture<'_, Result<DurableDiagnostics, DurableError>> {
+        Box::pin(DurableHost::durable_diagnostics(self))
+    }
+}
+
+/// Cheaply cloneable, type-erased [`DurableHost`] handle hiding the concrete durable
+/// backend (`MemoryDurableHost`, `SqliteDurableHost`, `PostgresDurableHost`) behind an [`Arc`].
+#[derive(Clone)]
+pub struct DynDurableHost {
+    inner: Arc<dyn ErasedDurableHost>,
+}
+
+impl DynDurableHost {
+    /// Erase any [`DurableHost`] behind a [`DynDurableHost`].
+    ///
+    /// Passing an already-erased [`DynDurableHost`] reuses its existing [`Arc`].
+    #[must_use]
+    pub fn new<H: DurableHost + 'static>(host: H) -> Self {
+        let any: &dyn Any = &host;
+        if let Some(existing) = any.downcast_ref::<Self>() {
+            return existing.clone();
+        }
+        Self {
+            inner: Arc::new(host),
+        }
+    }
+}
+
+impl fmt::Debug for DynDurableHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynDurableHost").finish_non_exhaustive()
+    }
+}
+
+impl DurableHost for DynDurableHost {
+    async fn claim_owner(
+        &self,
+        address: &str,
+        owner_id: &str,
+        epoch: u64,
+    ) -> Result<DurableActor, DurableError> {
+        self.inner.claim_owner(address, owner_id, epoch).await
+    }
+
+    async fn admit(&self, req: &AdmitRequest) -> Result<AdmitOutcome, DurableError> {
+        self.inner.admit(req).await
+    }
+
+    async fn peek_head(&self, address: &str) -> Result<Option<InboxEntry>, DurableError> {
+        self.inner.peek_head(address).await
+    }
+
+    async fn actor(&self, address: &str) -> Result<Option<DurableActor>, DurableError> {
+        self.inner.actor(address).await
+    }
+
+    async fn list_actor_addresses(&self, prefix: &str) -> Result<Vec<String>, DurableError> {
+        self.inner.list_actor_addresses(prefix).await
+    }
+
+    async fn receipt(&self, receipt_key: &str) -> Result<Option<DurableReceipt>, DurableError> {
+        self.inner.receipt(receipt_key).await
+    }
+
+    async fn complete_turn_guarded(
+        &self,
+        commit: TurnCommit,
+        schedule_ops: &[ScheduleOp],
+        stream_guard: Option<&StreamRevisionGuard>,
+    ) -> Result<AckStatus, DurableError> {
+        self.inner
+            .complete_turn_guarded(commit, schedule_ops, stream_guard)
+            .await
+    }
+
+    async fn record_turn_failure(
+        &self,
+        failure: &TurnFailure<'_>,
+    ) -> Result<InboxEntry, DurableError> {
+        self.inner.record_turn_failure(failure).await
+    }
+
+    async fn manual_retry_head(
+        &self,
+        address: &str,
+        authorized: bool,
+    ) -> Result<InboxEntry, DurableError> {
+        self.inner.manual_retry_head(address, authorized).await
+    }
+
+    async fn claim_next_effect(
+        &self,
+        address: &str,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> Result<Option<OutboxRecord>, DurableError> {
+        self.inner
+            .claim_next_effect(address, owner_id, owner_epoch)
+            .await
+    }
+
+    async fn mark_effect_delivered(
+        &self,
+        id: &DurableEffectId,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> Result<(), DurableError> {
+        self.inner
+            .mark_effect_delivered(id, owner_id, owner_epoch)
+            .await
+    }
+
+    async fn mark_effect_unknown(
+        &self,
+        id: &DurableEffectId,
+        owner_id: &str,
+        owner_epoch: u64,
+        safe_cause: &str,
+    ) -> Result<(), DurableError> {
+        self.inner
+            .mark_effect_unknown(id, owner_id, owner_epoch, safe_cause)
+            .await
+    }
+
+    async fn mark_effect_retry_or_fail(
+        &self,
+        id: &DurableEffectId,
+        owner_id: &str,
+        owner_epoch: u64,
+        safe_cause: &str,
+        retry_after: Option<Duration>,
+        max_attempts: u32,
+    ) -> Result<EffectStatus, DurableError> {
+        self.inner
+            .mark_effect_retry_or_fail(
+                id,
+                owner_id,
+                owner_epoch,
+                safe_cause,
+                retry_after,
+                max_attempts,
+            )
+            .await
+    }
+
+    async fn reconcile_unknown(
+        &self,
+        id: &DurableEffectId,
+        action: ReconcileAction,
+        authorized: bool,
+    ) -> Result<EffectStatus, DurableError> {
+        self.inner.reconcile_unknown(id, action, authorized).await
+    }
+
+    async fn outbox_for(&self, address: &str) -> Result<Vec<OutboxRecord>, DurableError> {
+        self.inner.outbox_for(address).await
+    }
+
+    async fn confirm_source_offset(
+        &self,
+        source_stream: &str,
+        confirmed_offset: i64,
+    ) -> Result<(), DurableError> {
+        self.inner
+            .confirm_source_offset(source_stream, confirmed_offset)
+            .await
+    }
+
+    async fn confirmed_source_offset(&self, source_stream: &str) -> Result<i64, DurableError> {
+        self.inner.confirmed_source_offset(source_stream).await
+    }
+
+    async fn prune_completed_receipts(&self) -> Result<usize, DurableError> {
+        self.inner.prune_completed_receipts().await
+    }
+
+    async fn register_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        max_in_flight: usize,
+    ) -> Result<u64, DurableError> {
+        self.inner
+            .register_subscription(sub_id, stream_id, max_in_flight)
+            .await
+    }
+
+    async fn poll_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        limit: usize,
+    ) -> Result<SubscriptionPoll, DurableError> {
+        self.inner.poll_subscription(sub_id, stream_id, limit).await
+    }
+
+    async fn ack_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        position: u64,
+    ) -> Result<u64, DurableError> {
+        self.inner
+            .ack_subscription(sub_id, stream_id, position)
+            .await
+    }
+
+    async fn resync_subscription(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+        checkpoint_pos: u64,
+    ) -> Result<(), DurableError> {
+        self.inner
+            .resync_subscription(sub_id, stream_id, checkpoint_pos)
+            .await
+    }
+
+    async fn read_stream_after(
+        &self,
+        stream_id: &str,
+        after_pos: u64,
+        limit: usize,
+    ) -> Result<SubscriptionPoll, DurableError> {
+        self.inner
+            .read_stream_after(stream_id, after_pos, limit)
+            .await
+    }
+
+    async fn stream_revision(&self, stream_id: &str) -> Result<u64, DurableError> {
+        self.inner.stream_revision(stream_id).await
+    }
+
+    async fn install_staging_checkpoint(
+        &self,
+        stream_id: &str,
+        position: u64,
+        schema_version: u32,
+        snapshot: Vec<u8>,
+    ) -> Result<VerifiedCheckpoint, DurableError> {
+        self.inner
+            .install_staging_checkpoint(stream_id, position, schema_version, snapshot)
+            .await
+    }
+
+    async fn verify_and_promote_checkpoint<F>(
+        &self,
+        stream_id: &str,
+        generation: u64,
+        verify_snapshot: F,
+    ) -> Result<VerifiedCheckpoint, DurableError>
+    where
+        F: Fn(u32, &[u8]) -> Result<(), String> + Send,
+    {
+        let guard = Mutex::new(verify_snapshot);
+        let verifier = |schema: u32, bytes: &[u8]| {
+            let f = guard.lock().unwrap_or_else(PoisonError::into_inner);
+            f(schema, bytes)
+        };
+        self.inner
+            .verify_and_promote_checkpoint(stream_id, generation, &verifier)
+            .await
+    }
+
+    async fn prune_stream_with_policy(
+        &self,
+        stream_id: &str,
+        retain_from_pos: u64,
+        policy: RetentionPolicy,
+    ) -> Result<CompactionReport, DurableError> {
+        self.inner
+            .prune_stream_with_policy(stream_id, retain_from_pos, policy)
+            .await
+    }
+
+    async fn load_checkpoints(
+        &self,
+        stream_id: &str,
+    ) -> Result<Vec<VerifiedCheckpoint>, DurableError> {
+        self.inner.load_checkpoints(stream_id).await
+    }
+
+    async fn load_stream_range(
+        &self,
+        stream_id: &str,
+    ) -> Result<(u64, u64, Vec<StreamEvent>), DurableError> {
+        self.inner.load_stream_range(stream_id).await
+    }
+
+    async fn load_replay_snapshot(&self, stream_id: &str) -> Result<ReplaySnapshot, DurableError> {
+        self.inner.load_replay_snapshot(stream_id).await
+    }
+
+    async fn upsert_schedule(&self, spec: &ScheduleSpec) -> Result<ScheduleRecord, DurableError> {
+        self.inner.upsert_schedule(spec).await
+    }
+
+    async fn cancel_schedule(&self, schedule_id: &str) -> Result<bool, DurableError> {
+        self.inner.cancel_schedule(schedule_id).await
+    }
+
+    async fn schedule(&self, schedule_id: &str) -> Result<Option<ScheduleRecord>, DurableError> {
+        self.inner.schedule(schedule_id).await
+    }
+
+    async fn list_pending_schedules(&self) -> Result<Vec<ScheduleRecord>, DurableError> {
+        self.inner.list_pending_schedules().await
+    }
+
+    async fn claim_due_s4(
+        &self,
+        schedule_id: &str,
+        expected_generation: u64,
+        expected_next_run_ms: u64,
+    ) -> Result<Vec<DueOccurrence>, DurableError> {
+        self.inner
+            .claim_due_s4(schedule_id, expected_generation, expected_next_run_ms)
+            .await
+    }
+
+    async fn admit_due_msg5(
+        &self,
+        known_handlers: Option<&BTreeSet<String>>,
+    ) -> Result<AdmitDueReport, DurableError> {
+        self.inner.admit_due_msg5(known_handlers).await
+    }
+
+    async fn durable_diagnostics(&self) -> Result<DurableDiagnostics, DurableError> {
+        self.inner.durable_diagnostics().await
+    }
 }
 
 #[cfg(test)]
@@ -2388,8 +3436,23 @@ mod tests {
         host.verify_and_promote_checkpoint(stream, cp2.generation, |_, _| Ok(()))
             .expect("promote cp2");
 
+        let corrupt_checkpoint = |stream_id: &str, generation: u64| -> bool {
+            let mut guard = host.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(stream) = guard.streams.get_mut(stream_id)
+                && let Some(cp) = stream.checkpoints.get_mut(&generation)
+            {
+                if let Some(first) = cp.snapshot.first_mut() {
+                    *first ^= 0xFF;
+                } else {
+                    cp.snapshot.push(0xFF);
+                }
+                return true;
+            }
+            false
+        };
+
         // Corrupt active cp2 while cp1 + full unpruned suffix exist -> falls back to cp1!
-        assert!(host.corrupt_checkpoint_for_test(stream, cp2.generation));
+        assert!(corrupt_checkpoint(stream, cp2.generation));
         let recovered =
             EventSourcedReplayEngine::replay(&host, stream, NumAgg(0), &NumCodec, &NumCodec)
                 .await
@@ -2415,7 +3478,7 @@ mod tests {
         )
         .expect("prune 1..=5");
 
-        assert!(host.corrupt_checkpoint_for_test(stream, cp3.generation));
+        assert!(corrupt_checkpoint(stream, cp3.generation));
         let replay_err =
             EventSourcedReplayEngine::replay(&host, stream, NumAgg(0), &NumCodec, &NumCodec)
                 .await
@@ -2492,5 +3555,143 @@ mod tests {
         // Acking 1 advances contiguous prefix through 2.
         assert_eq!(tracker.ack(0, 1), 2);
         assert_eq!(tracker.available_slots(2), 2);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end verification of durable_diagnostics and ManualReplayer::dry_run"
+    )]
+    async fn memory_durable_diagnostics_and_dry_run_replayer() {
+        use crate::dedup::{DryRunStatus, FailureLog, ManualReplayer};
+        use crate::kv::MemoryStore;
+
+        let clock = ManualClock::new(1_000);
+        let host = MemoryDurableHost::new(clock.clone());
+        host.claim_owner("room:1", "w1", 1).expect("claim1");
+        host.claim_owner("room:2", "w1", 1).expect("claim2");
+
+        // Commit turn with two outbox effects + 1 stream fact on room:1.
+        host.admit(&AdmitRequest {
+            address: String::from("room:1"),
+            receipt_key: String::from("r:1"),
+            codec: String::from("json"),
+            payload: b"cmd1".to_vec(),
+            policy: DeliveryPolicy::EffectivelyOnce,
+            source_id: None,
+            source_stream: None,
+            inbox_capacity: 8,
+        })
+        .expect("admit1");
+        host.complete_turn(TurnCommit {
+            address: String::from("room:1"),
+            expected_seq: 1,
+            expected_revision: 0,
+            owner_id: String::from("w1"),
+            owner_epoch: 1,
+            kind: TurnCommitKind::Commit {
+                schema_version: 1,
+                next_snapshot: b"s1".to_vec(),
+                cached_reply: None,
+                operation_key: None,
+                facts: vec![FactSpec {
+                    stream_id: String::from("es:room:1"),
+                    schema_version: 1,
+                    payload: b"f1".to_vec(),
+                }],
+                effects: vec![
+                    OutboxSpec {
+                        target: String::from("webhook"),
+                        payload: b"e0".to_vec(),
+                        idempotent: false,
+                    },
+                    OutboxSpec {
+                        target: String::from("webhook"),
+                        payload: b"e1".to_vec(),
+                        idempotent: false,
+                    },
+                ],
+            },
+            receipt_ttl: None,
+        })
+        .expect("commit1");
+        let claimed = host
+            .claim_next_effect("room:1", "w1", 1)
+            .expect("claim eff")
+            .expect("some");
+        host.mark_effect_unknown(&claimed.id, "w1", 1, "timeout")
+            .expect("mark unknown");
+
+        // Exhaust inbox on room:2.
+        host.admit(&AdmitRequest {
+            address: String::from("room:2"),
+            receipt_key: String::from("r:2"),
+            codec: String::from("json"),
+            payload: b"bad".to_vec(),
+            policy: DeliveryPolicy::EffectivelyOnce,
+            source_id: None,
+            source_stream: None,
+            inbox_capacity: 8,
+        })
+        .expect("admit2");
+        host.record_turn_failure(&TurnFailure {
+            address: "room:2",
+            expected_seq: 1,
+            owner_id: "w1",
+            owner_epoch: 1,
+            safe_cause: "boom",
+            backoff: Duration::from_secs(1),
+            max_attempts: 1,
+        })
+        .expect("fail");
+
+        // Register lagging subscription and schedule.
+        host.register_subscription("sub1", "es:room:1", 4);
+        host.upsert_schedule(&ScheduleSpec::one_shot(
+            "sched:1",
+            "room:1",
+            "tick",
+            b"{}".to_vec(),
+            5_000,
+        ));
+
+        let diag = DurableHost::durable_diagnostics(&host)
+            .await
+            .expect("diagnostics");
+        assert_eq!(diag.actors_count, 2);
+        assert_eq!(diag.pending_inbox_total, 1);
+        assert_eq!(diag.pending_outbox_total, 1);
+        assert_eq!(diag.unknown_effects.len(), 1);
+        assert_eq!(diag.unknown_effects[0].blocked_count, 1);
+        assert_eq!(
+            diag.unknown_effects[0].last_error.as_deref(),
+            Some("timeout")
+        );
+        assert_eq!(diag.exhausted_inboxes.len(), 1);
+        assert_eq!(diag.exhausted_inboxes[0].address, "room:2");
+        assert_eq!(diag.subscriptions.len(), 1);
+        assert_eq!(diag.subscriptions[0].lag, 1);
+        assert_eq!(diag.unpruned_receipts, 2);
+        assert_eq!(diag.active_schedules, 1);
+
+        // Verify ManualReplayer::dry_run does not mutate FailureLog.
+        let kv = MemoryStore::new(clock.clone());
+        let log = FailureLog::new(kv, clock);
+        log.record(1, "s:allow", b"a".to_vec(), "err1", None)
+            .await
+            .expect("rec1");
+        log.record(2, "s:deny", b"bb".to_vec(), "err2", None)
+            .await
+            .expect("rec2");
+        let dry = ManualReplayer::dry_run(&log, 16, |rec| rec.scope_key.contains("allow"))
+            .await
+            .expect("dry_run");
+        assert_eq!(dry.would_replay.len(), 1);
+        assert_eq!(dry.would_replay[0].id, 1);
+        assert_eq!(dry.would_replay[0].status, DryRunStatus::WouldReplay);
+        assert_eq!(dry.unauthorized.len(), 1);
+        assert_eq!(dry.unauthorized[0].id, 2);
+        assert_eq!(dry.unauthorized[0].status, DryRunStatus::Unauthorized);
+        assert_eq!(log.list_all(16).await.expect("still intact").len(), 2);
     }
 }

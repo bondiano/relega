@@ -20,20 +20,21 @@ use std::time::Duration;
 use relega_core::messaging::{AckStatus, AdmissionLevel, DeliveryPolicy, GapReport};
 use relega_storage::{
     AdmitDueReport, AdmitOutcome, AdmitRequest, BackendErrorKind, CheckpointState, Clock,
-    CompactionReport, DueOccurrence, DurableActor, DurableEffectId, DurableError, DurableHost,
-    DurableReceipt, EffectStatus, InboxEntry, LatePolicy, OutboxRecord, PruneBoundaryPlan,
-    ReconcileAction, Recurrence, ReplaySnapshot, RetentionPolicy, SCHEDULE_INBOX_CODEC, ScheduleOp,
-    ScheduleRecord, ScheduleSpec, ScheduledCommandEnvelope, StorageError, StreamCheckpoint,
-    StreamEvent, StreamRevisionGuard, SubInFlightTracker, SubscriberRetentionMode,
-    SubscriptionPoll, SystemClock, TurnCommit, TurnCommitKind, TurnFailure, VerifiedCheckpoint,
+    CompactionReport, DueOccurrence, DurableActor, DurableDiagnostics, DurableEffectId,
+    DurableError, DurableHost, DurableReceipt, EffectStatus, ExhaustedInboxInfo, InboxEntry,
+    LatePolicy, OutboxRecord, PruneBoundaryPlan, ReconcileAction, Recurrence, ReplaySnapshot,
+    RetentionPolicy, SCHEDULE_INBOX_CODEC, ScheduleOp, ScheduleRecord, ScheduleSpec,
+    ScheduledCommandEnvelope, StorageError, StreamCheckpoint, StreamEvent, StreamRevisionGuard,
+    SubInFlightTracker, SubscriberRetentionMode, SubscriptionLagInfo, SubscriptionPoll,
+    SystemClock, TurnCommit, TurnCommitKind, TurnFailure, UnknownEffectInfo, VerifiedCheckpoint,
     compute_advance_plan, compute_prune_boundary, decode_missed_policy, encode_missed_policy,
     validate_checkpoint_promotion, validate_stream_guard_facts,
 };
 use tokio::sync::Mutex as AsyncMutex;
-use tokio_postgres::{IsolationLevel, Row, Transaction};
+use tokio_postgres::{Client, IsolationLevel, Row, Transaction};
 
 use crate::kv::{PG_MAX_IDENT_LEN, validate_pg_ident};
-use crate::pool::{PgPool, map_pg_err};
+use crate::pool::{PgPool, StatementCache, map_pg_err};
 
 /// Default table name prefix for [`PostgresDurableHost`] tables (`durable_*`).
 pub const DEFAULT_DURABLE_PREFIX: &str = "durable";
@@ -69,12 +70,190 @@ pub enum PgCrashPoint {
 type SubKey = (String, String);
 type SubTrackerMap = BTreeMap<SubKey, Arc<AsyncMutex<SubInFlightTracker>>>;
 
+/// Precomputed prefixed SQL statements for hot-path [`PostgresDurableHost`] queries
+/// and mutations, eliminating per-call string formatting and enabling per-connection
+/// prepared statement reuse via [`StatementCache`].
+struct DurableSql {
+    select_sub_cursor: String,
+    select_actor_claim: String,
+    update_actor_owner: String,
+    insert_actor_init: String,
+    select_actor_full: String,
+    select_actor_owner: String,
+    select_actor_turn_precond: String,
+    list_actor_addresses: String,
+    select_receipt_admit: String,
+    select_receipt_full: String,
+    insert_receipt: String,
+    update_receipt_complete: String,
+    count_inbox: String,
+    select_actor_completed_seq: String,
+    max_inbox_seq: String,
+    insert_inbox: String,
+    select_inbox_head: String,
+    select_inbox_head_seq: String,
+    delete_inbox_entry: String,
+    update_inbox_failure: String,
+    reset_inbox_head: String,
+    insert_domain_op: String,
+    update_actor_commit: String,
+    update_actor_reject: String,
+    select_stream_rev: String,
+    select_stream_meta_bounds: String,
+    insert_stream_fact: String,
+    upsert_stream_meta_bounds: String,
+    insert_outbox: String,
+    select_outbox_head: String,
+    select_outbox_for: String,
+    update_outbox_unknown_prior: String,
+    update_outbox_claimed: String,
+    update_outbox_delivered: String,
+    update_outbox_unknown: String,
+    select_outbox_attempts: String,
+    update_outbox_retry: String,
+    select_timer_gen: String,
+    upsert_timer: String,
+    cancel_timer: String,
+}
+
+impl DurableSql {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "preformatted SQL statement catalog for one validated table prefix"
+    )]
+    fn new(p: &str) -> Self {
+        Self {
+            select_sub_cursor: format!(
+                "SELECT acked_pos FROM \"{p}_subscriptions\" WHERE subscription_id = $1 AND stream_id = $2"
+            ),
+            select_actor_claim: format!(
+                "SELECT schema_version, revision, owner_epoch, snapshot, completed_seq FROM \"{p}_actors\" WHERE address = $1"
+            ),
+            update_actor_owner: format!(
+                "UPDATE \"{p}_actors\" SET owner_id = $2, owner_epoch = $3, updated_at_ms = $4 WHERE address = $1"
+            ),
+            insert_actor_init: format!(
+                "INSERT INTO \"{p}_actors\" (address, schema_version, revision, owner_id, owner_epoch, snapshot, completed_seq, updated_at_ms) VALUES ($1, 0, 0, $2, $3, $4, 0, $5)"
+            ),
+            select_actor_full: format!(
+                "SELECT address, schema_version, revision, owner_id, owner_epoch, snapshot, completed_seq FROM \"{p}_actors\" WHERE address = $1"
+            ),
+            select_actor_owner: format!(
+                "SELECT owner_id, owner_epoch FROM \"{p}_actors\" WHERE address = $1"
+            ),
+            select_actor_turn_precond: format!(
+                "SELECT revision, owner_id, owner_epoch FROM \"{p}_actors\" WHERE address = $1"
+            ),
+            list_actor_addresses: format!(
+                "SELECT address FROM \"{p}_actors\" WHERE left(address, char_length($1)) = $1 ORDER BY address ASC"
+            ),
+            select_receipt_admit: format!(
+                "SELECT address, payload_bytes, seq, status, cached_outcome FROM \"{p}_receipts\" WHERE receipt_key = $1"
+            ),
+            select_receipt_full: format!(
+                "SELECT receipt_key, address, seq, status, cached_outcome, source_id FROM \"{p}_receipts\" WHERE receipt_key = $1"
+            ),
+            insert_receipt: format!(
+                "INSERT INTO \"{p}_receipts\" (receipt_key, address, payload_bytes, seq, status, cached_outcome, source_stream, source_id, completed_at_ms, expires_at_ms) VALUES ($1, $2, $3, $4, 'accepted', NULL, $5, $6, NULL, NULL)"
+            ),
+            update_receipt_complete: format!(
+                "UPDATE \"{p}_receipts\" SET status = $2, cached_outcome = $3, completed_at_ms = $4, expires_at_ms = $5 WHERE receipt_key = $1"
+            ),
+            count_inbox: format!("SELECT COUNT(*) FROM \"{p}_inbox\" WHERE address = $1"),
+            select_actor_completed_seq: format!(
+                "SELECT completed_seq FROM \"{p}_actors\" WHERE address = $1"
+            ),
+            max_inbox_seq: format!(
+                "SELECT COALESCE(MAX(seq), 0) FROM \"{p}_inbox\" WHERE address = $1"
+            ),
+            insert_inbox: format!(
+                "INSERT INTO \"{p}_inbox\" (address, seq, receipt_key, codec, payload, attempts, next_retry_ms, last_error, exhausted) VALUES ($1, $2, $3, $4, $5, 0, 0, NULL, FALSE)"
+            ),
+            select_inbox_head: format!(
+                "SELECT address, seq, receipt_key, codec, payload, attempts, next_retry_ms, last_error, exhausted FROM \"{p}_inbox\" WHERE address = $1 ORDER BY seq ASC LIMIT 1"
+            ),
+            select_inbox_head_seq: format!(
+                "SELECT seq, receipt_key FROM \"{p}_inbox\" WHERE address = $1 ORDER BY seq ASC LIMIT 1"
+            ),
+            delete_inbox_entry: format!(
+                "DELETE FROM \"{p}_inbox\" WHERE address = $1 AND seq = $2"
+            ),
+            update_inbox_failure: format!(
+                "UPDATE \"{p}_inbox\" SET attempts = $3, next_retry_ms = $4, last_error = $5, exhausted = $6 WHERE address = $1 AND seq = $2"
+            ),
+            reset_inbox_head: format!(
+                "UPDATE \"{p}_inbox\" SET attempts = 0, next_retry_ms = 0, exhausted = FALSE WHERE address = $1 AND seq = $2"
+            ),
+            insert_domain_op: format!(
+                "INSERT INTO \"{p}_domain_ops\" (op_key, result_bytes) VALUES ($1, $2) ON CONFLICT (op_key) DO NOTHING"
+            ),
+            update_actor_commit: format!(
+                "UPDATE \"{p}_actors\" SET schema_version = $2, revision = revision + 1, snapshot = $3, completed_seq = $4, updated_at_ms = $5 WHERE address = $1"
+            ),
+            update_actor_reject: format!(
+                "UPDATE \"{p}_actors\" SET completed_seq = $2, updated_at_ms = $3 WHERE address = $1"
+            ),
+            select_stream_rev: format!(
+                "SELECT latest_pos FROM \"{p}_stream_meta\" WHERE stream_id = $1"
+            ),
+            select_stream_meta_bounds: format!(
+                "SELECT earliest_pos, latest_pos FROM \"{p}_stream_meta\" WHERE stream_id = $1"
+            ),
+            insert_stream_fact: format!(
+                "INSERT INTO \"{p}_stream\" (stream_id, pos, address, turn_seq, schema_version, fact_bytes) VALUES ($1, $2, $3, $4, $5, $6)"
+            ),
+            upsert_stream_meta_bounds: format!(
+                "INSERT INTO \"{p}_stream_meta\" (stream_id, earliest_pos, latest_pos) VALUES ($1, $2, $3) ON CONFLICT (stream_id) DO UPDATE SET earliest_pos = $2, latest_pos = $3"
+            ),
+            insert_outbox: format!(
+                "INSERT INTO \"{p}_outbox\" (address, seq, idx, target, payload, idempotent, status, claim_owner, claim_epoch, attempts, next_retry_ms, last_error) VALUES ($1, $2, $3, $4, $5, $6, 'pending', NULL, 0, 0, 0, NULL)"
+            ),
+            select_outbox_head: format!(
+                "SELECT address, seq, idx, target, payload, idempotent, status, claim_owner, claim_epoch, attempts, next_retry_ms, last_error FROM \"{p}_outbox\" WHERE address = $1 AND status NOT IN ('delivered', 'failed') ORDER BY seq ASC, idx ASC LIMIT 1"
+            ),
+            select_outbox_for: format!(
+                "SELECT address, seq, idx, target, payload, idempotent, status, claim_owner, claim_epoch, attempts, next_retry_ms, last_error FROM \"{p}_outbox\" WHERE address = $1 ORDER BY seq ASC, idx ASC"
+            ),
+            update_outbox_unknown_prior: format!(
+                "UPDATE \"{p}_outbox\" SET status = 'unknown', last_error = $4 WHERE address = $1 AND seq = $2 AND idx = $3"
+            ),
+            update_outbox_claimed: format!(
+                "UPDATE \"{p}_outbox\" SET status = 'claimed', claim_owner = $4, claim_epoch = $5, attempts = $6 WHERE address = $1 AND seq = $2 AND idx = $3"
+            ),
+            update_outbox_delivered: format!(
+                "UPDATE \"{p}_outbox\" SET status = 'delivered', last_error = NULL WHERE address = $1 AND seq = $2 AND idx = $3 AND status = 'claimed' AND claim_epoch = $4"
+            ),
+            update_outbox_unknown: format!(
+                "UPDATE \"{p}_outbox\" SET status = 'unknown', last_error = $4 WHERE address = $1 AND seq = $2 AND idx = $3 AND claim_epoch = $5"
+            ),
+            select_outbox_attempts: format!(
+                "SELECT attempts FROM \"{p}_outbox\" WHERE address = $1 AND seq = $2 AND idx = $3 AND claim_epoch = $4"
+            ),
+            update_outbox_retry: format!(
+                "UPDATE \"{p}_outbox\" SET status = $4, next_retry_ms = $5, last_error = $6 WHERE address = $1 AND seq = $2 AND idx = $3"
+            ),
+            select_timer_gen: format!(
+                "SELECT generation FROM \"{p}_timers\" WHERE schedule_id = $1"
+            ),
+            upsert_timer: format!(
+                "INSERT INTO \"{p}_timers\" (schedule_id, generation, occurrence_seq, target_address, handler_name, codec, payload, next_run_ms, interval_ms, late_max_ms, missed_policy, inbox_capacity, active, unknown_preserved) VALUES ($1, $2, 0, $3, $4, $5, $6, $7, $8, $9, $10, $11, TRUE, FALSE) ON CONFLICT (schedule_id) DO UPDATE SET generation = EXCLUDED.generation, occurrence_seq = 0, target_address = EXCLUDED.target_address, handler_name = EXCLUDED.handler_name, codec = EXCLUDED.codec, payload = EXCLUDED.payload, next_run_ms = EXCLUDED.next_run_ms, interval_ms = EXCLUDED.interval_ms, late_max_ms = EXCLUDED.late_max_ms, missed_policy = EXCLUDED.missed_policy, inbox_capacity = EXCLUDED.inbox_capacity, active = TRUE, unknown_preserved = FALSE"
+            ),
+            cancel_timer: format!(
+                "UPDATE \"{p}_timers\" SET active = FALSE WHERE schedule_id = $1"
+            ),
+        }
+    }
+}
+
+const ADVISORY_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))";
+
 /// Multi-connection PostgreSQL [`DurableHost`] supporting two-transaction durable turns,
 /// fenced outbox delivery, stream subscriptions, schedules, and two-phase stream compaction.
 #[derive(Clone)]
 pub struct PostgresDurableHost<C = SystemClock> {
     pool: PgPool,
     prefix: Arc<str>,
+    sql: Arc<DurableSql>,
     clock: C,
     crash_point: Arc<Mutex<Option<PgCrashPoint>>>,
     in_flight_subs: Arc<Mutex<SubTrackerMap>>,
@@ -108,6 +287,7 @@ impl<C: Clock> PostgresDurableHost<C> {
         let host = Self {
             pool,
             prefix: Arc::from(prefix),
+            sql: Arc::new(DurableSql::new(prefix)),
             clock,
             crash_point: Arc::new(Mutex::new(None)),
             in_flight_subs: Arc::new(Mutex::new(BTreeMap::new())),
@@ -123,6 +303,7 @@ impl<C: Clock> PostgresDurableHost<C> {
         let host = Self {
             pool,
             prefix: Arc::from(prefix),
+            sql: Arc::new(DurableSql::new(prefix)),
             clock,
             crash_point: Arc::new(Mutex::new(None)),
             in_flight_subs: Arc::new(Mutex::new(BTreeMap::new())),
@@ -173,14 +354,13 @@ impl<C: Clock> PostgresDurableHost<C> {
         sub_id: &str,
         stream_id: &str,
     ) -> Result<u64, DurableError> {
-        let client = self.pool.checkout().await?;
-        let sel = format!(
-            "SELECT acked_pos FROM \"{}_subscriptions\"
-             WHERE subscription_id = $1 AND stream_id = $2",
-            self.prefix
-        );
+        let mut client = self.pool.checkout().await?;
+        let stmt = client
+            .prepare_cached(&self.sql.select_sub_cursor)
+            .await
+            .map_err(map_pg_err)?;
         let acked: i64 = client
-            .query_opt(&sel, &[&sub_id, &stream_id])
+            .query_opt(&stmt, &[&sub_id, &stream_id])
             .await
             .map_err(map_pg_err)?
             .ok_or(DurableError::NotFound)?
@@ -230,16 +410,18 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
             let now = self.now_i64();
             let epoch_i64 = u64_to_i64(epoch);
             let mut client = self.pool.checkout().await?;
-            let tx = client.transaction().await.map_err(map_pg_err)?;
-            advisory_lock(&tx, &self.lock_key("addr", &address)).await?;
+            let (tx, mut cache) = client.transaction_with_cache().await.map_err(map_pg_err)?;
+            advisory_lock_cached(&tx, &mut cache, &self.lock_key("addr", &address)).await?;
 
-            let sel = format!(
-                "SELECT schema_version, revision, owner_epoch, snapshot, completed_seq
-                 FROM \"{}_actors\" WHERE address = $1",
-                self.prefix
-            );
             let res: Result<DurableActor, DurableError> = async {
-                let existing = tx.query_opt(&sel, &[&address]).await.map_err(map_pg_err)?;
+                let sel_stmt = cache
+                    .prepare(&tx, &self.sql.select_actor_claim)
+                    .await
+                    .map_err(map_pg_err)?;
+                let existing = tx
+                    .query_opt(&sel_stmt, &[&address])
+                    .await
+                    .map_err(map_pg_err)?;
                 if let Some(row) = existing {
                     let schema_version = i32_to_u32(row.get(0));
                     let rev: i64 = row.get(1);
@@ -249,12 +431,11 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                     if epoch_i64 <= old_epoch {
                         return Err(DurableError::StaleOwner);
                     }
-                    let upd = format!(
-                        "UPDATE \"{}_actors\" SET owner_id = $2, owner_epoch = $3, updated_at_ms = $4
-                         WHERE address = $1",
-                        self.prefix
-                    );
-                    tx.execute(&upd, &[&address, &owner_id, &epoch_i64, &now])
+                    let upd_stmt = cache
+                        .prepare(&tx, &self.sql.update_actor_owner)
+                        .await
+                        .map_err(map_pg_err)?;
+                    tx.execute(&upd_stmt, &[&address, &owner_id, &epoch_i64, &now])
                         .await
                         .map_err(map_pg_err)?;
                     Ok(DurableActor {
@@ -268,13 +449,11 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                     })
                 } else {
                     let empty: Vec<u8> = Vec::new();
-                    let ins = format!(
-                        "INSERT INTO \"{}_actors\"
-                         (address, schema_version, revision, owner_id, owner_epoch, snapshot, completed_seq, updated_at_ms)
-                         VALUES ($1, 0, 0, $2, $3, $4, 0, $5)",
-                        self.prefix
-                    );
-                    tx.execute(&ins, &[&address, &owner_id, &epoch_i64, &empty, &now])
+                    let ins_stmt = cache
+                        .prepare(&tx, &self.sql.insert_actor_init)
+                        .await
+                        .map_err(map_pg_err)?;
+                    tx.execute(&ins_stmt, &[&address, &owner_id, &epoch_i64, &empty, &now])
                         .await
                         .map_err(map_pg_err)?;
                     Ok(DurableActor {
@@ -303,11 +482,11 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                 return Err(DurableError::UnsupportedPolicy(req.policy));
             }
             let mut client = self.pool.checkout().await?;
-            let tx = client.transaction().await.map_err(map_pg_err)?;
+            let (tx, mut cache) = client.transaction_with_cache().await.map_err(map_pg_err)?;
             // Canonical lock order: addr -> rcpt.
-            advisory_lock(&tx, &self.lock_key("addr", &req.address)).await?;
-            advisory_lock(&tx, &self.lock_key("rcpt", &req.receipt_key)).await?;
-            let outcome = match admit_pg_tx(&tx, &self.prefix, &req).await {
+            advisory_lock_cached(&tx, &mut cache, &self.lock_key("addr", &req.address)).await?;
+            advisory_lock_cached(&tx, &mut cache, &self.lock_key("rcpt", &req.receipt_key)).await?;
+            let outcome = match admit_pg_tx(&tx, &mut cache, &self.sql, &req).await {
                 Ok(out) => out,
                 Err(err) => return rollback_and_return(tx, err).await,
             };
@@ -328,14 +507,13 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
     ) -> impl Future<Output = Result<Option<InboxEntry>, DurableError>> + Send {
         let address = address.to_owned();
         async move {
-            let client = self.pool.checkout().await?;
-            let sql = format!(
-                "SELECT address, seq, receipt_key, codec, payload, attempts, next_retry_ms, last_error, exhausted
-                 FROM \"{}_inbox\" WHERE address = $1 ORDER BY seq ASC LIMIT 1",
-                self.prefix
-            );
+            let mut client = self.pool.checkout().await?;
+            let stmt = client
+                .prepare_cached(&self.sql.select_inbox_head)
+                .await
+                .map_err(map_pg_err)?;
             let row = client
-                .query_opt(&sql, &[&address])
+                .query_opt(&stmt, &[&address])
                 .await
                 .map_err(map_pg_err)?;
             Ok(row.as_ref().map(row_to_inbox))
@@ -348,14 +526,13 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
     ) -> impl Future<Output = Result<Option<DurableActor>, DurableError>> + Send {
         let address = address.to_owned();
         async move {
-            let client = self.pool.checkout().await?;
-            let sql = format!(
-                "SELECT address, schema_version, revision, owner_id, owner_epoch, snapshot, completed_seq
-                 FROM \"{}_actors\" WHERE address = $1",
-                self.prefix
-            );
+            let mut client = self.pool.checkout().await?;
+            let stmt = client
+                .prepare_cached(&self.sql.select_actor_full)
+                .await
+                .map_err(map_pg_err)?;
             let row = client
-                .query_opt(&sql, &[&address])
+                .query_opt(&stmt, &[&address])
                 .await
                 .map_err(map_pg_err)?;
             Ok(row.map(|r| DurableActor {
@@ -370,20 +547,35 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
         }
     }
 
+    fn list_actor_addresses(
+        &self,
+        prefix: &str,
+    ) -> impl Future<Output = Result<Vec<String>, DurableError>> + Send {
+        let prefix = prefix.to_owned();
+        async move {
+            let mut client = self.pool.checkout().await?;
+            let stmt = client
+                .prepare_cached(&self.sql.list_actor_addresses)
+                .await
+                .map_err(map_pg_err)?;
+            let rows = client.query(&stmt, &[&prefix]).await.map_err(map_pg_err)?;
+            Ok(rows.into_iter().map(|r| r.get(0)).collect())
+        }
+    }
+
     fn receipt(
         &self,
         receipt_key: &str,
     ) -> impl Future<Output = Result<Option<DurableReceipt>, DurableError>> + Send {
         let receipt_key = receipt_key.to_owned();
         async move {
-            let client = self.pool.checkout().await?;
-            let sql = format!(
-                "SELECT receipt_key, address, seq, status, cached_outcome, source_id
-                 FROM \"{}_receipts\" WHERE receipt_key = $1",
-                self.prefix
-            );
+            let mut client = self.pool.checkout().await?;
+            let stmt = client
+                .prepare_cached(&self.sql.select_receipt_full)
+                .await
+                .map_err(map_pg_err)?;
             let row = client
-                .query_opt(&sql, &[&receipt_key])
+                .query_opt(&stmt, &[&receipt_key])
                 .await
                 .map_err(map_pg_err)?;
             Ok(row.map(|r| {
@@ -420,25 +612,31 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                 u64_to_i64(self.clock.now_ms().saturating_add(add))
             });
             let mut client = self.pool.checkout().await?;
-            let tx = client.transaction().await.map_err(map_pg_err)?;
+            let (tx, mut cache) = client.transaction_with_cache().await.map_err(map_pg_err)?;
 
             // Canonical lock order: addr -> sorted stream -> sorted sched.
-            advisory_lock(&tx, &self.lock_key("addr", &commit.address)).await?;
+            advisory_lock_cached(&tx, &mut cache, &self.lock_key("addr", &commit.address)).await?;
             for sid in &stream_ids {
-                advisory_lock(&tx, &self.lock_key("stream", sid)).await?;
+                advisory_lock_cached(&tx, &mut cache, &self.lock_key("stream", sid)).await?;
             }
             for sched_id in &sched_ids {
-                advisory_lock(&tx, &self.lock_key("sched", sched_id)).await?;
+                advisory_lock_cached(&tx, &mut cache, &self.lock_key("sched", sched_id)).await?;
             }
 
             let status = match async {
-                let (head_seq, receipt_key) =
-                    verify_turn_preconditions_tx(&tx, &self.prefix, &commit, stream_guard.as_ref())
-                        .await?;
+                let (head_seq, receipt_key) = verify_turn_preconditions_tx(
+                    &tx,
+                    &mut cache,
+                    &self.sql,
+                    &commit,
+                    stream_guard.as_ref(),
+                )
+                .await?;
 
                 let (status, status_str, cached_outcome) = apply_pg_turn_commit_tx(
                     &tx,
-                    &self.prefix,
+                    &mut cache,
+                    &self.sql,
                     &commit.address,
                     head_seq,
                     commit.expected_seq,
@@ -448,25 +646,23 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                 .await?;
 
                 for op in &schedule_ops {
-                    apply_pg_schedule_op_tx(&tx, &self.prefix, op).await?;
+                    apply_pg_schedule_op_tx(&tx, &mut cache, &self.sql, op).await?;
                 }
 
-                let del_inbox = format!(
-                    "DELETE FROM \"{}_inbox\" WHERE address = $1 AND seq = $2",
-                    self.prefix
-                );
-                tx.execute(&del_inbox, &[&commit.address, &head_seq])
+                let del_stmt = cache
+                    .prepare(&tx, &self.sql.delete_inbox_entry)
+                    .await
+                    .map_err(map_pg_err)?;
+                tx.execute(&del_stmt, &[&commit.address, &head_seq])
                     .await
                     .map_err(map_pg_err)?;
 
-                let upd_rcpt = format!(
-                    "UPDATE \"{}_receipts\"
-                     SET status = $2, cached_outcome = $3, completed_at_ms = $4, expires_at_ms = $5
-                     WHERE receipt_key = $1",
-                    self.prefix
-                );
+                let upd_stmt = cache
+                    .prepare(&tx, &self.sql.update_receipt_complete)
+                    .await
+                    .map_err(map_pg_err)?;
                 tx.execute(
-                    &upd_rcpt,
+                    &upd_stmt,
                     &[
                         &receipt_key,
                         &status_str,
@@ -505,17 +701,17 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
         let max_attempts = failure.max_attempts;
         async move {
             let mut client = self.pool.checkout().await?;
-            let tx = client.transaction().await.map_err(map_pg_err)?;
-            advisory_lock(&tx, &self.lock_key("addr", &address)).await?;
+            let (tx, mut cache) = client.transaction_with_cache().await.map_err(map_pg_err)?;
+            advisory_lock_cached(&tx, &mut cache, &self.lock_key("addr", &address)).await?;
             let res: Result<InboxEntry, DurableError> = async {
-                verify_pg_owner_tx(&tx, &self.prefix, &address, &owner_id, owner_epoch).await?;
-                let sel = format!(
-                    "SELECT address, seq, receipt_key, codec, payload, attempts, next_retry_ms, last_error, exhausted
-                     FROM \"{}_inbox\" WHERE address = $1 ORDER BY seq ASC LIMIT 1",
-                    self.prefix
-                );
+                verify_pg_owner_tx(&tx, &mut cache, &self.sql, &address, &owner_id, owner_epoch)
+                    .await?;
+                let sel_stmt = cache
+                    .prepare(&tx, &self.sql.select_inbox_head)
+                    .await
+                    .map_err(map_pg_err)?;
                 let head = tx
-                    .query_opt(&sel, &[&address])
+                    .query_opt(&sel_stmt, &[&address])
                     .await
                     .map_err(map_pg_err)?
                     .map(|r| row_to_inbox(&r))
@@ -527,17 +723,15 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                 let exhausted = next_attempts >= max_attempts.max(1);
                 let add = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX);
                 let next_retry = self.clock.now_ms().saturating_add(add);
-                let upd = format!(
-                    "UPDATE \"{}_inbox\"
-                     SET attempts = $3, next_retry_ms = $4, last_error = $5, exhausted = $6
-                     WHERE address = $1 AND seq = $2",
-                    self.prefix
-                );
+                let upd_stmt = cache
+                    .prepare(&tx, &self.sql.update_inbox_failure)
+                    .await
+                    .map_err(map_pg_err)?;
                 let seq_i64 = u64_to_i64(expected_seq);
                 let att_i32 = u32_to_i32(next_attempts);
                 let nr_i64 = u64_to_i64(next_retry);
                 tx.execute(
-                    &upd,
+                    &upd_stmt,
                     &[
                         &address,
                         &seq_i64,
@@ -573,27 +767,25 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                 return Err(DurableError::Unauthorized);
             }
             let mut client = self.pool.checkout().await?;
-            let tx = client.transaction().await.map_err(map_pg_err)?;
-            advisory_lock(&tx, &self.lock_key("addr", &address)).await?;
+            let (tx, mut cache) = client.transaction_with_cache().await.map_err(map_pg_err)?;
+            advisory_lock_cached(&tx, &mut cache, &self.lock_key("addr", &address)).await?;
             let res: Result<InboxEntry, DurableError> = async {
-                let sel = format!(
-                    "SELECT address, seq, receipt_key, codec, payload, attempts, next_retry_ms, last_error, exhausted
-                     FROM \"{}_inbox\" WHERE address = $1 ORDER BY seq ASC LIMIT 1",
-                    self.prefix
-                );
+                let sel_stmt = cache
+                    .prepare(&tx, &self.sql.select_inbox_head)
+                    .await
+                    .map_err(map_pg_err)?;
                 let head = tx
-                    .query_opt(&sel, &[&address])
+                    .query_opt(&sel_stmt, &[&address])
                     .await
                     .map_err(map_pg_err)?
                     .map(|r| row_to_inbox(&r))
                     .ok_or(DurableError::NotFound)?;
-                let upd = format!(
-                    "UPDATE \"{}_inbox\" SET attempts = 0, next_retry_ms = 0, exhausted = FALSE
-                     WHERE address = $1 AND seq = $2",
-                    self.prefix
-                );
+                let upd_stmt = cache
+                    .prepare(&tx, &self.sql.reset_inbox_head)
+                    .await
+                    .map_err(map_pg_err)?;
                 let seq_i64 = u64_to_i64(head.seq);
-                tx.execute(&upd, &[&address, &seq_i64])
+                tx.execute(&upd_stmt, &[&address, &seq_i64])
                     .await
                     .map_err(map_pg_err)?;
                 Ok(InboxEntry {
@@ -619,23 +811,21 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
         async move {
             let now_u64 = self.clock.now_ms();
             let mut client = self.pool.checkout().await?;
-            let tx = client.transaction().await.map_err(map_pg_err)?;
-            advisory_lock(&tx, &self.lock_key("addr", &address)).await?;
+            let (tx, mut cache) = client.transaction_with_cache().await.map_err(map_pg_err)?;
+            advisory_lock_cached(&tx, &mut cache, &self.lock_key("addr", &address)).await?;
             if let Err(err) =
-                verify_pg_owner_tx(&tx, &self.prefix, &address, &owner_id, owner_epoch).await
+                verify_pg_owner_tx(&tx, &mut cache, &self.sql, &address, &owner_id, owner_epoch)
+                    .await
             {
                 return rollback_and_return(tx, err).await;
             }
 
-            let sel = format!(
-                "SELECT address, seq, idx, target, payload, idempotent, status, claim_owner, claim_epoch, attempts, next_retry_ms, last_error
-                 FROM \"{}_outbox\"
-                 WHERE address = $1 AND status NOT IN ('delivered', 'failed')
-                 ORDER BY seq ASC, idx ASC LIMIT 1",
-                self.prefix
-            );
+            let sel_stmt = cache
+                .prepare(&tx, &self.sql.select_outbox_head)
+                .await
+                .map_err(map_pg_err)?;
             let Some(mut rec) = tx
-                .query_opt(&sel, &[&address])
+                .query_opt(&sel_stmt, &[&address])
                 .await
                 .map_err(map_pg_err)?
                 .map(|r| row_to_outbox(&r))
@@ -648,15 +838,14 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                 return Err(DurableError::BlockedByUnknown(rec.id));
             }
             if rec.status == EffectStatus::Claimed && !rec.idempotent {
-                let upd = format!(
-                    "UPDATE \"{}_outbox\" SET status = 'unknown', last_error = $4
-                     WHERE address = $1 AND seq = $2 AND idx = $3",
-                    self.prefix
-                );
+                let upd_stmt = cache
+                    .prepare(&tx, &self.sql.update_outbox_unknown_prior)
+                    .await
+                    .map_err(map_pg_err)?;
                 let seq_i64 = u64_to_i64(rec.id.seq);
                 let idx_i32 = usize_to_i32(rec.id.index);
                 let cause = "unresolved prior claim on non-idempotent effect";
-                tx.execute(&upd, &[&rec.id.address, &seq_i64, &idx_i32, &cause])
+                tx.execute(&upd_stmt, &[&rec.id.address, &seq_i64, &idx_i32, &cause])
                     .await
                     .map_err(map_pg_err)?;
                 tx.commit().await.map_err(map_pg_err)?;
@@ -667,18 +856,16 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                 return Ok(None);
             }
             let next_attempts = rec.attempts.saturating_add(1);
-            let upd = format!(
-                "UPDATE \"{}_outbox\"
-                 SET status = 'claimed', claim_owner = $4, claim_epoch = $5, attempts = $6
-                 WHERE address = $1 AND seq = $2 AND idx = $3",
-                self.prefix
-            );
+            let upd_stmt = cache
+                .prepare(&tx, &self.sql.update_outbox_claimed)
+                .await
+                .map_err(map_pg_err)?;
             let seq_i64 = u64_to_i64(rec.id.seq);
             let idx_i32 = usize_to_i32(rec.id.index);
             let ep_i64 = u64_to_i64(owner_epoch);
             let att_i32 = u32_to_i32(next_attempts);
             tx.execute(
-                &upd,
+                &upd_stmt,
                 &[
                     &rec.id.address,
                     &seq_i64,
@@ -710,20 +897,27 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
         let owner_id = owner_id.to_owned();
         async move {
             let mut client = self.pool.checkout().await?;
-            let tx = client.transaction().await.map_err(map_pg_err)?;
-            advisory_lock(&tx, &self.lock_key("addr", &id.address)).await?;
+            let (tx, mut cache) = client.transaction_with_cache().await.map_err(map_pg_err)?;
+            advisory_lock_cached(&tx, &mut cache, &self.lock_key("addr", &id.address)).await?;
             let res: Result<(), DurableError> = async {
-                verify_pg_owner_tx(&tx, &self.prefix, &id.address, &owner_id, owner_epoch).await?;
-                let upd = format!(
-                    "UPDATE \"{}_outbox\" SET status = 'delivered', last_error = NULL
-                     WHERE address = $1 AND seq = $2 AND idx = $3 AND status = 'claimed' AND claim_epoch = $4",
-                    self.prefix
-                );
+                verify_pg_owner_tx(
+                    &tx,
+                    &mut cache,
+                    &self.sql,
+                    &id.address,
+                    &owner_id,
+                    owner_epoch,
+                )
+                .await?;
+                let upd_stmt = cache
+                    .prepare(&tx, &self.sql.update_outbox_delivered)
+                    .await
+                    .map_err(map_pg_err)?;
                 let seq_i64 = u64_to_i64(id.seq);
                 let idx_i32 = usize_to_i32(id.index);
                 let ep_i64 = u64_to_i64(owner_epoch);
                 let updated = tx
-                    .execute(&upd, &[&id.address, &seq_i64, &idx_i32, &ep_i64])
+                    .execute(&upd_stmt, &[&id.address, &seq_i64, &idx_i32, &ep_i64])
                     .await
                     .map_err(map_pg_err)?;
                 if updated == 0 {
@@ -748,20 +942,30 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
         let bounded: String = safe_cause.chars().take(256).collect();
         async move {
             let mut client = self.pool.checkout().await?;
-            let tx = client.transaction().await.map_err(map_pg_err)?;
-            advisory_lock(&tx, &self.lock_key("addr", &id.address)).await?;
+            let (tx, mut cache) = client.transaction_with_cache().await.map_err(map_pg_err)?;
+            advisory_lock_cached(&tx, &mut cache, &self.lock_key("addr", &id.address)).await?;
             let res: Result<(), DurableError> = async {
-                verify_pg_owner_tx(&tx, &self.prefix, &id.address, &owner_id, owner_epoch).await?;
-                let upd = format!(
-                    "UPDATE \"{}_outbox\" SET status = 'unknown', last_error = $4
-                     WHERE address = $1 AND seq = $2 AND idx = $3 AND claim_epoch = $5",
-                    self.prefix
-                );
+                verify_pg_owner_tx(
+                    &tx,
+                    &mut cache,
+                    &self.sql,
+                    &id.address,
+                    &owner_id,
+                    owner_epoch,
+                )
+                .await?;
+                let upd_stmt = cache
+                    .prepare(&tx, &self.sql.update_outbox_unknown)
+                    .await
+                    .map_err(map_pg_err)?;
                 let seq_i64 = u64_to_i64(id.seq);
                 let idx_i32 = usize_to_i32(id.index);
                 let ep_i64 = u64_to_i64(owner_epoch);
                 let updated = tx
-                    .execute(&upd, &[&id.address, &seq_i64, &idx_i32, &bounded, &ep_i64])
+                    .execute(
+                        &upd_stmt,
+                        &[&id.address, &seq_i64, &idx_i32, &bounded, &ep_i64],
+                    )
                     .await
                     .map_err(map_pg_err)?;
                 if updated == 0 {
@@ -788,20 +992,27 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
         let bounded: String = safe_cause.chars().take(256).collect();
         async move {
             let mut client = self.pool.checkout().await?;
-            let tx = client.transaction().await.map_err(map_pg_err)?;
-            advisory_lock(&tx, &self.lock_key("addr", &id.address)).await?;
+            let (tx, mut cache) = client.transaction_with_cache().await.map_err(map_pg_err)?;
+            advisory_lock_cached(&tx, &mut cache, &self.lock_key("addr", &id.address)).await?;
             let res: Result<EffectStatus, DurableError> = async {
-                verify_pg_owner_tx(&tx, &self.prefix, &id.address, &owner_id, owner_epoch).await?;
-                let sel = format!(
-                    "SELECT attempts FROM \"{}_outbox\"
-                     WHERE address = $1 AND seq = $2 AND idx = $3 AND claim_epoch = $4",
-                    self.prefix
-                );
+                verify_pg_owner_tx(
+                    &tx,
+                    &mut cache,
+                    &self.sql,
+                    &id.address,
+                    &owner_id,
+                    owner_epoch,
+                )
+                .await?;
+                let sel_stmt = cache
+                    .prepare(&tx, &self.sql.select_outbox_attempts)
+                    .await
+                    .map_err(map_pg_err)?;
                 let seq_i64 = u64_to_i64(id.seq);
                 let idx_i32 = usize_to_i32(id.index);
                 let ep_i64 = u64_to_i64(owner_epoch);
                 let attempts = i32_to_u32(
-                    tx.query_opt(&sel, &[&id.address, &seq_i64, &idx_i32, &ep_i64])
+                    tx.query_opt(&sel_stmt, &[&id.address, &seq_i64, &idx_i32, &ep_i64])
                         .await
                         .map_err(map_pg_err)?
                         .ok_or(DurableError::StaleOwner)?
@@ -818,15 +1029,13 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                     }
                     _ => (EffectStatus::Failed, "failed", 0),
                 };
-                let upd = format!(
-                    "UPDATE \"{}_outbox\"
-                     SET status = $4, next_retry_ms = $5, last_error = $6
-                     WHERE address = $1 AND seq = $2 AND idx = $3",
-                    self.prefix
-                );
+                let upd_stmt = cache
+                    .prepare(&tx, &self.sql.update_outbox_retry)
+                    .await
+                    .map_err(map_pg_err)?;
                 let nr_i64 = u64_to_i64(next_retry);
                 tx.execute(
-                    &upd,
+                    &upd_stmt,
                     &[
                         &id.address,
                         &seq_i64,
@@ -893,13 +1102,12 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
     ) -> impl Future<Output = Result<Vec<OutboxRecord>, DurableError>> + Send {
         let address = address.to_owned();
         async move {
-            let client = self.pool.checkout().await?;
-            let sql = format!(
-                "SELECT address, seq, idx, target, payload, idempotent, status, claim_owner, claim_epoch, attempts, next_retry_ms, last_error
-                 FROM \"{}_outbox\" WHERE address = $1 ORDER BY seq ASC, idx ASC",
-                self.prefix
-            );
-            let rows = client.query(&sql, &[&address]).await.map_err(map_pg_err)?;
+            let mut client = self.pool.checkout().await?;
+            let stmt = client
+                .prepare_cached(&self.sql.select_outbox_for)
+                .await
+                .map_err(map_pg_err)?;
+            let rows = client.query(&stmt, &[&address]).await.map_err(map_pg_err)?;
             Ok(rows.iter().map(row_to_outbox).collect())
         }
     }
@@ -1252,13 +1460,13 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
     ) -> impl Future<Output = Result<u64, DurableError>> + Send {
         let stream_id = stream_id.to_owned();
         async move {
-            let client = self.pool.checkout().await?;
-            let sql = format!(
-                "SELECT latest_pos FROM \"{}_stream_meta\" WHERE stream_id = $1",
-                self.prefix
-            );
+            let mut client = self.pool.checkout().await?;
+            let stmt = client
+                .prepare_cached(&self.sql.select_stream_rev)
+                .await
+                .map_err(map_pg_err)?;
             Ok(client
-                .query_opt(&sql, &[&stream_id])
+                .query_opt(&stmt, &[&stream_id])
                 .await
                 .map_err(map_pg_err)?
                 .map_or(0, |r| i64_to_u64(r.get(0))))
@@ -1495,9 +1703,16 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
         let spec = spec.clone();
         async move {
             let mut client = self.pool.checkout().await?;
-            let tx = client.transaction().await.map_err(map_pg_err)?;
-            advisory_lock(&tx, &self.lock_key("sched", &spec.schedule_id)).await?;
-            apply_pg_schedule_op_tx(&tx, &self.prefix, &ScheduleOp::Upsert(spec.clone())).await?;
+            let (tx, mut cache) = client.transaction_with_cache().await.map_err(map_pg_err)?;
+            advisory_lock_cached(&tx, &mut cache, &self.lock_key("sched", &spec.schedule_id))
+                .await?;
+            apply_pg_schedule_op_tx(
+                &tx,
+                &mut cache,
+                &self.sql,
+                &ScheduleOp::Upsert(spec.clone()),
+            )
+            .await?;
             let rec = load_pg_schedule_tx(&tx, &self.prefix, &spec.schedule_id)
                 .await?
                 .ok_or(DurableError::NotFound)?;
@@ -1656,11 +1871,14 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
             for (schedule_id, mut target_address) in due_targets {
                 for _attempt in 0..4 {
                     let mut client = self.pool.checkout().await?;
-                    let tx = client.transaction().await.map_err(map_pg_err)?;
+                    let (tx, mut cache) =
+                        client.transaction_with_cache().await.map_err(map_pg_err)?;
                     // Canonical lock order matching `complete_turn_guarded`:
                     // acquire `addr:{target_address}` FIRST, then `sched:{schedule_id}` SECOND!
-                    advisory_lock(&tx, &self.lock_key("addr", &target_address)).await?;
-                    advisory_lock(&tx, &self.lock_key("sched", &schedule_id)).await?;
+                    advisory_lock_cached(&tx, &mut cache, &self.lock_key("addr", &target_address))
+                        .await?;
+                    advisory_lock_cached(&tx, &mut cache, &self.lock_key("sched", &schedule_id))
+                        .await?;
 
                     let Some(rec) = load_pg_schedule_tx(&tx, &self.prefix, &schedule_id).await?
                     else {
@@ -1677,8 +1895,16 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                         continue;
                     }
 
-                    match admit_one_pg_schedule_tx(&tx, &self.prefix, &rec, now, known.as_ref())
-                        .await
+                    match admit_one_pg_schedule_tx(
+                        &tx,
+                        &mut cache,
+                        &self.prefix,
+                        &self.sql,
+                        &rec,
+                        now,
+                        known.as_ref(),
+                    )
+                    .await
                     {
                         Ok(Some(batch)) => {
                             tx.commit().await.map_err(map_pg_err)?;
@@ -1701,6 +1927,132 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
             Ok(report)
         }
     }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single-connection PostgreSQL diagnostics query collects counts, unknown effects, exhausted heads, and lag together"
+    )]
+    async fn durable_diagnostics(&self) -> Result<DurableDiagnostics, DurableError> {
+        let p = &self.prefix;
+        let client = self.pool.checkout().await?;
+        let actors_count =
+            pg_count(&client, &format!("SELECT COUNT(*) FROM \"{p}_actors\"")).await?;
+        let pending_inbox_total =
+            pg_count(&client, &format!("SELECT COUNT(*) FROM \"{p}_inbox\"")).await?;
+        let pending_outbox_total = pg_count(
+            &client,
+            &format!("SELECT COUNT(*) FROM \"{p}_outbox\" WHERE status IN ('pending', 'claimed')"),
+        )
+        .await?;
+        let failed_outbox_total = pg_count(
+            &client,
+            &format!("SELECT COUNT(*) FROM \"{p}_outbox\" WHERE status = 'failed'"),
+        )
+        .await?;
+        let unpruned_receipts =
+            pg_count(&client, &format!("SELECT COUNT(*) FROM \"{p}_receipts\"")).await?;
+        let active_schedules = pg_count(
+            &client,
+            &format!("SELECT COUNT(*) FROM \"{p}_timers\" WHERE active = TRUE"),
+        )
+        .await?;
+
+        let unk_sql = format!(
+            "SELECT u.address, u.seq, u.idx, u.target, u.attempts, u.last_error,
+                    (SELECT COUNT(*) FROM \"{p}_outbox\" o
+                     WHERE o.address = u.address
+                       AND o.status IN ('pending', 'claimed', 'unknown')
+                       AND (o.seq > u.seq OR (o.seq = u.seq AND o.idx > u.idx)))
+             FROM \"{p}_outbox\" u
+             WHERE u.status = 'unknown'
+             ORDER BY u.address ASC, u.seq ASC, u.idx ASC"
+        );
+        let unknown_effects = client
+            .query(&unk_sql, &[])
+            .await
+            .map_err(map_pg_err)?
+            .into_iter()
+            .map(|r| UnknownEffectInfo {
+                id: DurableEffectId {
+                    address: r.get(0),
+                    seq: i64_to_u64(r.get(1)),
+                    index: usize::try_from(r.get::<_, i32>(2)).unwrap_or(0),
+                },
+                target: r.get(3),
+                attempts: i32_to_u32(r.get(4)),
+                last_error: r.get(5),
+                blocked_count: usize::try_from(r.get::<_, i64>(6)).unwrap_or(0),
+            })
+            .collect();
+
+        let exh_sql = format!(
+            "SELECT i.address, i.seq, i.receipt_key, i.attempts, i.last_error,
+                    (SELECT COUNT(*) FROM \"{p}_inbox\" c WHERE c.address = i.address)
+             FROM \"{p}_inbox\" i
+             WHERE i.exhausted = TRUE
+               AND i.seq = (SELECT MIN(m.seq) FROM \"{p}_inbox\" m WHERE m.address = i.address)
+             ORDER BY i.address ASC"
+        );
+        let exhausted_inboxes = client
+            .query(&exh_sql, &[])
+            .await
+            .map_err(map_pg_err)?
+            .into_iter()
+            .map(|r| ExhaustedInboxInfo {
+                address: r.get(0),
+                seq: i64_to_u64(r.get(1)),
+                receipt_key: r.get(2),
+                attempts: i32_to_u32(r.get(3)),
+                last_error: r.get(4),
+                pending_count: usize::try_from(r.get::<_, i64>(5)).unwrap_or(0),
+            })
+            .collect();
+
+        let sub_sql = format!(
+            "SELECT s.subscription_id, s.stream_id, s.acked_pos,
+                    COALESCE(m.earliest_pos, 0), COALESCE(m.latest_pos, 0)
+             FROM \"{p}_subscriptions\" s
+             LEFT JOIN \"{p}_stream_meta\" m ON m.stream_id = s.stream_id
+             ORDER BY s.subscription_id ASC, s.stream_id ASC"
+        );
+        let subscriptions = client
+            .query(&sub_sql, &[])
+            .await
+            .map_err(map_pg_err)?
+            .into_iter()
+            .map(|r| {
+                let acked_pos = i64_to_u64(r.get(2));
+                let earliest_pos = i64_to_u64(r.get(3));
+                let latest_pos = i64_to_u64(r.get(4));
+                SubscriptionLagInfo {
+                    subscription_id: r.get(0),
+                    stream_id: r.get(1),
+                    acked_pos,
+                    earliest_pos,
+                    latest_pos,
+                    lag: latest_pos.saturating_sub(acked_pos),
+                    gap_detected: earliest_pos > acked_pos.saturating_add(1),
+                }
+            })
+            .collect();
+
+        Ok(DurableDiagnostics {
+            actors_count,
+            pending_inbox_total,
+            pending_outbox_total,
+            failed_outbox_total,
+            unknown_effects,
+            exhausted_inboxes,
+            subscriptions,
+            unpruned_receipts,
+            active_schedules,
+        })
+    }
+}
+
+async fn pg_count(client: &Client, sql: &str) -> Result<usize, DurableError> {
+    let raw: i64 = client.query_one(sql, &[]).await.map_err(map_pg_err)?.get(0);
+    Ok(usize::try_from(raw).unwrap_or(0))
 }
 
 fn build_durable_ddl(p: &str) -> String {
@@ -1777,15 +2129,16 @@ fn build_durable_ddl(p: &str) -> String {
 
 async fn admit_pg_tx(
     tx: &Transaction<'_>,
-    prefix: &str,
+    cache: &mut StatementCache<'_>,
+    sql: &DurableSql,
     req: &AdmitRequest,
 ) -> Result<AdmitOutcome, DurableError> {
-    let sel_rcpt = format!(
-        "SELECT address, payload_bytes, seq, status, cached_outcome
-         FROM \"{prefix}_receipts\" WHERE receipt_key = $1"
-    );
+    let sel_stmt = cache
+        .prepare(tx, &sql.select_receipt_admit)
+        .await
+        .map_err(map_pg_err)?;
     if let Some(row) = tx
-        .query_opt(&sel_rcpt, &[&req.receipt_key])
+        .query_opt(&sel_stmt, &[&req.receipt_key])
         .await
         .map_err(map_pg_err)?
     {
@@ -1804,10 +2157,11 @@ async fn admit_pg_tx(
             cached_outcome,
         });
     }
-    let next_seq = next_inbox_seq_checked(tx, prefix, &req.address, req.inbox_capacity).await?;
+    let next_seq = next_inbox_seq_checked(tx, cache, sql, &req.address, req.inbox_capacity).await?;
     insert_inbox_and_receipt(
         tx,
-        prefix,
+        cache,
+        sql,
         &req.address,
         next_seq,
         &req.receipt_key,
@@ -1825,29 +2179,38 @@ async fn admit_pg_tx(
 
 async fn next_inbox_seq_checked(
     tx: &Transaction<'_>,
-    prefix: &str,
+    cache: &mut StatementCache<'_>,
+    sql: &DurableSql,
     address: &str,
     inbox_capacity: usize,
 ) -> Result<i64, DurableError> {
-    let cnt_sql = format!("SELECT COUNT(*) FROM \"{prefix}_inbox\" WHERE address = $1");
+    let cnt_stmt = cache
+        .prepare(tx, &sql.count_inbox)
+        .await
+        .map_err(map_pg_err)?;
     let queued: i64 = tx
-        .query_one(&cnt_sql, &[&address])
+        .query_one(&cnt_stmt, &[&address])
         .await
         .map_err(map_pg_err)?
         .get(0);
     if usize::try_from(queued).unwrap_or(usize::MAX) >= inbox_capacity.max(1) {
         return Err(DurableError::InboxFull);
     }
-    let comp_sql = format!("SELECT completed_seq FROM \"{prefix}_actors\" WHERE address = $1");
+    let comp_stmt = cache
+        .prepare(tx, &sql.select_actor_completed_seq)
+        .await
+        .map_err(map_pg_err)?;
     let completed: i64 = tx
-        .query_opt(&comp_sql, &[&address])
+        .query_opt(&comp_stmt, &[&address])
         .await
         .map_err(map_pg_err)?
         .map_or(0, |r| r.get(0));
-    let max_sql =
-        format!("SELECT COALESCE(MAX(seq), 0) FROM \"{prefix}_inbox\" WHERE address = $1");
+    let max_stmt = cache
+        .prepare(tx, &sql.max_inbox_seq)
+        .await
+        .map_err(map_pg_err)?;
     let max_q: i64 = tx
-        .query_one(&max_sql, &[&address])
+        .query_one(&max_stmt, &[&address])
         .await
         .map_err(map_pg_err)?
         .get(0);
@@ -1860,7 +2223,8 @@ async fn next_inbox_seq_checked(
 )]
 async fn insert_inbox_and_receipt(
     tx: &Transaction<'_>,
-    prefix: &str,
+    cache: &mut StatementCache<'_>,
+    sql: &DurableSql,
     address: &str,
     seq: i64,
     receipt_key: &str,
@@ -1869,22 +2233,20 @@ async fn insert_inbox_and_receipt(
     source_stream: Option<&str>,
     source_id: Option<i64>,
 ) -> Result<(), DurableError> {
-    let ins_inbox = format!(
-        "INSERT INTO \"{prefix}_inbox\"
-         (address, seq, receipt_key, codec, payload, attempts, next_retry_ms, last_error, exhausted)
-         VALUES ($1, $2, $3, $4, $5, 0, 0, NULL, FALSE)"
-    );
+    let ins_inbox = cache
+        .prepare(tx, &sql.insert_inbox)
+        .await
+        .map_err(map_pg_err)?;
     tx.execute(
         &ins_inbox,
         &[&address, &seq, &receipt_key, &codec, &payload],
     )
     .await
     .map_err(map_pg_err)?;
-    let ins_rcpt = format!(
-        "INSERT INTO \"{prefix}_receipts\"
-         (receipt_key, address, payload_bytes, seq, status, cached_outcome, source_stream, source_id, completed_at_ms, expires_at_ms)
-         VALUES ($1, $2, $3, $4, 'accepted', NULL, $5, $6, NULL, NULL)"
-    );
+    let ins_rcpt = cache
+        .prepare(tx, &sql.insert_receipt)
+        .await
+        .map_err(map_pg_err)?;
     tx.execute(
         &ins_rcpt,
         &[
@@ -1937,13 +2299,15 @@ fn collect_turn_lock_ids(
 
 async fn verify_turn_preconditions_tx(
     tx: &Transaction<'_>,
-    prefix: &str,
+    cache: &mut StatementCache<'_>,
+    sql: &DurableSql,
     commit: &TurnCommit,
     stream_guard: Option<&StreamRevisionGuard>,
 ) -> Result<(i64, String), DurableError> {
-    let sel_actor = format!(
-        "SELECT revision, owner_id, owner_epoch FROM \"{prefix}_actors\" WHERE address = $1"
-    );
+    let sel_actor = cache
+        .prepare(tx, &sql.select_actor_turn_precond)
+        .await
+        .map_err(map_pg_err)?;
     let actor_row = tx
         .query_opt(&sel_actor, &[&commit.address])
         .await
@@ -1959,10 +2323,10 @@ async fn verify_turn_preconditions_tx(
         return Err(DurableError::SequenceMismatch);
     }
 
-    let sel_head = format!(
-        "SELECT seq, receipt_key FROM \"{prefix}_inbox\"
-         WHERE address = $1 ORDER BY seq ASC LIMIT 1"
-    );
+    let sel_head = cache
+        .prepare(tx, &sql.select_inbox_head_seq)
+        .await
+        .map_err(map_pg_err)?;
     let head_row = tx
         .query_opt(&sel_head, &[&commit.address])
         .await
@@ -1975,7 +2339,15 @@ async fn verify_turn_preconditions_tx(
     }
 
     if let Some(sg) = stream_guard {
-        let actual = pg_stream_revision_tx(tx, prefix, &sg.stream_id).await?;
+        let rev_stmt = cache
+            .prepare(tx, &sql.select_stream_rev)
+            .await
+            .map_err(map_pg_err)?;
+        let actual = tx
+            .query_opt(&rev_stmt, &[&sg.stream_id])
+            .await
+            .map_err(map_pg_err)?
+            .map_or(0, |r| i64_to_u64(r.get(0)));
         if actual != sg.expected_revision {
             return Err(DurableError::StreamRevisionConflict {
                 expected: sg.expected_revision,
@@ -2249,25 +2621,39 @@ async fn rollback_and_return<T>(tx: Transaction<'_>, err: DurableError) -> Resul
 }
 
 async fn advisory_lock(tx: &Transaction<'_>, key: &str) -> Result<(), DurableError> {
-    tx.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-        &[&key],
-    )
-    .await
-    .map_err(map_pg_err)?;
+    tx.execute(ADVISORY_LOCK_SQL, &[&key])
+        .await
+        .map_err(map_pg_err)?;
+    Ok(())
+}
+
+async fn advisory_lock_cached(
+    tx: &Transaction<'_>,
+    cache: &mut StatementCache<'_>,
+    key: &str,
+) -> Result<(), DurableError> {
+    let stmt = cache
+        .prepare(tx, ADVISORY_LOCK_SQL)
+        .await
+        .map_err(map_pg_err)?;
+    tx.execute(&stmt, &[&key]).await.map_err(map_pg_err)?;
     Ok(())
 }
 
 async fn verify_pg_owner_tx(
     tx: &Transaction<'_>,
-    prefix: &str,
+    cache: &mut StatementCache<'_>,
+    sql: &DurableSql,
     address: &str,
     owner_id: &str,
     owner_epoch: u64,
 ) -> Result<(), DurableError> {
-    let sql = format!("SELECT owner_id, owner_epoch FROM \"{prefix}_actors\" WHERE address = $1");
+    let stmt = cache
+        .prepare(tx, &sql.select_actor_owner)
+        .await
+        .map_err(map_pg_err)?;
     let row = tx
-        .query_opt(&sql, &[&address])
+        .query_opt(&stmt, &[&address])
         .await
         .map_err(map_pg_err)?
         .ok_or(DurableError::StaleOwner)?;
@@ -2292,20 +2678,26 @@ async fn pg_stream_revision_tx(
         .map_or(0, |r| i64_to_u64(r.get(0))))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "transactional stream fact insert with statement cache and precomputed SQL"
+)]
 async fn append_pg_stream_fact_tx(
     tx: &Transaction<'_>,
-    prefix: &str,
+    cache: &mut StatementCache<'_>,
+    sql: &DurableSql,
     stream_id: &str,
     address: &str,
     turn_seq: i64,
     schema_version: u32,
     payload: &[u8],
 ) -> Result<u64, DurableError> {
-    let sel = format!(
-        "SELECT earliest_pos, latest_pos FROM \"{prefix}_stream_meta\" WHERE stream_id = $1"
-    );
+    let sel_stmt = cache
+        .prepare(tx, &sql.select_stream_meta_bounds)
+        .await
+        .map_err(map_pg_err)?;
     let meta = tx
-        .query_opt(&sel, &[&stream_id])
+        .query_opt(&sel_stmt, &[&stream_id])
         .await
         .map_err(map_pg_err)?;
     let (earliest, next_pos) = match meta {
@@ -2316,31 +2708,35 @@ async fn append_pg_stream_fact_tx(
         }
         None => (1_i64, 1_i64),
     };
-    let ins = format!(
-        "INSERT INTO \"{prefix}_stream\" (stream_id, pos, address, turn_seq, schema_version, fact_bytes)
-         VALUES ($1, $2, $3, $4, $5, $6)"
-    );
+    let ins_stmt = cache
+        .prepare(tx, &sql.insert_stream_fact)
+        .await
+        .map_err(map_pg_err)?;
     let sch = u32_to_i32(schema_version);
     tx.execute(
-        &ins,
+        &ins_stmt,
         &[&stream_id, &next_pos, &address, &turn_seq, &sch, &payload],
     )
     .await
     .map_err(map_pg_err)?;
-    let upsert = format!(
-        "INSERT INTO \"{prefix}_stream_meta\" (stream_id, earliest_pos, latest_pos)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (stream_id) DO UPDATE SET earliest_pos = $2, latest_pos = $3"
-    );
-    tx.execute(&upsert, &[&stream_id, &earliest, &next_pos])
+    let upsert_stmt = cache
+        .prepare(tx, &sql.upsert_stream_meta_bounds)
+        .await
+        .map_err(map_pg_err)?;
+    tx.execute(&upsert_stmt, &[&stream_id, &earliest, &next_pos])
         .await
         .map_err(map_pg_err)?;
     Ok(i64_to_u64(next_pos))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "transactional turn commit helper with statement cache and precomputed SQL"
+)]
 async fn apply_pg_turn_commit_tx(
     tx: &Transaction<'_>,
-    prefix: &str,
+    cache: &mut StatementCache<'_>,
+    sql: &DurableSql,
     address: &str,
     head_seq: i64,
     expected_seq: u64,
@@ -2357,10 +2753,10 @@ async fn apply_pg_turn_commit_tx(
             effects,
         } => {
             if let Some((op_key, op_val)) = operation_key {
-                let ins_op = format!(
-                    "INSERT INTO \"{prefix}_domain_ops\" (op_key, result_bytes) VALUES ($1, $2)
-                     ON CONFLICT (op_key) DO NOTHING"
-                );
+                let ins_op = cache
+                    .prepare(tx, &sql.insert_domain_op)
+                    .await
+                    .map_err(map_pg_err)?;
                 let inserted = tx
                     .execute(&ins_op, &[&op_key, &op_val])
                     .await
@@ -2369,12 +2765,10 @@ async fn apply_pg_turn_commit_tx(
                     return Err(DurableError::DuplicateOperationKey);
                 }
             }
-            let upd = format!(
-                "UPDATE \"{prefix}_actors\"
-                 SET schema_version = $2, revision = revision + 1, snapshot = $3,
-                     completed_seq = $4, updated_at_ms = $5
-                 WHERE address = $1"
-            );
+            let upd = cache
+                .prepare(tx, &sql.update_actor_commit)
+                .await
+                .map_err(map_pg_err)?;
             let sch = u32_to_i32(schema_version);
             tx.execute(&upd, &[&address, &sch, &next_snapshot, &head_seq, &now])
                 .await
@@ -2382,7 +2776,8 @@ async fn apply_pg_turn_commit_tx(
             for fact in facts {
                 append_pg_stream_fact_tx(
                     tx,
-                    prefix,
+                    cache,
+                    sql,
                     &fact.stream_id,
                     address,
                     head_seq,
@@ -2391,26 +2786,27 @@ async fn apply_pg_turn_commit_tx(
                 )
                 .await?;
             }
-            let ins_out = format!(
-                "INSERT INTO \"{prefix}_outbox\"
-                 (address, seq, idx, target, payload, idempotent, status, claim_owner, claim_epoch, attempts, next_retry_ms, last_error)
-                 VALUES ($1, $2, $3, $4, $5, $6, 'pending', NULL, 0, 0, 0, NULL)"
-            );
-            for (index, spec) in effects.into_iter().enumerate() {
-                let idx_i32 = usize_to_i32(index);
-                tx.execute(
-                    &ins_out,
-                    &[
-                        &address,
-                        &head_seq,
-                        &idx_i32,
-                        &spec.target,
-                        &spec.payload,
-                        &spec.idempotent,
-                    ],
-                )
-                .await
-                .map_err(map_pg_err)?;
+            if !effects.is_empty() {
+                let ins_out = cache
+                    .prepare(tx, &sql.insert_outbox)
+                    .await
+                    .map_err(map_pg_err)?;
+                for (index, spec) in effects.into_iter().enumerate() {
+                    let idx_i32 = usize_to_i32(index);
+                    tx.execute(
+                        &ins_out,
+                        &[
+                            &address,
+                            &head_seq,
+                            &idx_i32,
+                            &spec.target,
+                            &spec.payload,
+                            &spec.idempotent,
+                        ],
+                    )
+                    .await
+                    .map_err(map_pg_err)?;
+                }
             }
             Ok((
                 AckStatus::Committed { seq: expected_seq },
@@ -2419,9 +2815,10 @@ async fn apply_pg_turn_commit_tx(
             ))
         }
         TurnCommitKind::Reject { cached_rejection } => {
-            let upd = format!(
-                "UPDATE \"{prefix}_actors\" SET completed_seq = $2, updated_at_ms = $3 WHERE address = $1"
-            );
+            let upd = cache
+                .prepare(tx, &sql.update_actor_reject)
+                .await
+                .map_err(map_pg_err)?;
             tx.execute(&upd, &[&address, &head_seq, &now])
                 .await
                 .map_err(map_pg_err)?;
@@ -2621,12 +3018,16 @@ async fn verified_pg_gap_checkpoint_tx(
 
 async fn apply_pg_schedule_op_tx(
     tx: &Transaction<'_>,
-    prefix: &str,
+    cache: &mut StatementCache<'_>,
+    sql: &DurableSql,
     op: &ScheduleOp,
 ) -> Result<(), DurableError> {
     match op {
         ScheduleOp::Upsert(spec) => {
-            let sel = format!("SELECT generation FROM \"{prefix}_timers\" WHERE schedule_id = $1");
+            let sel = cache
+                .prepare(tx, &sql.select_timer_gen)
+                .await
+                .map_err(map_pg_err)?;
             let prev: Option<i64> = tx
                 .query_opt(&sel, &[&spec.schedule_id])
                 .await
@@ -2644,27 +3045,10 @@ async fn apply_pg_schedule_op_tx(
             let missed = encode_missed_policy(spec.missed_policy);
             let due_i64 = u64_to_i64(spec.due_at_ms);
             let cap_i32 = usize_to_i32(spec.inbox_capacity.max(1));
-            let upsert = format!(
-                "INSERT INTO \"{prefix}_timers\"
-                 (schedule_id, generation, occurrence_seq, target_address, handler_name, codec,
-                  payload, next_run_ms, interval_ms, late_max_ms, missed_policy,
-                  inbox_capacity, active, unknown_preserved)
-                 VALUES ($1, $2, 0, $3, $4, $5, $6, $7, $8, $9, $10, $11, TRUE, FALSE)
-                 ON CONFLICT (schedule_id) DO UPDATE SET
-                   generation = EXCLUDED.generation,
-                   occurrence_seq = 0,
-                   target_address = EXCLUDED.target_address,
-                   handler_name = EXCLUDED.handler_name,
-                   codec = EXCLUDED.codec,
-                   payload = EXCLUDED.payload,
-                   next_run_ms = EXCLUDED.next_run_ms,
-                   interval_ms = EXCLUDED.interval_ms,
-                   late_max_ms = EXCLUDED.late_max_ms,
-                   missed_policy = EXCLUDED.missed_policy,
-                   inbox_capacity = EXCLUDED.inbox_capacity,
-                   active = TRUE,
-                   unknown_preserved = FALSE"
-            );
+            let upsert = cache
+                .prepare(tx, &sql.upsert_timer)
+                .await
+                .map_err(map_pg_err)?;
             tx.execute(
                 &upsert,
                 &[
@@ -2685,8 +3069,10 @@ async fn apply_pg_schedule_op_tx(
             .map_err(map_pg_err)?;
         }
         ScheduleOp::Cancel { schedule_id } => {
-            let upd =
-                format!("UPDATE \"{prefix}_timers\" SET active = FALSE WHERE schedule_id = $1");
+            let upd = cache
+                .prepare(tx, &sql.cancel_timer)
+                .await
+                .map_err(map_pg_err)?;
             tx.execute(&upd, &[schedule_id]).await.map_err(map_pg_err)?;
         }
     }
@@ -2716,7 +3102,9 @@ async fn load_pg_schedule_tx(
 
 async fn admit_one_pg_schedule_tx(
     tx: &Transaction<'_>,
+    cache: &mut StatementCache<'_>,
     prefix: &str,
+    sql: &DurableSql,
     rec: &ScheduleRecord,
     now_ms: u64,
     known_handlers: Option<&BTreeSet<String>>,
@@ -2749,11 +3137,12 @@ async fn admit_one_pg_schedule_tx(
             continue;
         }
         let next_seq =
-            next_inbox_seq_checked(tx, prefix, &occ.target_address, rec.inbox_capacity).await?;
+            next_inbox_seq_checked(tx, cache, sql, &occ.target_address, rec.inbox_capacity).await?;
         let envelope_bytes = ScheduledCommandEnvelope::from_occurrence(&occ).encode_bytes()?;
         insert_inbox_and_receipt(
             tx,
-            prefix,
+            cache,
+            sql,
             &occ.target_address,
             next_seq,
             &occ.occurrence_id,

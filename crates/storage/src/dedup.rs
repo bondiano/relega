@@ -558,10 +558,82 @@ pub struct ReplayReport {
     pub unauthorized: Vec<u64>,
 }
 
+/// Planned outcome for one [`FailureRecord`] during [`ManualReplayer::dry_run`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DryRunStatus {
+    /// Record passed authorization and would be executed on a live replay.
+    WouldReplay,
+    /// Record failed authorization checks and would remain untouched in the log.
+    Unauthorized,
+}
+
+/// Read-only preview item produced by [`ManualReplayer::dry_run`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DryRunEntry {
+    /// Failure record numeric ID.
+    pub id: u64,
+    /// Scoped event key.
+    pub scope_key: String,
+    /// Latest recorded failure cause.
+    pub cause: String,
+    /// Recorded failure attempt count.
+    pub attempts: u32,
+    /// Raw payload length in bytes.
+    pub payload_bytes: usize,
+    /// Planned replay classification.
+    pub status: DryRunStatus,
+}
+
+/// Non-mutating dry-run preview of an operator manual replay batch.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DryRunReport {
+    /// Entries that would be replayed in ascending ID order.
+    pub would_replay: Vec<DryRunEntry>,
+    /// Entries blocked by current authorization checks.
+    pub unauthorized: Vec<DryRunEntry>,
+}
+
 /// Operator-only manual replay runner, separated from user commands.
 pub struct ManualReplayer;
 
 impl ManualReplayer {
+    /// Inspect every live entry in `log` in ascending ID order and classify which records
+    /// would be replayed vs skipped without mutating the [`FailureLog`].
+    pub async fn dry_run<B, C, Auth>(
+        log: &FailureLog<B, C>,
+        page_size: usize,
+        mut authorize: Auth,
+    ) -> Result<DryRunReport, DedupError>
+    where
+        B: KeyValueStore,
+        C: Clock,
+        Auth: FnMut(&FailureRecord) -> bool,
+    {
+        let records = log.list_all(page_size).await?;
+        let mut report = DryRunReport::default();
+        for record in records {
+            let allowed = authorize(&record);
+            let entry = DryRunEntry {
+                id: record.id,
+                scope_key: record.scope_key,
+                cause: record.cause,
+                attempts: record.attempts,
+                payload_bytes: record.raw_payload.len(),
+                status: if allowed {
+                    DryRunStatus::WouldReplay
+                } else {
+                    DryRunStatus::Unauthorized
+                },
+            };
+            if allowed {
+                report.would_replay.push(entry);
+            } else {
+                report.unauthorized.push(entry);
+            }
+        }
+        Ok(report)
+    }
+
     /// Replay every live entry in `log` in ascending ID order.
     ///
     /// Runs `authorize(&record)` before `execute(&record)` so a revoked role

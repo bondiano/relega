@@ -13,6 +13,7 @@ pub mod conformance;
 pub mod dedup;
 pub mod durable;
 pub mod event_sourcing;
+pub mod executor;
 pub mod kv;
 pub mod schedule;
 pub mod session;
@@ -21,14 +22,16 @@ pub mod workflow;
 pub use clock::{Clock, DynClock, ManualClock, SystemClock};
 pub use conformance::ScanOrder;
 pub use dedup::{
-    DedupError, DedupScope, FailureLog, FailureMode, FailureRecord, LeaseToken, ManualReplayer,
-    OperationLedger, ReplayOutcome, ReplayReport, ReservationStore, ReserveOutcome, scoped_key,
+    DedupError, DedupScope, DryRunEntry, DryRunReport, DryRunStatus, FailureLog, FailureMode,
+    FailureRecord, LeaseToken, ManualReplayer, OperationLedger, ReplayOutcome, ReplayReport,
+    ReservationStore, ReserveOutcome, scoped_key,
 };
 pub use durable::{
-    AdmitOutcome, AdmitRequest, DurableActor, DurableEffectId, DurableError, DurableHost,
-    DurableReceipt, EffectStatus, FactSpec, InboxEntry, MemoryDurableHost, OutboxRecord,
-    OutboxSpec, ReconcileAction, StreamCheckpoint, StreamEvent, SubInFlightTracker,
-    SubscriptionPoll, TurnCommit, TurnCommitKind, TurnFailure, validate_stream_guard_facts,
+    AdmitOutcome, AdmitRequest, DurableActor, DurableDiagnostics, DurableEffectId, DurableError,
+    DurableHost, DurableReceipt, DynDurableHost, EffectStatus, ExhaustedInboxInfo, FactSpec,
+    InboxEntry, MemoryDurableHost, OutboxRecord, OutboxSpec, ReconcileAction, StreamCheckpoint,
+    StreamEvent, SubInFlightTracker, SubscriptionLagInfo, SubscriptionPoll, TurnCommit,
+    TurnCommitKind, TurnFailure, UnknownEffectInfo, validate_stream_guard_facts,
 };
 pub use event_sourcing::{
     CheckpointState, CompactionReport, EventSourcedReplayEngine, EventSourcingError, FactCodec,
@@ -36,6 +39,7 @@ pub use event_sourcing::{
     StreamRevisionGuard, SubscriberRetentionMode, VerifiedCheckpoint, address_stream_id,
     compute_prune_boundary, crc32_ieee, replay_aggregate, validate_checkpoint_promotion,
 };
+pub use executor::{CommittedEntry, DynEntityExecutor, EntityExecutor, SubmitOutcome};
 pub use kv::{
     BackendErrorKind, CasExpected, CasOutcome, DynKeyValueStore, FaultSchedule, FaultyStore,
     KeyValueStore, MemoryStore, NamespacedStore, ScanPage, StorageError, StoredValue, Version,
