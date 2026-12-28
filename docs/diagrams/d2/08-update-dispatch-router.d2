@@ -1,0 +1,19 @@
+direction: down
+
+ex_update: "Incoming Update\n[Telegram / App]"
+cpp_early: "early_filter\n[relega-tokio]"
+cpp_wait: "WaitSlot\n[WaitHandle]"
+cpp_router: "Router\n[Declaration Order]"
+cpp_auth: "authorize\n[Grant<T>]"
+cpp_flow: "FlowRegistry\n[Flow / Dialog]"
+dag_change: "Change\n[Pass / Set(S)]"
+
+ex_update -> cpp_early: "pre-actor check"
+cpp_early -> cpp_wait: "Continue"
+cpp_wait -> dag_change: "wait matched"
+cpp_wait -> cpp_router: "bypass / none"
+cpp_router -> cpp_auth: "route match"
+cpp_auth -> dag_change: "Deny (terminal)"
+cpp_auth -> dag_change: "Allow + Grant<T>"
+cpp_router -> cpp_flow: "Change::Pass"
+cpp_flow -> dag_change: "resume step"

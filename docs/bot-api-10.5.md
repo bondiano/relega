@@ -10,6 +10,10 @@ Bot API 10.5 enables native streaming drafts that update smoothly on the client 
 
 Wire [`DraftRegistry`](../crates/tokio/src/draft.rs) into `Registry::with_draft_registry(...)` so incoming `StoppedMessageGeneration` updates cancel active streams **before** entering the per-chat actor mailbox — avoiding deadlock while a handler is still streaming:
 
+![Bot API 10.5 native draft streaming and pre-mailbox cancellation sequence](diagrams/d2/10-draft-streaming.svg)
+
+How the sequence avoids deadlock: while the chat actor holds its own mailbox turn streaming `sendMessageDraft` deltas every 250 ms, `Registry` inspects `stopped_message_generation` at ingress and signals `DraftRegistry` directly without waiting in the mailbox queue.
+
 ```rust
 use relega::client::stream::{DraftTarget, stream_draft};
 use relega::runtime::{DraftRegistry, Registry, TokioStreamClock};

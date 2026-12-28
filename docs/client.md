@@ -4,6 +4,10 @@
 
 [`relega-client`](../crates/client/README.md) is Relega's transport-independent Telegram Bot API 10.5 client. Every generated method is a plain Rust struct implementing `Request` with its exact wire method name and decoded `Request::Output` type — usable inside a full Relega bot or standalone in a CLI, microservice, or `#![no_std]` firmware image.
 
+![Client pipeline: ClientDefaults, Transformers, RequestQueue priority lanes, transport, and error classification](diagrams/d2/09-client-transport-retry.svg)
+
+Every call flows through the same typed pipeline: `ClientDefaults` fills omitted parameters without overriding explicit fields, `Transformer`s wrap the raw request, `RequestQueue` paces sends across priority lanes (`PreCheckout` ahead of normal traffic and automatic 1000/s `paid_broadcast`), and transport errors classify cleanly into `Transient`, `Permanent`, or `Unknown`.
+
 ## Calling Bot API methods
 
 All 194 methods follow the same convention: `::new(...)` takes required parameters in spec order, optional fields use identically named setters, and `api.execute(req)` infers the return type:

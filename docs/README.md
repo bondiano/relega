@@ -2,6 +2,8 @@
 
 [Project README](../README.md) · [Examples](../examples/README.md) · [Interactive Atlas](atlas/index.html) · [LLM Guide](llm-guide.md)
 
+![Relega relay switching signal lines into per-key actor queues and outgoing messages](assets/hero-book.jpg)
+
 Relega is a typed Rust framework for stateful agents and Telegram Bot API 10.5 bots — built around per-key actors, zero-dependency compile-time DSLs, pluggable persistence, and a `#![no_std]` core.
 
 ## Reading paths

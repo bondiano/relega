@@ -51,6 +51,8 @@ All [`WaitSpec`](../crates/core/src/wait.rs) extractors work under `#![no_std]` 
 
 ### Bypass, misses, and timeouts
 
+![How WaitSlot intercepts updates before the Router while telegram_wait_bypass forwards commands and payment queries](diagrams/d2/08-update-dispatch-router.svg)
+
 - **Default bypass (`telegram_wait_bypass`):** if a user sends a fresh slash command (such as `/cancel`), a `shipping_query`, or a `pre_checkout_query` that the armed wait did not ask for, the update bypasses the wait and reaches your normal `Router` while the wait stays armed. Customize with `.bypass_when(...)`.
 - **Unexpected input:** supply `.on_miss(...)` to prompt the user ("Please enter a valid email") without disarming the wait. Without `.on_miss`, unexpected ordinary messages stay unhandled and do not fall through to lower routes.
 - **Monotonic attempt IDs (`WaitAttemptId`):** every armed wait gets a monotonic ID so a stale timeout firing after a replacement wait can never cancel the newer wait.

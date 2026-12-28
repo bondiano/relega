@@ -1,0 +1,19 @@
+direction: down
+
+cpp_standalone: "Standalone\n[Local Owner]"
+cpp_edge: "Edge Board\n[Fact Outbox]"
+cpp_remote: "Remote Board\n[Cmd Retry]"
+db_flash: "FlashStore\n[2-Slot CRC32]"
+cpp_cbor: "CBOR (RLCB)\n[no_std]"
+cpp_mqtt: "MQTT 5 Client\n[Sans-I/O QoS 1]"
+ex_broker: "MQTT Broker\n[PUBACK only]"
+cpp_gw: "Gateway\n[WireFrame::Ack]"
+
+cpp_standalone -> db_flash: "local save"
+cpp_edge -> db_flash: "save fact"
+cpp_remote -> db_flash: "save cmd_id"
+db_flash -> cpp_cbor: "encode"
+cpp_cbor -> cpp_mqtt: "TopicAcl"
+cpp_mqtt <-> ex_broker: "PUBLISH"
+ex_broker <-> cpp_gw: "forward"
+cpp_gw -> db_flash: "retire on Ack"

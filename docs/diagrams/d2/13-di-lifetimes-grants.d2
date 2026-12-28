@@ -1,0 +1,17 @@
+direction: down
+
+ops_app: "App Lifetime\n[Provides<T>]"
+cpp_actor: "Actor Lifetime\n[State<S>]"
+cpp_turn: "Turn Lifetime\n[TurnScope]"
+cpp_auth: "authorize\n[Allow / Deny]"
+dag_grant: "Grant<T>\n[!Sync, !Clone]"
+cpp_handler: "Route Handler\n[Res, State, Ctx]"
+db_session: "SessionStore\n[SQLite / PG]"
+
+ops_app -> cpp_handler: "Res<T>"
+cpp_actor -> cpp_handler: "State<S>"
+cpp_actor <-> db_session: "Change::Set"
+cpp_turn -> cpp_handler: "locale, route"
+cpp_auth -> dag_grant: "Allow"
+dag_grant -> cpp_handler: "Deref"
+dag_grant -> cpp_actor: "compile error\nin Sync State" {style.stroke-dash: 4}

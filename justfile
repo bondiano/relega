@@ -48,9 +48,9 @@ doc:
 book *args:
     cargo relega book {{args}}
 
-# Serve the generated documentation site locally with live reload
-book-serve:
-    cargo relega book --serve --open
+# Serve the generated bilingual documentation site (EN + RU) locally with auto-rebuild
+book-serve *args:
+    cargo relega book --serve --open {{args}}
 
 # Static checks, tests, and docs
 check:

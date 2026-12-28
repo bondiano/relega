@@ -180,6 +180,7 @@ a {
   height: var(--menu-bar-height);
   padding: 0 12px;
   align-items: center;
+  flex-wrap: nowrap;
   border-block-end: 1px solid var(--relega-line);
   background-color: var(--bg);
 }
@@ -263,7 +264,7 @@ a {
   align-items: center;
   gap: 6px;
   height: 32px;
-  padding: 0 11px;
+  padding: 0 11px !important;
   border-radius: 8px;
   border: 1px solid var(--relega-line);
   background: var(--relega-surface);
@@ -280,6 +281,58 @@ a {
   border-color: var(--relega-line-strong);
   color: var(--relega-accent) !important;
   background: var(--relega-tint) !important;
+}
+
+/* ── Bilingual Language Switcher (EN | RU) ─────────────────────────────── */
+
+.relega-lang-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--relega-line);
+  background: var(--relega-surface);
+  gap: 2px;
+}
+
+.relega-lang-switch a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px !important;
+  min-width: 30px;
+  width: auto !important;
+  padding: 0 8px !important;
+  border-radius: 6px;
+  font-size: 1.18rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--relega-muted) !important;
+  text-decoration: none !important;
+  transition: background-color 140ms var(--relega-ease), color 140ms var(--relega-ease);
+}
+
+.relega-lang-switch a:hover {
+  color: var(--fg) !important;
+  background: var(--relega-surface-hover) !important;
+}
+
+.relega-lang-switch a.is-current {
+  background: var(--relega-tint) !important;
+  color: var(--relega-accent) !important;
+}
+
+.relega-sidebar-shortcuts .relega-lang-switch {
+  flex: 0 0 auto;
+  padding: 2px;
+  height: 30px;
+}
+
+.relega-sidebar-shortcuts .relega-lang-switch a {
+  flex: 0 0 auto;
+  border: 0;
+  height: 24px !important;
+  padding: 0 7px !important;
 }
 
 /* Hide mdBook's 5-theme paintbrush popup in favor of a crisp Light/Dark toggle */
@@ -871,18 +924,103 @@ pre > .buttons button {
   color: var(--callout-warn-fg);
 }
 
-/* ── Diagrams & Images ──────────────────────────────────────────────────── */
+/* ── Diagrams, Editorial Banners & Zoom Lightbox ────────────────────────── */
 
 .content main img {
   border-radius: var(--relega-radius);
   height: auto;
 }
 
-.content main img[src$=".svg"] {
-  background: #ffffff;
+.content main img[src*="assets/"] {
+  width: 100%;
+  border-radius: 12px;
   border: 1px solid var(--relega-line);
-  padding: 12px;
-  margin: 12px 0 6px 0;
+  margin: 0.6rem 0 2.2rem 0;
+  box-shadow: 0 4px 18px rgba(17, 23, 34, 0.12);
+}
+
+.content main img[src*="diagrams/"] {
+  display: block;
+  margin: 1.6rem auto 1.2rem auto;
+  background: #f8faff;
+  border: 1px solid var(--relega-line);
+  border-radius: 12px;
+  padding: 14px;
+  max-height: 640px;
+  width: auto;
+  max-width: 100%;
+  cursor: zoom-in;
+  transition: border-color 160ms var(--relega-ease), box-shadow 160ms var(--relega-ease);
+}
+
+.content main img[src*="diagrams/"]:hover {
+  border-color: var(--relega-accent);
+  box-shadow: 0 6px 20px rgba(35, 92, 233, 0.12);
+}
+
+dialog.relega-lightbox {
+  max-width: 95vw;
+  max-height: 92vh;
+  padding: 16px;
+  border: 1px solid var(--relega-line-strong);
+  border-radius: 14px;
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+}
+
+dialog.relega-lightbox::backdrop {
+  background: rgba(11, 16, 28, 0.72);
+  backdrop-filter: blur(3px);
+}
+
+.relega-lightbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.relega-lightbox-caption {
+  font-size: 1.35rem;
+  font-weight: 650;
+  color: var(--relega-muted);
+}
+
+.relega-lightbox-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  border: 1px solid var(--relega-line);
+  background: var(--relega-surface);
+  color: var(--fg);
+  font-size: 1.8rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.relega-lightbox-close:hover {
+  border-color: var(--relega-accent);
+  color: var(--relega-accent);
+}
+
+.relega-lightbox-body {
+  overflow: auto;
+  max-height: calc(92vh - 80px);
+  border-radius: 10px;
+  background: #ffffff;
+  padding: 16px;
+}
+
+.relega-lightbox-body img {
+  display: block;
+  max-width: none;
+  max-height: 78vh;
+  margin: 0 auto;
 }
 
 /* ── Previous / Next Chapter Cards Footer ───────────────────────────────── */
@@ -966,14 +1104,31 @@ pre > .buttons button {
   }
 
   .relega-topbar-pill {
-    width: 36px !important;
-    height: 36px;
-    padding: 0;
+    width: 34px !important;
+    height: 34px !important;
+    padding: 0 !important;
     border: 0;
     background: transparent;
   }
 
   .relega-topbar-pill span {
     display: none;
+  }
+
+  #menu-bar a[href*="print.html"],
+  #menu-bar a[rel="edit"] {
+    display: none !important;
+  }
+
+  #menu-bar .relega-lang-switch a {
+    min-width: 26px;
+    padding: 0 6px !important;
+    font-size: 1.1rem;
+  }
+
+  #menu-bar .icon-button,
+  #menu-bar .right-buttons > a {
+    width: 32px;
+    height: 32px;
   }
 }

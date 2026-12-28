@@ -6,6 +6,10 @@ Relega separates application services, user session state, single-turn data, and
 
 ## Four explicit lifetimes
 
+![Four lifetimes in Relega and the compile-time Grant<T> boundary](diagrams/d2/13-di-lifetimes-grants.svg)
+
+Look at the dashed edge in the graph: `Grant<T>` is minted per turn by `.authorize(...)` and flows directly into the matched handler via `Deref`, while the compiler rejects storing it inside an actor's `Sync` `State<S>`.
+
 | Lifetime | Mechanism | Persisted? | Rules |
 | --- | --- | --- | --- |
 | **Application services** | `Provides<T>` + `Res<T>` extractor | No | Injected once in `Bot::new(deps)`. Shared across all actors; never serialized |

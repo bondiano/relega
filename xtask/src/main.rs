@@ -15,7 +15,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use miette::{IntoDiagnostic, Result, WrapErr, bail};
 
 use codegen::Mode as CodegenMode;
@@ -67,17 +67,23 @@ enum CliCommand {
     },
     /// Build workspace documentation with `-D warnings`
     Doc,
-    /// Build or serve the generated mdBook documentation site (`target/book`)
+    /// Build or serve the generated bilingual mdBook documentation site (`target/book`)
     Book {
-        /// Serve the book locally with live reload
+        /// Serve the bilingual book (`/` EN and `/ru/` RU) locally with automatic rebuilds
         #[arg(long)]
         serve: bool,
+        /// Port to bind when `--serve` is enabled
+        #[arg(long, default_value_t = 3000)]
+        port: u16,
         /// Open the built or served book in the default browser
         #[arg(long)]
         open: bool,
         /// Also build workspace rustdoc and bundle it under `target/book/api`
         #[arg(long)]
         with_api: bool,
+        /// Optional language to open (`en` or `ru`)
+        #[arg(long, value_enum)]
+        lang: Option<BookLangArg>,
     },
     /// Internal mdBook preprocessor invoked by `book.toml`
     #[command(hide = true)]
@@ -95,6 +101,12 @@ enum CliCommand {
     },
     /// Run lint, workspace tests, and strict rustdoc checks
     Check,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+enum BookLangArg {
+    En,
+    Ru,
 }
 
 #[derive(Clone, Copy, Debug, Subcommand, PartialEq, Eq)]
@@ -177,9 +189,30 @@ fn run(cli: Cli) -> Result<ExitCode> {
         CliCommand::Doc => doc()?,
         CliCommand::Book {
             serve,
+            port,
             open,
             with_api,
-        } => book::run(root(), serve, open, with_api)?,
+            lang,
+        } => {
+            let lang = lang.map(|l| match l {
+                BookLangArg::En => book::BookLang::En,
+                BookLangArg::Ru => book::BookLang::Ru,
+            });
+            let mode = if serve {
+                book::BookMode::Serve { port }
+            } else {
+                book::BookMode::Build
+            };
+            book::run(
+                root(),
+                book::BookOptions {
+                    mode,
+                    open,
+                    with_api,
+                    lang,
+                },
+            )?;
+        }
         CliCommand::BookPreprocess { args } => {
             let supports = if args.first().map(String::as_str) == Some("supports") {
                 args.get(1).map(String::as_str)
@@ -661,6 +694,28 @@ mod tests {
             Some(CliCommand::Test { suite: None })
         );
         assert_eq!(parse(&["doc"]).expect("doc").command, Some(CliCommand::Doc));
+        assert_eq!(
+            parse(&["book"]).expect("book").command,
+            Some(CliCommand::Book {
+                serve: false,
+                port: 3000,
+                open: false,
+                with_api: false,
+                lang: None,
+            })
+        );
+        assert_eq!(
+            parse(&["book", "--serve", "--port", "4000", "--lang", "ru"])
+                .expect("book ru")
+                .command,
+            Some(CliCommand::Book {
+                serve: true,
+                port: 4000,
+                open: false,
+                with_api: false,
+                lang: Some(BookLangArg::Ru),
+            })
+        );
         assert_eq!(parse(&["tla"]).expect("tla").command, Some(CliCommand::Tla));
         assert_eq!(
             parse(&["bench"]).expect("bench").command,

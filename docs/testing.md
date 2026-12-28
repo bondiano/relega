@@ -6,6 +6,8 @@ Relega verifies behavior across layered test tiers — from fast in-memory conve
 
 ## 1. Testing tiers
 
+![Layered testing pyramid from pure aggregates and offline DSL up to Docker backends and TLC formal verification](diagrams/d2/15-testing-tiers.svg)
+
 | Tier | Entry point | What it proves | Speed / requirements |
 | --- | --- | --- | --- |
 | **Pure unit & aggregate tests** | `cargo relega test core`, `cargo test -p relega-room --test portable` | Pure `Aggregate::decide`/`evolve`, CBOR wire bounds, routing, formatting, and retry/conflict rules without network or Tokio | Milliseconds, offline |

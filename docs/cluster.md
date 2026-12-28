@@ -27,6 +27,10 @@ See [the cluster core ADR](decisions/accepted/architecture/cluster-core.md) for 
 
 ## 3. Live TCP+mTLS cluster (`relega-cluster-net`)
 
+![Multi-slot Paxos consensus across TCP+mTLS voters and fsync DiskReplicaStore](diagrams/d2/04-paxos-consensus-disk.svg)
+
+![Live ownership handoff, epoch fencing, and external delivery claims](diagrams/d2/05-handoff-fencing-delivery.svg)
+
 [`relega-cluster-net`](../crates/cluster-net/README.md) drives `relega-cluster` across real OS processes over Tokio:
 
 - **Atomic `fsync` persistence (`DiskReplicaStore`):** stores versioned CRC32 replica state using write-to-temp, `fsync`, and atomic directory rename before returning `Persisted` to the replica. Empty or corrupted disks are rejected rather than rejoining with blank voting promises.

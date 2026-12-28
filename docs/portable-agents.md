@@ -2,7 +2,11 @@
 
 [Documentation Hub](README.md) · [Project README](../README.md) · [Architecture](architecture.md) · [Messaging & Recovery](messaging.md) · [Examples](../examples/README.md)
 
+![Relega portable actors spanning servers, consensus clusters, and embedded ESP32 boards](assets/section-distributed.jpg)
+
 Relega's core (`relega-core`) and keyed Tokio runtime (`relega-tokio`) have no Telegram, HTTP, or database dependencies when default features are disabled. You define your own event type `M`, state `S`, and actor key `K`, then connect whichever channel you need — WebSockets, Discord, Telegram, UART/MQTT on ESP32, or an internal event stream.
+
+![Actor lifecycle, per-key FIFO mailbox admission, supervision, and graceful drain](diagrams/d2/02-actor-lifecycle-supervision.svg)
 
 ## 1. Run a local WebSocket agent
 

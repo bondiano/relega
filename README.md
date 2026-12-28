@@ -3,6 +3,7 @@
 [![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)
 [![Bot API](https://img.shields.io/badge/Bot%20API-10.5-26A5E4)](codegen/api.json)
+[![Docs](https://img.shields.io/badge/docs-EN%20%7C%20RU-0f766e)](https://bondiano.github.io/relega/)
 [![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](Cargo.toml)
 
 A typed Rust framework for building stateful agents and Telegram bots — with per-key actors, compile-time DSLs, pluggable persistence, and a `#![no_std]` core.
@@ -462,7 +463,7 @@ Every example runs locally without an external token or database (see the full [
 
 ## Documentation
 
-All guides, architecture references, migration docs, ADRs, and diagrams live in the **[Documentation Hub (`docs/README.md`)](docs/README.md)** and build into a searchable static site via `cargo relega book` (`just book-serve` for live preview):
+All guides, architecture references, migration docs, ADRs, and diagrams live in the **[Documentation Hub (`docs/README.md`)](docs/README.md)** (Russian edition: [`docs/ru/README.md`](docs/ru/README.md)) and publish to GitHub Pages as a bilingual searchable book ([English](https://bondiano.github.io/relega/) · [Русский](https://bondiano.github.io/relega/ru/)) via `cargo relega book` (`just book-serve` for live local preview):
 
 - [Bot API 10.5](docs/bot-api-10.5.md) · [Compile-time DSLs](docs/dsl.md) · [Router & Commands](docs/router.md) · [Client & Transports](docs/client.md) · [Replies, Formatting & Streaming](docs/replies.md)
 - [Short Waits & Scenes](docs/scenes.md) · [Persistent Flows](docs/flows.md) · [Live-Message Dialogs](docs/dialogs.md) · [Dependency Injection](docs/dependency-injection.md)

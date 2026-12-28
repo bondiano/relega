@@ -1,0 +1,14 @@
+direction: down
+
+dag_unit: "Tier 1: Unit\n[Aggregate, CBOR]"
+dag_dsl: "Tier 2: Offline\n[conversation()]"
+dag_rig: "Tier 3: Runtime\n[tokio rig, HTTP]"
+dag_crash: "Tier 4: Crash\n[SQLite abort()]"
+db_docker: "Tier 5: Backends\n[PG17 / Redis]"
+ops_formal: "Tier 6: Formal\n[DST, BFS, TLC]"
+
+dag_unit -> dag_dsl: "no network"
+dag_dsl -> dag_rig: "same Program"
+dag_rig -> dag_crash: "real fsync"
+dag_crash -> db_docker: "test backends"
+db_docker -> ops_formal: "105M+ states"

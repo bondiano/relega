@@ -59,6 +59,8 @@ See [`crates/webapp/README.md`](../crates/webapp/README.md).
 
 ## Polling, webhooks, and the acknowledgment boundary
 
+![Webhook edge guards, /healthz readiness, and InMemory vs Logged AckBoundary](diagrams/d2/16-webhook-operations.svg)
+
 Both long polling ([`relega-tokio`](../crates/tokio/README.md)) and webhooks ([`relega-axum`](../crates/axum/README.md)) expose an explicit acknowledgment boundary — what must succeed before Telegram considers an update received:
 
 | Intake mode | When Telegram receives confirmation | What a crash can lose |

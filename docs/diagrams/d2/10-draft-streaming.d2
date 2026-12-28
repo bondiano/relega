@@ -1,0 +1,24 @@
+direction: down
+shape: sequence_diagram
+
+tg_user: "Telegram User\n[Bot API 10.5]"
+cpp_ingress: "Registry Ingress\n[relega-tokio]"
+cpp_drafts: "DraftRegistry\n[Pre-Mailbox]"
+cpp_actor: "Chat Actor\n[stream_draft]"
+ex_tg: "Telegram Bot API\n[sendMessageDraft]"
+
+tg_user -> cpp_ingress: "prompt message"
+cpp_ingress -> cpp_actor: "enqueue in chat mailbox"
+cpp_actor -> cpp_drafts: "drafts.start(DraftTarget)"
+
+streaming: {
+  label: "loop [every 250ms while tokens arrive]"
+  cpp_actor -> ex_tg: "sendMessageDraft(delta)"
+  ex_tg -> tg_user: "live draft update"
+}
+
+tg_user -> cpp_ingress: "click Stop\n(stopped_message_generation)"
+cpp_ingress -> cpp_drafts: "cancel BEFORE mailbox\n(no deadlock)"
+cpp_drafts -> cpp_actor: "CancellationSignal triggered"
+cpp_actor -> ex_tg: "final keep_on_stop edit"
+cpp_actor -> cpp_ingress: "turn completes cleanly"

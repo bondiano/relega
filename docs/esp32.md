@@ -8,6 +8,8 @@ Relega's portable core (`relega-core`), replicated protocol core (`relega-cluste
 
 ## 1. Ownership roles for embedded devices
 
+![ESP32 Standalone, Edge, and Remote ownership roles over two-slot CRC32 FlashStore, canonical CBOR, and MQTT 5](diagrams/d2/17-esp32-roles-flash.svg)
+
 Choose a single authority for each entity address before picking a transport. Avoid two independent writers mutating the same counter during a disconnect. None of these roles requires a microcontroller to vote in a cluster.
 
 | Role | While disconnected | On reconnect |

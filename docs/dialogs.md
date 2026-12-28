@@ -2,7 +2,13 @@
 
 [Documentation Hub](README.md) · [Project README](../README.md) · [Compile-Time DSLs](dsl.md) · [Persistent Flows](flows.md) · [Testing](testing.md)
 
+![Interactive live-message dialogs and state graph routing](assets/section-dialogs.jpg)
+
 Dialogs are declarative, single-message Telegram UIs compiled directly onto [`relega-flow`](../crates/flow/README.md) (enable `relega` feature `dialog`, or `relega-flow` feature `dialog`). A dialog keeps **one live Telegram message** and edits it in place across screens, generates and const-checks every button's 64-byte `callback_data`, fences stale clicks with base36 `@<rev>` tokens, manages 9 reusable keyboard widgets, and persists state + navigation history across restarts.
+
+![Live-message Dialog render loop, @rev callback fencing, and pure view pipeline](diagrams/d2/11-multistep-dialogs.svg)
+
+Tracing one button tap through the graph: `FlowRegistryPlugin` loads the persisted state and `@rev`, `DialogEngine` rejects stale clicks with a toast before mutating anything, runs the typed action or widget binding to obtain `Nav<Step, Sub>`, executes the optional async `load:` hook, renders a pure `RenderedWindow` (`view:`), edits or swaps the live message via `ShowMode`, and saves `@rev + 1`.
 
 ```text
 ┌────────────────────────────────────┐

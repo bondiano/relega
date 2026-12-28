@@ -1,0 +1,16 @@
+direction: down
+
+ex_tg: "Telegram\n[HTTPS POST]"
+ops_proxy: "Reverse Proxy\n[TLS 1.3]"
+cpp_axum: "relega-axum\n[webhook_router]"
+cpp_guards: "Edge Guards\n[401 / CIDR / 413]"
+cpp_health: "/healthz\n[200 / 503]"
+qu_mem: "InMemory\n[RAM + Reply]"
+db_logged: "Logged\n[Tx1 / Quorum]"
+
+ex_tg -> ops_proxy: "HTTPS"
+ops_proxy -> cpp_axum: "loopback"
+cpp_axum -> cpp_guards: "verify"
+cpp_axum -> cpp_health: "readiness"
+cpp_guards -> qu_mem: "200 on enqueue"
+cpp_guards -> db_logged: "200 on commit"

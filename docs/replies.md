@@ -86,6 +86,8 @@ Attach binary files inside rich photo/document blocks using [`relega::client::ri
 
 ## Streaming and native drafts
 
+![Bot API 10.5 native draft streaming and pre-mailbox cancellation](diagrams/d2/10-draft-streaming.svg)
+
 Relega supports two streaming strategies in [`relega::client::stream`](../crates/client/src/stream.rs):
 
 1. **Native Bot API 10.5 draft streaming (`stream_draft` / `stream_rich_draft`):**

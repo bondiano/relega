@@ -4,6 +4,10 @@
 
 [`relega-flow`](../crates/flow/README.md) provides persistent, versioned, multi-step state machines that survive restarts, release worker tasks completely while parked, and compose across SQLite, PostgreSQL 17, Redis 7.4, and Valkey 8. Its default build has **zero Telegram or Tokio dependencies**, while optional `telegram` and `dialog` features connect it directly to Telegram bots.
 
+![Persistent flow lifecycle, versioned KvFlowStore, dual deadlines, and DurableFlowDriver](diagrams/d2/12-flow-lifecycle.svg)
+
+Every resumed update loads the versioned instance (`envelope_version` + `data_version`), checks dual deadlines (`ttl` and `wait_timeout_at`), runs the current wire-named step, and commits the resulting `StepDecision` — using `DurableFlowDriver` + `OperationLedger` when confirm-vs-timeout races must be serialized atomically.
+
 ## When to use Flows vs. Scenes vs. Dialogs
 
 - Use **[Short Waits & Scenes](scenes.md)** when a quick Q&A or simple session enum is enough.

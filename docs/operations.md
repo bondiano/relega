@@ -34,6 +34,8 @@ Deployment, shutdown, upgrade, and recovery playbook covering polling, webhooks,
 
 ### Reverse Proxy & TLS
 
+![Production webhook intake, reverse proxy TLS, edge guards, /healthz, and AckBoundary](diagrams/d2/16-webhook-operations.svg)
+
 Terminate TLS 1.2/1.3 at a reverse proxy (Caddy, nginx, Envoy, or cloud ALB) and forward only the configured webhook path to your Relega process over loopback or a private network. Keep `/healthz` internal to your orchestrator/load balancer.
 
 ```text

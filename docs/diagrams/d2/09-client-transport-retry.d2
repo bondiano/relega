@@ -1,0 +1,19 @@
+direction: down
+
+cpp_handler: "Handler / Ctx\n[Execute<R>]"
+cpp_defaults: "ClientDefaults\n[parse_mode]"
+cpp_xform: "Transformers\n[A to B to Net]"
+qu_lanes: "RequestQueue\n[Priority Lanes]"
+cpp_transport: "Transport\n[reqwest / ureq]"
+ex_tg: "Telegram API\n[Prod / Test DC]"
+dag_outcome: "Outcome\n[Retry / Unknown]"
+db_outbox: "Durable Outbox\n[reconcile]"
+
+cpp_handler -> cpp_defaults: "Request"
+cpp_defaults -> cpp_xform: "RawRequest"
+cpp_xform -> qu_lanes: "enqueue"
+qu_lanes -> cpp_transport: "paced send"
+cpp_transport <-> ex_tg: "JSON / file"
+cpp_transport -> dag_outcome: "classify error"
+dag_outcome -> cpp_xform: "Transient +\nidempotent"
+dag_outcome -> db_outbox: "Unknown\n(block next)"

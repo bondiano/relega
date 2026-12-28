@@ -1,0 +1,20 @@
+direction: down
+shape: sequence_diagram
+
+tg_user: "Telegram User\n[Button / Text]"
+cpp_plugin: "FlowRegistryPlugin\n[relega-flow]"
+db_store: "FlowStore\n[SQLite / PG / Redis]"
+cpp_dialog: "DialogEngine\n[dialog! / DialogForm]"
+ex_tg: "Telegram Bot API\n[EditLive / Media]"
+
+tg_user -> cpp_plugin: "callback dlg:...@rev"
+cpp_plugin -> db_store: "load FlowInstance + @rev"
+db_store -> cpp_plugin: "state + step + WidgetStore"
+
+cpp_plugin -> cpp_dialog: "check @rev fence"
+cpp_dialog -> ex_tg: "stale @rev to toast only"
+cpp_dialog -> cpp_dialog: "run action or widget bind\nto Nav<Step, Sub>"
+cpp_dialog -> cpp_dialog: "async load: external data"
+cpp_dialog -> cpp_dialog: "pure view: RenderedWindow"
+cpp_dialog -> ex_tg: "editMessageText or\ntext-to-media swap"
+cpp_dialog -> db_store: "save state + @rev+1"

@@ -6,6 +6,8 @@ Relega separates **portable storage contracts** ([`relega-storage`](../crates/st
 
 ## 1. Data ownership and lifetimes
 
+![Storage ownership scopes, DurableHost two-transaction commits, and two-phase CRC32 compaction](diagrams/d2/14-storage-ownership-compaction.svg)
+
 Before choosing a backend, decide who owns mutations for each piece of state. In a multi-user chat (see [`examples/group`](../examples/group/README.md)), a single user's personal counter, the group's shared counter, and a bot-wide global counter have different owners and cannot live in one session snapshot.
 
 | Data | Mutation owner | Lifetime |

@@ -1,0 +1,18 @@
+direction: down
+
+cpp_trigger: "FlowPlugin\n[Bot Pipeline]"
+cpp_engine: "FlowEngine\n[relega-flow]"
+cpp_step: "Step Handler\n[FlowStep]"
+dag_decision: "StepDecision\n[Wait / Goto]"
+db_kv: "KvFlowStore\n[env_v + data_v]"
+ops_deadlines: "Dual Deadlines\n[TTL + Wait]"
+db_durable: "DurableFlow\n[OperationLedger]"
+
+cpp_trigger -> cpp_engine: "start / resume"
+cpp_engine -> db_kv: "load versioned"
+cpp_engine -> ops_deadlines: "check expiry"
+ops_deadlines -> cpp_engine: "on_timeout"
+cpp_engine -> cpp_step: "run wire step"
+cpp_step -> dag_decision: "decision"
+dag_decision -> db_kv: "persist step"
+dag_decision -> db_durable: "confirm vs\ntimeout race"

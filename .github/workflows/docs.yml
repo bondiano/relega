@@ -6,9 +6,12 @@ on:
     paths:
       - "book.toml"
       - ".config/mdbook/**"
+      - ".config/mdbook-ru/**"
       - "docs/**"
       - "README.md"
       - "xtask/src/book.rs"
+      - "xtask/src/main.rs"
+      - ".github/workflows/docs.yml"
   workflow_dispatch:
 
 permissions:

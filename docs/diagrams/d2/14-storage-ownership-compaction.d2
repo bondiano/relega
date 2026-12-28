@@ -1,0 +1,20 @@
+direction: down
+
+cpp_actor: "Keyed Actor\n[SessionKey]"
+cpp_session: "SessionStore\n[v0 to vN]"
+cpp_shared: "SharedStore\n[CAS Counters]"
+cpp_durable: "DurableHost\n[Tx1 / Tx2]"
+db_backend: "Storage Driver\n[SQLite / PG]"
+dag_stage: "Phase 1\n[Stage CRC32]"
+dag_promote: "Phase 2\n[Atomic Promote]"
+dag_prune: "Phase 3\n[Prune Tail]"
+
+cpp_actor -> cpp_session: "personal"
+cpp_actor -> cpp_shared: "pure CAS"
+cpp_actor -> cpp_durable: "durable turn"
+cpp_session -> db_backend: "KeyValueStore"
+cpp_shared -> db_backend: "compare_and_set"
+cpp_durable -> db_backend: "Tx1 + Tx2"
+cpp_durable -> dag_stage: "compact"
+dag_stage -> dag_promote: "verify CRC32"
+dag_promote -> dag_prune: "batch delete"

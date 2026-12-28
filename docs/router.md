@@ -8,6 +8,14 @@
 
 Unlike frameworks that sort routes into implicit priority buckets, Relega evaluates every route, mounted sub-router, and plugin **strictly in declaration order — the first matching rule wins**.
 
+![Update dispatch pipeline: early_filter, WaitSlot, declaration-order Router, authorize, and FlowRegistry](diagrams/d2/08-update-dispatch-router.svg)
+
+Reading the graph top to bottom:
+1. `early_filter` drops unwanted updates before an actor task or session load even starts.
+2. An armed `WaitSlot` gets first claim unless `telegram_wait_bypass` passes a fresh command or payment query through to the router.
+3. `Router` walks routes in declaration order; `.authorize(...)` mints a `Grant<T>` on `Allow` or stops dispatch terminally on `Deny`.
+4. Any update returning `Change::Pass` reaches mounted `FlowRegistry` / `Dialog` plugins further down the pipeline.
+
 ```rust
 use relega::prelude::*;
 
