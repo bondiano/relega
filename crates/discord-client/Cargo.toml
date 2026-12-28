@@ -1,0 +1,28 @@
+[package]
+name = "relega-discord-client"
+description = "Transport-independent no_std Discord REST API v10 client (all 250 OpenAPI operations, multipart, CDN, OAuth2/Bot auth)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository = "https://github.com/bondiano/relega"
+keywords = ["discord", "api", "client", "no-std", "relega"]
+categories = ["api-bindings", "asynchronous", "no-std"]
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+std = []
+
+[dependencies]
+relega-discord-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+serde_json.workspace = true

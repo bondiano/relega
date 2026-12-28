@@ -65,9 +65,11 @@ pub(super) fn run(repo_root: &Path, fix: bool) -> Result<()> {
     let cfg_test_findings = lint_no_cfg_test_branching(repo_root, &rs_files)?;
     errors.extend(cfg_test_findings);
 
-    let types_src = repo_root.join("crates/telegram-types/src");
-    let totality_findings = lint_totality(repo_root, &types_src)?;
-    errors.extend(totality_findings);
+    let telegram_types_src = repo_root.join("crates/telegram-types/src");
+    errors.extend(lint_totality(repo_root, &telegram_types_src)?);
+
+    let discord_types_src = repo_root.join("crates/discord-types/src");
+    errors.extend(lint_totality(repo_root, &discord_types_src)?);
 
     if let Err(err) = check_ci_workflow(&repo_root.join(".github/workflows/ci.yml")) {
         errors.push(err.to_string());
@@ -83,7 +85,7 @@ pub(super) fn run(repo_root: &Path, fix: bool) -> Result<()> {
             );
         } else {
             println!(
-                "style OK ({} Rust files checked: no IIFEs, no two-arm wildcard matches, no cfg(test) branching, relega-telegram-types totality, ci.yml invariants)",
+                "style OK ({} Rust files checked: no IIFEs, no two-arm wildcard matches, no cfg(test) branching, telegram/discord types totality, ci.yml invariants)",
                 rs_files.len()
             );
         }

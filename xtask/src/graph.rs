@@ -94,6 +94,8 @@ pub(super) fn check() -> Result<()> {
         ("relega", regex_only, Build::Portable),
         ("relega-telegram-webapp", &[], Build::WebApp),
         ("relega-telegram-client", &[], Build::Portable),
+        ("relega-discord-types", &[], Build::DiscordPortable),
+        ("relega-discord-client", &[], Build::DiscordPortable),
         ("relega-cluster", &[], Build::Portable),
         ("relega-core", &[], Build::Portable),
         ("relega-testing", &[], Build::Portable),
@@ -159,6 +161,7 @@ enum Build {
     Observer,
     WebChat,
     Discord,
+    DiscordPortable,
     Portable,
     WebApp,
     DefaultFacade,
@@ -167,6 +170,10 @@ enum Build {
     Blocking,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "centralized transitive dependency isolation checks across every build profile"
+)]
 fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
     let names: BTreeSet<_> = tree
         .lines()
@@ -184,6 +191,7 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             | Build::Observer
             | Build::WebChat
             | Build::Discord
+            | Build::DiscordPortable
     ) {
         for name in [
             "relega",
@@ -197,10 +205,21 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
         }
         if !matches!(
             build,
-            Build::Storage | Build::PostgresBackend | Build::RedisBackend | Build::ClusterNet
+            Build::Storage
+                | Build::PostgresBackend
+                | Build::RedisBackend
+                | Build::ClusterNet
+                | Build::DiscordPortable
         ) && !names.contains("relega-core")
         {
             bail!("{package}: missing relega-core");
+        }
+    }
+    if !matches!(build, Build::Discord | Build::DiscordPortable) {
+        for name in ["relega-discord-types", "relega-discord-client"] {
+            if names.contains(name) {
+                bail!("Discord dependency in {build:?} build: {package} -> {name}");
+            }
         }
     }
     if matches!(
@@ -281,7 +300,7 @@ const FORBIDDEN_RUNTIME_HTTP: &[&str] = &[
 
 fn forbidden_transitive(build: Build) -> &'static [&'static str] {
     match build {
-        Build::Actors | Build::Portable | Build::WebApp => &[
+        Build::Actors | Build::Portable | Build::WebApp | Build::DiscordPortable => &[
             "relega-telegram-http",
             "relega-telegram-ureq",
             "ureq",
@@ -950,8 +969,10 @@ fn permitted(
                 && optional)
     } else {
         match from {
-            "relega-telegram-types" => kind == "dev" || ALLOWED_TYPES_RUNTIME_DEPS.contains(&to),
-            "relega-core" | "relega-telegram-client" => {
+            "relega-telegram-types" | "relega-discord-types" => {
+                kind == "dev" || ALLOWED_TYPES_RUNTIME_DEPS.contains(&to)
+            }
+            "relega-core" | "relega-telegram-client" | "relega-discord-client" => {
                 let allowed = if from == "relega-core" {
                     ALLOWED_CORE_RUNTIME_DEPS
                 } else {
@@ -993,6 +1014,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
         // Allowed internal edges always point downwards, ruling out cycles by construction.
         let allowed_internal: &[&str] = match from {
             "relega-telegram-types"
+            | "relega-discord-types"
             | "relega-macros"
             | "relega-tokio"
             | "relega-inspect"
@@ -1020,6 +1042,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-webhook-example"
             | "relega-bench" => &[],
             "relega-core" | "relega-telegram-client" => &["relega-telegram-types"],
+            "relega-discord-client" => &["relega-discord-types"],
             "relega-telegram-http" => &["relega-telegram-client"],
             "relega-telegram-reqwest" | "relega-telegram-ureq" => {
                 &["relega-telegram-client", "relega-telegram-http"]

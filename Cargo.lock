@@ -2527,6 +2527,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "relega-discord-client"
+version = "0.1.0"
+dependencies = [
+ "pretty_assertions",
+ "relega-discord-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "relega-discord-example"
 version = "0.1.0"
 dependencies = [
@@ -2544,6 +2555,15 @@ dependencies = [
  "twilight-gateway",
  "twilight-http",
  "twilight-model",
+]
+
+[[package]]
+name = "relega-discord-types"
+version = "0.1.0"
+dependencies = [
+ "pretty_assertions",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

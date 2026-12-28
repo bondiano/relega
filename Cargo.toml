@@ -46,6 +46,7 @@ assert_is_empty = "allow"
 
 [workspace.dependencies]
 relega-room = { path = "examples/room", version = "0.1.0" }
+relega-discord-types = { path = "crates/discord-types", version = "0.1.0" }
 relega-telegram-types = { path = "crates/telegram-types", version = "0.1.0" }
 relega-axum = { path = "crates/axum", version = "0.1.0" }
 relega-telegram-client = { path = "crates/telegram-client", version = "0.1.0" }

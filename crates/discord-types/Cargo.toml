@@ -1,0 +1,21 @@
+[package]
+name = "relega-discord-types"
+description = "Pure no_std Discord API v10 models, Snowflakes, Permissions, Gateway v10, Voice v8, Webhook Events, and Components V2 types for Relega"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository = "https://github.com/bondiano/relega"
+keywords = ["discord", "api", "types", "no-std", "relega"]
+categories = ["api-bindings", "no-std"]
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true

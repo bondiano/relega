@@ -7,6 +7,9 @@ mod bench;
 mod book;
 mod codegen;
 mod consumer;
+mod discord_api_check;
+mod discord_api_diff;
+mod discord_codegen;
 mod graph;
 mod style;
 mod tla;
@@ -41,14 +44,29 @@ enum CliCommand {
         #[arg(long)]
         check: bool,
     },
+    /// Regenerate Discord API v10 models, typed requests, and Gateway/Voice/Webhook metadata
+    DiscordCodegen {
+        /// Fail if checked-in generated Discord files differ from `codegen/discord/` without writing
+        #[arg(long)]
+        check: bool,
+    },
     /// Verify Bot API version agrees across spec, generated tables, and README
     ApiCheck,
+    /// Verify Discord `OpenAPI` 3.1 spec SHA-256 and version agree across source metadata and generated tables
+    DiscordApiCheck,
     /// Diff two local Bot API schema snapshots (defaults to 10.4 vs current api.json)
     ApiDiff {
         /// Path to the older Bot API JSON snapshot
         old: Option<PathBuf>,
         /// Path to the newer Bot API JSON snapshot
         new: Option<PathBuf>,
+    },
+    /// Diff two local Discord `OpenAPI` 3.1 snapshots
+    DiscordApiDiff {
+        /// Path to the older Discord `OpenAPI` JSON snapshot
+        old: PathBuf,
+        /// Path to the newer Discord `OpenAPI` JSON snapshot
+        new: PathBuf,
     },
     /// Compare the pinned local snapshot against Telegram changelog and upstream spec
     ApiWatch,
@@ -133,6 +151,8 @@ pub(crate) enum BenchSuite {
 enum TestSuite {
     /// Test the generated Bot API types and serde codecs (`relega-telegram-types`)
     Types,
+    /// Test the native Discord stack crates (`relega-discord-*`)
+    Discord,
     /// Test the standalone Telegram Bot API client.
     Client,
     /// Test shared HTTP policy and the reqwest and ureq adapters against local endpoints.
@@ -182,12 +202,22 @@ fn run(cli: Cli) -> Result<ExitCode> {
             };
             codegen::run(root(), mode)?;
         }
+        CliCommand::DiscordCodegen { check } => {
+            let mode = if check {
+                CodegenMode::Check
+            } else {
+                CodegenMode::Write
+            };
+            discord_codegen::run(root(), mode)?;
+        }
         CliCommand::ApiCheck => api_check::check(root())?,
+        CliCommand::DiscordApiCheck => discord_api_check::check(root())?,
         CliCommand::ApiDiff { old, new } => {
             let old = old.unwrap_or_else(|| root().join("codegen/telegram/snapshots/10.4.json"));
             let new = new.unwrap_or_else(|| root().join("codegen/telegram/api.json"));
             api_diff::run(&old, &new)?;
         }
+        CliCommand::DiscordApiDiff { old, new } => discord_api_diff::run(&old, &new)?,
         CliCommand::ApiWatch => api_watch::run(root())?,
         CliCommand::Style { fix } => style::run(root(), fix)?,
         CliCommand::Lint => lint()?,
@@ -331,10 +361,22 @@ fn check() -> Result<()> {
     doc()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "declarative dispatch across all workspace test suites"
+)]
 fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
     match suite {
         None => cargo(&["test", "--workspace", "--locked"]),
         Some(TestSuite::Types) => cargo(&["test", "--locked", "-p", "relega-telegram-types"]),
+        Some(TestSuite::Discord) => cargo(&[
+            "test",
+            "--locked",
+            "-p",
+            "relega-discord-types",
+            "-p",
+            "relega-discord-client",
+        ]),
         Some(TestSuite::Client) => cargo(&[
             "test",
             "--locked",
@@ -505,12 +547,15 @@ fn run_agents_suite() -> Result<()> {
 fn lint() -> Result<()> {
     graph::check()?;
     api_check::check(root())?;
+    discord_api_check::check(root())?;
     codegen::run(root(), CodegenMode::Check)?;
+    discord_codegen::run(root(), CodegenMode::Check)?;
     style::check(root())?;
     cargo(&["fmt", "--all", "--", "--check"])?;
     for package in [
         "relega",
         "relega-core",
+        "relega-discord-client",
         "relega-flow",
         "relega-i18n",
         "relega-testing",
@@ -568,6 +613,10 @@ fn doc() -> Result<()> {
             "relega-tokio",
             "-p",
             "relega-telegram-client",
+            "-p",
+            "relega-discord-types",
+            "-p",
+            "relega-discord-client",
             "-p",
             "relega-i18n",
             "-p",
@@ -776,9 +825,32 @@ mod tests {
     }
 
     #[test]
+    fn parses_discord_subcommands() {
+        assert_eq!(
+            parse(&["discord-codegen"])
+                .expect("discord-codegen")
+                .command,
+            Some(CliCommand::DiscordCodegen { check: false })
+        );
+        assert_eq!(
+            parse(&["discord-codegen", "--check"])
+                .expect("discord-codegen check")
+                .command,
+            Some(CliCommand::DiscordCodegen { check: true })
+        );
+        assert_eq!(
+            parse(&["discord-api-check"])
+                .expect("discord-api-check")
+                .command,
+            Some(CliCommand::DiscordApiCheck)
+        );
+    }
+
+    #[test]
     fn parses_test_suite_subcommands() {
         for (name, expected) in [
             ("types", TestSuite::Types),
+            ("discord", TestSuite::Discord),
             ("client", TestSuite::Client),
             ("http", TestSuite::Http),
             ("agents", TestSuite::Agents),

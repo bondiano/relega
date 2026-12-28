@@ -1,0 +1,826 @@
+{
+  "gateway_version": 10,
+  "voice_gateway_version": 8,
+  "source": "https://github.com/discordjs/discord-api-types",
+  "opcodes": [
+    {
+      "code": 0,
+      "name": "Dispatch",
+      "direction": "receive",
+      "description": "An event was dispatched."
+    },
+    {
+      "code": 1,
+      "name": "Heartbeat",
+      "direction": "both",
+      "description": "Fired periodically by the client to keep the connection alive."
+    },
+    {
+      "code": 2,
+      "name": "Identify",
+      "direction": "send",
+      "description": "Starts a new session during the initial handshake."
+    },
+    {
+      "code": 3,
+      "name": "PresenceUpdate",
+      "direction": "send",
+      "description": "Update the client's presence."
+    },
+    {
+      "code": 4,
+      "name": "VoiceStateUpdate",
+      "direction": "send",
+      "description": "Used to join/leave or move between voice channels."
+    },
+    {
+      "code": 6,
+      "name": "Resume",
+      "direction": "send",
+      "description": "Resume a previous session that was disconnected."
+    },
+    {
+      "code": 7,
+      "name": "Reconnect",
+      "direction": "receive",
+      "description": "You should attempt to reconnect and resume immediately."
+    },
+    {
+      "code": 8,
+      "name": "RequestGuildMembers",
+      "direction": "send",
+      "description": "Request information about offline guild members in a large guild."
+    },
+    {
+      "code": 9,
+      "name": "InvalidSession",
+      "direction": "receive",
+      "description": "The session has been invalidated. You should reconnect and identify/resume accordingly."
+    },
+    {
+      "code": 10,
+      "name": "Hello",
+      "direction": "receive",
+      "description": "Sent immediately after connecting; contains the `heartbeat_interval` to use."
+    },
+    {
+      "code": 11,
+      "name": "HeartbeatAck",
+      "direction": "receive",
+      "description": "Sent in response to receiving a heartbeat to acknowledge that it has been received."
+    },
+    {
+      "code": 31,
+      "name": "RequestSoundboardSounds",
+      "direction": "send",
+      "description": "Request information about soundboard sounds in a set of guilds."
+    },
+    {
+      "code": 43,
+      "name": "RequestChannelInfo",
+      "direction": "send",
+      "description": "Request channel status/voice info for a guild."
+    }
+  ],
+  "close_codes": [
+    {
+      "code": 4000,
+      "name": "UnknownError",
+      "reconnect": true,
+      "resume": true
+    },
+    {
+      "code": 4001,
+      "name": "UnknownOpcode",
+      "reconnect": true,
+      "resume": true
+    },
+    {
+      "code": 4002,
+      "name": "DecodeError",
+      "reconnect": true,
+      "resume": true
+    },
+    {
+      "code": 4003,
+      "name": "NotAuthenticated",
+      "reconnect": true,
+      "resume": false
+    },
+    {
+      "code": 4004,
+      "name": "AuthenticationFailed",
+      "reconnect": false,
+      "resume": false
+    },
+    {
+      "code": 4005,
+      "name": "AlreadyAuthenticated",
+      "reconnect": true,
+      "resume": true
+    },
+    {
+      "code": 4007,
+      "name": "InvalidSeq",
+      "reconnect": true,
+      "resume": false
+    },
+    {
+      "code": 4008,
+      "name": "RateLimited",
+      "reconnect": true,
+      "resume": true
+    },
+    {
+      "code": 4009,
+      "name": "SessionTimedOut",
+      "reconnect": true,
+      "resume": false
+    },
+    {
+      "code": 4010,
+      "name": "InvalidShard",
+      "reconnect": false,
+      "resume": false
+    },
+    {
+      "code": 4011,
+      "name": "ShardingRequired",
+      "reconnect": false,
+      "resume": false
+    },
+    {
+      "code": 4012,
+      "name": "InvalidApiVersion",
+      "reconnect": false,
+      "resume": false
+    },
+    {
+      "code": 4013,
+      "name": "InvalidIntents",
+      "reconnect": false,
+      "resume": false
+    },
+    {
+      "code": 4014,
+      "name": "DisallowedIntents",
+      "reconnect": false,
+      "resume": false
+    }
+  ],
+  "intents": [
+    {
+      "bit": 0,
+      "name": "GUILDS",
+      "privileged": false
+    },
+    {
+      "bit": 1,
+      "name": "GUILD_MEMBERS",
+      "privileged": true
+    },
+    {
+      "bit": 2,
+      "name": "GUILD_MODERATION",
+      "privileged": false
+    },
+    {
+      "bit": 3,
+      "name": "GUILD_EXPRESSIONS",
+      "privileged": false
+    },
+    {
+      "bit": 4,
+      "name": "GUILD_INTEGRATIONS",
+      "privileged": false
+    },
+    {
+      "bit": 5,
+      "name": "GUILD_WEBHOOKS",
+      "privileged": false
+    },
+    {
+      "bit": 6,
+      "name": "GUILD_INVITES",
+      "privileged": false
+    },
+    {
+      "bit": 7,
+      "name": "GUILD_VOICE_STATES",
+      "privileged": false
+    },
+    {
+      "bit": 8,
+      "name": "GUILD_PRESENCES",
+      "privileged": true
+    },
+    {
+      "bit": 9,
+      "name": "GUILD_MESSAGES",
+      "privileged": false
+    },
+    {
+      "bit": 10,
+      "name": "GUILD_MESSAGE_REACTIONS",
+      "privileged": false
+    },
+    {
+      "bit": 11,
+      "name": "GUILD_MESSAGE_TYPING",
+      "privileged": false
+    },
+    {
+      "bit": 12,
+      "name": "DIRECT_MESSAGES",
+      "privileged": false
+    },
+    {
+      "bit": 13,
+      "name": "DIRECT_MESSAGE_REACTIONS",
+      "privileged": false
+    },
+    {
+      "bit": 14,
+      "name": "DIRECT_MESSAGE_TYPING",
+      "privileged": false
+    },
+    {
+      "bit": 15,
+      "name": "MESSAGE_CONTENT",
+      "privileged": true
+    },
+    {
+      "bit": 16,
+      "name": "GUILD_SCHEDULED_EVENTS",
+      "privileged": false
+    },
+    {
+      "bit": 20,
+      "name": "AUTO_MODERATION_CONFIGURATION",
+      "privileged": false
+    },
+    {
+      "bit": 21,
+      "name": "AUTO_MODERATION_EXECUTION",
+      "privileged": false
+    },
+    {
+      "bit": 24,
+      "name": "GUILD_MESSAGE_POLLS",
+      "privileged": false
+    },
+    {
+      "bit": 25,
+      "name": "DIRECT_MESSAGE_POLLS",
+      "privileged": false
+    }
+  ],
+  "dispatch_events": [
+    {
+      "name": "ApplicationCommandPermissionsUpdate",
+      "wire": "APPLICATION_COMMAND_PERMISSIONS_UPDATE"
+    },
+    {
+      "name": "AutoModerationActionExecution",
+      "wire": "AUTO_MODERATION_ACTION_EXECUTION"
+    },
+    {
+      "name": "AutoModerationRuleCreate",
+      "wire": "AUTO_MODERATION_RULE_CREATE"
+    },
+    {
+      "name": "AutoModerationRuleDelete",
+      "wire": "AUTO_MODERATION_RULE_DELETE"
+    },
+    {
+      "name": "AutoModerationRuleUpdate",
+      "wire": "AUTO_MODERATION_RULE_UPDATE"
+    },
+    {
+      "name": "ChannelCreate",
+      "wire": "CHANNEL_CREATE"
+    },
+    {
+      "name": "ChannelDelete",
+      "wire": "CHANNEL_DELETE"
+    },
+    {
+      "name": "ChannelInfo",
+      "wire": "CHANNEL_INFO"
+    },
+    {
+      "name": "ChannelPinsUpdate",
+      "wire": "CHANNEL_PINS_UPDATE"
+    },
+    {
+      "name": "ChannelUpdate",
+      "wire": "CHANNEL_UPDATE"
+    },
+    {
+      "name": "EntitlementCreate",
+      "wire": "ENTITLEMENT_CREATE"
+    },
+    {
+      "name": "EntitlementDelete",
+      "wire": "ENTITLEMENT_DELETE"
+    },
+    {
+      "name": "EntitlementUpdate",
+      "wire": "ENTITLEMENT_UPDATE"
+    },
+    {
+      "name": "GuildAuditLogEntryCreate",
+      "wire": "GUILD_AUDIT_LOG_ENTRY_CREATE"
+    },
+    {
+      "name": "GuildBanAdd",
+      "wire": "GUILD_BAN_ADD"
+    },
+    {
+      "name": "GuildBanRemove",
+      "wire": "GUILD_BAN_REMOVE"
+    },
+    {
+      "name": "GuildCreate",
+      "wire": "GUILD_CREATE"
+    },
+    {
+      "name": "GuildDelete",
+      "wire": "GUILD_DELETE"
+    },
+    {
+      "name": "GuildEmojisUpdate",
+      "wire": "GUILD_EMOJIS_UPDATE"
+    },
+    {
+      "name": "GuildIntegrationsUpdate",
+      "wire": "GUILD_INTEGRATIONS_UPDATE"
+    },
+    {
+      "name": "GuildMemberAdd",
+      "wire": "GUILD_MEMBER_ADD"
+    },
+    {
+      "name": "GuildMemberRemove",
+      "wire": "GUILD_MEMBER_REMOVE"
+    },
+    {
+      "name": "GuildMembersChunk",
+      "wire": "GUILD_MEMBERS_CHUNK"
+    },
+    {
+      "name": "GuildMemberUpdate",
+      "wire": "GUILD_MEMBER_UPDATE"
+    },
+    {
+      "name": "GuildRoleCreate",
+      "wire": "GUILD_ROLE_CREATE"
+    },
+    {
+      "name": "GuildRoleDelete",
+      "wire": "GUILD_ROLE_DELETE"
+    },
+    {
+      "name": "GuildRoleUpdate",
+      "wire": "GUILD_ROLE_UPDATE"
+    },
+    {
+      "name": "GuildScheduledEventCreate",
+      "wire": "GUILD_SCHEDULED_EVENT_CREATE"
+    },
+    {
+      "name": "GuildScheduledEventDelete",
+      "wire": "GUILD_SCHEDULED_EVENT_DELETE"
+    },
+    {
+      "name": "GuildScheduledEventUpdate",
+      "wire": "GUILD_SCHEDULED_EVENT_UPDATE"
+    },
+    {
+      "name": "GuildScheduledEventUserAdd",
+      "wire": "GUILD_SCHEDULED_EVENT_USER_ADD"
+    },
+    {
+      "name": "GuildScheduledEventUserRemove",
+      "wire": "GUILD_SCHEDULED_EVENT_USER_REMOVE"
+    },
+    {
+      "name": "GuildSoundboardSoundCreate",
+      "wire": "GUILD_SOUNDBOARD_SOUND_CREATE"
+    },
+    {
+      "name": "GuildSoundboardSoundDelete",
+      "wire": "GUILD_SOUNDBOARD_SOUND_DELETE"
+    },
+    {
+      "name": "GuildSoundboardSoundsUpdate",
+      "wire": "GUILD_SOUNDBOARD_SOUNDS_UPDATE"
+    },
+    {
+      "name": "GuildSoundboardSoundUpdate",
+      "wire": "GUILD_SOUNDBOARD_SOUND_UPDATE"
+    },
+    {
+      "name": "SoundboardSounds",
+      "wire": "SOUNDBOARD_SOUNDS"
+    },
+    {
+      "name": "GuildStickersUpdate",
+      "wire": "GUILD_STICKERS_UPDATE"
+    },
+    {
+      "name": "GuildUpdate",
+      "wire": "GUILD_UPDATE"
+    },
+    {
+      "name": "IntegrationCreate",
+      "wire": "INTEGRATION_CREATE"
+    },
+    {
+      "name": "IntegrationDelete",
+      "wire": "INTEGRATION_DELETE"
+    },
+    {
+      "name": "IntegrationUpdate",
+      "wire": "INTEGRATION_UPDATE"
+    },
+    {
+      "name": "InteractionCreate",
+      "wire": "INTERACTION_CREATE"
+    },
+    {
+      "name": "InviteCreate",
+      "wire": "INVITE_CREATE"
+    },
+    {
+      "name": "InviteDelete",
+      "wire": "INVITE_DELETE"
+    },
+    {
+      "name": "MessageCreate",
+      "wire": "MESSAGE_CREATE"
+    },
+    {
+      "name": "MessageDelete",
+      "wire": "MESSAGE_DELETE"
+    },
+    {
+      "name": "MessageDeleteBulk",
+      "wire": "MESSAGE_DELETE_BULK"
+    },
+    {
+      "name": "MessagePollVoteAdd",
+      "wire": "MESSAGE_POLL_VOTE_ADD"
+    },
+    {
+      "name": "MessagePollVoteRemove",
+      "wire": "MESSAGE_POLL_VOTE_REMOVE"
+    },
+    {
+      "name": "MessageReactionAdd",
+      "wire": "MESSAGE_REACTION_ADD"
+    },
+    {
+      "name": "MessageReactionRemove",
+      "wire": "MESSAGE_REACTION_REMOVE"
+    },
+    {
+      "name": "MessageReactionRemoveAll",
+      "wire": "MESSAGE_REACTION_REMOVE_ALL"
+    },
+    {
+      "name": "MessageReactionRemoveEmoji",
+      "wire": "MESSAGE_REACTION_REMOVE_EMOJI"
+    },
+    {
+      "name": "MessageUpdate",
+      "wire": "MESSAGE_UPDATE"
+    },
+    {
+      "name": "PresenceUpdate",
+      "wire": "PRESENCE_UPDATE"
+    },
+    {
+      "name": "RateLimited",
+      "wire": "RATE_LIMITED"
+    },
+    {
+      "name": "Ready",
+      "wire": "READY"
+    },
+    {
+      "name": "Resumed",
+      "wire": "RESUMED"
+    },
+    {
+      "name": "StageInstanceCreate",
+      "wire": "STAGE_INSTANCE_CREATE"
+    },
+    {
+      "name": "StageInstanceDelete",
+      "wire": "STAGE_INSTANCE_DELETE"
+    },
+    {
+      "name": "StageInstanceUpdate",
+      "wire": "STAGE_INSTANCE_UPDATE"
+    },
+    {
+      "name": "SubscriptionCreate",
+      "wire": "SUBSCRIPTION_CREATE"
+    },
+    {
+      "name": "SubscriptionDelete",
+      "wire": "SUBSCRIPTION_DELETE"
+    },
+    {
+      "name": "SubscriptionUpdate",
+      "wire": "SUBSCRIPTION_UPDATE"
+    },
+    {
+      "name": "ThreadCreate",
+      "wire": "THREAD_CREATE"
+    },
+    {
+      "name": "ThreadDelete",
+      "wire": "THREAD_DELETE"
+    },
+    {
+      "name": "ThreadListSync",
+      "wire": "THREAD_LIST_SYNC"
+    },
+    {
+      "name": "ThreadMembersUpdate",
+      "wire": "THREAD_MEMBERS_UPDATE"
+    },
+    {
+      "name": "ThreadMemberUpdate",
+      "wire": "THREAD_MEMBER_UPDATE"
+    },
+    {
+      "name": "ThreadUpdate",
+      "wire": "THREAD_UPDATE"
+    },
+    {
+      "name": "TypingStart",
+      "wire": "TYPING_START"
+    },
+    {
+      "name": "UserUpdate",
+      "wire": "USER_UPDATE"
+    },
+    {
+      "name": "VoiceChannelEffectSend",
+      "wire": "VOICE_CHANNEL_EFFECT_SEND"
+    },
+    {
+      "name": "VoiceChannelStartTimeUpdate",
+      "wire": "VOICE_CHANNEL_START_TIME_UPDATE"
+    },
+    {
+      "name": "VoiceChannelStatusUpdate",
+      "wire": "VOICE_CHANNEL_STATUS_UPDATE"
+    },
+    {
+      "name": "VoiceServerUpdate",
+      "wire": "VOICE_SERVER_UPDATE"
+    },
+    {
+      "name": "VoiceStateUpdate",
+      "wire": "VOICE_STATE_UPDATE"
+    },
+    {
+      "name": "WebhooksUpdate",
+      "wire": "WEBHOOKS_UPDATE"
+    }
+  ],
+  "voice_opcodes": [
+    {
+      "code": 0,
+      "name": "Identify",
+      "direction": "send"
+    },
+    {
+      "code": 1,
+      "name": "SelectProtocol",
+      "direction": "send"
+    },
+    {
+      "code": 2,
+      "name": "Ready",
+      "direction": "receive"
+    },
+    {
+      "code": 3,
+      "name": "Heartbeat",
+      "direction": "send"
+    },
+    {
+      "code": 4,
+      "name": "SessionDescription",
+      "direction": "receive"
+    },
+    {
+      "code": 5,
+      "name": "Speaking",
+      "direction": "both"
+    },
+    {
+      "code": 6,
+      "name": "HeartbeatAck",
+      "direction": "receive"
+    },
+    {
+      "code": 7,
+      "name": "Resume",
+      "direction": "send"
+    },
+    {
+      "code": 8,
+      "name": "Hello",
+      "direction": "receive"
+    },
+    {
+      "code": 9,
+      "name": "Resumed",
+      "direction": "receive"
+    },
+    {
+      "code": 11,
+      "name": "ClientsConnect",
+      "direction": "receive"
+    },
+    {
+      "code": 13,
+      "name": "ClientDisconnect",
+      "direction": "receive"
+    },
+    {
+      "code": 15,
+      "name": "MediaSinkWants",
+      "direction": "send"
+    },
+    {
+      "code": 21,
+      "name": "DavePrepareTransition",
+      "direction": "receive"
+    },
+    {
+      "code": 22,
+      "name": "DaveExecuteTransition",
+      "direction": "receive"
+    },
+    {
+      "code": 23,
+      "name": "DaveTransitionReady",
+      "direction": "send"
+    },
+    {
+      "code": 24,
+      "name": "DavePrepareEpoch",
+      "direction": "receive"
+    },
+    {
+      "code": 25,
+      "name": "DaveMlsExternalSender",
+      "direction": "receive"
+    },
+    {
+      "code": 26,
+      "name": "DaveMlsKeyPackage",
+      "direction": "send"
+    },
+    {
+      "code": 27,
+      "name": "DaveMlsProposals",
+      "direction": "receive"
+    },
+    {
+      "code": 28,
+      "name": "DaveMlsCommitWelcome",
+      "direction": "send"
+    },
+    {
+      "code": 29,
+      "name": "DaveMlsAnnounceCommitTransition",
+      "direction": "receive"
+    },
+    {
+      "code": 30,
+      "name": "DaveMlsWelcome",
+      "direction": "receive"
+    },
+    {
+      "code": 31,
+      "name": "DaveMlsInvalidCommitWelcome",
+      "direction": "send"
+    }
+  ],
+  "voice_close_codes": [
+    {
+      "code": 4001,
+      "name": "UnknownOpcode",
+      "reconnect": false
+    },
+    {
+      "code": 4002,
+      "name": "FailedToDecodePayload",
+      "reconnect": true
+    },
+    {
+      "code": 4003,
+      "name": "NotAuthenticated",
+      "reconnect": false
+    },
+    {
+      "code": 4004,
+      "name": "AuthenticationFailed",
+      "reconnect": false
+    },
+    {
+      "code": 4005,
+      "name": "AlreadyAuthenticated",
+      "reconnect": false
+    },
+    {
+      "code": 4006,
+      "name": "SessionNoLongerValid",
+      "reconnect": true
+    },
+    {
+      "code": 4009,
+      "name": "SessionTimeout",
+      "reconnect": true
+    },
+    {
+      "code": 4011,
+      "name": "ServerNotFound",
+      "reconnect": false
+    },
+    {
+      "code": 4012,
+      "name": "UnknownProtocol",
+      "reconnect": false
+    },
+    {
+      "code": 4014,
+      "name": "Disconnected",
+      "reconnect": false
+    },
+    {
+      "code": 4015,
+      "name": "VoiceServerCrashed",
+      "reconnect": true
+    },
+    {
+      "code": 4016,
+      "name": "UnknownEncryptionMode",
+      "reconnect": false
+    },
+    {
+      "code": 4017,
+      "name": "DaveRequired",
+      "reconnect": false
+    },
+    {
+      "code": 4020,
+      "name": "BadRequest",
+      "reconnect": false
+    },
+    {
+      "code": 4021,
+      "name": "DisconnectedRateLimited",
+      "reconnect": false
+    },
+    {
+      "code": 4022,
+      "name": "DisconnectedCallTerminated",
+      "reconnect": false
+    }
+  ],
+  "webhook_event_types": [
+    {
+      "name": "ApplicationAuthorized",
+      "wire": "APPLICATION_AUTHORIZED"
+    },
+    {
+      "name": "ApplicationDeauthorized",
+      "wire": "APPLICATION_DEAUTHORIZED"
+    },
+    {
+      "name": "EntitlementCreate",
+      "wire": "ENTITLEMENT_CREATE"
+    },
+    {
+      "name": "EntitlementUpdate",
+      "wire": "ENTITLEMENT_UPDATE"
+    },
+    {
+      "name": "EntitlementDelete",
+      "wire": "ENTITLEMENT_DELETE"
+    },
+    {
+      "name": "QuestUserEnrollment",
+      "wire": "QUEST_USER_ENROLLMENT"
+    }
+  ]
+}
