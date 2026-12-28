@@ -1,0 +1,17 @@
+direction: down
+
+db_files: "Locale Files\n[TOML / JSON / FTL]"
+cpp_override: "UserLocales\n[Session Override]"
+cpp_macro: "t! / t_plural!\n[Compile Check]"
+cpp_loader: "Catalog / Fluent\n[Atomic Dir Load]"
+dag_bcp47: "BCP-47 Chain\n[Exact to Default]"
+cpp_scope: "TurnScope\n[t_in / tn_in]"
+cpp_cmds: "set_my_commands\n[ISO 639-1 Filter]"
+
+db_files -> cpp_macro: "include_bytes!"
+db_files -> cpp_loader: "symlink-safe load"
+cpp_override -> dag_bcp47: "override or lang"
+cpp_loader -> dag_bcp47: "fallback lookup"
+cpp_loader -> cpp_cmds: "2-letter codes"
+cpp_macro -> cpp_scope: "checked keys"
+dag_bcp47 -> cpp_scope: "single-pass format"

@@ -1,0 +1,13 @@
+direction: down
+
+cpp_callers: "Sessions & Flows\n[KeyValueStore]"
+cpp_store: "RedisKvStore\n[Gen-Fenced Conn]"
+dag_lua: "Lua 5.1 Scripts\n[64-bit Ver + CAS]"
+dag_scan: "SCAN + Glob Escape\n[Opaque Cursor]"
+db_redis: "Redis 7.4 / Valkey\n[8B Ver + PX TTL]"
+
+cpp_callers -> cpp_store: "get / CAS / CAD / scan"
+cpp_store -> dag_lua: "SET / CAS / CAD"
+cpp_store -> dag_scan: "prefix scan"
+dag_lua -> db_redis: "atomic eval + PX TTL"
+dag_scan -> db_redis: "SCAN MATCH"

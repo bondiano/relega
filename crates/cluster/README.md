@@ -1,72 +1,145 @@
 # relega-cluster
 
-Relega's replicated protocol and network simulator for chat and domain actors. One process can host replicas for multiple partitions. Each partition begins with a configured voter group (`VoterConfig::Single`) and supports two-commit Joint Consensus reconfiguration (`Single(old) -> Joint { old, new } -> Single(new)` for `3->3`, `3->5`, `5->3`) as well as separate consensus-log compaction with `PartitionSnapshot` / `InstallSnapshot`. Each chat has one owner authorized to finish a turn, and any voting member of a partition can propose commands.
+[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](../../Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](../../LICENSE-MIT)
+[![no_std](https://img.shields.io/badge/no__std-alloc%20%7C%200%20deps-0f766e)](Cargo.toml)
+[![Formal](https://img.shields.io/badge/TLA%2B-105M%2B%20states%20%7C%200%20errors-blueviolet)](../../specs/tla/README.md)
+[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](../../Cargo.toml)
 
-[`Replica::step`](src/replica.rs) runs synchronously. The crate depends only on `core` and `alloc`. Simulation requires no Tokio, sockets, files, or wall-clock waiting. See the [execution boundaries](../../docs/architecture.md#cluster) and the [distributed chats protocol](../../docs/decisions/proposed/architecture/distributed-chats.md).
+Zero-dependency, `#![no_std]` + `alloc` Sans-I/O Paxos consensus, single-owner chat/entity state machine, Joint Consensus reconfiguration, log compaction, and deterministic fault simulator for [Relega](../../README.md).
 
-## Running
+<p align="center">
+  <img src="../../docs/assets/crates/cluster.png" alt="relega-cluster — three cosmic electrical relay coils arranged in an equilateral quorum triangle linked by synchronized consensus plasma arcs" width="220" />
+  <br />
+  <sub><em><code>relega-cluster</code> — zero-dependency <code>#![no_std]</code> Sans-I/O Paxos protocol and deterministic fault simulator.</em></sub>
+</p>
 
-From the repository root, run `cargo relega test cluster`. This executes the network protocol tests and a [real-DSL conversation](../../tests/distributed_chats/main.rs) with the facade's default features disabled. To test the protocol crate alone, `cargo test --locked -p relega-cluster` is enough.
+<p align="center">
+  <a href="#why-relega-cluster">Why</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#entity-partitions-and-delivery">Entity partitions &amp; delivery</a> ·
+  <a href="#driver">Driver contract</a> ·
+  <a href="#features--boundaries">Features &amp; boundaries</a> ·
+  <a href="#verification">Verification</a>
+</p>
 
-In the [example](src/lib.rs), node 1 crashes before receiving a message. Nodes 2 and 3 persist the message, and after restarting, node 1 requests the missed entries. To reproduce another failure mode, reorder events through [`sim::Network`](src/sim.rs).
+## Why relega-cluster?
+
+Consensus bugs almost never reproduce on a developer laptop — they strike during asymmetric partitions, torn disk writes, stale-owner races during failover, and membership changes. Testing a consensus engine welded directly to real sockets and clocks makes those races flaky and slow.
+
+`relega-cluster` decouples protocol correctness from every I/O detail:
+
+- **Pure synchronous Sans-I/O (`Replica::step`).** Takes an `Event` and returns ordered `Vec<Action>` (`Send`, `Persist`, `Schedule`, `Applied`, `Retry`, `Halted`) with zero Tokio, sockets, files, wall clocks, or external crate dependencies (`core` + `alloc` only).
+- **Single-owner fencing & persist-before-reply.** Any voting member can propose commands; each key has one owner authorized to commit `Finish` (snapshot + cursor + ordered outbound intents). Probing requires two distinct members to report a timeout on the exact process boot before `Recover` advances the owner epoch and fences stale owners.
+- **Two-commit Joint Consensus & verified compaction.** Reconfigures voter groups safely (`Single(old) -> Joint { old, new } -> Single(new)` for `3->3`, `3->5`, `5->3`) and compacts logs via `PartitionSnapshot` / `InstallSnapshot` while preserving voting metadata (`counter`, `promised`, `accepted`), tickets, epochs, and outboxes.
+- **Deterministic simulation + TLA+ model checking.** [`sim::Network`](src/sim.rs) drops, duplicates, delays, partitions, fails disk writes, and crashes nodes deterministically in microseconds — backed by >105M-state TLC verification in [`specs/tla/`](../../specs/tla/README.md).
+
+Use `relega-cluster` for protocol integration, deterministic simulation, and `#![no_std]` replication; for live Tokio TCP+mTLS voters and `fsync` disks, use [`relega-cluster-net`](../cluster-net/README.md).
+
+## It provides
+
+- **Sans-I/O replica state machine** ([`src/replica.rs`](src/replica.rs), [`src/protocol.rs`](src/protocol.rs)) — `Replica::open`, `Replica::step(Event) -> Vec<Action>`, `Durable`, `VoterConfig::{Single, Joint}`, `PartitionSnapshot`, `InstallSnapshot`, and liveness [`probes`](src/replica/probes.rs)
+- **Chat & entity state machine** ([`src/chat.rs`](src/chat.rs)) — Telegram (`ReceiptScope::Bot`) and entity (`ReceiptScope::Entity`) admission receipts, single-owner `Claim`/`Begin`/`Finish`/`Fail`/`Drain`/`Activate`/`Abort`/`Recover`, ordered outbound intents with `Command::Ack`, and deterministic `Command::PruneReceipts`
+- **Deterministic network & fault simulator** ([`src/sim.rs`](src/sim.rs)) — `Network::new`, `Network::partitioned`, `Network::for_entities`, packet tampering, network splits, disk write failures, node crash/restart with monotonic boot IDs, 64-seed DST, and BFS model checker
+
+## Quick start
+
+```rust
+use relega_cluster::sim::Network;
+
+// Start a 3-voter partition with chat queue limit 8 and max 2 attempts per event:
+let mut net = Network::new([1, 2, 3], 8, 2);
+net.crash(1); // node 1 crashes before seeing the message
+// Nodes 2 and 3 persist & decide; after restart(1), node 1 syncs missed entries.
+net.run(500);
+```
+
+### Deterministic fault-injection controls (`sim::Network`)
 
 | Task | Call |
 | --- | --- |
-| Start one partition or several overlapping trios | `Network::new([1, 2, 3], 8, 2)` or `Network::partitioned([[1, 2, 3], [2, 3, 4]], 8, 2)`. The last two arguments set the chat queue limit and max attempts per event |
-| Propose a command through node 2 in partition 0 | `net.propose(0, 2, command)`. Partitions are zero-indexed in configuration order |
-| Process one event, advance 5 ticks, or run up to 500 events | `step()`, `advance(5)`, `run(500)`. Returning `false` from `run` means events remain—for example, an isolated proposer's timer keeps firing |
-| Tamper with in-flight packets | `messages()`, `drop_next`, `duplicate_next`, `delay_next`. The predicate receives the partition, sender, recipient, and message |
-| Sever or restore links | `isolate(1)`, `split(&[1, 2])`, `heal()`. Connectivity is checked at delivery time |
-| Abort a write or crash an entire machine | `fail_next_write(0, 1)`, `crash(1)`, `restart(1)`. All replicas on a node share one new boot number |
-| Inspect results | `take_observations()` returns application actions in emission order. `disk(0, 1)` shows the last persisted state; `replica(0, 1)` shows the live process if present |
+| Start one partition or overlapping trios | `Network::new([1, 2, 3], 8, 2)` or `Network::partitioned([[1, 2, 3], [2, 3, 4]], 8, 2)` (args: queue limit, max attempts) |
+| Propose a command through node 2 in partition 0 | `net.propose(0, 2, command)` (partitions zero-indexed in config order) |
+| Advance simulation | `step()`, `advance(5)`, or `run(500)` (`false` means timers/events remain) |
+| Tamper with in-flight packets | `messages()`, `drop_next`, `duplicate_next`, `delay_next` |
+| Sever or restore links | `isolate(1)`, `split(&[1, 2])`, `heal()` (checked at delivery time) |
+| Fail writes or crash a machine | `fail_next_write(0, 1)`, `crash(1)`, `restart(1)` (shared new boot number across replicas on that node) |
+| Inspect state & effects | `take_observations()`, `disk(0, 1)`, `replica(0, 1)` |
 
-A virtual packet and a disk write each take one tick. On equal timestamps, earlier enqueuing wins. Writing and write completion notifications occur as separate steps. A crash wipes timers, in-flight writes, and process memory. Packets already sent may still arrive after restart.
+A virtual packet and a disk write each take one tick (earlier enqueuing breaks ties). Writing and write completion are separate steps; crashing wipes timers, in-flight writes, and RAM while already-sent packets may still arrive after restart.
+
+## Architecture
+
+Each voter executes `Replica::step` synchronously, persisting promises/accepts before replying to peers; `Finish` commits state, cursor, and outbound intents atomically in one log slot.
+
+<p align="center">
+  <img src="../../docs/diagrams/d2/04-paxos-consensus-disk.svg" alt="Multi-slot Paxos consensus with persist-before-reply and catch-up sync" width="560" />
+  <br />
+  <sub><em>Multi-slot Paxos consensus, persist-before-reply, and lag catch-up (<a href="../../docs/diagrams/d2/04-paxos-consensus-disk.d2">D2 source</a> · see also <a href="../../docs/diagrams/tla/consensus-protocol-graph.svg">TLC-verified Paxos protocol graph</a>).</em></sub>
+</p>
+
+```text
+Event (Propose | Received | Persisted | StorageFailed | Timeout | Sync | Compact)
+└── Replica::step(event) -> Vec<Action>    [#![no_std], zero deps, synchronous]
+    ├── Persist(Durable)   -> atomic write BEFORE replying (halt on StorageFailed)
+    ├── Send(peer, packet) -> Prepare / Promise / Accept / Accepted / Learn / Snapshot
+    ├── Schedule(ticks)    -> retry & liveness-probe timers (boot-scoped)
+    └── Applied(outcome)   -> Chat/Entity machine (Admit, Claim, Finish, Ack, Reconfigure)
+```
+
+<a id="entity-partitions-and-delivery"></a>
 
 ## Entity partitions and delivery
 
-Use `Network::for_entities([1, 2, 3], 8, 2)` for the simulator, `Durable::for_entities` to bootstrap each voter in a partition, or `Machine::for_entities` for direct ordered replay. The partition's receipt scope survives a restart. All voters must use the same scope, membership and limits.
+Use `Network::for_entities([1, 2, 3], 8, 2)`, `Durable::for_entities`, or `Machine::for_entities` for domain-entity partitions. The partition's receipt scope persists across restarts; all voters must share the same scope, membership, and limits.
 
 | Partition | Address | Duplicate identity |
 | --- | --- | --- |
 | Telegram (default) | `ChatKey { bot, chat, scope }` | `(bot, update_id)` across every chat in the partition |
 | Entity | `ChatKey::entity(namespace, id)` (`scope = ""`) | `(namespace, id, command_id)` |
 
-Allocate a namespace per tenant and entity kind. The two integer fields are preserved exactly. `Command::enqueue(key, command_id, payload)` builds an admission command. Repeating the same ID and bytes returns the original sequence, even after processing. Changed bytes or a changed destination under a bot-scoped receipt produce `ConflictingUpdate`. An admission receipt is separate from the result of a turn.
-
-Route retries to the same partition. The simulator has no cross-partition lookup or producer field. If two devices both use command 1 for the same entity, the second submission is a duplicate or conflict. Coordinate IDs across devices before calling `enqueue`, or use the multi-producer [`MessageEnvelope`](../core/src/messaging.rs) ([envelope reference](../../docs/messaging.md#envelope)) for independent producers.
-
-`Finish` commits the snapshot, cursor and ordered intents together. To integrate your own publisher, read the first pending intent and use `(key, seq, index)` as its stable delivery ID. After confirmed delivery, the current owner proposes `Command::Ack { key, owner, seq, index }`. Only `Outcome::Acknowledged` removes the head. Late, duplicate and out-of-order acknowledgments leave the queue untouched. On a failed publish leave the intent pending. When a send might have succeeded, reconcile the external outcome or use an idempotent recipient before retrying. Fencing a former owner's acknowledgment cannot undo a send. The simulator itself does not implement a sender or persistent send claims; live pre-send claims (`DiskClaimLog`), `Unknown` blocking, and reconciliation live in [`relega-cluster-net`](../cluster-net/src/delivery.rs).
-
-[Network tests](tests/network.rs) and [reconfiguration/compaction tests](tests/reconfig_and_compaction.rs) exercise lost admission responses, independent ID sequences, replay, acknowledgment across ownership transfer, consensus-log compaction (`Event::Compact` / `PartitionSnapshot` / `InstallSnapshot`), and deterministic completed-receipt pruning (`Command::PruneReceipts`). The protocol is `no_std + alloc`; a firmware integration supplies its own I/O driver and explicit pruning/storage budgets.
+- Allocate one `namespace` per tenant and entity kind; `Command::enqueue(key, command_id, payload)` preserves both integers exactly. Replaying the same ID and bytes returns the original sequence even after processing; changing bytes or destination under a bot-scoped receipt returns `ConflictingUpdate`.
+- Route retries to the same partition. For independent producers submitting to one entity without pre-coordinating IDs, use multi-producer [`MessageEnvelope`](../core/src/messaging.rs) ([envelope reference](../../docs/messaging.md#envelope)).
+- `Finish` commits snapshot, cursor, and ordered intents together. Publishers address the head pending intent by `(key, seq, index)` and propose `Command::Ack { key, owner, seq, index }` after confirmed delivery; only `Outcome::Acknowledged` pops the head (late, duplicate, or out-of-order acks leave the queue untouched). If delivery is uncertain, reconcile before retrying — fencing a former owner cannot undo an already-sent external call. Live disk pre-send claims (`DiskClaimLog`), `Unknown` blocking, and reconciliation live in [`relega-cluster-net`](../cluster-net/README.md).
 
 <a id="driver"></a>
 
 ## Driver contract
 
-A single call to [`Replica::step(Event) -> Vec<Action>`](src/protocol.rs) targets one local replica. The driver feeds inputs sequentially and executes returned actions in order. It validates the cluster, partition, configuration version, and sender identity. Timer and write IDs are scoped to a partition and process boot.
+A driver feeds events sequentially into [`Replica::step(Event) -> Vec<Action>`](src/protocol.rs) and executes actions in order after validating cluster, partition, configuration version, and sender identity (timer and write IDs are scoped to partition + process boot):
 
 | Action | Driver responsibility |
 | --- | --- |
-| `Send` | Deliver the packet to the recipient as `Received`, including self-sends. Loss, delay, and duplication are allowed |
-| `Persist` | Atomically write the `Durable` image. Return `Persisted(id)` on success, or `StorageFailed(id)` on failure or uncertain outcome. Throttle incoming traffic while a write is in flight |
-| `Schedule` | Deliver `Timeout(id)` after the specified number of ticks. Late timers from finished rounds are safe |
-| `Applied` | Update local state. To answer your own command, wait for `local: true` and inspect `outcome`. `Admitted(seq)` confirms new admission and `Duplicate(seq)` confirms an already-committed duplicate. A rejection may also occupy a log slot |
-| `Retry` | The command did not enter consensus. Either the proposer is busy or recovery lacks sufficient evidence. Re-check state before retrying |
-| `Halted` | Stop the replica. On restart, call `Replica::open` with the persisted image and a new `boot`. Initializing an empty disk under an old identity is forbidden |
+| `Send` | Deliver packet to recipient as `Received` (including self-sends); loss, delay, and duplication are safe |
+| `Persist` | Atomically write `Durable`; return `Persisted(id)` on success or `StorageFailed(id)` on failure/uncertainty; throttle intake while a write is in flight |
+| `Schedule` | Deliver `Timeout(id)` after the given tick count (late timers from finished rounds are safe) |
+| `Applied` | Update local state; match `local: true` to answer your own proposal (`Admitted(seq)`, `Duplicate(seq)`, or rejection — rejections may occupy a log slot) |
+| `Retry` | Command did not enter consensus (busy proposer or insufficient recovery evidence); re-check state before retrying |
+| `Halted` | Stop the replica; restart via `Replica::open` with persisted image and new `boot` (**initializing an empty disk under a reused identity is forbidden**) |
 
-`Sync` fetches decisions already known to peers. If a majority voted but nobody announced the outcome, the driver proposes `Command::Barrier`. The replica finishes the discovered command first, then proceeds with the barrier. The driver controls how often these checks run, so tests can freeze time at any point.
+`Sync` pulls peer decisions; if a majority voted without broadcasting `Learn`, the driver proposes `Command::Barrier` (the replica finishes the discovered slot first). On suspected owner failure, two distinct members must time out probing the exact process boot before `Recover` commits a new owner epoch and fences stale `Finish` attempts.
 
-When an owner failure is suspected, the driver proposes `Recover`. The [replica](src/replica/probes.rs) probes the exact process boot. Two distinct members must report a timeout on the same attempt. The owner epoch changes only when the command applies in the log. The [chat state machine](src/chat.rs) rejects a stale result from the previous owner.
+## Features & boundaries
 
-## What is verified
+- **Features:** none (`#![no_std]` + `alloc`).
+- **Dependencies (`cargo relega graph`):** **zero dependencies** in every section (normal and dev). The simulator runs entirely in RAM; live multi-process TCP+mTLS, `fsync` disks, SWIM/HRW placement, auto-migration, and external delivery live in [`relega-cluster-net`](../cluster-net/README.md), and Telegram ingress lives in [`relega-cluster-telegram`](../cluster-telegram/README.md).
 
-- [Driver events](tests/driver.rs) verify persist-before-reply, stale acknowledgments, and halting on disk errors.
-- [Network simulation](tests/network.rs) verifies all nine combinations of initial and replacement replica pairs, competing assignments, liveness probing, and failure reproducibility.
-- [Topology](tests/topology.rs) covers 100 nodes, correlated machine crashes across multiple partitions, and divergent majorities on opposite sides of a network split.
-- [Registration scenarios](../../tests/distributed_chats/main.rs) verify DSL transitions, input during handoff, attempt exhaustion, and both race orderings between `Finish` and `Recover`. Crashing at every step of `Finish` verifies input durability and output integrity.
+## Verification
 
-- [Reconfiguration and compaction](tests/reconfig_and_compaction.rs) verify Joint Consensus (`3->3`, `3->5`, `5->3`), `PartitionSnapshot` log compaction preserving voting metadata (`counter`, `promised`, `accepted`), tickets, epochs, and outboxes, and authenticated `InstallSnapshot` catch-up.
+```sh
+cargo test --locked -p relega-cluster
+cargo relega test cluster
+cargo relega tla
+```
 
-## Scope boundaries
+Key suites: [driver persist-before-reply & halt](tests/driver.rs) · [network fault matrix](tests/network.rs) · [100-node topology & splits](tests/topology.rs) · [Joint Consensus `3->3`/`3->5`/`5->3` & compaction](tests/reconfig_and_compaction.rs) · [distributed DSL chats](../../tests/distributed_chats/main.rs).
 
-The simulator keeps virtual disks and logs in memory and runs without Tokio, sockets, or clocks. Live multi-process TCP+mTLS execution, `fsync` disk persistence, SWIM/HRW placement, chunked `InstallSnapshot`, opt-in auto-migration, and external delivery live in [`relega-cluster-net`](../cluster-net/src/lib.rs); Telegram webhook/polling cluster ingress lives in [`relega-cluster-telegram`](../cluster-telegram/README.md). See the [cluster guide](../../docs/cluster.md) and the [Joint Consensus & compaction ADR](../../docs/decisions/accepted/architecture/cluster-reconfig-compaction.md).
+## Related crates & docs
+
+- [Cluster Guide](../../docs/cluster.md) · [Architecture (Cluster)](../../docs/architecture.md#cluster) · [Formal TLA+ Specs](../../specs/tla/README.md) · [Reconfig & Compaction ADR](../../docs/decisions/accepted/architecture/cluster-reconfig-compaction.md)
+- Live runtime & bridge: [`relega-cluster-net`](../cluster-net/README.md) · [`relega-cluster-telegram`](../cluster-telegram/README.md)
+
+## License
+
+Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE), at your option.

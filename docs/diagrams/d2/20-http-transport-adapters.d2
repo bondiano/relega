@@ -1,0 +1,19 @@
+direction: down
+
+cpp_client: "relega-client\n[Client<T>]"
+cpp_reqwest: "relega-reqwest\n[Async Transport]"
+cpp_ureq: "relega-ureq\n[SyncTransport]"
+cpp_http: "relega-http\n[Config / Endpoint]"
+dag_rules: "Policy Checks\n[TLS, Test DC, 16MiB]"
+cpp_tls: "native-tls Pool\n[JSON / Multipart]"
+ex_tg: "Telegram Bot API\n[Prod / Test DC]"
+dag_err: "TransportError\n[Redacted / Transient]"
+
+cpp_client -> cpp_reqwest: "execute().await"
+cpp_client -> cpp_ureq: "execute_sync()"
+cpp_reqwest -> cpp_http: "Endpoint::request"
+cpp_ureq -> cpp_http: "Endpoint::request"
+cpp_http -> dag_rules: "validate URL & poll TTL"
+dag_rules -> cpp_tls: "redacted URL + deadline"
+cpp_tls <-> ex_tg: "HTTPS / loopback"
+cpp_tls -> dag_err: "classify status"

@@ -1,0 +1,19 @@
+direction: down
+
+ex_client: "Observer / curl\n[Loopback / UDS]"
+ops_auth: "Bearer Auth\n[Const-Time / 2MiB]"
+cpp_read: "GET & SSE Routes\n[Redacted JSON]"
+cpp_mutate: "PATCH / POST Gate\n[Audit + Opt-In]"
+cpp_host: "InspectHost\n[Type-Erased]"
+cpp_reg: "RegistryBackend\n[Mailbox / Tap]"
+db_durable: "DurableBackend\n[Outbox / Retry]"
+cpp_cluster: "ClusterBackend\n[Topo / Compact]"
+
+ex_client -> ops_auth: "HTTP / SSE"
+ops_auth -> cpp_read: "GET /_relega/*"
+ops_auth -> cpp_mutate: "PATCH / POST"
+cpp_read -> cpp_host: "snapshots & tap"
+cpp_mutate -> cpp_host: "expected_revision"
+cpp_host -> cpp_reg: "actors & routes"
+cpp_host -> db_durable: "diagnostics / reconcile"
+cpp_host -> cpp_cluster: "topology / compact"

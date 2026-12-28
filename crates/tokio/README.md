@@ -1,12 +1,53 @@
 # relega-tokio
 
-A local actor registry and supervision runtime for [Relega](../../README.md). Each active key has one task, one bounded FIFO queue, and one `Actor<S, M>` with restart budgets, health probes, structured telemetry (plus opt-in Prometheus `MetricsSink` behind `feature = "metrics"`), short-lived in-memory `wait` timers, and a persistent background `Scheduler`/`JobRunner` (plus opt-in `KvScheduleBackend` and `KvBroadcastCheckpointStore` behind `feature = "storage"`). All actors share the same program. The application owns Tokio and shutdown signals. The default `telegram` feature also provides long polling, a framework-agnostic webhook core, `DraftRegistry` for Bot API 10.5 `StoppedMessageGeneration` cancellation, multi-bot runtime (`multi_bot_registry`, `ActiveBot`, `MultiBotPolling`, `MultiBotWebhook`), outbound `RequestQueue` (with automatic `paid_broadcast` 1000/s lane) and checkpointed `Broadcast` (`broadcast_copy`), `RoleChecker`, startup command-menu sync and static `allowed_updates` inference, inbound album assembly, `ChatActionGuard`, and Telegram session selectors.
+[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](../../Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](../../LICENSE-MIT)
+[![Runtime](https://img.shields.io/badge/runtime-Tokio%20actors-26A5E4)](Cargo.toml)
+[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](../../Cargo.toml)
 
-[ADR on session ownership](../../docs/decisions/accepted/architecture/session-actors.md) · [ADR on polling acknowledgment](../../docs/decisions/accepted/architecture/polling.md)
+Per-key supervised actor registry, bounded FIFO mailboxes, scheduler, and optional Telegram Bot API 10.5 runtime (long polling, webhook core, multi-bot hosting, draft streaming, priority outbound queue, and checkpointed broadcasts) on an application-owned Tokio runtime.
+
+<p align="center">
+  <img src="../../docs/assets/crates/tokio.png" alt="relega-tokio — cosmic electrical relay feeding three glowing vertical conduit mailboxes with queued FIFO orbs" width="220" />
+  <br />
+  <sub><em><code>relega-tokio</code> — per-key supervised actors, bounded FIFO mailboxes, polling, queues, and schedules on Tokio.</em></sub>
+</p>
+
+<p align="center">
+  <a href="#why-relega-tokio">Why</a> ·
+  <a href="#application-events">Application events</a> ·
+  <a href="#running">Running a Telegram bot</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#who-owns-state">State ownership</a> ·
+  <a href="#what-polling-acknowledges">Polling &amp; acks</a> ·
+  <a href="#features--boundaries">Features &amp; boundaries</a> ·
+  <a href="#verification">Verification</a>
+</p>
+
+## Why relega-tokio?
+
+Spawning an unbounded task per incoming update causes race conditions on shared chat state, memory exhaustion under burst traffic, and lost in-flight work on deploy; serializing everything through one global queue stalls every user whenever one chat blocks.
+
+`relega-tokio` solves local actor concurrency on an application-owned Tokio runtime:
+
+- **One bounded FIFO actor per active key.** Every active key owns one task, one bounded mailbox (`try_reserve` skips busy keys without stalling siblings), global in-flight semaphore permits, idle eviction, and restart budgets with quarantine ([ADR](../../docs/decisions/accepted/architecture/session-actors.md)).
+- **Channel-neutral core, opt-in Telegram batteries.** With `default-features = false`, `relega-tokio` pulls zero Telegram or HTTP crates — powering WebSockets, Discord, and custom event streams through `Registry::keyed`.
+- **Honest polling & webhook acknowledgment boundaries.** Polling advances its offset strictly across the contiguous admitted prefix, supports durable SQLite/cluster intake, and exposes `/healthz` plus graceful drain deadlines ([ADR](../../docs/decisions/accepted/architecture/polling.md)).
+- **Production Telegram orchestration included.** Multi-bot hosting (`MultiBotPolling` / `MultiBotWebhook`), Bot API 10.5 `DraftRegistry` pre-mailbox cancellation, priority `RequestQueue` (including the 1000/s `paid_broadcast` lane), checkpointed `Broadcast`, and persistent `Scheduler` / `JobRunner`.
+
+Use `relega-tokio` directly for custom non-Telegram event runtimes or via the [`relega`](../../README.md) facade (`features = ["tokio"]`); HTTP webhook routing lives in [`relega-axum`](../axum/README.md).
+
+## It provides
+
+- **Actor supervision & telemetry** — [`Registry`](src/registry.rs) (`Registry::new`, `Registry::keyed`, `Registry::with_loader`, `try_dispatch`, `session(&key)`, `shutdown(grace)`), restart budgets & quarantine, health probes, structured `TelemetrySink`, flight recorder & route heatmap hooks, and opt-in Prometheus `MetricsSink` (`feature = "metrics"`)
+- **Timers, waits & persisted schedules** — short-lived in-memory `wait` timers, background `Scheduler` / `JobRunner`, and opt-in `KvScheduleBackend` + `KvBroadcastCheckpointStore` (`feature = "storage"`)
+- **Telegram runtime (`feature = "telegram"`, default)** — [`Polling`](src/polling.rs) (`durable_ingress`, `cluster_ingress`, startup `setMyCommands` sync, static `allowed_updates`), framework-agnostic [`webhook`](src/webhook.rs) core (`WebhookHandle`, `AckBoundary`), `DraftRegistry` for Bot API 10.5 `StoppedMessageGeneration` cancellation, multi-bot runtime (`multi_bot_registry`, `ActiveBot`, `MultiBotPolling`, `MultiBotWebhook`), priority outbound [`RequestQueue`](src/queue.rs) (with automatic `paid_broadcast` 1000/s lane) and checkpointed [`Broadcast`](src/broadcast.rs) (`broadcast_copy`), `RoleChecker`, inbound album assembly, `ChatActionGuard`, and Telegram session selectors
+
+<a id="application-events"></a>
 
 ## Application events
 
-For an application with its own event type, disable default features on both dependencies. This keeps the Telegram client and generated models out of the runtime dependency tree.
+Disable default features on both `relega-core` and `relega-tokio` to keep Telegram models and clients out of your dependency tree:
 
 ```toml
 [dependencies]
@@ -14,8 +55,6 @@ relega-core = { path = "../relega/crates/core", default-features = false }
 relega-tokio = { path = "../relega/crates/tokio", default-features = false }
 tokio = { version = "1", features = ["rt", "macros"] }
 ```
-
-Pass the program, session factory, and key selector to `Registry::keyed`. For example, a web application could select a session by a stable conversation ID. A new connection can submit another event to the same live actor.
 
 ```rust
 let actors = Registry::keyed(program, Session::default, |event: &Input| {
@@ -26,15 +65,15 @@ let ticket = actors.try_dispatch(event)?;
 let outcome = ticket.await?;
 ```
 
-Here, the application defines `Input`, `Session`, and the program. A selector returning `None` rejects the event before starting an actor. `Rejected<Input>.update` gives the original boxed input back to the caller. Use `Registry::keyed_with_loader(program, load, route)` to load state asynchronously. The [event tests](tests/events.rs) exercise both constructors, rejected inputs, FIFO order, and isolation across keys.
-
-A ticket confirms admission into memory. Dropping it stops observation and leaves the submitted work in the registry. Awaiting it reports the turn outcome. Neither action confirms that a remote client received a reply. The registry does not deduplicate retries or save session changes through the loader. See [acknowledgment boundaries](../../docs/messaging.md#acknowledgments) before adding reconnect or retry logic.
+- Returning `None` from the key selector rejects the event before spawning an actor, returning `Rejected<Input>.update` to the caller.
+- Use `Registry::keyed_with_loader(program, load, route)` to load session state asynchronously (see [event tests](tests/events.rs)).
+- A ticket confirms admission into memory; dropping it stops observation while leaving queued work in the registry. Neither admission nor awaiting a ticket proves a remote client received a reply, nor does the loader automatically persist changes or deduplicate retries (see [acknowledgment boundaries](../../docs/messaging.md#acknowledgments)).
 
 <a id="running"></a>
 
 ## Running a Telegram bot
 
-Enable the `tokio` feature on the facade. The default `reqwest` feature provides the built-in HTTP client. In an application with a custom transport, keep `features = ["tokio"]` and set `default-features = false`. `relega-tokio` itself does not depend on `reqwest` in normal dependencies.
+Enable `features = ["tokio"]` on the [`relega`](../../README.md) facade (default `reqwest` provides HTTP; set `default-features = false, features = ["tokio"]` to plug in a custom transport — `relega-tokio` itself has no normal `reqwest` dependency):
 
 ```toml
 [dependencies]
@@ -61,20 +100,36 @@ tokio::select! {
 }
 ```
 
-Here, `app` and `Session` are defined by the application. In the [full example](examples/echo/main.rs), the session type is `()`. The [plugin](examples/echo/app.rs) requires only `Execute<SendMessage>`. The exact same `app(api)` function is [tested](tests/poll_http.rs) both in `conversation()` and against a local HTTP server.
+> **Note:** `Polling::new` deletes the bot's webhook on startup — use a dedicated test bot token against Telegram. The [echo example](examples/echo/main.rs) shares one `app(api)` plugin (`Execute<SendMessage>`) between `conversation()` tests and [loopback HTTP polling tests](tests/poll_http.rs).
 
-**`Polling::new` deletes the bot's webhook on startup.** Use a dedicated bot when testing against Telegram. With `BOT_TOKEN` set, run `cargo run --locked -p relega-tokio --example echo`. All automated tests run with `cargo relega test runtime` and need no token.
+## Architecture
+
+Each active key is owned by one supervised Tokio task holding a bounded FIFO channel and global permit budget; panics follow restart budgets and quarantine, while shutdown drains in-flight turns within the deadline.
+
+<p align="center">
+  <img src="../../docs/diagrams/d2/02-actor-lifecycle-supervision.svg" alt="Actor lifecycle, admission semaphore, bounded FIFO mailbox, panic recovery, restart budget quarantine, and graceful shutdown" width="600" />
+  <br />
+  <sub><em>Per-key actor supervision, admission control, and graceful shutdown (<a href="../../docs/diagrams/d2/02-actor-lifecycle-supervision.d2">D2 source</a> · see also <a href="../../docs/diagrams/d2/10-draft-streaming.svg">Bot API 10.5 draft streaming</a>).</em></sub>
+</p>
+
+```text
+Polling / Webhook / WebSocket / Custom Ingress
+└── Registry<K, S, E, D, M> (max_in_flight semaphore, max_actors cap, idle_timeout)
+    ├── Actor Task [key A]  <- bounded mpsc mailbox (try_reserve; skips busy keys)
+    ├── Actor Task [key B]  <- runs concurrently, isolated Session + WaitSlot
+    └── Supervision (TelemetrySink, RestartBudget quarantine, health(), shutdown(grace))
+```
 
 ## Who owns state
 
 | Choice in `Registry` and `conversation()` | Behavior in a group chat |
 | --- | --- |
-| `by_chat_and_sender` (default) | Members fill independent forms. A slow member does not block another as long as global capacity is available |
-| `.session_key(by_chat)` | Members mutate one shared form in arrival order. Requires a chat ID. Matching IDs across different business connections are merged |
-| `.session_key(by_user)` | A user continues the same form in a private chat. Requires a real sender |
-| `.session_key(my_key)` | A `fn(&Update) -> Option<K>` selector can target e.g. a forum topic. The registry requires `K: Clone + Eq + Hash + Send + 'static` |
+| `by_chat_and_sender` (default) | Members fill independent forms; a slow member never blocks another while global capacity remains |
+| `.session_key(by_chat)` | Members mutate one shared form in arrival order (requires a chat ID; matching IDs across business connections merge) |
+| `.session_key(by_user)` | A user continues the same form in private chat (requires a real sender) |
+| `.session_key(my_key)` | Any `fn(&Update) -> Option<K>` selector (`K: Clone + Eq + Hash + Send + 'static`), e.g. per forum topic |
 
-The shared [selector](../core/src/session.rs) distinguishes user messages, posts on behalf of a channel, business connections, and inline queries. A callback button belongs to the user who pressed it. Unknown update kinds get an isolated key based on `update_id`. The key governs state ownership; `SendMessage::in_context` derives its reply target from the message. The [group test](tests/admission.rs) compares call order, reply targets, and `report.session_by_key(&key)` against `actors.session(&key).await?` snapshots. Taking a snapshot occupies a queue slot and requires `S: Clone` only when read.
+The shared [selector](../core/src/session.rs) distinguishes user messages, posts on behalf of a channel, business connections, inline queries, callback presses (owned by the clicker), and unknown update kinds (isolated by `update_id`). The session key governs state ownership independently of `SendMessage::in_context` reply targeting (see [group admission test](tests/admission.rs)).
 
 ```rust
 let actors = Registry::new(program, Session::default)
@@ -88,32 +143,59 @@ let ticket = actors.try_dispatch(update)?;
 let outcome = ticket.await?;
 ```
 
-This is manual dispatch with default settings. `try_dispatch` immediately returns a ticket or `Rejected` carrying the original update and reason. `Full` applies to one session, `Capacity` to all in-flight turns, and `ActorLimit` to the total number of owners, including idle ones. `NoKey` and `Closed` are also possible. Dropping a ticket leaves the admitted turn queued. Without polling, call `actors.shutdown(grace).await` yourself. The first call sets the drain deadline; subsequent calls wait for the same result. Cancelling a wait [preserves the original deadline](tests/actors.rs).
-
-The first turn spawns the session owner. While `Registry::with_loader(program, |key| async move { … })` loads `Result<S, E>`, subsequent turns can already enqueue. Loaders have a 10-second timeout; handlers have no default deadline. `turn_timeout` bounds awaiting the future, though an outbound request may already have completed by then. An owner is evicted after 30 minutes of inactivity; `idle_timeout(None)` disables eviction. Without external persistence, eviction, a panic, or process exit drops state.
+- `try_dispatch` immediately returns a ticket or `Rejected` (carrying the original update and reason: `Full`, `Capacity`, `ActorLimit`, `NoKey`, or `Closed`).
+- `actors.session(&key).await?` snapshots state through a queue slot (requiring `S: Clone` only when called).
+- Loaders (`with_loader`) default to a 10 s timeout while subsequent turns enqueue; handlers have no default deadline (`turn_timeout` bounds awaiting the future, though an outbound call may already have completed).
+- Idle actors evict after 30 minutes (`idle_timeout(None)` disables eviction). `actors.shutdown(grace).await` sets the drain deadline on the first call and shares that deadline across concurrent waiters ([actor lifecycle tests](tests/actors.rs)).
 
 ## What polling acknowledges
 
-`Polling::new` calls `getMe` (returning `BotFullInfo`), then `deleteWebhook`, `on_start(&BotFullInfo)`, and `getUpdates`. Queued updates are preserved by default. `drop_pending_updates(true)` applies only at startup. If the outcome of that drop is uncertain, startup fails without retrying it automatically. `Polling::from_updates(api, actors, |_| Retry::Stop)` requires only `Execute<GetUpdates>` and works with an already prepared source. For custom startup and recovery, implement `Source`. For outbound rate limiting and broadcasts on Tokio, the `telegram` feature also provides `queue`, `broadcast`, and `TokioSleeper`.
+`Polling::new` calls `getMe` (`BotFullInfo`), `deleteWebhook`, `on_start(&BotFullInfo)`, and `getUpdates`. Queued updates are preserved unless `drop_pending_updates(true)` is set (if that drop's outcome is uncertain, startup fails without retrying). `Polling::from_updates(api, actors, |_| Retry::Stop)` needs only `Execute<GetUpdates>`; implement `Source` for custom startup/recovery.
 
-Defaults are `offset = 0`, `timeout = 30` seconds, and `limit = 100`. Request size is capped by available capacity; when zero slots are free, the loop waits for capacity to open. The pause after success is 10 ms, or 1 second when `timeout(0)` is set; `interval` changes this pause. Calling `allowed_updates([])` sends an empty list; omitting it lets Telegram keep the previous filter.
+Defaults: `offset = 0`, `timeout = 30s`, `limit = 100` (capped by free capacity; waits when zero slots remain), 10 ms pause after success (1 s when `timeout(0)`). Calling `allowed_updates([])` sends an empty list; omitting it preserves Telegram's previous filter.
 
-**Admission means enqueuing in process memory.** Under [Telegram's contract](https://core.telegram.org/bots/api#getupdates), the server receives acknowledgment on the next `getUpdates` with a higher `offset`. `running.offset()` reports the local cursor, which advances across the admitted prefix of the batch in delivery order. Gaps in update IDs are allowed.
+**Admission means enqueuing in process memory.** Telegram acknowledges updates on the next `getUpdates` carrying a higher `offset`; `running.offset()` tracks the contiguous admitted prefix in delivery order (gaps allowed):
 
-1. A is already busy. From the batch `[41:A, 43:A, 44:B, 49:A]`, update 41 takes A's last slot. Update 43 waits. Update 44 runs on B. The cursor is 42.
-2. While 43 waits, 49 stays behind it. Only one batch is held in memory; no re-fetch happens and 44 is not dispatched again.
-3. Once 43 is admitted, the cursor becomes 45; once 49 is admitted, it becomes 50. Only then does the next poll begin. The loop does not wait for all handlers to finish.
+1. A is busy. From `[41:A, 43:A, 44:B, 49:A]`, update 41 fills A's last slot, 43 waits, 44 runs on B — cursor advances to `42`.
+2. While 43 waits, 49 waits behind it. Only one batch stays in memory (no re-fetch, no duplicate dispatch of 44).
+3. Once 43 admits, cursor becomes `45`; once 49 admits, cursor becomes `50`, and the next poll starts without waiting for handlers to finish.
 
-After a crash in default in-memory mode, an admitted update can be lost or an already executed side effect can be repeated; critical operations require an application-level idempotency key. For crash-safe intake, opt into `Polling::durable_ingress` (backed by [`SqliteDurableHost`](../sqlite/src/durable.rs) and verified across restarts for the `[41, 43, 44]` gap in [`durable_turns.rs`](../sqlite/tests/durable_turns.rs)) or `Polling::cluster_ingress` (backed by [`relega-cluster-telegram`](../cluster-telegram/README.md)). See the [acknowledgment boundary](../../docs/telegram-guide.md#ack).
+In default in-memory mode, a crash can lose an admitted update or repeat a side effect. For crash-safe intake, opt into `Polling::durable_ingress` ([`SqliteDurableHost`](../sqlite/README.md), verified across crashes in [`durable_turns.rs`](../sqlite/tests/durable_turns.rs)) or `Polling::cluster_ingress` ([`relega-cluster-telegram`](../cluster-telegram/README.md)). See [acknowledgment boundaries](../../docs/telegram-guide.md#ack).
 
-### Errors and shutdown
+### Errors, lifecycle, and design notes
 
-- Element decoding errors include a path such as `result[1]`. Missing session keys are detected before dispatching a batch. Both errors, as well as hitting the actor limit, stop polling. Errors from already admitted turns are observed via `tracing` or through the ticket under manual dispatch.
-- HTTP 401 and 404 stop the loop. HTTP 409 during startup stops the loop. On 409 while polling, it checks `getWebhookInfo` and clears an active webhook at most once before the next successful batch, without dropping pending updates; conflict with another poller remains visible. HTTP 429 honors `retry_after`. On transient network errors or 5xx, backoff grows from 1 to 60 seconds and resets after success.
-- `subscribe()` reports `Starting → Running → Stopped` or `Failed`. `stop()` interrupts the in-flight request, queue wait, or retry sleep. `wait()` resolves to the final outcome once. After closing ingress, admitted turns get 5 seconds by default to drain before remaining tasks are aborted. If no earlier polling error occurred, `DrainTimeout` is returned. `on_stop` receives the final status. Starting again requires a new registry.
+- Decode errors (`result[1]`), missing session keys, hitting `max_actors`, HTTP 401/404, and startup HTTP 409 stop polling. On runtime HTTP 409, polling checks `getWebhookInfo` and clears an active webhook at most once before the next successful batch without dropping pending updates (concurrent-poller conflicts stay visible). HTTP 429 honors `retry_after`; transient network/5xx errors back off 1 s to 60 s.
+- `subscribe()` reports `Starting -> Running -> Stopped | Failed`; `stop()` cancels in-flight waits; default drain grace is 5 s (`DrainTimeout` if tasks remain and no earlier error occurred); `on_stop` receives the final status.
+- Inspired by [Telega](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/bot.gleam#L843-L883)'s single-lock owner removal and [teloxide](https://docs.rs/teloxide/0.17.0/teloxide/dispatching/dispatcher.rs.html#491-524)'s keyed dispatch, using bounded `mpsc::Sender::try_reserve`, semaphore permits, and `JoinSet` so a full mailbox never stalls sibling keys.
 
-## Borrowed from Telega and Rust
+## Features & boundaries
 
-In [Telega](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/bot.gleam#L843-L883), a process owns a session and the [ETS registry](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/internal/registry.gleam#L48-L60) checks the PID on removal. In [Relega](src/registry.rs), owner verification and removal happen under a single lock, while loading and handling run outside it. [Telega](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/polling.gleam#L405-L446) uses a failsafe counter reset; here, each turn holds a semaphore permit until completion or cancellation.
+| Feature | Default | Enables |
+| --- | --- | --- |
+| `telegram` | yes | `Polling`, `webhook` core, `DraftRegistry`, multi-bot runtime, `RequestQueue`, `Broadcast`, `RoleChecker`, album assembly, `ChatActionGuard`, session selectors |
+| `serde` | no | `Serialize`/`Deserialize` on runtime types (used by `relega-axum/ws`) |
+| `metrics` | no | Prometheus `MetricsSink` + `relega-client/metrics` |
+| `storage` | no | `KvScheduleBackend` and `KvBroadcastCheckpointStore` over `relega-storage` |
 
-In [teloxide 0.17](https://docs.rs/teloxide/0.17.0/src/teloxide/dispatching/dispatcher.rs.html#491-524), dispatch routes by key, and sending into a full queue can stall the main loop. Here, [`try_reserve`](https://docs.rs/tokio/latest/tokio/sync/mpsc/struct.Sender.html#method.try_reserve) lets the loop skip a busy key and continue with a sibling. [Kameo](https://docs.rs/kameo/latest/kameo/actor/trait.Spawn.html) and [Ractor](https://docs.rs/ractor/latest/ractor/registry/) provide full actor frameworks; for one typed queue per key inside a single bot, bounded `mpsc` and [`JoinSet`](https://docs.rs/tokio/latest/tokio/task/struct.JoinSet.html) are enough.
+[`cargo relega graph`](../../xtask/src/graph.rs) verifies that `relega-tokio` never pulls in HTTP clients (`reqwest`, `ureq`, `hyper`, `axum`), and that `--no-default-features` excludes all Telegram, storage, and metrics crates.
+
+## Verification
+
+```sh
+cargo relega test runtime
+cargo test --locked -p relega-tokio --no-default-features
+cargo test --locked -p relega-tokio --all-features
+# Live echo bot (requires BOT_TOKEN; deletes existing webhook):
+cargo run --locked -p relega-tokio --example echo
+```
+
+Key tests: [actors & shutdown](tests/actors.rs) · [admission & group keys](tests/admission.rs) · [custom events](tests/events.rs) · [loopback HTTP polling](tests/poll_http.rs) · [virtual-clock queue & broadcast](tests/queue_broadcast.rs).
+
+## Related crates & docs
+
+- [Operations Guide](../../docs/operations.md) · [Telegram Guide](../../docs/telegram-guide.md) · [Architecture](../../docs/architecture.md) · [Session Actors ADR](../../docs/decisions/accepted/architecture/session-actors.md)
+- Sibling crates: [`relega-core`](../core/README.md) · [`relega-axum`](../axum/README.md) · [`relega-client`](../client/README.md) · [`relega-inspect`](../inspect/README.md)
+
+## License
+
+Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE), at your option.

@@ -1,0 +1,21 @@
+direction: down
+
+cpp_src: "User Rust Code\n[Derives & DSLs]"
+cpp_commands: "BotCommands\nCallbackData [64B]"
+cpp_scenes: "Scene / FlowStep\n#[actor] Ref Gen"
+cpp_dialogs: "dialog! / Form\n[Nav & Widgets]"
+cpp_i18n: "t! / t_plural!\n[TOML / JSON / FTL]"
+dag_rustc: "relega-macros\n[Zero External Deps]"
+dag_checks: "Compile-Time Checks\n[const / dead_code]"
+cpp_out: "Generated Impls\n[Core / Flow / i18n]"
+
+cpp_src -> cpp_commands
+cpp_src -> cpp_scenes
+cpp_src -> cpp_dialogs
+cpp_src -> cpp_i18n
+cpp_commands -> dag_rustc
+cpp_scenes -> dag_rustc
+cpp_dialogs -> dag_rustc
+cpp_i18n -> dag_rustc
+dag_rustc -> dag_checks: "verify budgets & keys"
+dag_checks -> cpp_out: "typed code"

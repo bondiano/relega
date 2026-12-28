@@ -1,63 +1,62 @@
-# `relega-macros`
+# relega-macros
 
-Procedural macros for Relega (`proc_macro` only, zero external runtime or syn/quote dependencies).
+[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](../../Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](../../LICENSE-MIT)
+[![Dependencies](https://img.shields.io/badge/external%20deps-0-brightgreen)](Cargo.toml)
+[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](../../Cargo.toml)
 
-Guides: [Telegram bot guide](../../docs/telegram-guide.md) · [`relega-core`](../core/README.md) · [`relega-flow`](../flow/README.md)
+Zero-dependency procedural macros for [Relega](../../README.md) — compiling commands, typed callbacks, staged scenes, actors, persistent flow steps, live-message dialogs, and localization checks directly on Rust's standard `proc_macro`.
 
-## Provided macros
+<p align="center">
+  <img src="../../docs/assets/crates/macros.png" alt="relega-macros — cosmic electrical relay spark forging crystalline geometric prism shards" width="220" />
+  <br />
+  <sub><em><code>relega-macros</code> — zero-dependency compile-time DSLs that catch structural bot bugs before the binary builds.</em></sub>
+</p>
 
-### `#[derive(Scene)]`
+<p align="center">
+  <a href="#why-relega-macros">Why</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#macro-reference">Macro reference</a> ·
+  <a href="#features--boundaries">Features &amp; boundaries</a> ·
+  <a href="#verification">Verification</a> ·
+  <a href="../../README.md">Workspace</a>
+</p>
 
-Re-exported by `relega` and `relega-core`. Derives `Scene` and a fieldless `<Name>Stage` enum with the same variant names and visibility for non-generic enums without explicit discriminants.
+## Why relega-macros?
 
-- `Scene::stage(&self)` maps the current variant to `<Name>Stage` without cloning variant fields (variant payloads do not need `Clone` or `Debug`).
-- `#[scene(name = "...")]` sets `Scene::NAME` used by `impl_scene!` for `RouteMatch` diagnostics (defaults to the enum name; must be non-empty and NUL-free).
-- `#[scene(crate = path)]` overrides the default `::relega` facade path (for example `#[scene(crate = relega_core)]` when depending directly on `relega-core`).
+Hand-writing Telegram command parsers, callback codecs, actor message enums, wizard state machines, and i18n lookups produces silent production bugs: callback payloads exceeding Telegram's 64-byte cap, renamed persisted step variants breaking in-flight sessions, dangling screen transitions, and typos in translation placeholders.
+
+`relega-macros` turns those classes of errors into compiler diagnostics:
+
+- **Zero external proc-macro dependencies.** Built directly on Rust's standard `proc_macro` token stream — no `syn`, no `quote`, no `proc-macro2`, keeping clean builds fast and dependency audits tiny.
+- **Telegram wire limits checked in `const` assertions.** `#[derive(BotCommands)]`, `#[derive(CallbackData)]`, `#[derive(DialogForm)]`, and `dialog!` enforce command-name syntax, 256-char descriptions, separator rules, and 64-byte `callback_data` budgets (including `@zzz` revision headroom and nested subdialog prefixes) at compile time.
+- **Refactor-safe persistence & navigation.** `#[derive(FlowStep)]` requires explicit `#[step("wire_name")]` literals on every variant; `dialog!` generates scoped `Nav<Step, Sub>` and per-window `<Win>Act` enums so unrendered handlers trigger `dead_code` warnings.
+- **Compile-time i18n validation.** `t!` and `t_plural!` parse `.toml`, `.json`, and `.ftl` locale files during expansion, verify keys and placeholders, and emit `include_bytes!` rebuild hooks so Cargo recompiles when translations change.
+
+Usually consumed through re-exports in [`relega`](../../README.md), [`relega-core`](../core/README.md), [`relega-flow`](../flow/README.md), and [`relega-i18n`](../i18n/README.md); depend on `relega-macros` directly only when assembling custom crates with explicit `crate = ...` paths.
+
+## It provides
+
+All 10 procedural macros live in [`src/lib.rs`](src/lib.rs):
+
+| Macro | Kind | Re-exported by | Purpose |
+| --- | --- | --- | --- |
+| `#[derive(BotCommands)]` | derive | `relega`, `relega-core` | Command routing, `FromStr` / `Option<T>` / `#[command(rest)]` parsing, and `setMyCommands` `DESCRIPTIONS` |
+| `#[derive(CallbackData)]` | derive | `relega`, `relega-core` | Typed inline-keyboard payload encoding with prefix/separator and 64-byte UTF-8 enforcement |
+| `#[derive(Scene)]` | derive | `relega`, `relega-core` | Fieldless `<Name>Stage` enum + `Scene` impl without cloning variant fields |
+| `#[actor(...)]` | attribute | `relega`, `relega-core` | Generates message/reply enums, `Plugin`, routing helper, and typed `<Actor>Ref` over `relega-tokio` |
+| `#[derive(FlowStep)]` | derive | `relega-flow` | Refactor-safe `#[step("wire_name")]` persistent step keys + `wire_name_const` |
+| `#[derive(RadioChoice)]` | derive | `relega-flow` (`dialog`) | Validated unit enums (`#[choice("wire_id")]`) for `radio` dialog widgets |
+| `#[derive(DialogForm)]` | derive | `relega-flow` (`dialog`) | Linear multi-step form with typestate builder, Back navigation, and complete non-`Option` struct output |
+| `dialog! { ... }` | fn-like | `relega-flow` (`dialog`) | Interactive graph dialog DSL with scoped `Nav<Step, Sub>`, 9 widgets, and const callback budgets |
+| `t!(...)` | fn-like | `relega`, `relega-i18n` | Compile-time-checked translation lookup against `.toml` / `.json` / `.ftl` files |
+| `t_plural!(...)` | fn-like | `relega`, `relega-i18n` | Compile-time-checked plural translation lookup with key, placeholder, and rebuild-hook verification |
+
+## Quick start
 
 ```rust
-use relega::Scene;
-
-#[derive(Scene)]
-#[scene(name = "admin_media")]
-enum Media {
-    Idle,
-    Upload { album: String },
-    Confirm(i64),
-}
-
-let session = Media::Upload { album: "Summer".into() };
-assert_eq!(session.stage(), MediaStage::Upload);
-```
-
-### `#[derive(FlowStep)]`
-
-Re-exported by [`relega-flow`](../flow/README.md). Derives `FlowStep` and a `const fn wire_name_const(self) -> &'static str` for unit enums used as persistent workflow step keys.
-
-- Every variant **must** carry `#[step("wire_name")]` with a unique, non-empty, NUL-free string literal so renaming a Rust variant never silently invalidates persisted flow records.
-- `#[flow_step(crate = path)]` overrides the default `::relega_flow` path (for example `#[flow_step(crate = relega::flow)]`).
-
-```rust
-use relega_flow::FlowStep;
-
-#[derive(FlowStep, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum CheckoutStep {
-    #[step("ask_address")]
-    Address,
-    #[step("confirm")]
-    Confirm,
-}
-```
-
-### `#[derive(BotCommands)]`
-
-Re-exported by `relega` and `relega-core`. Derives `BotCommands` for a non-generic enum, unifying slash-command matching, typed `FromStr` argument parsing, and `setMyCommands` `DESCRIPTIONS`.
-
-- **Enum options (`#[command(...)]`):** `crate = path` (defaults to `::relega`; set `crate = relega_core` when depending directly on `relega-core`), `rename_rule = "snake_case" | "lowercase"` (defaults to `"snake_case"`).
-- **Variant options:** doc comments (`/// ...`) populate `DESCRIPTIONS` (checked against Telegram's 256-character limit); `#[command(name = "...")]`, `#[command(description = "...")]`, repeatable `#[command(alias = "...")]`, `#[command(hide)]`, and `#[command(rest)]` (single-field tuple variant parsing the entire trimmed remainder).
-- **Variant shapes:** unit (`Start`), single-field tuple (`Limit(u32)` or `Lang(Option<String>)`), and multi-field tuple (`Move(i64, u32, Option<String>)` with required fields before `Option<T>`). Struct variants, invalid Telegram command names (`1..=32` lowercase ASCII letters, digits, or `_`), and duplicate names or aliases are rejected at compile time.
-
-```rust
-use relega::BotCommands;
+use relega::{BotCommands, CallbackData, Scene};
 
 #[derive(BotCommands, Debug, PartialEq, Eq)]
 enum Cmd {
@@ -73,41 +72,109 @@ enum Cmd {
     #[command(hide)]
     DebugDump,
 }
+
+#[derive(CallbackData, Debug, Clone)]
+#[callback(prefix = "counter")]
+enum CounterAction {
+    Inc,
+    Reset,
+}
+
+#[derive(Scene)]
+#[scene(name = "admin_media")]
+enum Media {
+    Idle,
+    Upload { album: String },
+    Confirm(i64),
+}
 ```
 
-### `#[derive(RadioChoice)]`
+## Architecture
 
-Re-exported by [`relega-flow`](../flow/README.md) (`dialog` feature). Derives `RadioChoice` and `RadioField` for unit enums bound to `radio` dialog widgets.
+Every macro expands directly inside `rustc` with zero third-party AST dependencies, lowering declarative annotations into const-checked trait implementations targeting `relega-core`, `relega-flow`, `relega-tokio`, and `relega-i18n`.
 
-- Every variant **must** carry `#[choice("wire_id")]` or `#[choice("wire_id", label = "i18n.key")]`.
-- Wire IDs are verified at compile time to be non-empty, unique, and free of `:`, `@`, and NUL.
-- `#[choice(crate = path)]` overrides the default `::relega_flow` path.
+<p align="center">
+  <img src="../../docs/diagrams/d2/19-macros-compile-time-dsl.svg" alt="relega-macros compile-time pipeline from user derives and DSLs through zero-dep expansion and const checks to generated trait impls" width="640" />
+  <br />
+  <sub><em>Zero-dependency macro expansion and compile-time verification pipeline (<a href="../../docs/diagrams/d2/19-macros-compile-time-dsl.d2">D2 source</a>).</em></sub>
+</p>
 
-### `#[derive(DialogForm)]`
+```text
+User Rust source (derives, #[actor], dialog!, t!/t_plural!)
+└── relega-macros (std proc_macro only, 0 external crates)
+    ├── Static validation (command syntax, wire-ID uniqueness, args() order, locale files)
+    ├── Const assertions (64B Telegram callback budget, @zzz rev headroom, subdialog fit)
+    └── Generated impls (BotCommands, CallbackData, Scene, ActorRef, FlowStep, Dialog, i18n)
+```
 
-Re-exported by [`relega-flow`](../flow/README.md) (`dialog` feature). Derives a compile-time-verified linear multi-step form (`DialogForm`, `DialogSpec`, `<Name>Step`, `<Name>Draft`, and typestate `<Name>DialogBuilder`) for a named-field struct.
+## Macro reference
 
-- **Struct options (`#[form(...)]`):** mandatory `id = "..."`; optional `env = Type`, `back = "i18n.key"`, `back_on_first`, `confirm(step = "...", btn = "..." [, action = "..."])`, `ttl_ms = ...`, `show_mode = ...`, `draft = Ident`, `step_enum = Ident`, `crate = path`.
-- **Field attributes:** every field carries either `#[step("wire", ask = "...", err = "..." [, parse = fn] [, args(earlier_field, ...)])]` or `#[form(init = |ctx| ... | default)]`.
-- **Compile-time checks:** validates non-empty wire IDs free of `:`, `.`, `@`, and NUL; enforces Telegram's 64-byte `callback_data` budget (including `@zzz` revision headroom and `n:back` / confirm actions); restricts `args(...)` to fields declared earlier in the struct; passes a complete non-`Option` struct to `summary`, `on_confirm`, `on_done`, and parent `on_sub_result`; enforces `.summary(...).on_confirm(...)` via typestate when `confirm(...)` is declared; and exposes an infallible `.finish()`.
+### `#[derive(Scene)]`
+Derives `Scene` and a fieldless `<Name>Stage` enum (`as_str()`) with matching visibility for non-generic enums without explicit discriminants.
+- `Scene::stage(&self)` maps variants without cloning fields (`Clone`/`Debug` not required on payloads).
+- `#[scene(name = "...")]` sets `Scene::NAME` for `RouteMatch` diagnostics (non-empty, NUL-free).
+- `#[scene(crate = path)]` overrides the default `::relega` path (for example `#[scene(crate = relega_core)]`).
 
-### `dialog!`
+### `#[actor(...)]`
+Attribute macro placed on an `impl` block to generate message/action/reply enums, a `relega_core::bot::Plugin`, routing helpers, and (unless `generate_ref = false`) a typed `<Actor>Ref` over `relega_tokio::DynActors`.
+- **Block options:** `key`, `state`, `deps`, `error`, `vis`, `core_crate`, `tokio_crate`, `generate_ref`.
+- **Method attributes:** `#[ask]`, `#[ask(try)]`, `#[ask(change)]`, `#[tell]`, `#[tell(try)]`, `#[tell(change)]`; injects `ctx`/`state`/`deps`/`key` (or explicit `#[ctx]`/`#[state]`/`#[deps]`/`#[key]` parameters).
 
-Re-exported by [`relega-flow`](../flow/README.md) (`dialog` feature). Declares a compile-time-verified interactive graph dialog (`prompt` and `window` steps, widgets, typed actions, and attached subdialogs).
-
-- **Scoped navigation (`Nav<Step, Sub>`):** prevents transitions to undeclared steps or unattached subdialogs.
-- **Per-window typed actions:** generates `<Win>Act` (or `Infallible` when no `on` handlers exist) with typed `ActionArg` decoding and `dead_code` warnings for unrendered actions.
-- **Exhaustive step coverage:** either generates a `FlowStep` enum inline (`step = pub enum MyStep`) or emits an exhaustive `#[deny(unreachable_patterns)]` match over an existing `FlowStep` enum.
-- **Const budget verification:** validates IDs, widget uniqueness, Telegram's 64-byte callback budget, and nested subdialog callback headroom (`assert_sub_fits::<Sub>(ID)`) at compile time, returning a verified `Dialog` without runtime `.build().expect(...)`.
-- **Declarative state binding:** supports `bind = state.<field>` on prompts and widgets (`counter`, `radio`, `multiselect`, `paged_select`, `select`).
+### `#[derive(BotCommands)]`
+Unifies slash-command matching, typed `FromStr` parsing, and `setMyCommands` `DESCRIPTIONS` for non-generic enums.
+- **Enum options (`#[command(...)]`):** `crate = path` (default `::relega`), `rename_rule = "snake_case" | "lowercase"` (default `"snake_case"`).
+- **Variant options:** `///` doc comments (checked against Telegram's 256-character limit), `name`, `description`, repeatable `alias`, `hide`, and `rest` (trimmed remainder for a single-field tuple variant).
+- **Variant shapes:** unit (`Start`), single tuple (`Limit(u32)`, `Lang(Option<String>)`), and multi-field tuple (`Move(i64, u32, Option<String>)`, required fields before `Option<T>`). Rejects struct variants, invalid names (outside `1..=32` `[a-z0-9_]`), and duplicate names/aliases at compile time.
 
 ### `#[derive(CallbackData)]`
+Derives `CallbackData` for concrete non-generic structs and enums, pairing with `inline_callback_data` and `callback_data::<T>()`.
+- **Options (`#[callback(...)]`):** `prefix = "..."` (required, `1..=64` bytes, must not overlap separator), `separator = ":"`, `rename`, `crate = path`. Rejects duplicate wire tags and enforces the 64-byte UTF-8 and separator-collision budget.
 
-Re-exported by `relega` and `relega-core`. Derives `CallbackData` for concrete non-generic structs and enums with compile-time prefix/separator checks and runtime 64-byte UTF-8 and separator-collision enforcement.
+### `#[derive(FlowStep)]`
+Derives `FlowStep` (`ALL_STEPS`, `WIRE_NAMES`, `wire_name`, `from_wire_name`) and `const fn wire_name_const(self) -> &'static str` for unit enums.
+- Every variant **must** carry a unique, non-empty, NUL-free `#[step("wire_name")]`. Override path via `#[flow_step(crate = path)]` (default `::relega_flow`).
 
-- **Options (`#[callback(...)]`):** `prefix = "..."` (required), `separator = ":"` (custom separator), `crate = path` (defaults to `::relega`; set `crate = relega_core` when depending directly on `relega-core`).
-- Pairs with `relega::keyboard::inline_callback_data` and `relega::router::callback_data::<T>()`.
+### `#[derive(RadioChoice)]`
+Derives `RadioChoice` and `RadioField` for unit enums bound to `radio` dialog widgets.
+- Every variant **must** carry `#[choice("wire_id")]` or `#[choice("wire_id", label = "i18n.key")]` with unique IDs free of `:`, `@`, and NUL. Override path via `#[choice(crate = path)]`.
+
+### `#[derive(DialogForm)]`
+Derives a compile-time-verified linear multi-step form (`DialogForm`, `DialogSpec`, `<Name>Step`, `<Name>Draft`, and typestate `<Name>DialogBuilder` with infallible `.finish()`) for a named-field struct.
+- **Struct options (`#[form(...)]`):** required `id = "..."`; optional `env`, `back`, `back_on_first`, `confirm(step = "...", btn = "..." [, action = "..."])`, `ttl_ms`, `show_mode`, `draft`, `step_enum`, `crate`.
+- **Field attributes:** either `#[step("wire", ask = "...", err = "..." [, parse = fn] [, args(earlier_field, ...)])]` or `#[form(init = |ctx| ... | default)]`.
+- **Compile-time guarantees:** IDs free of `:`, `.`, `@`, and NUL; 64-byte `callback_data` budget including `@zzz` revision headroom and `n:back`/confirm actions; `args(...)` restricted to earlier fields; complete non-`Option` struct passed to `summary`, `on_confirm`, `on_done`, and parent `on_sub_result`; typestate enforces `.summary(...).on_confirm(...)` when `confirm(...)` is set.
+
+### `dialog! { ... }`
+Declares a verified interactive graph dialog (`prompt` and `window` steps, managed widgets, typed actions, and nested subdialogs):
+- Scoped `Nav<Step, Sub>` prevents transitions to undeclared steps or unattached subdialogs.
+- Per-window `<Win>Act` enums (`Infallible` when no `on` handlers exist) catch unrendered actions via `dead_code`.
+- Inline `FlowStep` generation (`step = pub enum MyStep`) or exhaustive `#[deny(unreachable_patterns)]` match over an existing `FlowStep`.
+- Const 64-byte callback checks and `assert_sub_fits::<Sub>(ID)` headroom checks return a verified `Dialog` without runtime `.build().expect(...)`.
+- Declarative `bind = state.<field>` on prompts and widgets (`counter`, `radio`, `multiselect`, `paged_select`, `select`).
 
 ### `t!` and `t_plural!`
+Parse `.toml`, `.json`, or `.ftl` files from `dir = "..."`, `i18n.toml`, or `<CARGO_MANIFEST_DIR>/locales` at macro expansion time, verify keys and `{placeholder}` / `{$var}` arguments across locales, emit `const _: &[u8] = include_bytes!(...)` rebuild hooks, and dispatch through `TranslateSource` or `TurnScope`.
 
-Re-exported by `relega` and `relega-i18n`. Compile-time checked localization macros that parse `.toml`, `.json`, or `.ftl` locale files at macro expansion time, verify key existence and placeholder arguments across locales, emit `include_bytes!` rebuild hooks, and dispatch through `relega_core::translate::TranslateSource` or `TurnScope`.
+## Features & boundaries
+
+- **Features:** none (`proc-macro = true`).
+- **Dependencies:** zero external crates (`std` `proc_macro` only), enforced by [`cargo relega graph`](../../xtask/src/graph.rs).
+- Generated code references `::core` and configurable crate paths so macros work cleanly in downstream `#![no_std]` crates (`relega-core`, `relega-room`).
+
+## Verification
+
+```sh
+cargo test --locked --doc -p relega-macros
+cargo test --locked -p relega --test dsl --test scenes
+cargo test --locked -p relega-flow --features dialog
+cargo test --locked -p relega-i18n --features fluent
+```
+
+## Related crates & docs
+
+- [DSL Guide](../../docs/dsl.md) · [Live-Message Dialogs](../../docs/dialogs.md) · [Telegram Guide](../../docs/telegram-guide.md)
+- Consumer crates: [`relega-core`](../core/README.md) · [`relega-flow`](../flow/README.md) · [`relega-i18n`](../i18n/README.md) · [`relega-tokio`](../tokio/README.md)
+
+## License
+
+Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE), at your option.

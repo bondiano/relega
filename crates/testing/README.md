@@ -1,107 +1,135 @@
 # relega-testing
 
-Bot tests without networking, tokens, or timer waits. Add this crate under `[dev-dependencies]`. A conversation feeds real `Update` values into `ChatActor::receive`, running the same plugins, access checks, and middleware as production.
+[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](../../Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](../../LICENSE-MIT)
+[![Offline](https://img.shields.io/badge/network-zero%20(offline)-0f766e)](Cargo.toml)
+[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](../../Cargo.toml)
 
-[Testing guide](../../docs/testing.md) · [ADR on conversation test boundaries](../../docs/decisions/accepted/testing/conversation.md) · [Telegram bot guide](../../docs/telegram-guide.md)
+Deterministic offline testing toolkit for [Relega](../../README.md) — declarative `conversation()` DSL, stateful Telegram Bot API mock, snapshot canonicalizers, live-message `DialogDriver`, DOT/Mermaid graph exporters, and a concurrent Tokio key-owner `rig`.
 
-## Two-user conversation
+<p align="center">
+  <img src="../../docs/assets/crates/testing.png" alt="relega-testing — cosmic electrical relay on a test bench projecting an oscilloscope pulse into a glowing emerald-cyan checkmark crystal" width="220" />
+  <br />
+  <sub><em><code>relega-testing</code> — deterministic offline conversation tests, stateful Telegram mocks, and dialog snapshots.</em></sub>
+</p>
 
-In the [admin test](../../tests/dsl/conversation.rs), `admin_bot` takes a `MockClient`, wires up services, and registers [`admin_feature`](../../examples/admin_feature/admin.rs). The second user's upload attempt must be rejected while the first admin continues from the same step.
+<p align="center">
+  <a href="#why-relega-testing">Why</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#conversation-dsl--telega-mapping">Conversation DSL</a> ·
+  <a href="#dialogdriver--tokio-rig">DialogDriver &amp; Rig</a> ·
+  <a href="#features--boundaries">Features &amp; boundaries</a> ·
+  <a href="#verification">Verification</a>
+</p>
+
+## Why relega-testing?
+
+Testing bots against live Telegram servers is slow, flaky, and leaks tokens, while hand-rolled handler mocks skip real `Update` parsing, `Router` precedence, `WaitSlot` bypasses, `Grant<T>` checks, and session-key isolation.
+
+`relega-testing` drives your exact production `Bot`, `Router`, `Plugin`, and `session_key` function offline in milliseconds:
+
+- **Real `Update`s through `ChatActor::receive`.** Swaps only `Transport` underneath `Client<T>` so request validation, JSON/multipart serialization, response decoding, middleware, authorization, and state transitions run identically to production.
+- **Stateful Telegram simulation & button clicks.** Click inline buttons by label (`.click("Yes")`), capture and replay stale buttons (`.capture_button`), decode typed outbound calls (`.expect_call::<SendMessage>(...)`), or enable `run_stateful(...)` to test `message is not modified` / `message to edit not found` errors and draft tracking.
+- **Deterministic frames & navigation graphs (`feature = "dialog"`).** `DialogDriver` + `render::window_frame` + `graph::{to_dot, to_mermaid}` snapshot live-message UIs and state graphs cleanly with `insta` — zero Tokio or HTTP required.
+- **Opt-in concurrent Tokio `rig` (`feature = "tokio"`).** Tests real per-key mailboxes, `Gate` barriers, idle eviction, and scripted polling alongside `conversation()`.
+
+Add `relega-testing` under `[dev-dependencies]` (never as a normal runtime dependency).
+
+## It provides
+
+- **Declarative `conversation()` DSL** ([`src/conversation.rs`](src/conversation.rs)) — `as_user`, `in_chat`, `at`, `session_key`, `send`, `send_photo`/`video`/`audio`/`voice`/`album`, `send_callback`, `send_inline_query`, `send_update`, `click` / `click_nth` / `capture_button` / `click_captured`, `expect_reply*`, `expect_keyboard`, `expect_request`, `expect_call::<R>()`, `expect_state`, `expect_outcome`, `run`, `run_stateful`, `try_run_with`
+- **Pluggable mock transports & call journal** ([`src/mock.rs`](src/mock.rs)) — `message_client()`, `interactive_client()`, `interactive_stateful_client()`, `routed_client(...)`, `stateful_client(|call, idx| ...)`, `mock::stub()` (`StubBuilder` + `StubAction`, `Gate` delays, dropped connections -> `Outcome::Unknown`/`Transient`), `Call::decode::<R>()`, `Calls::expect_call::<R>()`
+- **Byte-deterministic snapshot canonicalizers** ([`src/render.rs`](src/render.rs)) — `canonical_json`, `calls_transcript`, `keyboard_grid`, `formatted_frame`, `formatted_frame_as`, `entities_frame`, plus `window_frame` (`feature = "dialog"`)
+- **Offline `DialogDriver` & graph export (`feature = "dialog"`)** ([`src/dialog_driver.rs`](src/dialog_driver.rs), [`src/graph.rs`](src/graph.rs)) — drives live-message dialogs through real `Update`s + `FlowRegistryPlugin`, tests stale `@<rev>` clicks (`press_on_message`, `expect_stale`), and exports DOT/Mermaid graphs (`of_flow`, `of_flow_metadata`, `of_dialog`, `of_dialog_probing`, `to_dot`, `to_mermaid`)
+- **Concurrent Tokio actor `rig` (`feature = "tokio"`)** ([`src/rig.rs`](src/rig.rs)) — `rig`, `Gate`, `Factory`, `start_polling`, key-selector parity against `conversation()`, and delayed teardown testing
+- **Isolated plugin helpers** — `run_plugin`, `call_plugin`, and `Factory` for unit-testing single plugins
+
+## Quick start
+
+```toml
+[dev-dependencies]
+relega-testing = { path = "../relega/crates/testing" }
+```
 
 ```rust
 use relega_testing::conversation;
 
-conversation()
-    .as_user(1)
-    .send("/media Summer")
-    .expect_reply_containing("Summer")
-    .expect_state(|s| matches!(s, Media::Upload { album, .. } if album == "Summer"))
-    .as_user(2)
-    .send("/media")
-    .expect_reply("No permission for media")
-    .expect_call_count(1)
-    .as_user(1)
-    .send_photo()
-    .expect_reply("Photo saved")
-    .expect_state(|s| matches!(s, Media::Idle))
-    .run(admin_bot, Media::default);
+#[test]
+fn admin_upload_flow() {
+    conversation()
+        .as_user(1)
+        .send("/media Summer")
+        .expect_reply_containing("Summer")
+        .expect_state(|s| matches!(s, Media::Upload { album, .. } if album == "Summer"))
+        .as_user(2)
+        .send("/media")
+        .expect_reply("No permission for media")
+        .expect_call_count(1)
+        .as_user(1)
+        .send_photo()
+        .expect_reply("Photo saved")
+        .expect_state(|s| matches!(s, Media::Idle))
+        .run(admin_bot, Media::default);
+}
 ```
 
-`run` creates a client and call log for a single test. The first argument builds the program; the second initializes the session once per new key. Rust infers the program, session, error, and service types. Sessions do not require `Clone` or `Serialize`. [Registration](../../tests/scenes.rs) shows the same API with a composite session and a generic `app<A>` function.
+`run` creates a fresh mock client and call log per test; Rust infers program, session, error, and dependency types without requiring `Clone` or `Serialize` on sessions (see [`tests/dsl/conversation.rs`](../../tests/dsl/conversation.rs) and [`tests/scenes.rs`](../../tests/scenes.rs)).
 
-## Mapping from Telega tests
+## Architecture
 
-Sources: [Telega testing docs](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/docs/testing.md) and [conversation implementation](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/testing/conversation.gleam).
+`relega-testing` covers the fast offline tiers of Relega's testing pyramid — from pure unit/conversation tests and dialog snapshots up to concurrent Tokio actor rigs — without touching external networks.
 
-| In Telega | In Relega |
+<p align="center">
+  <img src="../../docs/diagrams/d2/15-testing-tiers.svg" alt="Relega layered testing pyramid from unit and offline conversation/DialogDriver tests to Tokio rig, crash matrices, and formal TLC" width="520" />
+  <br />
+  <sub><em>Layered testing tiers anchored by offline <code>relega-testing</code> suites (<a href="../../docs/diagrams/d2/15-testing-tiers.d2">D2 source</a>).</em></sub>
+</p>
+
+```text
+Test script (conversation() / DialogDriver / rig)
+└── Factory -> real Update -> ChatActor::receive(&production_bot, &update)
+    ├── Exact Router, WaitSlot, Grant<T>, Middleware, FlowRegistryPlugin
+    └── Client<MockTransport> (real JSON/multipart encode + decode)
+        ├── Calls journal (typed Call::decode::<R>(), transcript(), render::*)
+        └── Mock response (interactive / stateful / stub / Gate / Outcome::Unknown)
+```
+
+## Conversation DSL & Telega mapping
+
+| In [Telega](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/docs/testing.md) | In Relega |
 | --- | --- |
-| `conversation_test() \|> send(...)` | `conversation().send("/media@demo_bot Summer")` with a UTF-16 `bot_command` entity |
-| `send_photo`, `send_video`, `send_audio`, `send_voice`, `send_album` | Same method names without arguments, plus `*_with` variants taking `model` payloads and `send_album` / `send_photos` for media-group sequences |
-| `send_message`, `send_callback` | `send_message(msg)`, `send_callback("yes")`. Also `send_inline_query(query)` and `send_update(update)` |
-| `click` / button replay | `click("Yes")`, `click_nth("Pick", 1)`, `capture_button("Yes", &slot)`, and `click_captured(&slot)` (keyed per chat; ignores failed API calls and clears on markup removal) |
-| `expect_reply`, `expect_reply_containing` | Exact match or substring. `expect_reply_in(chat, text)` also checks the target chat |
-| `expect_keyboard`, `expect_reply_with_keyboard` | `expect_keyboard(["Yes", "No"])` checks button labels. `expect_reply_with_keyboard("Continue", ["Yes"])` checks text and buttons in a single reply |
-| `expect_api_call` | `expect_api_call("copyMessage", "@log")` matches a substring in the method name, then in compact JSON. For strict method and field checks, use `expect_request(SendMessage::new(12, "Yes"))` or typed decoding `expect_call::<SendMessage>(\|req\| ...)` |
-| `run_with_dependencies`, `run_with_mock` and their combinations | `run_with(&bot, init, &calls)`; services already live inside `bot` |
-| `mock.get_calls`, `render.calls_transcript` | `report.calls` and `report.transcript()`. Reading preserves history |
+| `conversation_test() \|> send(...)` | `conversation().send("/media@demo_bot Summer")` with UTF-16 `bot_command` entity |
+| `send_photo`, `send_video`, `send_audio`, `send_voice`, `send_album` | Same names without arguments, plus `*_with` model variants and `send_album` / `send_photos` |
+| `send_message`, `send_callback` | `send_message(msg)`, `send_callback("yes")`, `send_inline_query(query)`, `send_update(update)` |
+| `click` / button replay | `click("Yes")`, `click_nth("Pick", 1)`, `capture_button("Yes", &slot)`, `click_captured(&slot)` |
+| `expect_reply`, `expect_reply_containing` | Exact match, substring, or `expect_reply_in(chat, text)` |
+| `expect_keyboard`, `expect_reply_with_keyboard` | `expect_keyboard(["Yes", "No"])` and combined `expect_reply_with_keyboard("Continue", ["Yes"])` |
+| `expect_api_call` | `expect_api_call("copyMessage", "@log")`, strict `expect_request(...)`, or typed `expect_call::<SendMessage>(|req| ...)` |
+| `run_with_dependencies`, `run_with_mock` | `run_with(&bot, init, &calls)` (services already live in `bot`) |
+| `mock.get_calls`, `render.calls_transcript` | `report.calls` and `report.transcript()` (non-destructive) |
 
-Each `send*` starts a new step. Assertions inspect only calls made during that step, in order. For instance, `expect_reply` skips `copyMessage` and matches the first `sendMessage` or `editMessageText`. A text mismatch fails the test immediately. Two reply assertions require two messages. To check a single message with buttons, use the combined method. Matches in message text or `callback_data` do not count as button labels.
+### Steps, sessions, and custom mocks
 
-`expect_state` accepts a function or non-capturing closure. `expect_outcome` checks `Changed`, `Handled`, or `Unmatched`. Both preserve the current cursor in the call log. `expect_call_count(n)`, `expect_no_calls()`, and `expect_no_reply()` apply to the entire step. Extra calls are allowed unless the test asserts a count.
-
-## Sessions and time
-
-`as_user(id)`, `in_chat(id, kind)`, and `at(unix_seconds)` apply to subsequent events. Defaults are private chat `123456789`, user `987654321`, and timestamp `1640995200`. The first `update_id` is 1. Use `at` to test logic based on message dates. It leaves runtime timers and the system clock untouched. See the [testing guide](../../docs/testing.md) and [`rig`](src/rig.rs) for independent Tokio timer and concurrency control.
-
-By default, conversations and the actor registry share [`by_chat_and_sender`](../core/src/session.rs). It picks the owner from the event payload. For example, user 7's private message in chat 7 and their inline query land in separate sessions. An empty update or multiple events in one update fails with the step number and reason.
-
-`report.session(chat_id, sender_id)` first looks up the `(chat, user)` pair, then a sender acting on behalf of a chat. When the IDs match, it also checks chat and user keys individually. For an exact lookup, use `report.session_by_key(&SessionKey::ChatSender(7, 7))` or `report.session_by_key(&SessionKey::User(7))`.
-
-To merge a user's events across contexts, pass the same selector used when running the bot. It applies to the whole conversation. Returning `None` stops the step before creating a session.
+- Each `send*` starts a new step; assertions inspect only calls made during that step in order. `expect_state` and `expect_outcome` (`Changed`/`Handled`/`Unmatched`) preserve the call cursor; `expect_call_count(n)`, `expect_no_calls()`, and `expect_no_reply()` cover the full step.
+- Defaults: private chat `123456789`, user `987654321`, timestamp `1640995200`, `update_id = 1`, selector [`by_chat_and_sender`](../core/src/session.rs). `at(unix_seconds)` sets message dates without touching runtime clocks. Pass `.session_key(by_user)` to match production key grouping, and look up sessions via `report.session(chat, user)` or exact `report.session_by_key(&key)`.
+- Swap mocks with `routed_client`, `stateful_client`, `interactive_stateful_client` / `run_stateful`, or `mock::stub()`:
 
 ```rust
-use relega_core::session::by_user;
-
-let report = conversation()
-    .session_key(by_user)
-    .as_user(7)
-    .in_chat(7, "private")
-    .send("/name")
-    .send_inline_query("query")
-    .run(app, Session::default);
-assert!(report.session_by_key(&7).is_some());
-```
-
-## Custom clients and errors
-
-```rust
-use relega_testing::{complete, conversation};
-use relega_testing::mock::{error_response, routed_client};
+use relega_testing::{complete, conversation, mock::{error_response, routed_client}};
 
 let (client, calls) = routed_client([("sendMessage", error_response(429, "busy"))]);
 let bot = app(client);
-let result = complete(
-    conversation().send("/name").try_run_with(&bot, Session::default, &calls),
-);
-let error = result.expect_err("Telegram rejected the send");
-assert!(error.to_string().contains("Telegram error 429"));
+let err = complete(conversation().send("/name").try_run_with(&bot, Session::default, &calls))
+    .expect_err("Telegram rejected the send");
+assert!(err.to_string().contains("Telegram error 429"));
 ```
 
-The [mock](src/mock.rs) swaps out `Transport`; the regular `Client` still serializes requests and decodes responses. `message_client()` handles `sendMessage` and `copyMessage`, using synthetic chat ID `-1` for channel usernames. `interactive_client()` covers text, media, multipart uploads (`Reply::photo_bytes`), edits, deletions, albums (without `message_id` collisions), and callbacks. For stateful Telegram semantics (stored messages, `message is not modified` / `message to edit not found` errors, draft tracking, and `setMyCommands`), use `mock::interactive_stateful_client()` or `conversation().run_stateful(...)`. Unknown methods return a Telegram 404 error. `routed_client` picks the first exact match on method name. `stateful_client(|call, index| ...)` receives each request and its zero-based index. Use `mock::stub()` (`StubBuilder` + `StubAction`) for method+body matching (`on_match` / `on_request`), `Gate`-delayed responses, dropped connections (`Outcome::Unknown` / `Transient`), and reusing an existing `Calls` journal (recording `response_message_id` and `response_ok`). Decode recorded calls back into typed requests with `Call::decode::<R>()`, `Calls::expect_call::<R>()`, or `Calls::calls_of::<R>()`. For a custom `Execute` implementation, record calls via `Calls::record`.
+`run` and `run_with` expect immediately ready futures; use `try_run_with(&bot, init, &calls).await` inside an async runtime for async services. Remember that the mock logs attempts before choosing a response, so assert errors/outcomes and session state separately (and test crash durability directly against the durable store/receiver).
 
-## Snapshot canonicalizers (`render`)
+## DialogDriver & Tokio rig
 
-The [`render`](src/render.rs) module provides token-free, byte-deterministic snapshot helpers:
-
-- `render::canonical_json(input)` — recursively sorts JSON object keys with two-space indentation.
-- `render::calls_transcript(calls)` — numbered Bot API transcript omitting empty `{}`/`null` bodies (while `mock::transcript` / `Calls::transcript()` prints every body explicitly).
-- `render::keyboard_grid(markup)` — ASCII button grid showing visible labels and payloads.
-- `render::formatted_frame` / `render::formatted_frame_as` / `render::entities_frame` — parse-mode (`HTML`, `Markdown`, `MarkdownV2`) and UTF-16 entity snapshots.
-- `render::window_frame(window)` *(requires `features = ["dialog"]`)* — pure dialog window frame with media header, text, and button grid.
-
-## Live-message dialog driver and navigation graphs (`dialog` feature)
-
-Enable `features = ["dialog"]` on `relega-testing` to drive live-message dialogs offline through real `Update`s, `Bot` + `FlowRegistryPlugin`, and `ChatActor`, and to export deterministic navigation graphs:
+### Live-message `DialogDriver` & navigation graphs (`features = ["dialog"]`)
 
 ```rust,ignore
 use relega_testing::dialog_driver::DialogDriver;
@@ -120,14 +148,9 @@ assert_eq!(ui.last_callback_answer_text().as_deref(), Some("⏳"));
 ui.send_command("/cancel").await?;
 ```
 
-- `DialogDriver::new`, `DialogDriver::with_store_and_client`, and `DialogDriver::for_program` construct drivers backed by `interactive_client()` (with `text_client()` and `media_client()` aliases) or a full production `Program`.
-- Chain `.with_plugin(...)` to install outer authorization/middleware plugins before `FlowRegistryPlugin`, `.with_cancel_command("cancel")` to register slash cancellation, and `.as_user(...)` / `.in_chat(...)` / `.with_locale(...)` (or `set_user` / `set_chat` / `set_locale`) to switch actors mid-dialog with strict per-session isolation.
-- Drive turns with `start`, `start_command`, `send_command`, `send_text`, `send_photo`, `press`, `press_label_nth`, `press_action`, `press_on_message` (searches current then historical keyboards on `message_id`, including across `ShowMode::EditLive` edits), `capture_button`, `press_handle`, `refresh`, `restart`, and `cancel`.
-- Export flow and dialog graphs via `graph::of_flow`, `graph::of_flow_metadata`, `graph::of_dialog`, and `graph::of_dialog_probing`, rendered to deterministic Graphviz DOT (`graph::to_dot`) or Mermaid (`graph::to_mermaid`) with explicit `unreached` and `truncated` annotations.
+Supports `.with_plugin(...)`, `.as_user(...)` / `.in_chat(...)` / `.with_locale(...)`, `start_command`, `send_command`, `send_text`, `send_photo`, `press`, `press_label_nth`, `press_action`, `press_on_message` (searching current and historical keyboards across `EditLive`), `capture_button`, `press_handle`, `refresh`, `restart`, `cancel`, and `graph::to_dot` / `graph::to_mermaid` with explicit `unreached` and `truncated` annotations.
 
-## Concurrent key-owner rig (`tokio` feature)
-
-Enable `features = ["tokio"]` on `relega-testing` to test real per-key Tokio actors, barriers, shared vs per-member key selectors, idle eviction, and scripted polling next to `conversation()`:
+### Concurrent key-owner `rig` (`features = ["tokio"]`)
 
 ```rust,ignore
 use relega_testing::{Gate, factory::Factory, rig};
@@ -142,15 +165,31 @@ gate.release();
 a1.await?.expect_outcome(Outcome::Handled);
 ```
 
-See [rig tests](tests/rig.rs) for polling with `start_polling`, key-selector parity against `conversation()`, and delayed old-owner teardown.
+## Features & boundaries
 
-`run` and `run_with` assume immediately ready futures. For async services, use `try_run_with(&bot, init, &calls).await` inside your runtime. Assertion failures include the step number, update ID, assertion file and line, and the step's call log; regular messages also show the chat and user. Each test must use its own call log. Calls made from background tasks that outlive a handler return cannot be reliably attributed to a step.
+| Feature | Default | Enables |
+| --- | --- | --- |
+| *(none)* | yes | `conversation()`, `mock`, `render`, `Factory`, `run_plugin` — zero HTTP or Tokio deps |
+| `dialog` | no | `DialogDriver`, `render::window_frame`, `graph::{of_flow, of_dialog, to_dot, to_mermaid}` — still HTTP- and Tokio-free |
+| `tokio` | no | Concurrent key-owner `rig`, `Gate`, scripted `start_polling` (`relega-tokio`, `tokio`) |
 
-## Scope
+[`cargo relega graph`](../../xtask/src/graph.rs) verifies that both default and `--features dialog` builds stay HTTP- and Tokio-free, and allows `relega` to depend on `relega-testing` solely in `[dev-dependencies]`.
 
-- The Telegram `Router` matches all 29 Bot API update kinds (messages, commands, `FromStr` command args, callbacks, inline queries, `chosen_inline_result`, payments, `web_app_data`, reactions, polls, membership, boosts, business events, and widgets) in strict declaration order; the [button conversation](tests/conversation.rs) and [`tests/routing_and_middleware.rs`](../../tests/routing_and_middleware.rs) exercise both `Router` and plain `Plugin` handlers. For a custom event, drive [the actor directly](../core/tests/agents.rs) or use a [loopback client](../../examples/webchat/src/tests.rs).
-- The mock logs attempts before choosing a response. An observed request may have failed. Assert the error or outcome and the session separately. Crash recovery and external delivery guarantees require checks at the durable store and receiver directly (see [testing crash recovery](../../docs/testing.md#4-testing-crash-recovery-and-distributed-faults) and [recovery rules](../../docs/messaging.md#recovery)).
-- For an isolated plugin, call `run_plugin(&plugin, &session, &deps, &update)` (or async `call_plugin`) with [`Factory`](src/factory.rs) and inspect `Change` and the call log. For pure transitions, call `Profile::step` directly.
-- Conversations drive actors sequentially in memory. Enable `features = ["tokio"]` for concurrent [`rig`](src/rig.rs) tests (mailboxes, barriers, and idle eviction).
+## Verification
 
-Run from the repository root with `cargo relega test testing`.
+```sh
+cargo relega test testing
+cargo test --locked -p relega-testing --features dialog
+cargo test --locked -p relega-testing --features tokio
+```
+
+Key suites: [conversation tests](tests/conversation.rs) · [concurrent Tokio rig](tests/rig.rs) · [dialog snapshots](../../examples/restaurant/README.md).
+
+## Related crates & docs
+
+- [Testing Guide](../../docs/testing.md) · [Conversation Test Boundaries ADR](../../docs/decisions/accepted/testing/conversation.md) · [Telegram Guide](../../docs/telegram-guide.md)
+- Sibling crates: [`relega-core`](../core/README.md) · [`relega-client`](../client/README.md) · [`relega-flow`](../flow/README.md) · [`relega-tokio`](../tokio/README.md)
+
+## License
+
+Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE), at your option.

@@ -1,0 +1,19 @@
+direction: down
+
+ex_tg_in: "Telegram Updates\n[Webhook / Polling]"
+cpp_ingress: "Webhook / Polling\n[Cluster Ingress]"
+dag_keys: "session_to_chat_key\n[SHA-256 Shard]"
+cpp_node: "ClusterNode\n[ReceiptScope::Bot]"
+cpp_worker: "TelegramWorker\n[Claim to Finish]"
+cpp_outbox: "DeliveryWorker\n[BotApiReceiver]"
+ex_tg_out: "Telegram Bot API\n[No Dedup]"
+db_unknown: "ClaimState::Unknown\n[Reconcile Gate]"
+
+ex_tg_in -> cpp_ingress: "Update"
+cpp_ingress -> dag_keys: "bot_id + scope"
+dag_keys -> cpp_node: "Command::Admit"
+cpp_node -> cpp_worker: "quorum inbox"
+cpp_worker -> cpp_node: "Finish(intents)"
+cpp_node -> cpp_outbox: "head intent"
+cpp_outbox -> ex_tg_out: "JSON POST"
+cpp_outbox -> db_unknown: "ResponseLost"

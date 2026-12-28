@@ -1,0 +1,20 @@
+direction: down
+
+ex_miniapp: "Telegram Client\n[Mini App / Login]"
+cpp_parse: "InitData::parse\n[Unverified]"
+cpp_hmac: "BotSecretVerifier\n[HMAC-SHA256]"
+cpp_ed25519: "ThirdPartyVerifier\n[Ed25519 Key]"
+cpp_login: "LoginWidgetVerifier\n[SHA256 + HMAC]"
+dag_policy: "VerifyPolicy\n[Age & Skew Check]"
+cpp_verified: "VerifiedInitData\n[Private Ctor]"
+cpp_handler: "Handler / Client\n[answerWebAppQuery]"
+
+ex_miniapp -> cpp_parse: "raw query"
+ex_miniapp -> cpp_login: "widget callback"
+cpp_parse -> cpp_hmac: "bot secret"
+cpp_parse -> cpp_ed25519: "3rd-party sig"
+cpp_hmac -> dag_policy: "verify MAC"
+cpp_ed25519 -> dag_policy: "verify Ed25519"
+cpp_login -> dag_policy: "verify widget"
+dag_policy -> cpp_verified: "promote (secrecy)"
+cpp_verified -> cpp_handler: "typed proof"

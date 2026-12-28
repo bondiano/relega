@@ -1,0 +1,17 @@
+direction: down
+
+ex_nodes: "relega-inspect\n[TCP / UDS / Demo]"
+cpp_client: "InspectClient\n[Hyper + SSE]"
+qu_mvu: "Tokio MVU Loop\n[runner.rs]"
+cpp_input: "crossterm Events\n[Keys & Mouse]"
+dag_update: "update(Model, Msg)\n[Elm State + Cmds]"
+mf_view: "ratatui + tachyonfx\n[7 Screens]"
+ops_term: "Terminal\n[OSC 52 / EDITOR]"
+
+ex_nodes <-> cpp_client: "JSON + SSE"
+cpp_client -> qu_mvu: "Msg replies"
+cpp_input -> qu_mvu: "input::message"
+qu_mvu -> dag_update: "dispatch Msg"
+dag_update -> cpp_client: "Vec<Command>"
+dag_update -> mf_view: "Model + Motion"
+mf_view -> ops_term: "60fps frame"

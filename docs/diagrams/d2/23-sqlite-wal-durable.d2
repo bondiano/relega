@@ -1,0 +1,17 @@
+direction: down
+
+cpp_kv: "SqliteStore\n[KeyValueStore]"
+cpp_durable: "SqliteDurableHost\n[Sync Tx1 / Tx2]"
+qu_async: "AsyncSqliteHost\n[Group-Commit]"
+cpp_readpool: "WAL ReadPool\n[query_only = ON]"
+dag_tx: "BEGIN IMMEDIATE\n[SAVEPOINT Isolation]"
+db_wal: "SQLite WAL File\n[synchronous = FULL]"
+db_tables: "11 Durable Tables\n[Inbox / Outbox]"
+
+cpp_kv -> dag_tx: "atomic CAS"
+cpp_durable -> dag_tx: "Tx1 admit / Tx2 commit"
+qu_async -> dag_tx: "coalesced writes"
+qu_async -> cpp_readpool: "concurrent reads"
+dag_tx -> db_wal: "fsync commit"
+cpp_readpool -> db_wal: "snapshot read"
+db_wal -> db_tables: "11 schemas + KV"

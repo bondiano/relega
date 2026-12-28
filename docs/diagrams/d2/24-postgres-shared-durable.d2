@@ -1,0 +1,15 @@
+direction: down
+
+cpp_workers: "Bot Workers\n[Multi-Process]"
+cpp_pool: "PgPool\n[Sem + StmtCache]"
+cpp_kv: "PostgresKvStore\n[COLLATE C / CAS]"
+cpp_durable: "PostgresDurableHost\n[Tx1 / Tx2]"
+dag_locks: "advisory_xact_lock\n[Canonical Order]"
+db_pg: "PostgreSQL 17\n[11 Tables + KV]"
+
+cpp_workers -> cpp_pool: "SELECT 1 checkout"
+cpp_pool -> cpp_kv: "KV ops"
+cpp_pool -> cpp_durable: "durable ops"
+cpp_kv -> dag_locks: "per-key lock"
+cpp_durable -> dag_locks: "addr to rcpt to stream"
+dag_locks -> db_pg: "ACID + REPEATABLE READ"

@@ -1,10 +1,50 @@
 # relega-reqwest
 
-Ready-to-use HTTP transport for the [typed client](../client/README.md). The crate can be used independently of the framework. On the `relega` facade, it is enabled by default via the `reqwest` feature.
+[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](../../Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](../../LICENSE-MIT)
+[![Runtime](https://img.shields.io/badge/async-Tokio%20%2B%20reqwest-26A5E4)](Cargo.toml)
+[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](../../Cargo.toml)
 
-## Sending a message
+Pooled asynchronous Tokio HTTP transport for [`relega-client`](../client/README.md) — ready to use standalone or enabled by default on the [`relega`](../../README.md) facade.
 
-In an adjacent application outside this repository, two dependencies are enough.
+<p align="center">
+  <img src="../../docs/assets/crates/reqwest.png" alt="relega-reqwest — twin-coil cosmic electrical relay launching a white-and-cobalt paper plane along parallel cyan-magenta async streams" width="220" />
+  <br />
+  <sub><em><code>relega-reqwest</code> — pooled asynchronous Tokio HTTP transport with bounded streaming uploads and downloads.</em></sub>
+</p>
+
+<p align="center">
+  <a href="#why-relega-reqwest">Why</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#networking--limits">Networking &amp; limits</a> ·
+  <a href="#features--boundaries">Features &amp; boundaries</a> ·
+  <a href="#verification">Verification</a> ·
+  <a href="../../README.md">Workspace</a>
+</p>
+
+## Why relega-reqwest?
+
+Wiring raw `reqwest` calls against Telegram leaves teams re-implementing token redaction, multipart `attach://` streaming, chunked response caps, `getUpdates` deadline margins, and safe multi-bot pool sharing.
+
+`relega-reqwest` pairs `reqwest` 0.13 with [`relega-http`](../http/README.md) under four guarantees:
+
+- **Shared pool per bot — and across multi-bot tokens.** Cloned `Telegram` (`Client<ReqwestTransport>`) handles share one connection pool; `with_token(...)` reuses the underlying HTTP pool across multiple bots.
+- **No silent redirects, retries, or token leaks.** Disables HTTP redirects, automatic request replay, and verbose wire logging by default; lost `sendMessage` responses report `Outcome::Unknown` rather than silently duplicating messages.
+- **Bounded memory for responses, uploads & downloads.** Enforces a 16 MiB default cap on method responses (even without `Content-Length`), streams memory/path/`ByteStream` multipart uploads, and implements `FileDownload` with bounded chunk buffers and temp-file cleanup.
+- **Works standalone without the rest of the framework.** Depend solely on `relega-reqwest` + `tokio` when you only want an async Telegram Bot API 10.5 client.
+
+Use `relega-reqwest` for async Tokio bots and services; for blocking CLIs or scripts with zero Tokio dependency, use [`relega-ureq`](../ureq/README.md).
+
+## It provides
+
+- **One-line constructor & builder** ([`src/lib.rs`](src/lib.rs)) — `telegram(token) -> Result<Telegram, TransportError>`, `ReqwestTransport::builder(token)` (`base_url`, `environment`, `connect_timeout`, `timeout`, `max_response_bytes`, `build()`, `build_with(reqwest::ClientBuilder)`), and `with_token` pool reuse
+- **Async `Transport` & `FileDownload` impls** — JSON POST, direct & attached multipart uploads (`bytes`, `path`, `ByteStream`), Test DC routing, and streaming downloads (`download_stream`, `download_bytes`, `download_to_file`)
+- **Re-exported client ergonomics** — `relega_reqwest::client` (requests, models, `Execute`, retry policies, middleware) and `relega_reqwest::{TelegramEnvironment, TransportError}`
+
+## Quick start
+
+In an adjacent project outside this workspace, two dependencies are enough:
 
 ```toml
 [dependencies]
@@ -26,11 +66,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-The [repository example](examples/send_message.rs) sends one message when run. To run checks without a token or external network, use `cargo relega test http`.
+Create `Telegram` (`Client<ReqwestTransport>`) once per bot and clone it across tasks to share the connection pool. When using the `relega` facade (where `reqwest` is enabled by default), replace `relega_reqwest` with `relega` in imports.
 
-`telegram(token)` returns `Result<Telegram, TransportError>`. `Telegram` is a type alias for `Client<ReqwestTransport>`. An application creates it once per bot; clones share the connection pool. When using the facade, replace `relega_reqwest` with `relega` in imports.
+## Architecture
 
-## Networking and timeouts
+`relega-reqwest` implements `relega_client::Transport` and `FileDownload` over `reqwest::Client`, enforcing every shared URL, Test DC, deadline, and error-classification rule through `relega-http`.
+
+<p align="center">
+  <img src="../../docs/diagrams/d2/20-http-transport-adapters.svg" alt="relega-reqwest async transport sitting between relega-client and relega-http policy checks" width="520" />
+  <br />
+  <sub><em>Async <code>reqwest</code> adapter wired to <code>relega-client</code> and shared <code>relega-http</code> validation (<a href="../../docs/diagrams/d2/20-http-transport-adapters.d2">D2 source</a>).</em></sub>
+</p>
+
+```text
+Telegram = Client<ReqwestTransport>
+└── api.execute(req).await
+    ├── relega-http::Endpoint::request (HTTPS/loopback, Test DC, poll deadline)
+    ├── reqwest::Client (native-tls pool, no redirects, no hidden retries)
+    └── Bounded body read (<= 16 MiB) -> relega-http::response -> ClientError / Result
+```
+
+## Networking & limits
 
 ```rust
 use relega_reqwest::{ReqwestTransport, Telegram, client::{Execute, requests::GetUpdates}};
@@ -45,14 +101,34 @@ let api = Telegram::new(transport);
 let updates = api.execute(GetUpdates::new().timeout(60)).await?;
 ```
 
-- The default base URL is `https://api.telegram.org`. The token appears in the request path per [Bot API rules](https://core.telegram.org/bots/api#making-requests). Pass only a trusted base URL. Plain HTTP without TLS is allowed on loopback. On a self-hosted server, disable logging of full request paths.
-- Connect timeout defaults to 10 seconds; total request timeout including reading the body defaults to 30 seconds. For long-polling `getUpdates`, the total deadline automatically grows to Telegram's wait timeout plus 5 seconds. An explicit timeout below that threshold fails before sending with `PollTimeout`. Cancelling the future cancels the wait.
-- Method responses are capped at 16 MiB, including transfers without `Content-Length`. Override this limit with `max_response_bytes`. Uploads support memory buffers, disk paths, and streaming `ByteStream` sources for both [direct and attached parts](../client/README.md#files-albums-and-downloads), and `FileDownload` streams file downloads with bounded chunk buffers and temp-file cleanup.
-- For a custom proxy, root certificates, or pool settings, pass a [`reqwest::ClientBuilder`](https://docs.rs/reqwest/0.13.5/reqwest/struct.ClientBuilder.html) to `.build_with(http)`. The adapter disables redirects, automatic retries, and verbose wire logging. When configuring a custom `read_timeout`, account for long-polling waits.
-- By default, [native-tls](https://docs.rs/native-tls/latest/native_tls/) uses the system TLS stack. On Linux, OpenSSL and its development headers are required. [Async reqwest](https://docs.rs/reqwest/0.13.5/reqwest/) runs on Tokio. When building a runtime manually, enable both timer and I/O drivers via [`enable_all()`](https://docs.rs/tokio/latest/tokio/runtime/struct.Builder.html#method.enable_all). Outside a Tokio context, requests return `MissingRuntime`. Context detection does not verify whether both drivers are enabled.
+- **Base URL & tokens:** defaults to `https://api.telegram.org`. Per [Bot API rules](https://core.telegram.org/bots/api#making-requests), the token appears in the request path; pass only a trusted base URL (plain HTTP is allowed only on loopback) and disable full-path access logs on self-hosted servers.
+- **Timeouts & cancellation:** connect timeout defaults to 10 s; total request timeout including body read defaults to 30 s. For long-polling `getUpdates`, the deadline grows automatically to `timeout + 5s`; an explicit timeout below that fails before sending with `PollTimeout`. Dropping the future cancels the wait.
+- **Body limits & uploads:** method responses cap at 16 MiB (override with `max_response_bytes`), including chunked responses without `Content-Length`. Uploads support memory buffers, disk paths, and streaming `ByteStream` sources; `FileDownload` streams chunks with temp-file cleanup ([file API](../client/README.md#files-albums-and-downloads)).
+- **Custom TLS / proxy:** pass a configured [`reqwest::ClientBuilder`](https://docs.rs/reqwest/0.13.5/reqwest/struct.ClientBuilder.html) to `.build_with(http)`. Account for long-polling waits if setting a custom `read_timeout`.
+- **TLS & Tokio drivers:** uses `native-tls` (Linux requires OpenSSL development headers). On manually constructed Tokio runtimes, enable both timer and I/O drivers via `enable_all()`. Calling outside a Tokio runtime returns `TransportError::MissingRuntime` (context detection does not inspect whether both drivers are enabled).
+- **Error mapping & swapping:** HTTP 400/429 with a Telegram JSON body yields `ClientError::Telegram` with `parameters`; gateway HTML 502 yields `ClientError::Transport { cause: TransportError::Status(502), .. }`. Lost `sendMessage` responses report `Outcome::Unknown`; configure retries explicitly via [`relega-client`](../client/README.md#retry). Handlers depending only on `A: Execute<SendMessage>` can swap transports without source changes.
 
-## Errors and swapping the transport
+## Features & boundaries
 
-On HTTP 400 or 429 with a Telegram error body, the shared client returns `ClientError::Telegram` with `parameters`. Gateway HTML with status 502 yields `ClientError::Transport { cause: TransportError::Status(502), .. }`. The [disconnect test](tests/http.rs) checks that the adapter sends `sendMessage` once and reports `Outcome::Unknown` if the response is lost. For optional retries, see the [client policy](../client/README.md#retry).
+- **Features:** none (`std`, `tokio`, `reqwest` with `native-tls` and `multipart`).
+- **Boundaries (`cargo relega graph`):** depends on `relega-client`, `relega-http`, `reqwest`, and `tokio`; never pulls in `relega-core`, `relega-tokio`, `axum`, or database drivers.
 
-A plugin can require only `A: Execute<SendMessage>`. To replace the HTTP library, implement [`Transport`](../client/src/lib.rs) and pass it to `Client::new`. To use a different runtime, depend on `relega-client` directly or disable the facade's default features. See [boundary choices and alternatives](../../docs/architecture.md#http-and-runtime).
+## Verification
+
+```sh
+cargo relega test http
+cargo test --locked -p relega-reqwest
+# Live send example (requires BOT_TOKEN and CHAT_ID):
+cargo run --locked -p relega-reqwest --example send_message
+```
+
+Key tests: [loopback HTTP & disconnect semantics](tests/http.rs) · [multipart & downloads](tests/files_http.rs) · [send example](examples/send_message.rs).
+
+## Related crates & docs
+
+- [Client & Transports Guide](../../docs/client.md) · [Architecture (HTTP & Runtime)](../../docs/architecture.md#http-and-runtime) · [HTTP Transports ADR](../../docs/decisions/accepted/architecture/http-transports.md)
+- Sibling crates: [`relega-client`](../client/README.md) · [`relega-http`](../http/README.md) · [`relega-ureq`](../ureq/README.md)
+
+## License
+
+Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE), at your option.

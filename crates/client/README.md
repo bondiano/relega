@@ -1,14 +1,56 @@
 # relega-client
 
-[Project](../../README.md) · [Architecture](../../docs/architecture.md) · [Telegram Guide](../../docs/telegram-guide.md) · [Messaging](../../docs/messaging.md)
+[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](../../Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](../../LICENSE-MIT)
+[![Bot API](https://img.shields.io/badge/Bot%20API-10.5-26A5E4)](../../codegen/api.json)
+[![no_std](https://img.shields.io/badge/no__std-opt--in-0f766e)](Cargo.toml)
+[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](../../Cargo.toml)
 
-Standalone Telegram Bot API 10.5 client. All 194 request types, their parameters, and their outputs are [generated](src/generated.rs) from the [contract](../../codegen/api.json). The crate can be used on its own (including `#![no_std]` with `default-features = false`). Models are exposed as `relega_client::model`, and through the facade the client is available as `relega::client`.
+Standalone, transport-independent Telegram Bot API 10.5 client covering all 194 typed requests — with async (`Send`), blocking sync, `!Send` local, and `#![no_std]` execution modes.
 
-The crate does not pull in an HTTP client or a runtime. For networking, use the async [`relega-reqwest`](../reqwest/README.md) or the synchronous [`relega-ureq`](../ureq/README.md). The facade constructs them with `relega::telegram(token)?` and `relega::telegram_sync(token)?`, respectively. For a custom transport, use `Client::new(transport)`. [ADR on client independence](../../docs/decisions/accepted/architecture/client.md).
+<p align="center">
+  <img src="../../docs/assets/crates/client.png" alt="relega-client — glowing white-and-cobalt paper plane docked on a modular two-pin cosmic electrical relay launcher" width="220" />
+  <br />
+  <sub><em><code>relega-client</code> — one transport-independent Bot API 10.5 client for async, sync, local, and <code>#![no_std]</code> code.</em></sub>
+</p>
 
-In addition to generated requests, the crate provides typed helpers for [`reply`](src/reply.rs), Bot API 10.x [`rich`](src/rich.rs) multipart uploads, throttled text and native Bot API 10.5 draft [`stream`](src/stream.rs)ing, [`managed_bot`](src/managed_bot.rs) token validation, paginated [`inline`](src/inline.rs) results, Stars/fiat [`payments`](src/payments.rs), outbound [`reactions`](src/reactions.rs), [`chat_action`](src/chat_action.rs) indicators, and opt-in Prometheus [`metrics`](src/metrics_hook.rs).
+<p align="center">
+  <a href="#why-relega-client">Why</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#choosing-an-execution-mode">Execution modes</a> ·
+  <a href="#files-albums-and-downloads">Files &amp; downloads</a> ·
+  <a href="#retry">Retries &amp; queues</a> ·
+  <a href="#verification">Verification</a>
+</p>
 
-## Calling a method
+## Why relega-client?
+
+Bot API clients typically bind every request struct to one HTTP library and async runtime, hide duplicate-send hazards behind automatic retries, and pull the entire bot framework just to call `sendMessage`.
+
+`relega-client` keeps the Bot API surface self-contained and honest about failure modes:
+
+- **Zero HTTP or runtime lock-in.** Depends only on `relega-types`, `serde`, `serde_json`, and `thiserror` (plus opt-in `metrics`). Plug in async [`relega-reqwest`](../reqwest/README.md), blocking [`relega-ureq`](../ureq/README.md), a `!Send` local transport (`Rc`/WASM), or a test mock without changing request code ([ADR](../../docs/decisions/accepted/architecture/client.md)).
+- **All 194 Bot API 10.5 requests generated & validated.** Request builders, multipart uploads, and response decoders are [generated](src/generated.rs) from [`codegen/api.json`](../../codegen/api.json); invalid batch elements report exact indices (`result[1]`) and never return a partially decoded batch.
+- **Explicit retry & `Outcome::Unknown` semantics.** `Client::new(transport)` makes one attempt. Retries are opt-in and respect the generated idempotency table, surfacing `Outcome::Unknown` whenever a `sendMessage` response is lost so callers never silently double-send.
+- **Composable transformers without changing the client type.** Chain `ClientDefaults`, callback-answer tracking, `getMe` caching, retry policies, and Tokio outbound priority queues directly on `Client<T>`.
+
+Use `relega-client` standalone (paired with `relega-reqwest` or `relega-ureq`) when you only need a typed Bot API client; through the [`relega`](../../README.md) facade it is exposed as `relega::client` (with `relega::telegram(token)?` and `relega::telegram_sync(token)?`).
+
+## It provides
+
+- **All 194 typed Bot API 10.5 requests** ([`generated.rs`](src/generated.rs)) — required fields in `new(...)` in spec order, optional setters preserving explicit `false`/`0`/`vec![]` (`type` mapped to `kind`), and models re-exported as `relega_client::model`
+- **Three execution modes on one `Client<T>`** — async `Execute<R>` (`Transport`), blocking `execute_sync` (`SyncTransport`), and `!Send` `execute_local` (`LocalTransport`)
+- **Files, albums & bounded downloads** — `InputFile::{id, url, bytes, path, reader, stream}`, validated [`Album`](src/album.rs), unique `attach://` multipart encoding, and 50 MiB / 64 KiB bounded [`DownloadOptions`](src/download.rs) with temp-file atomic rename and cleanup
+- **High-level Bot API 10.5 helpers** — [`reply`](src/reply.rs), [`rich`](src/rich.rs) multipart uploads, throttled text & native Bot API 10.5 draft [`stream`](src/stream.rs)ing, [`managed_bot`](src/managed_bot.rs) token validation, paginated [`inline`](src/inline.rs) results, Stars/fiat [`payments`](src/payments.rs), outbound [`reactions`](src/reactions.rs), [`chat_action`](src/chat_action.rs) indicators, type-erased [`DynClient`](src/dyn_client.rs), and opt-in Prometheus [`metrics`](src/metrics_hook.rs)
+- **Middleware & error classification** — [`Transformer`](src/middleware.rs), `ClientDefaults`, `CallbackAnswerTracker`, `GetMeCache`, `ClientError::{classify, outcome, retry_after, migrate_to_chat_id, is_bot_blocked, is_message_not_modified}`, and [`RetryPolicy::telega()`](src/retry.rs)
+
+## Quick start
+
+```toml
+[dependencies]
+relega-client = { path = "../relega/crates/client" }
+```
 
 ```rust
 use relega_client::{
@@ -30,19 +72,38 @@ async fn demo<T: Transport>(api: &Client<T>) -> Result<(), ClientError<T::Error>
 }
 ```
 
-This fetches a single batch of updates. The polling loop and offset are managed by the application or [`relega-tokio`](../tokio/README.md). If an element in valid JSON fails to decode as `Update`, `ClientError::Decode` reports its zero-based index, such as `result[1]`. The client never returns a partially decoded batch.
+This fetches a single batch of updates; the polling loop and offset live in the application or [`relega-tokio`](../tokio/README.md). If an element in valid JSON fails to decode as `Update`, `ClientError::Decode` reports its zero-based index (for example `result[1]`) and never returns a partial batch.
 
-`new` takes required fields in specification order. Optional fields have identically named setter methods. Omitted parameters are absent from JSON; explicit `false`, `0`, and `vec![]` are preserved. The `type` field is named `kind` in Rust.
+## Architecture
+
+Every request flows through defaults, composable transformers, and optional pacing/retry wrappers before hitting a pluggable transport, classifying every failure into `Transient`, `Permanent`, or `Unknown`.
+
+<p align="center">
+  <img src="../../docs/diagrams/d2/09-client-transport-retry.svg" alt="Client middleware, priority queue, transport, and error-outcome pipeline" width="520" />
+  <br />
+  <sub><em>Request execution, transformer chain, priority lanes, and failure classification (<a href="../../docs/diagrams/d2/09-client-transport-retry.d2">D2 source</a> · see also <a href="../../docs/diagrams/d2/10-draft-streaming.svg">Bot API 10.5 draft streaming</a>).</em></sub>
+</p>
+
+```text
+Handler / Ctx (Execute<R>)
+└── Client<T>
+    ├── ClientDefaults (default parse_mode, link_preview, etc.)
+    ├── Transformers (GetMeCache -> CallbackAnswerTracker -> RequestQueue -> Retry)
+    └── Transport / SyncTransport / LocalTransport (reqwest / ureq / custom / mock)
+        └── Outcome::{Transient (retry if idempotent), Permanent, Unknown (reconcile)}
+```
+
+<a id="choosing-an-execution-mode"></a>
 
 ## Choosing an execution mode
 
 | Application transport | Call | Requirements |
 | --- | --- | --- |
-| `Transport` | `api.execute(GetMe::new()).await?` | Transport implements `Sync`, future implements `Send`. Suitable for bot handlers |
+| `Transport` | `api.execute(GetMe::new()).await?` | Transport implements `Sync`, future implements `Send`; suitable for bot handlers |
 | `SyncTransport` | `api.execute_sync(GetMe::new())?` | Synchronous call on the current thread; no executor required |
-| `LocalTransport` | `api.execute_local(GetMe::new()).await?` | Transport and future may use `Rc` or other local state without `Send` or `Sync` |
+| `LocalTransport` | `api.execute_local(GetMe::new()).await?` | Transport and future may use `Rc` or local state without `Send` or `Sync` |
 
-In all three cases, the client is constructed with `Client::new(transport)`. Each transport requires `post_json` and optionally implements `post_multipart`. Shared code validates parameters and attachments, serializes the request, and decodes the response. The request itself determines the output type. The transport chooses the HTTP library and I/O mechanism. A local transport is supplied by the application. For synchronous requests, use the ready-made `ureq` adapter or a custom one. [Examples with `Rc` and without a runtime](tests/independent.rs) cover JSON, multipart, and errors.
+In all three modes, construct the client with `Client::new(transport)`. Each transport implements `post_json` and optionally `post_multipart`. Shared code validates parameters and attachments, serializes the request, and decodes the response; [independence tests](tests/independent.rs) exercise `Rc` and runtime-free JSON, multipart, and error paths.
 
 ## Addressing and results
 
@@ -55,9 +116,11 @@ let edit = EditMessageText::new().chat_id(42).message_id(7).text("Updated");
 let inline = EditMessageText::new().inline_message_id("inline-5").text("Updated");
 ```
 
-When sending in response to a callback, call `AnswerCallbackQuery` separately to dismiss the loading indicator. Seven editing and score-update methods return `MessageOrBoolean`. Match the result against `MessageOrBoolean::Message(message)` or `MessageOrBoolean::Boolean(ok)`. A mismatched response type produces `ClientError::Decode`.
+- When responding to a callback query, call `AnswerCallbackQuery` separately to clear the spinner.
+- Seven editing and score-update methods return `MessageOrBoolean`; match `MessageOrBoolean::Message(message)` vs. `MessageOrBoolean::Boolean(ok)`. A mismatched response yields `ClientError::Decode`.
+- Direct field shapes (`SendMessage.chat_id: Option<ChatId>`, four-variant `ReplyMarkup`) and Gleam/Telega mappings are documented in [`PORTING.md`](PORTING.md).
 
-Changes from the prototype affect direct field access. `SendMessage.chat_id` now has type `Option<ChatId>`, and `reply_markup` accepts four `ReplyMarkup` variants. `new`, `keyboard`, `in_context`, and `CopyMessage::new` remain unchanged. See the [porting notes](PORTING.md) for the full list of changes and Gleam mapping.
+<a id="files-albums-and-downloads"></a>
 
 ## Files, albums, and downloads
 
@@ -74,41 +137,42 @@ let album = Album::new()
 let req = SendMediaGroup::new(42, album);
 ```
 
-`InputFile::id` and `url` keep the request in JSON. `bytes` adds a multipart attachment. With `std` (the default), `path`, `reader` and `stream` also supply uploads. Each part gets a unique `attach://` name. Use `.filename(...)` and `.mime_type(...)` for upload metadata. A retry that would reuse a consumed one-shot body returns `ClientError::NonReplayable`. Reopening a file only solves body replay. A second send can still create a second message.
-
-Downloads require `std`. [`DownloadOptions`](src/download.rs) defaults to a 50 MiB total limit and 64 KiB chunks. The bytes helpers collect the whole file. Disk helpers rename a temporary file on completion and clean up on error or cancellation.
+- `InputFile::id` and `url` stay in JSON; `bytes` (and with `std`: `path`, `reader`, `stream`) create unique `attach://` multipart parts. Use `.filename(...)` and `.mime_type(...)` for upload metadata.
+- Reusing a consumed one-shot body on retry returns `ClientError::NonReplayable`; reopening a file only replays bytes and can still duplicate a message.
+- Downloads require `std`. [`DownloadOptions`](src/download.rs) defaults to a 50 MiB cap and 64 KiB chunks; disk helpers rename a temp file on completion and clean up on error or cancellation.
 
 | Transport | Read chunks | Collect bytes | Save to disk |
 | --- | --- | --- | --- |
-| `FileDownload` (reqwest) | `download_stream` | `download_bytes` | `download_to_file` |
-| `SyncFileDownload` (ureq) | `download_reader_sync` | `download_bytes_sync` | `download_to_file_sync` |
+| `FileDownload` (`reqwest`) | `download_stream` | `download_bytes` | `download_to_file` |
+| `SyncFileDownload` (`ureq`) | `download_reader_sync` | `download_bytes_sync` | `download_to_file_sync` |
 
-The synchronous helpers take `DownloadOptions` as the last argument. For custom limits on async calls use the corresponding `_with` methods.
-
-## Transformers, errors, retries, queue, and broadcast
+Synchronous helpers take `DownloadOptions` as the last argument; async custom limits use the `_with` variants.
 
 <a id="retry"></a>
 
-### How to handle a failed request
+## Transformers, retries, and outbound queues
 
-`Client::new(transport)` makes one attempt. On any client, inspect `ClientError::classify()`, `outcome()`, `retry_after()` and `migrate_to_chat_id()`. Predicates such as `is_bot_blocked()` and `is_message_not_modified()` check Telegram's code and description together.
+### Handling failed requests
+
+`Client::new(transport)` makes one attempt. Inspect `ClientError::classify()`, `outcome()`, `retry_after()`, and `migrate_to_chat_id()`.
 
 | Failure | `outcome()` | Caller action |
 | --- | --- | --- |
-| Telegram 429 | `Transient` | Respect the requested delay and your retry budget |
+| Telegram 429 | `Transient` | Respect `retry_after` and your retry budget |
 | Invalid request | `Permanent` | Correct the input |
 | Network drop or 5xx for `getMe` | `Transient` | Retry with backoff |
-| Lost response, 5xx or malformed success body for `sendMessage` | `Unknown` | Preserve the uncertainty. Telegram may already have sent the message |
+| Lost response, 5xx, or malformed success body for `sendMessage` | `Unknown` | Preserve uncertainty — Telegram may already have sent the message |
 
-With `std`, chain `.with_transformer(...)`, `.with_default_parse_mode(...)`, `.with_defaults(ClientDefaults::new()...)`, `.with_callback_answer_tracker(...)`, or `.with_get_me_cache(...)` (with `.invalidate()`) directly on `Client<T>` without changing its type. Retries require an explicit policy via `.with_retry(policy, sleeper)` (`relega_client::retry`). `RetryPolicy::telega()` allows four attempts in total, a 1 s base delay, a 30 s backoff cap and upper-half jitter. It accepts `retry_after` up to 60 s. Network errors and server errors each default to `RetryOn::OnlyIdempotent` in this profile. `Never` disables the corresponding retries and `Always` can duplicate writes. Rate limits have their own rule. Synchronous code can use `retry::execute_sync_with_retry`.
+With `std`, chain `.with_transformer(...)`, `.with_default_parse_mode(...)`, `.with_defaults(ClientDefaults::new()...)`, `.with_callback_answer_tracker(...)`, `.with_get_me_cache(...)` (with `.invalidate()`), or `.with_retry(policy, sleeper)` directly on `Client<T>`.
 
-The [method table](../types/src/generated/method_info.rs) only guides retries. [`sendMessage`](https://core.telegram.org/bots/api#sendmessage) does not take a domain command ID. Direct `Client<T>` calls stay stateless and surface `Outcome::Unknown` to the caller; for durable outbox persistence, `BlockedByUnknown` gating, and authorized reconciliation (see [Messaging & Delivery](../../docs/messaging.md#delivery) and [Storage](../../docs/storage.md)), use [`SqliteDurableHost`](../sqlite/src/durable.rs), [`PostgresDurableHost`](../postgres/README.md), or [`relega-cluster-net`](../cluster-net/src/delivery.rs) (see [`logged_effects.rs`](../sqlite/tests/logged_effects.rs) and [`examples/store`](../../examples/store/README.md)).
+- `RetryPolicy::telega()` allows 4 total attempts, 1 s base delay, 30 s backoff cap, upper-half jitter, and `retry_after` up to 60 s. Network and server errors default to `RetryOn::OnlyIdempotent` (`Never` disables; `Always` can duplicate writes). Synchronous code can use `retry::execute_sync_with_retry`.
+- Direct `Client<T>` calls stay stateless and surface `Outcome::Unknown`; for durable outbox persistence, `BlockedByUnknown` gating, and authorized reconciliation ([Messaging & Delivery](../../docs/messaging.md#delivery)), use [`SqliteDurableHost`](../sqlite/README.md), [`PostgresDurableHost`](../postgres/README.md), or [`relega-cluster-net`](../cluster-net/README.md).
 
 <a id="outbound"></a>
 
-### Share a queue between replies and a broadcast
+### Sharing a priority queue between replies and broadcasts
 
-Outbound queuing (`relega_tokio::queue`) and mass broadcasts (`relega_tokio::broadcast`) live in [`relega-tokio`](../tokio/README.md) on top of Tokio's native timers and `Notify`, and attach to `Client<T>` as a standard [`Transformer`](src/middleware.rs). Call this function inside Tokio with your bot token and the IDs of subscribed chats. The default rule handles interactive requests. The second rule gives bulk sends lower priority.
+Outbound queuing (`relega_tokio::queue`) and mass broadcasts (`relega_tokio::broadcast`) live in [`relega-tokio`](../tokio/README.md) and attach to `Client<T>` as a standard [`Transformer`](src/middleware.rs):
 
 ```rust
 use relega_client::{requests::SendMessage, retry::RetryPolicy};
@@ -130,37 +194,44 @@ async fn notify(token: String, recipient_ids: Vec<i64>) -> Result<(), Box<dyn st
         .with_transformer(queue);
 
     let handle = Broadcast::from_iter(api.clone(), recipient_ids.into_iter(), |c, id| async move {
-        c.execute_with_rule("bulk", SendMessage::new(id, "News"))
-            .await
+        c.execute_with_rule("bulk", SendMessage::new(id, "News")).await
     })
     .start()?;
-    println!("Processed {}", handle.progress().done);
-    // Call handle.cancel() to stop before the next recipient.
     let report = handle.wait().await;
     println!("Sent {}, failed {}", report.sent.len(), report.failed.len());
     Ok(())
 }
 ```
 
-`QueueConfig::telegram()` starts with one rule, burst pacing, 30 admissions/s overall, 100 in flight, 1/s per numeric private chat and 20/min per group. Idle chat counters expire after 60 s. Choose `Pacing::Smooth` to spread admissions. Multiple priority tiers activate a reserve. Set `max_queue_size` to bound waiting requests. `@username` lacks a numeric per-chat key, and `getUpdates` bypasses this queue. Attaching `RequestQueue` via `.with_transformer(...)` acquires one permit per call and holds it through retry backoff. Count HTTP attempts separately when monitoring load.
+`QueueConfig::telegram()` configures burst pacing, 30 admissions/s overall, 100 in flight, 1/s per numeric private chat, 20/min per group, and 60 s idle chat-counter expiry (`Pacing::Smooth` spreads admissions; `@username` lacks a numeric key; `getUpdates` bypasses the queue). Attaching `RequestQueue` via `.with_transformer(...)` holds one permit per call through retry backoff. `broadcast_text(api, ids, "News")` defaults to 25 recipients/s and retries a final 429 once after one broadcast window (`report.retried_429`, `report.failed`; see [virtual-clock queue tests](../tokio/tests/queue_broadcast.rs)).
 
-For a simple list, `broadcast_text(api, ids, "News")` uses the default rule. Broadcasts default to 25 recipients/s. After a final Telegram 429 the runner waits **one broadcast window** and calls the send function once more, with a fresh client attempt budget. This wait can be shorter than `retry_after`. Inspect `report.retried_429` and `report.failed`. A lazy source limits read-ahead, while the report retains individual results. Progress and queued work live in memory. See the [virtual-clock examples](../tokio/tests/queue_broadcast.rs).
+## Features & boundaries
 
-## Testing
+| Feature | Default | Enables |
+| --- | --- | --- |
+| `std` | yes | File path/reader/stream uploads, downloads, transformers, `ClientDefaults`, retry loop |
+| `serde-deserialize` | no | `Deserialize` on generated request structs (used by `relega-testing` typed `expect_call::<R>()`) |
+| `metrics` | no | Prometheus instrumentation via `metrics` (`src/metrics_hook.rs`) |
 
-To mock a handler, implementing only the required `Execute<R>` is enough. To verify actual JSON wire payloads, pass a test `Transport` to `Client::new`. The transport owns the token, returns the response body—including Telegram errors with `retry_after`—and must not log private URLs. By default, the client hides the underlying transport error cause when formatting. An adapter may supply a safe summary via `Transport::error_message`. The original error remains accessible by matching `ClientError::Transport { cause, .. }`.
+- Without default features, `relega-client` builds in `#![no_std]` + `alloc`.
+- [`cargo relega graph`](../../xtask/src/graph.rs) forbids any dependency between `relega-client` and `relega-core` in either direction, and keeps HTTP/Tokio crates out of `relega-client`.
+- **Error redaction:** formatting `ClientError::Transport` hides raw transport causes unless the adapter supplies a safe summary via `Transport::error_message`; the cause stays accessible by matching `ClientError::Transport { cause, .. }`.
+- **Offline schema checks vs. live feature access:** Offline client and contract tests verify validation, JSON/multipart encoding, and decoding against Bot API 10.5; live access to restricted Telegram features remains subject to server-side enablement.
 
-**Offline schema checks vs. live feature access:** Offline client and contract tests verify request validation, wire JSON/multipart encoding, and response decoding against the pinned Bot API 10.5 specification (including widgets, unique gifts, paid media, and reactions). Passing offline shape checks does not imply that a given bot account has live Telegram access or enablement for restricted platform features; live delivery remains subject to Telegram's server-side checks.
-
-- [Single-method mock, addressing, and Bot API 10.5 requests](tests/client.rs)
-- [13 examples from Telega tests](tests/telega_api.rs)
-- [Files, albums, MIME validation, and bounded downloads](tests/files.rs)
-- [Transformers, error classification, and retry policies](tests/middleware_retry.rs)
-- [Outbound queue and broadcast (virtual-clock Tokio tests)](../tokio/tests/queue_broadcast.rs)
-- [Contract verification across all 194 methods against JSON](src/contract.rs)
-- [Ready-made test transport and call log](../testing/src/mock.rs)
+## Verification
 
 ```sh
 cargo relega codegen --check
 cargo relega test client
 ```
+
+Key suites: [addressing & Bot API 10.5](tests/client.rs) · [13 Telega API cases](tests/telega_api.rs) · [files, albums & downloads](tests/files.rs) · [transformers & retries](tests/middleware_retry.rs) · [all 194 methods contract check](src/contract.rs) · [test transport](../testing/src/mock.rs).
+
+## Related crates & docs
+
+- [Client & Transports Guide](../../docs/client.md) · [Bot API 10.5](../../docs/bot-api-10.5.md) · [Client Independence ADR](../../docs/decisions/accepted/architecture/client.md) · [Porting Notes](PORTING.md)
+- Transports & sibling crates: [`relega-types`](../types/README.md) · [`relega-http`](../http/README.md) · [`relega-reqwest`](../reqwest/README.md) · [`relega-ureq`](../ureq/README.md) · [`relega-tokio`](../tokio/README.md)
+
+## License
+
+Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE), at your option.

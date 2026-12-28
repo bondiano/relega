@@ -36,7 +36,7 @@ let actors = Registry::keyed(program, Session::default, |input: &Input| {
 .start()?;
 ```
 
-`relega-webchat` trusts client-supplied IDs and runs on loopback with a 30-minute idle timeout. For authenticated multi-user rooms with resumable cursors (`last_cursor` / `Gap`), optional SQLite WAL recovery, and live 3-voter cluster handoff, see [`examples/webrooms`](../examples/webrooms/README.md). See also the [WebChat reconnect and isolation tests](../examples/webchat/src/tests.rs).
+`relega-webchat` trusts client-supplied IDs and runs on loopback with a 30-minute idle timeout. For authenticated multi-user rooms with pluggable bots (`room-bot`, `timer-bot`), ephemeral typing signals (`SignalQueue`), private inactivity auto-timeouts (`ActorTimers`), live `/debug/actors` inspection, resumable two-phase cursor replay (`last_cursor` / `Gap`), optional SQLite WAL recovery, and live 3-voter cluster handoff, see [`examples/webrooms`](../examples/webrooms/README.md). See also the [WebChat reconnect and isolation tests](../examples/webchat/src/tests.rs).
 
 ## 2. Build with your own events
 
@@ -45,14 +45,19 @@ Add only the neutral crates with default features disabled (a direct in-process 
 ```toml
 [dependencies]
 relega-core = { path = "../relega/crates/core", default-features = false }
+relega-macros = { path = "../relega/crates/macros" }
 relega-tokio = { path = "../relega/crates/tokio", default-features = false }
+# Optional Axum WebSocket / health / inspector helpers with zero Telegram deps:
+relega-axum = { path = "../relega/crates/axum", default-features = false, features = ["ws"] }
 tokio = { version = "1", features = ["rt", "macros"] }
 ```
 
-Three pieces compose any portable agent:
+Key portable building blocks (all zero-Telegram):
 
-- **Define the behavior (`relega-core`):** `Actor<S, M>` processes one event at a time for state `S` and custom event `M`. The [counter test](../crates/core/tests/agents.rs) handles writes, rejections, and expiration with no network or runtime.
-- **Choose a key (`relega-tokio`):** `Registry::keyed` maintains one task and one bounded FIFO mailbox per active key. The [stream test](../crates/tokio/tests/events.rs) groups events by stream ID and returns rejected inputs to the caller.
+- **Define behavior (`relega-core`, `relega-macros`):** `Actor<S, M>` processes one event at a time for state `S` and custom event `M`. Parse slash commands from any plain text channel with `#[derive(BotCommands)]` + `BotCommands::parse_text`. For typed multi-operation actors on Tokio, annotate a local `impl MyActor` with `#[actor(key = K, state = S, deps = D, error = E)]` (`#[ask]` / `#[tell]` + `ActorCtx`) to generate its message enum, `Plugin`, and cloneable `<Actor>Ref` handle over `DynActors`.
+- **Supervise & fan out (`relega-tokio`):** `Registry::keyed` / `Registry::keyed_with_init` maintains one task and bounded FIFO mailbox per active key (with `ActorTimers` and `SignalQueue`). Group heterogeneous actor registries, durable actors, and `TopicHub` pub/sub topics into an `ActorSystem` for unified readiness probes, ordered graceful shutdown, and live inspector snapshots.
+- **Persist or replicate uniformly (`relega-storage`, `relega-tokio`, `relega-cluster-net`):** Run any `Aggregate` behind `DurableActors<A>` (backed by `DynDurableHost` — in-memory, SQLite WAL, or PostgreSQL) or `ClusterAggregate<A>` (replicated 3-voter cluster); both implement `EntityExecutor<A>` / `DynEntityExecutor<A>`, so application handlers stay agnostic to local vs. clustered execution.
+- **Serve over WebSockets (`relega-axum` `ws` feature):** `serve_topic_ws` runs a two-phase replay-before-live loop over `TopicHub` (flushing snapshots and arbitrary missed-event bursts before switching to the bounded live queue with cursor dedup), while `health_router` and `inspector_router` expose `/healthz` and `/debug/actors`.
 - **Connect any channel:** [`examples/shared/profile.rs`](../examples/shared/profile.rs) implements `Profile::step` once and runs unchanged across [WebChat](../examples/webchat/README.md), [WebRooms](../examples/webrooms/README.md), [Discord](../examples/discord/README.md), [Telegram](../tests/scenes.rs), and the [ESP32 device example](../examples/room/examples/device.rs). Each adapter chooses how to read inputs and deliver replies (see [channel adapters](architecture.md#channel-adapters)).
 
 The root `relega` facade retains Telegram bindings even with `default-features = false` (for `no_std` Telegram bots). Depend directly on `relega-core` and `relega-tokio` (`default-features = false`) whenever you want zero Telegram types in your dependency graph.
