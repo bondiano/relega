@@ -2,15 +2,19 @@
 
 [![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)
-[![Bot API](https://img.shields.io/badge/Bot%20API-10.5-26A5E4)](codegen/telegram/api.json)
+[![Bot API](https://img.shields.io/badge/Telegram%20Bot%20API-10.5-26A5E4)](codegen/telegram/api.json)
+[![Discord API](https://img.shields.io/badge/Discord%20API-v10%20OpenAPI%203.1-5865F2)](codegen/discord/openapi.json)
 [![Docs](https://img.shields.io/badge/docs-EN%20%7C%20RU-0f766e)](https://bondiano.github.io/relega/)
 [![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](Cargo.toml)
 
-A typed Rust framework for building stateful agents and Telegram bots — with per-key actors, compile-time DSLs, pluggable persistence, and a `#![no_std]` core.
+A typed Rust framework for stateful agents, **Telegram Bot API 10.5**, **native Discord API v10**, and **Omni-Channel shared actors** (Telegram + Discord + Web + ESP32 + Clusters) — with per-key actors, zero-dependency compile-time DSLs, pluggable persistence, and a `#![no_std]` core.
 
-**Bot API version:** Bot API 10.5.
+**Bot API version:** Bot API 10.5. **Discord API version:** Discord API v10 (OpenAPI 3.1.0).
 
-Bot API 10.5 brings native LLM draft streaming (`stream_draft`, `stream_rich_draft`, and `DraftRegistry` for `StoppedMessageGeneration` cancellation), structured `RichMessage` blocks, HTML widgets, and extended `getMe` (`BotFullInfo`) — all typed and checked in CI against the vendored schema.
+**Supported protocol specs (vendored & CI-checked):**
+- **Telegram Bot API 10.5** — 194 typed requests, 29 update kinds, native LLM draft streaming (`stream_draft`, `stream_rich_draft`, `DraftRegistry`), `RichMessage`, HTML widgets, and extended `getMe` (`BotFullInfo`).
+- **Discord API v10 (OpenAPI 3.1.0)** — 552 generated schemas, 250 REST operations, 79 Gateway v10 dispatch events, Components V2, Modals V2, Sans-I/O rate limiter & Gateway sharding, Axum Ed25519 HTTP Interactions, Voice Gateway v8 + DAVE E2EE + pure-Rust Lavalink v4, Activities OAuth2/PKCE, and Cluster Discord (100% native Rust, zero `twilight` dependencies).
+- **Omni-Channel (`relega::omni`)** — write **one** stateful actor, command enum (`#[derive(OmniCommands)]`), and interactive dialog (`omni_dialog!`), attach per-channel extra settings (`ChannelOptions`), and share live persisted sessions across **Telegram, Discord, and Web** via atomic one-time `/link <code>` account linking.
 
 <p align="center">
   <img src="docs/logo.png" alt="Relega — three paper planes taking off from an electrical relay" width="240" />
@@ -37,18 +41,31 @@ Relega is built around four decisions that eliminate those failure modes by cons
 
 Choose Relega when your bot or agent holds real state, runs multi-step workflows, or cannot afford silent data loss; if you only need a thin one-shot HTTP wrapper, [`relega-telegram-client`](crates/telegram-client/README.md) works standalone without the rest of the framework.
 
+## Two native stacks + one shared omni-channel layer
+
+Every channel stack is strictly isolated behind Cargo features and verified by `cargo relega graph`: building a Discord-only bot compiles **zero** Telegram crates; building a Telegram-only bot compiles **zero** Discord crates; enabling `relega::omni` lets one actor serve **Telegram, Discord, and Web** at the same time with per-channel overrides (`ChannelOptions`) and native escape hatches (`as_telegram()`, `as_discord()`, `as_web()`).
+
+| Capability | Telegram Stack (`relega::telegram`) | Native Discord Stack (`relega::discord`) | Shared Omni-Channel (`relega::omni`) |
+| --- | --- | --- | --- |
+| **Schema & Codegen (`#![no_std]`)** | Bot API 10.5 (`194` requests, `29` updates) | OpenAPI 3.1.0 (`552` schemas, `250` ops, `79` Gateway events) | Unified `OmniEvent` + `OmniCommand` across TG/DC/Web |
+| **Transports & Rate Limits** | Async `reqwest`, sync `ureq`, `!Send`, `RequestQueue` + `paid_broadcast` | Sans-I/O `relega-discord-ratelimit` (buckets, 50/s global, 10k breaker), `reqwest`, sync `ureq` | Pluggable adapters over any `relega-storage::KeyValueStore` |
+| **Realtime & Webhooks** | Long polling + Axum webhooks (secret + CIDR) | Gateway v10 (`ShardFsm`, `zlib`/`zstd`, `max_concurrency`) + Axum Ed25519 Interactions & Webhook Events | Simultaneous Telegram + Discord + Axum Web ingress |
+| **Compile-time DSLs** | `BotCommands`, `CallbackData`, `Scene`, `DialogForm`, `dialog!`, `text![]`, `t!` | `SlashCommands`, `SlashChoice`, `ContextCommands`, `CustomId`, `DiscordModal`, `ui!`, `embed!`, `md!`, `discord_dialog!` | `#[derive(OmniCommands)]`, `omni_dialog!`, `OmniScreen`, `OmniForm`, `OmniRichText` |
+| **Interactive UIs** | Inline keyboards, 9 live-message widgets, nested subdialogs | Components V2 (`Container`, `Section`, `ActionRow`), Modals V2 (`Label` + widgets), auto-defer 3s watchdog | Renders one screen/form to TG HTML+Keyboard, Discord V2/Modals V2, and Web JSON |
+| **Voice / Apps / State** | Mini Apps (`relega-telegram-webapp`), Stars, Business | Voice v8 + DAVE E2EE + pure-Rust Lavalink v4, Activities OAuth2/PKCE, bounded `InMemoryCache` | Atomic single-use `/link <code>` `IdentityLinker` + `ChannelOptions` per-platform tuning |
+| **Offline Testing & Cluster** | `conversation()`, `DialogDriver`, `relega-cluster-telegram` | `discord_conversation()` (3s ACK / V2 / modal assertions), `relega-cluster-discord` | `omni_conversation()` switching `.as_telegram()` / `.as_discord()` / `.as_web()` mid-test |
+
 ## It provides
 
-- **Full Bot API 10.5 client** — all 194 typed requests, 29 update kinds, async (`reqwest`), blocking sync (`ureq`), `!Send` local futures, custom transports, test DC routing, `ClientDefaults`, albums, bounded file downloads, inline pagination, Telegram Stars & fiat payments, paid media, and Business connections (`relega-telegram-client`, `relega-telegram-types`)
-- **Per-key actor runtime & supervision** — bounded FIFO mailboxes per key (`by_chat_and_sender`, `by_chat`, `by_user`, or custom), backpressure, idle eviction, graceful shutdown, long polling, multi-bot hosting, priority `RequestQueue` (including the 1000/s `paid_broadcast` lane), checkpointed broadcasts, and persisted `Scheduler` (`relega-tokio`)
-- **Declaration-order router & ergonomic `Ctx`** — composable matchers (`&`, `|`, `!`), static `allowed_updates` inference, automatic `setMyCommands` sync, lazy `Ctx` reply/edit helpers, auto callback-spinner clearing, repeating typing indicators, middleware, per-key flood control, and `!Sync` authorization proofs (`Grant<T>`) (`relega-core`, `relega`)
-- **Zero-dependency compile-time DSLs** — `dialog!`, `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`, `#[derive(Scene)]` / `impl_scene!`, `#[derive(BotCommands)]`, `#[derive(CallbackData)]`, `#[derive(FlowStep)]`, `text![]`, and `t!` / `t_plural!` (`relega-macros`)
-- **Three layers of multi-step interactions** — in-memory short waits & scenes, crash-safe persistent flows (subflows, fork/join, dual deadlines), and single-message live `Dialog` UIs with 9 managed widgets and nested subdialogs (`relega-core`, `relega-flow`)
-- **Native LLM streaming & rich messages** — Bot API 10.5 `sendMessageDraft` / `sendRichMessageDraft` with pre-mailbox cancellation via `DraftRegistry`, plus structured `RichMessage` builders and `StyledText` HTML/MarkdownV2 round-tripping
-- **Pluggable storage & durable turns** — one `KeyValueStore` for versioned sessions, CAS `SharedStore`, schedules, and flows over SQLite WAL, PostgreSQL 17, or Redis/Valkey, plus two-transaction `DurableHost` and event-sourced replay (`relega-storage`, `relega-sqlite`, `relega-postgres`, `relega-redis`)
-- **Webhooks, i18n, Mini Apps & metrics** — Axum 0.8 single/multi-bot webhooks with constant-time secret verification and Telegram CIDR filtering (`relega-axum`), TOML/JSON/Fluent localization (`relega-i18n`), Mini Apps & Login Widget verification (`relega-telegram-webapp`), and Prometheus metrics + Grafana dashboard
-- **Offline testing toolkit** — declarative `conversation()` DSL, `click("label")`, typed `expect_call::<R>()`, stateful Telegram mock, `DialogDriver`, and `insta` frame/graph snapshots without network or Tokio (`relega-testing`)
-- **Multi-channel, `no_std` ESP32 & replicated clusters** — run the same core on custom events (WebSockets, Discord), ESP32-C3/C6/Xtensa (`FlashStore` + canonical CBOR + MQTT 5 in `relega-device`), or live TCP+mTLS Paxos clusters (`relega-cluster`, `relega-cluster-net`, `#![forbid(unsafe_code)]`)
+- **Full Telegram Bot API 10.5 stack** — all 194 typed requests, 29 update kinds, async (`reqwest`), blocking sync (`ureq`), `!Send` local futures, `ClientDefaults`, albums, bounded downloads, inline pagination, Stars & fiat payments, paid media, Business connections, Mini Apps (`relega-telegram-webapp`), and native LLM draft streaming (`relega-telegram-*`)
+- **Full native Discord API v10 stack (zero `twilight`)** — 552 generated OpenAPI 3.1.0 models & 250 REST requests, Sans-I/O per-route/global rate limiter & invalid-request circuit breaker, Gateway v10 sharding with `zlib-stream`/`zstd-stream`, bounded permission-calculating cache, Axum Ed25519 HTTP Interactions & Webhook Events, Voice Gateway v8 + DAVE E2EE + pure-Rust Lavalink v4, Embedded App Activities (OAuth2 PKCE + `LAUNCH_ACTIVITY`), and 9 zero-dep compile-time DSL macros (`relega-discord-*`)
+- **Omni-Channel shared actors (`relega-omni`)** — write one `OmniActor`, `#[derive(OmniCommands)]`, and `omni_dialog!`; tune per-channel presentation with `ChannelOptions` (`.with_telegram(...)`, `.with_discord(...)`, `.with_web(...)`); share live SQLite/Postgres/Redis state across Telegram, Discord, and Web via atomic one-time `/link <code>` linking
+- **Per-key actor runtime & supervision** — bounded FIFO mailboxes per key (`by_chat_and_sender`, `by_chat`, `by_user`, or custom), backpressure, idle eviction, graceful shutdown, long polling, multi-bot hosting, priority `RequestQueue`, checkpointed broadcasts, and persisted `Scheduler` (`relega-tokio`)
+- **Declaration-order router & ergonomic `Ctx`** — composable matchers (`&`, `|`, `!`), static `allowed_updates` / `GatewayIntents` inference with privileged-intent guards, auto-defer 3s watchdog (Discord), auto callback-spinner clearing (Telegram), middleware, and `!Sync` authorization proofs (`Grant`) (`relega-core`, `relega`, `relega-discord`)
+- **Zero-dependency compile-time DSLs** — Telegram (`dialog!`, `DialogForm`, `RadioChoice`, `Scene`/`impl_scene!`, `BotCommands`, `CallbackData`, `FlowStep`, `text![]`, `t!`/`t_plural!`), Discord (`SlashCommands`, `SlashChoice`, `ContextCommands`, `CustomId`, `DiscordModal`, `ui!`, `embed!`, `md!`, `discord_dialog!`), and Omni-Channel (`OmniCommands`, `omni_dialog!`) (`relega-macros`)
+- **Pluggable storage & durable turns** — one `KeyValueStore` for versioned sessions, CAS `SharedStore`, schedules, flows, and cross-channel identity links over SQLite WAL, PostgreSQL 17, or Redis/Valkey, plus two-transaction `DurableHost` and event-sourced replay (`relega-storage`, `relega-sqlite`, `relega-postgres`, `relega-redis`)
+- **Offline testing toolkit** — `conversation()` (Telegram), `discord_conversation()` (Discord), and `omni_conversation()` (cross-channel Telegram + Discord + Web handoff) without network or live tokens (`relega-testing`)
+- **Multi-channel, `no_std` ESP32 & replicated clusters** — run the same core on custom events (WebSockets, Discord), ESP32-C3/C6/Xtensa (`FlashStore` + canonical CBOR + MQTT 5 in `relega-device`), or live TCP+mTLS Paxos clusters (`relega-cluster`, `relega-cluster-net`, `relega-cluster-telegram`, `relega-cluster-discord`, `#![forbid(unsafe_code)]`)
 
 ## Quick start
 
@@ -139,6 +156,93 @@ let app = HttpRouter::new().merge(webhook_router(handle));
 ```
 
 The Axum adapter checks `X-Telegram-Bot-Api-Secret-Token` in constant time before reading body bytes, caps streaming request size (`413`), supports optional Telegram CIDR filtering (`WebhookIpFilter`), exposes `/healthz` for load balancers, and returns `503` while overloaded or draining so Telegram redelivers safely. See the [Operations Guide](docs/operations.md) and [`examples/webhook`](examples/webhook/README.md) for TLS, `setWebhook` setup, and logged durable admission.
+
+### Native Discord bot quick start (zero Telegram dependencies)
+
+Enable `default-features = false, features = ["discord", "discord-gateway", "discord-reqwest"]` to build a 100% native Discord API v10 bot with compile-time validated Slash Commands, Components V2 (`ui!`), Modals V2 (`DiscordModal`), static intent inference, and automatic 3-second defer watchdogs:
+
+```rust
+use std::time::Duration;
+use relega::discord::{DiscordModal, DiscordRouter, SlashCommands, ui};
+use relega::discord::types::Permissions;
+
+#[derive(SlashCommands)]
+enum OpsCmd {
+    #[command(description = "Deploy a service", permissions = Permissions::MANAGE_GUILD)]
+    Deploy {
+        #[arg(description = "Release tag", autocomplete)]
+        tag: String,
+    },
+}
+
+#[derive(DiscordModal)]
+#[modal(id = "confirm_deploy", title = "Confirm Deployment")]
+struct DeployApproval {
+    #[field(label = "Reason", style = "paragraph")]
+    reason: String,
+    #[field(label = "Announce in #releases?", kind = "checkbox")]
+    announce: bool,
+}
+
+let router = DiscordRouter::new()
+    .auto_defer(Some(Duration::from_millis(2_200)), true)
+    .slash::<OpsCmd, _, _>(|ctx, OpsCmd::Deploy { tag }| async move {
+        let _grant = ctx.require_perm(Permissions::MANAGE_GUILD)?;
+        let panel = ui! {
+            container(accent = 0x58_65F2) {
+                text(format!("### Ready to deploy `{tag}`")),
+                row {
+                    button(primary, "ops:approve", "Approve"),
+                    button(danger, "ops:cancel", "Cancel"),
+                }
+            }
+        };
+        ctx.reply_v2(panel, true).await
+    });
+```
+
+See the [Discord API v10 Guide](docs/discord-guide.md) and [Discord DSL Guide](docs/discord-dsl.md) for Gateway sharding, Axum Ed25519 HTTP Interactions, Voice (DAVE E2EE + pure-Rust Lavalink v4), and Activities.
+
+### One shared actor across Telegram, Discord & Web (`relega::omni`)
+
+Enable `features = ["omni-all"]` to write one actor, command enum, and interactive screen once — with per-channel extra settings (`ChannelOptions`) and built-in atomic `/link <code>` account linking so users continue the exact same persisted session across Telegram, Discord, and Web:
+
+```rust
+use std::future::{Future, ready};
+use relega::omni::{
+    ChannelOptions, OmniActor, OmniCommands, OmniCtx, OmniEvent, OmniRichText, OmniScreen,
+    OmniButton,
+};
+
+#[derive(OmniCommands)]
+enum DeskCmd {
+    /// Open a support ticket shared across Telegram, Discord, and Web
+    Open { subject: String },
+}
+
+impl OmniActor for SupportDesk {
+    type State = TicketState;
+
+    fn handle(&self, state: &mut TicketState, ctx: &OmniCtx, event: OmniEvent) -> impl Future<Output = ()> + Send {
+        if let Some(Ok(DeskCmd::Open { subject })) = event.parse_command::<DeskCmd>() {
+            state.subject = Some(subject.clone());
+            ctx.screen(
+                OmniScreen::new("Support Ticket", OmniRichText::plain(subject))
+                    .row(vec![OmniButton::primary("esc", "Escalate P1")])
+                    .with_options(
+                        ChannelOptions::new()
+                            .with_telegram(|t| t.disable_notification = true)
+                            .with_discord(|d| { d.ephemeral = true; d.accent_color = Some(0x58_65F2); })
+                            .with_web(|w| w.event_tag = Some("ticket.opened".into())),
+                    ),
+            );
+        }
+        ready(())
+    }
+}
+```
+
+See the [Omni-Channel Guide](docs/omni-channel.md) and runnable SQLite example [`examples/omnichannel`](examples/omnichannel/README.md).
 
 ## Compile-time DSLs
 
@@ -412,16 +516,17 @@ Relega is a strictly layered Rust workspace enforced by `cargo relega graph`. Pi
 
 | Crate | Purpose |
 | --- | --- |
-| [`relega`](src/lib.rs) | Umbrella facade (`prelude`, `Ctx`, `Router`, `Scene`, `BotCommands`, `CallbackData`, `reqwest` & `flow` by default; `tokio`, `axum`, `dialog`, `i18n`, `fluent`, `webapp`, `ureq`, `metrics`, `storage`, `regex` opt-in) |
-| [`relega-telegram-types`](crates/telegram-types/README.md) · [`relega-telegram-client`](crates/telegram-client/README.md) | Generated Bot API 10.5 types (`no_std + alloc`) and transport-independent client (all 194 requests, streaming drafts, rich messages, payments, inline, retries) |
-| [`relega-telegram-reqwest`](crates/telegram-reqwest/README.md) · [`relega-telegram-ureq`](crates/telegram-ureq/README.md) | Async (Tokio) and blocking sync (no-Tokio) HTTP adapters sharing [`relega-telegram-http`](crates/telegram-http/README.md) |
-| [`relega-core`](crates/core/README.md) · [`relega-macros`](crates/macros/README.md) | `#![no_std]` actor/aggregate/router/scene core and zero-dependency proc-macros |
-| [`relega-tokio`](crates/tokio/README.md) · [`relega-axum`](crates/axum/README.md) | Per-key actor registry, long polling, multi-bot, priority outbound queue, broadcasts, scheduler, and Axum 0.8 webhook adapter |
-| [`relega-flow`](crates/flow/README.md) | Persistent multi-step flows and live-message `Dialog` engine (`dialog!`, `#[derive(DialogForm)]`, 9 widgets, nested subdialogs) |
+| [`relega`](src/lib.rs) | Umbrella facade (`relega::telegram`, `relega::discord`, `relega::omni`, `relega::web`; neutral `#![no_std]` core when `default-features = false`) |
+| [`relega-telegram-types`](crates/telegram-types/README.md) · [`relega-telegram-client`](crates/telegram-client/README.md) · [`relega-telegram-http`](crates/telegram-http/README.md) · [`relega-telegram-reqwest`](crates/telegram-reqwest/README.md) · [`relega-telegram-ureq`](crates/telegram-ureq/README.md) · [`relega-telegram-webapp`](crates/telegram-webapp/README.md) | Complete Bot API 10.5 stack: `#![no_std]` types & client (194 requests), async/sync transports, streaming drafts, payments, Mini Apps & Login Widget |
+| [`relega-discord`](crates/discord/README.md) · [`relega-discord-types`](crates/discord-types/README.md) · [`relega-discord-client`](crates/discord-client/README.md) · [`relega-discord-ratelimit`](crates/discord-ratelimit/README.md) · [`relega-discord-http`](crates/discord-http/README.md) · [`relega-discord-reqwest`](crates/discord-reqwest/README.md) · [`relega-discord-ureq`](crates/discord-ureq/README.md) · [`relega-discord-gateway`](crates/discord-gateway/README.md) · [`relega-discord-cache`](crates/discord-cache/README.md) | Complete native Discord API v10 stack (zero `twilight`): `#![no_std]` OpenAPI 3.1.0 types & 250 REST requests, Sans-I/O rate limiter & Gateway v10 sharding (`zlib`/`zstd`), bounded permission cache, auto-defer `Ctx`, `DiscordRouter`, and DSLs |
+| [`relega-discord-voice`](crates/discord-voice/README.md) · [`relega-discord-activities`](crates/discord-activities/README.md) | Pure-Rust Voice Gateway v8 FSM, AEAD RTP transport, DAVE E2EE media cipher & MLS bridge, Lavalink v4 client, and Embedded App Activities (OAuth2 PKCE + `LAUNCH_ACTIVITY`) |
+| [`relega-omni`](crates/omni/README.md) | Omni-Channel shared actor runtime (`OmniActor`, `OmniRuntime`, atomic `/link <code>` `IdentityLinker`, `OmniScreen`, `OmniForm`, `OmniRichText`, `ChannelOptions`) unifying Telegram, Discord, and Web |
+| [`relega-core`](crates/core/README.md) · [`relega-macros`](crates/macros/README.md) | `#![no_std]` actor/aggregate/router/scene core and zero-dependency proc-macros for Telegram, Discord, and Omni-Channel |
+| [`relega-tokio`](crates/tokio/README.md) · [`relega-axum`](crates/axum/README.md) | Per-key actor registry, long polling, multi-bot, priority outbound queue, broadcasts, scheduler, and Axum 0.8 adapters (Telegram webhooks, Discord Ed25519 Interactions & Webhook Events, WebSocket realtime actors) |
+| [`relega-flow`](crates/flow/README.md) · [`relega-i18n`](crates/i18n/README.md) | Persistent multi-step flows, Telegram & Discord live dialogs (`dialog!`, `DialogForm`, `discord_dialog!`), and compile-time TOML/JSON/Fluent localization (incl. 32 Discord locales) |
 | [`relega-storage`](crates/storage/README.md) · [`relega-sqlite`](crates/sqlite/README.md) · [`relega-postgres`](crates/postgres/README.md) · [`relega-redis`](crates/redis/README.md) | Portable KV, versioned sessions, `SharedStore`, two-transaction `DurableHost`, event sourcing, and database drivers |
-| [`relega-i18n`](crates/i18n/README.md) · [`relega-telegram-webapp`](crates/telegram-webapp/README.md) | Compile-time-checked TOML/JSON/Fluent localization and Telegram Mini Apps / Login Widget cryptographic verification |
-| [`relega-testing`](crates/testing/README.md) | Offline `conversation()` DSL, `stateful_telegram()`, concurrent `rig`, and `DialogDriver` snapshots |
-| [`relega-device`](crates/device/README.md) · [`relega-cluster`](crates/cluster/README.md) · [`relega-cluster-net`](crates/cluster-net/README.md) · [`relega-cluster-telegram`](crates/cluster-telegram/README.md) | `#![no_std]` ESP32 `FlashStore` + MQTT 5, Sans-I/O Paxos core, live TCP+mTLS cluster, and cluster Telegram bridge |
+| [`relega-testing`](crates/testing/README.md) | Offline `conversation()` (Telegram), `discord_conversation()` (Discord), `omni_conversation()` (Telegram + Discord + Web), `stateful_telegram()`, `rig`, and `DialogDriver` snapshots |
+| [`relega-device`](crates/device/README.md) · [`relega-cluster`](crates/cluster/README.md) · [`relega-cluster-net`](crates/cluster-net/README.md) · [`relega-cluster-telegram`](crates/cluster-telegram/README.md) · [`relega-cluster-discord`](crates/cluster-discord/README.md) | `#![no_std]` ESP32 `FlashStore` + MQTT 5, Sans-I/O Paxos core, live TCP+mTLS cluster, and cluster Telegram & Discord bridges |
 
 See [Workspace Layout & Boundaries](docs/dx.md#workspace-layout) for the complete workspace crate matrix and dependency rules.
 
@@ -455,17 +560,19 @@ Every example runs locally without an external token or database (see the full [
 7. [`store`](examples/store/README.md) — Deep links, inline pagination, Telegram Stars & fiat payments, priority pre-checkout, paid media, and idempotent fulfillment
 8. [`esp32.rs`](examples/esp32.rs) — `#![no_std]` Telegram `/status` bot cross-compiled for ESP32-C3, ESP32-C6, and Classic ESP32
 
-**Multi-channel & portable agents (zero Telegram)**
+**Discord, Omni-Channel & portable agents**
 9. [`webchat`](examples/webchat/README.md) — Local WebSocket chat sharing `Profile::step` across reconnects
 10. [`webrooms`](examples/webrooms/README.md) — Authenticated multi-user rooms with resumable cursors, SQLite WAL, and live 3-voter cluster handoff
-11. [`discord`](examples/discord/README.md) — Standalone Discord adapter (`twilight` 0.18) with optional SQLite `Unknown` outbox
-12. [`room`](examples/room/README.md) — `#![no_std]` aggregate, ESP32 device entry point, CBOR wire fixtures, and cluster replication test
+11. [`discord`](examples/discord/README.md) — Standalone 100% native Discord API v10 adapter (`relega-discord`, zero Telegram, zero `twilight`) with optional SQLite `Unknown` outbox
+12. [`omnichannel`](examples/omnichannel/README.md) — One shared `SupportDeskActor` running simultaneously on **Telegram, Discord, and Web (Axum)** over SQLite with `/link <code>` cross-channel handoff
+13. [`room`](examples/room/README.md) — `#![no_std]` aggregate, ESP32 device entry point, CBOR wire fixtures, and cluster replication test
 
 ## Documentation
 
 All guides, architecture references, migration docs, ADRs, and diagrams live in the **[Documentation Hub (`docs/README.md`)](docs/README.md)** (Russian edition: [`docs/ru/README.md`](docs/ru/README.md)) and publish to GitHub Pages as a bilingual searchable book ([English](https://bondiano.github.io/relega/) · [Русский](https://bondiano.github.io/relega/ru/)) via `cargo relega book` (`just book-serve` for live local preview):
 
-- [Bot API 10.5](docs/bot-api-10.5.md) · [Compile-time DSLs](docs/dsl.md) · [Router & Commands](docs/router.md) · [Client & Transports](docs/client.md) · [Replies, Formatting & Streaming](docs/replies.md)
+- [Bot API 10.5](docs/bot-api-10.5.md) · [Discord API v10](docs/discord-guide.md) · [Discord DSLs](docs/discord-dsl.md) · [Omni-Channel (TG + Discord + Web)](docs/omni-channel.md)
+- [Compile-time DSLs](docs/dsl.md) · [Router & Commands](docs/router.md) · [Client & Transports](docs/client.md) · [Replies, Formatting & Streaming](docs/replies.md)
 - [Short Waits & Scenes](docs/scenes.md) · [Persistent Flows](docs/flows.md) · [Live-Message Dialogs](docs/dialogs.md) · [Dependency Injection](docs/dependency-injection.md)
 - [Storage & Persistence](docs/storage.md) · [Telegram Ecosystem & Intake](docs/telegram-guide.md) · [Testing Guide](docs/testing.md) · [Operations Guide](docs/operations.md)
 - [Portable Agents (No Telegram)](docs/portable-agents.md) · [Architecture](docs/architecture.md) · [Messaging & Recovery](docs/messaging.md) · [Distributed Clusters](docs/cluster.md) · [Embedded & ESP32](docs/esp32.md)

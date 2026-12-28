@@ -6,14 +6,14 @@ Standalone Discord Gateway and REST adapter running the exact [`Profile::step`](
 
 ## Architecture and Modules
 
-- **Dependency isolation:** Default build depends only on `relega-core` (`--no-default-features`), `relega-tokio` (`--no-default-features`), and `twilight-{model,gateway,http}`. `cargo relega graph` verifies that the Discord target excludes Telegram crates, `relega-sqlite`, `relega-storage`, and `rusqlite` unless `--features durable` is enabled.
+- **Dependency isolation:** Default build depends only on `relega-core` (`--no-default-features`), `relega-tokio` (`--no-default-features`), and Relega's native `relega-discord*` crates (zero Telegram, zero `twilight`). `cargo relega graph` verifies that the Discord target excludes Telegram crates, `twilight-*`, `relega-sqlite`, `relega-storage`, and `rusqlite` unless `--features durable` is enabled.
 - **Event mapping (`src/events.rs`):** Translates `MESSAGE_CREATE` and `INTERACTION_CREATE` (slash commands `/name` and `/cancel`, confirmation buttons `Yes` and `No`) into `DiscordEvent`. Drops bot-authored events to prevent self-loops. Passes pure text to `Profile::step` while keeping `ReplyTarget` (`ChannelMessage`, `InteractionCallback`, `ComponentUpdate`) inside the adapter.
 - **Session key namespaces (`src/key.rs`):**
   - Default guild mode (`PerMember`): `(guild_id, channel_id, user_id)` — isolates each member's registration form inside shared channels.
   - Direct messages: distinct `(channel_id, user_id)` namespace that never collides with guild keys.
   - Opt-in shared mode (`SharedChannel`): `(guild_id, channel_id)` — multiple members advance one shared form.
 - **Live actor host (`src/adapter.rs`):** Runs `Profile::step` inside `relega_tokio::Registry::keyed`. Dropping and recreating a `GatewayConnection` simulates a Discord Gateway reconnect without losing active actor state.
-- **Outbound delivery (`src/sender.rs`):** `DiscordSender` abstraction backed by `TwilightHttpSender` (`twilight-http`), classifying transport timeouts/resets as ambiguous (`SendError::ResponseLost`), rate limits and 5xx responses as `SendError::Retryable`, and 4xx rejections as `SendError::Permanent`.
+- **Outbound delivery (`src/sender.rs`):** `DiscordSender` abstraction backed by `NativeDiscordSender` (`relega-discord-reqwest` + `relega-discord-client`), classifying transport timeouts/resets as ambiguous (`SendError::ResponseLost`), rate limits and 5xx responses as `SendError::Retryable`, and 4xx rejections as `SendError::Permanent`.
 - **Optional durable mode (`--features durable`, `src/durable.rs`):** SQLite-backed `DurableDiscordAdapter` using `SqliteDurableHost`. Separates durable command receipts from outbound Discord delivery effects.
 
 ## Guarantees and Failure Boundaries

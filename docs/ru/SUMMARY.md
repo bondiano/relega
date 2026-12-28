@@ -19,6 +19,12 @@
 - [Хранение состояния, сессии и расписание](storage.md)
 - [Экосистема Telegram и границы приёма](telegram-guide.md)
 
+# Discord и омниканальные боты
+
+- [Стек Discord API v10](discord-guide.md)
+- [Compile-time DSL для Discord](discord-dsl.md)
+- [Омниканальные акторы (Telegram + Discord + Web)](omni-channel.md)
+
 # Тестирование и продакшен
 
 - [Тестирование](testing.md)

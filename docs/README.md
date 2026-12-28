@@ -4,11 +4,13 @@
 
 ![Relega relay switching signal lines into per-key actor queues and outgoing messages](assets/hero-book.jpg)
 
-Relega is a typed Rust framework for stateful agents and Telegram Bot API 10.5 bots — built around per-key actors, zero-dependency compile-time DSLs, pluggable persistence, and a `#![no_std]` core.
+Relega is a typed Rust framework for stateful agents, **Telegram Bot API 10.5**, **native Discord API v10**, and **Omni-Channel shared actors** — built around per-key actors, zero-dependency compile-time DSLs, pluggable persistence, and a `#![no_std]` core.
 
 ## Reading paths
 
 - **New to Relega for Telegram bots?** Start with [Bot API 10.5](bot-api-10.5.md), [Router & Commands](router.md), [Replies, Formatting & Streaming](replies.md), and the [starter template](../templates/bot/README.md).
+- **Building a native Discord API v10 bot?** Read [Discord API v10 Stack](discord-guide.md) and [Discord Compile-Time DSLs](discord-dsl.md) (Components V2, Modals V2, Gateway v10, Voice DAVE/Lavalink, Activities, zero `twilight`).
+- **Sharing one actor across Telegram, Discord, and Web?** Read [Omni-Channel Shared Actors](omni-channel.md) and explore [`examples/omnichannel`](../examples/omnichannel/README.md).
 - **Building interactive multi-step UIs?** Compare [Short Waits & Scenes](scenes.md), [Persistent Flows](flows.md), [Live-Message Dialogs](dialogs.md), and the [Compile-Time DSLs](dsl.md) reference.
 - **Preparing for production?** Read [Dependency Injection & Permissions](dependency-injection.md), [Storage, Sessions & Schedules](storage.md), [Testing](testing.md), and [Deployment & Operations](operations.md).
 - **Building without Telegram, for ESP32, or across nodes?** Read [Portable Agents](portable-agents.md), [Architecture](architecture.md), [Messaging & Recovery](messaging.md), [Embedded & ESP32](esp32.md), and [Distributed Clusters](cluster.md).
@@ -29,6 +31,14 @@ Relega is a typed Rust framework for stateful agents and Telegram Bot API 10.5 b
 | [Dependency Injection & Permissions](dependency-injection.md) | `Provides<T>` + `Res<T>`, `State<S>`, `TurnScope`, `!Sync` `Grant<T>` capability proofs, and `.authorize(check, on_deny)` |
 | [Storage, Sessions & Schedules](storage.md) | `KeyValueStore`, `VersionedSessionStore`, `SharedStore`, SQLite WAL, PostgreSQL 17, Redis/Valkey, two-transaction `DurableHost`, schedules, and event-sourced compaction |
 | [Telegram Ecosystem & Intake](telegram-guide.md) | Deep links, inline mode, Telegram Stars & fiat payments, paid media, `relega-i18n`, `relega-telegram-webapp`, Business connections, metrics, and polling/webhook `AckBoundary` |
+
+## Discord API v10 & Omni-Channel
+
+| Guide | Covers |
+| --- | --- |
+| [Discord API v10 Stack](discord-guide.md) | 552 OpenAPI 3.1.0 models & 250 REST requests, Sans-I/O rate limiter, Gateway v10 sharding (`zlib`/`zstd`), bounded cache, Axum Ed25519 Interactions, Voice v8 + DAVE E2EE + Lavalink v4, Activities OAuth2/PKCE, and Cluster Discord |
+| [Discord Compile-Time DSLs](discord-dsl.md) | `SlashCommands`, `SlashChoice`, `ContextCommands`, `CustomId`, `DiscordModal`, `ui!`, `embed!`, `md!`, `discord_dialog!`, auto-defer 3s watchdog, static intent inference, and `discord_conversation()` |
+| [Omni-Channel Shared Actors](omni-channel.md) | `relega-omni`, `#[derive(OmniCommands)]`, `omni_dialog!`, `OmniScreen`/`OmniForm`/`OmniRichText`, per-channel `ChannelOptions`, atomic `/link <code>` account linking, and `omni_conversation()` |
 
 ## Testing, deployment & beyond Telegram
 

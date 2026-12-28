@@ -35,7 +35,8 @@ The key determines which events share state. The adapter determines how to read 
 | [Device text](../examples/room/examples/device.rs) | Firmware-decoded text frame | Actor retained by the firmware | Nonblocking board queue |
 | [Device sensor](../examples/room/examples/device.rs) | `Visit` with a command ID | Explicit room address | A fact held until acknowledged |
 | [Telegram](../tests/scenes.rs) | Generated `Update` | `(chat_id, sender_id)` by default (`by_chat_and_sender`) | `ChatTarget` (including forum thread IDs) |
-| [Discord](../examples/discord/README.md) | `MESSAGE_CREATE` / `INTERACTION_CREATE` (`twilight-model`) | `(guild, channel, user)`, DM `(channel, user)`, or explicit `(guild, channel)` | Originating `ReplyTarget` (`ChannelMessage`, `InteractionCallback`, `ComponentUpdate`) |
+| [Discord](../examples/discord/README.md) | `MESSAGE_CREATE` / `INTERACTION_CREATE` (`relega-discord` + `relega-discord-types`) | `(guild, channel, user)`, DM `(channel, user)`, or explicit `(guild, channel)` | Originating `ReplyTarget` (`ChannelMessage`, `InteractionCallback`, `ComponentUpdate`) |
+| [Omni-Channel](../examples/omnichannel/README.md) | Normalized `OmniEvent` across Telegram, Discord, and Web | `OmniKey::PerChannel` or shared `OmniKey::LinkedAccount` via `/link <code>` | Rendered Telegram HTML+Keyboard, Discord Components V2/Modals V2, or Web JSON |
 
 ![Authenticated WebRooms & Recovery Flow (D2)](diagrams/d2/06-webrooms-recovery-flow.svg)
 *(Source: [`06-webrooms-recovery-flow.d2`](diagrams/d2/06-webrooms-recovery-flow.d2) · [PNG](diagrams/d2/06-webrooms-recovery-flow.png))*
@@ -145,7 +146,8 @@ Each arrow is a verified workspace or transport boundary. The shared [profile so
 | Example | [`relega-room`](../examples/room/README.md) | Shared registration scene, `GroupRoom`, visitor counter, and ESP32 device adapter | Only core at runtime. Host tests use the cluster simulator |
 | Example | [`relega-webchat`](../examples/webchat/README.md) | Anonymous WebSocket demo | Builds with `telegram` disabled on both core and registry |
 | Example | [`relega-webrooms`](../examples/webrooms/README.md) | Authenticated rooms and `v = 2` recovery on `MemoryDurableHost` / `ClusterNode`, plus optional SQLite WAL (`--features durable`) | Default build has zero Telegram and zero SQLite/rusqlite (`cargo relega graph`) |
-| Example | [`relega-discord-example`](../examples/discord/README.md) | Standalone Discord adapter on `twilight` 0.18, plus optional SQLite outbox (`--features durable`) | Default build has zero Telegram and zero SQLite/rusqlite (`cargo relega graph`) |
+| Example | [`relega-discord-example`](../examples/discord/README.md) | Standalone native Discord API v10 adapter (`relega-discord`, zero `twilight`), plus optional SQLite outbox (`--features durable`) | Default build has zero Telegram, zero `twilight`, and zero SQLite/rusqlite (`cargo relega graph`) |
+| Example | [`relega-omnichannel-example`](../examples/omnichannel/README.md) | Single `SupportDeskActor` running simultaneously on Telegram, Discord, and Web (Axum) over SQLite with `/link <code>` handoff | Uses `relega-omni` (`all-channels`), `relega-sqlite`, and Axum |
 | Example | [`relega-group`](../examples/group/README.md) | Group bot with personal/group/global SQLite counters, persisted `/remind` jobs, and scoped menus | Uses `relega-sqlite`, `relega-storage`, and `relega-tokio` |
 | Example | [`relega-webhook-example`](../examples/webhook/README.md) | Embedded Telegram webhook inside an existing Axum HTTP app | Uses `relega` with `default-features = false, features = ["axum"]` |
 | Example | [`relega-restaurant`](../examples/restaurant/README.md) | Bella Vista restaurant booking example with live-message dialogs, widgets, embedded address subdialog, RU/EN TOML catalogs, and SQLite OS crash matrix | Uses `relega-flow` (`dialog`) and `relega-i18n` (`telegram`), with `relega-sqlite` and `relega-testing` (`dialog`) in dev-dependencies |

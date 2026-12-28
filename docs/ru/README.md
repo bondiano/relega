@@ -4,11 +4,13 @@
 
 ![Реле Relega, направляющее сигналы в очереди акторов по ключам и исходящие сообщения](../assets/hero-book.jpg)
 
-Relega объединяет типизированный Rust-фреймворк для stateful-агентов и Telegram-ботов на Bot API 10.5. В основе лежат акторы по ключам, compile-time DSL без внешних зависимостей, подключаемые хранилища и переносимое `#![no_std]`-ядро.
+Relega объединяет типизированный Rust-фреймворк для stateful-агентов, **Telegram Bot API 10.5**, собственного стека **Discord API v10** и **омниканальных общих акторов** (Telegram + Discord + Web). В основе лежат акторы по ключам, compile-time DSL без внешних зависимостей, подключаемые хранилища и переносимое `#![no_std]`-ядро.
 
 ## Маршруты чтения
 
 - **Начинаете с Telegram-бота?** Откройте [Bot API 10.5](bot-api-10.5.md), [Роутер и команды](router.md), [Ответы, форматирование и стриминг](replies.md) и [стартовый шаблон](../../templates/bot/README.md).
+- **Пишете нативного Discord-бота на API v10?** Переходите к [Стек Discord API v10](discord-guide.md) и [Compile-time DSL для Discord](discord-dsl.md) (Components V2, Modals V2, Gateway v10, Voice DAVE/Lavalink, Activities, без `twilight`).
+- **Нужен один актор сразу в Telegram, Discord и Web?** Читайте [Омниканальные акторы](omni-channel.md) и смотрите пример [`examples/omnichannel`](../../examples/omnichannel/README.md).
 - **Нужны многошаговые сценарии и экраны?** Сравните [Короткие ожидания и сцены](scenes.md), [Персистентные флоу](flows.md), [Живые диалоги](dialogs.md) и справочник [DSL на этапе компиляции](dsl.md).
 - **Готовите бота к продакшену?** Изучите [Внедрение зависимостей и права доступа](dependency-injection.md), [Хранение состояния, сессии и расписание](storage.md), [Тестирование](testing.md) и [Деплой и эксплуатация](operations.md).
 - **Работаете без Telegram, на ESP32 или в кластере?** Переходите к главам [Переносимые агенты без Telegram](portable-agents.md), [Архитектура](architecture.md), [Сообщения, доставка и восстановление](messaging.md), [Встраиваемые системы и ESP32](esp32.md) и [Распределённые кластеры](cluster.md).
@@ -29,6 +31,14 @@ Relega объединяет типизированный Rust-фреймворк
 | [Внедрение зависимостей и права доступа](dependency-injection.md) | `Provides<T>` + `Res<T>`, `State<S>`, `TurnScope`, `!Sync`-доказательства `Grant<T>` и `.authorize(check, on_deny)` |
 | [Хранение состояния, сессии и расписание](storage.md) | `KeyValueStore`, `VersionedSessionStore`, `SharedStore`, SQLite WAL, PostgreSQL 17, Redis/Valkey, двутранзакционный `DurableHost`, расписание и компакция event sourcing |
 | [Экосистема Telegram и границы приёма](telegram-guide.md) | Deep links, inline-режим, Telegram Stars и фиатные платежи, платные медиа, `relega-i18n`, `relega-telegram-webapp`, Telegram Business, метрики и границы подтверждения (`AckBoundary`) |
+
+## Discord API v10 и омниканальные боты
+
+| Глава | Что внутри |
+| --- | --- |
+| [Стек Discord API v10](discord-guide.md) | 552 модели OpenAPI 3.1.0 и 250 REST-операций, Sans-I/O лимитер, Gateway v10 (`zlib`/`zstd`), кеш с расчётом прав, Axum Ed25519 Interactions, Voice v8 + DAVE E2EE + Lavalink v4, Activities OAuth2/PKCE и кластер Discord |
+| [Compile-time DSL для Discord](discord-dsl.md) | `SlashCommands`, `SlashChoice`, `ContextCommands`, `CustomId`, `DiscordModal`, `ui!`, `embed!`, `md!`, `discord_dialog!`, авто-defer до 3 секунд, статический вывод интентов и `discord_conversation()` |
+| [Омниканальные акторы](omni-channel.md) | `relega-omni`, `#[derive(OmniCommands)]`, `omni_dialog!`, `OmniScreen`/`OmniForm`/`OmniRichText`, настройки каналов `ChannelOptions`, одноразовая привязка `/link <code>` и `omni_conversation()` |
 
 ## Тестирование, эксплуатация и работа без Telegram
 

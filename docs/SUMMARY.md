@@ -19,6 +19,12 @@
 - [Storage, Sessions & Schedules](storage.md)
 - [Telegram Ecosystem & Intake](telegram-guide.md)
 
+# Building Discord & Omni-Channel Bots
+
+- [Discord API v10 Stack](discord-guide.md)
+- [Discord Compile-Time DSLs](discord-dsl.md)
+- [Omni-Channel (Telegram + Discord + Web)](omni-channel.md)
+
 # Testing & Production
 
 - [Testing](testing.md)
