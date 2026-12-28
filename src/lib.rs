@@ -31,6 +31,8 @@ pub mod ctx;
 pub mod deep_link_api;
 #[cfg(feature = "discord")]
 pub mod discord;
+#[cfg(feature = "omni")]
+pub mod omni;
 #[cfg(feature = "telegram")]
 pub mod prelude;
 #[cfg(all(feature = "telegram", feature = "std"))]

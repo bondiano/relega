@@ -26,6 +26,8 @@ mod gate;
 #[cfg(feature = "dialog")]
 pub mod graph;
 pub mod mock;
+#[cfg(feature = "omni")]
+pub mod omni;
 pub mod render;
 #[cfg(feature = "tokio")]
 pub mod rig;
@@ -45,6 +47,8 @@ pub use discord::{
     DiscordConversation, DiscordMockTransport, RecordedDiscordTurn, discord_conversation,
 };
 pub use gate::{Gate, Pause, WaitEntered};
+#[cfg(feature = "omni")]
+pub use omni::{OmniConversation, RecordedOmniTurn, omni_conversation};
 #[cfg(feature = "tokio")]
 pub use rig::{
     PendingTurn, PollHarness, Rig, RigBuilder, TurnReport, UpdateFeed, rig, rig_with,

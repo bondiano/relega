@@ -10,6 +10,7 @@ mod discord_commands;
 mod discord_custom_id;
 mod discord_modal;
 mod discord_ui;
+mod omni;
 mod radio_choice;
 mod translate;
 
@@ -901,4 +902,18 @@ pub fn md(input: TokenStream) -> TokenStream {
 pub fn discord_dialog(input: TokenStream) -> TokenStream {
     discord_ui::expand_discord_dialog(input)
         .unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Derive a cross-channel command enum (`relega_omni::OmniCommand`) shared simultaneously
+/// across Telegram, Discord, and Web.
+#[proc_macro_derive(OmniCommands, attributes(command, omni))]
+pub fn derive_omni_commands(input: TokenStream) -> TokenStream {
+    omni::expand_omni_commands(input).unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Declare a compile-time-validated multi-channel interactive dialog (`OmniScreen`) whose
+/// fenced `@<rev>` action IDs fit both Telegram's 64-byte and Discord's 100-byte limits.
+#[proc_macro]
+pub fn omni_dialog(input: TokenStream) -> TokenStream {
+    omni::expand_omni_dialog(input).unwrap_or_else(|(span, message)| diagnostic(span, message))
 }

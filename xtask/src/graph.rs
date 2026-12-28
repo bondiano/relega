@@ -508,6 +508,7 @@ fn check_binary_targets(from: &str, targets: &[Target], errors: &mut Vec<String>
         "relega-webchat" => &["relega-webchat"],
         "relega-webrooms" => &["relega-webrooms"],
         "relega-discord-example" => &["relega-discord-example"],
+        "relega-omnichannel-example" => &["relega-omnichannel-example"],
         "relega-group" => &["relega-group"],
         "relega-restaurant" => &["relega-restaurant"],
         "relega-store" => &["relega-store"],
@@ -917,6 +918,22 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                 ) | ("dev", "pretty_assertions" | "tempfile")
             ) || (kind == "normal" && optional && matches!(to, "relega-sqlite" | "relega-storage")),
         ),
+        "relega-omnichannel-example" => Some(matches!(
+            (kind, to),
+            (
+                "normal",
+                "axum"
+                    | "relega-discord"
+                    | "relega-omni"
+                    | "relega-sqlite"
+                    | "relega-storage"
+                    | "relega-telegram-types"
+                    | "serde"
+                    | "serde_json"
+                    | "tokio"
+                    | "tracing"
+            ) | ("dev", "pretty_assertions" | "tempfile" | "tower")
+        )),
         "relega-webhook-example" => Some(matches!(
             (kind, to),
             (
@@ -1048,6 +1065,7 @@ fn permitted(
                         | "relega-discord-cache"
                         | "relega-discord-client"
                         | "relega-discord-types"
+                        | "relega-omni"
                         | "relega-tokio"
                         | "relega-flow"
                         | "relega-storage"
@@ -1066,6 +1084,7 @@ fn permitted(
                         | "relega-discord-types"
                         | "relega-flow"
                         | "relega-i18n"
+                        | "relega-omni"
                         | "relega-telegram-client"
                         | "relega-telegram-reqwest"
                         | "relega-telegram-types"
@@ -1158,6 +1177,10 @@ fn permitted(
                 matches!(to, "parking_lot" | "serde_json" | "thiserror" | "tokio")
                     || (kind == "dev" && matches!(to, "pretty_assertions" | "serde"))
             }
+            "relega-omni" => {
+                matches!(to, "serde" | "serde_json" | "sha2" | "thiserror")
+                    || (kind == "dev" && matches!(to, "pretty_assertions" | "tokio"))
+            }
             "relega-telegram-ureq" => {
                 matches!((kind, to), ("normal", "ureq") | ("dev", "serde_json"))
             }
@@ -1209,6 +1232,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-webchat"
             | "relega-webrooms"
             | "relega-discord-example"
+            | "relega-omnichannel-example"
             | "relega-group"
             | "relega-restaurant"
             | "relega-store"
@@ -1251,6 +1275,13 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
                 "relega-flow",
                 "relega-i18n",
                 "relega-macros",
+            ],
+            "relega-omni" => &[
+                "relega-discord",
+                "relega-discord-types",
+                "relega-macros",
+                "relega-storage",
+                "relega-telegram-types",
             ],
             "relega-telegram-http" => &["relega-telegram-client"],
             "relega-telegram-reqwest" | "relega-telegram-ureq" => {

@@ -1,0 +1,36 @@
+[package]
+name = "relega-omni"
+description = "Omni-channel shared actor layer unifying Telegram, Discord, and Web with cross-channel account linking, portable screens/forms, and per-channel overrides"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["omnichannel", "telegram", "discord", "web", "actors"]
+categories = ["api-bindings", "asynchronous"]
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+telegram = ["dep:relega-telegram-types"]
+discord = ["dep:relega-discord-types", "dep:relega-discord"]
+web = []
+all-channels = ["telegram", "discord", "web"]
+
+[dependencies]
+relega-discord = { workspace = true, optional = true }
+relega-discord-types = { workspace = true, optional = true }
+relega-macros.workspace = true
+relega-storage.workspace = true
+relega-telegram-types = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }

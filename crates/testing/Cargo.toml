@@ -18,6 +18,7 @@ default = []
 tokio = ["dep:relega-tokio", "dep:tokio"]
 dialog = ["dep:relega-flow", "dep:relega-storage"]
 discord = ["dep:relega-discord", "dep:relega-discord-cache", "dep:relega-discord-client", "dep:relega-discord-types", "dep:tokio"]
+omni = ["dep:relega-omni", "dep:relega-storage", "dep:tokio"]
 
 [dependencies]
 relega-discord = { workspace = true, optional = true }
@@ -27,6 +28,7 @@ relega-discord-types = { workspace = true, optional = true }
 relega-telegram-client = { workspace = true, features = ["serde-deserialize"] }
 relega-core = { workspace = true, features = ["std", "telegram"] }
 relega-flow = { workspace = true, optional = true, features = ["dialog"] }
+relega-omni = { workspace = true, optional = true, features = ["all-channels"] }
 relega-storage = { workspace = true, optional = true }
 relega-tokio = { workspace = true, optional = true, features = ["telegram"] }
 relega-telegram-types.workspace = true
@@ -50,3 +52,7 @@ required-features = ["dialog"]
 [[test]]
 name = "discord_conversation"
 required-features = ["discord"]
+
+[[test]]
+name = "omni_conversation"
+required-features = ["omni"]

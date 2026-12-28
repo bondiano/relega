@@ -250,6 +250,7 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
+ "serde_json",
  "serde_path_to_error",
  "serde_urlencoded",
  "sha1",
@@ -2490,6 +2491,7 @@ dependencies = [
  "relega-flow",
  "relega-i18n",
  "relega-macros",
+ "relega-omni",
  "relega-telegram-client",
  "relega-telegram-reqwest",
  "relega-telegram-types",
@@ -2931,6 +2933,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "relega-omni"
+version = "0.1.0"
+dependencies = [
+ "pretty_assertions",
+ "relega-discord",
+ "relega-discord-types",
+ "relega-macros",
+ "relega-storage",
+ "relega-telegram-types",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "relega-omnichannel-example"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "pretty_assertions",
+ "relega-discord",
+ "relega-omni",
+ "relega-sqlite",
+ "relega-storage",
+ "relega-telegram-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "relega-postgres"
 version = "0.1.0"
 dependencies = [
@@ -3126,6 +3164,7 @@ dependencies = [
  "relega-discord-client",
  "relega-discord-types",
  "relega-flow",
+ "relega-omni",
  "relega-storage",
  "relega-telegram-client",
  "relega-telegram-types",

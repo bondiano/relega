@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["benchmarks", "crates/*", "examples/discord", "examples/group", "examples/restaurant", "examples/room", "examples/store", "examples/webchat", "examples/webrooms", "examples/webhook", "xtask"]
+members = ["benchmarks", "crates/*", "examples/discord", "examples/group", "examples/omnichannel", "examples/restaurant", "examples/room", "examples/store", "examples/webchat", "examples/webrooms", "examples/webhook", "xtask"]
 exclude = [
     "templates/bot",
     "tests/standalone/adapters-bot",
@@ -57,6 +57,7 @@ relega-discord-cache = { path = "crates/discord-cache", version = "0.1.0" }
 relega-discord-voice = { path = "crates/discord-voice", version = "0.1.0", default-features = false }
 relega-discord-activities = { path = "crates/discord-activities", version = "0.1.0" }
 relega-discord = { path = "crates/discord", version = "0.1.0", default-features = false }
+relega-omni = { path = "crates/omni", version = "0.1.0", default-features = false }
 relega-telegram-types = { path = "crates/telegram-types", version = "0.1.0" }
 relega-axum = { path = "crates/axum", version = "0.1.0" }
 relega-telegram-client = { path = "crates/telegram-client", version = "0.1.0" }
@@ -151,6 +152,10 @@ discord-ureq = ["discord", "relega-discord/ureq"]
 discord-voice = ["discord", "relega-discord/voice"]
 discord-lavalink = ["discord", "relega-discord/lavalink"]
 discord-activities = ["discord", "relega-discord/activities"]
+omni = ["dep:relega-omni", "std"]
+omni-telegram = ["omni", "telegram", "relega-omni/telegram"]
+omni-discord = ["omni", "discord", "relega-omni/discord"]
+omni-all = ["omni-telegram", "omni-discord", "web", "relega-omni/web"]
 web = ["dep:relega-axum", "relega-axum/ws", "tokio"]
 regex = ["relega-core/regex", "std"]
 flow = ["dep:relega-flow", "std"]
@@ -169,6 +174,7 @@ axum = ["dep:relega-axum", "tokio"]
 relega-discord = { workspace = true, optional = true }
 relega-discord-types = { workspace = true, optional = true }
 relega-discord-client = { workspace = true, default-features = false, optional = true }
+relega-omni = { workspace = true, optional = true }
 relega-telegram-types = { workspace = true, optional = true }
 relega-core = { workspace = true, default-features = false }
 relega-macros.workspace = true

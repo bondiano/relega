@@ -444,6 +444,21 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
                 "relega-discord",
                 "-p",
                 "relega-discord-example",
+                "-p",
+                "relega-omni",
+                "-p",
+                "relega-omnichannel-example",
+            ])?;
+            cargo(&["test", "--locked", "-p", "relega-omni", "--all-features"])?;
+            cargo(&[
+                "test",
+                "--locked",
+                "-p",
+                "relega-testing",
+                "--features",
+                "omni",
+                "--test",
+                "omni_conversation",
             ])?;
             cargo(&[
                 "test",
@@ -663,6 +678,7 @@ fn lint() -> Result<()> {
         "relega-discord-ratelimit",
         "relega-discord-gateway",
         "relega-discord-voice",
+        "relega-omni",
         "relega-flow",
         "relega-i18n",
         "relega-testing",
@@ -679,6 +695,10 @@ fn lint() -> Result<()> {
         "discord-voice",
         "discord-lavalink",
         "discord-activities",
+        "omni",
+        "omni-telegram",
+        "omni-discord",
+        "omni-all",
         "web",
         "regex",
         "flow",

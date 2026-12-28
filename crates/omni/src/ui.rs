@@ -1,0 +1,638 @@
+//! Portable rich text, interactive screens, forms, and per-channel override options that
+//! compile cleanly to Telegram, Discord (Components V2 / Modals V2), and Web JSON.
+
+use std::fmt::Write as _;
+
+#[cfg(feature = "discord")]
+use relega_discord_types::components::{
+    ActionRowChild, ContainerChild, MessageComponent, ModalComponent, ModalLabelChild, action_row,
+    button, container, link_button, modal, modal_label, modal_text_input, text_display,
+};
+#[cfg(feature = "discord")]
+use relega_discord_types::models::{
+    ButtonStyleTypes, CreateInteractionResponseBodyUnion, TextInputStyleTypes,
+};
+#[cfg(feature = "telegram")]
+use relega_telegram_types::model::{InlineKeyboardButton, InlineKeyboardMarkup};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// Per-channel presentation overrides for Telegram replies.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramOptions {
+    /// Deliver message silently without notification sound.
+    pub disable_notification: bool,
+    /// Prevent forwarding/saving message content.
+    pub protect_content: bool,
+    /// Optional forum topic / thread ID.
+    pub message_thread_id: Option<i64>,
+    /// Disable URL link preview expansion.
+    pub disable_web_page_preview: bool,
+}
+
+/// Per-channel presentation overrides for Discord replies.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscordOptions {
+    /// Send reply visible only to the invoking user (`MessageFlags::EPHEMERAL`).
+    pub ephemeral: bool,
+    /// Suppress link embeds (`MessageFlags::SUPPRESS_EMBEDS`).
+    pub suppress_embeds: bool,
+    /// Render screens using Discord Components V2 containers (`IS_COMPONENTS_V2`).
+    pub use_components_v2: bool,
+    /// Optional accent color for Components V2 `Container` (`0xRRGGBB`).
+    pub accent_color: Option<u32>,
+}
+
+/// Per-channel presentation overrides for Web UI frames.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebOptions {
+    /// Render as a transient toast notification instead of appending to chat history.
+    pub toast: bool,
+    /// Optional frontend event channel/tag (e.g. `"notification"`, `"wizard"`).
+    pub event_tag: Option<String>,
+}
+
+/// Extra per-channel settings attached to any portable [`OmniScreen`] or [`crate::OmniReply`].
+///
+/// Write business logic once while keeping full fine-grained control over Telegram, Discord,
+/// and Web behavior.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelOptions {
+    /// Telegram-specific delivery flags.
+    pub telegram: TelegramOptions,
+    /// Discord-specific delivery flags.
+    pub discord: DiscordOptions,
+    /// Web-specific rendering flags.
+    pub web: WebOptions,
+}
+
+impl ChannelOptions {
+    /// Create default channel options (Components V2 enabled for Discord screens).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            discord: DiscordOptions {
+                use_components_v2: true,
+                ..DiscordOptions::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Configure Telegram-specific overrides.
+    #[must_use]
+    pub fn with_telegram(mut self, f: impl FnOnce(&mut TelegramOptions)) -> Self {
+        f(&mut self.telegram);
+        self
+    }
+
+    /// Configure Discord-specific overrides.
+    #[must_use]
+    pub fn with_discord(mut self, f: impl FnOnce(&mut DiscordOptions)) -> Self {
+        f(&mut self.discord);
+        self
+    }
+
+    /// Configure Web-specific overrides.
+    #[must_use]
+    pub fn with_web(mut self, f: impl FnOnce(&mut WebOptions)) -> Self {
+        f(&mut self.web);
+        self
+    }
+}
+
+/// One formatted span inside an [`OmniRichText`] document.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OmniTextSpan {
+    /// Escaped plain text.
+    Plain {
+        /// Literal text.
+        text: String,
+    },
+    /// Bold emphasis.
+    Bold {
+        /// Text content.
+        text: String,
+    },
+    /// Italic emphasis.
+    Italic {
+        /// Text content.
+        text: String,
+    },
+    /// Inline monospace code.
+    Code {
+        /// Code text.
+        text: String,
+    },
+    /// Fenced code block.
+    CodeBlock {
+        /// Optional language tag (e.g. `"rust"`).
+        lang: Option<String>,
+        /// Block source.
+        code: String,
+    },
+    /// Hyperlink with visible label.
+    Link {
+        /// Visible anchor text.
+        label: String,
+        /// Target URL.
+        url: String,
+    },
+    /// Line break.
+    Newline,
+}
+
+/// Portable formatted text AST compiling cleanly to Telegram HTML, Discord Markdown, Web HTML,
+/// and plain text with automatic per-platform escaping.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmniRichText {
+    /// Ordered text spans.
+    pub spans: Vec<OmniTextSpan>,
+}
+
+impl OmniRichText {
+    /// Start an empty rich text builder.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { spans: Vec::new() }
+    }
+
+    /// Create rich text containing a single plain-text span.
+    #[must_use]
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            spans: vec![OmniTextSpan::Plain { text: text.into() }],
+        }
+    }
+
+    /// Append plain text.
+    #[must_use]
+    pub fn push_plain(mut self, text: impl Into<String>) -> Self {
+        self.spans.push(OmniTextSpan::Plain { text: text.into() });
+        self
+    }
+
+    /// Append bold text.
+    #[must_use]
+    pub fn push_bold(mut self, text: impl Into<String>) -> Self {
+        self.spans.push(OmniTextSpan::Bold { text: text.into() });
+        self
+    }
+
+    /// Append italic text.
+    #[must_use]
+    pub fn push_italic(mut self, text: impl Into<String>) -> Self {
+        self.spans.push(OmniTextSpan::Italic { text: text.into() });
+        self
+    }
+
+    /// Append inline monospace code.
+    #[must_use]
+    pub fn push_code(mut self, text: impl Into<String>) -> Self {
+        self.spans.push(OmniTextSpan::Code { text: text.into() });
+        self
+    }
+
+    /// Append a hyperlink.
+    #[must_use]
+    pub fn push_link(mut self, label: impl Into<String>, url: impl Into<String>) -> Self {
+        self.spans.push(OmniTextSpan::Link {
+            label: label.into(),
+            url: url.into(),
+        });
+        self
+    }
+
+    /// Append a line break.
+    #[must_use]
+    pub fn push_newline(mut self) -> Self {
+        self.spans.push(OmniTextSpan::Newline);
+        self
+    }
+
+    /// Render as Telegram `ParseMode::Html` with strict HTML entity escaping.
+    #[must_use]
+    pub fn to_telegram_html(&self) -> String {
+        let mut out = String::new();
+        for span in &self.spans {
+            match span {
+                OmniTextSpan::Plain { text } => out.push_str(&escape_html(text)),
+                OmniTextSpan::Bold { text } => {
+                    let _ = write!(out, "<b>{}</b>", escape_html(text));
+                }
+                OmniTextSpan::Italic { text } => {
+                    let _ = write!(out, "<i>{}</i>", escape_html(text));
+                }
+                OmniTextSpan::Code { text } => {
+                    let _ = write!(out, "<code>{}</code>", escape_html(text));
+                }
+                OmniTextSpan::CodeBlock { lang, code } => {
+                    if let Some(l) = lang {
+                        let _ = write!(
+                            out,
+                            "<pre><code class=\"language-{}\">{}</code></pre>",
+                            escape_html(l),
+                            escape_html(code)
+                        );
+                    } else {
+                        let _ = write!(out, "<pre>{}</pre>", escape_html(code));
+                    }
+                }
+                OmniTextSpan::Link { label, url } => {
+                    let _ = write!(
+                        out,
+                        "<a href=\"{}\">{}</a>",
+                        escape_html(url),
+                        escape_html(label)
+                    );
+                }
+                OmniTextSpan::Newline => out.push('\n'),
+            }
+        }
+        out
+    }
+
+    /// Render as Discord Markdown with automatic escaping.
+    #[must_use]
+    pub fn to_discord_markdown(&self) -> String {
+        let mut out = String::new();
+        for span in &self.spans {
+            match span {
+                OmniTextSpan::Plain { text } => out.push_str(&escape_discord_md(text)),
+                OmniTextSpan::Bold { text } => {
+                    let _ = write!(out, "**{}**", escape_discord_md(text));
+                }
+                OmniTextSpan::Italic { text } => {
+                    let _ = write!(out, "*{}*", escape_discord_md(text));
+                }
+                OmniTextSpan::Code { text } => {
+                    let _ = write!(out, "`{}`", text.replace('`', "'"));
+                }
+                OmniTextSpan::CodeBlock { lang, code } => {
+                    let _ = write!(
+                        out,
+                        "```{}\n{}\n```",
+                        lang.as_deref().unwrap_or(""),
+                        code.replace("```", "` ` `")
+                    );
+                }
+                OmniTextSpan::Link { label, url } => {
+                    let _ = write!(out, "[{}](<{}>)", escape_discord_md(label), url);
+                }
+                OmniTextSpan::Newline => out.push('\n'),
+            }
+        }
+        out
+    }
+
+    /// Render as plain unformatted text.
+    #[must_use]
+    pub fn to_plain_text(&self) -> String {
+        let mut out = String::new();
+        for span in &self.spans {
+            match span {
+                OmniTextSpan::Plain { text }
+                | OmniTextSpan::Bold { text }
+                | OmniTextSpan::Italic { text }
+                | OmniTextSpan::Code { text } => out.push_str(text),
+                OmniTextSpan::CodeBlock { code, .. } => out.push_str(code),
+                OmniTextSpan::Link { label, url } => {
+                    let _ = write!(out, "{label} ({url})");
+                }
+                OmniTextSpan::Newline => out.push('\n'),
+            }
+        }
+        out
+    }
+}
+
+/// Visual button emphasis shared across Discord button styles and Web UI components.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OmniButtonStyle {
+    /// Primary call-to-action.
+    #[default]
+    Primary,
+    /// Secondary neutral action.
+    Secondary,
+    /// Confirm / approve action.
+    Success,
+    /// Destructive / cancel action.
+    Danger,
+}
+
+/// Interactive button inside an [`OmniScreen`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmniButton {
+    /// Wire action identifier (`<= 64` bytes to stay portable across Telegram & Discord).
+    pub action_id: String,
+    /// Visible button label.
+    pub label: String,
+    /// Visual style hint.
+    pub style: OmniButtonStyle,
+    /// Optional external URL (renders as a link button instead of a callback action).
+    pub url: Option<String>,
+}
+
+impl OmniButton {
+    /// Construct a primary callback action button.
+    #[must_use]
+    pub fn primary(action_id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            action_id: action_id.into(),
+            label: label.into(),
+            style: OmniButtonStyle::Primary,
+            url: None,
+        }
+    }
+
+    /// Construct a styled callback action button.
+    #[must_use]
+    pub fn styled(
+        style: OmniButtonStyle,
+        action_id: impl Into<String>,
+        label: impl Into<String>,
+    ) -> Self {
+        Self {
+            action_id: action_id.into(),
+            label: label.into(),
+            style,
+            url: None,
+        }
+    }
+
+    /// Construct an external URL link button.
+    #[must_use]
+    pub fn link(url: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            action_id: String::new(),
+            label: label.into(),
+            style: OmniButtonStyle::Secondary,
+            url: Some(url.into()),
+        }
+    }
+}
+
+/// Portable interactive screen rendering to Telegram `InlineKeyboardMarkup`, Discord Components V2
+/// `Container`, and Web JSON frames.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmniScreen {
+    /// Screen heading / title.
+    pub title: String,
+    /// Rich formatted body.
+    pub body: OmniRichText,
+    /// Button rows.
+    pub rows: Vec<Vec<OmniButton>>,
+    /// Per-channel extra presentation settings.
+    pub options: ChannelOptions,
+}
+
+impl OmniScreen {
+    /// Create a portable screen with default channel options.
+    #[must_use]
+    pub fn new(title: impl Into<String>, body: OmniRichText) -> Self {
+        Self {
+            title: title.into(),
+            body,
+            rows: Vec::new(),
+            options: ChannelOptions::new(),
+        }
+    }
+
+    /// Append a row of buttons.
+    #[must_use]
+    pub fn row(mut self, buttons: Vec<OmniButton>) -> Self {
+        if !buttons.is_empty() {
+            self.rows.push(buttons);
+        }
+        self
+    }
+
+    /// Attach per-channel options.
+    #[must_use]
+    pub fn with_options(mut self, options: ChannelOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Render this screen into Telegram HTML text + [`InlineKeyboardMarkup`].
+    #[cfg(feature = "telegram")]
+    #[must_use]
+    pub fn render_telegram(&self) -> (String, InlineKeyboardMarkup) {
+        let text = format!(
+            "<b>{}</b>\n\n{}",
+            escape_html(&self.title),
+            self.body.to_telegram_html()
+        );
+        let inline_keyboard: Vec<Vec<InlineKeyboardButton>> = self
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|b| {
+                        let mut btn = InlineKeyboardButton::new(b.label.clone());
+                        if let Some(url) = &b.url {
+                            btn.url = Some(url.clone());
+                        } else {
+                            btn.callback_data = Some(b.action_id.clone());
+                        }
+                        btn
+                    })
+                    .collect()
+            })
+            .collect();
+        (text, InlineKeyboardMarkup::new(inline_keyboard))
+    }
+
+    /// Render this screen into a Discord Components V2 `Container` tree (`IS_COMPONENTS_V2`).
+    #[cfg(feature = "discord")]
+    #[must_use]
+    pub fn render_discord_v2(&self) -> Vec<MessageComponent> {
+        let mut children = vec![ContainerChild::TextDisplay(text_display(format!(
+            "### {}\n{}",
+            escape_discord_md(&self.title),
+            self.body.to_discord_markdown()
+        )))];
+
+        for row in &self.rows {
+            let btns: Vec<ActionRowChild> = row
+                .iter()
+                .take(5)
+                .map(|b| {
+                    if let Some(url) = &b.url {
+                        ActionRowChild::Button(link_button(url.clone(), b.label.clone()))
+                    } else {
+                        let style = match b.style {
+                            OmniButtonStyle::Primary => ButtonStyleTypes::Primary,
+                            OmniButtonStyle::Secondary => ButtonStyleTypes::Secondary,
+                            OmniButtonStyle::Success => ButtonStyleTypes::Success,
+                            OmniButtonStyle::Danger => ButtonStyleTypes::Danger,
+                        };
+                        ActionRowChild::Button(button(style, b.action_id.clone(), b.label.clone()))
+                    }
+                })
+                .collect();
+            if !btns.is_empty() {
+                children.push(ContainerChild::ActionRow(action_row(btns)));
+            }
+        }
+        let accent = self
+            .options
+            .discord
+            .accent_color
+            .map_or(Some(0x58_65F2), |c| Some(i64::from(c)));
+        vec![MessageComponent::Container(container(children, accent))]
+    }
+
+    /// Render this screen into a structured JSON frame for Web / WebSocket clients.
+    #[must_use]
+    pub fn render_web_json(&self) -> Value {
+        json!({
+            "kind": "screen",
+            "title": self.title,
+            "html": self.body.to_telegram_html(),
+            "plain": self.body.to_plain_text(),
+            "rows": self.rows,
+            "web": self.options.web,
+        })
+    }
+}
+
+/// One field in a portable [`OmniForm`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmniFormField {
+    /// Machine field identifier.
+    pub id: String,
+    /// Human-visible label.
+    pub label: String,
+    /// Optional placeholder hint.
+    pub placeholder: Option<String>,
+    /// Whether the field is required.
+    pub required: bool,
+    /// Whether to render as a multiline paragraph textarea.
+    pub multiline: bool,
+}
+
+/// Portable input form compiling to Discord Modals V2, Telegram sequential step prompts,
+/// and Web JSON form schemas.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmniForm {
+    /// Form identifier echoed on submission.
+    pub id: String,
+    /// Form modal / dialog title.
+    pub title: String,
+    /// Ordered input fields (up to 5 for Discord modal compatibility).
+    pub fields: Vec<OmniFormField>,
+}
+
+impl OmniForm {
+    /// Create an empty portable form.
+    #[must_use]
+    pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            fields: Vec::new(),
+        }
+    }
+
+    /// Append a text field.
+    #[must_use]
+    pub fn field(
+        mut self,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        required: bool,
+        multiline: bool,
+    ) -> Self {
+        self.fields.push(OmniFormField {
+            id: id.into(),
+            label: label.into(),
+            placeholder: None,
+            required,
+            multiline,
+        });
+        self
+    }
+
+    /// Render as a Discord Modals V2 (`type: 9`, `Label` + `TextInput`) callback payload.
+    #[cfg(feature = "discord")]
+    #[must_use]
+    pub fn render_discord_modal(&self) -> CreateInteractionResponseBodyUnion {
+        let children: Vec<ModalComponent> = self
+            .fields
+            .iter()
+            .take(5)
+            .map(|f| {
+                let style = if f.multiline {
+                    TextInputStyleTypes::Paragraph
+                } else {
+                    TextInputStyleTypes::Short
+                };
+                let mut input = modal_text_input(f.id.clone(), style, f.required);
+                input.placeholder.clone_from(&f.placeholder);
+                ModalComponent::Label(modal_label(
+                    f.label.clone(),
+                    None,
+                    ModalLabelChild::TextInput(input),
+                ))
+            })
+            .collect();
+        CreateInteractionResponseBodyUnion::ModalInteractionCallback(modal(
+            self.id.clone(),
+            self.title.clone(),
+            children,
+        ))
+    }
+
+    /// Render the `index`-th prompt for a linear Telegram text dialog fallback.
+    #[must_use]
+    pub fn render_telegram_prompt(&self, index: usize) -> Option<String> {
+        let f = self.fields.get(index)?;
+        let req = if f.required { "" } else { " (optional)" };
+        Some(format!(
+            "<b>{}</b> ({}/{}): Please enter {}{req}:",
+            escape_html(&self.title),
+            index + 1,
+            self.fields.len(),
+            escape_html(&f.label)
+        ))
+    }
+
+    /// Render as a Web JSON form schema.
+    #[must_use]
+    pub fn render_web_json(&self) -> Value {
+        json!({
+            "kind": "form",
+            "id": self.id,
+            "title": self.title,
+            "fields": self.fields,
+        })
+    }
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn escape_discord_md(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '*' | '_' | '~' | '`' | '|' | '>') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
