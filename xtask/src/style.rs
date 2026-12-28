@@ -67,6 +67,8 @@ pub(super) fn run(repo_root: &Path, fix: bool) -> Result<()> {
         errors.push(err.to_string());
     }
 
+    errors.extend(lint_crate_manifests(repo_root)?);
+
     if errors.is_empty() {
         if fixed_count > 0 {
             println!(
@@ -1089,6 +1091,62 @@ fn check_ci_workflow(path: &Path) -> Result<()> {
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", path.display()))?;
     check_ci_workflow_str(&yaml)
+}
+
+/// Enforce `T4` release hygiene across root and every `crates/*` manifest:
+/// each crate must declare `description`, `license`, and `readme = "README.md"`,
+/// and ship a non-empty `README.md` alongside its `Cargo.toml`.
+fn lint_crate_manifests(repo_root: &Path) -> Result<Vec<String>> {
+    let mut dirs = vec![repo_root.to_path_buf()];
+    let crates_dir = repo_root.join("crates");
+    if crates_dir.exists() {
+        for entry in fs::read_dir(&crates_dir)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to read {}", crates_dir.display()))?
+        {
+            let entry = entry.into_diagnostic()?;
+            if entry.file_type().into_diagnostic()?.is_dir()
+                && entry.path().join("Cargo.toml").exists()
+            {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    dirs.sort();
+    let mut findings = Vec::new();
+    for dir in dirs {
+        let manifest_path = dir.join("Cargo.toml");
+        let rel = manifest_path
+            .strip_prefix(repo_root)
+            .unwrap_or(&manifest_path);
+        let text = fs::read_to_string(&manifest_path)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to read {}", manifest_path.display()))?;
+        if !text.contains("description =") {
+            findings.push(format!("{}: missing package `description`", rel.display()));
+        }
+        if !text.contains("license.workspace = true") && !text.contains("license =") {
+            findings.push(format!("{}: missing package `license`", rel.display()));
+        }
+        if !text.contains(r#"readme = "README.md""#) {
+            findings.push(format!(
+                r#"{}: missing `readme = "README.md"`"#,
+                rel.display()
+            ));
+        }
+        let readme_path = dir.join("README.md");
+        if !readme_path.exists() {
+            findings.push(format!("{}: missing sibling README.md", rel.display()));
+        } else if fs::read_to_string(&readme_path)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to read {}", readme_path.display()))?
+            .trim()
+            .is_empty()
+        {
+            findings.push(format!("{}: sibling README.md is empty", rel.display()));
+        }
+    }
+    Ok(findings)
 }
 
 fn check_ci_workflow_str(yaml: &str) -> Result<()> {

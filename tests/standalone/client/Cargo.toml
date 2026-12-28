@@ -1,0 +1,12 @@
+[package]
+name = "relega-standalone-client"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+relega-client = { path = "../../../crates/client", default-features = false, features = ["std"] }
+relega-ureq = { path = "../../../crates/ureq" }
+
+[dev-dependencies]
+serde_json = "1"

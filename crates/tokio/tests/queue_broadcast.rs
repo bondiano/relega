@@ -10,9 +10,10 @@ use std::time::Duration;
 use relega_client::requests::{GetUpdates, SendMessage, SendPhoto};
 use relega_client::retry::RetryPolicy;
 use relega_client::{Client, ClientError, Execute, InputFile, Multipart, Request, Transport};
-use relega_tokio::TokioSleeper;
-use relega_tokio::broadcast::{Broadcast, broadcast_text};
+use relega_core::bot::{Bot, Change, Context, Plugin, Program};
+use relega_tokio::broadcast::{Broadcast, BroadcastHandle, broadcast_text};
 use relega_tokio::queue::{Pacing, PerChatLimits, QueueConfig, QueueRule, RequestQueue};
+use relega_tokio::{Registry, TokioSleeper};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::task::yield_now;
@@ -604,4 +605,238 @@ async fn compares_interactive_latency_control_vs_burst_vs_smooth_under_broadcast
     // 4. Same workload with two-priority interactive reserve achieves 0ms interactive latency!
     let with_reserve = measure_interactive_latency(true, Pacing::Burst, Pacing::Burst, true).await;
     assert_eq!(with_reserve, Duration::ZERO);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end M3 bot-level C6+T2 virtual-clock comparison, lazy cancellation, and report-drop memory release"
+)]
+#[tokio::test(start_paused = true)]
+async fn ac_m3_bot_level_c6_t2_burst_vs_smooth_cancel_waiters_and_report_drop() {
+    use relega_client::model::{Message, Update};
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    struct SourceDropGuard(Arc<AtomicUsize>);
+    impl Drop for SourceDropGuard {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct TrackedRecipient {
+        _msg: Message,
+        _guard: DropCounter,
+    }
+
+    type QueuedClient = Client<TimedTransport>;
+    type ActiveHandle = BroadcastHandle<TrackedRecipient, io::Error>;
+
+    #[derive(Clone)]
+    struct BotDeps {
+        api: QueuedClient,
+        interactive_rule: &'static str,
+        bulk_rule: &'static str,
+        broadcast_pacing: Pacing,
+        pulled: Arc<AtomicUsize>,
+        live_recipients: Arc<AtomicUsize>,
+        source_dropped: Arc<AtomicUsize>,
+        active_broadcast: Arc<Mutex<Option<ActiveHandle>>>,
+    }
+
+    struct BroadcastBotPlugin;
+
+    impl Plugin<(), ClientError<io::Error>, BotDeps, Update> for BroadcastBotPlugin {
+        async fn handle(
+            &self,
+            ctx: Context<'_, (), BotDeps, Update>,
+        ) -> Result<Change<()>, ClientError<io::Error>> {
+            let Some(msg) = ctx.update.message.as_deref() else {
+                return Ok(Change::Pass);
+            };
+            let text = msg.text.as_deref().unwrap_or_default();
+            if text == "/ping" {
+                ctx.deps
+                    .api
+                    .execute_with_rule(
+                        ctx.deps.interactive_rule,
+                        SendMessage::in_context(msg, "pong"),
+                    )
+                    .await?;
+                return Ok(Change::Handled);
+            }
+            if text == "/broadcast" {
+                let pulled = Arc::clone(&ctx.deps.pulled);
+                let live_recipients = Arc::clone(&ctx.deps.live_recipients);
+                let source_guard = SourceDropGuard(Arc::clone(&ctx.deps.source_dropped));
+                let bulk_rule = ctx.deps.bulk_rule;
+                let lazy_ids = (1_i64..=1_000).inspect(move |_| {
+                    let _keep = &source_guard;
+                    pulled.fetch_add(1, Ordering::SeqCst);
+                });
+                let handle = Broadcast::from_iter(ctx.deps.api.clone(), lazy_ids, move |c, id| {
+                    let live = Arc::clone(&live_recipients);
+                    async move {
+                        let sent = c
+                            .execute_with_rule(bulk_rule, SendMessage::new(id, "announcement"))
+                            .await?;
+                        live.fetch_add(1, Ordering::SeqCst);
+                        Ok(TrackedRecipient {
+                            _msg: sent,
+                            _guard: DropCounter(live),
+                        })
+                    }
+                })
+                .rate(30, Duration::from_secs(1))
+                .pacing(ctx.deps.broadcast_pacing)
+                .start()
+                .expect("start bot broadcast");
+                *ctx.deps.active_broadcast.lock().expect("active") = Some(handle);
+                return Ok(Change::Handled);
+            }
+            Ok(Change::Pass)
+        }
+    }
+
+    fn text_update(chat_id: i64, user_id: i64, update_id: i64, text: &str) -> Update {
+        serde_json::from_value(json!({
+            "update_id": update_id,
+            "message": {
+                "message_id": update_id,
+                "date": 1,
+                "chat": { "id": chat_id, "type": "private" },
+                "from": { "id": user_id, "is_bot": false, "first_name": "U" },
+                "text": text
+            }
+        }))
+        .expect("update")
+    }
+
+    async fn run_bot_scenario(
+        run_broadcast: bool,
+        queue_pacing: Pacing,
+        broadcast_pacing: Pacing,
+        use_reserve: bool,
+    ) -> Duration {
+        let t = TimedTransport::new(|_: &'static str, _: Value| ready(Ok(ok_message(1))));
+        let rules = if use_reserve {
+            vec![
+                QueueRule::new("interactive", 30, Duration::from_secs(1), 1),
+                QueueRule::new("bulk", 30, Duration::from_secs(1), 10),
+            ]
+        } else {
+            vec![QueueRule::new("default", 30, Duration::from_secs(1), 5)]
+        };
+        let queue = RequestQueue::new(
+            QueueConfig::telegram()
+                .rules(rules)
+                .overall_rate(Some(30))
+                .per_chat(Some(PerChatLimits::telegram()))
+                .pacing(queue_pacing),
+        );
+        let deps = BotDeps {
+            api: Client::new(t).with_transformer(queue),
+            interactive_rule: if use_reserve {
+                "interactive"
+            } else {
+                "default"
+            },
+            bulk_rule: if use_reserve { "bulk" } else { "default" },
+            broadcast_pacing,
+            pulled: Arc::new(AtomicUsize::new(0)),
+            live_recipients: Arc::new(AtomicUsize::new(0)),
+            source_dropped: Arc::new(AtomicUsize::new(0)),
+            active_broadcast: Arc::new(Mutex::new(None)),
+        };
+        let actors = Registry::new(Bot::new(deps.clone()).plugin(BroadcastBotPlugin), || ())
+            .start()
+            .expect("start bot actors");
+
+        if run_broadcast {
+            actors
+                .try_dispatch(text_update(10, 10, 1, "/broadcast"))
+                .expect("admit /broadcast")
+                .await
+                .expect("/broadcast ok");
+            // Let the broadcast advance 100ms into the first window.
+            sleep(Duration::from_millis(100)).await;
+        }
+
+        let started = Instant::now();
+        actors
+            .try_dispatch(text_update(9_999, 9_999, 2, "/ping"))
+            .expect("admit /ping")
+            .await
+            .expect("/ping ok");
+        let latency = started.elapsed();
+
+        let active = deps.active_broadcast.lock().expect("active").take();
+        if let Some(handle) = active {
+            handle.cancel();
+            let report = handle.wait().await;
+            assert!(
+                report.cancelled,
+                "broadcast must terminate cancelled (sent={}, blocked={}, failed={}, duration={:?}, pulled={}, queue_pacing={queue_pacing:?}, use_reserve={use_reserve})",
+                report.sent.len(),
+                report.blocked.len(),
+                report.failed.len(),
+                report.duration,
+                deps.pulled.load(Ordering::SeqCst),
+            );
+            let pulled = deps.pulled.load(Ordering::SeqCst);
+            assert!(
+                pulled < 1_000,
+                "cancelling must stop pulling remaining recipients (pulled={pulled})"
+            );
+            assert_eq!(
+                deps.source_dropped.load(Ordering::SeqCst),
+                1,
+                "lazy recipient source must be dropped on cancellation"
+            );
+            assert_eq!(
+                deps.live_recipients.load(Ordering::SeqCst),
+                report.sent.len(),
+                "report owns delivered recipient payloads until dropped"
+            );
+            drop(report);
+            assert_eq!(
+                deps.live_recipients.load(Ordering::SeqCst),
+                0,
+                "dropping BroadcastReport must release every recipient payload"
+            );
+        }
+
+        assert!(
+            actors.shutdown(Duration::from_secs(2)).await,
+            "bot actors must drain cleanly"
+        );
+        latency
+    }
+
+    // 1. Baseline (no broadcast): 0ms interactive bot turn latency.
+    let baseline = run_bot_scenario(false, Pacing::Burst, Pacing::Burst, false).await;
+    assert_eq!(baseline, Duration::ZERO);
+
+    // 2. Burst without reserve saturates the 1s window -> interactive bot turn waits >= 800ms.
+    let burst = run_bot_scenario(true, Pacing::Burst, Pacing::Burst, false).await;
+    assert!(
+        burst >= Duration::from_millis(800),
+        "expected burst saturation delay through bot, got {burst:?}"
+    );
+
+    // 3. Smooth pacing keeps interactive bot turn latency < 100ms without a reserve.
+    let smooth = run_bot_scenario(true, Pacing::Smooth, Pacing::Smooth, false).await;
+    assert!(
+        smooth < Duration::from_millis(100),
+        "smooth pacing must cut bot interactive latency sharply, got {smooth:?}"
+    );
+
+    // 4. Two-priority interactive reserve keeps interactive bot turns at 0ms under burst broadcast.
+    let reserved = run_bot_scenario(true, Pacing::Burst, Pacing::Burst, true).await;
+    assert_eq!(reserved, Duration::ZERO);
 }

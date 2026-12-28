@@ -114,3 +114,51 @@ jobs:
         run: RUSTUP_TOOLCHAIN=1.100.0 cargo fetch --locked
       - name: Verify standalone consumer on MSRV
         run: RUSTUP_TOOLCHAIN=1.100.0 cargo relega test consumer
+
+  backends:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: relega
+          POSTGRES_PASSWORD: relega
+          POSTGRES_DB: relega_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U relega -d relega_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      valkey:
+        image: valkey/valkey:8-alpine
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Run S5 PostgreSQL 17, Redis 7.4, and Valkey 8 verification suites
+        env:
+          RELEGA_PG_URL: postgres://relega:relega@127.0.0.1:5432/relega_test
+          RELEGA_REDIS_URL: redis://127.0.0.1:6379/
+          RELEGA_VALKEY_URL: redis://127.0.0.1:6380/
+        run: cargo relega test backends

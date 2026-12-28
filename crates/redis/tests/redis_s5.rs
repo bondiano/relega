@@ -15,6 +15,10 @@ use std::time::Duration;
 
 use pretty_assertions::assert_eq;
 use relega_core::bot::{Bot, Change, Context, Plugin, Program as _};
+use relega_flow::{
+    Flow, FlowEngine, FlowInstance, FlowOutcome, FlowStep, FlowStore as _, KvFlowStore,
+    StepDecision, TextStep, WaitInput, WaitKind, callback_step,
+};
 use relega_redis::{RedisConfig, RedisKvStore};
 use relega_storage::conformance::{ScanOrder, verify_kv_backend_realtime};
 use relega_storage::{
@@ -1026,4 +1030,320 @@ async fn ac_s5_3_redis_or_valkey_s2_counter_s3_two_s4_schedulers_t2_and_workflow
     sessions_b.save(&mut loaded).await.expect("save final");
     assert!(loaded.state().data.confirmed);
     assert_eq!(loaded.state().status, WorkflowStatus::Completed);
+}
+
+#[derive(FlowStep, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RedisFlowStep {
+    #[step("ask_name")]
+    AskName,
+    #[step("ask_guests")]
+    AskGuests,
+    #[step("confirm")]
+    Confirm,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct RedisFlowData {
+    name: Option<String>,
+    guests: Option<u32>,
+}
+
+fn build_redis_booking_flow(
+    timeout_hits: Arc<AtomicUsize>,
+    ttl: Option<Duration>,
+) -> Flow<RedisFlowStep, RedisFlowData, (), &'static str, RedisFlowData> {
+    let ask_name = TextStep::validated(
+        |(): &(), _| Box::pin(ready(Ok(()))),
+        |raw| {
+            let trimmed = raw.trim();
+            if trimmed.len() >= 2 {
+                Ok(trimmed.to_owned())
+            } else {
+                Err(String::from("name too short"))
+            }
+        },
+        |data: &mut RedisFlowData, name| data.name = Some(name),
+        RedisFlowStep::AskGuests,
+    )
+    .build::<RedisFlowData>();
+
+    let ask_guests = TextStep::validated(
+        |(): &(), _| Box::pin(ready(Ok(()))),
+        |raw| {
+            raw.trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| (1..=20).contains(&n))
+                .ok_or_else(|| String::from("guests must be 1..=20"))
+        },
+        |data: &mut RedisFlowData, guests| data.guests = Some(guests),
+        RedisFlowStep::Confirm,
+    )
+    .build::<RedisFlowData>();
+
+    let confirm = callback_step(
+        Some(String::from("rd:")),
+        None,
+        |(): &(), _| Box::pin(ready(Ok(()))),
+        |(): &(), inst: FlowInstance<RedisFlowData>, _cb_id, payload| {
+            Box::pin(async move {
+                if payload == "rd:back" {
+                    Ok(StepDecision::back(inst))
+                } else if payload == "rd:ok" {
+                    let out = inst.data.clone();
+                    Ok(StepDecision::complete(inst, out))
+                } else {
+                    Ok(StepDecision::cancel(inst))
+                }
+            })
+        },
+    );
+
+    let mut builder =
+        Flow::<RedisFlowStep, RedisFlowData, (), &'static str, RedisFlowData>::builder(
+            "s5_redis_booking",
+            RedisFlowStep::AskName,
+        )
+        .step(RedisFlowStep::AskName, ask_name)
+        .step(RedisFlowStep::AskGuests, ask_guests)
+        .step(RedisFlowStep::Confirm, confirm)
+        .on_timeout(move |(): &(), _inst| {
+            let hits = Arc::clone(&timeout_hits);
+            Box::pin(async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        });
+    if let Some(ttl) = ttl {
+        builder = builder.ttl(ttl);
+    }
+    builder.build().expect("valid D2 flow")
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies full D2 relega-flow recovery, back navigation, dedup, session isolation, and logical TTL expiry across fresh Redis/Valkey clients"
+)]
+#[tokio::test]
+#[ignore = "requires live Redis or Valkey server (run via `cargo relega test backends`)"]
+async fn ac_s5_3_redis_or_valkey_d2_persistent_flow_recovery_back_dedup_and_ttl() {
+    let url = redis_url();
+    let prefix = unique_prefix("s5_d2_flow");
+    let clock = ManualClock::new(200_000);
+    let timeouts = Arc::new(AtomicUsize::new(0));
+    let flow = build_redis_booking_flow(Arc::clone(&timeouts), Some(Duration::from_secs(120)));
+
+    // Client 1: start two isolated sessions, navigate back once, and park on Confirm.
+    let store1 = RedisKvStore::connect_with_config(RedisConfig::new(&url).with_key_prefix(&prefix))
+        .await
+        .expect("redis flow store 1");
+    let engine1 = FlowEngine::new(KvFlowStore::new(store1), clock.clone());
+
+    let started1 = engine1
+        .start(&flow, &(), "bot-rd", "cs:-60:1", RedisFlowData::default())
+        .await
+        .expect("start user 1");
+    assert!(matches!(
+        started1,
+        FlowOutcome::Waiting {
+            step: RedisFlowStep::AskName,
+            wait_kind: WaitKind::Text,
+            ..
+        }
+    ));
+    let _ = engine1
+        .resume(
+            &flow,
+            &(),
+            "bot-rd",
+            "cs:-60:1",
+            "upd:1",
+            WaitInput::Text(String::from("Anya")),
+        )
+        .await
+        .expect("name user 1");
+    let _ = engine1
+        .resume(
+            &flow,
+            &(),
+            "bot-rd",
+            "cs:-60:1",
+            "upd:2",
+            WaitInput::Text(String::from("2")),
+        )
+        .await
+        .expect("guests user 1");
+    let back = engine1
+        .resume(
+            &flow,
+            &(),
+            "bot-rd",
+            "cs:-60:1",
+            "upd:3",
+            WaitInput::Callback {
+                id: String::from("q1"),
+                data: String::from("rd:back"),
+            },
+        )
+        .await
+        .expect("back to guests");
+    assert!(matches!(
+        back,
+        FlowOutcome::Waiting {
+            step: RedisFlowStep::AskGuests,
+            ..
+        }
+    ));
+    let parked = engine1
+        .resume(
+            &flow,
+            &(),
+            "bot-rd",
+            "cs:-60:1",
+            "upd:4",
+            WaitInput::Text(String::from("5")),
+        )
+        .await
+        .expect("updated guests");
+    assert!(matches!(
+        parked,
+        FlowOutcome::Waiting {
+            step: RedisFlowStep::Confirm,
+            ..
+        }
+    ));
+    let before_restart = engine1
+        .load(&flow, "bot-rd", "cs:-60:1")
+        .await
+        .expect("load u1")
+        .expect("u1 active");
+
+    // Sibling user 2 stays isolated at AskGuests.
+    let _ = engine1
+        .start(&flow, &(), "bot-rd", "cs:-60:2", RedisFlowData::default())
+        .await
+        .expect("start user 2");
+    let _ = engine1
+        .resume(
+            &flow,
+            &(),
+            "bot-rd",
+            "cs:-60:2",
+            "upd:10",
+            WaitInput::Text(String::from("Boris")),
+        )
+        .await
+        .expect("name user 2");
+    drop(engine1);
+
+    // Client 2 (fresh Redis/Valkey connection): recovers exact flow instance, deduplicates,
+    // completes cleanly, and preserves sibling session until logical TTL expiry.
+    let store2 = RedisKvStore::connect_with_config(RedisConfig::new(&url).with_key_prefix(&prefix))
+        .await
+        .expect("redis flow store 2");
+    let kv_flow2 = KvFlowStore::new(store2);
+    let listed = kv_flow2
+        .list_for_session("bot-rd", "cs:-60:1")
+        .await
+        .expect("list_for_session");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, "s5_redis_booking");
+
+    let engine2 = FlowEngine::new(kv_flow2, clock.clone());
+    let after_restart = engine2
+        .load(&flow, "bot-rd", "cs:-60:1")
+        .await
+        .expect("reload u1")
+        .expect("u1 recovered");
+    assert_eq!(after_restart.instance_id, before_restart.instance_id);
+    assert_eq!(after_restart.step, "confirm");
+    assert_eq!(
+        after_restart.data,
+        RedisFlowData {
+            name: Some(String::from("Anya")),
+            guests: Some(5),
+        }
+    );
+    assert_eq!(after_restart.history, before_restart.history);
+
+    let dup = engine2
+        .resume(
+            &flow,
+            &(),
+            "bot-rd",
+            "cs:-60:1",
+            "upd:4",
+            WaitInput::Text(String::from("9")),
+        )
+        .await
+        .expect("dedup replay");
+    assert!(matches!(dup, FlowOutcome::Duplicate { .. }));
+
+    let done = engine2
+        .resume(
+            &flow,
+            &(),
+            "bot-rd",
+            "cs:-60:1",
+            "upd:5",
+            WaitInput::Callback {
+                id: String::from("q2"),
+                data: String::from("rd:ok"),
+            },
+        )
+        .await
+        .expect("confirm recovered flow");
+    assert_eq!(
+        done,
+        FlowOutcome::Completed {
+            instance_id: before_restart.instance_id.clone(),
+            result: RedisFlowData {
+                name: Some(String::from("Anya")),
+                guests: Some(5),
+            },
+        }
+    );
+    assert!(
+        engine2
+            .load(&flow, "bot-rd", "cs:-60:1")
+            .await
+            .expect("post-complete load")
+            .is_none()
+    );
+
+    let u2_state = engine2
+        .load(&flow, "bot-rd", "cs:-60:2")
+        .await
+        .expect("reload u2")
+        .expect("u2 still active");
+    assert_eq!(u2_state.step, "ask_guests");
+    assert_eq!(u2_state.data.name.as_deref(), Some("Boris"));
+
+    // AC-D2.4: advancing logical clock past TTL triggers `on_timeout` on a fresh client
+    // because `KvFlowStore` keeps physical KV TTL unset.
+    clock.advance(Duration::from_secs(121));
+    let store3 = RedisKvStore::connect_with_config(RedisConfig::new(&url).with_key_prefix(&prefix))
+        .await
+        .expect("redis flow store 3");
+    let engine3 = FlowEngine::new(KvFlowStore::new(store3), clock);
+    let expired = engine3
+        .resume(
+            &flow,
+            &(),
+            "bot-rd",
+            "cs:-60:2",
+            "upd:11",
+            WaitInput::Text(String::from("3")),
+        )
+        .await
+        .expect("logical timeout");
+    assert!(matches!(expired, FlowOutcome::TimedOut { .. }));
+    assert_eq!(timeouts.load(Ordering::SeqCst), 1);
+    assert!(
+        engine3
+            .load(&flow, "bot-rd", "cs:-60:2")
+            .await
+            .expect("post-timeout load")
+            .is_none()
+    );
 }

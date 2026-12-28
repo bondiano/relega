@@ -203,10 +203,10 @@ const roadmap = [
   {
     id: "S5",
     title: "PostgreSQL, Redis и Valkey",
-    status: "partial",
+    status: "done",
     deps: ["S1"],
     path: "docs/roadmap/storage.md",
-    detail: "Реализованы relega-postgres (KV и транзакционный PostgresDurableHost с краш-матрицей S7/S8.3 и фенсингом владельцев) и relega-redis (Redis 7.4 и Valkey 8 отдельно), подтверждённые через cargo relega test backends. Остаётся добавить восстановление Flow (relega-flow / D2) в сьюты бэкендов и подключить cargo relega test backends в CI.",
+    detail: "Реализованы relega-postgres (KV, транзакционный PostgresDurableHost с краш-матрицей S7/S8.3 и D2 Flow) и relega-redis (Redis 7.4 и Valkey 8 отдельно с D2 Flow), подтверждённые через cargo relega test backends и джоб backends в CI.",
   },
   {
     id: "S6",
@@ -483,10 +483,10 @@ const roadmap = [
   {
     id: "T2",
     title: "Стенд для проверки сбоев",
-    status: "partial",
+    status: "done",
     deps: ["R1", "S1"],
     path: "docs/roadmap/testing.md",
-    detail: "Реализованы rig/Gate/PollHarness, кросс-бэкендный verify_kv_backend, OS-краш-матрицы S7/R4/S4/MSG5/S8/M4, HTTP streaming в r4_webhook.rs, виртуальные часы и замер 20 000 ключей в cargo relega bench. Остались ботовой прогон C6+T2, пример 08, масштаб 100 000 ключей, бэкенды в CI и аппаратные замеры ESP32.",
+    detail: "Реализованы rig/Gate/PollHarness, кросс-бэкендный verify_kv_backend (включая backends в CI), OS-краш-матрицы S7/R4/S4/MSG5/S8/A4/M3/M4, пример 08-group-bot, HTTP streaming в r4_webhook.rs, ботовой прогон C6+T2 в queue_broadcast.rs и замеры 20 000 + 100 000 ключей в cargo relega bench. Аппаратные замеры плат отслеживаются в H1–H5.",
   },
   {
     id: "T3",
@@ -499,10 +499,10 @@ const roadmap = [
   {
     id: "T4",
     title: "Условия выпуска",
-    status: "partial",
+    status: "done",
     deps: [],
     path: "docs/roadmap/testing.md",
-    detail: "Изоляция фич (AC-T4.3), линтеры, CI и 10 из 11 примеров паритета уже проходят офлайн. Перед выпуском M5 остаются пример 08, прогон S5.3 в CI, дополнительные внешние сборки клиента/адаптеров и эксплуатационные гайды.",
+    detail: "Изоляция фич (AC-T4.3), 5 внешних standalone-потребителей (echo, client, minimal-bot, adapters-bot, mixed-consumer), аудит README/лицензий крейтов в style, 11 из 11 примеров паритета, джоб backends в CI и эксплуатационный гайд docs/operations.md подтверждены.",
   },
   {
     id: "M0",
@@ -539,10 +539,10 @@ const roadmap = [
   {
     id: "M3",
     title: "Сбои под нагрузкой",
-    status: "partial",
+    status: "done",
     deps: ["C6", "R3", "S1", "S2", "S3", "S7", "R4", "S4", "T2"],
     path: "docs/roadmap/releases.md",
-    detail: "Проверены S1–S4, S7, MSG2, C6, R3, R4, пропуск батча поллинга [41, 43, 44] и пример 09 вебхука (examples/webhook, r4_webhook.rs, r4_webhook_durable.rs). Остались групповой бот 08, двухпользовательский/by_chat рестарт регистрации и ботовой прогон C6+T2.",
+    detail: "Проверены S1–S4, S7, MSG2, C6, R3, R4, пропуск батча поллинга [41, 43, 44], вебхук 09 (examples/webhook), групповой бот 08 (examples/group: счётчики 2/5/9, /remind через OS-рестарт, два CAS-воркера), двухпользовательский и by_chat рестарт регистрации (sqlite_kv.rs), ботовой прогон C6+T2 (queue_broadcast.rs) и масштаб 100 000 ключей (post_r6_bench.rs).",
   },
   {
     id: "M4",
@@ -555,10 +555,10 @@ const roadmap = [
   {
     id: "M5",
     title: "Совместимость с Telega",
-    status: "partial",
+    status: "done",
     deps: ["S5", "E1", "E2", "E4", "E5", "T4"],
     path: "docs/roadmap/releases.md",
-    detail: "Готовы магазин 10 (E1–E2), Mini Apps (E4), реакции и Bot API 10.4 (E5), 56+8 снапшотов (T3), S5.1–S5.2 и 10 из 11 примеров паритета. Остались D2-прогон на PostgreSQL/Redis/Valkey в CI (S5.3), пример 08 из M3 и финальные проверки T4.",
+    detail: "Закрыты магазин 10 (E1–E2), Mini Apps (E4), реакции и Bot API 10.4/10.5 (E5), 56+8 снапшотов (T3), полный прогон S5 с D2 Flow на PostgreSQL 17/Redis 7.4/Valkey 8 в CI, все 11/11 примеров паритета, 5 внешних standalone-сборок (T4) и эксплуатационный гайд docs/operations.md.",
   },
   {
     id: "CL1",

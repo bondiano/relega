@@ -139,7 +139,7 @@ async fn resolves_a_webhook_once_and_keeps_the_cursor_and_subscription() {
         assert_eq!(
             history[index].body,
             json!({
-                "offset": offset, "limit": 7, "timeout": 13, "allowed_updates": ["message","callback_query"]
+                "offset": offset, "limit": 7, "timeout": 13, "allowed_updates": ["callback_query", "message"]
             })
         );
     }

@@ -1,20 +1,29 @@
 //! File-backed SQLite S1 conformance, S2 reopen/concurrency, S3, and R3->S3 replay tests.
 
-use std::future::pending;
+use std::env;
+use std::future::{Future, pending, ready};
+use std::mem;
+use std::path::Path;
+use std::process::Command as OsCommand;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use relega_client::model::{Message, Update};
+use relega_client::requests::SendMessage;
+use relega_client::{ChatId, Execute};
 use relega_core::bot::{Bot, Change, Context, Plugin, Program};
+use relega_core::scene::Transition;
+use relega_core::session::{SessionKey, by_chat, by_chat_and_sender};
 use relega_sqlite::SqliteStore;
 use relega_storage::conformance::verify_kv_backend;
 use relega_storage::{
-    CasExpected, CasOutcome, CodecError, FailureLog, KeyValueStore, ManualClock, ManualReplayer,
-    OwnerEpoch, ReplayOutcome, SessionCodec, SessionError, SessionScope, SharedStore, StorageError,
-    StoreKey, VersionedSessionStore,
+    BackendErrorKind, CasExpected, CasOutcome, CodecError, FailureLog, KeyValueStore, ManualClock,
+    ManualReplayer, OwnerEpoch, ReplayOutcome, ScanPage, SessionCodec, SessionError, SessionScope,
+    SharedStore, StorageError, StoreKey, StoredValue, Version, VersionedSessionStore,
 };
 use relega_tokio::{Registry, TurnError};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::tempdir;
 use tokio::runtime::Builder;
 use tokio::sync::Notify;
@@ -369,5 +378,757 @@ async fn ac_r3_3_shutdown_timeout_hands_off_unfinished_to_s3_sqlite_and_replays_
                 .await
                 .expect("replay 2");
         assert!(second_report.succeeded.is_empty());
+    }
+}
+
+// ============================================================================
+// Registration persistence check after R1 (`docs/roadmap/releases.md#registration`)
+// ============================================================================
+
+const REG_CHILD_MODE: &str = "RELEGA_REG_RESTART_MODE";
+const REG_CHILD_DB: &str = "RELEGA_REG_RESTART_DB";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum RegProfileV2 {
+    #[default]
+    Idle,
+    Name,
+    Confirm {
+        name: String,
+    },
+    Saved {
+        name: String,
+        confirmed_via: String,
+    },
+}
+
+impl RegProfileV2 {
+    fn step(&self, input: &str, actor_tag: &str) -> Transition<Self, String> {
+        let trimmed = input.trim();
+        match self {
+            Self::Idle if trimmed == "/name" => {
+                Transition::Go(Self::Name, String::from("What is your name?"))
+            }
+            Self::Name | Self::Confirm { .. } if trimmed == "/cancel" => {
+                Transition::Go(Self::Idle, String::from("Cancelled"))
+            }
+            Self::Name if trimmed.is_empty() => Transition::Stay(String::from("Enter your name")),
+            Self::Name if !trimmed.starts_with('/') => Transition::Go(
+                Self::Confirm {
+                    name: trimmed.to_owned(),
+                },
+                format!("Save name {trimmed}?"),
+            ),
+            Self::Confirm { name } if trimmed == "yes" => Transition::Go(
+                Self::Saved {
+                    name: name.clone(),
+                    confirmed_via: actor_tag.to_owned(),
+                },
+                String::from("Done"),
+            ),
+            Self::Confirm { .. } if trimmed == "no" => {
+                Transition::Go(Self::Name, String::from("Let's try again"))
+            }
+            Self::Saved { name, .. } if trimmed == "/name" => {
+                Transition::Stay(format!("Your name is {name}"))
+            }
+            _ => Transition::Pass,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RegProfileV2Codec;
+
+impl SessionCodec<RegProfileV2> for RegProfileV2Codec {
+    const CURRENT_VERSION: u32 = 2;
+
+    fn encode(&self, state: &RegProfileV2) -> Result<Value, CodecError> {
+        serde_json::to_value(state).map_err(|e| CodecError::Encode(e.to_string()))
+    }
+
+    fn decode_version(&self, version: u32, raw: Value) -> Result<RegProfileV2, CodecError> {
+        match version {
+            0 | 1 => {
+                let legacy: RegStep =
+                    serde_json::from_value(raw).map_err(|e| CodecError::MigrationFailed {
+                        from: version,
+                        reason: e.to_string(),
+                    })?;
+                Ok(match legacy {
+                    RegStep::Idle => RegProfileV2::Idle,
+                    RegStep::Name => RegProfileV2::Name,
+                    RegStep::Confirm { name } => RegProfileV2::Confirm { name },
+                    RegStep::Saved { name } => RegProfileV2::Saved {
+                        name,
+                        confirmed_via: String::from("migrated"),
+                    },
+                })
+            }
+            2 => serde_json::from_value(raw).map_err(|e| CodecError::CorruptJson(e.to_string())),
+            other => Err(CodecError::UnsupportedFutureVersion {
+                found: other,
+                max_supported: Self::CURRENT_VERSION,
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct RecordingSender {
+    sent: Arc<Mutex<Vec<(i64, String)>>>,
+}
+
+impl RecordingSender {
+    fn take(&self) -> Vec<(i64, String)> {
+        mem::take(&mut *self.sent.lock().expect("sent"))
+    }
+}
+
+impl Execute<SendMessage> for RecordingSender {
+    type Error = String;
+
+    fn execute(&self, request: SendMessage) -> impl Future<Output = Result<Message, Self::Error>> {
+        let chat_id = match request.chat_id {
+            Some(ChatId::Id(id)) => id,
+            _ => 0,
+        };
+        self.sent
+            .lock()
+            .expect("sent")
+            .push((chat_id, request.text));
+        ready(
+            serde_json::from_value(json!({
+                "message_id": 1,
+                "date": 1,
+                "chat": { "id": chat_id, "type": "supergroup" }
+            }))
+            .map_err(|e| e.to_string()),
+        )
+    }
+}
+
+#[derive(Clone)]
+struct RegBotDeps {
+    api: RecordingSender,
+    sessions: VersionedSessionStore<SqliteStore, RegProfileV2Codec>,
+    owner: OwnerEpoch,
+    key_mode: RegKeyMode,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RegKeyMode {
+    PerMember,
+    SharedByChat,
+}
+
+fn reg_storage_key(mode: RegKeyMode, update: &Update) -> String {
+    match mode {
+        RegKeyMode::PerMember => match by_chat_and_sender(update) {
+            Some(SessionKey::ChatSender(chat, user)) => format!("cs:{chat}:{user}"),
+            other => format!("other:{other:?}"),
+        },
+        RegKeyMode::SharedByChat => match by_chat(update) {
+            Some(chat) => format!("chat:{chat}"),
+            None => String::from("chat:none"),
+        },
+    }
+}
+
+struct PersistedRegPlugin;
+
+impl Plugin<RegProfileV2, String, RegBotDeps, Update> for PersistedRegPlugin {
+    async fn handle(
+        &self,
+        ctx: Context<'_, RegProfileV2, RegBotDeps, Update>,
+    ) -> Result<Change<RegProfileV2>, String> {
+        let Some(msg) = ctx.update.message.as_deref() else {
+            return Ok(Change::Pass);
+        };
+        let Some(text) = msg.text.as_deref() else {
+            return Ok(Change::Pass);
+        };
+        let actor_tag = msg
+            .from
+            .as_ref()
+            .map_or_else(|| String::from("anon"), |u| format!("user:{}", u.id));
+        match ctx.session.step(text, &actor_tag) {
+            Transition::Pass => Ok(Change::Pass),
+            Transition::Stay(reply) => {
+                ctx.deps
+                    .api
+                    .execute(SendMessage::in_context(msg, reply))
+                    .await?;
+                Ok(Change::Handled)
+            }
+            Transition::Go(next, reply) => {
+                let storage_key = reg_storage_key(ctx.deps.key_mode, ctx.update);
+                let mut handle = ctx
+                    .deps
+                    .sessions
+                    .load(
+                        &storage_key,
+                        Some(ctx.deps.owner.clone()),
+                        RegProfileV2::default,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                handle.apply_change(
+                    next.clone(),
+                    u64::try_from(ctx.update.update_id).unwrap_or(0),
+                );
+                ctx.deps
+                    .sessions
+                    .save(&mut handle)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                ctx.deps
+                    .api
+                    .execute(SendMessage::in_context(msg, reply))
+                    .await?;
+                Ok(Change::Set(next))
+            }
+        }
+    }
+}
+
+fn group_text_update(chat_id: i64, user_id: i64, update_id: i64, text: &str) -> Update {
+    serde_json::from_value(json!({
+        "update_id": update_id,
+        "message": {
+            "message_id": update_id,
+            "date": 1_700_000_000_i64 + update_id,
+            "chat": { "id": chat_id, "type": "supergroup" },
+            "from": { "id": user_id, "is_bot": false, "first_name": format!("User{user_id}") },
+            "text": text
+        }
+    }))
+    .expect("valid group update")
+}
+
+#[derive(Clone)]
+struct FailingKvStore;
+
+impl KeyValueStore for FailingKvStore {
+    fn get(&self, _key: &str) -> impl Future<Output = Result<Option<Vec<u8>>, StorageError>> {
+        ready(Err(StorageError::backend(
+            BackendErrorKind::Io,
+            "simulated disk I/O error",
+        )))
+    }
+
+    fn get_versioned(
+        &self,
+        _key: &str,
+    ) -> impl Future<Output = Result<Option<StoredValue>, StorageError>> {
+        ready(Err(StorageError::backend(
+            BackendErrorKind::Io,
+            "simulated disk I/O error",
+        )))
+    }
+
+    fn set(
+        &self,
+        _key: &str,
+        _value: &[u8],
+        _ttl: Option<Duration>,
+    ) -> impl Future<Output = Result<Version, StorageError>> {
+        ready(Err(StorageError::backend(
+            BackendErrorKind::Io,
+            "simulated disk I/O error",
+        )))
+    }
+
+    fn delete(&self, _key: &str) -> impl Future<Output = Result<bool, StorageError>> {
+        ready(Err(StorageError::backend(
+            BackendErrorKind::Io,
+            "simulated disk I/O error",
+        )))
+    }
+
+    fn compare_and_delete(
+        &self,
+        _key: &str,
+        _expected: Version,
+    ) -> impl Future<Output = Result<bool, StorageError>> {
+        ready(Err(StorageError::backend(
+            BackendErrorKind::Io,
+            "simulated disk I/O error",
+        )))
+    }
+
+    fn compare_and_set(
+        &self,
+        _key: &str,
+        _expected: CasExpected,
+        _next: &[u8],
+        _ttl: Option<Duration>,
+    ) -> impl Future<Output = Result<CasOutcome, StorageError>> {
+        ready(Err(StorageError::backend(
+            BackendErrorKind::Io,
+            "simulated disk I/O error",
+        )))
+    }
+
+    fn scan(
+        &self,
+        _prefix: &str,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> impl Future<Output = Result<ScanPage, StorageError>> {
+        ready(Err(StorageError::backend(
+            BackendErrorKind::Io,
+            "simulated disk I/O error",
+        )))
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies per-member and by-chat SQLite restarts plus v0/v99 migration and error taxonomy"
+)]
+#[tokio::test]
+async fn ac_m3_registration_two_member_group_isolation_by_chat_restart_and_error_taxonomy() {
+    if let Ok(mode) = env::var(REG_CHILD_MODE) {
+        let db = env::var(REG_CHILD_DB).expect("reg child db");
+        run_reg_child(&mode, Path::new(&db)).await;
+        return;
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let exe = env::current_exe().expect("test exe");
+
+    // 1. Two members in one group (`by_chat_and_sender`):
+    //    Process 1: Member 1 enters "Anya" (Confirm); Member 2 starts `/name` (Name).
+    //    Process 2: Reopens same SQLite file; Member 1 confirms "yes" -> "Done" & Saved("Anya"),
+    //    while Member 2 remains untouched at Name and finishes independently with "Boris".
+    let per_member_db = dir.path().join("reg_per_member.sqlite3");
+    for mode in ["per_member_p1", "per_member_p2"] {
+        let st = OsCommand::new(&exe)
+            .args([
+                "--exact",
+                "ac_m3_registration_two_member_group_isolation_by_chat_restart_and_error_taxonomy",
+                "--nocapture",
+            ])
+            .env(REG_CHILD_MODE, mode)
+            .env(REG_CHILD_DB, &per_member_db)
+            .status()
+            .expect("spawn per-member child");
+        assert!(st.success(), "child {mode} failed");
+    }
+
+    // 2. Shared group mode (`by_chat`):
+    //    Process 1: Member 1 enters "Anya" (Confirm).
+    //    Process 2: Reopens same SQLite file; Member 2 confirms "yes" -> "Done";
+    //    both members read the same saved result ("Your name is Anya").
+    let by_chat_db = dir.path().join("reg_by_chat.sqlite3");
+    for mode in ["by_chat_p1", "by_chat_p2"] {
+        let st = OsCommand::new(&exe)
+            .args([
+                "--exact",
+                "ac_m3_registration_two_member_group_isolation_by_chat_restart_and_error_taxonomy",
+                "--nocapture",
+            ])
+            .env(REG_CHILD_MODE, mode)
+            .env(REG_CHILD_DB, &by_chat_db)
+            .status()
+            .expect("spawn by-chat child");
+        assert!(st.success(), "child {mode} failed");
+    }
+
+    // 3. Version migration (v0 -> v2), failed migration preserving prior bytes, unknown future
+    //    version preserving prior bytes, and distinct concurrent-write failure modes:
+    //    VersionConflict vs StaleOwnerEpoch vs disk/storage failure.
+    let err_db = dir.path().join("reg_errors.sqlite3");
+    let store = SqliteStore::open(&err_db).expect("open err db");
+    let scope = SessionScope::new("reg-m3", "tg");
+    let sessions = VersionedSessionStore::new(store.clone(), scope, RegProfileV2Codec);
+
+    // v0 migration succeeds.
+    store
+        .set(
+            "sess:6:reg-m3:2:tg:v0-ok",
+            br#"{"Confirm":{"name":"Legacy"}}"#,
+            None,
+        )
+        .await
+        .expect("seed v0");
+    let migrated = sessions
+        .load("v0-ok", None, RegProfileV2::default)
+        .await
+        .expect("migrate v0 -> v2");
+    assert_eq!(
+        *migrated.state(),
+        RegProfileV2::Confirm {
+            name: String::from("Legacy"),
+        }
+    );
+
+    // Failed migration preserves exact stored bytes.
+    let bad_v0 = br#"{"unexpected_field":123}"#;
+    store
+        .set("sess:6:reg-m3:2:tg:v0-bad", bad_v0, None)
+        .await
+        .expect("seed bad v0");
+    let mig_err = sessions
+        .load("v0-bad", None, RegProfileV2::default)
+        .await
+        .expect_err("bad v0 must fail");
+    assert!(matches!(
+        mig_err,
+        SessionError::Codec {
+            source: CodecError::MigrationFailed { from: 0, .. },
+            ..
+        }
+    ));
+    assert_eq!(
+        store.get("sess:6:reg-m3:2:tg:v0-bad").await.expect("raw"),
+        Some(bad_v0.to_vec())
+    );
+
+    // Unknown future version preserves exact stored bytes.
+    let future_raw = br#"{"v":99,"r":1,"s":1,"d":{"Idle":null}}"#;
+    store
+        .set("sess:6:reg-m3:2:tg:v99", future_raw, None)
+        .await
+        .expect("seed v99");
+    let fut_err = sessions
+        .load("v99", None, RegProfileV2::default)
+        .await
+        .expect_err("future v99 must fail");
+    assert!(matches!(
+        fut_err,
+        SessionError::Codec {
+            source: CodecError::UnsupportedFutureVersion {
+                found: 99,
+                max_supported: 2,
+            },
+            ..
+        }
+    ));
+    assert_eq!(
+        store.get("sess:6:reg-m3:2:tg:v99").await.expect("raw"),
+        Some(future_raw.to_vec())
+    );
+
+    // Distinct concurrent-write errors: VersionConflict vs StaleOwnerEpoch vs Storage.
+    let ep1 = OwnerEpoch::new("owner-a", 1);
+    sessions
+        .claim_owner("race-key", ep1.clone())
+        .await
+        .expect("claim ep1");
+    let mut h_a = sessions
+        .load("race-key", Some(ep1.clone()), RegProfileV2::default)
+        .await
+        .expect("load a");
+    let mut h_b = sessions
+        .load("race-key", Some(ep1), RegProfileV2::default)
+        .await
+        .expect("load b");
+    h_a.apply_change(RegProfileV2::Name, 1);
+    assert!(sessions.save(&mut h_a).await.expect("winner saves"));
+    h_b.apply_change(
+        RegProfileV2::Confirm {
+            name: String::from("Stale"),
+        },
+        1,
+    );
+    assert_eq!(
+        sessions.save(&mut h_b).await,
+        Err(SessionError::RevisionConflict)
+    );
+
+    let ep2 = OwnerEpoch::new("owner-b", 2);
+    sessions
+        .claim_owner("race-key", ep2)
+        .await
+        .expect("claim ep2");
+    h_a.apply_change(
+        RegProfileV2::Confirm {
+            name: String::from("OldOwner"),
+        },
+        2,
+    );
+    assert_eq!(
+        sessions.save(&mut h_a).await,
+        Err(SessionError::StaleOwnerEpoch)
+    );
+
+    let failing_sessions = VersionedSessionStore::new(
+        FailingKvStore,
+        SessionScope::new("reg-m3", "tg"),
+        RegProfileV2Codec,
+    );
+    let disk_err = failing_sessions
+        .load("disk-key", None, RegProfileV2::default)
+        .await
+        .expect_err("disk failure must surface");
+    assert!(matches!(disk_err, SessionError::Storage(_)));
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential child-process steps verifying per-member and by-chat SQLite restarts"
+)]
+async fn run_reg_child(mode: &str, db_path: &Path) {
+    let store = SqliteStore::open(db_path).expect("open child sqlite");
+    let scope = SessionScope::new("reg-m3", "telegram");
+    let sessions = VersionedSessionStore::new(store, scope, RegProfileV2Codec);
+    let api = RecordingSender::default();
+
+    if mode == "per_member_p1" {
+        let owner = OwnerEpoch::new("proc-1", 1);
+        let deps = RegBotDeps {
+            api: api.clone(),
+            sessions: sessions.clone(),
+            owner: owner.clone(),
+            key_mode: RegKeyMode::PerMember,
+        };
+        let loader = sessions.clone();
+        let loader_owner = owner.clone();
+        let actors = Registry::keyed_with_loader(
+            Bot::new(deps).plugin(PersistedRegPlugin),
+            move |key: SessionKey| {
+                let s = loader.clone();
+                let ep = loader_owner.clone();
+                async move {
+                    let raw = match key {
+                        SessionKey::ChatSender(c, u) => format!("cs:{c}:{u}"),
+                        other => format!("other:{other:?}"),
+                    };
+                    s.claim_owner(&raw, ep.clone())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let h = s
+                        .load(&raw, Some(ep), RegProfileV2::default)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(h.state().clone())
+                }
+            },
+            by_chat_and_sender,
+        )
+        .start()
+        .expect("start p1");
+
+        // Member 1 enters "Anya" -> Confirm("Anya"); Member 2 starts `/name` -> Name.
+        actors
+            .try_dispatch(group_text_update(-500, 1, 1, "/name"))
+            .expect("u1 /name")
+            .await
+            .expect("ok");
+        actors
+            .try_dispatch(group_text_update(-500, 2, 2, "/name"))
+            .expect("u2 /name")
+            .await
+            .expect("ok");
+        actors
+            .try_dispatch(group_text_update(-500, 1, 3, "Anya"))
+            .expect("u1 Anya")
+            .await
+            .expect("ok");
+
+        assert_eq!(
+            api.take(),
+            vec![
+                (-500, String::from("What is your name?")),
+                (-500, String::from("What is your name?")),
+                (-500, String::from("Save name Anya?")),
+            ]
+        );
+        assert!(actors.shutdown(Duration::from_secs(2)).await);
+    } else if mode == "per_member_p2" {
+        let owner = OwnerEpoch::new("proc-2", 2);
+        let deps = RegBotDeps {
+            api: api.clone(),
+            sessions: sessions.clone(),
+            owner: owner.clone(),
+            key_mode: RegKeyMode::PerMember,
+        };
+        let loader = sessions.clone();
+        let loader_owner = owner.clone();
+        let actors = Registry::keyed_with_loader(
+            Bot::new(deps).plugin(PersistedRegPlugin),
+            move |key: SessionKey| {
+                let s = loader.clone();
+                let ep = loader_owner.clone();
+                async move {
+                    let raw = match key {
+                        SessionKey::ChatSender(c, u) => format!("cs:{c}:{u}"),
+                        other => format!("other:{other:?}"),
+                    };
+                    s.claim_owner(&raw, ep.clone())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let h = s
+                        .load(&raw, Some(ep), RegProfileV2::default)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(h.state().clone())
+                }
+            },
+            by_chat_and_sender,
+        )
+        .start()
+        .expect("start p2");
+
+        // Member 1 confirms "yes" -> Saved("Anya"); Member 2 stays at Name and finishes independently.
+        actors
+            .try_dispatch(group_text_update(-500, 1, 4, "yes"))
+            .expect("u1 yes")
+            .await
+            .expect("ok");
+        assert_eq!(
+            actors
+                .session(&SessionKey::ChatSender(-500, 1))
+                .await
+                .expect("u1 session"),
+            Some(RegProfileV2::Saved {
+                name: String::from("Anya"),
+                confirmed_via: String::from("user:1"),
+            })
+        );
+        // Member 2 is still on `Name` in SQLite before receiving any turn after restart.
+        let m2_before = sessions
+            .load("cs:-500:2", None, RegProfileV2::default)
+            .await
+            .expect("load m2");
+        assert_eq!(*m2_before.state(), RegProfileV2::Name);
+
+        actors
+            .try_dispatch(group_text_update(-500, 2, 5, "Boris"))
+            .expect("u2 Boris")
+            .await
+            .expect("ok");
+        actors
+            .try_dispatch(group_text_update(-500, 2, 6, "yes"))
+            .expect("u2 yes")
+            .await
+            .expect("ok");
+        assert_eq!(
+            api.take(),
+            vec![
+                (-500, String::from("Done")),
+                (-500, String::from("Save name Boris?")),
+                (-500, String::from("Done")),
+            ]
+        );
+        assert!(actors.shutdown(Duration::from_secs(2)).await);
+    } else if mode == "by_chat_p1" {
+        let owner = OwnerEpoch::new("proc-1", 1);
+        let deps = RegBotDeps {
+            api: api.clone(),
+            sessions: sessions.clone(),
+            owner: owner.clone(),
+            key_mode: RegKeyMode::SharedByChat,
+        };
+        let loader = sessions.clone();
+        let loader_owner = owner.clone();
+        let actors = Registry::keyed_with_loader(
+            Bot::new(deps).plugin(PersistedRegPlugin),
+            move |chat: i64| {
+                let s = loader.clone();
+                let ep = loader_owner.clone();
+                async move {
+                    let raw = format!("chat:{chat}");
+                    s.claim_owner(&raw, ep.clone())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let h = s
+                        .load(&raw, Some(ep), RegProfileV2::default)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(h.state().clone())
+                }
+            },
+            by_chat,
+        )
+        .start()
+        .expect("start by_chat p1");
+
+        actors
+            .try_dispatch(group_text_update(-600, 1, 1, "/name"))
+            .expect("u1 /name")
+            .await
+            .expect("ok");
+        actors
+            .try_dispatch(group_text_update(-600, 1, 2, "Anya"))
+            .expect("u1 Anya")
+            .await
+            .expect("ok");
+        assert_eq!(
+            api.take(),
+            vec![
+                (-600, String::from("What is your name?")),
+                (-600, String::from("Save name Anya?")),
+            ]
+        );
+        assert!(actors.shutdown(Duration::from_secs(2)).await);
+    } else if mode == "by_chat_p2" {
+        let owner = OwnerEpoch::new("proc-2", 2);
+        let deps = RegBotDeps {
+            api: api.clone(),
+            sessions: sessions.clone(),
+            owner: owner.clone(),
+            key_mode: RegKeyMode::SharedByChat,
+        };
+        let loader = sessions.clone();
+        let loader_owner = owner.clone();
+        let actors = Registry::keyed_with_loader(
+            Bot::new(deps).plugin(PersistedRegPlugin),
+            move |chat: i64| {
+                let s = loader.clone();
+                let ep = loader_owner.clone();
+                async move {
+                    let raw = format!("chat:{chat}");
+                    s.claim_owner(&raw, ep.clone())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let h = s
+                        .load(&raw, Some(ep), RegProfileV2::default)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(h.state().clone())
+                }
+            },
+            by_chat,
+        )
+        .start()
+        .expect("start by_chat p2");
+
+        // Second member confirms after restart; both members read the same saved name.
+        actors
+            .try_dispatch(group_text_update(-600, 2, 3, "yes"))
+            .expect("u2 yes")
+            .await
+            .expect("ok");
+        actors
+            .try_dispatch(group_text_update(-600, 1, 4, "/name"))
+            .expect("u1 /name")
+            .await
+            .expect("ok");
+        actors
+            .try_dispatch(group_text_update(-600, 2, 5, "/name"))
+            .expect("u2 /name")
+            .await
+            .expect("ok");
+        assert_eq!(
+            api.take(),
+            vec![
+                (-600, String::from("Done")),
+                (-600, String::from("Your name is Anya")),
+                (-600, String::from("Your name is Anya")),
+            ]
+        );
+        assert_eq!(
+            actors.session(&-600_i64).await.expect("shared session"),
+            Some(RegProfileV2::Saved {
+                name: String::from("Anya"),
+                confirmed_via: String::from("user:2"),
+            })
+        );
+        assert!(actors.shutdown(Duration::from_secs(2)).await);
+    } else {
+        panic!("unknown child mode: {mode}");
     }
 }

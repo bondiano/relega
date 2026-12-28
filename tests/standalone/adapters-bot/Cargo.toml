@@ -1,0 +1,12 @@
+[package]
+name = "relega-standalone-adapters-bot"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = "0.8"
+relega = { path = "../../..", default-features = false, features = ["dialog", "i18n", "webapp", "axum", "ureq"] }
+relega-sqlite = { path = "../../../crates/sqlite" }
+relega-storage = { path = "../../../crates/storage" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

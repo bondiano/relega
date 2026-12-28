@@ -492,6 +492,8 @@ impl RequestQueue {
                                 effective_chat,
                             );
                             guard.armed = false;
+                            drop(state);
+                            self.inner.notify.notify_waiters();
                             return Ok(Permit {
                                 inner: Arc::clone(&self.inner),
                             });
@@ -699,7 +701,7 @@ impl QueueInner {
             if waiter.id == my_id {
                 break;
             }
-            if waiter.priority < my_priority
+            if waiter.priority <= my_priority
                 && self.wait_delay_locked(
                     state,
                     now,

@@ -366,6 +366,7 @@ fn check_binary_targets(from: &str, targets: &[Target], errors: &mut Vec<String>
         "relega-webchat" => &["relega-webchat"],
         "relega-webrooms" => &["relega-webrooms"],
         "relega-discord" => &["relega-discord"],
+        "relega-group" => &["relega-group"],
         "relega-restaurant" => &["relega-restaurant"],
         "relega-store" => &["relega-store"],
         "relega-webhook-example" => &["relega-webhook"],
@@ -511,7 +512,12 @@ fn permitted_storage_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                 "relega-core" | "relega-storage" | "tokio" | "tokio-postgres"
             ) | (
                 "dev",
-                "pretty_assertions" | "relega-tokio" | "serde" | "serde_json" | "tokio"
+                "pretty_assertions"
+                    | "relega-flow"
+                    | "relega-tokio"
+                    | "serde"
+                    | "serde_json"
+                    | "tokio"
             )
         )),
         "relega-redis" => Some(matches!(
@@ -521,6 +527,7 @@ fn permitted_storage_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                     "dev",
                     "pretty_assertions"
                         | "relega-core"
+                        | "relega-flow"
                         | "relega-tokio"
                         | "serde"
                         | "serde_json"
@@ -677,6 +684,24 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                     "http" | "http-body-util" | "relega-testing" | "serde_json" | "tower"
                 )
         )),
+        "relega-group" => Some(matches!(
+            (kind, to),
+            (
+                "normal",
+                "relega-client"
+                    | "relega-core"
+                    | "relega-sqlite"
+                    | "relega-storage"
+                    | "relega-tokio"
+                    | "serde"
+                    | "serde_json"
+                    | "thiserror"
+                    | "tokio"
+            ) | (
+                "dev",
+                "pretty_assertions" | "relega-testing" | "tempfile" | "tokio"
+            )
+        )),
         "relega-restaurant" => Some(matches!(
             (kind, to),
             (
@@ -813,6 +838,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-webchat"
             | "relega-webrooms"
             | "relega-discord"
+            | "relega-group"
             | "relega-restaurant"
             | "relega-store"
             | "relega-webhook-example" => &[],

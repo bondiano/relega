@@ -176,19 +176,21 @@ struct T2Metrics {
     rss_after_evict_kib: u64,
 }
 
-/// Real `T2` baseline scale: populate 20,000 keyed `relega_core::Actor` mailboxes,
-/// execute 1,000 active actors x 5 turns measuring genuine enqueue-to-start queue wait
-/// and peak queue depth, evict 19,000 idle actors, and drain to 0 live owners.
-async fn run_t2_baseline_and_eviction() -> T2Metrics {
+/// Real `T2` actor scale runner (`20_000` baseline or `100_000` dedicated scale run):
+/// populate `total_keys` keyed `relega_core::Actor` mailboxes, execute 1,000 active actors x 5 turns
+/// measuring genuine enqueue-to-start queue wait and peak queue depth, evict all idle actors,
+/// and drain to 0 live owners.
+async fn run_t2_scale_and_eviction(total_keys: usize) -> T2Metrics {
     let program =
         Arc::new(Bot::<SiblingSession, (), (), SiblingEvent>::new(()).plugin(SiblingPlugin));
     let active_tasks = Arc::new(AtomicUsize::new(0));
     let live_queued = Arc::new(AtomicUsize::new(0));
     let peak_queue_depth = Arc::new(AtomicUsize::new(0));
 
+    let total_i64 = i64::try_from(total_keys).expect("fits i64");
     let mut table: BTreeMap<ChatKey, (mpsc::Sender<SiblingEvent>, JoinHandle<()>)> =
         BTreeMap::new();
-    for chat_id in 0..20_000_i64 {
+    for chat_id in 0..total_i64 {
         let (tx, mut rx) = mpsc::channel::<SiblingEvent>(16);
         let prog = Arc::clone(&program);
         let tasks_ref = Arc::clone(&active_tasks);
@@ -213,7 +215,7 @@ async fn run_t2_baseline_and_eviction() -> T2Metrics {
     }
 
     let peak_active_tasks = active_tasks.load(Ordering::SeqCst);
-    assert_eq!(peak_active_tasks, 20_000);
+    assert_eq!(peak_active_tasks, total_keys);
     let rss_peak_kib = current_rss_kib();
 
     let active_t0 = Instant::now();
@@ -243,9 +245,10 @@ async fn run_t2_baseline_and_eviction() -> T2Metrics {
     let turns_completed = queue_waits.len();
     assert_eq!(turns_completed, 5_000);
 
-    // Evict 19,000 idle actors and wait for all 19,000 tasks to terminate cleanly.
-    let mut idle_handles = Vec::with_capacity(19_000);
-    for chat_id in 1_000..20_000_i64 {
+    // Evict all idle actors beyond the first 1,000 and wait for every task to terminate cleanly.
+    let idle_count = total_keys.saturating_sub(1_000);
+    let mut idle_handles = Vec::with_capacity(idle_count);
+    for chat_id in 1_000..total_i64 {
         if let Some((tx, handle)) = table.remove(&ChatKey::entity(1, chat_id)) {
             drop(tx);
             idle_handles.push(handle);
@@ -717,7 +720,7 @@ fn bench_child_process_worker() {
 )]
 async fn run_post_r6_load_and_automigration_benchmark() {
     println!("=== Post-R6 Load Experiment & Auto-Migration Benchmark ===");
-    let mut t2 = run_t2_baseline_and_eviction().await;
+    let mut t2 = run_t2_scale_and_eviction(20_000).await;
     t2.queue_waits.sort();
     println!(
         "T2 baseline (20,000 keyed relega_core::Actor mailboxes, 1,000 active x5 turns, 19,000 idle evicted): elapsed={}, turns={}, queue_wait p50/p95/p99={} / {} / {}, peak_queue_depth={}, tasks peak/after_evict/final={}/{}/{}, RSS peak/after_evict={}/{} KiB",
@@ -1141,4 +1144,32 @@ async fn run_post_r6_load_and_automigration_benchmark() {
     for v in iso_voters {
         v.shutdown().await;
     }
+}
+
+/// Dedicated `T2` 100,000-key actor scale benchmark (`docs/roadmap/testing.md#t2`).
+///
+/// Populates 100,000 keyed `relega_core::Actor` mailboxes, runs 1,000 active actors x 5 turns,
+/// evicts 99,000 idle actors, drains the remaining 1,000, and asserts zero live owners remain.
+#[tokio::test]
+#[ignore = "dedicated T2 100,000-key scale run invoked via `cargo relega bench`"]
+async fn t2_scale_100k_keyed_actors_eviction_and_zero_owners() {
+    let mut t2 = run_t2_scale_and_eviction(100_000).await;
+    t2.queue_waits.sort();
+    assert_eq!(t2.peak_active_tasks, 100_000);
+    assert_eq!(t2.after_evict_tasks, 1_000);
+    assert_eq!(t2.final_tasks, 0);
+    println!(
+        "T2 scale (100,000 keyed relega_core::Actor mailboxes, 1,000 active x5 turns, 99,000 idle evicted): elapsed={}, turns={}, queue_wait p50/p95/p99={} / {} / {}, peak_queue_depth={}, tasks peak/after_evict/final={}/{}/{}, RSS peak/after_evict={}/{} KiB",
+        fmt_ms(t2.active_elapsed),
+        t2.turns_completed,
+        fmt_ms(pct(&t2.queue_waits, 0.50)),
+        fmt_ms(pct(&t2.queue_waits, 0.95)),
+        fmt_ms(pct(&t2.queue_waits, 0.99)),
+        t2.peak_queue_depth,
+        t2.peak_active_tasks,
+        t2.after_evict_tasks,
+        t2.final_tasks,
+        t2.rss_peak_kib,
+        t2.rss_after_evict_kib,
+    );
 }

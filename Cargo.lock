@@ -2055,6 +2055,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "relega-group"
+version = "0.1.0"
+dependencies = [
+ "pretty_assertions",
+ "relega-client",
+ "relega-core",
+ "relega-sqlite",
+ "relega-storage",
+ "relega-testing",
+ "relega-tokio",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "relega-http"
 version = "0.1.0"
 dependencies = [
@@ -2089,6 +2107,7 @@ version = "0.1.0"
 dependencies = [
  "pretty_assertions",
  "relega-core",
+ "relega-flow",
  "relega-storage",
  "relega-tokio",
  "serde",
@@ -2104,6 +2123,7 @@ dependencies = [
  "pretty_assertions",
  "redis",
  "relega-core",
+ "relega-flow",
  "relega-storage",
  "relega-tokio",
  "serde",

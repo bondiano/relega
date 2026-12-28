@@ -139,7 +139,10 @@ async fn exercise() {
     let mut running = Polling::new(api, actors.clone()).start().expect("poller");
     let fixture = Factory::default();
     let (stream, params) = startup(&listener).await;
-    assert_eq!(params, json!({"offset": 0, "limit": 100, "timeout": 30}));
+    assert_eq!(
+        params,
+        json!({"offset": 0, "limit": 100, "timeout": 30, "allowed_updates": []})
+    );
     respond(
         stream,
         json!([41, 43, 44].map(|id| fixture.text(id, id.to_string()))),
@@ -227,7 +230,10 @@ async fn overloaded_group(with_tail: bool) {
         .expect("poller");
     let mut progress = running.subscribe();
     let (stream, params) = startup(&listener).await;
-    assert_eq!(params, json!({"offset": 41, "limit": 4, "timeout": 30}));
+    assert_eq!(
+        params,
+        json!({"offset": 41, "limit": 4, "timeout": 30, "allowed_updates": []})
+    );
     let mut batch = vec![a.text(41, "A2"), a.text(43, "A3"), b.text(44, "B1")];
     if with_tail {
         batch.push(a.text(49, "A4"));

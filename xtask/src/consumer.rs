@@ -1,11 +1,13 @@
-//! Runs the standalone external Echo consumer outside the workspace boundary.
+//! Runs the standalone external consumer matrix outside the workspace boundary (`T1.7`, `T4`).
 //!
-//! Copies `tests/standalone/echo` into a temporary directory outside the repository
-//! (preventing `.cargo/config.toml` or workspace inheritance), rewrites path
-//! dependencies to absolute paths into this checkout, runs `cargo test --offline`,
-//! and verifies clean compilation and live local-HTTP polling with SIGINT shutdown.
+//! Copies each consumer under `tests/standalone/` into a temporary directory outside
+//! the repository (preventing `.cargo/config.toml` or workspace inheritance), rewrites
+//! path dependencies to absolute paths into this checkout, runs `cargo test --offline`,
+//! and verifies `cargo tree --edges normal` excludes forbidden dependencies and test mocks.
 
+use std::collections::BTreeSet;
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
@@ -40,31 +42,86 @@ impl Drop for TempDir {
     }
 }
 
+struct ConsumerSpec {
+    dir: &'static str,
+    forbidden_normal_deps: &'static [&'static str],
+}
+
+const CONSUMERS: &[ConsumerSpec] = &[
+    ConsumerSpec {
+        dir: "echo",
+        forbidden_normal_deps: &["relega-testing"],
+    },
+    ConsumerSpec {
+        dir: "client",
+        forbidden_normal_deps: &[
+            "relega",
+            "relega-core",
+            "relega-testing",
+            "relega-tokio",
+            "relega-reqwest",
+            "reqwest",
+            "tokio",
+        ],
+    },
+    ConsumerSpec {
+        dir: "minimal-bot",
+        forbidden_normal_deps: &[
+            "relega-testing",
+            "relega-http",
+            "relega-reqwest",
+            "relega-ureq",
+            "relega-tokio",
+            "relega-axum",
+            "reqwest",
+            "ureq",
+            "tokio",
+            "axum",
+            "rusqlite",
+        ],
+    },
+    ConsumerSpec {
+        dir: "adapters-bot",
+        forbidden_normal_deps: &["relega-testing", "relega-reqwest", "reqwest"],
+    },
+    ConsumerSpec {
+        dir: "mixed-consumer",
+        forbidden_normal_deps: &["relega-testing"],
+    },
+];
+
 pub(super) fn run(repo_root: &Path) -> Result<()> {
-    let source = repo_root.join("tests/standalone/echo");
+    for spec in CONSUMERS {
+        run_one(repo_root, spec)?;
+    }
+    Ok(())
+}
+
+fn run_one(repo_root: &Path, spec: &ConsumerSpec) -> Result<()> {
+    let source = repo_root.join("tests/standalone").join(spec.dir);
     if !source.exists() {
         bail!("standalone consumer missing at {}", source.display());
     }
 
-    let temp = TempDir::create("relega-standalone-echo")?;
+    let temp = TempDir::create(&format!("relega-standalone-{}", spec.dir))?;
     copy_dir(&source, temp.path())?;
 
     let manifest_path = temp.path().join("Cargo.toml");
     let raw_manifest = fs::read_to_string(&manifest_path)
         .into_diagnostic()
-        .wrap_err("failed to read standalone Cargo.toml")?;
+        .wrap_err_with(|| format!("failed to read standalone {}/Cargo.toml", spec.dir))?;
     let root_str = repo_root.to_string_lossy();
-    let testing_path = repo_root.join("crates/testing");
-    let testing_str = testing_path.to_string_lossy();
+    let crates_path = repo_root.join("crates");
+    let crates_str = crates_path.to_string_lossy();
     let rewritten = raw_manifest
         .replace(
-            r#"path = "../../../crates/testing""#,
-            &format!(r#"path = "{testing_str}""#),
+            r#"path = "../../../crates/"#,
+            &format!(r#"path = "{crates_str}/"#),
         )
         .replace(r#"path = "../../..""#, &format!(r#"path = "{root_str}""#));
     fs::write(&manifest_path, rewritten)
         .into_diagnostic()
-        .wrap_err("failed to rewrite standalone Cargo.toml")?;
+        .wrap_err_with(|| format!("failed to rewrite standalone {}/Cargo.toml", spec.dir))?;
 
     let lock_src = repo_root.join("Cargo.lock");
     if lock_src.exists() {
@@ -78,7 +135,8 @@ pub(super) fn run(repo_root: &Path) -> Result<()> {
 
     let start = Instant::now();
     eprintln!(
-        "+ cargo test --offline (standalone consumer at {})",
+        "+ cargo test --offline (standalone consumer `{}` at {})",
+        spec.dir,
         temp.path().display()
     );
     let status = Command::new(&cargo)
@@ -88,45 +146,61 @@ pub(super) fn run(repo_root: &Path) -> Result<()> {
         .env("CARGO_TARGET_DIR", &target_dir)
         .status()
         .into_diagnostic()
-        .wrap_err("failed to invoke cargo test for standalone consumer")?;
+        .wrap_err_with(|| format!("failed to invoke cargo test for standalone `{}`", spec.dir))?;
     if !status.success() {
-        bail!("standalone consumer test failed ({status})");
+        bail!("standalone consumer `{}` test failed ({status})", spec.dir);
     }
 
-    let tree_output = Command::new(&cargo)
-        .args([
-            "tree",
-            "--offline",
-            "--edges",
-            "normal",
-            "--depth",
-            "1",
-            "--prefix",
-            "none",
-        ])
-        .current_dir(temp.path())
-        .env_remove("CARGO_PKG_NAME")
-        .env("CARGO_TARGET_DIR", &target_dir)
-        .output()
-        .into_diagnostic()
-        .wrap_err("failed to inspect standalone dependency tree")?;
-    if !tree_output.status.success() {
-        bail!(
-            "standalone cargo tree failed:\n{}",
-            String::from_utf8_lossy(&tree_output.stderr)
-        );
-    }
-    let tree = String::from_utf8_lossy(&tree_output.stdout);
-    let direct_deps = tree.lines().count().saturating_sub(1);
-    if tree.contains("relega-testing") {
-        bail!("relega-testing leaked into normal dependencies of standalone consumer:\n{tree}");
+    let direct_tree = run_cargo_tree(&cargo, temp.path(), &target_dir, Some("1"))?;
+    let direct_deps = direct_tree.lines().count().saturating_sub(1);
+
+    let full_tree = run_cargo_tree(&cargo, temp.path(), &target_dir, None)?;
+    let resolved_names: BTreeSet<&str> = full_tree
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    for forbidden in spec.forbidden_normal_deps {
+        if resolved_names.contains(forbidden) {
+            bail!(
+                "forbidden normal dependency `{forbidden}` leaked into standalone consumer `{}`:\n{full_tree}",
+                spec.dir
+            );
+        }
     }
 
     println!(
-        "standalone consumer OK ({direct_deps} direct normal deps, {:.2}s)",
+        "standalone consumer `{}` OK ({direct_deps} direct normal deps, {:.2}s)",
+        spec.dir,
         start.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+fn run_cargo_tree(
+    cargo: &OsStr,
+    cwd: &Path,
+    target_dir: &Path,
+    depth: Option<&str>,
+) -> Result<String> {
+    let mut cmd = Command::new(cargo);
+    cmd.args(["tree", "--offline", "--edges", "normal", "--prefix", "none"]);
+    if let Some(d) = depth {
+        cmd.args(["--depth", d]);
+    }
+    let output = cmd
+        .current_dir(cwd)
+        .env_remove("CARGO_PKG_NAME")
+        .env("CARGO_TARGET_DIR", target_dir)
+        .output()
+        .into_diagnostic()
+        .wrap_err("failed to inspect standalone dependency tree")?;
+    if !output.status.success() {
+        bail!(
+            "standalone cargo tree failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn copy_dir(src: &Path, dst: &Path) -> Result<()> {

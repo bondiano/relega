@@ -18,6 +18,10 @@ use pretty_assertions::assert_eq;
 use relega_core::bot::{Bot, Change, Context, Plugin, Program as _};
 use relega_core::domain::Aggregate;
 use relega_core::messaging::{AckStatus, DeliveryPolicy};
+use relega_flow::{
+    Flow, FlowEngine, FlowInstance, FlowOutcome, FlowStep, FlowStore as _, KvFlowStore,
+    StepDecision, TextStep, WaitInput, WaitKind, callback_step,
+};
 use relega_postgres::{PgCrashPoint, PgPool, PostgresDurableHost, PostgresKvStore};
 use relega_storage::conformance::verify_kv_backend;
 use relega_storage::{
@@ -1151,6 +1155,324 @@ async fn ac_s5_3_postgres_s2_counter_two_s4_schedulers_t2_and_workflow_recovery(
     sessions_b.save(&mut loaded).await.expect("save final");
     assert!(loaded.state().data.confirmed);
     assert_eq!(loaded.state().status, WorkflowStatus::Completed);
+}
+
+#[derive(FlowStep, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum S5FlowStep {
+    #[step("ask_name")]
+    AskName,
+    #[step("ask_guests")]
+    AskGuests,
+    #[step("confirm")]
+    Confirm,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct S5FlowData {
+    name: Option<String>,
+    guests: Option<u32>,
+}
+
+fn build_s5_booking_flow(
+    timeout_hits: Arc<AtomicUsize>,
+    ttl: Option<Duration>,
+) -> Flow<S5FlowStep, S5FlowData, (), &'static str, S5FlowData> {
+    let ask_name = TextStep::validated(
+        |(): &(), _| Box::pin(ready(Ok(()))),
+        |raw| {
+            let trimmed = raw.trim();
+            if trimmed.len() >= 2 {
+                Ok(trimmed.to_owned())
+            } else {
+                Err(String::from("name too short"))
+            }
+        },
+        |data: &mut S5FlowData, name| data.name = Some(name),
+        S5FlowStep::AskGuests,
+    )
+    .build::<S5FlowData>();
+
+    let ask_guests = TextStep::validated(
+        |(): &(), _| Box::pin(ready(Ok(()))),
+        |raw| {
+            raw.trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| (1..=20).contains(&n))
+                .ok_or_else(|| String::from("guests must be 1..=20"))
+        },
+        |data: &mut S5FlowData, guests| data.guests = Some(guests),
+        S5FlowStep::Confirm,
+    )
+    .build::<S5FlowData>();
+
+    let confirm = callback_step(
+        Some(String::from("s5:")),
+        None,
+        |(): &(), _| Box::pin(ready(Ok(()))),
+        |(): &(), inst: FlowInstance<S5FlowData>, _cb_id, payload| {
+            Box::pin(async move {
+                if payload == "s5:back" {
+                    Ok(StepDecision::back(inst))
+                } else if payload == "s5:ok" {
+                    let out = inst.data.clone();
+                    Ok(StepDecision::complete(inst, out))
+                } else {
+                    Ok(StepDecision::cancel(inst))
+                }
+            })
+        },
+    );
+
+    let mut builder = Flow::<S5FlowStep, S5FlowData, (), &'static str, S5FlowData>::builder(
+        "s5_booking",
+        S5FlowStep::AskName,
+    )
+    .step(S5FlowStep::AskName, ask_name)
+    .step(S5FlowStep::AskGuests, ask_guests)
+    .step(S5FlowStep::Confirm, confirm)
+    .on_timeout(move |(): &(), _inst| {
+        let hits = Arc::clone(&timeout_hits);
+        Box::pin(async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    });
+    if let Some(ttl) = ttl {
+        builder = builder.ttl(ttl);
+    }
+    builder.build().expect("valid D2 flow")
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies full D2 relega-flow recovery, back navigation, dedup, session isolation, and logical TTL expiry across fresh PostgreSQL connections"
+)]
+#[tokio::test]
+#[ignore = "requires live PostgreSQL server (run via `cargo relega test backends`)"]
+async fn ac_s5_3_postgres_d2_persistent_flow_recovery_back_dedup_and_ttl() {
+    let url = pg_url();
+    let table = unique_ident("s5_d2_flow");
+    let clock = ManualClock::new(100_000);
+    let timeouts = Arc::new(AtomicUsize::new(0));
+    let flow = build_s5_booking_flow(Arc::clone(&timeouts), Some(Duration::from_secs(120)));
+
+    // Connection 1 (process 1): start two isolated sessions, navigate back once, and park on Confirm.
+    let store1 = PostgresKvStore::connect_with_table_and_clock(&url, &table, clock.clone())
+        .await
+        .expect("pg flow store 1");
+    let engine1 = FlowEngine::new(KvFlowStore::new(store1), clock.clone());
+
+    let started1 = engine1
+        .start(&flow, &(), "bot-pg", "cs:-50:1", S5FlowData::default())
+        .await
+        .expect("start user 1");
+    assert!(matches!(
+        started1,
+        FlowOutcome::Waiting {
+            step: S5FlowStep::AskName,
+            wait_kind: WaitKind::Text,
+            ..
+        }
+    ));
+    let _ = engine1
+        .resume(
+            &flow,
+            &(),
+            "bot-pg",
+            "cs:-50:1",
+            "upd:1",
+            WaitInput::Text(String::from("Anya")),
+        )
+        .await
+        .expect("name user 1");
+    let _ = engine1
+        .resume(
+            &flow,
+            &(),
+            "bot-pg",
+            "cs:-50:1",
+            "upd:2",
+            WaitInput::Text(String::from("2")),
+        )
+        .await
+        .expect("guests user 1");
+    // Go back from Confirm -> AskGuests and change to 4 guests.
+    let back = engine1
+        .resume(
+            &flow,
+            &(),
+            "bot-pg",
+            "cs:-50:1",
+            "upd:3",
+            WaitInput::Callback {
+                id: String::from("q1"),
+                data: String::from("s5:back"),
+            },
+        )
+        .await
+        .expect("back to guests");
+    assert!(matches!(
+        back,
+        FlowOutcome::Waiting {
+            step: S5FlowStep::AskGuests,
+            ..
+        }
+    ));
+    let parked = engine1
+        .resume(
+            &flow,
+            &(),
+            "bot-pg",
+            "cs:-50:1",
+            "upd:4",
+            WaitInput::Text(String::from("4")),
+        )
+        .await
+        .expect("updated guests");
+    assert!(matches!(
+        parked,
+        FlowOutcome::Waiting {
+            step: S5FlowStep::Confirm,
+            ..
+        }
+    ));
+    let before_restart = engine1
+        .load(&flow, "bot-pg", "cs:-50:1")
+        .await
+        .expect("load u1")
+        .expect("u1 active");
+
+    // Sibling session in the same chat stays isolated at AskGuests.
+    let _ = engine1
+        .start(&flow, &(), "bot-pg", "cs:-50:2", S5FlowData::default())
+        .await
+        .expect("start user 2");
+    let _ = engine1
+        .resume(
+            &flow,
+            &(),
+            "bot-pg",
+            "cs:-50:2",
+            "upd:10",
+            WaitInput::Text(String::from("Boris")),
+        )
+        .await
+        .expect("name user 2");
+    drop(engine1);
+
+    // Connection 2 (restarted process): fresh PostgreSQL pool recovers identical instance,
+    // deduplicates retried delivery_id, confirms once, and preserves sibling session.
+    let store2 = PostgresKvStore::connect_with_table_and_clock(&url, &table, clock.clone())
+        .await
+        .expect("pg flow store 2");
+    let kv_flow2 = KvFlowStore::new(store2);
+    let listed = kv_flow2
+        .list_for_session("bot-pg", "cs:-50:1")
+        .await
+        .expect("list_for_session");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, "s5_booking");
+
+    let engine2 = FlowEngine::new(kv_flow2, clock.clone());
+    let after_restart = engine2
+        .load(&flow, "bot-pg", "cs:-50:1")
+        .await
+        .expect("reload u1")
+        .expect("u1 recovered");
+    assert_eq!(after_restart.instance_id, before_restart.instance_id);
+    assert_eq!(after_restart.step, "confirm");
+    assert_eq!(
+        after_restart.data,
+        S5FlowData {
+            name: Some(String::from("Anya")),
+            guests: Some(4),
+        }
+    );
+    assert_eq!(after_restart.history, before_restart.history);
+
+    // Replaying delivery "upd:4" after restart is deduplicated cleanly.
+    let dup = engine2
+        .resume(
+            &flow,
+            &(),
+            "bot-pg",
+            "cs:-50:1",
+            "upd:4",
+            WaitInput::Text(String::from("9")),
+        )
+        .await
+        .expect("dedup replay");
+    assert!(matches!(dup, FlowOutcome::Duplicate { .. }));
+
+    // Confirm completes the recovered flow and removes active record.
+    let done = engine2
+        .resume(
+            &flow,
+            &(),
+            "bot-pg",
+            "cs:-50:1",
+            "upd:5",
+            WaitInput::Callback {
+                id: String::from("q2"),
+                data: String::from("s5:ok"),
+            },
+        )
+        .await
+        .expect("confirm recovered flow");
+    assert_eq!(
+        done,
+        FlowOutcome::Completed {
+            instance_id: before_restart.instance_id.clone(),
+            result: S5FlowData {
+                name: Some(String::from("Anya")),
+                guests: Some(4),
+            },
+        }
+    );
+    assert!(
+        engine2
+            .load(&flow, "bot-pg", "cs:-50:1")
+            .await
+            .expect("post-complete load")
+            .is_none()
+    );
+
+    // Sibling user 2 still resumes cleanly on the fresh connection.
+    let u2_state = engine2
+        .load(&flow, "bot-pg", "cs:-50:2")
+        .await
+        .expect("reload u2")
+        .expect("u2 still active");
+    assert_eq!(u2_state.step, "ask_guests");
+    assert_eq!(u2_state.data.name.as_deref(), Some("Boris"));
+
+    // AC-D2.4: advancing past logical TTL fires `on_timeout` cleanly on a fresh connection.
+    clock.advance(Duration::from_secs(121));
+    let store3 = PostgresKvStore::connect_with_table_and_clock(&url, &table, clock.clone())
+        .await
+        .expect("pg flow store 3");
+    let engine3 = FlowEngine::new(KvFlowStore::new(store3), clock);
+    let expired = engine3
+        .resume(
+            &flow,
+            &(),
+            "bot-pg",
+            "cs:-50:2",
+            "upd:11",
+            WaitInput::Text(String::from("3")),
+        )
+        .await
+        .expect("logical timeout");
+    assert!(matches!(expired, FlowOutcome::TimedOut { .. }));
+    assert_eq!(timeouts.load(Ordering::SeqCst), 1);
+    assert!(
+        engine3
+            .load(&flow, "bot-pg", "cs:-50:2")
+            .await
+            .expect("post-timeout load")
+            .is_none()
+    );
 }
 
 #[expect(

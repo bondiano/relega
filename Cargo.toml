@@ -1,7 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/discord", "examples/restaurant", "examples/room", "examples/store", "examples/webchat", "examples/webrooms", "examples/webhook", "xtask"]
-exclude = ["tests/standalone/echo"]
+members = ["crates/*", "examples/discord", "examples/group", "examples/restaurant", "examples/room", "examples/store", "examples/webchat", "examples/webrooms", "examples/webhook", "xtask"]
+exclude = [
+    "tests/standalone/adapters-bot",
+    "tests/standalone/client",
+    "tests/standalone/echo",
+    "tests/standalone/minimal-bot",
+    "tests/standalone/mixed-consumer",
+]
 
 [workspace.package]
 version = "0.1.0"
