@@ -1,18 +1,23 @@
-//! Outbound Discord REST / interaction sender abstraction and `twilight-http` driver.
+//! Outbound Discord REST / interaction sender abstraction backed by Relega's native
+//! `relega-discord-reqwest` client (zero `twilight`).
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use thiserror::Error;
-use twilight_http::Client;
-use twilight_http::error::ErrorType;
-use twilight_model::channel::message::Component;
-use twilight_model::channel::message::component::{ActionRow, Button, ButtonStyle};
-use twilight_model::http::interaction::{
-    InteractionResponse, InteractionResponseData, InteractionResponseType,
+use relega_discord::ui;
+use relega_discord_client::requests::{CreateInteractionResponse, CreateMessage};
+use relega_discord_client::{ClientError, DiscordErrorKind};
+use relega_discord_reqwest::{Discord, TransportError};
+use relega_discord_types::components::MessageComponent;
+use relega_discord_types::models::{
+    CreateInteractionResponseBodyUnion, CreateMessageInteractionCallbackRequest,
+    IncomingWebhookInteractionRequest, IncomingWebhookUpdateForInteractionCallbackRequestPartial,
+    InteractionCallbackTypes, MessageCreateRequest, MessageReferenceRequest,
+    UpdateMessageInteractionCallbackRequest,
 };
-use twilight_model::id::Id;
+use relega_discord_types::{ChannelId, InteractionId, MessageId, Patch};
+use thiserror::Error;
 
 use crate::events::{
     CONFIRM_NO_CUSTOM_ID, CONFIRM_YES_CUSTOM_ID, OutboundReply, ReplyButtons, ReplyTarget,
@@ -32,7 +37,7 @@ pub enum SendError {
     Permanent(String),
 }
 
-/// Outbound delivery port implemented by [`TwilightHttpSender`] and test doubles.
+/// Outbound delivery port implemented by [`NativeDiscordSender`] and test doubles.
 pub trait DiscordSender: Send + Sync + 'static {
     /// Deliver one reply using the response mechanism specified by `reply.target`.
     fn send<'a>(
@@ -41,44 +46,25 @@ pub trait DiscordSender: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<(), SendError>> + Send + 'a>>;
 }
 
-/// Build the `Yes` / `No` confirmation button row for `Profile::Confirm`.
-pub fn build_confirm_components() -> Vec<Component> {
-    vec![Component::ActionRow(ActionRow {
-        id: None,
-        components: vec![
-            Component::Button(Button {
-                custom_id: Some(CONFIRM_YES_CUSTOM_ID.to_owned()),
-                disabled: false,
-                emoji: None,
-                id: None,
-                label: Some("Yes".to_owned()),
-                sku_id: None,
-                style: ButtonStyle::Success,
-                url: None,
-            }),
-            Component::Button(Button {
-                custom_id: Some(CONFIRM_NO_CUSTOM_ID.to_owned()),
-                disabled: false,
-                emoji: None,
-                id: None,
-                label: Some("No".to_owned()),
-                sku_id: None,
-                style: ButtonStyle::Danger,
-                url: None,
-            }),
-        ],
-    })]
+/// Build the `Yes` / `No` confirmation button row using `relega_discord::ui!`.
+pub fn build_confirm_components() -> Vec<MessageComponent> {
+    ui! {
+        row {
+            button(success, CONFIRM_YES_CUSTOM_ID, "Yes"),
+            button(danger, CONFIRM_NO_CUSTOM_ID, "No"),
+        }
+    }
 }
 
-/// Production Discord REST sender backed by `twilight_http::Client`.
+/// Production Discord REST sender backed by `relega_discord_reqwest::Discord`.
 #[derive(Clone, Debug)]
-pub struct TwilightHttpSender {
-    client: Arc<Client>,
+pub struct NativeDiscordSender {
+    client: Arc<Discord>,
 }
 
-impl TwilightHttpSender {
-    /// Wrap a configured `twilight_http::Client`.
-    pub const fn new(client: Arc<Client>) -> Self {
+impl NativeDiscordSender {
+    /// Wrap a configured native Relega Discord REST client.
+    pub const fn new(client: Arc<Discord>) -> Self {
         Self { client }
     }
 
@@ -93,64 +79,86 @@ impl TwilightHttpSender {
                 channel_id,
                 reply_to_message_id,
             } => {
-                let mut req = self
-                    .client
-                    .create_message(Id::new(*channel_id))
-                    .content(&reply.text);
-                if *reply_to_message_id != 0 {
-                    req = req.reply(Id::new(*reply_to_message_id));
-                }
-                if let Some(ref rows) = components {
-                    req = req.components(rows);
-                }
-                req.await.map(|_| ()).map_err(|e| classify_http_error(&e))
-            }
-            ReplyTarget::InteractionCallback {
-                application_id,
-                interaction_id,
-                interaction_token,
-            } => {
-                let response = InteractionResponse {
-                    kind: InteractionResponseType::ChannelMessageWithSource,
-                    data: Some(InteractionResponseData {
-                        content: Some(reply.text.clone()),
-                        components,
-                        ..InteractionResponseData::default()
-                    }),
+                let message_reference = if *reply_to_message_id == 0 {
+                    None
+                } else {
+                    Some(MessageReferenceRequest {
+                        channel_id: Some(ChannelId::new(*channel_id).into()),
+                        fail_if_not_exists: Some(false),
+                        guild_id: None,
+                        message_id: MessageId::new(*reply_to_message_id).into(),
+                        r#type: None,
+                    })
+                };
+                let body = MessageCreateRequest {
+                    content: Some(reply.text.clone()),
+                    components,
+                    message_reference,
+                    ..Default::default()
                 };
                 self.client
-                    .interaction(Id::new(*application_id))
-                    .create_response(Id::new(*interaction_id), interaction_token, &response)
+                    .execute(CreateMessage::new(ChannelId::new(*channel_id), body))
                     .await
                     .map(|_| ())
-                    .map_err(|e| classify_http_error(&e))
+                    .map_err(|e| classify_client_error(&e))
             }
-            ReplyTarget::ComponentUpdate {
-                application_id,
+            ReplyTarget::InteractionCallback {
                 interaction_id,
                 interaction_token,
                 ..
             } => {
-                let response = InteractionResponse {
-                    kind: InteractionResponseType::UpdateMessage,
-                    data: Some(InteractionResponseData {
-                        content: Some(reply.text.clone()),
-                        components: Some(components.unwrap_or_default()),
-                        ..InteractionResponseData::default()
-                    }),
-                };
+                let body = CreateInteractionResponseBodyUnion::CreateMessageInteractionCallback(
+                    CreateMessageInteractionCallbackRequest {
+                        data: Some(IncomingWebhookInteractionRequest {
+                            content: Some(reply.text.clone()),
+                            components,
+                            ..Default::default()
+                        }),
+                        r#type: InteractionCallbackTypes::ChannelMessageWithSource,
+                    },
+                );
                 self.client
-                    .interaction(Id::new(*application_id))
-                    .create_response(Id::new(*interaction_id), interaction_token, &response)
+                    .execute(CreateInteractionResponse::new(
+                        InteractionId::new(*interaction_id),
+                        interaction_token.clone(),
+                        body,
+                    ))
                     .await
                     .map(|_| ())
-                    .map_err(|e| classify_http_error(&e))
+                    .map_err(|e| classify_client_error(&e))
+            }
+            ReplyTarget::ComponentUpdate {
+                interaction_id,
+                interaction_token,
+                ..
+            } => {
+                let body = CreateInteractionResponseBodyUnion::UpdateMessageInteractionCallback(
+                    UpdateMessageInteractionCallbackRequest {
+                        data: Patch::Set(
+                            IncomingWebhookUpdateForInteractionCallbackRequestPartial {
+                                content: Patch::Set(reply.text.clone()),
+                                components: Patch::Set(components.unwrap_or_default()),
+                                ..Default::default()
+                            },
+                        ),
+                        r#type: InteractionCallbackTypes::UpdateMessage,
+                    },
+                );
+                self.client
+                    .execute(CreateInteractionResponse::new(
+                        InteractionId::new(*interaction_id),
+                        interaction_token.clone(),
+                        body,
+                    ))
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| classify_client_error(&e))
             }
         }
     }
 }
 
-impl DiscordSender for TwilightHttpSender {
+impl DiscordSender for NativeDiscordSender {
     fn send<'a>(
         &'a self,
         reply: &'a OutboundReply,
@@ -159,13 +167,19 @@ impl DiscordSender for TwilightHttpSender {
     }
 }
 
-fn classify_http_error(err: &twilight_http::Error) -> SendError {
+fn classify_client_error(err: &ClientError<TransportError>) -> SendError {
     let summary = err.to_string();
-    match err.kind() {
-        ErrorType::RequestTimedOut | ErrorType::RequestError | ErrorType::RequestCanceled => {
+    match err {
+        ClientError::Transport(TransportError::Timeout | TransportError::Network) => {
             SendError::ResponseLost(summary)
         }
-        ErrorType::Response { status, .. } if status.get() == 429 || status.get() >= 500 => {
+        ClientError::Transport(TransportError::Connect) => SendError::Retryable(summary),
+        ClientError::Api(api)
+            if matches!(
+                api.kind(),
+                DiscordErrorKind::RateLimited | DiscordErrorKind::ServerError
+            ) =>
+        {
             SendError::Retryable(summary)
         }
         _ => SendError::Permanent(summary),

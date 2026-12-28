@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::str;
 use std::sync::{Arc, PoisonError, RwLock};
 
+#[cfg(feature = "discord")]
+pub mod discord;
 #[cfg(feature = "fluent")]
 pub mod fluent;
 

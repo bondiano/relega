@@ -12,6 +12,8 @@ use pretty_assertions::assert_eq;
 use relega_core::bot::Outcome;
 #[cfg(feature = "durable")]
 use relega_core::messaging::AckStatus;
+use relega_discord_client::requests::GetMyUser;
+use relega_discord_reqwest::discord;
 #[cfg(feature = "durable")]
 use relega_sqlite::SqliteDurableHost;
 #[cfg(feature = "durable")]
@@ -19,10 +21,6 @@ use relega_storage::{EffectStatus, ReconcileAction};
 use serde_json::{Value, json};
 #[cfg(feature = "durable")]
 use tempfile::TempDir;
-use twilight_http::Client;
-use twilight_model::gateway::payload::incoming::{InteractionCreate, MessageCreate};
-use twilight_model::id::Id;
-use twilight_model::id::marker::ChannelMarker;
 
 use crate::adapter::DiscordHost;
 #[cfg(feature = "durable")]
@@ -33,7 +31,7 @@ use crate::events::{
 };
 use crate::key::{DiscordSessionKey, SessionKeyMode};
 use crate::profile::Profile;
-use crate::sender::{DiscordSender, SendError, TwilightHttpSender};
+use crate::sender::{DiscordSender, NativeDiscordSender, SendError};
 
 /// Deterministic test double recording every outbound Discord reply and optionally
 /// injecting transport failures (such as response loss after remote delivery).
@@ -114,7 +112,7 @@ fn message_fixture(
     message_id: u64,
     content: &str,
     bot: bool,
-) -> MessageCreate {
+) -> Value {
     let mut payload = json!({
         "id": message_id.to_string(),
         "channel_id": channel_id.to_string(),
@@ -138,7 +136,7 @@ fn message_fixture(
     if let Some(gid) = guild_id {
         payload["guild_id"] = Value::String(gid.to_string());
     }
-    serde_json::from_value(payload).expect("valid twilight MessageCreate JSON fixture")
+    payload
 }
 
 fn slash_command_fixture(
@@ -148,7 +146,7 @@ fn slash_command_fixture(
     interaction_id: u64,
     token: &str,
     command_name: &str,
-) -> InteractionCreate {
+) -> Value {
     let mut payload = json!({
         "id": interaction_id.to_string(),
         "application_id": "999000111",
@@ -187,7 +185,7 @@ fn slash_command_fixture(
     } else {
         payload["user"] = user_obj;
     }
-    serde_json::from_value(payload).expect("valid twilight slash InteractionCreate JSON fixture")
+    payload
 }
 
 fn button_fixture(
@@ -198,7 +196,7 @@ fn button_fixture(
     message_id: u64,
     token: &str,
     custom_id: &str,
-) -> InteractionCreate {
+) -> Value {
     let mut payload = json!({
         "id": interaction_id.to_string(),
         "application_id": "999000111",
@@ -256,7 +254,7 @@ fn button_fixture(
     } else {
         payload["user"] = user_obj;
     }
-    serde_json::from_value(payload).expect("valid twilight button InteractionCreate JSON fixture")
+    payload
 }
 
 #[test]
@@ -702,26 +700,24 @@ async fn live_discord_smoke() {
         .parse()
         .expect("DISCORD_TEST_CHANNEL_ID must be a numeric Discord snowflake");
 
-    let client = Arc::new(Client::new(token));
+    let client = Arc::new(discord(token).expect("build native discord client"));
     let me = client
-        .current_user()
+        .execute(GetMyUser::new())
         .await
-        .expect("GET /users/@me")
-        .model()
-        .await
-        .expect("parse current user");
-    assert!(me.bot, "configured token should belong to a bot user");
+        .expect("GET /users/@me");
+    assert_eq!(
+        me.0.bot,
+        Some(true),
+        "configured token should belong to a bot user"
+    );
 
-    let sender = TwilightHttpSender::new(client);
+    let sender = NativeDiscordSender::new(client);
     let smoke_reply = OutboundReply {
         target: ReplyTarget::ChannelMessage {
             channel_id,
             reply_to_message_id: 0,
         },
-        text: format!(
-            "Relega Discord smoke check ok (channel {})",
-            Id::<ChannelMarker>::new(channel_id)
-        ),
+        text: format!("Relega native Discord smoke check ok (channel {channel_id})"),
         buttons: ReplyButtons::None,
     };
     sender

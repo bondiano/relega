@@ -17,8 +17,10 @@ workspace = true
 default = []
 telegram = ["relega-core/telegram", "dep:relega-telegram-types"]
 dialog = ["telegram", "dep:relega-telegram-client"]
+discord-dialog = ["dep:relega-discord-types"]
 
 [dependencies]
+relega-discord-types = { workspace = true, optional = true }
 relega-telegram-client = { workspace = true, default-features = false, features = ["std"], optional = true }
 relega-core = { workspace = true, features = ["std"] }
 relega-macros.workspace = true

@@ -188,6 +188,20 @@ impl<T: DeserializeOwned> DecodeResponse for JsonOutput<T> {
     }
 }
 
+/// Wrapper for Discord endpoints that return either `200`/`201` JSON or `204 No Content`
+/// (such as `create_interaction_response`, `execute_webhook`, and `trigger_typing_indicator`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptionalJsonOutput<T>(pub Option<T>);
+
+impl<T: DeserializeOwned> DecodeResponse for OptionalJsonOutput<T> {
+    fn decode_response(raw: RawResponse) -> Result<Self, serde_json::Error> {
+        if raw.status == 204 || raw.body.is_empty() {
+            return Ok(Self(None));
+        }
+        serde_json::from_slice(&raw.body).map(|v| Self(Some(v)))
+    }
+}
+
 /// Decode a Discord HTTP response, turning non-2xx statuses into [`ClientError::Api`].
 pub fn decode_raw_response<R: Request, E>(raw: RawResponse) -> Result<R::Output, ClientError<E>> {
     if !(200..300).contains(&raw.status) {

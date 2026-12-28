@@ -277,6 +277,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "runs lint, full workspace tests, opt-in feature matrix tests, and strict rustdoc"
+)]
 fn check() -> Result<()> {
     lint()?;
     cargo(&["test", "--workspace", "--locked"])?;
@@ -375,6 +379,30 @@ fn check() -> Result<()> {
         "--features",
         "storage",
     ])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-flow",
+        "--features",
+        "discord-dialog",
+    ])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-i18n",
+        "--features",
+        "discord",
+    ])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-testing",
+        "--features",
+        "discord",
+    ])?;
     doc()
 }
 
@@ -406,6 +434,10 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
                 "relega-discord-gateway",
                 "-p",
                 "relega-discord-cache",
+                "-p",
+                "relega-discord",
+                "-p",
+                "relega-discord-example",
             ])?;
             cargo(&[
                 "test",
@@ -413,6 +445,32 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
                 "-p",
                 "relega-axum",
                 "--no-default-features",
+                "--features",
+                "discord",
+            ])?;
+            cargo(&[
+                "test",
+                "--locked",
+                "-p",
+                "relega-flow",
+                "--no-default-features",
+                "--features",
+                "discord-dialog",
+            ])?;
+            cargo(&[
+                "test",
+                "--locked",
+                "-p",
+                "relega-i18n",
+                "--no-default-features",
+                "--features",
+                "discord",
+            ])?;
+            cargo(&[
+                "test",
+                "--locked",
+                "-p",
+                "relega-testing",
                 "--features",
                 "discord",
             ])
@@ -609,7 +667,8 @@ fn lint() -> Result<()> {
         cargo(&["check", "--locked", "-p", package, "--no-default-features"])?;
     }
     for feature in [
-        "telegram", "web", "regex", "flow", "dialog", "i18n", "webapp", "tokio", "axum", "ureq",
+        "telegram", "discord", "web", "regex", "flow", "dialog", "i18n", "webapp", "tokio", "axum",
+        "ureq",
     ] {
         cargo(&[
             "check",

@@ -9,6 +9,8 @@
 //!
 //! - `telegram` (enabled by default): Telegram Bot API 10.5 client, DSLs, and runtime
 //!   under `relega::telegram` (also re-exported at the root for ergonomic single-channel bots).
+//! - `discord`: Native Discord API v10 stack (REST, Gateway v10, Components V2, Modals V2,
+//!   DSLs, auto-defer 3s watchdog, cache) under `relega::discord` with zero Telegram dependencies.
 //! - `web`: Axum WebSocket realtime actors and `TopicHub` under `relega::web`.
 //! - Disable default features (`default-features = false`) for a `#![no_std]` neutral core
 //!   with zero channel dependencies.
@@ -27,6 +29,8 @@ pub mod command_args;
 pub mod ctx;
 #[cfg(all(feature = "telegram", feature = "std"))]
 pub mod deep_link_api;
+#[cfg(feature = "discord")]
+pub mod discord;
 #[cfg(feature = "telegram")]
 pub mod prelude;
 #[cfg(all(feature = "telegram", feature = "std"))]

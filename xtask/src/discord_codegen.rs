@@ -132,6 +132,7 @@ enum ResponseSpec {
     Bytes,
     Text,
     Json(String),
+    OptionalJson(String),
 }
 
 #[derive(Clone, Debug)]
@@ -996,6 +997,7 @@ impl Generator<'_> {
         let Some(responses) = op.get("responses").and_then(Value::as_object) else {
             return Ok(ResponseSpec::Empty);
         };
+        let has_204 = responses.contains_key("204");
         for code in ["200", "201", "202", "204"] {
             let Some(raw) = responses.get(code) else {
                 continue;
@@ -1015,7 +1017,11 @@ impl Generator<'_> {
                 let (ty, nullable, _) = self.resolve_type(op_struct, "response", schema)?;
                 let q = qualify_model_type(&ty);
                 let out = if nullable { format!("Option<{q}>") } else { q };
-                return Ok(ResponseSpec::Json(out));
+                return Ok(if has_204 {
+                    ResponseSpec::OptionalJson(out)
+                } else {
+                    ResponseSpec::Json(out)
+                });
             }
             if content.contains_key("image/png") {
                 return Ok(ResponseSpec::Bytes);
@@ -2062,7 +2068,7 @@ fn render_client_generated(openapi: &Value, ops: &[OperationSpec]) -> String {
              use serde::{{Deserialize, Serialize}};\n\
              use serde_json::{{Error as JsonError, Value, to_value, to_vec}};\n\
              \n\
-             use crate::{{DiscordFile, JsonOutput, MajorParam, PreparedRequest, RawBytes, RawText, Request, RequestBody, ResponseKind, encode_path_segment}};\n",
+             use crate::{{DiscordFile, JsonOutput, MajorParam, OptionalJsonOutput, PreparedRequest, RawBytes, RawText, Request, RequestBody, ResponseKind, encode_path_segment}};\n",
         ops.len()
     );
 
@@ -2266,6 +2272,9 @@ fn render_client_generated(openapi: &Value, ops: &[OperationSpec]) -> String {
             ResponseSpec::Bytes => ("ResponseKind::Bytes", "RawBytes".to_owned()),
             ResponseSpec::Text => ("ResponseKind::Text", "RawText".to_owned()),
             ResponseSpec::Json(ty) => ("ResponseKind::Json", format!("JsonOutput<{ty}>")),
+            ResponseSpec::OptionalJson(ty) => {
+                ("ResponseKind::Json", format!("OptionalJsonOutput<{ty}>"))
+            }
         };
 
         let _ = writeln!(

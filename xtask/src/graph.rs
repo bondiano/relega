@@ -84,10 +84,12 @@ pub(super) fn check() -> Result<()> {
     let testing_dialog = &["--features", "dialog"][..];
     let tokio_only = &["--no-default-features", "--features", "tokio"][..];
     let ureq_only = &["--no-default-features", "--features", "ureq"][..];
+    let discord_only = &["--no-default-features", "--features", "discord"][..];
     let axum_discord = &["--no-default-features", "--features", "discord"][..];
     for (package, flags, build) in [
         ("relega", minimal, Build::Actors),
         ("relega", telegram_only, Build::Portable),
+        ("relega", discord_only, Build::DiscordRuntime),
         ("relega", web_only, Build::WebChat),
         ("relega", dialog_only, Build::Portable),
         ("relega", i18n_only, Build::Portable),
@@ -102,6 +104,7 @@ pub(super) fn check() -> Result<()> {
         ("relega-discord-ureq", &[], Build::DiscordBlocking),
         ("relega-discord-reqwest", &[], Build::DiscordRuntime),
         ("relega-discord-gateway", &[], Build::DiscordRuntime),
+        ("relega-discord", &[], Build::DiscordRuntime),
         ("relega-axum", axum_discord, Build::DiscordAxum),
         ("relega-cluster", &[], Build::Portable),
         ("relega-core", &[], Build::Portable),
@@ -225,6 +228,7 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
                 | Build::DiscordPortable
                 | Build::DiscordBlocking
                 | Build::DiscordRuntime
+                | Build::DiscordAxum
         ) && !names.contains("relega-core")
         {
             bail!("{package}: missing relega-core");
@@ -247,6 +251,7 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             "relega-discord-ureq",
             "relega-discord-gateway",
             "relega-discord-cache",
+            "relega-discord",
         ] {
             if names.contains(name) {
                 bail!("Discord dependency in {build:?} build: {package} -> {name}");
@@ -481,11 +486,13 @@ fn forbidden_example_transitive(build: Build) -> &'static [&'static str] {
             "relega-telegram-http",
             "relega-telegram-reqwest",
             "relega-telegram-ureq",
-            "reqwest",
             "ureq",
             "relega-sqlite",
             "relega-storage",
             "rusqlite",
+            "twilight-gateway",
+            "twilight-http",
+            "twilight-model",
         ],
         _ => &[],
     }
@@ -627,7 +634,10 @@ fn permitted_storage_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                 ) | ("dev", "pretty_assertions" | "tokio")
             ) || (kind == "normal"
                 && optional
-                && matches!(to, "relega-telegram-types" | "relega-telegram-client")),
+                && matches!(
+                    to,
+                    "relega-discord-types" | "relega-telegram-types" | "relega-telegram-client"
+                )),
         ),
         "relega-i18n" => Some(
             matches!(
@@ -648,7 +658,8 @@ fn permitted_storage_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                 && optional
                 && matches!(
                     to,
-                    "relega-telegram-client"
+                    "relega-discord-types"
+                        | "relega-telegram-client"
                         | "relega-telegram-types"
                         | "fluent-bundle"
                         | "unic-langid"
@@ -807,20 +818,18 @@ fn permitted_runtime_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
         "relega-axum" => Some(
             matches!(
                 (kind, to),
-                (
-                    "normal",
-                    "axum" | "http" | "relega-core" | "relega-tokio" | "tokio"
-                ) | (
-                    "dev",
-                    "bytes"
-                        | "http-body"
-                        | "pretty_assertions"
-                        | "relega-storage"
-                        | "relega-testing"
-                        | "serde_json"
-                        | "tokio"
-                        | "tower"
-                )
+                ("normal", "axum" | "http" | "tokio")
+                    | (
+                        "dev",
+                        "bytes"
+                            | "http-body"
+                            | "pretty_assertions"
+                            | "relega-storage"
+                            | "relega-testing"
+                            | "serde_json"
+                            | "tokio"
+                            | "tower"
+                    )
             ) || (kind == "normal"
                 && optional
                 && matches!(
@@ -828,8 +837,10 @@ fn permitted_runtime_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                     "ed25519-dalek"
                         | "futures-util"
                         | "http-body-util"
+                        | "relega-core"
                         | "relega-discord-types"
                         | "relega-telegram-client"
+                        | "relega-tokio"
                         | "serde"
                         | "serde_json"
                 )),
@@ -888,18 +899,19 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                 (
                     "normal",
                     "relega-core"
+                        | "relega-discord"
+                        | "relega-discord-client"
+                        | "relega-discord-gateway"
+                        | "relega-discord-reqwest"
+                        | "relega-discord-types"
                         | "relega-tokio"
                         | "serde"
+                        | "serde_json"
                         | "thiserror"
                         | "tokio"
                         | "tracing"
-                        | "twilight-gateway"
-                        | "twilight-http"
-                        | "twilight-model"
-                ) | ("dev", "pretty_assertions" | "serde_json" | "tempfile")
-            ) || (kind == "normal"
-                && optional
-                && matches!(to, "relega-sqlite" | "relega-storage" | "serde_json")),
+                ) | ("dev", "pretty_assertions" | "tempfile")
+            ) || (kind == "normal" && optional && matches!(to, "relega-sqlite" | "relega-storage")),
         ),
         "relega-webhook-example" => Some(matches!(
             (kind, to),
@@ -1008,6 +1020,10 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "declarative dependency policy table for internal and external crate edges"
+)]
 fn permitted(
     from: &str,
     to: &str,
@@ -1022,7 +1038,16 @@ fn permitted(
     if internal {
         allowed_internal.contains(&to)
             || (from == "relega-testing"
-                && matches!(to, "relega-tokio" | "relega-flow" | "relega-storage")
+                && matches!(
+                    to,
+                    "relega-discord"
+                        | "relega-discord-cache"
+                        | "relega-discord-client"
+                        | "relega-discord-types"
+                        | "relega-tokio"
+                        | "relega-flow"
+                        | "relega-storage"
+                )
                 && kind == "normal"
                 && optional)
             || (from == "relega"
@@ -1032,6 +1057,9 @@ fn permitted(
                 && matches!(
                     to,
                     "relega-axum"
+                        | "relega-discord"
+                        | "relega-discord-client"
+                        | "relega-discord-types"
                         | "relega-flow"
                         | "relega-i18n"
                         | "relega-telegram-client"
@@ -1096,6 +1124,10 @@ fn permitted(
                     to,
                     "parking_lot" | "rustc-hash" | "serde" | "serde_json" | "thiserror"
                 ) || (kind == "dev" && matches!(to, "pretty_assertions" | "tokio"))
+            }
+            "relega-discord" => {
+                matches!(to, "parking_lot" | "serde_json" | "thiserror" | "tokio")
+                    || (kind == "dev" && matches!(to, "pretty_assertions" | "serde"))
             }
             "relega-telegram-ureq" => {
                 matches!((kind, to), ("normal", "ureq") | ("dev", "serde_json"))
@@ -1168,6 +1200,18 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
                 "relega-discord-types",
             ],
             "relega-discord-cache" => &["relega-discord-types", "relega-storage"],
+            "relega-discord" => &[
+                "relega-axum",
+                "relega-discord-cache",
+                "relega-discord-client",
+                "relega-discord-gateway",
+                "relega-discord-reqwest",
+                "relega-discord-types",
+                "relega-discord-ureq",
+                "relega-flow",
+                "relega-i18n",
+                "relega-macros",
+            ],
             "relega-telegram-http" => &["relega-telegram-client"],
             "relega-telegram-reqwest" | "relega-telegram-ureq" => {
                 &["relega-telegram-client", "relega-telegram-http"]

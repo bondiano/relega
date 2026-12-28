@@ -38,12 +38,39 @@ fn sync_transport_executes_429_retry_and_multipart_without_tokio() {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
-            let mut buf = [0_u8; 16_384];
-            let n = stream.read(&mut buf).unwrap_or(0);
+            let mut raw = Vec::new();
+            let mut tmp = [0_u8; 4096];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if expected_total.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let head = String::from_utf8_lossy(&raw[..pos]);
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + content_len);
+                }
+                if let Some(total) = expected_total
+                    && raw.len() >= total
+                {
+                    break;
+                }
+            }
             cap_clone
                 .lock()
                 .expect("lock")
-                .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                .push(String::from_utf8_lossy(&raw).into_owned());
             let _ = stream.write_all(resp.as_bytes());
         }
     });

@@ -1,6 +1,6 @@
 [package]
 name = "relega-discord-example"
-description = "Standalone Discord adapter running Relega's shared registration scene without Telegram dependencies"
+description = "Standalone native Relega Discord adapter running the shared registration scene without Telegram or twilight dependencies"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,23 +12,24 @@ workspace = true
 
 [features]
 default = []
-durable = ["dep:relega-storage", "dep:relega-sqlite", "dep:serde_json"]
+durable = ["dep:relega-storage", "dep:relega-sqlite"]
 
 [dependencies]
 relega-core.workspace = true
+relega-discord = { workspace = true, features = ["gateway", "reqwest"] }
+relega-discord-client = { workspace = true, features = ["std"] }
+relega-discord-gateway.workspace = true
+relega-discord-reqwest.workspace = true
+relega-discord-types.workspace = true
 relega-tokio.workspace = true
 relega-storage = { workspace = true, optional = true }
 relega-sqlite = { workspace = true, optional = true }
 serde.workspace = true
-serde_json = { workspace = true, optional = true }
+serde_json.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
-twilight-gateway = { version = "0.18", default-features = false, features = ["rustls-native-roots", "twilight-http"] }
-twilight-http = { version = "0.18", default-features = false, features = ["rustls-native-roots"] }
-twilight-model = "0.18"
 
 [dev-dependencies]
 pretty_assertions.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true

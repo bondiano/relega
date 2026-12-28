@@ -6,6 +6,10 @@ mod bot_commands;
 mod callback_data;
 mod dialog_dsl;
 mod dialog_form;
+mod discord_commands;
+mod discord_custom_id;
+mod discord_modal;
+mod discord_ui;
 mod radio_choice;
 mod translate;
 
@@ -829,5 +833,72 @@ pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn t_plural(input: TokenStream) -> TokenStream {
     translate::expand_translate(input, true)
+        .unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Derive strongly typed Discord Slash Commands (`SlashCommands`) with compile-time
+/// validation of command/option names (`1..=32`), descriptions (`1..=100`), option caps (`<= 25`),
+/// and required-before-optional ordering.
+#[proc_macro_derive(SlashCommands, attributes(command, arg))]
+pub fn derive_slash_commands(input: TokenStream) -> TokenStream {
+    discord_commands::expand_slash_commands(input)
+        .unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Derive Discord static slash command option choices (`SlashChoice` + `SlashArg`, `1..=25` choices).
+#[proc_macro_derive(SlashChoice, attributes(choice))]
+pub fn derive_slash_choice(input: TokenStream) -> TokenStream {
+    discord_commands::expand_slash_choice(input)
+        .unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Derive Discord User and Message Context Menu commands (`ContextCommands`).
+#[proc_macro_derive(ContextCommands, attributes(context))]
+pub fn derive_context_commands(input: TokenStream) -> TokenStream {
+    discord_commands::expand_context_commands(input)
+        .unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Derive a compile-time-bounded Discord component `custom_id` codec (`<= 100` bytes).
+#[proc_macro_derive(CustomId, attributes(custom_id))]
+pub fn derive_custom_id(input: TokenStream) -> TokenStream {
+    discord_custom_id::expand_custom_id(input)
+        .unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Derive a compile-time-validated Discord Modals V2 form builder and typed submit decoder.
+#[proc_macro_derive(DiscordModal, attributes(modal, field))]
+pub fn derive_discord_modal(input: TokenStream) -> TokenStream {
+    discord_modal::expand_discord_modal(input)
+        .unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Build a compile-time-validated Discord Components V2 layout tree (`Vec<MessageComponent>`).
+///
+/// Rejects nested `container` blocks, `> 5` buttons in a `row`, `> 40` total components,
+/// and invalid literal `custom_id` lengths at compile time.
+#[proc_macro]
+pub fn ui(input: TokenStream) -> TokenStream {
+    discord_ui::expand_ui(input).unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Build a compile-time-validated Discord `RichEmbed`.
+#[proc_macro]
+pub fn embed(input: TokenStream) -> TokenStream {
+    discord_ui::expand_embed(input).unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Build a Discord Markdown string with compile-time validated timestamp styles, mentions,
+/// subtext (`-#`), spoilers, and formatting combinators.
+#[proc_macro]
+pub fn md(input: TokenStream) -> TokenStream {
+    discord_ui::expand_md(input).unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Declare a compile-time-validated live-message Discord Components V2 dialog with
+/// `@<rev>` fenced button IDs, screen renderer, and Mermaid state graph export.
+#[proc_macro]
+pub fn discord_dialog(input: TokenStream) -> TokenStream {
+    discord_ui::expand_discord_dialog(input)
         .unwrap_or_else(|(span, message)| diagnostic(span, message))
 }

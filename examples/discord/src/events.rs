@@ -1,15 +1,9 @@
-//! Typed Discord event mapping and reply context extraction.
-//!
-//! Incoming `twilight_model` Gateway payloads are translated into [`DiscordEvent`]:
-//! the portable scene only ever sees `scene_input` (`&str`), bot-authored messages
-//! and interactions are dropped to prevent self-loops, and [`ReplyTarget`] stays
-//! owned by the Discord adapter to select the right REST or interaction response.
+//! Typed Discord event mapping and reply context extraction on Relega's native Discord stack.
 
+use relega_discord::{InteractionEnvelope, InteractionKind};
+use relega_discord_types::{GatewayDispatchKind, GuildId, MessageId};
 use serde::{Deserialize, Serialize};
-use twilight_model::application::interaction::InteractionData;
-use twilight_model::gateway::event::Event;
-use twilight_model::gateway::payload::incoming::{InteractionCreate, MessageCreate};
-use twilight_model::id::Id;
+use serde_json::Value;
 
 use crate::key::{DiscordSessionKey, SessionKeyMode};
 
@@ -90,9 +84,6 @@ pub struct OutboundReply {
 }
 
 /// Typed application event routed into `Registry::keyed` and durable storage.
-///
-/// Pairs a stable Discord snowflake `event_id` and [`DiscordSessionKey`] with the
-/// pure text `scene_input` and adapter-private [`ReplyTarget`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscordEvent {
     /// Stable Discord snowflake event identifier (`msg:<id>` or `int:<id>`).
@@ -105,21 +96,35 @@ pub struct DiscordEvent {
     pub reply_target: ReplyTarget,
 }
 
-/// Translate a `MESSAGE_CREATE` payload into a [`DiscordEvent`].
+fn parse_u64(v: Option<&Value>) -> Option<u64> {
+    match v? {
+        Value::String(s) => s.parse::<u64>().ok(),
+        Value::Number(n) => n.as_u64(),
+        _ => None,
+    }
+}
+
+/// Translate a `MESSAGE_CREATE` JSON dispatch payload into a [`DiscordEvent`].
 ///
 /// Bot-authored messages are ignored so the bot never triggers itself.
-pub fn map_message_create(msg: &MessageCreate, mode: SessionKeyMode) -> Option<DiscordEvent> {
-    if msg.author.bot {
+pub fn map_message_create(msg: &Value, mode: SessionKeyMode) -> Option<DiscordEvent> {
+    let author = msg.get("author")?;
+    if author.get("bot").and_then(Value::as_bool).unwrap_or(false) {
         return None;
     }
-    let guild_id = msg.guild_id.map(Id::get);
-    let channel_id = msg.channel_id.get();
-    let user_id = msg.author.id.get();
-    let message_id = msg.id.get();
+    let guild_id = parse_u64(msg.get("guild_id"));
+    let channel_id = parse_u64(msg.get("channel_id"))?;
+    let user_id = parse_u64(author.get("id"))?;
+    let message_id = parse_u64(msg.get("id"))?;
+    let content = msg
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
     Some(DiscordEvent {
         event_id: format!("msg:{message_id}"),
         key: DiscordSessionKey::from_context(guild_id, channel_id, user_id, mode),
-        scene_input: msg.content.clone(),
+        scene_input: content,
         reply_target: ReplyTarget::ChannelMessage {
             channel_id,
             reply_to_message_id: message_id,
@@ -127,27 +132,22 @@ pub fn map_message_create(msg: &MessageCreate, mode: SessionKeyMode) -> Option<D
     })
 }
 
-/// Translate an `INTERACTION_CREATE` payload (slash commands and confirmation buttons)
-/// into a [`DiscordEvent`].
-pub fn map_interaction_create(
-    interaction: &InteractionCreate,
-    mode: SessionKeyMode,
-) -> Option<DiscordEvent> {
-    let inner = &interaction.0;
-    let user = inner.author()?;
-    if user.bot {
+/// Translate an `INTERACTION_CREATE` JSON dispatch payload into a [`DiscordEvent`].
+pub fn map_interaction_create(raw: &Value, mode: SessionKeyMode) -> Option<DiscordEvent> {
+    let env = InteractionEnvelope::from_json(raw)?;
+    if env.user_is_bot {
         return None;
     }
-    let channel_id = inner.channel.as_ref().map(|c| c.id.get())?;
-    let guild_id = inner.guild_id.map(Id::get);
-    let user_id = user.id.get();
-    let application_id = inner.application_id.get();
-    let interaction_id = inner.id.get();
-    let interaction_token = inner.token.clone();
+    let channel_id = env.channel_id?.get();
+    let guild_id = env.guild_id.map(GuildId::get);
+    let user_id = env.user_id.get();
+    let application_id = env.application_id.get();
+    let interaction_id = env.id.get();
+    let interaction_token = env.token.clone();
 
-    let (scene_input, reply_target) = match inner.data.as_ref()? {
-        InteractionData::ApplicationCommand(cmd) => {
-            let input = match cmd.name.as_str() {
+    let (scene_input, reply_target) = match env.kind {
+        InteractionKind::ApplicationCommand => {
+            let input = match env.command_name()? {
                 "name" => "/name".to_owned(),
                 "cancel" => "/cancel".to_owned(),
                 _ => return None,
@@ -161,13 +161,13 @@ pub fn map_interaction_create(
                 },
             )
         }
-        InteractionData::MessageComponent(comp) => {
-            let input = match comp.custom_id.as_str() {
+        InteractionKind::MessageComponent => {
+            let input = match env.custom_id()? {
                 CONFIRM_YES_CUSTOM_ID => "yes".to_owned(),
                 CONFIRM_NO_CUSTOM_ID => "no".to_owned(),
                 _ => return None,
             };
-            let message_id = inner.message.as_ref().map_or(0, |m| m.id.get());
+            let message_id = env.message_id.map_or(0, MessageId::get);
             (
                 input,
                 ReplyTarget::ComponentUpdate {
@@ -189,11 +189,15 @@ pub fn map_interaction_create(
     })
 }
 
-/// Translate any supported Gateway [`Event`] into a [`DiscordEvent`].
-pub fn map_gateway_event(event: &Event, mode: SessionKeyMode) -> Option<DiscordEvent> {
-    match event {
-        Event::MessageCreate(msg) => map_message_create(msg, mode),
-        Event::InteractionCreate(interaction) => map_interaction_create(interaction, mode),
+/// Translate any supported Gateway v10 dispatch into a [`DiscordEvent`].
+pub fn map_gateway_dispatch(
+    kind: &GatewayDispatchKind,
+    data: &Value,
+    mode: SessionKeyMode,
+) -> Option<DiscordEvent> {
+    match kind {
+        GatewayDispatchKind::MessageCreate => map_message_create(data, mode),
+        GatewayDispatchKind::InteractionCreate => map_interaction_create(data, mode),
         _ => None,
     }
 }

@@ -8,6 +8,8 @@
 pub mod compose;
 #[cfg(feature = "dialog")]
 pub mod dialog;
+#[cfg(feature = "discord-dialog")]
+pub mod discord_dialog;
 pub mod durable;
 pub mod engine;
 pub mod handler;
@@ -51,6 +53,8 @@ pub use relega_core::command::{BotCommands, CommandOutcome, CommandTrigger};
 #[cfg(feature = "telegram")]
 pub use relega_macros::BotCommands;
 pub use relega_macros::FlowStep;
+#[cfg(feature = "discord-dialog")]
+pub use relega_macros::discord_dialog;
 #[cfg(feature = "dialog")]
 pub use relega_macros::{DialogForm, RadioChoice, dialog};
 pub use step::{DynStep, FlowStep, StepId};

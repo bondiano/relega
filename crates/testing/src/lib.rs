@@ -19,6 +19,8 @@ mod check;
 mod conversation;
 #[cfg(feature = "dialog")]
 pub mod dialog_driver;
+#[cfg(feature = "discord")]
+pub mod discord;
 pub mod factory;
 mod gate;
 #[cfg(feature = "dialog")]
@@ -38,6 +40,10 @@ pub use conversation::{
 };
 #[cfg(feature = "dialog")]
 pub use dialog_driver::{DialogDriver, DriverError, RenderedButton, media_client, text_client};
+#[cfg(feature = "discord")]
+pub use discord::{
+    DiscordConversation, DiscordMockTransport, RecordedDiscordTurn, discord_conversation,
+};
 pub use gate::{Gate, Pause, WaitEntered};
 #[cfg(feature = "tokio")]
 pub use rig::{

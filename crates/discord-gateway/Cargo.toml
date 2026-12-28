@@ -22,7 +22,7 @@ zstd = ["dep:ruzstd"]
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"], optional = true }
 futures-util = { version = "0.3", features = ["sink"] }
 relega-discord-types.workspace = true
-ruzstd = { version = "0.8", optional = true }
+ruzstd = { version = "0.9.1", optional = true }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }

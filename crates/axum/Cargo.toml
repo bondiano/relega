@@ -15,9 +15,9 @@ workspace = true
 
 [features]
 default = ["telegram"]
-telegram = ["relega-core/telegram", "relega-tokio/telegram", "dep:relega-telegram-client", "dep:http-body-util"]
+telegram = ["dep:relega-core", "relega-core/telegram", "dep:relega-tokio", "relega-tokio/telegram", "dep:relega-telegram-client", "dep:http-body-util"]
 discord = ["dep:ed25519-dalek", "dep:http-body-util", "dep:relega-discord-types", "dep:serde_json"]
-ws = ["axum/ws", "dep:futures-util", "dep:serde", "dep:serde_json", "relega-tokio/serde"]
+ws = ["axum/ws", "dep:futures-util", "dep:serde", "dep:serde_json", "dep:relega-core", "dep:relega-tokio", "relega-tokio/serde"]
 
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
@@ -27,8 +27,8 @@ http = "1"
 http-body-util = { version = "0.1", optional = true }
 relega-discord-types = { workspace = true, optional = true }
 relega-telegram-client = { workspace = true, default-features = false, optional = true }
-relega-core = { workspace = true, default-features = false }
-relega-tokio = { workspace = true, default-features = false }
+relega-core = { workspace = true, default-features = false, optional = true }
+relega-tokio = { workspace = true, default-features = false, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync", "time"] }

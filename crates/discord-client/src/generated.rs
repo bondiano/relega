@@ -29,8 +29,8 @@ pub mod requests {
     use serde_json::{Error as JsonError, Value, to_value, to_vec};
 
     use crate::{
-        DiscordFile, JsonOutput, MajorParam, PreparedRequest, RawBytes, RawText, Request,
-        RequestBody, ResponseKind, encode_path_segment,
+        DiscordFile, JsonOutput, MajorParam, OptionalJsonOutput, PreparedRequest, RawBytes,
+        RawText, Request, RequestBody, ResponseKind, encode_path_segment,
     };
 
     /// Request body for [`ActionGuildJoinRequest`].
@@ -149,7 +149,7 @@ pub mod requests {
         const AUTH: AuthMode = AuthMode::Bot;
         const IS_IDEMPOTENT: bool = true;
         const RESPONSE_KIND: ResponseKind = ResponseKind::Json;
-        type Output = JsonOutput<models::AddGroupDmUserResponseUnion>;
+        type Output = OptionalJsonOutput<models::AddGroupDmUserResponseUnion>;
 
         fn prepare(self) -> Result<PreparedRequest, JsonError> {
             let path = format!("/channels/{}/recipients/{}", self.channel_id, self.user_id);
@@ -209,7 +209,7 @@ pub mod requests {
         const AUTH: AuthMode = AuthMode::Bot;
         const IS_IDEMPOTENT: bool = true;
         const RESPONSE_KIND: ResponseKind = ResponseKind::Json;
-        type Output = JsonOutput<models::GuildMemberResponse>;
+        type Output = OptionalJsonOutput<models::GuildMemberResponse>;
 
         fn prepare(self) -> Result<PreparedRequest, JsonError> {
             let path = format!("/guilds/{}/members/{}", self.guild_id, self.user_id);
@@ -1658,7 +1658,7 @@ pub mod requests {
         const AUTH: AuthMode = AuthMode::Bot;
         const IS_IDEMPOTENT: bool = false;
         const RESPONSE_KIND: ResponseKind = ResponseKind::Json;
-        type Output = JsonOutput<models::ListChannelInvitesResponseItemUnion>;
+        type Output = OptionalJsonOutput<models::ListChannelInvitesResponseItemUnion>;
 
         fn prepare(self) -> Result<PreparedRequest, JsonError> {
             let path = format!("/channels/{}/invites", self.channel_id);
@@ -2409,7 +2409,7 @@ pub mod requests {
         const AUTH: AuthMode = AuthMode::Bot;
         const IS_IDEMPOTENT: bool = false;
         const RESPONSE_KIND: ResponseKind = ResponseKind::Json;
-        type Output = JsonOutput<models::InteractionCallbackResponse>;
+        type Output = OptionalJsonOutput<models::InteractionCallbackResponse>;
 
         fn prepare(self) -> Result<PreparedRequest, JsonError> {
             let path = format!(
@@ -5694,7 +5694,7 @@ pub mod requests {
         const AUTH: AuthMode = AuthMode::Bot;
         const IS_IDEMPOTENT: bool = false;
         const RESPONSE_KIND: ResponseKind = ResponseKind::Json;
-        type Output = JsonOutput<models::MessageResponse>;
+        type Output = OptionalJsonOutput<models::MessageResponse>;
 
         fn prepare(self) -> Result<PreparedRequest, JsonError> {
             let path = format!(
@@ -7206,7 +7206,7 @@ pub mod requests {
         const AUTH: AuthMode = AuthMode::Bot;
         const IS_IDEMPOTENT: bool = true;
         const RESPONSE_KIND: ResponseKind = ResponseKind::Json;
-        type Output = JsonOutput<models::GuildHomeSettingsResponse>;
+        type Output = OptionalJsonOutput<models::GuildHomeSettingsResponse>;
 
         fn prepare(self) -> Result<PreparedRequest, JsonError> {
             let path = format!("/guilds/{}/new-member-welcome", self.guild_id);
@@ -12855,7 +12855,7 @@ pub mod requests {
         const AUTH: AuthMode = AuthMode::Bot;
         const IS_IDEMPOTENT: bool = true;
         const RESPONSE_KIND: ResponseKind = ResponseKind::Json;
-        type Output = JsonOutput<models::TypingIndicatorResponse>;
+        type Output = OptionalJsonOutput<models::TypingIndicatorResponse>;
 
         fn prepare(self) -> Result<PreparedRequest, JsonError> {
             let path = format!("/channels/{}/typing", self.channel_id);
@@ -13671,7 +13671,7 @@ pub mod requests {
         const AUTH: AuthMode = AuthMode::Bot;
         const IS_IDEMPOTENT: bool = false;
         const RESPONSE_KIND: ResponseKind = ResponseKind::Json;
-        type Output = JsonOutput<models::GuildMemberResponse>;
+        type Output = OptionalJsonOutput<models::GuildMemberResponse>;
 
         fn prepare(self) -> Result<PreparedRequest, JsonError> {
             let path = format!("/guilds/{}/members/{}", self.guild_id, self.user_id);

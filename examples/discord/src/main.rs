@@ -1,4 +1,5 @@
-//! Standalone Discord adapter running Relega's shared registration scene.
+//! Standalone Discord adapter running Relega's shared registration scene on Relega's
+//! 100% native Discord API v10 stack (zero Telegram, zero `twilight`).
 //!
 //! Builds without Telegram or SQLite dependencies by default (enforced by
 //! `cargo relega graph`), runs the exact `examples/shared/profile.rs` state
@@ -26,24 +27,25 @@ use std::error::Error;
 use std::process;
 use std::sync::Arc;
 
+use relega_discord_gateway::{GatewayEvent, ShardConfig, ShardGroup, ShardGroupConfig, ShardPlan};
+use relega_discord_reqwest::discord;
+use relega_discord_types::GatewayIntents;
 #[cfg(feature = "durable")]
 use relega_sqlite::SqliteDurableHost;
 use tokio::signal;
-use tracing::{error, info, warn};
-use twilight_gateway::{Event, EventTypeFlags, Intents, Shard, ShardId, StreamExt as _};
-use twilight_http::Client;
+use tracing::{info, warn};
 
 use crate::adapter::DiscordHost;
 #[cfg(feature = "durable")]
 use crate::adapter::DurableDiscordAdapter;
-use crate::events::map_gateway_event;
+use crate::events::map_gateway_dispatch;
 use crate::key::SessionKeyMode;
-use crate::sender::TwilightHttpSender;
+use crate::sender::NativeDiscordSender;
 
 enum RuntimeBackend {
     Live(DiscordHost),
     #[cfg(feature = "durable")]
-    Durable(DurableDiscordAdapter<TwilightHttpSender>),
+    Durable(DurableDiscordAdapter<NativeDiscordSender>),
 }
 
 impl RuntimeBackend {
@@ -80,7 +82,7 @@ fn parse_session_mode() -> SessionKeyMode {
     }
 }
 
-fn build_backend(sender: Arc<TwilightHttpSender>) -> Result<RuntimeBackend, Box<dyn Error>> {
+fn build_backend(sender: Arc<NativeDiscordSender>) -> Result<RuntimeBackend, Box<dyn Error>> {
     if let Ok(db_path) = env::var("RELEGA_DISCORD_DB")
         && !db_path.trim().is_empty()
     {
@@ -121,14 +123,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     let mode = parse_session_mode();
-    let http = Arc::new(Client::new(token.clone()));
-    let sender = Arc::new(TwilightHttpSender::new(http));
+    let api = Arc::new(discord(token.clone())?);
+    let sender = Arc::new(NativeDiscordSender::new(Arc::clone(&api)));
     let backend = build_backend(sender)?;
 
-    let intents = Intents::GUILD_MESSAGES | Intents::DIRECT_MESSAGES | Intents::MESSAGE_CONTENT;
-    let mut shard = Shard::new(ShardId::ONE, token, intents);
-    let wanted =
-        EventTypeFlags::READY | EventTypeFlags::MESSAGE_CREATE | EventTypeFlags::INTERACTION_CREATE;
+    let intents = GatewayIntents::GUILD_MESSAGES
+        | GatewayIntents::DIRECT_MESSAGES
+        | GatewayIntents::MESSAGE_CONTENT;
+    let plan = ShardPlan {
+        url: relega_discord_gateway::DEFAULT_GATEWAY_URL.to_owned(),
+        total_shards: 1,
+        max_concurrency: 1,
+    };
+    let mut group = ShardGroup::spawn(&ShardGroupConfig::new(
+        ShardConfig::new(token, intents),
+        plan,
+    ));
 
     let ctrl_c = signal::ctrl_c();
     tokio::pin!(ctrl_c);
@@ -139,27 +149,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 info!("shutting down discord adapter");
                 break;
             }
-            item = shard.next_event(wanted) => {
-                let Some(item) = item else {
+            item = group.events.recv() => {
+                let Some((_shard, ev)) = item else {
                     break;
                 };
-                match item {
-                    Ok(Event::Ready(ready)) => {
-                        info!(user = %ready.user.name, "discord shard ready");
-                    }
-                    Ok(event) => {
-                        if let Some(mapped) = map_gateway_event(&event, mode) {
-                            backend.handle_event(mapped).await;
-                        }
-                    }
-                    Err(err) => {
-                        error!(error = %err, "discord gateway receive error");
-                    }
+                if let GatewayEvent::Ready(ready) = ev {
+                    info!(user = %ready.user.username, "discord shard ready");
+                } else if let GatewayEvent::Dispatch { kind, data, .. } = ev
+                    && let Some(mapped) = map_gateway_dispatch(&kind, &data, mode)
+                {
+                    backend.handle_event(mapped).await;
                 }
             }
         }
     }
 
+    let _ = group.shutdown().await;
     backend.shutdown().await;
     Ok(())
 }

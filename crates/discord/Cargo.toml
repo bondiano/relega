@@ -1,0 +1,44 @@
+[package]
+name = "relega-discord"
+description = "Ergonomic typed Discord API v10 bot facade for Relega with compile-time DSLs, auto-defer 3s watchdog, static intent inference, Components V2, and Modals V2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["discord", "bot", "dsl", "actors", "relega"]
+categories = ["api-bindings", "asynchronous", "network-programming"]
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[features]
+default = ["gateway", "reqwest"]
+gateway = ["dep:relega-discord-gateway"]
+reqwest = ["dep:relega-discord-reqwest"]
+ureq = ["dep:relega-discord-ureq"]
+axum = ["dep:relega-axum"]
+i18n = ["dep:relega-i18n"]
+dialog = ["dep:relega-flow"]
+
+[dependencies]
+parking_lot.workspace = true
+relega-axum = { workspace = true, default-features = false, features = ["discord"], optional = true }
+relega-discord-cache.workspace = true
+relega-discord-client = { workspace = true, features = ["std"] }
+relega-discord-gateway = { workspace = true, optional = true }
+relega-discord-reqwest = { workspace = true, optional = true }
+relega-discord-types.workspace = true
+relega-discord-ureq = { workspace = true, optional = true }
+relega-flow = { workspace = true, features = ["discord-dialog"], optional = true }
+relega-i18n = { workspace = true, features = ["discord"], optional = true }
+relega-macros.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt"] }
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
