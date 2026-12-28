@@ -120,7 +120,7 @@ async fn group_admission_in_public_rig_matches_conversation_for_both_key_selecto
     check_group(by_chat, true).await;
 }
 
-async fn check_group<K: Clone + Eq + Hash + Send + 'static>(
+async fn check_group<K: Clone + Eq + Hash + Send + Sync + 'static>(
     route: fn(&Update) -> Option<K>,
     shared: bool,
 ) {
@@ -311,16 +311,16 @@ async fn delayed_old_owner_exit_cannot_delete_successor_and_eviction_leaves_zero
         Some(2)
     );
 
-    // Let successor owner 2 idle out; verify zero slots and zero worker tasks remain.
+    // Let successor owner 2 idle out; verify zero slots remain and shutdown stops pool workers.
     sleep(Duration::from_millis(80)).await;
     assert!(harness.is_empty(), "zero slots must remain after eviction");
     assert_eq!(harness.in_flight(), 0);
+    assert!(harness.shutdown(LIMIT).await);
     assert_eq!(
         harness.worker_tasks(),
         0,
-        "zero actor tasks must remain after eviction"
+        "zero pool worker tasks must remain after shutdown"
     );
-    assert!(harness.shutdown(LIMIT).await);
 }
 
 #[tokio::test(start_paused = true)]
@@ -341,13 +341,12 @@ async fn idle_eviction_under_paused_clock_releases_slot_and_worker_task() {
         .expect("turn")
         .expect_reply("hello");
     assert_eq!(harness.len(), 1);
-    assert_eq!(harness.worker_tasks(), 1);
 
     advance(Duration::from_secs(6)).await;
     yield_now().await;
     yield_now().await;
     assert_eq!(harness.session(&key).await.expect("read"), None);
     assert!(harness.is_empty());
-    assert_eq!(harness.worker_tasks(), 0);
     assert!(harness.shutdown(LIMIT).await);
+    assert_eq!(harness.worker_tasks(), 0);
 }

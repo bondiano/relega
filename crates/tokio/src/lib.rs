@@ -14,13 +14,21 @@
 
 #[cfg(feature = "telegram")]
 pub mod broadcast;
+mod budget;
 #[cfg(feature = "telegram")]
 pub mod chat_action;
 #[cfg(feature = "telegram")]
 pub mod commands;
 #[cfg(feature = "telegram")]
 pub mod draft;
+#[cfg(feature = "storage")]
+pub mod durable_actors;
+pub mod hub;
+pub mod inspector;
 pub mod jobs;
+pub mod lifecycle;
+pub mod local;
+pub mod mailbox;
 #[cfg(feature = "metrics")]
 pub mod metrics_sink;
 #[cfg(feature = "telegram")]
@@ -33,7 +41,11 @@ mod registry;
 #[cfg(feature = "telegram")]
 pub mod roles;
 #[cfg(feature = "storage")]
+pub mod runners;
+mod scheduler;
+#[cfg(feature = "storage")]
 pub mod storage_bridge;
+pub mod system;
 mod telemetry;
 pub mod timeout;
 #[cfg(feature = "telegram")]
@@ -77,6 +89,12 @@ pub use polling::{
 };
 #[cfg(feature = "telegram")]
 pub use roles::{RoleChecker, RoleDenied, RoleGrant, RoleGuardLayer, RoleTarget, role_guard};
+#[cfg(feature = "storage")]
+pub use runners::{
+    AggregateRunner, CborDurableCodec, CollectedTurnOutputs, DEFAULT_STATE_CACHE_CAPACITY,
+    DurableCodec, DurableRunnerConfig, DurableStep, JsonDurableCodec, OutboxCollector,
+    ProgramDurableRunner,
+};
 #[cfg(all(feature = "storage", feature = "telegram"))]
 pub use storage_bridge::KvBroadcastCheckpointStore;
 #[cfg(feature = "storage")]
@@ -90,12 +108,30 @@ pub use webhook::{
     WebhookResponse, WebhookSendOutcome, WebhookSetupError,
 };
 
+#[cfg(feature = "storage")]
+pub use durable_actors::{
+    CommitContext, DurableActors, DurableActorsBuilder, DurableActorsConfig, StreamReplayPlan,
+};
+pub use hub::{
+    CLOSE_CODE_REVOKED, CLOSE_CODE_SHUTDOWN, CLOSE_CODE_SLOW_CONSUMER, CloseReason,
+    SubscriptionGuard, TopicHub, TopicSubscriber,
+};
+pub use inspector::{
+    ActorInspection, AdminStateError, QuarantinedActor, RegistrySummary, RouteMetricSnapshot,
+    StageCount, TapEvent, TapLimits, TapSubscription, TurnRecord,
+};
 pub use jobs::{
     BackgroundContext, BackgroundContextFactory, ContextCreateFuture, ContextRetryPolicy,
     DEFAULT_CONTEXT_RETRY_ATTEMPTS, DEFAULT_CONTEXT_RETRY_DELAY, JobError, JobFuture, JobHandlerFn,
     JobRunOutcome, JobRunner, OwnerDispatchFn, ScheduleBackend, ScheduledJob, Scheduler,
     SchedulerShutdownReport,
 };
+pub use lifecycle::{
+    ActorCtx, ActorLifecycle, ActorTimers, AskError, CommitMode, DEFAULT_MAX_HOP_DEPTH,
+    NoopLifecycle, PanicPolicy, SelfHandle,
+};
+pub use local::{LocalActors, LocalBoxFuture, LocalCoreHandle, LocalRegistry};
+pub use mailbox::{OverflowPolicy, Priority};
 pub use registry::{
     Actors, ConfigError, DEFAULT_MAX_RESTARTS, DEFAULT_RESTART_WINDOW, EarlyAction, Initialize,
     Registry, RejectReason, Rejected, RestartBudget, Ticket, TurnError, Unfinished,
@@ -103,11 +139,16 @@ pub use registry::{
 };
 #[doc(hidden)]
 pub use registry::{Fresh, Loader};
+pub use relega_core::middleware::PanicInfo;
 #[cfg(feature = "telegram")]
 pub use relega_core::session::{
     Sender as SessionSender, SessionKey, by_chat, by_chat_and_sender, by_user,
 };
 pub use relega_core::wait::WaitAttemptId;
+pub use system::{
+    ActorSystem, BoxFuture, ComponentInspectorSnapshot, DynActors, QueueActorSnapshot,
+    SystemComponent, SystemInspectorSnapshot,
+};
 pub use telemetry::{
     ActorExitReason, HealthReport, HealthStatus, JobOutcomeKind, RuntimeEvent, ShutdownPhase,
     SinkId, TelemetrySink, TurnOutcomeKind,

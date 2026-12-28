@@ -18,14 +18,17 @@ default = ["telegram"]
 telegram = ["relega-core/telegram", "dep:relega-client", "dep:serde", "dep:serde_json", "dep:getrandom"]
 serde = ["dep:serde"]
 metrics = ["dep:metrics", "relega-client?/metrics"]
-storage = ["dep:relega-storage", "dep:serde", "dep:serde_json"]
+storage = ["dep:relega-storage", "dep:serde", "dep:serde_json", "dep:cbor4ii"]
 
 [dependencies]
+cbor4ii = { workspace = true, features = ["serde1"], optional = true }
 getrandom = { version = "0.4", optional = true }
 metrics = { workspace = true, optional = true }
+parking_lot.workspace = true
 relega-core = { workspace = true, features = ["std"] }
 relega-client = { workspace = true, optional = true }
 relega-storage = { workspace = true, optional = true }
+rustc-hash.workspace = true
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
@@ -33,6 +36,7 @@ tokio = { workspace = true, features = ["sync", "time", "macros", "signal"] }
 tracing.workspace = true
 
 [dev-dependencies]
+relega-macros.workspace = true
 relega-storage.workspace = true
 relega-testing.workspace = true
 relega-reqwest.workspace = true
@@ -78,3 +82,7 @@ required-features = ["telegram"]
 [[test]]
 name = "wave3_runtime"
 required-features = ["telegram"]
+
+[[test]]
+name = "ergonomics"
+required-features = ["storage", "serde"]

@@ -132,7 +132,7 @@ async fn conversation_and_polling_share_the_same_group_ownership() {
     check_group(by_chat, true).await;
 }
 
-async fn check_group<K: Clone + Eq + Hash + Send + 'static>(
+async fn check_group<K: Clone + Eq + Hash + Send + Sync + 'static>(
     route: fn(&Update) -> Option<K>,
     shared: bool,
 ) {

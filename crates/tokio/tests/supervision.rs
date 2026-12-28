@@ -158,7 +158,7 @@ async fn restart_budget_recovers_committed_state_isolates_siblings_and_quarantin
             .try_dispatch(event(1, crash_id, Action::Panic))
             .expect("panic")
             .await;
-        assert!(matches!(crashed, Err(TurnError::ActorStopped)));
+        assert!(matches!(crashed, Err(TurnError::Panicked(_))));
     }
     assert_changed(actors.try_dispatch(event(1, 10, Action::Add(7)))).await;
 
@@ -167,7 +167,7 @@ async fn restart_budget_recovers_committed_state_isolates_siblings_and_quarantin
         .try_dispatch(event(1, 11, Action::Panic))
         .expect("third panic")
         .await;
-    assert!(matches!(exceeded, Err(TurnError::ActorStopped)));
+    assert!(matches!(exceeded, Err(TurnError::Panicked(_))));
     assert_eq!(
         actors
             .try_dispatch(event(1, 12, Action::Add(1)))

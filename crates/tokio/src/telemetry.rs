@@ -1,18 +1,15 @@
 //! Structured runtime health reporting, lifecycle events, and pluggable sinks.
 //!
-//! Emitted events exclude tokens, message bodies, raw URLs, and unbounded user
-//! or session identifiers so default logs and metric labels stay safe and
-//! low-cardinality.
+//! Emitted events exclude tokens, message bodies, raw URLs, raw panic payloads,
+//! and unbounded user or session identifiers so default logs and metric labels
+//! stay safe and low-cardinality.
 
-use std::{
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
+use parking_lot::RwLock;
 #[cfg(feature = "serde")]
 use serde::Serialize;
 use tracing::{debug, error, info, trace, warn};
@@ -49,7 +46,7 @@ impl HealthStatus {
     }
 }
 
-/// Snapshot returned by a time-bounded [`crate::Actors::health`] probe.
+/// Snapshot returned by a lock-free [`crate::Actors::health`] probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct HealthReport {
@@ -85,21 +82,32 @@ pub enum TurnOutcomeKind {
     Handled,
     /// A plugin committed a new session value.
     Changed,
+    /// A plugin returned a typed reply without changing the session.
+    Replied,
+    /// A plugin committed a new session value and returned a typed reply.
+    ChangedAndReplied,
     /// A plugin returned an application error without crashing the actor task.
     HandlerError,
+    /// The write-through `on_commit` lifecycle hook failed and rolled back the state change.
+    CommitHookError,
     /// The handler exceeded `turn_timeout`.
     Timeout,
-    /// The turn task panicked and was caught by supervision.
+    /// The turn panicked and was caught by supervision.
     Panicked,
 }
 
 impl TurnOutcomeKind {
-    const fn as_str(self) -> &'static str {
+    /// Stable low-cardinality string label for logs and metrics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Unmatched => "unmatched",
             Self::Handled => "handled",
             Self::Changed => "changed",
+            Self::Replied => "replied",
+            Self::ChangedAndReplied => "changed_and_replied",
             Self::HandlerError => "handler_error",
+            Self::CommitHookError => "commit_hook_error",
             Self::Timeout => "timeout",
             Self::Panicked => "panicked",
         }
@@ -112,6 +120,8 @@ impl TurnOutcomeKind {
 pub enum ActorExitReason {
     /// Evicted after remaining idle with an empty mailbox.
     Idle,
+    /// Evicted explicitly by an operator or admin action.
+    AdminEvicted,
     /// Session initialization failed, timed out, or panicked.
     InitFailed,
     /// Crash count exceeded the configured restart budget window.
@@ -126,6 +136,7 @@ impl ActorExitReason {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Idle => "idle",
+            Self::AdminEvicted => "admin_evicted",
             Self::InitFailed => "init_failed",
             Self::RestartBudgetExceeded => "restart_budget_exceeded",
             Self::Shutdown => "shutdown",
@@ -189,24 +200,24 @@ impl JobOutcomeKind {
 
 /// Low-cardinality structured lifecycle events emitted by the actor registry.
 ///
-/// Events never carry credentials, message bodies, raw URLs, or unbounded
-/// user/session identifiers.
+/// Events never carry credentials, message bodies, raw URLs, raw panic payloads,
+/// or unbounded user/session identifiers.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeEvent {
-    /// A new actor worker task was spawned for a key.
+    /// A new actor session was spawned for a key.
     ActorSpawned {
         /// Active actor count after spawning.
         active_actors: usize,
     },
-    /// An actor worker task exited.
+    /// An actor exited.
     ActorExited {
         /// Why the actor exited.
         reason: ActorExitReason,
         /// Active actor count after removal.
         active_actors: usize,
     },
-    /// A turn task panicked inside a supervised actor.
+    /// A turn panicked inside a supervised actor (payload intentionally omitted to prevent secret leaks).
     ActorPanicked {
         /// Crash count observed for this key within the active window.
         restarts_in_window: usize,
@@ -231,12 +242,28 @@ pub enum RuntimeEvent {
         /// Configured global `max_in_flight` limit.
         limit: usize,
     },
+    /// A mailbox overflow policy dropped an older turn or coalesced a new event.
+    MailboxOverflow {
+        /// True if an older queued turn was dropped (`DropOldest`).
+        dropped: bool,
+        /// True if the event was merged in place (`Coalesce`).
+        coalesced: bool,
+    },
     /// An admitted turn started executing.
     TurnStarted {
         /// Admitted turns currently in flight.
         in_flight: usize,
         /// Remaining turns waiting behind this one in the key's mailbox.
         queue_depth: usize,
+        /// Time spent waiting in the mailbox before execution started.
+        queue_wait: Duration,
+    },
+    /// A running turn crossed `slow_turn_threshold` before completing or timing out.
+    TurnSlow {
+        /// Elapsed execution duration when the slow-turn watchdog fired.
+        elapsed: Duration,
+        /// Static route label if a route had already been selected.
+        route: Option<String>,
     },
     /// A turn completed, timed out, failed, or panicked.
     TurnFinished {
@@ -244,8 +271,15 @@ pub enum RuntimeEvent {
         outcome: TurnOutcomeKind,
         /// Elapsed turn execution time.
         duration: Duration,
+        /// Time spent waiting in the mailbox before execution started.
+        queue_wait: Duration,
         /// Admitted turns remaining in flight after releasing this slot.
         in_flight: usize,
+    },
+    /// A lifecycle `on_commit` hook failed.
+    CommitHookFailed {
+        /// True when the failure rolled back in-memory state (`CommitMode::WriteThrough`).
+        rolled_back: bool,
     },
     /// Session initialization failed or timed out.
     InitFailed {
@@ -286,6 +320,11 @@ pub enum RuntimeEvent {
     WaitTimedOut,
     /// A short in-memory `wait` was cancelled inside a handler or externally by key.
     WaitCancelled,
+    /// An audited operator/admin mutation ran against the registry.
+    AdminMutation {
+        /// Low-cardinality action name (e.g. `"state_patch"`, `"evict"`, `"unquarantine"`).
+        action: &'static str,
+    },
 }
 
 /// Handle identifying a registered [`TelemetrySink`].
@@ -311,16 +350,20 @@ where
     }
 }
 
+type SinkSlice = Arc<[(SinkId, Arc<dyn TelemetrySink>)]>;
+
 pub(crate) struct Telemetry {
     next_id: AtomicU64,
-    sinks: Mutex<Vec<(SinkId, Arc<dyn TelemetrySink>)>>,
+    has_sinks: AtomicBool,
+    sinks: RwLock<SinkSlice>,
 }
 
 impl Default for Telemetry {
     fn default() -> Self {
         Self {
             next_id: AtomicU64::new(1),
-            sinks: Mutex::new(Vec::new()),
+            has_sinks: AtomicBool::new(false),
+            sinks: RwLock::new(Arc::from([])),
         }
     }
 }
@@ -328,28 +371,48 @@ impl Default for Telemetry {
 impl Telemetry {
     pub(crate) fn add_sink(&self, sink: impl TelemetrySink) -> SinkId {
         let id = SinkId(self.next_id.fetch_add(1, Ordering::Relaxed));
-        let mut sinks = self.sinks.lock().unwrap_or_else(PoisonError::into_inner);
-        sinks.push((id, Arc::new(sink)));
+        let mut guard = self.sinks.write();
+        let mut next: Vec<(SinkId, Arc<dyn TelemetrySink>)> = guard.iter().cloned().collect();
+        next.push((id, Arc::new(sink)));
+        *guard = Arc::from(next);
+        self.has_sinks.store(true, Ordering::Release);
         id
     }
 
     pub(crate) fn remove_sink(&self, id: SinkId) -> bool {
-        let mut sinks = self.sinks.lock().unwrap_or_else(PoisonError::into_inner);
-        let before = sinks.len();
-        sinks.retain(|(existing, _)| *existing != id);
-        sinks.len() != before
+        let mut guard = self.sinks.write();
+        let before = guard.len();
+        let next: Vec<(SinkId, Arc<dyn TelemetrySink>)> = guard
+            .iter()
+            .filter(|(existing, _)| *existing != id)
+            .cloned()
+            .collect();
+        let removed = next.len() != before;
+        if removed {
+            self.has_sinks.store(!next.is_empty(), Ordering::Release);
+            *guard = Arc::from(next);
+        }
+        removed
     }
 
+    #[inline]
+    pub(crate) fn has_sinks(&self) -> bool {
+        self.has_sinks.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn needs_turn_events(&self) -> bool {
+        self.has_sinks.load(Ordering::Relaxed) || tracing::enabled!(tracing::Level::TRACE)
+    }
+
+    #[inline]
     pub(crate) fn emit(&self, event: &RuntimeEvent) {
         trace_event(event);
-        let snapshot: Vec<Arc<dyn TelemetrySink>> = {
-            let sinks = self.sinks.lock().unwrap_or_else(PoisonError::into_inner);
-            if sinks.is_empty() {
-                return;
-            }
-            sinks.iter().map(|(_, sink)| Arc::clone(sink)).collect()
-        };
-        for sink in snapshot {
+        if !self.has_sinks.load(Ordering::Acquire) {
+            return;
+        }
+        let snapshot = Arc::clone(&*self.sinks.read());
+        for (_, sink) in snapshot.iter() {
             if catch_unwind(AssertUnwindSafe(|| sink.on_event(event))).is_err() {
                 warn!("custom telemetry sink panicked");
             }
@@ -364,10 +427,15 @@ const fn reject_reason_str(reason: RejectReason) -> &'static str {
         RejectReason::Capacity => "capacity",
         RejectReason::ActorLimit => "actor_limit",
         RejectReason::RestartLimit => "restart_limit",
+        RejectReason::HopLimit => "hop_limit",
         RejectReason::Closed => "closed",
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive flat match over every RuntimeEvent variant for structured tracing"
+)]
 fn trace_event(event: &RuntimeEvent) {
     match event {
         RuntimeEvent::ActorSpawned { active_actors } => {
@@ -422,21 +490,35 @@ fn trace_event(event: &RuntimeEvent) {
         RuntimeEvent::TurnStarted {
             in_flight,
             queue_depth,
+            queue_wait,
         } => {
             trace!(
                 event = "turn_started",
-                in_flight, queue_depth, "turn started"
+                in_flight,
+                queue_depth,
+                queue_wait_us = queue_wait.as_micros(),
+                "turn started"
+            );
+        }
+        RuntimeEvent::TurnSlow { elapsed, route } => {
+            warn!(
+                event = "turn_slow",
+                elapsed_ms = elapsed.as_millis(),
+                route = route.as_deref().unwrap_or("<unknown>"),
+                "actor turn exceeded slow threshold"
             );
         }
         RuntimeEvent::TurnFinished {
             outcome,
             duration,
+            queue_wait,
             in_flight,
         } => {
             debug!(
                 event = "turn_finished",
                 outcome = outcome.as_str(),
                 duration_us = duration.as_micros(),
+                queue_wait_us = queue_wait.as_micros(),
                 in_flight,
                 "turn finished"
             );
@@ -464,6 +546,18 @@ fn trace_event(event: &RuntimeEvent) {
 
 fn trace_subsystem_event(event: &RuntimeEvent) {
     match event {
+        RuntimeEvent::MailboxOverflow { dropped, coalesced } => {
+            warn!(
+                event = "mailbox_overflow",
+                dropped, coalesced, "mailbox overflow policy triggered"
+            );
+        }
+        RuntimeEvent::CommitHookFailed { rolled_back } => {
+            error!(
+                event = "commit_hook_failed",
+                rolled_back, "actor on_commit hook failed"
+            );
+        }
         RuntimeEvent::JobStarted { active_jobs } => {
             debug!(event = "job_started", active_jobs, "background job started");
         }
@@ -495,6 +589,9 @@ fn trace_subsystem_event(event: &RuntimeEvent) {
         }
         RuntimeEvent::WaitCancelled => {
             debug!(event = "wait_cancelled", "short wait cancelled");
+        }
+        RuntimeEvent::AdminMutation { action } => {
+            info!(event = "admin_mutation", action, "admin mutation executed");
         }
         _ => {}
     }

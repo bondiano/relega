@@ -141,7 +141,7 @@ async fn early_filters_stop_before_actor_spawn_and_turn_scope_is_isolated() {
         0,
         "Stop early filter must prevent actor spawn & session load"
     );
-    assert_eq!(actors.worker_tasks(), 0);
+    assert_eq!(actors.active_len(), 0);
 
     // 2. User 1 sees last-write-wins `TraceTag("last_for_1")`.
     let u1 = Factory {
@@ -1663,7 +1663,7 @@ async fn album_opt_in_default_off_drop_shutdown_exit_order_revocation_and_panic_
     advance(Duration::from_millis(200)).await;
     yield_now().await;
     assert_eq!(
-        flush_actors.worker_tasks(),
+        flush_actors.active_len(),
         1,
         "idle eviction must not kill actor with an open album"
     );

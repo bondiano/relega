@@ -123,6 +123,16 @@
           "refId": "C",
           "expr": "histogram_quantile(0.95, sum by (le) (rate(relega_turns_queue_depth_bucket[5m])))",
           "legendFormat": "queue depth p95"
+        },
+        {
+          "refId": "D",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(relega_turn_queue_wait_seconds_bucket[5m])))",
+          "legendFormat": "queue wait p95"
+        },
+        {
+          "refId": "E",
+          "expr": "sum(rate(relega_turns_slow_total[5m]))",
+          "legendFormat": "slow turns / s"
         }
       ]
     },
@@ -157,6 +167,21 @@
           "refId": "E",
           "expr": "sum by (phase) (rate(relega_shutdown_phase_total[5m]))",
           "legendFormat": "shutdown ({{phase}})"
+        },
+        {
+          "refId": "F",
+          "expr": "sum by (dropped, coalesced) (rate(relega_mailbox_overflow_total[5m]))",
+          "legendFormat": "overflow (dropped={{dropped}} coalesced={{coalesced}})"
+        },
+        {
+          "refId": "G",
+          "expr": "sum by (rolled_back) (rate(relega_commit_hook_failed_total[5m]))",
+          "legendFormat": "commit_hook_failed (rolled_back={{rolled_back}})"
+        },
+        {
+          "refId": "H",
+          "expr": "sum by (action) (rate(relega_admin_mutations_total[5m]))",
+          "legendFormat": "admin ({{action}})"
         }
       ]
     },

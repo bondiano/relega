@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use tracing::warn;
 
+use crate::lifecycle::{ActorLifecycle, NoopLifecycle};
 use crate::registry::{Fresh, Loader};
 use crate::webhook::{
     DEFAULT_HEALTH_PROBE_TIMEOUT, DEFAULT_MAX_BODY_BYTES, SecretToken, WebhookResponse,
@@ -335,16 +336,16 @@ struct PollerSlot {
     task: JoinHandle<()>,
 }
 
-type MultiActors<P, I, R, K, S, E, D> =
-    Actors<Registry<P, I, R, Update>, (BotId, K), S, E, D, Update>;
+type MultiActors<P, I, R, K, S, E, D, L = NoopLifecycle> =
+    Actors<Registry<P, I, R, Update, (), L>, (BotId, K), S, E, D, Update, ()>;
 
 /// Dynamic multi-bot long-polling supervisor sharing one [`Actors`] registry.
 ///
 /// Each added bot runs an independent `getUpdates` task; all bots share the registry's
 /// `max_in_flight`, `max_actors`, and `mailbox_capacity` while isolating actors under
 /// `(BotId, K)` and seeding [`ActiveBot<A>`] + [`BotFullInfo`] into [`TurnScope`].
-pub struct MultiBotPolling<A, P, I, R, K, S, E, D, FK> {
-    actors: MultiActors<P, I, R, K, S, E, D>,
+pub struct MultiBotPolling<A, P, I, R, K, S, E, D, FK, L = NoopLifecycle> {
+    actors: MultiActors<P, I, R, K, S, E, D, L>,
     key_fn: Arc<FK>,
     config: MultiBotPollingConfig,
     runtime: Handle,
@@ -352,7 +353,7 @@ pub struct MultiBotPolling<A, P, I, R, K, S, E, D, FK> {
     pollers: Arc<Mutex<HashMap<BotId, PollerSlot>>>,
 }
 
-impl<A, P, I, R, K, S, E, D, FK> Clone for MultiBotPolling<A, P, I, R, K, S, E, D, FK> {
+impl<A, P, I, R, K, S, E, D, FK, L> Clone for MultiBotPolling<A, P, I, R, K, S, E, D, FK, L> {
     fn clone(&self) -> Self {
         Self {
             actors: self.actors.clone(),
@@ -365,7 +366,7 @@ impl<A, P, I, R, K, S, E, D, FK> Clone for MultiBotPolling<A, P, I, R, K, S, E, 
     }
 }
 
-impl<A, P, I, R, K, S, E, D, FK> fmt::Debug for MultiBotPolling<A, P, I, R, K, S, E, D, FK> {
+impl<A, P, I, R, K, S, E, D, FK, L> fmt::Debug for MultiBotPolling<A, P, I, R, K, S, E, D, FK, L> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let active_bots = self
             .pollers
@@ -378,7 +379,7 @@ impl<A, P, I, R, K, S, E, D, FK> fmt::Debug for MultiBotPolling<A, P, I, R, K, S
     }
 }
 
-impl<A, P, I, R, K, S, E, D, FK> MultiBotPolling<A, P, I, R, K, S, E, D, FK>
+impl<A, P, I, R, K, S, E, D, FK, L> MultiBotPolling<A, P, I, R, K, S, E, D, FK, L>
 where
     A: Execute<GetUpdates>
         + Execute<GetMe, Error = <A as Execute<GetUpdates>>::Error>
@@ -391,7 +392,8 @@ where
     P: Program<S, E, D, Update> + 'static,
     I: Initialize<(BotId, K), S, E> + 'static,
     R: Fn(&Update) -> Option<(BotId, K)> + Send + Sync + 'static,
-    K: Clone + Eq + Hash + Send + 'static,
+    L: ActorLifecycle<(BotId, K), S, E>,
+    K: Clone + Eq + Hash + Send + Sync + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
     D: Sync + 'static,
@@ -399,7 +401,7 @@ where
 {
     /// Create a multi-bot polling supervisor attached to a shared `(BotId, K)` registry.
     pub fn new(
-        actors: MultiActors<P, I, R, K, S, E, D>,
+        actors: MultiActors<P, I, R, K, S, E, D, L>,
         key_fn: FK,
         config: MultiBotPollingConfig,
     ) -> Result<Self, ConfigError> {
@@ -473,7 +475,7 @@ where
         bot_id: BotId,
         client: A,
         initial_info: Option<BotFullInfo>,
-        actors: MultiActors<P, I, R, K, S, E, D>,
+        actors: MultiActors<P, I, R, K, S, E, D, L>,
         key_fn: Arc<FK>,
         config: MultiBotPollingConfig,
         manager: BotManager<A>,
@@ -558,7 +560,7 @@ where
         bot_id: BotId,
         client: &A,
         bot_info: Option<&BotFullInfo>,
-        actors: &MultiActors<P, I, R, K, S, E, D>,
+        actors: &MultiActors<P, I, R, K, S, E, D, L>,
         key_fn: &FK,
         update: Update,
         stop_rx: &mut watch::Receiver<bool>,
@@ -698,8 +700,8 @@ struct WebhookBotEntry<A> {
     info: Option<BotFullInfo>,
 }
 
-struct MultiBotWebhookInner<A, P, I, R, K, S, E, D, FK> {
-    actors: MultiActors<P, I, R, K, S, E, D>,
+struct MultiBotWebhookInner<A, P, I, R, K, S, E, D, FK, L = NoopLifecycle> {
+    actors: MultiActors<P, I, R, K, S, E, D, L>,
     key_fn: FK,
     base_path: String,
     health_path: String,
@@ -711,15 +713,15 @@ struct MultiBotWebhookInner<A, P, I, R, K, S, E, D, FK> {
 
 /// Framework-agnostic multi-bot webhook dispatcher routing `POST {base_path}/{bot_id}` into
 /// one shared `(BotId, K)` [`Actors`] registry with per-bot constant-time secret verification.
-pub struct MultiBotWebhook<A, P, I, R, K, S, E, D, FK> {
+pub struct MultiBotWebhook<A, P, I, R, K, S, E, D, FK, L = NoopLifecycle> {
     #[expect(
         clippy::type_complexity,
         reason = "mirrors concrete Registry/Actors type parameters for zero-overhead static dispatch"
     )]
-    inner: Arc<MultiBotWebhookInner<A, P, I, R, K, S, E, D, FK>>,
+    inner: Arc<MultiBotWebhookInner<A, P, I, R, K, S, E, D, FK, L>>,
 }
 
-impl<A, P, I, R, K, S, E, D, FK> Clone for MultiBotWebhook<A, P, I, R, K, S, E, D, FK> {
+impl<A, P, I, R, K, S, E, D, FK, L> Clone for MultiBotWebhook<A, P, I, R, K, S, E, D, FK, L> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
@@ -727,7 +729,7 @@ impl<A, P, I, R, K, S, E, D, FK> Clone for MultiBotWebhook<A, P, I, R, K, S, E, 
     }
 }
 
-impl<A, P, I, R, K, S, E, D, FK> fmt::Debug for MultiBotWebhook<A, P, I, R, K, S, E, D, FK> {
+impl<A, P, I, R, K, S, E, D, FK, L> fmt::Debug for MultiBotWebhook<A, P, I, R, K, S, E, D, FK, L> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MultiBotWebhook")
             .field("base_path", &self.inner.base_path)
@@ -736,13 +738,14 @@ impl<A, P, I, R, K, S, E, D, FK> fmt::Debug for MultiBotWebhook<A, P, I, R, K, S
     }
 }
 
-impl<A, P, I, R, K, S, E, D, FK> MultiBotWebhook<A, P, I, R, K, S, E, D, FK>
+impl<A, P, I, R, K, S, E, D, FK, L> MultiBotWebhook<A, P, I, R, K, S, E, D, FK, L>
 where
     A: Clone + Send + Sync + 'static,
     P: Program<S, E, D, Update> + 'static,
     I: Initialize<(BotId, K), S, E> + 'static,
     R: Fn(&Update) -> Option<(BotId, K)> + Send + Sync + 'static,
-    K: Clone + Eq + Hash + Send + 'static,
+    L: ActorLifecycle<(BotId, K), S, E>,
+    K: Clone + Eq + Hash + Send + Sync + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
     D: Sync + 'static,
@@ -750,7 +753,7 @@ where
 {
     /// Open a multi-bot webhook dispatcher sharing `actors`.
     pub fn new(
-        actors: MultiActors<P, I, R, K, S, E, D>,
+        actors: MultiActors<P, I, R, K, S, E, D, L>,
         key_fn: FK,
         config: MultiBotWebhookConfig,
     ) -> Result<Self, ConfigError> {
@@ -1014,6 +1017,7 @@ where
                             | RejectReason::Capacity
                             | RejectReason::ActorLimit
                             | RejectReason::RestartLimit
+                            | RejectReason::HopLimit
                             | RejectReason::Closed
                     ) =>
                 {

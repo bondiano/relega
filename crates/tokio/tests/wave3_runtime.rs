@@ -386,6 +386,10 @@ async fn storage_feature_kv_broadcast_checkpoint_and_schedule_backend() {
 
 #[cfg(feature = "metrics")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises every RuntimeEvent variant against MetricsSink and validates every metric in relega.json"
+)]
 fn grafana_dashboard_metric_names_match_emitted_client_and_runtime_metrics() {
     use std::collections::BTreeSet;
     use std::fs;
@@ -419,14 +423,28 @@ fn grafana_dashboard_metric_names_match_emitted_client_and_runtime_metrics() {
             in_flight: 10,
             limit: 10,
         },
+        RuntimeEvent::MailboxOverflow {
+            dropped: true,
+            coalesced: false,
+        },
         RuntimeEvent::TurnStarted {
             in_flight: 1,
             queue_depth: 0,
+            queue_wait: Duration::from_millis(1),
+        },
+        RuntimeEvent::TurnSlow {
+            elapsed: Duration::from_secs(2),
+            route: Some(String::from("cmd/slow")),
         },
         RuntimeEvent::TurnFinished {
             outcome: TurnOutcomeKind::Handled,
             duration: Duration::from_millis(5),
+            queue_wait: Duration::from_millis(1),
             in_flight: 0,
+        },
+        RuntimeEvent::CommitHookFailed { rolled_back: true },
+        RuntimeEvent::AdminMutation {
+            action: "state_patch",
         },
         RuntimeEvent::InitFailed { timed_out: false },
         RuntimeEvent::Shutdown {

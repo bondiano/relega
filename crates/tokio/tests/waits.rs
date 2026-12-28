@@ -1249,7 +1249,7 @@ async fn registry_wait_survives_miss_handler_timeout_and_panic() {
         .try_dispatch(f.text(3, "panic"))
         .expect("miss panic")
         .await;
-    assert!(matches!(panicked, Err(TurnError::ActorStopped)));
+    assert!(matches!(panicked, Err(TurnError::Panicked(_))));
     assert_eq!(
         actors.active_wait_attempt(&key).await.expect("active"),
         Some(attempt)
@@ -1352,7 +1352,7 @@ async fn restart_budget_with_duration_max_window_keeps_key_quarantined() {
         .try_dispatch(f.text(1, "boom"))
         .expect("first admitted")
         .await;
-    assert!(matches!(first, Err(TurnError::ActorStopped)));
+    assert!(matches!(first, Err(TurnError::Panicked(_))));
 
     let rejected_immediately = actors
         .try_dispatch(f.text(2, "blocked"))

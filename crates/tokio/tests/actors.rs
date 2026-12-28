@@ -296,7 +296,10 @@ async fn panic_recovers_committed_state_and_quarantines_after_exceeding_budget()
     gate.wait().await;
     let queued = actors.try_dispatch(a.text(3, "queued")).expect("next");
     gate.release.notify_one();
-    assert!(matches!(first_panic.await, Err(TurnError::ActorStopped)));
+    assert!(matches!(
+        first_panic.await,
+        Err(TurnError::Panicked(ref info)) if info.message.contains("deliberate actor failure")
+    ));
     changed(queued).await;
     assert_eq!(actors.session(&1).await.expect("read"), Some(vec![1, 3]));
 
@@ -305,7 +308,10 @@ async fn panic_recovers_committed_state_and_quarantines_after_exceeding_budget()
     gate.wait().await;
     let dropped = actors.try_dispatch(a.text(5, "queued")).expect("queued");
     gate.release.notify_one();
-    assert!(matches!(second_panic.await, Err(TurnError::ActorStopped)));
+    assert!(matches!(
+        second_panic.await,
+        Err(TurnError::Panicked(ref info)) if info.message.contains("deliberate actor failure")
+    ));
     assert!(matches!(dropped.await, Err(TurnError::ActorStopped)));
     assert_eq!(actors.in_flight(), 0);
     assert_eq!(

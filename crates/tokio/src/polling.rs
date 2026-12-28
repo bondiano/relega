@@ -24,6 +24,7 @@ use thiserror::Error;
 use tokio::{runtime::Handle, sync::watch, task::JoinHandle, time::sleep};
 
 use crate::commands::{CommandSyncError, publish_commands};
+use crate::lifecycle::ActorLifecycle;
 use crate::webhook::IngressFuture;
 use crate::{Actors, ConfigError, Initialize, Registry, RejectReason};
 
@@ -800,17 +801,19 @@ impl<A, F, B, Start, Stop> Polling<SyncFeed<A, F>, B, Start, Stop> {
     }
 }
 
-impl<A, P, I, R, K, S, E, D, Start, Stop>
-    Polling<A, Actors<Registry<P, I, R>, K, S, E, D>, Start, Stop>
+impl<A, P, I, R, L, K, S, E, D, Out, Start, Stop>
+    Polling<A, Actors<Registry<P, I, R, Update, Out, L>, K, S, E, D, Update, Out>, Start, Stop>
 where
     A: Source,
-    P: Program<S, E, D> + 'static,
+    P: Program<S, E, D, Update, Out> + 'static,
     I: Initialize<K, S, E> + 'static,
     R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
-    K: Clone + Eq + Hash + Send + 'static,
+    L: ActorLifecycle<K, S, E>,
+    K: Clone + Eq + Hash + Send + Sync + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
     D: Sync + 'static,
+    Out: Send + 'static,
     Start: FnOnce(&BotFullInfo) + Send + 'static,
     Stop: FnOnce(Status) + Send + 'static,
 {
@@ -891,15 +894,17 @@ impl Backoff {
     }
 }
 
-impl<P, I, R, K, S, E, D> Actors<Registry<P, I, R>, K, S, E, D>
+impl<P, I, R, L, K, S, E, D, Out> Actors<Registry<P, I, R, Update, Out, L>, K, S, E, D, Update, Out>
 where
-    P: Program<S, E, D> + 'static,
+    P: Program<S, E, D, Update, Out> + 'static,
     I: Initialize<K, S, E> + 'static,
     R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
-    K: Clone + Eq + Hash + Send + 'static,
+    L: ActorLifecycle<K, S, E>,
+    K: Clone + Eq + Hash + Send + Sync + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
     D: Sync + 'static,
+    Out: Send + 'static,
 {
     async fn poll<A: Source>(
         &self,

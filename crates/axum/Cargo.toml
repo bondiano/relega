@@ -1,11 +1,11 @@
 [package]
 name = "relega-axum"
-description = "Thin Axum 0.8 webhook adapter for Relega's Telegram runtime"
+description = "Thin Axum 0.8 adapter for Relega Telegram webhooks and WebSocket realtime actors"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-repository.workspace = true
+repository = "https://github.com/bondiano/relega"
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
@@ -13,13 +13,22 @@ readme = "README.md"
 [lints]
 workspace = true
 
+[features]
+default = ["telegram"]
+telegram = ["relega-core/telegram", "relega-tokio/telegram", "dep:relega-client", "dep:http-body-util"]
+ws = ["axum/ws", "dep:futures-util", "dep:serde", "dep:serde_json", "relega-tokio/serde"]
+
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+futures-util = { version = "0.3", features = ["sink"], optional = true }
 http = "1"
-http-body-util = "0.1"
-relega-client = { workspace = true, default-features = false }
-relega-core = { workspace = true, features = ["telegram"] }
-relega-tokio = { workspace = true, features = ["telegram"] }
+http-body-util = { version = "0.1", optional = true }
+relega-client = { workspace = true, default-features = false, optional = true }
+relega-core = { workspace = true, default-features = false }
+relega-tokio = { workspace = true, default-features = false }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
 bytes.workspace = true
@@ -30,3 +39,11 @@ relega-testing.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tower = "0.5"
+
+[[test]]
+name = "webhook"
+required-features = ["telegram"]
+
+[[test]]
+name = "wave3_axum"
+required-features = ["telegram"]

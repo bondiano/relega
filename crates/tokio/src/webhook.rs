@@ -36,6 +36,7 @@ use tokio::time::{Instant, sleep, timeout};
 use tracing::warn;
 
 use crate::commands::{CommandSyncError, publish_commands};
+use crate::lifecycle::{ActorLifecycle, NoopLifecycle};
 use crate::polling::resolve_allowed_updates;
 use crate::registry::IntakeCapacity;
 use crate::{
@@ -1025,29 +1026,35 @@ fn serialize_webhook_reply<R: Request + Serialize>(request: &R) -> Option<Vec<u8
 }
 
 /// Convenience alias for a Telegram `Update` actor registry handle.
-pub type TelegramActors<P, I, R, K, S, E, D> =
-    Actors<Registry<P, I, R, Update>, K, S, E, D, Update>;
+pub type TelegramActors<P, I, R, K, S, E, D, L = NoopLifecycle> =
+    Actors<Registry<P, I, R, Update, (), L>, K, S, E, D, Update, ()>;
 
 /// Framework-agnostic handle serving Telegram webhook intake and `/healthz` probes.
-pub struct WebhookHandle<P, I, R, K, S, E, D>
+pub struct WebhookHandle<P, I, R, K, S, E, D, L = NoopLifecycle>
 where
     P: Program<S, E, D, Update> + 'static,
     I: Initialize<K, S, E> + 'static,
     R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
-    K: Clone + Eq + Hash + Send + 'static,
+    L: ActorLifecycle<K, S, E>,
+    K: Clone + Eq + Hash + Send + Sync + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
     D: Sync + 'static,
 {
-    inner: Arc<WebhookInner<P, I, R, K, S, E, D>>,
+    #[expect(
+        clippy::type_complexity,
+        reason = "generic webhook parameters forwarded from TelegramActors"
+    )]
+    inner: Arc<WebhookInner<P, I, R, K, S, E, D, L>>,
 }
 
-impl<P, I, R, K, S, E, D> Clone for WebhookHandle<P, I, R, K, S, E, D>
+impl<P, I, R, K, S, E, D, L> Clone for WebhookHandle<P, I, R, K, S, E, D, L>
 where
     P: Program<S, E, D, Update> + 'static,
     I: Initialize<K, S, E> + 'static,
     R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
-    K: Clone + Eq + Hash + Send + 'static,
+    L: ActorLifecycle<K, S, E>,
+    K: Clone + Eq + Hash + Send + Sync + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
     D: Sync + 'static,
@@ -1059,12 +1066,13 @@ where
     }
 }
 
-impl<P, I, R, K, S, E, D> fmt::Debug for WebhookHandle<P, I, R, K, S, E, D>
+impl<P, I, R, K, S, E, D, L> fmt::Debug for WebhookHandle<P, I, R, K, S, E, D, L>
 where
     P: Program<S, E, D, Update> + 'static,
     I: Initialize<K, S, E> + 'static,
     R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
-    K: Clone + Eq + Hash + Send + 'static,
+    L: ActorLifecycle<K, S, E>,
+    K: Clone + Eq + Hash + Send + Sync + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
     D: Sync + 'static,
@@ -1081,17 +1089,18 @@ where
     }
 }
 
-struct WebhookInner<P, I, R, K, S, E, D>
+struct WebhookInner<P, I, R, K, S, E, D, L = NoopLifecycle>
 where
     P: Program<S, E, D, Update> + 'static,
     I: Initialize<K, S, E> + 'static,
     R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
-    K: Clone + Eq + Hash + Send + 'static,
+    L: ActorLifecycle<K, S, E>,
+    K: Clone + Eq + Hash + Send + Sync + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
     D: Sync + 'static,
 {
-    actors: Actors<Registry<P, I, R, Update>, K, S, E, D, Update>,
+    actors: TelegramActors<P, I, R, K, S, E, D, L>,
     webhook_url: String,
     path: String,
     health_path: String,
@@ -1104,12 +1113,13 @@ where
     bot_info: Option<BotFullInfo>,
 }
 
-impl<P, I, R, K, S, E, D> Drop for WebhookInner<P, I, R, K, S, E, D>
+impl<P, I, R, K, S, E, D, L> Drop for WebhookInner<P, I, R, K, S, E, D, L>
 where
     P: Program<S, E, D, Update> + 'static,
     I: Initialize<K, S, E> + 'static,
     R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
-    K: Clone + Eq + Hash + Send + 'static,
+    L: ActorLifecycle<K, S, E>,
+    K: Clone + Eq + Hash + Send + Sync + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
     D: Sync + 'static,
@@ -1141,42 +1151,49 @@ fn build_set_webhook_request(
     req
 }
 
-struct WebhookClaimGuard<P, I, R, K, S, E, D>
+struct WebhookClaimGuard<P, I, R, K, S, E, D, L = NoopLifecycle>
 where
     P: Program<S, E, D, Update> + 'static,
     I: Initialize<K, S, E> + 'static,
     R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
-    K: Clone + Eq + Hash + Send + 'static,
+    L: ActorLifecycle<K, S, E>,
+    K: Clone + Eq + Hash + Send + Sync + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
     D: Sync + 'static,
 {
-    actors: Option<TelegramActors<P, I, R, K, S, E, D>>,
+    #[expect(
+        clippy::type_complexity,
+        reason = "generic webhook parameters forwarded from TelegramActors"
+    )]
+    actors: Option<TelegramActors<P, I, R, K, S, E, D, L>>,
 }
 
-impl<P, I, R, K, S, E, D> WebhookClaimGuard<P, I, R, K, S, E, D>
+impl<P, I, R, K, S, E, D, L> WebhookClaimGuard<P, I, R, K, S, E, D, L>
 where
     P: Program<S, E, D, Update> + 'static,
     I: Initialize<K, S, E> + 'static,
     R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
-    K: Clone + Eq + Hash + Send + 'static,
+    L: ActorLifecycle<K, S, E>,
+    K: Clone + Eq + Hash + Send + Sync + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
     D: Sync + 'static,
 {
-    fn disarm(mut self) -> Actors<Registry<P, I, R, Update>, K, S, E, D, Update> {
+    fn disarm(mut self) -> TelegramActors<P, I, R, K, S, E, D, L> {
         self.actors
             .take()
             .expect("WebhookClaimGuard disarmed exactly once")
     }
 }
 
-impl<P, I, R, K, S, E, D> Drop for WebhookClaimGuard<P, I, R, K, S, E, D>
+impl<P, I, R, K, S, E, D, L> Drop for WebhookClaimGuard<P, I, R, K, S, E, D, L>
 where
     P: Program<S, E, D, Update> + 'static,
     I: Initialize<K, S, E> + 'static,
     R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
-    K: Clone + Eq + Hash + Send + 'static,
+    L: ActorLifecycle<K, S, E>,
+    K: Clone + Eq + Hash + Send + Sync + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
     D: Sync + 'static,
@@ -1188,12 +1205,13 @@ where
     }
 }
 
-impl<P, I, R, K, S, E, D> WebhookHandle<P, I, R, K, S, E, D>
+impl<P, I, R, K, S, E, D, L> WebhookHandle<P, I, R, K, S, E, D, L>
 where
     P: Program<S, E, D, Update> + 'static,
     I: Initialize<K, S, E> + 'static,
     R: Fn(&Update) -> Option<K> + Send + Sync + 'static,
-    K: Clone + Eq + Hash + Send + 'static,
+    L: ActorLifecycle<K, S, E>,
+    K: Clone + Eq + Hash + Send + Sync + 'static,
     S: Send + Sync + 'static,
     E: Send + 'static,
     D: Sync + 'static,
@@ -1203,7 +1221,7 @@ where
     /// Useful for tests, offline deployments, or externally registered webhooks.
     /// Still validates config, claims exclusive intake on `actors`, and enforces all webhook rules.
     pub fn new(
-        actors: Actors<Registry<P, I, R, Update>, K, S, E, D, Update>,
+        actors: TelegramActors<P, I, R, K, S, E, D, L>,
         config: WebhookConfig,
     ) -> Result<Self, ConfigError> {
         let resolved = config.validate_and_resolve()?;
@@ -1221,7 +1239,7 @@ where
     /// returned future is dropped/cancelled mid-await.
     pub async fn setup<A, X, OnStart, StartFut>(
         api: &A,
-        actors: Actors<Registry<P, I, R, Update>, K, S, E, D, Update>,
+        actors: TelegramActors<P, I, R, K, S, E, D, L>,
         config: WebhookConfig,
         on_start: OnStart,
     ) -> Result<Self, WebhookSetupError<X>>
@@ -1272,7 +1290,7 @@ where
     /// returned future is dropped/cancelled mid-await.
     pub async fn setup_with_commands<A, X, OnStart, StartFut>(
         api: &A,
-        actors: Actors<Registry<P, I, R, Update>, K, S, E, D, Update>,
+        actors: TelegramActors<P, I, R, K, S, E, D, L>,
         config: WebhookConfig,
         on_start: OnStart,
     ) -> Result<Self, WebhookSetupError<X>>
@@ -1327,7 +1345,7 @@ where
     }
 
     fn from_resolved(
-        actors: Actors<Registry<P, I, R, Update>, K, S, E, D, Update>,
+        actors: TelegramActors<P, I, R, K, S, E, D, L>,
         resolved: ResolvedWebhookConfig,
         bot_info: Option<BotFullInfo>,
     ) -> Self {
@@ -1387,7 +1405,7 @@ where
     }
 
     /// Underlying [`Actors`] registry handle.
-    pub fn actors(&self) -> &TelegramActors<P, I, R, K, S, E, D> {
+    pub fn actors(&self) -> &TelegramActors<P, I, R, K, S, E, D, L> {
         &self.inner.actors
     }
 
@@ -1575,6 +1593,7 @@ where
                     | RejectReason::Capacity
                     | RejectReason::ActorLimit
                     | RejectReason::RestartLimit
+                    | RejectReason::HopLimit
                     | RejectReason::Closed => WebhookResponse::empty(503),
                 },
             };
@@ -1595,6 +1614,7 @@ where
                     | RejectReason::Capacity
                     | RejectReason::ActorLimit
                     | RejectReason::RestartLimit
+                    | RejectReason::HopLimit
                     | RejectReason::Closed => WebhookResponse::empty(503),
                 },
             };
@@ -1614,6 +1634,7 @@ where
                     | RejectReason::Capacity
                     | RejectReason::ActorLimit
                     | RejectReason::RestartLimit
+                    | RejectReason::HopLimit
                     | RejectReason::Closed => WebhookResponse::empty(503),
                 };
             }
