@@ -1,5 +1,5 @@
 [package]
-name = "relega-discord"
+name = "relega-discord-example"
 description = "Standalone Discord adapter running Relega's shared registration scene without Telegram dependencies"
 version.workspace = true
 edition.workspace = true

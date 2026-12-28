@@ -1,7 +1,7 @@
 //! Local mock Telegram Bot API HTTP server and open-loop webhook load driver.
 //!
 //! Designed for two uses:
-//! 1. In-process end-to-end Relega benchmarks over real loopback HTTP (`relega-reqwest`,
+//! 1. In-process end-to-end Relega benchmarks over real loopback HTTP (`relega-telegram-reqwest`,
 //!    `relega-tokio`, `relega-axum`).
 //! 2. Standalone CLI server (`relega-bench mock`) against which any Telegram bot framework
 //!    (`teloxide`, `telers`, `paperplane-tg`, `aiogram`, `grammY`, `telego`, etc.) can run

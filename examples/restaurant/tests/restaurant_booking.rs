@@ -38,11 +38,11 @@ use relega_restaurant::i18n::{
 use relega_restaurant::menu::MenuCatalog;
 use relega_sqlite::{CrashPoint, SqliteDurableHost, SqliteStore};
 use relega_storage::{DurableError, EffectStatus, ManualClock, MemoryStore};
+use relega_telegram_types::target::ChatTarget;
 use relega_testing::dialog_driver::{DialogDriver, media_client, text_client};
 use relega_testing::graph::{of_dialog, of_dialog_probing, to_mermaid};
 use relega_testing::mock::{Call, interactive_client, interactive_response, stateful_client};
 use relega_testing::render::window_frame;
-use relega_types::target::ChatTarget;
 use serde_json::Value;
 use tempfile::tempdir;
 

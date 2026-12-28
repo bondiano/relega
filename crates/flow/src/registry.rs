@@ -19,7 +19,7 @@ use relega_core::wait::PersistentStepGuard;
 use relega_core::wait::WaitHandle;
 use relega_storage::{Clock, CodecError, SessionCodec};
 #[cfg(feature = "telegram")]
-use relega_types::model::Update;
+use relega_telegram_types::model::Update;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;

@@ -13,7 +13,7 @@ use core::mem;
 use core::ops::Range;
 use core::str::FromStr;
 
-use relega_types::model::{
+use relega_telegram_types::model::{
     CopyTextButton, DisabledButton, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup,
     KeyboardButton, KeyboardButtonPollType, KeyboardButtonRequestChat, KeyboardButtonRequestUsers,
     ReplyKeyboardMarkup, ReplyKeyboardRemove, WebAppInfo,

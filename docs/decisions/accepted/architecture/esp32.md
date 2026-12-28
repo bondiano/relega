@@ -10,7 +10,7 @@ A bot author wants to test a `/status` command on a workstation and run the same
 
 **Firmware with custom events uses `relega-core` with `default-features = false`.** The [device example](../../../../examples/room/examples/device.rs) holds the same actor and plugin as the WebSocket server. The board supplies decoded input and a bounded reply queue. The [sensor path](../../../../examples/room/README.md) uses a fixed-size entity with one unconfirmed fact. Compiling the cluster library checks portability of the protocol. A live voter also needs a storage budget, log compaction and a network driver.
 
-**Telegram firmware depends on the public `relega` facade with `default-features = false`.** For ESP32, the [models](../../../../crates/types/src/lib.rs), [client](../../../../crates/client/src/lib.rs), [core](../../../../crates/core/src/lib.rs), and [facade](../../../../src/lib.rs) all build using `core` and `alloc`. The [code generator](../../../../xtask/src/codegen.rs) emits platform-independent types and requests. The `#[derive(Scene)]` procedural macro runs on the build host.
+**Telegram firmware depends on the public `relega` facade with `default-features = false`.** For ESP32, the [models](../../../../crates/telegram-types/src/lib.rs), [client](../../../../crates/telegram-client/src/lib.rs), [core](../../../../crates/core/src/lib.rs), and [facade](../../../../src/lib.rs) all build using `core` and `alloc`. The [code generator](../../../../xtask/src/codegen.rs) emits platform-independent types and requests. The `#[derive(Scene)]` procedural macro runs on the build host.
 
 | Layer | Provides |
 | --- | --- |
@@ -18,7 +18,7 @@ A bot author wants to test a `/status` command on a workstation and run the same
 | Firmware | Global allocator, networking, TLS, token, transport, and update polling loop. An async bot also needs an executor |
 | Tokio application | [reqwest and Tokio adapters](../../../architecture.md#http-and-runtime) enabled via feature flags. The default facade build still enables `reqwest` |
 
-The [example](../../../../examples/esp32.rs) accepts `Execute<SendMessage>`. Passing `Client<T>` requires `T: Transport + Sync` with `Send` futures. For standalone requests without an executor, [`SyncTransport` and `execute_sync`](../../../../crates/client/src/independent.rs) are available.
+The [example](../../../../examples/esp32.rs) accepts `Execute<SendMessage>`. Passing `Client<T>` requires `T: Transport + Sync` with `Send` futures. For standalone requests without an executor, [`SyncTransport` and `execute_sync`](../../../../crates/telegram-client/src/independent.rs) are available.
 
 ### Handler ownership
 

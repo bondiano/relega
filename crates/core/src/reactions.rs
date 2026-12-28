@@ -4,7 +4,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use relega_types::model::{
+use relega_telegram_types::model::{
     Chat, MessageReactionCountUpdated, MessageReactionUpdated, ReactionCount, ReactionType, User,
 };
 

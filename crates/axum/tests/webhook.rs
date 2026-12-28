@@ -20,17 +20,19 @@ use http_body::{Body as HttpBody, Frame};
 use http_body_util::BodyExt as _;
 use pretty_assertions::assert_eq;
 use relega_axum::{handle_webhook_request, webhook_router};
-use relega_client::model::Update;
-use relega_client::requests::{
-    AnswerCallbackQuery, DeleteMessage, SendChatAction, SendDocument, SendMessage,
-    SetMessageReaction,
-};
-use relega_client::update_info::{UPDATE_FIELDS, UPDATE_KIND_COUNT, UpdateEvent, UpdateKind};
-use relega_client::{Client, InputFile, Multipart, Transport};
 use relega_core::bot::{Bot, Change, Context, Plugin, Program};
 use relega_core::messaging::DeliveryPolicy;
 use relega_core::update::{MessageBinding, ReplyTarget, UpdateView};
 use relega_storage::{AdmitOutcome, AdmitRequest, DurableError, ManualClock, MemoryDurableHost};
+use relega_telegram_client::model::Update;
+use relega_telegram_client::requests::{
+    AnswerCallbackQuery, DeleteMessage, SendChatAction, SendDocument, SendMessage,
+    SetMessageReaction,
+};
+use relega_telegram_client::update_info::{
+    UPDATE_FIELDS, UPDATE_KIND_COUNT, UpdateEvent, UpdateKind,
+};
+use relega_telegram_client::{Client, InputFile, Multipart, Transport};
 use relega_testing::mock::{Call, bool_response, message_response, ok_response};
 use relega_tokio::{
     AckBoundary, ConfigError, IngressAdmission, IngressFuture, Polling, Registry, RuntimeEvent,

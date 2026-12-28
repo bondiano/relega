@@ -2382,18 +2382,18 @@ version = "0.1.0"
 dependencies = [
  "pretty_assertions",
  "relega-axum",
- "relega-client",
  "relega-cluster",
  "relega-core",
  "relega-flow",
  "relega-i18n",
  "relega-macros",
- "relega-reqwest",
+ "relega-telegram-client",
+ "relega-telegram-reqwest",
+ "relega-telegram-types",
+ "relega-telegram-ureq",
+ "relega-telegram-webapp",
  "relega-testing",
  "relega-tokio",
- "relega-types",
- "relega-ureq",
- "relega-webapp",
  "serde_json",
  "tokio",
 ]
@@ -2409,9 +2409,9 @@ dependencies = [
  "http-body",
  "http-body-util",
  "pretty_assertions",
- "relega-client",
  "relega-core",
  "relega-storage",
+ "relega-telegram-client",
  "relega-testing",
  "relega-tokio",
  "serde",
@@ -2433,19 +2433,19 @@ dependencies = [
  "hyper-util",
  "pretty_assertions",
  "relega-axum",
- "relega-client",
  "relega-cluster",
  "relega-core",
  "relega-flow",
  "relega-i18n",
  "relega-macros",
- "relega-reqwest",
  "relega-sqlite",
  "relega-storage",
+ "relega-telegram-client",
+ "relega-telegram-reqwest",
+ "relega-telegram-types",
+ "relega-telegram-webapp",
  "relega-testing",
  "relega-tokio",
- "relega-types",
- "relega-webapp",
  "reqwest",
  "serde",
  "serde_json",
@@ -2453,17 +2453,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
-]
-
-[[package]]
-name = "relega-client"
-version = "0.1.0"
-dependencies = [
- "metrics",
- "relega-types",
- "serde",
- "serde_json",
- "thiserror",
 ]
 
 [[package]]
@@ -2499,10 +2488,10 @@ dependencies = [
  "axum",
  "rcgen",
  "relega-axum",
- "relega-client",
  "relega-cluster",
  "relega-cluster-net",
  "relega-core",
+ "relega-telegram-client",
  "relega-tokio",
  "serde",
  "serde_json",
@@ -2518,7 +2507,7 @@ dependencies = [
  "cbor4ii",
  "pretty_assertions",
  "regex",
- "relega-types",
+ "relega-telegram-types",
  "serde",
  "thiserror",
  "tracing",
@@ -2538,7 +2527,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "relega-discord"
+name = "relega-discord-example"
 version = "0.1.0"
 dependencies = [
  "pretty_assertions",
@@ -2562,11 +2551,11 @@ name = "relega-flow"
 version = "0.1.0"
 dependencies = [
  "pretty_assertions",
- "relega-client",
  "relega-core",
  "relega-macros",
  "relega-storage",
- "relega-types",
+ "relega-telegram-client",
+ "relega-telegram-types",
  "serde",
  "serde_json",
  "thiserror",
@@ -2578,11 +2567,11 @@ name = "relega-group"
 version = "0.1.0"
 dependencies = [
  "pretty_assertions",
- "relega-client",
  "relega-core",
  "relega-macros",
  "relega-sqlite",
  "relega-storage",
+ "relega-telegram-client",
  "relega-testing",
  "relega-tokio",
  "serde",
@@ -2593,26 +2582,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "relega-http"
-version = "0.1.0"
-dependencies = [
- "relega-client",
- "serde_json",
- "thiserror",
- "url",
-]
-
-[[package]]
 name = "relega-i18n"
 version = "0.1.0"
 dependencies = [
  "fluent-bundle",
  "pretty_assertions",
- "relega-client",
  "relega-core",
  "relega-macros",
+ "relega-telegram-client",
+ "relega-telegram-types",
  "relega-testing",
- "relega-types",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -2701,35 +2680,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "relega-reqwest"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "http-body",
- "relega-client",
- "relega-http",
- "reqwest",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "relega-restaurant"
 version = "0.1.0"
 dependencies = [
  "insta",
  "pretty_assertions",
- "relega-client",
  "relega-core",
  "relega-flow",
  "relega-i18n",
  "relega-inspect",
- "relega-reqwest",
  "relega-sqlite",
  "relega-storage",
+ "relega-telegram-client",
+ "relega-telegram-reqwest",
+ "relega-telegram-types",
  "relega-testing",
  "relega-tokio",
- "relega-types",
  "serde",
  "serde_json",
  "tempfile",
@@ -2752,9 +2718,9 @@ name = "relega-sqlite"
 version = "0.1.0"
 dependencies = [
  "pretty_assertions",
- "relega-client",
  "relega-core",
  "relega-storage",
+ "relega-telegram-client",
  "relega-tokio",
  "rusqlite",
  "serde",
@@ -2780,11 +2746,11 @@ name = "relega-store"
 version = "0.1.0"
 dependencies = [
  "pretty_assertions",
- "relega-client",
  "relega-core",
  "relega-macros",
  "relega-sqlite",
  "relega-storage",
+ "relega-telegram-client",
  "relega-testing",
  "relega-tokio",
  "serde",
@@ -2795,17 +2761,90 @@ dependencies = [
 ]
 
 [[package]]
+name = "relega-telegram-client"
+version = "0.1.0"
+dependencies = [
+ "metrics",
+ "relega-telegram-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "relega-telegram-http"
+version = "0.1.0"
+dependencies = [
+ "relega-telegram-client",
+ "serde_json",
+ "thiserror",
+ "url",
+]
+
+[[package]]
+name = "relega-telegram-reqwest"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http-body",
+ "relega-telegram-client",
+ "relega-telegram-http",
+ "reqwest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "relega-telegram-types"
+version = "0.1.0"
+dependencies = [
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "relega-telegram-ureq"
+version = "0.1.0"
+dependencies = [
+ "relega-telegram-client",
+ "relega-telegram-http",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "relega-telegram-webapp"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hmac",
+ "pretty_assertions",
+ "relega-telegram-client",
+ "relega-telegram-types",
+ "relega-testing",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "relega-testing"
 version = "0.1.0"
 dependencies = [
  "insta",
  "pretty_assertions",
- "relega-client",
  "relega-core",
  "relega-flow",
  "relega-storage",
+ "relega-telegram-client",
+ "relega-telegram-types",
  "relega-tokio",
- "relega-types",
  "serde",
  "serde_json",
  "tokio",
@@ -2819,54 +2858,15 @@ dependencies = [
  "getrandom 0.4.4",
  "metrics",
  "parking_lot",
- "relega-client",
  "relega-core",
  "relega-macros",
- "relega-reqwest",
  "relega-storage",
+ "relega-telegram-client",
+ "relega-telegram-reqwest",
  "relega-testing",
  "rustc-hash",
  "serde",
  "serde_json",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "relega-types"
-version = "0.1.0"
-dependencies = [
- "pretty_assertions",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "relega-ureq"
-version = "0.1.0"
-dependencies = [
- "relega-client",
- "relega-http",
- "serde_json",
- "ureq",
-]
-
-[[package]]
-name = "relega-webapp"
-version = "0.1.0"
-dependencies = [
- "ed25519-dalek",
- "hmac",
- "pretty_assertions",
- "relega-client",
- "relega-testing",
- "relega-types",
- "secrecy",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "subtle",
  "thiserror",
  "tokio",
  "tracing",
@@ -2893,7 +2893,7 @@ dependencies = [
  "http",
  "http-body-util",
  "relega",
- "relega-client",
+ "relega-telegram-client",
  "relega-testing",
  "serde_json",
  "tokio",

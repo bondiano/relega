@@ -2,7 +2,7 @@
 
 `relega-bench` provides:
 
-1. **Internal subsystem microbenchmarks (`I1..I9`)** covering `relega-types` JSON decode & tagged codecs, `relega-core` `StyledText` UTF-16 splitting, static `Router`/`BotCommands`/`TurnScope`, real `relega-tokio::Registry` and `RequestQueue`, `relega-flow::DialogEngine`, `relega-i18n`, `relega-webapp`, the SQLite durability ladder, and `relega-cluster` binary codecs + CRC32.
+1. **Internal subsystem microbenchmarks (`I1..I9`)** covering `relega-telegram-types` JSON decode & tagged codecs, `relega-core` `StyledText` UTF-16 splitting, static `Router`/`BotCommands`/`TurnScope`, real `relega-tokio::Registry` and `RequestQueue`, `relega-flow::DialogEngine`, `relega-i18n`, `relega-telegram-webapp`, the SQLite durability ladder, and `relega-cluster` binary codecs + CRC32.
 2. **End-to-end Telegram bot scenarios (`S1..S6`)** over real HTTP loopback against a local mock Bot API server:
    - **S1:** Stateless floor (32 commands + callback + audit middleware, Webhook & Long Polling, Zero-latency & WAN profiles)
    - **S2:** Multi-step 3-stage FSM conversation (In-memory vs SQLite WAL+FULL)

@@ -12,11 +12,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pretty_assertions::assert_eq;
-use relega_client::reply::Reply;
-use relega_client::target::ChatTarget;
-use relega_client::{
-    Client, ClientError, Outcome as ClientOutcome, RenderedText, Transport, TransportErrorKind,
-};
 use relega_core::bot::{Actor, Bot, Change, Context, Outcome as BotOutcome, Plugin, Program};
 use relega_core::format::StyledText;
 use relega_core::messaging::{AckStatus, AdmissionLevel, DeliveryPolicy};
@@ -24,6 +19,11 @@ use relega_sqlite::SqliteDurableHost;
 use relega_storage::{
     AdmitOutcome, AdmitRequest, DurableActor, DurableEffectId, DurableError, EffectStatus,
     OutboxRecord, OutboxSpec, ReconcileAction, TurnCommit, TurnCommitKind,
+};
+use relega_telegram_client::reply::Reply;
+use relega_telegram_client::target::ChatTarget;
+use relega_telegram_client::{
+    Client, ClientError, Outcome as ClientOutcome, RenderedText, Transport, TransportErrorKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_slice, to_vec};

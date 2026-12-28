@@ -16,8 +16,8 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
-relega = { path = "../..", default-features = false, features = ["axum"] }
-relega-client = { workspace = true, default-features = false }
+relega = { path = "../..", default-features = false, features = ["telegram", "axum"] }
+relega-telegram-client = { workspace = true, default-features = false }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal"] }
 
 [dev-dependencies]

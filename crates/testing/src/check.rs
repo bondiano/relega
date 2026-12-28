@@ -5,7 +5,7 @@ use std::panic::Location;
 use std::slice::Iter;
 
 use relega_core::bot::Outcome;
-use relega_types::ChatId;
+use relega_telegram_types::ChatId;
 use serde_json::{Value, json};
 
 use crate::mock::Call;

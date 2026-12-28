@@ -10,15 +10,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use relega_client::chat_action::{ChatAction, DEFAULT_CHAT_ACTION_INTERVAL};
-use relega_client::model::{
-    BotCommandScope, BotCommandScopeAllGroupChats, BotCommandScopeDefault, CallbackQuery,
-    InputMediaPhoto, MessageReactionUpdated, Update,
-};
-use relega_client::requests::{AlbumItem, SendMediaGroup};
-use relega_client::target::ChatTarget;
-use relega_client::update_info::UpdateKind;
-use relega_client::{Album, AlbumError, ClientError, Execute, InputFile};
 use relega_core::album::{AlbumConfig, AlbumShutdown, IncomingAlbum};
 use relega_core::bot::{Bot, Change, Context, Outcome, Plugin, Program, Provides};
 use relega_core::metadata::{
@@ -32,6 +23,15 @@ use relega_core::router::{
 use relega_core::scope::TurnScope;
 use relega_core::session::by_chat;
 use relega_core::wait::{PhotoInput, wait_photo};
+use relega_telegram_client::chat_action::{ChatAction, DEFAULT_CHAT_ACTION_INTERVAL};
+use relega_telegram_client::model::{
+    BotCommandScope, BotCommandScopeAllGroupChats, BotCommandScopeDefault, CallbackQuery,
+    InputMediaPhoto, MessageReactionUpdated, Update,
+};
+use relega_telegram_client::requests::{AlbumItem, SendMediaGroup};
+use relega_telegram_client::target::ChatTarget;
+use relega_telegram_client::update_info::UpdateKind;
+use relega_telegram_client::{Album, AlbumError, ClientError, Execute, InputFile};
 use relega_testing::factory::Factory;
 use relega_testing::mock::{
     self, MockClient, error_response, interactive_response, ok_response, stateful_client,
@@ -1433,8 +1433,8 @@ async fn role_checker_router_group_guards_and_invalidation() {
 
 #[tokio::test]
 async fn role_checker_fences_stale_in_flight_lookup_on_invalidate() {
-    use relega_client::model::ChatMember;
-    use relega_client::requests::GetChatMember;
+    use relega_telegram_client::model::ChatMember;
+    use relega_telegram_client::requests::GetChatMember;
 
     #[derive(Clone)]
     struct GatedRoleApi {

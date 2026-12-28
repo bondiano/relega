@@ -21,7 +21,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use relega_client::{Client, DynClient, Transport};
 use relega_core::bot::{Bot, Change, Context, Plugin, Program};
 use relega_core::command::{BotCommands as _, CommandArgsError};
 use relega_core::messaging::DeliveryPolicy;
@@ -39,9 +38,10 @@ use relega_storage::{
     AdmitRequest, FactSpec, OutboxSpec, ScheduleSpec, SystemClock, TurnCommit, TurnCommitKind,
     TurnFailure,
 };
+use relega_telegram_client::{Client, DynClient, Transport};
+use relega_telegram_types::model::Update;
+use relega_telegram_types::update_info::UpdateEvent;
 use relega_tokio::{Actors, Fresh, Priority, Registry};
-use relega_types::model::Update;
-use relega_types::update_info::UpdateEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -162,7 +162,7 @@ impl InspectSettings {
 /// Dependencies shared across the Bella Vista Telegram bot runtime.
 #[derive(Clone)]
 pub struct BotAppDeps {
-    /// Outbound Telegram client (`relega-reqwest` in live mode, [`DemoTransport`] in `--demo`).
+    /// Outbound Telegram client (`relega-telegram-reqwest` in live mode, [`DemoTransport`] in `--demo`).
     pub api: DynClient,
     /// Shared restaurant domain dependencies (`RestaurantDb` + RU/EN catalog).
     pub restaurant: RestaurantDeps,

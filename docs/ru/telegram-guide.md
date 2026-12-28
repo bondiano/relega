@@ -10,15 +10,15 @@
 
 ## Deep links
 
-[`relega_core::deep_link`](../../crates/core/src/deep_link.rs) и [`relega::deep_link_api`](../../src/deep_link_api.rs) собирают проверенные ссылки `start`, `startgroup` и `startapp` из кэшированного ответа `getMe` ([`GetMeCache`](../../crates/client/src/middleware.rs)). Они контролируют алфавит base64url и 64-байтовый лимит полезной нагрузки Telegram, а входящие данные `DeepLinkStart` трактуют как недоверенный ввод.
+[`relega_core::deep_link`](../../crates/core/src/deep_link.rs) и [`relega::deep_link_api`](../../src/deep_link_api.rs) собирают проверенные ссылки `start`, `startgroup` и `startapp` из кэшированного ответа `getMe` ([`GetMeCache`](../../crates/telegram-client/src/middleware.rs)). Они контролируют алфавит base64url и 64-байтовый лимит полезной нагрузки Telegram, а входящие данные `DeepLinkStart` трактуют как недоверенный ввод.
 
 ## Inline-режим
 
-[`relega_client::inline`](../../crates/client/src/inline.rs) содержит типизированные билдеры `InlineQueryResult`, курсорную пагинацию (`offset`) и обработку `ChosenInlineResult`. Входящие запросы маршрутизируются матчерами `inline_query` и `chosen_inline_result`.
+[`relega_telegram_client::inline`](../../crates/telegram-client/src/inline.rs) содержит типизированные билдеры `InlineQueryResult`, курсорную пагинацию (`offset`) и обработку `ChosenInlineResult`. Входящие запросы маршрутизируются матчерами `inline_query` и `chosen_inline_result`.
 
 ## Платежи, Telegram Stars и платные медиа
 
-[`relega_client::payments`](../../crates/client/src/payments.rs) содержит типизированные помощники для счетов, ссылок на оплату, `shipping_query`, `pre_checkout_query`, успешных платежей, возвратов и `sendPaidMedia`.
+[`relega_telegram_client::payments`](../../crates/telegram-client/src/payments.rs) содержит типизированные помощники для счетов, ссылок на оплату, `shipping_query`, `pre_checkout_query`, успешных платежей, возвратов и `sendPaidMedia`.
 
 - **Приоритет pre-checkout:** Telegram требует ответить на `answerPreCheckoutQuery` в течение 10 секунд. Сочетайте платежи с приоритетными очередями [`RequestQueue`](../../crates/tokio/README.md), чтобы ответы на pre-checkout обходили фоновые рассылки.
 - **Идемпотентная выдача заказа:** фиксируйте исполнение заказа по стабильному бизнес-ключу через `SqliteDurableHost` / `PostgresDurableHost` и `OperationLedger`, чтобы краш после оплаты не привёл ни к двойной выдаче, ни к потере заказа.
@@ -35,14 +35,14 @@
 
 Подробнее смотрите в [`crates/i18n/README.md`](../../crates/i18n/README.md).
 
-## Mini Apps и Login Widget (`relega-webapp`)
+## Mini Apps и Login Widget (`relega-telegram-webapp`)
 
 Включите фичу `webapp` в `relega` (без зависимостей от HTTP, Tokio и SQLite):
 
-- **Telegram Mini Apps (`InitData`):** разбирает сырую строку `initData` в непроверенный [`InitData`](../../crates/webapp/src/lib.rs) и требует криптографической проверки (`BotSecretVerifier` HMAC-SHA256 или `ThirdPartyVerifier` Ed25519) с контролем свежести и расхождения часов. Только после этого выдаётся доказательство [`VerifiedInitData`](../../crates/webapp/src/lib.rs), необходимое для вызова `answer_web_app_query`.
-- **Telegram Login Widget:** [`login_widget::LoginWidgetVerifier`](../../crates/webapp/src/login_widget.rs) проверяет подпись callback-данных виджета и выпускает доказательство `VerifiedLoginWidget`.
+- **Telegram Mini Apps (`InitData`):** разбирает сырую строку `initData` в непроверенный [`InitData`](../../crates/telegram-webapp/src/lib.rs) и требует криптографической проверки (`BotSecretVerifier` HMAC-SHA256 или `ThirdPartyVerifier` Ed25519) с контролем свежести и расхождения часов. Только после этого выдаётся доказательство [`VerifiedInitData`](../../crates/telegram-webapp/src/lib.rs), необходимое для вызова `answer_web_app_query`.
+- **Telegram Login Widget:** [`login_widget::LoginWidgetVerifier`](../../crates/telegram-webapp/src/login_widget.rs) проверяет подпись callback-данных виджета и выпускает доказательство `VerifiedLoginWidget`.
 
-Подробнее смотрите в [`crates/webapp/README.md`](../../crates/webapp/README.md).
+Подробнее смотрите в [`crates/telegram-webapp/README.md`](../../crates/telegram-webapp/README.md).
 
 ## Telegram Business (`relega::business`)
 
@@ -51,9 +51,9 @@
 ## Рассылки с контрольными точками, мультибот и метрики
 
 - **Рассылки с контрольными точками:** `Broadcast::new(...).checkpoint(store, "id").checkpoint_every(n).run_checked().await` (а также `broadcast_text` / `broadcast_copy`) возобновляется после крашей с проверкой отпечатка списка получателей и эксклюзивной блокировкой (включите фичу `storage` у `relega` для `KvBroadcastCheckpointStore` и `KvScheduleBackend`). Запросы с `.allow_paid_broadcast(true)` автоматически идут через полосу `paid_broadcast` со скоростью 1000/с.
-- **Мультибот и Managed Bots:** [`relega_client::managed_bot`](../../crates/client/src/managed_bot.rs) проверяет токены соседних ботов с переиспользованием HTTP-пулов (`with_token`); [`relega_tokio::multibot`](../../crates/tokio/src/multibot.rs) размещает N ботов в одном общем реестре `(BotId, K)` (`multi_bot_registry`, `ActiveBot<A>`, `MultiBotPolling`, `MultiBotWebhook`); [`relega_axum::multi_bot_webhook_router`](../../crates/axum/src/lib.rs) маршрутизирует `POST {base}/{bot_id}` с проверкой секрета каждого бота за константное время и опциональной фильтрацией подсетей Telegram через `WebhookIpFilter`.
-- **Метрики Prometheus и Grafana (`feature = "metrics"`):** экспортирует метрики низкой кардинальности для клиентских RPC, кодов ошибок Bot API, flood-wait, акторов, фоновых задач и вебхуков (`MetricsSink` + `relega-client/metrics`), согласованные с дашбордом [`examples/grafana/relega.json`](../../examples/grafana/relega.json).
-- **Реакции:** [`relega_core::reactions`](../../crates/core/src/reactions.rs) и [`relega_client::reactions`](../../crates/client/src/reactions.rs) вычисляют типизированные разницы и дельты реакций и сопоставляют события через `reaction_emoji` и `reaction_custom_emoji`.
+- **Мультибот и Managed Bots:** [`relega_telegram_client::managed_bot`](../../crates/telegram-client/src/managed_bot.rs) проверяет токены соседних ботов с переиспользованием HTTP-пулов (`with_token`); [`relega_tokio::multibot`](../../crates/tokio/src/multibot.rs) размещает N ботов в одном общем реестре `(BotId, K)` (`multi_bot_registry`, `ActiveBot<A>`, `MultiBotPolling`, `MultiBotWebhook`); [`relega_axum::multi_bot_webhook_router`](../../crates/axum/src/lib.rs) маршрутизирует `POST {base}/{bot_id}` с проверкой секрета каждого бота за константное время и опциональной фильтрацией подсетей Telegram через `WebhookIpFilter`.
+- **Метрики Prometheus и Grafana (`feature = "metrics"`):** экспортирует метрики низкой кардинальности для клиентских RPC, кодов ошибок Bot API, flood-wait, акторов, фоновых задач и вебхуков (`MetricsSink` + `relega-telegram-client/metrics`), согласованные с дашбордом [`examples/grafana/relega.json`](../../examples/grafana/relega.json).
+- **Реакции:** [`relega_core::reactions`](../../crates/core/src/reactions.rs) и [`relega_telegram_client::reactions`](../../crates/telegram-client/src/reactions.rs) вычисляют типизированные разницы и дельты реакций и сопоставляют события через `reaction_emoji` и `reaction_custom_emoji`.
 
 <a id="ack"></a>
 

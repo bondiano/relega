@@ -82,13 +82,13 @@ let card = RichMessage::new()
 ctx.execute(SendRichMessage::new(*chat_id, card)).await?;
 ```
 
-Attach binary files inside rich photo/document blocks using [`relega::client::rich::RichMessageUploads`](../crates/client/src/rich.rs).
+Attach binary files inside rich photo/document blocks using [`relega::client::rich::RichMessageUploads`](../crates/telegram-client/src/rich.rs).
 
 ## Streaming and native drafts
 
 ![Bot API 10.5 native draft streaming and pre-mailbox cancellation](diagrams/d2/10-draft-streaming.svg)
 
-Relega supports two streaming strategies in [`relega::client::stream`](../crates/client/src/stream.rs):
+Relega supports two streaming strategies in [`relega::client::stream`](../crates/telegram-client/src/stream.rs):
 
 1. **Native Bot API 10.5 draft streaming (`stream_draft` / `stream_rich_draft`):**
    - Throttles intermediate updates (default `250 ms`) and streams directly via `sendMessageDraft` / `sendRichMessageDraft`.

@@ -7,8 +7,8 @@ use relega_core::bot::{Change, Context, Plugin};
 use relega_core::metadata::PluginMeta;
 use relega_core::update::UpdateView;
 use relega_storage::{Clock, SessionCodec};
-use relega_types::model::Update;
-use relega_types::update_info::UpdateKind;
+use relega_telegram_types::model::Update;
+use relega_telegram_types::update_info::UpdateKind;
 
 use crate::engine::{Flow, FlowEngine, FlowError, FlowOutcome, FlowTarget, StepGuardFactory};
 use crate::instance::{WaitInput, canonical_session_key};

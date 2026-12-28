@@ -19,12 +19,12 @@ std = []
 regex = ["std", "dep:regex"]
 cbor = ["dep:cbor4ii"]
 cbor-fixtures = ["cbor"]
-telegram = ["dep:relega-types", "dep:serde", "dep:thiserror", "dep:tracing"]
+telegram = ["dep:relega-telegram-types", "dep:serde", "dep:thiserror", "dep:tracing"]
 
 [dependencies]
 cbor4ii = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
-relega-types = { workspace = true, optional = true }
+relega-telegram-types = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 

@@ -5,8 +5,8 @@ mod app;
 use std::{env, error::Error};
 
 use app::app;
-use relega_client::update_info::UpdateKind;
-use relega_reqwest::telegram;
+use relega_telegram_client::update_info::UpdateKind;
+use relega_telegram_reqwest::telegram;
 use relega_tokio::{Polling, Registry};
 use tokio::signal::ctrl_c;
 

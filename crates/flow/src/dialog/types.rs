@@ -4,19 +4,19 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use relega_client::reply::apply_send_message_target;
-use relega_client::requests::{
-    AnswerCallbackQuery, DeleteMessage, EditMessageMedia, EditMessageReplyMarkup, EditMessageText,
-    MessageOrBoolean, SendAnimation, SendDocument, SendMessage, SendPhoto, SendVideo,
-};
-use relega_client::{ApiErrorKind, ClientError, Execute, Outcome};
 use relega_core::format::StyledText;
 use relega_core::scope::TurnScope;
 use relega_core::translate::Translator;
 use relega_core::update::UpdateView;
-use relega_types::ChatId;
-use relega_types::model::{MaybeInaccessibleMessage, Message, Update};
-use relega_types::target::ChatTarget;
+use relega_telegram_client::reply::apply_send_message_target;
+use relega_telegram_client::requests::{
+    AnswerCallbackQuery, DeleteMessage, EditMessageMedia, EditMessageReplyMarkup, EditMessageText,
+    MessageOrBoolean, SendAnimation, SendDocument, SendMessage, SendPhoto, SendVideo,
+};
+use relega_telegram_client::{ApiErrorKind, ClientError, Execute, Outcome};
+use relega_telegram_types::ChatId;
+use relega_telegram_types::model::{MaybeInaccessibleMessage, Message, Update};
+use relega_telegram_types::target::ChatTarget;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -1403,7 +1403,7 @@ impl<E: fmt::Display + fmt::Debug + Send + Sync + 'static> DialogApiError for Cl
 
 /// Bot API executor contract required by the dialog renderer.
 ///
-/// Automatically implemented for any `relega_client::Client<T>` (including `MockClient`)
+/// Automatically implemented for any `relega_telegram_client::Client<T>` (including `MockClient`)
 /// and `Arc<A>` wrapping a `DialogApi`.
 pub trait DialogApi: Send + Sync {
     /// Underlying API error type carrying Telegram classification.

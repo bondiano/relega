@@ -16,7 +16,7 @@ use crate::wait::{WaitAttemptId, WaitHandle, WaitSlot, WaitStepKind, run_turn_wi
 /// Event assumed by the legacy bot API when the Telegram adapter is enabled.
 /// Specify the event explicitly for a portable program.
 #[cfg(feature = "telegram")]
-pub use relega_types::model::Update as DefaultEvent;
+pub use relega_telegram_types::model::Update as DefaultEvent;
 
 /// Programs without an input payload may omit the event type.
 #[cfg(not(feature = "telegram"))]

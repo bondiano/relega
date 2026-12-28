@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pretty_assertions::assert_eq;
-use relega_client::{Client, Transport};
 use relega_core::bot::{Actor, Bot, Change, Context, Plugin, Program};
 use relega_core::format::StyledText;
 use relega_core::scope::TurnScope;
@@ -32,8 +31,9 @@ use relega_flow::{
     KvFlowStore, ReentryPolicy, WaitInput,
 };
 use relega_storage::{ManualClock, MemoryStore};
-use relega_types::model::Update;
-use relega_types::target::ChatTarget;
+use relega_telegram_client::{Client, Transport};
+use relega_telegram_types::model::Update;
+use relega_telegram_types::target::ChatTarget;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

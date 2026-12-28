@@ -1311,9 +1311,9 @@ impl UserLocales {
 /// Optional Telegram-specific localization helpers (`user_language_code` and `setMyCommands`).
 #[cfg(feature = "telegram")]
 pub mod telegram {
-    use relega_client::requests::SetMyCommands;
     use relega_core::metadata::CommandLocalizer;
-    use relega_types::model::{BotCommand, BotCommandScope, Update};
+    use relega_telegram_client::requests::SetMyCommands;
+    use relega_telegram_types::model::{BotCommand, BotCommandScope, Update};
 
     use crate::{Catalog, normalize_locale_tag};
 

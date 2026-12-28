@@ -6,12 +6,12 @@ use core::error::Error;
 use core::fmt;
 use core::marker::PhantomData;
 
-use relega_client::Execute;
-use relega_client::requests::SendMessage;
 use relega_core::bot::{Change, Provides};
 use relega_core::router::{CommandArgsError, Handler, Middleware, Next, Res};
-use relega_types::model::Update;
-use relega_types::target::ChatTarget;
+use relega_telegram_client::Execute;
+use relega_telegram_client::requests::SendMessage;
+use relega_telegram_types::model::Update;
+use relega_telegram_types::target::ChatTarget;
 
 use crate::ctx::{BotError, DefaultClient};
 

@@ -1,7 +1,7 @@
 //! Scheduled upstream Telegram Bot API update checker.
 //!
 //! Normal workspace builds and tests never touch the network. Running
-//! `cargo relega api-watch` compares the local pinned `codegen/api.json`
+//! `cargo relega api-watch` compares the local pinned `codegen/telegram/api.json`
 //! against Telegram's official changelog and `PaulSonOfLars/telegram-bot-api-spec`,
 //! distinguishing upstream spec-provider lag from transport/parse errors.
 
@@ -46,12 +46,12 @@ pub(crate) enum WatchStatus {
 }
 
 pub(super) fn run(repo_root: &Path) -> Result<()> {
-    let local_bytes = fs::read(repo_root.join("codegen/api.json"))
+    let local_bytes = fs::read(repo_root.join("codegen/telegram/api.json"))
         .into_diagnostic()
-        .wrap_err("failed to read local codegen/api.json")?;
+        .wrap_err("failed to read local codegen/telegram/api.json")?;
     let local: SpecVersion = serde_json::from_slice(&local_bytes)
         .into_diagnostic()
-        .wrap_err("failed to parse local codegen/api.json")?;
+        .wrap_err("failed to parse local codegen/telegram/api.json")?;
 
     let changelog_result = fetch_url(CHANGELOG_URL).and_then(|html| {
         extract_latest_changelog_version(&html)

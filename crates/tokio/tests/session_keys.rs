@@ -1,7 +1,7 @@
 //! Exercise the core selectors against the generated API without starting a runtime.
 
-use relega_client::{model::Update, update_info::UPDATE_FIELDS};
 use relega_core::session::{Sender, SessionKey, by_chat, by_chat_and_sender, by_user};
+use relega_telegram_client::{model::Update, update_info::UPDATE_FIELDS};
 use relega_testing::factory::Factory;
 use serde_json::{Value, from_value, json};
 

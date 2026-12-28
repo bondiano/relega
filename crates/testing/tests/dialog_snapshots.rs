@@ -17,8 +17,6 @@ use std::sync::{Arc, Mutex};
 
 use insta::assert_snapshot;
 use pretty_assertions::assert_eq;
-use relega_client::requests::{AnswerCallbackQuery, SendMessage};
-use relega_client::{Client, Execute};
 use relega_core::bot::{Bot, Change, ChatActor, Context, Outcome, Plugin, Program};
 use relega_core::format::{ParseMode, StyledText};
 use relega_core::keyboard::{
@@ -48,6 +46,10 @@ use relega_flow::{
     StepDecision, WaitInput, WaitKind,
 };
 use relega_storage::{ManualClock, MemoryStore};
+use relega_telegram_client::requests::{AnswerCallbackQuery, SendMessage};
+use relega_telegram_client::{Client, Execute};
+use relega_telegram_types::model::Update;
+use relega_telegram_types::target::ChatTarget;
 use relega_testing::dialog_driver::{
     DialogDriver, DriverDeps, DriverError, media_client, text_client,
 };
@@ -64,8 +66,6 @@ use relega_testing::render::{
     calls_transcript, canonical_json, entities_frame, formatted_frame_as, keyboard_grid,
     window_frame,
 };
-use relega_types::model::Update;
-use relega_types::target::ChatTarget;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

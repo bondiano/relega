@@ -108,7 +108,7 @@ locales/{en,ru}.{toml,json,ftl}
 | --- | --- | --- |
 | *(none)* | yes | `Catalog`, TOML/JSON/dir loaders, `UserLocales`, `TurnScope` helpers, `t!`/`t_plural!` — zero Telegram, HTTP, Fluent, or Tokio deps |
 | `fluent` | no | `FluentCatalog` / `FluentCatalogBuilder` (`fluent-bundle`, `unic-langid`) |
-| `telegram` | no | `user_language_code`, `resolve_telegram_locale`, `CatalogCommandLocalizer`, `build_set_my_commands` (`relega-types`, `relega-client`, `relega-core/telegram`) |
+| `telegram` | no | `user_language_code`, `resolve_telegram_locale`, `CatalogCommandLocalizer`, `build_set_my_commands` (`relega-telegram-types`, `relega-telegram-client`, `relega-core/telegram`) |
 
 Verified by [`cargo relega graph`](../../xtask/src/graph.rs) (`Build::Actors` for default build; `fluent-bundle` never leaks into default builds).
 

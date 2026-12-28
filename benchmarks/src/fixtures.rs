@@ -1,9 +1,9 @@
 //! Realistic Bot API 10.5 JSON and typed `Update` fixtures for codecs and bot scenarios.
 
-use relega_types::model::Update;
+use relega_telegram_types::model::Update;
 use serde_json::{Value, json};
 
-/// Build a Bot API 10.5 `getMe` result payload matching [`relega_types::model::BotFullInfo`].
+/// Build a Bot API 10.5 `getMe` result payload matching [`relega_telegram_types::model::BotFullInfo`].
 #[must_use]
 pub fn bot_full_info_json(bot_id: i64, username: &str) -> Value {
     json!({

@@ -51,7 +51,7 @@ use relega::prelude::*;
 ## 7. Локализация и веб-проверки
 
 - Используйте `relega_i18n::t!(tr, "key", name = user)` для проверки ключей и плейсхолдеров на этапе компиляции (поддерживаются файлы TOML, JSON и FTL); для `FluentCatalog` с полной CLDR-плюрализацией включите фичу `fluent` у `relega-i18n`.
-- Проверяйте `initData` для Mini Apps через `relega_webapp::BotSecretVerifier` / `ThirdPartyVerifier`, а callback-данные Telegram Login Widget через `relega_webapp::login_widget::LoginWidgetVerifier`.
+- Проверяйте `initData` для Mini Apps через `relega_telegram_webapp::BotSecretVerifier` / `ThirdPartyVerifier`, а callback-данные Telegram Login Widget через `relega_telegram_webapp::login_widget::LoginWidgetVerifier`.
 
 ## 8. Паттерны тестирования
 

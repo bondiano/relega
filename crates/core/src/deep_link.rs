@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use relega_types::model::Message;
+use relega_telegram_types::model::Message;
 use thiserror::Error;
 
 use crate::update::parse_command;

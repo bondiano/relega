@@ -15,7 +15,7 @@ workspace = true
 
 [features]
 default = ["telegram"]
-telegram = ["relega-core/telegram", "relega-tokio/telegram", "dep:relega-client", "dep:http-body-util"]
+telegram = ["relega-core/telegram", "relega-tokio/telegram", "dep:relega-telegram-client", "dep:http-body-util"]
 ws = ["axum/ws", "dep:futures-util", "dep:serde", "dep:serde_json", "relega-tokio/serde"]
 
 [dependencies]
@@ -23,7 +23,7 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "toki
 futures-util = { version = "0.3", features = ["sink"], optional = true }
 http = "1"
 http-body-util = { version = "0.1", optional = true }
-relega-client = { workspace = true, default-features = false, optional = true }
+relega-telegram-client = { workspace = true, default-features = false, optional = true }
 relega-core = { workspace = true, default-features = false }
 relega-tokio = { workspace = true, default-features = false }
 serde = { workspace = true, optional = true }

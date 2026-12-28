@@ -9,11 +9,11 @@ use relega_bench::fixtures::{callback_update_json, pre_checkout_update_json, tex
 use relega_bench::internal::run_internal_suite;
 use relega_bench::mock_api::{MockApiConfig, MockBotApiServer, NetworkProfile, TrafficClass};
 use relega_bench::scenarios::{ScenarioOptions, ScenarioSelect, TransportMode, run_scenarios};
-use relega_client::requests::{
+use relega_telegram_client::requests::{
     AnswerCallbackQuery, AnswerPreCheckoutQuery, GetMe, GetUpdates, SendMessage,
 };
-use relega_client::{Client, Execute};
-use relega_reqwest::ReqwestTransport;
+use relega_telegram_client::{Client, Execute};
+use relega_telegram_reqwest::ReqwestTransport;
 
 #[tokio::test]
 async fn mock_bot_api_supports_polling_offset_ack_and_reply_correlation() {

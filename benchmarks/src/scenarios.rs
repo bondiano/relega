@@ -1,7 +1,7 @@
 //! End-to-end Telegram bot benchmark scenarios (`S1..S6`) over loopback HTTP against
 //! [`MockBotApiServer`].
 //!
-//! Exercises real `relega-reqwest`, `relega-tokio` (polling, `Registry`, `RequestQueue`,
+//! Exercises real `relega-telegram-reqwest`, `relega-tokio` (polling, `Registry`, `RequestQueue`,
 //! `WebhookHandle`), `relega-axum`, and `relega-sqlite` (`SqliteStore`, `SqliteDurableHost`).
 
 use std::collections::BTreeMap;
@@ -14,28 +14,28 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use relega_axum::webhook_router;
-use relega_client::model::{CallbackQuery, PreCheckoutQuery, Update};
-use relega_client::requests::{AnswerCallbackQuery, AnswerPreCheckoutQuery, SendMessage};
-use relega_client::retry::RetryPolicy;
-use relega_client::{Client, ClientError, Execute, Request as _};
 use relega_core::bot::{Bot, Change, Context, Plugin, Program, Provides};
 use relega_core::messaging::DeliveryPolicy;
 use relega_core::router::{
     Command, FromContext, Next, Res, Router as BotRouter, State, Text, callback_prefix, command,
     pre_checkout_query, text,
 };
-use relega_reqwest::{ReqwestTransport, Telegram, TransportError};
 use relega_sqlite::{SqliteDurableHost, SqliteStore};
 use relega_storage::{
     AdmitOutcome, AdmitRequest, DurableError, KeyValueStore, OutboxSpec, TurnCommit, TurnCommitKind,
 };
+use relega_telegram_client::model::{CallbackQuery, PreCheckoutQuery, Update};
+use relega_telegram_client::requests::{AnswerCallbackQuery, AnswerPreCheckoutQuery, SendMessage};
+use relega_telegram_client::retry::RetryPolicy;
+use relega_telegram_client::{Client, ClientError, Execute, Request as _};
+use relega_telegram_reqwest::{ReqwestTransport, Telegram, TransportError};
+use relega_telegram_types::target::ChatTarget;
 use relega_tokio::queue::{Pacing, QueueConfig, QueueRule, RequestQueue};
 use relega_tokio::{
     AckBoundary, IngressAdmission, IngressFuture, LoggedWebhookResponder, OutboundIntentSink,
     Polling, Registry, SecretToken, TokioSleeper, WebhookConfig, WebhookHandle, WebhookIngress,
     by_chat, by_chat_and_sender,
 };
-use relega_types::target::ChatTarget;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tempfile::tempdir;

@@ -501,7 +501,7 @@ impl ActorSystem {
     }
 
     /// Register a named [`SystemComponent`] (for example a [`DynActors`], [`crate::hub::TopicHub`],
-    /// or [`crate::DurableActors`]). Components shut down in registration order.
+    /// or `DurableActors`). Components shut down in registration order.
     pub fn register<C: SystemComponent + 'static>(
         &self,
         name: impl Into<String>,

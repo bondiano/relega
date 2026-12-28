@@ -13,7 +13,7 @@ publish = false
 workspace = true
 
 [dependencies]
-relega-client = { workspace = true, features = ["std"] }
+relega-telegram-client = { workspace = true, features = ["std"] }
 relega-cluster.workspace = true
 relega-cluster-net.workspace = true
 relega-core = { workspace = true, features = ["telegram"] }

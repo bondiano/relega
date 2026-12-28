@@ -1,6 +1,6 @@
 //! Out-of-band cancellation registry for Bot API 10.5 native draft streaming.
 //!
-//! In `by_chat` actor mode, a handler awaiting [`relega_client::stream::stream_draft`] holds
+//! In `by_chat` actor mode, a handler awaiting [`relega_telegram_client::stream::stream_draft`] holds
 //! the chat actor's turn until streaming finishes. Registering [`DraftRegistry`] on
 //! [`crate::Registry::with_draft_registry`] hooks `stopped_message_generation` updates in
 //! pre-actor ingress (before the actor mailbox), cancelling the active draft immediately
@@ -12,8 +12,8 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use relega_client::model::MessageGenerationStopped;
-use relega_client::stream::{CancelSignal, DraftConfig, DraftTarget};
+use relega_telegram_client::model::MessageGenerationStopped;
+use relega_telegram_client::stream::{CancelSignal, DraftConfig, DraftTarget};
 use tokio::sync::Notify;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -288,10 +288,10 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use relega_client::model::Update;
-    use relega_client::stream::{DraftStopReason, DraftTarget, stream_draft};
     use relega_core::bot::{Bot, Change, Context, Outcome, Plugin, Program};
     use relega_core::router::{Router, Text, text};
+    use relega_telegram_client::model::Update;
+    use relega_telegram_client::stream::{DraftStopReason, DraftTarget, stream_draft};
     use relega_testing::factory::{Factory, raw_update};
     use relega_testing::mock::{self, MockClient};
     use serde_json::json;

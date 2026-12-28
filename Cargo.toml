@@ -46,22 +46,22 @@ assert_is_empty = "allow"
 
 [workspace.dependencies]
 relega-room = { path = "examples/room", version = "0.1.0" }
-relega-types = { path = "crates/types", version = "0.1.0" }
+relega-telegram-types = { path = "crates/telegram-types", version = "0.1.0" }
 relega-axum = { path = "crates/axum", version = "0.1.0" }
-relega-client = { path = "crates/client", version = "0.1.0" }
-relega-http = { path = "crates/http", version = "0.1.0" }
+relega-telegram-client = { path = "crates/telegram-client", version = "0.1.0" }
+relega-telegram-http = { path = "crates/telegram-http", version = "0.1.0" }
 relega-cluster = { path = "crates/cluster", version = "0.1.0" }
 relega-cluster-net = { path = "crates/cluster-net", version = "0.1.0" }
 relega-inspect = { path = "crates/inspect", version = "0.1.0" }
-relega-reqwest = { path = "crates/reqwest", version = "0.1.0" }
-relega-ureq = { path = "crates/ureq", version = "0.1.0" }
+relega-telegram-reqwest = { path = "crates/telegram-reqwest", version = "0.1.0" }
+relega-telegram-ureq = { path = "crates/telegram-ureq", version = "0.1.0" }
 relega-tokio = { path = "crates/tokio", version = "0.1.0", default-features = false }
 relega-testing = { path = "crates/testing", version = "0.1.0" }
 relega-macros = { path = "crates/macros", version = "0.1.0" }
 relega-core = { path = "crates/core", version = "0.1.0", default-features = false }
 relega-flow = { path = "crates/flow", version = "0.1.0", default-features = false }
 relega-i18n = { path = "crates/i18n", version = "0.1.0", default-features = false }
-relega-webapp = { path = "crates/webapp", version = "0.1.0" }
+relega-telegram-webapp = { path = "crates/telegram-webapp", version = "0.1.0" }
 relega-storage = { path = "crates/storage", version = "0.1.0" }
 relega-sqlite = { path = "crates/sqlite", version = "0.1.0" }
 bytes = "1"
@@ -99,7 +99,7 @@ debug = 0
 
 [package]
 name = "relega"
-description = "Typed Rust framework for stateful agents with actor-based execution and a Telegram adapter"
+description = "Typed Rust framework for stateful multi-channel agents (Telegram, Discord, Web, Embedded, and Clusters)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -113,38 +113,49 @@ readme = "README.md"
 workspace = true
 
 [features]
-default = ["reqwest", "flow"]
-std = ["relega-client/std", "relega-core/std"]
+default = ["telegram", "reqwest", "flow"]
+std = ["relega-telegram-client?/std", "relega-core/std"]
+telegram = [
+    "dep:relega-telegram-types",
+    "dep:relega-telegram-client",
+    "relega-core/telegram",
+    "relega-flow?/telegram",
+    "relega-i18n?/telegram",
+    "relega-tokio?/telegram",
+    "relega-axum?/telegram",
+]
+web = ["dep:relega-axum", "relega-axum/ws", "tokio"]
 regex = ["relega-core/regex", "std"]
 flow = ["dep:relega-flow", "std"]
-dialog = ["flow", "relega-flow/dialog"]
+dialog = ["telegram", "flow", "relega-flow/dialog"]
 i18n = ["dep:relega-i18n", "std"]
 fluent = ["i18n", "relega-i18n/fluent"]
-metrics = ["relega-client/metrics", "relega-tokio?/metrics"]
+metrics = ["relega-telegram-client?/metrics", "relega-tokio?/metrics"]
 storage = ["tokio", "relega-tokio/storage"]
-webapp = ["dep:relega-webapp", "std"]
-reqwest = ["dep:relega-reqwest", "std"]
-ureq = ["dep:relega-ureq", "std"]
+webapp = ["telegram", "dep:relega-telegram-webapp", "std"]
+reqwest = ["telegram", "dep:relega-telegram-reqwest", "std"]
+ureq = ["telegram", "dep:relega-telegram-ureq", "std"]
 tokio = ["dep:relega-tokio", "std"]
 axum = ["dep:relega-axum", "tokio"]
 
 [dependencies]
-relega-types.workspace = true
-relega-core = { workspace = true, features = ["telegram"] }
+relega-telegram-types = { workspace = true, optional = true }
+relega-core = { workspace = true, default-features = false }
 relega-macros.workspace = true
-relega-client = { workspace = true, default-features = false }
-relega-flow = { workspace = true, features = ["telegram"], optional = true }
-relega-i18n = { workspace = true, features = ["telegram"], optional = true }
-relega-webapp = { workspace = true, optional = true }
-relega-axum = { workspace = true, optional = true }
-relega-reqwest = { workspace = true, optional = true }
-relega-ureq = { workspace = true, optional = true }
-relega-tokio = { workspace = true, features = ["telegram"], optional = true }
+relega-telegram-client = { workspace = true, default-features = false, optional = true }
+relega-flow = { workspace = true, optional = true }
+relega-i18n = { workspace = true, optional = true }
+relega-telegram-webapp = { workspace = true, optional = true }
+relega-axum = { workspace = true, default-features = false, optional = true }
+relega-telegram-reqwest = { workspace = true, optional = true }
+relega-telegram-ureq = { workspace = true, optional = true }
+relega-tokio = { workspace = true, optional = true }
 
 [[example]]
 name = "esp32"
 crate-type = ["rlib"]
 test = true
+required-features = ["telegram"]
 
 # Cargo builds dev-dependencies for examples. The ESP32 example runs without std.
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]

@@ -4,12 +4,12 @@ use std::future::{poll_fn, ready};
 use std::pin::pin;
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use relega_client::{
+use relega_core::bot::{Bot, Change, Context, Outcome, Plugin, Program};
+use relega_core::session::{SessionKey, by_chat, by_user};
+use relega_telegram_client::{
     ClientError, Execute,
     requests::{CopyMessage, SendMessage},
 };
-use relega_core::bot::{Bot, Change, Context, Outcome, Plugin, Program};
-use relega_core::session::{SessionKey, by_chat, by_user};
 use relega_testing::factory::{self, Factory};
 use relega_testing::mock::{self, Calls, MockClient};
 use relega_testing::{Conversation, complete, conversation};
@@ -382,8 +382,8 @@ fn malformed_updates_explain_the_missing_key() {
 
 #[test]
 fn expect_request_verifies_exact_method_and_fields() {
-    use relega_client::requests::SendMessageDraft;
-    use relega_types::model::{InlineKeyboardButton, InlineKeyboardMarkup};
+    use relega_telegram_client::requests::SendMessageDraft;
+    use relega_telegram_types::model::{InlineKeyboardButton, InlineKeyboardMarkup};
 
     struct DraftOrReply;
 
@@ -484,8 +484,8 @@ fn expect_request_verifies_exact_method_and_fields() {
 
 #[test]
 fn isolated_plugin_and_stub_client_cover_body_matching_delays_and_drops() {
-    use relega_client::Outcome as ClientOutcome;
-    use relega_client::requests::GetUpdates;
+    use relega_telegram_client::Outcome as ClientOutcome;
+    use relega_telegram_client::requests::GetUpdates;
     use relega_testing::{Gate, mock::StubAction, mock::stub, run_plugin};
 
     // 1. Isolated plugin without dependencies or Bot wrapper.
@@ -576,11 +576,11 @@ fn isolated_plugin_and_stub_client_cover_body_matching_delays_and_drops() {
 fn label_clicks_disambiguation_capture_replay_as_user_and_forged_callbacks() {
     use std::sync::{Arc, Mutex};
 
-    use relega_client::requests::{AnswerCallbackQuery, EditMessageText};
-    use relega_testing::ButtonSlot;
-    use relega_types::model::{
+    use relega_telegram_client::requests::{AnswerCallbackQuery, EditMessageText};
+    use relega_telegram_types::model::{
         InlineKeyboardButton, InlineKeyboardMarkup, MaybeInaccessibleMessage,
     };
+    use relega_testing::ButtonSlot;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct SeenClick {

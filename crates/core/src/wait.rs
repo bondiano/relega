@@ -32,12 +32,12 @@ use core::time::Duration;
 use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(feature = "telegram")]
-use relega_types::model::{
+use relega_telegram_types::model::{
     Audio, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, PhotoSize,
     SuccessfulPayment, Update, Video, Voice,
 };
 #[cfg(feature = "telegram")]
-use relega_types::update_info::UpdateEvent;
+use relega_telegram_types::update_info::UpdateEvent;
 
 #[cfg(feature = "std")]
 use crate::bot::{Change, Context, DefaultEvent, Program};

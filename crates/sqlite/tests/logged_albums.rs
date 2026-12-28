@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pretty_assertions::assert_eq;
-use relega_client::model::{Message, Update};
 use relega_core::album::{AlbumBuffer, AlbumBufferSnapshot, AlbumConfig, IncomingAlbum};
 use relega_core::bot::{Bot, Change, ChatActor, Outcome, Program};
 use relega_core::messaging::DeliveryPolicy;
@@ -16,6 +15,7 @@ use relega_sqlite::SqliteDurableHost;
 use relega_storage::{
     AdmitOutcome, AdmitRequest, DurableError, OutboxSpec, TurnCommit, TurnCommitKind,
 };
+use relega_telegram_client::model::{Message, Update};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_value, json};
 use tempfile::tempdir;

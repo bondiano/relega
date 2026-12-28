@@ -7,8 +7,8 @@
 use alloc::borrow::ToOwned;
 use alloc::string::String;
 
-use relega_types::model::{Chat, MaybeInaccessibleMessage, Update, User};
-use relega_types::update_info::UpdateEvent;
+use relega_telegram_types::model::{Chat, MaybeInaccessibleMessage, Update, User};
+use relega_telegram_types::update_info::UpdateEvent;
 
 /// The principal sending an event. A message on behalf of a chat can also
 /// contain a synthetic user, which must not own that chat's state.

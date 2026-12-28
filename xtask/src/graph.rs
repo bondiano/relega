@@ -38,7 +38,7 @@ struct Dependency {
     optional: bool,
 }
 
-/// Runtime external crates permitted inside `relega-types` (pure data & serde model).
+/// Runtime external crates permitted inside `relega-telegram-types` (pure data & serde model).
 const ALLOWED_TYPES_RUNTIME_DEPS: &[&str] = &["serde", "serde_json"];
 
 /// The standalone JSON client stays independent of bot state and concrete transports.
@@ -75,6 +75,8 @@ pub(super) fn check() -> Result<()> {
     }
     // Resolve each consumer separately, so a sibling's enabled features cannot mask a leak.
     let minimal = &["--no-default-features"][..];
+    let telegram_only = &["--no-default-features", "--features", "telegram"][..];
+    let web_only = &["--no-default-features", "--features", "web"][..];
     let dialog_only = &["--no-default-features", "--features", "dialog"][..];
     let i18n_only = &["--no-default-features", "--features", "i18n"][..];
     let webapp_only = &["--no-default-features", "--features", "webapp"][..];
@@ -83,13 +85,15 @@ pub(super) fn check() -> Result<()> {
     let tokio_only = &["--no-default-features", "--features", "tokio"][..];
     let ureq_only = &["--no-default-features", "--features", "ureq"][..];
     for (package, flags, build) in [
-        ("relega", minimal, Build::Portable),
+        ("relega", minimal, Build::Actors),
+        ("relega", telegram_only, Build::Portable),
+        ("relega", web_only, Build::WebChat),
         ("relega", dialog_only, Build::Portable),
         ("relega", i18n_only, Build::Portable),
         ("relega", webapp_only, Build::WebApp),
         ("relega", regex_only, Build::Portable),
-        ("relega-webapp", &[], Build::WebApp),
-        ("relega-client", &[], Build::Portable),
+        ("relega-telegram-webapp", &[], Build::WebApp),
+        ("relega-telegram-client", &[], Build::Portable),
         ("relega-cluster", &[], Build::Portable),
         ("relega-core", &[], Build::Portable),
         ("relega-testing", &[], Build::Portable),
@@ -110,13 +114,13 @@ pub(super) fn check() -> Result<()> {
         ("relega-observer", &[], Build::Observer),
         ("relega-webchat", &[], Build::WebChat),
         ("relega-webrooms", &[], Build::WebChat),
-        ("relega-discord", &[], Build::Discord),
+        ("relega-discord-example", &[], Build::Discord),
         ("relega", &[], Build::DefaultFacade),
         ("relega", tokio_only, Build::Runtime),
         ("relega-tokio", &[], Build::Runtime),
         ("relega-axum", &[], Build::Axum),
         ("relega", ureq_only, Build::Blocking),
-        ("relega-ureq", &[], Build::Blocking),
+        ("relega-telegram-ureq", &[], Build::Blocking),
     ] {
         let mut tree = command();
         tree.args([
@@ -181,8 +185,13 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             | Build::WebChat
             | Build::Discord
     ) {
-        for name in ["relega", "relega-client", "relega-types", "relega-testing"] {
-            if names.contains(name) {
+        for name in [
+            "relega",
+            "relega-telegram-client",
+            "relega-telegram-types",
+            "relega-testing",
+        ] {
+            if name != package && names.contains(name) {
                 bail!("Telegram dependency in {build:?} build: {package} -> {name}");
             }
         }
@@ -208,9 +217,9 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
         bail!("{package}: the tokio feature must enable relega-tokio");
     }
     if matches!(build, Build::Blocking)
-        && !(names.contains("relega-ureq") && names.contains("ureq"))
+        && !(names.contains("relega-telegram-ureq") && names.contains("ureq"))
     {
-        bail!("{package}: the ureq feature must enable relega-ureq and ureq");
+        bail!("{package}: the ureq feature must enable relega-telegram-ureq and ureq");
     }
     for &name in forbidden_transitive(build) {
         if names.contains(name) {
@@ -240,9 +249,9 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             "cluster Telegram bridge leaked into {build:?} build: {package} -> relega-cluster-telegram"
         );
     }
-    if !matches!(build, Build::WebApp) && names.contains("relega-webapp") {
+    if !matches!(build, Build::WebApp) && names.contains("relega-telegram-webapp") {
         bail!(
-            "Mini App verification crate leaked into {build:?} build: {package} -> relega-webapp"
+            "Mini App verification crate leaked into {build:?} build: {package} -> relega-telegram-webapp"
         );
     }
     if names.contains("metrics") {
@@ -260,10 +269,10 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
 }
 
 const FORBIDDEN_RUNTIME_HTTP: &[&str] = &[
-    "relega-http",
-    "relega-ureq",
+    "relega-telegram-http",
+    "relega-telegram-ureq",
     "ureq",
-    "relega-reqwest",
+    "relega-telegram-reqwest",
     "reqwest",
     "hyper",
     "axum",
@@ -273,10 +282,10 @@ const FORBIDDEN_RUNTIME_HTTP: &[&str] = &[
 fn forbidden_transitive(build: Build) -> &'static [&'static str] {
     match build {
         Build::Actors | Build::Portable | Build::WebApp => &[
-            "relega-http",
-            "relega-ureq",
+            "relega-telegram-http",
+            "relega-telegram-ureq",
             "ureq",
-            "relega-reqwest",
+            "relega-telegram-reqwest",
             "reqwest",
             "hyper",
             "axum",
@@ -286,10 +295,10 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
             "rusqlite",
         ],
         Build::Storage => &[
-            "relega-http",
-            "relega-ureq",
+            "relega-telegram-http",
+            "relega-telegram-ureq",
             "ureq",
-            "relega-reqwest",
+            "relega-telegram-reqwest",
             "reqwest",
             "hyper",
             "axum",
@@ -298,10 +307,10 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
             "tokio",
         ],
         Build::PostgresBackend | Build::RedisBackend => &[
-            "relega-http",
-            "relega-ureq",
+            "relega-telegram-http",
+            "relega-telegram-ureq",
             "ureq",
-            "relega-reqwest",
+            "relega-telegram-reqwest",
             "reqwest",
             "hyper",
             "axum",
@@ -310,10 +319,10 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
             "rusqlite",
         ],
         Build::ClusterNet => &[
-            "relega-http",
-            "relega-ureq",
+            "relega-telegram-http",
+            "relega-telegram-ureq",
             "ureq",
-            "relega-reqwest",
+            "relega-telegram-reqwest",
             "reqwest",
             "hyper",
             "axum",
@@ -321,10 +330,10 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
             "rusqlite",
         ],
         Build::ClusterTelegram => &[
-            "relega-http",
-            "relega-ureq",
+            "relega-telegram-http",
+            "relega-telegram-ureq",
             "ureq",
-            "relega-reqwest",
+            "relega-telegram-reqwest",
             "reqwest",
             "hyper",
             "axum",
@@ -335,16 +344,16 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
         Build::WebChat | Build::Discord => forbidden_example_transitive(build),
         Build::ActorRuntime | Build::Runtime => FORBIDDEN_RUNTIME_HTTP,
         Build::Inspect | Build::Observer | Build::Axum => &[
-            "relega-http",
-            "relega-ureq",
+            "relega-telegram-http",
+            "relega-telegram-ureq",
             "ureq",
-            "relega-reqwest",
+            "relega-telegram-reqwest",
             "reqwest",
             "rusqlite",
             "relega-sqlite",
         ],
         Build::Blocking => &[
-            "relega-reqwest",
+            "relega-telegram-reqwest",
             "reqwest",
             "hyper",
             "axum",
@@ -354,25 +363,31 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
             "tokio",
         ],
         // The default HTTP adapter uses Tokio, but the actor driver and webhook adapter are opt-in.
-        Build::DefaultFacade => &["relega-tokio", "relega-axum", "axum", "relega-ureq", "ureq"],
+        Build::DefaultFacade => &[
+            "relega-tokio",
+            "relega-axum",
+            "axum",
+            "relega-telegram-ureq",
+            "ureq",
+        ],
     }
 }
 
 fn forbidden_example_transitive(build: Build) -> &'static [&'static str] {
     match build {
         Build::WebChat => &[
-            "relega-http",
-            "relega-reqwest",
-            "relega-ureq",
+            "relega-telegram-http",
+            "relega-telegram-reqwest",
+            "relega-telegram-ureq",
             "reqwest",
             "ureq",
             "relega-sqlite",
             "rusqlite",
         ],
         Build::Discord => &[
-            "relega-http",
-            "relega-reqwest",
-            "relega-ureq",
+            "relega-telegram-http",
+            "relega-telegram-reqwest",
+            "relega-telegram-ureq",
             "reqwest",
             "ureq",
             "relega-sqlite",
@@ -388,7 +403,7 @@ fn check_binary_targets(from: &str, targets: &[Target], errors: &mut Vec<String>
         "xtask" => &["xtask"],
         "relega-webchat" => &["relega-webchat"],
         "relega-webrooms" => &["relega-webrooms"],
-        "relega-discord" => &["relega-discord"],
+        "relega-discord-example" => &["relega-discord-example"],
         "relega-group" => &["relega-group"],
         "relega-restaurant" => &["relega-restaurant"],
         "relega-store" => &["relega-store"],
@@ -458,7 +473,7 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
             (kind, to),
             (
                 "normal",
-                "relega-client"
+                "relega-telegram-client"
                     | "relega-cluster"
                     | "relega-cluster-net"
                     | "relega-core"
@@ -471,14 +486,14 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                 "axum" | "rcgen" | "relega-axum" | "tempfile" | "tokio"
             )
         )),
-        "relega-webapp" => Some(matches!(
+        "relega-telegram-webapp" => Some(matches!(
             (kind, to),
             (
                 "normal",
                 "ed25519-dalek"
                     | "hmac"
-                    | "relega-client"
-                    | "relega-types"
+                    | "relega-telegram-client"
+                    | "relega-telegram-types"
                     | "secrecy"
                     | "serde"
                     | "serde_json"
@@ -492,6 +507,10 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "declarative dependency allowlist covering storage, flow, i18n, and database crates"
+)]
 fn permitted_storage_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<bool> {
     match from {
         "relega-storage" => Some(matches!(
@@ -513,7 +532,9 @@ fn permitted_storage_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                         | "serde_json"
                         | "thiserror"
                 ) | ("dev", "pretty_assertions" | "tokio")
-            ) || (kind == "normal" && optional && matches!(to, "relega-types" | "relega-client")),
+            ) || (kind == "normal"
+                && optional
+                && matches!(to, "relega-telegram-types" | "relega-telegram-client")),
         ),
         "relega-i18n" => Some(
             matches!(
@@ -524,17 +545,20 @@ fn permitted_storage_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                 ) | (
                     "dev",
                     "pretty_assertions"
-                        | "relega-client"
+                        | "relega-telegram-client"
                         | "relega-core"
                         | "relega-testing"
-                        | "relega-types"
+                        | "relega-telegram-types"
                         | "tempfile"
                 )
             ) || (kind == "normal"
                 && optional
                 && matches!(
                     to,
-                    "relega-client" | "relega-types" | "fluent-bundle" | "unic-langid"
+                    "relega-telegram-client"
+                        | "relega-telegram-types"
+                        | "fluent-bundle"
+                        | "unic-langid"
                 )),
         ),
         "relega-postgres" => Some(matches!(
@@ -580,10 +604,10 @@ fn permitted_storage_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                 ) | (
                     "dev",
                     "pretty_assertions"
-                        | "relega-client"
+                        | "relega-telegram-client"
                         | "relega-core"
                         | "relega-tokio"
-                        | "relega-types"
+                        | "relega-telegram-types"
                         | "serde"
                         | "serde_json"
                         | "tempfile"
@@ -622,7 +646,7 @@ fn permitted_runtime_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                     "normal",
                     "parking_lot"
                         | "relega-core"
-                        | "relega-client"
+                        | "relega-telegram-client"
                         | "rustc-hash"
                         | "tokio"
                         | "thiserror"
@@ -632,7 +656,7 @@ fn permitted_runtime_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                     "relega-macros"
                         | "relega-storage"
                         | "relega-testing"
-                        | "relega-reqwest"
+                        | "relega-telegram-reqwest"
                         | "serde_json"
                         | "tokio"
                 )
@@ -708,7 +732,11 @@ fn permitted_runtime_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                 && optional
                 && matches!(
                     to,
-                    "futures-util" | "http-body-util" | "relega-client" | "serde" | "serde_json"
+                    "futures-util"
+                        | "http-body-util"
+                        | "relega-telegram-client"
+                        | "serde"
+                        | "serde_json"
                 )),
         ),
         _ => None,
@@ -759,7 +787,7 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                 )
             ) || (kind == "normal" && optional && to == "relega-sqlite"),
         ),
-        "relega-discord" => Some(
+        "relega-discord-example" => Some(
             matches!(
                 (kind, to),
                 (
@@ -780,17 +808,19 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
         ),
         "relega-webhook-example" => Some(matches!(
             (kind, to),
-            ("normal", "axum" | "relega" | "relega-client" | "tokio")
-                | (
-                    "dev",
-                    "http" | "http-body-util" | "relega-testing" | "serde_json" | "tower"
-                )
+            (
+                "normal",
+                "axum" | "relega" | "relega-telegram-client" | "tokio"
+            ) | (
+                "dev",
+                "http" | "http-body-util" | "relega-testing" | "serde_json" | "tower"
+            )
         )),
         "relega-group" => Some(matches!(
             (kind, to),
             (
                 "normal",
-                "relega-client"
+                "relega-telegram-client"
                     | "relega-core"
                     | "relega-macros"
                     | "relega-sqlite"
@@ -809,16 +839,16 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
             (kind, to),
             (
                 "normal",
-                "relega-client"
+                "relega-telegram-client"
                     | "relega-core"
                     | "relega-flow"
                     | "relega-i18n"
                     | "relega-inspect"
-                    | "relega-reqwest"
+                    | "relega-telegram-reqwest"
                     | "relega-sqlite"
                     | "relega-storage"
                     | "relega-tokio"
-                    | "relega-types"
+                    | "relega-telegram-types"
                     | "serde"
                     | "serde_json"
                     | "thiserror"
@@ -832,7 +862,7 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
             (kind, to),
             (
                 "normal",
-                "relega-client"
+                "relega-telegram-client"
                     | "relega-core"
                     | "relega-macros"
                     | "relega-sqlite"
@@ -857,19 +887,19 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                     | "hyper"
                     | "hyper-util"
                     | "relega-axum"
-                    | "relega-client"
+                    | "relega-telegram-client"
                     | "relega-cluster"
                     | "relega-core"
                     | "relega-flow"
                     | "relega-i18n"
                     | "relega-macros"
-                    | "relega-reqwest"
+                    | "relega-telegram-reqwest"
                     | "relega-sqlite"
                     | "relega-storage"
                     | "relega-testing"
                     | "relega-tokio"
-                    | "relega-types"
-                    | "relega-webapp"
+                    | "relega-telegram-types"
+                    | "relega-telegram-webapp"
                     | "reqwest"
                     | "serde"
                     | "serde_json"
@@ -909,17 +939,19 @@ fn permitted(
                     "relega-axum"
                         | "relega-flow"
                         | "relega-i18n"
-                        | "relega-reqwest"
-                        | "relega-ureq"
+                        | "relega-telegram-client"
+                        | "relega-telegram-reqwest"
+                        | "relega-telegram-types"
+                        | "relega-telegram-ureq"
                         | "relega-tokio"
-                        | "relega-webapp"
+                        | "relega-telegram-webapp"
                 )
                 && kind == "normal"
                 && optional)
     } else {
         match from {
-            "relega-types" => kind == "dev" || ALLOWED_TYPES_RUNTIME_DEPS.contains(&to),
-            "relega-core" | "relega-client" => {
+            "relega-telegram-types" => kind == "dev" || ALLOWED_TYPES_RUNTIME_DEPS.contains(&to),
+            "relega-core" | "relega-telegram-client" => {
                 let allowed = if from == "relega-core" {
                     ALLOWED_CORE_RUNTIME_DEPS
                 } else {
@@ -928,18 +960,18 @@ fn permitted(
                 !is_forbidden_adapter_crate(to)
                     && (kind == "dev"
                         || allowed.contains(&to)
-                        || (from == "relega-client" && optional && to == "metrics"))
+                        || (from == "relega-telegram-client" && optional && to == "metrics"))
             }
             "relega-testing" => {
                 matches!(to, "serde" | "serde_json")
                     || (to == "tokio" && (optional || kind == "dev"))
                     || (kind == "dev" && matches!(to, "insta" | "pretty_assertions"))
             }
-            "relega-http" => matches!(to, "url" | "serde_json" | "thiserror"),
-            "relega-ureq" => {
+            "relega-telegram-http" => matches!(to, "url" | "serde_json" | "thiserror"),
+            "relega-telegram-ureq" => {
                 matches!((kind, to), ("normal", "ureq") | ("dev", "serde_json"))
             }
-            "relega-reqwest" => {
+            "relega-telegram-reqwest" => {
                 matches!(
                     to,
                     "bytes" | "http-body" | "reqwest" | "serde_json" | "thiserror" | "tokio"
@@ -960,7 +992,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
         let from = package.name.as_str();
         // Allowed internal edges always point downwards, ruling out cycles by construction.
         let allowed_internal: &[&str] = match from {
-            "relega-types"
+            "relega-telegram-types"
             | "relega-macros"
             | "relega-tokio"
             | "relega-inspect"
@@ -973,7 +1005,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-storage"
             | "relega-flow"
             | "relega-i18n"
-            | "relega-webapp"
+            | "relega-telegram-webapp"
             | "relega-sqlite"
             | "relega-postgres"
             | "relega-redis"
@@ -981,20 +1013,26 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-room"
             | "relega-webchat"
             | "relega-webrooms"
-            | "relega-discord"
+            | "relega-discord-example"
             | "relega-group"
             | "relega-restaurant"
             | "relega-store"
             | "relega-webhook-example"
             | "relega-bench" => &[],
-            "relega-core" | "relega-client" => &["relega-types"],
-            "relega-http" => &["relega-client"],
-            "relega-reqwest" | "relega-ureq" => &["relega-client", "relega-http"],
-            "relega-testing" => &["relega-core", "relega-client", "relega-types"],
-            "relega" => &[
-                "relega-types",
+            "relega-core" | "relega-telegram-client" => &["relega-telegram-types"],
+            "relega-telegram-http" => &["relega-telegram-client"],
+            "relega-telegram-reqwest" | "relega-telegram-ureq" => {
+                &["relega-telegram-client", "relega-telegram-http"]
+            }
+            "relega-testing" => &[
                 "relega-core",
-                "relega-client",
+                "relega-telegram-client",
+                "relega-telegram-types",
+            ],
+            "relega" => &[
+                "relega-telegram-types",
+                "relega-core",
+                "relega-telegram-client",
                 "relega-macros",
             ],
             _ => {
@@ -1048,36 +1086,36 @@ mod tests {
     fn accepts_clean_layered_workspace() {
         let data: Metadata = serde_json::from_str(
             r#"{"packages":[
-                {"name":"relega-types","dependencies":[{"name":"serde"},{"name":"serde_json"},{"name":"pretty_assertions","kind":"dev"}],"targets":[{"name":"relega_types","kind":["lib"]}]},
-                {"name":"relega-core","dependencies":[{"name":"relega-types"},{"name":"thiserror"},{"name":"tracing"}],"targets":[{"name":"relega_core","kind":["lib"]}]},
-                {"name":"relega-client","dependencies":[{"name":"relega-types"},{"name":"serde_json"},{"name":"thiserror"}]},
+                {"name":"relega-telegram-types","dependencies":[{"name":"serde"},{"name":"serde_json"},{"name":"pretty_assertions","kind":"dev"}],"targets":[{"name":"relega_telegram_types","kind":["lib"]}]},
+                {"name":"relega-core","dependencies":[{"name":"relega-telegram-types"},{"name":"thiserror"},{"name":"tracing"}],"targets":[{"name":"relega_core","kind":["lib"]}]},
+                {"name":"relega-telegram-client","dependencies":[{"name":"relega-telegram-types"},{"name":"serde_json"},{"name":"thiserror"}]},
                 {"name":"relega-macros","dependencies":[]},
-                {"name":"relega","dependencies":[{"name":"relega-types"},{"name":"relega-core"},{"name":"relega-client"},{"name":"relega-macros"}],"targets":[{"name":"relega","kind":["lib"]}]},
+                {"name":"relega","dependencies":[{"name":"relega-telegram-types"},{"name":"relega-core"},{"name":"relega-telegram-client"},{"name":"relega-macros"}],"targets":[{"name":"relega","kind":["lib"]}]},
                 {"name":"xtask","dependencies":[{"name":"clap"},{"name":"serde"}],"targets":[{"name":"xtask","kind":["bin"]}]}
             ]}"#,
         )
         .expect("valid metadata fixture");
         let graph = inspect(&data).expect("clean graph must pass");
-        assert!(graph.contains("relega-types -> ∅"));
-        assert!(graph.contains("relega-core -> relega-types"));
-        assert!(graph.contains("relega-client -> relega-types"));
+        assert!(graph.contains("relega-telegram-types -> ∅"));
+        assert!(graph.contains("relega-core -> relega-telegram-types"));
+        assert!(graph.contains("relega-telegram-client -> relega-telegram-types"));
         assert!(graph.contains("relega-macros -> ∅"));
-        assert!(
-            graph.contains("relega -> relega-client, relega-core, relega-macros, relega-types")
-        );
+        assert!(graph.contains(
+            "relega -> relega-core, relega-macros, relega-telegram-client, relega-telegram-types"
+        ));
         assert!(graph.contains("xtask -> ∅"));
     }
 
     #[test]
     fn only_an_optional_normal_edge_exposes_the_http_adapter() {
         let mut data: Metadata = serde_json::from_str(r#"{"packages":[
-            {"name":"relega-client","dependencies":[]},
-            {"name":"relega-reqwest","dependencies":[{"name":"relega-client"},{"name":"reqwest"},{"name":"serde_json"},{"name":"thiserror"},{"name":"tokio"},{"name":"tokio","kind":"dev"}]},
-            {"name":"relega","dependencies":[{"name":"relega-reqwest","optional":true,"rename":"transport"}]}
+            {"name":"relega-telegram-client","dependencies":[]},
+            {"name":"relega-telegram-reqwest","dependencies":[{"name":"relega-telegram-client"},{"name":"reqwest"},{"name":"serde_json"},{"name":"thiserror"},{"name":"tokio"},{"name":"tokio","kind":"dev"}]},
+            {"name":"relega","dependencies":[{"name":"relega-telegram-reqwest","optional":true,"rename":"transport"}]}
         ]}"#).expect("HTTP adapter fixture");
         let graph = inspect(&data).expect("adapter may depend on HTTP and Tokio");
-        assert!(graph.contains("relega -> relega-reqwest [optional]"));
-        assert!(graph.contains("relega-reqwest -> relega-client"));
+        assert!(graph.contains("relega -> relega-telegram-reqwest [optional]"));
+        assert!(graph.contains("relega-telegram-reqwest -> relega-telegram-client"));
         for (optional, kind) in [(false, None), (true, Some("build")), (false, Some("dev"))] {
             let edge = &mut data.packages[2].dependencies[0];
             edge.optional = optional;
@@ -1086,7 +1124,7 @@ mod tests {
                 inspect(&data)
                     .expect_err("forbidden edge")
                     .to_string()
-                    .contains("relega -> relega-reqwest")
+                    .contains("relega -> relega-telegram-reqwest")
             );
         }
     }
@@ -1141,13 +1179,13 @@ mod tests {
     fn tokio_driver_keeps_http_and_test_helpers_in_dev_only() {
         let mut data: Metadata = serde_json::from_str(r#"{"packages":[
             {"name":"relega-core","dependencies":[]},
-            {"name":"relega-client","dependencies":[]},
+            {"name":"relega-telegram-client","dependencies":[]},
             {"name":"relega-testing","dependencies":[]},
-            {"name":"relega-reqwest","dependencies":[]},
+            {"name":"relega-telegram-reqwest","dependencies":[]},
             {"name":"relega-tokio","dependencies":[
-                {"name":"relega-core"},{"name":"relega-client"},{"name":"tokio"},
+                {"name":"relega-core"},{"name":"relega-telegram-client"},{"name":"tokio"},
                 {"name":"thiserror"},{"name":"tracing"},{"name":"tokio","kind":"dev"},
-                {"name":"relega-testing","kind":"dev"},{"name":"relega-reqwest","kind":"dev"},
+                {"name":"relega-testing","kind":"dev"},{"name":"relega-telegram-reqwest","kind":"dev"},
                 {"name":"serde_json","kind":"dev"}
             ]},
             {"name":"relega","dependencies":[{"name":"relega-tokio","optional":true,"rename":"runtime"}]}
@@ -1162,7 +1200,7 @@ mod tests {
         for edge in [
             "relega -> relega-tokio (normal)",
             "relega-tokio -> relega-testing (normal)",
-            "relega-tokio -> relega-reqwest (normal)",
+            "relega-tokio -> relega-telegram-reqwest (normal)",
             "relega-tokio -> serde_json (normal)",
         ] {
             assert!(error.contains(edge), "missing {edge} in {error}");
@@ -1174,9 +1212,9 @@ mod tests {
         let data: Metadata = serde_json::from_str(
             r#"{"packages":[
             {"name":"relega-core","dependencies":[{"name":"tokio","kind":"dev"}]},
-            {"name":"relega-client","dependencies":[{"name":"tokio","rename":"runtime"}]},
+            {"name":"relega-telegram-client","dependencies":[{"name":"tokio","rename":"runtime"}]},
             {"name":"relega","dependencies":[{"name":"tokio","optional":true}]},
-            {"name":"relega-reqwest","dependencies":[{"name":"relega-core"},{"name":"sqlx"}]},
+            {"name":"relega-telegram-reqwest","dependencies":[{"name":"relega-core"},{"name":"sqlx"}]},
             {"name":"relega-tokio","dependencies":[{"name":"reqwest","rename":"web"},{"name":"tokio","kind":"build"}]}
         ]}"#,
         )
@@ -1184,10 +1222,10 @@ mod tests {
         let err = inspect(&data).expect_err("runtime leaks").to_string();
         for edge in [
             "relega-core -> tokio (dev)",
-            "relega-client -> tokio (normal)",
+            "relega-telegram-client -> tokio (normal)",
             "relega -> tokio (normal)",
-            "relega-reqwest -> relega-core (normal)",
-            "relega-reqwest -> sqlx (normal)",
+            "relega-telegram-reqwest -> relega-core (normal)",
+            "relega-telegram-reqwest -> sqlx (normal)",
             "relega-tokio -> reqwest (normal)",
             "relega-tokio -> tokio (build)",
         ] {
@@ -1206,7 +1244,12 @@ mod tests {
             (Build::WebChat, web.as_str()),
         ] {
             check_tree("test", build, tree).expect("independent build");
-            for forbidden in ["relega", "relega-client", "relega-types", "relega-testing"] {
+            for forbidden in [
+                "relega",
+                "relega-telegram-client",
+                "relega-telegram-types",
+                "relega-testing",
+            ] {
                 let leak = format!("{tree}{forbidden} v0.1.0");
                 let err = check_tree("test", build, &leak).expect_err("Telegram dependency");
                 assert!(err.to_string().contains(forbidden));
@@ -1222,10 +1265,10 @@ mod tests {
         let clean = "relega v0.1.0 (/tmp/tokio/relega)\nserde v1.0.0 (*)\n";
         check_tree("relega", Build::Portable, clean).expect("no HTTP stack");
         for name in [
-            "relega-http",
-            "relega-ureq",
+            "relega-telegram-http",
+            "relega-telegram-ureq",
             "ureq",
-            "relega-reqwest",
+            "relega-telegram-reqwest",
             "reqwest",
             "hyper",
             "tokio",
@@ -1239,19 +1282,19 @@ mod tests {
 
     #[test]
     fn blocking_adapter_works_without_async_http_or_tokio() {
-        let tree = "relega v0.1.0\nrelega-ureq v0.1.0\nureq v3.6.0\nrelega-http v0.1.0\n";
+        let tree = "relega v0.1.0\nrelega-telegram-ureq v0.1.0\nureq v3.6.0\nrelega-telegram-http v0.1.0\n";
         check_tree("relega", Build::Blocking, tree).expect("sync feature");
         assert!(check_tree("relega", Build::Blocking, "relega v0.1.0").is_err());
         assert!(check_tree("relega", Build::DefaultFacade, tree).is_err());
         for name in [
             "reqwest",
             "hyper",
-            "relega-reqwest",
+            "relega-telegram-reqwest",
             "tokio",
             "relega-tokio",
         ] {
             let leak = format!("{tree}{name} v1.0.0");
-            assert!(check_tree("relega-ureq", Build::Blocking, &leak).is_err());
+            assert!(check_tree("relega-telegram-ureq", Build::Blocking, &leak).is_err());
         }
     }
 
@@ -1260,16 +1303,16 @@ mod tests {
         let tree = "relega v0.1.0\nrelega-tokio v0.1.0\ntokio v1.0.0\n";
         check_tree("relega", Build::Runtime, tree).expect("Tokio without HTTP");
         assert!(check_tree("relega", Build::DefaultFacade, tree).is_err());
-        let default = "relega v0.1.0\nrelega-reqwest v0.1.0\ntokio v1.0.0\n";
+        let default = "relega v0.1.0\nrelega-telegram-reqwest v0.1.0\ntokio v1.0.0\n";
         check_tree("relega", Build::DefaultFacade, default).expect("Tokio via reqwest");
         assert!(check_tree("relega", Build::Runtime, "relega v0.1.0").is_err());
         for name in [
             "reqwest",
             "hyper",
-            "relega-reqwest",
-            "relega-ureq",
+            "relega-telegram-reqwest",
+            "relega-telegram-ureq",
             "ureq",
-            "relega-http",
+            "relega-telegram-http",
         ] {
             let leak = format!("{tree}{name} v1.0.0");
             assert!(check_tree("relega-tokio", Build::Runtime, &leak).is_err());
@@ -1301,9 +1344,9 @@ mod tests {
     fn rejects_back_edges_aliases_and_unapproved_runtime_dependencies() {
         let data: Metadata = serde_json::from_str(
             r#"{"packages":[
-                {"name":"relega-types","dependencies":[{"name":"tokio","kind":null},{"name":"relega-core","rename":"core"}]},
+                {"name":"relega-telegram-types","dependencies":[{"name":"tokio","kind":null},{"name":"relega-core","rename":"core"}]},
                 {"name":"relega-core","dependencies":[{"name":"reqwest","rename":"http"},{"name":"sqlx-postgres","kind":"dev"},{"name":"axum","kind":"build"}]},
-                {"name":"xtask","dependencies":[{"name":"relega-types"}]}
+                {"name":"xtask","dependencies":[{"name":"relega-telegram-types"}]}
             ]}"#,
         )
         .expect("valid metadata fixture");
@@ -1312,12 +1355,12 @@ mod tests {
             .to_string();
         assert_eq!(err.lines().count(), 6, "{err}");
         for edge in [
-            "relega-types -> tokio (normal)",
-            "relega-types -> relega-core (normal)",
+            "relega-telegram-types -> tokio (normal)",
+            "relega-telegram-types -> relega-core (normal)",
             "relega-core -> reqwest (normal)",
             "relega-core -> sqlx-postgres (dev)",
             "relega-core -> axum (build)",
-            "xtask -> relega-types (normal)",
+            "xtask -> relega-telegram-types (normal)",
         ] {
             assert!(err.contains(edge), "missing `{edge}` in:\n{err}");
         }
@@ -1326,15 +1369,15 @@ mod tests {
     #[test]
     fn standalone_client_and_bot_core_are_siblings() {
         let data: Metadata = serde_json::from_str(r#"{"packages":[
-            {"name":"relega-client","dependencies":[{"name":"relega-core"},{"name":"reqwest","kind":"dev"}]},
-            {"name":"relega-core","dependencies":[{"name":"relega-client"}]}
+            {"name":"relega-telegram-client","dependencies":[{"name":"relega-core"},{"name":"reqwest","kind":"dev"}]},
+            {"name":"relega-core","dependencies":[{"name":"relega-telegram-client"}]}
         ]}"#).expect("client boundary fixture");
         let err = inspect(&data)
             .expect_err("forbidden client edges")
             .to_string();
-        assert!(err.contains("relega-client -> relega-core (normal)"));
-        assert!(err.contains("relega-core -> relega-client (normal)"));
-        assert!(err.contains("relega-client -> reqwest (dev)"));
+        assert!(err.contains("relega-telegram-client -> relega-core (normal)"));
+        assert!(err.contains("relega-core -> relega-telegram-client (normal)"));
+        assert!(err.contains("relega-telegram-client -> reqwest (dev)"));
     }
 
     #[test]
@@ -1383,7 +1426,7 @@ mod tests {
         let invalid: Metadata = serde_json::from_str(
             r#"{"packages":[
                 {"name":"relega","dependencies":[],"targets":[{"name":"relega-cli","kind":["bin"]}]},
-                {"name":"relega-types","dependencies":[],"targets":[{"name":"dump","kind":["bin"]}]},
+                {"name":"relega-telegram-types","dependencies":[],"targets":[{"name":"dump","kind":["bin"]}]},
                 {"name":"xtask","dependencies":[],"targets":[{"name":"extra","kind":["bin"]}]}
             ]}"#,
         )
@@ -1392,7 +1435,7 @@ mod tests {
             .expect_err("unlisted binaries must fail")
             .to_string();
         assert!(err.contains("relega -> bin `relega-cli`"), "{err}");
-        assert!(err.contains("relega-types -> bin `dump`"), "{err}");
+        assert!(err.contains("relega-telegram-types -> bin `dump`"), "{err}");
         assert!(err.contains("xtask -> bin `extra`"), "{err}");
     }
 }

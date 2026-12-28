@@ -15,7 +15,7 @@ workspace = true
 
 [features]
 default = []
-telegram = ["dep:relega-types", "dep:relega-client", "relega-core/telegram"]
+telegram = ["dep:relega-telegram-types", "dep:relega-telegram-client", "relega-core/telegram"]
 fluent = ["dep:fluent-bundle", "dep:unic-langid"]
 
 [dependencies]
@@ -26,8 +26,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 unic-langid = { workspace = true, optional = true }
-relega-types = { workspace = true, optional = true }
-relega-client = { workspace = true, default-features = false, optional = true }
+relega-telegram-types = { workspace = true, optional = true }
+relega-telegram-client = { workspace = true, default-features = false, optional = true }
 
 [dev-dependencies]
 pretty_assertions.workspace = true

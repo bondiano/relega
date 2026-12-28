@@ -12,8 +12,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::{self, Write as _};
 
-use relega_types::model::{Message, MessageEntity, User};
-pub use relega_types::{ParseMode, RenderedText};
+use relega_telegram_types::model::{Message, MessageEntity, User};
+pub use relega_telegram_types::{ParseMode, RenderedText};
 use thiserror::Error;
 
 pub use parse::{HtmlParseError, MarkdownParseError, parse_html, parse_markdown_v2};

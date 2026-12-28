@@ -5,12 +5,12 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use relega_client::Execute;
-use relega_client::requests::GetChatMember;
 use relega_core::bot::Change;
 use relega_core::middleware::{MillisClock, MonotonicClock};
 use relega_core::roles::{Role, RoleCache, RoleCacheKey, RoleFreshness};
 use relega_core::router::{Access, Middleware, Next};
+use relega_telegram_client::Execute;
+use relega_telegram_client::requests::GetChatMember;
 
 pub use relega_core::roles::RoleTarget;
 

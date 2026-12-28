@@ -99,7 +99,7 @@ fn build_backend(sender: Arc<TwilightHttpSender>) -> Result<RuntimeBackend, Box<
         #[cfg(not(feature = "durable"))]
         {
             return Err(
-                "RELEGA_DISCORD_DB requires building relega-discord with `--features durable`"
+                "RELEGA_DISCORD_DB requires building relega-discord-example with `--features durable`"
                     .into(),
             );
         }
@@ -115,7 +115,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
              Optional env vars:\n\
              - DISCORD_SESSION_MODE=per-member|shared-channel (default: per-member)\n\
              - RELEGA_DISCORD_DB=/path/to/discord.sqlite (requires `--features durable`)\n\
-             Run `cargo test --locked -p relega-discord` for offline fixture tests."
+             Run `cargo test --locked -p relega-discord-example` for offline fixture tests."
         );
         return Ok(());
     };

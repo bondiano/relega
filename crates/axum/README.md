@@ -107,7 +107,7 @@ Telegram POST {path} (or /{base_path}/{bot_id})
 
 | Feature | Default | Enables |
 | --- | --- | --- |
-| `telegram` | yes | Single- and multi-bot Telegram webhook routers, CIDR filters, secret verification (`relega-client`, `http-body-util`) |
+| `telegram` | yes | Single- and multi-bot Telegram webhook routers, CIDR filters, secret verification (`relega-telegram-client`, `http-body-util`) |
 | `ws` | no | Transport-agnostic `ws` module (`axum/ws`, `futures-util`, `serde`, `serde_json`, `relega-tokio/serde`) |
 
 [`cargo relega graph`](../../xtask/src/graph.rs) keeps HTTP client libraries (`reqwest`, `ureq`) and SQLite out of `relega-axum`, and verifies that `default-features = false, features = ["ws"]` pulls zero Telegram dependencies. Admission, deduplication, and webhook-reply orchestration stay in `relega-tokio`.

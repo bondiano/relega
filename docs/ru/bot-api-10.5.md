@@ -2,7 +2,7 @@
 
 [Документация](README.md) · [README проекта](../../README.md) · [Клиент](client.md) · [Ответы](replies.md) · [Кодогенерация](../../codegen/README.md)
 
-Relega нацелена на **Telegram Bot API 10.5**. Все 426 моделей данных, 194 типизированных запроса, 997 параметров, таблица идемпотентности методов (с консервативным умолчанием fail-closed) и разбор всех 29 вариантов `Update` генерируются напрямую из вендорной спецификации [`codegen/api.json`](../../codegen/api.json) и проверяются в CI командами `cargo relega api-check` и `cargo relega codegen --check`.
+Relega нацелена на **Telegram Bot API 10.5**. Все 426 моделей данных, 194 типизированных запроса, 997 параметров, таблица идемпотентности методов (с консервативным умолчанием fail-closed) и разбор всех 29 вариантов `Update` генерируются напрямую из вендорной спецификации [`codegen/telegram/api.json`](../../codegen/telegram/api.json) и проверяются в CI командами `cargo relega api-check` и `cargo relega codegen --check`.
 
 ## Нативный стриминг черновиков (`sendMessageDraft` и `sendRichMessageDraft`)
 
@@ -59,7 +59,7 @@ let doc = RichMessage::new()
 api.execute(SendRichMessage::new(chat_id, doc)).await?;
 ```
 
-Для вложения локальных файлов или буферов байтов через `attach://` внутри rich-блоков фото или документов используйте [`relega::client::rich::RichMessageUploads`](../../crates/client/src/rich.rs).
+Для вложения локальных файлов или буферов байтов через `attach://` внутри rich-блоков фото или документов используйте [`relega::client::rich::RichMessageUploads`](../../crates/telegram-client/src/rich.rs).
 
 > [!NOTE]
 > В Bot API 10.5 раскрывающиеся цитаты (`RichBlockExpandableBlockQuotation` и `InputRichBlockExpandableBlockQuotation`) заменяют поле `text` из версии 10.4 на `blocks: Vec<RichBlock>` / `Vec<InputRichBlock>`. Вызов `RichMessage::expandable_quote(body)` автоматически собирает структуру 10.5.
@@ -86,8 +86,8 @@ HTML-виджеты из Bot API 10.4+ доступны через типизи�
 
 - Методы отправки с поддержкой эфемерных ответов на callback принимают `Option<ChatId>`, что позволяет вызывать `SendMessage::for_callback(callback_query_id, text)` без передачи отдельного `chat_id`.
 - `WriteAccessAllowed` открывает поле `inviter: Option<User>`.
-- Модели TON-кошельков и NFT, эндпоинты подарков (`GetUniqueGift`, `DeleteBusinessAccountGift`), темы оформления шаринга чатов (`GetChatShareThemeBackdrops`) и реакции Bot API 10.5 полностью сгенерированы в [`relega-types`](../../crates/types/README.md).
+- Модели TON-кошельков и NFT, эндпоинты подарков (`GetUniqueGift`, `DeleteBusinessAccountGift`), темы оформления шаринга чатов (`GetChatShareThemeBackdrops`) и реакции Bot API 10.5 полностью сгенерированы в [`relega-telegram-types`](../../crates/telegram-types/README.md).
 
 ## Обновление схемы и проверка
 
-Запустите `cargo relega api-diff`, чтобы посмотреть структурный diff между архивным снимком 10.4 (`codegen/snapshots/10.4.json`) и текущим `codegen/api.json`. Полный процесс кодогенерации и заметки о совместимости описаны в [`codegen/README.md`](../../codegen/README.md) и [`crates/client/PORTING.md`](../../crates/client/PORTING.md).
+Запустите `cargo relega api-diff`, чтобы посмотреть структурный diff между архивным снимком 10.4 (`codegen/telegram/snapshots/10.4.json`) и текущим `codegen/telegram/api.json`. Полный процесс кодогенерации и заметки о совместимости описаны в [`codegen/README.md`](../../codegen/README.md) и [`crates/telegram-client/PORTING.md`](../../crates/telegram-client/PORTING.md).

@@ -1,7 +1,7 @@
 //! Deterministic Telegram updates with the same default identities as Telega.
 //! The caller supplies the update id. Generated messages reuse it as their id.
 
-use relega_types::model::{
+use relega_telegram_types::model::{
     Audio, BotFullInfo, Chat, Message, PhotoSize, Update, User, Video, Voice,
 };
 use serde_json::{Value, from_value, json};
@@ -486,7 +486,7 @@ pub fn voice() -> Voice {
 
 #[cfg(test)]
 mod tests {
-    use relega_types::model::MaybeInaccessibleMessage;
+    use relega_telegram_types::model::MaybeInaccessibleMessage;
 
     use super::*;
 

@@ -14,7 +14,7 @@ use core::fmt;
 use core::str::{self, FromStr, SplitWhitespace};
 
 #[cfg(feature = "telegram")]
-use relega_types::model::{Message, Update};
+use relega_telegram_types::model::{Message, Update};
 
 #[cfg(feature = "telegram")]
 use crate::metadata::CommandSpec;
@@ -181,7 +181,7 @@ pub trait BotCommands: Sized + Send + 'static {
 /// Slash-command trigger accepted by dialog and flow command-binding APIs.
 ///
 /// Implemented for every typed `#[derive(BotCommands)]` variant (automatically including
-/// its `#[command(alias = "...")]` aliases), [`CommandMatcher`] (`command(...)`,
+/// its `#[command(alias = "...")]` aliases), `CommandMatcher` (`command(...)`,
 /// `commands([...])`, `command_for(...)`), and plain command strings (`&str`, `String`).
 pub trait CommandTrigger: Sized {
     /// Normalized command names (without leading `/`, ASCII-lowercase) matched by this trigger.

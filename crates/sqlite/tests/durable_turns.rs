@@ -12,9 +12,6 @@ use std::process::{Command, abort};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use relega_client::Execute;
-use relega_client::model::Update;
-use relega_client::requests::GetUpdates;
 use relega_core::bot::{Bot, Change, Context, Plugin, Program};
 use relega_core::messaging::{AckStatus, AdmissionLevel, DeliveryPolicy};
 use relega_sqlite::{CrashPoint, SqliteDurableHost, TurnFailure};
@@ -23,6 +20,9 @@ use relega_storage::{
     MemoryDurableHost, OutboxSpec, ReconcileAction, StreamCheckpoint, SubscriptionPoll, TurnCommit,
     TurnCommitKind,
 };
+use relega_telegram_client::Execute;
+use relega_telegram_client::model::Update;
+use relega_telegram_client::requests::GetUpdates;
 use relega_tokio::{DurableIngress, IngressAdmission, IngressFuture, Polling, Registry, Retry};
 use serde_json::{Value, json};
 use tempfile::tempdir;

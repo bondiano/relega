@@ -8,18 +8,18 @@ use std::{
     time::Duration,
 };
 
-use relega_client::{
-    ClientError, Execute,
-    model::{BotFullInfo, Update},
-    requests::{DeleteMyCommands, DeleteWebhook, GetMe, GetUpdates, GetWebhookInfo, SetMyCommands},
-    update_info::{UPDATE_FIELDS, UpdateKind},
-};
 use relega_core::bot::Program;
 use relega_core::metadata::{
     CommandCatalog, CommandLocalizer, CommandSyncConfig, PluginMeta, UpdateInterest,
     is_telegram_opt_in_update,
 };
 use relega_core::scope::TurnScope;
+use relega_telegram_client::{
+    ClientError, Execute,
+    model::{BotFullInfo, Update},
+    requests::{DeleteMyCommands, DeleteWebhook, GetMe, GetUpdates, GetWebhookInfo, SetMyCommands},
+    update_info::{UPDATE_FIELDS, UpdateKind},
+};
 use thiserror::Error;
 use tokio::{runtime::Handle, sync::watch, task::JoinHandle, time::sleep};
 

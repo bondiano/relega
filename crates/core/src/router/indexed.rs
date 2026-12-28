@@ -18,9 +18,9 @@ use core::marker::PhantomData;
 use core::pin::Pin;
 
 #[cfg(feature = "telegram")]
-use relega_types::model::Update;
+use relega_telegram_types::model::Update;
 #[cfg(feature = "telegram")]
-use relega_types::update_info::UpdateKind;
+use relega_telegram_types::update_info::UpdateKind;
 
 #[cfg(feature = "std")]
 use super::plan::RouteMatch;

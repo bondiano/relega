@@ -28,7 +28,7 @@ Relega объединяет типизированный Rust-фреймворк
 | [Живые диалоги](dialogs.md) | Односообщенческие экраны (`dialog!`, `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`), `ShowMode`, 9 встроенных виджетов, защита `@<rev>`, вложенные субдиалоги и экспорт графов |
 | [Внедрение зависимостей и права доступа](dependency-injection.md) | `Provides<T>` + `Res<T>`, `State<S>`, `TurnScope`, `!Sync`-доказательства `Grant<T>` и `.authorize(check, on_deny)` |
 | [Хранение состояния, сессии и расписание](storage.md) | `KeyValueStore`, `VersionedSessionStore`, `SharedStore`, SQLite WAL, PostgreSQL 17, Redis/Valkey, двутранзакционный `DurableHost`, расписание и компакция event sourcing |
-| [Экосистема Telegram и границы приёма](telegram-guide.md) | Deep links, inline-режим, Telegram Stars и фиатные платежи, платные медиа, `relega-i18n`, `relega-webapp`, Telegram Business, метрики и границы подтверждения (`AckBoundary`) |
+| [Экосистема Telegram и границы приёма](telegram-guide.md) | Deep links, inline-режим, Telegram Stars и фиатные платежи, платные медиа, `relega-i18n`, `relega-telegram-webapp`, Telegram Business, метрики и границы подтверждения (`AckBoundary`) |
 
 ## Тестирование, эксплуатация и работа без Telegram
 

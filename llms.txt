@@ -30,14 +30,14 @@
 ## Workspace Crates
 
 - `relega`: Umbrella facade (`relega::prelude`, `relega::router`, `relega::format`, `relega::rich`, `relega::keyboard`, `relega::reply`, `relega::business`, `relega::runtime`, `relega::axum`, `relega::flow`, `relega::i18n`, `relega::webapp`).
-- `relega-types`: Pure Bot API 10.5 models (`no_std + alloc`), `ChatId`, `ParseMode`, `RenderedText`, `TelegramEnvironment`, `UpdateKind`, `UpdateEvent`, `method_info`.
-- `relega-client`: Transport-independent Bot API client (`Execute<R>`, 194 typed requests, `ClientDefaults`, `CallbackAnswerTracker`, `GetMeCache`, `RetryPolicy`, `stream_text`, `stream_draft`, `stream_rich_draft`, `RichMessageUploads`, `managed_bot`, optional `metrics` and `serde-deserialize`).
+- `relega-telegram-types`: Pure Bot API 10.5 models (`no_std + alloc`), `ChatId`, `ParseMode`, `RenderedText`, `TelegramEnvironment`, `UpdateKind`, `UpdateEvent`, `method_info`.
+- `relega-telegram-client`: Transport-independent Bot API client (`Execute<R>`, 194 typed requests, `ClientDefaults`, `CallbackAnswerTracker`, `GetMeCache`, `RetryPolicy`, `stream_text`, `stream_draft`, `stream_rich_draft`, `RichMessageUploads`, `managed_bot`, optional `metrics` and `serde-deserialize`).
 - `relega-core`: Transport- and storage-agnostic actor core (`Bot`, `Router`, `Matcher`, `Middleware`, `TurnScope`, `StyledText` + `text![]` + HTML/MarkdownV2 parsers + `MessageTextExt`, `RichMessage` builder, `CallbackData`, `CallbackCodec`, `UserExt`/`ChatExt`/`MessageExt`, `BusinessConnections`, `Scene`, `WaitHandle`).
 - `relega-macros`: Zero-dependency proc-macros (`#[derive(BotCommands)]`, `#[derive(CallbackData)]`, `#[derive(Scene)]`, `#[derive(FlowStep)]`, `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`, `dialog!`, `t!`, `t_plural!`).
 - `relega-tokio`: Bounded keyed `Registry`/`Actors`, `Polling`, `WebhookHandle`, `DraftRegistry`, `RequestQueue` (including automatic 1000/s `paid_broadcast` lane), `Broadcast` (checkpointed + `broadcast_copy`), `Scheduler`/`JobRunner`, `MultiBotPolling`/`MultiBotWebhook`, optional `metrics` (`MetricsSink`) and `storage` (`KvBroadcastCheckpointStore`, `KvScheduleBackend`).
 - `relega-axum`: Axum 0.8 webhook adapter (`webhook_router`, `webhook_router_with_config`, `multi_bot_webhook_router`, `WebhookIpFilter` for Telegram CIDRs).
-- `relega-http` / `relega-reqwest` / `relega-ureq`: Shared URL/multipart builder with `TelegramEnvironment::Test` (`/test/`) and connection-pool-reusing `with_token`.
+- `relega-telegram-http` / `relega-telegram-reqwest` / `relega-telegram-ureq`: Shared URL/multipart builder with `TelegramEnvironment::Test` (`/test/`) and connection-pool-reusing `with_token`.
 - `relega-flow`: Persistent flows (`FlowEngine`) and live-message dialogs (`dialog!`, `#[derive(DialogForm)]`).
 - `relega-i18n`: TOML/JSON localization catalogs, compile-time `t!`/`t_plural!`, optional `fluent` (`.ftl` + CLDR plurals) feature.
-- `relega-webapp`: Telegram Mini Apps `initData` HMAC-SHA256 / Ed25519 verification + Telegram Login Widget verification (`login_widget`).
+- `relega-telegram-webapp`: Telegram Mini Apps `initData` HMAC-SHA256 / Ed25519 verification + Telegram Login Widget verification (`login_widget`).
 - `relega-testing`: Offline `conversation()`, `send_album()`, `expect_call::<R>()`, `expect_request(...)`, `stateful_telegram()`, and `DialogDriver`.

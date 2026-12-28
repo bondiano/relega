@@ -218,7 +218,7 @@ Launching with a ready-made adapter. `app()` can come from the echo example or t
 
 ```rust
 async fn run(token: Token) -> BotResult {
-    let client = relega_reqwest::client(token)?;
+    let client = relega_telegram_reqwest::client(token)?;
     let bot = Bot::new(client).router(app()).build()?;
     bot.run_polling().await
 }
@@ -285,7 +285,7 @@ The [feat/features branch test from May 18, 2025](https://github.com/bondiano/te
 
 | Question from the note | What Telega did | Takeaway for Relega |
 | --- | --- | --- |
-| API coverage | [Issue #5](https://github.com/bondiano/telega-gleam/issues/5) and [api.gleam](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/api.gleam). Request paths exist for all 193 methods from the shared Bot API 10.4 snapshot | [Our spec](../../../../codegen/api.json) has 425 types and 29 update kinds. Matching path names alone does not validate codecs |
+| API coverage | [Issue #5](https://github.com/bondiano/telega-gleam/issues/5) and [api.gleam](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/api.gleam). Request paths exist for all 193 methods from the shared Bot API 10.4 snapshot | [Our spec](../../../../codegen/telegram/api.json) has 425 types and 29 update kinds. Matching path names alone does not validate codecs |
 | Handler groups | [Telega v4 merged Router and RouterTree](https://github.com/bondiano/telega-gleam/commit/1cdfcd5ddf015ca3a9ef8fc891df4f24919e942a). [scope and branch](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/router.gleam#L1447-L1498) can skip a branch; [with_filter](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/router.gleam#L2363-L2374) can swallow an event after matching | Single router type. Test the distinction between skip, denial, and error |
 | Flows | [Issue #3](https://github.com/bondiano/telega-gleam/issues/3) cites Telegram.ChatBot directly; [cancellation](https://github.com/bondiano/telega-gleam/issues/13) was discussed; [conversation flows](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/docs/conversation-flows.md#L131-L133) and [dialogs](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/docs/dialogs.md) shipped | Telega's flow registry can intercept media even without a waiting step. In Relega, check active waits before routes |
 | Client, replies, formatting | [Issue #15](https://github.com/bondiano/telega-gleam/issues/15) separates client and context; provides [FetchClient](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/client.gleam#L101-L105) and [reply.text / with_entities](https://github.com/bondiano/telega-gleam/blob/f29d114c5b920cd7b3ed7956d08f490f8b7fb3b7/src/telega/reply.gleam#L757-L794) | Keep an independent client, concise replies, and access to full results |

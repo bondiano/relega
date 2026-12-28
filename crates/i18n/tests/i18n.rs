@@ -594,8 +594,8 @@ mod telegram_tests {
         user_language_code,
     };
     use relega_i18n::{Catalog, enter_scope, t_in};
+    use relega_telegram_types::model::Update;
     use relega_testing::complete;
-    use relega_types::model::Update;
     use serde_json::json;
 
     use super::{LocaleSession, WebDeps, WebEvent, WebPlugin};
@@ -872,7 +872,7 @@ mod telegram_tests {
             CommandCatalog, CommandScopeConfig, CommandSpec, CommandSyncConfig, CommandSyncOp,
         };
         use relega_i18n::telegram::CatalogCommandLocalizer;
-        use relega_types::model::{BotCommandScope, BotCommandScopeAllGroupChats};
+        use relega_telegram_types::model::{BotCommandScope, BotCommandScopeAllGroupChats};
 
         let mut cat = Catalog::new("en");
         cat.add_locale(

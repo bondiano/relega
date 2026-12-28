@@ -15,8 +15,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pretty_assertions::assert_eq;
-use relega_client::model::Update;
-use relega_client::requests::SendMessage;
 use relega_core::bot::{Bot, Change, Context, Plugin, Program};
 use relega_core::messaging::DeliveryPolicy;
 use relega_sqlite::{CrashPoint, SqliteDurableHost};
@@ -24,6 +22,8 @@ use relega_storage::{
     AdmitOutcome, AdmitRequest, DurableError, EffectStatus, ManualClock, OutboxSpec,
     ReconcileAction, TurnCommit, TurnCommitKind,
 };
+use relega_telegram_client::model::Update;
+use relega_telegram_client::requests::SendMessage;
 use relega_tokio::{
     AckBoundary, ConfigError, IngressAdmission, IngressFuture, LoggedWebhookResponder,
     OutboundIntentSink, Registry, SecretToken, WebhookConfig, WebhookHandle, WebhookIngress,

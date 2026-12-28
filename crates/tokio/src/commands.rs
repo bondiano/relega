@@ -1,10 +1,10 @@
 //! Startup command-menu synchronization (`setMyCommands` / `deleteMyCommands`).
 
-use relega_client::Execute;
-use relega_client::requests::{DeleteMyCommands, SetMyCommands};
 use relega_core::metadata::{
     CommandCatalog, CommandLocalizer, CommandMetaError, CommandSyncConfig, CommandSyncOp,
 };
+use relega_telegram_client::Execute;
+use relega_telegram_client::requests::{DeleteMyCommands, SetMyCommands};
 use thiserror::Error;
 
 /// Failure returned when startup command publication fails before `on_start`.

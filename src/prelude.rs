@@ -4,17 +4,6 @@
 //! formatting, reply, and client execution primitives into scope without polluting
 //! your namespace with generated model names.
 
-#[cfg(feature = "std")]
-pub use relega_client::DynClient;
-pub use relega_client::chat_action::ChatAction;
-#[cfg(feature = "std")]
-pub use relega_client::middleware::{CallbackAnswerTracker, ClientDefaults, GetMeCache};
-pub use relega_client::requests::{
-    AnswerCallbackQuery, CopyMessage, DeleteMessage, EditMessageReplyMarkup, EditMessageText,
-    GetMe, SendChatAction, SendDocument, SendMessage, SendMessageDraft, SendPhoto, SendRichMessage,
-    SendRichMessageDraft,
-};
-pub use relega_client::{Album, Client, ClientError, Execute, FileSource, InputFile, Request};
 pub use relega_core::bot::{Bot, Change, Context, Outcome, Plugin, Program, Provides};
 pub use relega_core::command::{BotCommands, CommandArgsError, CommandOutcome, CommandTrigger};
 pub use relega_core::extensions::{ChatExt, CommunityEvent, MessageExt, UserExt};
@@ -42,15 +31,28 @@ pub use relega_core::scope::TurnScope;
 pub use relega_core::session::{SessionKey, by_chat, by_chat_and_sender, by_user};
 pub use relega_core::update::UpdateView;
 pub use relega_macros::{BotCommands, CallbackData, Scene};
+#[cfg(feature = "std")]
+pub use relega_telegram_client::DynClient;
+pub use relega_telegram_client::chat_action::ChatAction;
+#[cfg(feature = "std")]
+pub use relega_telegram_client::middleware::{CallbackAnswerTracker, ClientDefaults, GetMeCache};
+pub use relega_telegram_client::requests::{
+    AnswerCallbackQuery, CopyMessage, DeleteMessage, EditMessageReplyMarkup, EditMessageText,
+    GetMe, SendChatAction, SendDocument, SendMessage, SendMessageDraft, SendPhoto, SendRichMessage,
+    SendRichMessageDraft,
+};
+pub use relega_telegram_client::{
+    Album, Client, ClientError, Execute, FileSource, InputFile, Request,
+};
 #[cfg(feature = "reqwest")]
-pub use relega_reqwest::{Telegram, telegram};
+pub use relega_telegram_reqwest::{Telegram, telegram};
+pub use relega_telegram_types::model::{InlineKeyboardMarkup, Message, Update, User};
+pub use relega_telegram_types::target::{CallbackTarget, ChatTarget, EditTarget, ReplyTarget};
+pub use relega_telegram_types::{ChatId, ParseMode, RenderedText, TelegramEnvironment};
 #[cfg(feature = "tokio")]
 pub use relega_tokio::{
     HandlerChatActionExt, WithChatAction, shutdown_signal, with_chat_action, with_typing,
 };
-pub use relega_types::model::{InlineKeyboardMarkup, Message, Update, User};
-pub use relega_types::target::{CallbackTarget, ChatTarget, EditTarget, ReplyTarget};
-pub use relega_types::{ChatId, ParseMode, RenderedText, TelegramEnvironment};
 
 #[cfg(feature = "std")]
 pub use crate::business::{Business, BusinessConnections, BusinessConnectionsPlugin};

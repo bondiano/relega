@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-relega = { path = "../../..", default-features = false }
+relega = { path = "../../..", default-features = false, features = ["telegram"] }
 
 [dev-dependencies]
 serde_json = "1"

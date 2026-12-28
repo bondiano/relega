@@ -90,7 +90,7 @@ Telegram Updates (Webhook POST / Single-Receiver getUpdates)
 ## Features & boundaries
 
 - **Features:** none (`publish = false`, internal workspace bridge crate).
-- **Dependencies (`cargo relega graph`, `Build::ClusterTelegram`):** depends on `relega-client`, `relega-cluster`, `relega-cluster-net`, `relega-core` (`telegram`), `relega-tokio` (`telegram`), `serde`, `serde_json`, and `thiserror`. Enforced to never leak Telegram dependencies back into `relega-cluster-net` or neutral builds.
+- **Dependencies (`cargo relega graph`, `Build::ClusterTelegram`):** depends on `relega-telegram-client`, `relega-cluster`, `relega-cluster-net`, `relega-core` (`telegram`), `relega-tokio` (`telegram`), `serde`, `serde_json`, and `thiserror`. Enforced to never leak Telegram dependencies back into `relega-cluster-net` or neutral builds.
 
 ## Verification
 

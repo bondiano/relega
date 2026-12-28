@@ -21,10 +21,6 @@ use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
 #[cfg(feature = "telegram")]
-use relega_client::model::{BotFullInfo, Update};
-#[cfg(feature = "telegram")]
-use relega_client::update_info::UpdateKind;
-#[cfg(feature = "telegram")]
 use relega_core::album::{
     AlbumBuffer, AlbumConfig, AlbumKey, AlbumSender, AlbumShutdown, AlbumTimer, IncomingAlbum,
 };
@@ -38,6 +34,10 @@ use relega_core::update::Initiator;
 use relega_core::wait::{
     ActiveWait, WaitAttemptId, WaitSettlement, WaitSlot, WaitStepKind, run_turn_with_wait_in_scope,
 };
+#[cfg(feature = "telegram")]
+use relega_telegram_client::model::{BotFullInfo, Update};
+#[cfg(feature = "telegram")]
+use relega_telegram_client::update_info::UpdateKind;
 use rustc_hash::{FxHashMap, FxHasher};
 #[cfg(feature = "telegram")]
 use serde_json::{from_value, json};

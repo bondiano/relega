@@ -105,8 +105,8 @@ Incoming Update (text / callback dlg:<id>:<step>:<act>@<rev>)
 | Feature | Default | Enables |
 | --- | --- | --- |
 | *(none)* | yes | Transport-agnostic `Flow`, `FlowEngine`, `FlowRegistry`, `compose`, `DurableFlowDriver` — zero Telegram or Tokio deps |
-| `telegram` | no | `relega-types` + [`FlowPlugin`](src/plugin.rs) / [`FlowRegistryPlugin`](src/registry.rs) Telegram adapters |
-| `dialog` | no | `telegram` + `relega-client` + live-message [`dialog`](src/dialog/mod.rs) engine, 9 [`widget`](src/dialog/widget.rs) kinds, `dialog!`, `DialogForm`, `RadioChoice` |
+| `telegram` | no | `relega-telegram-types` + [`FlowPlugin`](src/plugin.rs) / [`FlowRegistryPlugin`](src/registry.rs) Telegram adapters |
+| `dialog` | no | `telegram` + `relega-telegram-client` + live-message [`dialog`](src/dialog/mod.rs) engine, 9 [`widget`](src/dialog/widget.rs) kinds, `dialog!`, `DialogForm`, `RadioChoice` |
 
 [`cargo relega graph`](../../xtask/src/graph.rs) verifies that default `relega-flow` (`Build::Storage`) depends only on `relega-core`, `relega-macros`, `relega-storage`, `serde`, `serde_json`, and `thiserror` with zero Tokio, HTTP, or Telegram dependencies.
 

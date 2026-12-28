@@ -1,9 +1,9 @@
 //! Tokio-native outbound rate-limiting request queue with per-chat limits,
 //! priority reserve, burst/smooth pacing, panic-safe permits, and clean shutdown.
 //!
-//! [`RequestQueue`] implements [`relega_client::middleware::Transformer`], so attach it
-//! directly to a [`Client`](relega_client::Client) with
-//! [`Client::with_transformer`](relega_client::Client::with_transformer). `getUpdates`
+//! [`RequestQueue`] implements [`relega_telegram_client::middleware::Transformer`], so attach it
+//! directly to a [`Client`](relega_telegram_client::Client) with
+//! [`Client::with_transformer`](relega_telegram_client::Client::with_transformer). `getUpdates`
 //! automatically bypasses the queue, and retries configured on the client execute inside
 //! the acquired [`Permit`].
 
@@ -13,9 +13,9 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use relega_client::middleware::{Next, RawRequest, TransformFuture, Transformer};
-use relega_client::requests::GetUpdates;
-use relega_client::{ClientError, Request};
+use relega_telegram_client::middleware::{Next, RawRequest, TransformFuture, Transformer};
+use relega_telegram_client::requests::GetUpdates;
+use relega_telegram_client::{ClientError, Request};
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep};
 

@@ -13,7 +13,6 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use relega_client::Client;
 use relega_core::bot::{Bot, Change, ChatActor, Context, Outcome, Plugin, Program};
 use relega_core::command::CommandTrigger;
 use relega_core::scope::TurnScope;
@@ -29,8 +28,9 @@ use relega_flow::{
     canonical_session_key,
 };
 use relega_storage::{Clock, ManualClock, MemoryStore};
-use relega_types::model::{MaybeInaccessibleMessage, Update};
-use relega_types::target::ChatTarget;
+use relega_telegram_client::Client;
+use relega_telegram_types::model::{MaybeInaccessibleMessage, Update};
+use relega_telegram_types::target::ChatTarget;
 use serde_json::Value;
 
 use crate::conversation::{

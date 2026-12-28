@@ -14,16 +14,16 @@ use std::sync::Mutex;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use relega_client::requests::GetUpdates;
-use relega_client::{Execute, Request};
 use relega_core::bot::{Outcome, Program};
 use relega_core::session::SessionKey;
+use relega_telegram_client::requests::GetUpdates;
+use relega_telegram_client::{Execute, Request};
+use relega_telegram_types::ChatId;
+use relega_telegram_types::model::Update;
 use relega_tokio::{
     Actors, ConfigError, Fresh, Initialize, Loader, PollError, Polling, Registry, RejectReason,
     Rejected, Retry, Running, Ticket, TurnError,
 };
-use relega_types::ChatId;
-use relega_types::model::Update;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 

@@ -8,21 +8,6 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use relega_client::inline::{InlinePage, InlinePageError, InlineResults};
-use relega_client::model::{
-    ChosenInlineResult, InlineKeyboardButton, InlineKeyboardMarkup, InlineQuery,
-    InlineQueryResultsButton, LabeledPrice, Message, PaidMediaPurchased, PreCheckoutQuery,
-    ShippingOption, ShippingQuery, StarAmount, StarTransactions, SuccessfulPayment, Update,
-};
-use relega_client::payments::{
-    FiatInvoice, PaidMediaBuilder, PreCheckoutAnswer, ShippingAnswer, StarsInvoice,
-};
-use relega_client::requests::{
-    AnswerInlineQuery, AnswerPreCheckoutQuery, AnswerShippingQuery, CreateInvoiceLink,
-    EditUserStarSubscription, GetMyStarBalance, GetStarTransactions, RefundStarPayment,
-    SendInvoice, SendMessage, SendPaidMedia,
-};
-use relega_client::{ClientError, Execute, Outcome as ClientOutcome, WithRule};
 use relega_core::bot::{Change, Context, Plugin};
 use relega_core::command::CommandArgsError;
 use relega_core::deep_link::{DeepLink, DeepLinkError, DeepLinkKind};
@@ -37,6 +22,21 @@ use relega_storage::{
     AdmitOutcome, AdmitRequest, DurableEffectId, DurableError, EffectStatus, OutboxSpec,
     TurnCommit, TurnCommitKind,
 };
+use relega_telegram_client::inline::{InlinePage, InlinePageError, InlineResults};
+use relega_telegram_client::model::{
+    ChosenInlineResult, InlineKeyboardButton, InlineKeyboardMarkup, InlineQuery,
+    InlineQueryResultsButton, LabeledPrice, Message, PaidMediaPurchased, PreCheckoutQuery,
+    ShippingOption, ShippingQuery, StarAmount, StarTransactions, SuccessfulPayment, Update,
+};
+use relega_telegram_client::payments::{
+    FiatInvoice, PaidMediaBuilder, PreCheckoutAnswer, ShippingAnswer, StarsInvoice,
+};
+use relega_telegram_client::requests::{
+    AnswerInlineQuery, AnswerPreCheckoutQuery, AnswerShippingQuery, CreateInvoiceLink,
+    EditUserStarSubscription, GetMyStarBalance, GetStarTransactions, RefundStarPayment,
+    SendInvoice, SendMessage, SendPaidMedia,
+};
+use relega_telegram_client::{ClientError, Execute, Outcome as ClientOutcome, WithRule};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;

@@ -508,7 +508,7 @@ async fn telegram_attachment_order_and_short_wait_diagnostic() {
     use relega_core::bot::{Actor, Bot, Change, Context, Plugin, Program};
     use relega_core::wait::wait_text;
     use relega_flow::{FlowRegistryPlugin, TelegramFlowCtx};
-    use relega_types::model::Update;
+    use relega_telegram_types::model::Update;
 
     struct PhotoPlugin(Arc<Trace>);
     impl Plugin<(), FlowError<String>, Arc<Trace>, Update> for PhotoPlugin {
@@ -2423,7 +2423,7 @@ async fn telegram_registry_plugin_bot_mention_call_flow_guard_and_orphan_callbac
     use relega_core::wait::wait_text;
     use relega_flow::{FlowRegistryPlugin, FlowStore, TelegramFlowCtx};
     use relega_storage::Clock;
-    use relega_types::model::Update;
+    use relega_telegram_types::model::Update;
 
     type GuardedRegistry<Store, Clk> =
         FlowRegistry<Store, Clk, TelegramFlowCtx<(), Arc<Trace>>, String>;

@@ -7,14 +7,14 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use relega_client::Execute;
-use relega_client::requests::SendMessage;
 use relega_core::bot::{Bot, Change, Context, Outcome, Plugin, Program};
 use relega_core::session::{SessionKey, by_chat, by_chat_and_sender};
+use relega_telegram_client::Execute;
+use relega_telegram_client::requests::SendMessage;
+use relega_telegram_types::model::Update;
 use relega_testing::factory::Factory;
 use relega_testing::mock::{MockClient, message_client};
 use relega_testing::{Gate, conversation, rig, rig_with, rig_with_loader};
-use relega_types::model::Update;
 use tokio::task::yield_now;
 use tokio::time::{advance, sleep, timeout};
 

@@ -1,6 +1,6 @@
 # Миграция с Telega (Gleam) на Relega (Rust)
 
-[Обзор проекта](../../README.md) · [Руководство по Telegram](telegram-guide.md) · [Примеры](../../examples/README.md) · [Заметки по портированию клиента](../../crates/client/PORTING.md)
+[Обзор проекта](../../README.md) · [Руководство по Telegram](telegram-guide.md) · [Примеры](../../examples/README.md) · [Заметки по портированию клиента](../../crates/telegram-client/PORTING.md)
 
 В этом руководстве зафиксированы намеренные отличия в поведении между Telega (`telega-gleam` 4.0.1) и статическим плагинным роутером Relega, а также прямые аналоги комбинаторов роутера, модулей экосистемы и API рантайма Telega.
 
@@ -66,12 +66,12 @@ let explicit_fallback = Router::new()
 
 | Возможность Telega | Крейт / модуль Relega |
 | --- | --- |
-| Базовые типы и клиент Bot API | [`relega-types`](../../crates/types/README.md) и [`relega-client`](../../crates/client/README.md) (Bot API 10.5, все 194 метода, все 29 типов обновлений) |
+| Базовые типы и клиент Bot API | [`relega-telegram-types`](../../crates/telegram-types/README.md) и [`relega-telegram-client`](../../crates/telegram-client/README.md) (Bot API 10.5, все 194 метода, все 29 типов обновлений) |
 | Персистентные флоу и диалоги в живых сообщениях | [`relega-flow`](../../crates/flow/README.md) (`Flow`, `FlowRegistry`, `Dialog`, `dialog!`, 9 виджетов, вложенные субдиалоги) |
 | Бэкенды хранения (память, SQLite, Postgres, Redis/Valkey) | [`relega-storage`](../../crates/storage/README.md), [`relega-sqlite`](../../crates/sqlite/README.md), [`relega-postgres`](../../crates/postgres/README.md), [`relega-redis`](../../crates/redis/README.md) |
 | Polling, вебхуки и исходящая очередь | [`relega-tokio`](../../crates/tokio/README.md) и [`relega-axum`](../../crates/axum/README.md) |
 | Локализация (`i18n`) | [`relega-i18n`](../../crates/i18n/README.md) |
-| Проверка `initData` для Mini Apps | [`relega-webapp`](../../crates/webapp/README.md) |
+| Проверка `initData` для Mini Apps | [`relega-telegram-webapp`](../../crates/telegram-webapp/README.md) |
 | Оффлайн-тестирование и снэпшоты диалогов | [`relega-testing`](../../crates/testing/README.md) (`conversation()`, `DialogDriver`, кадры и графы `insta`) |
 
 ## 6. Заметки по API для авторов ботов на Rust

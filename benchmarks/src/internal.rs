@@ -2,7 +2,7 @@
 //!
 //! Covers hot paths across Bot API codecs, `StyledText` splitting, static routing + `TurnScope`,
 //! real `relega-tokio::Registry` and `RequestQueue`, `DialogEngine`, `relega-i18n`,
-//! `relega-webapp`, the SQLite durability ladder, and `relega-cluster` binary codecs + CRC32.
+//! `relega-telegram-webapp`, the SQLite durability ladder, and `relega-cluster` binary codecs + CRC32.
 
 use std::convert::Infallible;
 use std::fmt::Write as _;
@@ -18,12 +18,6 @@ use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use hmac::{Hmac, KeyInit as _, Mac as _};
-use relega_client::model::{
-    CallbackQuery, ChatMember, InlineQueryResult, InlineQueryResultArticle, InputMediaPhoto,
-    InputMessageContent, InputTextMessageContent, Message, PreCheckoutQuery, Update,
-};
-use relega_client::requests::SendMessage;
-use relega_client::{Client, Execute, Multipart, Transport};
 use relega_cluster::codec::{crc32, decode_durable, encode_durable};
 use relega_cluster::{ChatKey, Command as ClusterCommand, sim::Network as SimNetwork};
 use relega_core::bot::{Bot, Change, Context, Plugin, Program, Provides};
@@ -49,14 +43,20 @@ use relega_storage::{
     FactCodec, FactSpec, KeyValueStore, ManualClock, MemoryDurableHost, MemoryStore, OutboxSpec,
     SnapshotCodec, TurnCommit, TurnCommitKind, address_stream_id,
 };
+use relega_telegram_client::model::{
+    CallbackQuery, ChatMember, InlineQueryResult, InlineQueryResultArticle, InputMediaPhoto,
+    InputMessageContent, InputTextMessageContent, Message, PreCheckoutQuery, Update,
+};
+use relega_telegram_client::requests::SendMessage;
+use relega_telegram_client::{Client, Execute, Multipart, Transport};
+use relega_telegram_types::target::ChatTarget;
+use relega_telegram_webapp::{BotSecretVerifier, VerifyPolicy};
 use relega_testing::factory::Factory;
 use relega_tokio::queue::{Pacing, PerChatLimits, QueueConfig, QueueRule, RequestQueue};
 use relega_tokio::{
     AggregateRunner, CborDurableCodec, DurableCodec, DurableRunnerConfig, EarlyAction,
     LocalRegistry, Registry,
 };
-use relega_types::target::ChatTarget;
-use relega_webapp::{BotSecretVerifier, VerifyPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Sha256;
@@ -146,7 +146,7 @@ where
 }
 
 // ============================================================================
-// I1. `relega-types` JSON deserialization & type sizes
+// I1. `relega-telegram-types` JSON deserialization & type sizes
 // ============================================================================
 
 fn bench_i1_types_decode(quick: bool) -> Vec<InternalBenchRow> {
@@ -220,7 +220,7 @@ fn bench_i1_types_decode(quick: bool) -> Vec<InternalBenchRow> {
 }
 
 // ============================================================================
-// I2. `relega-types` tagged codecs (exposing intermediate `Value` cost)
+// I2. `relega-telegram-types` tagged codecs (exposing intermediate `Value` cost)
 // ============================================================================
 
 #[expect(
@@ -1134,7 +1134,7 @@ async fn bench_i6_request_queue(quick: bool) -> Vec<InternalBenchRow> {
 }
 
 // ============================================================================
-// I7. `relega-flow` DialogEngine, `relega-i18n`, and `relega-webapp`
+// I7. `relega-flow` DialogEngine, `relega-i18n`, and `relega-telegram-webapp`
 // ============================================================================
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1349,7 +1349,7 @@ fn bench_i7_webapp_hmac(quick: bool) -> InternalBenchRow {
     });
     InternalBenchRow::new(
         "I7-ecosys",
-        "relega-webapp parse + HMAC-SHA256 verify",
+        "relega-telegram-webapp parse + HMAC-SHA256 verify",
         webapp_runs,
         ns_webapp,
         format!("{}B query string", raw_init.len()),

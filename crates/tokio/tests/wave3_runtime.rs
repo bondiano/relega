@@ -12,13 +12,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use relega_client::managed_bot::{ManagedBotError, resolve_managed_bot_token};
-use relega_client::model::{BotFullInfo, Update};
-use relega_client::requests::SendMessage;
-use relega_client::{ClientError, DynClient, Execute};
 use relega_core::bot::{Bot, Change, Program};
 use relega_core::router::{Command, Router, Text, command, text};
 use relega_core::session::by_chat;
+use relega_telegram_client::managed_bot::{ManagedBotError, resolve_managed_bot_token};
+use relega_telegram_client::model::{BotFullInfo, Update};
+use relega_telegram_client::requests::SendMessage;
+use relega_telegram_client::{ClientError, DynClient, Execute};
 use relega_testing::factory::{Factory, bot as bot_fixture};
 use relega_testing::mock::{self, error_response, ok_response};
 use relega_tokio::broadcast::{
@@ -395,7 +395,7 @@ fn grafana_dashboard_metric_names_match_emitted_client_and_runtime_metrics() {
     use std::fs;
     use std::path::Path;
 
-    use relega_client::metrics_hook::CLIENT_METRIC_NAMES;
+    use relega_telegram_client::metrics_hook::CLIENT_METRIC_NAMES;
     use relega_tokio::{
         ActorExitReason, JobOutcomeKind, RejectReason, ShutdownPhase, TurnOutcomeKind,
     };

@@ -13,7 +13,7 @@ readme = "README.md"
 workspace = true
 
 [dependencies]
-relega-client = { workspace = true, default-features = false, features = ["std"] }
+relega-telegram-client = { workspace = true, default-features = false, features = ["std"] }
 relega-core = { workspace = true, features = ["std", "telegram"] }
 relega-macros.workspace = true
 relega-sqlite.workspace = true

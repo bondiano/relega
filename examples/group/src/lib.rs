@@ -10,11 +10,6 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use relega_client::Execute;
-use relega_client::model::{
-    BotCommandScope, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats, Message, Update,
-};
-use relega_client::requests::SendMessage;
 use relega_core::bot::{Bot, Change, Context, Plugin, Program};
 use relega_core::command::{BotCommands as _, CommandArgsError};
 use relega_core::metadata::{CommandScopeConfig, CommandSyncConfig};
@@ -27,6 +22,11 @@ use relega_storage::{
     SessionError, SessionScope, SharedStore, StorageError, StoreKey, SystemClock,
     VersionedSessionStore,
 };
+use relega_telegram_client::Execute;
+use relega_telegram_client::model::{
+    BotCommandScope, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats, Message, Update,
+};
+use relega_telegram_client::requests::SendMessage;
 use relega_tokio::{
     BackgroundContextFactory, ContextRetryPolicy, JobError, JobRunner, OwnerDispatchFn,
     ScheduleBackend, ScheduledJob, Scheduler,

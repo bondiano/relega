@@ -7,11 +7,11 @@ use std::hash::Hash;
 use std::panic::Location;
 use std::sync::{Arc, Mutex};
 
-use relega_client::Request;
 use relega_core::bot::{ChatActor, Outcome, Program};
 use relega_core::session::{SessionKey, by_chat, by_chat_and_sender};
-use relega_types::ChatId;
-use relega_types::model::{Audio, Message, PhotoSize, Update, Video, Voice};
+use relega_telegram_client::Request;
+use relega_telegram_types::ChatId;
+use relega_telegram_types::model::{Audio, Message, PhotoSize, Update, Video, Voice};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -944,12 +944,12 @@ impl Error for Failure {}
 
 #[cfg(test)]
 mod tests {
-    use relega_client::requests::{
+    use relega_core::bot::{Bot, Change, Context, Plugin};
+    use relega_telegram_client::requests::{
         AnswerCallbackQuery, EditMessageCaption, EditMessageReplyMarkup, SendMessage,
     };
-    use relega_client::{Client, ClientError, Execute};
-    use relega_core::bot::{Bot, Change, Context, Plugin};
-    use relega_types::model::{InlineKeyboardButton, InlineKeyboardMarkup};
+    use relega_telegram_client::{Client, ClientError, Execute};
+    use relega_telegram_types::model::{InlineKeyboardButton, InlineKeyboardMarkup};
     use serde_json::Error as JsonError;
 
     use crate::mock::{Mock, error_response, interactive_response, stateful_client};

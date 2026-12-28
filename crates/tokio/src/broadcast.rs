@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use relega_client::ChatId;
-use relega_client::model::{Message, MessageId};
-use relega_client::requests::{CopyMessage, SendMessage};
-use relega_client::{ApiErrorKind, ClientError, Execute};
+use relega_telegram_client::ChatId;
+use relega_telegram_client::model::{Message, MessageId};
+use relega_telegram_client::requests::{CopyMessage, SendMessage};
+use relega_telegram_client::{ApiErrorKind, ClientError, Execute};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::runtime::Handle;

@@ -17,7 +17,7 @@ use core::marker::PhantomData;
 use core::ops::{BitAnd, BitOr};
 
 #[cfg(feature = "telegram")]
-use relega_types::model::Update;
+use relega_telegram_types::model::Update;
 
 use plan::{
     At, Authorized, Chain, DescribeCtx, Empty, Filter, GroupStack, Layer, Named, Route, Run,

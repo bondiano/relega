@@ -17,9 +17,7 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 
-use relega_client::Execute;
 use relega_inspect::InspectHandle;
-use relega_reqwest::telegram;
 use relega_restaurant::db::RestaurantDb;
 use relega_restaurant::dialogs::RestaurantDeps;
 use relega_restaurant::i18n::startup_commands;
@@ -28,8 +26,10 @@ use relega_restaurant::inspect::{
     seed_demo_guests, start_restaurant_actors,
 };
 use relega_sqlite::{SqliteDurableHost, SqliteStore};
+use relega_telegram_client::Execute;
+use relega_telegram_reqwest::telegram;
+use relega_telegram_types::update_info::UpdateKind;
 use relega_tokio::Polling;
-use relega_types::update_info::UpdateKind;
 use tokio::signal::ctrl_c;
 use tokio::time::interval;
 

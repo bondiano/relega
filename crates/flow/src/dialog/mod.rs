@@ -26,8 +26,8 @@ use relega_core::scope::TurnScope;
 use relega_core::translate::Translator;
 use relega_core::update::UpdateView;
 use relega_storage::{Clock, DynClock, KeyValueStore};
-use relega_types::model::Update;
-use relega_types::update_info::UpdateKind;
+use relega_telegram_types::model::Update;
+use relega_telegram_types::update_info::UpdateKind;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -55,9 +55,9 @@ use crate::store::{DynFlowStore, FlowStore, KvFlowStore};
 
 pub use engine::{FatalRenderError, MAX_RENDER_REVISION, SubFrame, dialog_wait_kind};
 pub use form::{FormDialog, PromptWindow};
-pub use relega_client::DynClient;
 pub use relega_core::command::CommandTrigger;
 pub use relega_macros::{DialogForm, RadioChoice, dialog};
+pub use relega_telegram_client::DynClient;
 pub use render::{
     CallbackScope, DIALOG_CALLBACK_SCHEME, ParsedDialogCallback, REVISION_HEADROOM_TOKEN,
     RenderError, RenderOutcome, RenderStrategy, build_markup_with_widgets, decode_base36,

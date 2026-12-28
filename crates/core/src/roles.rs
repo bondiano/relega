@@ -3,8 +3,8 @@
 use alloc::collections::BTreeMap;
 use core::time::Duration;
 
-use relega_types::ChatId;
-use relega_types::model::{ChatMember, Update};
+use relega_telegram_types::ChatId;
+use relega_telegram_types::model::{ChatMember, Update};
 
 use crate::bot::Context;
 use crate::router::FromContext;

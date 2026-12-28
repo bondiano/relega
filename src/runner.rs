@@ -14,20 +14,20 @@ use core::marker::PhantomData;
 #[cfg(feature = "reqwest")]
 use std::env;
 
-use relega_client::chat_action::ChatAction;
-use relega_client::middleware::{ClientDefaults, HasCallbackAnswerTracker};
-use relega_client::requests::{
-    AnswerCallbackQuery, DeleteMyCommands, DeleteWebhook, GetMe, GetUpdates, GetWebhookInfo,
-    SetMyCommands,
-};
-use relega_client::{Client, ClientError, Execute, Transport};
 #[cfg(feature = "reqwest")]
 use relega_core::bot::Provides;
 use relega_core::bot::{Bot, Plugin, Program};
 use relega_core::metadata::CommandSyncConfig;
 use relega_core::session::{SessionKey, by_chat, by_chat_and_sender};
+use relega_telegram_client::chat_action::ChatAction;
+use relega_telegram_client::middleware::{ClientDefaults, HasCallbackAnswerTracker};
+use relega_telegram_client::requests::{
+    AnswerCallbackQuery, DeleteMyCommands, DeleteWebhook, GetMe, GetUpdates, GetWebhookInfo,
+    SetMyCommands,
+};
+use relega_telegram_client::{Client, ClientError, Execute, Transport};
+use relega_telegram_types::model::{BotFullInfo, Update};
 use relega_tokio::{Polling, Registry, Running, WithChatAction};
-use relega_types::model::{BotFullInfo, Update};
 
 use crate::ctx::{BotError, DefaultClient};
 use crate::reply::AutoCallbackAnswerPlugin;

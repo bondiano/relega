@@ -1,5 +1,5 @@
 //! Ergonomic builder for Bot API 10.x [`InputRichMessage`] blocks (`sendRichMessage` /
-//! `sendRichMessageDraft`), converting nested [`StyledText`] into [`relega_types::model::RichText`].
+//! `sendRichMessageDraft`), converting nested [`StyledText`] into [`relega_telegram_types::model::RichText`].
 //!
 //! Works under `#![no_std]` with `alloc` when `feature = "telegram"` is enabled.
 
@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use relega_types::model::{
+use relega_telegram_types::model::{
     InputMediaDocument, InputMediaPhoto, InputRichBlock, InputRichBlockBlockQuotation,
     InputRichBlockButtons, InputRichBlockDetails, InputRichBlockDivider, InputRichBlockDocument,
     InputRichBlockExpandableBlockQuotation, InputRichBlockFooter, InputRichBlockList,
@@ -141,7 +141,7 @@ fn table_cell(text: impl Into<StyledText>, is_header: bool) -> RichBlockTableCel
 
 /// Composable builder for Bot API 10.x [`InputRichMessage`] block documents.
 ///
-/// Use with `relega_client::requests::SendRichMessage` or `SendRichMessageDraft`.
+/// Use with `relega_telegram_client::requests::SendRichMessage` or `SendRichMessageDraft`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RichMessage {
     blocks: Vec<InputRichBlock>,

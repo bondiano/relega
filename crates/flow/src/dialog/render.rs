@@ -3,24 +3,24 @@
 
 use std::str;
 
-use relega_client::reply::{
-    apply_edit_markup_target, apply_edit_text_target, apply_rendered_to_edit,
-    apply_rendered_to_send, apply_send_message_target,
-};
-use relega_client::requests::{
-    AnswerCallbackQuery, DeleteMessage, EditMessageMedia, EditMessageReplyMarkup, EditMessageText,
-    MessageOrBoolean, ReplyMarkup, SendAnimation, SendDocument, SendMessage, SendPhoto, SendVideo,
-};
 use relega_core::keyboard::{
     TELEGRAM_MAX_CALLBACK_DATA_BYTES, inline_copy_text, inline_raw_callback, inline_url,
     inline_web_app,
 };
-use relega_types::RenderedText;
-use relega_types::model::{
+use relega_telegram_client::reply::{
+    apply_edit_markup_target, apply_edit_text_target, apply_rendered_to_edit,
+    apply_rendered_to_send, apply_send_message_target,
+};
+use relega_telegram_client::requests::{
+    AnswerCallbackQuery, DeleteMessage, EditMessageMedia, EditMessageReplyMarkup, EditMessageText,
+    MessageOrBoolean, ReplyMarkup, SendAnimation, SendDocument, SendMessage, SendPhoto, SendVideo,
+};
+use relega_telegram_types::RenderedText;
+use relega_telegram_types::model::{
     InlineKeyboardButton, InlineKeyboardMarkup, InputMedia, InputMediaAnimation,
     InputMediaDocument, InputMediaPhoto, InputMediaVideo, Message, MessageEntity,
 };
-use relega_types::target::{ChatTarget, EditTarget, MessageBinding};
+use relega_telegram_types::target::{ChatTarget, EditTarget, MessageBinding};
 use thiserror::Error;
 
 use crate::dialog::types::{

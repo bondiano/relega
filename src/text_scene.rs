@@ -2,11 +2,11 @@
 
 use alloc::string::String;
 
-use relega_client::{Execute, requests::SendMessage};
 use relega_core::bot::{Change, Context, Plugin};
 use relega_core::metadata::PluginMeta;
 use relega_core::scene::Transition;
-use relega_types::update_info::UpdateKind;
+use relega_telegram_client::{Execute, requests::SendMessage};
+use relega_telegram_types::update_info::UpdateKind;
 
 /// Match ordinary text messages and send one plain-text response per claimed turn.
 ///

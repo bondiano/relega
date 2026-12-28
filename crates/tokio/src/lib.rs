@@ -58,9 +58,9 @@ use std::pin::Pin;
 use std::time::Duration;
 
 #[cfg(feature = "telegram")]
-use relega_client::retry::Sleeper;
+use relega_telegram_client::retry::Sleeper;
 #[cfg(feature = "telegram")]
-use relega_client::stream::{StreamClock, TextChunkStream};
+use relega_telegram_client::stream::{StreamClock, TextChunkStream};
 #[cfg(feature = "telegram")]
 use tokio::sync::mpsc::Receiver;
 #[cfg(feature = "telegram")]
@@ -251,8 +251,8 @@ impl TextChunkStream for MpscChunkStream {
 mod tests {
     use std::time::Duration;
 
-    use relega_client::stream::{StreamClock, StreamConfig, TextChunkStream, stream_text};
-    use relega_client::target::ChatTarget;
+    use relega_telegram_client::stream::{StreamClock, StreamConfig, TextChunkStream, stream_text};
+    use relega_telegram_client::target::ChatTarget;
     use relega_testing::mock;
     use tokio::sync::mpsc;
     use tokio::task::yield_now;

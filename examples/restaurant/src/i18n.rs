@@ -6,11 +6,11 @@
 use std::path::Path;
 use std::str::FromStr;
 
-use relega_client::requests::SetMyCommands;
 use relega_flow::BotCommands;
 use relega_flow::dialog::types::Labels;
 use relega_i18n::telegram::{build_set_my_commands, build_set_my_commands_for_locale};
 use relega_i18n::{Catalog, I18nError};
+use relega_telegram_client::requests::SetMyCommands;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

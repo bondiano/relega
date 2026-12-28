@@ -1,8 +1,8 @@
 # Client & Transports
 
-[Documentation Hub](README.md) · [Project README](../README.md) · [Bot API 10.5](bot-api-10.5.md) · [Replies](replies.md) · [`relega-client`](../crates/client/README.md)
+[Documentation Hub](README.md) · [Project README](../README.md) · [Bot API 10.5](bot-api-10.5.md) · [Replies](replies.md) · [`relega-telegram-client`](../crates/telegram-client/README.md)
 
-[`relega-client`](../crates/client/README.md) is Relega's transport-independent Telegram Bot API 10.5 client. Every generated method is a plain Rust struct implementing `Request` with its exact wire method name and decoded `Request::Output` type — usable inside a full Relega bot or standalone in a CLI, microservice, or `#![no_std]` firmware image.
+[`relega-telegram-client`](../crates/telegram-client/README.md) is Relega's transport-independent Telegram Bot API 10.5 client. Every generated method is a plain Rust struct implementing `Request` with its exact wire method name and decoded `Request::Output` type — usable inside a full Relega bot or standalone in a CLI, microservice, or `#![no_std]` firmware image.
 
 ![Client pipeline: ClientDefaults, Transformers, RequestQueue priority lanes, transport, and error classification](diagrams/d2/09-client-transport-retry.svg)
 
@@ -29,14 +29,14 @@ Because `Execute<R>` is per-request, unit tests only need to stub `Execute<SendM
 
 ## Choosing a transport and execution mode
 
-`relega-client` carries zero HTTP or runtime dependencies. Pick the adapter that fits your environment:
+`relega-telegram-client` carries zero HTTP or runtime dependencies. Pick the adapter that fits your environment:
 
 | Mode | Crate / Feature | Call | When to use |
 | --- | --- | --- | --- |
-| **Async Tokio (`reqwest`)** | `relega` (default) or `relega-reqwest` | `relega::telegram(token)?` → `api.execute(req).await?` | Long-polling bots, Axum webhooks, async Tokio services |
-| **Blocking sync (`ureq`)** | `relega` (`default-features = false, features = ["ureq"]`) or `relega-ureq` | `relega::telegram_sync(token)?` → `api.execute_sync(req)?` | CLIs, cron scripts, synchronous workers with zero Tokio dependency |
-| **Local `!Send` async** | `relega-client` (`LocalTransport`) | `api.execute_local(req).await?` | Single-threaded executors, WASM, or transports holding `Rc` |
-| **Custom `#![no_std]`** | `relega-client` (`default-features = false`) | `Client::new(my_transport)` | ESP32 firmware or custom HTTP stacks (see [Embedded & ESP32](esp32.md)) |
+| **Async Tokio (`reqwest`)** | `relega` (default) or `relega-telegram-reqwest` | `relega::telegram(token)?` → `api.execute(req).await?` | Long-polling bots, Axum webhooks, async Tokio services |
+| **Blocking sync (`ureq`)** | `relega` (`default-features = false, features = ["ureq"]`) or `relega-telegram-ureq` | `relega::telegram_sync(token)?` → `api.execute_sync(req)?` | CLIs, cron scripts, synchronous workers with zero Tokio dependency |
+| **Local `!Send` async** | `relega-telegram-client` (`LocalTransport`) | `api.execute_local(req).await?` | Single-threaded executors, WASM, or transports holding `Rc` |
+| **Custom `#![no_std]`** | `relega-telegram-client` (`default-features = false`) | `Client::new(my_transport)` | ESP32 firmware or custom HTTP stacks (see [Embedded & ESP32](esp32.md)) |
 
 ### Blocking client without Tokio
 
@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Telegram Test DC and local Bot API servers
 
-Both `ReqwestTransport` and `UreqTransport` share [`relega-http`](../crates/http/README.md) for URL/token validation, timeouts, and 16 MiB response caps:
+Both `ReqwestTransport` and `UreqTransport` share [`relega-telegram-http`](../crates/telegram-http/README.md) for URL/token validation, timeouts, and 16 MiB response caps:
 
 ```rust
 use relega::{ReqwestTransport, Telegram, TelegramEnvironment};
@@ -70,7 +70,7 @@ To point at a self-hosted Telegram Bot API server, call `.base_url("http://127.0
 
 ### Client-wide defaults
 
-[`ClientDefaults`](../crates/client/src/middleware.rs) injects global defaults (`parse_mode`, `link_preview_options`, `protect_content`, `disable_notification`, `allow_paid_broadcast`) into every applicable request **without overriding** fields set explicitly on an individual request:
+[`ClientDefaults`](../crates/telegram-client/src/middleware.rs) injects global defaults (`parse_mode`, `link_preview_options`, `protect_content`, `disable_notification`, `allow_paid_broadcast`) into every applicable request **without overriding** fields set explicitly on an individual request:
 
 ```rust
 use relega::prelude::*;
@@ -114,7 +114,7 @@ let album = Album::new()
 api.execute(SendMediaGroup::new(chat_id, album)).await?;
 ```
 
-- **Downloads (`DownloadOptions`):** bounded chunked downloads defaulting to 50 MiB max and 64 KiB chunks, with atomic temp-file rename and cleanup on error/cancel (`download_bytes`, `download_to_file`, `download_stream`, and `*_sync` on `relega-ureq`).
+- **Downloads (`DownloadOptions`):** bounded chunked downloads defaulting to 50 MiB max and 64 KiB chunks, with atomic temp-file rename and cleanup on error/cancel (`download_bytes`, `download_to_file`, `download_stream`, and `*_sync` on `relega-telegram-ureq`).
 
 ## Error classification and retry safety
 
@@ -135,4 +135,4 @@ By default `Client::new(transport)` performs **one attempt**. Inspect every fail
 
 - **Priority `RequestQueue` (`relega-tokio`):** enforces Telegram's global and per-chat rate limits with priority lanes so time-critical calls like `answerPreCheckoutQuery` (10-second deadline) jump ahead of background broadcasts. Requests with `.allow_paid_broadcast(true)` automatically use Telegram's 1000/s `paid_broadcast` lane.
 - **Checkpointed broadcasts (`Broadcast` / `broadcast_text` / `broadcast_copy`):** supports crash-resumable campaigns via `.checkpoint(store, "campaign-id").checkpoint_every(n).run_checked().await` (with recipient-list fingerprint validation and exclusive locking; enable `relega` feature `storage` for `KvBroadcastCheckpointStore`).
-- **Multi-bot & Managed Bots:** share one HTTP connection pool across sibling tokens via `api.with_transport(api.transport().with_token(other_token)?)`, resolve managed bot tokens with [`relega::client::managed_bot::resolve_managed_bot_token`](../crates/client/src/managed_bot.rs), and host N bots inside one shared `(BotId, K)` registry with `multi_bot_registry`, `ActiveBot<Telegram>`, `MultiBotPolling`, and `MultiBotWebhook`.
+- **Multi-bot & Managed Bots:** share one HTTP connection pool across sibling tokens via `api.with_transport(api.transport().with_token(other_token)?)`, resolve managed bot tokens with [`relega::client::managed_bot::resolve_managed_bot_token`](../crates/telegram-client/src/managed_bot.rs), and host N bots inside one shared `(BotId, K)` registry with `multi_bot_registry`, `ActiveBot<Telegram>`, `MultiBotPolling`, and `MultiBotWebhook`.

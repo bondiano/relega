@@ -1195,18 +1195,18 @@ mod tests {
             String::from("decisions/README.md"),
         ]);
 
-        let en_src = "See [Router](router.md#commands), [Decisions](decisions/README.md), [Client](../crates/client/README.md#retry), [ADR](decisions/accepted/architecture/esp32.md), [Root](../README.md), and [Diagram](diagrams/d2/01.svg).\n";
+        let en_src = "See [Router](router.md#commands), [Decisions](decisions/README.md), [Client](../crates/telegram-client/README.md#retry), [ADR](decisions/accepted/architecture/esp32.md), [Root](../README.md), and [Diagram](diagrams/d2/01.svg).\n";
         let en_got = rewrite_links(en_src, "dsl.md", Path::new("docs"), &chapters);
         assert_eq!(
             en_got,
-            "See [Router](router.md#commands), [Decisions](decisions/index.html), [Client](https://github.com/bondiano/relega/blob/main/crates/client/README.md#retry), [ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/esp32.md), [Root](index.html), and [Diagram](diagrams/d2/01.svg).\n"
+            "See [Router](router.md#commands), [Decisions](decisions/index.html), [Client](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md#retry), [ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/esp32.md), [Root](index.html), and [Diagram](diagrams/d2/01.svg).\n"
         );
 
-        let ru_src = "См. [Роутер](router.md), [ADR](../decisions/accepted/architecture/esp32.md), [Клиент](../../crates/client/README.md), [Корень](../../README.md) и [Схема](../diagrams/d2/08.svg).\n";
+        let ru_src = "См. [Роутер](router.md), [ADR](../decisions/accepted/architecture/esp32.md), [Клиент](../../crates/telegram-client/README.md), [Корень](../../README.md) и [Схема](../diagrams/d2/08.svg).\n";
         let ru_got = rewrite_links(ru_src, "dsl.md", Path::new("docs/ru"), &chapters);
         assert_eq!(
             ru_got,
-            "См. [Роутер](router.md), [ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/esp32.md), [Клиент](https://github.com/bondiano/relega/blob/main/crates/client/README.md), [Корень](index.html) и [Схема](../diagrams/d2/08.svg).\n"
+            "См. [Роутер](router.md), [ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/esp32.md), [Клиент](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md), [Корень](index.html) и [Схема](../diagrams/d2/08.svg).\n"
         );
     }
 

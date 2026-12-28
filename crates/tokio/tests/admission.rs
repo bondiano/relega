@@ -6,12 +6,12 @@ use std::{
     time::Duration,
 };
 
-use relega_client::{
+use relega_core::bot::{Bot, Change, Context, Plugin, Program};
+use relega_telegram_client::{
     Execute,
     model::Update,
     requests::{GetUpdates, SendMessage},
 };
-use relega_core::bot::{Bot, Change, Context, Plugin, Program};
 use relega_testing::{
     conversation,
     factory::Factory,

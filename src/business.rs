@@ -6,10 +6,12 @@
 
 use alloc::vec::Vec;
 
-use relega_client::Execute;
-use relega_client::requests::{DeleteBusinessMessages, GetBusinessConnection, ReadBusinessMessage};
 pub use relega_core::business::{Business, BusinessConnections, BusinessConnectionsPlugin};
-use relega_types::model::Update;
+use relega_telegram_client::Execute;
+use relega_telegram_client::requests::{
+    DeleteBusinessMessages, GetBusinessConnection, ReadBusinessMessage,
+};
+use relega_telegram_types::model::Update;
 
 /// Resolve the [`Business`] context for `update` using `cache` first, falling back to
 /// `getBusinessConnection` on cache miss and populating `cache` on success.

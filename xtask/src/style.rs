@@ -8,7 +8,7 @@
 //! 3. **No `cfg(test)` behavioral branching**: forbids `#[cfg(not(test))]`, `cfg!(...test...)`,
 //!    `#[cfg_attr(...test...)]`, `#[cfg(any(...test...))]`, and `#[cfg(test)]` outside private
 //!    `mod <name>` test modules so production and test code stay identical outside DI/IoC.
-//! 4. **Totality on `relega-types`**, forbidding panic/unwrap/expect macros and methods on
+//! 4. **Totality on `relega-telegram-types`**, forbidding panic/unwrap/expect macros and methods on
 //!    Telegram Bot API decode and model paths (outside `#[cfg(test)]`).
 //! 5. **CI workflow invariants** in `.github/workflows/ci.yml` (`permissions: contents: read`
 //!    and concurrency rules that supersede main/PR runs while keeping release tags separate).
@@ -65,7 +65,7 @@ pub(super) fn run(repo_root: &Path, fix: bool) -> Result<()> {
     let cfg_test_findings = lint_no_cfg_test_branching(repo_root, &rs_files)?;
     errors.extend(cfg_test_findings);
 
-    let types_src = repo_root.join("crates/types/src");
+    let types_src = repo_root.join("crates/telegram-types/src");
     let totality_findings = lint_totality(repo_root, &types_src)?;
     errors.extend(totality_findings);
 
@@ -83,7 +83,7 @@ pub(super) fn run(repo_root: &Path, fix: bool) -> Result<()> {
             );
         } else {
             println!(
-                "style OK ({} Rust files checked: no IIFEs, no two-arm wildcard matches, no cfg(test) branching, relega-types totality, ci.yml invariants)",
+                "style OK ({} Rust files checked: no IIFEs, no two-arm wildcard matches, no cfg(test) branching, relega-telegram-types totality, ci.yml invariants)",
                 rs_files.len()
             );
         }

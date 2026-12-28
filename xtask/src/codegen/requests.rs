@@ -88,7 +88,7 @@ pub(super) fn generate(spec: &RawSpec, floats: &BTreeSet<String>) -> Result<Stri
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "//! Typed requests generated from `codegen/api.json` ({}).",
+        "//! Typed requests generated from `codegen/telegram/api.json` ({}).",
         spec.version
     );
     out.push_str(
@@ -96,7 +96,7 @@ pub(super) fn generate(spec: &RawSpec, floats: &BTreeSet<String>) -> Result<Stri
         #![allow(clippy::doc_markdown)]\n\n\
         use alloc::borrow::ToOwned;\nuse alloc::boxed::Box;\n\
         use alloc::string::String;\nuse alloc::vec::Vec;\n\
-        use core::fmt;\nuse relega_types::{ChatId, model};\n\
+        use core::fmt;\nuse relega_telegram_types::{ChatId, model};\n\
         use serde::Serialize;\n\
         use crate::{FileSource, InputFile, Request, validate};\n\n\
         /// Telegram Bot API version used to generate the client bindings.\n",
@@ -480,7 +480,7 @@ mod tests {
     use serde_json::from_str;
 
     fn contract() -> RawSpec {
-        from_str(include_str!("../../../codegen/api.json")).expect("pinned Bot API")
+        from_str(include_str!("../../../codegen/telegram/api.json")).expect("pinned Bot API")
     }
 
     #[test]

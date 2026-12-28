@@ -132,7 +132,7 @@ For multi-producer identity and delivery semantics across independent clients, [
 With the default `telegram` feature enabled:
 
 - [`session`](src/session.rs) provides `by_chat_and_sender`, `by_chat`, and `by_user`.
-- [`update`](src/update.rs) provides `UpdateView`, separating `Initiator`, `SessionKey`, and `ReplyTarget` (`ChatTarget`, `EditTarget`, `CallbackTarget`, and `MessageBinding` from `relega-types`), plus UTF-16 `parse_command` and separate `caption` matching.
+- [`update`](src/update.rs) provides `UpdateView`, separating `Initiator`, `SessionKey`, and `ReplyTarget` (`ChatTarget`, `EditTarget`, `CallbackTarget`, and `MessageBinding` from `relega-telegram-types`), plus UTF-16 `parse_command` and separate `caption` matching.
 - Session key and reply target remain independent across both [`relega-tokio`](../tokio/README.md) and [`relega-testing`](../testing/README.md) via `.session_key(...)`.
 - The [registration scenario](../../tests/scenes.rs) reuses the exact [shared profile scene](../../examples/shared/profile.rs) run by the WebSocket example.
 
@@ -141,7 +141,7 @@ With the default `telegram` feature enabled:
 | Feature | Default | Enables |
 | --- | --- | --- |
 | `std` | yes | `TurnScope` per-turn storage and `std` error conversions |
-| `telegram` | yes | `relega-types` models, `ChatActor<S>`, 29-kind `Router`, formatting, keyboards, waits, albums, reactions |
+| `telegram` | yes | `relega-telegram-types` models, `ChatActor<S>`, 29-kind `Router`, formatting, keyboards, waits, albums, reactions |
 | `cbor` | no | Bounded canonical RFC 8949 wire codecs (`cbor4ii`, `#![no_std]`) |
 | `regex` | no | Regex text, caption, and callback matchers (`regex`) |
 
@@ -160,7 +160,7 @@ cargo run --locked --example admin_feature
 ## Related crates & docs
 
 - [Project README](../../README.md) · [Architecture](../../docs/architecture.md) · [Portable Agents](../../docs/portable-agents.md) · [Telegram Guide](../../docs/telegram-guide.md) · [Messaging & Recovery](../../docs/messaging.md)
-- Sibling crates: [`relega-macros`](../macros/README.md) · [`relega-types`](../types/README.md) · [`relega-tokio`](../tokio/README.md) · [`relega-flow`](../flow/README.md) · [`relega-testing`](../testing/README.md)
+- Sibling crates: [`relega-macros`](../macros/README.md) · [`relega-telegram-types`](../telegram-types/README.md) · [`relega-tokio`](../tokio/README.md) · [`relega-flow`](../flow/README.md) · [`relega-testing`](../testing/README.md)
 
 ## License
 

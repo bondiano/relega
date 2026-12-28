@@ -7,10 +7,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use relega_client::requests::{GetUpdates, SendMessage, SendPhoto};
-use relega_client::retry::RetryPolicy;
-use relega_client::{Client, ClientError, Execute, InputFile, Multipart, Request, Transport};
 use relega_core::bot::{Bot, Change, Context, Plugin, Program};
+use relega_telegram_client::requests::{GetUpdates, SendMessage, SendPhoto};
+use relega_telegram_client::retry::RetryPolicy;
+use relega_telegram_client::{
+    Client, ClientError, Execute, InputFile, Multipart, Request, Transport,
+};
 use relega_tokio::broadcast::{Broadcast, BroadcastHandle, broadcast_text};
 use relega_tokio::queue::{Pacing, PerChatLimits, QueueConfig, QueueRule, RequestQueue};
 use relega_tokio::{Registry, TokioSleeper};
@@ -613,7 +615,7 @@ async fn compares_interactive_latency_control_vs_burst_vs_smooth_under_broadcast
 )]
 #[tokio::test(start_paused = true)]
 async fn bot_level_burst_vs_smooth_cancel_waiters_and_report_drop() {
-    use relega_client::model::{Message, Update};
+    use relega_telegram_client::model::{Message, Update};
 
     struct DropCounter(Arc<AtomicUsize>);
     impl Drop for DropCounter {

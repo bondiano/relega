@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::mem;
 use core::time::Duration;
 
-use relega_types::model::Message;
+use relega_telegram_types::model::Message;
 use serde::{Deserialize, Serialize};
 
 use crate::update::Initiator;

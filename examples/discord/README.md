@@ -26,10 +26,10 @@ Standalone Discord Gateway and REST adapter running the exact [`Profile::step`](
 
 ```sh
 # Default build (zero Telegram, zero SQLite)
-cargo test --locked -p relega-discord
+cargo test --locked -p relega-discord-example
 
 # Durable SQLite outbox and replay tests
-cargo test --locked -p relega-discord --features durable
+cargo test --locked -p relega-discord-example --features durable
 
 # Verify crate dependency boundaries
 cargo relega graph
@@ -39,11 +39,11 @@ cargo relega graph
 
 ```sh
 # Live in-memory actors (zero SQLite)
-DISCORD_BOT_TOKEN="Bot ..." cargo run --locked -p relega-discord
+DISCORD_BOT_TOKEN="Bot ..." cargo run --locked -p relega-discord-example
 
 # Durable SQLite mode
 DISCORD_BOT_TOKEN="Bot ..." RELEGA_DISCORD_DB=/tmp/discord.sqlite \
-  cargo run --locked -p relega-discord --features durable
+  cargo run --locked -p relega-discord-example --features durable
 ```
 
 Optional environment variables:
@@ -56,5 +56,5 @@ Run the opt-in live smoke test against a real bot token and test channel to veri
 
 ```sh
 DISCORD_BOT_TOKEN="Bot ..." DISCORD_TEST_CHANNEL_ID=123456789012345678 \
-  cargo test --locked -p relega-discord -- --ignored live_discord_smoke
+  cargo test --locked -p relega-discord-example -- --ignored live_discord_smoke
 ```

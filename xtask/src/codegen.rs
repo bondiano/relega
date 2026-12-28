@@ -1,6 +1,6 @@
 //! Telegram Bot API code generator.
 //!
-//! Reads the vendored `PaulSonOfLars` machine-readable specification (`codegen/api.json`) and
+//! Reads the vendored `PaulSonOfLars` machine-readable specification (`codegen/telegram/api.json`) and
 //! generates the data model, metadata and client bindings:
 //!
 //! - `types.rs` — every Bot API struct and union enum with `serde` support, doc comments,
@@ -23,11 +23,11 @@ use std::process::{Command, Stdio};
 use miette::{IntoDiagnostic, Result, WrapErr, bail};
 use serde::Deserialize;
 
-const SPEC_REL_PATH: &str = "codegen/api.json";
-const REQUESTS_REL_PATH: &str = "crates/client/src/generated.rs";
-const TYPES_REL_PATH: &str = "crates/types/src/generated/types.rs";
-const METHOD_INFO_REL_PATH: &str = "crates/types/src/generated/method_info.rs";
-const UPDATE_INFO_REL_PATH: &str = "crates/types/src/generated/update_info.rs";
+const SPEC_REL_PATH: &str = "codegen/telegram/api.json";
+const REQUESTS_REL_PATH: &str = "crates/telegram-client/src/generated.rs";
+const TYPES_REL_PATH: &str = "crates/telegram-types/src/generated/types.rs";
+const METHOD_INFO_REL_PATH: &str = "crates/telegram-types/src/generated/method_info.rs";
+const UPDATE_INFO_REL_PATH: &str = "crates/telegram-types/src/generated/update_info.rs";
 
 /// Spec types handled outside JSON struct generation.
 const SKIP_TYPES: &[&str] = &["InputFile"];

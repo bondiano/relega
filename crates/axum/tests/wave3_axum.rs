@@ -14,11 +14,11 @@ use pretty_assertions::assert_eq;
 use relega_axum::{
     WebhookRouterConfig, multi_bot_webhook_router_with_config, webhook_router_with_config,
 };
-use relega_client::Execute;
-use relega_client::requests::SendMessage;
 use relega_core::bot::{Bot, Change, Program};
 use relega_core::router::{Router, Text, text};
 use relega_core::session::by_chat;
+use relega_telegram_client::Execute;
+use relega_telegram_client::requests::SendMessage;
 use relega_testing::factory::Factory;
 use relega_testing::mock::{self, MockClient};
 use relega_tokio::{

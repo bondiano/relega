@@ -28,7 +28,7 @@ Relega is a typed Rust framework for stateful agents and Telegram Bot API 10.5 b
 | [Live-Message Dialogs](dialogs.md) | Single-message UIs (`dialog!`, `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`), `ShowMode`, 9 managed widgets, `@<rev>` fencing, nested subdialogs, and graph export |
 | [Dependency Injection & Permissions](dependency-injection.md) | `Provides<T>` + `Res<T>`, `State<S>`, `TurnScope`, `!Sync` `Grant<T>` capability proofs, and `.authorize(check, on_deny)` |
 | [Storage, Sessions & Schedules](storage.md) | `KeyValueStore`, `VersionedSessionStore`, `SharedStore`, SQLite WAL, PostgreSQL 17, Redis/Valkey, two-transaction `DurableHost`, schedules, and event-sourced compaction |
-| [Telegram Ecosystem & Intake](telegram-guide.md) | Deep links, inline mode, Telegram Stars & fiat payments, paid media, `relega-i18n`, `relega-webapp`, Business connections, metrics, and polling/webhook `AckBoundary` |
+| [Telegram Ecosystem & Intake](telegram-guide.md) | Deep links, inline mode, Telegram Stars & fiat payments, paid media, `relega-i18n`, `relega-telegram-webapp`, Business connections, metrics, and polling/webhook `AckBoundary` |
 
 ## Testing, deployment & beyond Telegram
 

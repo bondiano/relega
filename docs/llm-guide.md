@@ -51,7 +51,7 @@ use relega::prelude::*;
 ## 7. Localization and Web Verification
 
 - Use `relega_i18n::t!(tr, "key", name = user)` for compile-time key and placeholder checking (supports TOML, JSON, and FTL files); enable `relega-i18n` feature `fluent` for `FluentCatalog` with full CLDR plurals.
-- Verify Mini Apps `initData` with `relega_webapp::BotSecretVerifier` / `ThirdPartyVerifier` and Telegram Login Widget callbacks with `relega_webapp::login_widget::LoginWidgetVerifier`.
+- Verify Mini Apps `initData` with `relega_telegram_webapp::BotSecretVerifier` / `ThirdPartyVerifier` and Telegram Login Widget callbacks with `relega_telegram_webapp::login_widget::LoginWidgetVerifier`.
 
 ## 8. Testing Patterns
 

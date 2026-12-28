@@ -1,9 +1,9 @@
 //! Standalone Bot API 10.5 client consumer with zero bot-core, reqwest, or Tokio dependencies.
 
-use relega_client::model::{BotFullInfo, Message};
-use relega_client::requests::{GetMe, SendMessage};
-use relega_client::{Client, ClientError, SyncTransport};
-use relega_ureq::{Telegram, TransportError, UreqTransport};
+use relega_telegram_client::model::{BotFullInfo, Message};
+use relega_telegram_client::requests::{GetMe, SendMessage};
+use relega_telegram_client::{Client, ClientError, SyncTransport};
+use relega_telegram_ureq::{Telegram, TransportError, UreqTransport};
 
 /// Build a blocking Bot API 10.5 client pointed at `base_url`.
 pub fn build_client(token: &str, base_url: &str) -> Result<Telegram, TransportError> {

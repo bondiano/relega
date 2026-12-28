@@ -27,8 +27,8 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use http_body_util::BodyExt as _;
-use relega_client::model::Update;
 use relega_core::bot::Program;
+use relega_telegram_client::model::Update;
 use relega_tokio::{
     ActorLifecycle, BotId, Initialize, MultiBotWebhook, WEBHOOK_SECRET_HEADER, WebhookHandle,
     WebhookResponse,

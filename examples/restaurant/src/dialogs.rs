@@ -9,7 +9,6 @@
 use std::fmt::Display;
 use std::process::abort;
 
-use relega_client::{ClientError, DynClient, Execute};
 use relega_core::format::StyledText;
 use relega_core::wait::{is_valid_email, parse_phone};
 use relega_flow::dialog::types::{
@@ -20,6 +19,7 @@ use relega_flow::dialog::{DialogEnv, FormDialogOf, Nav, TypedButton, refresh_all
 use relega_flow::{DialogForm, FlowError, FlowRegistry, FlowStore, dialog};
 use relega_i18n::Catalog;
 use relega_storage::Clock;
+use relega_telegram_client::{ClientError, DynClient, Execute};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

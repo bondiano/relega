@@ -3,10 +3,10 @@
 //! This module applies only to Telegram builds (`feature = "telegram"`). Application
 //! events outside Telegram never depend on these types.
 
-use relega_types::model::{CallbackQuery, Message, MessageEntity, Update};
-use relega_types::update_info::{UpdateEvent, UpdateEventError, UpdateKind};
+use relega_telegram_types::model::{CallbackQuery, Message, MessageEntity, Update};
+use relega_telegram_types::update_info::{UpdateEvent, UpdateEventError, UpdateKind};
 
-pub use relega_types::target::{
+pub use relega_telegram_types::target::{
     CallbackTarget, ChatTarget, EditTarget, MessageBinding, MissingChatTarget, ReplyTarget,
     WidgetTarget,
 };

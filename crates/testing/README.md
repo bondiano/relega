@@ -188,7 +188,7 @@ Key suites: [conversation tests](tests/conversation.rs) · [concurrent Tokio rig
 ## Related crates & docs
 
 - [Testing Guide](../../docs/testing.md) · [Conversation Test Boundaries ADR](../../docs/decisions/accepted/testing/conversation.md) · [Telegram Guide](../../docs/telegram-guide.md)
-- Sibling crates: [`relega-core`](../core/README.md) · [`relega-client`](../client/README.md) · [`relega-flow`](../flow/README.md) · [`relega-tokio`](../tokio/README.md)
+- Sibling crates: [`relega-core`](../core/README.md) · [`relega-telegram-client`](../telegram-client/README.md) · [`relega-flow`](../flow/README.md) · [`relega-tokio`](../tokio/README.md)
 
 ## License
 

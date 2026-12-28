@@ -1,13 +1,13 @@
 direction: down
 
-ex_spec: "codegen/api.json\n[Bot API 10.5]"
+ex_spec: "codegen/telegram/api.json\n[Bot API 10.5]"
 ops_codegen: "cargo relega codegen\n[xtask]"
 cpp_model: "model\n[426 Types]"
 cpp_methods: "method_info\n[194 Methods]"
 cpp_updates: "update_info\n[29 UpdateKinds]"
 cpp_targets: "primitives / target\n[ChatId / Target]"
 dag_totality: "cargo relega style\n[Zero-Panic Check]"
-cpp_consumers: "relega-client / core\n[no_std + alloc]"
+cpp_consumers: "relega-telegram-client / core\n[no_std + alloc]"
 
 ex_spec -> ops_codegen: "JSON schema"
 ops_codegen -> cpp_model: "generate"

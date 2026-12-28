@@ -7,7 +7,7 @@ use core::marker::PhantomData;
 use core::ops::{BitAnd, BitOr, Deref, Not};
 
 #[cfg(feature = "telegram")]
-use relega_types::model::Update;
+use relega_telegram_types::model::Update;
 
 use super::{Next, Proceed, ResultOf, Routable};
 

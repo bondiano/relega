@@ -185,9 +185,9 @@ impl ProgramTopology {
 }
 
 #[cfg(feature = "telegram")]
-use relega_types::model::{BotCommand, BotCommandScope};
+use relega_telegram_types::model::{BotCommand, BotCommandScope};
 #[cfg(feature = "telegram")]
-use relega_types::update_info::UpdateKind;
+use relega_telegram_types::update_info::UpdateKind;
 #[cfg(feature = "telegram")]
 use thiserror::Error;
 

@@ -1,8 +1,8 @@
 # Клиент и транспорты
 
-[Документация](README.md) · [README проекта](../../README.md) · [Bot API 10.5](bot-api-10.5.md) · [Ответы](replies.md) · [`relega-client`](../../crates/client/README.md)
+[Документация](README.md) · [README проекта](../../README.md) · [Bot API 10.5](bot-api-10.5.md) · [Ответы](replies.md) · [`relega-telegram-client`](../../crates/telegram-client/README.md)
 
-[`relega-client`](../../crates/client/README.md) служит независимым от транспорта клиентом Telegram Bot API 10.5 в Relega. Каждый сгенерированный метод оформлен как обычная Rust-структура, реализующая `Request`, с точным сетевым именем метода и декодируемым типом `Request::Output`. Клиент подходит и для полноценного бота на Relega, и отдельно в CLI, микросервисе или `#![no_std]`-прошивке.
+[`relega-telegram-client`](../../crates/telegram-client/README.md) служит независимым от транспорта клиентом Telegram Bot API 10.5 в Relega. Каждый сгенерированный метод оформлен как обычная Rust-структура, реализующая `Request`, с точным сетевым именем метода и декодируемым типом `Request::Output`. Клиент подходит и для полноценного бота на Relega, и отдельно в CLI, микросервисе или `#![no_std]`-прошивке.
 
 ![Конвейер клиента: ClientDefaults, трансформеры, приоритетные линии RequestQueue, транспорт и классификация ошибок](../diagrams/d2/09-client-transport-retry.svg)
 
@@ -29,14 +29,14 @@ async fn greet<A: Execute<SendMessage>>(api: &A, chat_id: i64) -> Result<Message
 
 ## Выбор транспорта и режима исполнения
 
-`relega-client` не тянет зависимостей от HTTP-клиентов и рантаймов. Выберите адаптер под вашу среду:
+`relega-telegram-client` не тянет зависимостей от HTTP-клиентов и рантаймов. Выберите адаптер под вашу среду:
 
 | Режим | Крейт / Фича | Вызов | Когда использовать |
 | --- | --- | --- | --- |
-| **Асинхронный Tokio (`reqwest`)** | `relega` (по умолчанию) или `relega-reqwest` | `relega::telegram(token)?` → `api.execute(req).await?` | Боты на long-polling, вебхуки Axum, асинхронные сервисы на Tokio |
-| **Блокирующий синхронный (`ureq`)** | `relega` (`default-features = false, features = ["ureq"]`) или `relega-ureq` | `relega::telegram_sync(token)?` → `api.execute_sync(req)?` | CLI-утилиты, cron-скрипты, синхронные воркеры без зависимости от Tokio |
-| **Локальный `!Send` async** | `relega-client` (`LocalTransport`) | `api.execute_local(req).await?` | Однопоточные исполнители, WASM или транспорты, хранящие `Rc` |
-| **Собственный `#![no_std]`** | `relega-client` (`default-features = false`) | `Client::new(my_transport)` | Прошивки ESP32 или кастомные HTTP-стеки (см. [Встраиваемые системы и ESP32](esp32.md)) |
+| **Асинхронный Tokio (`reqwest`)** | `relega` (по умолчанию) или `relega-telegram-reqwest` | `relega::telegram(token)?` → `api.execute(req).await?` | Боты на long-polling, вебхуки Axum, асинхронные сервисы на Tokio |
+| **Блокирующий синхронный (`ureq`)** | `relega` (`default-features = false, features = ["ureq"]`) или `relega-telegram-ureq` | `relega::telegram_sync(token)?` → `api.execute_sync(req)?` | CLI-утилиты, cron-скрипты, синхронные воркеры без зависимости от Tokio |
+| **Локальный `!Send` async** | `relega-telegram-client` (`LocalTransport`) | `api.execute_local(req).await?` | Однопоточные исполнители, WASM или транспорты, хранящие `Rc` |
+| **Собственный `#![no_std]`** | `relega-telegram-client` (`default-features = false`) | `Client::new(my_transport)` | Прошивки ESP32 или кастомные HTTP-стеки (см. [Встраиваемые системы и ESP32](esp32.md)) |
 
 ### Синхронный клиент без Tokio
 
@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Тестовый дата-центр Telegram и локальные серверы Bot API
 
-И `ReqwestTransport`, и `UreqTransport` используют общий крейт [`relega-http`](../../crates/http/README.md) для валидации URL и токенов, таймаутов и ограничения размера ответа в 16 МиБ:
+И `ReqwestTransport`, и `UreqTransport` используют общий крейт [`relega-telegram-http`](../../crates/telegram-http/README.md) для валидации URL и токенов, таймаутов и ограничения размера ответа в 16 МиБ:
 
 ```rust
 use relega::{ReqwestTransport, Telegram, TelegramEnvironment};
@@ -70,7 +70,7 @@ let api = Telegram::new(transport);
 
 ### Глобальные значения по умолчанию
 
-[`ClientDefaults`](../../crates/client/src/middleware.rs) добавляет общие параметры по умолчанию (`parse_mode`, `link_preview_options`, `protect_content`, `disable_notification`, `allow_paid_broadcast`) в каждый подходящий запрос, **не перезаписывая** поля, явно заданные на конкретном запросе:
+[`ClientDefaults`](../../crates/telegram-client/src/middleware.rs) добавляет общие параметры по умолчанию (`parse_mode`, `link_preview_options`, `protect_content`, `disable_notification`, `allow_paid_broadcast`) в каждый подходящий запрос, **не перезаписывая** поля, явно заданные на конкретном запросе:
 
 ```rust
 use relega::prelude::*;
@@ -114,7 +114,7 @@ let album = Album::new()
 api.execute(SendMediaGroup::new(chat_id, album)).await?;
 ```
 
-- **Скачивание файлов (`DownloadOptions`):** ограниченная чанковая загрузка (по умолчанию максимум 50 МиБ и чанки по 64 КиБ) с атомарным переименованием временного файла и его очисткой при ошибке или отмене (`download_bytes`, `download_to_file`, `download_stream` и варианты `*_sync` в `relega-ureq`).
+- **Скачивание файлов (`DownloadOptions`):** ограниченная чанковая загрузка (по умолчанию максимум 50 МиБ и чанки по 64 КиБ) с атомарным переименованием временного файла и его очисткой при ошибке или отмене (`download_bytes`, `download_to_file`, `download_stream` и варианты `*_sync` в `relega-telegram-ureq`).
 
 ## Классификация ошибок и безопасность повторных попыток
 
@@ -135,4 +135,4 @@ api.execute(SendMediaGroup::new(chat_id, album)).await?;
 
 - **Приоритетная очередь `RequestQueue` (`relega-tokio`):** соблюдает глобальные и початовые лимиты Telegram с разделением по приоритетным линиям, поэтому срочные вызовы вроде `answerPreCheckoutQuery` (дедлайн 10 секунд) обходят фоновые рассылки. Запросы с `.allow_paid_broadcast(true)` автоматически попадают в платную линию Telegram `paid_broadcast` на 1000 запросов/с.
 - **Рассылки с контрольными точками (`Broadcast` / `broadcast_text` / `broadcast_copy`):** поддерживают возобновление кампаний после сбоя через `.checkpoint(store, "campaign-id").checkpoint_every(n).run_checked().await` (с проверкой отпечатка списка получателей и эксклюзивной блокировкой; для `KvBroadcastCheckpointStore` включите фичу `storage` у `relega`).
-- **Мультибот и управляемые боты (Managed Bots):** переиспользуйте один пул HTTP-соединений между несколькими токенами через `api.with_transport(api.transport().with_token(other_token)?)`, получайте токены управляемых ботов через [`relega::client::managed_bot::resolve_managed_bot_token`](../../crates/client/src/managed_bot.rs) и обслуживайте N ботов в одном общем реестре `(BotId, K)` с помощью `multi_bot_registry`, `ActiveBot<Telegram>`, `MultiBotPolling` и `MultiBotWebhook`.
+- **Мультибот и управляемые боты (Managed Bots):** переиспользуйте один пул HTTP-соединений между несколькими токенами через `api.with_transport(api.transport().with_token(other_token)?)`, получайте токены управляемых ботов через [`relega::client::managed_bot::resolve_managed_bot_token`](../../crates/telegram-client/src/managed_bot.rs) и обслуживайте N ботов в одном общем реестре `(BotId, K)` с помощью `multi_bot_registry`, `ActiveBot<Telegram>`, `MultiBotPolling` и `MultiBotWebhook`.

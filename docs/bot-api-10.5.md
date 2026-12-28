@@ -2,7 +2,7 @@
 
 [Documentation Hub](README.md) · [Project README](../README.md) · [Client](client.md) · [Replies](replies.md) · [Codegen](../codegen/README.md)
 
-Relega targets **Telegram Bot API 10.5**. All 426 data models, 194 typed requests, 997 parameters, the fail-closed method idempotency table, and parsing for all 29 `Update` variants are generated directly from the vendored contract [`codegen/api.json`](../codegen/api.json) and verified in CI (`cargo relega api-check` and `cargo relega codegen --check`).
+Relega targets **Telegram Bot API 10.5**. All 426 data models, 194 typed requests, 997 parameters, the fail-closed method idempotency table, and parsing for all 29 `Update` variants are generated directly from the vendored contract [`codegen/telegram/api.json`](../codegen/telegram/api.json) and verified in CI (`cargo relega api-check` and `cargo relega codegen --check`).
 
 ## Native draft streaming (`sendMessageDraft` & `sendRichMessageDraft`)
 
@@ -59,7 +59,7 @@ let doc = RichMessage::new()
 api.execute(SendRichMessage::new(chat_id, doc)).await?;
 ```
 
-Pair with [`relega::client::rich::RichMessageUploads`](../crates/client/src/rich.rs) when attaching local files or byte buffers via `attach://` inside rich photo or document blocks.
+Pair with [`relega::client::rich::RichMessageUploads`](../crates/telegram-client/src/rich.rs) when attaching local files or byte buffers via `attach://` inside rich photo or document blocks.
 
 > [!NOTE]
 > In Bot API 10.5, expandable block quotations (`RichBlockExpandableBlockQuotation` and `InputRichBlockExpandableBlockQuotation`) replace the 10.4 `text` field with `blocks: Vec<RichBlock>` / `Vec<InputRichBlock>`. `RichMessage::expandable_quote(body)` constructs the 10.5 structure automatically.
@@ -86,8 +86,8 @@ Two Bot API 10.5 protocol additions affect bot startup and configuration:
 
 - Send methods supporting ephemeral callback responses accept `Option<ChatId>`, allowing `SendMessage::for_callback(callback_query_id, text)` without supplying a separate `chat_id`.
 - `WriteAccessAllowed` exposes `inviter: Option<User>`.
-- TON wallet/NFT models, gift endpoints (`GetUniqueGift`, `DeleteBusinessAccountGift`), chat share themes (`GetChatShareThemeBackdrops`), and Bot API 10.5 reactions are all generated in [`relega-types`](../crates/types/README.md).
+- TON wallet/NFT models, gift endpoints (`GetUniqueGift`, `DeleteBusinessAccountGift`), chat share themes (`GetChatShareThemeBackdrops`), and Bot API 10.5 reactions are all generated in [`relega-telegram-types`](../crates/telegram-types/README.md).
 
 ## Schema updates & verification
 
-Run `cargo relega api-diff` to inspect the structural diff between the archived 10.4 baseline (`codegen/snapshots/10.4.json`) and the current `codegen/api.json`. See [`codegen/README.md`](../codegen/README.md) and [`crates/client/PORTING.md`](../crates/client/PORTING.md) for the full codegen workflow and compatibility notes.
+Run `cargo relega api-diff` to inspect the structural diff between the archived 10.4 baseline (`codegen/telegram/snapshots/10.4.json`) and the current `codegen/telegram/api.json`. See [`codegen/README.md`](../codegen/README.md) and [`crates/telegram-client/PORTING.md`](../crates/telegram-client/PORTING.md) for the full codegen workflow and compatibility notes.

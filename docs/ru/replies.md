@@ -83,14 +83,14 @@ let card = RichMessage::new()
 ctx.execute(SendRichMessage::new(*chat_id, card)).await?;
 ```
 
-Для прикрепления бинарных файлов внутри rich-блоков фото или документов используйте [`relega::client::rich::RichMessageUploads`](../../crates/client/src/rich.rs).
+Для прикрепления бинарных файлов внутри rich-блоков фото или документов используйте [`relega::client::rich::RichMessageUploads`](../../crates/telegram-client/src/rich.rs).
 
 <a id="streaming-and-native-drafts"></a>
 ## Стриминг и нативные черновики
 
 ![Нативный стриминг черновиков Bot API 10.5 и отмена до mailbox](../diagrams/d2/10-draft-streaming.svg)
 
-В [`relega::client::stream`](../../crates/client/src/stream.rs) доступны две стратегии стриминга:
+В [`relega::client::stream`](../../crates/telegram-client/src/stream.rs) доступны две стратегии стриминга:
 
 1. **Нативный стриминг черновиков Bot API 10.5 (`stream_draft` / `stream_rich_draft`):**
    - Троттлит промежуточные обновления (по умолчанию раз в `250 ms`) и стримит напрямую через `sendMessageDraft` / `sendRichMessageDraft`.

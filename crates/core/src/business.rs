@@ -10,8 +10,8 @@ use std::fmt;
 use std::future::ready;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use relega_types::model::{BusinessBotRights, BusinessConnection, Update, User};
-use relega_types::update_info::UpdateKind;
+use relega_telegram_types::model::{BusinessBotRights, BusinessConnection, Update, User};
+use relega_telegram_types::update_info::UpdateKind;
 
 use crate::bot::{Change, Context, Plugin};
 use crate::metadata::PluginMeta;

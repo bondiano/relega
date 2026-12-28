@@ -19,8 +19,8 @@ use relega::runtime::{
     WebhookResponder, by_chat_and_sender,
 };
 use relega::target::ChatTarget;
-use relega_client::Execute;
-use relega_client::requests::SendMessage;
+use relega_telegram_client::Execute;
+use relega_telegram_client::requests::SendMessage;
 use tokio::net::TcpListener;
 use tokio::signal::ctrl_c;
 

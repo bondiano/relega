@@ -11,31 +11,33 @@ use core::fmt;
 use core::future::{Future, IntoFuture};
 use core::pin::Pin;
 
-#[cfg(not(feature = "reqwest"))]
-use relega_client::DynClient;
-use relega_client::chat_action::ChatAction;
-use relega_client::reply::{apply_rendered_to_edit, apply_rendered_to_send};
-use relega_client::requests::{
-    AnswerCallbackQuery, CopyMessage, DeleteMessage, EditMessageReplyMarkup, EditMessageText,
-    MessageOrBoolean, ReplyMarkup, SendChatAction, SendDocument, SendMessage, SendPhoto,
-};
-use relega_client::{Execute, FileSource, Request};
 use relega_core::bot::{Change, Context, Provides};
 use relega_core::format::StyledText;
 use relega_core::router::FromContext;
 use relega_core::scope::TurnScope;
 use relega_core::update::{Initiator, UpdateView};
-use relega_types::model::{
+#[cfg(not(feature = "reqwest"))]
+use relega_telegram_client::DynClient;
+use relega_telegram_client::chat_action::ChatAction;
+use relega_telegram_client::reply::{apply_rendered_to_edit, apply_rendered_to_send};
+use relega_telegram_client::requests::{
+    AnswerCallbackQuery, CopyMessage, DeleteMessage, EditMessageReplyMarkup, EditMessageText,
+    MessageOrBoolean, ReplyMarkup, SendChatAction, SendDocument, SendMessage, SendPhoto,
+};
+use relega_telegram_client::{Execute, FileSource, Request};
+use relega_telegram_types::model::{
     InlineKeyboardMarkup, LinkPreviewOptions, MaybeInaccessibleMessage, Message, MessageEntity,
     MessageId, ReplyParameters, Update,
 };
-use relega_types::target::{CallbackTarget, ChatTarget, EditTarget, MessageBinding, ReplyTarget};
-use relega_types::update_info::UpdateEvent;
-use relega_types::{ChatId, ParseMode, RenderedText};
+use relega_telegram_types::target::{
+    CallbackTarget, ChatTarget, EditTarget, MessageBinding, ReplyTarget,
+};
+use relega_telegram_types::update_info::UpdateEvent;
+use relega_telegram_types::{ChatId, ParseMode, RenderedText};
 
 /// Standard boxed error type for ergonomic `?` propagation across Telegram bot handlers.
 ///
-/// Any `std::error::Error + Send + Sync + 'static` (including [`relega_client::ClientError`],
+/// Any `std::error::Error + Send + Sync + 'static` (including [`relega_telegram_client::ClientError`],
 /// [`CtxError`], [`relega_core::keyboard::KeyboardError`], [`relega_core::command::CommandArgsError`],
 /// `std::io::Error`, and custom `thiserror` errors) converts via `?` without `.map_err(...)`.
 pub type BotError = Box<dyn Error + Send + Sync + 'static>;
@@ -44,7 +46,7 @@ pub type BotError = Box<dyn Error + Send + Sync + 'static>;
 pub type BotResult<S = ()> = Result<Change<S>, BotError>;
 
 /// Default client type parameter for [`Ctx`] (`Telegram` when `reqwest` is enabled,
-/// otherwise [`relega_client::DynClient`]).
+/// otherwise [`relega_telegram_client::DynClient`]).
 #[cfg(feature = "reqwest")]
 pub type DefaultClient = crate::Telegram;
 
@@ -97,7 +99,7 @@ impl<E: Error + 'static> Error for CtxError<E> {
 /// Text payload accepted by [`Ctx`] send, reply, edit, and caption methods.
 ///
 /// - Plain strings (`&str`, `String`, `Cow<str>`) leave `parse_mode` and `entities` unset so
-///   client-wide [`relega_client::middleware::ClientDefaults`] still applies.
+///   client-wide [`relega_telegram_client::middleware::ClientDefaults`] still applies.
 /// - [`StyledText`] (including `text![...]`) renders as escape-free UTF-16 `entities` so user
 ///   text containing `<`, `&`, or `*` is never corrupted by a default parse mode.
 /// - [`RenderedText`] preserves whichever representation (`ParseMode` or `Entities`) was chosen.

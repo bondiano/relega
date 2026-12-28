@@ -7,11 +7,11 @@ default:
 graph:
     cargo relega graph
 
-# Regenerate Bot API types, method_info, update_info, and client requests from codegen/api.json
+# Regenerate Bot API types, method_info, update_info, and client requests from codegen/telegram/api.json
 codegen:
     cargo relega codegen
 
-# Fail if generated Bot API code has drifted from codegen/api.json
+# Fail if generated Bot API code has drifted from codegen/telegram/api.json
 codegen-check:
     cargo relega codegen --check
 

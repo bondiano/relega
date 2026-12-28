@@ -1,6 +1,6 @@
 # Migrating from Telega (Gleam) to Relega (Rust)
 
-[Project overview](../README.md) · [Telegram Guide](telegram-guide.md) · [Examples](../examples/README.md) · [Client porting notes](../crates/client/PORTING.md)
+[Project overview](../README.md) · [Telegram Guide](telegram-guide.md) · [Examples](../examples/README.md) · [Client porting notes](../crates/telegram-client/PORTING.md)
 
 This guide documents the deliberate behavioral differences between Telega (`telega-gleam` 4.0.1) and Relega's static plugin router, along with direct equivalents for Telega router combinators, ecosystem modules, and runtime APIs.
 
@@ -66,12 +66,12 @@ Both orders are verified in [`tests/routing_and_middleware.rs`](../tests/routing
 
 | Telega capability | Relega crate / module |
 | --- | --- |
-| Core types & Bot API client | [`relega-types`](../crates/types/README.md) & [`relega-client`](../crates/client/README.md) (Bot API 10.5, all 194 methods, all 29 update kinds) |
+| Core types & Bot API client | [`relega-telegram-types`](../crates/telegram-types/README.md) & [`relega-telegram-client`](../crates/telegram-client/README.md) (Bot API 10.5, all 194 methods, all 29 update kinds) |
 | Persistent flows & live-message dialogs | [`relega-flow`](../crates/flow/README.md) (`Flow`, `FlowRegistry`, `Dialog`, `dialog!`, 9 widgets, nested subdialogs) |
 | Storage backends (memory, SQLite, Postgres, Redis/Valkey) | [`relega-storage`](../crates/storage/README.md), [`relega-sqlite`](../crates/sqlite/README.md), [`relega-postgres`](../crates/postgres/README.md), [`relega-redis`](../crates/redis/README.md) |
 | Polling, webhooks & outbound queue | [`relega-tokio`](../crates/tokio/README.md) & [`relega-axum`](../crates/axum/README.md) |
 | Localization (`i18n`) | [`relega-i18n`](../crates/i18n/README.md) |
-| Mini Apps `initData` verification | [`relega-webapp`](../crates/webapp/README.md) |
+| Mini Apps `initData` verification | [`relega-telegram-webapp`](../crates/telegram-webapp/README.md) |
 | Offline testing & dialog snapshots | [`relega-testing`](../crates/testing/README.md) (`conversation()`, `DialogDriver`, `insta` frames & graphs) |
 
 ## 6. API notes for Rust bot authors

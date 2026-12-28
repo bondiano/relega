@@ -175,7 +175,7 @@ fn line_of(code: &str, marker: &str) -> u64 {
 }
 
 fn assert_diagnostic(name: &str, code: &str, expected_marker: &str, expected_hints: &[&str]) {
-    assert_diagnostic_with_features(name, &[], code, expected_marker, expected_hints);
+    assert_diagnostic_with_features(name, &["telegram"], code, expected_marker, expected_hints);
 }
 
 fn assert_diagnostic_with_features(

@@ -8,9 +8,9 @@ use thiserror::Error;
 #[cfg(not(target_os = "none"))]
 use tracing::warn;
 
-use relega_types::method_info::BOT_API_VERSION;
-use relega_types::model::Update;
-use relega_types::update_info::UpdateKind;
+use relega_telegram_types::method_info::BOT_API_VERSION;
+use relega_telegram_types::model::Update;
+use relega_telegram_types::update_info::UpdateKind;
 
 use crate::metadata::{UNKNOWN_UPDATE_BIT, update_kind_bit};
 use crate::router::Routable;

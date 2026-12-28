@@ -8,7 +8,7 @@ A single Telegram API call is needed by a server bot, a synchronous CLI tool, an
 
 ## Decision
 
-[`relega-client`](../../../../crates/client/src/lib.rs) depends on `relega-types` independently of `relega-core`. The core only pulls in these models through its `telegram` feature. With default features disabled the client works on `core` and `alloc`. The [optional middleware, queue and broadcast](../../../../crates/client/README.md#outbound) require `std`. A plain `Client<T>` call does not start a runtime, spawn background tasks, or retry on its own. The transport owns connections and credentials.
+[`relega-telegram-client`](../../../../crates/telegram-client/src/lib.rs) depends on `relega-telegram-types` independently of `relega-core`. The core only pulls in these models through its `telegram` feature. With default features disabled the client works on `core` and `alloc`. The [optional middleware, queue and broadcast](../../../../crates/telegram-client/README.md#outbound) require `std`. A plain `Client<T>` call does not start a runtime, spawn background tasks, or retry on its own. The transport owns connections and credentials.
 
 | Consumer | Interface | Call |
 | --- | --- | --- |
@@ -16,7 +16,7 @@ A single Telegram API call is needed by a server bot, a synchronous CLI tool, an
 | Synchronous code | `SyncTransport` | `api.execute_sync(GetMe::new())?` |
 | Local executor | `LocalTransport` with no `Send` or `Sync` bounds on transport or future | `api.execute_local(GetMe::new()).await?` |
 
-All three paths share the same `prepare` and `decode` logic. Parameter validation, nested `attach://` references, JSON serialization, success result types, and error classification are identical. If a transport does not support file uploads, the call fails with `MultipartUnsupported` before sending. [Tests using `Rc`](../../../../crates/client/tests/independent.rs) exercise the local and synchronous modes without a thread pool.
+All three paths share the same `prepare` and `decode` logic. Parameter validation, nested `attach://` references, JSON serialization, success result types, and error classification are identical. If a transport does not support file uploads, the call fails with `MultipartUnsupported` before sending. [Tests using `Rc`](../../../../crates/telegram-client/tests/independent.rs) exercise the local and synchronous modes without a thread pool.
 
 At a plugin boundary, `A: Execute<SendMessage>` lets tests stub a single method. `Client<Mock>` covers real serialization. Local and synchronous calls live on `Client<T>`; they do not automatically implement the async `Execute<R>` used by actors.
 

@@ -2,8 +2,8 @@
 
 use std::{sync::Arc, time::Duration};
 
-use relega_client::{ClientError, update_info::UpdateKind};
 use relega_core::bot::Bot;
+use relega_telegram_client::{ClientError, update_info::UpdateKind};
 use relega_testing::{
     factory::Factory,
     mock::{bool_response, error_response, ok_response, stateful_client},
@@ -314,7 +314,7 @@ async fn recovery_retries_a_transient_webhook_inspection() {
 
 #[tokio::test(start_paused = true)]
 async fn bad_transport_configuration_is_not_retried() {
-    use relega_client::{Client, Transport};
+    use relega_telegram_client::{Client, Transport};
     use std::{future::ready, io};
 
     struct Misconfigured;

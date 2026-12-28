@@ -7,7 +7,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::mem;
 
-use relega_types::model::{MessageEntity, User};
+use relega_telegram_types::model::{MessageEntity, User};
 use thiserror::Error;
 
 use super::{Segment, StyledText, is_date_time_format, utf16_len};

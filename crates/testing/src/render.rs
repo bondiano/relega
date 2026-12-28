@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use relega_core::format::{ParseMode, StyledText};
 #[cfg(feature = "dialog")]
 use relega_flow::dialog::types::{DialogButton, DialogMedia, RenderedWindow};
-use relega_types::model::{InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity};
+use relega_telegram_types::model::{InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity};
 use serde_json::{Error as JsonError, Map, Value};
 
 use crate::mock::Call;

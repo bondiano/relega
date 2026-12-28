@@ -174,7 +174,7 @@ In default in-memory mode, a crash can lose an admitted update or repeat a side 
 | --- | --- | --- |
 | `telegram` | yes | `Polling`, `webhook` core, `DraftRegistry`, multi-bot runtime, `RequestQueue`, `Broadcast`, `RoleChecker`, album assembly, `ChatActionGuard`, session selectors |
 | `serde` | no | `Serialize`/`Deserialize` on runtime types (used by `relega-axum/ws`) |
-| `metrics` | no | Prometheus `MetricsSink` + `relega-client/metrics` |
+| `metrics` | no | Prometheus `MetricsSink` + `relega-telegram-client/metrics` |
 | `storage` | no | `KvScheduleBackend` and `KvBroadcastCheckpointStore` over `relega-storage` |
 
 [`cargo relega graph`](../../xtask/src/graph.rs) verifies that `relega-tokio` never pulls in HTTP clients (`reqwest`, `ureq`, `hyper`, `axum`), and that `--no-default-features` excludes all Telegram, storage, and metrics crates.
@@ -194,7 +194,7 @@ Key tests: [actors & shutdown](tests/actors.rs) · [admission & group keys](test
 ## Related crates & docs
 
 - [Operations Guide](../../docs/operations.md) · [Telegram Guide](../../docs/telegram-guide.md) · [Architecture](../../docs/architecture.md) · [Session Actors ADR](../../docs/decisions/accepted/architecture/session-actors.md)
-- Sibling crates: [`relega-core`](../core/README.md) · [`relega-axum`](../axum/README.md) · [`relega-client`](../client/README.md) · [`relega-inspect`](../inspect/README.md)
+- Sibling crates: [`relega-core`](../core/README.md) · [`relega-axum`](../axum/README.md) · [`relega-telegram-client`](../telegram-client/README.md) · [`relega-inspect`](../inspect/README.md)
 
 ## License
 

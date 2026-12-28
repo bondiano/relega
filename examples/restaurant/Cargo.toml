@@ -11,16 +11,16 @@ publish = false
 workspace = true
 
 [dependencies]
-relega-client.workspace = true
+relega-telegram-client.workspace = true
 relega-core = { workspace = true, features = ["std", "telegram"] }
 relega-flow = { workspace = true, features = ["dialog"] }
 relega-i18n = { workspace = true, features = ["telegram"] }
 relega-inspect.workspace = true
-relega-reqwest.workspace = true
+relega-telegram-reqwest.workspace = true
 relega-sqlite.workspace = true
 relega-storage.workspace = true
 relega-tokio = { workspace = true, features = ["telegram"] }
-relega-types.workspace = true
+relega-telegram-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

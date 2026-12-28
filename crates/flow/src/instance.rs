@@ -15,7 +15,7 @@ use relega_core::session::{Sender as SessionSender, SessionKey};
 #[cfg(feature = "telegram")]
 use relega_core::update::UpdateView;
 #[cfg(feature = "telegram")]
-use relega_types::model::{Message, Update};
+use relega_telegram_types::model::{Message, Update};
 
 /// Current envelope format version written for persisted [`FlowInstance`] records.
 pub const FLOW_ENVELOPE_VERSION: u32 = 1;

@@ -59,7 +59,7 @@ const CONSUMERS: &[ConsumerSpec] = &[
             "relega-core",
             "relega-testing",
             "relega-tokio",
-            "relega-reqwest",
+            "relega-telegram-reqwest",
             "reqwest",
             "tokio",
         ],
@@ -68,9 +68,9 @@ const CONSUMERS: &[ConsumerSpec] = &[
         dir: "minimal-bot",
         forbidden_normal_deps: &[
             "relega-testing",
-            "relega-http",
-            "relega-reqwest",
-            "relega-ureq",
+            "relega-telegram-http",
+            "relega-telegram-reqwest",
+            "relega-telegram-ureq",
             "relega-tokio",
             "relega-axum",
             "reqwest",
@@ -82,7 +82,7 @@ const CONSUMERS: &[ConsumerSpec] = &[
     },
     ConsumerSpec {
         dir: "adapters-bot",
-        forbidden_normal_deps: &["relega-testing", "relega-reqwest", "reqwest"],
+        forbidden_normal_deps: &["relega-testing", "relega-telegram-reqwest", "reqwest"],
     },
     ConsumerSpec {
         dir: "mixed-consumer",

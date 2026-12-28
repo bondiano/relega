@@ -1,5 +1,5 @@
 //! Verifies that the Bot API version and pinned source metadata agree across
-//! `codegen/api.json`, `codegen/source.json`, generated tables, and `README.md`.
+//! `codegen/telegram/api.json`, `codegen/telegram/source.json`, generated tables, and `README.md`.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -22,13 +22,13 @@ struct SourceMetadata {
 }
 
 const TABLES: &[&str] = &[
-    "crates/client/src/generated.rs",
-    "crates/types/src/generated/method_info.rs",
-    "crates/types/src/generated/update_info.rs",
+    "crates/telegram-client/src/generated.rs",
+    "crates/telegram-types/src/generated/method_info.rs",
+    "crates/telegram-types/src/generated/update_info.rs",
 ];
 
 pub(super) fn check(repo_root: &Path) -> Result<()> {
-    let spec_path = repo_root.join("codegen/api.json");
+    let spec_path = repo_root.join("codegen/telegram/api.json");
     let spec_bytes = fs::read(&spec_path)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", spec_path.display()))?;
@@ -38,7 +38,7 @@ pub(super) fn check(repo_root: &Path) -> Result<()> {
 
     let mut mismatches = Vec::new();
 
-    let source_path = repo_root.join("codegen/source.json");
+    let source_path = repo_root.join("codegen/telegram/source.json");
     if source_path.exists() {
         let source_bytes = fs::read(&source_path)
             .into_diagnostic()
@@ -48,19 +48,20 @@ pub(super) fn check(repo_root: &Path) -> Result<()> {
             .wrap_err_with(|| format!("failed to parse {}", source_path.display()))?;
         if source.repository.is_empty() || source.revision.len() < 7 {
             mismatches.push(
-                "codegen/source.json must pin a non-empty repository and revision".to_owned(),
+                "codegen/telegram/source.json must pin a non-empty repository and revision"
+                    .to_owned(),
             );
         }
         if source.version != spec.version {
             mismatches.push(format!(
-                "codegen/source.json declares `{}`, but codegen/api.json is `{}`",
+                "codegen/telegram/source.json declares `{}`, but codegen/telegram/api.json is `{}`",
                 source.version, spec.version
             ));
         }
         let actual_sha = sha256_hex(&spec_bytes);
         if source.sha256 != actual_sha {
             mismatches.push(format!(
-                "codegen/source.json sha256 `{}` does not match codegen/api.json `{actual_sha}`",
+                "codegen/telegram/source.json sha256 `{}` does not match codegen/telegram/api.json `{actual_sha}`",
                 source.sha256
             ));
         }
@@ -74,7 +75,7 @@ pub(super) fn check(repo_root: &Path) -> Result<()> {
         match extract_const_version(&content) {
             Some(found) if found == spec.version => {}
             Some(found) => mismatches.push(format!(
-                "{rel} declares `{found}`, but codegen/api.json is `{}`",
+                "{rel} declares `{found}`, but codegen/telegram/api.json is `{}`",
                 spec.version
             )),
             None => mismatches.push(format!("{rel} is missing `pub const BOT_API_VERSION`")),
@@ -88,7 +89,7 @@ pub(super) fn check(repo_root: &Path) -> Result<()> {
     match extract_readme_version(&readme) {
         Some(found) if found == spec.version => {}
         Some(found) => mismatches.push(format!(
-            "README.md documents `{found}`, but codegen/api.json is `{}`",
+            "README.md documents `{found}`, but codegen/telegram/api.json is `{}`",
             spec.version
         )),
         None => mismatches
@@ -306,10 +307,10 @@ mod tests {
     #[test]
     fn detects_version_mismatch_across_files() {
         let dir = tempdir().expect("tempdir");
-        fs::create_dir_all(dir.path().join("codegen")).expect("mkdir codegen");
+        fs::create_dir_all(dir.path().join("codegen/telegram")).expect("mkdir codegen/telegram");
 
         fs::write(
-            dir.path().join("codegen/api.json"),
+            dir.path().join("codegen/telegram/api.json"),
             r#"{"version":"Bot API 10.4"}"#,
         )
         .expect("write spec");
@@ -324,7 +325,7 @@ mod tests {
         }
         fs::write(
             dir.path().join("README.md"),
-            "# Relega\n\n**Bot API version:** Bot API 10.4 (generated from `codegen/api.json`).\n",
+            "# Relega\n\n**Bot API version:** Bot API 10.4 (generated from `codegen/telegram/api.json`).\n",
         )
         .expect("write readme");
 

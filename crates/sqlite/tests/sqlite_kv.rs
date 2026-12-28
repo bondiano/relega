@@ -8,9 +8,6 @@ use std::process::Command as OsCommand;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use relega_client::model::{Message, Update};
-use relega_client::requests::SendMessage;
-use relega_client::{ChatId, Execute};
 use relega_core::bot::{Bot, Change, Context, Plugin, Program};
 use relega_core::scene::Transition;
 use relega_core::session::{SessionKey, by_chat, by_chat_and_sender};
@@ -21,6 +18,9 @@ use relega_storage::{
     ManualReplayer, OwnerEpoch, ReplayOutcome, ScanPage, SessionCodec, SessionError, SessionScope,
     SharedStore, StorageError, StoreKey, StoredValue, Version, VersionedSessionStore,
 };
+use relega_telegram_client::model::{Message, Update};
+use relega_telegram_client::requests::SendMessage;
+use relega_telegram_client::{ChatId, Execute};
 use relega_tokio::{Registry, TurnError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

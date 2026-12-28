@@ -1,4 +1,4 @@
-//! Loopback verification of the standalone `relega-client` + `relega-ureq` consumer
+//! Loopback verification of the standalone `relega-telegram-client` + `relega-telegram-ureq` consumer
 //! without `relega`, `relega-core`, `tokio`, or `reqwest`.
 
 use std::io::{BufRead, BufReader, Read, Write};

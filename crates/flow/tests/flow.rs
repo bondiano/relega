@@ -1276,7 +1276,7 @@ async fn telegram_flow_plugin_integrates_with_bot_and_chat_actor() {
 
     use relega_core::bot::{Bot, ChatActor, Outcome, Program};
     use relega_flow::FlowPlugin;
-    use relega_types::model::Update;
+    use relega_telegram_types::model::Update;
 
     #[derive(FlowStep, Debug, Clone, Copy, PartialEq, Eq, Hash)]
     enum QuickStep {
@@ -2076,7 +2076,7 @@ async fn telegram_other_message_bot_username_filter_and_flow_plugin_short_wait_g
     use relega_core::bot::{Bot, Change, ChatActor, Context, Plugin, Program};
     use relega_core::wait::{WaitHandle, wait_text};
     use relega_flow::FlowPlugin;
-    use relega_types::model::Update;
+    use relega_telegram_types::model::Update;
 
     #[derive(FlowStep, Debug, Clone, Copy, PartialEq, Eq, Hash)]
     enum BadStep {

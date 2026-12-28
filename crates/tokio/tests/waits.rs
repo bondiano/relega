@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use relega_client::model::{Message, Update};
 use relega_core::bot::{Bot, Change, ChatActor, Context, Outcome, Plugin, Program};
 use relega_core::router::{Command, Router, Text, command, text};
 use relega_core::wait::{
@@ -25,6 +24,7 @@ use relega_core::wait::{
     wait_callback, wait_callback_matching, wait_choice, wait_command, wait_commands, wait_email,
     wait_for, wait_hears, wait_message, wait_number, wait_photo, wait_text, wait_video, wait_voice,
 };
+use relega_telegram_client::model::{Message, Update};
 use relega_testing::factory::{self, Factory};
 use relega_tokio::{Registry, RejectReason, RuntimeEvent, SessionKey, TurnError};
 use serde_json::json;

@@ -5,7 +5,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 
-use relega_types::model::{Chat, Message, User};
+use relega_telegram_types::model::{Chat, Message, User};
 
 use crate::format::escape_html;
 

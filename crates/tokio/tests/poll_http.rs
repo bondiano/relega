@@ -7,11 +7,11 @@ use std::time::Duration;
 mod app;
 
 use app::app;
-use relega_client::requests::{AnswerCallbackQuery, EditMessageText, SendMessage};
-use relega_client::{ClientError, Execute};
 use relega_core::bot::{Bot, Change, Context, Plugin, Program};
 use relega_core::update::{MissingChatTarget, ReplyTarget, UpdateView};
-use relega_reqwest::{ReqwestTransport, Telegram, TransportError};
+use relega_telegram_client::requests::{AnswerCallbackQuery, EditMessageText, SendMessage};
+use relega_telegram_client::{ClientError, Execute};
+use relega_telegram_reqwest::{ReqwestTransport, Telegram, TransportError};
 use relega_testing::conversation;
 use relega_testing::factory::Factory;
 use relega_tokio::{Polling, Registry, SessionKey, Status};

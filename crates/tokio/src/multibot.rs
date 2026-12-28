@@ -10,12 +10,12 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
-use relega_client::model::{BotFullInfo, Update};
-use relega_client::requests::{DeleteWebhook, GetMe, GetUpdates};
-use relega_client::{Execute, Request};
 use relega_core::bot::{Context, Program};
 use relega_core::router::{FromContext, Routable};
 use relega_core::scope::TurnScope;
+use relega_telegram_client::model::{BotFullInfo, Update};
+use relega_telegram_client::requests::{DeleteWebhook, GetMe, GetUpdates};
+use relega_telegram_client::{Execute, Request};
 use serde_json::json;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -1040,10 +1040,10 @@ where
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use relega_client::requests::SendMessage;
     use relega_core::bot::{Bot, Change, Program};
     use relega_core::router::{Router, State, Text, text};
     use relega_core::session::by_chat;
+    use relega_telegram_client::requests::SendMessage;
     use relega_testing::factory::Factory;
     use relega_testing::mock::{self, MockClient};
 

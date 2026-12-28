@@ -476,8 +476,8 @@ mod tests {
 
     #[test]
     fn real_snapshots_match_bot_api_10_4_to_10_5_changelog() {
-        let old = include_bytes!("../../codegen/snapshots/10.4.json");
-        let new = include_bytes!("../../codegen/api.json");
+        let old = include_bytes!("../../codegen/telegram/snapshots/10.4.json");
+        let new = include_bytes!("../../codegen/telegram/api.json");
         let diff = diff_json(old, new).expect("diff 10.4 -> 10.5");
 
         assert_eq!(diff.old.version, "Bot API 10.4");
@@ -533,7 +533,7 @@ mod tests {
 
     #[test]
     fn detects_type_requiredness_and_event_changes_without_changing_method_count() {
-        let base_str = include_str!("../../codegen/api.json");
+        let base_str = include_str!("../../codegen/telegram/api.json");
         let mut mutated: Value = from_str(base_str).expect("spec json");
 
         // Mutate a field type and requiredness without adding or removing any method.

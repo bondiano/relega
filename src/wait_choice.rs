@@ -7,11 +7,11 @@ use core::marker::PhantomData;
 use core::pin::Pin;
 use core::time::Duration;
 
-use relega_client::Execute;
-use relega_client::requests::{AnswerCallbackQuery, ReplyMarkup, SendMessage};
 use relega_core::bot::{Change, Context};
 use relega_core::wait::{ChoiceSelection, ChoiceSpec, MissCallback, WaitCallback, wait_choice};
-use relega_types::model::{Message, Update};
+use relega_telegram_client::Execute;
+use relega_telegram_client::requests::{AnswerCallbackQuery, ReplyMarkup, SendMessage};
+use relega_telegram_types::model::{Message, Update};
 
 /// Builder sending an inline-keyboard choice message and arming a [`wait_choice`]
 /// continuation that answers the callback query and passes the mapped domain value

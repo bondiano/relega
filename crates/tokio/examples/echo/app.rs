@@ -1,7 +1,7 @@
 //! Shared by the real bot, the conversation DSL and loopback HTTP tests.
 
-use relega_client::{Execute, requests::SendMessage};
 use relega_core::bot::{Bot, Change, Context, Plugin, Program};
+use relega_telegram_client::{Execute, requests::SendMessage};
 
 pub(crate) fn app<A>(api: A) -> impl Program<(), A::Error, A>
 where

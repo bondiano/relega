@@ -9,24 +9,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pretty_assertions::assert_eq;
-use relega_client::inline::{InlinePage, InlinePageError, InlineResults};
-use relega_client::middleware::GetMeCache;
-use relega_client::model::{
-    InlineQueryResult, InlineQueryResultArticle, InlineQueryResultsButton, InputMessageContent,
-    InputTextMessageContent, LabeledPrice, Message, PreCheckoutQuery, ShippingOption,
-    SuccessfulPayment, Update,
-};
-use relega_client::payments::{
-    FiatInvoice, INTERACTIVE_QUEUE_RULE, PaidMediaBuilder, PreCheckoutAnswer, ShippingAnswer,
-    StarsInvoice,
-};
-use relega_client::reply::Reply;
-use relega_client::requests::{
-    AnswerInlineQuery, AnswerPreCheckoutQuery, AnswerShippingQuery, CreateInvoiceLink, GetMe,
-    SendInvoice, SendMessage, SendPaidMedia,
-};
-use relega_client::target::ChatTarget;
-use relega_client::{ClientError, Execute, Request as _};
 use relega_core::bot::{Bot, Change, Context, Outcome, Program};
 use relega_core::command::CommandArgsError;
 use relega_core::deep_link::{
@@ -49,6 +31,24 @@ use relega_store::{
     build_stars_invoice_link, get_star_balance, get_star_transactions, send_paid_pack,
     set_star_subscription_canceled, store_plugin,
 };
+use relega_telegram_client::inline::{InlinePage, InlinePageError, InlineResults};
+use relega_telegram_client::middleware::GetMeCache;
+use relega_telegram_client::model::{
+    InlineQueryResult, InlineQueryResultArticle, InlineQueryResultsButton, InputMessageContent,
+    InputTextMessageContent, LabeledPrice, Message, PreCheckoutQuery, ShippingOption,
+    SuccessfulPayment, Update,
+};
+use relega_telegram_client::payments::{
+    FiatInvoice, INTERACTIVE_QUEUE_RULE, PaidMediaBuilder, PreCheckoutAnswer, ShippingAnswer,
+    StarsInvoice,
+};
+use relega_telegram_client::reply::Reply;
+use relega_telegram_client::requests::{
+    AnswerInlineQuery, AnswerPreCheckoutQuery, AnswerShippingQuery, CreateInvoiceLink, GetMe,
+    SendInvoice, SendMessage, SendPaidMedia,
+};
+use relega_telegram_client::target::ChatTarget;
+use relega_telegram_client::{ClientError, Execute, Request as _};
 use relega_testing::factory::{self, Factory};
 use relega_testing::mock::{
     self, StubAction, bool_response, interactive_response, ok_response, stateful_client, stub,

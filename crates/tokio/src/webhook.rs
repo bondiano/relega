@@ -17,16 +17,16 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use relega_client::model::{BotFullInfo, Message, Update};
-use relega_client::requests::{
-    AnswerCallbackQuery, DeleteMessage, DeleteMyCommands, GetMe, SendChatAction, SendMessage,
-    SetMessageReaction, SetMyCommands, SetWebhook,
-};
-use relega_client::update_info::UpdateKind;
-use relega_client::{ClientError, Execute, InputFile, Request};
 use relega_core::bot::Program;
 use relega_core::metadata::{CommandLocalizer, CommandSyncConfig};
 use relega_core::scope::TurnScope;
+use relega_telegram_client::model::{BotFullInfo, Message, Update};
+use relega_telegram_client::requests::{
+    AnswerCallbackQuery, DeleteMessage, DeleteMyCommands, GetMe, SendChatAction, SendMessage,
+    SetMessageReaction, SetMyCommands, SetWebhook,
+};
+use relega_telegram_client::update_info::UpdateKind;
+use relega_telegram_client::{ClientError, Execute, InputFile, Request};
 use serde::Serialize;
 use serde_json::{Value, json};
 use thiserror::Error;

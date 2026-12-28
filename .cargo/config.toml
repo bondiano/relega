@@ -1,9 +1,9 @@
 [alias]
 relega = "run --quiet --locked --package xtask --"
 xtask = "run --quiet --locked --package xtask --"
-esp32 = "build --locked --release -p relega --no-default-features --lib --example esp32 --target xtensa-esp32-none-elf -Zbuild-std=core,alloc"
-esp32c3 = "build --locked --release -p relega --no-default-features --lib --example esp32 --target riscv32imc-unknown-none-elf"
-esp32c6 = "build --locked --release -p relega --no-default-features --lib --example esp32 --target riscv32imac-unknown-none-elf"
+esp32 = "build --locked --release -p relega --no-default-features --features telegram --lib --example esp32 --target xtensa-esp32-none-elf -Zbuild-std=core,alloc"
+esp32c3 = "build --locked --release -p relega --no-default-features --features telegram --lib --example esp32 --target riscv32imc-unknown-none-elf"
+esp32c6 = "build --locked --release -p relega --no-default-features --features telegram --lib --example esp32 --target riscv32imac-unknown-none-elf"
 room-esp32 = "build --locked --release -p relega-room --lib --example device --target xtensa-esp32-none-elf -Zbuild-std=core,alloc"
 room-c3 = "build --locked --release -p relega-room --lib --example device --target riscv32imc-unknown-none-elf"
 room-c6 = "build --locked --release -p relega-room --lib --example device --target riscv32imac-unknown-none-elf"

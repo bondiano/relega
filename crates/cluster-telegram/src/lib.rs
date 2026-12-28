@@ -28,8 +28,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
-use relega_client::model::Update;
-use relega_client::requests::{
+use relega_cluster::{ChatKey, Command, Outcome, Owner, Rejection, Ticket};
+use relega_cluster_net::{
+    ClusterError, ClusterNode, DeliveryError, DeliveryId, DeliveryOutcome, EffectReceiver,
+    ExternalDeliveryWorker, PeerState, ReconcileRequest, Reconciliation, ReconciliationAuth,
+    shard_for_key,
+};
+use relega_core::scene::Transition;
+use relega_core::session::{Sender, SessionKey, by_chat, by_chat_and_sender, by_user};
+use relega_core::update::UpdateView;
+use relega_telegram_client::model::Update;
+use relega_telegram_client::requests::{
     AnswerCallbackQuery, AnswerInlineQuery, AnswerPreCheckoutQuery, AnswerShippingQuery,
     AnswerWebAppQuery, ApproveChatJoinRequest, BanChatMember, BanChatSenderChat, CloseForumTopic,
     CloseGeneralForumTopic, CopyMessage, CopyMessages, CreateForumTopic, DeclineChatJoinRequest,
@@ -44,16 +53,7 @@ use relega_client::requests::{
     SetMessageReaction, StopMessageLiveLocation, StopPoll, UnbanChatMember, UnbanChatSenderChat,
     UnpinAllChatMessages, UnpinChatMessage,
 };
-use relega_client::{Client, Request, Transport, TransportErrorKind};
-use relega_cluster::{ChatKey, Command, Outcome, Owner, Rejection, Ticket};
-use relega_cluster_net::{
-    ClusterError, ClusterNode, DeliveryError, DeliveryId, DeliveryOutcome, EffectReceiver,
-    ExternalDeliveryWorker, PeerState, ReconcileRequest, Reconciliation, ReconciliationAuth,
-    shard_for_key,
-};
-use relega_core::scene::Transition;
-use relega_core::session::{Sender, SessionKey, by_chat, by_chat_and_sender, by_user};
-use relega_core::update::UpdateView;
+use relega_telegram_client::{Client, Request, Transport, TransportErrorKind};
 use relega_tokio::{DurableIngress, IngressAdmission, IngressFuture, WebhookIngress};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

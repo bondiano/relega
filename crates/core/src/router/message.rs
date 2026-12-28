@@ -21,8 +21,8 @@ use core::str::FromStr;
 #[cfg(feature = "regex")]
 use regex::{Error as RegexError, Regex};
 #[cfg(feature = "std")]
-use relega_types::model::BotFullInfo;
-use relega_types::model::{
+use relega_telegram_types::model::BotFullInfo;
+use relega_telegram_types::model::{
     Animation, Audio, BotSubscriptionUpdated, BusinessConnection, BusinessMessagesDeleted,
     CallbackQuery, Chat, ChatBoostRemoved, ChatBoostUpdated, ChatJoinRequest, ChatMember,
     ChatMemberUpdated, ChosenInlineResult, Contact, Dice, Document, InlineQuery, Location,
@@ -31,7 +31,7 @@ use relega_types::model::{
     PreCheckoutQuery, SharedWidgetQuery, ShippingQuery, Sticker, SuccessfulPayment, Update, Venue,
     Video, VideoNote, Voice, WebAppData, WidgetQuery,
 };
-use relega_types::update_info::{UpdateEvent, UpdateKind};
+use relega_telegram_types::update_info::{UpdateEvent, UpdateKind};
 
 #[cfg(feature = "std")]
 use crate::album::IncomingAlbum;

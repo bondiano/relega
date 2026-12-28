@@ -7,7 +7,7 @@ use std::future::ready;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use relega_client::{Client, Multipart, Request, Transport, TransportErrorKind};
+use relega_telegram_client::{Client, Multipart, Request, Transport, TransportErrorKind};
 use serde::de::DeserializeOwned;
 use serde_json::{Error, Value, json};
 
@@ -1538,7 +1538,7 @@ pub fn interactive_stateful_client() -> (StatefulClient, Calls) {
 mod tests {
     use crate::complete;
 
-    use relega_client::{
+    use relega_telegram_client::{
         ClientError, Execute,
         requests::{CopyMessage, SendMessage},
     };
@@ -1608,7 +1608,7 @@ mod tests {
 
     #[test]
     fn stub_records_response_ids_and_interactive_supports_multipart_and_albums() {
-        use relega_client::{
+        use relega_telegram_client::{
             Album, InputFile,
             requests::{SendMediaGroup, SendPhoto},
         };

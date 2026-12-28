@@ -1,0 +1,22 @@
+[package]
+name = "relega-telegram-ureq"
+description = "Synchronous Telegram Bot API transport for Relega using ureq"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+relega-telegram-client.workspace = true
+relega-telegram-http.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

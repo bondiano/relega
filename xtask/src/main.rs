@@ -35,9 +35,9 @@ struct Cli {
 enum CliCommand {
     /// Check and print workspace dependency and binary boundaries
     Graph,
-    /// Regenerate Bot API models, typed requests, update dispatch and metadata from `codegen/api.json`
+    /// Regenerate Bot API models, typed requests, update dispatch and metadata from `codegen/telegram/api.json`
     Codegen {
-        /// Fail if checked-in generated files differ from `codegen/api.json` without writing
+        /// Fail if checked-in generated files differ from `codegen/telegram/api.json` without writing
         #[arg(long)]
         check: bool,
     },
@@ -131,7 +131,7 @@ pub(crate) enum BenchSuite {
 
 #[derive(Clone, Copy, Debug, Subcommand, PartialEq, Eq)]
 enum TestSuite {
-    /// Test the generated Bot API types and serde codecs (`relega-types`)
+    /// Test the generated Bot API types and serde codecs (`relega-telegram-types`)
     Types,
     /// Test the standalone Telegram Bot API client.
     Client,
@@ -184,8 +184,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         CliCommand::ApiCheck => api_check::check(root())?,
         CliCommand::ApiDiff { old, new } => {
-            let old = old.unwrap_or_else(|| root().join("codegen/snapshots/10.4.json"));
-            let new = new.unwrap_or_else(|| root().join("codegen/api.json"));
+            let old = old.unwrap_or_else(|| root().join("codegen/telegram/snapshots/10.4.json"));
+            let new = new.unwrap_or_else(|| root().join("codegen/telegram/api.json"));
             api_diff::run(&old, &new)?;
         }
         CliCommand::ApiWatch => api_watch::run(root())?,
@@ -324,7 +324,7 @@ fn check() -> Result<()> {
         "-p",
         "relega-webrooms",
         "-p",
-        "relega-discord",
+        "relega-discord-example",
         "--features",
         "durable",
     ])?;
@@ -334,12 +334,12 @@ fn check() -> Result<()> {
 fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
     match suite {
         None => cargo(&["test", "--workspace", "--locked"]),
-        Some(TestSuite::Types) => cargo(&["test", "--locked", "-p", "relega-types"]),
+        Some(TestSuite::Types) => cargo(&["test", "--locked", "-p", "relega-telegram-types"]),
         Some(TestSuite::Client) => cargo(&[
             "test",
             "--locked",
             "-p",
-            "relega-client",
+            "relega-telegram-client",
             "--features",
             "serde-deserialize",
         ]),
@@ -347,11 +347,11 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
             "test",
             "--locked",
             "-p",
-            "relega-http",
+            "relega-telegram-http",
             "-p",
-            "relega-reqwest",
+            "relega-telegram-reqwest",
             "-p",
-            "relega-ureq",
+            "relega-telegram-ureq",
         ]),
         Some(TestSuite::Agents) => run_agents_suite(),
         Some(TestSuite::Runtime) => cargo(&["test", "--locked", "-p", "relega-tokio"]),
@@ -423,7 +423,7 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
             "test",
             "--locked",
             "-p",
-            "relega-types",
+            "relega-telegram-types",
             "-p",
             "relega-core",
         ]),
@@ -488,12 +488,12 @@ fn run_agents_suite() -> Result<()> {
         "--features",
         "durable",
     ])?;
-    cargo(&["test", "--locked", "-p", "relega-discord"])?;
+    cargo(&["test", "--locked", "-p", "relega-discord-example"])?;
     cargo(&[
         "test",
         "--locked",
         "-p",
-        "relega-discord",
+        "relega-discord-example",
         "--features",
         "durable",
     ])?;
@@ -517,12 +517,12 @@ fn lint() -> Result<()> {
         "relega-tokio",
         "relega-webchat",
         "relega-webrooms",
-        "relega-discord",
+        "relega-discord-example",
     ] {
         cargo(&["check", "--locked", "-p", package, "--no-default-features"])?;
     }
     for feature in [
-        "regex", "flow", "dialog", "i18n", "webapp", "tokio", "axum", "ureq",
+        "telegram", "web", "regex", "flow", "dialog", "i18n", "webapp", "tokio", "axum", "ureq",
     ] {
         cargo(&[
             "check",
@@ -567,7 +567,7 @@ fn doc() -> Result<()> {
             "-p",
             "relega-tokio",
             "-p",
-            "relega-client",
+            "relega-telegram-client",
             "-p",
             "relega-i18n",
             "-p",
@@ -601,7 +601,13 @@ fn doc() -> Result<()> {
             "--features",
             "dialog,i18n,webapp",
         ],
-        &["doc", "--locked", "--no-deps", "-p", "relega-webapp"],
+        &[
+            "doc",
+            "--locked",
+            "--no-deps",
+            "-p",
+            "relega-telegram-webapp",
+        ],
     ] {
         cargo_doc(&flags, args)?;
     }

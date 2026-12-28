@@ -12,9 +12,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pretty_assertions::assert_eq;
-use relega_client::model::{
-    BotCommandScope, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats, Update,
-};
 use relega_core::bot::Program;
 use relega_core::metadata::CommandSyncOp;
 use relega_core::session::by_chat_and_sender;
@@ -26,6 +23,9 @@ use relega_sqlite::SqliteStore;
 use relega_sqlite::kv::DEFAULT_KV_TABLE;
 use relega_storage::{
     KeyValueStore, ManualClock, SessionError, SessionScope, VersionedSessionStore,
+};
+use relega_telegram_client::model::{
+    BotCommandScope, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats, Update,
 };
 use relega_testing::factory::Factory;
 use relega_testing::mock;

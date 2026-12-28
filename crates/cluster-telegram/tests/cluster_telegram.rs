@@ -12,9 +12,6 @@ use std::time::Duration;
 use axum::Router;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use relega_axum::webhook_router;
-use relega_client::model::Update;
-use relega_client::requests::SendMessage;
-use relega_client::{Client, Transport, TransportErrorKind};
 use relega_cluster::{ChatKey, Command, NodeId, Outcome};
 use relega_cluster_net::{
     ClaimState, ClusterNode, DeliveryError, DeliveryId, DeliveryOutcome, DiskClaimLog,
@@ -31,6 +28,9 @@ use relega_core::bot::{Bot, Change, Context, Plugin, Program};
 use relega_core::scene::Transition;
 use relega_core::session::{Sender, SessionKey};
 use relega_core::update::UpdateView;
+use relega_telegram_client::model::Update;
+use relega_telegram_client::requests::SendMessage;
+use relega_telegram_client::{Client, Transport, TransportErrorKind};
 use relega_tokio::{
     AckBoundary, Actors, ConfigError, Fresh, IngressAdmission, IngressFuture, PollError, Polling,
     Registry, SecretToken, WEBHOOK_SECRET_HEADER, WebhookConfig, WebhookHandle, WebhookIngress,

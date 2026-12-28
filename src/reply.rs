@@ -1,5 +1,5 @@
 //! Turn-scoped Telegram callback answering helpers integrating [`relega_core::scope::TurnScope`]
-//! with [`relega_client::reply`].
+//! with [`relega_telegram_client::reply`].
 //!
 //! Every helper claims the per-turn `answerCallbackQuery` slot in [`TurnScope`] before issuing
 //! the API call, guaranteeing each callback query is answered at most once across handlers,
@@ -9,17 +9,17 @@ use alloc::string::String;
 use core::fmt;
 use core::marker::PhantomData;
 
-use relega_client::Execute;
-use relega_client::middleware::{
-    CallbackAnswerTracker, CallbackAnswerWatch, HasCallbackAnswerTracker,
-};
-use relega_client::reply::{answer_alert, answer_quietly, answer_toast};
-use relega_client::requests::AnswerCallbackQuery;
 use relega_core::bot::{Change, Context, Plugin, Provides};
 use relega_core::metadata::PluginMeta;
 use relega_core::router::{FromContext, Middleware, Next, Res};
 use relega_core::scope::TurnScope;
-use relega_types::model::Update;
+use relega_telegram_client::Execute;
+use relega_telegram_client::middleware::{
+    CallbackAnswerTracker, CallbackAnswerWatch, HasCallbackAnswerTracker,
+};
+use relega_telegram_client::reply::{answer_alert, answer_quietly, answer_toast};
+use relega_telegram_client::requests::AnswerCallbackQuery;
+use relega_telegram_types::model::Update;
 
 use crate::ctx::DefaultClient;
 
@@ -147,7 +147,7 @@ impl<S, D> FromContext<S, D, Update> for CallbackTurn {
 ///
 /// Works in hybrid mode:
 /// 1. When configured with [`Self::with_tracker`], observes direct `AnswerCallbackQuery`
-///    calls made through the tracked [`relega_client::Client`].
+///    calls made through the tracked [`relega_telegram_client::Client`].
 /// 2. Always checks [`TurnScope`] so calls made via [`answer_toast_scoped`],
 ///    [`answer_alert_scoped`], [`answer_quietly_scoped`], [`answer_callback_once`],
 ///    or dialog windows are never answered twice.
