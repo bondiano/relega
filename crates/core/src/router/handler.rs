@@ -6,11 +6,17 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::ops::{BitAnd, BitOr, Deref, Not};
 
+#[cfg(feature = "telegram")]
+use relega_types::model::Update;
+
 use super::{Next, Proceed, ResultOf, Routable};
 
 use crate::bot::{Context, DefaultEvent, Provides};
+use crate::metadata::ALL_UPDATE_MASK;
 #[cfg(feature = "std")]
 use crate::scope::TurnScope;
+#[cfg(feature = "telegram")]
+use crate::update::{ParsedCommand, parse_command};
 #[cfg(feature = "std")]
 use crate::wait::WaitHandle;
 
@@ -103,6 +109,14 @@ impl<U: Routable, S, D> FromContext<S, D, U> for WaitHandle<S, D, U> {
     }
 }
 
+#[cfg(feature = "telegram")]
+#[derive(Clone, Copy)]
+enum CachedCommand<'a> {
+    Unparsed,
+    None,
+    Some(ParsedCommand<'a>),
+}
+
 /// Context borrowed by a [`Predicate`] or [`super::Matcher`] during route selection.
 pub struct MatchContext<'a, U: Routable + ?Sized = DefaultEvent> {
     /// Borrowed routable payload (the full `&Update` for Telegram, or `&U::Message` for custom events).
@@ -110,6 +124,9 @@ pub struct MatchContext<'a, U: Routable + ?Sized = DefaultEvent> {
     /// Per-turn scope carrying assembled albums and early-filter facts (`std`).
     #[cfg(feature = "std")]
     pub scope: &'a TurnScope,
+    interest_mask: u64,
+    #[cfg(feature = "telegram")]
+    parsed_command: Cell<CachedCommand<'a>>,
 }
 
 impl<'a, U: Routable> MatchContext<'a, U> {
@@ -117,14 +134,68 @@ impl<'a, U: Routable> MatchContext<'a, U> {
     #[cfg(feature = "std")]
     #[must_use]
     pub const fn new(message: &'a U::Message, scope: &'a TurnScope) -> Self {
-        Self { message, scope }
+        Self::with_mask(message, scope, ALL_UPDATE_MASK)
+    }
+
+    /// Construct a [`MatchContext`] carrying a precomputed event-kind bitmask (`std`).
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub const fn with_mask(
+        message: &'a U::Message,
+        scope: &'a TurnScope,
+        interest_mask: u64,
+    ) -> Self {
+        Self {
+            message,
+            scope,
+            interest_mask,
+            #[cfg(feature = "telegram")]
+            parsed_command: Cell::new(CachedCommand::Unparsed),
+        }
     }
 
     /// Construct a [`MatchContext`] for evaluating matchers and predicates (`no_std`).
     #[cfg(not(feature = "std"))]
     #[must_use]
     pub const fn new(message: &'a U::Message) -> Self {
-        Self { message }
+        Self::with_mask(message, ALL_UPDATE_MASK)
+    }
+
+    /// Construct a [`MatchContext`] carrying a precomputed event-kind bitmask (`no_std`).
+    #[cfg(not(feature = "std"))]
+    #[must_use]
+    pub const fn with_mask(message: &'a U::Message, interest_mask: u64) -> Self {
+        Self {
+            message,
+            interest_mask,
+            #[cfg(feature = "telegram")]
+            parsed_command: Cell::new(CachedCommand::Unparsed),
+        }
+    }
+
+    /// Precomputed 64-bit event-kind mask for O(1) subtree pruning.
+    #[inline]
+    #[must_use]
+    pub const fn interest_mask(&self) -> u64 {
+        self.interest_mask
+    }
+}
+
+#[cfg(feature = "telegram")]
+impl<'a> MatchContext<'a, Update> {
+    /// Lazily parse and cache the leading `/command` entity once per router match pass.
+    #[inline]
+    pub(crate) fn parsed_command(&self) -> Option<ParsedCommand<'a>> {
+        match self.parsed_command.get() {
+            CachedCommand::Some(cmd) => Some(cmd),
+            CachedCommand::None => None,
+            CachedCommand::Unparsed => {
+                let parsed = self.message.message.as_deref().and_then(parse_command);
+                self.parsed_command
+                    .set(parsed.map_or(CachedCommand::None, CachedCommand::Some));
+                parsed
+            }
+        }
     }
 }
 
@@ -406,7 +477,7 @@ pub trait Condition<S, D, Marker, U: Routable = DefaultEvent>: Send + Sync {
 impl<U: Routable, S, D, PM, P: Predicate<U, PM>> Condition<S, D, PredicateMarker<PM>, U> for P {
     fn accepts(&self, ctx: &Context<'_, S, D, U>, message: &U::Message) -> bool {
         #[cfg(feature = "std")]
-        let match_ctx = MatchContext::new(message, &ctx.scope);
+        let match_ctx = MatchContext::new(message, ctx.scope_ref());
         #[cfg(not(feature = "std"))]
         let match_ctx = {
             let _ = ctx;
@@ -438,25 +509,25 @@ where
 ///
 /// Unlike bare closures, struct types implementing `Middleware` work polymorphically across
 /// any selected route plan and grant type with zero dynamic dispatch or future boxing.
-pub trait Middleware<S, E, D, U: Routable = DefaultEvent>: Send + Sync {
+pub trait Middleware<S, E, D, U: Routable = DefaultEvent, Out = ()>: Send + Sync {
     /// Parameters extracted synchronously once a route in the wrapped group matches.
     type Extracted: FromContext<S, D, U>;
 
     /// Wrap execution of the matched continuation `next`.
-    fn call<N: Next<S, E>>(
+    fn call<N: Next<S, E, Out>>(
         &self,
         extracted: Self::Extracted,
         next: N,
-    ) -> impl Future<Output = ResultOf<S, E>> + Send;
+    ) -> impl Future<Output = ResultOf<S, E, Out>> + Send;
 }
 
 /// Marker distinguishing [`Middleware`] structs from closure/function layers.
 #[doc(hidden)]
 pub struct MiddlewareMarker;
 
-/// Unified adapter trait accepting either an `async fn(X, impl Next<S, E>)` or a [`Middleware`]
+/// Unified adapter trait accepting either an `async fn(X, impl Next<S, E, Out>)` or a [`Middleware`]
 /// struct in [`super::Router::layer`].
-pub trait RouteLayer<S, E, D, G, P, U: Routable, Marker>: Send + Sync {
+pub trait RouteLayer<S, E, D, G, P, U: Routable, Marker, Out = ()>: Send + Sync {
     /// Synchronous context parameters extracted after a route matches.
     type Extracted: FromContext<S, D, U>;
 
@@ -465,15 +536,15 @@ pub trait RouteLayer<S, E, D, G, P, U: Routable, Marker>: Send + Sync {
         &self,
         extracted: Self::Extracted,
         next: Proceed<P, G>,
-    ) -> impl Future<Output = ResultOf<S, E>> + Send;
+    ) -> impl Future<Output = ResultOf<S, E, Out>> + Send;
 }
 
-impl<S, E, D, G, P, U, X, L, F> RouteLayer<S, E, D, G, P, U, (X,)> for L
+impl<S, E, D, G, P, U, Out, X, L, F> RouteLayer<S, E, D, G, P, U, (X,), Out> for L
 where
     U: Routable,
     X: FromContext<S, D, U>,
     L: Fn(X, Proceed<P, G>) -> F + Send + Sync,
-    F: Future<Output = ResultOf<S, E>> + Send,
+    F: Future<Output = ResultOf<S, E, Out>> + Send,
 {
     type Extracted = X;
 
@@ -481,17 +552,17 @@ where
         &self,
         extracted: X,
         next: Proceed<P, G>,
-    ) -> impl Future<Output = ResultOf<S, E>> + Send {
+    ) -> impl Future<Output = ResultOf<S, E, Out>> + Send {
         self(extracted, next)
     }
 }
 
-impl<S, E, D, G, P, U, M> RouteLayer<S, E, D, G, P, U, MiddlewareMarker> for M
+impl<S, E, D, G, P, U, Out, M> RouteLayer<S, E, D, G, P, U, MiddlewareMarker, Out> for M
 where
     U: Routable,
     G: Send,
-    P: super::plan::Run<S, E, G>,
-    M: Middleware<S, E, D, U>,
+    P: super::plan::Run<S, E, G, Out>,
+    M: Middleware<S, E, D, U, Out>,
 {
     type Extracted = M::Extracted;
 
@@ -499,7 +570,7 @@ where
         &self,
         extracted: M::Extracted,
         next: Proceed<P, G>,
-    ) -> impl Future<Output = ResultOf<S, E>> + Send {
+    ) -> impl Future<Output = ResultOf<S, E, Out>> + Send {
         self.call(extracted, next)
     }
 }
@@ -535,35 +606,35 @@ pub struct UnwrapHandler<M>(PhantomData<fn(M)>);
     message = "invalid handler for event `{Raw}`",
     note = "expected an async function taking the event (or `T` for fallible `Result<T, Err>` matchers), an optional Grant<G> (with .authorize(...) on the router), then extracted parameters"
 )]
-pub trait RouteHandler<Raw, G, Args, Marker, S, E>: Send + Sync {
+pub trait RouteHandler<Raw, G, Args, Marker, S, E, Out = ()>: Send + Sync {
     /// Invoke the route handler on the matcher's raw output.
     fn call_route(
         &self,
         input: Raw,
         grant: G,
         args: Args,
-    ) -> impl Future<Output = ResultOf<S, E>> + Send;
+    ) -> impl Future<Output = ResultOf<S, E, Out>> + Send;
 }
 
-impl<I, G, Args, M, H, S, E> RouteHandler<I, G, Args, DirectHandler<M>, S, E> for H
+impl<I, G, Args, M, H, S, E, Out> RouteHandler<I, G, Args, DirectHandler<M>, S, E, Out> for H
 where
     I: Send,
     G: Send,
     Args: Send,
-    H: Handler<I, G, Args, M, Output = ResultOf<S, E>>,
+    H: Handler<I, G, Args, M, Output = ResultOf<S, E, Out>>,
 {
     fn call_route(
         &self,
         input: I,
         grant: G,
         args: Args,
-    ) -> impl Future<Output = ResultOf<S, E>> + Send {
+    ) -> impl Future<Output = ResultOf<S, E, Out>> + Send {
         self.call(input, grant, args)
     }
 }
 
-impl<T, Err, G, Args, M, H, S, E> RouteHandler<Result<T, Err>, G, Args, UnwrapHandler<M>, S, E>
-    for H
+impl<T, Err, G, Args, M, H, S, E, Out>
+    RouteHandler<Result<T, Err>, G, Args, UnwrapHandler<M>, S, E, Out> for H
 where
     T: Send,
     Err: Into<E> + Send,
@@ -571,9 +642,10 @@ where
     Args: Send,
     S: Send,
     E: Send,
-    H: Handler<T, G, Args, M, Output = ResultOf<S, E>>,
+    Out: Send,
+    H: Handler<T, G, Args, M, Output = ResultOf<S, E, Out>>,
 {
-    async fn call_route(&self, input: Result<T, Err>, grant: G, args: Args) -> ResultOf<S, E> {
+    async fn call_route(&self, input: Result<T, Err>, grant: G, args: Args) -> ResultOf<S, E, Out> {
         match input {
             Ok(value) => self.call(value, grant, args).await,
             Err(err) => Err(err.into()),

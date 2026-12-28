@@ -25,6 +25,8 @@ use core::future::Future;
 #[cfg(feature = "std")]
 use core::pin::Pin;
 #[cfg(feature = "std")]
+use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "std")]
 use core::time::Duration;
 #[cfg(feature = "std")]
 use std::sync::{Arc, Mutex, PoisonError};
@@ -536,7 +538,23 @@ where
         D: Sync + 'static,
         M: Send + Sync + 'static,
         T: Send + 'static,
-        C: for<'a> WaitCallback<'a, T, S, E, D, M> + Send + 'static,
+        C: for<'a> WaitCallback<'a, T, S, E, D, M, ()> + Send + 'static,
+    {
+        self.then_reply(continuation)
+    }
+
+    /// Attach a continuation returning a typed reply `R` via [`Change::Reply`] or
+    /// [`Change::SetAndReply`].
+    #[cfg(feature = "std")]
+    pub fn then_reply<S, E, D, R, C>(self, continuation: C) -> WaitPlan<S, E, D, M, R>
+    where
+        S: Send + Sync + 'static,
+        E: Send + 'static,
+        D: Sync + 'static,
+        M: Send + Sync + 'static,
+        R: Send + 'static,
+        T: Send + 'static,
+        C: for<'a> WaitCallback<'a, T, S, E, D, M, R> + Send + 'static,
     {
         WaitPlan {
             runner: Box::new(FnOnceWaitRunner {
@@ -969,58 +987,60 @@ impl WaitScope<'_> {
     }
 
     #[cfg(feature = "std")]
-    pub(crate) fn map_armed_error<S, E, T, D, M, F>(self, map: &Arc<F>)
+    pub(crate) fn map_armed_error<S, E, T, D, M, R, F>(self, map: &Arc<F>)
     where
         S: Send + Sync + 'static,
         E: Send + 'static,
         T: Send + 'static,
         D: Sync + 'static,
         M: Send + Sync + 'static,
+        R: Send + 'static,
         F: Fn(E) -> T + Send + Sync + 'static,
     {
         if let Some(cell) = self.cell {
-            cell.map_armed_error::<S, E, T, D, M, F>(map);
+            cell.map_armed_error::<S, E, T, D, M, R, F>(map);
         }
     }
 }
 
 #[cfg(feature = "std")]
-type BoxedTurnFuture<'a, S, E> = Pin<Box<dyn Future<Output = Result<Change<S>, E>> + Send + 'a>>;
+type BoxedTurnFuture<'a, S, E, R = ()> =
+    Pin<Box<dyn Future<Output = Result<Change<S, R>, E>> + Send + 'a>>;
 
 #[cfg(feature = "std")]
-type WaitRunnerMarker<M, T, S, D, E> = PhantomData<fn(M, T, S, D) -> E>;
+type WaitRunnerMarker<M, T, S, D, E, R> = PhantomData<fn(M, T, S, D) -> Result<R, E>>;
 
 #[cfg(feature = "std")]
-enum WaitMatch<'a, S, E, D, M> {
-    Matched(BoxedTurnFuture<'a, S, E>),
-    Missed(Box<dyn WaitRunner<S, E, D, M>>),
+enum WaitMatch<'a, S, E, D, M, R = ()> {
+    Matched(BoxedTurnFuture<'a, S, E, R>),
+    Missed(Box<dyn WaitRunner<S, E, D, M, R>>),
 }
 
 #[cfg(feature = "std")]
-trait WaitRunner<S, E, D, M>: Send {
-    fn step(self: Box<Self>, ctx: Context<'_, S, D, M>) -> WaitMatch<'_, S, E, D, M>;
+trait WaitRunner<S, E, D, M, R = ()>: Send {
+    fn step(self: Box<Self>, ctx: Context<'_, S, D, M>) -> WaitMatch<'_, S, E, D, M, R>;
 }
 
 #[cfg(feature = "std")]
-trait MissRunner<S, E, D, M>: Send + Sync {
-    fn run<'a>(&self, ctx: Context<'a, S, D, M>) -> BoxedTurnFuture<'a, S, E>;
+trait MissRunner<S, E, D, M, R = ()>: Send + Sync {
+    fn run<'a>(&self, ctx: Context<'a, S, D, M>) -> BoxedTurnFuture<'a, S, E, R>;
 }
 
 /// Higher-ranked continuation callback accepted by [`WaitSpec::then`].
 #[cfg(feature = "std")]
-pub trait WaitCallback<'a, T, S: 'a, E, D: 'a, M: 'a>: Send {
+pub trait WaitCallback<'a, T, S: 'a, E, D: 'a, M: 'a, R = ()>: Send {
     /// Future returned by this continuation.
-    type Fut: Future<Output = Result<Change<S>, E>> + Send + 'a;
+    type Fut: Future<Output = Result<Change<S, R>, E>> + Send + 'a;
 
     /// Invoke the continuation once with the extracted value and turn context.
     fn call(self, value: T, ctx: Context<'a, S, D, M>) -> Self::Fut;
 }
 
 #[cfg(feature = "std")]
-impl<'a, T, S: 'a, E, D: 'a, M: 'a, F, Fut> WaitCallback<'a, T, S, E, D, M> for F
+impl<'a, T, S: 'a, E, D: 'a, M: 'a, R, F, Fut> WaitCallback<'a, T, S, E, D, M, R> for F
 where
     F: FnOnce(T, Context<'a, S, D, M>) -> Fut + Send,
-    Fut: Future<Output = Result<Change<S>, E>> + Send + 'a,
+    Fut: Future<Output = Result<Change<S, R>, E>> + Send + 'a,
 {
     type Fut = Fut;
 
@@ -1031,19 +1051,19 @@ where
 
 /// Higher-ranked miss-policy callback accepted by [`WaitPlan::on_miss`].
 #[cfg(feature = "std")]
-pub trait MissCallback<'a, S: 'a, E, D: 'a, M: 'a>: Send + Sync {
+pub trait MissCallback<'a, S: 'a, E, D: 'a, M: 'a, R = ()>: Send + Sync {
     /// Future returned by this miss handler.
-    type Fut: Future<Output = Result<Change<S>, E>> + Send + 'a;
+    type Fut: Future<Output = Result<Change<S, R>, E>> + Send + 'a;
 
     /// Invoke the miss handler when unexpected regular input arrives.
     fn call(&self, ctx: Context<'a, S, D, M>) -> Self::Fut;
 }
 
 #[cfg(feature = "std")]
-impl<'a, S: 'a, E, D: 'a, M: 'a, F, Fut> MissCallback<'a, S, E, D, M> for F
+impl<'a, S: 'a, E, D: 'a, M: 'a, R, F, Fut> MissCallback<'a, S, E, D, M, R> for F
 where
     F: Fn(Context<'a, S, D, M>) -> Fut + Send + Sync,
-    Fut: Future<Output = Result<Change<S>, E>> + Send + 'a,
+    Fut: Future<Output = Result<Change<S, R>, E>> + Send + 'a,
 {
     type Fut = Fut;
 
@@ -1053,14 +1073,14 @@ where
 }
 
 #[cfg(feature = "std")]
-struct FnOnceWaitRunner<M, T, F, C, S, E, D> {
+struct FnOnceWaitRunner<M, T, F, C, S, E, D, R> {
     extract: F,
     continuation: C,
-    marker: WaitRunnerMarker<M, T, S, D, E>,
+    marker: WaitRunnerMarker<M, T, S, D, E, R>,
 }
 
 #[cfg(feature = "std")]
-impl<M, T, F, C, S, E, D> WaitRunner<S, E, D, M> for FnOnceWaitRunner<M, T, F, C, S, E, D>
+impl<M, T, F, C, S, E, D, R> WaitRunner<S, E, D, M, R> for FnOnceWaitRunner<M, T, F, C, S, E, D, R>
 where
     M: Send + Sync + 'static,
     T: Send + 'static,
@@ -1068,9 +1088,10 @@ where
     S: Send + Sync + 'static,
     E: Send + 'static,
     D: Sync + 'static,
-    C: for<'a> WaitCallback<'a, T, S, E, D, M> + Send + 'static,
+    R: Send + 'static,
+    C: for<'a> WaitCallback<'a, T, S, E, D, M, R> + Send + 'static,
 {
-    fn step(self: Box<Self>, ctx: Context<'_, S, D, M>) -> WaitMatch<'_, S, E, D, M> {
+    fn step(self: Box<Self>, ctx: Context<'_, S, D, M>) -> WaitMatch<'_, S, E, D, M, R> {
         match (self.extract)(ctx.update) {
             Some(value) => WaitMatch::Matched(Box::pin(self.continuation.call(value, ctx))),
             None => WaitMatch::Missed(self),
@@ -1079,21 +1100,25 @@ where
 }
 
 #[cfg(feature = "std")]
-struct FnMissRunner<F, S, E, D, M> {
+type MissRunnerMarker<S, E, D, M, R> = fn(S, D, M) -> Result<R, E>;
+
+#[cfg(feature = "std")]
+struct FnMissRunner<F, S, E, D, M, R> {
     handler: F,
-    marker: PhantomData<fn(S, D, M) -> E>,
+    marker: PhantomData<MissRunnerMarker<S, E, D, M, R>>,
 }
 
 #[cfg(feature = "std")]
-impl<F, S, E, D, M> MissRunner<S, E, D, M> for FnMissRunner<F, S, E, D, M>
+impl<F, S, E, D, M, R> MissRunner<S, E, D, M, R> for FnMissRunner<F, S, E, D, M, R>
 where
     S: Send + Sync + 'static,
     E: Send + 'static,
     D: Sync + 'static,
     M: Send + Sync + 'static,
-    F: for<'a> MissCallback<'a, S, E, D, M> + Send + Sync + 'static,
+    R: Send + 'static,
+    F: for<'a> MissCallback<'a, S, E, D, M, R> + Send + Sync + 'static,
 {
-    fn run<'a>(&self, ctx: Context<'a, S, D, M>) -> BoxedTurnFuture<'a, S, E> {
+    fn run<'a>(&self, ctx: Context<'a, S, D, M>) -> BoxedTurnFuture<'a, S, E, R> {
         Box::pin(self.handler.call(ctx))
     }
 }
@@ -1103,30 +1128,31 @@ where
 struct DetachedWaitCell(Arc<TurnWaitCell>);
 
 #[cfg(feature = "std")]
-struct MappedWaitRunner<S, E, T, D, M, F> {
-    inner: Box<dyn WaitRunner<S, E, D, M>>,
+struct MappedWaitRunner<S, E, T, D, M, R, F> {
+    inner: Box<dyn WaitRunner<S, E, D, M, R>>,
     map: Arc<F>,
     marker: PhantomData<fn(E) -> T>,
 }
 
 #[cfg(feature = "std")]
-impl<S, E, T, D, M, F> WaitRunner<S, T, D, M> for MappedWaitRunner<S, E, T, D, M, F>
+impl<S, E, T, D, M, R, F> WaitRunner<S, T, D, M, R> for MappedWaitRunner<S, E, T, D, M, R, F>
 where
     S: Send + Sync + 'static,
     E: Send + 'static,
     T: Send + 'static,
     D: Sync + 'static,
     M: Send + Sync + 'static,
+    R: Send + 'static,
     F: Fn(E) -> T + Send + Sync + 'static,
 {
-    fn step(self: Box<Self>, ctx: Context<'_, S, D, M>) -> WaitMatch<'_, S, T, D, M> {
+    fn step(self: Box<Self>, ctx: Context<'_, S, D, M>) -> WaitMatch<'_, S, T, D, M, R> {
         let Self { inner, map, .. } = *self;
         let wait_scope = ctx.wait;
         match inner.step(ctx) {
             WaitMatch::Matched(fut) => WaitMatch::Matched(Box::pin(async move {
                 let result = fut.await.map_err(|err| (map)(err));
                 if result.is_ok() {
-                    wait_scope.map_armed_error::<S, E, T, D, M, F>(&map);
+                    wait_scope.map_armed_error::<S, E, T, D, M, R, F>(&map);
                 }
                 result
             })),
@@ -1140,30 +1166,31 @@ where
 }
 
 #[cfg(feature = "std")]
-struct MappedMissRunner<S, E, T, D, M, F> {
-    inner: Arc<dyn MissRunner<S, E, D, M>>,
+struct MappedMissRunner<S, E, T, D, M, R, F> {
+    inner: Arc<dyn MissRunner<S, E, D, M, R>>,
     map: Arc<F>,
     marker: PhantomData<fn(E) -> T>,
 }
 
 #[cfg(feature = "std")]
-impl<S, E, T, D, M, F> MissRunner<S, T, D, M> for MappedMissRunner<S, E, T, D, M, F>
+impl<S, E, T, D, M, R, F> MissRunner<S, T, D, M, R> for MappedMissRunner<S, E, T, D, M, R, F>
 where
     S: Send + Sync + 'static,
     E: Send + 'static,
     T: Send + 'static,
     D: Sync + 'static,
     M: Send + Sync + 'static,
+    R: Send + 'static,
     F: Fn(E) -> T + Send + Sync + 'static,
 {
-    fn run<'a>(&self, ctx: Context<'a, S, D, M>) -> BoxedTurnFuture<'a, S, T> {
+    fn run<'a>(&self, ctx: Context<'a, S, D, M>) -> BoxedTurnFuture<'a, S, T, R> {
         let map = Arc::clone(&self.map);
         let wait_scope = ctx.wait;
         let fut = self.inner.run(ctx);
         Box::pin(async move {
             let result = fut.await.map_err(|err| (map)(err));
             if result.is_ok() {
-                wait_scope.map_armed_error::<S, E, T, D, M, F>(&map);
+                wait_scope.map_armed_error::<S, E, T, D, M, R, F>(&map);
             }
             result
         })
@@ -1172,16 +1199,16 @@ where
 
 /// Configured short `wait` ready to be armed on an actor via [`WaitHandle::arm`].
 #[cfg(feature = "std")]
-pub struct WaitPlan<S, E, D, M = DefaultEvent> {
-    runner: Box<dyn WaitRunner<S, E, D, M>>,
-    miss: Option<Arc<dyn MissRunner<S, E, D, M>>>,
+pub struct WaitPlan<S, E, D, M = DefaultEvent, R = ()> {
+    runner: Box<dyn WaitRunner<S, E, D, M, R>>,
+    miss: Option<Arc<dyn MissRunner<S, E, D, M, R>>>,
     bypass: fn(&M) -> bool,
     timeout: Option<Duration>,
     deadline_ms: Option<u64>,
 }
 
 #[cfg(feature = "std")]
-impl<S, E, D, M> fmt::Debug for WaitPlan<S, E, D, M> {
+impl<S, E, D, M, R> fmt::Debug for WaitPlan<S, E, D, M, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WaitPlan")
             .field("has_miss_handler", &self.miss.is_some())
@@ -1192,12 +1219,13 @@ impl<S, E, D, M> fmt::Debug for WaitPlan<S, E, D, M> {
 }
 
 #[cfg(feature = "std")]
-impl<S, E, D, M> WaitPlan<S, E, D, M>
+impl<S, E, D, M, R> WaitPlan<S, E, D, M, R>
 where
     S: Send + Sync + 'static,
     E: Send + 'static,
     D: Sync + 'static,
     M: Send + Sync + 'static,
+    R: Send + 'static,
 {
     /// Attach an optional miss-policy handler that runs on unexpected
     /// regular input while keeping the wait active.
@@ -1208,7 +1236,7 @@ where
     #[must_use]
     pub fn on_miss<F>(mut self, handler: F) -> Self
     where
-        F: for<'a> MissCallback<'a, S, E, D, M> + Send + Sync + 'static,
+        F: for<'a> MissCallback<'a, S, E, D, M, R> + Send + Sync + 'static,
     {
         self.miss = Some(Arc::new(FnMissRunner {
             handler,
@@ -1238,7 +1266,7 @@ where
         self
     }
 
-    fn map_error<T, F>(self, map: Arc<F>) -> WaitPlan<S, T, D, M>
+    fn map_error<T, F>(self, map: Arc<F>) -> WaitPlan<S, T, D, M, R>
     where
         T: Send + 'static,
         F: Fn(E) -> T + Send + Sync + 'static,
@@ -1250,7 +1278,7 @@ where
                 marker: PhantomData,
             }),
             miss: self.miss.map(|inner| {
-                let mapped: Arc<dyn MissRunner<S, T, D, M>> = Arc::new(MappedMissRunner {
+                let mapped: Arc<dyn MissRunner<S, T, D, M, R>> = Arc::new(MappedMissRunner {
                     inner,
                     map,
                     marker: PhantomData,
@@ -1354,6 +1382,8 @@ struct TurnWaitState {
 #[cfg(feature = "std")]
 pub struct TurnWaitCell {
     attached: bool,
+    touched: AtomicBool,
+    has_stashed: AtomicBool,
     state: Mutex<TurnWaitState>,
 }
 
@@ -1379,6 +1409,8 @@ impl TurnWaitCell {
     pub fn new() -> Self {
         Self {
             attached: true,
+            touched: AtomicBool::new(false),
+            has_stashed: AtomicBool::new(false),
             state: Mutex::new(TurnWaitState::default()),
         }
     }
@@ -1386,12 +1418,15 @@ impl TurnWaitCell {
     fn new_detached() -> Self {
         Self {
             attached: false,
+            touched: AtomicBool::new(false),
+            has_stashed: AtomicBool::new(false),
             state: Mutex::new(TurnWaitState::default()),
         }
     }
 
     fn try_arm_raw(&self, raw: RawArmedWait) -> Result<(), WaitArmError> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.touched.store(true, Ordering::Release);
         if guard.persistent_depth > 0 {
             guard.forbidden_arm_violation = true;
             return Err(WaitArmError::ForbiddenInPersistentStep);
@@ -1405,10 +1440,15 @@ impl TurnWaitCell {
 
     fn set_cancel(&self) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.touched.store(true, Ordering::Release);
         guard.directive = Some(RawWaitDirective::Cancel);
     }
 
+    #[inline]
     fn take(&self) -> Option<RawWaitDirective> {
+        if !self.touched.load(Ordering::Acquire) {
+            return None;
+        }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.directive.take()
     }
@@ -1416,15 +1456,23 @@ impl TurnWaitCell {
     fn stash_wait(&self, wait: ActiveWait) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.stashed_wait = Some(wait);
+        self.has_stashed.store(true, Ordering::Release);
+        self.touched.store(true, Ordering::Release);
     }
 
+    #[inline]
     fn take_stashed_wait(&self) -> Option<ActiveWait> {
+        if !self.has_stashed.load(Ordering::Acquire) {
+            return None;
+        }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.has_stashed.store(false, Ordering::Release);
         guard.stashed_wait.take()
     }
 
     fn enter_persistent_step(&self) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.touched.store(true, Ordering::Release);
         if guard.persistent_depth == 0 {
             guard.forbidden_arm_violation = false;
         }
@@ -1440,6 +1488,9 @@ impl TurnWaitCell {
     }
 
     fn take_forbidden_arm_violation(&self) -> bool {
+        if !self.touched.load(Ordering::Acquire) {
+            return false;
+        }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let violated = guard.forbidden_arm_violation;
         guard.forbidden_arm_violation = false;
@@ -1447,30 +1498,40 @@ impl TurnWaitCell {
     }
 
     /// Clear any uncommitted directive and stashed wait left in the cell.
+    #[inline]
     pub fn clear(&self) {
+        if !self.touched.load(Ordering::Acquire) {
+            return;
+        }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.directive = None;
         guard.stashed_wait = None;
         guard.persistent_depth = 0;
         guard.forbidden_arm_violation = false;
+        self.has_stashed.store(false, Ordering::Release);
+        self.touched.store(false, Ordering::Release);
     }
 
-    fn map_armed_error<S, E, T, D, M, F>(&self, map: &Arc<F>)
+    fn map_armed_error<S, E, T, D, M, R, F>(&self, map: &Arc<F>)
     where
         S: Send + Sync + 'static,
         E: Send + 'static,
         T: Send + 'static,
         D: Sync + 'static,
         M: Send + Sync + 'static,
+        R: Send + 'static,
         F: Fn(E) -> T + Send + Sync + 'static,
     {
+        if !self.touched.load(Ordering::Acquire) {
+            return;
+        }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(RawWaitDirective::Arm(raw)) = guard.directive.take() else {
             return;
         };
         let timeout = raw.timeout;
         let deadline_ms = raw.deadline_ms;
-        match raw.plan.downcast::<WaitPlan<S, E, D, M>>() {
+        match raw.plan.downcast::<WaitPlan<S, E, D, M, R>>() {
             Ok(plan) => {
                 let mapped = plan.map_error(Arc::clone(map));
                 guard.directive = Some(RawWaitDirective::Arm(RawArmedWait {
@@ -1537,6 +1598,22 @@ impl<S, D, M> WaitHandle<S, D, M> {
         D: Sync + 'static,
         M: Send + Sync + 'static,
     {
+        self.try_arm_reply(plan)
+    }
+
+    /// Fallibly arm a typed-reply `plan` (`R != ()`) for the next event arriving at this actor.
+    ///
+    /// # Errors
+    /// Returns [`WaitArmError::Detached`] if the handle was created outside an actor turn
+    /// or [`WaitArmError::ForbiddenInPersistentStep`] if invoked inside a persistent flow step.
+    pub fn try_arm_reply<E, R>(&self, plan: WaitPlan<S, E, D, M, R>) -> Result<(), WaitArmError>
+    where
+        S: Send + Sync + 'static,
+        E: Send + 'static,
+        D: Sync + 'static,
+        M: Send + Sync + 'static,
+        R: Send + 'static,
+    {
         let Some(cell) = &self.cell else {
             return Err(WaitArmError::Detached);
         };
@@ -1563,6 +1640,18 @@ impl<S, D, M> WaitHandle<S, D, M> {
         M: Send + Sync + 'static,
     {
         let _ = self.try_arm(plan);
+    }
+
+    /// Arm a typed-reply `plan` (`R != ()`) for the next event arriving at this actor.
+    pub fn arm_reply<E, R>(&self, plan: WaitPlan<S, E, D, M, R>)
+    where
+        S: Send + Sync + 'static,
+        E: Send + 'static,
+        D: Sync + 'static,
+        M: Send + Sync + 'static,
+        R: Send + 'static,
+    {
+        let _ = self.try_arm_reply(plan);
     }
 
     /// Enter a RAII guard forbidding short waits for the duration of a persistent flow step.
@@ -1669,6 +1758,7 @@ pub struct WaitSlot {
     active: Option<ActiveWait>,
     next_attempt: u64,
     cell: Option<Arc<TurnWaitCell>>,
+    reusable: Option<Arc<TurnWaitCell>>,
 }
 
 #[cfg(feature = "std")]
@@ -1685,7 +1775,7 @@ impl fmt::Debug for WaitSlot {
             .field("active", &self.active)
             .field("next_attempt", &self.next_attempt)
             .field("has_turn_cell", &self.cell.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -1697,6 +1787,7 @@ impl WaitSlot {
             active: None,
             next_attempt: 0,
             cell: None,
+            reusable: None,
         }
     }
 
@@ -1764,7 +1855,13 @@ impl WaitSlot {
         Option<WaitAttemptId>,
     ) {
         let expired = now_ms.and_then(|now| self.expire_if_due(now));
-        let cell = Arc::new(TurnWaitCell::new());
+        let cell = match self.reusable.take() {
+            Some(cell) if Arc::strong_count(&cell) == 1 => {
+                cell.clear();
+                cell
+            }
+            _ => Arc::new(TurnWaitCell::new()),
+        };
         let active_attempt = self.active.as_ref().map(ActiveWait::attempt_id);
         if let Some(active) = self.active.take() {
             cell.stash_wait(active);
@@ -1784,6 +1881,12 @@ impl WaitSlot {
         let cell = self.cell.take();
         let directive = cell.as_deref().and_then(TurnWaitCell::take);
         let stashed = cell.as_deref().and_then(TurnWaitCell::take_stashed_wait);
+        if let Some(cell) = cell
+            && Arc::strong_count(&cell) == 1
+        {
+            cell.clear();
+            self.reusable = Some(cell);
+        }
         let preserved_wait = returned_wait.or(stashed);
         if !succeeded {
             // Failed, timed-out, or panicked turn never commits a new wait or cancel.
@@ -1831,10 +1934,10 @@ impl WaitSlot {
 }
 
 #[cfg(feature = "std")]
-fn restore_active_wait<S, E, D, M>(
+fn restore_active_wait<S, E, D, M, R>(
     attempt_id: WaitAttemptId,
-    runner: Box<dyn WaitRunner<S, E, D, M>>,
-    miss: Option<Arc<dyn MissRunner<S, E, D, M>>>,
+    runner: Box<dyn WaitRunner<S, E, D, M, R>>,
+    miss: Option<Arc<dyn MissRunner<S, E, D, M, R>>>,
     bypass: fn(&M) -> bool,
     timeout: Option<Duration>,
     deadline_ms: Option<u64>,
@@ -1844,6 +1947,7 @@ where
     E: Send + 'static,
     D: Sync + 'static,
     M: Send + Sync + 'static,
+    R: Send + 'static,
 {
     ActiveWait {
         attempt_id,
@@ -1864,42 +1968,45 @@ where
 /// Execute one actor turn against any pre-stashed wait in `cell` and `program`,
 /// enforcing matcher, bypass, and miss-policy evaluation order.
 #[cfg(feature = "std")]
-pub async fn run_turn_with_wait<S, E, D, M>(
+pub async fn run_turn_with_wait<S, E, D, M, R>(
     cell: Arc<TurnWaitCell>,
     session: &S,
-    program: &impl Program<S, E, D, M>,
+    program: &impl Program<S, E, D, M, R>,
     update: &M,
-) -> (Result<Change<S>, E>, Option<ActiveWait>, WaitStepKind)
+) -> (Result<Change<S, R>, E>, Option<ActiveWait>, WaitStepKind)
 where
     S: Send + Sync + 'static,
     E: Send + 'static,
     D: Sync + 'static,
     M: Send + Sync + 'static,
+    R: Send + 'static,
 {
-    run_turn_with_wait_in_scope(cell, session, program, update, TurnScope::new()).await
+    let scope = TurnScope::new();
+    run_turn_with_wait_in_scope(cell, session, program, update, &scope).await
 }
 
-/// Execute one actor turn using a pre-seeded [`TurnScope`] (carrying early-filter facts or assembled albums).
+/// Execute one actor turn using a borrowed pre-seeded [`TurnScope`] (carrying early-filter facts or assembled albums).
 #[cfg(feature = "std")]
-pub async fn run_turn_with_wait_in_scope<S, E, D, M>(
+pub async fn run_turn_with_wait_in_scope<S, E, D, M, R>(
     cell: Arc<TurnWaitCell>,
     session: &S,
-    program: &impl Program<S, E, D, M>,
+    program: &impl Program<S, E, D, M, R>,
     update: &M,
-    turn_scope: TurnScope,
-) -> (Result<Change<S>, E>, Option<ActiveWait>, WaitStepKind)
+    turn_scope: &TurnScope,
+) -> (Result<Change<S, R>, E>, Option<ActiveWait>, WaitStepKind)
 where
     S: Send + Sync + 'static,
     E: Send + 'static,
     D: Sync + 'static,
     M: Send + Sync + 'static,
+    R: Send + 'static,
 {
-    let ctx = Context::with_wait_and_scope(
+    let ctx = Context::with_wait_and_scope_ref(
         session,
         program.dependencies(),
         update,
         WaitScope::attached(&cell),
-        turn_scope.clone(),
+        turn_scope,
     );
 
     let Some(entry) = cell.take_stashed_wait() else {
@@ -1911,7 +2018,7 @@ where
     let timeout = entry.raw.timeout;
     let deadline_ms = entry.raw.deadline_ms;
 
-    let Ok(plan) = entry.raw.plan.downcast::<WaitPlan<S, E, D, M>>() else {
+    let Ok(plan) = entry.raw.plan.downcast::<WaitPlan<S, E, D, M, R>>() else {
         // Program types changed across turns (only possible in ad-hoc unit tests);
         // drop the incompatible continuation rather than panicking and route normally.
         let result = program.dispatch_in(ctx).await;
@@ -1935,7 +2042,7 @@ where
                 let restored =
                     restore_active_wait(attempt_id, runner, miss, bypass, timeout, deadline_ms);
                 cell.stash_wait(restored);
-                let bypass_ctx = Context::with_wait_and_scope(
+                let bypass_ctx = Context::with_wait_and_scope_ref(
                     session,
                     program.dependencies(),
                     update,
@@ -1954,7 +2061,7 @@ where
                     deadline_ms,
                 );
                 cell.stash_wait(restored);
-                let miss_ctx = Context::with_wait_and_scope(
+                let miss_ctx = Context::with_wait_and_scope_ref(
                     session,
                     program.dependencies(),
                     update,

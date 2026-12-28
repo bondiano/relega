@@ -24,7 +24,6 @@ pub mod bot;
 pub mod business;
 #[cfg(feature = "cbor")]
 pub mod cbor;
-#[cfg(feature = "telegram")]
 pub mod command;
 #[cfg(feature = "telegram")]
 pub mod deep_link;

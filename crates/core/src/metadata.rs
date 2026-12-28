@@ -7,10 +7,182 @@
 use alloc::borrow::ToOwned;
 #[cfg(feature = "telegram")]
 use alloc::collections::{BTreeMap, BTreeSet};
-#[cfg(feature = "telegram")]
 use alloc::string::String;
-#[cfg(feature = "telegram")]
 use alloc::vec::Vec;
+
+/// Bitmask representing interest in every possible event (opaque or non-Telegram).
+pub const ALL_UPDATE_MASK: u64 = u64::MAX;
+
+/// Bit reserved for unknown/unrecognized Telegram update kinds.
+pub const UNKNOWN_UPDATE_BIT: u64 = 1_u64 << 62;
+
+/// Map one Telegram [`UpdateKind`] to a unique single-bit mask (`0..=28`) for O(1) subtree pruning.
+#[cfg(feature = "telegram")]
+#[must_use]
+pub const fn update_kind_bit(kind: UpdateKind) -> u64 {
+    match kind {
+        UpdateKind::Message => 1_u64 << 0,
+        UpdateKind::EditedMessage => 1_u64 << 1,
+        UpdateKind::ChannelPost => 1_u64 << 2,
+        UpdateKind::EditedChannelPost => 1_u64 << 3,
+        UpdateKind::BusinessConnection => 1_u64 << 4,
+        UpdateKind::BusinessMessage => 1_u64 << 5,
+        UpdateKind::EditedBusinessMessage => 1_u64 << 6,
+        UpdateKind::DeletedBusinessMessages => 1_u64 << 7,
+        UpdateKind::GuestMessage => 1_u64 << 8,
+        UpdateKind::MessageReaction => 1_u64 << 9,
+        UpdateKind::MessageReactionCount => 1_u64 << 10,
+        UpdateKind::InlineQuery => 1_u64 << 11,
+        UpdateKind::ChosenInlineResult => 1_u64 << 12,
+        UpdateKind::CallbackQuery => 1_u64 << 13,
+        UpdateKind::WidgetQuery => 1_u64 << 14,
+        UpdateKind::SharedWidgetQuery => 1_u64 << 15,
+        UpdateKind::ShippingQuery => 1_u64 << 16,
+        UpdateKind::PreCheckoutQuery => 1_u64 << 17,
+        UpdateKind::PurchasedPaidMedia => 1_u64 << 18,
+        UpdateKind::Poll => 1_u64 << 19,
+        UpdateKind::PollAnswer => 1_u64 << 20,
+        UpdateKind::MyChatMember => 1_u64 << 21,
+        UpdateKind::ChatMember => 1_u64 << 22,
+        UpdateKind::ChatJoinRequest => 1_u64 << 23,
+        UpdateKind::ChatBoost => 1_u64 << 24,
+        UpdateKind::RemovedChatBoost => 1_u64 << 25,
+        UpdateKind::ManagedBot => 1_u64 << 26,
+        UpdateKind::Subscription => 1_u64 << 27,
+        UpdateKind::StoppedMessageGeneration => 1_u64 << 28,
+        _ => UNKNOWN_UPDATE_BIT,
+    }
+}
+
+/// Static declaration-order descriptor of one leaf route inside an assembled program.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat diagnostic flags mirror static route descriptor attributes"
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteDescriptor {
+    /// Outermost-to-innermost named groups enclosing this route.
+    pub group_path: Vec<String>,
+    /// Optional scene stage name guarding this route (if enclosed by `.in_stage(...)`).
+    pub stage: Option<String>,
+    /// Optional matcher or explicit `.on_named(...)` label.
+    pub leaf: Option<String>,
+    /// Rust type name of the registered handler function.
+    pub handler: &'static str,
+    /// Bitmask of event kinds accepted by this route (`ALL_UPDATE_MASK` when opaque).
+    pub update_mask: u64,
+    /// True when the matcher is opaque (e.g. `fallback`, custom closure, or `text` wildcard).
+    pub is_opaque: bool,
+    /// True when this route is enclosed by one or more `.run_if(...)` guards.
+    pub has_guard: bool,
+    /// True when this route is enclosed by `.authorize(...)`.
+    pub has_auth: bool,
+    /// Number of middleware `.layer(...)` wrappers enclosing this route.
+    pub layers: usize,
+    /// True when this route matches any update of its kind without narrower filtering (catch-all).
+    pub is_catch_all: bool,
+}
+
+impl RouteDescriptor {
+    /// Join group path and optional leaf label with `/`.
+    #[must_use]
+    pub fn path(&self) -> String {
+        let mut out = self.group_path.join("/");
+        if let Some(leaf) = &self.leaf {
+            if !out.is_empty() {
+                out.push('/');
+            }
+            out.push_str(leaf);
+        }
+        out
+    }
+}
+
+/// Static warning reported when an earlier catch-all route may shadow a later route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShadowWarning {
+    /// Zero-based declaration index of the broader earlier route.
+    pub earlier_index: usize,
+    /// Path or handler label of the earlier route.
+    pub earlier_path: String,
+    /// Zero-based declaration index of the shadowed later route.
+    pub shadowed_index: usize,
+    /// Path or handler label of the shadowed route.
+    pub shadowed_path: String,
+    /// Short human-readable explanation of why shadowing occurs.
+    pub reason: String,
+}
+
+/// Static assembly-time route topology collected from a [`crate::bot::Program`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProgramTopology {
+    /// Routes in exact declaration / evaluation order.
+    pub routes: Vec<RouteDescriptor>,
+}
+
+impl ProgramTopology {
+    /// Create an empty topology.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self { routes: Vec::new() }
+    }
+
+    /// Append another topology preserving declaration order.
+    pub fn extend(&mut self, other: Self) {
+        self.routes.extend(other.routes);
+    }
+
+    /// Detect routes that are statically shadowed by an earlier unguarded catch-all route.
+    #[must_use]
+    pub fn shadowed_routes(&self) -> Vec<ShadowWarning> {
+        let mut warnings = Vec::new();
+        for (idx, later) in self.routes.iter().enumerate() {
+            for (prev_idx, earlier) in self.routes[..idx].iter().enumerate() {
+                if !earlier.is_catch_all || earlier.has_guard {
+                    continue;
+                }
+                let stage_covers = earlier.stage.is_none() || earlier.stage == later.stage;
+                let mask_covers = earlier.is_opaque
+                    || (later.update_mask != 0
+                        && (earlier.update_mask & later.update_mask) == later.update_mask);
+                if stage_covers && mask_covers {
+                    let earlier_label = {
+                        let p = earlier.path();
+                        if p.is_empty() {
+                            String::from(earlier.handler)
+                        } else {
+                            p
+                        }
+                    };
+                    let later_label = {
+                        let p = later.path();
+                        if p.is_empty() {
+                            String::from(later.handler)
+                        } else {
+                            p
+                        }
+                    };
+                    let reason = if earlier.is_opaque {
+                        String::from("preceded by an unguarded opaque catch-all route")
+                    } else {
+                        String::from(
+                            "preceded by an unguarded broader route covering the same update kind and stage",
+                        )
+                    };
+                    warnings.push(ShadowWarning {
+                        earlier_index: prev_idx,
+                        earlier_path: earlier_label,
+                        shadowed_index: idx,
+                        shadowed_path: later_label,
+                        reason,
+                    });
+                    break;
+                }
+            }
+        }
+        warnings
+    }
+}
 
 #[cfg(feature = "telegram")]
 use relega_types::model::{BotCommand, BotCommandScope};
@@ -112,6 +284,22 @@ impl UpdateInterest {
     #[must_use]
     pub const fn is_opaque(&self) -> bool {
         matches!(self, Self::Opaque)
+    }
+
+    /// Compute a 64-bit event-kind bitmask for O(1) subtree pruning.
+    #[must_use]
+    pub fn interest_mask(&self) -> u64 {
+        match self {
+            Self::Empty => 0,
+            Self::Opaque => ALL_UPDATE_MASK,
+            Self::Kinds(set) => {
+                let mut mask = 0_u64;
+                for &kind in set {
+                    mask |= update_kind_bit(kind);
+                }
+                mask
+            }
+        }
     }
 }
 
@@ -309,6 +497,19 @@ impl PluginMeta {
         {
             let _ = other;
             self
+        }
+    }
+
+    /// Compute the 64-bit event-kind bitmask for O(1) router subtree pruning.
+    #[must_use]
+    pub fn interest_mask(&self) -> u64 {
+        #[cfg(feature = "telegram")]
+        {
+            self.update_interest.interest_mask()
+        }
+        #[cfg(not(feature = "telegram"))]
+        {
+            ALL_UPDATE_MASK
         }
     }
 

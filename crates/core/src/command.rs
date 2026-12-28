@@ -1,34 +1,57 @@
-//! Typed Telegram slash commands (`BotCommands`) and argument parsing helpers.
+//! Typed slash commands (`BotCommands`) and argument parsing helpers.
 //!
 //! Pair [`BotCommands`] with `#[derive(BotCommands)]` (from `relega-macros`, re-exported
 //! by `relega` and `relega-flow`) to unify command parsing, argument validation, and
-//! `setMyCommands` descriptors in a single enum.
+//! command descriptors in a single enum across Telegram, WebSocket, Discord, CLI, and
+//! `no_std` device transports.
 
 use alloc::borrow::ToOwned;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::error::Error;
+use core::fmt;
 use core::str::{self, FromStr, SplitWhitespace};
 
+#[cfg(feature = "telegram")]
 use relega_types::model::{Message, Update};
-use thiserror::Error;
 
+#[cfg(feature = "telegram")]
 use crate::metadata::CommandSpec;
+#[cfg(feature = "telegram")]
 use crate::router::CommandMatcher;
+#[cfg(feature = "telegram")]
 use crate::update::parse_command;
 
+/// Split a plain text line starting with `/command` (optionally `/command@target`)
+/// into `(name, args)`.
+///
+/// Works on any transport (WebSocket, Discord, CLI, UART) without Telegram types.
+#[must_use]
+pub fn split_text_command(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    let (head, args) = match rest.find(char::is_whitespace) {
+        Some(idx) => (&rest[..idx], rest[idx..].trim()),
+        None => (rest, ""),
+    };
+    let name = head.split('@').next().unwrap_or(head);
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, args))
+}
+
 /// Errors produced when parsing typed command arguments (missing, malformed, or trailing tokens).
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CommandArgsError {
     /// Command was invoked without the required argument (for example `/limit`).
-    #[error("missing required argument for `/{command}`")]
     MissingArgument {
         /// Normalized command name.
         command: String,
     },
     /// Argument failed `FromStr` parsing (for example `/limit abc`).
-    #[error("invalid argument `{raw}` for `/{command}`: {reason}")]
     InvalidArgument {
         /// Normalized command name.
         command: String,
@@ -38,7 +61,6 @@ pub enum CommandArgsError {
         reason: String,
     },
     /// Additional unexpected tokens followed the argument (for example `/limit 5 extra`).
-    #[error("unexpected extra argument `{extra}` for `/{command}`")]
     UnexpectedExtraArgs {
         /// Normalized command name.
         command: String,
@@ -46,6 +68,26 @@ pub enum CommandArgsError {
         extra: String,
     },
 }
+
+impl fmt::Display for CommandArgsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingArgument { command } => {
+                write!(f, "missing required argument for `/{command}`")
+            }
+            Self::InvalidArgument {
+                command,
+                raw,
+                reason,
+            } => write!(f, "invalid argument `{raw}` for `/{command}`: {reason}"),
+            Self::UnexpectedExtraArgs { command, extra } => {
+                write!(f, "unexpected extra argument `{extra}` for `/{command}`")
+            }
+        }
+    }
+}
+
+impl Error for CommandArgsError {}
 
 impl From<CommandArgsError> for String {
     fn from(err: CommandArgsError) -> Self {
@@ -90,7 +132,18 @@ pub trait BotCommands: Sized + Send + 'static {
     /// command received missing, invalid, or extraneous arguments.
     fn parse_command(name: &str, args: &str) -> Option<Result<Self, CommandArgsError>>;
 
+    /// Parse a plain text message starting with `/command` (for WebSocket, Discord,
+    /// CLI, or `no_std` device transports).
+    ///
+    /// Returns `None` if `input` does not start with a recognized command or alias.
+    #[must_use]
+    fn parse_text(input: &str) -> Option<Result<Self, CommandArgsError>> {
+        let (name, args) = split_text_command(input)?;
+        Self::parse_command(name, args)
+    }
+
     /// Build [`CommandSpec`] descriptors from [`Self::DESCRIPTIONS`] for [`crate::metadata::PluginMeta`].
+    #[cfg(feature = "telegram")]
     #[must_use]
     fn command_specs() -> Vec<CommandSpec> {
         Self::DESCRIPTIONS
@@ -101,6 +154,7 @@ pub trait BotCommands: Sized + Send + 'static {
     }
 
     /// Parse directly from a Telegram [`Message`], verifying optional `@bot` targeting.
+    #[cfg(feature = "telegram")]
     #[must_use]
     fn parse_message(
         message: &Message,
@@ -114,6 +168,7 @@ pub trait BotCommands: Sized + Send + 'static {
     }
 
     /// Parse directly from a Telegram [`Update`] (`message` updates only), verifying `@bot` targeting.
+    #[cfg(feature = "telegram")]
     #[must_use]
     fn parse_update(
         update: &Update,
@@ -165,6 +220,7 @@ impl CommandTrigger for &String {
     }
 }
 
+#[cfg(feature = "telegram")]
 impl CommandTrigger for CommandMatcher {
     fn trigger_command_names(&self) -> Vec<String> {
         self.names()

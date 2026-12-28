@@ -2,17 +2,27 @@
 //! Only the selected route can run a policy, middleware, or an async handler.
 
 mod handler;
+mod indexed;
 #[cfg(feature = "telegram")]
 mod message;
+mod radix;
 
 #[doc(hidden)]
 pub mod plan;
 
 use alloc::string::String;
+use alloc::vec::Vec;
+use core::hash::Hash;
 use core::marker::PhantomData;
 use core::ops::{BitAnd, BitOr};
 
-use plan::{At, Authorized, Chain, Empty, Filter, Layer, Named, Route, Run, Select, SplitRoute};
+#[cfg(feature = "telegram")]
+use relega_types::model::Update;
+
+use plan::{
+    At, Authorized, Chain, DescribeCtx, Empty, Filter, GroupStack, Layer, Named, Route, Run,
+    Select, SplitRoute,
+};
 
 // Each selected plan owns its callbacks. Without pointer atomics, clone the
 // callback itself (usually a zero-sized function item) instead of an Arc.
@@ -22,7 +32,7 @@ use alloc::sync::Arc as Stored;
 type Stored<T> = T;
 
 use crate::bot::{Change, Context, DefaultEvent, Plugin};
-use crate::metadata::PluginMeta;
+use crate::metadata::{ALL_UPDATE_MASK, PluginMeta, ProgramTopology};
 use crate::scene::Scene;
 
 #[cfg(feature = "std")]
@@ -32,6 +42,9 @@ pub use handler::{
     Middleware, NotPredicate, OrPredicate, Predicate, PredicateExt, Res, RouteHandler, RouteLayer,
     State, UnwrapHandler, and, not, or, predicate,
 };
+#[cfg(feature = "telegram")]
+pub use indexed::{CallbackPrefixTable, CommandTable};
+pub use indexed::{IndexedPlan, KeyedTable, PathTable, PrefixTable};
 #[cfg(all(feature = "telegram", feature = "std"))]
 pub use message::{AlbumMatcher, album};
 #[cfg(feature = "telegram")]
@@ -75,6 +88,7 @@ pub use message::{
 #[cfg(all(feature = "telegram", feature = "regex"))]
 pub use message::{RegexMatch, RegexMatcher, regex};
 pub use plan::RouteMatch;
+pub use radix::{PathParams, PathPatternError, PathRouter, PrefixTree};
 
 /// Borrow the payload exposed to matchers, policies and extractors.
 /// Return `None` to pass the entire event to the next plugin. A plugin that
@@ -85,6 +99,11 @@ pub trait Routable {
 
     /// Select the payload once for this group of routes.
     fn message(&self) -> Option<&Self::Message>;
+
+    /// Optional 64-bit event-kind bitmask used by [`Router`] for O(1) subtree pruning.
+    fn interest_mask(&self) -> u64 {
+        ALL_UPDATE_MASK
+    }
 }
 
 impl Routable for () {
@@ -124,6 +143,11 @@ pub trait Matcher<U: Routable = DefaultEvent, Marker = ()>: Send + Sync {
     fn metadata(&self) -> PluginMeta {
         PluginMeta::opaque()
     }
+
+    /// True when this matcher matches any update of its kind without narrower filtering.
+    fn is_catch_all(&self) -> bool {
+        false
+    }
 }
 
 impl<U: Routable, I: Send, F> Matcher<U, ClosureMatcherMarker> for F
@@ -153,6 +177,10 @@ where
 
     fn metadata(&self) -> PluginMeta {
         self().metadata()
+    }
+
+    fn is_catch_all(&self) -> bool {
+        self().is_catch_all()
     }
 }
 
@@ -204,6 +232,10 @@ where
 
     fn metadata(&self) -> PluginMeta {
         self.0.metadata().union(self.1.metadata())
+    }
+
+    fn is_catch_all(&self) -> bool {
+        self.0.is_catch_all() || self.1.is_catch_all()
     }
 }
 
@@ -286,8 +318,8 @@ pub enum Access<G, R> {
     Deny(R),
 }
 
-type ResultOf<S, E> = Result<Change<S>, E>;
-type Signature<S, E, D, G, U> = fn(S, D, G, U) -> E;
+type ResultOf<S, E, Out = ()> = Result<Change<S, Out>, E>;
+type Signature<S, E, D, G, U, Out> = fn(S, D, G, U) -> Result<Out, E>;
 
 /// A middleware continuation. Calling `next.run().await` consumes it.
 /// Returning early skips the handler.
@@ -299,9 +331,9 @@ type Signature<S, E, D, G, U> = fn(S, D, G, U) -> E;
 ///     let _ = next.run().await;
 /// }
 /// ```
-pub trait Next<S, E>: Send {
+pub trait Next<S, E, Out = ()>: Send {
     /// Invoke the inner layer or selected handler exactly once.
-    fn run(self) -> impl Future<Output = ResultOf<S, E>> + Send;
+    fn run(self) -> impl Future<Output = ResultOf<S, E, Out>> + Send;
 }
 
 /// Concrete continuation passed to a layer. Prefer `next: impl Next<S, E>`.
@@ -355,17 +387,29 @@ pub struct Proceed<P, G>(P, G);
 /// }
 /// ```
 #[must_use]
-pub struct Router<S, E, D, G = (), R = Empty, U = DefaultEvent> {
+pub struct Router<S, E, D, G = (), R = Empty, U = DefaultEvent, Out = ()> {
     routes: R,
-    signature: PhantomData<Signature<S, E, D, G, U>>,
+    interest_mask: u64,
+    signature: PhantomData<Signature<S, E, D, G, U, Out>>,
 }
 
-impl<S, E, D, G, R, U> Router<S, E, D, G, R, U> {
-    const fn wrap(routes: R) -> Self {
+impl<S, E, D, G, R, U, Out> Router<S, E, D, G, R, U, Out> {
+    const fn wrap_with_mask(routes: R, interest_mask: u64) -> Self {
         Self {
             routes,
+            interest_mask,
             signature: PhantomData,
         }
+    }
+}
+
+impl<S, E, D, G, U, Out, R: Select<S, E, D, G, U, Out>> Router<S, E, D, G, R, U, Out>
+where
+    U: Routable,
+{
+    fn wrap(routes: R) -> Self {
+        let mask = routes.interest_mask();
+        Self::wrap_with_mask(routes, mask)
     }
 }
 
@@ -377,40 +421,47 @@ impl<S, E, D, G> Router<S, E, D, G> {
     }
 }
 
-impl<S, E, D, G, U> Router<S, E, D, G, Empty, U> {
+impl<S, E, D, G, U, Out> Router<S, E, D, G, Empty, U, Out> {
     /// Start a group for an application event implementing [`Routable`].
-    /// The enclosing plugin can infer the event type.
+    /// The enclosing plugin can infer the event type and optional reply type `Out`.
     pub const fn for_event() -> Self {
-        Self::wrap(Empty)
+        Self::wrap_with_mask(Empty, 0)
     }
 }
 
-impl<S, E, D, G> Default for Router<S, E, D, G> {
+impl<S, E, D, G, U, Out> Default for Router<S, E, D, G, Empty, U, Out> {
     fn default() -> Self {
-        Self::new()
+        Self::for_event()
     }
 }
 
-impl<S, E, D, G: Send, U: Routable, R: Select<S, E, D, G, U>> Router<S, E, D, G, R, U> {
+impl<S, E, D, G: Send, U: Routable, Out, R: Select<S, E, D, G, U, Out>>
+    Router<S, E, D, G, R, U, Out>
+{
     /// Append a nested group, preserving registration order and short-circuiting on a hit.
-    pub fn mount<T: Select<S, E, D, G, U>>(
+    pub fn mount<T: Select<S, E, D, G, U, Out>>(
         self,
-        other: Router<S, E, D, G, T, U>,
-    ) -> Router<S, E, D, G, Chain<R, T>, U> {
-        Router::wrap(Chain(self.routes, other.routes))
+        other: Router<S, E, D, G, T, U, Out>,
+    ) -> Router<S, E, D, G, Chain<R, T>, U, Out> {
+        let left_mask = self.interest_mask;
+        let right_mask = other.interest_mask;
+        Router::wrap_with_mask(
+            Chain(self.routes, other.routes, left_mask, right_mask),
+            left_mask | right_mask,
+        )
     }
 
     /// Name this group for [`RouteMatch`] diagnostics and structured tracing.
-    pub fn named(self, name: impl Into<String>) -> Router<S, E, D, G, Named<R>, U> {
-        Router::wrap(Named(self.routes, name.into()))
+    pub fn named(self, name: impl Into<String>) -> Router<S, E, D, G, Named<R>, U, Out> {
+        Router::wrap_with_mask(Named(self.routes, name.into()), self.interest_mask)
     }
 
     /// Build and mount a named child group inline (equivalent to Telega's `scope`).
-    pub fn scope<T: Select<S, E, D, G, U>>(
+    pub fn scope<T: Select<S, E, D, G, U, Out>>(
         self,
         name: impl Into<String>,
-        build: impl FnOnce(Router<S, E, D, G, Empty, U>) -> Router<S, E, D, G, T, U>,
-    ) -> Router<S, E, D, G, Chain<R, Named<T>>, U> {
+        build: impl FnOnce(Router<S, E, D, G, Empty, U, Out>) -> Router<S, E, D, G, T, U, Out>,
+    ) -> Router<S, E, D, G, Chain<R, Named<T>>, U, Out> {
         self.mount(build(Router::for_event()).named(name))
     }
 
@@ -425,11 +476,11 @@ impl<S, E, D, G: Send, U: Routable, R: Select<S, E, D, G, U>> Router<S, E, D, G,
         self,
         extract: X,
         handler: H,
-    ) -> Router<S, E, D, G, impl Select<S, E, D, G, U>, U>
+    ) -> Router<S, E, D, G, impl Select<S, E, D, G, U, Out>, U, Out>
     where
         X: Matcher<U, XM, Output = I>,
         I: Send,
-        H: RouteHandler<I, G, A, M, S, E>,
+        H: RouteHandler<I, G, A, M, S, E, Out>,
         Stored<H>: Clone,
         A: FromContext<S, D, U>,
     {
@@ -447,11 +498,11 @@ impl<S, E, D, G: Send, U: Routable, R: Select<S, E, D, G, U>> Router<S, E, D, G,
         leaf: impl Into<String>,
         extract: X,
         handler: H,
-    ) -> Router<S, E, D, G, impl Select<S, E, D, G, U>, U>
+    ) -> Router<S, E, D, G, impl Select<S, E, D, G, U, Out>, U, Out>
     where
         X: Matcher<U, XM, Output = I>,
         I: Send,
-        H: RouteHandler<I, G, A, M, S, E>,
+        H: RouteHandler<I, G, A, M, S, E, Out>,
         Stored<H>: Clone,
         A: FromContext<S, D, U>,
     {
@@ -474,13 +525,13 @@ impl<S, E, D, G: Send, U: Routable, R: Select<S, E, D, G, U>> Router<S, E, D, G,
         extract: X,
         on_ok: H1,
         on_invalid: H2,
-    ) -> Router<S, E, D, G, impl Select<S, E, D, G, U>, U>
+    ) -> Router<S, E, D, G, impl Select<S, E, D, G, U, Out>, U, Out>
     where
         X: Matcher<U, XM, Output = Result<T, Err>>,
         T: Send,
         Err: Send,
-        H1: Handler<T, G, A1, M1, Output = ResultOf<S, E>>,
-        H2: Handler<Err, (), A2, M2, Output = ResultOf<S, E>>,
+        H1: Handler<T, G, A1, M1, Output = ResultOf<S, E, Out>>,
+        H2: Handler<Err, (), A2, M2, Output = ResultOf<S, E, Out>>,
         Stored<(H1, H2)>: Clone,
         A1: FromContext<S, D, U>,
         A2: FromContext<S, D, U>,
@@ -493,30 +544,104 @@ impl<S, E, D, G: Send, U: Routable, R: Select<S, E, D, G, U>> Router<S, E, D, G,
         )))
     }
 
+    /// Append an `O(1)` hash-indexed table over extracted `(key, payload)` pairs.
+    ///
+    /// Lookup runs in constant time and returns a flat [`IndexedPlan`], keeping the
+    /// enclosing router's `Future` size `O(1)` regardless of how many entries are registered.
+    pub fn on_keyed<K, I, Extract>(
+        self,
+        extract: Extract,
+        build: impl FnOnce(
+            KeyedTable<S, E, D, G, U, K, I, Out, Extract>,
+        ) -> KeyedTable<S, E, D, G, U, K, I, Out, Extract>,
+    ) -> Router<S, E, D, G, impl Select<S, E, D, G, U, Out>, U, Out>
+    where
+        K: Eq + Hash + Send + Sync + 'static,
+        I: Send + 'static,
+        G: 'static,
+        S: 'static,
+        E: 'static,
+        Out: 'static,
+        Extract: Fn(&U::Message) -> Option<(K, I)> + Send + Sync,
+    {
+        self.mount(Router::wrap(build(KeyedTable::new(extract))))
+    }
+
+    /// Append a radix-trie longest-prefix table over extracted `&str` values.
+    ///
+    /// Lookup runs in `O(input.len())` with zero allocations and passes the trailing
+    /// suffix `String` to the selected handler inside a flat [`IndexedPlan`].
+    pub fn on_prefixes<Extract>(
+        self,
+        extract: Extract,
+        build: impl FnOnce(
+            PrefixTable<S, E, D, G, U, Out, Extract>,
+        ) -> PrefixTable<S, E, D, G, U, Out, Extract>,
+    ) -> Router<S, E, D, G, impl Select<S, E, D, G, U, Out>, U, Out>
+    where
+        G: 'static,
+        S: 'static,
+        E: 'static,
+        Out: 'static,
+        Extract: for<'m> Fn(&'m U::Message) -> Option<&'m str> + Send + Sync,
+    {
+        self.mount(Router::wrap(build(PrefixTable::new(extract))))
+    }
+
+    /// Append a parameterized radix-tree path table (`/users/{id}/orders/{oid}`, `/static/*path`).
+    ///
+    /// Resolves static segments before `{param}` and `*wildcard` with backtracking, passing
+    /// [`PathParams`] to the selected handler inside a flat [`IndexedPlan`].
+    pub fn on_paths<Extract>(
+        self,
+        extract: Extract,
+        build: impl FnOnce(
+            PathTable<S, E, D, G, U, Out, Extract>,
+        ) -> PathTable<S, E, D, G, U, Out, Extract>,
+    ) -> Router<S, E, D, G, impl Select<S, E, D, G, U, Out>, U, Out>
+    where
+        G: 'static,
+        S: 'static,
+        E: 'static,
+        Out: 'static,
+        Extract: for<'m> Fn(&'m U::Message) -> Option<&'m str> + Send + Sync,
+    {
+        self.mount(Router::wrap(build(PathTable::new(extract))))
+    }
+
     /// Test a cheap condition once for the entire group, before selecting a route.
     /// Conditions may be a [`Predicate`], `Fn(&U::Message) -> bool`, or `Fn(&U::Message, X) -> bool`.
     pub fn run_if<C: Condition<S, D, M, U>, M>(
         self,
         condition: C,
-    ) -> Router<S, E, D, G, Filter<R, C, M>, U> {
-        Router::wrap(Filter(self.routes, condition, PhantomData))
+    ) -> Router<S, E, D, G, Filter<R, C, M>, U, Out> {
+        Router::wrap_with_mask(
+            Filter(self.routes, condition, PhantomData),
+            self.interest_mask,
+        )
     }
 
     /// Select this group only when the session is at the specified stage.
-    pub fn in_stage(self, stage: S::Stage) -> Router<S, E, D, G, At<R, S::Stage>, U>
+    pub fn in_stage(self, stage: S::Stage) -> Router<S, E, D, G, At<R, S::Stage>, U, Out>
     where
         S: Scene,
     {
-        Router::wrap(At(self.routes, stage))
+        Router::wrap_with_mask(At(self.routes, stage), self.interest_mask)
     }
 
     /// Wrap a matched handler with either a function layer or a reusable [`Middleware`] struct.
-    pub fn layer<L, Marker>(self, layer: L) -> Router<S, E, D, G, impl Select<S, E, D, G, U>, U>
+    pub fn layer<L, Marker>(
+        self,
+        layer: L,
+    ) -> Router<S, E, D, G, impl Select<S, E, D, G, U, Out>, U, Out>
     where
-        L: RouteLayer<S, E, D, G, R::Plan, U, Marker>,
+        L: RouteLayer<S, E, D, G, R::Plan, U, Marker, Out>,
         Stored<L>: Clone,
     {
-        Router::wrap(Layer(self.routes, Stored::<L>::from(layer), PhantomData))
+        Router::wrap_with_mask(
+            Layer(self.routes, Stored::<L>::from(layer), PhantomData),
+            self.interest_mask,
+        )
     }
 
     /// Issue the required grant only after matching. A denial is terminal, even
@@ -525,31 +650,73 @@ impl<S, E, D, G: Send, U: Routable, R: Select<S, E, D, G, U>> Router<S, E, D, G,
         self,
         check: C,
         denied: H,
-    ) -> Router<S, E, D, (), impl Select<S, E, D, (), U>, U>
+    ) -> Router<S, E, D, (), impl Select<S, E, D, (), U, Out>, U, Out>
     where
         X: FromContext<S, D, U>,
         C: Fn(X) -> F + Send + Sync,
         F: Future<Output = Result<Access<G, Reason>, E>> + Send,
-        H: Handler<Reason, (), A, M, Output = ResultOf<S, E>>,
+        H: Handler<Reason, (), A, M, Output = ResultOf<S, E, Out>>,
         Stored<(C, H)>: Clone,
         A: FromContext<S, D, U>,
     {
-        Router::wrap(Authorized(
-            self.routes,
-            Stored::<(C, H)>::from((check, denied)),
-            PhantomData::<fn((G, X, Reason, A, M))>,
-        ))
+        Router::wrap_with_mask(
+            Authorized(
+                self.routes,
+                Stored::<(C, H)>::from((check, denied)),
+                PhantomData::<fn((G, X, Reason, A, M))>,
+            ),
+            self.interest_mask,
+        )
     }
 }
 
-impl<S: Sync, E, D: Sync, U: Routable + Sync, R: Select<S, E, D, (), U>> Plugin<S, E, D, U>
-    for Router<S, E, D, (), R, U>
+#[cfg(feature = "telegram")]
+impl<S: 'static, E: 'static, D, G: Send + 'static, Out: 'static, R: Select<S, E, D, G, Update, Out>>
+    Router<S, E, D, G, R, Update, Out>
 {
-    async fn handle(&self, ctx: Context<'_, S, D, U>) -> ResultOf<S, E> {
-        let Some(msg) = ctx.update.message() else {
-            return Ok(Change::Pass);
+    /// Append an `O(1)` case-insensitive Telegram slash-command table with constant `Future` size.
+    ///
+    /// Parses the leading `/command` once, resolves handlers via a frozen zero-allocation
+    /// hash index, respects `@bot` targeting, and exports descriptions into [`PluginMeta`].
+    pub fn on_commands(
+        self,
+        build: impl FnOnce(CommandTable<S, E, D, G, Out>) -> CommandTable<S, E, D, G, Out>,
+    ) -> Router<S, E, D, G, impl Select<S, E, D, G, Update, Out>, Update, Out> {
+        self.mount(Router::wrap(build(CommandTable::new())))
+    }
+
+    /// Append a radix-indexed Telegram `callback_query` prefix table with constant `Future` size.
+    ///
+    /// Matches the longest registered prefix in `O(data.len())` with zero allocations and
+    /// passes `Callback<String>` carrying the stripped suffix to the selected handler.
+    pub fn on_callback_prefixes(
+        self,
+        build: impl FnOnce(CallbackPrefixTable<S, E, D, G, Out>) -> CallbackPrefixTable<S, E, D, G, Out>,
+    ) -> Router<S, E, D, G, impl Select<S, E, D, G, Update, Out>, Update, Out> {
+        self.mount(Router::wrap(build(CallbackPrefixTable::new())))
+    }
+}
+
+impl<S: Sync, E, D: Sync, U: Routable + Sync, Out, R: Select<S, E, D, (), U, Out>>
+    Plugin<S, E, D, U, Out> for Router<S, E, D, (), R, U, Out>
+{
+    async fn handle(&self, ctx: Context<'_, S, D, U>) -> ResultOf<S, E, Out> {
+        let selected = {
+            let mask = ctx.update.interest_mask();
+            if (self.interest_mask & mask) == 0 {
+                return Ok(Change::Pass);
+            }
+            let Some(msg) = ctx.update.message() else {
+                return Ok(Change::Pass);
+            };
+            #[cfg(feature = "std")]
+            let match_ctx = MatchContext::with_mask(msg, ctx.scope_ref(), mask);
+            #[cfg(not(feature = "std"))]
+            let match_ctx = MatchContext::with_mask(msg, mask);
+            let mut groups = GroupStack::new();
+            self.routes.select(&ctx, &match_ctx, &mut groups)
         };
-        match self.routes.select(&ctx, msg) {
+        match selected {
             Some(plan) => plan.run(()).await,
             None => Ok(Change::Pass),
         }
@@ -557,5 +724,13 @@ impl<S: Sync, E, D: Sync, U: Routable + Sync, R: Select<S, E, D, (), U>> Plugin<
 
     fn metadata(&self) -> PluginMeta {
         self.routes.metadata()
+    }
+
+    fn topology(&self) -> ProgramTopology {
+        let mut groups = Vec::new();
+        let mut routes = Vec::new();
+        self.routes
+            .describe(&mut groups, DescribeCtx::default(), &mut routes);
+        ProgramTopology { routes }
     }
 }

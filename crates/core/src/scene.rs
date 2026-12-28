@@ -15,6 +15,11 @@ pub trait Scene {
 
     /// Read the active step without cloning its data.
     fn stage(&self) -> Self::Stage;
+
+    /// Static diagnostic name of the active stage (derived automatically by `#[derive(Scene)]`).
+    fn stage_name(&self) -> &'static str {
+        ""
+    }
 }
 
 /// A pure decision. The effect executes before the actor accepts a new state.

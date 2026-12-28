@@ -27,31 +27,57 @@ use crate::bot::Change;
 use crate::rate_limit::{RateLimitConfig, RateLimitDecision, RateLimiter};
 use crate::router::{FromContext, Middleware, Next, Routable};
 
-/// Redacted information about a panic caught inside a middleware layer.
+/// Redacted information about a panic caught inside a middleware layer or actor turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PanicInfo {
     /// Human-readable panic payload message when it was `&str` or `String`.
     pub message: String,
+    /// Optional `file:line:col` source location when captured.
+    pub location: Option<String>,
 }
+
+const MAX_PANIC_MESSAGE_BYTES: usize = 512;
 
 impl PanicInfo {
     /// Build a [`PanicInfo`] from an opaque unwind payload.
     #[must_use]
     pub fn from_payload(payload: &(dyn Any + Send)) -> Self {
-        let message = if let Some(text) = payload.downcast_ref::<&str>() {
+        let mut message = if let Some(text) = payload.downcast_ref::<&str>() {
             String::from(*text)
         } else if let Some(text) = payload.downcast_ref::<String>() {
             text.clone()
         } else {
             String::from("handler panicked with non-string payload")
         };
-        Self { message }
+        if message.len() > MAX_PANIC_MESSAGE_BYTES {
+            let mut end = MAX_PANIC_MESSAGE_BYTES;
+            while end > 0 && !message.is_char_boundary(end) {
+                end -= 1;
+            }
+            message.truncate(end);
+            message.push_str("...");
+        }
+        Self {
+            message,
+            location: None,
+        }
+    }
+
+    /// Attach a `file:line` location string when known.
+    #[must_use]
+    pub fn with_location(mut self, location: Option<String>) -> Self {
+        self.location = location;
+        self
     }
 }
 
 impl fmt::Display for PanicInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
+        if let Some(loc) = &self.location {
+            write!(f, "{} (at {loc})", self.message)
+        } else {
+            f.write_str(&self.message)
+        }
     }
 }
 
@@ -110,14 +136,14 @@ where
 }
 
 #[cfg(feature = "std")]
-impl<S, E, D, U, F> Middleware<S, E, D, U> for CatchPanicLayer<F>
+impl<S, E, D, U, Out, F> Middleware<S, E, D, U, Out> for CatchPanicLayer<F>
 where
     U: Routable,
     F: Fn(PanicInfo) -> E + Send + Sync,
 {
     type Extracted = ();
 
-    async fn call<N: Next<S, E>>(&self, (): (), next: N) -> Result<Change<S>, E> {
+    async fn call<N: Next<S, E, Out>>(&self, (): (), next: N) -> Result<Change<S, Out>, E> {
         let fut = match catch_unwind(AssertUnwindSafe(|| next.run())) {
             Ok(fut) => fut,
             Err(payload) => return Err((self.on_panic)(PanicInfo::from_payload(payload.as_ref()))),
@@ -143,10 +169,10 @@ pub const fn logging(name: &'static str) -> LoggingLayer {
     LoggingLayer { name }
 }
 
-impl<S, E, D, U: Routable> Middleware<S, E, D, U> for LoggingLayer {
+impl<S, E, D, U: Routable, Out> Middleware<S, E, D, U, Out> for LoggingLayer {
     type Extracted = ();
 
-    async fn call<N: Next<S, E>>(&self, (): (), next: N) -> Result<Change<S>, E> {
+    async fn call<N: Next<S, E, Out>>(&self, (): (), next: N) -> Result<Change<S, Out>, E> {
         #[cfg(all(feature = "telegram", not(target_os = "none")))]
         tracing::debug!(layer = self.name, "route middleware enter");
         #[cfg(not(all(feature = "telegram", not(target_os = "none"))))]
@@ -181,7 +207,7 @@ where
     }
 }
 
-impl<S, E, D, U, X, F> Middleware<S, E, D, U> for FilterLayer<X, F>
+impl<S, E, D, U, Out, X, F> Middleware<S, E, D, U, Out> for FilterLayer<X, F>
 where
     U: Routable,
     X: FromContext<S, D, U>,
@@ -189,7 +215,7 @@ where
 {
     type Extracted = X;
 
-    async fn call<N: Next<S, E>>(&self, extracted: X, next: N) -> Result<Change<S>, E> {
+    async fn call<N: Next<S, E, Out>>(&self, extracted: X, next: N) -> Result<Change<S, Out>, E> {
         if (self.check)(&extracted) {
             next.run().await
         } else {
@@ -206,10 +232,10 @@ pub struct ErrorHandlerLayer<X, F> {
 }
 
 /// Create an error-handling layer invoked whenever an inner route returns `Err(E)`.
-pub const fn on_error<S, E, X, F, Fut>(handler: F) -> ErrorHandlerLayer<X, F>
+pub const fn on_error<S, E, Out, X, F, Fut>(handler: F) -> ErrorHandlerLayer<X, F>
 where
     F: Fn(E, X) -> Fut + Send + Sync + Clone,
-    Fut: Future<Output = Result<Change<S>, E>> + Send,
+    Fut: Future<Output = Result<Change<S, Out>, E>> + Send,
 {
     ErrorHandlerLayer {
         handler,
@@ -217,18 +243,19 @@ where
     }
 }
 
-impl<S, E, D, U, X, F, Fut> Middleware<S, E, D, U> for ErrorHandlerLayer<X, F>
+impl<S, E, D, U, Out, X, F, Fut> Middleware<S, E, D, U, Out> for ErrorHandlerLayer<X, F>
 where
     U: Routable,
     S: Send,
     E: Send,
+    Out: Send,
     X: FromContext<S, D, U>,
     F: Fn(E, X) -> Fut + Send + Sync,
-    Fut: Future<Output = Result<Change<S>, E>> + Send,
+    Fut: Future<Output = Result<Change<S, Out>, E>> + Send,
 {
     type Extracted = X;
 
-    async fn call<N: Next<S, E>>(&self, extracted: X, next: N) -> Result<Change<S>, E> {
+    async fn call<N: Next<S, E, Out>>(&self, extracted: X, next: N) -> Result<Change<S, Out>, E> {
         match next.run().await {
             Ok(change) => Ok(change),
             Err(err) => (self.handler)(err, extracted).await,
@@ -408,7 +435,7 @@ impl<K, X, C: Clone, F: Clone> Clone for RateLimitLayer<K, X, C, F> {
 /// The in-flight slot guard is held across `next.run().await` and released automatically
 /// on success, error, cancellation, timeout, or panic.
 #[cfg(feature = "std")]
-pub fn rate_limit<K, S, E, X, C, F, Fut>(
+pub fn rate_limit<K, S, E, Out, X, C, F, Fut>(
     limiter: SharedRateLimiter<K>,
     clock: C,
     key_of: fn(&X) -> Option<K>,
@@ -418,7 +445,7 @@ where
     K: Ord + Clone + Send + Sync + 'static,
     C: MillisClock,
     F: Fn(RateLimitDecision, X) -> Fut + Send + Sync + Clone,
-    Fut: Future<Output = Result<Change<S>, E>> + Send,
+    Fut: Future<Output = Result<Change<S, Out>, E>> + Send,
 {
     RateLimitLayer {
         limiter,
@@ -430,18 +457,18 @@ where
 }
 
 #[cfg(feature = "std")]
-impl<K, S, E, D, U, X, C, F, Fut> Middleware<S, E, D, U> for RateLimitLayer<K, X, C, F>
+impl<K, S, E, D, U, Out, X, C, F, Fut> Middleware<S, E, D, U, Out> for RateLimitLayer<K, X, C, F>
 where
     U: Routable,
     K: Ord + Clone + Send + Sync + 'static,
     X: FromContext<S, D, U>,
     C: MillisClock,
     F: Fn(RateLimitDecision, X) -> Fut + Send + Sync,
-    Fut: Future<Output = Result<Change<S>, E>> + Send,
+    Fut: Future<Output = Result<Change<S, Out>, E>> + Send,
 {
     type Extracted = X;
 
-    async fn call<N: Next<S, E>>(&self, extracted: X, next: N) -> Result<Change<S>, E> {
+    async fn call<N: Next<S, E, Out>>(&self, extracted: X, next: N) -> Result<Change<S, Out>, E> {
         let Some(key) = (self.key_of)(&extracted) else {
             return next.run().await;
         };

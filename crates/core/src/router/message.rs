@@ -226,7 +226,7 @@ fn update_chat(update: &Update) -> Option<&Chat> {
     }
 }
 
-fn matches_scoped_bot(
+pub(super) fn matches_scoped_bot(
     parsed_bot: Option<&str>,
     explicit_username: Option<&str>,
     ctx: &MatchContext<'_, Update>,
@@ -303,7 +303,7 @@ impl Matcher<Update> for CommandMatcher {
     type Output = Command;
 
     fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Command> {
-        let parsed = parse_command(message_of(ctx.message)?)?;
+        let parsed = ctx.parsed_command()?;
         let name_ok = self.names.iter().any(|name| parsed.matches_name(name));
         let bot_ok = matches_scoped_bot(parsed.bot_username, self.bot_username.as_deref(), ctx);
         (name_ok && bot_ok).then(|| Command {
@@ -405,7 +405,7 @@ where
     type Output = Result<T, CommandArgsError>;
 
     fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Self::Output> {
-        let parsed = parse_command(message_of(ctx.message)?)?;
+        let parsed = ctx.parsed_command()?;
         if !parsed.matches_name(&self.name)
             || !matches_scoped_bot(parsed.bot_username, self.bot_username.as_deref(), ctx)
         {
@@ -477,7 +477,7 @@ impl<C: BotCommands> Matcher<Update> for BotCommandsMatcher<C> {
     type Output = Result<C, CommandArgsError>;
 
     fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Self::Output> {
-        let parsed = parse_command(message_of(ctx.message)?)?;
+        let parsed = ctx.parsed_command()?;
         if !matches_scoped_bot(parsed.bot_username, self.bot_username.as_deref(), ctx) {
             return None;
         }
@@ -537,7 +537,7 @@ impl Matcher<Update> for DeepLinkStartMatcher {
 
     fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<DeepLinkStart> {
         let message = message_of(ctx.message)?;
-        let parsed = parse_command(message)?;
+        let parsed = ctx.parsed_command()?;
         if !matches_scoped_bot(parsed.bot_username, self.bot_username.as_deref(), ctx) {
             return None;
         }
@@ -1148,6 +1148,10 @@ impl Matcher<Update> for CallbackQueryMatcher {
     fn metadata(&self) -> PluginMeta {
         PluginMeta::for_kind(UpdateKind::CallbackQuery)
     }
+
+    fn is_catch_all(&self) -> bool {
+        true
+    }
 }
 
 /// Match any incoming `callback_query`.
@@ -1174,6 +1178,10 @@ impl Matcher<Update> for CallbackPrefixMatcher {
 
     fn metadata(&self) -> PluginMeta {
         PluginMeta::for_kind(UpdateKind::CallbackQuery)
+    }
+
+    fn is_catch_all(&self) -> bool {
+        true
     }
 }
 
@@ -1212,6 +1220,10 @@ impl<T: Send, F: Fn(&str) -> Option<T> + Send + Sync> Matcher<Update>
     fn metadata(&self) -> PluginMeta {
         PluginMeta::for_kind(UpdateKind::CallbackQuery)
     }
+
+    fn is_catch_all(&self) -> bool {
+        true
+    }
 }
 
 /// Match and decode a callback query using `decode(&str) -> Option<T>`.
@@ -1249,6 +1261,10 @@ impl<T: Send + Sync + 'static> Matcher<Update> for CallbackCodecMatcher<T> {
 
     fn metadata(&self) -> PluginMeta {
         PluginMeta::for_kind(UpdateKind::CallbackQuery)
+    }
+
+    fn is_catch_all(&self) -> bool {
+        true
     }
 }
 
@@ -1304,6 +1320,10 @@ impl<T: CallbackData> Matcher<Update> for CallbackDataMatcher<T> {
 
     fn metadata(&self) -> PluginMeta {
         PluginMeta::for_kind(UpdateKind::CallbackQuery)
+    }
+
+    fn is_catch_all(&self) -> bool {
+        true
     }
 }
 
@@ -1843,6 +1863,10 @@ impl Matcher<Update> for FallbackMatcher {
     fn metadata(&self) -> PluginMeta {
         PluginMeta::opaque()
     }
+
+    fn is_catch_all(&self) -> bool {
+        true
+    }
 }
 
 /// Catch-all fallback matcher accepting any update (disables `allowed_updates` narrowing).
@@ -1867,6 +1891,10 @@ impl<PM, P: Predicate<Update, PM>> Matcher<Update> for FilteredMatcher<P, PM> {
 
     fn metadata(&self) -> PluginMeta {
         PluginMeta::opaque()
+    }
+
+    fn is_catch_all(&self) -> bool {
+        true
     }
 }
 
@@ -1893,6 +1921,10 @@ impl Matcher<Update> for UnknownUpdateMatcher {
 
     fn metadata(&self) -> PluginMeta {
         PluginMeta::opaque()
+    }
+
+    fn is_catch_all(&self) -> bool {
+        true
     }
 }
 

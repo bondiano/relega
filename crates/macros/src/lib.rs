@@ -1,6 +1,7 @@
 //! Derive and declarative macros for Relega scenes, persistent flow steps,
 //! typed bot commands, dialog forms, radio choices, and strongly typed dialogs.
 
+mod actor;
 mod bot_commands;
 mod callback_data;
 mod dialog_dsl;
@@ -33,6 +34,7 @@ use proc_macro::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenSt
 /// #         const NAME: &'static str = "";
 /// #         type Stage;
 /// #         fn stage(&self) -> Self::Stage;
+/// #         fn stage_name(&self) -> &'static str { "" }
 /// #     }
 /// # }
 /// # use scene::Scene;
@@ -96,7 +98,9 @@ pub(crate) fn is_ident(token: Option<&TokenTree>, name: &str) -> bool {
 
 // Attribute arguments and variant payloads arrive as groups. Their internal
 // commas, types and punctuation never participate in the outer grammar.
-pub(crate) fn attributes(tokens: &mut Tokens) -> impl Iterator<Item = Group> {
+pub(crate) fn attributes<I: Iterator<Item = TokenTree>>(
+    tokens: &mut Peekable<I>,
+) -> impl Iterator<Item = Group> {
     from_fn(|| {
         tokens.next_if(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == '#'))?;
         match tokens.next()? {
@@ -216,6 +220,7 @@ fn expand(input: TokenStream) -> Result<TokenStream, Error> {
     let stage = format!("{}Stage", name.to_string().trim_start_matches("r#"));
     let mut variants = String::new();
     let mut arms = String::new();
+    let mut stage_name_arms = String::new();
     let mut items = body.stream().into_iter().peekable();
     while items.peek().is_some() {
         for _ in attributes(&mut items) {}
@@ -232,9 +237,12 @@ fn expand(input: TokenStream) -> Result<TokenStream, Error> {
             ));
         }
 
+        let variant_label = id.to_string();
+        let variant_lit = Literal::string(variant_label.trim_start_matches("r#")).to_string();
         // A struct pattern with '..' also matches unit and tuple variants.
         let _ = write!(variants, "#[doc = \"Stage for {name}::{id}.\"] {id},");
         let _ = write!(arms, "Self::{id} {{ .. }} => {stage}::{id},");
+        let _ = write!(stage_name_arms, "Self::{id} => {variant_lit},");
     }
     if variants.is_empty() {
         return Err((name.span(), "Scene needs at least one variant"));
@@ -247,10 +255,18 @@ fn expand(input: TokenStream) -> Result<TokenStream, Error> {
         "#[doc = \"Routing key for {name}.\"]
          #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
          {vis} enum {stage} {{ {variants} }}
+         impl {stage} {{
+             #[doc = \"Static variant name for `{stage}`.\"]
+             #[must_use]
+             pub const fn as_str(self) -> &'static str {{
+                 match self {{ {stage_name_arms} }}
+             }}
+         }}
          impl {facade}::scene::Scene for {name} {{
              const NAME: &'static str = {scene_name_lit};
              type Stage = {stage};
              fn stage(&self) -> {stage} {{ match self {{ {arms} }} }}
+             fn stage_name(&self) -> &'static str {{ self.stage().as_str() }}
          }}"
     )
     .parse()
@@ -782,6 +798,26 @@ pub fn dialog(input: TokenStream) -> TokenStream {
 pub fn t(input: TokenStream) -> TokenStream {
     translate::expand_translate(input, false)
         .unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Turn a Rust `impl` block into a typed Relega actor (`Plugin` + message/reply enums + typed `*Ref`).
+///
+/// Attribute options:
+/// - `key = <Type>` (required): actor routing key type.
+/// - `state = <Type>` (required): session/state type owned by each actor instance.
+/// - `deps = <Type>` (optional, defaults to `()`): shared dependencies.
+/// - `error = <Type>` (optional, defaults to `Infallible`): turn error type.
+/// - `vis = <vis>` (optional, defaults to `pub(crate)`): visibility for generated items.
+/// - `core_crate = <path>` / `tokio_crate = <path>`: crate path overrides.
+/// - `generate_ref = false`: omit `relega_tokio::DynActors` client generation (for core-only actors).
+///
+/// Annotate methods with `#[ask]`, `#[ask(try)]`, `#[ask(change)]`, `#[tell]`, `#[tell(try)]`,
+/// or `#[tell(change)]`. Special parameters `ctx`, `state` (`&S` or `&mut S` clone-on-write),
+/// `deps`, and `key` are injected automatically (or explicitly via `#[ctx]`, `#[state]`, `#[deps]`,
+/// `#[key]`).
+#[proc_macro_attribute]
+pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
+    actor::expand_actor(attr, item).unwrap_or_else(|(span, message)| diagnostic(span, message))
 }
 
 /// Compile-time validated plural translation lookup against TOML, JSON, or Fluent (`.ftl`) files.

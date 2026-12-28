@@ -1,30 +1,57 @@
-//! Per-update shared turn scope for callback answering, webhook-reply bypass, and typed request facts.
+//! Per-update shared turn scope for callback answering, webhook-reply bypass,
+//! route diagnostics, hop-depth tracking, and typed request facts.
 
 use core::any::{Any, TypeId};
 use core::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::bot::Context;
-use crate::router::{FromContext, Routable};
+use crate::router::{FromContext, Routable, RouteMatch};
 
 #[derive(Default)]
 struct TurnScopeInner {
     answered_callback_id: Option<String>,
-    webhook_reply_bypass_depth: usize,
+    route_match: Option<RouteMatch>,
     extensions: Vec<(TypeId, Box<dyn Any + Send + Sync>)>,
 }
 
+#[derive(Default)]
+struct TurnScopeSlot {
+    webhook_reply_bypass_depth: AtomicUsize,
+    hop_depth: AtomicU16,
+    seeded: OnceLock<()>,
+    inner: Mutex<TurnScopeInner>,
+}
+
+type ScopeSeeder = Arc<dyn Fn(&TurnScope) + Send + Sync>;
+
 /// Per-update shared state carried by [`Context`] for the duration of a single actor turn.
+///
+/// Backing storage is allocated lazily on the first mutation, typed lookup with a
+/// lazy seeder, or owned clone, so turns that never touch scope extensions, callback
+/// claims, or route diagnostics incur zero heap allocations and zero mutex acquisitions.
 ///
 /// Clones point to the same underlying turn state so middleware, plugins, dialogs,
 /// and nested subdialogs observe the exact same callback-answer flag,
-/// webhook-reply bypass guard, and typed per-update values (such as locale state or
-/// early-filter facts).
-/// Every constructed handle (including [`Self::default`] and [`Self::detached`]) is backed
-/// by a live per-turn cell.
-#[derive(Clone)]
+/// webhook-reply bypass guard, route match, hop depth, and typed per-update values.
 pub struct TurnScope {
-    inner: Option<Arc<Mutex<TurnScopeInner>>>,
+    slot: OnceLock<Arc<TurnScopeSlot>>,
+    seeder: Option<ScopeSeeder>,
+    track_routes: bool,
+}
+
+impl Clone for TurnScope {
+    fn clone(&self) -> Self {
+        let arc = Arc::clone(self.materialize());
+        let cloned = OnceLock::new();
+        let _ = cloned.set(arc);
+        Self {
+            slot: cloned,
+            seeder: self.seeder.clone(),
+            track_routes: self.track_routes,
+        }
+    }
 }
 
 impl Default for TurnScope {
@@ -36,31 +63,32 @@ impl Default for TurnScope {
 impl fmt::Debug for TurnScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TurnScope")
-            .field("attached", &self.inner.is_some())
-            .finish()
+            .field("attached", &true)
+            .field("allocated", &self.slot.get().is_some())
+            .field("track_routes", &self.track_routes)
+            .finish_non_exhaustive()
     }
 }
 
 /// RAII guard disabling webhook-reply claiming for the enclosed scope so outbound Bot API
 /// calls return real `message_id` values (required for live-message dialogs and text streaming).
 pub struct WebhookReplyBypassGuard {
-    inner: Option<Arc<Mutex<TurnScopeInner>>>,
+    slot: Arc<TurnScopeSlot>,
 }
 
 impl fmt::Debug for WebhookReplyBypassGuard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WebhookReplyBypassGuard")
-            .field("attached", &self.inner.is_some())
+            .field("attached", &true)
             .finish()
     }
 }
 
 impl Drop for WebhookReplyBypassGuard {
     fn drop(&mut self) {
-        if let Some(inner) = &self.inner {
-            let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.webhook_reply_bypass_depth = guard.webhook_reply_bypass_depth.saturating_sub(1);
-        }
+        self.slot
+            .webhook_reply_bypass_depth
+            .fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -70,7 +98,7 @@ impl Drop for WebhookReplyBypassGuard {
 /// (due to an API error or future cancellation), the claim is released so a retry or fallback
 /// handler in the same turn can still answer the callback query.
 pub struct CallbackAnswerClaim {
-    inner: Arc<Mutex<TurnScopeInner>>,
+    slot: Arc<TurnScopeSlot>,
     callback_query_id: String,
     committed: bool,
 }
@@ -96,7 +124,11 @@ impl Drop for CallbackAnswerClaim {
         if self.committed {
             return;
         }
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self
+            .slot
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if guard.answered_callback_id.as_deref() == Some(self.callback_query_id.as_str()) {
             guard.answered_callback_id = None;
         }
@@ -104,39 +136,125 @@ impl Drop for CallbackAnswerClaim {
 }
 
 impl TurnScope {
-    /// Create a fresh live scope for one incoming update.
-    pub fn new() -> Self {
+    /// Create a fresh live scope for one incoming update with zero upfront allocation.
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
-            inner: Some(Arc::new(Mutex::new(TurnScopeInner::default()))),
+            slot: OnceLock::new(),
+            seeder: None,
+            track_routes: true,
+        }
+    }
+
+    /// Create a fresh live scope with explicit route-match diagnostic recording control.
+    ///
+    /// When `track_routes` is `false`, [`crate::router::Router`] skips building and storing
+    /// [`RouteMatch`] on matched leaves so hot turns incur zero route-label allocations.
+    #[must_use]
+    pub const fn with_route_tracking(track_routes: bool) -> Self {
+        Self {
+            slot: OnceLock::new(),
+            seeder: None,
+            track_routes,
         }
     }
 
     /// Create an isolated fresh live scope for a standalone context handle.
-    pub fn detached() -> Self {
+    #[must_use]
+    pub const fn detached() -> Self {
         Self::new()
+    }
+
+    /// Whether [`crate::router::Router`] should record [`RouteMatch`] diagnostics into this scope.
+    #[inline]
+    #[must_use]
+    pub const fn tracks_routes(&self) -> bool {
+        self.track_routes
+    }
+
+    /// Enable or disable [`RouteMatch`] diagnostic recording for this scope.
+    #[inline]
+    pub const fn set_track_routes(&mut self, enabled: bool) {
+        self.track_routes = enabled;
+    }
+
+    /// Attach a lazy seeder invoked at most once on the first missing typed extension lookup.
+    ///
+    /// Never runs eagerly during `set_route_match`, callback-answer claims, or `materialize`.
+    pub fn set_lazy_seeder(&mut self, seeder: Arc<dyn Fn(&Self) + Send + Sync>) {
+        self.seeder = Some(seeder);
+    }
+
+    #[inline]
+    fn materialize(&self) -> &Arc<TurnScopeSlot> {
+        self.slot.get_or_init(|| Arc::new(TurnScopeSlot::default()))
+    }
+
+    #[inline]
+    fn ensure_seeded(&self) -> Option<&Arc<TurnScopeSlot>> {
+        let seeder = self.seeder.as_ref()?;
+        let slot = self.materialize();
+        slot.seeded.get_or_init(|| seeder(self));
+        Some(slot)
     }
 
     /// Whether this scope is backed by a live per-turn cell.
     #[must_use]
     pub const fn is_attached(&self) -> bool {
-        self.inner.is_some()
+        true
+    }
+
+    /// Current actor-to-actor dispatch hop depth (`0` for external ingress).
+    #[must_use]
+    pub fn hop_depth(&self) -> u16 {
+        self.slot
+            .get()
+            .map_or(0, |slot| slot.hop_depth.load(Ordering::Relaxed))
+    }
+
+    /// Set the actor-to-actor dispatch hop depth for this turn.
+    pub fn set_hop_depth(&self, depth: u16) {
+        if depth == 0 && self.slot.get().is_none() {
+            return;
+        }
+        self.materialize().hop_depth.store(depth, Ordering::Relaxed);
+    }
+
+    /// Record the selected [`RouteMatch`] directly without boxing into `extensions`.
+    pub fn set_route_match(&self, route: RouteMatch) {
+        let mut guard = self
+            .materialize()
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.route_match = Some(route);
+    }
+
+    /// Read the selected [`RouteMatch`] for this turn, if a router leaf matched.
+    #[must_use]
+    pub fn route_match(&self) -> Option<RouteMatch> {
+        let slot = self.slot.get()?;
+        let guard = slot.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.route_match.clone()
     }
 
     /// Record that `callback_query_id` has been answered during this turn.
     pub fn mark_callback_answered(&self, callback_query_id: &str) {
-        if let Some(inner) = &self.inner {
-            let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.answered_callback_id = Some(callback_query_id.to_owned());
-        }
+        let mut guard = self
+            .materialize()
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.answered_callback_id = Some(callback_query_id.to_owned());
     }
 
     /// Returns `true` if `callback_query_id` was already answered during this turn.
     #[must_use]
     pub fn is_callback_answered(&self, callback_query_id: &str) -> bool {
-        let Some(inner) = &self.inner else {
+        let Some(slot) = self.slot.get() else {
             return false;
         };
-        let guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = slot.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.answered_callback_id.as_deref() == Some(callback_query_id)
     }
 
@@ -147,10 +265,11 @@ impl TurnScope {
     /// handlers, dialogs, nested subdialogs, and automatic fallbacks).
     #[must_use]
     pub fn try_claim_callback_answer(&self, callback_query_id: &str) -> bool {
-        let Some(inner) = &self.inner else {
-            return true;
-        };
-        let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self
+            .materialize()
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if guard.answered_callback_id.as_deref() == Some(callback_query_id) {
             return false;
         }
@@ -169,15 +288,15 @@ impl TurnScope {
         &self,
         callback_query_id: &str,
     ) -> Option<CallbackAnswerClaim> {
-        let inner = self.inner.as_ref()?;
-        let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = self.materialize();
+        let mut guard = slot.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.answered_callback_id.as_deref() == Some(callback_query_id) {
             return None;
         }
         guard.answered_callback_id = Some(callback_query_id.to_owned());
         drop(guard);
         Some(CallbackAnswerClaim {
-            inner: Arc::clone(inner),
+            slot: Arc::clone(slot),
             callback_query_id: callback_query_id.to_owned(),
             committed: false,
         })
@@ -187,45 +306,76 @@ impl TurnScope {
     /// (for example during dialog window creation or text streaming).
     #[must_use]
     pub fn bypass_webhook_reply(&self) -> WebhookReplyBypassGuard {
-        if let Some(inner) = &self.inner {
-            let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.webhook_reply_bypass_depth = guard.webhook_reply_bypass_depth.saturating_add(1);
-        }
+        let slot = self.materialize();
+        slot.webhook_reply_bypass_depth
+            .fetch_add(1, Ordering::AcqRel);
         WebhookReplyBypassGuard {
-            inner: self.inner.clone(),
+            slot: Arc::clone(slot),
         }
     }
 
     /// Whether webhook-reply capture is currently bypassed for this turn.
     #[must_use]
     pub fn is_webhook_reply_bypassed(&self) -> bool {
-        let Some(inner) = &self.inner else {
-            return false;
-        };
-        let guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.webhook_reply_bypass_depth > 0
+        self.slot
+            .get()
+            .is_some_and(|slot| slot.webhook_reply_bypass_depth.load(Ordering::Acquire) > 0)
     }
 
     /// Insert a typed per-update value (last write wins for a given type `T`).
     pub fn insert<T: Send + Sync + 'static>(&self, value: T) {
-        if let Some(inner) = &self.inner {
-            let type_id = TypeId::of::<T>();
+        let type_id = TypeId::of::<T>();
+        let mut guard = self
+            .materialize()
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if type_id == TypeId::of::<RouteMatch>() {
             let boxed: Box<dyn Any + Send + Sync> = Box::new(value);
-            let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some((_, slot)) = guard.extensions.iter_mut().find(|(id, _)| *id == type_id) {
-                *slot = boxed;
-            } else {
-                guard.extensions.push((type_id, boxed));
+            if let Ok(rm) = boxed.downcast::<RouteMatch>() {
+                guard.route_match = Some(*rm);
+                return;
             }
+            return;
+        }
+        let boxed: Box<dyn Any + Send + Sync> = Box::new(value);
+        if let Some((_, slot)) = guard.extensions.iter_mut().find(|(id, _)| *id == type_id) {
+            *slot = boxed;
+        } else {
+            guard.extensions.push((type_id, boxed));
         }
     }
 
     /// Clone a previously inserted typed per-update value.
     #[must_use]
     pub fn get<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
-        let inner = self.inner.as_ref()?;
         let type_id = TypeId::of::<T>();
-        let guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if type_id == TypeId::of::<RouteMatch>() {
+            let slot = self.slot.get()?;
+            let guard = slot.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            return guard
+                .route_match
+                .as_ref()
+                .and_then(|rm| (rm as &dyn Any).downcast_ref::<T>())
+                .cloned();
+        }
+        if let Some(slot) = self.slot.get() {
+            let guard = slot.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(found) = guard
+                .extensions
+                .iter()
+                .find(|(id, _)| *id == type_id)
+                .and_then(|(_, boxed)| boxed.downcast_ref::<T>())
+                .cloned()
+            {
+                return Some(found);
+            }
+            if slot.seeded.get().is_some() || self.seeder.is_none() {
+                return None;
+            }
+        }
+        let slot = self.ensure_seeded()?;
+        let guard = slot.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard
             .extensions
             .iter()
@@ -236,9 +386,14 @@ impl TurnScope {
 
     /// Remove and return a previously inserted typed per-update value.
     pub fn remove<T: Send + Sync + 'static>(&self) -> Option<T> {
-        let inner = self.inner.as_ref()?;
+        let slot = self.slot.get()?;
         let type_id = TypeId::of::<T>();
-        let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = slot.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if type_id == TypeId::of::<RouteMatch>() {
+            let rm = guard.route_match.take()?;
+            let boxed: Box<dyn Any + Send + Sync> = Box::new(rm);
+            return boxed.downcast::<T>().ok().map(|v| *v);
+        }
         let pos = guard.extensions.iter().position(|(id, _)| *id == type_id)?;
         let (_, boxed) = guard.extensions.swap_remove(pos);
         boxed.downcast::<T>().ok().map(|v| *v)
@@ -308,5 +463,62 @@ mod tests {
             assert!(scope.is_callback_answered("q-retry"));
             assert!(scope.try_claim_callback_answer_guard("q-retry").is_none());
         }
+    }
+
+    #[test]
+    fn lazy_scope_skips_allocation_until_mutated_or_cloned() {
+        let scope = TurnScope::new();
+        assert!(scope.slot.get().is_none());
+        assert!(!scope.is_callback_answered("q1"));
+        assert!(!scope.is_webhook_reply_bypassed());
+        assert_eq!(scope.hop_depth(), 0);
+        assert!(scope.route_match().is_none());
+        assert!(scope.get::<u64>().is_none());
+        // Still unallocated after all read queries!
+        assert!(scope.slot.get().is_none());
+    }
+
+    #[test]
+    fn lazy_seeder_skips_route_match_callbacks_and_existing_extensions() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct PreExisting(u32);
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct Seeded(u32);
+
+        let seed_calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&seed_calls);
+
+        let mut scope = TurnScope::with_route_tracking(true);
+        scope.set_lazy_seeder(Arc::new(move |s: &TurnScope| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            s.insert(Seeded(77));
+        }));
+
+        scope.set_route_match(RouteMatch {
+            group_path: vec![String::from("g")],
+            leaf: Some(String::from("leaf")),
+            handler: "h",
+        });
+        assert!(scope.try_claim_callback_answer("cb1"));
+        let _bypass = scope.bypass_webhook_reply();
+        scope.set_hop_depth(2);
+        scope.insert(PreExisting(9));
+        assert_eq!(scope.get::<PreExisting>(), Some(PreExisting(9)));
+        assert_eq!(
+            seed_calls.load(Ordering::Relaxed),
+            0,
+            "route_match, callbacks, bypass, and existing extensions must not trigger seeder"
+        );
+
+        let cloned = scope.clone();
+        assert_eq!(cloned.get::<Seeded>(), Some(Seeded(77)));
+        assert_eq!(scope.get::<Seeded>(), Some(Seeded(77)));
+        assert_eq!(
+            seed_calls.load(Ordering::Relaxed),
+            1,
+            "seeder must run at most once across clones"
+        );
     }
 }

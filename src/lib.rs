@@ -82,7 +82,7 @@ pub use relega_core::{Error, bot, domain, impl_scene, parse_allowed_updates, rou
 pub use relega_flow as flow;
 #[cfg(feature = "i18n")]
 pub use relega_i18n as i18n;
-pub use relega_macros::{BotCommands, CallbackData, Scene, t, t_plural};
+pub use relega_macros::{BotCommands, CallbackData, Scene, actor, t, t_plural};
 #[cfg(feature = "reqwest")]
 pub use relega_reqwest::{ReqwestTransport, Telegram, TransportError as ReqwestError, telegram};
 #[cfg(feature = "tokio")]

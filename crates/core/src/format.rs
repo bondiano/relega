@@ -7,8 +7,6 @@
 mod parse;
 
 use alloc::borrow::{Cow, ToOwned};
-#[cfg(all(test, not(feature = "std")))]
-use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -1621,6 +1619,7 @@ fn find_utf16_split(text: &str, max_units: usize) -> Result<(usize, usize), Spli
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
     use pretty_assertions::assert_eq;
 
     #[test]
