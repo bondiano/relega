@@ -14,7 +14,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use axum::http::header::{AUTHORIZATION, COOKIE, ORIGIN};
+use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::{HeaderMap, StatusCode};
 
 /// Cookie name holding the opaque authenticated session token.
@@ -124,17 +124,6 @@ pub(crate) fn session_cookie_header(token: &SecretToken) -> String {
 /// Build a `Set-Cookie` header value that clears the session cookie.
 pub(crate) fn clear_cookie_header() -> String {
     format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
-}
-
-/// Reject cross-site browser requests before upgrade or state mutation.
-pub(crate) fn verify_origin(headers: &HeaderMap, port: u16) -> Result<(), StatusCode> {
-    if let Some(origin) = headers.get(ORIGIN)
-        && origin != format!("http://127.0.0.1:{port}").as_str()
-        && origin != format!("http://localhost:{port}").as_str()
-    {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    Ok(())
 }
 
 /// Validate room and user identifiers accepted over HTTP/WS paths.

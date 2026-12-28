@@ -13,9 +13,12 @@ workspace = true
 [features]
 cbor = ["relega-core/cbor"]
 cbor-fixtures = ["cbor", "relega-core/cbor-fixtures"]
+serde = ["dep:serde"]
 
 [dependencies]
 relega-core.workspace = true
+relega-macros.workspace = true
+serde = { workspace = true, optional = true }
 
 [[example]]
 name = "device"

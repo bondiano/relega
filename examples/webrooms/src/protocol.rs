@@ -1,14 +1,12 @@
-//! Versioned JSON wire protocol (`v = 2`) and WebSocket close codes for authenticated rooms.
+//! Versioned JSON wire protocol (`v = 2`) for authenticated rooms.
 //!
-//! Covers room/private command frames with optional caller-assigned `command_id`,
-//! contiguous cursor acknowledgments, retention-gap signals, durable receipts,
-//! and dedicated close codes (`4003` revoked, `4008` slow consumer, `1001` shutdown).
+//! Both client and server frames use explicit tagged enums (`"type"`), reusing
+//! [`relega_room::group::RoomEvent`] directly with zero manual DTO mirroring.
 
-use relega_room::group::{Author, EventKind, GroupRoom, RoomEvent};
+use relega_room::group::{GroupRoom, RoomEvent};
 use serde::{Deserialize, Serialize};
 
-/// Current wire protocol version supporting authenticated rooms, command receipts,
-/// and resumable stream replay.
+/// Current wire protocol version.
 pub(crate) const PROTOCOL_VERSION: u8 = 2;
 
 /// Maximum UTF-8 WebSocket message/frame size accepted from a client.
@@ -17,16 +15,7 @@ pub(crate) const MAX_WS_BYTES: usize = 4096;
 /// Maximum JSON HTTP body size accepted by control-plane endpoints.
 pub(crate) const MAX_HTTP_BYTES: usize = 4096;
 
-/// WebSocket close code sent when membership in the room is revoked.
-pub(crate) const CLOSE_REVOKED: u16 = 4003;
-
-/// WebSocket close code sent when a slow subscriber falls behind its bounded queue.
-pub(crate) const CLOSE_SLOW_CONSUMER: u16 = 4008;
-
-/// WebSocket close code sent during graceful server shutdown.
-pub(crate) const CLOSE_GOING_AWAY: u16 = 1001;
-
-/// Target scope for an incoming client frame on a room WebSocket.
+/// Target scope for an incoming client command on a room WebSocket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Scope {
@@ -34,12 +23,17 @@ pub(crate) enum Scope {
     Private,
 }
 
+/// Ephemeral `BestEffort` presence/typing signal payload (never written to durable storage).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "signal", rename_all = "snake_case")]
+pub(crate) enum SignalKind {
+    Typing { active: bool },
+}
+
 /// Incoming client frame over `/ws/rooms/{room_id}` (`v = 2`).
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(untagged)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum ClientFrame {
-    /// Contiguous stream cursor acknowledgment advancing durable subscriber progress.
-    AckCursor { v: u8, ack_cursor: u64 },
     /// Room or private command with optional caller-assigned stable `command_id` for idempotent retry.
     Command {
         v: u8,
@@ -48,90 +42,14 @@ pub(crate) enum ClientFrame {
         command_id: Option<String>,
         text: String,
     },
-}
-
-/// Author descriptor in serialized room events.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum WireAuthor {
-    User { id: String },
-    Bot { id: String },
-    System,
-}
-
-/// Public room event payload in serialized room events.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum WireEventKind {
-    Message {
-        text: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        in_reply_to: Option<u64>,
+    /// Contiguous stream cursor acknowledgment advancing durable subscriber progress.
+    AckCursor { v: u8, ack_cursor: u64 },
+    /// Ephemeral `BestEffort` typing/presence signal handled by `PresenceActor` (`SignalQueue`).
+    Signal {
+        v: u8,
+        #[serde(flatten)]
+        kind: SignalKind,
     },
-    MemberJoined {
-        user: String,
-    },
-    MemberRevoked {
-        user: String,
-    },
-}
-
-/// One ordered public room event on the wire.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub(crate) struct WireRoomEvent {
-    pub(crate) seq: u64,
-    pub(crate) author: WireAuthor,
-    pub(crate) event: WireEventKind,
-}
-
-impl WireRoomEvent {
-    pub(crate) fn to_domain(&self) -> RoomEvent {
-        let author = match &self.author {
-            WireAuthor::User { id } => Author::User(id.clone()),
-            WireAuthor::Bot { id } => Author::Bot(id.clone()),
-            WireAuthor::System => Author::System,
-        };
-        let kind = match &self.event {
-            WireEventKind::Message { text, in_reply_to } => EventKind::Message {
-                text: text.clone(),
-                in_reply_to: *in_reply_to,
-            },
-            WireEventKind::MemberJoined { user } => EventKind::MemberJoined { user: user.clone() },
-            WireEventKind::MemberRevoked { user } => {
-                EventKind::MemberRevoked { user: user.clone() }
-            }
-        };
-        RoomEvent {
-            seq: self.seq,
-            author,
-            kind,
-        }
-    }
-}
-
-impl From<&RoomEvent> for WireRoomEvent {
-    fn from(event: &RoomEvent) -> Self {
-        let author = match &event.author {
-            Author::User(id) => WireAuthor::User { id: id.clone() },
-            Author::Bot(id) => WireAuthor::Bot { id: id.clone() },
-            Author::System => WireAuthor::System,
-        };
-        let kind = match &event.kind {
-            EventKind::Message { text, in_reply_to } => WireEventKind::Message {
-                text: text.clone(),
-                in_reply_to: *in_reply_to,
-            },
-            EventKind::MemberJoined { user } => WireEventKind::MemberJoined { user: user.clone() },
-            EventKind::MemberRevoked { user } => {
-                WireEventKind::MemberRevoked { user: user.clone() }
-            }
-        };
-        Self {
-            seq: event.seq,
-            author,
-            event: kind,
-        }
-    }
 }
 
 /// Explicit retention gap signal emitted when a reconnecting cursor fell behind
@@ -179,7 +97,7 @@ pub(crate) enum ServerFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gap: Option<WireGap>,
         stream_cursor: u64,
-        history: Vec<WireRoomEvent>,
+        history: Vec<RoomEvent>,
         private_prompt: String,
     },
     /// Ordered public event committed by the room actor (replayed before live switch).
@@ -189,7 +107,7 @@ pub(crate) enum ServerFrame {
         cursor: u64,
         replayed: bool,
         #[serde(flatten)]
-        entry: WireRoomEvent,
+        entry: RoomEvent,
     },
     /// Private bot dialog entry visible only to the owning user's tabs.
     Private {
@@ -203,8 +121,7 @@ pub(crate) enum ServerFrame {
         command_id: Option<String>,
         replayed: bool,
     },
-    /// Durable command receipt returned for caller-identified `v = 2` commands,
-    /// allowing clients to distinguish pending admission, committed replay, and payload conflict.
+    /// Durable command receipt returned for caller-identified `v = 2` commands.
     Receipt {
         v: u8,
         room_id: String,
@@ -217,6 +134,14 @@ pub(crate) enum ServerFrame {
         reply: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+    },
+    /// Ephemeral `BestEffort` room signal (typing indicator, presence).
+    Signal {
+        v: u8,
+        room_id: String,
+        user: String,
+        #[serde(flatten)]
+        kind: SignalKind,
     },
     /// Non-fatal structured error for the requesting socket.
     Error {
@@ -247,7 +172,7 @@ impl ServerFrame {
             history_gap: room.history_gap() || gap.is_some(),
             gap,
             stream_cursor,
-            history: room.history().iter().map(WireRoomEvent::from).collect(),
+            history: room.history().iter().cloned().collect(),
             private_prompt,
         }
     }
@@ -263,7 +188,7 @@ impl ServerFrame {
             room_id: room_id.to_owned(),
             cursor,
             replayed,
-            entry: WireRoomEvent::from(event),
+            entry: event.clone(),
         }
     }
 
@@ -309,11 +234,27 @@ impl ServerFrame {
         }
     }
 
+    pub(crate) fn signal(room_id: &str, user: &str, kind: SignalKind) -> Self {
+        Self::Signal {
+            v: PROTOCOL_VERSION,
+            room_id: room_id.to_owned(),
+            user: user.to_owned(),
+            kind,
+        }
+    }
+
     pub(crate) fn error(code: &str, message: impl Into<String>) -> Self {
         Self::Error {
             v: PROTOCOL_VERSION,
             code: code.to_owned(),
             message: message.into(),
+        }
+    }
+
+    pub(crate) const fn stream_cursor(&self) -> Option<u64> {
+        match self {
+            Self::RoomEvent { cursor, .. } => Some(*cursor),
+            _ => None,
         }
     }
 }
@@ -329,8 +270,20 @@ pub(crate) struct RoomSummary {
     pub(crate) seq: u64,
 }
 
-/// One committed event or reply item returned by `GET /rooms/{room_id}/events`
-/// for disconnected clients catching up by sequence number.
+impl RoomSummary {
+    pub(crate) fn from_room(room_id: &str, room: &GroupRoom) -> Self {
+        Self {
+            room_id: room_id.to_owned(),
+            owner: room.owner().to_owned(),
+            members: room.members().iter().cloned().collect(),
+            bots: room.bots().iter().cloned().collect(),
+            visitors: room.visitors(),
+            seq: room.seq(),
+        }
+    }
+}
+
+/// One committed event or reply item returned by `GET /rooms/{room_id}/events`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct CommittedReply {
     pub(crate) seq: u64,

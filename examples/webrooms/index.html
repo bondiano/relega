@@ -18,14 +18,14 @@
   * { box-sizing: border-box }
   body { margin: 0; min-height: 100dvh; display: grid; place-items: center; padding: 1rem }
   .shell {
-    width: min(74rem, 100%); height: min(52rem, 94dvh);
-    display: grid; grid-template-rows: auto minmax(0, 1fr);
+    width: min(80rem, 100%); height: min(56rem, 95dvh);
+    display: grid; grid-template-rows: auto minmax(0, 1fr) auto;
     background: #fff; border-radius: 1.15rem; box-shadow: 0 16px 60px #123e6b16;
     overflow: hidden;
   }
   header {
-    display: flex; align-items: center; flex-wrap: wrap; gap: .75rem;
-    padding: .9rem 1.25rem; border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; flex-wrap: wrap; gap: .65rem;
+    padding: .85rem 1.25rem; border-bottom: 1px solid var(--line);
   }
   header h1 { margin: 0; font-size: 1.05rem; margin-right: auto }
   .pill {
@@ -50,17 +50,16 @@
     display: grid; grid-template-columns: 15.5rem minmax(0, 1.35fr) minmax(0, 1fr);
     min-height: 0;
   }
-  aside, .panel {
-    display: flex; flex-direction: column; min-height: 0;
-  }
+  aside, .panel { display: flex; flex-direction: column; min-height: 0 }
   aside {
     border-right: 1px solid var(--line); padding: 1rem; gap: 1rem; overflow-y: auto;
     background: #f8fbff;
   }
-  .panel { padding: 1rem; gap: .75rem }
+  .panel { padding: 1rem; gap: .65rem }
   .panel.private-panel { border-left: 1px solid var(--line); background: #faf9ff }
   h2 { margin: 0; font-size: .92rem; display: flex; align-items: center; gap: .5rem }
   .sub { font-size: .78rem; color: var(--muted) }
+  .typing { font-size: .78rem; color: var(--bot); min-height: 1.15rem; font-style: italic }
   .list { display: flex; flex-direction: column; gap: .4rem }
   .room-btn {
     text-align: left; width: 100%; background: #fff; border: 1px solid var(--line);
@@ -94,6 +93,16 @@
     background: #fdece7; color: var(--danger);
   }
   .banner:empty { display: none }
+  .inspector {
+    border-top: 1px solid var(--line); background: #f4f7fb; padding: .6rem 1.25rem;
+    display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1.2rem;
+    font-size: .78rem; color: var(--muted);
+  }
+  .inspector strong { color: #172f4d }
+  .stage-pill {
+    display: inline-block; padding: .1rem .45rem; border-radius: 999px;
+    background: #ebe5ff; color: var(--priv); font-weight: 600; margin-left: .25rem;
+  }
   @media (max-width: 56rem) {
     body { padding: 0 }
     .shell { height: 100dvh; border-radius: 0 }
@@ -145,13 +154,15 @@
       </div>
       <div id="room-banner" class="banner" role="alert"></div>
       <div id="room-log" class="log" role="log" aria-label="Room messages"></div>
+      <div id="typing-bar" class="typing"></div>
       <div class="chips">
         <button class="room-quick" data-text="/visit" disabled>/visit</button>
         <button class="room-quick" data-text="/help" disabled>/help</button>
+        <button class="room-quick" data-text="/remind 3s check actors" disabled>/remind 3s</button>
         <button class="room-quick" data-text="/name" disabled>/name (redirects)</button>
       </div>
       <form id="room-form" class="row">
-        <input id="room-input" placeholder="Message room & bot…" maxlength="1500" disabled>
+        <input id="room-input" placeholder="Message room & bots…" maxlength="1500" disabled>
         <button id="room-send" class="primary" disabled>Send</button>
       </form>
     </section>
@@ -159,7 +170,7 @@
     <section class="panel private-panel">
       <div>
         <h2>Private Bot Form</h2>
-        <div id="private-prompt" class="sub">Isolated per (room, user). Only your tabs see this.</div>
+        <div id="private-prompt" class="sub">Isolated per (room, user). Auto-resets on inactivity.</div>
       </div>
       <div id="private-log" class="log" role="log" aria-label="Private bot dialog"></div>
       <div class="chips">
@@ -175,6 +186,11 @@
       </form>
     </section>
   </div>
+
+  <footer class="inspector" id="inspector-bar">
+    <strong>Actor Inspector</strong>
+    <span id="inspector-body">loading /debug/actors…</span>
+  </footer>
 </div>
 
 <script type="module">
@@ -184,6 +200,11 @@
   let roomOwner = null;
   let currentMembers = [];
   let socket = null;
+  let currentCursor = 0;
+  let nextCmdSeq = 1;
+  let typingUsers = new Set();
+  let typingSent = false;
+  let typingTimer = null;
 
   async function api(path, opts = {}) {
     const res = await fetch(path, {
@@ -197,7 +218,7 @@
     return data;
   }
 
-  async function refreshHealth() {
+  async function refreshHealthAndInspector() {
     try {
       const res = await fetch("/healthz");
       const data = await res.json();
@@ -208,6 +229,31 @@
       $("health").textContent = "health: offline";
       $("health").className = "pill bad";
     }
+    try {
+      const res = await fetch("/debug/actors");
+      if (!res.ok) return;
+      const snap = await res.json();
+      const parts = [`WS subs: ${snap.live_subscribers}`];
+      for (const reg of snap.registries) {
+        const s = reg.summary;
+        let line = `${reg.name}: ${s.active_actors} active / ${s.active_timers} timers`;
+        if (s.stages && s.stages.length > 0 && reg.name === "private_dialogs") {
+          const stages = s.stages.map(st => `${st.stage}:${st.count}`).join(", ");
+          line += ` [${stages}]`;
+        }
+        parts.push(line);
+      }
+      $("inspector-body").textContent = parts.join(" · ");
+    } catch {
+      // Ignore transient poll errors.
+    }
+  }
+
+  function renderTyping() {
+    const others = [...typingUsers].filter(u => u !== currentUser);
+    $("typing-bar").textContent = others.length > 0
+      ? `${others.join(", ")} ${others.length === 1 ? "is" : "are"} typing…`
+      : "";
   }
 
   function setControls() {
@@ -323,10 +369,9 @@
       socket.close();
       socket = null;
     }
+    typingUsers.clear();
+    renderTyping();
   }
-
-  let currentCursor = 0;
-  let nextCmdSeq = 1;
 
   function connectRoom(roomId, resumeCursor) {
     closeSocket();
@@ -351,13 +396,14 @@
       $("ws-status").className = "pill ok";
       setControls();
       refreshRooms().catch(() => {});
+      refreshHealthAndInspector().catch(() => {});
     };
     socket.onmessage = ev => {
       const msg = JSON.parse(ev.data);
       if (msg.type === "joined") {
         roomOwner = msg.owner;
         currentMembers = msg.members;
-        $("room-meta").textContent = `seq #${msg.seq} · visits: ${msg.visitors} · bot: ${msg.bots.join(", ")}`
+        $("room-meta").textContent = `seq #${msg.seq} · visits: ${msg.visitors} · bots: ${msg.bots.join(", ")}`
           + (msg.gap ? ` · resynced after gap (${msg.gap.earliest_available})` : (msg.history_gap ? " · older history trimmed" : ""));
         $("private-prompt").textContent = msg.private_prompt;
         if (!resumeCursor || msg.gap) {
@@ -371,7 +417,7 @@
         if (msg.cursor) {
           currentCursor = msg.cursor;
           if (socket && socket.readyState === WebSocket.OPEN) {
-            socket.send(JSON.stringify({ v: 2, ack_cursor: currentCursor }));
+            socket.send(JSON.stringify({ type: "ack_cursor", v: 2, ack_cursor: currentCursor }));
           }
         }
         appendRoomEntry(msg);
@@ -384,6 +430,10 @@
         }
       } else if (msg.type === "private") {
         appendPrivate(msg.role, msg.text, msg.prompt);
+      } else if (msg.type === "signal" && msg.signal === "typing") {
+        if (msg.active) typingUsers.add(msg.user);
+        else typingUsers.delete(msg.user);
+        renderTyping();
       } else if (msg.type === "receipt") {
         if (msg.status === "conflict") {
           $("room-banner").textContent = `conflict for ${msg.command_id}: ${msg.detail || ""}`;
@@ -405,8 +455,24 @@
   function sendFrame(scope, text) {
     if (!socket || socket.readyState !== WebSocket.OPEN || !text.trim()) return;
     const command_id = `browser-${Date.now()}-${nextCmdSeq++}`;
-    socket.send(JSON.stringify({ v: 2, scope, command_id, text }));
+    socket.send(JSON.stringify({ type: "command", v: 2, scope, command_id, text }));
   }
+
+  function sendTyping(active) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    if (typingSent === active) return;
+    typingSent = active;
+    socket.send(JSON.stringify({ type: "signal", v: 2, signal: "typing", active }));
+  }
+
+  $("room-input").oninput = () => {
+    const hasText = $("room-input").value.trim().length > 0;
+    sendTyping(hasText);
+    clearTimeout(typingTimer);
+    if (hasText) {
+      typingTimer = setTimeout(() => sendTyping(false), 2500);
+    }
+  };
 
   $("login-btn").onclick = async () => {
     const username = $("user-select").value;
@@ -467,6 +533,7 @@
 
   $("room-form").onsubmit = ev => {
     ev.preventDefault();
+    sendTyping(false);
     sendFrame("room", $("room-input").value);
     $("room-input").value = "";
   };
@@ -484,8 +551,8 @@
   $("reconnect-btn").onclick = () => { if (currentRoom) connectRoom(currentRoom, true); };
 
   setControls();
-  refreshHealth();
-  setInterval(refreshHealth, 5000);
+  refreshHealthAndInspector();
+  setInterval(refreshHealthAndInspector, 2500);
   api("/auth/me").then(res => {
     currentUser = res.user;
     $("user-select").value = res.user;

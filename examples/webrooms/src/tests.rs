@@ -1,8 +1,9 @@
 //! Real loopback HTTP + WebSocket tests covering authentication, revocation,
-//! shared room ordering, bot loop prevention, private form isolation, slow-reader
-//! eviction, health/shutdown, durable restart recovery, idempotent retries,
-//! cursor replay with compaction gaps, live 3-voter cluster handoff, and wire
-//! protocol version validation.
+//! shared room ordering, pluggable bots (`room-bot`, `timer-bot`), private form
+//! isolation & inactivity auto-timeout (`ActorTimers`), typing signals (`SignalQueue`),
+//! live `/debug/actors` inspector, slow-reader eviction, health/shutdown, durable
+//! restart recovery, idempotent retries, two-phase cursor replay (>32 missed events)
+//! with compaction gaps, live 3-voter cluster handoff, and wire version validation.
 
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "durable")]
@@ -13,6 +14,7 @@ use std::path::PathBuf;
 #[cfg(feature = "durable")]
 use std::process::Command as OsCommand;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::http::HeaderName;
@@ -20,15 +22,21 @@ use futures_util::{SinkExt, StreamExt};
 use relega_cluster::{Command as ClusterCommand, NodeId, Outcome, Owner, Worker};
 use relega_cluster_net::tls::test_pki::generate_cluster_pki;
 use relega_cluster_net::{ClusterNode, NodeConfig};
-use relega_room::group::{DEFAULT_BOT_ID, GroupRefusal};
-use relega_tokio::HealthStatus;
+use relega_room::group::{
+    Author, DEFAULT_BOT_ID, EventKind, GroupRefusal, RoomEvent, TIMER_BOT_ID,
+};
+#[cfg(feature = "durable")]
+use relega_sqlite::SqliteDurableHost;
+use relega_tokio::{
+    CLOSE_CODE_REVOKED, CLOSE_CODE_SHUTDOWN, CLOSE_CODE_SLOW_CONSUMER, HealthStatus,
+};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 #[cfg(feature = "durable")]
 use tokio::runtime::Runtime;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 #[cfg(feature = "durable")]
 use tokio::task::spawn_blocking;
@@ -36,14 +44,67 @@ use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message, client::IntoClientRequest};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async, connect_async};
 
-use super::hub::{Config, RoomService, RoomTurnError};
-use super::persistence::ClusterPrivateBackend;
 use super::protocol::{
-    CLOSE_GOING_AWAY, CLOSE_REVOKED, CLOSE_SLOW_CONSUMER, ClientFrame, CommittedEventsResponse,
-    PROTOCOL_VERSION, PrivateRole, Scope, ServerFrame, WireAuthor, WireEventKind,
-    WireReceiptStatus, WireRoomEvent,
+    ClientFrame, CommittedEventsResponse, PROTOCOL_VERSION, PrivateRole, Scope, ServerFrame,
+    SignalKind, WireReceiptStatus,
+};
+use super::service::{
+    AfterAdmitHook, Config, RoomService, RoomTurnError, private_cluster_aggregate, private_key,
 };
 use super::{Failure, run_with_service};
+
+/// Deterministic test pause gate injected into [`Config::after_private_admit`] via DI.
+#[derive(Default)]
+struct AfterAdmitPause {
+    paused: AtomicBool,
+    admitted: AtomicBool,
+    admitted_notify: Notify,
+    resume_notify: Notify,
+}
+
+impl AfterAdmitPause {
+    fn set_paused(&self, paused: bool) {
+        if paused {
+            self.admitted.store(false, Ordering::SeqCst);
+        }
+        self.paused.store(paused, Ordering::SeqCst);
+        if !paused {
+            self.resume_notify.notify_waiters();
+        }
+    }
+
+    async fn wait_admitted(&self) {
+        loop {
+            let notified = self.admitted_notify.notified();
+            if self.admitted.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    async fn maybe_pause(&self) {
+        if self.paused.load(Ordering::SeqCst) {
+            self.admitted.store(true, Ordering::SeqCst);
+            self.admitted_notify.notify_waiters();
+            while self.paused.load(Ordering::SeqCst) {
+                let notified = self.resume_notify.notified();
+                if !self.paused.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+        }
+    }
+
+    fn hook(self: &Arc<Self>) -> AfterAdmitHook {
+        let gate = Arc::clone(self);
+        Arc::new(move |_key, _seq| {
+            let gate = Arc::clone(&gate);
+            Box::pin(async move { gate.maybe_pause().await })
+        })
+    }
+}
 
 type WsClient = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type RawWsClient = WebSocketStream<TcpStream>;
@@ -236,6 +297,18 @@ async fn send_ack_cursor(socket: &mut WsClient, cursor: u64) {
         .expect("send ack");
 }
 
+async fn send_typing(socket: &mut WsClient, active: bool) {
+    let frame = ClientFrame::Signal {
+        v: PROTOCOL_VERSION,
+        kind: SignalKind::Typing { active },
+    };
+    let json = serde_json::to_string(&frame).expect("encode signal");
+    socket
+        .send(Message::Text(json.into()))
+        .await
+        .expect("send signal");
+}
+
 async fn recv_frame(socket: &mut WsClient) -> ServerFrame {
     let msg = timeout(WAIT, socket.next())
         .await
@@ -276,6 +349,15 @@ async fn expect_closed_with(socket: &mut WsClient, expected_code: u16) {
     }
 }
 
+async fn connect_joined_ws(url: &str, bearer: &str) -> WsClient {
+    let mut ws = connect_ws(url, "authorization", bearer).await;
+    assert!(matches!(
+        recv_frame(&mut ws).await,
+        ServerFrame::Joined { .. }
+    ));
+    ws
+}
+
 #[tokio::test]
 async fn auth_and_revocation_terminate_both_tabs_and_block_reconnect_and_private_dialog() {
     let server = TestServer::start(Config::default()).await;
@@ -285,8 +367,6 @@ async fn auth_and_revocation_terminate_both_tabs_and_block_reconnect_and_private
     let bob = server.login("bob").await;
     let charlie = server.login("charlie").await;
 
-    // Pre-upgrade guards: unauthenticated -> 401, query token -> 401, missing room -> 404,
-    // non-member -> 403, foreign origin -> 403.
     connect_ws_expect_status(&lobby, &[], 401).await;
     let query_leak = format!("{lobby}?token={}", bob.raw_token);
     connect_ws_expect_status(&query_leak, &[], 401).await;
@@ -307,23 +387,15 @@ async fn auth_and_revocation_terminate_both_tabs_and_block_reconnect_and_private
     )
     .await;
 
-    // Open alice + TWO tabs for bob (one via HttpOnly cookie, one via Bearer token).
-    let mut alice_ws = connect_ws(&lobby, "authorization", &alice.bearer).await;
+    let mut alice_ws = connect_joined_ws(&lobby, &alice.bearer).await;
     let mut bob_tab1 = connect_ws(&lobby, "cookie", &bob.cookie).await;
-    let mut bob_tab2 = connect_ws(&lobby, "authorization", &bob.bearer).await;
-    assert!(matches!(
-        recv_frame(&mut alice_ws).await,
-        ServerFrame::Joined { .. }
-    ));
     assert!(matches!(
         recv_frame(&mut bob_tab1).await,
         ServerFrame::Joined { .. }
     ));
-    assert!(matches!(
-        recv_frame(&mut bob_tab2).await,
-        ServerFrame::Joined { .. }
-    ));
-    assert_eq!(server.service.hub().active_in_room("lobby"), 3);
+    let mut bob_tab2 = connect_joined_ws(&lobby, &bob.bearer).await;
+    let lobby_key: Arc<str> = Arc::from("lobby");
+    assert_eq!(server.service.hub().active_in_topic(&lobby_key), 3);
 
     // Non-owner bob cannot revoke alice.
     let denied = server
@@ -347,37 +419,32 @@ async fn auth_and_revocation_terminate_both_tabs_and_block_reconnect_and_private
         .await;
     assert_eq!(revoked.status, 200);
 
-    expect_closed_with(&mut bob_tab1, CLOSE_REVOKED).await;
-    expect_closed_with(&mut bob_tab2, CLOSE_REVOKED).await;
+    expect_closed_with(&mut bob_tab1, CLOSE_CODE_REVOKED).await;
+    expect_closed_with(&mut bob_tab2, CLOSE_CODE_REVOKED).await;
 
-    // Alice observes the ordered system revocation event.
     let notice = recv_frame(&mut alice_ws).await;
     assert!(matches!(
         notice,
         ServerFrame::RoomEvent {
-            entry: WireRoomEvent {
-                author: WireAuthor::System,
-                event: WireEventKind::MemberRevoked { ref user },
+            entry: RoomEvent {
+                author: Author::System,
+                kind: EventKind::MemberRevoked { ref user },
                 ..
             },
             ..
         } if user == "bob"
     ));
 
-    // Reconnecting with the copied room ID is rejected before upgrade (403).
     connect_ws_expect_status(&lobby, &[("cookie", &bob.cookie)], 403).await;
     connect_ws_expect_status(&lobby, &[("authorization", &bob.bearer)], 403).await;
 
-    // Bob's private bot dialog for this room is also blocked after revocation.
     let priv_err = server
         .service
-        .send_private_message(&Arc::from("lobby"), &Arc::from("bob"), None, "/name".into())
+        .send_private_message("lobby", "bob", None, "/name".into())
         .await
         .expect_err("revoked member blocked from private dialog");
     assert_eq!(priv_err, RoomTurnError::Refusal(GroupRefusal::NotMember));
-
-    // Subscriptions for both revoked tabs were cleaned up.
-    assert_eq!(server.service.hub().active_in_room("lobby"), 1);
+    assert_eq!(server.service.hub().active_in_topic(&lobby_key), 1);
 
     drop((alice_ws, bob_tab1, bob_tab2));
     server.shutdown().await;
@@ -393,13 +460,11 @@ fn assert_shared_order_and_bot_replies(frames: &[ServerFrame]) {
             panic!("expected RoomEvent, got {frame:?}");
         };
         seqs.push(entry.seq);
-        match (&entry.author, &entry.event) {
-            (WireAuthor::User { .. }, WireEventKind::Message { .. }) => {
-                human_seqs.push(entry.seq);
-            }
+        match (&entry.author, &entry.kind) {
+            (Author::User(_), EventKind::Message { .. }) => human_seqs.push(entry.seq),
             (
-                WireAuthor::Bot { id },
-                WireEventKind::Message {
+                Author::Bot(id),
+                EventKind::Message {
                     text,
                     in_reply_to: Some(trigger),
                 },
@@ -419,7 +484,6 @@ fn assert_shared_order_and_bot_replies(frames: &[ServerFrame]) {
     );
     human_seqs.sort_unstable();
     bot_replies.sort_unstable();
-    // Every human message triggered exactly ONE bot reply.
     assert_eq!(bot_replies, human_seqs);
     assert!(saw_visit_total);
 }
@@ -432,23 +496,14 @@ async fn concurrent_order_bot_single_reply_no_loop_and_private_form_isolation() 
     let bob = server.login("bob").await;
     let charlie = server.login("charlie").await;
 
-    let mut alice_tab1 = connect_ws(&lobby, "authorization", &alice.bearer).await;
+    let mut alice_tab1 = connect_joined_ws(&lobby, &alice.bearer).await;
     let mut alice_tab2 = connect_ws(&lobby, "cookie", &alice.cookie).await;
-    let mut bob_ws = connect_ws(&lobby, "authorization", &bob.bearer).await;
-    assert!(matches!(
-        recv_frame(&mut alice_tab1).await,
-        ServerFrame::Joined { .. }
-    ));
     assert!(matches!(
         recv_frame(&mut alice_tab2).await,
         ServerFrame::Joined { .. }
     ));
-    assert!(matches!(
-        recv_frame(&mut bob_ws).await,
-        ServerFrame::Joined { .. }
-    ));
+    let mut bob_ws = connect_joined_ws(&lobby, &bob.bearer).await;
 
-    // Alice and Bob send concurrently (2 human messages each -> 4 human + 4 bot = 8 room events).
     let ((), ()) = tokio::join!(
         async {
             send_client(&mut alice_tab1, Scope::Room, "/visit").await;
@@ -470,7 +525,6 @@ async fn concurrent_order_bot_single_reply_no_loop_and_private_form_isolation() 
     assert_eq!(seen_a1, seen_bob);
     assert_shared_order_and_bot_replies(&seen_a1);
 
-    // Wait briefly to confirm the bot does NOT trigger an endless self-loop.
     assert!(
         timeout(Duration::from_millis(120), alice_tab1.next())
             .await
@@ -521,7 +575,7 @@ async fn concurrent_order_bot_single_reply_no_loop_and_private_form_isolation() 
             .is_err()
     );
 
-    // Adding charlie and joining exposes only public room history, never private form data.
+    // Adding charlie exposes only public room history, never private form data.
     let added = server
         .http(
             "POST",
@@ -542,6 +596,7 @@ async fn concurrent_order_bot_single_reply_no_loop_and_private_form_isolation() 
 }
 
 async fn burst_until_slow_reader_evicted(service: &RoomService, healthy: &mut WsClient) -> usize {
+    let lobby_key: Arc<str> = Arc::from("lobby");
     let padding = "x".repeat(1400);
     let mut received = 0_usize;
     for i in 0..600 {
@@ -550,20 +605,20 @@ async fn burst_until_slow_reader_evicted(service: &RoomService, healthy: &mut Ws
         while !(saw_human && saw_bot) {
             if let ServerFrame::RoomEvent { entry, .. } = recv_frame(healthy).await {
                 match entry.author {
-                    WireAuthor::User { .. } => saw_human = true,
-                    WireAuthor::Bot { .. } => saw_bot = true,
-                    WireAuthor::System => {}
+                    Author::User(_) => saw_human = true,
+                    Author::Bot(_) => saw_bot = true,
+                    Author::System => {}
                 }
                 received += 1;
             }
         }
-        if service.hub().active_in_room("lobby") == 1 {
+        if service.hub().active_in_topic(&lobby_key) == 1 {
             return received;
         }
     }
     panic!(
         "paused slow reader was not evicted (active={})",
-        service.hub().active_in_room("lobby")
+        service.hub().active_in_topic(&lobby_key)
     );
 }
 
@@ -571,7 +626,7 @@ async fn drain_until_slow_disconnect(socket: &mut RawWsClient) {
     for _ in 0..4096 {
         match timeout(Duration::from_secs(2), socket.next()).await {
             Ok(Some(Ok(Message::Close(Some(frame))))) => {
-                assert_eq!(u16::from(frame.code), CLOSE_SLOW_CONSUMER);
+                assert_eq!(u16::from(frame.code), CLOSE_CODE_SLOW_CONSUMER);
                 return;
             }
             Ok(None | Some(Err(_) | Ok(Message::Close(None)))) => return,
@@ -592,6 +647,7 @@ async fn slow_reader_is_evicted_without_stalling_others_cleans_up_reconnects_and
     };
     let server = TestServer::start(config).await;
     let lobby = server.ws_url("lobby");
+    let lobby_key: Arc<str> = Arc::from("lobby");
     let alice = server.login("alice").await;
     let bob = server.login("bob").await;
 
@@ -600,14 +656,8 @@ async fn slow_reader_is_evicted_without_stalling_others_cleans_up_reconnects_and
     let health_json: Value = serde_json::from_str(&health.body).expect("health json");
     assert_eq!(health_json["status"], "healthy");
 
-    let mut alice_ws = connect_ws(&lobby, "authorization", &alice.bearer).await;
-    assert!(matches!(
-        recv_frame(&mut alice_ws).await,
-        ServerFrame::Joined { .. }
-    ));
+    let mut alice_ws = connect_joined_ws(&lobby, &alice.bearer).await;
 
-    // Connect bob over a real TcpSocket with a tiny receive buffer so pausing reads
-    // produces genuine TCP backpressure that fills the server's bounded outgoing queue.
     let tcp_socket = TcpSocket::new_v4().expect("tcp v4");
     let _ = tcp_socket.set_recv_buffer_size(4096);
     let raw_stream = tcp_socket.connect(server.addr).await.expect("connect slow");
@@ -620,16 +670,14 @@ async fn slow_reader_is_evicted_without_stalling_others_cleans_up_reconnects_and
         recv_raw_frame(&mut bob_slow).await,
         ServerFrame::Joined { .. }
     ));
-    assert_eq!(server.service.hub().active_in_room("lobby"), 2);
+    assert_eq!(server.service.hub().active_in_topic(&lobby_key), 2);
 
-    // Pause bob while alice sends and keeps receiving uninterrupted.
     let alice_received = burst_until_slow_reader_evicted(&server.service, &mut alice_ws).await;
     assert!(alice_received >= 2);
     drain_until_slow_disconnect(&mut bob_slow).await;
     drop(bob_slow);
-    assert_eq!(server.service.hub().active_in_room("lobby"), 1);
+    assert_eq!(server.service.hub().active_in_topic(&lobby_key), 1);
 
-    // Slow reader reconnects cleanly, sees bounded history with gap, and resumes live order.
     let mut bob_reconnected = connect_ws(&lobby, "authorization", &bob.bearer).await;
     let ServerFrame::Joined {
         history,
@@ -652,14 +700,13 @@ async fn slow_reader_is_evicted_without_stalling_others_cleans_up_reconnects_and
         recv_frame(&mut bob_reconnected).await
     );
 
-    // Graceful shutdown closes active sockets with Going Away (1001) and cleans up state.
     let service = Arc::clone(&server.service);
     server.stop.send(()).expect("signal shutdown");
     for sock in [&mut alice_ws, &mut bob_reconnected] {
         loop {
             match timeout(WAIT, sock.next()).await.expect("shutdown close") {
                 Some(Ok(Message::Close(Some(frame)))) => {
-                    assert_eq!(u16::from(frame.code), CLOSE_GOING_AWAY);
+                    assert_eq!(u16::from(frame.code), CLOSE_CODE_SHUTDOWN);
                     break;
                 }
                 None | Some(Err(_) | Ok(Message::Close(None))) => break,
@@ -674,7 +721,7 @@ async fn slow_reader_is_evicted_without_stalling_others_cleans_up_reconnects_and
         .expect("clean shutdown");
     sleep(Duration::from_millis(10)).await;
     assert_eq!(service.hub().total_active(), 0);
-    let post_health = service.health(Duration::from_secs(1)).await;
+    let post_health = service.system().health(Duration::from_secs(1)).await;
     assert_eq!(post_health.status, HealthStatus::Unavailable);
     assert_eq!(post_health.http_status_code(), 503);
 }
@@ -685,7 +732,6 @@ async fn room_http_lifecycle_logout_and_wire_frame_validation() {
     let alice = server.login("alice").await;
     let charlie = server.login("charlie").await;
 
-    // `/auth/me` returns the authenticated user; `/rooms` shows only rooms they belong to.
     let me = server
         .http("GET", "/auth/me", &[("authorization", &alice.bearer)], None)
         .await;
@@ -698,7 +744,6 @@ async fn room_http_lifecycle_logout_and_wire_frame_validation() {
     assert_eq!(charlie_rooms.status, 200);
     assert_eq!(charlie_rooms.body, "[]");
 
-    // Charlie creates a new room and owns it; alice cannot access it until added.
     let created = server
         .http(
             "POST",
@@ -715,17 +760,7 @@ async fn room_http_lifecycle_logout_and_wire_frame_validation() {
     )
     .await;
 
-    // Unsupported version & malformed JSON return structured Error frames without killing the socket.
-    let mut charlie_ws = connect_ws(
-        &server.ws_url("team-alpha"),
-        "authorization",
-        &charlie.bearer,
-    )
-    .await;
-    assert!(matches!(
-        recv_frame(&mut charlie_ws).await,
-        ServerFrame::Joined { .. }
-    ));
+    let mut charlie_ws = connect_joined_ws(&server.ws_url("team-alpha"), &charlie.bearer).await;
     charlie_ws
         .send(Message::Text("not-json".into()))
         .await
@@ -736,7 +771,7 @@ async fn room_http_lifecycle_logout_and_wire_frame_validation() {
     ));
     charlie_ws
         .send(Message::Text(
-            r#"{"v":1,"scope":"room","text":"hi"}"#.into(),
+            r#"{"type":"command","v":1,"scope":"room","text":"hi"}"#.into(),
         ))
         .await
         .expect("send obsolete v1");
@@ -745,7 +780,6 @@ async fn room_http_lifecycle_logout_and_wire_frame_validation() {
         ServerFrame::Error { ref code, .. } if code == "unsupported_version"
     ));
 
-    // Logout invalidates the session token for subsequent HTTP & WS requests.
     let out = server
         .http(
             "POST",
@@ -770,7 +804,124 @@ async fn room_http_lifecycle_logout_and_wire_frame_validation() {
 }
 
 // ============================================================================
-// Recovery, Idempotent Retries, Resumable Replay, Cluster Handoff, and Wire Versioning
+// Showcase Features: Pluggable timer-bot, Private ActorTimers timeout,
+// Presence SignalQueue, and Live /debug/actors Inspector
+// ============================================================================
+
+#[tokio::test]
+async fn timer_bot_private_inactivity_timeout_typing_signals_and_live_inspector() {
+    let server = TestServer::start(Config {
+        private_inactivity_timeout: Some(Duration::from_millis(250)),
+        ..Config::default()
+    })
+    .await;
+    let lobby = server.ws_url("lobby");
+    let alice = server.login("alice").await;
+    let bob = server.login("bob").await;
+
+    let mut alice_ws = connect_joined_ws(&lobby, &alice.bearer).await;
+    let mut bob_ws = connect_joined_ws(&lobby, &bob.bearer).await;
+
+    // 1. Ephemeral typing signal via PresenceActor (#[actor] + SignalQueue) reaches Bob without
+    //    mutating the durable room stream!
+    send_typing(&mut alice_ws, true).await;
+    let sig_bob = recv_frame(&mut bob_ws).await;
+    assert_eq!(
+        sig_bob,
+        ServerFrame::Signal {
+            v: PROTOCOL_VERSION,
+            room_id: String::from("lobby"),
+            user: String::from("alice"),
+            kind: SignalKind::Typing { active: true },
+        }
+    );
+    let _ = recv_frame(&mut alice_ws).await; // alice also observes broadcast
+    let (_coalesced, dropped) = server
+        .service
+        .presence_stats("lobby")
+        .await
+        .expect("presence stats");
+    assert_eq!(dropped, 0);
+
+    // 2. Pluggable timer-bot handles `/remind 1s check actors` via ActorTimers + SelfHandle::tell!
+    send_client(&mut alice_ws, Scope::Room, "/remind 1s check actors").await;
+    let mut saw_timer_ack = false;
+    let mut saw_timer_fire = false;
+    for _ in 0..3 {
+        let frame = recv_frame(&mut bob_ws).await;
+        if let ServerFrame::RoomEvent { entry, .. } = frame
+            && let Author::Bot(id) = entry.author
+            && let EventKind::Message {
+                text, in_reply_to, ..
+            } = entry.kind
+        {
+            assert_eq!(id, TIMER_BOT_ID);
+            if in_reply_to.is_some() && text.contains("reminder armed for 1s") {
+                saw_timer_ack = true;
+            } else if in_reply_to.is_none() && text.contains("⏰ @alice: check actors") {
+                saw_timer_fire = true;
+            }
+        }
+    }
+    assert!(saw_timer_ack && saw_timer_fire);
+    // Drain the same 3 frames on alice_ws.
+    for _ in 0..3 {
+        let _ = recv_frame(&mut alice_ws).await;
+    }
+
+    // 3. Private dialog starts `/name` -> `Anya` (Confirm stage) -> inspect `/debug/actors`!
+    send_client(&mut alice_ws, Scope::Private, "/name").await;
+    for _ in 0..2 {
+        let _ = recv_frame(&mut alice_ws).await;
+    }
+    send_client(&mut alice_ws, Scope::Private, "Anya").await;
+    for _ in 0..2 {
+        let _ = recv_frame(&mut alice_ws).await;
+    }
+
+    let insp = server.http("GET", "/debug/actors", &[], None).await;
+    assert_eq!(insp.status, 200, "{}", insp.body);
+    let insp_json: Value = serde_json::from_str(&insp.body).expect("inspector json");
+    assert_eq!(insp_json["live_subscribers"], 2);
+    let regs = insp_json["registries"].as_array().expect("registries");
+    let priv_reg = regs
+        .iter()
+        .find(|r| r["name"] == "private_dialogs")
+        .expect("private_dialogs registry");
+    assert!(
+        priv_reg["summary"]["stages"]
+            .as_array()
+            .expect("stages")
+            .iter()
+            .any(|s| s["stage"] == "Confirm" && s["count"] == 1),
+        "expected Confirm stage in histogram: {priv_reg}"
+    );
+    assert!(
+        priv_reg["summary"]["active_timers"].as_u64().unwrap_or(0) >= 1,
+        "inactivity timer should be armed: {priv_reg}"
+    );
+
+    // 4. Wait for the 250ms private inactivity auto-timeout to fire via ActorTimers!
+    let timeout_frame = recv_frame(&mut alice_ws).await;
+    assert!(
+        matches!(
+            timeout_frame,
+            ServerFrame::Private {
+                role: PrivateRole::Bot,
+                ref text,
+                ref prompt,
+                ..
+            } if text.contains("timed out") && prompt == "Send /name to register privately."
+        ),
+        "expected private inactivity timeout frame, got {timeout_frame:?}"
+    );
+
+    drop((alice_ws, bob_ws));
+    server.shutdown().await;
+}
+
+// ============================================================================
+// Recovery, Idempotent Retries, Two-Phase Replay (>32 events), Cluster Handoff
 // ============================================================================
 
 fn optional_test_db_path(dir: &TempDir, file_name: &str) -> Option<PathBuf> {
@@ -791,14 +942,9 @@ fn child_restart_writer_helper() {
         })
         .await;
         let alice = server.login("alice").await;
-        let mut ws = connect_ws(&server.ws_url("lobby"), "authorization", &alice.bearer).await;
-        assert!(matches!(
-            recv_frame(&mut ws).await,
-            ServerFrame::Joined { .. }
-        ));
+        let mut ws = connect_joined_ws(&server.ws_url("lobby"), &alice.bearer).await;
 
         send_client_with_id(&mut ws, Scope::Private, "step-1", "/name").await;
-        // Private(User), Private(Bot), Receipt(Committed)
         for _ in 0..3 {
             let _ = recv_frame(&mut ws).await;
         }
@@ -827,7 +973,6 @@ async fn real_os_process_restart_restores_pending_name_without_persisting_socket
     let temp = TempDir::new().expect("tempdir");
     let db_path = temp.path().join("webrooms_restart.sqlite");
 
-    // Process 1 (real OS child process with scrubbed env): enters /name -> Anya and exits.
     let exe = env::current_exe().expect("test exe");
     let db_arg = db_path.clone();
     let status = spawn_blocking(move || {
@@ -847,20 +992,18 @@ async fn real_os_process_restart_restores_pending_name_without_persisting_socket
     .expect("spawn child");
     assert!(status.success(), "child process 1 must succeed");
 
-    // Process 2: fresh server instance opens the EXACT same SQLite file!
     let server = TestServer::start(Config {
         db_path: Some(db_path.clone()),
         ..Config::default()
     })
     .await;
 
-    // Verify persisted snapshot contains ONLY versioned domain state, ZERO socket handles.
-    let raw = server
-        .service
-        .durable()
-        .raw_private_snapshot_bytes("lobby", "alice")
+    let inspect_host = SqliteDurableHost::open(&db_path).expect("open sqlite for inspection");
+    let raw = inspect_host
+        .actor(&format!("priv:{}", private_key("lobby", "alice")))
         .expect("read raw snapshot")
-        .expect("snapshot exists");
+        .expect("snapshot exists")
+        .snapshot;
     let raw_str = String::from_utf8(raw).expect("json snapshot");
     assert!(raw_str.contains("\"schema_version\":1"), "{raw_str}");
     assert!(raw_str.contains("\"Anya\""), "{raw_str}");
@@ -871,7 +1014,6 @@ async fn real_os_process_restart_restores_pending_name_without_persisting_socket
         );
     }
 
-    // Fresh login + fresh WebSocket connection resumes the pending confirmation seamlessly!
     let alice = server.login("alice").await;
     let mut ws = connect_ws(&server.ws_url("lobby"), "authorization", &alice.bearer).await;
     let ServerFrame::Joined { private_prompt, .. } = recv_frame(&mut ws).await else {
@@ -909,7 +1051,6 @@ async fn real_os_process_restart_restores_pending_name_without_persisting_socket
     drop(ws);
     server.shutdown().await;
 
-    // Process 3: verify saved profile ("Your name is Anya") persists across another restart.
     let server3 = TestServer::start(Config {
         db_path: Some(db_path),
         ..Config::default()
@@ -925,42 +1066,31 @@ async fn real_os_process_restart_restores_pending_name_without_persisting_socket
     server3.shutdown().await;
 }
 
-async fn connect_joined_ws(url: &str, bearer: &str) -> WsClient {
-    let mut ws = connect_ws(url, "authorization", bearer).await;
-    assert!(matches!(
-        recv_frame(&mut ws).await,
-        ServerFrame::Joined { .. }
-    ));
-    ws
-}
-
 #[tokio::test]
 async fn retries_after_durable_admission_and_after_commit_conflict_and_isolated_scopes() {
     let temp = TempDir::new().expect("tempdir");
+    let pause = Arc::new(AfterAdmitPause::default());
     let server = TestServer::start(Config {
         db_path: optional_test_db_path(&temp, "webrooms_retries.sqlite"),
+        after_private_admit: Some(pause.hook()),
         ..Config::default()
     })
     .await;
     let alice = server.login("alice").await;
     let bob = server.login("bob").await;
 
-    // Arm pause hook strictly AFTER durable admission (before turn completion).
-    server.service.durable().set_pause_private_after_admit(true);
+    pause.set_paused(true);
 
-    // Large >2^53 integer string ID exercises JSON safe-integer string preservation.
     let big_id = "9007199254740993";
 
-    // Socket 1 sends command and closes immediately after durable admission!
     let mut ws1 = connect_joined_ws(&server.ws_url("lobby"), &alice.bearer).await;
-    let admit_waiter = server.service.durable().wait_private_admitted();
+    let admit_waiter = pause.wait_admitted();
     send_client_with_id(&mut ws1, Scope::Private, big_id, "/name").await;
     timeout(WAIT, admit_waiter)
         .await
         .expect("durable admission committed");
     drop(ws1);
 
-    // Retry #1 (while turn is still pending): joins the pending turn (status = Accepted)!
     let mut ws2 = connect_joined_ws(&server.ws_url("lobby"), &alice.bearer).await;
     send_client_with_id(&mut ws2, Scope::Private, big_id, "/name").await;
     let pending = recv_frame(&mut ws2).await;
@@ -977,11 +1107,7 @@ async fn retries_after_durable_admission_and_after_commit_conflict_and_isolated_
         "retry while pending must join pending turn, got {pending:?}"
     );
 
-    // Release pause -> single pending turn finishes once and delivers to ws2!
-    server
-        .service
-        .durable()
-        .set_pause_private_after_admit(false);
+    pause.set_paused(false);
     let mut saw_bot_prompt = false;
     for _ in 0..2 {
         if let ServerFrame::Private {
@@ -998,7 +1124,6 @@ async fn retries_after_durable_admission_and_after_commit_conflict_and_isolated_
     assert!(saw_bot_prompt);
     drop(ws2);
 
-    // Retry #2 (after commit, fresh socket): returns saved Committed receipt without re-running!
     let mut ws3 = connect_joined_ws(&server.ws_url("lobby"), &alice.bearer).await;
     send_client_with_id(&mut ws3, Scope::Private, big_id, "/name").await;
     let committed = recv_frame(&mut ws3).await;
@@ -1015,7 +1140,6 @@ async fn retries_after_durable_admission_and_after_commit_conflict_and_isolated_
         "post-commit retry must return saved receipt, got {committed:?}"
     );
 
-    // Mutated payload under the same command_id yields Conflict!
     send_client_with_id(&mut ws3, Scope::Private, big_id, "/reset").await;
     let conflict = recv_frame(&mut ws3).await;
     assert!(
@@ -1030,7 +1154,6 @@ async fn retries_after_durable_admission_and_after_commit_conflict_and_isolated_
         "mutated payload must yield conflict, got {conflict:?}"
     );
 
-    // Separate conversation (Bob's private dialog) has an isolated command_id scope!
     let mut bob_ws = connect_joined_ws(&server.ws_url("lobby"), &bob.bearer).await;
     send_client_with_id(&mut bob_ws, Scope::Private, big_id, "/name").await;
     let mut bob_committed = false;
@@ -1055,11 +1178,13 @@ async fn retries_after_durable_admission_and_after_commit_conflict_and_isolated_
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "end-to-end cursor replay, dropped ack deduplication, compaction gap, and revocation check"
+    reason = "end-to-end two-phase replay (>queue_cap), dropped ack dedup, compaction gap, and revocation"
 )]
-async fn cursor_replay_before_live_dropped_ack_dedup_compaction_gap_and_revocation() {
+async fn cursor_replay_before_live_exceeds_live_queue_cap_dedup_gap_and_revocation() {
     let temp = TempDir::new().expect("tempdir");
+    // Tiny outgoing_queue_capacity = 4 proves Phase 1 replays >4 missed events without overflowing!
     let server = TestServer::start(Config {
+        outgoing_queue_capacity: 4,
         db_path: optional_test_db_path(&temp, "webrooms_replay.sqlite"),
         ..Config::default()
     })
@@ -1067,13 +1192,8 @@ async fn cursor_replay_before_live_dropped_ack_dedup_compaction_gap_and_revocati
     let alice = server.login("alice").await;
     let bob = server.login("bob").await;
 
-    let mut alice_ws = connect_ws(&server.ws_url("lobby"), "authorization", &alice.bearer).await;
-    assert!(matches!(
-        recv_frame(&mut alice_ws).await,
-        ServerFrame::Joined { .. }
-    ));
+    let mut alice_ws = connect_joined_ws(&server.ws_url("lobby"), &alice.bearer).await;
 
-    // Bob joins, records current stream_cursor, and disconnects.
     let mut bob_ws = connect_ws(
         &format!("{}?sub=bob_sub", server.ws_url("lobby")),
         "authorization",
@@ -1089,18 +1209,22 @@ async fn cursor_replay_before_live_dropped_ack_dedup_compaction_gap_and_revocati
     };
     drop(bob_ws);
 
-    // While Bob is offline, Alice posts 2 messages (4 committed stream events with bot replies).
-    for (cid, msg) in [("r-1", "missed-one"), ("r-2", "missed-two")] {
-        send_client_with_id(&mut alice_ws, Scope::Room, cid, msg).await;
-        // Wait until both human + bot events + receipt have been emitted.
-        let mut saw_bot = false;
-        let mut saw_receipt = false;
+    // While Bob is offline, Alice posts 5 messages -> 10 committed stream events (> queue cap 4!).
+    for idx in 1..=5 {
+        send_client_with_id(
+            &mut alice_ws,
+            Scope::Room,
+            &format!("r-{idx}"),
+            &format!("missed-{idx}"),
+        )
+        .await;
+        let (mut saw_bot, mut saw_receipt) = (false, false);
         while !(saw_bot && saw_receipt) {
             let frame = recv_frame(&mut alice_ws).await;
             if let ServerFrame::RoomEvent {
                 entry:
-                    WireRoomEvent {
-                        author: WireAuthor::Bot { .. },
+                    RoomEvent {
+                        author: Author::Bot(_),
                         ..
                     },
                 ..
@@ -1113,8 +1237,7 @@ async fn cursor_replay_before_live_dropped_ack_dedup_compaction_gap_and_revocati
         }
     }
 
-    // Bob reconnects with ?last_cursor=bob_cursor_0&sub=bob_sub -> replays all 4 missed events
-    // strictly BEFORE switching to live mode!
+    // Bob reconnects -> Phase 1 flushes all 10 missed events cleanly without Overloaded!
     let mut bob_re = connect_ws(
         &format!(
             "{}?last_cursor={bob_cursor_0}&sub=bob_sub",
@@ -1130,27 +1253,24 @@ async fn cursor_replay_before_live_dropped_ack_dedup_compaction_gap_and_revocati
     ));
     let mut bob_applied: BTreeSet<u64> = BTreeSet::new();
     let mut last_replayed = bob_cursor_0;
-    for _ in 0..4 {
+    for _ in 0..10 {
         let ServerFrame::RoomEvent {
             cursor, replayed, ..
         } = recv_frame(&mut bob_re).await
         else {
             panic!("expected replayed RoomEvent");
         };
-        assert!(
-            replayed,
-            "missed events must arrive as replayed=true before live"
-        );
+        assert!(replayed);
         assert!(cursor > last_replayed);
         last_replayed = cursor;
         bob_applied.insert(cursor);
     }
-    // Ack only the first 2 replayed events, simulating a lost ack for the last 2!
+
     let partial_ack = bob_cursor_0 + 2;
     send_ack_cursor(&mut bob_re, partial_ack).await;
 
-    // Live event arrives strictly AFTER replay with replayed=false and higher cursor.
-    send_client_with_id(&mut alice_ws, Scope::Room, "r-3", "live-three").await;
+    // Live event arrives strictly AFTER Phase 1 replay with replayed=false.
+    send_client_with_id(&mut alice_ws, Scope::Room, "r-live", "live-msg").await;
     let ServerFrame::RoomEvent {
         cursor: live_cursor,
         replayed,
@@ -1164,7 +1284,7 @@ async fn cursor_replay_before_live_dropped_ack_dedup_compaction_gap_and_revocati
     bob_applied.insert(live_cursor);
     drop(bob_re);
 
-    // Reconnect from partial_ack: client deduplicates replayed cursors -> zero client duplicates!
+    // Reconnect from partial_ack: deduplicate cleanly -> only the bot reply to r-live is new!
     let mut bob_dedup = connect_ws(
         &format!(
             "{}?last_cursor={partial_ack}&sub=bob_sub",
@@ -1193,11 +1313,10 @@ async fn cursor_replay_before_live_dropped_ack_dedup_compaction_gap_and_revocati
             break;
         }
     }
-    // Only the single bot reply to "live-three" was genuinely new; earlier cursors deduplicated cleanly!
     assert_eq!(deduped_new, 1);
     drop(bob_dedup);
 
-    // Compaction gap: compact stream strictly before head_cursor -> stale last_cursor=1 reports Gap!
+    // Verified 2-phase compaction gap: compact strictly before head_cursor -> stale cursor emits Gap!
     server
         .service
         .compact_room_stream("lobby", head_cursor)
@@ -1223,7 +1342,6 @@ async fn cursor_replay_before_live_dropped_ack_dedup_compaction_gap_and_revocati
     );
     drop(bob_gap);
 
-    // Revocation: Alice revokes Bob -> neither replay WS nor HTTP events disclose room/private data!
     let revoked = server
         .http(
             "DELETE",
@@ -1291,7 +1409,6 @@ async fn browser_registration_survives_live_cluster_handoff_and_authorized_seq_f
     }
     let [n1, n2, n3]: [ClusterNode; 3] = nodes.try_into().expect("3 voters");
 
-    // Two webrooms HTTP/WS gateways backed by live voters n1 (Gateway A) and n2 (Gateway B).
     let gw_a = TestServer::start(Config {
         cluster_node: Some(n1.clone()),
         ..Config::default()
@@ -1307,12 +1424,7 @@ async fn browser_registration_survives_live_cluster_handoff_and_authorized_seq_f
     let alice_b = gw_b.login("alice").await;
     let bob_b = gw_b.login("bob").await;
 
-    // Step 1: Browser connects to Gateway A and starts registration ("/name" -> "Anya").
-    let mut ws_a = connect_ws(&gw_a.ws_url("lobby"), "authorization", &alice_a.bearer).await;
-    assert!(matches!(
-        recv_frame(&mut ws_a).await,
-        ServerFrame::Joined { .. }
-    ));
+    let mut ws_a = connect_joined_ws(&gw_a.ws_url("lobby"), &alice_a.bearer).await;
 
     send_client_with_id(&mut ws_a, Scope::Private, "1", "/name").await;
     for _ in 0..3 {
@@ -1333,8 +1445,9 @@ async fn browser_registration_survives_live_cluster_handoff_and_authorized_seq_f
     }
     assert!(saw_prompt);
 
-    // Step 2: Initiate planned ownership handoff (Drain A -> B) while browser sends "yes" via Gateway A.
-    let key = ClusterPrivateBackend::chat_key("lobby", "alice");
+    let entity_key = private_key("lobby", "alice");
+    let cluster_a = private_cluster_aggregate(n1.clone());
+    let key = cluster_a.chat_key(&entity_key);
     let view_before = n1
         .read_chat_quorum(0, key.clone(), CLUSTER_WAIT)
         .await
@@ -1364,7 +1477,6 @@ async fn browser_registration_survives_live_cluster_handoff_and_authorized_seq_f
         Outcome::Draining
     );
 
-    // Browser sends "yes" (command_id="3") during Drain -> durably queued at seq=3!
     send_client_with_id(&mut ws_a, Scope::Private, "3", "yes").await;
     let queued_receipt = recv_frame(&mut ws_a).await;
     assert!(
@@ -1378,9 +1490,8 @@ async fn browser_registration_survives_live_cluster_handoff_and_authorized_seq_f
         ),
         "event admitted during Drain must stay queued at seq=3, got {queued_receipt:?}"
     );
-    drop(ws_a); // Browser disconnects before handoff completes!
+    drop(ws_a);
 
-    // Step 3: Complete Activate (A -> B) and let Gateway B execute the recovered queued event.
     let Outcome::Owned(owner_b) = n2
         .propose(
             0,
@@ -1399,18 +1510,15 @@ async fn browser_registration_survives_live_cluster_handoff_and_authorized_seq_f
     };
     assert!(owner_b.epoch > owner_a.epoch);
 
-    let executed = gw_b
-        .service
-        .cluster()
-        .expect("cluster backend")
-        .execute_pending_turns("lobby", "alice")
+    let cluster_b = private_cluster_aggregate(n2.clone());
+    let executed = cluster_b
+        .execute_pending(&entity_key)
         .await
         .expect("B runs queued seq=3");
     assert_eq!(executed.len(), 1);
     assert_eq!(executed[0].0, 3);
-    assert_eq!(executed[0].2, "Done");
+    assert_eq!(executed[0].2.reply_text, "Done");
 
-    // Step 4: Disconnected browser fetches committed replies by sequence via authenticated HTTP!
     let fetched = gw_b
         .http(
             "GET",
@@ -1430,7 +1538,6 @@ async fn browser_registration_survives_live_cluster_handoff_and_authorized_seq_f
     assert_eq!(parsed.events[2].seq, 3);
     assert_eq!(parsed.events[2].payloads, vec!["Done"]);
 
-    // Revoked user cannot fetch committed replies by sequence (403).
     let revoke_bob = gw_b
         .http(
             "DELETE",
@@ -1457,8 +1564,6 @@ async fn browser_registration_survives_live_cluster_handoff_and_authorized_seq_f
     }
 }
 
-/// Unsupported JSON wire version (`v = 3`) sent over the real WebSocket entry
-/// path fails explicitly with `unsupported_version` before mutating room state.
 #[tokio::test]
 async fn json_v3_rejected_before_room_mutation() {
     let srv = TestServer::start(Config::default()).await;
@@ -1472,9 +1577,9 @@ async fn json_v3_rejected_before_room_mutation() {
         panic!("expected Joined frame");
     };
 
-    // Send an unsupported v=3 Command frame over the real WebSocket.
     ws.send(Message::Text(
-        r#"{"v":3,"scope":"room","command_id":"cmd-v3","text":"should not commit"}"#.into(),
+        r#"{"type":"command","v":3,"scope":"room","command_id":"cmd-v3","text":"should not commit"}"#
+            .into(),
     ))
     .await
     .expect("send v3 command");
@@ -1483,16 +1588,16 @@ async fn json_v3_rejected_before_room_mutation() {
         ServerFrame::Error { ref code, .. } if code == "unsupported_version"
     ));
 
-    // Send an unsupported v=3 AckCursor frame over the real WebSocket.
-    ws.send(Message::Text(r#"{"v":3,"ack_cursor":99}"#.into()))
-        .await
-        .expect("send v3 ack");
+    ws.send(Message::Text(
+        r#"{"type":"ack_cursor","v":3,"ack_cursor":99}"#.into(),
+    ))
+    .await
+    .expect("send v3 ack");
     assert!(matches!(
         recv_frame(&mut ws).await,
         ServerFrame::Error { ref code, .. } if code == "unsupported_version"
     ));
 
-    // Reconnect and verify room sequence and history were completely untouched.
     drop(ws);
     let mut ws_verify = connect_ws(&srv.ws_url("lobby"), "authorization", &alice.bearer).await;
     let ServerFrame::Joined {
@@ -1507,7 +1612,7 @@ async fn json_v3_rejected_before_room_mutation() {
     assert!(
         history
             .iter()
-            .all(|e| !format!("{:?}", e.event).contains("should not commit")),
+            .all(|e| !format!("{:?}", e.kind).contains("should not commit")),
         "v=3 frame must never mutate room history"
     );
     srv.shutdown().await;

@@ -11,8 +11,8 @@ Full-featured Telegram live-message dialog bot built with Relega's `dialog!` DSL
 - **Table booking dialog (`src/dialogs.rs`, `src/db.rs` — `booking_dialog`):** Typed `dialog!` with generated `BookStep`, scoped `Nav`/`WindowUi`, ISO date validation, 12 evening time slots (`17:00..22:30`) paged 6 per page via `paged_select`, guest `counter` (`1..=12`), `#[derive(RadioChoice)]` seating `radio` (`Zone`), `multiselect` extras (including clearing all extras), dining-hall `photo` media transition (`text <-> media`), embedded reusable `#[derive(DialogForm)]` `Address` subdialog (`city -> street` with compile-time `assert_sub_fits` budget check), `/cancel` handling, and idempotent confirmation commit before `Nav::done()`.
 - **Domain repository (`src/db.rs` — `RestaurantDb`):** Wraps `KeyValueStore` and `OperationLedger` with unique per-booking operational keys (`booking_confirm:<booking_id>`). Writes the authoritative ledger row first and lazily repairs secondary lookup indexes on read or retry after a mid-write crash.
 - **Bilingual RU/EN localization (`locales/en.toml`, `locales/ru.toml`, `src/i18n.rs`):** Cheap-clone `relega_i18n::Catalog` exposed via `DialogEnv` on `RestaurantDeps`, driving copy, validation banners, widget labels, stale-button toasts, Russian plurals, startup `setMyCommands`, and live `/lang` switching (`switch_language` persists locale, updates bot commands, and calls `dialog::refresh_all`).
-- **Runnable bot (`src/main.rs`):** Wires `DialogApp`, `DynClient`, `DynKeyValueStore`, `#[derive(BotCommands)]` (`RestaurantCommand`), `SqliteStore`, `relega-reqwest`, and `relega-tokio` polling.
-- **Integration, snapshot, and crash suite (`tests/restaurant_booking.rs`):** Verifies live-DB menu edits, RU/EN live switching, stale/foreign callback guards, `/cancel`, multi-booking key uniqueness, real OS child-process `abort()` crashes, confirm-vs-timeout races, lost notification responses, and all 8 `insta` frame and Mermaid graph snapshots.
+- **Runnable bot (`src/main.rs`, `src/inspect.rs`):** Wires `DialogApp`, `DynClient`, `DynKeyValueStore`, `#[derive(BotCommands)]` (`RestaurantCommand`), `SqliteStore`, `relega-reqwest`, `relega-tokio` polling, and an embedded `relega-inspect` server (`GuestSessionState` stage projection, route topology + live heatmap, Flight Recorder, and optional `--demo` local simulation mode).
+- **Integration, snapshot, inspect, and crash suite (`tests/restaurant_booking.rs`, `tests/restaurant_inspect.rs`):** Verifies live-DB menu edits, RU/EN live switching, stale/foreign callback guards, `/cancel`, multi-booking key uniqueness, live `relega-inspect` HTTP/JSON/patch/durable endpoints, real OS child-process `abort()` crashes, confirm-vs-timeout races, lost notification responses, and all 8 `insta` frame and Mermaid graph snapshots.
 
 ## Guarantees and Failure Boundaries
 
@@ -32,6 +32,14 @@ Full-featured Telegram live-message dialog bot built with Relega's `dialog!` DSL
 # Offline integration, snapshot, and crash-matrix tests
 cargo test --locked -p relega-restaurant
 
-# Live Telegram polling bot (optional: RESTAURANT_DB=bella-vista.sqlite)
+# Live Telegram polling bot + embedded `relega-inspect` on 127.0.0.1:9091
+# (optional: RESTAURANT_DB=bella-vista.sqlite, INSPECT_ADDR=127.0.0.1:9091|off,
+#  INSPECT_UDS=/tmp/bella-vista.sock, INSPECT_TOKEN=..., INSPECT_ALLOW_MUTATIONS=1)
 BOT_TOKEN=<your_bot_token> cargo run --locked -p relega-restaurant
+
+# Local Telegram-free demo mode (real dialogs + SQLite + durable host + InspectHost)
+cargo run --locked -p relega-restaurant -- --demo
+
+# Attach the interactive MVU TUI observer in another terminal
+cargo relega inspect --url http://127.0.0.1:9091
 ```

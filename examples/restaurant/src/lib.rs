@@ -5,4 +5,5 @@
 pub mod db;
 pub mod dialogs;
 pub mod i18n;
+pub mod inspect;
 pub mod menu;

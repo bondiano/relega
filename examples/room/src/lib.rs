@@ -18,6 +18,7 @@ pub use profile::Profile;
 
 /// The room state also serves as a compact snapshot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Room {
     /// Cumulative visitors since creation.
     pub visitors: u32,
@@ -25,10 +26,12 @@ pub struct Room {
 
 /// Admit a group to this room.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Visit(pub u16);
 
 /// A committed change, suitable for a counter display or another subscriber.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Visited {
     /// New total after the change.
     pub total: u32,
@@ -36,6 +39,7 @@ pub struct Visited {
 
 /// A visit that cannot be recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Refusal {
     /// A group needs at least one member.
     EmptyGroup,

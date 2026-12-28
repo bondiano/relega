@@ -1,6 +1,6 @@
 [package]
 name = "relega-webrooms"
-description = "Authenticated multi-user WebSocket rooms with a bot participant and isolated private forms"
+description = "Authenticated multi-user WebSocket rooms with pluggable bots, isolated private forms, presence signals, and live actor inspection"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,20 +16,21 @@ durable = ["dep:relega-sqlite"]
 
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "query", "ws"] }
-futures-util = { version = "0.3", features = ["sink"] }
+relega-axum = { workspace = true, default-features = false, features = ["ws"] }
 relega-cluster.workspace = true
-relega-cluster-net.workspace = true
+relega-cluster-net = { workspace = true, features = ["worker"] }
 relega-core.workspace = true
-relega-room.workspace = true
+relega-macros.workspace = true
+relega-room = { workspace = true, features = ["serde"] }
 relega-sqlite = { workspace = true, optional = true }
 relega-storage.workspace = true
-relega-tokio = { workspace = true, features = ["serde"] }
+relega-tokio = { workspace = true, features = ["serde", "storage"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tracing.workspace = true
 
 [dev-dependencies]
-relega-cluster-net = { workspace = true, features = ["test-pki"] }
+futures-util = { version = "0.3", features = ["sink"] }
+relega-cluster-net = { workspace = true, features = ["test-pki", "worker"] }
 tempfile.workspace = true
 tokio-tungstenite = "0.29"
