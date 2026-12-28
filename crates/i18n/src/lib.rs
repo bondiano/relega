@@ -7,16 +7,26 @@
 //! Enable `feature = "telegram"` for `telegram::user_language_code` and
 //! `telegram::build_set_my_commands`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, FileType};
 use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::str;
+use std::sync::{Arc, PoisonError, RwLock};
 
+#[cfg(feature = "fluent")]
+pub mod fluent;
+
+#[cfg(feature = "fluent")]
+pub use fluent::{FluentCatalog, FluentCatalogBuilder};
 use relega_core::scope::TurnScope;
-use relega_core::translate::Translator;
+pub use relega_core::translate::TranslateSource;
+use relega_core::translate::{ScopedTranslator, Translator};
+pub use relega_macros::{t, t_plural};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use thiserror::Error;
 use toml::{Table as TomlTable, Value as TomlValue};
@@ -206,6 +216,54 @@ fn push_ascii_lower(out: &mut String, text: &str) {
     }
 }
 
+fn is_canonical_locale_tag(tag: &str) -> bool {
+    if tag.is_empty()
+        || tag.as_bytes().first().is_some_and(u8::is_ascii_whitespace)
+        || tag.as_bytes().last().is_some_and(u8::is_ascii_whitespace)
+        || tag.contains('_')
+    {
+        return false;
+    }
+    let mut in_extension = false;
+    let mut count = 0_usize;
+    for part in tag.split('-') {
+        if part.is_empty() {
+            return false;
+        }
+        let bytes = part.as_bytes();
+        if count == 0 || in_extension {
+            if !bytes.iter().all(|b| !b.is_ascii_uppercase()) {
+                return false;
+            }
+        } else if bytes.len() == 1 {
+            if bytes[0].is_ascii_uppercase() {
+                return false;
+            }
+            in_extension = true;
+        } else if bytes.len() == 2 && bytes.iter().all(u8::is_ascii_alphabetic) {
+            if !bytes.iter().all(u8::is_ascii_uppercase) {
+                return false;
+            }
+        } else if bytes.len() == 4 && bytes.iter().all(u8::is_ascii_alphabetic) {
+            if !bytes[0].is_ascii_uppercase() || !bytes[1..].iter().all(u8::is_ascii_lowercase) {
+                return false;
+            }
+        } else if !bytes.iter().all(|b| !b.is_ascii_uppercase()) {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
+}
+
+fn normalize_locale_cow(tag: &str) -> Cow<'_, str> {
+    if is_canonical_locale_tag(tag) {
+        Cow::Borrowed(tag)
+    } else {
+        Cow::Owned(normalize_locale_tag(tag))
+    }
+}
+
 /// Compute the plural category for `count` in `locale`.
 ///
 /// Normalizes `locale` before extracting its primary language subtag. Supports East
@@ -213,9 +271,18 @@ fn push_ascii_lower(out: &mut String, text: &str) {
 /// (`one`/`other`) rule for all other locales.
 #[must_use]
 pub fn plural_category(locale: &str, count: i64) -> PluralCategory {
-    match base_language(locale).as_str() {
-        "ru" | "uk" | "be" => east_slavic_category(count),
-        _ => english_category(count),
+    let primary = locale
+        .trim()
+        .split(['-', '_'])
+        .find(|part| !part.is_empty())
+        .unwrap_or("");
+    if primary.eq_ignore_ascii_case("ru")
+        || primary.eq_ignore_ascii_case("uk")
+        || primary.eq_ignore_ascii_case("be")
+    {
+        east_slavic_category(count)
+    } else {
+        english_category(count)
     }
 }
 
@@ -509,17 +576,62 @@ impl Catalog {
         chain
     }
 
-    /// Look up the raw template for `key` in `locale` along [`Self::fallback_chain`].
-    #[must_use]
-    pub fn lookup(&self, locale: &str, key: &str) -> Option<&str> {
-        for candidate in self.fallback_chain(locale) {
-            if let Some(table) = self.inner.locales.get(&candidate)
-                && let Some(template) = table.get(key)
+    fn visit_fallback_chain<R>(
+        &self,
+        locale: &str,
+        mut visit: impl FnMut(&str) -> ControlFlow<R>,
+    ) -> Option<R> {
+        if self.inner.fallbacks.is_empty() {
+            let initial = normalize_locale_cow(locale);
+            let default = self.inner.default_locale.as_str();
+            if !initial.is_empty() {
+                if let ControlFlow::Break(found) = visit(initial.as_ref()) {
+                    return Some(found);
+                }
+                if let Some((base, _)) = initial.split_once('-')
+                    && !base.is_empty()
+                    && base != initial.as_ref()
+                {
+                    if let ControlFlow::Break(found) = visit(base) {
+                        return Some(found);
+                    }
+                    if !default.is_empty()
+                        && default != initial.as_ref()
+                        && default != base
+                        && let ControlFlow::Break(found) = visit(default)
+                    {
+                        return Some(found);
+                    }
+                    return None;
+                }
+            }
+            if !default.is_empty()
+                && default != initial.as_ref()
+                && let ControlFlow::Break(found) = visit(default)
             {
-                return Some(template.as_str());
+                return Some(found);
+            }
+            return None;
+        }
+        for candidate in self.fallback_chain(locale) {
+            if let ControlFlow::Break(found) = visit(&candidate) {
+                return Some(found);
             }
         }
         None
+    }
+
+    /// Look up the raw template for `key` in `locale` along [`Self::fallback_chain`].
+    #[must_use]
+    pub fn lookup(&self, locale: &str, key: &str) -> Option<&str> {
+        self.visit_fallback_chain(locale, |candidate| {
+            if let Some(table) = self.inner.locales.get(candidate)
+                && let Some(template) = table.get(key)
+            {
+                return ControlFlow::Break(template.as_str());
+            }
+            ControlFlow::Continue(())
+        })
     }
 
     /// Translate `key` in `locale`, interpolating `{placeholder}` values from `args` in a single pass.
@@ -551,28 +663,34 @@ impl Catalog {
         count: i64,
         args: &[(&str, &str)],
     ) -> String {
-        let count_str = count.to_string();
-        let mut combined = Vec::with_capacity(args.len() + 1);
-        combined.extend_from_slice(args);
-        combined.push(("count", count_str.as_str()));
+        let mut count_buf = [0_u8; 24];
+        let count_str = format_i64_stack(count, &mut count_buf);
+        let mut key_buf = String::with_capacity(key.len() + 6);
 
-        let other_key = format!("{key}.other");
-        for candidate in self.fallback_chain(locale) {
-            let Some(table) = self.inner.locales.get(&candidate) else {
-                continue;
+        let found = self.visit_fallback_chain(locale, |candidate| {
+            let Some(table) = self.inner.locales.get(candidate) else {
+                return ControlFlow::Continue(());
             };
-            let category = plural_category(&candidate, count);
+            let category = plural_category(candidate, count);
             if category != PluralCategory::Other {
-                let category_key = format!("{key}.{category}");
-                if let Some(template) = table.get(&category_key) {
-                    return interpolate(template, &combined);
+                key_buf.clear();
+                key_buf.push_str(key);
+                key_buf.push('.');
+                key_buf.push_str(category.as_str());
+                if let Some(template) = table.get(&key_buf) {
+                    return ControlFlow::Break(template.as_str());
                 }
             }
-            if let Some(template) = table.get(&other_key) {
-                return interpolate(template, &combined);
+            key_buf.clear();
+            key_buf.push_str(key);
+            key_buf.push_str(".other");
+            if let Some(template) = table.get(&key_buf) {
+                return ControlFlow::Break(template.as_str());
             }
-        }
-        interpolate(key, &combined)
+            ControlFlow::Continue(())
+        });
+
+        interpolate_with_count(found.unwrap_or(key), args, Some(count_str))
     }
 
     fn add_json_with_path(
@@ -947,9 +1065,35 @@ fn insert_flat_leaf(
     Ok(())
 }
 
+fn format_i64_stack(value: i64, buf: &mut [u8; 24]) -> &str {
+    let mut n = value.unsigned_abs();
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    str::from_utf8(&buf[pos..]).unwrap_or("0")
+}
+
 /// Single-pass `{placeholder}` interpolation so replacement values are never re-expanded.
 fn interpolate(template: &str, args: &[(&str, &str)]) -> String {
-    if args.is_empty() || !template.contains('{') {
+    interpolate_with_count(template, args, None)
+}
+
+fn interpolate_with_count(
+    template: &str,
+    args: &[(&str, &str)],
+    implicit_count: Option<&str>,
+) -> String {
+    if (args.is_empty() && implicit_count.is_none()) || !template.contains('{') {
         return template.to_owned();
     }
     let mut out = String::with_capacity(template.len());
@@ -967,6 +1111,10 @@ fn interpolate(template: &str, args: &[(&str, &str)]) -> String {
             }
             if let Some((_, val)) = args.iter().find(|(k, _)| *k == name) {
                 out.push_str(val);
+            } else if name == "count"
+                && let Some(count_val) = implicit_count
+            {
+                out.push_str(count_val);
             } else {
                 out.push('{');
                 out.push_str(name);
@@ -998,21 +1146,40 @@ struct ScopeI18nState {
 /// form. The binding lives strictly inside `scope` and vanishes when the turn ends,
 /// ensuring zero leakage between consecutive updates.
 pub fn enter_scope(scope: &TurnScope, catalog: impl AsRef<Catalog>, locale: impl Into<String>) {
+    let normalized = normalize_locale_tag(&locale.into());
+    let cat = catalog.as_ref().clone();
+    ScopedTranslator::install(scope, Arc::new(cat.clone()), normalized.clone());
     scope.insert(ScopeI18nState {
-        catalog: catalog.as_ref().clone(),
-        locale: normalize_locale_tag(&locale.into()),
+        catalog: cat,
+        locale: normalized,
     });
+}
+
+/// Bind any [`Translator`] (such as [`Catalog`] or `FluentCatalog`) and resolved `locale`
+/// into `scope` so `t!(scope, ...)` and `t_plural!(scope, ...)` resolve against it.
+pub fn enter_scope_translator(
+    scope: &TurnScope,
+    translator: Arc<dyn Translator>,
+    locale: impl Into<String>,
+) {
+    let normalized = normalize_locale_tag(&locale.into());
+    ScopedTranslator::install(scope, translator, normalized);
 }
 
 /// Explicitly clear any active localization binding from `scope`.
 pub fn leave_scope(scope: &TurnScope) {
     let _ = scope.remove::<ScopeI18nState>();
+    let _ = scope.remove::<ScopedTranslator>();
 }
 
-/// Read the active locale bound to `scope`, if [`enter_scope`] was called.
+/// Read the active locale bound to `scope`, if [`enter_scope`] or [`enter_scope_translator`]
+/// was called.
 #[must_use]
 pub fn current_locale(scope: &TurnScope) -> Option<String> {
-    scope.get::<ScopeI18nState>().map(|state| state.locale)
+    scope
+        .get::<ScopedTranslator>()
+        .map(|state| state.locale)
+        .or_else(|| scope.get::<ScopeI18nState>().map(|state| state.locale))
 }
 
 /// Translate `key` using the catalog and locale active in `scope`.
@@ -1020,6 +1187,9 @@ pub fn current_locale(scope: &TurnScope) -> Option<String> {
 /// Returns `key` unchanged if no catalog was bound to `scope`.
 #[must_use]
 pub fn t_in(scope: &TurnScope, key: &str, args: &[(&str, &str)]) -> String {
+    if let Some(bound) = scope.get::<ScopedTranslator>() {
+        return bound.translator.translate(&bound.locale, key, args);
+    }
     match scope.get::<ScopeI18nState>() {
         Some(state) => state.catalog.translate(&state.locale, key, args),
         None => key.to_owned(),
@@ -1029,11 +1199,108 @@ pub fn t_in(scope: &TurnScope, key: &str, args: &[(&str, &str)]) -> String {
 /// Pluralizing variant of [`t_in`] reading the active catalog and locale from `scope`.
 #[must_use]
 pub fn tn_in(scope: &TurnScope, key: &str, count: i64, args: &[(&str, &str)]) -> String {
+    if let Some(bound) = scope.get::<ScopedTranslator>() {
+        return bound
+            .translator
+            .translate_count(&bound.locale, key, count, args);
+    }
     match scope.get::<ScopeI18nState>() {
         Some(state) => state
             .catalog
             .translate_count(&state.locale, key, count, args),
         None => key.to_owned(),
+    }
+}
+
+/// Thread-safe in-memory per-user locale override registry.
+///
+/// Stores explicit user language choices (`set_locale(user_id, "ru")`) with canonical
+/// BCP-47 normalization and pairs cleanly with `Catalog::resolve_locale(store.get(user_id).as_deref(), tg_lang)`.
+#[derive(Clone, Default)]
+pub struct UserLocales {
+    overrides: Arc<RwLock<BTreeMap<i64, String>>>,
+}
+
+impl fmt::Debug for UserLocales {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserLocales")
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+impl UserLocales {
+    /// Create an empty user-locale override map.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Persist a normalized locale override for `user_id`.
+    pub fn set(&self, user_id: i64, locale: impl AsRef<str>) {
+        let normalized = normalize_locale_tag(locale.as_ref());
+        if !normalized.is_empty() {
+            self.overrides
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(user_id, normalized);
+        }
+    }
+
+    /// Look up the explicit locale override for `user_id`, if any.
+    #[must_use]
+    pub fn get(&self, user_id: i64) -> Option<String> {
+        self.overrides
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&user_id)
+            .cloned()
+    }
+
+    /// Remove any explicit locale override for `user_id`.
+    pub fn clear(&self, user_id: i64) -> Option<String> {
+        self.overrides
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&user_id)
+    }
+
+    /// Export all overrides as a deterministic sorted map (for snapshotting into external storage).
+    #[must_use]
+    pub fn snapshot(&self) -> BTreeMap<i64, String> {
+        self.overrides
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Restore overrides from a previously exported map.
+    pub fn restore(&self, entries: impl IntoIterator<Item = (i64, String)>) {
+        let mut guard = self
+            .overrides
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (user_id, locale) in entries {
+            let normalized = normalize_locale_tag(&locale);
+            if !normalized.is_empty() {
+                guard.insert(user_id, normalized);
+            }
+        }
+    }
+
+    /// Number of stored user overrides.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.overrides
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Whether zero user overrides are stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 

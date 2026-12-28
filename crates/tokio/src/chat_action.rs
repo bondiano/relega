@@ -2,7 +2,9 @@
 //! configurable interval (default 4 s), topic/business preservation, and deterministic stop.
 
 use std::fmt;
+use std::future::Future;
 use std::marker::PhantomData;
+use std::pin::Pin;
 use std::time::Duration;
 
 use relega_client::Execute;
@@ -11,7 +13,7 @@ use relega_client::model::Update;
 use relega_client::requests::SendChatAction;
 use relega_client::target::ChatTarget;
 use relega_core::bot::{Change, Provides};
-use relega_core::router::{Middleware, Next, Res};
+use relega_core::router::{Handler, Middleware, Next, Res};
 use relega_core::update::UpdateView;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -192,4 +194,124 @@ where
 #[must_use]
 pub fn chat_target_of(update: &Update) -> Option<ChatTarget> {
     UpdateView::parse(update).ok()?.chat_target()
+}
+
+/// Marker distinguishing [`WithChatAction`] wrapped handlers.
+#[doc(hidden)]
+pub struct WithChatActionMarker<M>(PhantomData<fn(M)>);
+
+/// Per-route handler wrapper that keeps a repeating Telegram [`ChatAction`] alive
+/// for the duration of a single handler call.
+///
+/// Construct via [`with_typing`], [`with_chat_action`], or [`HandlerChatActionExt`].
+pub struct WithChatAction<H, A> {
+    handler: H,
+    action: ChatAction,
+    interval: Duration,
+    _api: PhantomData<fn() -> A>,
+}
+
+impl<H: Clone, A> Clone for WithChatAction<H, A> {
+    fn clone(&self) -> Self {
+        Self {
+            handler: self.handler.clone(),
+            action: self.action,
+            interval: self.interval,
+            _api: PhantomData,
+        }
+    }
+}
+
+impl<H, A> fmt::Debug for WithChatAction<H, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WithChatAction")
+            .field("action", &self.action)
+            .field("interval", &self.interval)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<H, A> WithChatAction<H, A> {
+    /// Wrap `handler` with a repeating `action` using the default 4-second interval.
+    #[must_use]
+    pub const fn new(handler: H, action: ChatAction) -> Self {
+        Self {
+            handler,
+            action,
+            interval: DEFAULT_CHAT_ACTION_INTERVAL,
+            _api: PhantomData,
+        }
+    }
+
+    /// Override the repeat interval (`Duration::ZERO` sends the action once without a background task).
+    #[must_use]
+    pub const fn interval(mut self, interval: Duration) -> Self {
+        self.interval = interval;
+        self
+    }
+}
+
+/// Wrap a single route handler with a repeating `"typing"` indicator.
+#[must_use]
+pub const fn with_typing<A, H>(handler: H) -> WithChatAction<H, A> {
+    WithChatAction::new(handler, ChatAction::Typing)
+}
+
+/// Wrap a single route handler with any repeating [`ChatAction`].
+#[must_use]
+pub const fn with_chat_action<A, H>(action: ChatAction, handler: H) -> WithChatAction<H, A> {
+    WithChatAction::new(handler, action)
+}
+
+/// Extension methods attaching a repeating [`ChatAction`] directly to any route handler.
+pub trait HandlerChatActionExt: Sized {
+    /// Keep `action` active while this handler runs, extracting `Res<A>` from dependencies.
+    #[must_use]
+    fn with_chat_action_on<A>(self, action: ChatAction) -> WithChatAction<Self, A> {
+        WithChatAction::new(self, action)
+    }
+
+    /// Keep `"typing"` active while this handler runs, extracting `Res<A>` from dependencies.
+    #[must_use]
+    fn with_typing_on<A>(self) -> WithChatAction<Self, A> {
+        WithChatAction::new(self, ChatAction::Typing)
+    }
+}
+
+impl<H: Sized> HandlerChatActionExt for H {}
+
+impl<I, G, Args, M, H, A> Handler<I, G, (Args, Res<A>, Option<ChatTarget>), WithChatActionMarker<M>>
+    for WithChatAction<H, A>
+where
+    H: Handler<I, G, Args, M>,
+    H::Task: 'static,
+    H::Output: Send + 'static,
+    A: Execute<SendChatAction> + Clone + Send + Sync + 'static,
+{
+    type Output = H::Output;
+    type Task = Pin<Box<dyn Future<Output = H::Output> + Send>>;
+
+    fn call(
+        &self,
+        input: I,
+        grant: G,
+        (args, Res(api), target): (Args, Res<A>, Option<ChatTarget>),
+    ) -> Self::Task {
+        let task = self.handler.call(input, grant, args);
+        let action = self.action;
+        let interval = self.interval;
+        Box::pin(async move {
+            let guard = match target {
+                Some(chat_target) => {
+                    Some(ChatActionGuard::start(api, chat_target, action, interval).await)
+                }
+                None => None,
+            };
+            let outcome = task.await;
+            if let Some(guard) = guard {
+                guard.stop().await;
+            }
+            outcome
+        })
+    }
 }

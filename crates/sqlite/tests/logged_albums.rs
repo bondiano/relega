@@ -8,7 +8,7 @@ use std::time::Duration;
 use pretty_assertions::assert_eq;
 use relega_client::model::{Message, Update};
 use relega_core::album::{AlbumBuffer, AlbumBufferSnapshot, AlbumConfig, IncomingAlbum};
-use relega_core::bot::{Bot, Change, ChatActor, Outcome, Program, Provides};
+use relega_core::bot::{Bot, Change, ChatActor, Outcome, Program};
 use relega_core::messaging::DeliveryPolicy;
 use relega_core::router::{Res, Router, album};
 use relega_core::scope::TurnScope;
@@ -100,7 +100,7 @@ impl LoggedAlbumDriver<'_> {
         let mut buffer = AlbumBuffer::restore(self.config, state.staging);
         let flushed = buffer
             .push(update_id, msg, now_ms)
-            .map_or_default(|outcome| outcome.flushed);
+            .map_or_else(Vec::new, |outcome| outcome.flushed);
         let next_deadline = buffer.next_deadline_ms();
         state.staging = buffer.snapshot();
 
@@ -259,12 +259,6 @@ struct AlbumProgramDeps {
     allowed: Arc<Mutex<Vec<i64>>>,
     dispatched: DispatchedAlbums,
     denied: Arc<Mutex<Vec<String>>>,
-}
-
-impl Provides<AlbumProgramDeps> for AlbumProgramDeps {
-    fn provide(&self) -> &AlbumProgramDeps {
-        self
-    }
 }
 
 #[tokio::test]

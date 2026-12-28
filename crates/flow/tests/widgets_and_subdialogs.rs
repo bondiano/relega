@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use pretty_assertions::assert_eq;
 use relega_client::{Client, Transport};
-use relega_core::format::RichText;
+use relega_core::format::StyledText;
 use relega_core::scope::TurnScope;
 use relega_flow::dialog::engine::{dialog_flow_name, take_fatal_render_error};
 use relega_flow::dialog::render::{
@@ -376,7 +376,7 @@ fn build_widget_lab() -> Dialog<WidgetLabState, Client<MockBotApi>, (), String> 
                 let star = star_store.get("on").unwrap_or("0");
                 let sel = st.selected.as_deref().unwrap_or("none");
                 RenderedWindow::new(
-                    RichText::plain(format!(
+                    StyledText::plain(format!(
                         "page={page} sel={sel}({}) rad={rad} cnt={cnt} star={star}",
                         st.selected_count
                     )),
@@ -452,7 +452,7 @@ fn build_widget_lab() -> Dialog<WidgetLabState, Client<MockBotApi>, (), String> 
             |st: &WidgetLabState, _| {
                 let slot = st.picked_slot.as_deref().unwrap_or("none");
                 RenderedWindow::new(
-                    RichText::plain(format!("slot={slot} count={}", st.slot_count)),
+                    StyledText::plain(format!("slot={slot} count={}", st.slot_count)),
                     vec![vec![
                         DialogButton::action("SevenSlots", "seven"),
                         DialogButton::action("Back", "back"),
@@ -499,7 +499,7 @@ fn build_widget_lab() -> Dialog<WidgetLabState, Client<MockBotApi>, (), String> 
             "multi",
             |_st: &WidgetLabState, rctx| {
                 let picked = multiselect_values(&rctx.widget_store("multi", "ex")).join(",");
-                RenderedWindow::new(RichText::plain(format!("multi=[{picked}]")), vec![])
+                RenderedWindow::new(StyledText::plain(format!("multi=[{picked}]")), vec![])
             },
             |st: WidgetLabState, _, _| Box::pin(async move { Ok(DialogAction::stay(st)) }),
         )
@@ -522,7 +522,7 @@ fn build_widget_lab() -> Dialog<WidgetLabState, Client<MockBotApi>, (), String> 
         |_st: &WidgetLabState, rctx| {
             let picked = multiselect_values(&rctx.widget_store("multi", "ex")).join(",");
             RenderedWindow::new(
-                RichText::plain(format!("SUMMARY=[{picked}]")),
+                StyledText::plain(format!("SUMMARY=[{picked}]")),
                 vec![vec![DialogButton::action("Back", "back")]],
             )
         },
@@ -533,7 +533,7 @@ fn build_widget_lab() -> Dialog<WidgetLabState, Client<MockBotApi>, (), String> 
             "list",
             |st: &WidgetLabState, _| {
                 RenderedWindow::new(
-                    RichText::plain(format!("list=[{}]", st.list_events.join(","))),
+                    StyledText::plain(format!("list=[{}]", st.list_events.join(","))),
                     vec![],
                 )
             },
@@ -567,7 +567,7 @@ fn build_widget_lab() -> Dialog<WidgetLabState, Client<MockBotApi>, (), String> 
             "cal",
             |st: &WidgetLabState, _| {
                 let date = st.picked_date.as_deref().unwrap_or("none");
-                RenderedWindow::new(RichText::plain(format!("date={date}")), vec![])
+                RenderedWindow::new(StyledText::plain(format!("date={date}")), vec![])
             },
             |st: WidgetLabState, _, _| Box::pin(async move { Ok(DialogAction::stay(st)) }),
         )
@@ -813,7 +813,7 @@ async fn widget_isolation_and_build_render_validation() {
     let dummy_win = |id: &str| {
         Window::<u32, Client<MockBotApi>, (), String>::new(
             id,
-            |_, _| RenderedWindow::new(RichText::plain("ok"), vec![]),
+            |_, _| RenderedWindow::new(StyledText::plain("ok"), vec![]),
             |st, _, _| Box::pin(async move { Ok(DialogAction::stay(st)) }),
         )
     };
@@ -974,7 +974,7 @@ async fn widget_isolation_and_build_render_validation() {
                     let s = rctx.widget_store("pick", "same");
                     let val = radio_value(&s).unwrap_or("unset");
                     RenderedWindow::new(
-                        RichText::plain(format!("child_rad={val}")),
+                        StyledText::plain(format!("child_rad={val}")),
                         vec![vec![DialogButton::action("FinishChild", "done")]],
                     )
                 },
@@ -1013,7 +1013,7 @@ async fn widget_isolation_and_build_render_validation() {
                     let w1 = radio_value(&s1).unwrap_or("unset");
                     let w2 = radio_value(&s2).unwrap_or("unset");
                     RenderedWindow::new(
-                        RichText::plain(format!("w1={w1} w2={w2}")),
+                        StyledText::plain(format!("w1={w1} w2={w2}")),
                         vec![vec![
                             DialogButton::action("Other", "other"),
                             DialogButton::action("OpenChild", "sub"),
@@ -1050,7 +1050,7 @@ async fn widget_isolation_and_build_render_validation() {
                     let w1 = radio_value(&s1).unwrap_or("unset");
                     let w2 = radio_value(&s2).unwrap_or("unset");
                     RenderedWindow::new(
-                        RichText::plain(format!("other w1={w1} w2={w2}")),
+                        StyledText::plain(format!("other w1={w1} w2={w2}")),
                         vec![vec![DialogButton::action("Back", "back")]],
                     )
                 },
@@ -1157,7 +1157,7 @@ fn build_nested_dialogs(
                 let s = rctx.widget_store("p1", "z");
                 let rad = radio_value(&s).unwrap_or("none");
                 RenderedWindow::new(
-                    RichText::plain(format!(
+                    StyledText::plain(format!(
                         "INNER_P1({}): code={} z={rad}",
                         rctx.locale(),
                         st.code
@@ -1206,7 +1206,7 @@ fn build_nested_dialogs(
             "p2",
             |st: &InnerState, rctx| {
                 RenderedWindow::new(
-                    RichText::plain(format!(
+                    StyledText::plain(format!(
                         "INNER_P2({}): code={} note={}",
                         rctx.locale(),
                         st.code,
@@ -1253,7 +1253,7 @@ fn build_nested_dialogs(
             |st: &OuterState, rctx| {
                 let postal = st.postal.as_deref().unwrap_or("none");
                 RenderedWindow::new(
-                    RichText::plain(format!(
+                    StyledText::plain(format!(
                         "OUTER({}): city={} postal={postal}",
                         rctx.locale(),
                         st.city,
@@ -1296,7 +1296,7 @@ fn build_nested_dialogs(
         "c1",
         |st: &String, _| {
             RenderedWindow::new(
-                RichText::plain(format!("CHAIN_SUB: {st}")),
+                StyledText::plain(format!("CHAIN_SUB: {st}")),
                 vec![vec![DialogButton::action("DoneChain", "done")]],
             )
         },
@@ -1313,7 +1313,7 @@ fn build_nested_dialogs(
         "s1",
         |_, _| {
             RenderedWindow::new(
-                RichText::plain("SILENT_SUB"),
+                StyledText::plain("SILENT_SUB"),
                 vec![vec![DialogButton::action("DoneSilent", "done")]],
             )
         },
@@ -1343,7 +1343,7 @@ fn build_nested_dialogs(
                 let addr = st.address_summary.as_deref().unwrap_or("none");
                 let chain = st.chain_summary.as_deref().unwrap_or("none");
                 RenderedWindow::new(
-                    RichText::plain(format!(
+                    StyledText::plain(format!(
                         "ROOT({}): addr={addr} chain={chain} calls={} done_lbl={}",
                         rctx.locale(),
                         st.outer_result_calls,
@@ -1613,7 +1613,7 @@ fn build_scoped_sub_dialog() -> Dialog<u32, Client<MockBotApi>, (), String> {
                     let store = rctx.widget_store("pick", "r");
                     let v = radio_value(&store).unwrap_or("none");
                     RenderedWindow::new(
-                        RichText::plain(format!("sub_r={v}")),
+                        StyledText::plain(format!("sub_r={v}")),
                         vec![vec![
                             DialogButton::action("ResetSub", "reset_sub"),
                             DialogButton::action("DoneSub", "done"),
@@ -1657,7 +1657,7 @@ fn build_scoped_reset_dialog() -> Dialog<u32, Client<MockBotApi>, (), String> {
                     let c = counter_value(&rctx.widget_store("pick", "c"), 1);
                     let pg = current_page(&rctx.widget_store("pick", "pg"));
                     RenderedWindow::new(
-                        RichText::plain(format!("r={r} c={c} pg={pg}")),
+                        StyledText::plain(format!("r={r} c={c} pg={pg}")),
                         vec![vec![
                             DialogButton::action("Restore", "restore"),
                             DialogButton::action("ResetR", "reset_r"),
@@ -1767,7 +1767,7 @@ fn build_multiselect_cleanup_dialog() -> Dialog<bool, Client<MockBotApi>, (), St
                 |has_cake: &bool, rctx| {
                     let vals = multiselect_values(&rctx.widget_store("pick", "ex")).join(",");
                     RenderedWindow::new(
-                        RichText::plain(format!("cake={has_cake} raw=[{vals}]")),
+                        StyledText::plain(format!("cake={has_cake} raw=[{vals}]")),
                         vec![vec![DialogButton::action("DropCake", "drop")]],
                     )
                 },
@@ -1797,7 +1797,7 @@ fn build_multiselect_cleanup_dialog() -> Dialog<bool, Client<MockBotApi>, (), St
             "done_win",
             |_, rctx| {
                 let vals = multiselect_values(&rctx.widget_store("pick", "ex")).join(",");
-                RenderedWindow::new(RichText::plain(format!("SUBMITTED=[{vals}]")), vec![])
+                RenderedWindow::new(StyledText::plain(format!("SUBMITTED=[{vals}]")), vec![])
             },
             |st, _, _| Box::pin(async move { Ok(DialogAction::stay(st)) }),
         ))
@@ -1880,7 +1880,7 @@ async fn unchanged_and_forged_widget_clicks_do_zero_reloads_edits_or_rev_bumps()
                         Ok(())
                     })
                 },
-                |_, (), _| RenderedWindow::new(RichText::plain("quiet"), vec![]),
+                |_, (), _| RenderedWindow::new(StyledText::plain("quiet"), vec![]),
                 |st, _, _| Box::pin(async move { Ok(DialogAction::stay(st)) }),
             )
             .widget(pager("pg", 2, |_| 4))
@@ -1998,7 +1998,7 @@ fn build_time_calendar_budget_list_group_and_duplicate_hooks() {
     let dummy_win = |id: &str| {
         Window::<u32, Client<MockBotApi>, (), String>::new(
             id,
-            |_, _| RenderedWindow::new(RichText::plain("ok"), vec![]),
+            |_, _| RenderedWindow::new(StyledText::plain("ok"), vec![]),
             |st, _, _| Box::pin(async move { Ok(DialogAction::stay(st)) }),
         )
     };
@@ -2124,7 +2124,7 @@ async fn runtime_callback_data_too_long_surfaces_error_and_prevents_soft_lock() 
             "overflow_win",
             |_, _| {
                 RenderedWindow::new(
-                    RichText::plain("bad"),
+                    StyledText::plain("bad"),
                     vec![vec![DialogButton::action_arg(
                         "Oversized Btn",
                         "pick",
@@ -2146,7 +2146,7 @@ async fn runtime_callback_data_too_long_surfaces_error_and_prevents_soft_lock() 
             "home",
             |_, _| {
                 RenderedWindow::new(
-                    RichText::plain("home"),
+                    StyledText::plain("home"),
                     vec![vec![DialogButton::action("GoBad", "go_bad")]],
                 )
             },

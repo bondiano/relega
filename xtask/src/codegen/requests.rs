@@ -12,6 +12,44 @@ use super::{
     snake_to_pascal, write_doc,
 };
 
+fn emit_default_field_tables(out: &mut String, spec: &RawSpec) {
+    let mut link_preview_methods: Vec<&str> = Vec::new();
+    let mut protect_content_methods: Vec<&str> = Vec::new();
+    let mut disable_notification_methods: Vec<&str> = Vec::new();
+    let mut allow_paid_broadcast_methods: Vec<&str> = Vec::new();
+    for (wire, method) in &spec.methods {
+        for field in &method.fields {
+            match field.name.as_str() {
+                "link_preview_options" => link_preview_methods.push(wire.as_str()),
+                "protect_content" => protect_content_methods.push(wire.as_str()),
+                "disable_notification" => disable_notification_methods.push(wire.as_str()),
+                "allow_paid_broadcast" => allow_paid_broadcast_methods.push(wire.as_str()),
+                _ => {}
+            }
+        }
+    }
+    let _ = writeln!(out, "#[allow(dead_code)]");
+    let _ = writeln!(
+        out,
+        "pub(crate) const LINK_PREVIEW_METHODS: &[&str] = &{link_preview_methods:?};"
+    );
+    let _ = writeln!(out, "#[allow(dead_code)]");
+    let _ = writeln!(
+        out,
+        "pub(crate) const PROTECT_CONTENT_METHODS: &[&str] = &{protect_content_methods:?};"
+    );
+    let _ = writeln!(out, "#[allow(dead_code)]");
+    let _ = writeln!(
+        out,
+        "pub(crate) const DISABLE_NOTIFICATION_METHODS: &[&str] = &{disable_notification_methods:?};"
+    );
+    let _ = writeln!(out, "#[allow(dead_code)]");
+    let _ = writeln!(
+        out,
+        "pub(crate) const ALLOW_PAID_BROADCAST_METHODS: &[&str] = &{allow_paid_broadcast_methods:?};\n"
+    );
+}
+
 fn emit_parse_mode_fields(out: &mut String, spec: &RawSpec) {
     let mut parse_mode_fields: Vec<(&str, &str, &str)> = Vec::new();
     for (wire, method) in &spec.methods {
@@ -82,6 +120,7 @@ pub(super) fn generate(spec: &RawSpec, floats: &BTreeSet<String>) -> Result<Stri
         "pub(crate) const NESTED_FILE_KEYS: &[&str] = &{nested_keys:?};\n"
     );
     emit_parse_mode_fields(&mut out, spec);
+    emit_default_field_tables(&mut out, spec);
     let mut unions = BTreeSet::new();
     let mut names = BTreeSet::new();
     for (wire, method) in &spec.methods {
@@ -210,7 +249,7 @@ fn emit_union(out: &mut String, spec: &RawSpec, raw: &RawField, album: bool) -> 
     );
     out.push_str(
         "#[derive(Debug, Clone, PartialEq, Eq, Serialize)]\n\
-        #[cfg_attr(test, derive(serde::Deserialize))]\n",
+        #[cfg_attr(any(test, feature = \"serde-deserialize\"), derive(serde::Deserialize))]\n",
     );
     if album {
         out.push_str("#[serde(tag = \"type\")]\n");
@@ -301,7 +340,7 @@ fn emit_request(
         out,
         "#[derive({debug}Clone, PartialEq{eq}{default}, Serialize)]"
     );
-    out.push_str("#[cfg_attr(test, derive(serde::Deserialize))]\n#[non_exhaustive]\n");
+    out.push_str("#[cfg_attr(any(test, feature = \"serde-deserialize\"), derive(serde::Deserialize))]\n#[non_exhaustive]\n");
     let _ = writeln!(out, "pub struct {name} {{");
     for field in fields {
         field.emit_field(out);
@@ -324,6 +363,9 @@ fn emit_request(
     );
     emit_validation(out, fields, wire, ephemeral);
     emit_target_chat_id(out, fields);
+    if fields.iter().any(|f| f.key == "allow_paid_broadcast") {
+        out.push_str("fn is_paid_broadcast(&self) -> bool {\nself.allow_paid_broadcast.unwrap_or(false)\n}\n");
+    }
     if wire == "sendMediaGroup" {
         out.push_str("fn into_files(self) -> Vec<(String, InputFile)> {\nself.attachments\n}\n");
     } else if fields.iter().any(Parameter::is_file) {

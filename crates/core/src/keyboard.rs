@@ -7,9 +7,11 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::fmt;
+use core::fmt::{self, Write as _};
 use core::marker::PhantomData;
 use core::mem;
+use core::ops::Range;
+use core::str::FromStr;
 
 use relega_types::model::{
     CopyTextButton, DisabledButton, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup,
@@ -28,6 +30,9 @@ pub enum KeyboardError {
     /// Grid column width must be at least 1.
     #[error("keyboard grid column width must be greater than zero")]
     ZeroColumns,
+    /// Pagination page size must be at least 1.
+    #[error("pagination page size must be greater than zero")]
+    ZeroPageSize,
     /// Callback data payload cannot be empty.
     #[error("callback_data cannot be empty (must be 1..=64 UTF-8 bytes)")]
     CallbackDataEmpty,
@@ -64,6 +69,104 @@ fn chunk_grid<T>(items: Vec<T>, columns: usize) -> Result<Vec<Vec<T>>, KeyboardE
         rows.push(iter.by_ref().take(take).collect());
     }
     Ok(rows)
+}
+
+fn adjust_rows<T>(
+    items: Vec<T>,
+    sizes: impl IntoIterator<Item = usize>,
+) -> Result<Vec<Vec<T>>, KeyboardError> {
+    let mut pattern: Vec<usize> = Vec::new();
+    for size in sizes {
+        if size == 0 {
+            return Err(KeyboardError::ZeroColumns);
+        }
+        pattern.push(size);
+    }
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    if pattern.is_empty() {
+        return Ok(vec![items]);
+    }
+    let last = *pattern.last().unwrap_or(&1);
+    let mut rows = Vec::new();
+    let mut iter = items.into_iter();
+    let mut idx = 0_usize;
+    while !iter.as_slice().is_empty() {
+        let width = pattern.get(idx).copied().unwrap_or(last);
+        let take = width.min(iter.len());
+        rows.push(iter.by_ref().take(take).collect());
+        idx = idx.saturating_add(1);
+    }
+    Ok(rows)
+}
+
+/// 1-indexed pagination math helper for inline keyboards (`InlineKeyboardBuilder::pagination`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Pagination {
+    items: usize,
+    per_page: usize,
+    current: usize,
+}
+
+impl Pagination {
+    /// Create a paginator for `items` with `per_page` items per page (clamping `0` to `1`).
+    #[must_use]
+    pub fn new(items: usize, per_page: usize) -> Self {
+        Self {
+            items,
+            per_page: per_page.max(1),
+            current: 1,
+        }
+    }
+
+    /// Fallible constructor returning [`KeyboardError::ZeroPageSize`] when `per_page == 0`.
+    pub fn try_new(items: usize, per_page: usize) -> Result<Self, KeyboardError> {
+        if per_page == 0 {
+            return Err(KeyboardError::ZeroPageSize);
+        }
+        Ok(Self::new(items, per_page))
+    }
+
+    /// Select the active 1-indexed page, clamped into `1..=self.pages()`.
+    #[must_use]
+    pub fn page(mut self, page: usize) -> Self {
+        self.current = page.clamp(1, self.pages());
+        self
+    }
+
+    /// Total number of pages (always at least `1`).
+    #[must_use]
+    pub const fn pages(&self) -> usize {
+        let count = self.items.div_ceil(self.per_page);
+        if count == 0 { 1 } else { count }
+    }
+
+    /// Active 1-indexed page number.
+    #[must_use]
+    pub const fn current(&self) -> usize {
+        self.current
+    }
+
+    /// Half-open slice index range for the items on the current page.
+    #[must_use]
+    pub fn range(&self) -> Range<usize> {
+        let start = self.current.saturating_sub(1).saturating_mul(self.per_page);
+        start..start.saturating_add(self.per_page).min(self.items)
+    }
+
+    /// Previous 1-indexed page number, or `None` on page 1.
+    #[must_use]
+    pub fn previous_page(&self) -> Option<usize> {
+        self.current.checked_sub(1).filter(|page| *page > 0)
+    }
+
+    /// Next 1-indexed page number, or `None` on the last page.
+    #[must_use]
+    pub fn next_page(&self) -> Option<usize> {
+        let next = self.current.checked_add(1)?;
+        (next <= self.pages()).then_some(next)
+    }
 }
 
 /// Validate Telegram's `1..=64` UTF-8 byte limit on `callback_data`.
@@ -419,6 +522,12 @@ impl InlineKeyboard {
         Ok(Self::new(rows))
     }
 
+    /// Reflow all buttons across rows using `sizes`, repeating the final width for remaining buttons.
+    pub fn adjust(self, sizes: impl IntoIterator<Item = usize>) -> Result<Self, KeyboardError> {
+        let flat: Vec<InlineKeyboardButton> = self.rows.into_iter().flatten().collect();
+        Ok(Self::new(adjust_rows(flat, sizes)?))
+    }
+
     /// Start a fluent row-by-row inline keyboard builder.
     #[must_use]
     pub const fn builder() -> InlineKeyboardBuilder {
@@ -444,11 +553,15 @@ impl From<InlineKeyboard> for InlineKeyboardMarkup {
     }
 }
 
-/// Fluent row-by-row builder for [`InlineKeyboard`].
+/// Fluent row-by-row builder for inline keyboards with deferred validation.
+///
+/// Button methods stay chainable without per-button `?`; any callback payload or layout
+/// validation error is surfaced once from [`Self::build`] or [`Self::build_keyboard`].
 #[derive(Clone, Debug, Default)]
 pub struct InlineKeyboardBuilder {
     rows: Vec<Vec<InlineKeyboardButton>>,
     current: Vec<InlineKeyboardButton>,
+    error: Option<KeyboardError>,
 }
 
 impl InlineKeyboardBuilder {
@@ -458,6 +571,13 @@ impl InlineKeyboardBuilder {
         Self {
             rows: Vec::new(),
             current: Vec::new(),
+            error: None,
+        }
+    }
+
+    fn record_error(&mut self, err: KeyboardError) {
+        if self.error.is_none() {
+            self.error = Some(err);
         }
     }
 
@@ -468,23 +588,65 @@ impl InlineKeyboardBuilder {
         self
     }
 
+    /// Append multiple buttons into the current row.
+    #[must_use]
+    pub fn buttons(mut self, buttons: impl IntoIterator<Item = InlineKeyboardButton>) -> Self {
+        self.current.extend(buttons);
+        self
+    }
+
+    /// Push a complete row of buttons, closing any open current row first.
+    #[must_use]
+    pub fn row(mut self, buttons: impl IntoIterator<Item = InlineKeyboardButton>) -> Self {
+        if !self.current.is_empty() {
+            self.rows.push(mem::take(&mut self.current));
+        }
+        let row: Vec<InlineKeyboardButton> = buttons.into_iter().collect();
+        if !row.is_empty() {
+            self.rows.push(row);
+        }
+        self
+    }
+
     /// Append a validated callback button encoded via `codec`.
+    ///
+    /// Any encoding or 64-byte budget error is captured and returned by [`Self::build`].
+    #[must_use]
     pub fn callback<T>(
-        self,
+        mut self,
         label: impl Into<String>,
         codec: &CallbackCodec<T>,
         value: &T,
-    ) -> Result<Self, KeyboardError> {
-        Ok(self.button(inline_callback(label, codec, value)?))
+    ) -> Self {
+        match inline_callback(label, codec, value) {
+            Ok(btn) => self.current.push(btn),
+            Err(err) => self.record_error(err),
+        }
+        self
+    }
+
+    /// Append a validated callback button encoded via a [`CallbackData`] type.
+    ///
+    /// Any encoding or 64-byte budget error is captured and returned by [`Self::build`].
+    #[must_use]
+    pub fn callback_data<T: CallbackData>(mut self, label: impl Into<String>, value: &T) -> Self {
+        match inline_callback_data(label, value) {
+            Ok(btn) => self.current.push(btn),
+            Err(err) => self.record_error(err),
+        }
+        self
     }
 
     /// Append a validated raw callback button (checking the 1..=64-byte Telegram limit).
-    pub fn raw_callback(
-        self,
-        label: impl Into<String>,
-        data: impl Into<String>,
-    ) -> Result<Self, KeyboardError> {
-        Ok(self.button(inline_raw_callback(label, data)?))
+    ///
+    /// Any validation error is captured and returned by [`Self::build`].
+    #[must_use]
+    pub fn raw_callback(mut self, label: impl Into<String>, data: impl Into<String>) -> Self {
+        match inline_raw_callback(label, data) {
+            Ok(btn) => self.current.push(btn),
+            Err(err) => self.record_error(err),
+        }
+        self
     }
 
     /// Append a URL button.
@@ -536,13 +698,70 @@ impl InlineKeyboardBuilder {
         self
     }
 
-    /// Build the completed [`InlineKeyboard`].
+    /// Reflow all buttons accumulated so far according to row widths `sizes`,
+    /// repeating the last width for any remaining buttons (for example `.adjust([2, 1])`).
+    ///
+    /// A zero width records [`KeyboardError::ZeroColumns`] and surfaces from [`Self::build`].
     #[must_use]
-    pub fn build(mut self) -> InlineKeyboard {
+    pub fn adjust(mut self, sizes: impl IntoIterator<Item = usize>) -> Self {
+        if !self.current.is_empty() {
+            self.rows.push(mem::take(&mut self.current));
+        }
+        let flat: Vec<InlineKeyboardButton> =
+            mem::take(&mut self.rows).into_iter().flatten().collect();
+        match adjust_rows(flat, sizes) {
+            Ok(rows) => self.rows = rows,
+            Err(err) => self.record_error(err),
+        }
+        self
+    }
+
+    /// Append a pagination navigation row (`‹ prev` / `next ›`) encoded via `T: CallbackData`.
+    ///
+    /// Emits nothing when `pagination` has only one page. Any payload error is captured
+    /// and surfaced from [`Self::build`].
+    #[must_use]
+    pub fn pagination<T: CallbackData>(
+        mut self,
+        pagination: Pagination,
+        make_data: impl Fn(usize) -> T,
+    ) -> Self {
+        if !self.current.is_empty() {
+            self.rows.push(mem::take(&mut self.current));
+        }
+        let mut nav = Vec::new();
+        if let Some(prev) = pagination.previous_page() {
+            match inline_callback_data(format!("‹ {prev}"), &make_data(prev)) {
+                Ok(btn) => nav.push(btn),
+                Err(err) => self.record_error(err),
+            }
+        }
+        if let Some(next) = pagination.next_page() {
+            match inline_callback_data(format!("{next} ›"), &make_data(next)) {
+                Ok(btn) => nav.push(btn),
+                Err(err) => self.record_error(err),
+            }
+        }
+        if !nav.is_empty() {
+            self.rows.push(nav);
+        }
+        self
+    }
+
+    /// Build the validated [`InlineKeyboard`], surfacing the first validation error if any.
+    pub fn build_keyboard(mut self) -> Result<InlineKeyboard, KeyboardError> {
+        if let Some(err) = self.error {
+            return Err(err);
+        }
         if !self.current.is_empty() {
             self.rows.push(self.current);
         }
-        InlineKeyboard::new(self.rows)
+        Ok(InlineKeyboard::new(self.rows))
+    }
+
+    /// Build the validated Bot API [`InlineKeyboardMarkup`] directly.
+    pub fn build(self) -> Result<InlineKeyboardMarkup, KeyboardError> {
+        Ok(self.build_keyboard()?.to_markup())
     }
 }
 
@@ -553,6 +772,16 @@ pub fn inline_callback<T>(
     value: &T,
 ) -> Result<InlineKeyboardButton, KeyboardError> {
     let payload = codec.pack(value)?;
+    Ok(InlineKeyboardButton::new(label).callback_data(payload))
+}
+
+/// Build an inline callback button from any [`CallbackData`] type, validating Telegram's
+/// 64-byte UTF-8 limit and separator safety.
+pub fn inline_callback_data<T: CallbackData>(
+    label: impl Into<String>,
+    value: &T,
+) -> Result<InlineKeyboardButton, KeyboardError> {
+    let payload = value.pack()?;
     Ok(InlineKeyboardButton::new(label).callback_data(payload))
 }
 
@@ -764,6 +993,181 @@ impl CallbackCodec<bool> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Derivable CallbackData trait & writer/reader primitives
+// ---------------------------------------------------------------------------
+
+/// Owned callback payload string validated to fit within Telegram's 64-byte UTF-8 limit.
+pub type CallbackString = String;
+
+/// Statically typed, prefix-isolated callback payload (typically derived via `#[derive(CallbackData)]`).
+///
+/// Unlike [`CallbackCodec`], which binds runtime closures for ad-hoc encoding, `CallbackData`
+/// associates a unique [`Self::PREFIX`] and [`Self::SEPARATOR`] directly with a Rust struct or
+/// enum so handlers can match it with `router::callback_data::<T>()` and render buttons with
+/// [`inline_callback_data`].
+pub trait CallbackData: Sized + Send + Sync + 'static {
+    /// Non-empty literal prefix isolating this type from other callback handlers.
+    const PREFIX: &'static str;
+
+    /// Non-empty literal field separator (defaults to `":"`).
+    const SEPARATOR: &'static str = ":";
+
+    /// Encode this value into a validated 1..=64 UTF-8 byte callback string.
+    ///
+    /// # Errors
+    /// Returns [`KeyboardError::InvalidCodecConfig`] for invalid prefix/separator config,
+    /// [`KeyboardError::InvalidPayload`] if a field contains or overlaps [`Self::SEPARATOR`],
+    /// or [`KeyboardError::CallbackDataTooLong`] if the encoded payload exceeds 64 UTF-8 bytes.
+    fn pack(&self) -> Result<CallbackString, KeyboardError>;
+
+    /// Decode `raw` when it belongs to [`Self::PREFIX`].
+    ///
+    /// Returns `Ok(None)` when `raw` belongs to another prefix (so routing continues cleanly),
+    /// `Ok(Some(value))` when decoded, or `Err(KeyboardError::InvalidPayload)` when `raw`
+    /// starts with [`Self::PREFIX`] but has malformed or extra fields.
+    ///
+    /// # Errors
+    /// Returns [`KeyboardError::InvalidCodecConfig`] or [`KeyboardError::InvalidPayload`].
+    fn unpack(raw: &str) -> Result<Option<Self>, KeyboardError>;
+}
+
+fn has_separator_collision(component: &str, separator: &str) -> bool {
+    let trailing = format!("{component}{separator}");
+    if trailing.find(separator) != Some(component.len()) {
+        return true;
+    }
+    let leading = format!("{separator}{component}");
+    leading.rfind(separator) != Some(0)
+}
+
+fn validate_callback_config(prefix: &str, separator: &str) -> Result<(), KeyboardError> {
+    if prefix.is_empty() || separator.is_empty() || has_separator_collision(prefix, separator) {
+        return Err(KeyboardError::InvalidCodecConfig);
+    }
+    Ok(())
+}
+
+/// Incremental serializer used by `#[derive(CallbackData)]` and custom [`CallbackData`] impls.
+#[derive(Clone, Debug)]
+pub struct CallbackDataWriter {
+    buf: String,
+    separator: &'static str,
+}
+
+impl CallbackDataWriter {
+    /// Begin packing a payload under `prefix` and `separator`.
+    ///
+    /// # Errors
+    /// Returns [`KeyboardError::InvalidCodecConfig`] if `prefix` or `separator` is empty
+    /// or overlaps.
+    pub fn new(prefix: &'static str, separator: &'static str) -> Result<Self, KeyboardError> {
+        validate_callback_config(prefix, separator)?;
+        let mut buf = String::with_capacity(TELEGRAM_MAX_CALLBACK_DATA_BYTES);
+        buf.push_str(prefix);
+        Ok(Self { buf, separator })
+    }
+
+    /// Append one formatted field value after validating separator isolation.
+    ///
+    /// # Errors
+    /// Returns [`KeyboardError::InvalidPayload`] if the formatted field contains or overlaps
+    /// the configured separator.
+    pub fn push<T: fmt::Display + ?Sized>(&mut self, value: &T) -> Result<(), KeyboardError> {
+        let mut segment = String::new();
+        let _ = write!(segment, "{value}");
+        if has_separator_collision(&segment, self.separator) {
+            return Err(KeyboardError::InvalidPayload);
+        }
+        self.buf.push_str(self.separator);
+        self.buf.push_str(&segment);
+        Ok(())
+    }
+
+    /// Validate Telegram's 1..=64 UTF-8 byte limit and return the packed string.
+    ///
+    /// # Errors
+    /// Returns [`KeyboardError::CallbackDataEmpty`] or [`KeyboardError::CallbackDataTooLong`].
+    pub fn finish(self) -> Result<CallbackString, KeyboardError> {
+        validate_callback_data(&self.buf)?;
+        Ok(self.buf)
+    }
+}
+
+/// Incremental parser used by `#[derive(CallbackData)]` and custom [`CallbackData`] impls.
+#[derive(Clone, Debug)]
+pub struct CallbackDataReader<'a> {
+    rest: Option<&'a str>,
+    separator: &'static str,
+}
+
+impl<'a> CallbackDataReader<'a> {
+    /// Match `raw` against `prefix` + `separator`.
+    ///
+    /// Returns `Ok(None)` when `raw` belongs to another prefix.
+    ///
+    /// # Errors
+    /// Returns [`KeyboardError::InvalidCodecConfig`] if `prefix` or `separator` is invalid.
+    pub fn new(
+        raw: &'a str,
+        prefix: &'static str,
+        separator: &'static str,
+    ) -> Result<Option<Self>, KeyboardError> {
+        validate_callback_config(prefix, separator)?;
+        if raw == prefix {
+            return Ok(Some(Self {
+                rest: None,
+                separator,
+            }));
+        }
+        let Some(after_prefix) = raw.strip_prefix(prefix) else {
+            return Ok(None);
+        };
+        let Some(rest) = after_prefix.strip_prefix(separator) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            rest: Some(rest),
+            separator,
+        }))
+    }
+
+    /// Read the next raw field segment.
+    ///
+    /// # Errors
+    /// Returns [`KeyboardError::InvalidPayload`] if no further segments remain.
+    pub fn next_raw(&mut self) -> Result<&'a str, KeyboardError> {
+        let rest = self.rest.take().ok_or(KeyboardError::InvalidPayload)?;
+        if let Some(pos) = rest.find(self.separator) {
+            let head = &rest[..pos];
+            self.rest = Some(&rest[pos + self.separator.len()..]);
+            Ok(head)
+        } else {
+            Ok(rest)
+        }
+    }
+
+    /// Read and parse the next field segment using [`FromStr`].
+    ///
+    /// # Errors
+    /// Returns [`KeyboardError::InvalidPayload`] when missing or unparseable.
+    pub fn parse<T: FromStr>(&mut self) -> Result<T, KeyboardError> {
+        let raw = self.next_raw()?;
+        raw.parse::<T>().map_err(|_| KeyboardError::InvalidPayload)
+    }
+
+    /// Assert that no trailing unconsumed segments remain.
+    ///
+    /// # Errors
+    /// Returns [`KeyboardError::InvalidPayload`] if extra segments are present.
+    pub fn finish(self) -> Result<(), KeyboardError> {
+        if self.rest.is_some() {
+            return Err(KeyboardError::InvalidPayload);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -807,7 +1211,6 @@ mod tests {
 
         let inline = InlineKeyboard::builder()
             .raw_callback("Ok", "act:ok")
-            .expect("ok")
             .url("Site", "https://example.com")
             .web_app("App", "https://app.example.com")
             .next_row()
@@ -816,9 +1219,34 @@ mod tests {
             .copy_text("Copy", "CODE42")
             .disabled("Locked")
             .build()
-            .to_markup();
+            .expect("valid inline keyboard");
         assert_eq!(inline.inline_keyboard.len(), 2);
         assert!(inline.inline_keyboard[1][3].disabled.is_some());
+
+        let adjusted = InlineKeyboard::builder()
+            .url("1", "https://example.com/1")
+            .url("2", "https://example.com/2")
+            .url("3", "https://example.com/3")
+            .url("4", "https://example.com/4")
+            .adjust([2, 1])
+            .build()
+            .expect("valid adjusted keyboard");
+        assert_eq!(adjusted.inline_keyboard.len(), 3);
+        assert_eq!(adjusted.inline_keyboard[0].len(), 2);
+        assert_eq!(adjusted.inline_keyboard[1].len(), 1);
+        assert_eq!(adjusted.inline_keyboard[2].len(), 1);
+
+        let invalid = InlineKeyboard::builder()
+            .raw_callback("Bad", "")
+            .url("Still chained", "https://example.com")
+            .build();
+        assert_eq!(invalid, Err(KeyboardError::CallbackDataEmpty));
+
+        let pag = Pagination::new(5, 2).page(2);
+        assert_eq!(pag.pages(), 3);
+        assert_eq!(pag.range(), 2..4);
+        assert_eq!(pag.previous_page(), Some(1));
+        assert_eq!(pag.next_page(), Some(3));
     }
 
     #[test]

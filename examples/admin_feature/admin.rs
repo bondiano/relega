@@ -19,7 +19,6 @@ use relega::{BotCommands, Scene, impl_scene};
 use super::support::{Admins, Audit, Chat, Failure, Services};
 
 #[derive(BotCommands, Debug, PartialEq, Eq)]
-#[command(crate = relega)]
 enum AdminCommand {
     /// Start uploading media to an optional album name
     #[command(rest)]
@@ -27,7 +26,6 @@ enum AdminCommand {
 }
 
 #[derive(BotCommands, Debug, PartialEq, Eq)]
-#[command(crate = relega)]
 enum CancelCommand {
     /// Cancel the active upload or confirmation
     Cancel,

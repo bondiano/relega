@@ -20,7 +20,7 @@ use pretty_assertions::assert_eq;
 use relega_client::requests::{AnswerCallbackQuery, SendMessage};
 use relega_client::{Client, Execute};
 use relega_core::bot::{Bot, Change, ChatActor, Context, Outcome, Plugin, Program};
-use relega_core::format::{ParseMode, RichText};
+use relega_core::format::{ParseMode, StyledText};
 use relega_core::keyboard::{
     InlineKeyboard, inline_copy_text, inline_raw_callback, inline_switch_query,
     inline_switch_query_current_chat, inline_url, inline_web_app,
@@ -73,8 +73,8 @@ use serde_json::{Value, json};
 // 1. Format snapshots (5 / 56)
 // ===========================================================================
 
-fn daily_report() -> RichText {
-    RichText::new()
+fn daily_report() -> StyledText {
+    StyledText::new()
         .bold("📊 Daily Report")
         .text("\n\n")
         .underline("Statistics:")
@@ -107,7 +107,7 @@ fn format_snapshots() {
     );
     assert_snapshot!("format_daily_report_entities", entities_frame(&report));
 
-    let user_input = RichText::new()
+    let user_input = StyledText::new()
         .text("Search: ")
         .bold("*_[]()~`>#+-=|{}.!<b>&");
     assert_snapshot!("format_user_input_entities", entities_frame(&user_input));
@@ -194,7 +194,7 @@ fn build_graph_booking_dialog() -> Dialog<GraphBookingState, Client<Mock>, (), S
             "city",
             |_, _| {
                 RenderedWindow::new(
-                    RichText::plain("City?"),
+                    StyledText::plain("City?"),
                     vec![vec![
                         DialogButton::action("Pick", "pick"),
                         DialogButton::action("Back", "back"),
@@ -225,7 +225,7 @@ fn build_graph_booking_dialog() -> Dialog<GraphBookingState, Client<Mock>, (), S
         "check",
         |st: &GraphAddressState, _| {
             RenderedWindow::new(
-                RichText::plain(format!("City: {}", st.city)),
+                StyledText::plain(format!("City: {}", st.city)),
                 vec![vec![
                     DialogButton::action("OK", "ok"),
                     DialogButton::action("Back", "back"),
@@ -254,7 +254,7 @@ fn build_graph_booking_dialog() -> Dialog<GraphBookingState, Client<Mock>, (), S
             "menu",
             |_, _| {
                 RenderedWindow::new(
-                    RichText::plain("Booking menu"),
+                    StyledText::plain("Booking menu"),
                     vec![vec![
                         DialogButton::action("Address", "addr"),
                         DialogButton::action("Next", "next"),
@@ -277,7 +277,7 @@ fn build_graph_booking_dialog() -> Dialog<GraphBookingState, Client<Mock>, (), S
         "confirm",
         |_, _| {
             RenderedWindow::new(
-                RichText::plain("Confirm booking"),
+                StyledText::plain("Confirm booking"),
                 vec![
                     vec![DialogButton::action("Book", "book")],
                     vec![DialogButton::url("Terms", "https://example.com/terms")],
@@ -397,7 +397,7 @@ async fn dialog_and_flow_graph_snapshots() {
             "a",
             |_, _| {
                 RenderedWindow::new(
-                    RichText::plain("A"),
+                    StyledText::plain("A"),
                     vec![vec![DialogButton::action("B", "b")]],
                 )
             },
@@ -410,7 +410,7 @@ async fn dialog_and_flow_graph_snapshots() {
                 if *st {
                     row.push(DialogButton::action("Hidden", "h"));
                 }
-                RenderedWindow::new(RichText::plain("B"), vec![row])
+                RenderedWindow::new(StyledText::plain("B"), vec![row])
             },
             |st, ev, _| {
                 Box::pin(async move {
@@ -424,7 +424,7 @@ async fn dialog_and_flow_graph_snapshots() {
         ))
         .window(Window::new(
             "secret",
-            |_, _| RenderedWindow::new(RichText::plain("Secret"), vec![]),
+            |_, _| RenderedWindow::new(StyledText::plain("Secret"), vec![]),
             |st, _, _| Box::pin(async move { Ok(DialogAction::done(st)) }),
         ))
         .initial("a")
@@ -481,7 +481,7 @@ impl Default for SettingsState {
 
 fn render_settings_menu(st: &SettingsState) -> RenderedWindow {
     RenderedWindow::new(
-        RichText::new()
+        StyledText::new()
             .bold("Settings")
             .text(format!("\nlang: {}, name: {}", st.lang, st.name)),
         vec![
@@ -497,14 +497,14 @@ fn render_settings_menu(st: &SettingsState) -> RenderedWindow {
 
 fn render_settings_name(st: &SettingsState) -> RenderedWindow {
     RenderedWindow::new(
-        RichText::plain(format!("Enter your name (current: {})", st.name)),
+        StyledText::plain(format!("Enter your name (current: {})", st.name)),
         vec![vec![DialogButton::action("‹ Back", "back")]],
     )
 }
 
 fn render_settings_confirm(st: &SettingsState) -> RenderedWindow {
     RenderedWindow::new(
-        RichText::plain(format!("Confirm lang={}, name={}", st.lang, st.name)),
+        StyledText::plain(format!("Confirm lang={}, name={}", st.lang, st.name)),
         vec![vec![
             DialogButton::action("Save", "save"),
             DialogButton::action("‹ Back", "back"),
@@ -514,7 +514,7 @@ fn render_settings_confirm(st: &SettingsState) -> RenderedWindow {
 
 fn render_gallery_photo(st: &SettingsState) -> RenderedWindow {
     RenderedWindow::new(
-        RichText::plain(format!("Photo {}", st.photo.trim_start_matches("file_"))),
+        StyledText::plain(format!("Photo {}", st.photo.trim_start_matches("file_"))),
         vec![
             vec![
                 DialogButton::action_arg("A", "pick", "a"),
@@ -659,7 +659,7 @@ fn dialog_pure_frame_snapshots() {
     let render_w = |w: KeyboardWidget<(), (), (), ()>, store: WidgetStore, title: &str| {
         let wctx = WidgetRenderCtx::new(&(), &store, &labels, "en");
         let rows = (w.render)(&wctx);
-        window_frame(&RenderedWindow::new(RichText::plain(title), rows))
+        window_frame(&RenderedWindow::new(StyledText::plain(title), rows))
     };
 
     let pg_store = WidgetStore::new().set("page", "1");
@@ -948,9 +948,9 @@ fn scripted_client(responses: Vec<(&'static str, Value)>) -> (Client<Mock<Respon
     reason = "verifies render error matrix, show modes, refresh, reload, and caller return snapshots"
 )]
 async fn render_errors_show_modes_and_lifecycle_snapshots() {
-    let text_win = RenderedWindow::new(RichText::plain("Hello"), vec![]);
+    let text_win = RenderedWindow::new(StyledText::plain("Hello"), vec![]);
     let media_win =
-        RenderedWindow::new(RichText::plain("Pic"), vec![]).with_media(DialogMedia::photo("p1"));
+        RenderedWindow::new(StyledText::plain("Pic"), vec![]).with_media(DialogMedia::photo("p1"));
     let live_text = LiveMessage::text(10);
     let live_media = LiveMessage::media(20);
 
@@ -1099,7 +1099,7 @@ async fn render_errors_show_modes_and_lifecycle_snapshots() {
                 "w",
                 |n: &u32, _| {
                     RenderedWindow::new(
-                        RichText::plain(format!("n={n}")),
+                        StyledText::plain(format!("n={n}")),
                         vec![vec![DialogButton::action("+1", "inc")]],
                     )
                 },
@@ -1127,7 +1127,7 @@ async fn render_errors_show_modes_and_lifecycle_snapshots() {
                 },
                 |st: &u32, loaded: &usize, _| {
                     RenderedWindow::new(
-                        RichText::plain(format!("form={st} db={loaded}")),
+                        StyledText::plain(format!("form={st} db={loaded}")),
                         vec![vec![DialogButton::action("BumpForm", "bump")]],
                     )
                 },
@@ -1164,7 +1164,7 @@ async fn render_errors_show_modes_and_lifecycle_snapshots() {
             "home",
             |n, _| {
                 RenderedWindow::new(
-                    RichText::plain(format!("Alpha {n}")),
+                    StyledText::plain(format!("Alpha {n}")),
                     vec![vec![DialogButton::action("OpenBeta", "beta")]],
                 )
             },
@@ -1185,7 +1185,7 @@ async fn render_errors_show_modes_and_lifecycle_snapshots() {
             "home",
             |_, _| {
                 RenderedWindow::new(
-                    RichText::plain("Beta"),
+                    StyledText::plain("Beta"),
                     vec![vec![DialogButton::action("DoneBeta", "done")]],
                 )
             },
@@ -1288,7 +1288,7 @@ async fn subdialog_and_widget_engine_snapshots() {
                 "street",
                 |st: &String, _| {
                     RenderedWindow::new(
-                        RichText::plain(format!("Street: {st}")),
+                        StyledText::plain(format!("Street: {st}")),
                         vec![vec![
                             DialogButton::action("OK", "ok"),
                             DialogButton::action("Back", "back"),
@@ -1317,7 +1317,7 @@ async fn subdialog_and_widget_engine_snapshots() {
                 "main",
                 |st: &String, _| {
                     RenderedWindow::new(
-                        RichText::plain(format!("Order addr={st}")),
+                        StyledText::plain(format!("Order addr={st}")),
                         vec![vec![DialogButton::action("SetAddr", "addr")]],
                     )
                 },
@@ -1372,7 +1372,7 @@ async fn subdialog_and_widget_engine_snapshots() {
                 |(), rctx| {
                     let s = rctx.widget_store("w", "r");
                     RenderedWindow::new(
-                        RichText::plain(format!("picked={}", radio_value(&s).unwrap_or("none"))),
+                        StyledText::plain(format!("picked={}", radio_value(&s).unwrap_or("none"))),
                         vec![],
                     )
                 },
@@ -1396,7 +1396,7 @@ async fn subdialog_and_widget_engine_snapshots() {
         .window(
             Window::new(
                 "w",
-                |(), _| RenderedWindow::new(RichText::plain("Pick"), vec![]),
+                |(), _| RenderedWindow::new(StyledText::plain("Pick"), vec![]),
                 |(), _, _| Box::pin(async { Ok(DialogAction::stay(())) }),
             )
             .widget(multiselect(
@@ -1411,7 +1411,7 @@ async fn subdialog_and_widget_engine_snapshots() {
             "done_w",
             |(), rctx| {
                 let vals = multiselect_values(&rctx.widget_store("w", "m")).join(",");
-                RenderedWindow::new(RichText::plain(format!("Done:{vals}")), vec![])
+                RenderedWindow::new(StyledText::plain(format!("Done:{vals}")), vec![])
             },
             |(), _, _| Box::pin(async { Ok(DialogAction::done(())) }),
         ))
@@ -1431,7 +1431,7 @@ async fn subdialog_and_widget_engine_snapshots() {
                 |st: &Option<String>, rctx| {
                     let p = current_page(&rctx.widget_store("w", "ps"));
                     RenderedWindow::new(
-                        RichText::plain(format!(
+                        StyledText::plain(format!(
                             "page={p} picked={}",
                             st.as_deref().unwrap_or("none")
                         )),
@@ -1484,7 +1484,7 @@ async fn driver_ergonomics_program_parity_and_level2_restart() {
             "w",
             |st: &String, _| {
                 RenderedWindow::new(
-                    RichText::plain(format!("picked={st}")),
+                    StyledText::plain(format!("picked={st}")),
                     vec![vec![
                         DialogButton::action("Select", "first"),
                         DialogButton::action("Select", "second"),
@@ -1623,7 +1623,7 @@ async fn driver_ergonomics_program_parity_and_level2_restart() {
                 "leaf",
                 |st: &String, _| {
                     RenderedWindow::new(
-                        RichText::plain(format!("Leaf:{st}")),
+                        StyledText::plain(format!("Leaf:{st}")),
                         vec![vec![DialogButton::action("DoneLeaf", "done")]],
                     )
                 },
@@ -1639,7 +1639,7 @@ async fn driver_ergonomics_program_parity_and_level2_restart() {
             "mid",
             |st: &String, _| {
                 RenderedWindow::new(
-                    RichText::plain(format!("Mid:{st}")),
+                    StyledText::plain(format!("Mid:{st}")),
                     vec![vec![
                         DialogButton::action("GoLeaf", "in"),
                         DialogButton::action("DoneMid", "done"),
@@ -1668,7 +1668,7 @@ async fn driver_ergonomics_program_parity_and_level2_restart() {
             "top",
             |st: &String, _| {
                 RenderedWindow::new(
-                    RichText::plain(format!("Top:{st}")),
+                    StyledText::plain(format!("Top:{st}")),
                     vec![vec![DialogButton::action("GoMid", "out")]],
                 )
             },
@@ -1751,7 +1751,7 @@ async fn send_photo_end_to_end() {
             .window(
                 Window::new(
                     "ask",
-                    |_, _| RenderedWindow::new(RichText::plain("Send photo"), vec![]),
+                    |_, _| RenderedWindow::new(StyledText::plain("Send photo"), vec![]),
                     |st, _, _| Box::pin(async move { Ok(DialogAction::stay(st)) }),
                 )
                 .on_message(|st: Vec<String>, msg, _| {
@@ -1767,7 +1767,7 @@ async fn send_photo_end_to_end() {
             .window(Window::new(
                 "done",
                 |st: &Vec<String>, _| {
-                    RenderedWindow::new(RichText::plain(format!("Got {}", st.len())), vec![])
+                    RenderedWindow::new(StyledText::plain(format!("Got {}", st.len())), vec![])
                 },
                 |st, _, _| Box::pin(async move { Ok(DialogAction::done(st)) }),
             ))
@@ -1799,7 +1799,7 @@ async fn press_on_message_across_edit_live_edits() {
             "time",
             |_, _| {
                 RenderedWindow::new(
-                    RichText::plain("Pick time"),
+                    StyledText::plain("Pick time"),
                     vec![vec![
                         DialogButton::action_arg("17:00", "pick", "17:00"),
                         DialogButton::action_arg("18:30", "pick", "18:30"),
@@ -1816,7 +1816,7 @@ async fn press_on_message_across_edit_live_edits() {
             "confirm",
             |st: &String, _| {
                 RenderedWindow::new(
-                    RichText::plain(format!("Picked {st}")),
+                    StyledText::plain(format!("Picked {st}")),
                     vec![vec![DialogButton::action("Confirm", "ok")]],
                 )
             },
@@ -1855,7 +1855,7 @@ async fn dialog_driver_with_stub_client_records_message_id() {
                 "home",
                 |st: &String, _| {
                     RenderedWindow::new(
-                        RichText::plain(format!("val={st}")),
+                        StyledText::plain(format!("val={st}")),
                         vec![vec![DialogButton::action("Flip", "flip")]],
                     )
                 },
@@ -2025,7 +2025,7 @@ async fn press_action_parses_window_and_widget_callbacks_strictly() {
                     |_, rctx| {
                         let n = counter_value(&rctx.widget_store("w", "guests"), 2);
                         RenderedWindow::new(
-                            RichText::plain(format!("guests={n}")),
+                            StyledText::plain(format!("guests={n}")),
                             vec![vec![DialogButton::action_arg("Detail", "open", "bar:baz")]],
                         )
                     },
@@ -2082,7 +2082,7 @@ fn build_text_child_dialog(
                 "step",
                 |st: &String, _| {
                     RenderedWindow::new(
-                        RichText::plain(format!("Child:{st}")),
+                        StyledText::plain(format!("Child:{st}")),
                         vec![vec![DialogButton::action("Finish", "done")]],
                     )
                 },
@@ -2107,7 +2107,7 @@ async fn subdialog_chaining_and_unhandled_child_return() {
                 "main",
                 |st: &String, _| {
                     RenderedWindow::new(
-                        RichText::plain(format!("Main:{st}")),
+                        StyledText::plain(format!("Main:{st}")),
                         vec![vec![
                             DialogButton::action("Chain", "chain"),
                             DialogButton::action("Plain", "plain"),
@@ -2336,7 +2336,7 @@ async fn graph_subdialog_probing_feeds_done_states_to_on_sub_result() {
             "pick",
             |_, _| {
                 RenderedWindow::new(
-                    RichText::plain("Pick"),
+                    StyledText::plain("Pick"),
                     vec![vec![DialogButton::action("Ready", "ready")]],
                 )
             },
@@ -2346,7 +2346,7 @@ async fn graph_subdialog_probing_feeds_done_states_to_on_sub_result() {
             "finish",
             |_, _| {
                 RenderedWindow::new(
-                    RichText::plain("Finish"),
+                    StyledText::plain("Finish"),
                     vec![vec![DialogButton::action("Done", "done")]],
                 )
             },
@@ -2360,7 +2360,7 @@ async fn graph_subdialog_probing_feeds_done_states_to_on_sub_result() {
             "menu",
             |(), _| {
                 RenderedWindow::new(
-                    RichText::plain("Menu"),
+                    StyledText::plain("Menu"),
                     vec![vec![DialogButton::action("Open", "open")]],
                 )
             },
@@ -2368,7 +2368,7 @@ async fn graph_subdialog_probing_feeds_done_states_to_on_sub_result() {
         ))
         .window(Window::new(
             "unlocked",
-            |(), _| RenderedWindow::new(RichText::plain("Unlocked"), vec![]),
+            |(), _| RenderedWindow::new(StyledText::plain("Unlocked"), vec![]),
             |(), _, _| Box::pin(async { Ok(DialogAction::done(())) }),
         ))
         .subdialog(&child, |(), _| String::new())

@@ -15,7 +15,7 @@ use relega_client::model::{
     BotCommandScope, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats, Message, Update,
 };
 use relega_client::requests::SendMessage;
-use relega_core::bot::{Bot, Change, Context, Plugin, Program, Provides};
+use relega_core::bot::{Bot, Change, Context, Plugin, Program};
 use relega_core::command::{BotCommands as _, CommandArgsError};
 use relega_core::metadata::{CommandScopeConfig, CommandSyncConfig};
 use relega_core::router::{FromContext, Res, Router, State, Text, bot_commands, text};
@@ -149,12 +149,6 @@ impl<A, S: KeyValueStore + Clone, C: Clock + Clone> GroupDeps<A, S, C> {
             schedules,
             clock,
         }
-    }
-}
-
-impl<A, S, C> Provides<Self> for GroupDeps<A, S, C> {
-    fn provide(&self) -> &Self {
-        self
     }
 }
 

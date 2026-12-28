@@ -1,6 +1,6 @@
 //! Configuration for a single bot and its reusable HTTP connection pool.
 
-use relega_http::Config;
+use relega_http::{Config, TelegramEnvironment};
 use reqwest::{Client, ClientBuilder, redirect, retry};
 use std::fmt;
 use std::time::Duration;
@@ -30,6 +30,12 @@ impl Builder {
     /// Plain HTTP is permitted only on loopback.
     pub fn base_url(mut self, url: impl Into<String>) -> Self {
         self.config.base_url = url.into();
+        self
+    }
+
+    /// Select Telegram's production or test DC environment (`/bot<token>/test/<method>`).
+    pub const fn environment(mut self, environment: TelegramEnvironment) -> Self {
+        self.config.environment = environment;
         self
     }
 

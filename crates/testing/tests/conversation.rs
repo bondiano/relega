@@ -55,7 +55,10 @@ impl Plugin<Form, Failure, MockClient> for Menu {
                 .expect("keyboard");
                 let request = SendMessage::in_context(msg, "Continue?").keyboard(keyboard);
                 let sent = ctx.deps.execute(request.clone()).await?;
-                assert_eq!(sent.reply_markup.map(Into::into), request.reply_markup);
+                assert_eq!(
+                    sent.reply_markup.map(|kb| (*kb).into()),
+                    request.reply_markup
+                );
                 Ok(Change::Set(Form::Waiting))
             }
             Some("/two") => {

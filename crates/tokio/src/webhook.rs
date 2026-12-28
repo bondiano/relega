@@ -1331,6 +1331,9 @@ where
         resolved: ResolvedWebhookConfig,
         bot_info: Option<BotFullInfo>,
     ) -> Self {
+        if let Some(me) = &bot_info {
+            actors.set_bot_info(me.clone());
+        }
         Self {
             inner: Arc::new(WebhookInner {
                 actors,

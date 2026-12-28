@@ -17,18 +17,23 @@ workspace = true
 default = ["telegram"]
 telegram = ["relega-core/telegram", "dep:relega-client", "dep:serde", "dep:serde_json", "dep:getrandom"]
 serde = ["dep:serde"]
+metrics = ["dep:metrics", "relega-client?/metrics"]
+storage = ["dep:relega-storage", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 getrandom = { version = "0.4", optional = true }
+metrics = { workspace = true, optional = true }
 relega-core = { workspace = true, features = ["std"] }
 relega-client = { workspace = true, optional = true }
+relega-storage = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "time", "macros"] }
+tokio = { workspace = true, features = ["sync", "time", "macros", "signal"] }
 tracing.workspace = true
 
 [dev-dependencies]
+relega-storage.workspace = true
 relega-testing.workspace = true
 relega-reqwest.workspace = true
 serde_json.workspace = true
@@ -68,4 +73,8 @@ required-features = ["telegram"]
 
 [[test]]
 name = "waits"
+required-features = ["telegram"]
+
+[[test]]
+name = "wave3_runtime"
 required-features = ["telegram"]

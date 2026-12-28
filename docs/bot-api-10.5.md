@@ -1,0 +1,89 @@
+# Bot API 10.5
+
+[Documentation Hub](README.md) · [Project README](../README.md) · [Client](client.md) · [Replies](replies.md) · [Codegen](../codegen/README.md)
+
+Relega targets **Telegram Bot API 10.5**. All 426 data models, 194 typed requests, 997 parameters, the fail-closed method idempotency table, and parsing for all 29 `Update` variants are generated directly from the vendored contract [`codegen/api.json`](../codegen/api.json) and verified in CI (`cargo relega api-check` and `cargo relega codegen --check`).
+
+## Native draft streaming (`sendMessageDraft` & `sendRichMessageDraft`)
+
+Bot API 10.5 enables native streaming drafts that update smoothly on the client without hitting `editMessageText` rate limits and let users cancel generation mid-stream via `stopped_message_generation`.
+
+Wire [`DraftRegistry`](../crates/tokio/src/draft.rs) into `Registry::with_draft_registry(...)` so incoming `StoppedMessageGeneration` updates cancel active streams **before** entering the per-chat actor mailbox — avoiding deadlock while a handler is still streaming:
+
+```rust
+use relega::client::stream::{DraftTarget, stream_draft};
+use relega::runtime::{DraftRegistry, Registry, TokioStreamClock};
+
+let drafts = DraftRegistry::new();
+let actors = Registry::new(program, Session::default)
+    .with_draft_registry(drafts.clone())
+    .start()?;
+
+// Inside an async handler:
+let active = drafts.start(DraftTarget::new(chat_id));
+stream_draft(
+    &api,
+    active.target(),
+    token_stream,
+    &TokioStreamClock::new(),
+    &active.signal(),
+    &active.config(),
+)
+.await?;
+```
+
+- Use `stream_rich_draft` to stream structured [`RichMessage`](replies.md#structured-rich-messages) blocks.
+- For group chats or servers that do not support draft endpoints, opt into `stream_draft_with_edit_fallback(...)`.
+- See [Replies, Formatting & Streaming](replies.md#streaming-and-native-drafts) for throttling, cursor options, and overflow rollover.
+
+## Structured rich messages (`sendRichMessage`)
+
+[`relega::rich::RichMessage`](../crates/core/src/rich.rs) builds Bot API 10.x `InputRichMessage` documents from typed blocks without hand-constructing nested JSON trees:
+
+```rust
+use relega::prelude::*;
+use relega::client::requests::SendRichMessage;
+
+let doc = RichMessage::new()
+    .heading("Order #42")
+    .paragraph(text!["Status: ", bold("Confirmed")])
+    .table(["Item", "Qty"], [["Espresso", "2"], ["Croissant", "1"]])
+    .checklist([(true, "Paid"), (false, "Delivered")])
+    .buttons([callback_button("Track", "order:track:42")?])
+    .build();
+
+api.execute(SendRichMessage::new(chat_id, doc)).await?;
+```
+
+Pair with [`relega::client::rich::RichMessageUploads`](../crates/client/src/rich.rs) when attaching local files or byte buffers via `attach://` inside rich photo or document blocks.
+
+> [!NOTE]
+> In Bot API 10.5, expandable block quotations (`RichBlockExpandableBlockQuotation` and `InputRichBlockExpandableBlockQuotation`) replace the 10.4 `text` field with `blocks: Vec<RichBlock>` / `Vec<InputRichBlock>`. `RichMessage::expandable_quote(body)` constructs the 10.5 structure automatically.
+
+## HTML widgets
+
+Bot API 10.4+ HTML widgets are available as typed requests and router matchers:
+
+- Send widgets with `SendWidget::new(chat_id, html)` (with `.allow_queries(true)` and `.is_shared(true)`) and `SendSharedWidget::new(...)`.
+- Update widget payloads with `EditMessageWidgetData` and `EditSharedWidgetData`.
+- Route widget callbacks using `widget_query` and `shared_widget_query`, and answer with `AnswerWidgetQuery::new(query.id)`.
+- Widget matchers automatically contribute their update kinds to static `allowed_updates` inference.
+
+## `getMe` returns `BotFullInfo` & `setMySettings`
+
+Two Bot API 10.5 protocol additions affect bot startup and configuration:
+
+1. **`GetMe` returns `BotFullInfo` instead of `User`.**
+   - Bot-only flags (`can_join_groups`, `can_read_all_group_messages`, `supports_inline_queries`, `can_connect_to_business`, `has_main_web_app`, `has_topics_enabled`, `can_manage_bots`, etc.) live on `BotFullInfo`, alongside `has_topic_sidebar`, `active_usernames`, `inline_query_placeholder`, and `needs_inline_query_location`.
+   - `Polling` and `WebhookHandle::setup` automatically seed `BotFullInfo` into `TurnScope` so `/cmd@other_bot` filtering matches both `username` and `active_usernames`.
+2. **`SetMySettings`** configures bot-level settings (for example `SetMySettings::new().has_topic_sidebar(true)`) and is classified as idempotent in `method_info`.
+
+## Callback-only ephemeral replies & other 10.5 fields
+
+- Send methods supporting ephemeral callback responses accept `Option<ChatId>`, allowing `SendMessage::for_callback(callback_query_id, text)` without supplying a separate `chat_id`.
+- `WriteAccessAllowed` exposes `inviter: Option<User>`.
+- TON wallet/NFT models, gift endpoints (`GetUniqueGift`, `DeleteBusinessAccountGift`), chat share themes (`GetChatShareThemeBackdrops`), and Bot API 10.5 reactions are all generated in [`relega-types`](../crates/types/README.md).
+
+## Schema updates & verification
+
+Run `cargo relega api-diff` to inspect the structural diff between the archived 10.4 baseline (`codegen/snapshots/10.4.json`) and the current `codegen/api.json`. See [`codegen/README.md`](../codegen/README.md) and [`crates/client/PORTING.md`](../crates/client/PORTING.md) for the full codegen workflow and compatibility notes.

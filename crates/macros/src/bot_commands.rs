@@ -302,7 +302,7 @@ fn parse_enum_options(tokens: &mut Tokens) -> Result<EnumOptions, Error> {
     }
 
     Ok(EnumOptions {
-        crate_path: crate_path.unwrap_or_else(|| "::relega_core".into()),
+        crate_path: crate_path.unwrap_or_else(|| "::relega".into()),
         rename_rule: rename_rule.unwrap_or(RenameRule::SnakeCase),
     })
 }

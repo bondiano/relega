@@ -1082,13 +1082,13 @@ fn render_dialog_form(
                          + ::core::marker::Send
                          + ::core::marker::Sync
                          + 'static,
-                     R: ::core::convert::Into<{crate_path}::dialog::typed::RichText>,
+                     R: ::core::convert::Into<{crate_path}::dialog::typed::StyledText>,
                  {{
                      let __back_key: &'static str = {back_expr};
                      {builder_struct} {{
                          confirm_view: ::core::option::Option::Some(::std::sync::Arc::new(
                              move |__complete: &{name}, __rctx: &{crate_path}::dialog::types::RenderCtx<'_>| {{
-                                 let mut __body: {crate_path}::dialog::typed::RichText = (render)(__complete, __rctx).into();
+                                 let mut __body: {crate_path}::dialog::typed::StyledText = (render)(__complete, __rctx).into();
                                  if let ::core::option::Option::Some(__err) = __rctx.validation_error_text() {{
                                      __body = __body.text(::std::format!(\"\\n{{__err}}\"));
                                  }}
@@ -1160,7 +1160,7 @@ fn render_dialog_form(
                          + ::core::marker::Send
                          + ::core::marker::Sync
                          + 'static,
-                     R: ::core::convert::Into<{crate_path}::dialog::typed::RichText>,
+                     R: ::core::convert::Into<{crate_path}::dialog::typed::StyledText>,
                      Res: {crate_path}::dialog::typed::IntoConfirmOutcome,
                      H: ::core::ops::Fn({name}, {crate_path}::dialog::types::DialogCtx<A, D>) -> Fut
                          + ::core::marker::Send

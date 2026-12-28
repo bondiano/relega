@@ -16,7 +16,9 @@ use std::{
 };
 
 #[cfg(feature = "telegram")]
-use relega_client::model::Update;
+use relega_client::model::{BotFullInfo, Update};
+#[cfg(feature = "telegram")]
+use relega_client::update_info::UpdateKind;
 #[cfg(feature = "telegram")]
 use relega_core::album::{
     AlbumBuffer, AlbumConfig, AlbumKey, AlbumSender, AlbumShutdown, AlbumTimer, IncomingAlbum,
@@ -31,6 +33,8 @@ use relega_core::wait::{
 };
 #[cfg(feature = "telegram")]
 use serde_json::{from_value, json};
+#[cfg(feature = "telegram")]
+use std::sync::RwLock;
 use thiserror::Error;
 use tokio::{
     runtime::Handle,
@@ -40,6 +44,8 @@ use tokio::{
 };
 use tracing::{Instrument as _, error, info_span, warn};
 
+#[cfg(feature = "telegram")]
+use crate::draft::{DraftRegistry, DraftStopDispatch};
 use crate::telemetry::{
     ActorExitReason, HealthReport, HealthStatus, RuntimeEvent, ShutdownPhase, SinkId, Telemetry,
     TelemetrySink, TurnOutcomeKind,
@@ -337,6 +343,7 @@ pub struct Registry<P, I, R = DefaultKey, M = DefaultEvent> {
     route: R,
     limits: Limits,
     early_filters: Vec<EarlyFilterFn<P, M>>,
+    extra_meta: PluginMeta,
     #[cfg(feature = "telegram")]
     media_groups: Option<AlbumConfig>,
     on_shutdown: ShutdownHook,
@@ -390,6 +397,7 @@ impl<P, I, R, M> Registry<P, I, R, M> {
             route,
             limits: Limits::default(),
             early_filters: Vec::new(),
+            extra_meta: PluginMeta::empty(),
             #[cfg(feature = "telegram")]
             media_groups: None,
             on_shutdown: Mutex::new(None),
@@ -409,6 +417,7 @@ impl<P, I, R, M> Registry<P, I, R, M> {
             route,
             limits: self.limits,
             early_filters: self.early_filters,
+            extra_meta: self.extra_meta,
             #[cfg(feature = "telegram")]
             media_groups: self.media_groups,
             on_shutdown: self.on_shutdown,
@@ -443,6 +452,50 @@ impl<P, I, R, M> Registry<P, I, R, M> {
     #[cfg(feature = "telegram")]
     pub const fn media_groups(mut self, config: AlbumConfig) -> Self {
         self.media_groups = Some(config);
+        self
+    }
+
+    /// Hook a [`DraftRegistry`] into pre-actor ingress so `stopped_message_generation`
+    /// updates immediately cancel active drafts before entering actor mailboxes.
+    ///
+    /// Also adds [`UpdateKind::StoppedMessageGeneration`] to [`Actors::program_metadata`]
+    /// so automatic `allowed_updates` narrowing subscribes to stop events.
+    #[cfg(feature = "telegram")]
+    pub fn with_draft_registry(self, drafts: DraftRegistry) -> Self
+    where
+        M: 'static,
+    {
+        self.with_draft_registry_mode(drafts, DraftStopDispatch::ConsumeMatched)
+    }
+
+    /// Hook a [`DraftRegistry`] into pre-actor ingress with an explicit [`DraftStopDispatch`] mode.
+    #[cfg(feature = "telegram")]
+    pub fn with_draft_registry_mode(
+        mut self,
+        drafts: DraftRegistry,
+        mode: DraftStopDispatch,
+    ) -> Self
+    where
+        M: 'static,
+    {
+        self.extra_meta = self
+            .extra_meta
+            .union(PluginMeta::for_kind(UpdateKind::StoppedMessageGeneration));
+        self.early_filters.insert(
+            0,
+            Arc::new(move |event, _program, _scope| {
+                let Some(update) = (event as &dyn Any).downcast_ref::<Update>() else {
+                    return EarlyAction::Continue;
+                };
+                if let Some(stopped) = update.stopped_message_generation.as_deref()
+                    && drafts.stop(stopped)
+                    && mode == DraftStopDispatch::ConsumeMatched
+                {
+                    return EarlyAction::Stop;
+                }
+                EarlyAction::Continue
+            }),
+        );
         self
     }
 
@@ -592,6 +645,8 @@ impl<P, I, R, M> Registry<P, I, R, M> {
                 force_stop,
                 close: Notify::new(),
                 telemetry: Arc::new(Telemetry::default()),
+                #[cfg(feature = "telegram")]
+                bot_info: RwLock::new(None),
             }),
             dependencies: PhantomData,
         })
@@ -634,6 +689,8 @@ struct Shared<K, S, E, M> {
     max_in_flight: usize,
     changed: watch::Sender<()>,
     telemetry: Arc<Telemetry>,
+    #[cfg(feature = "telegram")]
+    bot_info: RwLock<Option<BotFullInfo>>,
 }
 
 #[cfg(feature = "telegram")]
@@ -953,10 +1010,14 @@ where
         }
     }
 
-    /// Static assembly-time metadata collected from the installed [`Program`].
+    /// Static assembly-time metadata collected from the installed [`Program`] and
+    /// runtime-level hooks (such as `Registry::with_draft_registry`).
     #[must_use]
     pub fn program_metadata(&self) -> PluginMeta {
-        self.config.program.metadata()
+        self.config
+            .program
+            .metadata()
+            .union(self.config.extra_meta.clone())
     }
 
     /// Compute the configured key without creating an actor.
@@ -964,8 +1025,34 @@ where
         (self.config.route)(update)
     }
 
+    /// Seed the bot's [`BotFullInfo`] (from `getMe`) so every incoming turn automatically
+    /// exposes it in [`TurnScope`] for `@bot_username` command filtering.
+    #[cfg(feature = "telegram")]
+    pub fn set_bot_info(&self, info: BotFullInfo) {
+        *self
+            .shared
+            .bot_info
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(info);
+    }
+
+    /// Return the currently seeded [`BotFullInfo`], if any.
+    #[cfg(feature = "telegram")]
+    #[must_use]
+    pub fn bot_info(&self) -> Option<BotFullInfo> {
+        self.shared
+            .bot_info
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     pub(crate) fn run_early_filters(&self, update: &M) -> Option<TurnScope> {
         let mut scope = TurnScope::new();
+        #[cfg(feature = "telegram")]
+        if let Some(info) = self.bot_info() {
+            scope.insert(info);
+        }
         for filter in &self.config.early_filters {
             if filter(update, &self.config.program, &mut scope) == EarlyAction::Stop {
                 return None;

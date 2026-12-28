@@ -389,7 +389,7 @@ fn lint_no_iife(repo_root: &Path, files: &[PathBuf]) -> Result<Vec<String>> {
             let snippet = source
                 .lines()
                 .nth(line.saturating_sub(1))
-                .map_or_default(str::trim);
+                .map_or("", str::trim);
             findings.push(format!(
                 "{}:{line}: immediately-invoked closure `(|| ...)()` — extract a helper or use combinators ({snippet})",
                 rel.display()
@@ -1009,7 +1009,7 @@ fn lint_no_two_arm_wildcard_match(repo_root: &Path, files: &[PathBuf]) -> Result
             let snippet = source
                 .lines()
                 .nth(m.line.saturating_sub(1))
-                .map_or_default(str::trim);
+                .map_or("", str::trim);
             findings.push(format!(
                 "{}:{}: `match` with two meaningful arms and empty `_` wildcard — rewrite with `if let ... else if let ...` (or run `cargo relega style --fix`) ({snippet})",
                 rel.display(),

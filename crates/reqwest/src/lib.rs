@@ -29,7 +29,7 @@ use relega_client::{
     ByteStream, Client, InputSource, Multipart, StreamError, Transport, TransportErrorKind,
 };
 use relega_http::Endpoint;
-pub use relega_http::TransportError;
+pub use relega_http::{TelegramEnvironment, TransportError};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::multipart::{Form, Part};
 use reqwest::{Body, Client as HttpClient, Error as HttpError, RequestBuilder, Response};
@@ -45,9 +45,12 @@ const UPLOAD_CHUNK_SIZE: usize = 64 * 1024;
 /// The standard client. For generic application code, depend on [`client::Execute`].
 pub type Telegram = Client<ReqwestTransport>;
 
-/// Create a pooled client for Telegram's public endpoint, without sending a request.
+/// Create a pooled client for Telegram's public endpoint with automatic
+/// `answerCallbackQuery` tracking enabled, without sending any request.
 pub fn telegram(token: impl Into<String>) -> Result<Telegram, TransportError> {
-    ReqwestTransport::builder(token).build().map(Client::new)
+    ReqwestTransport::builder(token)
+        .build()
+        .map(|transport| Client::new(transport).with_callback_answer_tracking())
 }
 
 /// A single bot's HTTP transport. Its URL contains credentials and is never formatted.
@@ -222,6 +225,28 @@ impl ReqwestTransport {
     /// Customize the endpoint, deadlines or HTTP connection pool before use.
     pub fn builder(token: impl Into<String>) -> Builder {
         Builder::new(token.into())
+    }
+
+    /// Numeric bot ID parsed from this transport's bot token.
+    #[must_use]
+    pub const fn bot_id(&self) -> i64 {
+        self.endpoint.bot_id()
+    }
+
+    /// Configured Telegram environment (`Production` or `Test`).
+    #[must_use]
+    pub const fn environment(&self) -> TelegramEnvironment {
+        self.endpoint.environment()
+    }
+
+    /// Create a transport for another bot `token` reusing the same pooled [`reqwest::Client`],
+    /// base URL, environment, timeouts, and response limit.
+    pub fn with_token(&self, token: impl Into<String>) -> Result<Self, TransportError> {
+        let endpoint = self.endpoint.with_token(token)?;
+        Ok(Self {
+            http: self.http.clone(),
+            endpoint,
+        })
     }
 
     fn post(&self, method: &str, parameters: &[u8]) -> Result<RequestBuilder, TransportError> {

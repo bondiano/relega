@@ -9,20 +9,24 @@
 
 use alloc::borrow::ToOwned;
 use alloc::collections::BTreeSet;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt;
 use core::marker::PhantomData;
-use core::ops::Deref;
+use core::ops::{BitAnd, BitOr, BitOrAssign, Deref, Not};
 use core::str::FromStr;
 
 #[cfg(feature = "regex")]
 use regex::{Error as RegexError, Regex};
+#[cfg(feature = "std")]
+use relega_types::model::BotFullInfo;
 use relega_types::model::{
     Animation, Audio, BotSubscriptionUpdated, BusinessConnection, BusinessMessagesDeleted,
-    CallbackQuery, Chat, ChatBoostRemoved, ChatBoostUpdated, ChatJoinRequest, ChatMemberUpdated,
-    ChosenInlineResult, Contact, Dice, Document, InlineQuery, Location, ManagedBotUpdated,
-    MaybeInaccessibleMessage, Message, MessageEntity, MessageGenerationStopped,
+    CallbackQuery, Chat, ChatBoostRemoved, ChatBoostUpdated, ChatJoinRequest, ChatMember,
+    ChatMemberUpdated, ChosenInlineResult, Contact, Dice, Document, InlineQuery, Location,
+    ManagedBotUpdated, MaybeInaccessibleMessage, Message, MessageEntity, MessageGenerationStopped,
     MessageReactionCountUpdated, MessageReactionUpdated, PaidMediaPurchased, Poll, PollAnswer,
     PreCheckoutQuery, SharedWidgetQuery, ShippingQuery, Sticker, SuccessfulPayment, Update, Venue,
     Video, VideoNote, Voice, WebAppData, WidgetQuery,
@@ -34,11 +38,80 @@ use crate::album::IncomingAlbum;
 pub use crate::command::CommandArgsError;
 use crate::command::{BotCommands, parse_command_arg};
 use crate::deep_link::extract_start_payload;
-use crate::keyboard::CallbackCodec;
+use crate::keyboard::{CallbackCodec, CallbackData};
 use crate::metadata::{CommandSpec, PluginMeta};
 use crate::reactions::ReactionDiff;
-use crate::router::{MatchContext, Matcher, Predicate};
+use crate::router::{
+    AndPredicate, GuardedMatcher, MatchContext, Matcher, MatcherExt, NotPredicate, OrMatcher,
+    OrPredicate, Predicate, and, not, or,
+};
 use crate::update::{Initiator, UpdateView, parse_command};
+
+macro_rules! impl_matcher_ops {
+    ($($ty:ident $(<$($gen:ident),+>)?),* $(,)?) => {
+        $(
+            impl<$($($gen,)+)? Rhs> BitAnd<Rhs> for $ty $(<$($gen),+>)?
+            where
+                Self: Matcher<Update>,
+                Rhs: Predicate<Update>,
+            {
+                type Output = GuardedMatcher<Self, Rhs>;
+
+                fn bitand(self, rhs: Rhs) -> Self::Output {
+                    self.when(rhs)
+                }
+            }
+
+            impl<$($($gen,)+)? Rhs> BitOr<Rhs> for $ty $(<$($gen),+>)?
+            where
+                Self: Matcher<Update>,
+                Rhs: Matcher<Update, Output = <Self as Matcher<Update>>::Output>,
+            {
+                type Output = OrMatcher<Self, Rhs>;
+
+                fn bitor(self, rhs: Rhs) -> Self::Output {
+                    self.or_else_match(rhs)
+                }
+            }
+        )*
+    };
+}
+
+macro_rules! impl_predicate_ops {
+    ($($ty:ident),* $(,)?) => {
+        $(
+            impl<Rhs> BitAnd<Rhs> for $ty
+            where
+                Rhs: Predicate<Update>,
+            {
+                type Output = AndPredicate<Self, Rhs, Update>;
+
+                fn bitand(self, rhs: Rhs) -> Self::Output {
+                    and(self, rhs)
+                }
+            }
+
+            impl<Rhs> BitOr<Rhs> for $ty
+            where
+                Rhs: Predicate<Update>,
+            {
+                type Output = OrPredicate<Self, Rhs, Update>;
+
+                fn bitor(self, rhs: Rhs) -> Self::Output {
+                    or(self, rhs)
+                }
+            }
+
+            impl Not for $ty {
+                type Output = NotPredicate<Self, Update>;
+
+                fn not(self) -> Self::Output {
+                    not(self)
+                }
+            }
+        )*
+    };
+}
 
 // ---------------------------------------------------------------------------
 // Core payload types
@@ -153,6 +226,41 @@ fn update_chat(update: &Update) -> Option<&Chat> {
     }
 }
 
+fn matches_scoped_bot(
+    parsed_bot: Option<&str>,
+    explicit_username: Option<&str>,
+    ctx: &MatchContext<'_, Update>,
+) -> bool {
+    let Some(target) = parsed_bot else {
+        return true;
+    };
+    if let Some(expected) = explicit_username {
+        let expected = expected.strip_prefix('@').unwrap_or(expected);
+        return !expected.is_empty() && target.eq_ignore_ascii_case(expected);
+    }
+    #[cfg(feature = "std")]
+    if let Some(info) = ctx.scope.get::<BotFullInfo>() {
+        if info
+            .username
+            .as_deref()
+            .is_some_and(|u| !u.is_empty() && target.eq_ignore_ascii_case(u))
+        {
+            return true;
+        }
+        if info.active_usernames.as_deref().is_some_and(|names| {
+            names
+                .iter()
+                .any(|u| !u.is_empty() && target.eq_ignore_ascii_case(u))
+        }) {
+            return true;
+        }
+        return false;
+    }
+    #[cfg(not(feature = "std"))]
+    let _ = ctx;
+    false
+}
+
 // ---------------------------------------------------------------------------
 // Command matchers
 // ---------------------------------------------------------------------------
@@ -195,7 +303,12 @@ impl Matcher<Update> for CommandMatcher {
     type Output = Command;
 
     fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Command> {
-        self.match_message(message_of(ctx.message)?)
+        let parsed = parse_command(message_of(ctx.message)?)?;
+        let name_ok = self.names.iter().any(|name| parsed.matches_name(name));
+        let bot_ok = matches_scoped_bot(parsed.bot_username, self.bot_username.as_deref(), ctx);
+        (name_ok && bot_ok).then(|| Command {
+            args: parsed.args.to_owned(),
+        })
     }
 
     fn label(&self) -> Option<String> {
@@ -293,7 +406,9 @@ where
 
     fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Self::Output> {
         let parsed = parse_command(message_of(ctx.message)?)?;
-        if !parsed.matches_name(&self.name) || !parsed.matches_bot(self.bot_username.as_deref()) {
+        if !parsed.matches_name(&self.name)
+            || !matches_scoped_bot(parsed.bot_username, self.bot_username.as_deref(), ctx)
+        {
             return None;
         }
         Some(parse_command_arg::<T>(&self.name, parsed.args))
@@ -362,7 +477,11 @@ impl<C: BotCommands> Matcher<Update> for BotCommandsMatcher<C> {
     type Output = Result<C, CommandArgsError>;
 
     fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Self::Output> {
-        C::parse_message(message_of(ctx.message)?, self.bot_username.as_deref())
+        let parsed = parse_command(message_of(ctx.message)?)?;
+        if !matches_scoped_bot(parsed.bot_username, self.bot_username.as_deref(), ctx) {
+            return None;
+        }
+        C::parse_command(parsed.name, parsed.args)
     }
 
     fn label(&self) -> Option<String> {
@@ -417,8 +536,12 @@ impl Matcher<Update> for DeepLinkStartMatcher {
     type Output = DeepLinkStart;
 
     fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<DeepLinkStart> {
-        let payload =
-            extract_start_payload(message_of(ctx.message)?, self.bot_username.as_deref())?;
+        let message = message_of(ctx.message)?;
+        let parsed = parse_command(message)?;
+        if !matches_scoped_bot(parsed.bot_username, self.bot_username.as_deref(), ctx) {
+            return None;
+        }
+        let payload = extract_start_payload(message, parsed.bot_username)?;
         Some(DeepLinkStart(payload.to_owned()))
     }
 
@@ -811,6 +934,8 @@ macro_rules! message_field_matcher {
             }
         }
 
+        impl_matcher_ops!($struct_name);
+
         #[doc = $doc]
         pub const fn $fn_name() -> $struct_name {
             $struct_name
@@ -836,6 +961,8 @@ macro_rules! message_field_matcher {
                 PluginMeta::for_kind(UpdateKind::Message)
             }
         }
+
+        impl_matcher_ops!($struct_name);
 
         #[doc = $doc]
         pub const fn $fn_name() -> $struct_name {
@@ -863,7 +990,7 @@ message_field_matcher!(
     "Match an audio message."
 );
 message_field_matcher!(
-    direct,
+    boxed,
     VoiceMatcher,
     voice,
     voice,
@@ -908,7 +1035,7 @@ message_field_matcher!(
     "Match a video note message."
 );
 message_field_matcher!(
-    direct,
+    boxed,
     ContactMatcher,
     contact,
     contact,
@@ -917,7 +1044,7 @@ message_field_matcher!(
     "Match a contact message."
 );
 message_field_matcher!(
-    direct,
+    boxed,
     LocationMatcher,
     location,
     location,
@@ -935,7 +1062,7 @@ message_field_matcher!(
     "Match a venue message."
 );
 message_field_matcher!(
-    direct,
+    boxed,
     DiceMatcher,
     dice,
     dice,
@@ -953,7 +1080,7 @@ message_field_matcher!(
     "Match a message carrying a poll."
 );
 message_field_matcher!(
-    direct,
+    boxed,
     WebAppDataMatcher,
     web_app_data,
     web_app_data,
@@ -1133,6 +1260,59 @@ pub const fn callback_codec<T: Send + Sync + 'static>(
     CallbackCodecMatcher { codec }
 }
 
+/// Typed callback matcher decoding `callback_query.data` via [`CallbackData`].
+///
+/// Foreign prefixes return `None` so subsequent routes can inspect the callback.
+pub struct CallbackDataMatcher<T>(PhantomData<fn() -> T>);
+
+impl<T> fmt::Debug for CallbackDataMatcher<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallbackDataMatcher").finish()
+    }
+}
+
+impl<T> Clone for CallbackDataMatcher<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for CallbackDataMatcher<T> {}
+
+impl<T> Default for CallbackDataMatcher<T> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<T: CallbackData> Matcher<Update> for CallbackDataMatcher<T> {
+    type Output = Callback<T>;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<Callback<T>> {
+        let query = ctx.message.callback_query.as_deref()?;
+        let raw = query.data.as_deref()?;
+        let data = T::unpack(raw).ok().flatten()?;
+        Some(Callback {
+            query: query.clone(),
+            data,
+        })
+    }
+
+    fn label(&self) -> Option<String> {
+        Some(format!("{}{}", T::PREFIX, T::SEPARATOR))
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::CallbackQuery)
+    }
+}
+
+/// Match and decode a callback query using a [`CallbackData`] type (for example `#[derive(CallbackData)]`).
+#[must_use]
+pub const fn callback_data<T: CallbackData>() -> CallbackDataMatcher<T> {
+    CallbackDataMatcher(PhantomData)
+}
+
 // ---------------------------------------------------------------------------
 // All 29 Telegram Update family matchers
 // ---------------------------------------------------------------------------
@@ -1158,6 +1338,8 @@ macro_rules! update_field_matcher {
                 PluginMeta::for_kind(UpdateKind::$kind)
             }
         }
+
+        impl_matcher_ops!($struct_name);
 
         #[doc = $doc]
         pub const fn $fn_name() -> $struct_name {
@@ -1355,6 +1537,177 @@ update_field_matcher!(
     "chat_member",
     "Match a `chat_member` update."
 );
+
+/// Bitmask of [`ChatMemberUpdated`] membership transitions combined via `|`.
+///
+/// ```
+/// use relega_core::router::ChatMemberTransitions;
+///
+/// let mask = ChatMemberTransitions::JOIN | ChatMemberTransitions::PROMOTED;
+/// assert!(mask.contains(ChatMemberTransitions::JOIN));
+/// assert!(!mask.contains(ChatMemberTransitions::LEAVE));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ChatMemberTransitions(u8);
+
+impl ChatMemberTransitions {
+    /// User transitioned from non-member (`left`, `kicked`, or non-member `restricted`) into the chat.
+    pub const JOIN: Self = Self(1 << 0);
+    /// User transitioned from active member/admin/owner to `left`, `kicked`, or non-member `restricted`.
+    pub const LEAVE: Self = Self(1 << 1);
+    /// User transitioned from non-admin into `administrator` or `creator`.
+    pub const PROMOTED: Self = Self(1 << 2);
+    /// User transitioned from `administrator` or `creator` into a non-admin status.
+    pub const DEMOTED: Self = Self(1 << 3);
+    /// User transitioned from a non-restricted status into `restricted`.
+    pub const RESTRICTED: Self = Self(1 << 4);
+    /// User transitioned from a non-banned status into `kicked` (banned).
+    pub const BANNED: Self = Self(1 << 5);
+    /// User transitioned from `kicked` (banned) to any non-banned status.
+    pub const UNBANNED: Self = Self(1 << 6);
+
+    /// Returns `true` if every bit in `other` is set in `self`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns `true` if `self` shares at least one transition bit with `other`.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// Classify all transitions represented by `update`.
+    #[must_use]
+    pub fn classify(update: &ChatMemberUpdated) -> Self {
+        let mut bits = 0_u8;
+        let was_member = is_chat_member(&update.old_chat_member);
+        let now_member = is_chat_member(&update.new_chat_member);
+        let was_admin = is_chat_admin(&update.old_chat_member);
+        let now_admin = is_chat_admin(&update.new_chat_member);
+        let was_restricted = matches!(update.old_chat_member, ChatMember::Restricted(_));
+        let now_restricted = matches!(update.new_chat_member, ChatMember::Restricted(_));
+        let was_banned = matches!(update.old_chat_member, ChatMember::Banned(_));
+        let now_banned = matches!(update.new_chat_member, ChatMember::Banned(_));
+
+        if !was_member && now_member {
+            bits |= Self::JOIN.0;
+        }
+        if was_member && !now_member {
+            bits |= Self::LEAVE.0;
+        }
+        if !was_admin && now_admin {
+            bits |= Self::PROMOTED.0;
+        }
+        if was_admin && !now_admin {
+            bits |= Self::DEMOTED.0;
+        }
+        if !was_restricted && now_restricted {
+            bits |= Self::RESTRICTED.0;
+        }
+        if !was_banned && now_banned {
+            bits |= Self::BANNED.0;
+        }
+        if was_banned && !now_banned {
+            bits |= Self::UNBANNED.0;
+        }
+        Self(bits)
+    }
+
+    /// Returns `true` if `update` triggers any transition selected by this mask.
+    #[must_use]
+    pub fn matches_update(self, update: &ChatMemberUpdated) -> bool {
+        self.intersects(Self::classify(update))
+    }
+}
+
+impl BitOr for ChatMemberTransitions {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for ChatMemberTransitions {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+const fn is_chat_member(member: &ChatMember) -> bool {
+    match member {
+        ChatMember::Owner(_) | ChatMember::Administrator(_) | ChatMember::Member(_) => true,
+        ChatMember::Restricted(r) => r.is_member,
+        ChatMember::Left(_) | ChatMember::Banned(_) | _ => false,
+    }
+}
+
+const fn is_chat_admin(member: &ChatMember) -> bool {
+    matches!(member, ChatMember::Owner(_) | ChatMember::Administrator(_))
+}
+
+/// Matcher filtering `chat_member` updates by [`ChatMemberTransitions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatMemberTransitionMatcher {
+    mask: ChatMemberTransitions,
+}
+
+impl Matcher<Update> for ChatMemberTransitionMatcher {
+    type Output = ChatMemberUpdated;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<ChatMemberUpdated> {
+        let update = ctx.message.chat_member.as_deref()?;
+        self.mask.matches_update(update).then(|| update.clone())
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("chat_member_transition".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::ChatMember)
+    }
+}
+
+/// Match `chat_member` updates triggering any transition in `mask`
+/// (for example `ChatMemberTransitions::JOIN | ChatMemberTransitions::PROMOTED`).
+#[must_use]
+pub const fn chat_member_transition(mask: ChatMemberTransitions) -> ChatMemberTransitionMatcher {
+    ChatMemberTransitionMatcher { mask }
+}
+
+/// Matcher filtering `my_chat_member` updates (the bot's own status changes) by [`ChatMemberTransitions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MyChatMemberTransitionMatcher {
+    mask: ChatMemberTransitions,
+}
+
+impl Matcher<Update> for MyChatMemberTransitionMatcher {
+    type Output = ChatMemberUpdated;
+
+    fn extract(&self, ctx: &MatchContext<'_, Update>) -> Option<ChatMemberUpdated> {
+        let update = ctx.message.my_chat_member.as_deref()?;
+        self.mask.matches_update(update).then(|| update.clone())
+    }
+
+    fn label(&self) -> Option<String> {
+        Some("my_chat_member_transition".to_owned())
+    }
+
+    fn metadata(&self) -> PluginMeta {
+        PluginMeta::for_kind(UpdateKind::MyChatMember)
+    }
+}
+
+/// Match `my_chat_member` updates triggering any transition in `mask`.
+#[must_use]
+pub const fn my_chat_member_transition(
+    mask: ChatMemberTransitions,
+) -> MyChatMemberTransitionMatcher {
+    MyChatMemberTransitionMatcher { mask }
+}
 update_field_matcher!(
     ChatJoinRequestMatcher,
     chat_join_request,
@@ -1865,3 +2218,55 @@ impl Predicate<Update> for CaptionEntityPredicate {
 pub fn has_caption_entity(kind: &str) -> CaptionEntityPredicate {
     CaptionEntityPredicate(kind.to_owned())
 }
+
+impl_matcher_ops!(
+    CommandMatcher,
+    CommandArgsMatcher<T>,
+    BotCommandsMatcher<C>,
+    DeepLinkStartMatcher,
+    TextMatcher,
+    ExactMatcher,
+    PrefixMatcher,
+    SuffixMatcher,
+    SubstringMatcher,
+    CaptionMatcher,
+    MessageFnMatcher<F>,
+    PhotoMatcher,
+    CallbackQueryMatcher,
+    CallbackPrefixMatcher,
+    CallbackDecodeMatcher<F, T>,
+    CallbackCodecMatcher<T>,
+    CallbackDataMatcher<T>,
+    ChatMemberTransitionMatcher,
+    MyChatMemberTransitionMatcher,
+    ReactionEmojiMatcher,
+    ReactionCustomEmojiMatcher,
+    FallbackMatcher,
+    FilteredMatcher<P, PM>,
+    UnknownUpdateMatcher,
+);
+
+#[cfg(feature = "regex")]
+impl_matcher_ops!(RegexMatcher);
+
+#[cfg(feature = "std")]
+impl_matcher_ops!(AlbumMatcher);
+
+impl_predicate_ops!(
+    ChatTypePredicate,
+    PrivatePredicate,
+    GroupPredicate,
+    SupergroupPredicate,
+    ChannelPredicate,
+    ChatAllowlist,
+    UserAllowlist,
+    TopicPredicate,
+    ReplyPredicate,
+    ForwardPredicate,
+    AutoForwardPredicate,
+    SpoilerPredicate,
+    ViaBotPredicate,
+    HasMediaPredicate,
+    TextEntityPredicate,
+    CaptionEntityPredicate,
+);

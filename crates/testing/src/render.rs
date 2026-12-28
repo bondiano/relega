@@ -6,7 +6,7 @@
 
 use std::fmt::Write as _;
 
-use relega_core::format::{ParseMode, RichText};
+use relega_core::format::{ParseMode, StyledText};
 #[cfg(feature = "dialog")]
 use relega_flow::dialog::types::{DialogButton, DialogMedia, RenderedWindow};
 use relega_types::model::{InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity};
@@ -69,19 +69,19 @@ pub fn keyboard_grid(markup: &InlineKeyboardMarkup) -> String {
     render_grid(&markup.inline_keyboard, button_cell)
 }
 
-/// Render [`RichText`] using its default parse mode as a `parse_mode` header
+/// Render [`StyledText`] using its default parse mode as a `parse_mode` header
 /// followed by `---` and the escaped body, pinning escaping rules for `HTML`,
 /// `Markdown`, or `MarkdownV2`.
 #[must_use]
-pub fn formatted_frame(formatted: &RichText) -> String {
+pub fn formatted_frame(formatted: &StyledText) -> String {
     let (text, mode) = formatted.render();
     format!("parse_mode: {}\n---\n{text}", parse_mode_name(mode))
 }
 
-/// Render [`RichText`] under an explicit [`ParseMode`] override as a
+/// Render [`StyledText`] under an explicit [`ParseMode`] override as a
 /// `parse_mode` header followed by `---` and the escaped body.
 #[must_use]
-pub fn formatted_frame_as(formatted: &RichText, mode: ParseMode) -> String {
+pub fn formatted_frame_as(formatted: &StyledText, mode: ParseMode) -> String {
     let text = match mode {
         ParseMode::Html => formatted.to_html(),
         ParseMode::Markdown => formatted.to_markdown(),
@@ -90,11 +90,11 @@ pub fn formatted_frame_as(formatted: &RichText, mode: ParseMode) -> String {
     format!("parse_mode: {}\n---\n{text}", parse_mode_name(mode))
 }
 
-/// Render [`RichText`] as plain text (`text: ...`) followed by `---` and one
+/// Render [`StyledText`] as plain text (`text: ...`) followed by `---` and one
 /// half-open UTF-16 entity span (`[offset..end) kind`) per line, including
 /// `url`, `language`, and `custom_emoji_id` metadata when present.
 #[must_use]
-pub fn entities_frame(formatted: &RichText) -> String {
+pub fn entities_frame(formatted: &StyledText) -> String {
     let (text, entities) = formatted.to_entities();
     let rows = entities
         .iter()

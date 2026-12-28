@@ -1376,7 +1376,7 @@ impl<C: Clock> MemoryDurableHost<C> {
         guard
             .streams
             .get(stream_id)
-            .map_or_default(|s| s.checkpoints.values().cloned().collect())
+            .map_or_else(Vec::new, |s| s.checkpoints.values().cloned().collect())
     }
 
     /// Load `(earliest_pos, latest_pos, events)` currently retained for `stream_id`.

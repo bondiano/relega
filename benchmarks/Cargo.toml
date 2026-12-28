@@ -1,0 +1,42 @@
+[package]
+name = "relega-bench"
+description = "Local mock Telegram Bot API server, open-loop load driver, internal microbenchmarks, and bot comparison scenarios"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "query", "tokio"] }
+clap.workspace = true
+hmac.workspace = true
+relega-axum.workspace = true
+relega-client = { workspace = true, features = ["std"] }
+relega-cluster.workspace = true
+relega-core = { workspace = true, features = ["std", "telegram"] }
+relega-flow = { workspace = true, features = ["dialog"] }
+relega-i18n = { workspace = true, features = ["telegram"] }
+relega-macros.workspace = true
+relega-reqwest.workspace = true
+relega-sqlite.workspace = true
+relega-storage.workspace = true
+relega-testing.workspace = true
+relega-tokio = { workspace = true, features = ["telegram"] }
+relega-types.workspace = true
+relega-webapp.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+pretty_assertions.workspace = true

@@ -170,6 +170,12 @@ pub trait Provides<T> {
     fn provide(&self) -> &T;
 }
 
+impl<T> Provides<T> for T {
+    fn provide(&self) -> &T {
+        self
+    }
+}
+
 /// A plugin for exactly the declared session, error and dependency types.
 ///
 /// Group two to eight plugins in a tuple to make one reusable feature. Tuples

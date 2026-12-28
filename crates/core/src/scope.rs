@@ -2,7 +2,6 @@
 
 use core::any::{Any, TypeId};
 use core::fmt;
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::bot::Context;
@@ -12,7 +11,7 @@ use crate::router::{FromContext, Routable};
 struct TurnScopeInner {
     answered_callback_id: Option<String>,
     webhook_reply_bypass_depth: usize,
-    extensions: BTreeMap<TypeId, Box<dyn Any + Send + Sync>>,
+    extensions: Vec<(TypeId, Box<dyn Any + Send + Sync>)>,
 }
 
 /// Per-update shared state carried by [`Context`] for the duration of a single actor turn.
@@ -210,8 +209,14 @@ impl TurnScope {
     /// Insert a typed per-update value (last write wins for a given type `T`).
     pub fn insert<T: Send + Sync + 'static>(&self, value: T) {
         if let Some(inner) = &self.inner {
+            let type_id = TypeId::of::<T>();
+            let boxed: Box<dyn Any + Send + Sync> = Box::new(value);
             let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.extensions.insert(TypeId::of::<T>(), Box::new(value));
+            if let Some((_, slot)) = guard.extensions.iter_mut().find(|(id, _)| *id == type_id) {
+                *slot = boxed;
+            } else {
+                guard.extensions.push((type_id, boxed));
+            }
         }
     }
 
@@ -219,23 +224,24 @@ impl TurnScope {
     #[must_use]
     pub fn get<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
         let inner = self.inner.as_ref()?;
+        let type_id = TypeId::of::<T>();
         let guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard
             .extensions
-            .get(&TypeId::of::<T>())
-            .and_then(|boxed| boxed.downcast_ref::<T>())
+            .iter()
+            .find(|(id, _)| *id == type_id)
+            .and_then(|(_, boxed)| boxed.downcast_ref::<T>())
             .cloned()
     }
 
     /// Remove and return a previously inserted typed per-update value.
     pub fn remove<T: Send + Sync + 'static>(&self) -> Option<T> {
         let inner = self.inner.as_ref()?;
+        let type_id = TypeId::of::<T>();
         let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .extensions
-            .remove(&TypeId::of::<T>())
-            .and_then(|boxed| boxed.downcast::<T>().ok())
-            .map(|boxed| *boxed)
+        let pos = guard.extensions.iter().position(|(id, _)| *id == type_id)?;
+        let (_, boxed) = guard.extensions.swap_remove(pos);
+        boxed.downcast::<T>().ok().map(|v| *v)
     }
 }
 

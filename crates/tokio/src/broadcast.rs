@@ -6,13 +6,16 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use relega_client::model::Message;
-use relega_client::requests::SendMessage;
+use relega_client::ChatId;
+use relega_client::model::{Message, MessageId};
+use relega_client::requests::{CopyMessage, SendMessage};
 use relega_client::{ApiErrorKind, ClientError, Execute};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, oneshot};
 use tokio::time::{Instant, sleep};
@@ -20,11 +23,106 @@ use tokio::time::{Instant, sleep};
 use crate::ConfigError;
 use crate::queue::Pacing;
 
+static NEXT_LOCK_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Default broadcast pacing rate: 25 recipients per second (below Telegram's ~30/s cap).
 pub const DEFAULT_BROADCAST_RATE: u32 = 25;
 
 /// Default broadcast pacing window: 1 second.
 pub const DEFAULT_BROADCAST_WINDOW: Duration = Duration::from_secs(1);
+
+/// Durable checkpoint persisted by [`Broadcast::run_checked`] for crash recovery.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BroadcastCheckpoint {
+    /// Deterministic fingerprint of the ordered recipient list.
+    pub fingerprint: String,
+    /// Zero-based index of the next recipient to contact on resume.
+    pub next_index: usize,
+    /// Number of successfully delivered recipients up to `next_index`.
+    pub sent: usize,
+    /// Unreachable `chat_id`s recorded up to `next_index`.
+    pub blocked: Vec<i64>,
+    /// Number of failed recipients up to `next_index`.
+    pub failed: usize,
+    /// Number of broadcast-level 429 retries up to `next_index`.
+    pub retried_429: usize,
+}
+
+/// Errors produced when coordinating a checkpointed broadcast via [`Broadcast::run_checked`].
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BroadcastCheckpointError {
+    /// Another worker currently holds the lock for `broadcast_id`.
+    #[error("broadcast `{broadcast_id}` is already running under another lock holder")]
+    AlreadyRunning {
+        /// Identifier of the locked broadcast campaign.
+        broadcast_id: String,
+    },
+    /// The supplied recipient list does not match the saved checkpoint's fingerprint.
+    #[error(
+        "broadcast `{broadcast_id}` recipient fingerprint mismatch: expected `{expected}`, got `{actual}`"
+    )]
+    RecipientListMismatch {
+        /// Identifier of the broadcast campaign.
+        broadcast_id: String,
+        /// Fingerprint stored in the existing checkpoint.
+        expected: String,
+        /// Fingerprint of the current recipient list.
+        actual: String,
+    },
+    /// Underlying checkpoint storage error.
+    #[error("broadcast checkpoint storage error: {0}")]
+    Storage(String),
+}
+
+/// Pluggable lock + checkpoint storage contract for crash-resumable broadcasts.
+///
+/// Enable `feature = "storage"` on `relega-tokio` to use `KvBroadcastCheckpointStore`
+/// backed by any `relega_storage::KeyValueStore` (SQLite, PostgreSQL, Redis/Valkey).
+pub trait BroadcastCheckpointStore: Send + Sync {
+    /// Atomically acquire the exclusive execution lock for `broadcast_id` under `owner`.
+    /// Returns `Ok(true)` if acquired, `Ok(false)` if another worker already holds it.
+    fn try_lock<'a>(
+        &'a self,
+        broadcast_id: &'a str,
+        owner: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;
+
+    /// Load the latest saved [`BroadcastCheckpoint`] for `broadcast_id`, if any.
+    fn load<'a>(
+        &'a self,
+        broadcast_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<BroadcastCheckpoint>, String>> + Send + 'a>>;
+
+    /// Persist `checkpoint` for `broadcast_id`.
+    fn save<'a>(
+        &'a self,
+        broadcast_id: &'a str,
+        checkpoint: &'a BroadcastCheckpoint,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    /// Release the lock for `broadcast_id` if currently held by `owner`.
+    fn release<'a>(
+        &'a self,
+        broadcast_id: &'a str,
+        owner: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+}
+
+/// Compute a deterministic FNV-1a 64-bit fingerprint for an ordered recipient list.
+#[must_use]
+pub fn fingerprint_recipients(chat_ids: &[i64]) -> String {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for &id in chat_ids {
+        for byte in id.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    }
+    format!("{hash:016x}:{}", chat_ids.len())
+}
 
 /// Snapshot of a running or completed broadcast.
 /// Invariant: `done == sent + blocked + failed` at every observation point.
@@ -190,15 +288,24 @@ impl<T, E> BroadcastHandle<T, E> {
 pub type BroadcastMessageFuture<E> =
     Pin<Box<dyn Future<Output = Result<Message, ClientError<E>>> + Send>>;
 
-/// Configured broadcast ready to [`Self::run`] inline or [`Self::start`] on Tokio.
+/// Boxed future returned by [`broadcast_copy`] for each recipient.
+pub type BroadcastCopyFuture<E> =
+    Pin<Box<dyn Future<Output = Result<MessageId, ClientError<E>>> + Send>>;
+
+/// Configured broadcast ready to [`Self::run`] inline, [`Self::run_checked`] with checkpoints,
+/// or [`Self::start`] on Tokio.
 pub struct Broadcast<C, F, Fut, T, E> {
     client: C,
     source: RecipientSource,
+    recipient_fingerprint: Option<String>,
     send: F,
     rate: u32,
     window: Duration,
     pacing: Pacing,
     on_progress: Option<Box<dyn FnMut(BroadcastProgress) + Send>>,
+    checkpoint_store: Option<Arc<dyn BroadcastCheckpointStore>>,
+    campaign_id: Option<String>,
+    checkpoint_every: usize,
     _fut: PhantomData<fn() -> Fut>,
     _out: PhantomData<fn() -> T>,
     _err: PhantomData<fn() -> E>,
@@ -223,15 +330,24 @@ where
     T: Send + 'static,
     E: Send + 'static,
 {
-    fn build(client: C, source: RecipientSource, send: F) -> Self {
+    fn build(
+        client: C,
+        source: RecipientSource,
+        recipient_fingerprint: Option<String>,
+        send: F,
+    ) -> Self {
         Self {
             client,
             source,
+            recipient_fingerprint,
             send,
             rate: DEFAULT_BROADCAST_RATE,
             window: DEFAULT_BROADCAST_WINDOW,
             pacing: Pacing::Burst,
             on_progress: None,
+            checkpoint_store: None,
+            campaign_id: None,
+            checkpoint_every: 1,
             _fut: PhantomData,
             _out: PhantomData,
             _err: PhantomData,
@@ -240,8 +356,9 @@ where
 
     /// Create a broadcast over a known list of numeric `chat_id`s (`progress.total == Some(len)`).
     pub fn new(client: C, chat_ids: impl IntoIterator<Item = i64>, send: F) -> Self {
-        let list: VecDeque<i64> = chat_ids.into_iter().collect();
-        Self::build(client, RecipientSource::List(list), send)
+        let items: Vec<i64> = chat_ids.into_iter().collect();
+        let fp = fingerprint_recipients(&items);
+        Self::build(client, RecipientSource::List(items.into()), Some(fp), send)
     }
 
     /// Create a broadcast backed by a lazy chunk producer (`progress.total == None`).
@@ -258,6 +375,7 @@ where
                 buffer: VecDeque::new(),
                 exhausted: false,
             },
+            None,
             send,
         )
     }
@@ -265,7 +383,7 @@ where
     /// Create a broadcast backed by any lazy iterator of `chat_id`s (`progress.total == None`).
     /// Cancellation stops pulling items immediately.
     pub fn from_iter(client: C, iter: impl Iterator<Item = i64> + Send + 'static, send: F) -> Self {
-        Self::build(client, RecipientSource::Iter(Box::new(iter)), send)
+        Self::build(client, RecipientSource::Iter(Box::new(iter)), None, send)
     }
 
     /// Set the broadcast rate (`rate` sends per `window`). Defaults to 25 per second.
@@ -294,10 +412,125 @@ where
         self
     }
 
+    /// Attach a [`BroadcastCheckpointStore`] and campaign `broadcast_id` for crash-resumable
+    /// execution via [`Self::run_checked`].
+    #[must_use]
+    pub fn checkpoint(
+        mut self,
+        store: impl BroadcastCheckpointStore + 'static,
+        broadcast_id: impl Into<String>,
+    ) -> Self {
+        self.checkpoint_store = Some(Arc::new(store));
+        self.campaign_id = Some(broadcast_id.into());
+        self
+    }
+
+    /// Persist checkpoints every `interval` finalized recipients (default `1`, clamped to `>= 1`).
+    ///
+    /// A final checkpoint is always saved when the run finishes or stops early.
+    #[must_use]
+    pub const fn checkpoint_every(mut self, interval: usize) -> Self {
+        self.checkpoint_every = if interval < 1 { 1 } else { interval };
+        self
+    }
+
     /// Run the broadcast to completion inline on the current Tokio runtime.
     pub async fn run(self) -> BroadcastReport<T, E> {
         let control = BroadcastControl::new(self.source.total_len());
-        self.execute_loop(&control).await
+        self.execute_loop(&control, None, None, 0, BroadcastCheckpoint::default())
+            .await
+            .0
+    }
+
+    /// Run the broadcast with lock acquisition, recipient-list fingerprint validation,
+    /// resume-from-checkpoint skipping, and periodic checkpoint persistence.
+    ///
+    /// If [`Self::checkpoint`] was not configured, behaves identically to [`Self::run`].
+    ///
+    /// # Errors
+    /// Returns [`BroadcastCheckpointError::AlreadyRunning`],
+    /// [`BroadcastCheckpointError::RecipientListMismatch`], or
+    /// [`BroadcastCheckpointError::Storage`].
+    pub async fn run_checked(mut self) -> Result<BroadcastReport<T, E>, BroadcastCheckpointError> {
+        let Some(store) = self.checkpoint_store.take() else {
+            return Ok(self.run().await);
+        };
+        let broadcast_id = self
+            .campaign_id
+            .take()
+            .unwrap_or_else(|| String::from("default"));
+        let owner = format!(
+            "worker-{}",
+            NEXT_LOCK_OWNER_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let locked = store
+            .try_lock(&broadcast_id, &owner)
+            .await
+            .map_err(BroadcastCheckpointError::Storage)?;
+        if !locked {
+            return Err(BroadcastCheckpointError::AlreadyRunning { broadcast_id });
+        }
+
+        let run_result = async {
+            let expected_fp = self
+                .recipient_fingerprint
+                .clone()
+                .unwrap_or_else(|| String::from("stream"));
+            let checkpoint = match store
+                .load(&broadcast_id)
+                .await
+                .map_err(BroadcastCheckpointError::Storage)?
+            {
+                Some(existing) => {
+                    if existing.fingerprint != expected_fp {
+                        return Err(BroadcastCheckpointError::RecipientListMismatch {
+                            broadcast_id: broadcast_id.clone(),
+                            expected: existing.fingerprint,
+                            actual: expected_fp,
+                        });
+                    }
+                    existing
+                }
+                None => BroadcastCheckpoint {
+                    fingerprint: expected_fp,
+                    ..BroadcastCheckpoint::default()
+                },
+            };
+
+            let total = self.source.total_len();
+            let skip = checkpoint.next_index;
+            for _ in 0..skip {
+                if self.source.next().is_none() {
+                    break;
+                }
+            }
+            let control = BroadcastControl::new(total);
+            control.set_progress(BroadcastProgress {
+                total,
+                done: checkpoint.sent + checkpoint.blocked.len() + checkpoint.failed,
+                sent: checkpoint.sent,
+                blocked: checkpoint.blocked.len(),
+                failed: checkpoint.failed,
+                retried_429: checkpoint.retried_429,
+            });
+            let (report, save_err) = self
+                .execute_loop(
+                    &control,
+                    Some(Arc::clone(&store)),
+                    Some(broadcast_id.clone()),
+                    skip,
+                    checkpoint,
+                )
+                .await;
+            if let Some(err) = save_err {
+                return Err(BroadcastCheckpointError::Storage(err));
+            }
+            Ok(report)
+        }
+        .await;
+
+        let _ = store.release(&broadcast_id, &owner).await;
+        run_result
     }
 
     /// Spawn the broadcast on the current Tokio runtime and return its [`BroadcastHandle`]
@@ -311,7 +544,15 @@ where
         let (tx, rx) = oneshot::channel();
         let runner_control = Arc::clone(&control);
         runtime.spawn(async move {
-            let report = self.execute_loop(&runner_control).await;
+            let (report, _) = self
+                .execute_loop(
+                    &runner_control,
+                    None,
+                    None,
+                    0,
+                    BroadcastCheckpoint::default(),
+                )
+                .await;
             let _ = tx.send(report);
         });
         Ok(BroadcastHandle {
@@ -320,15 +561,31 @@ where
         })
     }
 
-    async fn execute_loop(mut self, control: &BroadcastControl) -> BroadcastReport<T, E> {
+    async fn execute_loop(
+        mut self,
+        control: &BroadcastControl,
+        checkpoint_store: Option<Arc<dyn BroadcastCheckpointStore>>,
+        broadcast_id: Option<String>,
+        base_index: usize,
+        mut checkpoint: BroadcastCheckpoint,
+    ) -> (BroadcastReport<T, E>, Option<String>) {
         let started = Instant::now();
-        let total = self.source.total_len();
+        let total = self
+            .source
+            .total_len()
+            .map(|rem| rem.saturating_add(base_index));
         let mut stats = RunAccum::default();
+        let base_sent = checkpoint.sent;
+        let base_blocked = checkpoint.blocked.len();
+        let base_failed = checkpoint.failed;
+        let base_retried = checkpoint.retried_429;
         let mut window_start = started;
         let mut window_count = 0_u32;
         let mut last_send: Option<Instant> = None;
         let mut pending_retry: Option<i64> = None;
         let mut cancelled = false;
+        let mut finalized_since_save = 0_usize;
+        let mut storage_error: Option<String> = None;
 
         loop {
             if control.is_cancelled() {
@@ -357,29 +614,63 @@ where
             last_send = Some(send_now);
 
             let result = (self.send)(self.client.clone(), chat_id).await;
-            if self.record_outcome(
+            let retry_429 = self.record_outcome(
                 control,
                 chat_id,
                 is_retry,
                 result,
                 total,
+                (base_sent, base_blocked, base_failed, base_retried),
                 &mut stats,
                 &mut pending_retry,
-            ) && !sleep_or_cancel(control, self.window).await
-            {
-                cancelled = true;
-                break;
+            );
+            if retry_429 {
+                if !sleep_or_cancel(control, self.window).await {
+                    cancelled = true;
+                    break;
+                }
+                continue;
+            }
+
+            if let (Some(store), Some(id)) = (&checkpoint_store, &broadcast_id) {
+                checkpoint.next_index =
+                    base_index + stats.sent.len() + stats.blocked.len() + stats.failed.len();
+                checkpoint.sent = base_sent + stats.sent.len();
+                if stats.blocked.last() == Some(&chat_id) {
+                    checkpoint.blocked.push(chat_id);
+                }
+                checkpoint.failed = base_failed + stats.failed.len();
+                checkpoint.retried_429 = base_retried + stats.retried_429;
+                finalized_since_save += 1;
+                if finalized_since_save >= self.checkpoint_every {
+                    finalized_since_save = 0;
+                    if let Err(err) = store.save(id, &checkpoint).await {
+                        storage_error = Some(err);
+                        break;
+                    }
+                }
             }
         }
 
-        BroadcastReport {
-            sent: stats.sent,
-            blocked: stats.blocked,
-            failed: stats.failed,
-            retried_429: stats.retried_429,
-            duration: started.elapsed(),
-            cancelled,
+        if storage_error.is_none()
+            && finalized_since_save > 0
+            && let (Some(store), Some(id)) = (&checkpoint_store, &broadcast_id)
+            && let Err(err) = store.save(id, &checkpoint).await
+        {
+            storage_error = Some(err);
         }
+
+        (
+            BroadcastReport {
+                sent: stats.sent,
+                blocked: stats.blocked,
+                failed: stats.failed,
+                retried_429: stats.retried_429,
+                duration: started.elapsed(),
+                cancelled,
+            },
+            storage_error,
+        )
     }
 
     fn next_target(&mut self, pending_retry: &mut Option<i64>) -> Option<(i64, bool)> {
@@ -401,9 +692,11 @@ where
         is_retry: bool,
         result: Result<T, ClientError<E>>,
         total: Option<usize>,
+        base: (usize, usize, usize, usize),
         stats: &mut RunAccum<T, E>,
         pending_retry: &mut Option<i64>,
     ) -> bool {
+        let (base_sent, base_blocked, base_failed, base_retried) = base;
         match result {
             Ok(output) => stats.sent.push((chat_id, output)),
             Err(err) => {
@@ -412,10 +705,10 @@ where
                     self.update_progress(
                         control,
                         total,
-                        stats.sent.len(),
-                        stats.blocked.len(),
-                        stats.failed.len(),
-                        stats.retried_429,
+                        base_sent + stats.sent.len(),
+                        base_blocked + stats.blocked.len(),
+                        base_failed + stats.failed.len(),
+                        base_retried + stats.retried_429,
                         false,
                     );
                     *pending_retry = Some(chat_id);
@@ -431,10 +724,10 @@ where
         self.update_progress(
             control,
             total,
-            stats.sent.len(),
-            stats.blocked.len(),
-            stats.failed.len(),
-            stats.retried_429,
+            base_sent + stats.sent.len(),
+            base_blocked + stats.blocked.len(),
+            base_failed + stats.failed.len(),
+            base_retried + stats.retried_429,
             true,
         );
         false
@@ -522,6 +815,35 @@ where
         let body = text.clone();
         let fut: BroadcastMessageFuture<E> =
             Box::pin(async move { api.execute(SendMessage::new(chat_id, body)).await });
+        fut
+    })
+}
+
+/// Convenience helper for broadcasting a copied message via [`CopyMessage`] (preserves
+/// formatting, media, captions, and inline keyboards without re-uploading files).
+pub fn broadcast_copy<A, E>(
+    client: A,
+    chat_ids: impl IntoIterator<Item = i64>,
+    from_chat_id: impl Into<ChatId>,
+    message_id: i64,
+) -> Broadcast<
+    A,
+    impl FnMut(A, i64) -> BroadcastCopyFuture<E> + Send + 'static,
+    BroadcastCopyFuture<E>,
+    MessageId,
+    E,
+>
+where
+    A: Execute<CopyMessage, Error = ClientError<E>> + Clone + Send + Sync + 'static,
+    E: Send + 'static,
+{
+    let from = from_chat_id.into();
+    Broadcast::new(client, chat_ids, move |api: A, chat_id: i64| {
+        let source = from.clone();
+        let fut: BroadcastCopyFuture<E> = Box::pin(async move {
+            api.execute(CopyMessage::new(chat_id, source, message_id))
+                .await
+        });
         fut
     })
 }

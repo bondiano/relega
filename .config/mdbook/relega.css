@@ -1,0 +1,979 @@
+/* Relega Documentation Theme for mdBook
+ * Read-mode craft aesthetic aligned with docs/atlas/atlas.css:
+ * Manrope typography, relay-blue accent (#235ce9 / #8db4ff), 70ch prose measure,
+ * crisp light & dark surfaces, full-border callouts, right-hand on-page TOC.
+ */
+
+:root {
+  --sidebar-target-width: 284px;
+  --sidebar-width: min(var(--sidebar-target-width), 82vw);
+  --content-max-width: 760px;
+  --menu-bar-height: 58px;
+  --page-padding: 28px;
+  --mono-font: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
+  --code-font-size: 1.35rem;
+  --relega-toc-width: 224px;
+  --relega-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --relega-radius: 10px;
+  --relega-radius-sm: 6px;
+}
+
+/* ── Light theme (default) ──────────────────────────────────────────────── */
+
+.light,
+.rust,
+html:not(.js) {
+  --bg: #ffffff;
+  --fg: #161d2e;
+  --relega-prose: #38465f;
+  --relega-muted: #5a6880;
+  --relega-quiet: #6f7e97;
+  --relega-line: #e4e9f1;
+  --relega-line-strong: #cfd8e7;
+  --relega-surface: #f4f7fc;
+  --relega-surface-hover: #ebf1fb;
+  --relega-code-bg: #f6f8fc;
+  --relega-code-border: #e3e9f3;
+  --relega-tint: #edf3ff;
+  --relega-accent: #235ce9;
+  --relega-accent-hover: #1849c7;
+  --relega-selection-bg: #cfe0ff;
+  --relega-selection-fg: #102452;
+
+  --sidebar-bg: #f8faff;
+  --sidebar-fg: #344158;
+  --sidebar-non-existant: #8b99b0;
+  --sidebar-active: #235ce9;
+  --sidebar-spacer: #e4e9f1;
+  --scrollbar: #cbd5e4;
+  --icons: #5a6880;
+  --icons-hover: #161d2e;
+  --links: #235ce9;
+  --inline-code-color: #1a3782;
+  --theme-popup-bg: #ffffff;
+  --theme-popup-border: #dce3ef;
+  --theme-hover: #edf3ff;
+  --quote-bg: #f6f9ff;
+  --quote-border: #dbe5f6;
+  --table-border-color: #e4e9f1;
+  --table-header-bg: #f4f7fc;
+  --table-alternate-bg: #fafcff;
+  --searchbar-bg: #ffffff;
+  --searchbar-fg: #161d2e;
+  --searchbar-border-color: #cfd8e7;
+  --searchbar-shadow-color: rgba(22, 29, 46, 0.08);
+  --searchresults-header-fg: #5a6880;
+  --searchresults-border-color: #e4e9f1;
+  --searchresults-li-bg: #edf3ff;
+  --search-mark-bg: #d9e6ff;
+
+  --callout-note-bg: #f4f8ff;
+  --callout-note-border: #cdddfc;
+  --callout-note-fg: #1b4cc9;
+  --callout-tip-bg: #f1fbf7;
+  --callout-tip-border: #bce6d5;
+  --callout-tip-fg: #0f6d50;
+  --callout-warn-bg: #fffaf0;
+  --callout-warn-border: #f3d6a4;
+  --callout-warn-fg: #8c4d00;
+  --color-scheme: light;
+}
+
+/* ── Dark theme (navy / coal / ayu unified to Relega dark slate) ────────── */
+
+.navy,
+.coal,
+.ayu {
+  --bg: #161c28;
+  --fg: #f2f5fc;
+  --relega-prose: #c8d3e6;
+  --relega-muted: #9aa9c3;
+  --relega-quiet: #7d8eab;
+  --relega-line: #2a354a;
+  --relega-line-strong: #394864;
+  --relega-surface: #1e2738;
+  --relega-surface-hover: #253046;
+  --relega-code-bg: #121824;
+  --relega-code-border: #283348;
+  --relega-tint: #203152;
+  --relega-accent: #8db4ff;
+  --relega-accent-hover: #b2cdff;
+  --relega-selection-bg: #29457a;
+  --relega-selection-fg: #f2f5fc;
+
+  --sidebar-bg: #111722;
+  --sidebar-fg: #c2cde1;
+  --sidebar-non-existant: #687894;
+  --sidebar-active: #8db4ff;
+  --sidebar-spacer: #242f43;
+  --scrollbar: #364560;
+  --icons: #9aa9c3;
+  --icons-hover: #f2f5fc;
+  --links: #8db4ff;
+  --inline-code-color: #b4ceff;
+  --theme-popup-bg: #1a2232;
+  --theme-popup-border: #2f3c55;
+  --theme-hover: #243047;
+  --quote-bg: #1b2436;
+  --quote-border: #2c3a54;
+  --table-border-color: #283348;
+  --table-header-bg: #1c2536;
+  --table-alternate-bg: #192130;
+  --searchbar-bg: #111722;
+  --searchbar-fg: #f2f5fc;
+  --searchbar-border-color: #364560;
+  --searchbar-shadow-color: rgba(0, 0, 0, 0.35);
+  --searchresults-header-fg: #9aa9c3;
+  --searchresults-border-color: #2c384f;
+  --searchresults-li-bg: #203152;
+  --search-mark-bg: #2c4a82;
+
+  --callout-note-bg: #19253b;
+  --callout-note-border: #2d446e;
+  --callout-note-fg: #8db4ff;
+  --callout-tip-bg: #132824;
+  --callout-tip-border: #1e5445;
+  --callout-tip-fg: #64daba;
+  --callout-warn-bg: #2a2116;
+  --callout-warn-border: #66491e;
+  --callout-warn-fg: #ffc065;
+  --color-scheme: dark;
+}
+
+/* ── Global typography & browser surfaces ───────────────────────────────── */
+
+html {
+  font-family: "Manrope", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background-color: var(--bg);
+  color: var(--fg);
+  caret-color: var(--relega-accent);
+  scrollbar-color: var(--scrollbar) transparent;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  font-size: 1.55rem;
+  line-height: 1.68;
+  font-weight: 450;
+}
+
+::selection {
+  background: var(--relega-selection-bg);
+  color: var(--relega-selection-fg);
+}
+
+:focus-visible {
+  outline: 2px solid var(--relega-accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+a {
+  text-underline-offset: 0.22em;
+  text-decoration-thickness: 1px;
+}
+
+/* ── Top Menu Bar ───────────────────────────────────────────────────────── */
+
+#menu-bar {
+  height: var(--menu-bar-height);
+  padding: 0 12px;
+  align-items: center;
+  border-block-end: 1px solid var(--relega-line);
+  background-color: var(--bg);
+}
+
+#menu-bar.bordered {
+  border-block-end-color: var(--relega-line);
+}
+
+#menu-bar .left-buttons,
+#menu-bar .right-buttons {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+}
+
+#menu-bar .icon-button,
+#menu-bar .right-buttons a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 8px;
+  color: var(--icons);
+  line-height: 1;
+  transition: background-color 160ms var(--relega-ease), color 160ms var(--relega-ease);
+}
+
+#menu-bar .icon-button i,
+#menu-bar .right-buttons a i {
+  padding: 0;
+  line-height: 1;
+  font-size: 1.55rem;
+}
+
+#menu-bar .icon-button:hover,
+#menu-bar .right-buttons a:hover {
+  background-color: var(--relega-surface);
+  color: var(--relega-accent);
+  text-decoration: none;
+}
+
+#menu-bar .menu-title {
+  font-size: 1.6rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--fg);
+  line-height: var(--menu-bar-height);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.relega-top-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--fg) !important;
+  text-decoration: none !important;
+  font-weight: 750;
+  letter-spacing: -0.025em;
+}
+
+.relega-top-brand img {
+  width: 22px;
+  height: 22px;
+}
+
+@media (min-width: 1080px) {
+  html.sidebar-visible #menu-bar .relega-top-brand {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+.relega-topbar-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--relega-line);
+  background: var(--relega-surface);
+  color: var(--relega-muted) !important;
+  font-size: 1.25rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  text-decoration: none !important;
+  transition: border-color 160ms var(--relega-ease), color 160ms var(--relega-ease), background-color 160ms var(--relega-ease);
+  width: auto !important;
+}
+
+.relega-topbar-pill:hover {
+  border-color: var(--relega-line-strong);
+  color: var(--relega-accent) !important;
+  background: var(--relega-tint) !important;
+}
+
+/* Hide mdBook's 5-theme paintbrush popup in favor of a crisp Light/Dark toggle */
+#theme-toggle,
+#theme-list {
+  display: none !important;
+}
+
+.relega-theme-btn svg {
+  width: 17px;
+  height: 17px;
+  display: block;
+}
+
+/* ── Sidebar ────────────────────────────────────────────────────────────── */
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  background-color: var(--sidebar-bg);
+  border-inline-end: 1px solid var(--relega-line);
+  font-size: 1.4rem;
+}
+
+.sidebar .sidebar-scrollbox {
+  position: relative !important;
+  inset: auto !important;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 12px 28px 12px;
+}
+
+.relega-sidebar-header {
+  flex-shrink: 0;
+  background-color: var(--sidebar-bg);
+  padding: 16px 16px 14px 16px;
+  border-bottom: 1px solid var(--relega-line);
+}
+
+.relega-brand-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.relega-brand-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 1.95rem;
+  font-weight: 800;
+  letter-spacing: -0.035em;
+  color: var(--fg) !important;
+  text-decoration: none !important;
+  line-height: 1;
+}
+
+.relega-brand-link img {
+  width: 28px;
+  height: 28px;
+  display: block;
+}
+
+.relega-version-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--relega-tint);
+  color: var(--relega-accent);
+  font-size: 1.12rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.relega-sidebar-shortcuts {
+  display: flex;
+  gap: 6px;
+  margin-top: 11px;
+}
+
+.relega-sidebar-shortcuts a {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--relega-line);
+  background: var(--bg);
+  color: var(--relega-muted) !important;
+  font-size: 1.2rem;
+  font-weight: 600;
+  text-decoration: none !important;
+  transition: border-color 150ms var(--relega-ease), color 150ms var(--relega-ease), background-color 150ms var(--relega-ease);
+}
+
+.relega-sidebar-shortcuts a:hover {
+  border-color: var(--relega-line-strong);
+  background: var(--relega-tint);
+  color: var(--relega-accent) !important;
+}
+
+.chapter {
+  line-height: 1.4;
+}
+
+.chapter li.part-title {
+  margin-top: 20px;
+  margin-bottom: 5px;
+  padding: 0 10px;
+  color: var(--relega-quiet);
+  font-size: 1.12rem;
+  font-weight: 750;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.chapter li.chapter-item {
+  margin-top: 2px;
+  line-height: 1.35;
+}
+
+.chapter li.chapter-item a {
+  display: block;
+  padding: 6px 10px;
+  border-radius: 7px;
+  color: var(--sidebar-fg);
+  font-size: 1.36rem;
+  font-weight: 550;
+  letter-spacing: -0.008em;
+  transition: background-color 150ms var(--relega-ease), color 150ms var(--relega-ease);
+}
+
+.chapter li.chapter-item a:hover {
+  background-color: var(--relega-surface-hover);
+  color: var(--fg);
+  text-decoration: none;
+}
+
+.chapter li.chapter-item a.active {
+  background-color: var(--relega-tint);
+  color: var(--relega-accent);
+  font-weight: 700;
+}
+
+.sidebar .sidebar-resize-handle {
+  width: 6px;
+}
+
+/* ── Search bar & results ───────────────────────────────────────────────── */
+
+#search-wrapper {
+  max-width: var(--content-max-width);
+  margin: 14px auto 0 auto;
+}
+
+#searchbar {
+  width: 100%;
+  padding: 10px 14px;
+  border-radius: var(--relega-radius);
+  border: 1px solid var(--searchbar-border-color);
+  background-color: var(--searchbar-bg);
+  color: var(--searchbar-fg);
+  font-family: inherit;
+  font-size: 1.45rem;
+  box-shadow: 0 2px 8px var(--searchbar-shadow-color);
+}
+
+#searchbar:focus {
+  border-color: var(--relega-accent);
+  box-shadow: 0 0 0 3px var(--relega-tint);
+}
+
+#searchresults {
+  margin-top: 10px;
+  padding: 0;
+}
+
+#searchresults li {
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 6px;
+  border: 1px solid var(--relega-line);
+  background: var(--bg);
+}
+
+#searchresults li.focus {
+  background: var(--searchresults-li-bg);
+  border-color: var(--relega-accent);
+}
+
+#searchresults a {
+  font-weight: 700;
+  font-size: 1.45rem;
+}
+
+#searchresults span.teaser {
+  color: var(--relega-muted);
+  font-size: 1.32rem;
+  line-height: 1.5;
+}
+
+/* ── Main Reading Column & Right-Hand TOC Layout ────────────────────────── */
+
+.content {
+  padding: 20px 8px 64px 8px;
+}
+
+.content main {
+  max-width: var(--content-max-width);
+  margin: 0 auto;
+}
+
+/* Hide mdBook's full-height edge arrows so right-hand TOC has clean breathing room */
+.nav-wide-wrapper {
+  display: none !important;
+}
+
+.nav-wrapper {
+  display: none !important;
+}
+
+@media (min-width: 1320px) {
+  .relega-has-toc .content {
+    display: grid;
+    grid-template-columns: minmax(0, var(--content-max-width)) var(--relega-toc-width);
+    justify-content: center;
+    align-items: start;
+    column-gap: 44px;
+  }
+
+  .relega-has-toc .content main {
+    margin: 0;
+    width: 100%;
+  }
+}
+
+.relega-toc {
+  display: none;
+}
+
+@media (min-width: 1320px) {
+  .relega-has-toc .relega-toc {
+    display: block;
+    position: sticky;
+    top: calc(var(--menu-bar-height) + 28px);
+    max-height: calc(100vh - var(--menu-bar-height) - 48px);
+    overflow-y: auto;
+    padding-left: 16px;
+    border-left: 1px solid var(--relega-line);
+    scrollbar-width: thin;
+  }
+}
+
+.relega-toc-title {
+  font-size: 1.14rem;
+  font-weight: 750;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--relega-quiet);
+  margin: 0 0 10px 0;
+}
+
+.relega-toc ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.relega-toc li {
+  margin: 2px 0;
+  line-height: 1.38;
+}
+
+.relega-toc li.toc-h3 {
+  padding-left: 12px;
+}
+
+.relega-toc a {
+  display: block;
+  padding: 4px 0;
+  font-size: 1.28rem;
+  font-weight: 500;
+  color: var(--relega-muted) !important;
+  text-decoration: none !important;
+  transition: color 140ms var(--relega-ease);
+}
+
+.relega-toc a:hover {
+  color: var(--fg) !important;
+}
+
+.relega-toc a.is-active {
+  color: var(--relega-accent) !important;
+  font-weight: 700;
+}
+
+/* ── Prose Typography ───────────────────────────────────────────────────── */
+
+.content main h1,
+.content main h2,
+.content main h3,
+.content main h4 {
+  color: var(--fg);
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1.2;
+  text-wrap: balance;
+}
+
+.content main h1 {
+  font-size: 3.2rem;
+  margin-top: 0.4rem;
+  margin-bottom: 1.8rem;
+  padding-bottom: 1.2rem;
+  border-bottom: 1px solid var(--relega-line);
+}
+
+.content main h2 {
+  font-size: 2.2rem;
+  margin-top: 4.2rem;
+  margin-bottom: 1.2rem;
+  letter-spacing: -0.025em;
+}
+
+.content main h3 {
+  font-size: 1.78rem;
+  font-weight: 750;
+  margin-top: 2.8rem;
+  margin-bottom: 0.9rem;
+  letter-spacing: -0.018em;
+}
+
+.content main h4 {
+  font-size: 1.55rem;
+  font-weight: 700;
+  margin-top: 2.2rem;
+  margin-bottom: 0.7rem;
+}
+
+.content main h1:target::before,
+.content main h2:target::before,
+.content main h3:target::before,
+.content main h4:target::before {
+  content: none;
+}
+
+.content main p,
+.content main li {
+  color: var(--relega-prose);
+  line-height: 1.7;
+  max-width: 72ch;
+}
+
+.content main p {
+  margin-top: 0;
+  margin-bottom: 1.5rem;
+}
+
+.content main ul,
+.content main ol {
+  padding-left: 2.2rem;
+  margin-bottom: 1.6rem;
+}
+
+.content main li + li {
+  margin-top: 0.5rem;
+}
+
+.content main strong {
+  color: var(--fg);
+  font-weight: 700;
+}
+
+.content main a {
+  color: var(--links);
+  font-weight: 550;
+}
+
+.content main a:hover {
+  color: var(--relega-accent-hover);
+  text-decoration: underline;
+}
+
+.content main hr {
+  border: 0;
+  border-top: 1px solid var(--relega-line);
+  margin: 3.2rem 0;
+}
+
+/* ── Inline Code & Fenced Code Blocks ───────────────────────────────────── */
+
+.content main :not(pre) > code {
+  background-color: var(--relega-surface);
+  border: 1px solid var(--relega-code-border);
+  border-radius: 5px;
+  padding: 0.14em 0.42em;
+  font-size: 0.87em;
+  font-weight: 550;
+  color: var(--inline-code-color);
+}
+
+.content main a > code {
+  color: var(--links);
+  border-color: transparent;
+  background-color: var(--relega-tint);
+}
+
+.content main pre {
+  position: relative;
+  margin: 1.8rem 0 2.2rem 0;
+  border-radius: var(--relega-radius);
+  border: 1px solid var(--relega-code-border);
+  background-color: var(--relega-code-bg);
+  overflow: hidden;
+}
+
+.content main pre > pre,
+.content main pre.playground {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+}
+
+.content main pre > code,
+.content main pre > code.hljs {
+  display: block;
+  padding: 1.6rem 1.8rem;
+  background-color: var(--relega-code-bg) !important;
+  font-size: 1.34rem;
+  line-height: 1.62;
+  overflow-x: auto;
+  tab-size: 4;
+}
+
+.relega-code-lang {
+  position: absolute;
+  top: 10px;
+  right: 46px;
+  font-family: var(--mono-font);
+  font-size: 1.08rem;
+  font-weight: 600;
+  text-transform: lowercase;
+  color: var(--relega-quiet);
+  pointer-events: none;
+  user-select: none;
+  z-index: 2;
+}
+
+pre > .buttons {
+  top: 8px;
+  right: 8px;
+}
+
+pre > .buttons button {
+  border-radius: 6px;
+  border: 1px solid var(--relega-line);
+  background-color: var(--bg);
+}
+
+/* ── Tables ─────────────────────────────────────────────────────────────── */
+
+.table-wrapper {
+  margin: 2rem 0 2.4rem 0;
+  border-radius: var(--relega-radius);
+  border: 1px solid var(--table-border-color);
+  overflow-x: auto;
+}
+
+.content main table {
+  width: 100%;
+  margin: 0;
+  border-collapse: collapse;
+  font-size: 1.42rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.content main table thead {
+  background-color: var(--table-header-bg);
+}
+
+.content main table thead tr {
+  border: 0;
+  border-bottom: 1px solid var(--table-border-color);
+}
+
+.content main table th {
+  text-align: left;
+  padding: 11px 14px;
+  font-size: 1.26rem;
+  font-weight: 750;
+  letter-spacing: 0.01em;
+  color: var(--fg);
+  border: 0;
+}
+
+.content main table td {
+  padding: 11px 14px;
+  border: 0;
+  border-top: 1px solid var(--table-border-color);
+  color: var(--relega-prose);
+  vertical-align: top;
+  line-height: 1.55;
+}
+
+.content main table tbody tr:nth-child(2n) {
+  background-color: var(--table-alternate-bg);
+}
+
+.content main table tbody tr:hover {
+  background-color: var(--relega-tint);
+}
+
+/* ── Blockquotes & Semantic Callouts (full border, zero one-sided stripe) ── */
+
+.content main blockquote {
+  margin: 2rem 0;
+  padding: 14px 18px;
+  border-radius: var(--relega-radius);
+  border: 1px solid var(--quote-border);
+  background-color: var(--quote-bg);
+  color: var(--relega-prose);
+}
+
+.content main blockquote p:last-child {
+  margin-bottom: 0;
+}
+
+.relega-callout {
+  margin: 2rem 0;
+  padding: 15px 18px;
+  border-radius: var(--relega-radius);
+  border: 1px solid var(--callout-note-border);
+  background-color: var(--callout-note-bg);
+}
+
+.relega-callout-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 1.32rem;
+  font-weight: 750;
+  letter-spacing: -0.005em;
+  color: var(--callout-note-fg);
+}
+
+.relega-callout-title svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+.relega-callout-body p {
+  margin-bottom: 0.8rem;
+  font-size: 1.46rem;
+  line-height: 1.62;
+  color: var(--relega-prose);
+}
+
+.relega-callout-body p:last-child {
+  margin-bottom: 0;
+}
+
+.relega-callout--tip {
+  background-color: var(--callout-tip-bg);
+  border-color: var(--callout-tip-border);
+}
+
+.relega-callout--tip .relega-callout-title {
+  color: var(--callout-tip-fg);
+}
+
+.relega-callout--warning,
+.relega-callout--caution {
+  background-color: var(--callout-warn-bg);
+  border-color: var(--callout-warn-border);
+}
+
+.relega-callout--warning .relega-callout-title,
+.relega-callout--caution .relega-callout-title {
+  color: var(--callout-warn-fg);
+}
+
+/* ── Diagrams & Images ──────────────────────────────────────────────────── */
+
+.content main img {
+  border-radius: var(--relega-radius);
+  height: auto;
+}
+
+.content main img[src$=".svg"] {
+  background: #ffffff;
+  border: 1px solid var(--relega-line);
+  padding: 12px;
+  margin: 12px 0 6px 0;
+}
+
+/* ── Previous / Next Chapter Cards Footer ───────────────────────────────── */
+
+.relega-pager {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin-top: 4.8rem;
+  padding-top: 2.4rem;
+  border-top: 1px solid var(--relega-line);
+}
+
+.relega-pager-link {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 16px;
+  border-radius: var(--relega-radius);
+  border: 1px solid var(--relega-line);
+  background: var(--bg);
+  text-decoration: none !important;
+  transition: border-color 160ms var(--relega-ease), background-color 160ms var(--relega-ease), transform 160ms var(--relega-ease);
+}
+
+.relega-pager-link:hover {
+  border-color: var(--relega-accent);
+  background: var(--relega-tint);
+  transform: translateY(-1px);
+}
+
+.relega-pager-link--next {
+  text-align: right;
+  grid-column: 2;
+}
+
+.relega-pager-dir {
+  font-size: 1.18rem;
+  font-weight: 650;
+  color: var(--relega-muted);
+}
+
+.relega-pager-title {
+  font-size: 1.48rem;
+  font-weight: 750;
+  color: var(--fg);
+  letter-spacing: -0.012em;
+}
+
+.relega-pager-link:hover .relega-pager-title {
+  color: var(--relega-accent);
+}
+
+/* ── Responsive Adjustments ─────────────────────────────────────────────── */
+
+@media (max-width: 768px) {
+  :root {
+    --page-padding: 16px;
+  }
+
+  .content {
+    padding: 14px 2px 48px 2px;
+  }
+
+  .content main h1 {
+    font-size: 2.55rem;
+  }
+
+  .content main h2 {
+    font-size: 1.92rem;
+    margin-top: 3.2rem;
+  }
+
+  .relega-pager {
+    grid-template-columns: 1fr;
+  }
+
+  .relega-pager-link--next {
+    grid-column: 1;
+    text-align: left;
+  }
+
+  .relega-topbar-pill {
+    width: 36px !important;
+    height: 36px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+
+  .relega-topbar-pill span {
+    display: none;
+  }
+}

@@ -14,7 +14,7 @@ use pretty_assertions::assert_eq;
 use relega_client::{Client, DynClient, Transport};
 use relega_core::bot::{Actor, Bot, Change, Outcome, Plugin, Program};
 use relega_core::command::CommandArgsError;
-use relega_core::format::RichText;
+use relega_core::format::StyledText;
 use relega_core::router::{Router, bot_commands, bot_commands_for, command};
 use relega_core::scope::TurnScope;
 use relega_core::translate::Translator;
@@ -183,7 +183,7 @@ enum TwoStep {
 fn typed_dialog_rejects_missing_flow_step_window() {
     let err = Dialog::<u32, Client<FakeApi>, (), String>::typed("two", TwoStep::First, |_| 0)
         .window(Window::view(TwoStep::First, |_, _| {
-            RenderedWindow::new(RichText::plain("only first"), vec![])
+            RenderedWindow::new(StyledText::plain("only first"), vec![])
         }))
         .build()
         .err()
@@ -462,6 +462,7 @@ fn command_update(update_id: i64, text: &str) -> Update {
 }
 
 #[derive(BotCommands, Clone, Debug, PartialEq, Eq)]
+#[command(crate = relega_core)]
 enum DemoCmd {
     /// Start the wizard
     #[command(alias = "s")]
@@ -715,6 +716,7 @@ async fn dialog_plugin_on_commands_builds_ctx_once_and_falls_through_on_pass() {
 }
 
 #[derive(BotCommands, Clone, Copy, Debug, PartialEq, Eq)]
+#[command(crate = relega_core)]
 enum AppCmd {
     /// Open wizard
     #[command(alias = "w")]

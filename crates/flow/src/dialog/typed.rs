@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 #[doc(hidden)]
-pub use relega_core::format::RichText;
+pub use relega_core::format::StyledText;
 
 use crate::dialog::Dialog;
 use crate::dialog::render::{DIALOG_CALLBACK_SCHEME, REVISION_HEADROOM_TOKEN};
@@ -170,7 +170,7 @@ pub struct ConfirmUi<'a> {
     confirm_action_id: &'static str,
     confirm_btn_key: &'static str,
     back_key: &'static str,
-    text: RichText,
+    text: StyledText,
     rows: Vec<Vec<DialogButton>>,
     media: Option<DialogMedia>,
 }
@@ -189,7 +189,7 @@ impl<'a> ConfirmUi<'a> {
             confirm_action_id,
             confirm_btn_key,
             back_key,
-            text: RichText::new(),
+            text: StyledText::new(),
             rows: Vec::new(),
             media: None,
         }
@@ -226,11 +226,16 @@ impl<'a> ConfirmUi<'a> {
             s.push('\n');
             s.push_str(&err);
         }
-        self.text = RichText::plain(s);
+        self.text = StyledText::plain(s);
     }
 
-    /// Set formatted [`RichText`] message content.
-    pub fn rich_text(&mut self, text: RichText) {
+    /// Set formatted [`StyledText`] message content.
+    pub fn styled_text(&mut self, text: StyledText) {
+        self.text = text;
+    }
+
+    /// Alias for [`Self::styled_text`] setting formatted [`StyledText`] message content.
+    pub fn rich_text(&mut self, text: StyledText) {
         self.text = text;
     }
 
@@ -920,7 +925,7 @@ impl<Step, Act, Sub> TypedButton<Step, Act, Sub> {
 pub struct WindowUi<'a, Step, Act = Infallible, Sub = Infallible> {
     rctx: &'a RenderCtx<'a>,
     back_key: &'static str,
-    text: RichText,
+    text: StyledText,
     rows: Vec<Vec<DialogButton>>,
     media: Option<DialogMedia>,
     marker: PhantomData<fn(Step, Act, Sub)>,
@@ -933,7 +938,7 @@ impl<'a, Step, Act, Sub> WindowUi<'a, Step, Act, Sub> {
         Self {
             rctx,
             back_key,
-            text: RichText::new(),
+            text: StyledText::new(),
             rows: Vec::new(),
             media: None,
             marker: PhantomData,
@@ -988,13 +993,18 @@ impl<'a, Step, Act, Sub> WindowUi<'a, Step, Act, Sub> {
         self.rctx.validation_error_text()
     }
 
-    /// Set plain message text (converting `&str` / `String` into [`RichText::plain`]).
+    /// Set plain message text (converting `&str` / `String` into [`StyledText::plain`]).
     pub fn text(&mut self, text: impl Into<String>) {
-        self.text = RichText::plain(text);
+        self.text = StyledText::plain(text);
     }
 
-    /// Set formatted [`RichText`] message content.
-    pub fn rich_text(&mut self, text: RichText) {
+    /// Set formatted [`StyledText`] message content.
+    pub fn styled_text(&mut self, text: StyledText) {
+        self.text = text;
+    }
+
+    /// Alias for [`Self::styled_text`] setting formatted [`StyledText`] message content.
+    pub fn rich_text(&mut self, text: StyledText) {
         self.text = text;
     }
 
@@ -1443,9 +1453,9 @@ pub fn nav_into_action<State, Step: FlowStep, Sub: SubDialogKey>(
     nav.into_action(state)
 }
 
-/// Wrap a pure `(&State, &RenderCtx) -> R` into `RenderedWindow` with `RichText`.
+/// Wrap a pure `(&State, &RenderCtx) -> R` into `RenderedWindow` with `StyledText`.
 #[doc(hidden)]
-pub fn render_into_rich_text(value: impl Into<RichText>) -> RichText {
+pub fn render_into_rich_text(value: impl Into<StyledText>) -> StyledText {
     value.into()
 }
 
@@ -1491,9 +1501,9 @@ pub fn invoke_view_data<State, Data, Step, Act, Sub, F>(
 
 /// Invoke a `dialog!` `text_fn` closure without loader, pinning `&State` and `&RenderCtx`.
 #[doc(hidden)]
-pub fn invoke_text_fn<State, R, F>(st: &State, rctx: &RenderCtx<'_>, f: F) -> RichText
+pub fn invoke_text_fn<State, R, F>(st: &State, rctx: &RenderCtx<'_>, f: F) -> StyledText
 where
-    R: Into<RichText>,
+    R: Into<StyledText>,
     F: FnOnce(&State, &RenderCtx<'_>) -> R,
 {
     f(st, rctx).into()
@@ -1506,9 +1516,9 @@ pub fn invoke_text_fn_data<State, Data, R, F>(
     data: &Data,
     rctx: &RenderCtx<'_>,
     f: F,
-) -> RichText
+) -> StyledText
 where
-    R: Into<RichText>,
+    R: Into<StyledText>,
     F: FnOnce(&State, &Data, &RenderCtx<'_>) -> R,
 {
     f(st, data, rctx).into()

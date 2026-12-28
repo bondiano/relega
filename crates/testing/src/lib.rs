@@ -33,7 +33,9 @@ use std::task::{Context as TaskContext, Poll, Waker};
 
 use relega_core::bot::{Change, Context, Plugin};
 
-pub use conversation::{ButtonHandle, ButtonSlot, Conversation, Failure, Report, conversation};
+pub use conversation::{
+    AlbumPhoto, ButtonHandle, ButtonSlot, Conversation, Failure, Report, conversation,
+};
 #[cfg(feature = "dialog")]
 pub use dialog_driver::{DialogDriver, DriverError, RenderedButton, media_client, text_client};
 pub use gate::{Gate, Pause, WaitEntered};

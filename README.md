@@ -1,308 +1,488 @@
 # Relega
 
+[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)
+[![Bot API](https://img.shields.io/badge/Bot%20API-10.5-26A5E4)](codegen/api.json)
+[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](Cargo.toml)
+
+A typed Rust framework for building stateful agents and Telegram bots — with per-key actors, compile-time DSLs, pluggable persistence, and a `#![no_std]` core.
+
+**Bot API version:** Bot API 10.5.
+
+Bot API 10.5 brings native LLM draft streaming (`stream_draft`, `stream_rich_draft`, and `DraftRegistry` for `StoppedMessageGeneration` cancellation), structured `RichMessage` blocks, HTML widgets, and extended `getMe` (`BotFullInfo`) — all typed and checked in CI against the vendored schema.
+
 <p align="center">
-  <img src="docs/logo.png" alt="Three paper planes taking off from an electrical relay" width="240">
+  <img src="docs/logo.png" alt="Relega — three paper planes taking off from an electrical relay" width="240" />
 </p>
 
-**Relega is a typed Rust framework for building stateful agents.** You define the events, the state, and the key that identifies an agent. Within a registry, one actor owns each active key and processes its events in order. Actors with different keys run concurrently.
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#compile-time-dsls">DSL overview</a> ·
+  <a href="#multi-step-interactions">Multi-step UIs</a> ·
+  <a href="docs/README.md">Documentation</a> ·
+  <a href="examples/README.md">Examples</a>
+</p>
 
-[Run a web chat](#run-an-agent-locally) · [Telegram](#telegram-bot-api) · [ESP32](#building-for-esp32) · [Messaging and recovery](docs/messaging.md) · [Examples](examples/README.md) · [All guides](#documentation)
+## Why Relega?
 
-## What can I use now?
+Most bot libraries treat incoming updates as stateless HTTP callbacks and leave concurrency, multi-step UIs, crash recovery, and testing to ad-hoc glue. That works for a simple notifier — until a double tap creates two bookings, a stale inline button deletes the wrong record, a restart drops an in-progress form, or one slow chat stalls every other user.
 
-| Goal | Start here | Current boundary |
+Relega is built around four decisions that eliminate those failure modes by construction:
+
+- **One actor owns each active key.** Within a `Registry`, every `(chat, user)` (or any key you choose) runs behind a bounded FIFO mailbox, processing one turn at a time while other keys run concurrently. State updates only on an explicit `Ok(Change::Set(next))`; errors never corrupt committed state.
+- **Structural bot bugs fail at compile time.** Missing dependencies (`Provides<T>`), missing permissions (`Grant<T>`), overflowing 64-byte callback payloads, dangling dialog transitions, renamed persisted steps, and missing i18n placeholders fail at `cargo build` — not in production.
+- **Explicit recovery ladder, no hidden magic.** Start in memory with zero database setup, then opt into versioned SQLite/PostgreSQL/Redis persistence, two-transaction durable turns (`Tx1`/`Tx2` + `Unknown` outbox reconciliation), or a live TCP+mTLS replicated cluster without rewriting your handlers.
+- **One portable core across channels and targets.** `relega-core` is `#![no_std]` + `alloc` with zero Telegram or Tokio dependencies. Share the exact same state machine across Telegram, WebSockets, Discord, and ESP32, and test every conversation offline in milliseconds.
+
+Choose Relega when your bot or agent holds real state, runs multi-step workflows, or cannot afford silent data loss; if you only need a thin one-shot HTTP wrapper, [`relega-client`](crates/client/README.md) works standalone without the rest of the framework.
+
+## It provides
+
+- **Full Bot API 10.5 client** — all 194 typed requests, 29 update kinds, async (`reqwest`), blocking sync (`ureq`), `!Send` local futures, custom transports, test DC routing, `ClientDefaults`, albums, bounded file downloads, inline pagination, Telegram Stars & fiat payments, paid media, and Business connections (`relega-client`, `relega-types`)
+- **Per-key actor runtime & supervision** — bounded FIFO mailboxes per key (`by_chat_and_sender`, `by_chat`, `by_user`, or custom), backpressure, idle eviction, graceful shutdown, long polling, multi-bot hosting, priority `RequestQueue` (including the 1000/s `paid_broadcast` lane), checkpointed broadcasts, and persisted `Scheduler` (`relega-tokio`)
+- **Declaration-order router & ergonomic `Ctx`** — composable matchers (`&`, `|`, `!`), static `allowed_updates` inference, automatic `setMyCommands` sync, lazy `Ctx` reply/edit helpers, auto callback-spinner clearing, repeating typing indicators, middleware, per-key flood control, and `!Sync` authorization proofs (`Grant<T>`) (`relega-core`, `relega`)
+- **Zero-dependency compile-time DSLs** — `dialog!`, `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`, `#[derive(Scene)]` / `impl_scene!`, `#[derive(BotCommands)]`, `#[derive(CallbackData)]`, `#[derive(FlowStep)]`, `text![]`, and `t!` / `t_plural!` (`relega-macros`)
+- **Three layers of multi-step interactions** — in-memory short waits & scenes, crash-safe persistent flows (subflows, fork/join, dual deadlines), and single-message live `Dialog` UIs with 9 managed widgets and nested subdialogs (`relega-core`, `relega-flow`)
+- **Native LLM streaming & rich messages** — Bot API 10.5 `sendMessageDraft` / `sendRichMessageDraft` with pre-mailbox cancellation via `DraftRegistry`, plus structured `RichMessage` builders and `StyledText` HTML/MarkdownV2 round-tripping
+- **Pluggable storage & durable turns** — one `KeyValueStore` for versioned sessions, CAS `SharedStore`, schedules, and flows over SQLite WAL, PostgreSQL 17, or Redis/Valkey, plus two-transaction `DurableHost` and event-sourced replay (`relega-storage`, `relega-sqlite`, `relega-postgres`, `relega-redis`)
+- **Webhooks, i18n, Mini Apps & metrics** — Axum 0.8 single/multi-bot webhooks with constant-time secret verification and Telegram CIDR filtering (`relega-axum`), TOML/JSON/Fluent localization (`relega-i18n`), Mini Apps & Login Widget verification (`relega-webapp`), and Prometheus metrics + Grafana dashboard
+- **Offline testing toolkit** — declarative `conversation()` DSL, `click("label")`, typed `expect_call::<R>()`, stateful Telegram mock, `DialogDriver`, and `insta` frame/graph snapshots without network or Tokio (`relega-testing`)
+- **Multi-channel, `no_std` ESP32 & replicated clusters** — run the same core on custom events (WebSockets, Discord), ESP32-C3/C6/Xtensa (`FlashStore` + canonical CBOR + MQTT 5 in `relega-device`), or live TCP+mTLS Paxos clusters (`relega-cluster`, `relega-cluster-net`, `#![forbid(unsafe_code)]`)
+
+## Quick start
+
+> New to Telegram bots? Read Telegram's official [Introduction for Developers](https://core.telegram.org/bots) and create a bot with [@BotFather](https://t.me/botfather) to get your **bot token**.
+
+Create a project (or start from [`templates/bot`](templates/bot/README.md)) and add `relega` with the `tokio` feature:
+
+```toml
+[dependencies]
+relega = { path = "../relega", features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+```
+
+Replace `src/main.rs` with:
+
+```rust
+use relega::prelude::*;
+
+#[derive(BotCommands, Debug)]
+enum Cmd {
+    /// Start the bot
+    Start,
+    /// Show help
+    Help,
+}
+
+async fn on_command(cmd: Cmd, ctx: Ctx) -> BotResult {
+    let reply = match cmd {
+        Cmd::Start => text!["Welcome! Send me anything and I will echo it back."],
+        Cmd::Help => text!["Use ", code("/start"), " or send any text."],
+    };
+    ctx.answer(reply).await?;
+    Ok(Change::Handled)
+}
+
+async fn echo(Text(body): Text, ctx: Ctx) -> BotResult {
+    ctx.answer(body).await?;
+    Ok(Change::Handled)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), BotError> {
+    // Routes evaluate strictly in declaration order: put specific commands above broad fallbacks.
+    let router = Router::new()
+        .on(bot_commands::<Cmd>(), on_command)
+        .on(text, echo)
+        .layer(default_command_usage_layer());
+
+    // Never hardcode the token: pass it via BOT_TOKEN in the environment.
+    polling_from_env(router)?
+        .sync_commands()
+        .run()
+        .await
+}
+```
+
+Export the token from BotFather and run the bot:
+
+```sh
+export BOT_TOKEN="123456:your-token-here"
+cargo run
+```
+
+`polling_from_env` reads `BOT_TOKEN`, derives `allowed_updates` statically from your router, publishes `Cmd`'s doc comments via `setMyCommands`, starts one actor per `(chat, user)`, and drains gracefully on `Ctrl+C` / `SIGTERM`. For stateful sessions use `polling_from_env_with_session(router, Session::default)`, `.by_chat()`, and `.auto_answer_callbacks()`.
+
+> **Not building a Telegram bot, or want a standalone client?** See [Portable Agents & Custom Events](docs/portable-agents.md) for WebSockets, Discord, and zero-Telegram `relega-core`, or [`relega-client`](crates/client/README.md) / [`relega-ureq`](crates/ureq/README.md) for async and blocking non-Tokio API clients.
+
+### Webhook instead of long polling
+
+Long polling needs no public URL, which makes it ideal for local development. In production you usually prefer a webhook so Telegram POSTs each update directly to your server. Enable `features = ["axum"]` and merge `webhook_router` into your Axum app:
+
+```rust
+use axum::Router as HttpRouter;
+use relega::axum::webhook_router;
+use relega::prelude::*;
+use relega::runtime::{Registry, SecretToken, WebhookConfig, WebhookHandle};
+
+let program = Bot::new(api.clone()).plugin(router);
+let actors = Registry::new(program, Session::default).start()?;
+
+let config = WebhookConfig::new("https://bot.example.com", "/telegram/webhook")
+    .health_path("/healthz")
+    .secret_token(SecretToken::try_new(secret)?);
+let handle = WebhookHandle::new(actors.clone(), config)?;
+
+let app = HttpRouter::new().merge(webhook_router(handle));
+// serve `app` with axum::serve(...) and call `actors.shutdown(grace).await` on SIGINT/SIGTERM
+```
+
+The Axum adapter checks `X-Telegram-Bot-Api-Secret-Token` in constant time before reading body bytes, caps streaming request size (`413`), supports optional Telegram CIDR filtering (`WebhookIpFilter`), exposes `/healthz` for load balancers, and returns `503` while overloaded or draining so Telegram redelivers safely. See the [Operations Guide](docs/operations.md) and [`examples/webhook`](examples/webhook/README.md) for TLS, `setWebhook` setup, and logged durable admission.
+
+## Compile-time DSLs
+
+Relega includes zero-dependency procedural and declarative macros (`relega-macros` and `relega-core`) designed so you declare **what** your bot accepts and renders once — and the compiler checks routing, payload budgets, navigation targets, and translation keys at build time.
+
+### Commands & typed callbacks
+
+`#[derive(BotCommands)]` turns one enum into command routing, `FromStr` argument parsing, usage errors, and `setMyCommands` descriptions. `#[derive(CallbackData)]` encodes and decodes inline-keyboard payloads while enforcing Telegram's 64-byte limit:
+
+```rust
+#[derive(BotCommands, Debug)]
+enum Cmd {
+    /// Open main menu
+    #[command(alias = "h")]
+    Start,
+    /// Echo the rest of the line
+    #[command(rest)]
+    Say(String),
+}
+
+#[derive(CallbackData, Debug, Clone)]
+#[callback(prefix = "counter")]
+enum CounterAction {
+    Inc,
+    Reset,
+}
+```
+
+### Staged scenes (`#[derive(Scene)]` + `impl_scene!`)
+
+A scene binds each state variant to the exact routes valid in that stage — with zero boilerplate match arms and full support for middleware and typed `Grant<T>` authorization:
+
+```rust
+#[derive(Scene, Default, Clone)]
+enum Media {
+    #[default]
+    Idle,
+    Upload { album: String },
+}
+
+let feature = impl_scene! {
+    Media {
+        Idle => {
+            bot_commands::<AdminCommand>() => start_upload else ignore_args,
+        },
+        Upload => {
+            album => save_album,
+            photo => save_photo,
+        },
+    }
+}
+.authorize(media_access, no_rights);
+```
+
+For pure I/O-free state machines shared across Telegram, WebSockets, Discord, and ESP32, `scene! { ... }` compiles a synchronous `step(&self, input) -> Transition<Self, Effect>` directly.
+
+### Linear wizards (`#[derive(DialogForm)]`)
+
+Declare the finished Rust struct once and compile it into a validated live-message form with Back navigation and an optional confirmation step:
+
+```rust
+#[derive(DialogForm, Clone, Serialize, Deserialize)]
+#[form(id = "register", env = AppDeps, confirm(step = "confirm", btn = "reg.confirm_btn"))]
+pub struct Registration {
+    #[step("name", ask = "reg.ask_name", err = "reg.invalid_name", parse = parse_name)]
+    pub name: String,
+    #[step("phone", ask = "reg.ask_phone", err = "reg.invalid_phone", parse = parse_phone)]
+    pub phone: String,
+    #[step("email", ask = "reg.ask_email", err = "reg.invalid_email", parse = parse_email)]
+    pub email: String,
+}
+```
+
+The generated typestate builder enforces `.summary(...).on_confirm(...)` before `.finish()`, verifies Telegram's 64-byte callback budget in `const` assertions, and hands `on_confirm` a **complete non-`Option` `Registration` struct**.
+
+### Interactive live-message screens (`dialog!`)
+
+For screen-like Telegram UIs (menus, settings panels, booking wizards, paginated catalogs), `dialog!` compiles prompts, windows, managed widgets, media transitions, and nested subdialogs into one single-message dialog whose buttons carry automatic base36 `@<rev>` stale-click fencing:
+
+```rust
+dialog! {
+    pub fn booking_dialog(env: RestaurantDeps, api: DynClient, err: RestaurantError) -> BookingState (
+        id = "booking",
+        spec = Booking,
+        step = pub enum BookStep,
+        initial = Date,
+        ttl = 600s,
+        subs = { Address => address_subdialog() },
+        on_done = notify_booking_confirmed,
+    ) {
+        prompt Date("date") {
+            ask: "booking.ask_date",
+            err: "booking.invalid_date",
+            parse: |raw| CalendarDate::parse_iso(raw.trim()).map(CalendarDate::to_iso),
+            bind: state.date,
+            next: Time,
+        }
+
+        window Time("time") {
+            back;
+            text: "booking.ask_time", args(date);
+            widget paged_select("slot", page = 6, cols = 2) {
+                items: |_| TIME_SLOTS.iter().map(|&s| SelectItem::new(s, s)).collect(),
+                bind: state.time_slot,
+                next: Guests,
+            };
+        }
+
+        window Guests("guests") {
+            text: "booking.ask_guests";
+            buttons: [goto("booking.continue" as "next" => Confirm), back];
+            widget counter("n", 1..=12, step = 1, bind = state.guests);
+        }
+
+        window Confirm("confirm") {
+            view: render_booking_confirm_ui;
+            on book => confirm_booking;
+            on_sub sync Address => |st, addr| {
+                st.delivery_address = Some(format!("{}, {}", addr.city, addr.street));
+                Nav::stay()
+            };
+        }
+    }
+}
+```
+
+At compile time, `dialog!` checks scoped navigation (`Nav<Step, Sub>` — impossible to jump to an undeclared step or unattached subdialog), generates typed per-window action enums (flagging unrendered `on` handlers via `dead_code`), verifies every 64-byte callback and nested subdialog budget via `const` assertions, and keeps `view:` strictly pure for `insta` snapshots and DOT/Mermaid graph export.
+
+Relega also provides `text!["Hello, ", bold(name)]` for nested UTF-16-safe rich formatting and `t!(scope, "welcome.greeting", name = user)` / `t_plural!` for compile-time-checked localization against TOML, JSON, or Fluent `.ftl` files. See the full **[DSL Guide](docs/dsl.md)**.
+
+## Architecture
+
+Starting a `Registry` creates one supervised task and bounded FIFO mailbox per active key:
+
+```text
+Ingress (Polling / Axum Webhook / WebSocket / Discord / Custom Events)
+└── Registry (global concurrency cap, actor cap, idle eviction)
+    ├── Actor {chat1:user1}  ← bounded FIFO mailbox, owns Session + WaitSlot
+    ├── Actor {chat2:user2}  ← bounded FIFO mailbox, runs concurrently
+    └── ...
+        └── shared immutable Bot<S, E, D, M> (Router / Scene / Flow / Dialog plugins)
+```
+
+- **Key ownership** — by default, `by_chat_and_sender` isolates every member in a group chat so one slow user never blocks another. Switch to `by_chat`, `by_user`, or any `fn(&M) -> Option<K>` selector; reply targeting (`ChatTarget`, including forum topics) stays independent of the session key.
+- **Explicit state commits** — an actor replaces its state only on `Ok(Change::Set(next))`. Panics, timeouts, and handler errors leave committed state intact.
+- **Graceful shutdown** — `actors.shutdown(grace).await` stops new admissions, switches `/healthz` to `503`, and drains in-flight turns within the deadline.
+- **Scale without rewriting handlers** — swap the in-memory `Registry` host for two-transaction SQLite/PostgreSQL durable hosts (`SqliteDurableHost` / `PostgresDurableHost`), a `#![no_std]` ESP32 firmware loop, or a live TCP+mTLS replicated Paxos cluster (`relega-cluster-net`).
+
+See [Architecture](docs/architecture.md), [Portable Agents](docs/portable-agents.md), [Embedded & ESP32](docs/esp32.md), and [Distributed Clusters](docs/cluster.md).
+
+## Multi-step interactions
+
+Three layers, from "ask one follow-up question" to "a screen-like interactive UI":
+
+| | Short waits & Scenes (`relega-core`) | Persistent Flows (`relega-flow`) | Live-message Dialogs (`relega-flow` `dialog`) |
+| --- | --- | --- | --- |
+| **What it is** | nonblocking `WaitHandle` or staged `#[derive(Scene)]` | a persistent, versioned state machine (`#[derive(FlowStep)]`) | a screen graph (`dialog!` / `#[derive(DialogForm)]`) compiled into a flow |
+| **UI model** | bot sends messages | you send and edit them yourself | one live message, auto edit-or-send + text ↔ media transitions |
+| **Survives a restart** | scenes: if session is persisted; `WaitHandle`: RAM only | yes (SQLite, PostgreSQL, Redis/Valkey) | yes (via flow storage) |
+| **Back navigation** | manual | manual | built in |
+| **Callback data** | `#[derive(CallbackData)]` / `CallbackCodec` | manual | generated, const-checked (64 bytes), `@<rev>` fenced |
+| **Reusable widgets** | no | no | 9 widgets (`pager`, `select`, `radio`, `multiselect`, `paged_select`, `list_group`, `counter`, `calendar`, custom) |
+| **Composition** | nested routers / plugins | subflows, sequential & fork/join | nested subdialogs with typed return values |
+| **Reach for it when** | quick follow-ups, confirmations, or cross-channel scenes | branchy durable business processes with custom messages | screen-like UIs: settings, booking wizards, paginated catalogs |
+
+```rust
+// Short wait: arm a nonblocking continuation for the next message.
+ctx.wait().arm(wait_text().then(|name, next_ctx| async move { /* ... */ }));
+
+// Persistent flow: refactor-safe #[step("ask_name")] parked in storage.
+Flow::builder("checkout", Step::AskName).step(Step::AskName, |ctx, inst| /* ... */);
+
+// Live-message dialog: declarative window with managed widgets & scoped Nav.
+window Guests("guests") { widget counter("n", 1..=12, step = 1, bind = state.guests); }
+```
+
+### Who gets the update
+
+Each incoming update is evaluated in one deterministic order:
+
+1. **An armed short wait (`WaitHandle`)** on the actor. Checked before routing. By default (`telegram_wait_bypass`), fresh slash commands, `shipping_query`, and `pre_checkout_query` bypass the wait and reach the router while the wait stays armed — so `/cancel` works mid-prompt and payment pre-checkout queries never time out.
+2. **The `Bot` / `Router` pipeline in declaration order.** First matching route or plugin wins — declare specific commands and exact text rules above catch-all `text` fallbacks.
+3. **Persistent flows & dialogs (`FlowPlugin` / `FlowRegistryPlugin`).** Mounted as normal plugins in your `Bot` pipeline; place them after global escape commands (like `/cancel`) so explicit commands still win over a parked step.
+
+See [Telegram Bot Guide](docs/telegram-guide.md) and [`crates/flow/README.md`](crates/flow/README.md).
+
+## Persisting state
+
+One [`KeyValueStore`](crates/storage/README.md) backs versioned sessions, shared counters (`SharedStore`), persistent flows/dialogs, and background schedules. Pick a backend, wire it once, and every subsystem shares it:
+
+```rust
+use relega_sqlite::SqliteStore;
+use relega_storage::{SessionScope, SharedStore, VersionedSessionStore};
+
+let store = SqliteStore::open("bot.sqlite")?;
+let sessions = VersionedSessionStore::new(
+    store.clone(),
+    SessionScope::new("my-bot", "session"),
+    MySessionCodec, // versioned schema with safe v0 -> v1 migration
+);
+let shared = SharedStore::new(store.clone()); // atomic CAS chat/user/global counters
+```
+
+| Backend | Crate | Reach for it when |
 | --- | --- | --- |
-| Handle your own events | [Portable core](crates/core/README.md) (actors, aggregates, CBOR, short waits) and optional [Tokio registry](crates/tokio/README.md#application-events) | One turn at a time per active key in one registry. Direct registry queues live in memory; opt-in durable hosts persist turns across restarts |
-| Run a bot across channels | [WebSocket chat](examples/webchat/README.md), [authenticated WebRooms](examples/webrooms/README.md), [Discord](examples/discord/README.md), [Telegram polling](crates/tokio/README.md#running), or [Axum webhooks](examples/webhook/README.md) | WebChat, WebRooms, Discord, and Telegram share the same [`Profile::step`](examples/shared/profile.rs) scene. Discord is verified offline (live token smoke test is opt-in). All Telegram examples pass offline, including [admin](examples/admin_feature/admin.rs), [group](examples/group/README.md), [webhook](examples/webhook/README.md), [restaurant](examples/restaurant/README.md), and [store](examples/store/README.md) |
-| Persist turns, schedules, and dialogs | [SQLite durable host](crates/sqlite/README.md), [PostgreSQL / Redis / Valkey](docs/storage.md#backends), and [persistent flows & live-message dialogs](crates/flow/README.md) | SQLite WAL (`synchronous=FULL`) and PostgreSQL 17 pass real OS child-process crash matrices; PostgreSQL 17, Redis 7.4, and Valkey 8 verify key-value, session, scheduler, and persistent flow recovery in CI (`cargo relega test backends`) |
-| Count arrivals without a server | [Room and device inputs](examples/room/README.md) and [`relega-device`](crates/device/README.md) (`FlashStore` + MQTT 5 QoS 1) | Aggregate, canonical CBOR (`RLCB`), `FlashStore`, and MQTT 5 pass host tests and cross-compile for ESP32-C3, ESP32-C6, and Classic ESP32; physical board power-cut runs remain separate |
-| Run a replicated cluster | [Sans-I/O cluster simulator](crates/cluster/README.md), [live TCP+mTLS cluster](crates/cluster-net/README.md), and [cluster Telegram ingress](crates/cluster-telegram/README.md) | Three- and five-voter TCP+mTLS clusters on real `fsync` disks, SWIM/HRW placement, Joint Consensus `Reconfigure` (`3->3`/`3->5`/`5->3`), chunked `InstallSnapshot`, opt-in `AutoMigrationController`, plus TLC (>105M states), 64-seed DST, BFS, and Jepsen linearizability |
+| **none (default)** | — | bot is stateless, or state may be discarded on process restart |
+| **`MemoryStore`** | `relega-storage` | deterministic unit/integration tests with `ManualClock` and fault injection |
+| **SQLite WAL** | [`relega-sqlite`](crates/sqlite/README.md) | single host, state must survive restarts (`PRAGMA synchronous = FULL`, single file, zero external services) |
+| **PostgreSQL 17** | [`relega-postgres`](crates/postgres/README.md) | multiple workers sharing Postgres with transactional CAS and `OwnerEpoch` fencing |
+| **Redis / Valkey** | [`relega-redis`](crates/redis/README.md) | shared high-write-rate KV, sessions, schedules, and flows (atomic Lua 5.1 CAS + `PX` TTL) |
+| **Device flash** | [`relega-device`](crates/device/README.md) | `#![no_std]` ESP32 two-slot CRC32 flash recovery + Sans-I/O MQTT 5 |
+| **Replicated cluster** | [`relega-cluster-net`](crates/cluster-net/README.md) | multi-node TCP+mTLS Paxos quorum with `fsync` disks, live handoff, and Joint Consensus |
 
-**Direct actors vs. durable and replicated hosts.** Direct in-memory actors in `Registry` do not persist queues or replay lost inputs on process exit. For crash recovery across restarts, opt into the two-transaction durable hosts (`SqliteDurableHost` / `PostgresDurableHost`, documented in [Storage & Persistence](docs/storage.md) and [Messaging & Recovery](docs/messaging.md)) or the live TCP+mTLS replicated log (`relega-cluster-net`, documented in [Distributed Clusters](docs/cluster.md)).
+**Direct KV vs. crash-safe durable turns:** `KeyValueStore` persists state across restarts; when an acknowledged update itself must never be lost mid-turn, opt into the two-transaction `DurableHost` (`SqliteDurableHost` / `PostgresDurableHost`) or `ClusterNode`. See [Storage & Persistence](docs/storage.md) and [Messaging & Recovery](docs/messaging.md).
 
-## Run an agent locally
+## Dependency injection
 
-From the repository root, start the WebSocket example with the [pinned Rust toolchain](rust-toolchain.toml).
-
-```sh
-cargo run --locked -p relega-webchat
-```
-
-Open [the local client](http://127.0.0.1:3000/). No token or database is required.
-
-1. Send `/name`, enter `Anya` and wait for confirmation. Click **Reconnect** and reply `yes`. Send `/name` again to see the saved name.
-2. Send `/visit` twice. Reconnect and send it once more. The count reaches 3. **New chat** starts a separate room whose first visit counts as 1.
-3. Restart the server and reuse the conversation ID. The live actor is gone. This is the difference between reconnecting and [recovering state](docs/messaging.md#recovery).
-
-This excerpt from the [Axum server](examples/webchat/src/main.rs) uses the conversation ID to select the actor. Each input carries its own reply channel.
+Shared services — a database pool, HTTP client, or i18n catalog — are injected statically through `Provides<T>` and extracted with `Res<T>`. Missing services fail at compile time rather than panicking at runtime:
 
 ```rust
-let program = Bot::new(()).plugin(RoomBot);
-let actors = Registry::keyed(program, Session::default, |input: &Input| {
-    Some(Address {
-        namespace: 1,
-        id: input.session.clone(),
-    })
-})
-.max_actors(256)
-.start()?;
-```
-
-The [WebSocket example](examples/webchat/README.md) trusts client-supplied IDs. Keep it on loopback. The default idle timeout is 30 minutes. Each submitted line is a new event, including a manual retry after a lost reply. See the [reconnect and isolation tests](examples/webchat/src/tests.rs).
-
-## Build with your own events
-
-- **Define the behavior.** [`relega-core`](crates/core/README.md) provides `Actor<S, M>` for state `S` and event type `M`. The [counter example](crates/core/tests/agents.rs) handles writes and expiration with no network or runtime.
-- **Choose a key.** [`relega-tokio`](crates/tokio/README.md#application-events) adds a bounded queue per key. The [stream example](crates/tokio/tests/events.rs) groups events by stream ID and returns rejected events to the caller.
-- **Connect a channel.** The [WebSocket example](examples/webchat/src/main.rs) and [Telegram registration test](tests/scenes.rs) share the same [state transitions](examples/shared/profile.rs). Each adapter chooses how to deliver a reply.
-
-For a sibling project that uses the core and queued execution without Telegram, use these dependencies. A direct actor needs only the first line under `[dependencies]`.
-
-```toml
-[dependencies]
-relega-core = { path = "../relega/crates/core", default-features = false }
-relega-tokio = { path = "../relega/crates/tokio", default-features = false }
-tokio = { version = "1", features = ["rt", "macros"] }
-```
-
-The root `relega` facade keeps Telegram bindings even when its default HTTP transport is disabled. Existing Telegram programs can keep `Bot<S, E, D>`, `ChatActor<S>`, and `Registry::new`. A portable program supplies its own event type `M` and can choose a key with `Registry::keyed`. See [the adapter boundary](docs/architecture.md#channel-adapters).
-
-## Test an owner change
-
-The [room agent](examples/room/README.md) counts visitors. The same [aggregate](crates/core/src/domain.rs) handles a `Visit` command and applies a `Visited` event on a device, in the WebSocket example, and in the cluster simulator.
-
-The [replication test](examples/room/tests/replication.rs) submits `Visit(3)`, hands the room to a second worker, and submits `Visit(2)`. It retries both commands and restarts a replica. The local counter and all three simulated replicas must agree on five visitors.
-
-```sh
-cargo test --locked -p relega-room --test replication
-```
-
-The [sensor test](examples/room/tests/portable.rs) demonstrates the smallest retry contract. An identical retry of command 42 returns `Duplicate`. Changing its count returns `Conflict`. Command 43 returns `Pending` until the fact from 42 is acknowledged. A reset loses the receipt. In the simulator, a successor can acknowledge the first pending intent after a handoff. Neither test sends an event to a real receiver.
-
-For decisions about retries and storage, start with [what success proves](docs/messaging.md), [delivery policies](docs/messaging.md#delivery), and [storage choices](docs/storage.md#backends).
-
-## Telegram Bot API
-
-**Bot API version:** Bot API 10.5. Data models, **all 194 typed requests**, their response types, the idempotency table, and parsing for all 29 update kinds are generated from the [spec](codegen/api.json).
-
-The [standalone client](crates/client/README.md) works with an application-supplied transport. It provides synchronous calls, `!Send` local futures, and async `Execute<R>`. In the facade's default build, the [HTTP transport](crates/reqwest/README.md) uses reqwest and Tokio, and [`relega-flow`](crates/flow/README.md) provides persistent multi-step flows. Optional features enable live-message dialogs (`dialog`), [localization](crates/i18n/README.md) (`i18n`), [Mini Apps verification](crates/webapp/README.md) (`webapp`), [Tokio actors and polling](crates/tokio/README.md) (`tokio`), [Axum webhooks](crates/axum/README.md) (`axum`), synchronous HTTP (`ureq`), and regex matchers (`regex`). [Retry rules](crates/client/README.md#retry) and the [outgoing request queue](crates/client/README.md#outbound) apply to client calls and are process-local; durable command turns use `SqliteDurableHost` or `PostgresDurableHost`.
-
-See the [Telegram Bot Guide](docs/telegram-guide.md) for routing, dialogs, and ecosystem features, and [Migrating from Telega](docs/migration-from-telega.md) if you are coming from [`telega-gleam`](https://github.com/bondiano/telega-gleam).
-
-### Standalone client
-
-```rust
-use relega::client::{Execute, model::Message, requests::SendMessage};
-use std::{env, error::Error};
-
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let api = relega::telegram(env::var("BOT_TOKEN")?)?;
-    let sent = greet(&api, env::var("CHAT_ID")?.parse()?).await?;
-    println!("Sent message {}", sent.message_id);
-    Ok(())
+#[derive(Clone)]
+struct Deps {
+    api: Telegram,
+    db: DbPool,
 }
 
-async fn greet<A: Execute<SendMessage>>(api: &A, chat: i64) -> Result<Message, A::Error> {
-    api.execute(SendMessage::new(chat, "Hello").disable_notification(true)).await
+impl Provides<Telegram> for Deps {
+    fn provide(&self) -> &Telegram { &self.api }
+}
+impl Provides<DbPool> for Deps {
+    fn provide(&self) -> &DbPool { &self.db }
+}
+
+async fn my_bookings(Res(db): Res<DbPool>, ctx: Ctx) -> BotResult {
+    let Some(user_id) = ctx.sender_id() else {
+        return Ok(Change::Pass);
+    };
+    let list = db.list_bookings(user_id).await?;
+    ctx.answer(format_bookings(&list)).await?;
+    Ok(Change::Handled)
 }
 ```
 
-This example requires `tokio` with the `rt` and `macros` features in your application. The [framework-free version](crates/reqwest/examples/send_message.rs) uses only `relega-reqwest` and Tokio. To bring your own transport, depend on `relega` with `default-features = false` or on `relega-client` directly. Both compile without reqwest or Tokio.
+Single-turn facts (active locale, route metadata, callback-answer state) live in `TurnScope` and drop automatically at turn end. Authorization guards (`.authorize(check, on_deny)`) mint a `!Sync`, `!Clone` `Grant<T>` proof so attempting to stash an authorization proof inside a session fails to compile.
 
-In a test, implementing `Execute<SendMessage>` alone is enough. The real `Client<T>` has a single `Execute<R>` implementation for every request. See the [client README](crates/client/README.md) and the [API fixture tests](crates/client/tests/telega_api.rs) for details and examples.
+## Testing
 
-#### Synchronous client without Tokio
-
-For a CLI utility, depend on [`relega-ureq`](crates/ureq/README.md) directly or enable the facade's `ureq` feature. Here is the configuration for a sibling project.
-
-```toml
-[dependencies]
-relega = { path = "../relega", default-features = false, features = ["ureq"] }
-```
+[`relega-testing`](crates/testing/README.md) runs your exact production `Bot`, `Router`, and `session_key` function offline — no real Telegram API calls, no sockets, and no Tokio required:
 
 ```rust
-use relega::{client::requests::GetMe, telegram_sync};
-use std::{env, error::Error};
+use relega_testing::conversation;
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let api = telegram_sync(env::var("BOT_TOKEN")?)?;
-    let me = api.execute_sync(GetMe::new())?;
-    println!("{}", me.first_name);
-    Ok(())
+#[test]
+fn admin_upload_flow() {
+    conversation()
+        .as_user(1)
+        .send("/media Summer")
+        .expect_reply_containing("Summer")
+        .send_photo()
+        .expect_reply("Photo saved")
+        .expect_state(|s| matches!(s, Media::Idle))
+        .run(admin_bot, Media::default);
 }
 ```
 
-`execute_sync` blocks the calling thread until a response arrives. Both transports support JSON, memory/disk/stream multipart uploads, albums, and bounded file downloads. For [Tokio actors](crates/tokio/README.md), use the async client. See [HTTP adapter choices and trade-offs](docs/decisions/accepted/architecture/http-transports.md).
+Click inline buttons by label (`.click("Yes")`), capture and replay stale buttons (`.capture_button(...)`), assert typed outbound requests (`.expect_call::<SendMessage>(|req| ...)`), test edit/delete edge cases against `stateful_telegram()`, or snapshot rendered live-message dialogs and Mermaid graphs with `DialogDriver` + `insta`. See the [Testing Guide](docs/testing.md).
 
-### Long-polling bot
+## Ecosystem
 
-Enable `relega` with `features = ["tokio"]`. Handlers are assembled in `app(api)`, and `Session::default` creates each initial session. Program, client, and state types are inferred at startup.
+Relega is a strictly layered Rust workspace enforced by `cargo relega graph`. Pick the facade features you need, or depend on neutral crates directly without pulling Telegram or Tokio:
 
-```rust
-use relega::runtime::{Polling, Registry};
-
-let api = relega::telegram(std::env::var("BOT_TOKEN")?)?;
-let actors = Registry::new(app(api.clone()), Session::default).start()?;
-let mut running = Polling::new(api, actors).start()?;
-running.wait().await?;
-```
-
-By default, each member of a group chat gets their own queue. For a shared chat-wide dialog, pass `.session_key(relega::session::by_chat)` to both `Registry` and `conversation()`. The [echo example](crates/tokio/examples/echo/main.rs) shows graceful shutdown on Ctrl+C. **`Polling::new` deletes the bot's webhook on startup** while keeping pending updates by default. Queues and sessions live in process memory unless durable or cluster ingress is enabled. See [acknowledgment and error-handling rules](crates/tokio/README.md#what-polling-acknowledges).
-
-### Bot example with permissions and a scene
-
-[`admin_feature`](examples/admin_feature/admin.rs) groups message handlers into a single `Plugin`. The application declares commands with `#[derive(BotCommands)]`, declares steps with `#[derive(Scene)]`, and binds each step to routes with `impl_scene!`. Both branches share a common access check and middleware.
-
-```rust
-let bot = Bot::new(services)
-    .plugin(admin_feature())
-    .plugin(Router::new().on(text, echo));
-```
-
-Run `cargo run --locked --example admin_feature`. The [example](examples/admin_feature/main.rs) prints transitions, permission-service calls, and replies for three users. It runs locally with no token or network, demonstrating delete confirmation, upload cancellation, access denial, and fallthrough to the next plugin.
-
-For pure transition logic, see the [registration example](tests/scenes.rs) with `Profile::step`, input validation, and a mock client.
-
-### Testing dialogs
-
-[`relega-testing`](crates/testing/README.md) provides a declarative `send -> expect -> run` conversation DSL and an offline `DialogDriver` for live-message dialogs. In the [end-to-end test](tests/dsl/conversation.rs), the bot uses the same routes and services as the example, while the Telegram transport records JSON locally.
-
-```rust
-conversation()
-    .as_user(1)
-    .send("/media Summer")
-    .expect_reply_containing("Summer")
-    .send_photo()
-    .expect_reply("Photo saved")
-    .expect_state(|s| matches!(s, Media::Idle))
-    .run(admin_bot, Media::default);
-```
-
-See the [Testing Guide](docs/testing.md) for snapshot testing, concurrent key-owner rigs, crash matrices, and backend verification.
-
-## Building for ESP32
-
-[Why we use `no_std` and `alloc`](docs/decisions/accepted/architecture/esp32.md) · [Embedded & ESP32 Guide](docs/esp32.md)
-
-The [portable device example](examples/room/examples/device.rs) uses the same `RoomBot` as the web service. Supply decoded text and a bounded reply queue in firmware. This build needs `no_std` with `alloc` and has no Telegram, Tokio, or HTTP dependency. The board supplies its network stack and executor. Use [the room guide](examples/room/README.md) for a synchronous sensor input.
-
-Choose which system owns each address: a **Standalone** board decides locally, an **Edge** device queues facts for a server, and a **Remote** device submits commands to a server-owned entity (see [ESP32 ownership roles](docs/esp32.md#roles)). Two-slot CRC32 flash recovery (`FlashStore`), bounded canonical CBOR (`RLCB`), and the `#![no_std]` Sans-I/O MQTT 5 QoS 1 engine are host-verified in [`relega-device`](crates/device/README.md) and cross-compile for ESP32-C3, ESP32-C6, and Classic ESP32 in CI; physical board runs remain separate.
-
-For Telegram, the facade builds with default features disabled. Models, the client, `Bot`, `Router`, scenes, and `ChatActor` are all available. The [example](examples/esp32.rs) replies to `/status` only in a configured chat. Commands run from the repository root build the library and example in release mode. The firmware image itself is built in the board project.
-
-**Classic ESP32** requires the [Espressif compiler](https://docs.espressif.com/projects/rust/book/getting-started/toolchain.html#xtensa-devices). On Linux and macOS, install it once, then source the environment in each new terminal.
-
-```sh
-cargo install espup --locked --version 0.19.0
-espup install --targets esp32 --toolchain-version 1.100.0.0 --skip-version-parse
-. "$HOME/export-esp.sh"
-cargo +esp esp32
-cargo +esp room-esp32
-```
-
-**ESP32-C3 and ESP32-C6** use the Rust toolchain from `rust-toolchain.toml`. Pick the command for your board.
-
-```sh
-rustup target add riscv32imc-unknown-none-elf riscv32imac-unknown-none-elf
-cargo esp32c3
-cargo esp32c6
-cargo room-c3
-cargo room-c6
-```
-
-For the Telegram example, depend on `relega` with `default-features = false`. If both projects live side by side, use this firmware dependency.
-
-```toml
-[dependencies]
-relega = { path = "../relega", default-features = false }
-```
-
-The firmware initializes a [global allocator](https://docs.espressif.com/projects/rust/book/application-development/alloc.html), sets up networking, and passes its own HTTPS transport to `Client::new`. The example needs a `Transport` and an async executor. For standalone calls without an executor, use [`SyncTransport` and `execute_sync`](crates/client/README.md#choosing-an-execution-mode). The client buffers the response body in memory, so start polling with `GetUpdates::new().limit(1)`.
-
-The C3 CPU lacks atomic operations needed for `Arc`. When a route matches, the router clones the handler, middleware, and access-check functions, so they must implement `Clone`. On classic ESP32, keep `Arc` in internal RAM due to [PSRAM atomic restrictions](https://docs.espressif.com/projects/rust/book/application-development/alloc.html#psram).
-
-## Verification
-
-Requires Rust (toolchain version and components are pinned in [rust-toolchain.toml](rust-toolchain.toml)). A full `lint` run also needs `cargo-machete` and `cargo-deny` (`just` and `cargo-nextest` are optional).
-
-```sh
-cargo relega test agents    # portable events, CBOR, device, room, simulator, webchat/webrooms, Discord, and Telegram scenes
-cargo relega test cluster   # simulator, 64-seed DST/BFS, live TCP+mTLS cluster-net, cluster-telegram, and Jepsen linearizability
-cargo relega test client    # contract for all requests and transport tests without network
-cargo relega test http      # reqwest, ureq, shared HTTP rules, and local test server
-cargo relega test runtime   # registry, queues, polling, supervision, waits, roles, commands, albums, and outbound queue/broadcast
-cargo relega test testing   # testing DSL, dialog snapshot suite, updates, routing, middleware, replies, keyboards, reactions, and scenarios
-cargo relega test consumer  # 5 standalone external consumers (echo, client, minimal-bot, adapters-bot, mixed-consumer) on Bot API 10.5
-cargo relega test backends  # live Docker/CI PostgreSQL 17, Redis 7.4, and Valkey 8 KV, durable host, and persistent flow suites
-cargo relega tla            # TLC formal model checking (>105M states across specs/tla/)
-cargo relega bench          # release-mode cluster actor load, 100k-key scale, isolation, and auto-migration benchmarks
-cargo relega check          # all static gates + workspace tests + opt-in feature suites + strict rustdoc (-D warnings)
-cargo relega lint           # graph, api-check, codegen --check, style, fmt, feature checks, clippy, machete, cargo-deny
-cargo relega codegen        # regenerate Bot API model, requests, and tables
-cargo relega api-diff       # semantic diff between Bot API 10.4 baseline and 10.5
-cargo relega graph          # verify and print the workspace dependency graph
-just nextest                # run tests under cargo-nextest + doctests
-```
-
-## Workspace layout
-
-| Crate | Purpose | Boundaries (`cargo relega graph`) |
-| --- | --- | --- |
-| [`relega-core`](crates/core/README.md) | Typed actors, aggregates, messaging contracts, plugins, routes, short waits, scenes, and optional CBOR (`RLCB`) | `no_std` with `alloc`. `cbor`, `regex`, and `telegram` are feature-gated |
-| [`relega-storage`](crates/storage/README.md) | Portable KV, versioned sessions, shared store, deduplication, failure log, schedules, durable host, workflows, and event-sourced replay | Depends only on `relega-core`; zero Tokio or Telegram deps |
-| [`relega-sqlite`](crates/sqlite/README.md) | File-backed SQLite WAL (`synchronous=FULL`) `SqliteStore` and `SqliteDurableHost` | Depends only on `relega-core`, `relega-storage`, `rusqlite`; zero Tokio or Telegram deps |
-| [`relega-postgres`](crates/postgres/README.md) | PostgreSQL 17 `PostgresKvStore` and multi-record `PostgresDurableHost` | Opt-in `Build::PostgresBackend`; excluded from minimal, core, storage, and Redis builds |
-| [`relega-redis`](crates/redis/README.md) | Redis 7.4 and Valkey 8 `RedisKvStore` with atomic Lua 5.1 CAS and opaque-cursor `SCAN` | Opt-in `Build::RedisBackend`; excluded from minimal, core, storage, and PostgreSQL builds |
-| [`relega-flow`](crates/flow/README.md) | Persistent `Flow`, multi-flow registry/composition/subflows/fork-join, and live-message `Dialog` + 9 widgets + subdialogs | Default build has zero Tokio or Telegram deps; optional `telegram` and `dialog` features |
-| [`relega-i18n`](crates/i18n/README.md) | Transport-agnostic localization (memory/JSON/TOML/dir), BCP-47 fallbacks, and East Slavic/English plurals | Default build has zero Tokio or Telegram deps; optional `telegram` adds `SetMyCommands` helpers |
-| [`relega-webapp`](crates/webapp/README.md) | Telegram Mini Apps `InitData` parsing and HMAC-SHA256 / Ed25519 verification (`VerifiedInitData`) | `Build::WebApp`; zero HTTP, Tokio, or SQLite deps |
-| [`relega-device`](crates/device/README.md) | `#![no_std]` two-slot CRC32 `FlashStore` and Sans-I/O MQTT 5 QoS 1 engine | Depends only on `relega-core` (`cbor`); cross-builds for ESP32-C3/C6/Xtensa |
-| [`relega-tokio`](crates/tokio/README.md) | Per-key bounded queues, supervision, scheduler/jobs, and optional Telegram polling, webhook core, request queue/broadcast, roles, commands, and albums | Default neutral runtime has zero Telegram deps; `telegram` feature adds Bot API integration |
-| [`relega-axum`](crates/axum/README.md) | Thin Axum 0.8 webhook adapter with constant-time secret verification, zero-byte `401`, and streaming `413` | Opt-in behind `relega` feature `axum`; excluded from default/minimal facade builds |
-| [`relega-cluster`](crates/cluster/README.md) | Replicated Paxos/ownership protocol, Joint Consensus `Reconfigure`, compaction, DST, and BFS checker | Sans-I/O, `no_std` with `alloc`, zero dependencies |
-| [`relega-cluster-net`](crates/cluster-net/README.md) | Live TCP+mTLS voters (`ClusterNode`), `DiskReplicaStore` (`fsync`), SWIM/HRW, chunked `InstallSnapshot`, opt-in `AutoMigrationController`, and external delivery | Depends only on `relega-cluster` at runtime; zero Telegram or SQLite deps |
-| [`relega-cluster-telegram`](crates/cluster-telegram/README.md) | Opt-in Telegram webhook, polling, and outbox worker bridge over `ClusterNode` | Isolated in `Build::ClusterTelegram`; never leaks Telegram into `relega-cluster-net` |
-| [`relega`](src/lib.rs) | Facade with Telegram models, client, router/scenes, and actor APIs | `reqwest` and `flow` enabled by default; `dialog`, `i18n`, `webapp`, `regex`, `ureq`, `tokio`, and `axum` are opt-in |
-| [`relega-types`](crates/types/README.md) | Generated Telegram Bot API types, serde codecs, `method_info`, `update_info`, primitives (`ChatId`) | Runtime dependencies limited to `serde` and `serde_json`. The totality check covers decoding paths |
-| [`relega-client`](crates/client/README.md) | Typed requests, files/albums/downloads, inline/payments/reactions, transforms, retries, and response parsing | Runtime deps limited to `relega-types`, `serde`, `serde_json`, and `thiserror` |
-| [`relega-http`](crates/http/README.md) | URL and token validation, timeouts, and HTTP errors | Shared layer for both adapters with no network I/O |
-| [`relega-reqwest`](crates/reqwest/README.md) | Async connection pool, JSON, and multipart | Runs on the application's Tokio runtime |
-| [`relega-ureq`](crates/ureq/README.md) | Sync connection pool, JSON, and multipart | Runs on the calling thread without Tokio |
-| [`relega-macros`](crates/macros/README.md) | `#[derive(BotCommands)]`, `#[derive(Scene)]`, `#[derive(FlowStep)]`, `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`, and `dialog!` | Standard `proc_macro` only; zero external dependencies |
-| [`relega-testing`](crates/testing/README.md) | Conversation DSL, `click("label")`, mock stubs, concurrent `rig` (`tokio`), and `DialogDriver`/render/graph snapshots (`dialog`) | Default and `dialog` builds are HTTP- and Tokio-free; `dev-dependencies` only |
-| [`relega-room`](examples/room/README.md) | Portable room, `GroupRoom`, registration, and ESP32 device adapter | `no_std` with `alloc`. The cluster is used in host tests only |
-| [`relega-webchat`](examples/webchat/README.md) | Local anonymous WebSocket demo | Uses core and registry without Telegram |
-| [`relega-webrooms`](examples/webrooms/README.md) | Authenticated multi-user rooms with `v = 2` SQLite and live cluster recovery | Zero Telegram; SQLite opt-in via `--features durable` |
-| [`relega-discord`](examples/discord/README.md) | Standalone Discord adapter on `twilight` 0.18 | Zero Telegram; SQLite outbox opt-in via `--features durable` |
-| [`relega-group`](examples/group/README.md) | Group bot with personal/group/global SQLite counters, `/remind` restart, two-worker CAS, and scoped command menus | Example binary over `relega-sqlite`, `relega-storage`, and `relega-tokio` |
-| [`relega-webhook-example`](examples/webhook/README.md) | Embedded Telegram webhook inside an existing Axum app | Uses `relega` with `--no-default-features --features axum` |
-| [`relega-restaurant`](examples/restaurant/README.md) | Bella Vista restaurant booking bot with live-message dialogs, widgets, RU/EN i18n, snapshots, and SQLite OS crash matrix | Example binary with RU/EN TOML catalogs and UI/graph snapshots |
-| [`relega-store`](examples/store/README.md) | Store bot with deep links, inline pagination, Stars/fiat payments, pre-checkout priority, paid media, and durable fulfillment | Example binary with priority-lane pre-checkout and SQLite idempotent fulfillment |
-| [`xtask`](xtask/README.md) | Workspace automation for `graph`, `codegen`, `api-check`, `style`, `lint`, `test`, `tla`, `bench`, and `doc` | No internal dependencies |
-
-## Quality gates and guardrails
-
-`cargo relega check` runs the following checks. The [development guide](docs/dx.md#behavior) lists the separate suites for feature isolation, device builds, and runtime behavior.
-
-| Gate | What it checks |
+| Crate | Purpose |
 | --- | --- |
-| Compiler and Clippy | The [workspace](Cargo.toml) forbids unsafe code and denies unused results. Clippy covers all targets and features with warnings denied, including the [project restrictions](clippy.toml) |
-| `graph` | Check workspace dependencies and binary targets against Cargo metadata. Resolve minimal builds independently so another crate's features cannot hide an unwanted dependency |
-| `codegen --check` and `api-check` | Reproduce generated files, require a retry classification for every method, and verify the [pinned contract](codegen/api.json), metadata, generated tables, and README version |
-| `style` | Reject immediately invoked closures, check decoding paths for panics, audit crate manifests/READMEs, and verify [CI workflow invariants](.github/workflows/ci.yml) |
-| Dependencies and docs | Run `cargo machete`, `cargo deny check` with [deny.toml](deny.toml), workspace tests, and Rustdoc with warnings denied |
+| [`relega`](src/lib.rs) | Umbrella facade (`prelude`, `Ctx`, `Router`, `Scene`, `BotCommands`, `CallbackData`, `reqwest` & `flow` by default; `tokio`, `axum`, `dialog`, `i18n`, `fluent`, `webapp`, `ureq`, `metrics`, `storage`, `regex` opt-in) |
+| [`relega-types`](crates/types/README.md) · [`relega-client`](crates/client/README.md) | Generated Bot API 10.5 types (`no_std + alloc`) and transport-independent client (all 194 requests, streaming drafts, rich messages, payments, inline, retries) |
+| [`relega-reqwest`](crates/reqwest/README.md) · [`relega-ureq`](crates/ureq/README.md) | Async (Tokio) and blocking sync (no-Tokio) HTTP adapters sharing [`relega-http`](crates/http/README.md) |
+| [`relega-core`](crates/core/README.md) · [`relega-macros`](crates/macros/README.md) | `#![no_std]` actor/aggregate/router/scene core and zero-dependency proc-macros |
+| [`relega-tokio`](crates/tokio/README.md) · [`relega-axum`](crates/axum/README.md) | Per-key actor registry, long polling, multi-bot, priority outbound queue, broadcasts, scheduler, and Axum 0.8 webhook adapter |
+| [`relega-flow`](crates/flow/README.md) | Persistent multi-step flows and live-message `Dialog` engine (`dialog!`, `#[derive(DialogForm)]`, 9 widgets, nested subdialogs) |
+| [`relega-storage`](crates/storage/README.md) · [`relega-sqlite`](crates/sqlite/README.md) · [`relega-postgres`](crates/postgres/README.md) · [`relega-redis`](crates/redis/README.md) | Portable KV, versioned sessions, `SharedStore`, two-transaction `DurableHost`, event sourcing, and database drivers |
+| [`relega-i18n`](crates/i18n/README.md) · [`relega-webapp`](crates/webapp/README.md) | Compile-time-checked TOML/JSON/Fluent localization and Telegram Mini Apps / Login Widget cryptographic verification |
+| [`relega-testing`](crates/testing/README.md) | Offline `conversation()` DSL, `stateful_telegram()`, concurrent `rig`, and `DialogDriver` snapshots |
+| [`relega-device`](crates/device/README.md) · [`relega-cluster`](crates/cluster/README.md) · [`relega-cluster-net`](crates/cluster-net/README.md) · [`relega-cluster-telegram`](crates/cluster-telegram/README.md) | `#![no_std]` ESP32 `FlashStore` + MQTT 5, Sans-I/O Paxos core, live TCP+mTLS cluster, and cluster Telegram bridge |
+
+See [Workspace Layout & Boundaries](docs/dx.md#workspace-layout) for the complete workspace crate matrix and dependency rules.
+
+## How Relega compares
+
+Relega brings the router, filter, FSM, and declarative-dialog ergonomics of [aiogram](https://docs.aiogram.dev/) and [Telega](https://github.com/bondiano/telega-gleam) to Rust's static type system — with per-key actors, compile-time DSLs, and an explicit durability ladder up to `no_std` and replicated clusters.
+
+| | Relega (Rust) | [teloxide](https://github.com/teloxide/teloxide) (Rust) | [telers](https://github.com/Desiders/telers) (Rust) | [aiogram](https://docs.aiogram.dev/) (Python) | [Telega](https://github.com/bondiano/telega-gleam) (Gleam) |
+| --- | --- | --- | --- | --- | --- |
+| **Bot API & types** | Bot API 10.5, generated & CI-checked | 9.1 (0.17 release) | 10.5 (beta) | full, runtime (pydantic) | 10.4, generated & CI-checked |
+| **DI & routing safety** | compile-time (`Provides<T>`, `Grant<T>`) | runtime `dptree` check at startup | extractors | runtime | static (typed `Context`) |
+| **Concurrency** | bounded FIFO actor per key | keyed queue (chat-keyed dialogue) | spawned tasks + optional isolation | asyncio tasks | OTP supervised actor per chat |
+| **Declarative live UIs** | built in (`dialog!`, `DialogForm`, 9 widgets) | manual / external | manual | separate `aiogram-dialog` | built in (`telega/dialog`) |
+| **Crash recovery** | SQLite/Postgres `DurableHost`, Redis, TCP+mTLS Paxos | dialogue storage | FSM storage | FSM storage | pluggable KV storage |
+| **Non-Telegram / `no_std`** | yes (`relega-core`, WebSockets, Discord, ESP32) | Telegram + Tokio | Telegram + Tokio | Telegram + asyncio | Telegram + BEAM |
+| **Ecosystem size** | young | large (Rust) | growing (Rust) | large | small and young |
+
+See the [Rust Telegram Bot Libraries survey](docs/rust-telegram-bots.md) and migration guides from [teloxide](docs/migration-from-teloxide.md), [aiogram v3](docs/migration-from-aiogram.md), and [Telega](docs/migration-from-telega.md).
+
+## Examples
+
+Every example runs locally without an external token or database (see the full [Examples catalog](examples/README.md)):
+
+**Telegram bots**
+1. [`templates/bot`](templates/bot/README.md) — Minimal production starter (`BotCommands`, `CallbackData`, `Ctx`, `text![]`, `polling_from_env`)
+2. [`echo`](crates/tokio/examples/echo/main.rs) — Long polling with graceful shutdown sharing one `app(api)` between tests and runtime
+3. [`admin_feature`](examples/admin_feature/admin.rs) — Pluggable admin module with `#[derive(Scene)]`, `impl_scene!`, `Grant<MediaAdmin>`, and middleware
+4. [`group`](examples/group/README.md) — Personal, group, and global SQLite counters + persisted `/remind` jobs across restarts
+5. [`webhook`](examples/webhook/README.md) — Embedding `relega::axum::webhook_router` alongside existing Axum routes + `/healthz`
+6. [`restaurant`](examples/restaurant/README.md) — Bella Vista booking bot with `dialog!`, `DialogForm`, `RadioChoice`, RU/EN i18n, snapshots, and SQLite crash recovery
+7. [`store`](examples/store/README.md) — Deep links, inline pagination, Telegram Stars & fiat payments, priority pre-checkout, paid media, and idempotent fulfillment
+8. [`esp32.rs`](examples/esp32.rs) — `#![no_std]` Telegram `/status` bot cross-compiled for ESP32-C3, ESP32-C6, and Classic ESP32
+
+**Multi-channel & portable agents (zero Telegram)**
+9. [`webchat`](examples/webchat/README.md) — Local WebSocket chat sharing `Profile::step` across reconnects
+10. [`webrooms`](examples/webrooms/README.md) — Authenticated multi-user rooms with resumable cursors, SQLite WAL, and live 3-voter cluster handoff
+11. [`discord`](examples/discord/README.md) — Standalone Discord adapter (`twilight` 0.18) with optional SQLite `Unknown` outbox
+12. [`room`](examples/room/README.md) — `#![no_std]` aggregate, ESP32 device entry point, CBOR wire fixtures, and cluster replication test
 
 ## Documentation
 
-| Question | Guide |
-| --- | --- |
-| How do I build a Telegram bot with routing, dialogs, and payments? | [Telegram Bot Guide](docs/telegram-guide.md) · [Examples catalog](examples/README.md) · [Migrating from Telega](docs/migration-from-telega.md) |
-| How do I persist sessions, schedules, durable turns, or events? | [Storage & Persistence](docs/storage.md) · [Messaging & Recovery](docs/messaging.md) · [Durable turns spec](docs/decisions/proposed/architecture/durable-turns.md) |
-| How do I run across multiple nodes or on ESP32? | [Distributed Clusters](docs/cluster.md) · [Formal TLA+ specs](specs/tla/README.md) · [Embedded & ESP32 Guide](docs/esp32.md) |
-| How do I test bots, dialogs, crashes, and backends? | [Testing Guide](docs/testing.md) · [Testing crate](crates/testing/README.md) · [Development & Checks](docs/dx.md) |
-| How do I deploy, upgrade, or recover in production? | [Operations Guide](docs/operations.md) · [Local polling ADR](docs/decisions/accepted/architecture/polling.md) · [Library comparison](docs/rust-telegram-bots.md) |
-| Where does a change belong in the workspace? | [Architecture & crate graph](docs/architecture.md) · [Process diagrams (TLA+ & D2)](docs/diagrams/README.md) · [Decision records](docs/decisions/README.md) · [Automation](xtask/README.md) · [Generator](codegen/README.md) |
+All guides, architecture references, migration docs, ADRs, and diagrams live in the **[Documentation Hub (`docs/README.md`)](docs/README.md)** and build into a searchable static site via `cargo relega book` (`just book-serve` for live preview):
+
+- [Bot API 10.5](docs/bot-api-10.5.md) · [Compile-time DSLs](docs/dsl.md) · [Router & Commands](docs/router.md) · [Client & Transports](docs/client.md) · [Replies, Formatting & Streaming](docs/replies.md)
+- [Short Waits & Scenes](docs/scenes.md) · [Persistent Flows](docs/flows.md) · [Live-Message Dialogs](docs/dialogs.md) · [Dependency Injection](docs/dependency-injection.md)
+- [Storage & Persistence](docs/storage.md) · [Telegram Ecosystem & Intake](docs/telegram-guide.md) · [Testing Guide](docs/testing.md) · [Operations Guide](docs/operations.md)
+- [Portable Agents (No Telegram)](docs/portable-agents.md) · [Architecture](docs/architecture.md) · [Messaging & Recovery](docs/messaging.md) · [Distributed Clusters](docs/cluster.md) · [Embedded & ESP32](docs/esp32.md)
+- [Development & Quality Gates](docs/dx.md) · [LLM Coding Guide](docs/llm-guide.md) ([`llms.txt`](llms.txt))
+
+## Development
+
+Requires Rust (`rust-toolchain.toml` pins the exact channel).
+
+```sh
+cargo relega check       # static gates, workspace tests, opt-in feature suites, strict rustdoc
+cargo relega test        # run all workspace tests (or pass: agents, cluster, client, runtime, testing, backends)
+cargo relega lint        # graph, api-check, codegen --check, style, fmt, clippy, machete, cargo-deny
+cargo relega doc         # build workspace + isolated minimal-feature rustdoc with -D warnings
+cargo relega book        # build generated mdBook documentation site into target/book (--serve for live reload)
+```
+
+See [Development & Workspace Layout](docs/dx.md) for all `cargo relega` commands, quality gates, and ESP32 cross-compilation.
 
 Relega is named after the electrical relay in its logo.
 

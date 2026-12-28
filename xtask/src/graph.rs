@@ -233,6 +233,17 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             "Mini App verification crate leaked into {build:?} build: {package} -> relega-webapp"
         );
     }
+    if names.contains("metrics") {
+        bail!("opt-in metrics crate leaked into default {build:?} build: {package} -> metrics");
+    }
+    if names.contains("fluent-bundle") {
+        bail!(
+            "opt-in fluent-bundle crate leaked into default {build:?} build: {package} -> fluent-bundle"
+        );
+    }
+    if package == "relega-tokio" && names.contains("relega-storage") {
+        bail!("opt-in relega-storage leaked into default relega-tokio build");
+    }
     Ok(())
 }
 
@@ -370,6 +381,7 @@ fn check_binary_targets(from: &str, targets: &[Target], errors: &mut Vec<String>
         "relega-restaurant" => &["relega-restaurant"],
         "relega-store" => &["relega-store"],
         "relega-webhook-example" => &["relega-webhook"],
+        "relega-bench" => &["relega-bench"],
         _ => &[],
     };
     for target in targets {
@@ -493,7 +505,7 @@ fn permitted_storage_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                 (kind, to),
                 (
                     "normal",
-                    "relega-core" | "serde_json" | "thiserror" | "toml"
+                    "relega-core" | "relega-macros" | "serde_json" | "thiserror" | "toml"
                 ) | (
                     "dev",
                     "pretty_assertions"
@@ -503,7 +515,12 @@ fn permitted_storage_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                         | "relega-types"
                         | "tempfile"
                 )
-            ) || (kind == "normal" && optional && matches!(to, "relega-client" | "relega-types")),
+            ) || (kind == "normal"
+                && optional
+                && matches!(
+                    to,
+                    "relega-client" | "relega-types" | "fluent-bundle" | "unic-langid"
+                )),
         ),
         "relega-postgres" => Some(matches!(
             (kind, to),
@@ -585,11 +602,14 @@ fn permitted_runtime_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                     "relega-core" | "relega-client" | "tokio" | "thiserror" | "tracing"
                 ) | (
                     "dev",
-                    "relega-testing" | "relega-reqwest" | "serde_json" | "tokio"
+                    "relega-storage" | "relega-testing" | "relega-reqwest" | "serde_json" | "tokio"
                 )
             ) || (kind == "normal"
                 && optional
-                && matches!(to, "serde" | "serde_json" | "getrandom")),
+                && matches!(
+                    to,
+                    "serde" | "serde_json" | "getrandom" | "metrics" | "relega-storage"
+                )),
         ),
         "relega-axum" => Some(matches!(
             (kind, to),
@@ -742,6 +762,36 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                 "pretty_assertions" | "relega-testing" | "relega-tokio" | "tempfile" | "tokio"
             )
         )),
+        "relega-bench" => Some(matches!(
+            (kind, to),
+            (
+                "normal",
+                "axum"
+                    | "clap"
+                    | "hmac"
+                    | "relega-axum"
+                    | "relega-client"
+                    | "relega-cluster"
+                    | "relega-core"
+                    | "relega-flow"
+                    | "relega-i18n"
+                    | "relega-macros"
+                    | "relega-reqwest"
+                    | "relega-sqlite"
+                    | "relega-storage"
+                    | "relega-testing"
+                    | "relega-tokio"
+                    | "relega-types"
+                    | "relega-webapp"
+                    | "reqwest"
+                    | "serde"
+                    | "serde_json"
+                    | "sha2"
+                    | "tempfile"
+                    | "thiserror"
+                    | "tokio"
+            ) | ("dev", "pretty_assertions")
+        )),
         _ => None,
     }
 }
@@ -788,12 +838,15 @@ fn permitted(
                 } else {
                     ALLOWED_CLIENT_RUNTIME_DEPS
                 };
-                !is_forbidden_adapter_crate(to) && (kind == "dev" || allowed.contains(&to))
+                !is_forbidden_adapter_crate(to)
+                    && (kind == "dev"
+                        || allowed.contains(&to)
+                        || (from == "relega-client" && optional && to == "metrics"))
             }
             "relega-testing" => {
-                to == "serde_json"
+                matches!(to, "serde" | "serde_json")
                     || (to == "tokio" && (optional || kind == "dev"))
-                    || (kind == "dev" && matches!(to, "insta" | "pretty_assertions" | "serde"))
+                    || (kind == "dev" && matches!(to, "insta" | "pretty_assertions"))
             }
             "relega-http" => matches!(to, "url" | "serde_json" | "thiserror"),
             "relega-ureq" => {
@@ -843,7 +896,8 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-group"
             | "relega-restaurant"
             | "relega-store"
-            | "relega-webhook-example" => &[],
+            | "relega-webhook-example"
+            | "relega-bench" => &[],
             "relega-core" | "relega-client" => &["relega-types"],
             "relega-http" => &["relega-client"],
             "relega-reqwest" | "relega-ureq" => &["relega-client", "relega-http"],

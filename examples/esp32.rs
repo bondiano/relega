@@ -9,7 +9,6 @@ use relega::client::{Execute, requests::SendMessage};
 use relega::router::{CommandArgsError, Router, allow_chats, bot_commands};
 
 #[derive(BotCommands, Debug, PartialEq, Eq)]
-#[command(crate = relega)]
 enum DeviceCommand {
     /// Report device status
     Status,

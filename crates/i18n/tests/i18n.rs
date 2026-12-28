@@ -588,7 +588,7 @@ mod telegram_tests {
 
     use pretty_assertions::assert_eq;
     use relega_core::bot::{Actor, Bot, Change, Context, Plugin, Program};
-    use relega_core::format::RichText;
+    use relega_core::format::StyledText;
     use relega_i18n::telegram::{
         build_set_my_commands, build_set_my_commands_for_locale, resolve_telegram_locale,
         user_language_code,
@@ -630,8 +630,8 @@ mod telegram_tests {
             );
             enter_scope(&ctx.scope(), Arc::clone(&ctx.deps.catalog), locale);
             let raw = t_in(&ctx.scope(), "prompt", &[("tag", "<script>")]);
-            // Telegram adapter uses RichText HTML formatting independently of Web escaping.
-            let tg_html = RichText::new().bold(raw).to_html();
+            // Telegram adapter uses StyledText HTML formatting independently of Web escaping.
+            let tg_html = StyledText::new().bold(raw).to_html();
             ctx.deps.rendered.lock().expect("tg").push(tg_html);
             ready(Ok(Change::Handled))
         }

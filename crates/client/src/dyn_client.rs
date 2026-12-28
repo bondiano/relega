@@ -10,7 +10,7 @@ use core::error::Error;
 use core::fmt;
 use core::pin::Pin;
 
-use crate::middleware::{GetMeCache, Transformer};
+use crate::middleware::{CallbackAnswerTracker, GetMeCache, HasCallbackAnswerTracker, Transformer};
 use crate::retry::{Jitter, RetryPolicy, Sleeper};
 use crate::{
     Client, ClientError, Execute, Multipart, ParseMode, Request, Transport, TransportErrorKind,
@@ -200,6 +200,7 @@ impl DynClient {
         Self(Client {
             transport: DynTransport::new(client.transport),
             pipeline: client.pipeline,
+            callback_tracker: client.callback_tracker,
         })
     }
 
@@ -234,6 +235,25 @@ impl DynClient {
     #[must_use]
     pub fn with_get_me_cache(self, cache: GetMeCache) -> Self {
         Self(self.0.with_get_me_cache(cache))
+    }
+
+    /// Observe successful direct `answerCallbackQuery` calls in the supplied
+    /// [`CallbackAnswerTracker`].
+    #[must_use]
+    pub fn with_callback_answer_tracker(self, tracker: CallbackAnswerTracker) -> Self {
+        Self(self.0.with_callback_answer_tracker(tracker))
+    }
+
+    /// Enable built-in observation of direct `answerCallbackQuery` calls on this client.
+    #[must_use]
+    pub fn with_callback_answer_tracking(self) -> Self {
+        Self(self.0.with_callback_answer_tracking())
+    }
+
+    /// Borrow the attached [`CallbackAnswerTracker`], if callback tracking is enabled.
+    #[must_use]
+    pub const fn callback_answer_tracker(&self) -> Option<&CallbackAnswerTracker> {
+        self.0.callback_answer_tracker()
     }
 
     /// Configure an explicit [`RetryPolicy`] and async [`Sleeper`].
@@ -271,6 +291,12 @@ impl<R: Request> Execute<R> for DynClient {
 
     async fn execute(&self, request: R) -> Result<R::Output, Self::Error> {
         self.0.execute(request).await
+    }
+}
+
+impl HasCallbackAnswerTracker for DynClient {
+    fn callback_answer_tracker(&self) -> Option<CallbackAnswerTracker> {
+        self.0.callback_answer_tracker().cloned()
     }
 }
 

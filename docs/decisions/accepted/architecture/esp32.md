@@ -1,6 +1,6 @@
 # Relega on ESP32 with `no_std` and `alloc`
 
-**Status — accepted and implemented for library builds.** [Build commands](../../../../README.md#building-for-esp32) · [Embedded & ESP32 Guide](../../../esp32.md)
+**Status — accepted and implemented for library builds.** [Build commands](../../../esp32.md#builds) · [Embedded & ESP32 Guide](../../../esp32.md)
 
 ## Problem
 

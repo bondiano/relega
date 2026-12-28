@@ -689,7 +689,7 @@ fn typed_command_args_from_str_usage_reply_and_other_bot_bypass() {
                 s.limit = value;
                 Ok(Change::Set(s))
             },
-            usage_reply(|err| format!("Usage: /limit <number> ({err})")),
+            usage_reply::<_, MockClient, _>(|err| format!("Usage: /limit <number> ({err})")),
         ),
     );
 

@@ -4,6 +4,7 @@ mod api_diff;
 mod api_watch;
 mod backends;
 mod bench;
+mod book;
 mod codegen;
 mod consumer;
 mod graph;
@@ -12,7 +13,7 @@ mod tla;
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitCode};
 
 use clap::{CommandFactory, Parser, Subcommand};
 use miette::{IntoDiagnostic, Result, WrapErr, bail};
@@ -66,12 +67,48 @@ enum CliCommand {
     },
     /// Build workspace documentation with `-D warnings`
     Doc,
+    /// Build or serve the generated mdBook documentation site (`target/book`)
+    Book {
+        /// Serve the book locally with live reload
+        #[arg(long)]
+        serve: bool,
+        /// Open the built or served book in the default browser
+        #[arg(long)]
+        open: bool,
+        /// Also build workspace rustdoc and bundle it under `target/book/api`
+        #[arg(long)]
+        with_api: bool,
+    },
+    /// Internal mdBook preprocessor invoked by `book.toml`
+    #[command(hide = true)]
+    BookPreprocess {
+        /// Optional `supports <renderer>` probe from mdBook
+        #[arg(value_name = "ARG")]
+        args: Vec<String>,
+    },
     /// Run TLA+ / TLC formal model checking on `specs/tla/`
     Tla,
-    /// Run release-mode cluster load, auto-migration, and isolation benchmarks
-    Bench,
+    /// Run release-mode benchmarks (internal, scenarios, cluster, dispatch, or all)
+    Bench {
+        #[command(subcommand)]
+        suite: Option<BenchSuite>,
+    },
     /// Run lint, workspace tests, and strict rustdoc checks
     Check,
+}
+
+#[derive(Clone, Copy, Debug, Subcommand, PartialEq, Eq)]
+pub(crate) enum BenchSuite {
+    /// Run internal Relega subsystem microbenchmarks (I1..I9)
+    Internal,
+    /// Run end-to-end Telegram bot scenarios (S1..S6) against local mock Bot API
+    Scenarios,
+    /// Run cluster actor scale, isolation, and auto-migration benchmarks
+    Cluster,
+    /// Run static dispatch Future-size and latency probe
+    Dispatch,
+    /// Run internal, scenarios, dispatch, and cluster benchmarks in sequence
+    All,
 }
 
 #[derive(Clone, Copy, Debug, Subcommand, PartialEq, Eq)]
@@ -100,7 +137,7 @@ enum TestSuite {
     Backends,
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
     run(cli)
 }
@@ -111,11 +148,11 @@ pub(crate) fn root() -> &'static Path {
         .expect("xtask lives inside the workspace")
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(cli: Cli) -> Result<ExitCode> {
     let Some(subcommand) = cli.command else {
         Cli::command().print_help().into_diagnostic()?;
         println!();
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     };
     match subcommand {
         CliCommand::Graph => graph::check()?,
@@ -138,11 +175,24 @@ fn run(cli: Cli) -> Result<()> {
         CliCommand::Lint => lint()?,
         CliCommand::Test { suite } => run_test_suite(suite)?,
         CliCommand::Doc => doc()?,
+        CliCommand::Book {
+            serve,
+            open,
+            with_api,
+        } => book::run(root(), serve, open, with_api)?,
+        CliCommand::BookPreprocess { args } => {
+            let supports = if args.first().map(String::as_str) == Some("supports") {
+                args.get(1).map(String::as_str)
+            } else {
+                None
+            };
+            return book::preprocess(supports);
+        }
         CliCommand::Tla => tla::run(root())?,
-        CliCommand::Bench => bench::run()?,
+        CliCommand::Bench { suite } => bench::run(suite)?,
         CliCommand::Check => check()?,
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn check() -> Result<()> {
@@ -614,7 +664,23 @@ mod tests {
         assert_eq!(parse(&["tla"]).expect("tla").command, Some(CliCommand::Tla));
         assert_eq!(
             parse(&["bench"]).expect("bench").command,
-            Some(CliCommand::Bench)
+            Some(CliCommand::Bench { suite: None })
+        );
+        assert_eq!(
+            parse(&["bench", "internal"])
+                .expect("bench internal")
+                .command,
+            Some(CliCommand::Bench {
+                suite: Some(BenchSuite::Internal),
+            })
+        );
+        assert_eq!(
+            parse(&["bench", "scenarios"])
+                .expect("bench scenarios")
+                .command,
+            Some(CliCommand::Bench {
+                suite: Some(BenchSuite::Scenarios),
+            })
         );
         assert_eq!(
             parse(&["check"]).expect("check").command,

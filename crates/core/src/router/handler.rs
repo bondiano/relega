@@ -4,7 +4,7 @@
 use core::cell::Cell;
 use core::fmt;
 use core::marker::PhantomData;
-use core::ops::Deref;
+use core::ops::{BitAnd, BitOr, Deref, Not};
 
 use super::{Next, Proceed, ResultOf, Routable};
 
@@ -200,6 +200,152 @@ impl<U: Routable, F: Fn(&U::Message) -> bool + Send + Sync> Predicate<U, ()> for
     }
 }
 
+impl<U: Routable, MA, MB, A, B, Rhs> BitAnd<Rhs> for AndPredicate<A, B, U, MA, MB>
+where
+    A: Predicate<U, MA>,
+    B: Predicate<U, MB>,
+    Rhs: Predicate<U>,
+{
+    type Output = AndPredicate<Self, Rhs, U>;
+
+    fn bitand(self, rhs: Rhs) -> Self::Output {
+        AndPredicate(self, rhs, PhantomData)
+    }
+}
+
+impl<U: Routable, MA, MB, A, B, Rhs> BitOr<Rhs> for AndPredicate<A, B, U, MA, MB>
+where
+    A: Predicate<U, MA>,
+    B: Predicate<U, MB>,
+    Rhs: Predicate<U>,
+{
+    type Output = OrPredicate<Self, Rhs, U>;
+
+    fn bitor(self, rhs: Rhs) -> Self::Output {
+        OrPredicate(self, rhs, PhantomData)
+    }
+}
+
+impl<U: Routable, MA, MB, A, B> Not for AndPredicate<A, B, U, MA, MB>
+where
+    A: Predicate<U, MA>,
+    B: Predicate<U, MB>,
+{
+    type Output = NotPredicate<Self, U>;
+
+    fn not(self) -> Self::Output {
+        NotPredicate(self, PhantomData)
+    }
+}
+
+impl<U: Routable, MA, MB, A, B, Rhs> BitAnd<Rhs> for OrPredicate<A, B, U, MA, MB>
+where
+    A: Predicate<U, MA>,
+    B: Predicate<U, MB>,
+    Rhs: Predicate<U>,
+{
+    type Output = AndPredicate<Self, Rhs, U>;
+
+    fn bitand(self, rhs: Rhs) -> Self::Output {
+        AndPredicate(self, rhs, PhantomData)
+    }
+}
+
+impl<U: Routable, MA, MB, A, B, Rhs> BitOr<Rhs> for OrPredicate<A, B, U, MA, MB>
+where
+    A: Predicate<U, MA>,
+    B: Predicate<U, MB>,
+    Rhs: Predicate<U>,
+{
+    type Output = OrPredicate<Self, Rhs, U>;
+
+    fn bitor(self, rhs: Rhs) -> Self::Output {
+        OrPredicate(self, rhs, PhantomData)
+    }
+}
+
+impl<U: Routable, MA, MB, A, B> Not for OrPredicate<A, B, U, MA, MB>
+where
+    A: Predicate<U, MA>,
+    B: Predicate<U, MB>,
+{
+    type Output = NotPredicate<Self, U>;
+
+    fn not(self) -> Self::Output {
+        NotPredicate(self, PhantomData)
+    }
+}
+
+impl<U: Routable, MA, A, Rhs> BitAnd<Rhs> for NotPredicate<A, U, MA>
+where
+    A: Predicate<U, MA>,
+    Rhs: Predicate<U>,
+{
+    type Output = AndPredicate<Self, Rhs, U>;
+
+    fn bitand(self, rhs: Rhs) -> Self::Output {
+        AndPredicate(self, rhs, PhantomData)
+    }
+}
+
+impl<U: Routable, MA, A, Rhs> BitOr<Rhs> for NotPredicate<A, U, MA>
+where
+    A: Predicate<U, MA>,
+    Rhs: Predicate<U>,
+{
+    type Output = OrPredicate<Self, Rhs, U>;
+
+    fn bitor(self, rhs: Rhs) -> Self::Output {
+        OrPredicate(self, rhs, PhantomData)
+    }
+}
+
+impl<U: Routable, MA, A> Not for NotPredicate<A, U, MA>
+where
+    A: Predicate<U, MA>,
+{
+    type Output = NotPredicate<Self, U>;
+
+    fn not(self) -> Self::Output {
+        NotPredicate(self, PhantomData)
+    }
+}
+
+impl<F, Rhs> BitAnd<Rhs> for FnPredicate<F>
+where
+    F: Fn(&<DefaultEvent as Routable>::Message) -> bool + Send + Sync,
+    Rhs: Predicate<DefaultEvent>,
+{
+    type Output = AndPredicate<Self, Rhs>;
+
+    fn bitand(self, rhs: Rhs) -> Self::Output {
+        AndPredicate(self, rhs, PhantomData)
+    }
+}
+
+impl<F, Rhs> BitOr<Rhs> for FnPredicate<F>
+where
+    F: Fn(&<DefaultEvent as Routable>::Message) -> bool + Send + Sync,
+    Rhs: Predicate<DefaultEvent>,
+{
+    type Output = OrPredicate<Self, Rhs>;
+
+    fn bitor(self, rhs: Rhs) -> Self::Output {
+        OrPredicate(self, rhs, PhantomData)
+    }
+}
+
+impl<F> Not for FnPredicate<F>
+where
+    F: Fn(&<DefaultEvent as Routable>::Message) -> bool + Send + Sync,
+{
+    type Output = NotPredicate<Self>;
+
+    fn not(self) -> Self::Output {
+        NotPredicate(self, PhantomData)
+    }
+}
+
 /// Extension combinators for [`Predicate`] types.
 pub trait PredicateExt<U: Routable, MA>: Predicate<U, MA> + Sized {
     /// Combine two predicates with short-circuiting `AND`.
@@ -372,6 +518,67 @@ pub trait Handler<I, G, Args, Marker>: Send + Sync {
 
     /// Invoke the handler once, after selection and authorization.
     fn call(&self, input: I, grant: G, args: Args) -> Self::Task;
+}
+
+/// Marker selecting direct invocation of [`Handler`] on a matcher's raw output `I`.
+#[doc(hidden)]
+pub struct DirectHandler<M>(PhantomData<fn(M)>);
+
+/// Marker selecting fallible unwrapping of `Result<T, Err>` matcher outputs (such as
+/// `bot_commands::<Cmd>()` or `command_args::<T>(...)`), propagating `Err` via `Into<E>`.
+#[doc(hidden)]
+pub struct UnwrapHandler<M>(PhantomData<fn(M)>);
+
+/// Adapter allowing [`super::Router::on`] to accept both direct handlers (`I`) and
+/// fallible-matcher ok-handlers (`T` when the matcher outputs `Result<T, Err>` with `Err: Into<E>`).
+#[diagnostic::on_unimplemented(
+    message = "invalid handler for event `{Raw}`",
+    note = "expected an async function taking the event (or `T` for fallible `Result<T, Err>` matchers), an optional Grant<G> (with .authorize(...) on the router), then extracted parameters"
+)]
+pub trait RouteHandler<Raw, G, Args, Marker, S, E>: Send + Sync {
+    /// Invoke the route handler on the matcher's raw output.
+    fn call_route(
+        &self,
+        input: Raw,
+        grant: G,
+        args: Args,
+    ) -> impl Future<Output = ResultOf<S, E>> + Send;
+}
+
+impl<I, G, Args, M, H, S, E> RouteHandler<I, G, Args, DirectHandler<M>, S, E> for H
+where
+    I: Send,
+    G: Send,
+    Args: Send,
+    H: Handler<I, G, Args, M, Output = ResultOf<S, E>>,
+{
+    fn call_route(
+        &self,
+        input: I,
+        grant: G,
+        args: Args,
+    ) -> impl Future<Output = ResultOf<S, E>> + Send {
+        self.call(input, grant, args)
+    }
+}
+
+impl<T, Err, G, Args, M, H, S, E> RouteHandler<Result<T, Err>, G, Args, UnwrapHandler<M>, S, E>
+    for H
+where
+    T: Send,
+    Err: Into<E> + Send,
+    G: Send,
+    Args: Send,
+    S: Send,
+    E: Send,
+    H: Handler<T, G, Args, M, Output = ResultOf<S, E>>,
+{
+    async fn call_route(&self, input: Result<T, Err>, grant: G, args: Args) -> ResultOf<S, E> {
+        match input {
+            Ok(value) => self.call(value, grant, args).await,
+            Err(err) => Err(err.into()),
+        }
+    }
 }
 
 impl<U: Routable, S, D> FromContext<S, D, U> for () {

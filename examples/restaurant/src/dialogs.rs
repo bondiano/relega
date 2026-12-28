@@ -10,7 +10,7 @@ use std::fmt::Display;
 use std::process::abort;
 
 use relega_client::{ClientError, DynClient, Execute};
-use relega_core::format::RichText;
+use relega_core::format::StyledText;
 use relega_core::wait::{is_valid_email, parse_phone};
 use relega_flow::dialog::types::{
     DialogCtx, DialogMedia, Labels, RenderCtx, RenderedWindow, ShowMode, WidgetRenderCtx,
@@ -331,7 +331,7 @@ fn render_menu_categories_ui(categories: &[Category], ui: &mut menu::CategoriesU
     ui.btn_done_as(ui.t("menu.make_reservation"), "book");
     ui.btn_done_as(ui.t("menu.my_bookings"), "bookings");
     ui.rich_text(
-        RichText::new()
+        StyledText::new()
             .bold(ui.t("menu.title"))
             .text(format!("\n\n{}", ui.t("menu.categories_header"))),
     );
@@ -386,7 +386,7 @@ pub fn render_menu_items_frame(
     let rctx = RenderCtx::for_test(locale, &labels).with_translator(i18n);
     let mut ui = menu::ItemsUi::new(&rctx, RestaurantDeps::BACK_KEY);
     ui.rich_text(
-        RichText::new().bold(rctx.t_args("menu.category_title", &[("category", category_title)])),
+        StyledText::new().bold(rctx.t_args("menu.category_title", &[("category", category_title)])),
     );
     ui.btn_back_key("common.back_categories");
     ui.finish()
@@ -418,7 +418,7 @@ dialog! {
                 Ok(ctx.deps.menu.category_title(cat_id, loc))
             };
             text_fn: |_, cat_title, rctx| {
-                RichText::new().bold(rctx.t_args("menu.category_title", &[("category", cat_title)]))
+                StyledText::new().bold(rctx.t_args("menu.category_title", &[("category", cat_title)]))
             };
             widget paged_select("list", page = 4, cols = 1) {
                 items_ctx: menu_dishes_items,

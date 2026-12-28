@@ -7,8 +7,9 @@
 //! automatically bypasses the queue, and retries configured on the client execute inside
 //! the acquired [`Permit`].
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,6 +18,12 @@ use relega_client::requests::GetUpdates;
 use relega_client::{ClientError, Request};
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep};
+
+/// Built-in lane identifier used automatically for requests with `allow_paid_broadcast: true`.
+pub const PAID_BROADCAST_RULE: &str = "paid_broadcast";
+
+/// Telegram's documented paid broadcast throughput cap (1000 messages per second).
+pub const TELEGRAM_PAID_BROADCAST_RATE: u32 = 1_000;
 
 /// Admission pacing strategy within a rate window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -111,6 +118,9 @@ pub struct QueueConfig {
     pub reserve: Option<u32>,
     /// Burst vs smooth admission pacing.
     pub pacing: Pacing,
+    /// Per-second rate cap applied automatically to requests with `allow_paid_broadcast: true`
+    /// when no explicit `rule` is set (default `1000` per second, bypassing 30/s & per-chat caps).
+    pub paid_broadcast_rate: u32,
 }
 
 impl Default for QueueConfig {
@@ -131,6 +141,7 @@ impl QueueConfig {
             max_queue_size: None,
             reserve: None,
             pacing: Pacing::Burst,
+            paid_broadcast_rate: TELEGRAM_PAID_BROADCAST_RATE,
         }
     }
 
@@ -200,6 +211,13 @@ impl QueueConfig {
         self.pacing = pacing;
         self
     }
+
+    /// Override the automatic paid-broadcast rate per second (default `1000`).
+    #[must_use]
+    pub const fn paid_broadcast_rate(mut self, rate: u32) -> Self {
+        self.paid_broadcast_rate = if rate < 1 { 1 } else { rate };
+        self
+    }
 }
 
 /// Reason a request was not admitted to the [`RequestQueue`].
@@ -230,16 +248,58 @@ struct WaiterEntry {
     priority: u8,
     rule_id: Option<String>,
     chat_id: Option<i64>,
+    paid_broadcast: bool,
 }
+
+/// Fast non-cryptographic mixer for `i64` Telegram chat IDs (zero external dependencies).
+#[derive(Default)]
+struct ChatIdHasher(u64);
+
+impl Hasher for ChatIdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.wrapping_mul(0x517C_C1B7_2722_0A95) ^ u64::from(b);
+        }
+        self.0 = h;
+    }
+
+    fn write_i64(&mut self, i: i64) {
+        let mut x = i.cast_unsigned();
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+        self.0 = x ^ (x >> 31);
+    }
+}
+
+type ChatBucketMap = HashMap<i64, ChatBucket, BuildHasherDefault<ChatIdHasher>>;
 
 struct SchedulerState {
     closed: bool,
     in_flight: usize,
     next_waiter_id: u64,
+    last_chat_sweep: Instant,
     overall_admissions: VecDeque<Instant>,
-    rules: BTreeMap<String, RuleBucket>,
-    chats: BTreeMap<i64, ChatBucket>,
+    paid_broadcast_admissions: VecDeque<Instant>,
+    rules: Vec<RuleBucket>,
+    chats: ChatBucketMap,
     waiters: Vec<WaiterEntry>,
+}
+
+impl SchedulerState {
+    fn rule(&self, id: &str) -> Option<&RuleBucket> {
+        self.rules.iter().find(|b| b.rule.id == id)
+    }
+
+    fn rule_mut(&mut self, id: &str) -> Option<&mut RuleBucket> {
+        self.rules.iter_mut().find(|b| b.rule.id == id)
+    }
 }
 
 struct QueueInner {
@@ -284,12 +344,16 @@ impl fmt::Debug for Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        {
+        let should_notify = {
             let mut state = self.inner.state.lock().expect("queue lock poisoned");
             state.in_flight = state.in_flight.saturating_sub(1);
-            self.inner.prune_locked(&mut state, Instant::now());
+            self.inner
+                .prune_hot_locked(&mut state, Instant::now(), None);
+            !state.waiters.is_empty()
+        };
+        if should_notify {
+            self.inner.notify.notify_waiters();
         }
-        self.inner.notify.notify_waiters();
     }
 }
 
@@ -328,15 +392,16 @@ impl RequestQueue {
             (Some(rate), None, true) => (rate / 5).max(1).min(rate.saturating_sub(1)),
             _ => 0,
         };
-        let mut rules = BTreeMap::new();
+        let mut rules: Vec<RuleBucket> = Vec::with_capacity(config.rules.len());
         for rule in &config.rules {
-            rules.insert(
-                rule.id.clone(),
-                RuleBucket {
+            if let Some(existing) = rules.iter_mut().find(|b| b.rule.id == rule.id) {
+                existing.rule = rule.clone();
+            } else {
+                rules.push(RuleBucket {
                     rule: rule.clone(),
                     admissions: VecDeque::new(),
-                },
-            );
+                });
+            }
         }
         Self {
             inner: Arc::new(QueueInner {
@@ -348,9 +413,11 @@ impl RequestQueue {
                     closed: false,
                     in_flight: 0,
                     next_waiter_id: 1,
+                    last_chat_sweep: Instant::now(),
                     overall_admissions: VecDeque::new(),
+                    paid_broadcast_admissions: VecDeque::new(),
                     rules,
-                    chats: BTreeMap::new(),
+                    chats: ChatBucketMap::default(),
                     waiters: Vec::new(),
                 }),
             }),
@@ -410,7 +477,7 @@ impl RequestQueue {
         }
         state
             .rules
-            .values()
+            .iter()
             .any(|b| b.admissions.len() >= b.rule.rate as usize)
             || state
                 .chats
@@ -436,8 +503,24 @@ impl RequestQueue {
         requested_rule: Option<&str>,
         chat_id: Option<i64>,
     ) -> Result<Permit, QueueReject> {
+        self.acquire_with_mode(requested_rule, chat_id, false).await
+    }
+
+    /// Acquire an admission [`Permit`] on the automatic Telegram paid-broadcast lane
+    /// (`paid_broadcast_rate` per second, bypassing global 30/s and per-chat limits while
+    /// preserving `max_concurrent`, `max_queue_size`, and shutdown).
+    pub async fn acquire_paid_broadcast(&self) -> Result<Permit, QueueReject> {
+        self.acquire_with_mode(None, None, true).await
+    }
+
+    async fn acquire_with_mode(
+        &self,
+        requested_rule: Option<&str>,
+        chat_id: Option<i64>,
+        paid_broadcast: bool,
+    ) -> Result<Permit, QueueReject> {
         let (waiter_id, resolved_rule, effective_chat) =
-            match self.try_admit_or_enqueue(requested_rule, chat_id)? {
+            match self.try_admit_or_enqueue(requested_rule, chat_id, paid_broadcast)? {
                 EnqueueOutcome::Admitted(permit) => return Ok(permit),
                 EnqueueOutcome::Queued(entry) => entry,
             };
@@ -456,14 +539,18 @@ impl RequestQueue {
             let delay = {
                 let mut state = self.inner.state.lock().expect("queue lock poisoned");
                 let now = Instant::now();
-                self.inner.prune_locked(&mut state, now);
+                self.inner.prune_hot_locked(&mut state, now, effective_chat);
+                self.inner.prune_waiter_chats_locked(&mut state, now);
                 if state.closed {
                     return Err(QueueReject::Closed);
                 }
-                let priority = self
-                    .inner
-                    .resolve_rule_locked(&state, resolved_rule.as_deref())
-                    .1;
+                let priority = if paid_broadcast {
+                    self.inner.top_priority
+                } else {
+                    self.inner
+                        .resolve_rule_locked(&state, resolved_rule.as_deref())
+                        .1
+                };
                 let blocked_by_earlier = self
                     .inner
                     .higher_priority_ready_locked(&state, now, waiter_id, priority);
@@ -477,6 +564,7 @@ impl RequestQueue {
                         resolved_rule.as_deref(),
                         priority,
                         effective_chat,
+                        paid_broadcast,
                     ) {
                         AdmitCheck::Ready => {
                             state.waiters.retain(|w| w.id != waiter_id);
@@ -490,6 +578,7 @@ impl RequestQueue {
                                 now,
                                 resolved_rule.as_deref(),
                                 effective_chat,
+                                paid_broadcast,
                             );
                             guard.armed = false;
                             drop(state);
@@ -522,44 +611,56 @@ impl RequestQueue {
         &self,
         requested_rule: Option<&str>,
         chat_id: Option<i64>,
+        paid_broadcast: bool,
     ) -> Result<EnqueueOutcome, QueueReject> {
         let mut state = self.inner.state.lock().expect("queue lock poisoned");
         let now = Instant::now();
-        self.inner.prune_locked(&mut state, now);
-        if state.closed {
-            return Err(QueueReject::Closed);
-        }
-        let (resolved_rule, priority) = self.inner.resolve_rule_locked(&state, requested_rule);
-        let effective_chat = if self.inner.config.per_chat.is_some() {
+        let effective_chat = if !paid_broadcast && self.inner.config.per_chat.is_some() {
             chat_id
         } else {
             None
         };
+        self.inner.prune_hot_locked(&mut state, now, effective_chat);
+        if !state.waiters.is_empty() {
+            self.inner.prune_waiter_chats_locked(&mut state, now);
+        }
+        if state.closed {
+            return Err(QueueReject::Closed);
+        }
+        let (resolved_rule, priority) = if paid_broadcast {
+            (None, self.inner.top_priority)
+        } else {
+            self.inner.resolve_rule_locked(&state, requested_rule)
+        };
 
-        let blocked_by_earlier = state.waiters.iter().any(|w| {
-            w.priority <= priority
-                && self.inner.wait_delay_locked(
-                    &state,
-                    now,
-                    w.rule_id.as_deref(),
-                    w.priority,
-                    w.chat_id,
-                ) == AdmitCheck::Ready
-        });
+        let blocked_by_earlier = !state.waiters.is_empty()
+            && state.waiters.iter().any(|w| {
+                w.priority <= priority
+                    && self.inner.wait_delay_locked(
+                        &state,
+                        now,
+                        w.rule_id.as_deref(),
+                        w.priority,
+                        w.chat_id,
+                        w.paid_broadcast,
+                    ) == AdmitCheck::Ready
+            });
         if !blocked_by_earlier
             && self.inner.wait_delay_locked(
                 &state,
                 now,
-                resolved_rule.as_deref(),
+                resolved_rule,
                 priority,
                 effective_chat,
+                paid_broadcast,
             ) == AdmitCheck::Ready
         {
             self.inner.commit_admission_locked(
                 &mut state,
                 now,
-                resolved_rule.as_deref(),
+                resolved_rule,
                 effective_chat,
+                paid_broadcast,
             );
             return Ok(EnqueueOutcome::Admitted(Permit {
                 inner: Arc::clone(&self.inner),
@@ -580,14 +681,16 @@ impl RequestQueue {
             bucket.pending += 1;
             bucket.last_used = now;
         }
+        let owned_rule = resolved_rule.map(str::to_owned);
         state.waiters.push(WaiterEntry {
             id,
             priority,
-            rule_id: resolved_rule.clone(),
+            rule_id: owned_rule.clone(),
             chat_id: effective_chat,
+            paid_broadcast,
         });
         state.waiters.sort_by_key(|w| (w.priority, w.id));
-        Ok(EnqueueOutcome::Queued((id, resolved_rule, effective_chat)))
+        Ok(EnqueueOutcome::Queued((id, owned_rule, effective_chat)))
     }
 }
 
@@ -600,13 +703,17 @@ impl Transformer for RequestQueue {
         let queue = self.clone();
         Box::pin(async move {
             let method = request.method;
-            let _permit = queue
-                .acquire(request.rule.as_deref(), request.target_chat_id)
-                .await
-                .map_err(|reject| match reject {
-                    QueueReject::Full => ClientError::QueueFull { method },
-                    QueueReject::Closed => ClientError::QueueClosed { method },
-                })?;
+            let permit_res = if request.paid_broadcast && request.rule.is_none() {
+                queue.acquire_paid_broadcast().await
+            } else {
+                queue
+                    .acquire(request.rule.as_deref(), request.target_chat_id)
+                    .await
+            };
+            let _permit = permit_res.map_err(|reject| match reject {
+                QueueReject::Full => ClientError::QueueFull { method },
+                QueueReject::Closed => ClientError::QueueClosed { method },
+            })?;
             next.run(request).await
         })
     }
@@ -624,38 +731,84 @@ enum AdmitCheck {
 }
 
 impl QueueInner {
-    fn resolve_rule_locked(
+    fn resolve_rule_locked<'a>(
         &self,
         state: &SchedulerState,
-        requested: Option<&str>,
-    ) -> (Option<String>, u8) {
+        requested: Option<&'a str>,
+    ) -> (Option<&'a str>, u8) {
         if let Some(name) = requested
-            && let Some(bucket) = state.rules.get(name)
+            && let Some(bucket) = state.rule(name)
         {
-            return (Some(name.to_owned()), bucket.rule.priority);
+            return (Some(name), bucket.rule.priority);
         }
-        if let Some(default_bucket) = state.rules.get("default") {
-            return (Some("default".to_owned()), default_bucket.rule.priority);
+        if let Some(default_bucket) = state.rule("default") {
+            return (Some("default"), default_bucket.rule.priority);
         }
         (None, self.top_priority)
     }
 
-    fn prune_locked(&self, state: &mut SchedulerState, now: Instant) {
+    fn prune_global_and_rules_locked(&self, state: &mut SchedulerState, now: Instant) {
         prune_window(
             &mut state.overall_admissions,
             self.config.overall_window,
             now,
         );
-        for bucket in state.rules.values_mut() {
+        prune_window(
+            &mut state.paid_broadcast_admissions,
+            Duration::from_secs(1),
+            now,
+        );
+        for bucket in &mut state.rules {
             prune_window(&mut bucket.admissions, bucket.rule.window, now);
         }
-        if let Some(limits) = self.config.per_chat {
-            state.chats.retain(|_, bucket| {
+    }
+
+    /// O(1) hot-path prune: cleans global/rule windows plus the single touched `chat_id`,
+    /// running a full idle-chat sweep only once per amortized interval.
+    fn prune_hot_locked(&self, state: &mut SchedulerState, now: Instant, chat_id: Option<i64>) {
+        self.prune_global_and_rules_locked(state, now);
+        let Some(limits) = self.config.per_chat else {
+            return;
+        };
+        let sweep_interval = (limits.idle_ttl / 4)
+            .clamp(Duration::from_millis(250), Duration::from_secs(5))
+            .min(limits.idle_ttl);
+        if now.saturating_duration_since(state.last_chat_sweep) >= sweep_interval {
+            Self::sweep_idle_chats_locked(state, limits, now);
+        } else if let Some(cid) = chat_id
+            && let Some(bucket) = state.chats.get_mut(&cid)
+        {
+            prune_window(&mut bucket.admissions, bucket.window, now);
+        }
+    }
+
+    fn prune_waiter_chats_locked(&self, state: &mut SchedulerState, now: Instant) {
+        if self.config.per_chat.is_none() || state.waiters.is_empty() {
+            return;
+        }
+        for idx in 0..state.waiters.len() {
+            if let Some(cid) = state.waiters[idx].chat_id
+                && let Some(bucket) = state.chats.get_mut(&cid)
+            {
                 prune_window(&mut bucket.admissions, bucket.window, now);
-                bucket.pending > 0
-                    || !bucket.admissions.is_empty()
-                    || now.saturating_duration_since(bucket.last_used) < limits.idle_ttl
-            });
+            }
+        }
+    }
+
+    fn sweep_idle_chats_locked(state: &mut SchedulerState, limits: PerChatLimits, now: Instant) {
+        state.chats.retain(|_, bucket| {
+            prune_window(&mut bucket.admissions, bucket.window, now);
+            bucket.pending > 0
+                || !bucket.admissions.is_empty()
+                || now.saturating_duration_since(bucket.last_used) < limits.idle_ttl
+        });
+        state.last_chat_sweep = now;
+    }
+
+    fn prune_locked(&self, state: &mut SchedulerState, now: Instant) {
+        self.prune_global_and_rules_locked(state, now);
+        if let Some(limits) = self.config.per_chat {
+            Self::sweep_idle_chats_locked(state, limits, now);
         }
     }
 
@@ -708,6 +861,7 @@ impl QueueInner {
                     waiter.rule_id.as_deref(),
                     waiter.priority,
                     waiter.chat_id,
+                    waiter.paid_broadcast,
                 ) == AdmitCheck::Ready
             {
                 return true;
@@ -723,11 +877,26 @@ impl QueueInner {
         rule_id: Option<&str>,
         priority: u8,
         chat_id: Option<i64>,
+        paid_broadcast: bool,
     ) -> AdmitCheck {
         if let Some(max_conc) = self.config.max_concurrent
             && state.in_flight >= max_conc
         {
             return AdmitCheck::Wait(None);
+        }
+
+        if paid_broadcast {
+            let wait = window_wait(
+                &state.paid_broadcast_admissions,
+                self.config.paid_broadcast_rate.max(1),
+                Duration::from_secs(1),
+                self.config.pacing,
+                now,
+            );
+            return match wait {
+                None => AdmitCheck::Ready,
+                Some(delay) => AdmitCheck::Wait(Some(delay.max(Duration::from_nanos(1)))),
+            };
         }
 
         let mut needed: Option<Duration> = None;
@@ -745,7 +914,7 @@ impl QueueInner {
         }
 
         if let Some(id) = rule_id
-            && let Some(bucket) = state.rules.get(id)
+            && let Some(bucket) = state.rule(id)
             && let Some(wait) = window_wait(
                 &bucket.admissions,
                 bucket.rule.rate,
@@ -782,13 +951,18 @@ impl QueueInner {
         now: Instant,
         rule_id: Option<&str>,
         chat_id: Option<i64>,
+        paid_broadcast: bool,
     ) {
         state.in_flight += 1;
+        if paid_broadcast {
+            state.paid_broadcast_admissions.push_back(now);
+            return;
+        }
         if self.config.overall_rate.is_some() {
             state.overall_admissions.push_back(now);
         }
         if let Some(id) = rule_id
-            && let Some(bucket) = state.rules.get_mut(id)
+            && let Some(bucket) = state.rule_mut(id)
         {
             bucket.admissions.push_back(now);
         }

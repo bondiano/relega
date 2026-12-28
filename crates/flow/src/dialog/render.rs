@@ -1,6 +1,8 @@
 //! Live-message edit-or-send renderer, mandatory `@<rev>` callback codec,
 //! replacement failure tracking, webhook-reply bypass, and toast/alert helpers.
 
+use std::str;
+
 use relega_client::reply::{
     apply_edit_markup_target, apply_edit_text_target, apply_rendered_to_edit,
     apply_rendered_to_send, apply_send_message_target,
@@ -16,7 +18,7 @@ use relega_core::keyboard::{
 use relega_types::RenderedText;
 use relega_types::model::{
     InlineKeyboardButton, InlineKeyboardMarkup, InputMedia, InputMediaAnimation,
-    InputMediaDocument, InputMediaPhoto, InputMediaVideo, Message,
+    InputMediaDocument, InputMediaPhoto, InputMediaVideo, Message, MessageEntity,
 };
 use relega_types::target::{ChatTarget, EditTarget, MessageBinding};
 use thiserror::Error;
@@ -38,21 +40,26 @@ pub const WIDGET_ACTION_PREFIX: &str = "w:";
 /// Built-in navigation action-ID prefix reserved inside dialog callbacks (`n:<cmd>[:<target>]`).
 pub const NAV_ACTION_PREFIX: &str = "n:";
 
-/// Encode a positive render revision as compact lowercase base36 (`1 -> "1"`, `35 -> "z"`, `36 -> "10"`).
-#[must_use]
-pub fn encode_base36(mut value: u64) -> String {
+fn encode_base36_buf(mut value: u64, buf: &mut [u8; 13]) -> &str {
     const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     if value == 0 {
-        return String::from("0");
+        return "0";
     }
-    let mut buf = Vec::new();
+    let mut pos = buf.len();
     while value > 0 {
+        pos -= 1;
         let rem = usize::try_from(value % 36).unwrap_or(0);
-        buf.push(DIGITS[rem]);
+        buf[pos] = DIGITS[rem];
         value /= 36;
     }
-    buf.reverse();
-    String::from_utf8(buf).unwrap_or_else(|_| String::from("0"))
+    str::from_utf8(&buf[pos..]).unwrap_or("0")
+}
+
+/// Encode a positive render revision as compact lowercase base36 (`1 -> "1"`, `35 -> "z"`, `36 -> "10"`).
+#[must_use]
+pub fn encode_base36(value: u64) -> String {
+    let mut buf = [0_u8; 13];
+    encode_base36_buf(value, &mut buf).to_owned()
 }
 
 /// Decode a strictly positive, canonical lowercase base36 revision string into a `u64`.
@@ -105,17 +112,32 @@ impl<'a> CallbackScope<'a> {
     /// Format `dlg:<dialog_id>:<window_id>@<rev_b36>:<action_id>[:<arg>]`.
     #[must_use]
     pub fn format_data(self, action_id: &str, arg: Option<&str>) -> String {
-        let rev = encode_base36(self.revision);
-        match arg {
-            Some(a) => format!(
-                "{DIALOG_CALLBACK_SCHEME}{}:{}@{rev}:{action_id}:{a}",
-                self.dialog_id, self.window_id
-            ),
-            None => format!(
-                "{DIALOG_CALLBACK_SCHEME}{}:{}@{rev}:{action_id}",
-                self.dialog_id, self.window_id
-            ),
+        let mut rev_buf = [0_u8; 13];
+        let rev = encode_base36_buf(self.revision, &mut rev_buf);
+        let extra = arg.map_or(0, |a| 1 + a.len());
+        let cap = DIALOG_CALLBACK_SCHEME.len()
+            + self.dialog_id.len()
+            + 1
+            + self.window_id.len()
+            + 1
+            + rev.len()
+            + 1
+            + action_id.len()
+            + extra;
+        let mut out = String::with_capacity(cap);
+        out.push_str(DIALOG_CALLBACK_SCHEME);
+        out.push_str(self.dialog_id);
+        out.push(':');
+        out.push_str(self.window_id);
+        out.push('@');
+        out.push_str(rev);
+        out.push(':');
+        out.push_str(action_id);
+        if let Some(a) = arg {
+            out.push(':');
+            out.push_str(a);
         }
+        out
     }
 
     /// Validate and encode a window-authored button callback under this scope.
@@ -835,12 +857,17 @@ async fn send_fresh<A: DialogApi, D>(
     ))
 }
 
+struct ExtractedCaption {
+    caption: Option<String>,
+    parse_mode: Option<String>,
+    caption_entities: Option<Vec<MessageEntity>>,
+}
+
 trait MediaSendTarget {
     fn apply_media_target(
         &mut self,
         target: &ChatTarget,
-        caption: Option<String>,
-        parse_mode: Option<String>,
+        caption: ExtractedCaption,
         reply_markup: Option<ReplyMarkup>,
     );
 }
@@ -852,16 +879,16 @@ macro_rules! impl_media_send_target {
                 fn apply_media_target(
                     &mut self,
                     target: &ChatTarget,
-                    caption: Option<String>,
-                    parse_mode: Option<String>,
+                    caption: ExtractedCaption,
                     reply_markup: Option<ReplyMarkup>,
                 ) {
                     self.message_thread_id = target.message_thread_id;
                     self.direct_messages_topic_id = target.direct_messages_topic_id;
                     self.business_connection_id
                         .clone_from(&target.business_connection_id);
-                    self.caption = caption;
-                    self.parse_mode = parse_mode;
+                    self.caption = caption.caption;
+                    self.parse_mode = caption.parse_mode;
+                    self.caption_entities = caption.caption_entities;
                     self.reply_markup = reply_markup;
                 }
             }
@@ -877,13 +904,13 @@ async fn send_media_request<A: DialogApi, D>(
     rendered_text: &RenderedText,
     markup: Option<InlineKeyboardMarkup>,
 ) -> Result<Message, A::Error> {
-    let (caption, parse_mode) = extract_caption_and_mode(rendered_text);
+    let caption = extract_caption(rendered_text);
     let reply_markup = markup.map(ReplyMarkup::from);
 
     match media {
         DialogMedia::Photo { media, has_spoiler } => {
             let mut req = SendPhoto::new(ctx.target.chat_id.clone(), media.clone());
-            req.apply_media_target(&ctx.target, caption, parse_mode, reply_markup);
+            req.apply_media_target(&ctx.target, caption, reply_markup);
             if *has_spoiler {
                 req.has_spoiler = Some(true);
             }
@@ -891,7 +918,7 @@ async fn send_media_request<A: DialogApi, D>(
         }
         DialogMedia::Video { media, has_spoiler } => {
             let mut req = SendVideo::new(ctx.target.chat_id.clone(), media.clone());
-            req.apply_media_target(&ctx.target, caption, parse_mode, reply_markup);
+            req.apply_media_target(&ctx.target, caption, reply_markup);
             if *has_spoiler {
                 req.has_spoiler = Some(true);
             }
@@ -899,12 +926,12 @@ async fn send_media_request<A: DialogApi, D>(
         }
         DialogMedia::Animation { media } => {
             let mut req = SendAnimation::new(ctx.target.chat_id.clone(), media.clone());
-            req.apply_media_target(&ctx.target, caption, parse_mode, reply_markup);
+            req.apply_media_target(&ctx.target, caption, reply_markup);
             ctx.api.send_animation(req).await
         }
         DialogMedia::Document { media } => {
             let mut req = SendDocument::new(ctx.target.chat_id.clone(), media.clone());
-            req.apply_media_target(&ctx.target, caption, parse_mode, reply_markup);
+            req.apply_media_target(&ctx.target, caption, reply_markup);
             ctx.api.send_document(req).await
         }
     }
@@ -933,8 +960,8 @@ async fn edit_media_window<A: DialogApi, D>(
     rendered_text: &RenderedText,
     markup: Option<InlineKeyboardMarkup>,
 ) -> Result<i64, A::Error> {
-    let (caption, parse_mode) = extract_caption_and_mode(rendered_text);
-    let input_media = build_input_media(media, caption, parse_mode);
+    let caption = extract_caption(rendered_text);
+    let input_media = build_input_media(media, caption);
     let mut req = EditMessageMedia::new(input_media)
         .chat_id(ctx.target.chat_id.clone())
         .message_id(message_id);
@@ -954,26 +981,33 @@ fn edited_message_id(edited: MessageOrBoolean, fallback_id: i64) -> i64 {
     }
 }
 
-fn extract_caption_and_mode(rendered: &RenderedText) -> (Option<String>, Option<String>) {
+fn extract_caption(rendered: &RenderedText) -> ExtractedCaption {
     match rendered {
-        RenderedText::ParseMode { text, parse_mode } if !text.is_empty() => {
-            (Some(text.clone()), Some(parse_mode.as_str().to_owned()))
-        }
-        RenderedText::Entities { text, .. } if !text.is_empty() => (Some(text.clone()), None),
-        _ => (None, None),
+        RenderedText::ParseMode { text, parse_mode } if !text.is_empty() => ExtractedCaption {
+            caption: Some(text.clone()),
+            parse_mode: Some(parse_mode.as_str().to_owned()),
+            caption_entities: None,
+        },
+        RenderedText::Entities { text, entities } if !text.is_empty() => ExtractedCaption {
+            caption: Some(text.clone()),
+            parse_mode: None,
+            caption_entities: Some(entities.clone()),
+        },
+        _ => ExtractedCaption {
+            caption: None,
+            parse_mode: None,
+            caption_entities: None,
+        },
     }
 }
 
-fn build_input_media(
-    media: &DialogMedia,
-    caption: Option<String>,
-    parse_mode: Option<String>,
-) -> InputMedia {
+fn build_input_media(media: &DialogMedia, caption: ExtractedCaption) -> InputMedia {
     match media {
         DialogMedia::Photo { media, has_spoiler } => {
             let mut m = InputMediaPhoto::new(media.clone());
-            m.caption = caption;
-            m.parse_mode = parse_mode;
+            m.caption = caption.caption;
+            m.parse_mode = caption.parse_mode;
+            m.caption_entities = caption.caption_entities;
             if *has_spoiler {
                 m.has_spoiler = Some(true);
             }
@@ -981,8 +1015,9 @@ fn build_input_media(
         }
         DialogMedia::Video { media, has_spoiler } => {
             let mut m = InputMediaVideo::new(media.clone());
-            m.caption = caption;
-            m.parse_mode = parse_mode;
+            m.caption = caption.caption;
+            m.parse_mode = caption.parse_mode;
+            m.caption_entities = caption.caption_entities;
             if *has_spoiler {
                 m.has_spoiler = Some(true);
             }
@@ -990,14 +1025,16 @@ fn build_input_media(
         }
         DialogMedia::Animation { media } => {
             let mut m = InputMediaAnimation::new(media.clone());
-            m.caption = caption;
-            m.parse_mode = parse_mode;
+            m.caption = caption.caption;
+            m.parse_mode = caption.parse_mode;
+            m.caption_entities = caption.caption_entities;
             InputMedia::Animation(Box::new(m))
         }
         DialogMedia::Document { media } => {
             let mut m = InputMediaDocument::new(media.clone());
-            m.caption = caption;
-            m.parse_mode = parse_mode;
+            m.caption = caption.caption;
+            m.parse_mode = caption.parse_mode;
+            m.caption_entities = caption.caption_entities;
             InputMedia::Document(Box::new(m))
         }
     }

@@ -11,137 +11,392 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::{Value, from_value};
 
-use crate::codec::serialize_with_tag;
+use crate::codec::{
+    InlineQueryDispatch, InputMessageContentDispatch, MaybeInaccessibleDispatch, RichTextDispatch,
+    TaggedDispatch, deserialize_inline_query_result, deserialize_input_message_content,
+    deserialize_maybe_inaccessible, deserialize_rich_text, deserialize_tagged_union,
+    serialize_with_tag,
+};
 use crate::primitives::{ChatId, TaggedVariant};
 
 /// This object describes the way a background is filled based on the selected colors. Currently, it can be one of - BackgroundFillSolid - BackgroundFillGradient - BackgroundFillFreeformGradient
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackgroundFill {
     /// `BackgroundFillSolid` variant (`type = "solid"`).
-    #[serde(rename = "solid")]
     Solid(BackgroundFillSolid),
     /// `BackgroundFillGradient` variant (`type = "gradient"`).
-    #[serde(rename = "gradient")]
     Gradient(BackgroundFillGradient),
     /// `BackgroundFillFreeformGradient` variant (`type = "freeform_gradient"`).
-    #[serde(rename = "freeform_gradient")]
     FreeformGradient(BackgroundFillFreeformGradient),
+}
+
+impl Serialize for BackgroundFill {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Solid(inner) => serialize_with_tag("type", "solid", inner, serializer),
+            Self::Gradient(inner) => serialize_with_tag("type", "gradient", inner, serializer),
+            Self::FreeformGradient(inner) => {
+                serialize_with_tag("type", "freeform_gradient", inner, serializer)
+            }
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for BackgroundFill {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "solid" => BackgroundFillSolid::deserialize(deserializer).map(Self::Solid),
+            "gradient" => BackgroundFillGradient::deserialize(deserializer).map(Self::Gradient),
+            "freeform_gradient" => BackgroundFillFreeformGradient::deserialize(deserializer)
+                .map(Self::FreeformGradient),
+            other => Err(de::Error::custom(format!(
+                "unknown BackgroundFill type: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BackgroundFill {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object describes the type of a background. Currently, it can be one of - BackgroundTypeFill - BackgroundTypeWallpaper - BackgroundTypePattern - BackgroundTypeChatTheme
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackgroundType {
     /// `BackgroundTypeFill` variant (`type = "fill"`).
-    #[serde(rename = "fill")]
     Fill(BackgroundTypeFill),
     /// `BackgroundTypeWallpaper` variant (`type = "wallpaper"`).
-    #[serde(rename = "wallpaper")]
     Wallpaper(Box<BackgroundTypeWallpaper>),
     /// `BackgroundTypePattern` variant (`type = "pattern"`).
-    #[serde(rename = "pattern")]
     Pattern(Box<BackgroundTypePattern>),
     /// `BackgroundTypeChatTheme` variant (`type = "chat_theme"`).
-    #[serde(rename = "chat_theme")]
     ChatTheme(BackgroundTypeChatTheme),
+}
+
+impl Serialize for BackgroundType {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Fill(inner) => serialize_with_tag("type", "fill", inner, serializer),
+            Self::Wallpaper(inner) => {
+                serialize_with_tag("type", "wallpaper", inner.as_ref(), serializer)
+            }
+            Self::Pattern(inner) => {
+                serialize_with_tag("type", "pattern", inner.as_ref(), serializer)
+            }
+            Self::ChatTheme(inner) => serialize_with_tag("type", "chat_theme", inner, serializer),
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for BackgroundType {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "fill" => BackgroundTypeFill::deserialize(deserializer).map(Self::Fill),
+            "wallpaper" => BackgroundTypeWallpaper::deserialize(deserializer)
+                .map(|v| Self::Wallpaper(Box::new(v))),
+            "pattern" => {
+                BackgroundTypePattern::deserialize(deserializer).map(|v| Self::Pattern(Box::new(v)))
+            }
+            "chat_theme" => BackgroundTypeChatTheme::deserialize(deserializer).map(Self::ChatTheme),
+            other => Err(de::Error::custom(format!(
+                "unknown BackgroundType type: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BackgroundType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object represents the scope to which bot commands are applied. Currently, the following 7 scopes are supported: - BotCommandScopeDefault - BotCommandScopeAllPrivateChats - BotCommandScopeAllGroupChats - BotCommandScopeAllChatAdministrators - BotCommandScopeChat - BotCommandScopeChatAdministrators - BotCommandScopeChatMember
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BotCommandScope {
     /// `BotCommandScopeDefault` variant (`type = "default"`).
-    #[serde(rename = "default")]
     Default(BotCommandScopeDefault),
     /// `BotCommandScopeAllPrivateChats` variant (`type = "all_private_chats"`).
-    #[serde(rename = "all_private_chats")]
     AllPrivateChats(BotCommandScopeAllPrivateChats),
     /// `BotCommandScopeAllGroupChats` variant (`type = "all_group_chats"`).
-    #[serde(rename = "all_group_chats")]
     AllGroupChats(BotCommandScopeAllGroupChats),
     /// `BotCommandScopeAllChatAdministrators` variant (`type = "all_chat_administrators"`).
-    #[serde(rename = "all_chat_administrators")]
     AllChatAdministrators(BotCommandScopeAllChatAdministrators),
     /// `BotCommandScopeChat` variant (`type = "chat"`).
-    #[serde(rename = "chat")]
     Chat(BotCommandScopeChat),
     /// `BotCommandScopeChatAdministrators` variant (`type = "chat_administrators"`).
-    #[serde(rename = "chat_administrators")]
     ChatAdministrators(BotCommandScopeChatAdministrators),
     /// `BotCommandScopeChatMember` variant (`type = "chat_member"`).
-    #[serde(rename = "chat_member")]
     ChatMember(BotCommandScopeChatMember),
+}
+
+impl Serialize for BotCommandScope {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Default(inner) => serialize_with_tag("type", "default", inner, serializer),
+            Self::AllPrivateChats(inner) => {
+                serialize_with_tag("type", "all_private_chats", inner, serializer)
+            }
+            Self::AllGroupChats(inner) => {
+                serialize_with_tag("type", "all_group_chats", inner, serializer)
+            }
+            Self::AllChatAdministrators(inner) => {
+                serialize_with_tag("type", "all_chat_administrators", inner, serializer)
+            }
+            Self::Chat(inner) => serialize_with_tag("type", "chat", inner, serializer),
+            Self::ChatAdministrators(inner) => {
+                serialize_with_tag("type", "chat_administrators", inner, serializer)
+            }
+            Self::ChatMember(inner) => serialize_with_tag("type", "chat_member", inner, serializer),
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for BotCommandScope {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "default" => BotCommandScopeDefault::deserialize(deserializer).map(Self::Default),
+            "all_private_chats" => {
+                BotCommandScopeAllPrivateChats::deserialize(deserializer).map(Self::AllPrivateChats)
+            }
+            "all_group_chats" => {
+                BotCommandScopeAllGroupChats::deserialize(deserializer).map(Self::AllGroupChats)
+            }
+            "all_chat_administrators" => {
+                BotCommandScopeAllChatAdministrators::deserialize(deserializer)
+                    .map(Self::AllChatAdministrators)
+            }
+            "chat" => BotCommandScopeChat::deserialize(deserializer).map(Self::Chat),
+            "chat_administrators" => BotCommandScopeChatAdministrators::deserialize(deserializer)
+                .map(Self::ChatAdministrators),
+            "chat_member" => {
+                BotCommandScopeChatMember::deserialize(deserializer).map(Self::ChatMember)
+            }
+            other => Err(de::Error::custom(format!(
+                "unknown BotCommandScope type: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BotCommandScope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object describes the source of a chat boost. It can be one of - ChatBoostSourcePremium - ChatBoostSourceGiftCode - ChatBoostSourceGiveaway
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "source")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatBoostSource {
     /// `ChatBoostSourcePremium` variant (`source = "premium"`).
-    #[serde(rename = "premium")]
     Premium(Box<ChatBoostSourcePremium>),
     /// `ChatBoostSourceGiftCode` variant (`source = "gift_code"`).
-    #[serde(rename = "gift_code")]
     GiftCode(Box<ChatBoostSourceGiftCode>),
     /// `ChatBoostSourceGiveaway` variant (`source = "giveaway"`).
-    #[serde(rename = "giveaway")]
     Giveaway(Box<ChatBoostSourceGiveaway>),
+}
+
+impl Serialize for ChatBoostSource {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Premium(inner) => {
+                serialize_with_tag("source", "premium", inner.as_ref(), serializer)
+            }
+            Self::GiftCode(inner) => {
+                serialize_with_tag("source", "gift_code", inner.as_ref(), serializer)
+            }
+            Self::Giveaway(inner) => {
+                serialize_with_tag("source", "giveaway", inner.as_ref(), serializer)
+            }
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for ChatBoostSource {
+    const TAG_KEY: &'static str = "source";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "premium" => ChatBoostSourcePremium::deserialize(deserializer)
+                .map(|v| Self::Premium(Box::new(v))),
+            "gift_code" => ChatBoostSourceGiftCode::deserialize(deserializer)
+                .map(|v| Self::GiftCode(Box::new(v))),
+            "giveaway" => ChatBoostSourceGiveaway::deserialize(deserializer)
+                .map(|v| Self::Giveaway(Box::new(v))),
+            other => Err(de::Error::custom(format!(
+                "unknown ChatBoostSource source: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ChatBoostSource {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object contains information about one member of a chat. Currently, the following 6 types of chat members are supported: - ChatMemberOwner - ChatMemberAdministrator - ChatMemberMember - ChatMemberRestricted - ChatMemberLeft - ChatMemberBanned
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatMember {
     /// `ChatMemberOwner` variant (`status = "creator"`).
-    #[serde(rename = "creator")]
     Owner(Box<ChatMemberOwner>),
     /// `ChatMemberAdministrator` variant (`status = "administrator"`).
-    #[serde(rename = "administrator")]
     Administrator(Box<ChatMemberAdministrator>),
     /// `ChatMemberMember` variant (`status = "member"`).
-    #[serde(rename = "member")]
     Member(Box<ChatMemberMember>),
     /// `ChatMemberRestricted` variant (`status = "restricted"`).
-    #[serde(rename = "restricted")]
     Restricted(Box<ChatMemberRestricted>),
     /// `ChatMemberLeft` variant (`status = "left"`).
-    #[serde(rename = "left")]
     Left(Box<ChatMemberLeft>),
     /// `ChatMemberBanned` variant (`status = "kicked"`).
-    #[serde(rename = "kicked")]
     Banned(Box<ChatMemberBanned>),
+}
+
+impl Serialize for ChatMember {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Owner(inner) => {
+                serialize_with_tag("status", "creator", inner.as_ref(), serializer)
+            }
+            Self::Administrator(inner) => {
+                serialize_with_tag("status", "administrator", inner.as_ref(), serializer)
+            }
+            Self::Member(inner) => {
+                serialize_with_tag("status", "member", inner.as_ref(), serializer)
+            }
+            Self::Restricted(inner) => {
+                serialize_with_tag("status", "restricted", inner.as_ref(), serializer)
+            }
+            Self::Left(inner) => serialize_with_tag("status", "left", inner.as_ref(), serializer),
+            Self::Banned(inner) => {
+                serialize_with_tag("status", "kicked", inner.as_ref(), serializer)
+            }
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for ChatMember {
+    const TAG_KEY: &'static str = "status";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "creator" => {
+                ChatMemberOwner::deserialize(deserializer).map(|v| Self::Owner(Box::new(v)))
+            }
+            "administrator" => ChatMemberAdministrator::deserialize(deserializer)
+                .map(|v| Self::Administrator(Box::new(v))),
+            "member" => {
+                ChatMemberMember::deserialize(deserializer).map(|v| Self::Member(Box::new(v)))
+            }
+            "restricted" => ChatMemberRestricted::deserialize(deserializer)
+                .map(|v| Self::Restricted(Box::new(v))),
+            "left" => ChatMemberLeft::deserialize(deserializer).map(|v| Self::Left(Box::new(v))),
+            "kicked" => {
+                ChatMemberBanned::deserialize(deserializer).map(|v| Self::Banned(Box::new(v)))
+            }
+            other => Err(de::Error::custom(format!(
+                "unknown ChatMember status: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ChatMember {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object describes the theme of the screen for sharing a link to a user or a chat. Currently, it can be one of - ChatShareThemeEmoji - ChatShareThemeUniqueGift
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ChatShareTheme {
     /// `ChatShareThemeEmoji` variant (`type = "emoji"`).
-    #[serde(rename = "emoji")]
     Emoji(ChatShareThemeEmoji),
     /// `ChatShareThemeUniqueGift` variant (`type = "unique_gift"`).
-    #[serde(rename = "unique_gift")]
     UniqueGift(Box<ChatShareThemeUniqueGift>),
+}
+
+impl Serialize for ChatShareTheme {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Emoji(inner) => serialize_with_tag("type", "emoji", inner, serializer),
+            Self::UniqueGift(inner) => {
+                serialize_with_tag("type", "unique_gift", inner.as_ref(), serializer)
+            }
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for ChatShareTheme {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        if tag == "emoji" {
+            ChatShareThemeEmoji::deserialize(deserializer).map(Self::Emoji)
+        } else if tag == "unique_gift" {
+            ChatShareThemeUniqueGift::deserialize(deserializer)
+                .map(|v| Self::UniqueGift(Box::new(v)))
+        } else {
+            Err(de::Error::custom(format!(
+                "unknown ChatShareTheme type: {tag}"
+            )))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ChatShareTheme {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object describes an emoji. Currently, it can be one of - EmojiTypeEmoji - EmojiTypeCustomEmoji
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EmojiType {
     /// `EmojiTypeEmoji` variant (`type = "emoji"`).
-    #[serde(rename = "emoji")]
     Emoji(EmojiTypeEmoji),
     /// `EmojiTypeCustomEmoji` variant (`type = "custom_emoji"`).
-    #[serde(rename = "custom_emoji")]
     CustomEmoji(EmojiTypeCustomEmoji),
+}
+
+impl Serialize for EmojiType {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Emoji(inner) => serialize_with_tag("type", "emoji", inner, serializer),
+            Self::CustomEmoji(inner) => {
+                serialize_with_tag("type", "custom_emoji", inner, serializer)
+            }
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for EmojiType {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        if tag == "emoji" {
+            EmojiTypeEmoji::deserialize(deserializer).map(Self::Emoji)
+        } else if tag == "custom_emoji" {
+            EmojiTypeCustomEmoji::deserialize(deserializer).map(Self::CustomEmoji)
+        } else {
+            Err(de::Error::custom(format!("unknown EmojiType type: {tag}")))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EmojiType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object represents one result of an inline query. Telegram clients currently support results of the following 20 types: - InlineQueryResultCachedAudio - InlineQueryResultCachedDocument - InlineQueryResultCachedGif - InlineQueryResultCachedMpeg4Gif - InlineQueryResultCachedPhoto - InlineQueryResultCachedSticker - InlineQueryResultCachedVideo - InlineQueryResultCachedVoice - InlineQueryResultArticle - InlineQueryResultAudio - InlineQueryResultContact - InlineQueryResultGame - InlineQueryResultDocument - InlineQueryResultGif - InlineQueryResultLocation - InlineQueryResultMpeg4Gif - InlineQueryResultPhoto - InlineQueryResultVenue - InlineQueryResultVideo - InlineQueryResultVoice Note: All URLs passed in inline query results will be available to end users and therefore must be assumed to be public.
@@ -241,115 +496,100 @@ impl Serialize for InlineQueryResult {
     }
 }
 
-impl<'de> Deserialize<'de> for InlineQueryResult {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "generated deserializer covering every InlineQueryResult variant"
-    )]
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        let Some(map) = value.as_object() else {
-            return Err(de::Error::custom(
-                "expected JSON object for InlineQueryResult",
-            ));
-        };
-        let Some(tag) = map.get("type").and_then(Value::as_str) else {
-            return Err(de::Error::missing_field("type"));
-        };
+impl<'de> InlineQueryDispatch<'de> for InlineQueryResult {
+    fn cached_file_id_key(tag: &str) -> Option<&'static str> {
         match tag {
-            "article" => from_value(value)
-                .map(|v| Self::Article(Box::new(v)))
-                .map_err(de::Error::custom),
+            "audio" => Some("audio_file_id"),
+            "document" => Some("document_file_id"),
+            "gif" => Some("gif_file_id"),
+            "mpeg4_gif" => Some("mpeg4_file_id"),
+            "photo" => Some("photo_file_id"),
+            "video" => Some("video_file_id"),
+            "voice" => Some("voice_file_id"),
+            _ => None,
+        }
+    }
+
+    fn dispatch<D: Deserializer<'de>>(
+        tag: &str,
+        cached: bool,
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        match tag {
+            "article" => InlineQueryResultArticle::deserialize(deserializer)
+                .map(|v| Self::Article(Box::new(v))),
             "audio" => {
-                if map.contains_key("audio_file_id") {
-                    from_value(value)
+                if cached {
+                    InlineQueryResultCachedAudio::deserialize(deserializer)
                         .map(|v| Self::CachedAudio(Box::new(v)))
-                        .map_err(de::Error::custom)
                 } else {
-                    from_value(value)
+                    InlineQueryResultAudio::deserialize(deserializer)
                         .map(|v| Self::Audio(Box::new(v)))
-                        .map_err(de::Error::custom)
                 }
             }
-            "contact" => from_value(value)
-                .map(|v| Self::Contact(Box::new(v)))
-                .map_err(de::Error::custom),
+            "contact" => InlineQueryResultContact::deserialize(deserializer)
+                .map(|v| Self::Contact(Box::new(v))),
             "document" => {
-                if map.contains_key("document_file_id") {
-                    from_value(value)
+                if cached {
+                    InlineQueryResultCachedDocument::deserialize(deserializer)
                         .map(|v| Self::CachedDocument(Box::new(v)))
-                        .map_err(de::Error::custom)
                 } else {
-                    from_value(value)
+                    InlineQueryResultDocument::deserialize(deserializer)
                         .map(|v| Self::Document(Box::new(v)))
-                        .map_err(de::Error::custom)
                 }
             }
-            "game" => from_value(value)
-                .map(|v| Self::Game(Box::new(v)))
-                .map_err(de::Error::custom),
+            "game" => {
+                InlineQueryResultGame::deserialize(deserializer).map(|v| Self::Game(Box::new(v)))
+            }
             "gif" => {
-                if map.contains_key("gif_file_id") {
-                    from_value(value)
+                if cached {
+                    InlineQueryResultCachedGif::deserialize(deserializer)
                         .map(|v| Self::CachedGif(Box::new(v)))
-                        .map_err(de::Error::custom)
                 } else {
-                    from_value(value)
-                        .map(|v| Self::Gif(Box::new(v)))
-                        .map_err(de::Error::custom)
+                    InlineQueryResultGif::deserialize(deserializer).map(|v| Self::Gif(Box::new(v)))
                 }
             }
-            "location" => from_value(value)
-                .map(|v| Self::Location(Box::new(v)))
-                .map_err(de::Error::custom),
+            "location" => InlineQueryResultLocation::deserialize(deserializer)
+                .map(|v| Self::Location(Box::new(v))),
             "mpeg4_gif" => {
-                if map.contains_key("mpeg4_file_id") {
-                    from_value(value)
+                if cached {
+                    InlineQueryResultCachedMpeg4Gif::deserialize(deserializer)
                         .map(|v| Self::CachedMpeg4Gif(Box::new(v)))
-                        .map_err(de::Error::custom)
                 } else {
-                    from_value(value)
+                    InlineQueryResultMpeg4Gif::deserialize(deserializer)
                         .map(|v| Self::Mpeg4Gif(Box::new(v)))
-                        .map_err(de::Error::custom)
                 }
             }
             "photo" => {
-                if map.contains_key("photo_file_id") {
-                    from_value(value)
+                if cached {
+                    InlineQueryResultCachedPhoto::deserialize(deserializer)
                         .map(|v| Self::CachedPhoto(Box::new(v)))
-                        .map_err(de::Error::custom)
                 } else {
-                    from_value(value)
+                    InlineQueryResultPhoto::deserialize(deserializer)
                         .map(|v| Self::Photo(Box::new(v)))
-                        .map_err(de::Error::custom)
                 }
             }
-            "sticker" => from_value(value)
-                .map(|v| Self::CachedSticker(Box::new(v)))
-                .map_err(de::Error::custom),
-            "venue" => from_value(value)
-                .map(|v| Self::Venue(Box::new(v)))
-                .map_err(de::Error::custom),
+            "sticker" => InlineQueryResultCachedSticker::deserialize(deserializer)
+                .map(|v| Self::CachedSticker(Box::new(v))),
+            "venue" => {
+                InlineQueryResultVenue::deserialize(deserializer).map(|v| Self::Venue(Box::new(v)))
+            }
             "video" => {
-                if map.contains_key("video_file_id") {
-                    from_value(value)
+                if cached {
+                    InlineQueryResultCachedVideo::deserialize(deserializer)
                         .map(|v| Self::CachedVideo(Box::new(v)))
-                        .map_err(de::Error::custom)
                 } else {
-                    from_value(value)
+                    InlineQueryResultVideo::deserialize(deserializer)
                         .map(|v| Self::Video(Box::new(v)))
-                        .map_err(de::Error::custom)
                 }
             }
             "voice" => {
-                if map.contains_key("voice_file_id") {
-                    from_value(value)
+                if cached {
+                    InlineQueryResultCachedVoice::deserialize(deserializer)
                         .map(|v| Self::CachedVoice(Box::new(v)))
-                        .map_err(de::Error::custom)
                 } else {
-                    from_value(value)
+                    InlineQueryResultVoice::deserialize(deserializer)
                         .map(|v| Self::Voice(Box::new(v)))
-                        .map_err(de::Error::custom)
                 }
             }
             other => Err(de::Error::custom(format!(
@@ -359,29 +599,76 @@ impl<'de> Deserialize<'de> for InlineQueryResult {
     }
 }
 
+impl<'de> Deserialize<'de> for InlineQueryResult {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_inline_query_result(deserializer)
+    }
+}
+
 /// This object represents the content of a media message to be sent. It should be one of - InputMediaAnimation - InputMediaAudio - InputMediaDocument - InputMediaLivePhoto - InputMediaPhoto - InputMediaVideo
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputMedia {
     /// `InputMediaAnimation` variant (`type = "animation"`).
-    #[serde(rename = "animation")]
     Animation(Box<InputMediaAnimation>),
     /// `InputMediaAudio` variant (`type = "audio"`).
-    #[serde(rename = "audio")]
     Audio(Box<InputMediaAudio>),
     /// `InputMediaDocument` variant (`type = "document"`).
-    #[serde(rename = "document")]
     Document(Box<InputMediaDocument>),
     /// `InputMediaLivePhoto` variant (`type = "live_photo"`).
-    #[serde(rename = "live_photo")]
     LivePhoto(Box<InputMediaLivePhoto>),
     /// `InputMediaPhoto` variant (`type = "photo"`).
-    #[serde(rename = "photo")]
     Photo(Box<InputMediaPhoto>),
     /// `InputMediaVideo` variant (`type = "video"`).
-    #[serde(rename = "video")]
     Video(Box<InputMediaVideo>),
+}
+
+impl Serialize for InputMedia {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Animation(inner) => {
+                serialize_with_tag("type", "animation", inner.as_ref(), serializer)
+            }
+            Self::Audio(inner) => serialize_with_tag("type", "audio", inner.as_ref(), serializer),
+            Self::Document(inner) => {
+                serialize_with_tag("type", "document", inner.as_ref(), serializer)
+            }
+            Self::LivePhoto(inner) => {
+                serialize_with_tag("type", "live_photo", inner.as_ref(), serializer)
+            }
+            Self::Photo(inner) => serialize_with_tag("type", "photo", inner.as_ref(), serializer),
+            Self::Video(inner) => serialize_with_tag("type", "video", inner.as_ref(), serializer),
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for InputMedia {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "animation" => {
+                InputMediaAnimation::deserialize(deserializer).map(|v| Self::Animation(Box::new(v)))
+            }
+            "audio" => InputMediaAudio::deserialize(deserializer).map(|v| Self::Audio(Box::new(v))),
+            "document" => {
+                InputMediaDocument::deserialize(deserializer).map(|v| Self::Document(Box::new(v)))
+            }
+            "live_photo" => {
+                InputMediaLivePhoto::deserialize(deserializer).map(|v| Self::LivePhoto(Box::new(v)))
+            }
+            "photo" => InputMediaPhoto::deserialize(deserializer).map(|v| Self::Photo(Box::new(v))),
+            "video" => InputMediaVideo::deserialize(deserializer).map(|v| Self::Video(Box::new(v))),
+            other => Err(de::Error::custom(format!(
+                "unknown InputMedia type: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for InputMedia {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object represents the content of a message to be sent as a result of an inline query. Telegram clients currently support the following types: - InputTextMessageContent - InputRichMessageContent - InputLocationMessageContent - InputVenueMessageContent - InputContactMessageContent - InputInvoiceMessageContent - InputWidgetMessageContent - InputSharedWidgetMessageContent
@@ -421,260 +708,570 @@ impl Serialize for InputMessageContent {
     }
 }
 
+impl<'de> InputMessageContentDispatch<'de> for InputMessageContent {
+    fn immediate_key(key: &str) -> Option<&'static str> {
+        match key {
+            "message_text" => Some("message_text"),
+            "rich_message" => Some("rich_message"),
+            "address" => Some("address"),
+            "phone_number" => Some("phone_number"),
+            "currency" => Some("currency"),
+            "html" => Some("html"),
+            "widget_id" => Some("widget_id"),
+            _ => None,
+        }
+    }
+
+    fn dispatch<D: Deserializer<'de>>(key: &str, deserializer: D) -> Result<Self, D::Error> {
+        match key {
+            "message_text" => {
+                InputTextMessageContent::deserialize(deserializer).map(|v| Self::Text(Box::new(v)))
+            }
+            "rich_message" => {
+                InputRichMessageContent::deserialize(deserializer).map(|v| Self::Rich(Box::new(v)))
+            }
+            "address" => InputVenueMessageContent::deserialize(deserializer)
+                .map(|v| Self::Venue(Box::new(v))),
+            "latitude" => InputLocationMessageContent::deserialize(deserializer)
+                .map(|v| Self::Location(Box::new(v))),
+            "phone_number" => {
+                InputContactMessageContent::deserialize(deserializer).map(Self::Contact)
+            }
+            "currency" => InputInvoiceMessageContent::deserialize(deserializer)
+                .map(|v| Self::Invoice(Box::new(v))),
+            "html" => InputWidgetMessageContent::deserialize(deserializer)
+                .map(|v| Self::Widget(Box::new(v))),
+            "widget_id" => InputSharedWidgetMessageContent::deserialize(deserializer)
+                .map(|v| Self::SharedWidget(Box::new(v))),
+            _ => Err(de::Error::custom(
+                "unrecognized InputMessageContent object shape",
+            )),
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for InputMessageContent {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        let Some(map) = value.as_object() else {
-            return Err(de::Error::custom(
-                "expected JSON object for InputMessageContent",
-            ));
-        };
-        if map.contains_key("message_text") {
-            from_value(value)
-                .map(|v| Self::Text(Box::new(v)))
-                .map_err(de::Error::custom)
-        } else if map.contains_key("rich_message") {
-            from_value(value)
-                .map(|v| Self::Rich(Box::new(v)))
-                .map_err(de::Error::custom)
-        } else if map.contains_key("address") {
-            from_value(value)
-                .map(|v| Self::Venue(Box::new(v)))
-                .map_err(de::Error::custom)
-        } else if map.contains_key("latitude") {
-            from_value(value)
-                .map(|v| Self::Location(Box::new(v)))
-                .map_err(de::Error::custom)
-        } else if map.contains_key("phone_number") {
-            from_value(value)
-                .map(Self::Contact)
-                .map_err(de::Error::custom)
-        } else if map.contains_key("currency") {
-            from_value(value)
-                .map(|v| Self::Invoice(Box::new(v)))
-                .map_err(de::Error::custom)
-        } else if map.contains_key("html") {
-            from_value(value)
-                .map(|v| Self::Widget(Box::new(v)))
-                .map_err(de::Error::custom)
-        } else if map.contains_key("widget_id") {
-            from_value(value)
-                .map(|v| Self::SharedWidget(Box::new(v)))
-                .map_err(de::Error::custom)
-        } else {
-            Err(de::Error::custom(
-                "unrecognized InputMessageContent object shape",
-            ))
-        }
+        deserialize_input_message_content(deserializer)
     }
 }
 
 /// This object describes the paid media to be sent. Currently, it can be one of - InputPaidMediaLivePhoto - InputPaidMediaPhoto - InputPaidMediaVideo
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputPaidMedia {
     /// `InputPaidMediaLivePhoto` variant (`type = "live_photo"`).
-    #[serde(rename = "live_photo")]
     LivePhoto(InputPaidMediaLivePhoto),
     /// `InputPaidMediaPhoto` variant (`type = "photo"`).
-    #[serde(rename = "photo")]
     Photo(InputPaidMediaPhoto),
     /// `InputPaidMediaVideo` variant (`type = "video"`).
-    #[serde(rename = "video")]
     Video(Box<InputPaidMediaVideo>),
+}
+
+impl Serialize for InputPaidMedia {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::LivePhoto(inner) => serialize_with_tag("type", "live_photo", inner, serializer),
+            Self::Photo(inner) => serialize_with_tag("type", "photo", inner, serializer),
+            Self::Video(inner) => serialize_with_tag("type", "video", inner.as_ref(), serializer),
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for InputPaidMedia {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "live_photo" => InputPaidMediaLivePhoto::deserialize(deserializer).map(Self::LivePhoto),
+            "photo" => InputPaidMediaPhoto::deserialize(deserializer).map(Self::Photo),
+            "video" => {
+                InputPaidMediaVideo::deserialize(deserializer).map(|v| Self::Video(Box::new(v)))
+            }
+            other => Err(de::Error::custom(format!(
+                "unknown InputPaidMedia type: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for InputPaidMedia {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object represents the content of a poll description or a quiz explanation to be sent. It should be one of - InputMediaAnimation - InputMediaAudio - InputMediaDocument - InputMediaLivePhoto - InputMediaLocation - InputMediaPhoto - InputMediaVenue - InputMediaVideo
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum InputPollMedia {
     /// `InputMediaAnimation` variant (`type = "animation"`).
-    #[serde(rename = "animation")]
     Animation(Box<InputMediaAnimation>),
     /// `InputMediaAudio` variant (`type = "audio"`).
-    #[serde(rename = "audio")]
     Audio(Box<InputMediaAudio>),
     /// `InputMediaDocument` variant (`type = "document"`).
-    #[serde(rename = "document")]
     Document(Box<InputMediaDocument>),
     /// `InputMediaLivePhoto` variant (`type = "live_photo"`).
-    #[serde(rename = "live_photo")]
     LivePhoto(Box<InputMediaLivePhoto>),
     /// `InputMediaLocation` variant (`type = "location"`).
-    #[serde(rename = "location")]
     Location(InputMediaLocation),
     /// `InputMediaPhoto` variant (`type = "photo"`).
-    #[serde(rename = "photo")]
     Photo(Box<InputMediaPhoto>),
     /// `InputMediaVenue` variant (`type = "venue"`).
-    #[serde(rename = "venue")]
     Venue(Box<InputMediaVenue>),
     /// `InputMediaVideo` variant (`type = "video"`).
-    #[serde(rename = "video")]
     Video(Box<InputMediaVideo>),
+}
+
+impl Serialize for InputPollMedia {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Animation(inner) => {
+                serialize_with_tag("type", "animation", inner.as_ref(), serializer)
+            }
+            Self::Audio(inner) => serialize_with_tag("type", "audio", inner.as_ref(), serializer),
+            Self::Document(inner) => {
+                serialize_with_tag("type", "document", inner.as_ref(), serializer)
+            }
+            Self::LivePhoto(inner) => {
+                serialize_with_tag("type", "live_photo", inner.as_ref(), serializer)
+            }
+            Self::Location(inner) => serialize_with_tag("type", "location", inner, serializer),
+            Self::Photo(inner) => serialize_with_tag("type", "photo", inner.as_ref(), serializer),
+            Self::Venue(inner) => serialize_with_tag("type", "venue", inner.as_ref(), serializer),
+            Self::Video(inner) => serialize_with_tag("type", "video", inner.as_ref(), serializer),
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for InputPollMedia {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "animation" => {
+                InputMediaAnimation::deserialize(deserializer).map(|v| Self::Animation(Box::new(v)))
+            }
+            "audio" => InputMediaAudio::deserialize(deserializer).map(|v| Self::Audio(Box::new(v))),
+            "document" => {
+                InputMediaDocument::deserialize(deserializer).map(|v| Self::Document(Box::new(v)))
+            }
+            "live_photo" => {
+                InputMediaLivePhoto::deserialize(deserializer).map(|v| Self::LivePhoto(Box::new(v)))
+            }
+            "location" => InputMediaLocation::deserialize(deserializer).map(Self::Location),
+            "photo" => InputMediaPhoto::deserialize(deserializer).map(|v| Self::Photo(Box::new(v))),
+            "venue" => InputMediaVenue::deserialize(deserializer).map(|v| Self::Venue(Box::new(v))),
+            "video" => InputMediaVideo::deserialize(deserializer).map(|v| Self::Video(Box::new(v))),
+            other => Err(de::Error::custom(format!(
+                "unknown InputPollMedia type: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for InputPollMedia {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object represents the content of a poll option to be sent. It should be one of - InputMediaAnimation - InputMediaLink - InputMediaLivePhoto - InputMediaLocation - InputMediaPhoto - InputMediaSticker - InputMediaVenue - InputMediaVideo
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum InputPollOptionMedia {
     /// `InputMediaAnimation` variant (`type = "animation"`).
-    #[serde(rename = "animation")]
     Animation(Box<InputMediaAnimation>),
     /// `InputMediaLink` variant (`type = "link"`).
-    #[serde(rename = "link")]
     Link(InputMediaLink),
     /// `InputMediaLivePhoto` variant (`type = "live_photo"`).
-    #[serde(rename = "live_photo")]
     LivePhoto(Box<InputMediaLivePhoto>),
     /// `InputMediaLocation` variant (`type = "location"`).
-    #[serde(rename = "location")]
     Location(InputMediaLocation),
     /// `InputMediaPhoto` variant (`type = "photo"`).
-    #[serde(rename = "photo")]
     Photo(Box<InputMediaPhoto>),
     /// `InputMediaSticker` variant (`type = "sticker"`).
-    #[serde(rename = "sticker")]
     Sticker(InputMediaSticker),
     /// `InputMediaVenue` variant (`type = "venue"`).
-    #[serde(rename = "venue")]
     Venue(Box<InputMediaVenue>),
     /// `InputMediaVideo` variant (`type = "video"`).
-    #[serde(rename = "video")]
     Video(Box<InputMediaVideo>),
+}
+
+impl Serialize for InputPollOptionMedia {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Animation(inner) => {
+                serialize_with_tag("type", "animation", inner.as_ref(), serializer)
+            }
+            Self::Link(inner) => serialize_with_tag("type", "link", inner, serializer),
+            Self::LivePhoto(inner) => {
+                serialize_with_tag("type", "live_photo", inner.as_ref(), serializer)
+            }
+            Self::Location(inner) => serialize_with_tag("type", "location", inner, serializer),
+            Self::Photo(inner) => serialize_with_tag("type", "photo", inner.as_ref(), serializer),
+            Self::Sticker(inner) => serialize_with_tag("type", "sticker", inner, serializer),
+            Self::Venue(inner) => serialize_with_tag("type", "venue", inner.as_ref(), serializer),
+            Self::Video(inner) => serialize_with_tag("type", "video", inner.as_ref(), serializer),
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for InputPollOptionMedia {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "animation" => {
+                InputMediaAnimation::deserialize(deserializer).map(|v| Self::Animation(Box::new(v)))
+            }
+            "link" => InputMediaLink::deserialize(deserializer).map(Self::Link),
+            "live_photo" => {
+                InputMediaLivePhoto::deserialize(deserializer).map(|v| Self::LivePhoto(Box::new(v)))
+            }
+            "location" => InputMediaLocation::deserialize(deserializer).map(Self::Location),
+            "photo" => InputMediaPhoto::deserialize(deserializer).map(|v| Self::Photo(Box::new(v))),
+            "sticker" => InputMediaSticker::deserialize(deserializer).map(Self::Sticker),
+            "venue" => InputMediaVenue::deserialize(deserializer).map(|v| Self::Venue(Box::new(v))),
+            "video" => InputMediaVideo::deserialize(deserializer).map(|v| Self::Video(Box::new(v))),
+            other => Err(de::Error::custom(format!(
+                "unknown InputPollOptionMedia type: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for InputPollOptionMedia {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object describes a profile photo to set. Currently, it can be one of - InputProfilePhotoStatic - InputProfilePhotoAnimated
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum InputProfilePhoto {
     /// `InputProfilePhotoStatic` variant (`type = "static"`).
-    #[serde(rename = "static")]
     Static(InputProfilePhotoStatic),
     /// `InputProfilePhotoAnimated` variant (`type = "animated"`).
-    #[serde(rename = "animated")]
     Animated(InputProfilePhotoAnimated),
+}
+
+impl Serialize for InputProfilePhoto {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Static(inner) => serialize_with_tag("type", "static", inner, serializer),
+            Self::Animated(inner) => serialize_with_tag("type", "animated", inner, serializer),
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for InputProfilePhoto {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        if tag == "static" {
+            InputProfilePhotoStatic::deserialize(deserializer).map(Self::Static)
+        } else if tag == "animated" {
+            InputProfilePhotoAnimated::deserialize(deserializer).map(Self::Animated)
+        } else {
+            Err(de::Error::custom(format!(
+                "unknown InputProfilePhoto type: {tag}"
+            )))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for InputProfilePhoto {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object represents a block in a rich formatted message to be sent. Currently, it can be any of the following types: - InputRichBlockParagraph - InputRichBlockSectionHeading - InputRichBlockPreformatted - InputRichBlockFooter - InputRichBlockDivider - InputRichBlockMathematicalExpression - InputRichBlockAnchor - InputRichBlockList - InputRichBlockBlockQuotation - InputRichBlockExpandableBlockQuotation - InputRichBlockPullQuotation - InputRichBlockCollage - InputRichBlockSlideshow - InputRichBlockTable - InputRichBlockDetails - InputRichBlockMap - InputRichBlockButtons - InputRichBlockAnimation - InputRichBlockAudio - InputRichBlockDocument - InputRichBlockPhoto - InputRichBlockVideo - InputRichBlockVoiceNote - InputRichBlockThinking
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum InputRichBlock {
     /// `InputRichBlockParagraph` variant (`type = "paragraph"`).
-    #[serde(rename = "paragraph")]
     Paragraph(Box<InputRichBlockParagraph>),
     /// `InputRichBlockSectionHeading` variant (`type = "heading"`).
-    #[serde(rename = "heading")]
     SectionHeading(Box<InputRichBlockSectionHeading>),
     /// `InputRichBlockPreformatted` variant (`type = "pre"`).
-    #[serde(rename = "pre")]
     Preformatted(Box<InputRichBlockPreformatted>),
     /// `InputRichBlockFooter` variant (`type = "footer"`).
-    #[serde(rename = "footer")]
     Footer(Box<InputRichBlockFooter>),
     /// `InputRichBlockDivider` variant (`type = "divider"`).
-    #[serde(rename = "divider")]
     Divider(InputRichBlockDivider),
     /// `InputRichBlockMathematicalExpression` variant (`type = "mathematical_expression"`).
-    #[serde(rename = "mathematical_expression")]
     MathematicalExpression(InputRichBlockMathematicalExpression),
     /// `InputRichBlockAnchor` variant (`type = "anchor"`).
-    #[serde(rename = "anchor")]
     Anchor(InputRichBlockAnchor),
     /// `InputRichBlockList` variant (`type = "list"`).
-    #[serde(rename = "list")]
     List(InputRichBlockList),
     /// `InputRichBlockBlockQuotation` variant (`type = "blockquote"`).
-    #[serde(rename = "blockquote")]
     BlockQuotation(Box<InputRichBlockBlockQuotation>),
     /// `InputRichBlockExpandableBlockQuotation` variant (`type = "expandable_blockquote"`).
-    #[serde(rename = "expandable_blockquote")]
     ExpandableBlockQuotation(Box<InputRichBlockExpandableBlockQuotation>),
     /// `InputRichBlockPullQuotation` variant (`type = "pullquote"`).
-    #[serde(rename = "pullquote")]
     PullQuotation(Box<InputRichBlockPullQuotation>),
     /// `InputRichBlockCollage` variant (`type = "collage"`).
-    #[serde(rename = "collage")]
     Collage(Box<InputRichBlockCollage>),
     /// `InputRichBlockSlideshow` variant (`type = "slideshow"`).
-    #[serde(rename = "slideshow")]
     Slideshow(Box<InputRichBlockSlideshow>),
     /// `InputRichBlockTable` variant (`type = "table"`).
-    #[serde(rename = "table")]
     Table(Box<InputRichBlockTable>),
     /// `InputRichBlockDetails` variant (`type = "details"`).
-    #[serde(rename = "details")]
     Details(Box<InputRichBlockDetails>),
     /// `InputRichBlockMap` variant (`type = "map"`).
-    #[serde(rename = "map")]
     Map(Box<InputRichBlockMap>),
     /// `InputRichBlockButtons` variant (`type = "buttons"`).
-    #[serde(rename = "buttons")]
     Buttons(InputRichBlockButtons),
     /// `InputRichBlockAnimation` variant (`type = "animation"`).
-    #[serde(rename = "animation")]
     Animation(Box<InputRichBlockAnimation>),
     /// `InputRichBlockAudio` variant (`type = "audio"`).
-    #[serde(rename = "audio")]
     Audio(Box<InputRichBlockAudio>),
     /// `InputRichBlockDocument` variant (`type = "document"`).
-    #[serde(rename = "document")]
     Document(Box<InputRichBlockDocument>),
     /// `InputRichBlockPhoto` variant (`type = "photo"`).
-    #[serde(rename = "photo")]
     Photo(Box<InputRichBlockPhoto>),
     /// `InputRichBlockVideo` variant (`type = "video"`).
-    #[serde(rename = "video")]
     Video(Box<InputRichBlockVideo>),
     /// `InputRichBlockVoiceNote` variant (`type = "voice_note"`).
-    #[serde(rename = "voice_note")]
     VoiceNote(Box<InputRichBlockVoiceNote>),
     /// `InputRichBlockThinking` variant (`type = "thinking"`).
-    #[serde(rename = "thinking")]
     Thinking(Box<InputRichBlockThinking>),
+}
+
+impl Serialize for InputRichBlock {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Paragraph(inner) => {
+                serialize_with_tag("type", "paragraph", inner.as_ref(), serializer)
+            }
+            Self::SectionHeading(inner) => {
+                serialize_with_tag("type", "heading", inner.as_ref(), serializer)
+            }
+            Self::Preformatted(inner) => {
+                serialize_with_tag("type", "pre", inner.as_ref(), serializer)
+            }
+            Self::Footer(inner) => serialize_with_tag("type", "footer", inner.as_ref(), serializer),
+            Self::Divider(inner) => serialize_with_tag("type", "divider", inner, serializer),
+            Self::MathematicalExpression(inner) => {
+                serialize_with_tag("type", "mathematical_expression", inner, serializer)
+            }
+            Self::Anchor(inner) => serialize_with_tag("type", "anchor", inner, serializer),
+            Self::List(inner) => serialize_with_tag("type", "list", inner, serializer),
+            Self::BlockQuotation(inner) => {
+                serialize_with_tag("type", "blockquote", inner.as_ref(), serializer)
+            }
+            Self::ExpandableBlockQuotation(inner) => {
+                serialize_with_tag("type", "expandable_blockquote", inner.as_ref(), serializer)
+            }
+            Self::PullQuotation(inner) => {
+                serialize_with_tag("type", "pullquote", inner.as_ref(), serializer)
+            }
+            Self::Collage(inner) => {
+                serialize_with_tag("type", "collage", inner.as_ref(), serializer)
+            }
+            Self::Slideshow(inner) => {
+                serialize_with_tag("type", "slideshow", inner.as_ref(), serializer)
+            }
+            Self::Table(inner) => serialize_with_tag("type", "table", inner.as_ref(), serializer),
+            Self::Details(inner) => {
+                serialize_with_tag("type", "details", inner.as_ref(), serializer)
+            }
+            Self::Map(inner) => serialize_with_tag("type", "map", inner.as_ref(), serializer),
+            Self::Buttons(inner) => serialize_with_tag("type", "buttons", inner, serializer),
+            Self::Animation(inner) => {
+                serialize_with_tag("type", "animation", inner.as_ref(), serializer)
+            }
+            Self::Audio(inner) => serialize_with_tag("type", "audio", inner.as_ref(), serializer),
+            Self::Document(inner) => {
+                serialize_with_tag("type", "document", inner.as_ref(), serializer)
+            }
+            Self::Photo(inner) => serialize_with_tag("type", "photo", inner.as_ref(), serializer),
+            Self::Video(inner) => serialize_with_tag("type", "video", inner.as_ref(), serializer),
+            Self::VoiceNote(inner) => {
+                serialize_with_tag("type", "voice_note", inner.as_ref(), serializer)
+            }
+            Self::Thinking(inner) => {
+                serialize_with_tag("type", "thinking", inner.as_ref(), serializer)
+            }
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for InputRichBlock {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "paragraph" => InputRichBlockParagraph::deserialize(deserializer)
+                .map(|v| Self::Paragraph(Box::new(v))),
+            "heading" => InputRichBlockSectionHeading::deserialize(deserializer)
+                .map(|v| Self::SectionHeading(Box::new(v))),
+            "pre" => InputRichBlockPreformatted::deserialize(deserializer)
+                .map(|v| Self::Preformatted(Box::new(v))),
+            "footer" => {
+                InputRichBlockFooter::deserialize(deserializer).map(|v| Self::Footer(Box::new(v)))
+            }
+            "divider" => InputRichBlockDivider::deserialize(deserializer).map(Self::Divider),
+            "mathematical_expression" => {
+                InputRichBlockMathematicalExpression::deserialize(deserializer)
+                    .map(Self::MathematicalExpression)
+            }
+            "anchor" => InputRichBlockAnchor::deserialize(deserializer).map(Self::Anchor),
+            "list" => InputRichBlockList::deserialize(deserializer).map(Self::List),
+            "blockquote" => InputRichBlockBlockQuotation::deserialize(deserializer)
+                .map(|v| Self::BlockQuotation(Box::new(v))),
+            "expandable_blockquote" => {
+                InputRichBlockExpandableBlockQuotation::deserialize(deserializer)
+                    .map(|v| Self::ExpandableBlockQuotation(Box::new(v)))
+            }
+            "pullquote" => InputRichBlockPullQuotation::deserialize(deserializer)
+                .map(|v| Self::PullQuotation(Box::new(v))),
+            "collage" => {
+                InputRichBlockCollage::deserialize(deserializer).map(|v| Self::Collage(Box::new(v)))
+            }
+            "slideshow" => InputRichBlockSlideshow::deserialize(deserializer)
+                .map(|v| Self::Slideshow(Box::new(v))),
+            "table" => {
+                InputRichBlockTable::deserialize(deserializer).map(|v| Self::Table(Box::new(v)))
+            }
+            "details" => {
+                InputRichBlockDetails::deserialize(deserializer).map(|v| Self::Details(Box::new(v)))
+            }
+            "map" => InputRichBlockMap::deserialize(deserializer).map(|v| Self::Map(Box::new(v))),
+            "buttons" => InputRichBlockButtons::deserialize(deserializer).map(Self::Buttons),
+            "animation" => InputRichBlockAnimation::deserialize(deserializer)
+                .map(|v| Self::Animation(Box::new(v))),
+            "audio" => {
+                InputRichBlockAudio::deserialize(deserializer).map(|v| Self::Audio(Box::new(v)))
+            }
+            "document" => InputRichBlockDocument::deserialize(deserializer)
+                .map(|v| Self::Document(Box::new(v))),
+            "photo" => {
+                InputRichBlockPhoto::deserialize(deserializer).map(|v| Self::Photo(Box::new(v)))
+            }
+            "video" => {
+                InputRichBlockVideo::deserialize(deserializer).map(|v| Self::Video(Box::new(v)))
+            }
+            "voice_note" => InputRichBlockVoiceNote::deserialize(deserializer)
+                .map(|v| Self::VoiceNote(Box::new(v))),
+            "thinking" => InputRichBlockThinking::deserialize(deserializer)
+                .map(|v| Self::Thinking(Box::new(v))),
+            other => Err(de::Error::custom(format!(
+                "unknown InputRichBlock type: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for InputRichBlock {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// Media item embedded in an outgoing rich message (`InputRichMessageMedia`).
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputRichMessageMediaItem {
     /// `InputMediaAnimation` variant (`type = "animation"`).
-    #[serde(rename = "animation")]
     Animation(Box<InputMediaAnimation>),
     /// `InputMediaAudio` variant (`type = "audio"`).
-    #[serde(rename = "audio")]
     Audio(Box<InputMediaAudio>),
     /// `InputMediaDocument` variant (`type = "document"`).
-    #[serde(rename = "document")]
     Document(Box<InputMediaDocument>),
     /// `InputMediaPhoto` variant (`type = "photo"`).
-    #[serde(rename = "photo")]
     Photo(Box<InputMediaPhoto>),
     /// `InputMediaVideo` variant (`type = "video"`).
-    #[serde(rename = "video")]
     Video(Box<InputMediaVideo>),
     /// `InputMediaVoiceNote` variant (`type = "voice_note"`).
-    #[serde(rename = "voice_note")]
     VoiceNote(Box<InputMediaVoiceNote>),
+}
+
+impl Serialize for InputRichMessageMediaItem {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Animation(inner) => {
+                serialize_with_tag("type", "animation", inner.as_ref(), serializer)
+            }
+            Self::Audio(inner) => serialize_with_tag("type", "audio", inner.as_ref(), serializer),
+            Self::Document(inner) => {
+                serialize_with_tag("type", "document", inner.as_ref(), serializer)
+            }
+            Self::Photo(inner) => serialize_with_tag("type", "photo", inner.as_ref(), serializer),
+            Self::Video(inner) => serialize_with_tag("type", "video", inner.as_ref(), serializer),
+            Self::VoiceNote(inner) => {
+                serialize_with_tag("type", "voice_note", inner.as_ref(), serializer)
+            }
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for InputRichMessageMediaItem {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "animation" => {
+                InputMediaAnimation::deserialize(deserializer).map(|v| Self::Animation(Box::new(v)))
+            }
+            "audio" => InputMediaAudio::deserialize(deserializer).map(|v| Self::Audio(Box::new(v))),
+            "document" => {
+                InputMediaDocument::deserialize(deserializer).map(|v| Self::Document(Box::new(v)))
+            }
+            "photo" => InputMediaPhoto::deserialize(deserializer).map(|v| Self::Photo(Box::new(v))),
+            "video" => InputMediaVideo::deserialize(deserializer).map(|v| Self::Video(Box::new(v))),
+            "voice_note" => {
+                InputMediaVoiceNote::deserialize(deserializer).map(|v| Self::VoiceNote(Box::new(v)))
+            }
+            other => Err(de::Error::custom(format!(
+                "unknown InputRichMessageMediaItem type: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for InputRichMessageMediaItem {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object describes the content of a story to post. Currently, it can be one of - InputStoryContentPhoto - InputStoryContentVideo
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum InputStoryContent {
     /// `InputStoryContentPhoto` variant (`type = "photo"`).
-    #[serde(rename = "photo")]
     Photo(InputStoryContentPhoto),
     /// `InputStoryContentVideo` variant (`type = "video"`).
-    #[serde(rename = "video")]
     Video(InputStoryContentVideo),
+}
+
+impl Serialize for InputStoryContent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Photo(inner) => serialize_with_tag("type", "photo", inner, serializer),
+            Self::Video(inner) => serialize_with_tag("type", "video", inner, serializer),
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for InputStoryContent {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        if tag == "photo" {
+            InputStoryContentPhoto::deserialize(deserializer).map(Self::Photo)
+        } else if tag == "video" {
+            InputStoryContentVideo::deserialize(deserializer).map(Self::Video)
+        } else {
+            Err(de::Error::custom(format!(
+                "unknown InputStoryContent type: {tag}"
+            )))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for InputStoryContent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object describes a message that can be inaccessible to the bot. It can be one of - Message - InaccessibleMessage
@@ -696,232 +1293,559 @@ impl Serialize for MaybeInaccessibleMessage {
     }
 }
 
+impl<'de> MaybeInaccessibleDispatch<'de> for MaybeInaccessibleMessage {
+    fn dispatch<D: Deserializer<'de>>(
+        is_inaccessible: bool,
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        if is_inaccessible {
+            InaccessibleMessage::deserialize(deserializer).map(Self::Inaccessible)
+        } else {
+            Message::deserialize(deserializer).map(|msg| Self::Message(Box::new(msg)))
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for MaybeInaccessibleMessage {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        let is_inaccessible = value.get("date").and_then(Value::as_i64) == Some(0);
-        if is_inaccessible {
-            from_value(value)
-                .map(Self::Inaccessible)
-                .map_err(de::Error::custom)
-        } else {
-            from_value(value)
-                .map(|msg| Self::Message(Box::new(msg)))
-                .map_err(de::Error::custom)
-        }
+        deserialize_maybe_inaccessible(deserializer)
     }
 }
 
 /// This object describes the bot's menu button in a private chat. It should be one of - MenuButtonCommands - MenuButtonWebApp - MenuButtonDefault If a menu button other than MenuButtonDefault is set for a private chat, then it is applied in the chat. Otherwise the default menu button is applied. By default, the menu button opens the list of bot commands.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuButton {
     /// `MenuButtonCommands` variant (`type = "commands"`).
-    #[serde(rename = "commands")]
     Commands(MenuButtonCommands),
     /// `MenuButtonWebApp` variant (`type = "web_app"`).
-    #[serde(rename = "web_app")]
     WebApp(MenuButtonWebApp),
     /// `MenuButtonDefault` variant (`type = "default"`).
-    #[serde(rename = "default")]
     Default(MenuButtonDefault),
+}
+
+impl Serialize for MenuButton {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Commands(inner) => serialize_with_tag("type", "commands", inner, serializer),
+            Self::WebApp(inner) => serialize_with_tag("type", "web_app", inner, serializer),
+            Self::Default(inner) => serialize_with_tag("type", "default", inner, serializer),
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for MenuButton {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "commands" => MenuButtonCommands::deserialize(deserializer).map(Self::Commands),
+            "web_app" => MenuButtonWebApp::deserialize(deserializer).map(Self::WebApp),
+            "default" => MenuButtonDefault::deserialize(deserializer).map(Self::Default),
+            other => Err(de::Error::custom(format!(
+                "unknown MenuButton type: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MenuButton {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object describes the origin of a message. It can be one of - MessageOriginUser - MessageOriginHiddenUser - MessageOriginChat - MessageOriginChannel
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MessageOrigin {
     /// `MessageOriginUser` variant (`type = "user"`).
-    #[serde(rename = "user")]
     User(Box<MessageOriginUser>),
     /// `MessageOriginHiddenUser` variant (`type = "hidden_user"`).
-    #[serde(rename = "hidden_user")]
     HiddenUser(MessageOriginHiddenUser),
     /// `MessageOriginChat` variant (`type = "chat"`).
-    #[serde(rename = "chat")]
     Chat(Box<MessageOriginChat>),
     /// `MessageOriginChannel` variant (`type = "channel"`).
-    #[serde(rename = "channel")]
     Channel(Box<MessageOriginChannel>),
+}
+
+impl Serialize for MessageOrigin {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::User(inner) => serialize_with_tag("type", "user", inner.as_ref(), serializer),
+            Self::HiddenUser(inner) => serialize_with_tag("type", "hidden_user", inner, serializer),
+            Self::Chat(inner) => serialize_with_tag("type", "chat", inner.as_ref(), serializer),
+            Self::Channel(inner) => {
+                serialize_with_tag("type", "channel", inner.as_ref(), serializer)
+            }
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for MessageOrigin {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "user" => MessageOriginUser::deserialize(deserializer).map(|v| Self::User(Box::new(v))),
+            "hidden_user" => {
+                MessageOriginHiddenUser::deserialize(deserializer).map(Self::HiddenUser)
+            }
+            "chat" => MessageOriginChat::deserialize(deserializer).map(|v| Self::Chat(Box::new(v))),
+            "channel" => {
+                MessageOriginChannel::deserialize(deserializer).map(|v| Self::Channel(Box::new(v)))
+            }
+            other => Err(de::Error::custom(format!(
+                "unknown MessageOrigin type: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MessageOrigin {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object describes a gift received and owned by a user or a chat. Currently, it can be one of - OwnedGiftRegular - OwnedGiftUnique
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum OwnedGift {
     /// `OwnedGiftRegular` variant (`type = "regular"`).
-    #[serde(rename = "regular")]
     Regular(Box<OwnedGiftRegular>),
     /// `OwnedGiftUnique` variant (`type = "unique"`).
-    #[serde(rename = "unique")]
     Unique(Box<OwnedGiftUnique>),
+}
+
+impl Serialize for OwnedGift {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Regular(inner) => {
+                serialize_with_tag("type", "regular", inner.as_ref(), serializer)
+            }
+            Self::Unique(inner) => serialize_with_tag("type", "unique", inner.as_ref(), serializer),
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for OwnedGift {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        if tag == "regular" {
+            OwnedGiftRegular::deserialize(deserializer).map(|v| Self::Regular(Box::new(v)))
+        } else if tag == "unique" {
+            OwnedGiftUnique::deserialize(deserializer).map(|v| Self::Unique(Box::new(v)))
+        } else {
+            Err(de::Error::custom(format!("unknown OwnedGift type: {tag}")))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for OwnedGift {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object describes paid media. Currently, it can be one of - PaidMediaLivePhoto - PaidMediaPhoto - PaidMediaPreview - PaidMediaVideo
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaidMedia {
     /// `PaidMediaLivePhoto` variant (`type = "live_photo"`).
-    #[serde(rename = "live_photo")]
     LivePhoto(Box<PaidMediaLivePhoto>),
     /// `PaidMediaPhoto` variant (`type = "photo"`).
-    #[serde(rename = "photo")]
     Photo(PaidMediaPhoto),
     /// `PaidMediaPreview` variant (`type = "preview"`).
-    #[serde(rename = "preview")]
     Preview(PaidMediaPreview),
     /// `PaidMediaVideo` variant (`type = "video"`).
-    #[serde(rename = "video")]
     Video(Box<PaidMediaVideo>),
+}
+
+impl Serialize for PaidMedia {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::LivePhoto(inner) => {
+                serialize_with_tag("type", "live_photo", inner.as_ref(), serializer)
+            }
+            Self::Photo(inner) => serialize_with_tag("type", "photo", inner, serializer),
+            Self::Preview(inner) => serialize_with_tag("type", "preview", inner, serializer),
+            Self::Video(inner) => serialize_with_tag("type", "video", inner.as_ref(), serializer),
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for PaidMedia {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "live_photo" => {
+                PaidMediaLivePhoto::deserialize(deserializer).map(|v| Self::LivePhoto(Box::new(v)))
+            }
+            "photo" => PaidMediaPhoto::deserialize(deserializer).map(Self::Photo),
+            "preview" => PaidMediaPreview::deserialize(deserializer).map(Self::Preview),
+            "video" => PaidMediaVideo::deserialize(deserializer).map(|v| Self::Video(Box::new(v))),
+            other => Err(de::Error::custom(format!(
+                "unknown PaidMedia type: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PaidMedia {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object represents an error in the Telegram Passport element which was submitted that should be resolved by the user. It should be one of: - PassportElementErrorDataField - PassportElementErrorFrontSide - PassportElementErrorReverseSide - PassportElementErrorSelfie - PassportElementErrorFile - PassportElementErrorFiles - PassportElementErrorTranslationFile - PassportElementErrorTranslationFiles - PassportElementErrorUnspecified
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "source")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PassportElementError {
     /// `PassportElementErrorDataField` variant (`source = "data"`).
-    #[serde(rename = "data")]
     DataField(PassportElementErrorDataField),
     /// `PassportElementErrorFrontSide` variant (`source = "front_side"`).
-    #[serde(rename = "front_side")]
     FrontSide(PassportElementErrorFrontSide),
     /// `PassportElementErrorReverseSide` variant (`source = "reverse_side"`).
-    #[serde(rename = "reverse_side")]
     ReverseSide(PassportElementErrorReverseSide),
     /// `PassportElementErrorSelfie` variant (`source = "selfie"`).
-    #[serde(rename = "selfie")]
     Selfie(PassportElementErrorSelfie),
     /// `PassportElementErrorFile` variant (`source = "file"`).
-    #[serde(rename = "file")]
     File(PassportElementErrorFile),
     /// `PassportElementErrorFiles` variant (`source = "files"`).
-    #[serde(rename = "files")]
     Files(PassportElementErrorFiles),
     /// `PassportElementErrorTranslationFile` variant (`source = "translation_file"`).
-    #[serde(rename = "translation_file")]
     TranslationFile(PassportElementErrorTranslationFile),
     /// `PassportElementErrorTranslationFiles` variant (`source = "translation_files"`).
-    #[serde(rename = "translation_files")]
     TranslationFiles(PassportElementErrorTranslationFiles),
     /// `PassportElementErrorUnspecified` variant (`source = "unspecified"`).
-    #[serde(rename = "unspecified")]
     Unspecified(PassportElementErrorUnspecified),
+}
+
+impl Serialize for PassportElementError {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::DataField(inner) => serialize_with_tag("source", "data", inner, serializer),
+            Self::FrontSide(inner) => serialize_with_tag("source", "front_side", inner, serializer),
+            Self::ReverseSide(inner) => {
+                serialize_with_tag("source", "reverse_side", inner, serializer)
+            }
+            Self::Selfie(inner) => serialize_with_tag("source", "selfie", inner, serializer),
+            Self::File(inner) => serialize_with_tag("source", "file", inner, serializer),
+            Self::Files(inner) => serialize_with_tag("source", "files", inner, serializer),
+            Self::TranslationFile(inner) => {
+                serialize_with_tag("source", "translation_file", inner, serializer)
+            }
+            Self::TranslationFiles(inner) => {
+                serialize_with_tag("source", "translation_files", inner, serializer)
+            }
+            Self::Unspecified(inner) => {
+                serialize_with_tag("source", "unspecified", inner, serializer)
+            }
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for PassportElementError {
+    const TAG_KEY: &'static str = "source";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "data" => PassportElementErrorDataField::deserialize(deserializer).map(Self::DataField),
+            "front_side" => {
+                PassportElementErrorFrontSide::deserialize(deserializer).map(Self::FrontSide)
+            }
+            "reverse_side" => {
+                PassportElementErrorReverseSide::deserialize(deserializer).map(Self::ReverseSide)
+            }
+            "selfie" => PassportElementErrorSelfie::deserialize(deserializer).map(Self::Selfie),
+            "file" => PassportElementErrorFile::deserialize(deserializer).map(Self::File),
+            "files" => PassportElementErrorFiles::deserialize(deserializer).map(Self::Files),
+            "translation_file" => PassportElementErrorTranslationFile::deserialize(deserializer)
+                .map(Self::TranslationFile),
+            "translation_files" => PassportElementErrorTranslationFiles::deserialize(deserializer)
+                .map(Self::TranslationFiles),
+            "unspecified" => {
+                PassportElementErrorUnspecified::deserialize(deserializer).map(Self::Unspecified)
+            }
+            other => Err(de::Error::custom(format!(
+                "unknown PassportElementError source: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PassportElementError {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object describes the type of a reaction. Currently, it can be one of - ReactionTypeEmoji - ReactionTypeCustomEmoji - ReactionTypePaid
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReactionType {
     /// `ReactionTypeEmoji` variant (`type = "emoji"`).
-    #[serde(rename = "emoji")]
     Emoji(ReactionTypeEmoji),
     /// `ReactionTypeCustomEmoji` variant (`type = "custom_emoji"`).
-    #[serde(rename = "custom_emoji")]
     CustomEmoji(ReactionTypeCustomEmoji),
     /// `ReactionTypePaid` variant (`type = "paid"`).
-    #[serde(rename = "paid")]
     Paid(ReactionTypePaid),
+}
+
+impl Serialize for ReactionType {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Emoji(inner) => serialize_with_tag("type", "emoji", inner, serializer),
+            Self::CustomEmoji(inner) => {
+                serialize_with_tag("type", "custom_emoji", inner, serializer)
+            }
+            Self::Paid(inner) => serialize_with_tag("type", "paid", inner, serializer),
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for ReactionType {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "emoji" => ReactionTypeEmoji::deserialize(deserializer).map(Self::Emoji),
+            "custom_emoji" => {
+                ReactionTypeCustomEmoji::deserialize(deserializer).map(Self::CustomEmoji)
+            }
+            "paid" => ReactionTypePaid::deserialize(deserializer).map(Self::Paid),
+            other => Err(de::Error::custom(format!(
+                "unknown ReactionType type: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ReactionType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object describes the state of a revenue withdrawal operation. Currently, it can be one of - RevenueWithdrawalStatePending - RevenueWithdrawalStateSucceeded - RevenueWithdrawalStateFailed
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevenueWithdrawalState {
     /// `RevenueWithdrawalStatePending` variant (`type = "pending"`).
-    #[serde(rename = "pending")]
     Pending(RevenueWithdrawalStatePending),
     /// `RevenueWithdrawalStateSucceeded` variant (`type = "succeeded"`).
-    #[serde(rename = "succeeded")]
     Succeeded(RevenueWithdrawalStateSucceeded),
     /// `RevenueWithdrawalStateFailed` variant (`type = "failed"`).
-    #[serde(rename = "failed")]
     Failed(RevenueWithdrawalStateFailed),
+}
+
+impl Serialize for RevenueWithdrawalState {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Pending(inner) => serialize_with_tag("type", "pending", inner, serializer),
+            Self::Succeeded(inner) => serialize_with_tag("type", "succeeded", inner, serializer),
+            Self::Failed(inner) => serialize_with_tag("type", "failed", inner, serializer),
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for RevenueWithdrawalState {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "pending" => {
+                RevenueWithdrawalStatePending::deserialize(deserializer).map(Self::Pending)
+            }
+            "succeeded" => {
+                RevenueWithdrawalStateSucceeded::deserialize(deserializer).map(Self::Succeeded)
+            }
+            "failed" => RevenueWithdrawalStateFailed::deserialize(deserializer).map(Self::Failed),
+            other => Err(de::Error::custom(format!(
+                "unknown RevenueWithdrawalState type: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RevenueWithdrawalState {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object represents a block in a rich formatted message. Currently, it can be any of the following types: - RichBlockParagraph - RichBlockSectionHeading - RichBlockPreformatted - RichBlockFooter - RichBlockDivider - RichBlockMathematicalExpression - RichBlockAnchor - RichBlockList - RichBlockBlockQuotation - RichBlockExpandableBlockQuotation - RichBlockPullQuotation - RichBlockCollage - RichBlockSlideshow - RichBlockTable - RichBlockDetails - RichBlockMap - RichBlockButtons - RichBlockAnimation - RichBlockAudio - RichBlockDocument - RichBlockPhoto - RichBlockVideo - RichBlockVoiceNote - RichBlockThinking
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RichBlock {
     /// `RichBlockParagraph` variant (`type = "paragraph"`).
-    #[serde(rename = "paragraph")]
     Paragraph(Box<RichBlockParagraph>),
     /// `RichBlockSectionHeading` variant (`type = "heading"`).
-    #[serde(rename = "heading")]
     SectionHeading(Box<RichBlockSectionHeading>),
     /// `RichBlockPreformatted` variant (`type = "pre"`).
-    #[serde(rename = "pre")]
     Preformatted(Box<RichBlockPreformatted>),
     /// `RichBlockFooter` variant (`type = "footer"`).
-    #[serde(rename = "footer")]
     Footer(Box<RichBlockFooter>),
     /// `RichBlockDivider` variant (`type = "divider"`).
-    #[serde(rename = "divider")]
     Divider(RichBlockDivider),
     /// `RichBlockMathematicalExpression` variant (`type = "mathematical_expression"`).
-    #[serde(rename = "mathematical_expression")]
     MathematicalExpression(RichBlockMathematicalExpression),
     /// `RichBlockAnchor` variant (`type = "anchor"`).
-    #[serde(rename = "anchor")]
     Anchor(RichBlockAnchor),
     /// `RichBlockList` variant (`type = "list"`).
-    #[serde(rename = "list")]
     List(RichBlockList),
     /// `RichBlockBlockQuotation` variant (`type = "blockquote"`).
-    #[serde(rename = "blockquote")]
     BlockQuotation(Box<RichBlockBlockQuotation>),
     /// `RichBlockExpandableBlockQuotation` variant (`type = "expandable_blockquote"`).
-    #[serde(rename = "expandable_blockquote")]
     ExpandableBlockQuotation(Box<RichBlockExpandableBlockQuotation>),
     /// `RichBlockPullQuotation` variant (`type = "pullquote"`).
-    #[serde(rename = "pullquote")]
     PullQuotation(Box<RichBlockPullQuotation>),
     /// `RichBlockCollage` variant (`type = "collage"`).
-    #[serde(rename = "collage")]
     Collage(Box<RichBlockCollage>),
     /// `RichBlockSlideshow` variant (`type = "slideshow"`).
-    #[serde(rename = "slideshow")]
     Slideshow(Box<RichBlockSlideshow>),
     /// `RichBlockTable` variant (`type = "table"`).
-    #[serde(rename = "table")]
     Table(Box<RichBlockTable>),
     /// `RichBlockDetails` variant (`type = "details"`).
-    #[serde(rename = "details")]
     Details(Box<RichBlockDetails>),
     /// `RichBlockMap` variant (`type = "map"`).
-    #[serde(rename = "map")]
     Map(Box<RichBlockMap>),
     /// `RichBlockButtons` variant (`type = "buttons"`).
-    #[serde(rename = "buttons")]
     Buttons(RichBlockButtons),
     /// `RichBlockAnimation` variant (`type = "animation"`).
-    #[serde(rename = "animation")]
     Animation(Box<RichBlockAnimation>),
     /// `RichBlockAudio` variant (`type = "audio"`).
-    #[serde(rename = "audio")]
     Audio(Box<RichBlockAudio>),
     /// `RichBlockDocument` variant (`type = "document"`).
-    #[serde(rename = "document")]
     Document(Box<RichBlockDocument>),
     /// `RichBlockPhoto` variant (`type = "photo"`).
-    #[serde(rename = "photo")]
     Photo(Box<RichBlockPhoto>),
     /// `RichBlockVideo` variant (`type = "video"`).
-    #[serde(rename = "video")]
     Video(Box<RichBlockVideo>),
     /// `RichBlockVoiceNote` variant (`type = "voice_note"`).
-    #[serde(rename = "voice_note")]
     VoiceNote(Box<RichBlockVoiceNote>),
     /// `RichBlockThinking` variant (`type = "thinking"`).
-    #[serde(rename = "thinking")]
     Thinking(Box<RichBlockThinking>),
+}
+
+impl Serialize for RichBlock {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Paragraph(inner) => {
+                serialize_with_tag("type", "paragraph", inner.as_ref(), serializer)
+            }
+            Self::SectionHeading(inner) => {
+                serialize_with_tag("type", "heading", inner.as_ref(), serializer)
+            }
+            Self::Preformatted(inner) => {
+                serialize_with_tag("type", "pre", inner.as_ref(), serializer)
+            }
+            Self::Footer(inner) => serialize_with_tag("type", "footer", inner.as_ref(), serializer),
+            Self::Divider(inner) => serialize_with_tag("type", "divider", inner, serializer),
+            Self::MathematicalExpression(inner) => {
+                serialize_with_tag("type", "mathematical_expression", inner, serializer)
+            }
+            Self::Anchor(inner) => serialize_with_tag("type", "anchor", inner, serializer),
+            Self::List(inner) => serialize_with_tag("type", "list", inner, serializer),
+            Self::BlockQuotation(inner) => {
+                serialize_with_tag("type", "blockquote", inner.as_ref(), serializer)
+            }
+            Self::ExpandableBlockQuotation(inner) => {
+                serialize_with_tag("type", "expandable_blockquote", inner.as_ref(), serializer)
+            }
+            Self::PullQuotation(inner) => {
+                serialize_with_tag("type", "pullquote", inner.as_ref(), serializer)
+            }
+            Self::Collage(inner) => {
+                serialize_with_tag("type", "collage", inner.as_ref(), serializer)
+            }
+            Self::Slideshow(inner) => {
+                serialize_with_tag("type", "slideshow", inner.as_ref(), serializer)
+            }
+            Self::Table(inner) => serialize_with_tag("type", "table", inner.as_ref(), serializer),
+            Self::Details(inner) => {
+                serialize_with_tag("type", "details", inner.as_ref(), serializer)
+            }
+            Self::Map(inner) => serialize_with_tag("type", "map", inner.as_ref(), serializer),
+            Self::Buttons(inner) => serialize_with_tag("type", "buttons", inner, serializer),
+            Self::Animation(inner) => {
+                serialize_with_tag("type", "animation", inner.as_ref(), serializer)
+            }
+            Self::Audio(inner) => serialize_with_tag("type", "audio", inner.as_ref(), serializer),
+            Self::Document(inner) => {
+                serialize_with_tag("type", "document", inner.as_ref(), serializer)
+            }
+            Self::Photo(inner) => serialize_with_tag("type", "photo", inner.as_ref(), serializer),
+            Self::Video(inner) => serialize_with_tag("type", "video", inner.as_ref(), serializer),
+            Self::VoiceNote(inner) => {
+                serialize_with_tag("type", "voice_note", inner.as_ref(), serializer)
+            }
+            Self::Thinking(inner) => {
+                serialize_with_tag("type", "thinking", inner.as_ref(), serializer)
+            }
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for RichBlock {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "paragraph" => {
+                RichBlockParagraph::deserialize(deserializer).map(|v| Self::Paragraph(Box::new(v)))
+            }
+            "heading" => RichBlockSectionHeading::deserialize(deserializer)
+                .map(|v| Self::SectionHeading(Box::new(v))),
+            "pre" => RichBlockPreformatted::deserialize(deserializer)
+                .map(|v| Self::Preformatted(Box::new(v))),
+            "footer" => {
+                RichBlockFooter::deserialize(deserializer).map(|v| Self::Footer(Box::new(v)))
+            }
+            "divider" => RichBlockDivider::deserialize(deserializer).map(Self::Divider),
+            "mathematical_expression" => RichBlockMathematicalExpression::deserialize(deserializer)
+                .map(Self::MathematicalExpression),
+            "anchor" => RichBlockAnchor::deserialize(deserializer).map(Self::Anchor),
+            "list" => RichBlockList::deserialize(deserializer).map(Self::List),
+            "blockquote" => RichBlockBlockQuotation::deserialize(deserializer)
+                .map(|v| Self::BlockQuotation(Box::new(v))),
+            "expandable_blockquote" => RichBlockExpandableBlockQuotation::deserialize(deserializer)
+                .map(|v| Self::ExpandableBlockQuotation(Box::new(v))),
+            "pullquote" => RichBlockPullQuotation::deserialize(deserializer)
+                .map(|v| Self::PullQuotation(Box::new(v))),
+            "collage" => {
+                RichBlockCollage::deserialize(deserializer).map(|v| Self::Collage(Box::new(v)))
+            }
+            "slideshow" => {
+                RichBlockSlideshow::deserialize(deserializer).map(|v| Self::Slideshow(Box::new(v)))
+            }
+            "table" => RichBlockTable::deserialize(deserializer).map(|v| Self::Table(Box::new(v))),
+            "details" => {
+                RichBlockDetails::deserialize(deserializer).map(|v| Self::Details(Box::new(v)))
+            }
+            "map" => RichBlockMap::deserialize(deserializer).map(|v| Self::Map(Box::new(v))),
+            "buttons" => RichBlockButtons::deserialize(deserializer).map(Self::Buttons),
+            "animation" => {
+                RichBlockAnimation::deserialize(deserializer).map(|v| Self::Animation(Box::new(v)))
+            }
+            "audio" => RichBlockAudio::deserialize(deserializer).map(|v| Self::Audio(Box::new(v))),
+            "document" => {
+                RichBlockDocument::deserialize(deserializer).map(|v| Self::Document(Box::new(v)))
+            }
+            "photo" => RichBlockPhoto::deserialize(deserializer).map(|v| Self::Photo(Box::new(v))),
+            "video" => RichBlockVideo::deserialize(deserializer).map(|v| Self::Video(Box::new(v))),
+            "voice_note" => {
+                RichBlockVoiceNote::deserialize(deserializer).map(|v| Self::VoiceNote(Box::new(v)))
+            }
+            "thinking" => {
+                RichBlockThinking::deserialize(deserializer).map(|v| Self::Thinking(Box::new(v)))
+            }
+            other => Err(de::Error::custom(format!(
+                "unknown RichBlock type: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RichBlock {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object represents a rich formatted text. Currently, it can be either a String for plain text, an Array of RichText, or any of the following types: - RichTextBold - RichTextItalic - RichTextUnderline - RichTextStrikethrough - RichTextSpoiler - RichTextDateTime - RichTextTextMention - RichTextSubscript - RichTextSuperscript - RichTextMarked - RichTextCode - RichTextCustomEmoji - RichTextMathematicalExpression - RichTextUrl - RichTextEmailAddress - RichTextPhoneNumber - RichTextBankCardNumber - RichTextTonAddress - RichTextMention - RichTextHashtag - RichTextCashtag - RichTextBotCommand - RichTextButton - RichTextAnchor - RichTextAnchorLink - RichTextReference - RichTextReferenceLink
@@ -1067,174 +1991,267 @@ impl Serialize for RichText {
     }
 }
 
+impl<'de> RichTextDispatch<'de> for RichText {
+    fn from_plain(text: String) -> Self {
+        Self::Plain(text)
+    }
+    fn from_group(items: Vec<Self>) -> Self {
+        Self::Group(items)
+    }
+    fn dispatch_object<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "bold" => RichTextBold::deserialize(deserializer).map(|v| Self::Bold(Box::new(v))),
+            "italic" => {
+                RichTextItalic::deserialize(deserializer).map(|v| Self::Italic(Box::new(v)))
+            }
+            "underline" => {
+                RichTextUnderline::deserialize(deserializer).map(|v| Self::Underline(Box::new(v)))
+            }
+            "strikethrough" => RichTextStrikethrough::deserialize(deserializer)
+                .map(|v| Self::Strikethrough(Box::new(v))),
+            "spoiler" => {
+                RichTextSpoiler::deserialize(deserializer).map(|v| Self::Spoiler(Box::new(v)))
+            }
+            "date_time" => {
+                RichTextDateTime::deserialize(deserializer).map(|v| Self::DateTime(Box::new(v)))
+            }
+            "text_mention" => RichTextTextMention::deserialize(deserializer)
+                .map(|v| Self::TextMention(Box::new(v))),
+            "subscript" => {
+                RichTextSubscript::deserialize(deserializer).map(|v| Self::Subscript(Box::new(v)))
+            }
+            "superscript" => RichTextSuperscript::deserialize(deserializer)
+                .map(|v| Self::Superscript(Box::new(v))),
+            "marked" => {
+                RichTextMarked::deserialize(deserializer).map(|v| Self::Marked(Box::new(v)))
+            }
+            "code" => RichTextCode::deserialize(deserializer).map(|v| Self::Code(Box::new(v))),
+            "custom_emoji" => RichTextCustomEmoji::deserialize(deserializer)
+                .map(|v| Self::CustomEmoji(Box::new(v))),
+            "mathematical_expression" => RichTextMathematicalExpression::deserialize(deserializer)
+                .map(|v| Self::MathematicalExpression(Box::new(v))),
+            "url" => RichTextUrl::deserialize(deserializer).map(|v| Self::Url(Box::new(v))),
+            "email_address" => RichTextEmailAddress::deserialize(deserializer)
+                .map(|v| Self::EmailAddress(Box::new(v))),
+            "phone_number" => RichTextPhoneNumber::deserialize(deserializer)
+                .map(|v| Self::PhoneNumber(Box::new(v))),
+            "bank_card_number" => RichTextBankCardNumber::deserialize(deserializer)
+                .map(|v| Self::BankCardNumber(Box::new(v))),
+            "ton_address" => {
+                RichTextTonAddress::deserialize(deserializer).map(|v| Self::TonAddress(Box::new(v)))
+            }
+            "mention" => {
+                RichTextMention::deserialize(deserializer).map(|v| Self::Mention(Box::new(v)))
+            }
+            "hashtag" => {
+                RichTextHashtag::deserialize(deserializer).map(|v| Self::Hashtag(Box::new(v)))
+            }
+            "cashtag" => {
+                RichTextCashtag::deserialize(deserializer).map(|v| Self::Cashtag(Box::new(v)))
+            }
+            "bot_command" => {
+                RichTextBotCommand::deserialize(deserializer).map(|v| Self::BotCommand(Box::new(v)))
+            }
+            "button" => {
+                RichTextButton::deserialize(deserializer).map(|v| Self::Button(Box::new(v)))
+            }
+            "anchor" => {
+                RichTextAnchor::deserialize(deserializer).map(|v| Self::Anchor(Box::new(v)))
+            }
+            "anchor_link" => {
+                RichTextAnchorLink::deserialize(deserializer).map(|v| Self::AnchorLink(Box::new(v)))
+            }
+            "reference" => {
+                RichTextReference::deserialize(deserializer).map(|v| Self::Reference(Box::new(v)))
+            }
+            "reference_link" => RichTextReferenceLink::deserialize(deserializer)
+                .map(|v| Self::ReferenceLink(Box::new(v))),
+            other => Err(de::Error::custom(format!("unknown RichText type: {other}"))),
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for RichText {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        match value {
-            Value::String(s) => Ok(Self::Plain(s)),
-            Value::Array(_) => from_value(value)
-                .map(Self::Group)
-                .map_err(de::Error::custom),
-            Value::Object(ref map) => {
-                let Some(tag) = map.get("type").and_then(Value::as_str) else {
-                    return Err(de::Error::missing_field("type"));
-                };
-                match tag {
-                    "bold" => from_value(value)
-                        .map(|v| Self::Bold(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "italic" => from_value(value)
-                        .map(|v| Self::Italic(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "underline" => from_value(value)
-                        .map(|v| Self::Underline(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "strikethrough" => from_value(value)
-                        .map(|v| Self::Strikethrough(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "spoiler" => from_value(value)
-                        .map(|v| Self::Spoiler(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "date_time" => from_value(value)
-                        .map(|v| Self::DateTime(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "text_mention" => from_value(value)
-                        .map(|v| Self::TextMention(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "subscript" => from_value(value)
-                        .map(|v| Self::Subscript(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "superscript" => from_value(value)
-                        .map(|v| Self::Superscript(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "marked" => from_value(value)
-                        .map(|v| Self::Marked(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "code" => from_value(value)
-                        .map(|v| Self::Code(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "custom_emoji" => from_value(value)
-                        .map(|v| Self::CustomEmoji(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "mathematical_expression" => from_value(value)
-                        .map(|v| Self::MathematicalExpression(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "url" => from_value(value)
-                        .map(|v| Self::Url(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "email_address" => from_value(value)
-                        .map(|v| Self::EmailAddress(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "phone_number" => from_value(value)
-                        .map(|v| Self::PhoneNumber(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "bank_card_number" => from_value(value)
-                        .map(|v| Self::BankCardNumber(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "ton_address" => from_value(value)
-                        .map(|v| Self::TonAddress(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "mention" => from_value(value)
-                        .map(|v| Self::Mention(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "hashtag" => from_value(value)
-                        .map(|v| Self::Hashtag(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "cashtag" => from_value(value)
-                        .map(|v| Self::Cashtag(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "bot_command" => from_value(value)
-                        .map(|v| Self::BotCommand(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "button" => from_value(value)
-                        .map(|v| Self::Button(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "anchor" => from_value(value)
-                        .map(|v| Self::Anchor(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "anchor_link" => from_value(value)
-                        .map(|v| Self::AnchorLink(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "reference" => from_value(value)
-                        .map(|v| Self::Reference(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    "reference_link" => from_value(value)
-                        .map(|v| Self::ReferenceLink(Box::new(v)))
-                        .map_err(de::Error::custom),
-                    other => Err(de::Error::custom(format!("unknown RichText type: {other}"))),
-                }
-            }
-            _ => Err(de::Error::custom(
-                "expected string, array, or object for RichText",
-            )),
-        }
+        deserialize_rich_text(deserializer)
     }
 }
 
 /// Describes the type of a clickable area on a story. Currently, it can be one of - StoryAreaTypeLocation - StoryAreaTypeSuggestedReaction - StoryAreaTypeLink - StoryAreaTypeWeather - StoryAreaTypeUniqueGift
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum StoryAreaType {
     /// `StoryAreaTypeLocation` variant (`type = "location"`).
-    #[serde(rename = "location")]
     Location(Box<StoryAreaTypeLocation>),
     /// `StoryAreaTypeSuggestedReaction` variant (`type = "suggested_reaction"`).
-    #[serde(rename = "suggested_reaction")]
     SuggestedReaction(StoryAreaTypeSuggestedReaction),
     /// `StoryAreaTypeLink` variant (`type = "link"`).
-    #[serde(rename = "link")]
     Link(StoryAreaTypeLink),
     /// `StoryAreaTypeWeather` variant (`type = "weather"`).
-    #[serde(rename = "weather")]
     Weather(StoryAreaTypeWeather),
     /// `StoryAreaTypeUniqueGift` variant (`type = "unique_gift"`).
-    #[serde(rename = "unique_gift")]
     UniqueGift(StoryAreaTypeUniqueGift),
+}
+
+impl Serialize for StoryAreaType {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Location(inner) => {
+                serialize_with_tag("type", "location", inner.as_ref(), serializer)
+            }
+            Self::SuggestedReaction(inner) => {
+                serialize_with_tag("type", "suggested_reaction", inner, serializer)
+            }
+            Self::Link(inner) => serialize_with_tag("type", "link", inner, serializer),
+            Self::Weather(inner) => serialize_with_tag("type", "weather", inner, serializer),
+            Self::UniqueGift(inner) => serialize_with_tag("type", "unique_gift", inner, serializer),
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for StoryAreaType {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "location" => StoryAreaTypeLocation::deserialize(deserializer)
+                .map(|v| Self::Location(Box::new(v))),
+            "suggested_reaction" => StoryAreaTypeSuggestedReaction::deserialize(deserializer)
+                .map(Self::SuggestedReaction),
+            "link" => StoryAreaTypeLink::deserialize(deserializer).map(Self::Link),
+            "weather" => StoryAreaTypeWeather::deserialize(deserializer).map(Self::Weather),
+            "unique_gift" => {
+                StoryAreaTypeUniqueGift::deserialize(deserializer).map(Self::UniqueGift)
+            }
+            other => Err(de::Error::custom(format!(
+                "unknown StoryAreaType type: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StoryAreaType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object describes the source of a transaction, or its recipient for outgoing transactions. Currently, it can be one of - TransactionPartnerUser - TransactionPartnerChat - TransactionPartnerAffiliateProgram - TransactionPartnerFragment - TransactionPartnerTelegramAds - TransactionPartnerTelegramApi - TransactionPartnerOther
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TransactionPartner {
     /// `TransactionPartnerUser` variant (`type = "user"`).
-    #[serde(rename = "user")]
     User(Box<TransactionPartnerUser>),
     /// `TransactionPartnerChat` variant (`type = "chat"`).
-    #[serde(rename = "chat")]
     Chat(Box<TransactionPartnerChat>),
     /// `TransactionPartnerAffiliateProgram` variant (`type = "affiliate_program"`).
-    #[serde(rename = "affiliate_program")]
     AffiliateProgram(Box<TransactionPartnerAffiliateProgram>),
     /// `TransactionPartnerFragment` variant (`type = "fragment"`).
-    #[serde(rename = "fragment")]
     Fragment(TransactionPartnerFragment),
     /// `TransactionPartnerTelegramAds` variant (`type = "telegram_ads"`).
-    #[serde(rename = "telegram_ads")]
     TelegramAds(TransactionPartnerTelegramAds),
     /// `TransactionPartnerTelegramApi` variant (`type = "telegram_api"`).
-    #[serde(rename = "telegram_api")]
     TelegramApi(TransactionPartnerTelegramApi),
     /// `TransactionPartnerOther` variant (`type = "other"`).
-    #[serde(rename = "other")]
     Other(TransactionPartnerOther),
+}
+
+impl Serialize for TransactionPartner {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::User(inner) => serialize_with_tag("type", "user", inner.as_ref(), serializer),
+            Self::Chat(inner) => serialize_with_tag("type", "chat", inner.as_ref(), serializer),
+            Self::AffiliateProgram(inner) => {
+                serialize_with_tag("type", "affiliate_program", inner.as_ref(), serializer)
+            }
+            Self::Fragment(inner) => serialize_with_tag("type", "fragment", inner, serializer),
+            Self::TelegramAds(inner) => {
+                serialize_with_tag("type", "telegram_ads", inner, serializer)
+            }
+            Self::TelegramApi(inner) => {
+                serialize_with_tag("type", "telegram_api", inner, serializer)
+            }
+            Self::Other(inner) => serialize_with_tag("type", "other", inner, serializer),
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for TransactionPartner {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "user" => {
+                TransactionPartnerUser::deserialize(deserializer).map(|v| Self::User(Box::new(v)))
+            }
+            "chat" => {
+                TransactionPartnerChat::deserialize(deserializer).map(|v| Self::Chat(Box::new(v)))
+            }
+            "affiliate_program" => TransactionPartnerAffiliateProgram::deserialize(deserializer)
+                .map(|v| Self::AffiliateProgram(Box::new(v))),
+            "fragment" => TransactionPartnerFragment::deserialize(deserializer).map(Self::Fragment),
+            "telegram_ads" => {
+                TransactionPartnerTelegramAds::deserialize(deserializer).map(Self::TelegramAds)
+            }
+            "telegram_api" => {
+                TransactionPartnerTelegramApi::deserialize(deserializer).map(Self::TelegramApi)
+            }
+            "other" => TransactionPartnerOther::deserialize(deserializer).map(Self::Other),
+            other => Err(de::Error::custom(format!(
+                "unknown TransactionPartner type: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TransactionPartner {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object describes the type of a query from a widget. Currently, it can be one of - WidgetQueryTypeData - WidgetQueryTypeSignData - WidgetQueryTypeSentTransaction
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum WidgetQueryType {
     /// `WidgetQueryTypeData` variant (`type = "data"`).
-    #[serde(rename = "data")]
     Data(WidgetQueryTypeData),
     /// `WidgetQueryTypeSignData` variant (`type = "sign_data"`).
-    #[serde(rename = "sign_data")]
     SignData(WidgetQueryTypeSignData),
     /// `WidgetQueryTypeSentTransaction` variant (`type = "sent_transaction"`).
-    #[serde(rename = "sent_transaction")]
     SentTransaction(WidgetQueryTypeSentTransaction),
+}
+
+impl Serialize for WidgetQueryType {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Data(inner) => serialize_with_tag("type", "data", inner, serializer),
+            Self::SignData(inner) => serialize_with_tag("type", "sign_data", inner, serializer),
+            Self::SentTransaction(inner) => {
+                serialize_with_tag("type", "sent_transaction", inner, serializer)
+            }
+        }
+    }
+}
+
+impl<'de> TaggedDispatch<'de> for WidgetQueryType {
+    const TAG_KEY: &'static str = "type";
+    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {
+        match tag {
+            "data" => WidgetQueryTypeData::deserialize(deserializer).map(Self::Data),
+            "sign_data" => WidgetQueryTypeSignData::deserialize(deserializer).map(Self::SignData),
+            "sent_transaction" => {
+                WidgetQueryTypeSentTransaction::deserialize(deserializer).map(Self::SentTransaction)
+            }
+            other => Err(de::Error::custom(format!(
+                "unknown WidgetQueryType type: {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WidgetQueryType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_tagged_union(deserializer)
+    }
 }
 
 /// This object describes the types of gifts that can be gifted to a user or a chat.
@@ -9303,7 +10320,7 @@ pub struct Message {
     pub external_reply: Option<Box<ExternalReplyInfo>>,
     /// Optional. For replies that quote part of the original message, the quoted part of the message
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quote: Option<TextQuote>,
+    pub quote: Option<Box<TextQuote>>,
     /// Optional. For replies to a story, the original story
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to_story: Option<Box<Story>>,
@@ -9351,16 +10368,16 @@ pub struct Message {
     pub entities: Option<Vec<MessageEntity>>,
     /// Optional. Options used for link preview generation for the message, if it is a text message and link preview options were changed
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link_preview_options: Option<LinkPreviewOptions>,
+    pub link_preview_options: Option<Box<LinkPreviewOptions>>,
     /// Optional. Information about suggested post parameters if the message is a suggested post in a channel direct messages chat. If the message is an approved or declined suggested post, then it can't be edited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suggested_post_info: Option<SuggestedPostInfo>,
+    pub suggested_post_info: Option<Box<SuggestedPostInfo>>,
     /// Optional. Unique identifier of the message effect added to the message
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect_id: Option<String>,
     /// Optional. Message is a rich formatted message
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rich_message: Option<RichMessage>,
+    pub rich_message: Option<Box<RichMessage>>,
     /// Optional. Message is an animation, information about the animation. For backward compatibility, when this field is set, the document field will also be set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation: Option<Box<Animation>>,
@@ -9375,7 +10392,7 @@ pub struct Message {
     pub live_photo: Option<Box<LivePhoto>>,
     /// Optional. Message contains paid media; information about the paid media
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub paid_media: Option<PaidMediaInfo>,
+    pub paid_media: Option<Box<PaidMediaInfo>>,
     /// Optional. Message is a photo, available sizes of the photo
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photo: Option<Vec<PhotoSize>>,
@@ -9393,10 +10410,10 @@ pub struct Message {
     pub video_note: Option<Box<VideoNote>>,
     /// Optional. Message is a voice message, information about the file
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub voice: Option<Voice>,
+    pub voice: Option<Box<Voice>>,
     /// Optional. Message is an HTML widget, information about the widget
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub widget: Option<Widget>,
+    pub widget: Option<Box<Widget>>,
     /// Optional. Caption for the animation, audio, document, live photo, paid media, photo, video, voice, or widget
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
@@ -9411,13 +10428,13 @@ pub struct Message {
     pub has_media_spoiler: Option<bool>,
     /// Optional. Message is a checklist
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checklist: Option<Checklist>,
+    pub checklist: Option<Box<Checklist>>,
     /// Optional. Message is a shared contact, information about the contact
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub contact: Option<Contact>,
+    pub contact: Option<Box<Contact>>,
     /// Optional. Message is a dice with random value
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dice: Option<Dice>,
+    pub dice: Option<Box<Dice>>,
     /// Optional. Message is a game, information about the game. More about games: <https://core.telegram.org/bots/api#games>
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game: Option<Box<Game>>,
@@ -9429,7 +10446,7 @@ pub struct Message {
     pub venue: Option<Box<Venue>>,
     /// Optional. Message is a shared location, information about the location
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub location: Option<Location>,
+    pub location: Option<Box<Location>>,
     /// Optional. New members that were added to the group or supergroup and information about them (the bot itself may be one of these members)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_chat_members: Option<Vec<User>>,
@@ -9462,7 +10479,7 @@ pub struct Message {
     pub channel_chat_created: Option<bool>,
     /// Optional. Service message: auto-delete timer settings changed in the chat
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message_auto_delete_timer_changed: Option<MessageAutoDeleteTimerChanged>,
+    pub message_auto_delete_timer_changed: Option<Box<MessageAutoDeleteTimerChanged>>,
     /// Optional. The group has been migrated to a supergroup with the specified identifier. This number may have more than 32 significant bits and some programming languages may have difficulty/silent defects in interpreting it. But it has at most 52 significant bits, so a signed 64-bit integer or double-precision float type are safe for storing this identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migrate_to_chat_id: Option<i64>,
@@ -9474,19 +10491,19 @@ pub struct Message {
     pub pinned_message: Option<Box<MaybeInaccessibleMessage>>,
     /// Optional. Message is an invoice for a payment, information about the invoice. More about payments: <https://core.telegram.org/bots/api#payments>
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub invoice: Option<Invoice>,
+    pub invoice: Option<Box<Invoice>>,
     /// Optional. Message is a service message about a successful payment, information about the payment. More about payments: <https://core.telegram.org/bots/api#payments>
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub successful_payment: Option<Box<SuccessfulPayment>>,
     /// Optional. Message is a service message about a refunded payment, information about the payment. More about payments: <https://core.telegram.org/bots/api#payments>
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refunded_payment: Option<RefundedPayment>,
+    pub refunded_payment: Option<Box<RefundedPayment>>,
     /// Optional. Service message: users were shared with the bot
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub users_shared: Option<UsersShared>,
+    pub users_shared: Option<Box<UsersShared>>,
     /// Optional. Service message: a chat was shared with the bot
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chat_shared: Option<ChatShared>,
+    pub chat_shared: Option<Box<ChatShared>>,
     /// Optional. Service message: a regular gift was sent or received
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gift: Option<Box<GiftInfo>>,
@@ -9504,40 +10521,40 @@ pub struct Message {
     pub write_access_allowed: Option<Box<WriteAccessAllowed>>,
     /// Optional. Telegram Passport data
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub passport_data: Option<PassportData>,
+    pub passport_data: Option<Box<PassportData>>,
     /// Optional. Service message: a user in the chat triggered another user's proximity alert while sharing Live Location
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proximity_alert_triggered: Option<Box<ProximityAlertTriggered>>,
     /// Optional. Service message: user boosted the chat
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub boost_added: Option<ChatBoostAdded>,
+    pub boost_added: Option<Box<ChatBoostAdded>>,
     /// Optional. Service message: chat background set
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_background_set: Option<Box<ChatBackground>>,
     /// Optional. Service message: some tasks in a checklist were marked as done or not done
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checklist_tasks_done: Option<ChecklistTasksDone>,
+    pub checklist_tasks_done: Option<Box<ChecklistTasksDone>>,
     /// Optional. Service message: tasks were added to a checklist
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checklist_tasks_added: Option<ChecklistTasksAdded>,
+    pub checklist_tasks_added: Option<Box<ChecklistTasksAdded>>,
     /// Optional. Service message: chat or bot added to a Community
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub community_chat_added: Option<CommunityChatAdded>,
+    pub community_chat_added: Option<Box<CommunityChatAdded>>,
     /// Optional. Service message: chat was joined by a user from a Community
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub community_chat_joined: Option<CommunityChatJoined>,
+    pub community_chat_joined: Option<Box<CommunityChatJoined>>,
     /// Optional. Service message: chat or bot removed from a Community
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub community_chat_removed: Option<CommunityChatRemoved>,
     /// Optional. Service message: the price for paid messages in the corresponding direct messages chat of a channel has changed
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub direct_message_price_changed: Option<DirectMessagePriceChanged>,
+    pub direct_message_price_changed: Option<Box<DirectMessagePriceChanged>>,
     /// Optional. Service message: forum topic created
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forum_topic_created: Option<ForumTopicCreated>,
+    pub forum_topic_created: Option<Box<ForumTopicCreated>>,
     /// Optional. Service message: forum topic edited
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forum_topic_edited: Option<ForumTopicEdited>,
+    pub forum_topic_edited: Option<Box<ForumTopicEdited>>,
     /// Optional. Service message: forum topic closed
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forum_topic_closed: Option<ForumTopicClosed>,
@@ -9552,7 +10569,7 @@ pub struct Message {
     pub general_forum_topic_unhidden: Option<GeneralForumTopicUnhidden>,
     /// Optional. Service message: a scheduled giveaway was created
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub giveaway_created: Option<GiveawayCreated>,
+    pub giveaway_created: Option<Box<GiveawayCreated>>,
     /// Optional. The message is a scheduled giveaway message
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub giveaway: Option<Box<Giveaway>>,
@@ -9561,58 +10578,58 @@ pub struct Message {
     pub giveaway_winners: Option<Box<GiveawayWinners>>,
     /// Optional. Service message: a giveaway without public winners was completed
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub giveaway_completed: Option<GiveawayCompleted>,
+    pub giveaway_completed: Option<Box<GiveawayCompleted>>,
     /// Optional. Service message: user created a bot that will be managed by the current bot
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_bot_created: Option<Box<ManagedBotCreated>>,
     /// Optional. Service message: the price for paid messages has changed in the chat
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub paid_message_price_changed: Option<PaidMessagePriceChanged>,
+    pub paid_message_price_changed: Option<Box<PaidMessagePriceChanged>>,
     /// Optional. Service message: the sender of the message used a link of the other user, which allows sending messages to the user without paying Telegram Stars
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paid_messages_waived: Option<PaidMessagesWaived>,
     /// Optional. Service message: answer option was added to a poll
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub poll_option_added: Option<PollOptionAdded>,
+    pub poll_option_added: Option<Box<PollOptionAdded>>,
     /// Optional. Service message: answer option was deleted from a poll
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub poll_option_deleted: Option<PollOptionDeleted>,
+    pub poll_option_deleted: Option<Box<PollOptionDeleted>>,
     /// Optional. Service message: a suggested post was approved
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suggested_post_approved: Option<SuggestedPostApproved>,
+    pub suggested_post_approved: Option<Box<SuggestedPostApproved>>,
     /// Optional. Service message: approval of a suggested post has failed
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suggested_post_approval_failed: Option<SuggestedPostApprovalFailed>,
+    pub suggested_post_approval_failed: Option<Box<SuggestedPostApprovalFailed>>,
     /// Optional. Service message: a suggested post was declined
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suggested_post_declined: Option<SuggestedPostDeclined>,
+    pub suggested_post_declined: Option<Box<SuggestedPostDeclined>>,
     /// Optional. Service message: payment for a suggested post was received
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suggested_post_paid: Option<SuggestedPostPaid>,
+    pub suggested_post_paid: Option<Box<SuggestedPostPaid>>,
     /// Optional. Service message: payment for a suggested post was refunded
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suggested_post_refunded: Option<SuggestedPostRefunded>,
+    pub suggested_post_refunded: Option<Box<SuggestedPostRefunded>>,
     /// Optional. Service message: a transfer with a TON wallet
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ton_wallet_transfer: Option<TonWalletTransfer>,
+    pub ton_wallet_transfer: Option<Box<TonWalletTransfer>>,
     /// Optional. Service message: video chat scheduled
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub video_chat_scheduled: Option<VideoChatScheduled>,
+    pub video_chat_scheduled: Option<Box<VideoChatScheduled>>,
     /// Optional. Service message: video chat started
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_chat_started: Option<VideoChatStarted>,
     /// Optional. Service message: video chat ended
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub video_chat_ended: Option<VideoChatEnded>,
+    pub video_chat_ended: Option<Box<VideoChatEnded>>,
     /// Optional. Service message: new participants invited to a video chat
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub video_chat_participants_invited: Option<VideoChatParticipantsInvited>,
+    pub video_chat_participants_invited: Option<Box<VideoChatParticipantsInvited>>,
     /// Optional. Service message: data sent by a Web App
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub web_app_data: Option<WebAppData>,
+    pub web_app_data: Option<Box<WebAppData>>,
     /// Optional. Inline keyboard attached to the message. login_url buttons are represented as ordinary url buttons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply_markup: Option<InlineKeyboardMarkup>,
+    pub reply_markup: Option<Box<InlineKeyboardMarkup>>,
 }
 
 /// This object represents a service message about a change in auto-delete timer settings.

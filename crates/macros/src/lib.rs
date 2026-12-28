@@ -2,9 +2,11 @@
 //! typed bot commands, dialog forms, radio choices, and strongly typed dialogs.
 
 mod bot_commands;
+mod callback_data;
 mod dialog_dsl;
 mod dialog_form;
 mod radio_choice;
+mod translate;
 
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -687,6 +689,39 @@ pub fn derive_bot_commands(input: TokenStream) -> TokenStream {
         .unwrap_or_else(|(span, message)| diagnostic(span, message))
 }
 
+/// Derive `relega_core::keyboard::CallbackData` for a concrete struct or enum.
+///
+/// Container options (`#[callback(...)]`):
+/// - `prefix = "..."` (required): non-empty namespace prefix (`1..=64` UTF-8 bytes, no overlap with separator).
+/// - `separator = ":"` (optional): field delimiter (defaults to `":"`).
+/// - `crate = relega_core` (optional): override path to the crate exposing `keyboard::CallbackData` (defaults to `::relega`).
+///
+/// Variant option:
+/// - `#[callback(rename = "...")]` overrides the default `snake_case` wire tag on enum variants.
+///
+/// ```compile_fail
+/// use relega_macros::CallbackData;
+/// #[derive(CallbackData)]
+/// #[callback(prefix = "a:b", separator = ":")]
+/// struct BadPrefix;
+/// ```
+///
+/// ```compile_fail
+/// use relega_macros::CallbackData;
+/// #[derive(CallbackData)]
+/// #[callback(prefix = "p")]
+/// enum DupWire {
+///     Foo,
+///     #[callback(rename = "foo")]
+///     Bar,
+/// }
+/// ```
+#[proc_macro_derive(CallbackData, attributes(callback))]
+pub fn derive_callback_data(input: TokenStream) -> TokenStream {
+    callback_data::expand_callback_data(input)
+        .unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
 /// Derive `relega_flow::dialog::RadioChoice` and `RadioField` for a unit enum bound to
 /// a `radio` widget (`widget radio("zone", bind = state.zone)`).
 ///
@@ -730,4 +765,33 @@ pub fn derive_dialog_form(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn dialog(input: TokenStream) -> TokenStream {
     dialog_dsl::expand_dialog_dsl(input).unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Compile-time validated translation lookup against TOML, JSON, or Fluent (`.ftl`) locale files.
+///
+/// Validates at compile time that the key exists and all required `{placeholder}` / `{$var}`
+/// arguments are supplied (with zero unknown extra arguments), and emits `include_bytes!` for
+/// every locale file so Cargo recompiles when translations change.
+///
+/// Usage:
+/// - `t!(scope, "welcome.greeting", name = user_name)`
+/// - `t!((&catalog, "ru"), "welcome.greeting", name = user_name)`
+/// - `t!(dir = "locales", (&catalog, "en"), "welcome.greeting", name = user_name)`
+/// - Add `crate = relega` when depending only on the umbrella `relega` crate.
+#[proc_macro]
+pub fn t(input: TokenStream) -> TokenStream {
+    translate::expand_translate(input, false)
+        .unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Compile-time validated plural translation lookup against TOML, JSON, or Fluent (`.ftl`) files.
+///
+/// Usage:
+/// - `t_plural!(scope, "items.count", count)`
+/// - `t_plural!((&catalog, "ru"), "items.count", count, owner = name)`
+/// - `t_plural!(dir = "locales", (&fluent, "ru"), "items-count", count)`
+#[proc_macro]
+pub fn t_plural(input: TokenStream) -> TokenStream {
+    translate::expand_translate(input, true)
+        .unwrap_or_else(|(span, message)| diagnostic(span, message))
 }

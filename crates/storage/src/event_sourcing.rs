@@ -9,18 +9,59 @@ use thiserror::Error;
 
 use crate::durable::{DurableError, DurableHost, StreamCheckpoint, StreamEvent};
 
+const CRC32_SLICE8: [[u32; 256]; 8] = {
+    let mut tables = [[0_u32; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "loop index i is strictly in 0..256"
+        )]
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320_u32 & mask);
+            bit += 1;
+        }
+        tables[0][i] = crc;
+        i += 1;
+    }
+    let mut t = 1;
+    while t < 8 {
+        let mut j = 0;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
+};
+
+fn crc32_ieee_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let lo = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let a =
+            CRC32_SLICE8[7][(lo & 0xFF) as usize] ^ CRC32_SLICE8[6][((lo >> 8) & 0xFF) as usize];
+        let b = CRC32_SLICE8[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_SLICE8[4][((lo >> 24) & 0xFF) as usize];
+        let c = CRC32_SLICE8[3][usize::from(chunk[4])] ^ CRC32_SLICE8[2][usize::from(chunk[5])];
+        let d = CRC32_SLICE8[1][usize::from(chunk[6])] ^ CRC32_SLICE8[0][usize::from(chunk[7])];
+        crc = (a ^ b) ^ (c ^ d);
+    }
+    for &byte in tail {
+        crc = (crc >> 8) ^ CRC32_SLICE8[0][((crc ^ u32::from(byte)) & 0xFF) as usize];
+    }
+    crc
+}
+
 /// Compute standard IEEE 802.3 CRC32 (polynomial `0xEDB8_8320`) in pure safe Rust.
 #[must_use]
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320_u32 & mask);
-        }
-    }
-    !crc
+    !crc32_ieee_update(0xFFFF_FFFF_u32, bytes)
 }
 
 /// Canonical per-address event stream identifier used for optional event sourcing.
@@ -87,14 +128,14 @@ impl VerifiedCheckpoint {
         schema_version: u32,
         snapshot: &[u8],
     ) -> u32 {
-        let mut buf = Vec::with_capacity(stream_id.len() + 20 + snapshot.len());
         let id_len = u32::try_from(stream_id.len()).unwrap_or(u32::MAX);
-        buf.extend_from_slice(&id_len.to_be_bytes());
-        buf.extend_from_slice(stream_id.as_bytes());
-        buf.extend_from_slice(&position.to_be_bytes());
-        buf.extend_from_slice(&schema_version.to_be_bytes());
-        buf.extend_from_slice(snapshot);
-        crc32_ieee(&buf)
+        let mut crc = 0xFFFF_FFFF_u32;
+        crc = crc32_ieee_update(crc, &id_len.to_be_bytes());
+        crc = crc32_ieee_update(crc, stream_id.as_bytes());
+        crc = crc32_ieee_update(crc, &position.to_be_bytes());
+        crc = crc32_ieee_update(crc, &schema_version.to_be_bytes());
+        crc = crc32_ieee_update(crc, snapshot);
+        !crc
     }
 
     /// Construct a [`VerifiedCheckpoint`] with a freshly computed CRC32.

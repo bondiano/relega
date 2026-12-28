@@ -18,7 +18,13 @@ pub mod broadcast;
 pub mod chat_action;
 #[cfg(feature = "telegram")]
 pub mod commands;
+#[cfg(feature = "telegram")]
+pub mod draft;
 pub mod jobs;
+#[cfg(feature = "metrics")]
+pub mod metrics_sink;
+#[cfg(feature = "telegram")]
+pub mod multibot;
 #[cfg(feature = "telegram")]
 mod polling;
 #[cfg(feature = "telegram")]
@@ -26,11 +32,14 @@ pub mod queue;
 mod registry;
 #[cfg(feature = "telegram")]
 pub mod roles;
+#[cfg(feature = "storage")]
+pub mod storage_bridge;
 mod telemetry;
 pub mod timeout;
 #[cfg(feature = "telegram")]
 pub mod webhook;
 
+use std::io;
 #[cfg(feature = "telegram")]
 use std::pin::Pin;
 #[cfg(feature = "telegram")]
@@ -46,15 +55,32 @@ use tokio::sync::mpsc::Receiver;
 use tokio::time::{Instant, sleep};
 
 #[cfg(feature = "telegram")]
-pub use chat_action::{ChatActionGuard, ChatActionLayer, chat_action_layer, typing_layer};
+pub use chat_action::{
+    ChatActionGuard, ChatActionLayer, HandlerChatActionExt, WithChatAction, chat_action_layer,
+    typing_layer, with_chat_action, with_typing,
+};
 #[cfg(feature = "telegram")]
 pub use commands::{CommandSyncError, publish_commands};
+#[cfg(feature = "telegram")]
+pub use draft::{ActiveDraft, DraftCancelSignal, DraftRegistry, DraftStopDispatch};
+#[cfg(feature = "metrics")]
+pub use metrics_sink::{MetricsSink, RUNTIME_METRIC_NAMES};
+#[cfg(feature = "telegram")]
+pub use multibot::{
+    ActiveBot, BotId, BotManager, MaybeActiveBot, MultiBotPolling, MultiBotPollingConfig,
+    MultiBotRoute, MultiBotWebhook, MultiBotWebhookConfig, multi_bot_registry,
+    multi_bot_registry_with_loader,
+};
 #[cfg(feature = "telegram")]
 pub use polling::{
     DurableIngress, IngressAdmission, PollError, Polling, Progress, Retry, Running, Source, Status,
 };
 #[cfg(feature = "telegram")]
 pub use roles::{RoleChecker, RoleDenied, RoleGrant, RoleGuardLayer, RoleTarget, role_guard};
+#[cfg(all(feature = "storage", feature = "telegram"))]
+pub use storage_bridge::KvBroadcastCheckpointStore;
+#[cfg(feature = "storage")]
+pub use storage_bridge::KvScheduleBackend;
 pub use timeout::{TimeoutLayer, handler_timeout};
 #[cfg(feature = "telegram")]
 pub use webhook::{
@@ -86,6 +112,28 @@ pub use telemetry::{
     ActorExitReason, HealthReport, HealthStatus, JobOutcomeKind, RuntimeEvent, ShutdownPhase,
     SinkId, TelemetrySink, TurnOutcomeKind,
 };
+
+/// Wait for a process shutdown signal (`Ctrl+C`, and `SIGTERM` on Unix).
+///
+/// # Errors
+/// Returns an [`io::Error`] if the OS signal handler cannot be installed.
+pub async fn shutdown_signal() -> io::Result<()> {
+    use tokio::signal::ctrl_c;
+
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            res = ctrl_c() => res,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        ctrl_c().await
+    }
+}
 
 /// Async [`Sleeper`] backed by `tokio::time::sleep` (respects `tokio::time::pause`).
 #[cfg(feature = "telegram")]

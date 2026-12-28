@@ -14,7 +14,7 @@ use relega::client::requests::{
 };
 use relega::client::stream::{StreamClock, StreamConfig, TextChunkStream, stream_text};
 use relega::client::{Album, AlbumError, ClientError, Execute, InputFile};
-use relega::format::RichText;
+use relega::format::StyledText;
 use relega::keyboard::{InlineKeyboard, ReplyKeyboard, inline_raw_callback};
 use relega::metadata::{CommandSyncConfig, CommandSyncOp};
 use relega::middleware::{ManualMillisClock, SharedRateLimiter, rate_limit};
@@ -286,7 +286,7 @@ fn example_03_conversation_isolated_chain_and_full_bot_with_help_and_cancel() {
 }
 
 // ---------------------------------------------------------------------------
-// Example 04 · Keyboard: reply & inline keyboards, RichText formatting, 5-per-3s rate limit
+// Example 04 · Keyboard: reply & inline keyboards, StyledText formatting, 5-per-3s rate limit
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -317,7 +317,7 @@ fn example_04_keyboards_formatting_and_five_per_three_seconds_rate_limit() {
             command("menu"),
             |_: Command, Res(api): Res<MockClient>, target: Option<ChatTarget>| async move {
                 if let Some(chat) = target {
-                    let body = RichText::new()
+                    let body = StyledText::new()
                         .bold("Menu")
                         .text(" · choose an option")
                         .to_rendered_entities();

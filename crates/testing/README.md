@@ -36,12 +36,12 @@ Sources: [Telega testing docs](https://github.com/bondiano/telega-gleam/blob/f29
 | In Telega | In Relega |
 | --- | --- |
 | `conversation_test() \|> send(...)` | `conversation().send("/media@demo_bot Summer")` with a UTF-16 `bot_command` entity |
-| `send_photo`, `send_video`, `send_audio`, `send_voice` | Same method names without arguments, plus `*_with` variants taking `model` payloads |
+| `send_photo`, `send_video`, `send_audio`, `send_voice`, `send_album` | Same method names without arguments, plus `*_with` variants taking `model` payloads and `send_album` / `send_photos` for media-group sequences |
 | `send_message`, `send_callback` | `send_message(msg)`, `send_callback("yes")`. Also `send_inline_query(query)` and `send_update(update)` |
 | `click` / button replay | `click("Yes")`, `click_nth("Pick", 1)`, `capture_button("Yes", &slot)`, and `click_captured(&slot)` (keyed per chat; ignores failed API calls and clears on markup removal) |
 | `expect_reply`, `expect_reply_containing` | Exact match or substring. `expect_reply_in(chat, text)` also checks the target chat |
 | `expect_keyboard`, `expect_reply_with_keyboard` | `expect_keyboard(["Yes", "No"])` checks button labels. `expect_reply_with_keyboard("Continue", ["Yes"])` checks text and buttons in a single reply |
-| `expect_api_call` | `expect_api_call("copyMessage", "@log")` matches a substring in the method name, then in compact JSON. For strict method and field checks, use `expect_request(SendMessage::new(12, "Yes"))` |
+| `expect_api_call` | `expect_api_call("copyMessage", "@log")` matches a substring in the method name, then in compact JSON. For strict method and field checks, use `expect_request(SendMessage::new(12, "Yes"))` or typed decoding `expect_call::<SendMessage>(\|req\| ...)` |
 | `run_with_dependencies`, `run_with_mock` and their combinations | `run_with(&bot, init, &calls)`; services already live inside `bot` |
 | `mock.get_calls`, `render.calls_transcript` | `report.calls` and `report.transcript()`. Reading preserves history |
 
@@ -87,7 +87,7 @@ let error = result.expect_err("Telegram rejected the send");
 assert!(error.to_string().contains("Telegram error 429"));
 ```
 
-The [mock](src/mock.rs) swaps out `Transport`; the regular `Client` still serializes requests and decodes responses. `message_client()` handles `sendMessage` and `copyMessage`, using synthetic chat ID `-1` for channel usernames. `interactive_client()` covers text, media, multipart uploads (`Reply::photo_bytes`), edits, deletions, albums (without `message_id` collisions), and callbacks. Unknown methods return a Telegram 404 error. `routed_client` picks the first exact match on method name. `stateful_client(|call, index| ...)` receives each request and its zero-based index. Use `mock::stub()` (`StubBuilder` + `StubAction`) for method+body matching (`on_match` / `on_request`), `Gate`-delayed responses, dropped connections (`Outcome::Unknown` / `Transient`), and reusing an existing `Calls` journal (recording `response_message_id` and `response_ok`). For a custom `Execute` implementation, record calls via `Calls::record`.
+The [mock](src/mock.rs) swaps out `Transport`; the regular `Client` still serializes requests and decodes responses. `message_client()` handles `sendMessage` and `copyMessage`, using synthetic chat ID `-1` for channel usernames. `interactive_client()` covers text, media, multipart uploads (`Reply::photo_bytes`), edits, deletions, albums (without `message_id` collisions), and callbacks. For stateful Telegram semantics (stored messages, `message is not modified` / `message to edit not found` errors, draft tracking, and `setMyCommands`), use `mock::interactive_stateful_client()` or `conversation().run_stateful(...)`. Unknown methods return a Telegram 404 error. `routed_client` picks the first exact match on method name. `stateful_client(|call, index| ...)` receives each request and its zero-based index. Use `mock::stub()` (`StubBuilder` + `StubAction`) for method+body matching (`on_match` / `on_request`), `Gate`-delayed responses, dropped connections (`Outcome::Unknown` / `Transient`), and reusing an existing `Calls` journal (recording `response_message_id` and `response_ok`). Decode recorded calls back into typed requests with `Call::decode::<R>()`, `Calls::expect_call::<R>()`, or `Calls::calls_of::<R>()`. For a custom `Execute` implementation, record calls via `Calls::record`.
 
 ## Snapshot canonicalizers (`render`)
 

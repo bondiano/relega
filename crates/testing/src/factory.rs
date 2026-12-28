@@ -156,7 +156,7 @@ impl Factory {
     /// Send a voice note.
     pub fn voice(&self, id: i64, voice: Voice) -> Update {
         let mut msg = self.envelope(id);
-        msg.voice = Some(voice);
+        msg.voice = Some(Box::new(voice));
         update(id, msg)
     }
 
@@ -552,8 +552,8 @@ mod tests {
             Some(&audio())
         );
         assert_eq!(
-            f.voice(4, voice()).message.expect("voice").voice,
-            Some(voice())
+            f.voice(4, voice()).message.expect("voice").voice.as_deref(),
+            Some(&voice())
         );
     }
 

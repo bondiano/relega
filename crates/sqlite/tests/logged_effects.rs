@@ -18,7 +18,7 @@ use relega_client::{
     Client, ClientError, Outcome as ClientOutcome, RenderedText, Transport, TransportErrorKind,
 };
 use relega_core::bot::{Actor, Bot, Change, Context, Outcome as BotOutcome, Plugin, Program};
-use relega_core::format::RichText;
+use relega_core::format::StyledText;
 use relega_core::messaging::{AckStatus, AdmissionLevel, DeliveryPolicy};
 use relega_sqlite::SqliteDurableHost;
 use relega_storage::{
@@ -62,7 +62,7 @@ struct LoggedPluginDeps {
 struct AlertPlugin;
 
 fn expected_rendered_alert() -> RenderedText {
-    RichText::new()
+    StyledText::new()
         .bold("Alert")
         .text(" 🌊 ")
         .link("Open", "https://example.com")

@@ -807,7 +807,7 @@ pub fn wait_video() -> WaitSpec<Update, Video, impl Fn(&Update) -> Option<Video>
 #[cfg(feature = "telegram")]
 pub fn wait_voice() -> WaitSpec<Update, Voice, impl Fn(&Update) -> Option<Voice> + Send + Sync> {
     WaitSpec::new(
-        |update: &Update| fresh_message(update)?.voice.clone(),
+        |update: &Update| fresh_message(update)?.voice.as_deref().cloned(),
         telegram_wait_bypass,
     )
 }

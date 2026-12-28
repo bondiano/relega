@@ -1,0 +1,43 @@
+# Relega
+
+> Typed Rust framework for stateful agents, Telegram Bot API 10.5 bots, persistent multi-step workflows, live-message dialogs, and crash-recoverable actors (MSRV 1.94, `#![forbid(unsafe_code)]`).
+
+## Core Entry Points
+
+- [README.md](README.md): Project overview, features, quick start, DSL overview, and crate map.
+- [docs/README.md](docs/README.md): Central documentation hub (`docs/SUMMARY.md` builds into `target/book` via `cargo relega book`).
+- [docs/bot-api-10.5.md](docs/bot-api-10.5.md): Bot API 10.5 features (`sendMessageDraft`, `RichMessage`, HTML widgets, `BotFullInfo`, `setMySettings`).
+- [docs/dsl.md](docs/dsl.md): Compile-time DSL guide (`dialog!`, `#[derive(DialogForm)]`, `#[derive(Scene)]`/`impl_scene!`, `#[derive(BotCommands)]`, `#[derive(CallbackData)]`, `text![]`, `t!`/`t_plural!`, `conversation()`).
+- [docs/router.md](docs/router.md): Declaration-order routing, matchers, commands, middleware, and `RoleChecker`.
+- [docs/client.md](docs/client.md): Transport-independent client (`reqwest`, `ureq`, `!Send`, custom), `ClientDefaults`, retries, `RequestQueue`, broadcasts, and multi-bot.
+- [docs/replies.md](docs/replies.md): `Ctx`, `text![]`/`StyledText`, `RichMessage`, native draft streaming, keyboards, and albums.
+- [docs/scenes.md](docs/scenes.md): Nonblocking short waits (`WaitHandle`) and pure/async scenes.
+- [docs/flows.md](docs/flows.md): Persistent flows (`FlowEngine`, `FlowRegistry`, subflows, fork/join, `DurableFlowDriver`).
+- [docs/dialogs.md](docs/dialogs.md): Live-message single-message dialogs (`dialog!`, `#[derive(DialogForm)]`, 9 widgets, nested subdialogs).
+- [docs/dependency-injection.md](docs/dependency-injection.md): `Provides<T>`/`Res<T>`, `TurnScope`, and `!Sync` `Grant<T>` capability proofs.
+- [docs/llm-guide.md](docs/llm-guide.md): Compact coding guide for LLMs generating idiomatic Relega Rust code.
+- [docs/telegram-guide.md](docs/telegram-guide.md): Deep links, inline mode, Stars/payments, i18n, Mini Apps, Business, metrics, and intake acknowledgment boundaries.
+- [docs/portable-agents.md](docs/portable-agents.md): Running stateful agents without Telegram (WebSockets, custom events, pure aggregates, and owner handoff).
+- [docs/architecture.md](docs/architecture.md): Layer boundaries, ownership model, actor lifecycle, and channel adapters.
+- [docs/storage.md](docs/storage.md): `KeyValueStore`, `DurableHost`, SQLite, PostgreSQL, Redis/Valkey, and session persistence.
+- [docs/testing.md](docs/testing.md): Deterministic `conversation()`, `stateful_telegram()`, `expect_call::<R>()`, and `DialogDriver`.
+- [docs/operations.md](docs/operations.md): Production deployment, webhooks, Telegram IP filtering, Prometheus `metrics`, and Grafana dashboard (`examples/grafana/relega.json`).
+- [docs/migration-from-teloxide.md](docs/migration-from-teloxide.md): Migrating from `teloxide` to Relega.
+- [docs/migration-from-aiogram.md](docs/migration-from-aiogram.md): Migrating from Python `aiogram` v3 to Relega.
+- [docs/migration-from-telega.md](docs/migration-from-telega.md): Migrating from `telega-gleam` to Relega.
+- [templates/bot/src/main.rs](templates/bot/src/main.rs): Minimal ready-to-run starter bot template.
+
+## Workspace Crates
+
+- `relega`: Umbrella facade (`relega::prelude`, `relega::router`, `relega::format`, `relega::rich`, `relega::keyboard`, `relega::reply`, `relega::business`, `relega::runtime`, `relega::axum`, `relega::flow`, `relega::i18n`, `relega::webapp`).
+- `relega-types`: Pure Bot API 10.5 models (`no_std + alloc`), `ChatId`, `ParseMode`, `RenderedText`, `TelegramEnvironment`, `UpdateKind`, `UpdateEvent`, `method_info`.
+- `relega-client`: Transport-independent Bot API client (`Execute<R>`, 194 typed requests, `ClientDefaults`, `CallbackAnswerTracker`, `GetMeCache`, `RetryPolicy`, `stream_text`, `stream_draft`, `stream_rich_draft`, `RichMessageUploads`, `managed_bot`, optional `metrics` and `serde-deserialize`).
+- `relega-core`: Transport- and storage-agnostic actor core (`Bot`, `Router`, `Matcher`, `Middleware`, `TurnScope`, `StyledText` + `text![]` + HTML/MarkdownV2 parsers + `MessageTextExt`, `RichMessage` builder, `CallbackData`, `CallbackCodec`, `UserExt`/`ChatExt`/`MessageExt`, `BusinessConnections`, `Scene`, `WaitHandle`).
+- `relega-macros`: Zero-dependency proc-macros (`#[derive(BotCommands)]`, `#[derive(CallbackData)]`, `#[derive(Scene)]`, `#[derive(FlowStep)]`, `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`, `dialog!`, `t!`, `t_plural!`).
+- `relega-tokio`: Bounded keyed `Registry`/`Actors`, `Polling`, `WebhookHandle`, `DraftRegistry`, `RequestQueue` (including automatic 1000/s `paid_broadcast` lane), `Broadcast` (checkpointed + `broadcast_copy`), `Scheduler`/`JobRunner`, `MultiBotPolling`/`MultiBotWebhook`, optional `metrics` (`MetricsSink`) and `storage` (`KvBroadcastCheckpointStore`, `KvScheduleBackend`).
+- `relega-axum`: Axum 0.8 webhook adapter (`webhook_router`, `webhook_router_with_config`, `multi_bot_webhook_router`, `WebhookIpFilter` for Telegram CIDRs).
+- `relega-http` / `relega-reqwest` / `relega-ureq`: Shared URL/multipart builder with `TelegramEnvironment::Test` (`/test/`) and connection-pool-reusing `with_token`.
+- `relega-flow`: Persistent flows (`FlowEngine`) and live-message dialogs (`dialog!`, `#[derive(DialogForm)]`).
+- `relega-i18n`: TOML/JSON localization catalogs, compile-time `t!`/`t_plural!`, optional `fluent` (`.ftl` + CLDR plurals) feature.
+- `relega-webapp`: Telegram Mini Apps `initData` HMAC-SHA256 / Ed25519 verification + Telegram Login Widget verification (`login_widget`).
+- `relega-testing`: Offline `conversation()`, `send_album()`, `expect_call::<R>()`, `expect_request(...)`, `stateful_telegram()`, and `DialogDriver`.

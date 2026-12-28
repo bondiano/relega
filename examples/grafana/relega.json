@@ -1,0 +1,212 @@
+{
+  "title": "Relega Telegram Bot Runtime & Client",
+  "uid": "relega-runtime-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "tags": ["relega", "telegram", "rust"],
+  "templating": {
+    "list": [
+      {
+        "name": "DS_PROMETHEUS",
+        "type": "datasource",
+        "query": "prometheus",
+        "label": "Prometheus"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Bot API Requests / sec",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (method, outcome) (rate(relega_client_requests_total[1m]))",
+          "legendFormat": "{{method}} ({{outcome}})"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Bot API Latency p95 / p99 (s)",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, method) (rate(relega_client_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p95 {{method}}"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.99, sum by (le, method) (rate(relega_client_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p99 {{method}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Bot API Errors & Flood Waits",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (method, code, kind) (rate(relega_client_api_errors_total[5m]))",
+          "legendFormat": "{{method}} {{code}} {{kind}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (method) (rate(relega_client_flood_wait_total[5m]))",
+          "legendFormat": "flood_wait {{method}}"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.95, sum by (le, method) (rate(relega_client_flood_wait_seconds_bucket[5m])))",
+          "legendFormat": "flood_wait_s p95 {{method}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Active Actors & In-Flight Turns",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "relega_actors_active",
+          "legendFormat": "active actors"
+        },
+        {
+          "refId": "B",
+          "expr": "relega_turns_in_flight",
+          "legendFormat": "turns in flight"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(relega_actors_spawned_total[5m]))",
+          "legendFormat": "spawned / s"
+        },
+        {
+          "refId": "D",
+          "expr": "sum by (reason) (rate(relega_actors_exited_total[5m]))",
+          "legendFormat": "exited ({{reason}})"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Turn Outcomes & Latency",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (rate(relega_turns_total[1m]))",
+          "legendFormat": "{{outcome}} / s"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le, outcome) (rate(relega_turn_duration_seconds_bucket[5m])))",
+          "legendFormat": "p95 {{outcome}}"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(relega_turns_queue_depth_bucket[5m])))",
+          "legendFormat": "queue depth p95"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Admission Rejections, Panics & Supervision",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (reason) (rate(relega_admission_rejected_total[5m]))",
+          "legendFormat": "rejected ({{reason}})"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(relega_actors_panicked_total[5m]))",
+          "legendFormat": "panics / s"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(relega_actors_quarantined_total[5m]))",
+          "legendFormat": "quarantined / s"
+        },
+        {
+          "refId": "D",
+          "expr": "sum by (timed_out) (rate(relega_init_failed_total[5m]))",
+          "legendFormat": "init_failed (timed_out={{timed_out}})"
+        },
+        {
+          "refId": "E",
+          "expr": "sum by (phase) (rate(relega_shutdown_phase_total[5m]))",
+          "legendFormat": "shutdown ({{phase}})"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Webhook HTTP Outcomes",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (status, duplicate, used_reply) (rate(relega_webhook_outcomes_total[1m]))",
+          "legendFormat": "HTTP {{status}} dup={{duplicate}} reply={{used_reply}}"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Background Jobs & Interactive Waits",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "relega_jobs_active",
+          "legendFormat": "active jobs"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (outcome) (rate(relega_jobs_total[5m]))",
+          "legendFormat": "jobs {{outcome}} / s"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.95, sum by (le, outcome) (rate(relega_job_duration_seconds_bucket[5m])))",
+          "legendFormat": "job p95 {{outcome}}"
+        },
+        {
+          "refId": "D",
+          "expr": "sum(rate(relega_waits_timed_out_total[5m]))",
+          "legendFormat": "waits timed out / s"
+        },
+        {
+          "refId": "E",
+          "expr": "sum(rate(relega_waits_cancelled_total[5m]))",
+          "legendFormat": "waits cancelled / s"
+        }
+      ]
+    }
+  ]
+}

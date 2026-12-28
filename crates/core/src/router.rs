@@ -10,6 +10,7 @@ pub mod plan;
 
 use alloc::string::String;
 use core::marker::PhantomData;
+use core::ops::{BitAnd, BitOr};
 
 use plan::{At, Authorized, Chain, Empty, Filter, Layer, Named, Route, Run, Select, SplitRoute};
 
@@ -27,9 +28,9 @@ use crate::scene::Scene;
 #[cfg(feature = "std")]
 pub use crate::wait::WaitHandle;
 pub use handler::{
-    AndPredicate, Condition, FnPredicate, FromContext, Grant, Handler, MatchContext, Middleware,
-    NotPredicate, OrPredicate, Predicate, PredicateExt, Res, RouteLayer, State, and, not, or,
-    predicate,
+    AndPredicate, Condition, DirectHandler, FnPredicate, FromContext, Grant, Handler, MatchContext,
+    Middleware, NotPredicate, OrPredicate, Predicate, PredicateExt, Res, RouteHandler, RouteLayer,
+    State, UnwrapHandler, and, not, or, predicate,
 };
 #[cfg(all(feature = "telegram", feature = "std"))]
 pub use message::{AlbumMatcher, album};
@@ -37,37 +38,39 @@ pub use message::{AlbumMatcher, album};
 pub use message::{
     AnimationMatcher, AudioMatcher, AutoForwardPredicate, BotCommandsMatcher,
     BusinessConnectionMatcher, BusinessMessageMatcher, Callback, CallbackCodecMatcher,
-    CallbackDecodeMatcher, CallbackPrefixMatcher, CallbackQueryMatcher, Caption,
-    CaptionEntityPredicate, CaptionMatcher, ChannelPostMatcher, ChannelPredicate, ChatAllowlist,
-    ChatBoostMatcher, ChatJoinRequestMatcher, ChatMemberMatcher, ChatTypePredicate,
+    CallbackDataMatcher, CallbackDecodeMatcher, CallbackPrefixMatcher, CallbackQueryMatcher,
+    Caption, CaptionEntityPredicate, CaptionMatcher, ChannelPostMatcher, ChannelPredicate,
+    ChatAllowlist, ChatBoostMatcher, ChatJoinRequestMatcher, ChatMemberMatcher,
+    ChatMemberTransitionMatcher, ChatMemberTransitions, ChatTypePredicate,
     ChosenInlineResultMatcher, Command, CommandArgsError, CommandArgsMatcher, CommandMatcher,
     ContactMatcher, DeepLinkStart, DeepLinkStartMatcher, DeletedBusinessMessagesMatcher,
     DiceMatcher, DocumentMatcher, EditedBusinessMessageMatcher, EditedChannelPostMatcher,
     EditedMessageMatcher, ExactMatcher, FallbackMatcher, FilteredMatcher, ForwardPredicate,
     GroupPredicate, GuestMessageMatcher, HasMediaPredicate, InlineQueryMatcher, LocationMatcher,
     ManagedBotMatcher, MessageFnMatcher, MessageReactionCountMatcher, MessageReactionMatcher,
-    MyChatMemberMatcher, Photo, PhotoMatcher, PollAnswerMatcher, PollMatcher, PollMessageMatcher,
-    PreCheckoutQueryMatcher, PrefixMatcher, PrivatePredicate, PurchasedPaidMediaMatcher,
-    ReactionCustomEmojiMatcher, ReactionEmojiMatcher, RemovedChatBoostMatcher, ReplyPredicate,
-    SharedWidgetQueryMatcher, ShippingQueryMatcher, SpoilerPredicate, StickerMatcher,
-    StoppedMessageGenerationMatcher, SubscriptionMatcher, SubstringMatcher,
-    SuccessfulPaymentMatcher, SuffixMatcher, SupergroupPredicate, Text, TextEntityPredicate,
-    TextMatcher, TopicPredicate, UnknownUpdateMatcher, UserAllowlist, VenueMatcher,
-    ViaBotPredicate, VideoMatcher, VideoNoteMatcher, VoiceMatcher, WebAppDataMatcher,
+    MyChatMemberMatcher, MyChatMemberTransitionMatcher, Photo, PhotoMatcher, PollAnswerMatcher,
+    PollMatcher, PollMessageMatcher, PreCheckoutQueryMatcher, PrefixMatcher, PrivatePredicate,
+    PurchasedPaidMediaMatcher, ReactionCustomEmojiMatcher, ReactionEmojiMatcher,
+    RemovedChatBoostMatcher, ReplyPredicate, SharedWidgetQueryMatcher, ShippingQueryMatcher,
+    SpoilerPredicate, StickerMatcher, StoppedMessageGenerationMatcher, SubscriptionMatcher,
+    SubstringMatcher, SuccessfulPaymentMatcher, SuffixMatcher, SupergroupPredicate, Text,
+    TextEntityPredicate, TextMatcher, TopicPredicate, UnknownUpdateMatcher, UserAllowlist,
+    VenueMatcher, ViaBotPredicate, VideoMatcher, VideoNoteMatcher, VoiceMatcher, WebAppDataMatcher,
     WidgetQueryMatcher, allow_chats, allow_users, animation, audio, bot_commands, bot_commands_for,
-    business_connection, business_message, callback, callback_codec, callback_prefix,
-    callback_query, caption, channel, channel_post, chat_boost, chat_join_request, chat_member,
-    chat_type, chosen_inline_result, command, command_args, command_args_for, command_for,
-    commands, commands_for, contact, deep_link_start, deep_link_start_for,
-    deleted_business_messages, dice, document, edited_business_message, edited_channel_post,
-    edited_message, exact, fallback, filtered, group, guest_message, has_caption_entity,
-    has_entity, has_media, has_spoiler, in_topic, inline_query, is_auto_forward, is_forward,
-    is_reply, is_topic, is_via_bot, location, managed_bot, message_reaction,
-    message_reaction_count, my_chat_member, on_message, photo, poll, poll_answer, poll_message,
-    pre_checkout_query, prefix, private, purchased_paid_media, reaction_custom_emoji,
-    reaction_emoji, removed_chat_boost, shared_widget_query, shipping_query, sticker,
-    stopped_message_generation, subscription, substring, successful_payment, suffix, supergroup,
-    text, unknown, venue, via_bot, video, video_note, voice, web_app_data, widget_query,
+    business_connection, business_message, callback, callback_codec, callback_data,
+    callback_prefix, callback_query, caption, channel, channel_post, chat_boost, chat_join_request,
+    chat_member, chat_member_transition, chat_type, chosen_inline_result, command, command_args,
+    command_args_for, command_for, commands, commands_for, contact, deep_link_start,
+    deep_link_start_for, deleted_business_messages, dice, document, edited_business_message,
+    edited_channel_post, edited_message, exact, fallback, filtered, group, guest_message,
+    has_caption_entity, has_entity, has_media, has_spoiler, in_topic, inline_query,
+    is_auto_forward, is_forward, is_reply, is_topic, is_via_bot, location, managed_bot,
+    message_reaction, message_reaction_count, my_chat_member, my_chat_member_transition,
+    on_message, photo, poll, poll_answer, poll_message, pre_checkout_query, prefix, private,
+    purchased_paid_media, reaction_custom_emoji, reaction_emoji, removed_chat_boost,
+    shared_widget_query, shipping_query, sticker, stopped_message_generation, subscription,
+    substring, successful_payment, suffix, supergroup, text, unknown, venue, via_bot, video,
+    video_note, voice, web_app_data, widget_query,
 };
 #[cfg(all(feature = "telegram", feature = "regex"))]
 pub use message::{RegexMatch, RegexMatcher, regex};
@@ -222,6 +225,58 @@ pub trait MatcherExt<U: Routable, MM>: Matcher<U, MM> + Sized {
 
 impl<U: Routable, MM, M: Matcher<U, MM> + Sized> MatcherExt<U, MM> for M {}
 
+impl<M, P, MM, PM, Rhs> BitAnd<Rhs> for GuardedMatcher<M, P, MM, PM>
+where
+    M: Matcher<DefaultEvent, MM>,
+    P: Predicate<DefaultEvent, PM>,
+    Rhs: Predicate<DefaultEvent>,
+{
+    type Output = GuardedMatcher<Self, Rhs>;
+
+    fn bitand(self, rhs: Rhs) -> Self::Output {
+        GuardedMatcher(self, rhs, PhantomData)
+    }
+}
+
+impl<M, P, MM, PM, Rhs> BitOr<Rhs> for GuardedMatcher<M, P, MM, PM>
+where
+    M: Matcher<DefaultEvent, MM>,
+    P: Predicate<DefaultEvent, PM>,
+    Rhs: Matcher<DefaultEvent, Output = M::Output>,
+{
+    type Output = OrMatcher<Self, Rhs>;
+
+    fn bitor(self, rhs: Rhs) -> Self::Output {
+        OrMatcher(self, rhs, PhantomData)
+    }
+}
+
+impl<A, B, MA, MB, Rhs> BitAnd<Rhs> for OrMatcher<A, B, MA, MB>
+where
+    A: Matcher<DefaultEvent, MA>,
+    B: Matcher<DefaultEvent, MB, Output = A::Output>,
+    Rhs: Predicate<DefaultEvent>,
+{
+    type Output = GuardedMatcher<Self, Rhs>;
+
+    fn bitand(self, rhs: Rhs) -> Self::Output {
+        GuardedMatcher(self, rhs, PhantomData)
+    }
+}
+
+impl<A, B, MA, MB, Rhs> BitOr<Rhs> for OrMatcher<A, B, MA, MB>
+where
+    A: Matcher<DefaultEvent, MA>,
+    B: Matcher<DefaultEvent, MB, Output = A::Output>,
+    Rhs: Matcher<DefaultEvent, Output = A::Output>,
+{
+    type Output = OrMatcher<Self, Rhs>;
+
+    fn bitor(self, rhs: Rhs) -> Self::Output {
+        OrMatcher(self, rhs, PhantomData)
+    }
+}
+
 /// Authorization either issues a capability for one call or supplies a reason for denial.
 #[derive(Debug)]
 pub enum Access<G, R> {
@@ -361,6 +416,11 @@ impl<S, E, D, G: Send, U: Routable, R: Select<S, E, D, G, U>> Router<S, E, D, G,
 
     /// Append a [`Matcher`] and an async handler. The handler receives its matched
     /// event, an optional [`Grant`], then [`FromContext`] parameters.
+    ///
+    /// For fallible matchers producing `Result<T, Err>` (such as `bot_commands::<Cmd>()` or
+    /// `command_args::<T>(...)`), the handler may take `T` directly whenever `Err: Into<E>`
+    /// (propagating parse errors into outer middleware or the caller), or take `Result<T, Err>`
+    /// directly. Use [`Self::on_result`] to handle invalid arguments inline.
     pub fn on<I, X, H, A, M, XM>(
         self,
         extract: X,
@@ -369,7 +429,7 @@ impl<S, E, D, G: Send, U: Routable, R: Select<S, E, D, G, U>> Router<S, E, D, G,
     where
         X: Matcher<U, XM, Output = I>,
         I: Send,
-        H: Handler<I, G, A, M, Output = ResultOf<S, E>>,
+        H: RouteHandler<I, G, A, M, S, E>,
         Stored<H>: Clone,
         A: FromContext<S, D, U>,
     {
@@ -391,7 +451,7 @@ impl<S, E, D, G: Send, U: Routable, R: Select<S, E, D, G, U>> Router<S, E, D, G,
     where
         X: Matcher<U, XM, Output = I>,
         I: Send,
-        H: Handler<I, G, A, M, Output = ResultOf<S, E>>,
+        H: RouteHandler<I, G, A, M, S, E>,
         Stored<H>: Clone,
         A: FromContext<S, D, U>,
     {

@@ -44,6 +44,14 @@ nextest *args:
 doc:
     cargo relega doc
 
+# Build the generated mdBook documentation site into target/book
+book *args:
+    cargo relega book {{args}}
+
+# Serve the generated documentation site locally with live reload
+book-serve:
+    cargo relega book --serve --open
+
 # Static checks, tests, and docs
 check:
     cargo relega check

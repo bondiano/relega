@@ -47,6 +47,12 @@ pub enum CommandArgsError {
     },
 }
 
+impl From<CommandArgsError> for String {
+    fn from(err: CommandArgsError) -> Self {
+        err.to_string()
+    }
+}
+
 /// Control-flow outcome returned by a typed command handler when composed with fallback
 /// dispatch (such as `DialogPlugin::on_commands`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

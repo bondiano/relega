@@ -1,5 +1,6 @@
 //! Deterministic JSON transports for the real Telegram client, with a shared call log.
 
+use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt;
 use std::future::ready;
@@ -7,10 +8,33 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use relega_client::{Client, Multipart, Request, Transport, TransportErrorKind};
+use serde::de::DeserializeOwned;
 use serde_json::{Error, Value, json};
 
 use crate::Gate;
 use crate::render::format_calls_transcript;
+
+/// Error returned when decoding a recorded [`Call`] back into a typed Bot API [`Request`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallDecodeError {
+    message: String,
+}
+
+impl CallDecodeError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for CallDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl StdError for CallDecodeError {}
 
 /// One outbound Bot API request. No endpoint or credentials are recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +43,32 @@ pub struct Call {
     pub method: &'static str,
     /// Decoded request parameters.
     pub body: Value,
+}
+
+impl Call {
+    /// Deserialize this recorded call back into a typed Bot API [`Request`].
+    ///
+    /// Works for both JSON and multipart requests (with uploaded fields restored as
+    /// `FileSource::Upload(InputFile)`).
+    ///
+    /// # Errors
+    /// Returns [`CallDecodeError`] if `self.method != R::METHOD` or if `self.body` cannot be
+    /// deserialized as `R`.
+    pub fn decode<R: Request + DeserializeOwned>(&self) -> Result<R, CallDecodeError> {
+        if self.method != R::METHOD {
+            return Err(CallDecodeError::new(format!(
+                "expected method `{}`, got `{}`",
+                R::METHOD,
+                self.method
+            )));
+        }
+        serde_json::from_value(self.body.clone()).map_err(|err| {
+            CallDecodeError::new(format!(
+                "failed to decode `{}` request from recorded body: {err}",
+                R::METHOD
+            ))
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -34,9 +84,12 @@ impl RecordedCall {
     }
 }
 
+type UploadedFields = Vec<(String, Vec<u8>)>;
+
 #[derive(Default, Debug)]
 struct CallsInner {
     calls: Vec<Call>,
+    multipart_bytes: Vec<Option<UploadedFields>>,
     response_message_ids: Vec<Option<i64>>,
     response_ok: Vec<Option<bool>>,
     extra_message_ids: usize,
@@ -53,10 +106,15 @@ impl Calls {
     }
 
     fn push(&self, call: Call) -> usize {
-        self.push_with_id_slot(call, false).0
+        self.push_with_id_slot(call, None, false).0
     }
 
-    fn push_with_id_slot(&self, call: Call, reserve_media_group: bool) -> (usize, usize) {
+    fn push_with_id_slot(
+        &self,
+        call: Call,
+        multipart_bytes: Option<Vec<(String, Vec<u8>)>>,
+        reserve_media_group: bool,
+    ) -> (usize, usize) {
         let mut inner = self.0.lock().expect("call log poisoned");
         let index = inner.calls.len();
         let id_index = index.saturating_add(inner.extra_message_ids);
@@ -71,9 +129,82 @@ impl Calls {
                 .saturating_add(count.saturating_sub(1));
         }
         inner.calls.push(call);
+        inner.multipart_bytes.push(multipart_bytes);
         inner.response_message_ids.push(None);
         inner.response_ok.push(None);
         (index, id_index)
+    }
+
+    fn decode_inner<R: Request + DeserializeOwned>(
+        call: &Call,
+        files: Option<&[(String, Vec<u8>)]>,
+    ) -> Result<R, CallDecodeError> {
+        if call.method != R::METHOD {
+            return Err(CallDecodeError::new(format!(
+                "expected method `{}`, got `{}`",
+                R::METHOD,
+                call.method
+            )));
+        }
+        let mut body = call.body.clone();
+        if let Some(files) = files
+            && let Value::Object(map) = &mut body
+        {
+            for (field, bytes) in files {
+                if let Some(Value::Object(meta)) = map.get_mut(field) {
+                    meta.insert(
+                        "bytes".to_owned(),
+                        Value::Array(bytes.iter().copied().map(Value::from).collect()),
+                    );
+                }
+            }
+        }
+        serde_json::from_value(body).map_err(|err| {
+            CallDecodeError::new(format!(
+                "failed to decode `{}` request from recorded body: {err}",
+                R::METHOD
+            ))
+        })
+    }
+
+    /// Decode every recorded call matching `R::METHOD` back into `R` (restoring multipart bytes).
+    ///
+    /// # Errors
+    /// Returns [`CallDecodeError`] if any matching call fails deserialization.
+    pub fn calls_of<R: Request + DeserializeOwned>(&self) -> Result<Vec<R>, CallDecodeError> {
+        let inner = self.0.lock().expect("call log poisoned");
+        let mut out = Vec::new();
+        for (call, files) in inner.calls.iter().zip(inner.multipart_bytes.iter()) {
+            if call.method == R::METHOD {
+                out.push(Self::decode_inner(call, files.as_deref())?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Find and decode the first recorded call matching `R::METHOD` into a typed [`Request`].
+    ///
+    /// # Errors
+    /// Returns [`CallDecodeError`] if no matching call exists or deserialization fails.
+    pub fn try_expect_call<R: Request + DeserializeOwned>(&self) -> Result<R, CallDecodeError> {
+        let inner = self.0.lock().expect("call log poisoned");
+        for (call, files) in inner.calls.iter().zip(inner.multipart_bytes.iter()) {
+            if call.method == R::METHOD {
+                return Self::decode_inner(call, files.as_deref());
+            }
+        }
+        Err(CallDecodeError::new(format!(
+            "expected recorded call `{}`, found none",
+            R::METHOD
+        )))
+    }
+
+    /// Decode the first recorded call matching `R::METHOD`, panicking with context if absent.
+    #[track_caller]
+    #[must_use]
+    pub fn expect_call<R: Request + DeserializeOwned>(&self) -> R {
+        self.try_expect_call::<R>()
+            .unwrap_or_else(|err| panic!("{err}\n{}", self.transcript()))
     }
 
     pub(crate) fn record_response_json(&self, index: usize, response: &Value) {
@@ -254,8 +385,9 @@ fn chat_from_body(body: &Value) -> Result<Value, Value> {
     }
 }
 
-fn multipart_body(form: &Multipart) -> Result<Value, Error> {
+fn multipart_body_and_bytes(form: &Multipart) -> Result<(Value, UploadedFields), Error> {
     let mut body: Value = serde_json::from_slice(&form.parameters)?;
+    let mut raw_bytes = Vec::new();
     if let Value::Object(map) = &mut body {
         for (field, file) in &form.files {
             let mut meta = json!({ "filename": file.filename });
@@ -264,11 +396,16 @@ fn multipart_body(form: &Multipart) -> Result<Value, Error> {
             }
             if let Some(bytes) = file.as_bytes() {
                 meta["bytes_len"] = Value::from(bytes.len());
+                raw_bytes.push((field.clone(), bytes.to_vec()));
             }
             map.insert(field.clone(), meta);
         }
     }
-    Ok(body)
+    Ok((body, raw_bytes))
+}
+
+fn multipart_body(form: &Multipart) -> Result<Value, Error> {
+    multipart_body_and_bytes(form).map(|(body, _)| body)
 }
 
 fn has_callback_reply_target(body: &Value) -> bool {
@@ -350,14 +487,27 @@ fn mock_get_me_response() -> Value {
 /// Methods requiring `chat_id` (when `inline_message_id` and callback ephemeral targets
 /// are absent) return a Telegram 400 `"Bad Request: chat_id is empty"` envelope if
 /// `chat_id` is missing; unknown methods return a Telegram 404 envelope.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single method dispatch table covering all Bot API mock responses"
+)]
 pub fn interactive_response(call: &Call, index: usize) -> Value {
     let next_id = i64::try_from(index).unwrap_or(0).saturating_add(1);
     match call.method {
         "sendMessage" | "sendPhoto" | "sendVideo" | "sendAnimation" | "sendDocument"
         | "sendAudio" | "sendVoice" | "sendDice" | "sendPoll" | "sendSticker" | "sendLocation"
         | "sendVenue" | "sendContact" | "sendGame" | "sendInvoice" | "sendPaidMedia"
-        | "sendWidget" | "sendSharedWidget" | "forwardMessage" => {
+        | "sendRichMessage" | "sendWidget" | "sendSharedWidget" | "forwardMessage" => {
             mock_send_message_response(&call.body, next_id)
+        }
+        "sendMessageDraft" | "sendRichMessageDraft" => {
+            if let Err(err) = chat_from_body(&call.body) {
+                return err;
+            }
+            if call.body.get("draft_id").and_then(Value::as_i64) == Some(0) {
+                return error_response(400, "Bad Request: draft_id must be non-zero");
+            }
+            bool_response()
         }
         "editMessageText"
         | "editMessageMedia"
@@ -415,11 +565,41 @@ pub fn interactive_response(call: &Call, index: usize) -> Value {
         "getMyStarBalance" => ok_response(json!({ "amount": 1000, "nanostar_amount": 0 })),
         "getStarTransactions" => ok_response(json!({ "transactions": [] })),
         "getChatShareThemeBackdrops" => ok_response(json!({ "backdrops": [] })),
+        "getMyCommands" => ok_response(json!([])),
+        "getManagedBotToken" => {
+            let user_id = call
+                .body
+                .get("user_id")
+                .and_then(Value::as_i64)
+                .unwrap_or(100);
+            ok_response(json!(format!("{user_id}:MOCK_MANAGED_BOT_TOKEN")))
+        }
+        "getBusinessConnection" => {
+            let conn_id = call
+                .body
+                .get("business_connection_id")
+                .and_then(Value::as_str)
+                .unwrap_or("conn_1");
+            ok_response(json!({
+                "id": conn_id,
+                "user": { "id": 10, "is_bot": false, "first_name": "Owner" },
+                "user_chat_id": 10,
+                "date": 1,
+                "is_enabled": true,
+                "rights": { "can_reply": true, "can_read_messages": true }
+            }))
+        }
         "answerCallbackQuery"
         | "setMyCommands"
         | "deleteMyCommands"
+        | "setMyName"
+        | "setMyDescription"
+        | "setMyShortDescription"
         | "setWebhook"
         | "deleteWebhook"
+        | "deleteMessages"
+        | "readBusinessMessage"
+        | "deleteBusinessMessages"
         | "answerInlineQuery"
         | "answerShippingQuery"
         | "answerPreCheckoutQuery"
@@ -442,7 +622,10 @@ pub fn interactive_client() -> (Client<Mock>, Calls) {
         respond: Arc::new(interactive_response as fn(&Call, usize) -> Value),
         reserve_media_group: true,
     };
-    (Client::new(transport), calls)
+    (
+        Client::new(transport).with_callback_answer_tracking(),
+        calls,
+    )
 }
 
 /// A recording transport that holds one concrete responder shared by client clones.
@@ -463,12 +646,17 @@ impl<F> Clone for Mock<F> {
 }
 
 impl<F: Fn(&Call, usize) -> Value + Send + Sync> Mock<F> {
-    fn dispatch_body(&self, method: &'static str, body: Value) -> Result<Vec<u8>, Error> {
+    fn dispatch_body(
+        &self,
+        method: &'static str,
+        body: Value,
+        multipart_bytes: Option<Vec<(String, Vec<u8>)>>,
+    ) -> Result<Vec<u8>, Error> {
         let call = Call { method, body };
         // Release the lock before running user code, which may inspect this log.
-        let (index, id_index) = self
-            .calls
-            .push_with_id_slot(call.clone(), self.reserve_media_group);
+        let (index, id_index) =
+            self.calls
+                .push_with_id_slot(call.clone(), multipart_bytes, self.reserve_media_group);
         let response = (self.respond)(&call, id_index);
         self.calls.record_response_json(index, &response);
         serde_json::to_vec(&response)
@@ -483,7 +671,7 @@ impl<F: Fn(&Call, usize) -> Value + Send + Sync> Transport for Mock<F> {
         method: &'static str,
         body: Vec<u8>,
     ) -> impl Future<Output = Result<Vec<u8>, Error>> + Send {
-        ready(serde_json::from_slice(&body).and_then(|body| self.dispatch_body(method, body)))
+        ready(serde_json::from_slice(&body).and_then(|body| self.dispatch_body(method, body, None)))
     }
 
     fn post_multipart(
@@ -491,9 +679,9 @@ impl<F: Fn(&Call, usize) -> Value + Send + Sync> Transport for Mock<F> {
         method: &'static str,
         form: Multipart,
     ) -> Option<impl Future<Output = Result<Vec<u8>, Error>> + Send> {
-        Some(ready(
-            multipart_body(&form).and_then(|body| self.dispatch_body(method, body)),
-        ))
+        Some(ready(multipart_body_and_bytes(&form).and_then(
+            |(body, bytes)| self.dispatch_body(method, body, Some(bytes)),
+        )))
     }
 }
 
@@ -516,7 +704,10 @@ where
         respond: Arc::new(handler),
         reserve_media_group: false,
     };
-    (Client::new(transport), calls)
+    (
+        Client::new(transport).with_callback_answer_tracking(),
+        calls,
+    )
 }
 
 /// Override responses by exact method name. The first matching route wins.
@@ -712,7 +903,10 @@ impl StubBuilder {
                 fallback: self.fallback,
             }),
         };
-        (Client::new(transport), calls)
+        (
+            Client::new(transport).with_callback_answer_tracking(),
+            calls,
+        )
     }
 }
 
@@ -751,9 +945,16 @@ fn execute_action(
 }
 
 impl StubTransport {
-    fn resolve_body(&self, method: &'static str, body: Value) -> (usize, StubAction) {
+    fn resolve_body(
+        &self,
+        method: &'static str,
+        body: Value,
+        multipart_bytes: Option<Vec<(String, Vec<u8>)>>,
+    ) -> (usize, StubAction) {
         let call = Call { method, body };
-        let index = self.calls.push(call.clone());
+        let (index, _) = self
+            .calls
+            .push_with_id_slot(call.clone(), multipart_bytes, false);
         let action = self
             .inner
             .rules
@@ -772,7 +973,7 @@ impl StubTransport {
         bytes: &[u8],
     ) -> Result<(usize, StubAction), MockTransportError> {
         let body: Value = serde_json::from_slice(bytes).map_err(MockTransportError::Json)?;
-        Ok(self.resolve_body(method, body))
+        Ok(self.resolve_body(method, body, None))
     }
 
     fn resolve_multipart(
@@ -780,8 +981,8 @@ impl StubTransport {
         method: &'static str,
         form: &Multipart,
     ) -> Result<(usize, StubAction), MockTransportError> {
-        let body = multipart_body(form).map_err(MockTransportError::Json)?;
-        Ok(self.resolve_body(method, body))
+        let (body, raw_bytes) = multipart_body_and_bytes(form).map_err(MockTransportError::Json)?;
+        Ok(self.resolve_body(method, body, Some(raw_bytes)))
     }
 }
 
@@ -834,6 +1035,503 @@ impl Transport for StubTransport {
             execute_action(calls, index, action).await
         })
     }
+}
+
+// ---------------------------------------------------------------------------
+// Stateful in-memory Telegram Bot API simulator
+// ---------------------------------------------------------------------------
+
+/// Snapshot of a message stored inside [`StatefulTelegram`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredMessage {
+    /// Canonical chat identifier (`"123"` or `"@channel"`).
+    pub chat_key: String,
+    /// Telegram `message_id`.
+    pub message_id: i64,
+    /// Stored plain text, if any.
+    pub text: Option<String>,
+    /// Stored caption, if any.
+    pub caption: Option<String>,
+    /// Stored `entities` JSON array, if any.
+    pub entities: Option<Value>,
+    /// Stored `reply_markup` JSON object, if any.
+    pub reply_markup: Option<Value>,
+    /// Whether this message has been deleted via `deleteMessage` / `deleteMessages`.
+    pub deleted: bool,
+}
+
+#[derive(Default, Debug)]
+struct TelegramWorld {
+    messages: HashMap<(String, i64), StoredMessage>,
+    inline_messages: HashMap<String, StoredMessage>,
+    drafts: HashMap<(i64, Option<i64>, i64), Value>,
+    answered_callbacks: HashSet<String>,
+    commands: Vec<Value>,
+    bot_name: Option<String>,
+    bot_description: Option<String>,
+}
+
+/// Inspectable handle to the in-memory Telegram world modeled by [`stateful_telegram`].
+///
+/// Tracks sent/edited/deleted messages, inline messages, active drafts, bot commands,
+/// and answered callback queries, returning realistic Telegram errors such as
+/// `"Bad Request: message to edit not found"` and `"Bad Request: message is not modified"`.
+#[derive(Clone, Default, Debug)]
+pub struct StatefulTelegram {
+    world: Arc<Mutex<TelegramWorld>>,
+}
+
+impl StatefulTelegram {
+    /// Fetch a stored message by numeric `chat_id` and `message_id`.
+    #[must_use]
+    pub fn message(&self, chat_id: i64, message_id: i64) -> Option<StoredMessage> {
+        self.world
+            .lock()
+            .expect("stateful telegram poisoned")
+            .messages
+            .get(&(chat_id.to_string(), message_id))
+            .cloned()
+    }
+
+    /// Return all non-deleted messages currently present in `chat_id`, ordered by `message_id`.
+    #[must_use]
+    pub fn live_messages(&self, chat_id: i64) -> Vec<StoredMessage> {
+        let key = chat_id.to_string();
+        let mut msgs: Vec<StoredMessage> = self
+            .world
+            .lock()
+            .expect("stateful telegram poisoned")
+            .messages
+            .values()
+            .filter(|m| m.chat_key == key && !m.deleted)
+            .cloned()
+            .collect();
+        msgs.sort_by_key(|m| m.message_id);
+        msgs
+    }
+
+    /// Returns `true` if `callback_query_id` has already been answered.
+    #[must_use]
+    pub fn is_callback_answered(&self, callback_query_id: &str) -> bool {
+        self.world
+            .lock()
+            .expect("stateful telegram poisoned")
+            .answered_callbacks
+            .contains(callback_query_id)
+    }
+
+    /// Inspect the latest recorded draft payload for `(chat_id, message_thread_id, draft_id)`.
+    #[must_use]
+    pub fn draft(
+        &self,
+        chat_id: i64,
+        message_thread_id: Option<i64>,
+        draft_id: i64,
+    ) -> Option<Value> {
+        self.world
+            .lock()
+            .expect("stateful telegram poisoned")
+            .drafts
+            .get(&(chat_id, message_thread_id, draft_id))
+            .cloned()
+    }
+
+    /// Return the currently registered `setMyCommands` menu items.
+    #[must_use]
+    pub fn commands(&self) -> Vec<Value> {
+        self.world
+            .lock()
+            .expect("stateful telegram poisoned")
+            .commands
+            .clone()
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single method dispatch table for stateful Bot API simulation"
+    )]
+    fn handle_call(&self, call: &Call, id_index: usize) -> Value {
+        let next_id = i64::try_from(id_index).unwrap_or(0).saturating_add(1);
+        let mut world = self.world.lock().expect("stateful telegram poisoned");
+        match call.method {
+            "sendMessage" | "sendPhoto" | "sendVideo" | "sendAnimation" | "sendDocument"
+            | "sendAudio" | "sendVoice" | "sendDice" | "sendPoll" | "sendSticker"
+            | "sendLocation" | "sendVenue" | "sendContact" | "sendGame" | "sendInvoice"
+            | "sendPaidMedia" | "sendRichMessage" | "sendWidget" | "sendSharedWidget"
+            | "forwardMessage" => {
+                let response = mock_send_message_response(&call.body, next_id);
+                if response["ok"] == true {
+                    let chat_key = chat_key_from_body(&call.body);
+                    let stored = StoredMessage {
+                        chat_key: chat_key.clone(),
+                        message_id: next_id,
+                        text: call
+                            .body
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        caption: call
+                            .body
+                            .get("caption")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        entities: call.body.get("entities").cloned(),
+                        reply_markup: opt_inline_markup(&call.body),
+                        deleted: false,
+                    };
+                    world.messages.insert((chat_key, next_id), stored);
+                }
+                response
+            }
+            "sendMediaGroup" => {
+                let response = interactive_response(call, id_index);
+                if response["ok"] == true {
+                    let chat_key = chat_key_from_body(&call.body);
+                    if let Some(items) = response["result"].as_array() {
+                        for item in items {
+                            if let Some(mid) = item.get("message_id").and_then(Value::as_i64) {
+                                world.messages.insert(
+                                    (chat_key.clone(), mid),
+                                    StoredMessage {
+                                        chat_key: chat_key.clone(),
+                                        message_id: mid,
+                                        text: None,
+                                        caption: None,
+                                        entities: None,
+                                        reply_markup: None,
+                                        deleted: false,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                response
+            }
+            "editMessageText" => edit_stored_text(&mut world, &call.body),
+            "editMessageCaption" => edit_stored_caption(&mut world, &call.body),
+            "editMessageReplyMarkup" => edit_stored_markup(&mut world, &call.body),
+            "deleteMessage" => {
+                if let Err(err) = chat_from_body(&call.body) {
+                    return err;
+                }
+                let chat_key = chat_key_from_body(&call.body);
+                let Some(mid) = call.body.get("message_id").and_then(Value::as_i64) else {
+                    return error_response(400, "Bad Request: message_id is empty");
+                };
+                let Some(msg) = world.messages.get_mut(&(chat_key, mid)) else {
+                    return error_response(400, "Bad Request: message to delete not found");
+                };
+                if msg.deleted {
+                    return error_response(400, "Bad Request: message to delete not found");
+                }
+                msg.deleted = true;
+                bool_response()
+            }
+            "deleteMessages" => {
+                if let Err(err) = chat_from_body(&call.body) {
+                    return err;
+                }
+                let chat_key = chat_key_from_body(&call.body);
+                if let Some(ids) = call.body.get("message_ids").and_then(Value::as_array) {
+                    for id in ids.iter().filter_map(Value::as_i64) {
+                        if let Some(msg) = world.messages.get_mut(&(chat_key.clone(), id)) {
+                            msg.deleted = true;
+                        }
+                    }
+                }
+                bool_response()
+            }
+            "answerCallbackQuery" => {
+                let Some(id) = call.body.get("callback_query_id").and_then(Value::as_str) else {
+                    return error_response(400, "Bad Request: callback_query_id is empty");
+                };
+                if !world.answered_callbacks.insert(id.to_owned()) {
+                    return error_response(
+                        400,
+                        "Bad Request: query is too old and response timeout expired or query ID is invalid",
+                    );
+                }
+                bool_response()
+            }
+            "sendMessageDraft" | "sendRichMessageDraft" => {
+                let Some(chat_id) = call.body.get("chat_id").and_then(Value::as_i64) else {
+                    return error_response(400, "Bad Request: chat_id is empty");
+                };
+                let draft_id = call
+                    .body
+                    .get("draft_id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if draft_id == 0 {
+                    return error_response(400, "Bad Request: draft_id must be non-zero");
+                }
+                let thread_id = call.body.get("message_thread_id").and_then(Value::as_i64);
+                world
+                    .drafts
+                    .insert((chat_id, thread_id, draft_id), call.body.clone());
+                bool_response()
+            }
+            "setMyCommands" => {
+                world.commands = call
+                    .body
+                    .get("commands")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                bool_response()
+            }
+            "deleteMyCommands" => {
+                world.commands.clear();
+                bool_response()
+            }
+            "getMyCommands" => ok_response(Value::Array(world.commands.clone())),
+            "setMyName" => {
+                world.bot_name = call
+                    .body
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                bool_response()
+            }
+            "setMyDescription" => {
+                world.bot_description = call
+                    .body
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                bool_response()
+            }
+            _ => interactive_response(call, id_index),
+        }
+    }
+}
+
+fn chat_key_from_body(body: &Value) -> String {
+    match body.get("chat_id") {
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::String(s)) => s.clone(),
+        _ => String::from("1"),
+    }
+}
+
+fn opt_inline_markup(body: &Value) -> Option<Value> {
+    body.get("reply_markup")
+        .filter(|m| m.get("inline_keyboard").is_some())
+        .cloned()
+}
+
+fn edit_stored_text(world: &mut TelegramWorld, body: &Value) -> Value {
+    let new_text = body.get("text").and_then(Value::as_str).map(str::to_owned);
+    let new_entities = body.get("entities").cloned();
+    let new_markup = opt_inline_markup(body);
+
+    if let Some(inline_id) = body.get("inline_message_id").and_then(Value::as_str) {
+        let entry = world
+            .inline_messages
+            .entry(inline_id.to_owned())
+            .or_insert_with(|| StoredMessage {
+                chat_key: String::new(),
+                message_id: 0,
+                text: None,
+                caption: None,
+                entities: None,
+                reply_markup: None,
+                deleted: false,
+            });
+        if entry.text == new_text
+            && entry.entities == new_entities
+            && entry.reply_markup == new_markup
+        {
+            return error_response(
+                400,
+                "Bad Request: message is not modified: specified new message content and reply markup are exactly the same as a current content and reply markup of the message",
+            );
+        }
+        entry.text = new_text;
+        entry.entities = new_entities;
+        entry.reply_markup = new_markup;
+        return bool_response();
+    }
+
+    let chat = match chat_from_body(body) {
+        Ok(chat) => chat,
+        Err(err) => return err,
+    };
+    let chat_key = chat_key_from_body(body);
+    let Some(mid) = body.get("message_id").and_then(Value::as_i64) else {
+        return error_response(400, "Bad Request: message to edit not found");
+    };
+    let Some(msg) = world.messages.get_mut(&(chat_key, mid)) else {
+        return error_response(400, "Bad Request: message to edit not found");
+    };
+    if msg.deleted {
+        return error_response(400, "Bad Request: message to edit not found");
+    }
+    if msg.text == new_text && msg.entities == new_entities && msg.reply_markup == new_markup {
+        return error_response(
+            400,
+            "Bad Request: message is not modified: specified new message content and reply markup are exactly the same as a current content and reply markup of the message",
+        );
+    }
+    msg.text = new_text;
+    msg.entities = new_entities;
+    msg.reply_markup = new_markup;
+    ok_response(json!({
+        "message_id": mid,
+        "date": 1,
+        "chat": chat,
+        "text": msg.text,
+        "reply_markup": msg.reply_markup.clone().unwrap_or(Value::Null),
+    }))
+}
+
+fn edit_stored_caption(world: &mut TelegramWorld, body: &Value) -> Value {
+    let new_caption = body
+        .get("caption")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let new_markup = opt_inline_markup(body);
+    if body.get("inline_message_id").is_some() {
+        return bool_response();
+    }
+    let chat = match chat_from_body(body) {
+        Ok(chat) => chat,
+        Err(err) => return err,
+    };
+    let chat_key = chat_key_from_body(body);
+    let Some(mid) = body.get("message_id").and_then(Value::as_i64) else {
+        return error_response(400, "Bad Request: message to edit not found");
+    };
+    let Some(msg) = world.messages.get_mut(&(chat_key, mid)) else {
+        return error_response(400, "Bad Request: message to edit not found");
+    };
+    if msg.deleted {
+        return error_response(400, "Bad Request: message to edit not found");
+    }
+    if msg.caption == new_caption && msg.reply_markup == new_markup {
+        return error_response(
+            400,
+            "Bad Request: message is not modified: specified new message content and reply markup are exactly the same as a current content and reply markup of the message",
+        );
+    }
+    msg.caption = new_caption;
+    msg.reply_markup = new_markup;
+    ok_response(json!({
+        "message_id": mid,
+        "date": 1,
+        "chat": chat,
+        "caption": msg.caption,
+        "reply_markup": msg.reply_markup.clone().unwrap_or(Value::Null),
+    }))
+}
+
+fn edit_stored_markup(world: &mut TelegramWorld, body: &Value) -> Value {
+    let new_markup = opt_inline_markup(body);
+    if body.get("inline_message_id").is_some() {
+        return bool_response();
+    }
+    let chat = match chat_from_body(body) {
+        Ok(chat) => chat,
+        Err(err) => return err,
+    };
+    let chat_key = chat_key_from_body(body);
+    let Some(mid) = body.get("message_id").and_then(Value::as_i64) else {
+        return error_response(400, "Bad Request: message to edit not found");
+    };
+    let Some(msg) = world.messages.get_mut(&(chat_key, mid)) else {
+        return error_response(400, "Bad Request: message to edit not found");
+    };
+    if msg.deleted {
+        return error_response(400, "Bad Request: message to edit not found");
+    }
+    if msg.reply_markup == new_markup {
+        return error_response(
+            400,
+            "Bad Request: message is not modified: specified new message content and reply markup are exactly the same as a current content and reply markup of the message",
+        );
+    }
+    msg.reply_markup = new_markup;
+    ok_response(json!({
+        "message_id": mid,
+        "date": 1,
+        "chat": chat,
+        "text": msg.text,
+        "reply_markup": msg.reply_markup.clone().unwrap_or(Value::Null),
+    }))
+}
+
+/// Transport backed by [`StatefulTelegram`].
+#[derive(Clone)]
+pub struct StatefulMock {
+    calls: Calls,
+    telegram: StatefulTelegram,
+}
+
+impl StatefulMock {
+    fn dispatch(
+        &self,
+        method: &'static str,
+        body: Value,
+        multipart_bytes: Option<Vec<(String, Vec<u8>)>>,
+    ) -> Result<Vec<u8>, Error> {
+        let call = Call { method, body };
+        let (index, id_index) = self
+            .calls
+            .push_with_id_slot(call.clone(), multipart_bytes, true);
+        let response = self.telegram.handle_call(&call, id_index);
+        self.calls.record_response_json(index, &response);
+        serde_json::to_vec(&response)
+    }
+}
+
+impl Transport for StatefulMock {
+    type Error = Error;
+
+    fn post_json(
+        &self,
+        method: &'static str,
+        body: Vec<u8>,
+    ) -> impl Future<Output = Result<Vec<u8>, Error>> + Send {
+        ready(serde_json::from_slice(&body).and_then(|body| self.dispatch(method, body, None)))
+    }
+
+    fn post_multipart(
+        &self,
+        method: &'static str,
+        form: Multipart,
+    ) -> Option<impl Future<Output = Result<Vec<u8>, Error>> + Send> {
+        Some(ready(multipart_body_and_bytes(&form).and_then(
+            |(body, bytes)| self.dispatch(method, body, Some(bytes)),
+        )))
+    }
+}
+
+/// Client backed by [`StatefulMock`].
+pub type StatefulClient = Client<StatefulMock>;
+
+/// Create a stateful offline Telegram client together with its [`Calls`] log and
+/// inspectable [`StatefulTelegram`] world handle.
+#[must_use]
+pub fn stateful_telegram() -> (StatefulClient, Calls, StatefulTelegram) {
+    let calls = Calls::default();
+    let telegram = StatefulTelegram::default();
+    let transport = StatefulMock {
+        calls: calls.clone(),
+        telegram: telegram.clone(),
+    };
+    (
+        Client::new(transport).with_callback_answer_tracking(),
+        calls,
+        telegram,
+    )
+}
+
+/// Shorthand for [`stateful_telegram`] returning only `(client, calls)`.
+#[must_use]
+pub fn interactive_stateful_client() -> (StatefulClient, Calls) {
+    let (client, calls, _) = stateful_telegram();
+    (client, calls)
 }
 
 #[cfg(test)]

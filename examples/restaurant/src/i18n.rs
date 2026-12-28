@@ -19,6 +19,7 @@ const RU_TOML: &str = include_str!("../locales/ru.toml");
 
 /// Typed slash commands supported by the Bella Vista Restaurant bot.
 #[derive(BotCommands, Clone, Copy, Debug, PartialEq, Eq)]
+#[command(crate = relega_core)]
 pub enum RestaurantCommand {
     /// Open Bella Vista Restaurant
     Start,

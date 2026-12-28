@@ -75,11 +75,6 @@ async fn early_filters_stop_before_actor_spawn_and_turn_scope_is_isolated() {
         blocked_user: i64,
         seen: SeenTags,
     }
-    impl Provides<Deps> for Deps {
-        fn provide(&self) -> &Deps {
-            self
-        }
-    }
 
     let loader_calls = Arc::new(AtomicUsize::new(0));
     let seen_tags: SeenTags = Arc::new(Mutex::new(Vec::new()));
@@ -1058,11 +1053,6 @@ async fn inbound_albums_cross_chat_sliding_window_switch_shutdown_and_wait_bypas
         albums: Arc<Mutex<Vec<SeenAlbum>>>,
         single_wait_photos: Arc<Mutex<Vec<String>>>,
         allowed_senders: Arc<Mutex<Vec<i64>>>,
-    }
-    impl Provides<AlbumDeps> for AlbumDeps {
-        fn provide(&self) -> &AlbumDeps {
-            self
-        }
     }
 
     struct WaitPhotoPlugin;

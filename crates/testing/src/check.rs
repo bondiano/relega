@@ -15,12 +15,21 @@ pub(crate) struct Check<S> {
     pub(crate) expected: Expected<S>,
 }
 
+pub(crate) type CallPredicate = Box<dyn FnOnce(&Call) -> Result<(), String>>;
+
 pub(crate) enum Expected<S> {
     Reply(Option<ChatId>, String),
     Contains(String),
     Keyboard(Option<String>, Vec<String>),
     ApiCall(String, String),
-    Request { method: &'static str, body: Value },
+    Request {
+        method: &'static str,
+        body: Value,
+    },
+    TypedCall {
+        method: &'static str,
+        check: CallPredicate,
+    },
     Count(usize),
     NoReply,
     Outcome(Outcome),
@@ -130,40 +139,48 @@ pub(crate) fn check_reply(
 
 impl<S> Expected<S> {
     pub(crate) fn verify(
-        &self,
+        self,
         cursor: &mut Iter<'_, Call>,
         calls: &[Call],
         outcome: Outcome,
         state: &S,
     ) -> Result<(), String> {
         match self {
-            Self::Reply(chat, text) => check_reply(cursor, chat.as_ref(), text),
+            Self::Reply(chat, text) => check_reply(cursor, chat.as_ref(), &text),
             Self::Contains(text) => {
                 let call = reply(cursor, &format!("reply containing {text:?}"))?;
-                check_text(call, text, false)
+                check_text(call, &text, false)
             }
             Self::Keyboard(part, buttons) => {
                 let call = reply(cursor, &format!("reply with keyboard {buttons:?}"))?;
                 if let Some(part) = part {
-                    check_text(call, part, false)?;
+                    check_text(call, &part, false)?;
                 }
-                check_keyboard(call, buttons)
+                check_keyboard(call, &buttons)
             }
             Self::ApiCall(method, body) => {
                 let call = cursor
-                    .find(|call| call.method.contains(method))
+                    .find(|call| call.method.contains(&method))
                     .ok_or_else(|| format!("expected API method containing {method:?}"))?;
-                if !call.body.to_string().contains(body) {
+                if !call.body.to_string().contains(&body) {
                     return Err(format!("expected {} body containing {body:?}", call.method));
                 }
                 Ok(())
             }
-            Self::Request { method, body } => check_request(cursor, method, body),
-            Self::Count(count) if calls.len() != *count => {
+            Self::Request { method, body } => check_request(cursor, method, &body),
+            Self::TypedCall { method, check } => {
+                let Some(call) = cursor.find(|call| call.method == method) else {
+                    return Err(format!(
+                        "expected request `{method}`, found no matching call"
+                    ));
+                };
+                check(call)
+            }
+            Self::Count(count) if calls.len() != count => {
                 Err(format!("expected {count} API calls, got {}", calls.len()))
             }
             Self::NoReply if calls.iter().any(is_reply) => Err("expected no reply".into()),
-            Self::Outcome(expected) if outcome != *expected => {
+            Self::Outcome(expected) if outcome != expected => {
                 Err(format!("expected {expected:?}, got {outcome:?}"))
             }
             Self::State(test) if !test(state) => Err("session predicate returned false".into()),

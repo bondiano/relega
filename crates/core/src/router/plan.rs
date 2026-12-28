@@ -11,7 +11,7 @@ use core::marker::PhantomData;
 
 use super::{
     Access, Condition, FromContext, Handler, MatchContext, Matcher, Next, Proceed, ResultOf,
-    Routable, RouteLayer, Stored,
+    Routable, RouteHandler, RouteLayer, Stored,
 };
 use crate::bot::{Change, Context, DefaultEvent};
 use crate::metadata::PluginMeta;
@@ -178,11 +178,12 @@ pub struct Route<X, H, I, A, M, XM>(
 );
 pub struct Call<H, I, A, M>(Stored<H>, I, A, PhantomData<fn(M)>);
 
-impl<U: Routable, S, E, D, G, X, H, I, A, M, XM> Select<S, E, D, G, U> for Route<X, H, I, A, M, XM>
+impl<U: Routable, S, E, D, G: Send, X, H, I, A, M, XM> Select<S, E, D, G, U>
+    for Route<X, H, I, A, M, XM>
 where
     X: Matcher<U, XM, Output = I>,
     I: Send,
-    H: Handler<I, G, A, M, Output = ResultOf<S, E>>,
+    H: RouteHandler<I, G, A, M, S, E>,
     Stored<H>: Clone,
     A: FromContext<S, D, U>,
 {
@@ -212,12 +213,12 @@ where
     }
 }
 
-impl<S, E, G, H, I: Send, A: Send, M> Run<S, E, G> for Call<H, I, A, M>
+impl<S, E, G: Send, H, I: Send, A: Send, M> Run<S, E, G> for Call<H, I, A, M>
 where
-    H: Handler<I, G, A, M, Output = ResultOf<S, E>>,
+    H: RouteHandler<I, G, A, M, S, E>,
 {
-    fn run(self, grant: G) -> impl Future<Output = ResultOf<S, E>> + Send {
-        self.0.call(self.1, grant, self.2)
+    async fn run(self, grant: G) -> ResultOf<S, E> {
+        self.0.call_route(self.1, grant, self.2).await
     }
 }
 

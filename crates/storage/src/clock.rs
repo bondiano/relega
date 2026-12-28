@@ -50,12 +50,17 @@ impl ManualClock {
     /// Advance the clock by `delta`.
     pub fn advance(&self, delta: Duration) -> u64 {
         let add = u64::try_from(delta.as_millis()).unwrap_or(u64::MAX);
-        self.now_ms
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-                Some(cur.saturating_add(add))
-            })
-            .unwrap_or(u64::MAX)
-            .saturating_add(add)
+        let mut cur = self.now_ms.load(Ordering::SeqCst);
+        loop {
+            let next = cur.saturating_add(add);
+            match self
+                .now_ms
+                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Set the clock explicitly to `timestamp_ms`.

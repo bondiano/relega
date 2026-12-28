@@ -76,6 +76,25 @@ where
         }
         serde_json::from_value(raw).map_err(|err| CodecError::CorruptJson(err.to_string()))
     }
+
+    fn encode_json_into(&self, state: &D, out: &mut Vec<u8>) -> Result<bool, CodecError> {
+        let encoded =
+            serde_json::to_vec(state).map_err(|err| CodecError::Encode(err.to_string()))?;
+        out.extend_from_slice(&encoded);
+        Ok(true)
+    }
+
+    fn decode_json_slice(&self, version: u32, raw: &[u8]) -> Result<Option<D>, CodecError> {
+        if version > Self::CURRENT_VERSION {
+            return Err(CodecError::UnsupportedFutureVersion {
+                found: version,
+                max_supported: Self::CURRENT_VERSION,
+            });
+        }
+        serde_json::from_slice(raw)
+            .map(Some)
+            .map_err(|err| CodecError::CorruptJson(err.to_string()))
+    }
 }
 
 /// Persisted expectation describing which input type can wake a waiting step.
@@ -395,12 +414,12 @@ fn extract_message_input(msg: &Message) -> WaitInput {
             file_id: video.file_id.clone(),
         };
     }
-    if let Some(voice) = msg.voice.as_ref() {
+    if let Some(voice) = msg.voice.as_deref() {
         return WaitInput::Voice {
             file_id: voice.file_id.clone(),
         };
     }
-    if let Some(loc) = msg.location.as_ref() {
+    if let Some(loc) = msg.location.as_deref() {
         return WaitInput::Location {
             latitude: loc.latitude,
             longitude: loc.longitude,
@@ -664,13 +683,25 @@ impl EnvelopeHeader {
     /// incompatible envelope versions fail closed with
     /// [`FlowCodecError::UnsupportedEnvelopeVersion`].
     pub fn decode(bytes: &[u8]) -> Result<Self, FlowCodecError> {
-        let raw: Value = serde_json::from_slice(bytes)
-            .map_err(|err| FlowCodecError::CorruptJson(err.to_string()))?;
-        let obj = raw.as_object().ok_or_else(|| {
-            FlowCodecError::CorruptJson("flow envelope must be a JSON object".into())
-        })?;
-        let _ = validate_envelope_version(obj)?;
-        serde_json::from_value(raw).map_err(|err| FlowCodecError::CorruptJson(err.to_string()))
+        match serde_json::from_slice::<Self>(bytes) {
+            Ok(header) => {
+                if header.envelope_version == 0 || header.envelope_version > FLOW_ENVELOPE_VERSION {
+                    return Err(FlowCodecError::UnsupportedEnvelopeVersion {
+                        found: header.envelope_version,
+                        max_supported: FLOW_ENVELOPE_VERSION,
+                    });
+                }
+                Ok(header)
+            }
+            Err(first_err) => {
+                if let Ok(raw) = serde_json::from_slice::<Value>(bytes)
+                    && let Some(obj) = raw.as_object()
+                {
+                    let _ = validate_envelope_version(obj)?;
+                }
+                Err(FlowCodecError::CorruptJson(first_err.to_string()))
+            }
+        }
     }
 
     /// Dual-deadline logical expiration check matching [`FlowInstance::is_expired`].
@@ -843,7 +874,63 @@ impl<D> FlowInstance<D> {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+struct PersistedEnvelopeRef<'a> {
+    envelope_version: u32,
+    data_version: u32,
+    instance_id: &'a str,
+    flow_name: &'a str,
+    bot_key: &'a str,
+    session_key: &'a str,
+    step: &'a str,
+    scratch: &'a StepScratch,
+    history: &'a [String],
+    call_stack: &'a [CallFrame],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subflow_state: Option<&'a SubflowRuntimeState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallel_state: Option<&'a ParallelState>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    parallel_results: &'a BTreeMap<String, Value>,
+    wait_kind: Option<&'a WaitKind>,
+    attempt_seq: u64,
+    attempt_token: &'a str,
+    recent_deliveries: &'a VecDeque<String>,
+    created_at_ms: u64,
+    updated_at_ms: u64,
+    ttl_ms: Option<u64>,
+    wait_timeout_at_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct PersistedEnvelopeNoData {
+    envelope_version: u32,
+    data_version: u32,
+    instance_id: String,
+    flow_name: String,
+    bot_key: String,
+    session_key: String,
+    step: String,
+    scratch: StepScratch,
+    history: Vec<String>,
+    call_stack: Vec<CallFrame>,
+    #[serde(default)]
+    subflow_state: Option<SubflowRuntimeState>,
+    #[serde(default)]
+    parallel_state: Option<ParallelState>,
+    #[serde(default)]
+    parallel_results: BTreeMap<String, Value>,
+    wait_kind: Option<WaitKind>,
+    attempt_seq: u64,
+    attempt_token: String,
+    recent_deliveries: VecDeque<String>,
+    created_at_ms: u64,
+    updated_at_ms: u64,
+    ttl_ms: Option<u64>,
+    wait_timeout_at_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct PersistedEnvelope {
     envelope_version: u32,
     data_version: u32,
@@ -856,11 +943,11 @@ struct PersistedEnvelope {
     scratch: StepScratch,
     history: Vec<String>,
     call_stack: Vec<CallFrame>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     subflow_state: Option<SubflowRuntimeState>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     parallel_state: Option<ParallelState>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default)]
     parallel_results: BTreeMap<String, Value>,
     wait_kind: Option<WaitKind>,
     attempt_seq: u64,
@@ -872,6 +959,104 @@ struct PersistedEnvelope {
     wait_timeout_at_ms: Option<u64>,
 }
 
+fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+        pos += 1;
+    }
+    pos
+}
+
+fn skip_json_string(bytes: &[u8], pos: usize) -> Option<usize> {
+    if bytes.get(pos) != Some(&b'"') {
+        return None;
+    }
+    let mut i = pos + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = i.checked_add(2)?,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], pos: usize) -> Option<usize> {
+    let start = skip_json_ws(bytes, pos);
+    let first = *bytes.get(start)?;
+    match first {
+        b'"' => skip_json_string(bytes, start),
+        b'{' | b'[' => {
+            let mut depth = 1_usize;
+            let mut i = start + 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' => i = skip_json_string(bytes, i)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let mut i = start;
+            while i < bytes.len()
+                && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']')
+            {
+                i += 1;
+            }
+            (i > start).then_some(i)
+        }
+    }
+}
+
+/// Locate the raw byte slice of a top-level unescaped JSON object field (last occurrence).
+fn find_top_level_json_field(bytes: &[u8], target: &[u8]) -> Option<(usize, usize)> {
+    let mut pos = skip_json_ws(bytes, 0);
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos = skip_json_ws(bytes, pos + 1);
+    if bytes.get(pos) == Some(&b'}') {
+        return None;
+    }
+    let mut found = None;
+    while pos < bytes.len() {
+        let key_start = pos;
+        let key_end = skip_json_string(bytes, key_start)?;
+        let raw_key = &bytes[key_start + 1..key_end - 1];
+        if raw_key.contains(&b'\\') {
+            return None;
+        }
+        pos = skip_json_ws(bytes, key_end);
+        if bytes.get(pos) != Some(&b':') {
+            return None;
+        }
+        let val_start = skip_json_ws(bytes, pos + 1);
+        let val_end = skip_json_value(bytes, val_start)?;
+        if raw_key == target {
+            found = Some((val_start, val_end));
+        }
+        pos = skip_json_ws(bytes, val_end);
+        match bytes.get(pos) {
+            Some(b',') => pos = skip_json_ws(bytes, pos + 1),
+            Some(b'}') => return found,
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Encode `instance` into versioned JSON bytes using `codec`.
 pub fn encode_instance<D, C>(
     instance: &FlowInstance<D>,
@@ -880,32 +1065,46 @@ pub fn encode_instance<D, C>(
 where
     C: SessionCodec<D>,
 {
-    let data = codec.encode(&instance.data)?;
-    let envelope = PersistedEnvelope {
+    let head = PersistedEnvelopeRef {
         envelope_version: FLOW_ENVELOPE_VERSION,
         data_version: C::CURRENT_VERSION,
-        instance_id: instance.instance_id.clone(),
-        flow_name: instance.flow_name.clone(),
-        bot_key: instance.bot_key.clone(),
-        session_key: instance.session_key.clone(),
-        step: instance.step.clone(),
-        data,
-        scratch: instance.scratch.clone(),
-        history: instance.history.clone(),
-        call_stack: instance.call_stack.clone(),
-        subflow_state: instance.subflow_state.clone(),
-        parallel_state: instance.parallel_state.clone(),
-        parallel_results: instance.parallel_results.clone(),
-        wait_kind: instance.wait_kind.clone(),
+        instance_id: &instance.instance_id,
+        flow_name: &instance.flow_name,
+        bot_key: &instance.bot_key,
+        session_key: &instance.session_key,
+        step: &instance.step,
+        scratch: &instance.scratch,
+        history: &instance.history,
+        call_stack: &instance.call_stack,
+        subflow_state: instance.subflow_state.as_ref(),
+        parallel_state: instance.parallel_state.as_ref(),
+        parallel_results: &instance.parallel_results,
+        wait_kind: instance.wait_kind.as_ref(),
         attempt_seq: instance.attempt_seq,
-        attempt_token: instance.attempt_token.clone(),
-        recent_deliveries: instance.recent_deliveries.clone(),
+        attempt_token: &instance.attempt_token,
+        recent_deliveries: &instance.recent_deliveries,
         created_at_ms: instance.created_at_ms,
         updated_at_ms: instance.updated_at_ms,
         ttl_ms: instance.ttl_ms,
         wait_timeout_at_ms: instance.wait_timeout_at_ms,
     };
-    serde_json::to_vec(&envelope).map_err(|err| FlowCodecError::Encode(err.to_string()))
+    let mut out =
+        serde_json::to_vec(&head).map_err(|err| FlowCodecError::Encode(err.to_string()))?;
+    if out.last() != Some(&b'}') {
+        return Err(FlowCodecError::Encode(
+            "serialized flow envelope did not end with `}`".into(),
+        ));
+    }
+    let _ = out.pop();
+    out.extend_from_slice(br#","data":"#);
+    if !codec.encode_json_into(&instance.data, &mut out)? {
+        let data = codec.encode(&instance.data)?;
+        let encoded =
+            serde_json::to_vec(&data).map_err(|err| FlowCodecError::Encode(err.to_string()))?;
+        out.extend_from_slice(&encoded);
+    }
+    out.push(b'}');
+    Ok(out)
 }
 
 /// Decode versioned JSON bytes into a [`FlowInstance`] using `codec`.
@@ -913,6 +1112,68 @@ where
 /// Checks both `envelope_version` and `data_version` **before** constructing any
 /// partial instance so a newer incompatible build is never partially read.
 pub fn decode_instance<D, C>(bytes: &[u8], codec: &C) -> Result<FlowInstance<D>, FlowCodecError>
+where
+    C: SessionCodec<D>,
+{
+    if let Some((data_start, data_end)) = find_top_level_json_field(bytes, b"data")
+        && let Ok(envelope) = serde_json::from_slice::<PersistedEnvelopeNoData>(bytes)
+    {
+        if envelope.envelope_version == 0 || envelope.envelope_version > FLOW_ENVELOPE_VERSION {
+            return Err(FlowCodecError::UnsupportedEnvelopeVersion {
+                found: envelope.envelope_version,
+                max_supported: FLOW_ENVELOPE_VERSION,
+            });
+        }
+        if envelope.data_version > C::CURRENT_VERSION {
+            return Err(FlowCodecError::DataCodec(
+                CodecError::UnsupportedFutureVersion {
+                    found: envelope.data_version,
+                    max_supported: C::CURRENT_VERSION,
+                },
+            ));
+        }
+        let data_slice = &bytes[data_start..data_end];
+        let data =
+            if let Some(decoded) = codec.decode_json_slice(envelope.data_version, data_slice)? {
+                decoded
+            } else {
+                let raw_data: Value = serde_json::from_slice(data_slice)
+                    .map_err(|err| FlowCodecError::CorruptJson(err.to_string()))?;
+                codec.decode_version(envelope.data_version, raw_data)?
+            };
+        return Ok(FlowInstance {
+            envelope_version: envelope.envelope_version,
+            data_version: envelope.data_version,
+            instance_id: envelope.instance_id,
+            flow_name: envelope.flow_name,
+            bot_key: envelope.bot_key,
+            session_key: envelope.session_key,
+            step: envelope.step,
+            data,
+            scratch: envelope.scratch,
+            history: envelope.history,
+            call_stack: envelope.call_stack,
+            subflow_state: envelope.subflow_state,
+            parallel_state: envelope.parallel_state,
+            parallel_results: envelope.parallel_results,
+            wait_kind: envelope.wait_kind,
+            attempt_seq: envelope.attempt_seq,
+            attempt_token: envelope.attempt_token,
+            recent_deliveries: envelope.recent_deliveries,
+            created_at_ms: envelope.created_at_ms,
+            updated_at_ms: envelope.updated_at_ms,
+            ttl_ms: envelope.ttl_ms,
+            wait_timeout_at_ms: envelope.wait_timeout_at_ms,
+        });
+    }
+
+    decode_instance_fallback(bytes, codec)
+}
+
+fn decode_instance_fallback<D, C>(
+    bytes: &[u8],
+    codec: &C,
+) -> Result<FlowInstance<D>, FlowCodecError>
 where
     C: SessionCodec<D>,
 {

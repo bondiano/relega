@@ -296,7 +296,7 @@ fn recursive_update_message_and_chat_id_round_trip() {
         size_of::<Update>()
     );
     assert!(
-        size_of::<Message>() <= 4096,
+        size_of::<Message>() <= 1536,
         "Message grew too large: {} bytes",
         size_of::<Message>()
     );
@@ -426,4 +426,37 @@ fn bot_api_10_5_expandable_block_quotations_round_trip_and_diagnose_legacy_10_4(
             "expected migration guidance, got: {err}"
         );
     }
+}
+
+#[test]
+fn streaming_tagged_deserializers_handle_out_of_order_json_keys() {
+    // Tag key appears LAST on the wire (exercises ReplayingMapAccess prefix buffering).
+    let member_raw = br#"{"user":{"id":7,"is_bot":false,"first_name":"Bob"},"is_anonymous":true,"status":"creator"}"#;
+    let member: ChatMember = serde_json::from_slice(member_raw).expect("tag-last ChatMember");
+    assert!(matches!(member, ChatMember::Owner(ref o) if o.user.id == 7 && o.is_anonymous));
+
+    // InlineQueryResult unique tag last + InputMessageContent with `message_text` last.
+    let article_raw = br#"{"id":"a1","title":"Tea","input_message_content":{"parse_mode":"HTML","message_text":"<b>Tea</b>"},"type":"article"}"#;
+    let article: InlineQueryResult =
+        serde_json::from_slice(article_raw).expect("tag-last InlineQueryResult::Article");
+    assert!(matches!(article, InlineQueryResult::Article(ref a) if a.id == "a1"));
+
+    // InlineQueryResult paired tag where `photo_file_id` precedes `type`.
+    let cached_raw = br#"{"photo_file_id":"AgAC","id":"p1","type":"photo"}"#;
+    let cached: InlineQueryResult =
+        serde_json::from_slice(cached_raw).expect("file_id-before-type CachedPhoto");
+    assert!(matches!(cached, InlineQueryResult::CachedPhoto(ref p) if p.photo_file_id == "AgAC"));
+
+    // Standalone tagged field where `type` appears last.
+    let photo_block_raw =
+        br#"{"photo":{"media":"fid","has_spoiler":true,"type":"photo"},"type":"photo"}"#;
+    let block: InputRichBlock =
+        serde_json::from_slice(photo_block_raw).expect("tag-last InputRichBlock::Photo");
+    assert!(matches!(block, InputRichBlock::Photo(ref p) if p.photo.media == "fid"));
+
+    // MaybeInaccessibleMessage with `date: 0` appearing last.
+    let inacc_raw = br#"{"chat":{"id":1,"type":"private"},"message_id":9,"date":0}"#;
+    let inacc: MaybeInaccessibleMessage =
+        serde_json::from_slice(inacc_raw).expect("date-last InaccessibleMessage");
+    assert!(matches!(inacc, MaybeInaccessibleMessage::Inaccessible(_)));
 }

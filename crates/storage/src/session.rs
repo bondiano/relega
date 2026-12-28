@@ -136,6 +136,24 @@ pub trait SessionCodec<S>: Send + Sync {
 
     /// Decode `raw` from schema `version` (`0` represents legacy unwrapped payloads).
     fn decode_version(&self, version: u32, raw: Value) -> Result<S, CodecError>;
+
+    /// Optional fast path streaming `state` directly as JSON bytes into `out`,
+    /// bypassing intermediate [`Value`] allocation.
+    ///
+    /// Return `Ok(false)` to fall back to [`Self::encode`].
+    fn encode_json_into(&self, state: &S, out: &mut Vec<u8>) -> Result<bool, CodecError> {
+        let _ = (state, out);
+        Ok(false)
+    }
+
+    /// Optional fast path decoding `state` directly from raw JSON bytes at schema `version`,
+    /// bypassing intermediate [`Value`] allocation.
+    ///
+    /// Return `Ok(None)` to fall back to [`Self::decode_version`].
+    fn decode_json_slice(&self, version: u32, raw: &[u8]) -> Result<Option<S>, CodecError> {
+        let _ = (version, raw);
+        Ok(None)
+    }
 }
 
 /// Errors returned by [`VersionedSessionStore`] and [`SharedStore`].

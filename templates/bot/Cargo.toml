@@ -1,0 +1,11 @@
+[package]
+name = "my-relega-bot"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+
+[dependencies]
+relega = { version = "0.1", features = ["tokio", "reqwest", "dialog", "i18n"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

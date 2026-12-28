@@ -66,16 +66,54 @@ pub enum CodecError {
     InvalidUtf8,
 }
 
-/// Compute standard IEEE 802.3 CRC32 without external crates.
+const CRC32_SLICE8: [[u32; 256]; 8] = {
+    let mut tables = [[0_u32; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "loop index i is strictly in 0..256"
+        )]
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
+        }
+        tables[0][i] = crc;
+        i += 1;
+    }
+    let mut t = 1;
+    while t < 8 {
+        let mut j = 0;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
+};
+
+/// Compute standard IEEE 802.3 CRC32 without external crates using slice-by-8 tables.
 #[must_use]
 pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFF_u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let lo = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let a =
+            CRC32_SLICE8[7][(lo & 0xFF) as usize] ^ CRC32_SLICE8[6][((lo >> 8) & 0xFF) as usize];
+        let b = CRC32_SLICE8[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_SLICE8[4][((lo >> 24) & 0xFF) as usize];
+        let c = CRC32_SLICE8[3][usize::from(chunk[4])] ^ CRC32_SLICE8[2][usize::from(chunk[5])];
+        let d = CRC32_SLICE8[1][usize::from(chunk[6])] ^ CRC32_SLICE8[0][usize::from(chunk[7])];
+        crc = (a ^ b) ^ (c ^ d);
+    }
+    for &byte in tail {
+        crc = (crc >> 8) ^ CRC32_SLICE8[0][((crc ^ u32::from(byte)) & 0xFF) as usize];
     }
     !crc
 }
@@ -83,7 +121,8 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 /// Encode a complete [`Durable`] voter image with magic, version, and trailing CRC32.
 #[must_use]
 pub fn encode_durable(state: &Durable) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256);
+    let estimated = 256_usize.saturating_add(state.log.len().saturating_mul(96));
+    let mut out = Vec::with_capacity(estimated);
     out.extend_from_slice(&IMAGE_MAGIC);
     put_u16(&mut out, IMAGE_VERSION);
     put_u64(&mut out, state.node);
@@ -1278,5 +1317,34 @@ mod tests {
             let raw = encode_outcome(&outcome);
             assert_eq!(decode_outcome(&raw), Ok(outcome));
         }
+    }
+
+    #[test]
+    fn slice_by_4_crc32_matches_ieee_vector_and_reference() {
+        fn bit_crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFF_u32;
+            for &byte in bytes {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        assert_eq!(crc32(b""), 0x0000_0000);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        let sample: Vec<u8> = (0..1024_usize)
+            .map(|i| u8::try_from((i.wrapping_mul(131).wrapping_add(17)) & 0xFF).unwrap_or(0))
+            .collect();
+        for len in 0..=67 {
+            assert_eq!(
+                crc32(&sample[..len]),
+                bit_crc32(&sample[..len]),
+                "len={len}"
+            );
+        }
+        assert_eq!(crc32(&sample), bit_crc32(&sample));
     }
 }

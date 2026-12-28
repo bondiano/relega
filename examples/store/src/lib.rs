@@ -23,7 +23,7 @@ use relega_client::requests::{
     SendInvoice, SendMessage, SendPaidMedia,
 };
 use relega_client::{ClientError, Execute, Outcome as ClientOutcome, WithRule};
-use relega_core::bot::{Change, Context, Plugin, Provides};
+use relega_core::bot::{Change, Context, Plugin};
 use relega_core::command::CommandArgsError;
 use relega_core::deep_link::{DeepLink, DeepLinkError, DeepLinkKind};
 use relega_core::messaging::DeliveryPolicy;
@@ -1119,12 +1119,6 @@ pub struct StoreDeps<A> {
     pub state: Arc<Mutex<StoreState>>,
     /// Configured inline page size.
     pub page_size: usize,
-}
-
-impl<A> Provides<StoreDeps<A>> for StoreDeps<A> {
-    fn provide(&self) -> &StoreDeps<A> {
-        self
-    }
 }
 
 struct IncomingMsg(Option<Message>);

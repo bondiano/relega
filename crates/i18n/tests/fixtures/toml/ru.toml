@@ -1,0 +1,8 @@
+[greeting]
+welcome = "Привет, {name}!"
+
+[items]
+one = "{count} товар для {owner}"
+few = "{count} товара для {owner}"
+many = "{count} товаров для {owner}"
+other = "{count} товаров для {owner}"

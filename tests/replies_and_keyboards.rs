@@ -21,7 +21,7 @@ use relega::client::stream::{
 };
 use relega::client::{Album, Execute, Outcome as ClientOutcome};
 use relega::format::{
-    RichText, TELEGRAM_MAX_TEXT_UTF16, escape_html, escape_markdown, escape_markdown_code,
+    StyledText, TELEGRAM_MAX_TEXT_UTF16, escape_html, escape_markdown, escape_markdown_code,
     escape_markdown_url, escape_markdown_v2, split_text_utf16, utf16_len,
 };
 use relega::keyboard::{
@@ -357,7 +357,7 @@ fn formatting_and_escaping() {
         let (client, calls) = mock::interactive_client();
         let reply = Reply::new(&client, ChatTarget::new(42));
 
-        let doc = RichText::new()
+        let doc = StyledText::new()
             .bold("Done")
             .text(" 🌊 ")
             .italic("untrusted <a&b> *x*")
@@ -431,7 +431,7 @@ fn formatting_and_escaping() {
 #[test]
 fn default_parse_mode_and_rendered_text_serde() {
     complete(async {
-        let rendered = RichText::new().bold("Receipt").to_rendered_entities();
+        let rendered = StyledText::new().bold("Receipt").to_rendered_entities();
         let encoded = to_string(&rendered).expect("serialize RenderedText");
         let decoded: RenderedText = from_str(&encoded).expect("deserialize RenderedText");
         assert_eq!(decoded, rendered);
@@ -508,7 +508,7 @@ fn lossless_utf16_splitting_precedence_and_entities() {
         assert_eq!(utf16_len(&sp_chunks[0]), 500);
         assert_eq!(sp_chunks.concat(), space_only);
 
-        let big_doc = RichText::new().bold("Header\n").italic(format!(
+        let big_doc = StyledText::new().bold("Header\n").italic(format!(
             "{}🌊{}",
             "x".repeat(4090),
             "y".repeat(20)

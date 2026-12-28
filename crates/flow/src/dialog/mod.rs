@@ -1270,6 +1270,36 @@ fn namespaced_id(prefix: &str, id: &str) -> String {
     format!("{prefix}{SUB_SEPARATOR}{id}")
 }
 
+struct CachedDialogState<S> {
+    raw: String,
+    value: Arc<S>,
+}
+
+impl<S> Clone for CachedDialogState<S> {
+    fn clone(&self) -> Self {
+        Self {
+            raw: self.raw.clone(),
+            value: Arc::clone(&self.value),
+        }
+    }
+}
+
+fn encode_and_cache_state<S, A, D>(
+    encode: &EncodeStateFn<S>,
+    ctx: &DialogCtx<A, D>,
+    state: S,
+) -> String
+where
+    S: Send + Sync + 'static,
+{
+    let raw = (encode)(&state);
+    ctx.scope.insert(CachedDialogState {
+        raw: raw.clone(),
+        value: Arc::new(state),
+    });
+    raw
+}
+
 fn erase_window<State, A, D, E>(
     window: Window<State, A, D, E>,
     encode: &EncodeStateFn<State>,
@@ -1287,6 +1317,11 @@ where
     let lr = Arc::clone(&window.load_and_render);
     let load_and_render: ErasedLoadAndRenderFn<A, D, E> = Arc::new(move |raw, ctx, rctx| {
         let lr = Arc::clone(&lr);
+        if let Some(cached) = ctx.scope.get::<CachedDialogState<State>>()
+            && cached.raw == raw
+        {
+            return Box::pin(async move { (lr)(cached.value.as_ref(), ctx, rctx).await });
+        }
         let state = (decode_r)(ctx, raw);
         Box::pin(async move { (lr)(&state, ctx, rctx).await })
     });
@@ -1304,7 +1339,7 @@ where
         let state = (decode_a)(ctx, &raw);
         Box::pin(async move {
             let res = (selected)(state, event, ctx).await?;
-            Ok(res.map_state(|s| (encode_a)(&s)))
+            Ok(res.map_state(|s| encode_and_cache_state(&encode_a, ctx, s)))
         })
     });
 
@@ -1317,7 +1352,7 @@ where
             let state = (decode_t)(ctx, &raw);
             Box::pin(async move {
                 let res = (txt_fn)(state, text, ctx).await?;
-                Ok(res.map_state(|s| (encode_t)(&s)))
+                Ok(res.map_state(|s| encode_and_cache_state(&encode_t, ctx, s)))
             })
         });
         erased

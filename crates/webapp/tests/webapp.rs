@@ -498,7 +498,7 @@ async fn frozen_clock_redaction_answer_web_app_query_and_web_app_data() {
     }))
     .expect("update with web_app_data");
     let msg: &Message = upd.message.as_deref().expect("message");
-    let wad: &WebAppData = msg.web_app_data.as_ref().expect("web_app_data");
+    let wad: &WebAppData = msg.web_app_data.as_deref().expect("web_app_data");
     assert_eq!(wad.button_text, "Checkout");
     assert_eq!(wad.data, r#"{"item":"pro-plan","qty":2}"#);
 }

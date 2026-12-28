@@ -46,6 +46,41 @@ impl fmt::Display for ChatId {
     }
 }
 
+/// Telegram Bot API environment (production vs test DC servers).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramEnvironment {
+    /// Production Telegram servers (`https://api.telegram.org/bot<token>/<method>`).
+    #[default]
+    Production,
+    /// Telegram test DC servers (`https://api.telegram.org/bot<token>/test/<method>`).
+    Test,
+}
+
+impl TelegramEnvironment {
+    /// Wire label for diagnostics and serialization (`"production"` or `"test"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Production => "production",
+            Self::Test => "test",
+        }
+    }
+
+    /// Returns `true` when targeting Telegram's test DC environment.
+    #[must_use]
+    pub const fn is_test(self) -> bool {
+        matches!(self, Self::Test)
+    }
+}
+
+impl fmt::Display for TelegramEnvironment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Telegram Bot API text parse mode (`"HTML"`, `"MarkdownV2"`, `"Markdown"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ParseMode {

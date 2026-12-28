@@ -1,7 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/discord", "examples/group", "examples/restaurant", "examples/room", "examples/store", "examples/webchat", "examples/webrooms", "examples/webhook", "xtask"]
+members = ["benchmarks", "crates/*", "examples/discord", "examples/group", "examples/restaurant", "examples/room", "examples/store", "examples/webchat", "examples/webrooms", "examples/webhook", "xtask"]
 exclude = [
+    "templates/bot",
     "tests/standalone/adapters-bot",
     "tests/standalone/client",
     "tests/standalone/echo",
@@ -12,7 +13,7 @@ exclude = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/bondiano/relega"
 keywords = ["agents", "actors", "stateful", "framework", "telegram"]
@@ -66,9 +67,11 @@ bytes = "1"
 cbor4ii = { version = "1.2.5", default-features = false, features = ["use_alloc"] }
 clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
+fluent-bundle = "0.16"
 hmac = "0.13"
 http-body = "1"
 insta = "1"
+metrics = "0.24"
 miette = "7"
 pretty_assertions = "1"
 regex = "1"
@@ -86,6 +89,7 @@ thiserror = { version = "2", default-features = false }
 tokio = { version = "1", features = ["rt"] }
 toml = "0.8"
 tracing = "0.1"
+unic-langid = "0.9"
 
 [profile.dev]
 debug = 0
@@ -112,6 +116,9 @@ regex = ["relega-core/regex", "std"]
 flow = ["dep:relega-flow", "std"]
 dialog = ["flow", "relega-flow/dialog"]
 i18n = ["dep:relega-i18n", "std"]
+fluent = ["i18n", "relega-i18n/fluent"]
+metrics = ["relega-client/metrics", "relega-tokio?/metrics"]
+storage = ["tokio", "relega-tokio/storage"]
 webapp = ["dep:relega-webapp", "std"]
 reqwest = ["dep:relega-reqwest", "std"]
 ureq = ["dep:relega-ureq", "std"]
@@ -142,3 +149,4 @@ relega-cluster.workspace = true
 relega-testing.workspace = true
 pretty_assertions.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }

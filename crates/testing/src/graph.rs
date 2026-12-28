@@ -786,7 +786,7 @@ fn edges_of_transition<A, D, E>(
             sub_id,
             label,
             ..
-        } => compiled.subs.get(sub_id).map_or_default(|sub| {
+        } => compiled.subs.get(sub_id).map_or_else(Vec::new, |sub| {
             vec![Edge {
                 from: from.clone(),
                 to: sub.initial.clone(),

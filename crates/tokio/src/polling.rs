@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashSet,
-    future::{Future, ready},
+    future::{Future, pending, ready},
     hash::Hash,
     sync::Arc,
     time::Duration,
@@ -197,6 +197,33 @@ impl<X> Running<X> {
     /// Join the poller once. This can be used as a branch of `tokio::select!`.
     pub async fn wait(&mut self) -> Result<(), PollError<X>> {
         (&mut self.task).await.map_err(|_| PollError::TaskStopped)?
+    }
+
+    /// Run until the poller finishes on its own or `shutdown` resolves, then stop
+    /// intake and drain in-flight actor turns gracefully.
+    pub async fn wait_until(
+        mut self,
+        shutdown: impl Future<Output = ()> + Send,
+    ) -> Result<(), PollError<X>> {
+        tokio::select! {
+            result = self.wait() => result,
+            () = shutdown => {
+                self.stop();
+                self.wait().await
+            }
+        }
+    }
+
+    /// Run until the poller finishes or the process receives `Ctrl+C` (or `SIGTERM` on Unix),
+    /// then stop intake and drain in-flight actor turns gracefully.
+    pub async fn wait_until_shutdown(self) -> Result<(), PollError<X>> {
+        self.wait_until(async {
+            if let Err(err) = crate::shutdown_signal().await {
+                tracing::warn!(error = %err, "failed to install shutdown signal listener");
+                pending::<()>().await;
+            }
+        })
+        .await
     }
 }
 
@@ -901,6 +928,7 @@ where
         }
 
         if let Some(me) = &bot_info {
+            self.set_bot_info(me.clone());
             start(me);
         }
         state.send_modify(|p| p.status = Status::Running);

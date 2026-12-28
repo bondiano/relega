@@ -25,8 +25,8 @@ use relega_client::download::{DownloadOptions, SyncDownloadBody, SyncFileDownloa
 use relega_client::{
     ByteStream, Client, InputSource, Multipart, SyncTransport, TransportErrorKind,
 };
-pub use relega_http::TransportError;
 use relega_http::{Config, Endpoint};
+pub use relega_http::{TelegramEnvironment, TransportError};
 use ureq::{
     Agent, AsSendBody, Error as HttpError, RequestBuilder,
     tls::{RootCerts, TlsConfig, TlsProvider},
@@ -58,6 +58,12 @@ impl Builder {
     /// Use a trusted HTTPS endpoint or loopback HTTP address, with an optional prefix.
     pub fn base_url(mut self, url: impl Into<String>) -> Self {
         self.config.base_url = url.into();
+        self
+    }
+
+    /// Select Telegram's production or test DC environment (`/bot<token>/test/<method>`).
+    pub const fn environment(mut self, environment: TelegramEnvironment) -> Self {
+        self.config.environment = environment;
         self
     }
 
@@ -172,6 +178,28 @@ impl UreqTransport {
         Builder {
             config: Config::new(token.into()),
         }
+    }
+
+    /// Numeric bot ID parsed from this transport's bot token.
+    #[must_use]
+    pub const fn bot_id(&self) -> i64 {
+        self.endpoint.bot_id()
+    }
+
+    /// Configured Telegram environment (`Production` or `Test`).
+    #[must_use]
+    pub const fn environment(&self) -> TelegramEnvironment {
+        self.endpoint.environment()
+    }
+
+    /// Create a transport for another bot `token` reusing the same pooled [`ureq::Agent`],
+    /// base URL, environment, timeouts, and response limit.
+    pub fn with_token(&self, token: impl Into<String>) -> Result<Self, TransportError> {
+        let endpoint = self.endpoint.with_token(token)?;
+        Ok(Self {
+            agent: self.agent.clone(),
+            endpoint,
+        })
     }
 
     fn post(

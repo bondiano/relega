@@ -1,0 +1,6 @@
+[greeting]
+welcome = "Hello, {name}!"
+
+[items]
+one = "{count} item for {owner}"
+other = "{count} items for {owner}"

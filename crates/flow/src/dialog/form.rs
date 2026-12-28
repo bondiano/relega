@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
-use relega_core::format::RichText;
+use relega_core::format::StyledText;
 use relega_core::translate::Translator;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -134,7 +134,7 @@ where
                 Some(key) => vec![vec![DialogButton::back(rctx.t(key))]],
                 None => Vec::new(),
             };
-            RenderedWindow::new(RichText::plain(text), buttons)
+            RenderedWindow::new(StyledText::plain(text), buttons)
         });
         if let Some(mode) = self.show_mode {
             window = window.show_mode(mode);
@@ -404,7 +404,7 @@ where
                     Some(key) => vec![vec![DialogButton::back(rctx.t(key))]],
                     None => Vec::new(),
                 };
-                RenderedWindow::new(RichText::plain(text), buttons)
+                RenderedWindow::new(StyledText::plain(text), buttons)
             })
             .on_text_sync(move |st, text| (handle_text)(st, text, next_id.as_deref()));
             self.builder = self.builder.window(win);

@@ -34,6 +34,8 @@ use alloc::{format, vec};
 use core::error::Error;
 use core::fmt;
 use core::future::Ready;
+#[cfg(feature = "metrics")]
+use std::time::Instant;
 
 mod album;
 pub mod chat_action;
@@ -47,6 +49,9 @@ mod error;
 mod files;
 mod independent;
 pub mod inline;
+pub mod managed_bot;
+#[cfg(feature = "metrics")]
+pub mod metrics_hook;
 #[cfg(feature = "std")]
 pub mod middleware;
 pub mod payments;
@@ -56,6 +61,7 @@ pub mod reply;
 pub mod requests;
 #[cfg(feature = "std")]
 pub mod retry;
+pub mod rich;
 pub mod stream;
 mod validate;
 
@@ -70,10 +76,15 @@ pub use files::{
 #[cfg(feature = "std")]
 pub use files::{ByteStream, OnceStream};
 pub use independent::{LocalTransport, SyncTransport};
-pub use relega_types::{ChatId, ParseMode, RenderedText, model, target, update_info};
+pub use relega_types::{
+    ChatId, ParseMode, RenderedText, TelegramEnvironment, model, target, update_info,
+};
 
 #[cfg(feature = "std")]
-use middleware::{DefaultParseMode, GetMeCache, Next, Payload, RawRequest, Transformer};
+use middleware::{
+    CallbackAnswerTracker, ClientDefaults, DefaultParseMode, GetMeCache, HasCallbackAnswerTracker,
+    Next, Payload, RawRequest, Transformer,
+};
 use relega_types::model::{InlineKeyboardMarkup, Message, ResponseParameters};
 use relega_types::target::{
     CallbackTarget, ChatTarget, EditTarget, MissingChatTarget, ReplyTarget,
@@ -112,6 +123,12 @@ pub trait Request: Serialize + Send {
     /// Explicit request queue rule name selected for this request, if any.
     fn queue_rule(&self) -> Option<&str> {
         None
+    }
+
+    /// Whether this request explicitly opts into Telegram's paid broadcast rate tier
+    /// (`allow_paid_broadcast: true`).
+    fn is_paid_broadcast(&self) -> bool {
+        false
     }
 
     /// Take binary parts after serializing the non-binary fields with serde.
@@ -214,6 +231,8 @@ pub struct Client<T> {
     transport: T,
     #[cfg(feature = "std")]
     pipeline: Option<Arc<Pipeline>>,
+    #[cfg(feature = "std")]
+    callback_tracker: Option<CallbackAnswerTracker>,
 }
 
 impl<T> fmt::Debug for Client<T> {
@@ -235,12 +254,39 @@ impl<T> Client<T> {
             transport,
             #[cfg(feature = "std")]
             pipeline: None,
+            #[cfg(feature = "std")]
+            callback_tracker: None,
         }
     }
 
     /// Access the underlying transport.
     pub const fn transport(&self) -> &T {
         &self.transport
+    }
+
+    /// Swap the underlying transport while preserving configured transformers and retry policy.
+    #[must_use]
+    pub fn map_transport<U>(self, map: impl FnOnce(T) -> U) -> Client<U> {
+        Client {
+            transport: map(self.transport),
+            #[cfg(feature = "std")]
+            pipeline: self.pipeline,
+            #[cfg(feature = "std")]
+            callback_tracker: self.callback_tracker,
+        }
+    }
+
+    /// Build a sibling client with a different transport while cloning any configured
+    /// transformers and retry policy.
+    #[must_use]
+    pub fn with_transport<U>(&self, transport: U) -> Client<U> {
+        Client {
+            transport,
+            #[cfg(feature = "std")]
+            pipeline: self.pipeline.clone(),
+            #[cfg(feature = "std")]
+            callback_tracker: self.callback_tracker.clone(),
+        }
     }
 }
 
@@ -267,10 +313,41 @@ impl<T> Client<T> {
         self.with_transformer(DefaultParseMode::new(mode))
     }
 
+    /// Inject client-wide [`ClientDefaults`] (`parse_mode`, `link_preview_options`,
+    /// `protect_content`, `disable_notification`, `allow_paid_broadcast`).
+    #[must_use]
+    pub fn with_defaults(self, defaults: ClientDefaults) -> Self {
+        self.with_transformer(defaults)
+    }
+
     /// Cache successful `getMe` responses in the supplied per-bot [`GetMeCache`].
     #[must_use]
     pub fn with_get_me_cache(self, cache: GetMeCache) -> Self {
         self.with_transformer(cache)
+    }
+
+    /// Observe successful direct `answerCallbackQuery` calls in the supplied
+    /// [`CallbackAnswerTracker`] so `CallbackAnswerLayer` avoids duplicate answers.
+    #[must_use]
+    pub fn with_callback_answer_tracker(mut self, tracker: CallbackAnswerTracker) -> Self {
+        self.callback_tracker = Some(tracker.clone());
+        self.with_transformer(tracker)
+    }
+
+    /// Enable built-in observation of direct `answerCallbackQuery` calls on this client
+    /// (and all clones derived from it), reusing an existing tracker if already enabled.
+    #[must_use]
+    pub fn with_callback_answer_tracking(self) -> Self {
+        if self.callback_tracker.is_some() {
+            return self;
+        }
+        self.with_callback_answer_tracker(CallbackAnswerTracker::new())
+    }
+
+    /// Borrow the attached [`CallbackAnswerTracker`], if callback tracking is enabled.
+    #[must_use]
+    pub const fn callback_answer_tracker(&self) -> Option<&CallbackAnswerTracker> {
+        self.callback_tracker.as_ref()
     }
 
     /// Configure an explicit [`RetryPolicy`] and async [`Sleeper`].
@@ -312,6 +389,13 @@ impl<T> Client<T> {
         T: Transport + Send + 'static,
     {
         DynClient::from_client(self)
+    }
+}
+
+#[cfg(feature = "std")]
+impl<T> HasCallbackAnswerTracker for Client<T> {
+    fn callback_answer_tracker(&self) -> Option<CallbackAnswerTracker> {
+        self.callback_tracker.clone()
     }
 }
 
@@ -529,11 +613,26 @@ impl<R: Request, T: Transport> Execute<R> for Client<T> {
     type Error = ClientError<T::Error>;
 
     async fn execute(&self, request: R) -> Result<R::Output, Self::Error> {
+        #[cfg(feature = "metrics")]
+        let started = Instant::now();
+        let result = self.execute_inner(request).await;
+        #[cfg(feature = "metrics")]
+        metrics_hook::record_request(R::METHOD, started.elapsed(), &result);
+        result
+    }
+}
+
+impl<T: Transport> Client<T> {
+    async fn execute_inner<R: Request>(
+        &self,
+        request: R,
+    ) -> Result<R::Output, ClientError<T::Error>> {
         let method = R::METHOD;
         #[cfg(feature = "std")]
         if let Some(pipeline) = &self.pipeline {
             let target_chat_id = request.target_chat_id();
             let rule = request.queue_rule().map(ToOwned::to_owned);
+            let paid_broadcast = request.is_paid_broadcast();
             let form = prepare(request)?;
             let payload = if form.files.is_empty() {
                 Payload::Json(form.parameters)
@@ -545,6 +644,7 @@ impl<R: Request, T: Transport> Execute<R> for Client<T> {
                 payload,
                 target_chat_id,
                 rule,
+                paid_broadcast,
             };
             let transport = &self.transport;
             let pipeline_ref = pipeline.as_ref();

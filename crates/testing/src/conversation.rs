@@ -12,12 +12,52 @@ use relega_core::bot::{ChatActor, Outcome, Program};
 use relega_core::session::{SessionKey, by_chat, by_chat_and_sender};
 use relega_types::ChatId;
 use relega_types::model::{Audio, Message, PhotoSize, Update, Video, Voice};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::check::{Check, Expected};
 use crate::complete;
 use crate::factory::{self, Factory};
-use crate::mock::{self, Call, Calls, MockClient, RecordedCall};
+use crate::mock::{self, Call, CallDecodeError, Calls, MockClient, RecordedCall, StatefulClient};
+
+/// One photo item delivered inside [`Conversation::send_album`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlbumPhoto {
+    /// Telegram `file_id` of the photo.
+    pub file_id: String,
+    /// Optional caption attached to this album item.
+    pub caption: Option<String>,
+}
+
+impl AlbumPhoto {
+    /// Construct an album photo with no caption.
+    #[must_use]
+    pub fn new(file_id: impl Into<String>) -> Self {
+        Self {
+            file_id: file_id.into(),
+            caption: None,
+        }
+    }
+
+    /// Attach a caption to this album photo.
+    #[must_use]
+    pub fn caption(mut self, caption: impl Into<String>) -> Self {
+        self.caption = Some(caption.into());
+        self
+    }
+}
+
+impl From<&str> for AlbumPhoto {
+    fn from(file_id: &str) -> Self {
+        Self::new(file_id)
+    }
+}
+
+impl From<String> for AlbumPhoto {
+    fn from(file_id: String) -> Self {
+        Self::new(file_id)
+    }
+}
 
 /// Captured inline button handle storing the rendered `(chat_id, message_id, callback_data)` so a
 /// test can replay clicks against an older message version with a fresh `callback_query.id`.
@@ -288,6 +328,38 @@ impl<S, R> Conversation<S, R> {
     media!(send_audio, send_audio_with, audio, Audio, factory::audio());
     media!(send_voice, send_voice_with, voice, Voice, factory::voice());
 
+    /// Send a media-group album of photos sharing `media_group_id`.
+    ///
+    /// Each item is delivered as an individual update carrying the same `media_group_id`
+    /// in order; expectations chained immediately afterward apply to the final item.
+    #[track_caller]
+    pub fn send_album<I, P>(mut self, media_group_id: impl Into<String>, photos: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<AlbumPhoto>,
+    {
+        let group_id = media_group_id.into();
+        for item in photos {
+            let photo = item.into();
+            let update = self.factory.media_group_photo(
+                self.next_id,
+                group_id.clone(),
+                photo.file_id,
+                photo.caption.as_deref(),
+            );
+            self = self.send_update(update);
+        }
+        self
+    }
+
+    /// Send an album of `count` synthetic photos sharing a fresh deterministic `media_group_id`.
+    #[track_caller]
+    pub fn send_photos(self, count: usize) -> Self {
+        let group_id = format!("album_{}", self.next_id);
+        let photos = (1..=count).map(|idx| AlbumPhoto::new(format!("test_album_photo_{idx}")));
+        self.send_album(group_id, photos)
+    }
+
     /// Wrap a custom message, preserving its id, sender and chat.
     #[track_caller]
     pub fn send_message(self, message: Message) -> Self {
@@ -391,6 +463,23 @@ impl<S, R> Conversation<S, R> {
         })
     }
 
+    /// Consume the next call matching `Req::METHOD`, deserialize it into `Req`, and pass it
+    /// to `inspect` for flexible field-level assertions.
+    #[track_caller]
+    pub fn expect_call<Req: Request + DeserializeOwned + 'static>(
+        self,
+        inspect: impl FnOnce(Req) + 'static,
+    ) -> Self {
+        self.expect(Expected::TypedCall {
+            method: Req::METHOD,
+            check: Box::new(move |call| {
+                let decoded = call.decode::<Req>().map_err(|err| err.to_string())?;
+                inspect(decoded);
+                Ok(())
+            }),
+        })
+    }
+
     /// Count all API calls in this turn, including previously matched ones.
     #[track_caller]
     pub fn expect_call_count(self, count: usize) -> Self {
@@ -439,6 +528,22 @@ where
         S: Send + Sync + 'static,
     {
         let (client, calls) = mock::interactive_client();
+        self.run_with(&build(client), init, &calls)
+    }
+
+    /// Build a program with a stateful offline Telegram simulator (tracking sent/edited/deleted
+    /// messages and returning real `message is not modified` / `message to edit not found` errors)
+    /// and run an immediate script.
+    #[track_caller]
+    pub fn run_stateful<E: Debug + Send + 'static, D: Send + Sync + 'static, P: Program<S, E, D>>(
+        self,
+        build: impl FnOnce(StatefulClient) -> P,
+        init: impl FnMut() -> S,
+    ) -> Report<S, K>
+    where
+        S: Send + Sync + 'static,
+    {
+        let (client, calls) = mock::interactive_stateful_client();
         self.run_with(&build(client), init, &calls)
     }
 
@@ -790,6 +895,38 @@ impl<S, K: Eq + Hash> Report<S, K> {
     /// Format the run's requests for a snapshot.
     pub fn transcript(&self) -> String {
         mock::transcript(&self.calls)
+    }
+
+    /// Decode every recorded call matching `Req::METHOD` into a typed [`Request`].
+    ///
+    /// # Errors
+    /// Returns [`CallDecodeError`] if any matching call fails deserialization.
+    pub fn calls_of<Req: Request + DeserializeOwned>(&self) -> Result<Vec<Req>, CallDecodeError> {
+        self.calls
+            .iter()
+            .filter(|call| call.method == Req::METHOD)
+            .map(Call::decode::<Req>)
+            .collect()
+    }
+
+    /// Decode the first recorded call matching `Req::METHOD`, panicking with transcript context if absent.
+    #[track_caller]
+    #[must_use]
+    pub fn expect_call<Req: Request + DeserializeOwned>(&self) -> Req {
+        self.calls
+            .iter()
+            .find(|call| call.method == Req::METHOD)
+            .map_or_else(
+                || {
+                    panic!(
+                        "expected recorded call `{}`, found none\n{}",
+                        Req::METHOD,
+                        self.transcript()
+                    )
+                },
+                Call::decode::<Req>,
+            )
+            .unwrap_or_else(|err| panic!("{err}\n{}", self.transcript()))
     }
 }
 

@@ -52,7 +52,7 @@ enum CheckoutStep {
 
 Re-exported by `relega` and `relega-core`. Derives `BotCommands` for a non-generic enum, unifying slash-command matching, typed `FromStr` argument parsing, and `setMyCommands` `DESCRIPTIONS`.
 
-- **Enum options (`#[command(...)]`):** `crate = path` (defaults to `::relega_core`; set `crate = relega` when depending only on the umbrella crate), `rename_rule = "snake_case" | "lowercase"` (defaults to `"snake_case"`).
+- **Enum options (`#[command(...)]`):** `crate = path` (defaults to `::relega`; set `crate = relega_core` when depending directly on `relega-core`), `rename_rule = "snake_case" | "lowercase"` (defaults to `"snake_case"`).
 - **Variant options:** doc comments (`/// ...`) populate `DESCRIPTIONS` (checked against Telegram's 256-character limit); `#[command(name = "...")]`, `#[command(description = "...")]`, repeatable `#[command(alias = "...")]`, `#[command(hide)]`, and `#[command(rest)]` (single-field tuple variant parsing the entire trimmed remainder).
 - **Variant shapes:** unit (`Start`), single-field tuple (`Limit(u32)` or `Lang(Option<String>)`), and multi-field tuple (`Move(i64, u32, Option<String>)` with required fields before `Option<T>`). Struct variants, invalid Telegram command names (`1..=32` lowercase ASCII letters, digits, or `_`), and duplicate names or aliases are rejected at compile time.
 
@@ -60,7 +60,6 @@ Re-exported by `relega` and `relega-core`. Derives `BotCommands` for a non-gener
 use relega::BotCommands;
 
 #[derive(BotCommands, Debug, PartialEq, Eq)]
-#[command(crate = relega)]
 enum Cmd {
     /// Open main menu
     #[command(alias = "h")]
@@ -101,3 +100,14 @@ Re-exported by [`relega-flow`](../flow/README.md) (`dialog` feature). Declares a
 - **Exhaustive step coverage:** either generates a `FlowStep` enum inline (`step = pub enum MyStep`) or emits an exhaustive `#[deny(unreachable_patterns)]` match over an existing `FlowStep` enum.
 - **Const budget verification:** validates IDs, widget uniqueness, Telegram's 64-byte callback budget, and nested subdialog callback headroom (`assert_sub_fits::<Sub>(ID)`) at compile time, returning a verified `Dialog` without runtime `.build().expect(...)`.
 - **Declarative state binding:** supports `bind = state.<field>` on prompts and widgets (`counter`, `radio`, `multiselect`, `paged_select`, `select`).
+
+### `#[derive(CallbackData)]`
+
+Re-exported by `relega` and `relega-core`. Derives `CallbackData` for concrete non-generic structs and enums with compile-time prefix/separator checks and runtime 64-byte UTF-8 and separator-collision enforcement.
+
+- **Options (`#[callback(...)]`):** `prefix = "..."` (required), `separator = ":"` (custom separator), `crate = path` (defaults to `::relega`; set `crate = relega_core` when depending directly on `relega-core`).
+- Pairs with `relega::keyboard::inline_callback_data` and `relega::router::callback_data::<T>()`.
+
+### `t!` and `t_plural!`
+
+Re-exported by `relega` and `relega-i18n`. Compile-time checked localization macros that parse `.toml`, `.json`, or `.ftl` locale files at macro expansion time, verify key existence and placeholder arguments across locales, emit `include_bytes!` rebuild hooks, and dispatch through `relega_core::translate::TranslateSource` or `TurnScope`.

@@ -2,6 +2,7 @@
 //! This crate performs no I/O. Both transports use the same endpoint, timeout,
 //! multipart text fields and interpretation of non-success status codes.
 
+pub use relega_client::TelegramEnvironment;
 use relega_client::requests::GetUpdates;
 use relega_client::{Multipart, Request, TransportErrorKind, is_valid_mime_type};
 use serde_json::Value;
@@ -104,6 +105,8 @@ pub struct Config {
     token: String,
     /// Trusted Telegram server, including any path prefix.
     pub base_url: String,
+    /// Telegram server environment (`Production` or `Test` DC).
+    pub environment: TelegramEnvironment,
     /// Time allowed for connection establishment.
     pub connect_timeout: Duration,
     /// Optional deadline for the entire request, including the response.
@@ -118,6 +121,7 @@ impl Config {
         Self {
             token,
             base_url: "https://api.telegram.org".to_owned(),
+            environment: TelegramEnvironment::Production,
             connect_timeout: Duration::from_secs(10),
             timeout: None,
             max_response_bytes: 16 * 1024 * 1024,
@@ -126,12 +130,15 @@ impl Config {
 
     /// Check credentials, base URL and timeouts before opening any sockets.
     pub fn validate(self) -> Result<Endpoint, TransportError> {
-        let (url, file_url) = endpoints(&self.base_url, &self.token)?;
+        let (bot_id, url, file_url) = endpoints(&self.base_url, &self.token, self.environment)?;
         check_timeout(self.connect_timeout)?;
         if let Some(timeout) = self.timeout {
             check_timeout(timeout)?;
         }
         Ok(Endpoint {
+            bot_id,
+            base_url: self.base_url,
+            environment: self.environment,
             url,
             file_url,
             connect_timeout: self.connect_timeout,
@@ -144,6 +151,9 @@ impl Config {
 /// Validated endpoint for a single bot.
 #[derive(Clone)]
 pub struct Endpoint {
+    bot_id: i64,
+    base_url: String,
+    environment: TelegramEnvironment,
     url: Url,
     file_url: Url,
     /// Connection deadline.
@@ -160,6 +170,34 @@ impl fmt::Debug for Endpoint {
 }
 
 impl Endpoint {
+    /// Numeric bot ID parsed from the validated `<bot_id>:<secret>` token.
+    #[must_use]
+    pub const fn bot_id(&self) -> i64 {
+        self.bot_id
+    }
+
+    /// Configured Telegram environment (`Production` or `Test`).
+    #[must_use]
+    pub const fn environment(&self) -> TelegramEnvironment {
+        self.environment
+    }
+
+    /// Build a validated sibling endpoint for `token` preserving base URL, environment,
+    /// timeouts, and response size limit.
+    pub fn with_token(&self, token: impl Into<String>) -> Result<Self, TransportError> {
+        let token = token.into();
+        let (bot_id, url, file_url) = endpoints(&self.base_url, &token, self.environment)?;
+        Ok(Self {
+            bot_id,
+            base_url: self.base_url.clone(),
+            environment: self.environment,
+            url,
+            file_url,
+            connect_timeout: self.connect_timeout,
+            timeout: self.timeout,
+            max_response_bytes: self.max_response_bytes,
+        })
+    }
     /// Prepare one Bot API RPC request. The returned URL contains credentials and must never be logged.
     pub fn request(
         &self,
@@ -246,7 +284,11 @@ pub fn text_fields(
     }))
 }
 
-fn endpoints(base: &str, token: &str) -> Result<(Url, Url), TransportError> {
+fn endpoints(
+    base: &str,
+    token: &str,
+    environment: TelegramEnvironment,
+) -> Result<(i64, Url, Url), TransportError> {
     let (id, secret) = token.split_once(':').ok_or(TransportError::InvalidToken)?;
     if id.is_empty()
         || !id.bytes().all(|b| b.is_ascii_digit())
@@ -255,6 +297,12 @@ fn endpoints(base: &str, token: &str) -> Result<(Url, Url), TransportError> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
+        return Err(TransportError::InvalidToken);
+    }
+    let bot_id = id
+        .parse::<i64>()
+        .map_err(|_| TransportError::InvalidToken)?;
+    if bot_id <= 0 {
         return Err(TransportError::InvalidToken);
     }
     let mut base_url = Url::parse(base).map_err(|_| TransportError::InvalidBaseUrl)?;
@@ -278,17 +326,26 @@ fn endpoints(base: &str, token: &str) -> Result<(Url, Url), TransportError> {
         .pop_if_empty();
     let bot_segment = format!("bot{token}");
     let mut api_url = base_url.clone();
-    api_url
-        .path_segments_mut()
-        .map_err(|()| TransportError::InvalidBaseUrl)?
-        .push(&bot_segment);
+    {
+        let mut segments = api_url
+            .path_segments_mut()
+            .map_err(|()| TransportError::InvalidBaseUrl)?;
+        segments.push(&bot_segment);
+        if environment.is_test() {
+            segments.push("test");
+        }
+    }
     let mut file_url = base_url;
-    file_url
-        .path_segments_mut()
-        .map_err(|()| TransportError::InvalidBaseUrl)?
-        .push("file")
-        .push(&bot_segment);
-    Ok((api_url, file_url))
+    {
+        let mut segments = file_url
+            .path_segments_mut()
+            .map_err(|()| TransportError::InvalidBaseUrl)?;
+        segments.push("file").push(&bot_segment);
+        if environment.is_test() {
+            segments.push("test");
+        }
+    }
+    Ok((bot_id, api_url, file_url))
 }
 
 fn check_timeout(timeout: Duration) -> Result<(), TransportError> {
@@ -369,5 +426,33 @@ mod tests {
                 Err(TransportError::InvalidTimeout)
             ));
         }
+    }
+
+    #[test]
+    fn test_environment_and_with_token_route_to_expected_urls() {
+        let mut cfg = Config::new("42:secret_a".to_owned());
+        cfg.environment = TelegramEnvironment::Test;
+        let ep = cfg.validate().expect("valid test endpoint");
+        assert_eq!(ep.bot_id(), 42);
+        assert_eq!(ep.environment(), TelegramEnvironment::Test);
+        let (rpc, _) = ep.request("getMe", b"{}").expect("rpc");
+        assert_eq!(
+            rpc.as_str(),
+            "https://api.telegram.org/bot42:secret_a/test/getMe"
+        );
+        let (file, _) = ep.file_request("photos/a.jpg").expect("file");
+        assert_eq!(
+            file.as_str(),
+            "https://api.telegram.org/file/bot42:secret_a/test/photos/a.jpg"
+        );
+
+        let sibling = ep.with_token("99:secret_b").expect("sibling endpoint");
+        assert_eq!(sibling.bot_id(), 99);
+        assert_eq!(sibling.environment(), TelegramEnvironment::Test);
+        let (rpc2, _) = sibling.request("sendMessage", b"{}").expect("rpc2");
+        assert_eq!(
+            rpc2.as_str(),
+            "https://api.telegram.org/bot99:secret_b/test/sendMessage"
+        );
     }
 }

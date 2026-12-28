@@ -16,8 +16,11 @@ workspace = true
 [features]
 default = ["std"]
 std = []
+serde-deserialize = []
+metrics = ["std", "dep:metrics"]
 
 [dependencies]
+metrics = { workspace = true, optional = true }
 relega-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true

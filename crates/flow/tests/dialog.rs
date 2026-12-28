@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use pretty_assertions::assert_eq;
 use relega_client::{Client, Transport};
 use relega_core::bot::{Actor, Bot, Change, Context, Plugin, Program};
-use relega_core::format::RichText;
+use relega_core::format::StyledText;
 use relega_core::scope::TurnScope;
 use relega_flow::dialog::engine::{DialogInstanceData, MAX_RENDER_REVISION, dialog_flow_name};
 use relega_flow::dialog::render::{
@@ -263,7 +263,7 @@ async fn dialog_lifecycle_inputs_buttons_db_reload_and_loader_failure() {
                 })
             },
             |state: &FormState, banner: &String, _rctx: &RenderCtx<'_>| {
-                let mut text = RichText::new()
+                let mut text = StyledText::new()
                     .bold(format!("Profile [{banner}]"))
                     .text(format!("\nname={} tag={}", state.name, state.tag));
                 if let Some(err) = &state.validation_err {
@@ -330,7 +330,7 @@ async fn dialog_lifecycle_inputs_buttons_db_reload_and_loader_failure() {
             "name",
             |state: &FormState, _rctx: &RenderCtx<'_>| {
                 RenderedWindow::new(
-                    RichText::plain(format!("Enter name (cur={}):", state.name)),
+                    StyledText::plain(format!("Enter name (cur={}):", state.name)),
                     vec![vec![DialogButton::action("Back", "back")]],
                 )
             },
@@ -626,7 +626,7 @@ async fn show_modes_media_transitions_and_telegram_error_matrix() {
                 _ => None,
             };
             let mut win = RenderedWindow::new(
-                RichText::plain(format!("mode={state}")),
+                StyledText::plain(format!("mode={state}")),
                 vec![vec![
                     DialogButton::action("Photo", "to_photo"),
                     DialogButton::action("Video", "to_video"),
@@ -657,7 +657,9 @@ async fn show_modes_media_transitions_and_telegram_error_matrix() {
     .window(
         Window::new(
             "typed",
-            |s: &String, _rctx| RenderedWindow::new(RichText::plain(format!("typed={s}")), vec![]),
+            |s: &String, _rctx| {
+                RenderedWindow::new(StyledText::plain(format!("typed={s}")), vec![])
+            },
             |s, _, _| Box::pin(async move { Ok(DialogAction::stay(s)) }),
         )
         .on_text(|_, txt, _| Box::pin(async move { Ok(DialogAction::stay(txt)) }))
@@ -788,7 +790,7 @@ async fn show_modes_media_transitions_and_telegram_error_matrix() {
         400,
         "Bad Request: message is not modified",
     );
-    let win = RenderedWindow::new(RichText::plain("same"), vec![]);
+    let win = RenderedWindow::new(StyledText::plain("same"), vec![]);
     let live = LiveMessage::text(10);
     let res = render_window(
         &ctx,
@@ -960,7 +962,7 @@ async fn stale_guards_toast_suppression_parallel_and_linked_dialogs() {
             "home",
             |n: &u32, _rctx| {
                 RenderedWindow::new(
-                    RichText::plain(format!("Alpha count={n}")),
+                    StyledText::plain(format!("Alpha count={n}")),
                     vec![vec![
                         DialogButton::action("Inc+Toast", "inc"),
                         DialogButton::action("Open Beta", "open_beta"),
@@ -991,7 +993,7 @@ async fn stale_guards_toast_suppression_parallel_and_linked_dialogs() {
             "step2",
             |n: &u32, _rctx| {
                 RenderedWindow::new(
-                    RichText::plain(format!("Alpha step2={n}")),
+                    StyledText::plain(format!("Alpha step2={n}")),
                     vec![vec![DialogButton::action("Finish", "finish")]],
                 )
             },
@@ -1016,7 +1018,7 @@ async fn stale_guards_toast_suppression_parallel_and_linked_dialogs() {
                 "panel",
                 |s: &String, _rctx| {
                     RenderedWindow::new(
-                        RichText::plain(format!("Beta={s}")),
+                        StyledText::plain(format!("Beta={s}")),
                         vec![vec![DialogButton::action("Close Beta", "done")]],
                     )
                 },
@@ -1443,7 +1445,7 @@ async fn open_dialog_lets_slash_commands_pass_through_flow_registry_plugin() {
     .window(
         Window::new(
             "ask",
-            |s: &String, _| RenderedWindow::new(RichText::plain(format!("val={s}")), vec![]),
+            |s: &String, _| RenderedWindow::new(StyledText::plain(format!("val={s}")), vec![]),
             |s, _, _| Box::pin(async move { Ok(DialogAction::stay(s)) }),
         )
         .on_text(|_, txt, _| Box::pin(async move { Ok(DialogAction::stay(txt)) })),
@@ -1525,7 +1527,7 @@ async fn animation_and_document_media_support_file_id_and_url() {
                 _ => DialogMedia::document("https://example.com/f.pdf"),
             };
             RenderedWindow::new(
-                RichText::plain(format!("m={st}")),
+                StyledText::plain(format!("m={st}")),
                 vec![vec![
                     DialogButton::action("AnimUrl", "anim_url"),
                     DialogButton::action("DocId", "doc_id"),
@@ -1586,7 +1588,7 @@ fn build_show_modes_dialog() -> Dialog<String, Client<MockBotApi>, (), String> {
                 "prompt",
                 |st: &String, _| {
                     RenderedWindow::new(
-                        RichText::plain(format!("prompt={st}")),
+                        StyledText::plain(format!("prompt={st}")),
                         vec![vec![
                             DialogButton::action("Ping", "ping"),
                             DialogButton::action("GoAlways", "go_always"),
@@ -1611,7 +1613,7 @@ fn build_show_modes_dialog() -> Dialog<String, Client<MockBotApi>, (), String> {
                 "always",
                 |st: &String, _| {
                     RenderedWindow::new(
-                        RichText::plain(format!("always={st}")),
+                        StyledText::plain(format!("always={st}")),
                         vec![vec![DialogButton::action("EditHere", "edit_here")]],
                     )
                 },
@@ -1748,7 +1750,7 @@ async fn render_window_delete_not_found_reports_no_active_message() {
         "d",
         "w",
         1,
-        &RenderedWindow::new(RichText::plain("hi"), vec![]),
+        &RenderedWindow::new(StyledText::plain("hi"), vec![]),
         RenderStrategy::ForceResend,
     )
     .await
@@ -1776,7 +1778,7 @@ async fn delete_not_found_sets_live_message_none_and_blocks_stale_clicks() {
             "home",
             |n: &u32, _| {
                 RenderedWindow::new(
-                    RichText::plain(format!("n={n}")),
+                    StyledText::plain(format!("n={n}")),
                     vec![vec![DialogButton::action("Resend", "resend")]],
                 )
             },
@@ -1865,7 +1867,7 @@ async fn render_revision_wraps_from_zzz_to_1_within_4_byte_budget() {
             "home",
             |n: &u32, _| {
                 RenderedWindow::new(
-                    RichText::plain(format!("n={n}")),
+                    StyledText::plain(format!("n={n}")),
                     vec![vec![DialogButton::action("Inc", "inc")]],
                 )
             },
@@ -1931,7 +1933,7 @@ async fn ownership_stale_guards_forged_rev0_wrong_owner_and_wrong_chat() {
             "home",
             |n: &u32, _| {
                 RenderedWindow::new(
-                    RichText::plain(format!("count={n}")),
+                    StyledText::plain(format!("count={n}")),
                     vec![vec![DialogButton::action("Inc", "inc")]],
                 )
             },
@@ -2007,7 +2009,7 @@ fn build_linked_alpha_beta(
             "home",
             |n: &u32, _| {
                 RenderedWindow::new(
-                    RichText::plain(format!("alpha={n}")),
+                    StyledText::plain(format!("alpha={n}")),
                     vec![vec![DialogButton::action("LaunchBeta", "launch")]],
                 )
             },
@@ -2034,7 +2036,7 @@ fn build_linked_alpha_beta(
             "panel",
             |n: &u32, _| {
                 RenderedWindow::new(
-                    RichText::plain(format!("beta={n}")),
+                    StyledText::plain(format!("beta={n}")),
                     vec![vec![DialogButton::action("Done", "done")]],
                 )
             },
@@ -2163,7 +2165,7 @@ fn build_recoverable_dialog(
                 },
                 |s: &String, (), _| {
                     RenderedWindow::new(
-                        RichText::plain(format!("A={s}")),
+                        StyledText::plain(format!("A={s}")),
                         vec![vec![
                             DialogButton::action("GoB", "go_b"),
                             DialogButton::action("SaveStay", "save"),
@@ -2207,7 +2209,7 @@ fn build_recoverable_dialog(
                     }
                 })
             },
-            |s: &String, (), _| RenderedWindow::new(RichText::plain(format!("B={s}")), vec![]),
+            |s: &String, (), _| RenderedWindow::new(StyledText::plain(format!("B={s}")), vec![]),
             |s, _, _| Box::pin(async move { Ok(DialogAction::stay(s)) }),
         ))
         .initial("a")

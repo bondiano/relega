@@ -13,6 +13,8 @@ use relega_types::method_info::is_idempotent;
 use relega_types::model::ResponseParameters;
 use serde::Deserialize;
 
+#[cfg(feature = "metrics")]
+use crate::metrics_hook;
 use crate::middleware::{OpaqueError, Payload, RawRequest, Transformer};
 use crate::{
     Client, ClientError, Request, SyncTransport, Transport, TransportErrorKind, decode_with_kind,
@@ -376,6 +378,10 @@ pub(crate) async fn run_with_retry<T: Transport>(
             Err(error) => match policy.decide(method, attempt, &error, jitter) {
                 RetryDecision::GiveUp => return Err(error),
                 RetryDecision::RetryAfter(delay) => {
+                    #[cfg(feature = "metrics")]
+                    if matches!(error, ClientError::Telegram { code: 429, .. }) {
+                        metrics_hook::record_flood_wait(method, Some(delay));
+                    }
                     if !replayable {
                         return Err(ClientError::NonReplayable {
                             method,

@@ -1,6 +1,6 @@
 # Relega Development (DX)
 
-[Project root](../README.md) · [Architecture](architecture.md) · [Testing Guide](testing.md) · [xtask commands](../xtask/src/main.rs) · [just recipes](../justfile)
+[Documentation Hub](README.md) · [Project root](../README.md) · [Architecture](architecture.md) · [Testing Guide](testing.md) · [xtask commands](../xtask/src/main.rs) · [just recipes](../justfile)
 
 All commands run from the repository root. The `cargo relega` and `cargo xtask` aliases are configured in [`.cargo/config.toml`](../.cargo/config.toml). Recipes in [`justfile`](../justfile) run the same checks.
 
@@ -52,6 +52,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --no-default-features -p
 | `cargo relega test testing` | Test the [testing DSL](../crates/testing/README.md) (default, `tokio` rig, and `dialog` snapshot suite), updates, routing & middleware (`regex`), replies & keyboards, reactions & Bot API updates, compile-fail diagnostics, dispatch smoke, and admin/registration scenarios |
 | `cargo relega test consumer` | Copy all 5 standalone external consumers ([`tests/standalone/`](../tests/standalone/): `echo`, `client`, `minimal-bot`, `adapters-bot`, `mixed-consumer`) outside the repository, run offline/loopback tests, and verify forbidden normal dependencies never leak |
 | `cargo relega doc` | Build workspace docs plus isolated `--no-default-features`, `relega-flow/dialog`, `relega-testing/dialog`, `relega-webapp`, and `relega` `dialog,i18n,webapp` docs with `RUSTDOCFLAGS="-D warnings"` |
+| `cargo relega book [--serve] [--open] [--with-api]` | Build or live-serve the generated `mdBook` documentation site (`book.toml` + `docs/SUMMARY.md`) into `target/book`, rewrite repo links, render callouts, and verify zero broken HTML links |
 | `cargo relega check` | Run `lint`, locked workspace tests, opt-in feature suites (`cbor-fixtures`, `relega-flow` default + `dialog`, `relega-testing/dialog`, `relega-i18n` default + `telegram`, `relega/regex`, `durable`), and strict Rustdoc |
 
 Run `cargo relega test agents` separately to test independent feature selections. `cargo relega check` does not exercise every feature combination or check Markdown links. The [CI workflow](../.github/workflows/ci.yml) also runs the independent agents suite and `just nextest --profile ci`, which adds a separate doctest pass.
@@ -62,6 +63,54 @@ Cross-compilation for ESP32 runs separately from `cargo relega check`. Build the
 
 - **Required:** `rustup` (automatically picks up channel `1.100.1`, `rustfmt`, and `clippy` from [`rust-toolchain.toml`](../rust-toolchain.toml)), `cargo-machete`, `cargo-deny`.
 - **Optional (used in CI and `justfile`):** `just`, `cargo-nextest`.
+
+## Quality gates and guardrails
+
+`cargo relega check` enforces the following gates across the workspace:
+
+| Gate | What it checks |
+| --- | --- |
+| Compiler and Clippy | The [workspace](../Cargo.toml) forbids unsafe code (`#![forbid(unsafe_code)]`) and denies unused results. Clippy covers all targets and features with warnings denied, including [project restrictions](../clippy.toml) |
+| `graph` | Checks workspace dependencies and binary targets against Cargo metadata. Resolves minimal builds independently so another crate's features cannot hide an unwanted dependency |
+| `codegen --check` and `api-check` | Reproduces generated files, requires a retry classification for every method, and verifies the [pinned contract](../codegen/api.json), metadata, generated tables, and root README Bot API version |
+| `style` | Rejects immediately invoked closures and two-arm wildcard `match`es, checks `relega-types` decode paths for panics, audits crate manifests/READMEs, and verifies [CI workflow invariants](../.github/workflows/ci.yml) |
+| Dependencies and docs | Runs `cargo machete`, `cargo deny check` with [deny.toml](../deny.toml), workspace tests, opt-in feature suites, and Rustdoc with warnings denied |
+
+## Workspace layout
+
+| Crate | Purpose | Boundaries (`cargo relega graph`) |
+| --- | --- | --- |
+| [`relega`](../src/lib.rs) | Facade with Telegram models, client, `prelude`, router/scenes, `Ctx`, `CallbackAnswerLayer`, `business`, and actor APIs | `reqwest` and `flow` enabled by default; `dialog`, `i18n`, `fluent`, `webapp`, `regex`, `ureq`, `tokio`, `axum`, `metrics`, and `storage` are opt-in |
+| [`relega-core`](../crates/core/README.md) | Typed actors, aggregates, messaging contracts, plugins, routes, short waits, scenes, formatting, keyboards, and optional CBOR (`RLCB`) | `no_std` with `alloc`. `cbor`, `regex`, and `telegram` are feature-gated |
+| [`relega-macros`](../crates/macros/README.md) | `#[derive(BotCommands)]`, `#[derive(CallbackData)]`, `#[derive(Scene)]`, `#[derive(FlowStep)]`, `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`, `dialog!`, `t!`, and `t_plural!` | Standard `proc_macro` only; zero external dependencies |
+| [`relega-types`](../crates/types/README.md) | Generated Telegram Bot API 10.5 types, serde codecs, `method_info`, `update_info`, primitives (`ChatId`, `TelegramEnvironment`) | Runtime dependencies limited to `serde` and `serde_json`. Totality check covers decoding paths |
+| [`relega-client`](../crates/client/README.md) | Typed requests, files/albums/downloads, `RichMessageUploads`, native `stream_draft`, `managed_bot`, `ClientDefaults`, `CallbackAnswerTracker`, inline/payments/reactions, transforms, retries, and opt-in `metrics` | Runtime deps limited to `relega-types`, `serde`, `serde_json`, and `thiserror` (`metrics` opt-in) |
+| [`relega-http`](../crates/http/README.md) | URL and token validation, `TelegramEnvironment::Test` routing, timeouts, and HTTP errors | Shared layer for both HTTP adapters with no network I/O |
+| [`relega-reqwest`](../crates/reqwest/README.md) | Async connection pool (`with_token` pool reuse), JSON, and multipart | Runs on the application's Tokio runtime |
+| [`relega-ureq`](../crates/ureq/README.md) | Sync connection pool (`with_token` pool reuse), JSON, and multipart | Runs on the calling thread without Tokio |
+| [`relega-tokio`](../crates/tokio/README.md) | Per-key bounded queues, supervision, scheduler/jobs, and optional Telegram polling, webhook core, `DraftRegistry`, multi-bot runtime, `paid_broadcast` request queue, checkpointed broadcasts, `MetricsSink`, roles, commands, and albums | Default neutral runtime has zero Telegram/storage/metrics deps; `telegram`, `storage`, and `metrics` are opt-in |
+| [`relega-axum`](../crates/axum/README.md) | Thin Axum 0.8 single-bot and multi-bot webhook adapter with constant-time secret verification, opt-in Telegram CIDR `WebhookIpFilter`, zero-byte `401`, and streaming `413` | Opt-in behind `relega` feature `axum`; excluded from default/minimal facade builds |
+| [`relega-flow`](../crates/flow/README.md) | Persistent `Flow`, multi-flow registry/composition/subflows/fork-join, and live-message `Dialog` + 9 widgets + subdialogs | Default build has zero Tokio or Telegram deps; optional `telegram` and `dialog` features |
+| [`relega-i18n`](../crates/i18n/README.md) | Transport-agnostic localization (memory/JSON/TOML/dir), compile-time `t!`/`t_plural!`, `UserLocales`, BCP-47 fallbacks, and opt-in `fluent` (`FluentCatalog`) | Default build has zero Tokio or Telegram deps; optional `fluent` and `telegram` features |
+| [`relega-webapp`](../crates/webapp/README.md) | Telegram Mini Apps `InitData` (HMAC-SHA256 / Ed25519) and Telegram Login Widget (`LoginWidgetVerifier`) verification | `Build::WebApp`; zero HTTP, Tokio, or SQLite deps |
+| [`relega-storage`](../crates/storage/README.md) | Portable KV, versioned sessions, shared store, deduplication, failure log, schedules, durable host, workflows, and event-sourced replay | Depends only on `relega-core`; zero Tokio or Telegram deps |
+| [`relega-sqlite`](../crates/sqlite/README.md) | File-backed SQLite WAL (`synchronous=FULL`) `SqliteStore` and `SqliteDurableHost` | Depends only on `relega-core`, `relega-storage`, `rusqlite`; zero Tokio or Telegram deps |
+| [`relega-postgres`](../crates/postgres/README.md) | PostgreSQL 17 `PostgresKvStore` and multi-record `PostgresDurableHost` | Opt-in `Build::PostgresBackend`; excluded from minimal, core, storage, and Redis builds |
+| [`relega-redis`](../crates/redis/README.md) | Redis 7.4 and Valkey 8 `RedisKvStore` with atomic Lua 5.1 CAS and opaque-cursor `SCAN` | Opt-in `Build::RedisBackend`; excluded from minimal, core, storage, and PostgreSQL builds |
+| [`relega-testing`](../crates/testing/README.md) | Conversation DSL, `send_album`, `expect_call::<R>()`, stateful Telegram mock (`run_stateful`), `click("label")`, concurrent `rig` (`tokio`), and `DialogDriver`/render/graph snapshots (`dialog`) | Default and `dialog` builds are HTTP- and Tokio-free; `dev-dependencies` only |
+| [`relega-device`](../crates/device/README.md) | `#![no_std]` two-slot CRC32 `FlashStore` and Sans-I/O MQTT 5 QoS 1 engine | Depends only on `relega-core` (`cbor`); cross-builds for ESP32-C3/C6/Xtensa |
+| [`relega-cluster`](../crates/cluster/README.md) | Replicated Paxos/ownership protocol, Joint Consensus `Reconfigure`, compaction, DST, and BFS checker | Sans-I/O, `no_std` with `alloc`, zero dependencies |
+| [`relega-cluster-net`](../crates/cluster-net/README.md) | Live TCP+mTLS voters (`ClusterNode`), `DiskReplicaStore` (`fsync`), SWIM/HRW, chunked `InstallSnapshot`, opt-in `AutoMigrationController`, and external delivery | Depends only on `relega-cluster` at runtime; zero Telegram or SQLite deps |
+| [`relega-cluster-telegram`](../crates/cluster-telegram/README.md) | Opt-in Telegram webhook, polling, and outbox worker bridge over `ClusterNode` | Isolated in `Build::ClusterTelegram`; never leaks Telegram into `relega-cluster-net` |
+| [`relega-room`](../examples/room/README.md) | Portable room, `GroupRoom`, registration, and ESP32 device adapter | `no_std` with `alloc`. The cluster is used in host tests only |
+| [`relega-webchat`](../examples/webchat/README.md) | Local anonymous WebSocket demo | Uses core and registry without Telegram |
+| [`relega-webrooms`](../examples/webrooms/README.md) | Authenticated multi-user rooms with `v = 2` SQLite and live cluster recovery | Zero Telegram; SQLite opt-in via `--features durable` |
+| [`relega-discord`](../examples/discord/README.md) | Standalone Discord adapter on `twilight` 0.18 | Zero Telegram; SQLite outbox opt-in via `--features durable` |
+| [`relega-group`](../examples/group/README.md) | Group bot with personal/group/global SQLite counters, `/remind` restart, two-worker CAS, and scoped command menus | Example binary over `relega-sqlite`, `relega-storage`, and `relega-tokio` |
+| [`relega-webhook-example`](../examples/webhook/README.md) | Embedded Telegram webhook inside an existing Axum app | Uses `relega` with `--no-default-features --features axum` |
+| [`relega-restaurant`](../examples/restaurant/README.md) | Bella Vista restaurant booking bot with live-message dialogs, widgets, RU/EN i18n, snapshots, and SQLite OS crash matrix | Example binary with RU/EN TOML catalogs and UI/graph snapshots |
+| [`relega-store`](../examples/store/README.md) | Store bot with deep links, inline pagination, Stars/fiat payments, pre-checkout priority, paid media, and durable fulfillment | Example binary with priority-lane pre-checkout and SQLite idempotent fulfillment |
+| [`xtask`](../xtask/README.md) | Workspace automation for `graph`, `codegen`, `api-check`, `style`, `lint`, `test`, `tla`, `bench`, and `doc` | No internal dependencies |
 
 ## Crate boundaries (`cargo relega graph`)
 
@@ -89,7 +138,7 @@ New crates and binaries in the workspace require an explicit rule in [`xtask/src
 ## Keeping documentation in sync
 
 - Document current API behavior and usage examples in the relevant crate or example README. Use Rustdoc for type-level invariants, preconditions, error cases, and feature availability. Run `cargo relega doc` and the affected doctests.
-- Keep one home per fact: shared messaging terms in [Messaging & Recovery](messaging.md), workspace layers in [Architecture](architecture.md), Telegram features in the [Telegram Guide](telegram-guide.md), persistence rules in [Storage](storage.md), cluster behavior in [Cluster](cluster.md), embedded constraints in [ESP32](esp32.md), testing tiers in [Testing](testing.md), and architectural trade-offs in [Decision Records](decisions/README.md).
+- Keep one home per fact: documentation index in [Documentation Hub](README.md), compile-time macros in [DSL Guide](dsl.md), non-Telegram agents in [Portable Agents](portable-agents.md), shared messaging terms in [Messaging & Recovery](messaging.md), workspace layers in [Architecture](architecture.md), Telegram features in the [Telegram Guide](telegram-guide.md), persistence rules in [Storage](storage.md), cluster behavior in [Cluster](cluster.md), embedded constraints in [ESP32](esp32.md), testing tiers in [Testing](testing.md), and architectural trade-offs in [Decision Records](decisions/README.md).
 - Scope every claim to the host actually tested: a simulator, host test, cross-build, and physical hardware run provide different evidence.
 - Check relative links, fragments, and examples from the repository root. Rustdoc validates Rust intra-doc references; verify Markdown links separately. Follow the [generator workflow](../codegen/README.md) for Telegram schema changes.
 

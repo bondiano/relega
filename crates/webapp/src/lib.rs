@@ -12,6 +12,8 @@
 //!   redacted fields and never appear in `Debug`, `Display`, error messages, or tracing
 //!   events.
 
+pub mod login_widget;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -46,23 +48,18 @@ pub const TELEGRAM_TEST_PUBLIC_KEY: [u8; 32] = [
     0xa7, 0x71, 0xbc, 0xd8, 0x34, 0x6a, 0x8c, 0x46, 0x15, 0xcb, 0x73, 0x76, 0xed, 0xdf, 0x72, 0xec,
 ];
 
-/// Telegram Mini App environment governing third-party Ed25519 signature verification.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum WebAppEnvironment {
-    /// Production Telegram servers.
-    Production,
-    /// Telegram test DC servers.
-    Test,
-}
+pub use relega_types::TelegramEnvironment;
 
-impl WebAppEnvironment {
-    /// Official 32-byte Ed25519 public key for this Telegram environment.
-    #[must_use]
-    pub const fn public_key_bytes(self) -> [u8; 32] {
-        match self {
-            Self::Production => TELEGRAM_PROD_PUBLIC_KEY,
-            Self::Test => TELEGRAM_TEST_PUBLIC_KEY,
-        }
+/// Alias for [`TelegramEnvironment`] governing third-party Mini App Ed25519 verification.
+pub type WebAppEnvironment = TelegramEnvironment;
+
+/// Official 32-byte Ed25519 public key for `environment`.
+#[must_use]
+pub const fn public_key_bytes(environment: TelegramEnvironment) -> [u8; 32] {
+    if environment.is_test() {
+        TELEGRAM_TEST_PUBLIC_KEY
+    } else {
+        TELEGRAM_PROD_PUBLIC_KEY
     }
 }
 
@@ -736,7 +733,7 @@ impl ThirdPartyVerifier {
     /// Construct a verifier using Telegram's official Ed25519 public key for `environment`.
     #[must_use]
     pub fn new(bot_id: i64, environment: WebAppEnvironment) -> Self {
-        let public_key = VerifyingKey::from_bytes(&environment.public_key_bytes())
+        let public_key = VerifyingKey::from_bytes(&public_key_bytes(environment))
             .expect("official Telegram Ed25519 public key is valid");
         Self {
             bot_id,

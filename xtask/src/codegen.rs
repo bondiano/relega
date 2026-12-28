@@ -764,7 +764,24 @@ fn generate_types(spec: &RawSpec) -> Result<(String, BTreeSet<String>)> {
     );
     let _ = writeln!(out, "use serde_json::{{Value, from_value}};");
     let _ = writeln!(out);
-    let _ = writeln!(out, "use crate::codec::serialize_with_tag;");
+    let _ = writeln!(out, "use crate::codec::{{");
+    let _ = writeln!(
+        out,
+        "    InlineQueryDispatch, InputMessageContentDispatch, MaybeInaccessibleDispatch,"
+    );
+    let _ = writeln!(
+        out,
+        "    RichTextDispatch, TaggedDispatch, deserialize_inline_query_result,"
+    );
+    let _ = writeln!(
+        out,
+        "    deserialize_input_message_content, deserialize_maybe_inaccessible,"
+    );
+    let _ = writeln!(
+        out,
+        "    deserialize_rich_text, deserialize_tagged_union, serialize_with_tag,"
+    );
+    let _ = writeln!(out, "}};");
     let _ = writeln!(out, "use crate::primitives::{{ChatId, TaggedVariant}};");
     let _ = writeln!(out);
 
@@ -1376,6 +1393,15 @@ fn compute_boxed_fields(
                 boxed.insert(((*name).to_owned(), field.name.clone()));
                 continue;
             }
+            // Keep `Message` compact (~1 KiB instead of >3 KiB) by boxing all non-empty
+            // optional struct/union payload fields (payments, polls, service events, etc.).
+            if *name == "Message"
+                && !field.required
+                && !structs.get(target).is_some_and(|s| s.fields.is_empty())
+            {
+                boxed.insert(((*name).to_owned(), field.name.clone()));
+                continue;
+            }
             // Box heavy optional payload fields on large structs (e.g. `Message`, `ChatFullInfo`)
             // so `size_of::<Message>()` stays compact in async state machines and debug builds.
             let target_weight = weights.get(target).copied().unwrap_or(1);
@@ -1467,27 +1493,15 @@ fn emit_union(
             disc_field,
             variants,
         } => {
-            write_doc(out, "", description);
-            let _ = writeln!(out, "#[non_exhaustive]");
-            let eq = if derive_eq { ", Eq" } else { "" };
-            let _ = writeln!(
+            emit_tagged_union(
                 out,
-                "#[derive(Debug, Clone, PartialEq{eq}, Serialize, Deserialize)]"
+                name,
+                description,
+                disc_field,
+                derive_eq,
+                variants,
+                boxed_variants,
             );
-            let _ = writeln!(out, "#[serde(tag = {disc_field:?})]");
-            let _ = writeln!(out, "pub enum {name} {{");
-            for v in variants {
-                let payload = format_variant_payload(name, &v.type_name, boxed_variants);
-                let _ = writeln!(
-                    out,
-                    "    /// `{}` variant (`{disc_field} = {:?}`).",
-                    v.type_name, v.tag_value
-                );
-                let _ = writeln!(out, "    #[serde(rename = {:?})]", v.tag_value);
-                let _ = writeln!(out, "    {}({payload}),", v.variant_name);
-            }
-            let _ = writeln!(out, "}}");
-            let _ = writeln!(out);
         }
         UnionSpec::MaybeInaccessibleMessage { name, description } => {
             emit_maybe_inaccessible_message(out, name, description, derive_eq);
@@ -1528,6 +1542,130 @@ fn format_variant_payload(
     }
 }
 
+fn emit_tagged_union(
+    out: &mut String,
+    name: &str,
+    description: &str,
+    disc_field: &str,
+    derive_eq: bool,
+    variants: &[TaggedVariantSpec],
+    boxed_variants: &BTreeSet<(String, String)>,
+) {
+    write_doc(out, "", description);
+    let _ = writeln!(out, "#[non_exhaustive]");
+    let eq = if derive_eq { ", Eq" } else { "" };
+    let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq{eq})]");
+    let _ = writeln!(out, "pub enum {name} {{");
+    for v in variants {
+        let payload = format_variant_payload(name, &v.type_name, boxed_variants);
+        let _ = writeln!(
+            out,
+            "    /// `{}` variant (`{disc_field} = {:?}`).",
+            v.type_name, v.tag_value
+        );
+        let _ = writeln!(out, "    {}({payload}),", v.variant_name);
+    }
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "impl Serialize for {name} {{");
+    let _ = writeln!(
+        out,
+        "    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {{"
+    );
+    let _ = writeln!(out, "        match self {{");
+    for v in variants {
+        let is_boxed = boxed_variants.contains(&(name.to_owned(), v.type_name.clone()));
+        let arg = if is_boxed { "inner.as_ref()" } else { "inner" };
+        let _ = writeln!(
+            out,
+            "            Self::{}(inner) => serialize_with_tag({disc_field:?}, {:?}, {arg}, serializer),",
+            v.variant_name, v.tag_value
+        );
+    }
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "impl<'de> TaggedDispatch<'de> for {name} {{");
+    let _ = writeln!(out, "    const TAG_KEY: &'static str = {disc_field:?};");
+    emit_tagged_union_dispatch(out, name, disc_field, variants, boxed_variants);
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "impl<'de> Deserialize<'de> for {name} {{");
+    let _ = writeln!(
+        out,
+        "    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {{"
+    );
+    let _ = writeln!(out, "        deserialize_tagged_union(deserializer)");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+}
+
+fn emit_tagged_union_dispatch(
+    out: &mut String,
+    name: &str,
+    disc_field: &str,
+    variants: &[TaggedVariantSpec],
+    boxed_variants: &BTreeSet<(String, String)>,
+) {
+    let _ = writeln!(
+        out,
+        "    fn dispatch<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {{"
+    );
+    if variants.len() <= 2 {
+        for (idx, v) in variants.iter().enumerate() {
+            let kw = if idx == 0 { "if" } else { "else if" };
+            let is_boxed = boxed_variants.contains(&(name.to_owned(), v.type_name.clone()));
+            let _ = writeln!(out, "        {kw} tag == {:?} {{", v.tag_value);
+            if is_boxed {
+                let _ = writeln!(
+                    out,
+                    "            {}::deserialize(deserializer).map(|v| Self::{}(Box::new(v)))",
+                    v.type_name, v.variant_name
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "            {}::deserialize(deserializer).map(Self::{})",
+                    v.type_name, v.variant_name
+                );
+            }
+            let _ = writeln!(out, "        }}");
+        }
+        let _ = writeln!(out, "        else {{");
+        let _ = writeln!(
+            out,
+            "            Err(de::Error::custom(format!(\"unknown {name} {disc_field}: {{tag}}\")))"
+        );
+        let _ = writeln!(out, "        }}");
+    } else {
+        let _ = writeln!(out, "        match tag {{");
+        for v in variants {
+            let is_boxed = boxed_variants.contains(&(name.to_owned(), v.type_name.clone()));
+            if is_boxed {
+                let _ = writeln!(
+                    out,
+                    "            {:?} => {}::deserialize(deserializer).map(|v| Self::{}(Box::new(v))),",
+                    v.tag_value, v.type_name, v.variant_name
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "            {:?} => {}::deserialize(deserializer).map(Self::{}),",
+                    v.tag_value, v.type_name, v.variant_name
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "            other => Err(de::Error::custom(format!(\"unknown {name} {disc_field}: {{other}}\"))),"
+        );
+        let _ = writeln!(out, "        }}");
+    }
+    let _ = writeln!(out, "    }}");
+}
+
 fn emit_maybe_inaccessible_message(
     out: &mut String,
     name: &str,
@@ -1566,30 +1704,34 @@ fn emit_maybe_inaccessible_message(
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "impl<'de> MaybeInaccessibleDispatch<'de> for {name} {{"
+    );
+    let _ = writeln!(
+        out,
+        "    fn dispatch<D: Deserializer<'de>>(is_inaccessible: bool, deserializer: D) -> Result<Self, D::Error> {{"
+    );
+    let _ = writeln!(out, "        if is_inaccessible {{");
+    let _ = writeln!(
+        out,
+        "            InaccessibleMessage::deserialize(deserializer).map(Self::Inaccessible)"
+    );
+    let _ = writeln!(out, "        }} else {{");
+    let _ = writeln!(
+        out,
+        "            Message::deserialize(deserializer).map(|msg| Self::Message(Box::new(msg)))"
+    );
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
     let _ = writeln!(out, "impl<'de> Deserialize<'de> for {name} {{");
     let _ = writeln!(
         out,
         "    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {{"
     );
-    let _ = writeln!(
-        out,
-        "        let value = Value::deserialize(deserializer)?;"
-    );
-    let _ = writeln!(
-        out,
-        "        let is_inaccessible = value.get(\"date\").and_then(Value::as_i64) == Some(0);"
-    );
-    let _ = writeln!(out, "        if is_inaccessible {{");
-    let _ = writeln!(
-        out,
-        "            from_value(value).map(Self::Inaccessible).map_err(de::Error::custom)"
-    );
-    let _ = writeln!(out, "        }} else {{");
-    let _ = writeln!(
-        out,
-        "            from_value(value).map(|msg| Self::Message(Box::new(msg))).map_err(de::Error::custom)"
-    );
-    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "        deserialize_maybe_inaccessible(deserializer)");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
@@ -1646,59 +1788,46 @@ fn emit_rich_text(
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
-    let _ = writeln!(out, "impl<'de> Deserialize<'de> for {name} {{");
+    let _ = writeln!(out, "impl<'de> RichTextDispatch<'de> for {name} {{");
     let _ = writeln!(
         out,
-        "    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {{"
+        "    fn from_plain(text: String) -> Self {{ Self::Plain(text) }}"
     );
     let _ = writeln!(
         out,
-        "        let value = Value::deserialize(deserializer)?;"
-    );
-    let _ = writeln!(out, "        match value {{");
-    let _ = writeln!(out, "            Value::String(s) => Ok(Self::Plain(s)),");
-    let _ = writeln!(
-        out,
-        "            Value::Array(_) => from_value(value).map(Self::Group).map_err(de::Error::custom),"
-    );
-    let _ = writeln!(out, "            Value::Object(ref map) => {{");
-    let _ = writeln!(
-        out,
-        "                let Some(tag) = map.get(\"type\").and_then(Value::as_str) else {{"
+        "    fn from_group(items: Vec<Self>) -> Self {{ Self::Group(items) }}"
     );
     let _ = writeln!(
         out,
-        "                    return Err(de::Error::missing_field(\"type\"));"
+        "    fn dispatch_object<D: Deserializer<'de>>(tag: &str, deserializer: D) -> Result<Self, D::Error> {{"
     );
-    let _ = writeln!(out, "                }};");
-    let _ = writeln!(out, "                match tag {{");
+    let _ = writeln!(out, "        match tag {{");
     for v in object_variants {
         let _ = writeln!(
             out,
-            "                    {:?} => from_value(value).map(|v| Self::{}(Box::new(v))).map_err(de::Error::custom),",
-            v.tag_value, v.variant_name
+            "            {:?} => {}::deserialize(deserializer).map(|v| Self::{}(Box::new(v))),",
+            v.tag_value, v.type_name, v.variant_name
         );
     }
     let _ = writeln!(
         out,
-        "                    other => Err(de::Error::custom(format!(\"unknown RichText type: {{other}}\"))),"
-    );
-    let _ = writeln!(out, "                }}");
-    let _ = writeln!(out, "            }}");
-    let _ = writeln!(
-        out,
-        "            _ => Err(de::Error::custom(\"expected string, array, or object for RichText\")),"
+        "            other => Err(de::Error::custom(format!(\"unknown RichText type: {{other}}\"))),"
     );
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
+    let _ = writeln!(out, "impl<'de> Deserialize<'de> for {name} {{");
+    let _ = writeln!(
+        out,
+        "    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {{"
+    );
+    let _ = writeln!(out, "        deserialize_rich_text(deserializer)");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "emits custom Serialize and Deserialize impls handling InlineQueryResult cached pairs"
-)]
 fn emit_inline_query_result(
     out: &mut String,
     name: &str,
@@ -1745,62 +1874,47 @@ fn emit_inline_query_result(
         by_tag.entry(v.tag_value.as_str()).or_default().push(v);
     }
 
-    let _ = writeln!(out, "impl<'de> Deserialize<'de> for {name} {{");
+    let _ = writeln!(out, "impl<'de> InlineQueryDispatch<'de> for {name} {{");
     let _ = writeln!(
         out,
-        "    #[expect(clippy::too_many_lines, reason = \"generated deserializer covering every InlineQueryResult variant\")]"
+        "    fn cached_file_id_key(tag: &str) -> Option<&'static str> {{"
     );
+    let _ = writeln!(out, "        match tag {{");
+    for &(tag, key) in INLINE_QUERY_CACHED_KEYS {
+        let _ = writeln!(out, "            {tag:?} => Some({key:?}),");
+    }
+    let _ = writeln!(out, "            _ => None,");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {{"
+        "    fn dispatch<D: Deserializer<'de>>(tag: &str, cached: bool, deserializer: D) -> Result<Self, D::Error> {{"
     );
-    let _ = writeln!(
-        out,
-        "        let value = Value::deserialize(deserializer)?;"
-    );
-    let _ = writeln!(out, "        let Some(map) = value.as_object() else {{");
-    let _ = writeln!(
-        out,
-        "            return Err(de::Error::custom(\"expected JSON object for InlineQueryResult\"));"
-    );
-    let _ = writeln!(out, "        }};");
-    let _ = writeln!(
-        out,
-        "        let Some(tag) = map.get(\"type\").and_then(Value::as_str) else {{"
-    );
-    let _ = writeln!(
-        out,
-        "            return Err(de::Error::missing_field(\"type\"));"
-    );
-    let _ = writeln!(out, "        }};");
     let _ = writeln!(out, "        match tag {{");
     for (tag, group) in by_tag {
         if let [single] = group.as_slice() {
             let _ = writeln!(
                 out,
-                "            {tag:?} => from_value(value).map(|v| Self::{}(Box::new(v))).map_err(de::Error::custom),",
-                single.variant_name
+                "            {tag:?} => {}::deserialize(deserializer).map(|v| Self::{}(Box::new(v))),",
+                single.type_name, single.variant_name
             );
-        } else if let (Some(cached), Some(uncached), Some(&(_, file_id_key))) = (
+        } else if let (Some(cached), Some(uncached)) = (
             group.iter().find(|v| v.variant_name.starts_with("Cached")),
             group.iter().find(|v| !v.variant_name.starts_with("Cached")),
-            INLINE_QUERY_CACHED_KEYS.iter().find(|&&(t, _)| t == tag),
         ) {
             let _ = writeln!(out, "            {tag:?} => {{");
+            let _ = writeln!(out, "                if cached {{");
             let _ = writeln!(
                 out,
-                "                if map.contains_key({file_id_key:?}) {{"
-            );
-            let _ = writeln!(
-                out,
-                "                    from_value(value).map(|v| Self::{}(Box::new(v))).map_err(de::Error::custom)",
-                cached.variant_name
+                "                    {}::deserialize(deserializer).map(|v| Self::{}(Box::new(v)))",
+                cached.type_name, cached.variant_name
             );
             let _ = writeln!(out, "                }} else {{");
             let _ = writeln!(
                 out,
-                "                    from_value(value).map(|v| Self::{}(Box::new(v))).map_err(de::Error::custom)",
-                uncached.variant_name
+                "                    {}::deserialize(deserializer).map(|v| Self::{}(Box::new(v)))",
+                uncached.type_name, uncached.variant_name
             );
             let _ = writeln!(out, "                }}");
             let _ = writeln!(out, "            }}");
@@ -1811,6 +1925,15 @@ fn emit_inline_query_result(
         "            other => Err(de::Error::custom(format!(\"unknown InlineQueryResult type: {{other}}\"))),"
     );
     let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "impl<'de> Deserialize<'de> for {name} {{");
+    let _ = writeln!(
+        out,
+        "    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {{"
+    );
+    let _ = writeln!(out, "        deserialize_inline_query_result(deserializer)");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
@@ -1852,21 +1975,15 @@ fn emit_input_message_content(
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
-    let _ = writeln!(out, "impl<'de> Deserialize<'de> for {name} {{");
     let _ = writeln!(
         out,
-        "    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {{"
+        "impl<'de> InputMessageContentDispatch<'de> for {name} {{"
     );
     let _ = writeln!(
         out,
-        "        let value = Value::deserialize(deserializer)?;"
+        "    fn immediate_key(key: &str) -> Option<&'static str> {{"
     );
-    let _ = writeln!(out, "        let Some(map) = value.as_object() else {{");
-    let _ = writeln!(
-        out,
-        "            return Err(de::Error::custom(\"expected JSON object for InputMessageContent\"));"
-    );
-    let _ = writeln!(out, "        }};");
+    let _ = writeln!(out, "        match key {{");
     let key_dispatch: &[(&str, &str, &str)] = &[
         ("message_text", "Text", "InputTextMessageContent"),
         ("rich_message", "Rich", "InputRichMessageContent"),
@@ -1881,29 +1998,51 @@ fn emit_input_message_content(
             "InputSharedWidgetMessageContent",
         ),
     ];
-    for (idx, &(key, variant, ty)) in key_dispatch.iter().enumerate() {
-        let kw = if idx == 0 { "if" } else { "else if" };
+    for &(key, _, _) in key_dispatch {
+        if key != "latitude" {
+            let _ = writeln!(out, "            {key:?} => Some({key:?}),");
+        }
+    }
+    let _ = writeln!(out, "            _ => None,");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "    fn dispatch<D: Deserializer<'de>>(key: &str, deserializer: D) -> Result<Self, D::Error> {{"
+    );
+    let _ = writeln!(out, "        match key {{");
+    for &(key, variant, ty) in key_dispatch {
         let is_boxed = boxed_variants.contains(&(name.to_owned(), ty.to_owned()));
-        let _ = writeln!(out, "        {kw} map.contains_key({key:?}) {{");
         if is_boxed {
             let _ = writeln!(
                 out,
-                "            from_value(value).map(|v| Self::{variant}(Box::new(v))).map_err(de::Error::custom)"
+                "            {key:?} => {ty}::deserialize(deserializer).map(|v| Self::{variant}(Box::new(v))),",
             );
         } else {
             let _ = writeln!(
                 out,
-                "            from_value(value).map(Self::{variant}).map_err(de::Error::custom)"
+                "            {key:?} => {ty}::deserialize(deserializer).map(Self::{variant}),",
             );
         }
-        let _ = writeln!(out, "        }}");
     }
-    let _ = writeln!(out, "        else {{");
     let _ = writeln!(
         out,
-        "            Err(de::Error::custom(\"unrecognized InputMessageContent object shape\"))"
+        "            _ => Err(de::Error::custom(\"unrecognized InputMessageContent object shape\")),"
     );
     let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "impl<'de> Deserialize<'de> for {name} {{");
+    let _ = writeln!(
+        out,
+        "    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {{"
+    );
+    let _ = writeln!(
+        out,
+        "        deserialize_input_message_content(deserializer)"
+    );
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);

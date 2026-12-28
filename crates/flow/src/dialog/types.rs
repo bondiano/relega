@@ -10,7 +10,7 @@ use relega_client::requests::{
     MessageOrBoolean, SendAnimation, SendDocument, SendMessage, SendPhoto, SendVideo,
 };
 use relega_client::{ApiErrorKind, ClientError, Execute, Outcome};
-use relega_core::format::RichText;
+use relega_core::format::StyledText;
 use relega_core::scope::TurnScope;
 use relega_core::translate::Translator;
 use relega_core::update::UpdateView;
@@ -87,7 +87,7 @@ impl WindowId for &DynStep {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderedWindow {
     /// Formatted message text (or media caption when [`Self::media`] is `Some`).
-    pub text: RichText,
+    pub text: StyledText,
     /// Inline button rows appended before any attached widget rows.
     pub buttons: Vec<Vec<DialogButton>>,
     /// Optional media attachment (photo, video, animation, or document).
@@ -97,7 +97,7 @@ pub struct RenderedWindow {
 impl RenderedWindow {
     /// Build a text-only rendered window with `buttons`.
     #[must_use]
-    pub const fn new(text: RichText, buttons: Vec<Vec<DialogButton>>) -> Self {
+    pub const fn new(text: StyledText, buttons: Vec<Vec<DialogButton>>) -> Self {
         Self {
             text,
             buttons,
