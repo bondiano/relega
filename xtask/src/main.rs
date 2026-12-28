@@ -358,6 +358,23 @@ fn check() -> Result<()> {
         "--features",
         "durable",
     ])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-axum",
+        "--no-default-features",
+        "--features",
+        "discord",
+    ])?;
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "relega-discord-cache",
+        "--features",
+        "storage",
+    ])?;
     doc()
 }
 
@@ -369,14 +386,37 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
     match suite {
         None => cargo(&["test", "--workspace", "--locked"]),
         Some(TestSuite::Types) => cargo(&["test", "--locked", "-p", "relega-telegram-types"]),
-        Some(TestSuite::Discord) => cargo(&[
-            "test",
-            "--locked",
-            "-p",
-            "relega-discord-types",
-            "-p",
-            "relega-discord-client",
-        ]),
+        Some(TestSuite::Discord) => {
+            cargo(&[
+                "test",
+                "--locked",
+                "-p",
+                "relega-discord-types",
+                "-p",
+                "relega-discord-client",
+                "-p",
+                "relega-discord-ratelimit",
+                "-p",
+                "relega-discord-http",
+                "-p",
+                "relega-discord-reqwest",
+                "-p",
+                "relega-discord-ureq",
+                "-p",
+                "relega-discord-gateway",
+                "-p",
+                "relega-discord-cache",
+            ])?;
+            cargo(&[
+                "test",
+                "--locked",
+                "-p",
+                "relega-axum",
+                "--no-default-features",
+                "--features",
+                "discord",
+            ])
+        }
         Some(TestSuite::Client) => cargo(&[
             "test",
             "--locked",
@@ -556,6 +596,8 @@ fn lint() -> Result<()> {
         "relega",
         "relega-core",
         "relega-discord-client",
+        "relega-discord-ratelimit",
+        "relega-discord-gateway",
         "relega-flow",
         "relega-i18n",
         "relega-testing",
@@ -579,6 +621,15 @@ fn lint() -> Result<()> {
             feature,
         ])?;
     }
+    cargo(&[
+        "check",
+        "--locked",
+        "-p",
+        "relega-axum",
+        "--no-default-features",
+        "--features",
+        "discord",
+    ])?;
     cargo(&[
         "clippy",
         "--workspace",
@@ -617,6 +668,8 @@ fn doc() -> Result<()> {
             "relega-discord-types",
             "-p",
             "relega-discord-client",
+            "-p",
+            "relega-discord-ratelimit",
             "-p",
             "relega-i18n",
             "-p",

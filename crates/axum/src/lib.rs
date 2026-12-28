@@ -1,12 +1,19 @@
-//! Thin Axum 0.8 adapters for Relega Telegram webhooks (`feature = "telegram"`, default)
-//! and transport-agnostic realtime WebSocket actors (`feature = "ws"`, zero Telegram deps
-//! when `default-features = false`).
+//! Thin Axum 0.8 adapters for Relega Telegram webhooks (`feature = "telegram"`, default),
+//! Discord HTTP Interactions & Webhook Events (`feature = "discord"`, zero Telegram deps),
+//! and transport-agnostic realtime WebSocket actors (`feature = "ws"`).
 
+#[cfg(feature = "discord")]
+pub mod discord;
 #[cfg(feature = "telegram")]
 mod telegram_webhook;
 #[cfg(feature = "ws")]
 pub mod ws;
 
+#[cfg(feature = "discord")]
+pub use discord::{
+    DiscordEndpointConfig, DiscordPublicKey, DiscordSignatureError, VerifiedDiscordInteraction,
+    discord_interactions_router, discord_webhook_events_router, verify_discord_signature,
+};
 #[cfg(feature = "telegram")]
 pub use telegram_webhook::{
     TrustedProxyIpExtractor, WebhookIpFilter, WebhookRouterConfig,

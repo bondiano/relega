@@ -1,0 +1,25 @@
+[package]
+name = "relega-discord-ureq"
+description = "Synchronous blocking Discord REST API v10 transport for Relega using ureq and relega-discord-ratelimit (zero Tokio)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["discord", "ureq", "sync", "http", "relega"]
+categories = ["api-bindings", "network-programming"]
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+parking_lot.workspace = true
+relega-discord-client = { workspace = true, features = ["std"] }
+relega-discord-http.workspace = true
+relega-discord-ratelimit = { workspace = true, features = ["std"] }
+relega-discord-types.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true

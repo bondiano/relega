@@ -84,6 +84,7 @@ pub(super) fn check() -> Result<()> {
     let testing_dialog = &["--features", "dialog"][..];
     let tokio_only = &["--no-default-features", "--features", "tokio"][..];
     let ureq_only = &["--no-default-features", "--features", "ureq"][..];
+    let axum_discord = &["--no-default-features", "--features", "discord"][..];
     for (package, flags, build) in [
         ("relega", minimal, Build::Actors),
         ("relega", telegram_only, Build::Portable),
@@ -96,6 +97,12 @@ pub(super) fn check() -> Result<()> {
         ("relega-telegram-client", &[], Build::Portable),
         ("relega-discord-types", &[], Build::DiscordPortable),
         ("relega-discord-client", &[], Build::DiscordPortable),
+        ("relega-discord-ratelimit", &[], Build::DiscordPortable),
+        ("relega-discord-cache", &[], Build::DiscordPortable),
+        ("relega-discord-ureq", &[], Build::DiscordBlocking),
+        ("relega-discord-reqwest", &[], Build::DiscordRuntime),
+        ("relega-discord-gateway", &[], Build::DiscordRuntime),
+        ("relega-axum", axum_discord, Build::DiscordAxum),
         ("relega-cluster", &[], Build::Portable),
         ("relega-core", &[], Build::Portable),
         ("relega-testing", &[], Build::Portable),
@@ -162,6 +169,9 @@ enum Build {
     WebChat,
     Discord,
     DiscordPortable,
+    DiscordBlocking,
+    DiscordRuntime,
+    DiscordAxum,
     Portable,
     WebApp,
     DefaultFacade,
@@ -192,6 +202,9 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             | Build::WebChat
             | Build::Discord
             | Build::DiscordPortable
+            | Build::DiscordBlocking
+            | Build::DiscordRuntime
+            | Build::DiscordAxum
     ) {
         for name in [
             "relega",
@@ -210,17 +223,40 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
                 | Build::RedisBackend
                 | Build::ClusterNet
                 | Build::DiscordPortable
+                | Build::DiscordBlocking
+                | Build::DiscordRuntime
         ) && !names.contains("relega-core")
         {
             bail!("{package}: missing relega-core");
         }
     }
-    if !matches!(build, Build::Discord | Build::DiscordPortable) {
-        for name in ["relega-discord-types", "relega-discord-client"] {
+    if !matches!(
+        build,
+        Build::Discord
+            | Build::DiscordPortable
+            | Build::DiscordBlocking
+            | Build::DiscordRuntime
+            | Build::DiscordAxum
+    ) {
+        for name in [
+            "relega-discord-types",
+            "relega-discord-client",
+            "relega-discord-ratelimit",
+            "relega-discord-http",
+            "relega-discord-reqwest",
+            "relega-discord-ureq",
+            "relega-discord-gateway",
+            "relega-discord-cache",
+        ] {
             if names.contains(name) {
                 bail!("Discord dependency in {build:?} build: {package} -> {name}");
             }
         }
+    }
+    if matches!(build, Build::DiscordBlocking)
+        && !(names.contains("relega-discord-ureq") && names.contains("ureq"))
+    {
+        bail!("{package}: Discord blocking build must enable relega-discord-ureq and ureq");
     }
     if matches!(
         build,
@@ -298,6 +334,10 @@ const FORBIDDEN_RUNTIME_HTTP: &[&str] = &[
     "relega-axum",
 ];
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "declarative table of forbidden transitive dependencies per build profile"
+)]
 fn forbidden_transitive(build: Build) -> &'static [&'static str] {
     match build {
         Build::Actors | Build::Portable | Build::WebApp | Build::DiscordPortable => &[
@@ -361,6 +401,40 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
             "rusqlite",
         ],
         Build::WebChat | Build::Discord => forbidden_example_transitive(build),
+        Build::DiscordBlocking => &[
+            "relega-discord-reqwest",
+            "relega-telegram-reqwest",
+            "reqwest",
+            "hyper",
+            "axum",
+            "relega-axum",
+            "tokio-tungstenite",
+            "relega-tokio",
+            "tokio",
+            "rusqlite",
+        ],
+        Build::DiscordRuntime => &[
+            "relega-telegram-http",
+            "relega-telegram-ureq",
+            "relega-discord-ureq",
+            "ureq",
+            "relega-telegram-reqwest",
+            "axum",
+            "relega-axum",
+            "rusqlite",
+            "relega-sqlite",
+        ],
+        Build::DiscordAxum => &[
+            "relega-telegram-http",
+            "relega-telegram-ureq",
+            "relega-discord-ureq",
+            "ureq",
+            "relega-telegram-reqwest",
+            "relega-discord-reqwest",
+            "reqwest",
+            "rusqlite",
+            "relega-sqlite",
+        ],
         Build::ActorRuntime | Build::Runtime => FORBIDDEN_RUNTIME_HTTP,
         Build::Inspect | Build::Observer | Build::Axum => &[
             "relega-telegram-http",
@@ -751,8 +825,10 @@ fn permitted_runtime_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                 && optional
                 && matches!(
                     to,
-                    "futures-util"
+                    "ed25519-dalek"
+                        | "futures-util"
                         | "http-body-util"
+                        | "relega-discord-types"
                         | "relega-telegram-client"
                         | "serde"
                         | "serde_json"
@@ -989,6 +1065,38 @@ fn permitted(
                     || (kind == "dev" && matches!(to, "insta" | "pretty_assertions"))
             }
             "relega-telegram-http" => matches!(to, "url" | "serde_json" | "thiserror"),
+            "relega-discord-ratelimit" => kind == "dev",
+            "relega-discord-http" => {
+                kind == "dev" || matches!(to, "url" | "serde_json" | "thiserror")
+            }
+            "relega-discord-ureq" => {
+                matches!((kind, to), ("normal", "ureq" | "parking_lot"))
+                    || (kind == "dev" && matches!(to, "pretty_assertions" | "serde_json"))
+            }
+            "relega-discord-reqwest" => {
+                matches!(to, "parking_lot" | "reqwest" | "tokio")
+                    || (kind == "dev" && matches!(to, "pretty_assertions" | "serde_json"))
+            }
+            "relega-discord-gateway" => {
+                matches!(
+                    to,
+                    "flate2"
+                        | "futures-util"
+                        | "ruzstd"
+                        | "serde"
+                        | "serde_json"
+                        | "thiserror"
+                        | "tokio"
+                        | "tokio-tungstenite"
+                        | "tracing"
+                ) || (kind == "dev" && to == "pretty_assertions")
+            }
+            "relega-discord-cache" => {
+                matches!(
+                    to,
+                    "parking_lot" | "rustc-hash" | "serde" | "serde_json" | "thiserror"
+                ) || (kind == "dev" && matches!(to, "pretty_assertions" | "tokio"))
+            }
             "relega-telegram-ureq" => {
                 matches!((kind, to), ("normal", "ureq") | ("dev", "serde_json"))
             }
@@ -1005,6 +1113,10 @@ fn permitted(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "declarative workspace package dependency layer matrix"
+)]
 fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
     let packages: BTreeSet<_> = metadata.packages.iter().map(|p| p.name.as_str()).collect();
     let mut graph = BTreeSet::new();
@@ -1042,7 +1154,20 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-webhook-example"
             | "relega-bench" => &[],
             "relega-core" | "relega-telegram-client" => &["relega-telegram-types"],
-            "relega-discord-client" => &["relega-discord-types"],
+            "relega-discord-client" | "relega-discord-gateway" => &["relega-discord-types"],
+            "relega-discord-ratelimit" => &["relega-discord-client", "relega-discord-types"],
+            "relega-discord-http" => &[
+                "relega-discord-client",
+                "relega-discord-ratelimit",
+                "relega-discord-types",
+            ],
+            "relega-discord-reqwest" | "relega-discord-ureq" => &[
+                "relega-discord-client",
+                "relega-discord-http",
+                "relega-discord-ratelimit",
+                "relega-discord-types",
+            ],
+            "relega-discord-cache" => &["relega-discord-types", "relega-storage"],
             "relega-telegram-http" => &["relega-telegram-client"],
             "relega-telegram-reqwest" | "relega-telegram-ureq" => {
                 &["relega-telegram-client", "relega-telegram-http"]

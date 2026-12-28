@@ -16,13 +16,16 @@ workspace = true
 [features]
 default = ["telegram"]
 telegram = ["relega-core/telegram", "relega-tokio/telegram", "dep:relega-telegram-client", "dep:http-body-util"]
+discord = ["dep:ed25519-dalek", "dep:http-body-util", "dep:relega-discord-types", "dep:serde_json"]
 ws = ["axum/ws", "dep:futures-util", "dep:serde", "dep:serde_json", "relega-tokio/serde"]
 
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+ed25519-dalek = { workspace = true, optional = true }
 futures-util = { version = "0.3", features = ["sink"], optional = true }
 http = "1"
 http-body-util = { version = "0.1", optional = true }
+relega-discord-types = { workspace = true, optional = true }
 relega-telegram-client = { workspace = true, default-features = false, optional = true }
 relega-core = { workspace = true, default-features = false }
 relega-tokio = { workspace = true, default-features = false }
@@ -47,3 +50,7 @@ required-features = ["telegram"]
 [[test]]
 name = "wave3_axum"
 required-features = ["telegram"]
+
+[[test]]
+name = "discord_interactions"
+required-features = ["discord"]

@@ -1,0 +1,27 @@
+[package]
+name = "relega-discord-reqwest"
+description = "Async Discord REST API v10 transport for Relega using reqwest, Tokio, and relega-discord-ratelimit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["discord", "reqwest", "async", "http", "relega"]
+categories = ["api-bindings", "asynchronous", "network-programming"]
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+parking_lot.workspace = true
+relega-discord-client = { workspace = true, features = ["std"] }
+relega-discord-http.workspace = true
+relega-discord-ratelimit = { workspace = true, features = ["std"] }
+relega-discord-types.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }

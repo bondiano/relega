@@ -1,0 +1,25 @@
+[package]
+name = "relega-discord-http"
+description = "Shared Discord HTTP v10 endpoint, auth, header, and multipart policy for Relega transports"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["discord", "http", "policy", "relega"]
+categories = ["api-bindings", "network-programming"]
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+relega-discord-client = { workspace = true, features = ["std"] }
+relega-discord-ratelimit = { workspace = true, features = ["std"] }
+relega-discord-types.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true

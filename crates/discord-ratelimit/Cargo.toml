@@ -1,0 +1,25 @@
+[package]
+name = "relega-discord-ratelimit"
+description = "Sans-I/O no_std Discord API v10 rate limiter with per-route buckets, global 50 req/s window, and 10k/10min invalid-request circuit breaker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["discord", "ratelimit", "sans-io", "no-std", "relega"]
+categories = ["api-bindings", "no-std"]
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+std = ["relega-discord-client/std"]
+
+[dependencies]
+relega-discord-client.workspace = true
+relega-discord-types.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true

@@ -1,0 +1,34 @@
+[package]
+name = "relega-discord-gateway"
+description = "Sans-I/O Discord Gateway v10 state machine, sharding coordinator, zlib/zstd stream decompression, and Tokio WebSocket driver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["discord", "gateway", "websocket", "sharding", "relega"]
+categories = ["api-bindings", "asynchronous", "network-programming"]
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[features]
+default = ["zlib", "zstd"]
+zlib = ["dep:flate2"]
+zstd = ["dep:ruzstd"]
+
+[dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"], optional = true }
+futures-util = { version = "0.3", features = ["sink"] }
+relega-discord-types.workspace = true
+ruzstd = { version = "0.8", optional = true }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.29", features = ["native-tls"] }
+tracing.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
