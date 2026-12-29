@@ -12,8 +12,8 @@ use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Instant;
 
 use relega::bot::{Bot, Change, Context, Plugin, Program, Provides};
-use relega::model::Update;
-use relega::router::{Command, Next, Res, Router, State, command};
+use relega::telegram::model::Update;
+use relega::telegram::router::{Command, Next, Res, Router, State, command};
 use relega_testing::factory::Factory;
 use serde_json::json;
 

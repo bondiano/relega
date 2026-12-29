@@ -8,7 +8,7 @@ use std::future::ready;
 use std::time::Duration;
 
 use relega::bot::{Bot, Change, Context, Outcome, Plugin, Program};
-use relega::model::Update;
+use relega::telegram::model::Update;
 use relega_core::bot::Actor;
 use relega_tokio::Registry;
 

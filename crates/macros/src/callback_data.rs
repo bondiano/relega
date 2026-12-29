@@ -89,7 +89,7 @@ pub(crate) fn expand_callback_data(input: TokenStream) -> Result<TokenStream, Er
 }
 
 fn parse_container_opts(tokens: &mut Tokens) -> Result<CallbackOpts, Error> {
-    let mut crate_path = String::from("::relega");
+    let mut crate_path = String::from("::relega::telegram");
     let mut prefix: Option<(String, Span)> = None;
     let mut separator = String::from(":");
 

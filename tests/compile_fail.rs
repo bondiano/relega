@@ -12,7 +12,7 @@ use std::process::{self, Command};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use relega::bot::{Bot, Change, Context, Plugin, Program, Provides};
-use relega::router::{Command as RouterCommand, Router, command};
+use relega::telegram::router::{Command as RouterCommand, Router, command};
 use serde_json::Value;
 
 struct RegistrationDeps {
@@ -240,7 +240,7 @@ pub fn build() {
         "missing_grant",
         r#"
 use relega::bot::{Change, Plugin};
-use relega::router::{Command, Grant, Router, command};
+use relega::telegram::router::{Command, Grant, Router, command};
 struct Admin;
 async fn clear(_: Command, _: Grant<Admin>) -> Result<Change<()>, ()> {
     Ok(Change::Handled)
@@ -258,7 +258,7 @@ pub fn build() -> impl Plugin<(), (), ()> {
         "photo_instead_of_text",
         r"
 use relega::bot::{Change, Plugin};
-use relega::router::{Photo, Router, text};
+use relega::telegram::router::{Photo, Router, text};
 async fn save_photo(_: Photo) -> Result<Change<()>, ()> {
     Ok(Change::Handled)
 }
@@ -361,7 +361,7 @@ pub fn build() {
         "unverified_init_data",
         &["webapp"],
         r"
-use relega::webapp::{InitData, VerifiedInitData};
+use relega::telegram::webapp::{InitData, VerifiedInitData};
 fn protected(verified: &VerifiedInitData) -> i64 {
     verified.auth_date()
 }
@@ -382,7 +382,7 @@ fn scene_compile_fail_diagnostics_point_to_invalid_stage_and_variant_data() {
         "unknown_stage",
         r"
 use relega::bot::Change;
-use relega::router::{Text, text};
+use relega::telegram::router::{Text, text};
 use relega::{Scene, impl_scene};
 #[derive(Scene)]
 pub enum Form { Idle }
@@ -416,5 +416,30 @@ impl_scene! {
 "#,
         "BAD_VARIANT_DATA",
         &["wrong_field"],
+    );
+}
+
+#[test]
+fn facade_isolation_compile_fail_blocks_telegram_leaks_at_root_and_core() {
+    assert_diagnostic(
+        "telegram_ctx_not_at_root",
+        r"
+use relega::Ctx; // NO_ROOT_CTX
+pub fn check(_: Ctx) {}
+",
+        "NO_ROOT_CTX",
+        &["unresolved import `relega::Ctx`"],
+    );
+
+    assert_diagnostic(
+        "telegram_matcher_not_in_core_router",
+        r"
+use relega::core::router::text; // NO_CORE_TG_MATCHER
+pub fn check() {
+    let _ = text;
+}
+",
+        "NO_CORE_TG_MATCHER",
+        &["unresolved import `relega::core::router::text`"],
     );
 }

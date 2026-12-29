@@ -5,19 +5,23 @@ use std::future::ready;
 use std::ptr;
 
 use relega::bot::{Bot, Change, ChatActor, Context, Outcome, Plugin, Program};
-use relega::client::requests::{
+use relega::telegram::client::requests::{
     AnswerCallbackQuery, EditMessageCaption, EditMessageReplyMarkup, EditMessageText,
     SendChatAction, SendMediaGroup, SendMessage, SendPhoto,
 };
-use relega::client::{Album, Execute, InputFile};
-use relega::model::{Message, Update};
-use relega::router::{Caption, Command, Router, Text, caption, command, command_for, text};
-use relega::session::{Sender, SessionKey, by_chat_and_sender};
-use relega::update::{
+use relega::telegram::client::{Album, Execute, InputFile};
+use relega::telegram::model::{Message, Update};
+use relega::telegram::router::{
+    Caption, Command, Router, Text, caption, command, command_for, text,
+};
+use relega::telegram::session::{Sender, SessionKey, by_chat_and_sender};
+use relega::telegram::update::{
     ChatTarget, EditTarget, Initiator, MessageBinding, MissingChatTarget, ReplyTarget, UpdateView,
     parse_command, slice_utf16,
 };
-use relega::update_info::{UPDATE_FIELDS, UPDATE_KIND_COUNT, UpdateEventError, UpdateKind};
+use relega::telegram::update_info::{
+    UPDATE_FIELDS, UPDATE_KIND_COUNT, UpdateEventError, UpdateKind,
+};
 use relega_testing::complete;
 use relega_testing::mock::{self, bool_response, ok_response, routed_client};
 use serde_json::{Value, from_value, json};

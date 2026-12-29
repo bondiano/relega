@@ -17,7 +17,7 @@
 4. Любое обновление, вернувшее `Change::Pass`, доходит до подключённых ниже по конвейеру плагинов `FlowRegistry` и `Dialog`.
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 let router = Router::new()
     .on(bot_commands::<Cmd>(), on_command)
@@ -31,7 +31,7 @@ let router = Router::new()
 > [!IMPORTANT]
 > Всегда объявляйте узкие матчеры (`bot_commands`, `exact`, `prefix`, `callback_data`) **выше** перехватывающих всё подряд вроде `text` или `fallback`. Если поставить `.on(text, ...)` перед `.on(exact("ping"), ...)`, правило `"ping"` окажется перекрыто.
 
-Каждый обработчик возвращает `Result<Change<S>, E>` (или `BotResult<S>` из `relega::prelude::*`):
+Каждый обработчик возвращает `Result<Change<S>, E>` (или `BotResult<S>` из `relega::telegram::prelude::*`):
 
 - `Ok(Change::Handled)`: остановить диспетчеризацию и оставить сессию актора без изменений.
 - `Ok(Change::Set(next_state))`: остановить диспетчеризацию и сохранить `next_state` как новую сессию актора.
@@ -42,8 +42,8 @@ let router = Router::new()
 Встроенные матчеры единообразно работают с `&Update` и покрывают все 29 типов обновлений Bot API. Комбинируйте матчеры и предикаты напрямую операторами `&`, `|` и `!`:
 
 ```rust
-use relega::prelude::*;
-use relega::router::{is_reply, prefix, private, group, chat_member_transition};
+use relega::telegram::prelude::*;
+use relega::telegram::router::{is_reply, prefix, private, group, chat_member_transition};
 
 let router = Router::new()
     .on(text() & private(), handle_private_text)
@@ -67,9 +67,9 @@ let router = Router::new()
 | **Специальные обновления** | `inline_query`, `chosen_inline_result`, `pre_checkout_query`, `shipping_query`, `successful_payment`, `purchased_paid_media`, `message_reaction`, `reaction_emoji`, `chat_member_transition`, `my_chat_member_transition`, `chat_join_request`, `business_connection`, `business_message`, `widget_query`, `shared_widget_query`, `stopped_message_generation`, `web_app_data` |
 | **Пользовательские** | `on_message(\|msg\| ...)` (предикат только по сообщению с выведенным типом `&Message`), `fallback`, `unknown` |
 
-### Расширения моделей (`relega::extensions`)
+### Расширения моделей (`relega::telegram::extensions`)
 
-Обработчики, работающие напрямую с `Message`, `User` или `Chat`, могут импортировать `UserExt`, `ChatExt` и `MessageExt` (входят в `relega::prelude::*`):
+Обработчики, работающие напрямую с `Message`, `User` или `Chat`, могут импортировать `UserExt`, `ChatExt` и `MessageExt` (входят в `relega::telegram::prelude::*`):
 
 - `user.full_name()` и `user.mention_html()`
 - `chat.title_or_name()`, `chat.is_private()`, `chat.is_supergroup()`
@@ -80,7 +80,7 @@ let router = Router::new()
 Выведите `#[derive(BotCommands)]`, чтобы объединить парсинг команд, валидацию аргументов, алиасы и описания для `setMyCommands` в одном перечислении:
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 #[derive(BotCommands, Debug, PartialEq, Eq)]
 enum Cmd {

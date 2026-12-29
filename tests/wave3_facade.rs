@@ -1,15 +1,15 @@
 //! Integration tests for Wave 3 & Wave 4 facade features:
-//! - `relega::prelude::*` clash-free import ergonomics
+//! - `relega::telegram::prelude::*` clash-free import ergonomics
 //! - `UserExt`, `ChatExt`, `MessageExt` (`link`, `community_event`)
 //! - `ChatMemberTransitions` (`JOIN | LEAVE | PROMOTED | DEMOTED | RESTRICTED | BANNED | UNBANNED`)
-//! - `BusinessConnections`, `BusinessConnectionsPlugin`, `relega::business::{resolve, read_message, delete_messages}`
+//! - `BusinessConnections`, `BusinessConnectionsPlugin`, `relega::telegram::business::{resolve, read_message, delete_messages}`
 
 #![cfg(feature = "std")]
 
 use pretty_assertions::assert_eq;
-use relega::business::{delete_messages, read_message, resolve};
-use relega::model::ChatMemberUpdated;
-use relega::prelude::*;
+use relega::telegram::business::{delete_messages, read_message, resolve};
+use relega::telegram::model::ChatMemberUpdated;
+use relega::telegram::prelude::*;
 use relega_testing::factory::{Factory, raw_update};
 use relega_testing::{complete, conversation, mock};
 use serde_json::{from_value, json};

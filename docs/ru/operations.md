@@ -18,7 +18,7 @@
 
 ### Запуск и получение первого обновления
 
-1. Создайте HTTP-транспорт (`relega::Telegram::from_env()` или `Client::new(ReqwestTransport::new(token)?)`), при необходимости обернув его в `RetryPolicy::telega()` и `RequestQueue::new(QueueConfig::telegram())`.
+1. Создайте HTTP-транспорт (`relega::telegram::Telegram::from_env()` или `Client::new(ReqwestTransport::new(token)?)`), при необходимости обернув его в `RetryPolicy::telega()` и `RequestQueue::new(QueueConfig::telegram())`.
 2. Запустите реестр акторов по ключам (`Registry::new(program, default_state)` или `Registry::keyed_with_loader(...)`).
 3. Настройте `Polling::new(api, actors)`:
    - Список `allowed_updates` выводится статически из зарегистрированных плагинов (`Program::metadata()`). Передавайте `.allowed_updates(...)`, только если переопределяете его вручную.

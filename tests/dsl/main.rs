@@ -8,8 +8,8 @@ mod conversation;
 mod support;
 
 use relega::bot::{Bot, ChatActor, Outcome, Plugin, Program};
-use relega::model::{Message, Update};
-use relega::router::{Router, Text, command, exact, on_message, text};
+use relega::telegram::model::{Message, Update};
+use relega::telegram::router::{Router, Text, command, exact, on_message, text};
 use serde_json::json;
 
 use admin::{Media, Turn, admin_feature, typing};
@@ -223,9 +223,9 @@ fn upload_accepts_a_photo_only_at_the_right_stage_and_passes_unrelated_text() {
 
 #[test]
 fn upload_accepts_assembled_album_and_saves_every_photo() {
-    use relega::album::IncomingAlbum;
     use relega::scope::TurnScope;
-    use relega::update::Initiator;
+    use relega::telegram::album::IncomingAlbum;
+    use relega::telegram::update::Initiator;
 
     let bot = Bot::new(services()).plugin(app());
     let mut actor = ChatActor::new(Media::Idle);
@@ -372,11 +372,11 @@ fn scene_derive_name_stage_paths_inline_override_wildcard_and_on_result() {
     use std::sync::{Arc, Mutex};
 
     use relega::bot::{Change, Context, Provides};
-    use relega::router::{
+    use relega::scope::TurnScope;
+    use relega::telegram::router::{
         Access, Command, CommandArgsError, FromContext, Grant, Res, RouteMatch, command,
         command_args,
     };
-    use relega::scope::TurnScope;
     use relega::{Scene, impl_scene};
 
     type RouteLog = Arc<Mutex<Vec<(Vec<String>, String)>>>;

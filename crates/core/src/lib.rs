@@ -37,6 +37,7 @@ pub mod keyboard;
 pub mod messaging;
 pub mod metadata;
 pub mod middleware;
+pub mod prelude;
 pub mod rate_limit;
 #[cfg(feature = "telegram")]
 pub mod reactions;

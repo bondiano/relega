@@ -12,13 +12,13 @@ use axum::Router;
 use axum::routing::get;
 use relega::axum::webhook_router;
 use relega::bot::{Bot, Change, Context, Program, Provides};
-use relega::model::{Message, Update};
-use relega::router::{FromContext, Res, Router as BotRouter, State, Text, text};
 use relega::runtime::{
     AckBoundary, Registry, SecretToken, WebhookConfig, WebhookHandle, WebhookReplyHub,
     WebhookResponder, by_chat_and_sender,
 };
-use relega::target::ChatTarget;
+use relega::telegram::model::{Message, Update};
+use relega::telegram::router::{FromContext, Res, Router as BotRouter, State, Text, text};
+use relega::telegram::target::ChatTarget;
 use relega_telegram_client::Execute;
 use relega_telegram_client::requests::SendMessage;
 use tokio::net::TcpListener;

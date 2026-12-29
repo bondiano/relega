@@ -14,30 +14,34 @@ use std::vec::IntoIter;
 
 use pretty_assertions::assert_eq;
 use relega::bot::{Bot, Change, Context, Outcome, Plugin, Program};
-use relega::client::reply::{Reply, ephemeral_photo_for_callback, ephemeral_text_for_callback};
-use relega::client::requests::{AnswerCallbackQuery, EditMessageReplyMarkup, SendMessage};
-use relega::client::stream::{
+use relega::scope::TurnScope;
+use relega::telegram::client::reply::{
+    Reply, ephemeral_photo_for_callback, ephemeral_text_for_callback,
+};
+use relega::telegram::client::requests::{
+    AnswerCallbackQuery, EditMessageReplyMarkup, SendMessage,
+};
+use relega::telegram::client::stream::{
     IterChunkStream, ManualStreamClock, StreamConfig, TextChunkStream, stream_into, stream_text,
 };
-use relega::client::{Album, Execute, Outcome as ClientOutcome};
-use relega::format::{
+use relega::telegram::client::{Album, Execute, Outcome as ClientOutcome};
+use relega::telegram::format::{
     StyledText, TELEGRAM_MAX_TEXT_UTF16, escape_html, escape_markdown, escape_markdown_code,
     escape_markdown_url, escape_markdown_v2, split_text_utf16, utf16_len,
 };
-use relega::keyboard::{
+use relega::telegram::keyboard::{
     CallbackCodec, InlineKeyboard, KeyboardError, ReplyKeyboard, force_reply, hide_keyboard,
     inline_callback, inline_raw_callback, inline_url, text_button,
 };
-use relega::model::{
+use relega::telegram::model::{
     CallbackQuery, KeyboardButtonRequestChat, KeyboardButtonRequestUsers, Message,
 };
-use relega::reply::{
+use relega::telegram::reply::{
     answer_alert_scoped, answer_callback_once, answer_quietly_scoped, answer_toast_scoped,
 };
-use relega::scope::TurnScope;
-use relega::target::{ChatTarget, MissingChatTarget, ReplyTarget};
-use relega::update::UpdateView;
-use relega::{ParseMode, RenderedText};
+use relega::telegram::target::{ChatTarget, MissingChatTarget, ReplyTarget};
+use relega::telegram::update::UpdateView;
+use relega::telegram::{ParseMode, RenderedText};
 use relega_testing::mock::{self, Calls, MockClient, StubAction, error_response};
 use relega_testing::{ButtonSlot, complete, conversation};
 use serde_json::{from_str, json, to_string};

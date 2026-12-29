@@ -5,14 +5,14 @@ use std::mem;
 use std::sync::{Arc, Mutex};
 
 use relega::bot::{Change, Context, Provides};
-use relega::client::Execute;
-use relega::client::requests::{
-    AnswerCallbackQuery, EditMessageReplyMarkup, MessageOrBoolean, SendMessage,
-};
-use relega::model::{InlineKeyboardMarkup, MaybeInaccessibleMessage, Message, Update};
-use relega::reply::{answer_alert_scoped, answer_toast_scoped};
 use relega::router::FromContext;
 use relega::scope::TurnScope;
+use relega::telegram::client::Execute;
+use relega::telegram::client::requests::{
+    AnswerCallbackQuery, EditMessageReplyMarkup, MessageOrBoolean, SendMessage,
+};
+use relega::telegram::model::{InlineKeyboardMarkup, MaybeInaccessibleMessage, Message, Update};
+use relega::telegram::reply::{answer_alert_scoped, answer_toast_scoped};
 pub(crate) use relega_testing::complete;
 use relega_testing::factory::Factory;
 use relega_testing::mock::{self, Call, MockClient};

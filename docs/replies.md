@@ -2,14 +2,14 @@
 
 [Documentation Hub](README.md) · [Project README](../README.md) · [Router](router.md) · [Bot API 10.5](bot-api-10.5.md) · [Dialogs](dialogs.md)
 
-Relega provides an ergonomic per-turn [`Ctx`](../src/ctx.rs) extractor for everyday replies, nested escape-free formatting with `text![]` / `StyledText`, Bot API 10.x `RichMessage` documents, native LLM draft streaming, typed inline keyboards, and automatic callback answering.
+Relega provides an ergonomic per-turn [`Ctx`](../src/telegram/ctx.rs) extractor for everyday replies, nested escape-free formatting with `text![]` / `StyledText`, Bot API 10.x `RichMessage` documents, native LLM draft streaming, typed inline keyboards, and automatic callback answering.
 
 ## Ergonomic replies with `Ctx`
 
 Extract `ctx: Ctx` (`Ctx<A = Telegram>`) in any handler to get lazy `IntoFuture` request builders already addressed to the current chat, forum topic thread (`message_thread_id`), or business connection:
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 async fn on_start(ctx: Ctx) -> BotResult {
     ctx.answer(text!["Welcome to ", bold("Relega"), "!"])
@@ -39,10 +39,10 @@ All text methods accept `OutgoingText`: plain `&str` / `String`, [`StyledText`](
 
 ## Escape-free formatting (`StyledText` & `text![]`)
 
-Raw HTML or MarkdownV2 strings break the moment user input contains an unescaped `_`, `*`, or `<`. [`relega::format::StyledText`](../crates/core/src/format.rs) models formatting as a nested tree and renders cleanly to Telegram HTML, `MarkdownV2`, or positional UTF-16 `MessageEntity` arrays:
+Raw HTML or MarkdownV2 strings break the moment user input contains an unescaped `_`, `*`, or `<`. [`relega::telegram::format::StyledText`](../crates/core/src/format.rs) models formatting as a nested tree and renders cleanly to Telegram HTML, `MarkdownV2`, or positional UTF-16 `MessageEntity` arrays:
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 let body = text![
     "Order ",
@@ -58,17 +58,17 @@ ctx.answer(body).await?;
 
 Available primitives: `bold`, `italic`, `underline`, `strikethrough`, `spoiler`, `code`, `pre`, `link`, `blockquote`, `expandable_blockquote`, plus `date_time` (`<tg-time>`), `mention_user` (`text_mention`), and `custom_emoji`.
 
-- **Parsing external markup:** convert existing HTML or MarkdownV2 strings into `StyledText` with `relega::format::html::parse` and `relega::format::markdown_v2::parse`.
+- **Parsing external markup:** convert existing HTML or MarkdownV2 strings into `StyledText` with `relega::telegram::format::html::parse` and `relega::telegram::format::markdown_v2::parse`.
 - **Reverse-exporting incoming messages:** `MessageTextExt` turns any incoming Telegram `Message` (text + `entities`) back into `msg.to_styled_text()`, `msg.to_html()`, or `msg.to_markdown_v2()`.
 - **Lossless message splitting:** `StyledText::split_utf16(4096)` splits long answers on Telegram's UTF-16 code-unit limit while reopening active formatting spans cleanly across chunks.
 
 ## Structured rich messages
 
-For Bot API 10.x rich cards (`sendRichMessage` / `sendRichMessageDraft`), use [`relega::rich::RichMessage`](../crates/core/src/rich.rs):
+For Bot API 10.x rich cards (`sendRichMessage` / `sendRichMessageDraft`), use [`relega::telegram::rich::RichMessage`](../crates/core/src/rich.rs):
 
 ```rust
-use relega::prelude::*;
-use relega::client::requests::SendRichMessage;
+use relega::telegram::prelude::*;
+use relega::telegram::client::requests::SendRichMessage;
 
 let card = RichMessage::new()
     .heading("Release Checklist")
@@ -82,13 +82,13 @@ let card = RichMessage::new()
 ctx.execute(SendRichMessage::new(*chat_id, card)).await?;
 ```
 
-Attach binary files inside rich photo/document blocks using [`relega::client::rich::RichMessageUploads`](../crates/telegram-client/src/rich.rs).
+Attach binary files inside rich photo/document blocks using [`relega::telegram::client::rich::RichMessageUploads`](../crates/telegram-client/src/rich.rs).
 
 ## Streaming and native drafts
 
 ![Bot API 10.5 native draft streaming and pre-mailbox cancellation](diagrams/d2/10-draft-streaming.svg)
 
-Relega supports two streaming strategies in [`relega::client::stream`](../crates/telegram-client/src/stream.rs):
+Relega supports two streaming strategies in [`relega::telegram::client::stream`](../crates/telegram-client/src/stream.rs):
 
 1. **Native Bot API 10.5 draft streaming (`stream_draft` / `stream_rich_draft`):**
    - Throttles intermediate updates (default `250 ms`) and streams directly via `sendMessageDraft` / `sendRichMessageDraft`.
@@ -102,7 +102,7 @@ Relega supports two streaming strategies in [`relega::client::stream`](../crates
 Build validated inline keyboards with `InlineKeyboard::builder()` and typed `#[derive(CallbackData)]` payloads:
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 #[derive(CallbackData, Debug, Clone, PartialEq, Eq)]
 #[callback(prefix = "page")]
@@ -125,5 +125,5 @@ ctx.answer("Page 2").keyboard(kb).await?;
 
 ## Typing indicators and inbound albums
 
-- **Repeating chat actions:** wrap slow handlers with `handler.with_typing()` or `handler.with_chat_action(ChatAction::UploadPhoto)` (re-exported from `relega::prelude::*`). Internally, [`ChatActionGuard`](../crates/tokio/src/chat_action.rs) fires immediately and repeats every 4 seconds (preserving forum topics) until the handler returns or is dropped.
-- **Inbound media groups (albums):** [`relega::album`](../crates/core/src/album.rs) assembles multi-photo/video `media_group_id` bursts per chat using sliding-window debouncing with cross-chat isolation, graceful shutdown flush, and active-wait bypass. Match assembled albums directly with `.on(album, handle_album)` and extract `incoming: IncomingAlbum`.
+- **Repeating chat actions:** wrap slow handlers with `handler.with_typing()` or `handler.with_chat_action(ChatAction::UploadPhoto)` (re-exported from `relega::telegram::prelude::*`). Internally, [`ChatActionGuard`](../crates/tokio/src/chat_action.rs) fires immediately and repeats every 4 seconds (preserving forum topics) until the handler returns or is dropped.
+- **Inbound media groups (albums):** [`relega::telegram::album`](../crates/core/src/album.rs) assembles multi-photo/video `media_group_id` bursts per chat using sliding-window debouncing with cross-chat isolation, graceful shutdown flush, and active-wait bypass. Match assembled albums directly with `.on(album, handle_album)` and extract `incoming: IncomingAlbum`.

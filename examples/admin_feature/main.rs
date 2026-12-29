@@ -4,7 +4,7 @@ mod admin;
 mod support;
 
 use relega::bot::{Bot, ChatActor, Program};
-use relega::router::{Router, Text, text};
+use relega::telegram::router::{Router, Text, text};
 
 use admin::{Media, Turn, admin_feature};
 use support::{Chat, Services, callback_click, complete, incoming};

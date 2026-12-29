@@ -32,7 +32,7 @@
 
 ## Workspace Crates
 
-- `relega`: Umbrella facade (`relega::telegram`, `relega::discord`, `relega::omni`, `relega::web`, `relega::prelude`, `relega::runtime`, `relega::axum`, `relega::flow`, `relega::i18n`, `relega::webapp`).
+- `relega`: Umbrella facade (`relega::core`, `relega::telegram`, `relega::discord`, `relega::omni`, `relega::web`, `relega::prelude`, `relega::runtime`, `relega::axum`, `relega::flow`, `relega::i18n`), with dedicated clash-free preludes per facade (`relega::prelude::*`, `relega::core::prelude::*`, `relega::telegram::prelude::*`, `relega::discord::prelude::*`, `relega::omni::prelude::*`, `relega::web::prelude::*`).
 - `relega-telegram-types` / `relega-telegram-client` / `relega-telegram-http` / `relega-telegram-reqwest` / `relega-telegram-ureq` / `relega-telegram-webapp`: Full Bot API 10.5 stack (194 requests, `no_std + alloc` core, async/sync HTTP, Mini Apps & Login Widget).
 - `relega-discord-types` / `relega-discord-client` / `relega-discord-ratelimit` / `relega-discord-http` / `relega-discord-reqwest` / `relega-discord-ureq` / `relega-discord-gateway` / `relega-discord-cache` / `relega-discord`: Full native Discord API v10 stack (552 schemas, 250 REST ops, Sans-I/O rate limiter & Gateway v10 `zlib`/`zstd`, bounded permission cache, auto-defer 3s watchdog, static intent inference, zero `twilight`).
 - `relega-discord-voice` / `relega-discord-activities` / `relega-cluster-discord`: Voice Gateway v8 FSM + AEAD RTP + DAVE E2EE + pure-Rust Lavalink v4, Embedded App OAuth2 PKCE + `LAUNCH_ACTIVITY`, and multi-node Raft cluster Discord bridge.

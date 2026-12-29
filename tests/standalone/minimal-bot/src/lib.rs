@@ -2,9 +2,9 @@
 //! zero HTTP adapters, zero Tokio, zero SQLite, static type inference across modules.
 
 use relega::bot::{Bot, Change, Context, Plugin, Program, Provides};
-use relega::client::Execute;
-use relega::client::requests::SendMessage;
-use relega::update::parse_command;
+use relega::telegram::client::Execute;
+use relega::telegram::client::requests::SendMessage;
+use relega::telegram::update::parse_command;
 
 /// Minimal session state owned per actor.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

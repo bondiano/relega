@@ -1,11 +1,11 @@
 //! Telegram choice prompt builder pairing inline keyboard delivery with [`relega_core::wait::wait_choice`].
 
+use ::core::future::{Future, Ready};
+use ::core::marker::PhantomData;
+use ::core::pin::Pin;
+use ::core::time::Duration;
 use alloc::boxed::Box;
 use alloc::string::String;
-use core::future::{Future, Ready};
-use core::marker::PhantomData;
-use core::pin::Pin;
-use core::time::Duration;
 
 use relega_core::bot::{Change, Context};
 use relega_core::wait::{ChoiceSelection, ChoiceSpec, MissCallback, WaitCallback, wait_choice};

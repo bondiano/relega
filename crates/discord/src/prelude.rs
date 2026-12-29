@@ -1,0 +1,58 @@
+//! Curated, clash-free prelude for everyday native Discord API v10 bots.
+//!
+//! Import with `use relega_discord::prelude::*;` (or `use relega::discord::prelude::*;`)
+//! to bring the typed Discord router, interaction context, Components V2 / Modals V2 DSLs,
+//! slash/context commands, permissions, Snowflakes, REST client, cache, and enabled
+//! transport/gateway/dialog/i18n/axum helpers into scope.
+//!
+//! Synchronous blocking `ureq` helpers remain under `relega_discord::ureq` so enabling
+//! both `reqwest` and `ureq` features never causes name collisions.
+
+#[cfg(feature = "axum")]
+pub use relega_axum::{
+    DiscordEndpointConfig, DiscordPublicKey, DiscordSignatureError, VerifiedDiscordInteraction,
+    discord_interactions_router, discord_webhook_events_router,
+};
+pub use relega_discord_cache::{CacheConfig, CacheResources, DiscordCache, InMemoryCache};
+pub use relega_discord_client::{
+    Client, ClientError, DiscordApiError, DiscordFile, Execute, Request, Transport,
+};
+#[cfg(feature = "gateway")]
+pub use relega_discord_gateway::{
+    GatewayEvent, GatewayHandle, OutboundCommand, ShardConfig, ShardGroup, ShardGroupConfig,
+    ShardPlan, ShardRunner,
+};
+#[cfg(feature = "reqwest")]
+pub use relega_discord_reqwest::{Discord, ReqwestTransport, discord, discord_bearer};
+pub use relega_discord_types::{
+    ApplicationId, ChannelId, EmojiId, GatewayDispatchKind, GatewayIntents, GuildId, InteractionId,
+    MessageFlags, MessageId, Patch, Permissions, RoleId, Snowflake, UserId, WebhookId,
+};
+#[cfg(feature = "dialog")]
+pub use relega_flow::discord_dialog::{
+    DiscordDialogError, DiscordDialogScreen, DiscordDialogSession, DiscordDialogStore,
+    DiscordDialogTransition,
+};
+#[cfg(feature = "i18n")]
+pub use relega_i18n::discord::{
+    build_discord_localizations, resolve_discord_locale, to_discord_locale,
+};
+#[cfg(feature = "i18n")]
+pub use relega_i18n::{Catalog, I18nError, TranslateSource, t, t_plural};
+pub use relega_macros::{
+    ContextCommands, CustomId, DiscordModal, SlashChoice, SlashCommands, discord_dialog, embed, md,
+    ui,
+};
+
+pub use crate::command::{
+    CommandKind, CommandParseError, ContextCommands, SlashArg, SlashChoice, SlashCommandSpec,
+    SlashCommands, SlashOptionChoice, SlashOptionSpec, SlashOptionType, sync_commands,
+};
+pub use crate::ctx::{Ctx, CtxError, ReplyOptions};
+pub use crate::custom_id::{CustomId, CustomIdError, FencedCustomId};
+pub use crate::interaction::{
+    AckState, Grant, InteractionEnvelope, InteractionKind, MissingPermission,
+};
+pub use crate::markdown::{TimestampStyle, escape_markdown, split_message};
+pub use crate::modal::{DiscordModal, ModalDecodeError, ModalFieldParse};
+pub use crate::router::{DiscordRouter, PrivilegedIntentError, RouteOutcome, WaitRegistry};

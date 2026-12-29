@@ -5,8 +5,8 @@
 
 use relega::BotCommands;
 use relega::bot::{Bot, Change, Program};
-use relega::client::{Execute, requests::SendMessage};
-use relega::router::{CommandArgsError, Router, allow_chats, bot_commands};
+use relega::telegram::client::{Execute, requests::SendMessage};
+use relega::telegram::router::{CommandArgsError, Router, allow_chats, bot_commands};
 
 #[derive(BotCommands, Debug, PartialEq, Eq)]
 enum DeviceCommand {

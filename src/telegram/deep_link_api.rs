@@ -4,9 +4,9 @@
 //! All helpers validate payloads locally before issuing `getMe`, so invalid or
 //! oversized payloads fail without making a network request.
 
+use ::core::error::Error;
+use ::core::fmt;
 use alloc::string::String;
-use core::error::Error;
-use core::fmt;
 
 use relega_core::deep_link::{
     DeepLink, DeepLinkError, DeepLinkKind, encode_payload_bytes, validate_payload,

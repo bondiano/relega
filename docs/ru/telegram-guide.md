@@ -10,7 +10,7 @@
 
 ## Deep links
 
-[`relega_core::deep_link`](../../crates/core/src/deep_link.rs) и [`relega::deep_link_api`](../../src/deep_link_api.rs) собирают проверенные ссылки `start`, `startgroup` и `startapp` из кэшированного ответа `getMe` ([`GetMeCache`](../../crates/telegram-client/src/middleware.rs)). Они контролируют алфавит base64url и 64-байтовый лимит полезной нагрузки Telegram, а входящие данные `DeepLinkStart` трактуют как недоверенный ввод.
+[`relega_core::deep_link`](../../crates/core/src/deep_link.rs) и [`relega::telegram::deep_link_api`](../../src/telegram/deep_link_api.rs) собирают проверенные ссылки `start`, `startgroup` и `startapp` из кэшированного ответа `getMe` ([`GetMeCache`](../../crates/telegram-client/src/middleware.rs)). Они контролируют алфавит base64url и 64-байтовый лимит полезной нагрузки Telegram, а входящие данные `DeepLinkStart` трактуют как недоверенный ввод.
 
 ## Inline-режим
 
@@ -44,9 +44,9 @@
 
 Подробнее смотрите в [`crates/telegram-webapp/README.md`](../../crates/telegram-webapp/README.md).
 
-## Telegram Business (`relega::business`)
+## Telegram Business (`relega::telegram::business`)
 
-[`BusinessConnections`](../../crates/core/src/business.rs) и `BusinessConnectionsPlugin` пассивно кэшируют обновления `business_connection` и открывают доступ к `BusinessBotRights` (`can_reply`, `can_read_messages`, `can_delete_sent_messages` и др.), а при отсутствии записи в кэше делают ленивый запрос `getBusinessConnection` через `relega::business::resolve`, `read_message` и `delete_messages`.
+[`BusinessConnections`](../../crates/core/src/business.rs) и `BusinessConnectionsPlugin` пассивно кэшируют обновления `business_connection` и открывают доступ к `BusinessBotRights` (`can_reply`, `can_read_messages`, `can_delete_sent_messages` и др.), а при отсутствии записи в кэше делают ленивый запрос `getBusinessConnection` через `relega::telegram::business::resolve`, `read_message` и `delete_messages`.
 
 ## Рассылки с контрольными точками, мультибот и метрики
 

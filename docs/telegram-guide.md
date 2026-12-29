@@ -10,7 +10,7 @@ For core bot building blocks, see the focused guides:
 
 ## Deep links
 
-[`relega_core::deep_link`](../crates/core/src/deep_link.rs) and [`relega::deep_link_api`](../src/deep_link_api.rs) construct validated `start`, `startgroup`, and `startapp` links backed by cached `getMe` ([`GetMeCache`](../crates/telegram-client/src/middleware.rs)), enforcing Telegram's base64url alphabet and 64-byte payload limits while treating incoming `DeepLinkStart` payloads as untrusted input.
+[`relega_core::deep_link`](../crates/core/src/deep_link.rs) and [`relega::telegram::deep_link_api`](../src/telegram/deep_link_api.rs) construct validated `start`, `startgroup`, and `startapp` links backed by cached `getMe` ([`GetMeCache`](../crates/telegram-client/src/middleware.rs)), enforcing Telegram's base64url alphabet and 64-byte payload limits while treating incoming `DeepLinkStart` payloads as untrusted input.
 
 ## Inline mode
 
@@ -44,9 +44,9 @@ Enable `relega` feature `webapp` (zero HTTP, Tokio, or SQLite dependencies):
 
 See [`crates/telegram-webapp/README.md`](../crates/telegram-webapp/README.md).
 
-## Telegram Business (`relega::business`)
+## Telegram Business (`relega::telegram::business`)
 
-[`BusinessConnections`](../crates/core/src/business.rs) and `BusinessConnectionsPlugin` passively cache `business_connection` updates and expose `BusinessBotRights` (`can_reply`, `can_read_messages`, `can_delete_sent_messages`, etc.), with lazy `getBusinessConnection` fallback via `relega::business::resolve`, `read_message`, and `delete_messages`.
+[`BusinessConnections`](../crates/core/src/business.rs) and `BusinessConnectionsPlugin` passively cache `business_connection` updates and expose `BusinessBotRights` (`can_reply`, `can_read_messages`, `can_delete_sent_messages`, etc.), with lazy `getBusinessConnection` fallback via `relega::telegram::business::resolve`, `read_message`, and `delete_messages`.
 
 ## Checkpointed broadcasts, multi-bot & metrics
 

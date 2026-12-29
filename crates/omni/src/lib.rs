@@ -13,6 +13,7 @@ pub mod dialog;
 pub mod event;
 pub mod form;
 pub mod i18n;
+pub mod prelude;
 #[cfg(any(
     feature = "telegram-runner",
     feature = "discord-runner",

@@ -22,7 +22,7 @@ Look at the dashed edge in the graph: `Grant<T>` is minted per turn by `.authori
 Define a dependency struct for your bot's shared resources (database pool, Telegram client, i18n catalog, metrics handle) and implement `Provides<T>` for each service:
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 #[derive(Clone)]
 struct AppDeps {
@@ -67,7 +67,7 @@ async fn my_bookings(Res(db): Res<DbPool>, ctx: Ctx) -> BotResult {
 Instead of repeating `if !is_admin(user)` checks inside handlers — or forgetting one on a new route — attach `.authorize(check, on_deny)` to a router or scene:
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 struct MediaAdmin {
     collection_id: i64,
@@ -121,7 +121,7 @@ Implement `FromContext<S, D, M>` to build domain-specific extractors that read t
 
 ```rust
 use relega::bot::Context;
-use relega::model::Update;
+use relega::telegram::model::Update;
 use relega::router::FromContext;
 
 struct UpdateId(i64);

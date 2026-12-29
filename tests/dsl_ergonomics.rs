@@ -1,5 +1,5 @@
 //! End-to-end integration tests for Relega's ergonomic everyday DSL:
-//! - Default `::relega` macro paths on `#[derive(BotCommands)]` and `#[derive(CallbackData)]`
+//! - Default `::relega` / `::relega::telegram` macro paths on `#[derive(BotCommands)]` and `#[derive(CallbackData)]`
 //! - Blanket `Provides<T> for T`, unified `Ctx`, lazy `IntoFuture` builders, `OutgoingText`, `BotError`/`BotResult`
 //! - Bitwise `&`, `|`, `!` combinators on matchers and predicates + `text` alongside `text![]` in `prelude`
 //! - Single-callback `.on(bot_commands::<Cmd>(), handler)` + `CommandUsageLayer`
@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "tokio")]
 use std::time::Duration;
 
-use relega::prelude::*;
-use relega::router::{is_reply, not};
+use relega::telegram::prelude::*;
+use relega::telegram::router::{is_reply, not};
 use relega_testing::mock::{self, MockClient};
 #[cfg(feature = "tokio")]
 use relega_testing::mock::{Call, Calls, interactive_response, stateful_client};

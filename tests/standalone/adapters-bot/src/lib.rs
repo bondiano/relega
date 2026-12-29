@@ -1,13 +1,13 @@
 //! Standalone consumer combining opt-in adapters (`dialog`, `i18n`, `webapp`, `axum`, `ureq`,
 //! `relega-sqlite`, `relega-storage`) without pulling `reqwest` or `relega-testing`.
 
-use relega::UreqTransport;
 use relega::axum::webhook_router;
 use relega::bot::{Bot, Change, Context, Plugin, Program};
 use relega::i18n::Catalog;
-use relega::model::Update;
 use relega::runtime::{Registry, WebhookConfig, WebhookHandle};
-use relega::webapp::{BotSecretVerifier, VerifyPolicy};
+use relega::telegram::UreqTransport;
+use relega::telegram::model::Update;
+use relega::telegram::webapp::{BotSecretVerifier, VerifyPolicy};
 use relega_sqlite::SqliteStore;
 use relega_storage::KeyValueStore;
 

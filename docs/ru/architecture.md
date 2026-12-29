@@ -46,7 +46,7 @@
 ![Автономный поток адаптера Discord (D2)](../diagrams/d2/07-discord-adapter-flow.svg)
 *(Исходник: [`07-discord-adapter-flow.d2`](../diagrams/d2/07-discord-adapter-flow.d2) · [PNG](../diagrams/d2/07-discord-adapter-flow.png))*
 
-[Плагин комнаты](../../examples/room/src/lib.rs) переиспользуется и текстовым вводом устройства, и WebSocket-сервером. Тест Telegram подключает те же правила регистрации через [`text_scene_with`](../../src/text_scene.rs). HTTP-клиент или сокет нужен только адаптеру. Прямой команде датчика не требуется ни то, ни другое. Правила выбора HTTP, WebSocket, CBOR, MQTT и межкластерного транспорта разобраны в разделе [выбор транспорта](messaging.md#transports).
+[Плагин комнаты](../../examples/room/src/lib.rs) переиспользуется и текстовым вводом устройства, и WebSocket-сервером. Тест Telegram подключает те же правила регистрации через [`text_scene_with`](../../src/telegram/text_scene.rs). HTTP-клиент или сокет нужен только адаптеру. Прямой команде датчика не требуется ни то, ни другое. Правила выбора HTTP, WebSocket, CBOR, MQTT и межкластерного транспорта разобраны в разделе [выбор транспорта](messaging.md#transports).
 
 В [архитектурных решениях (ADR)](decisions/README.md) описаны [статическая композиция](../decisions/accepted/architecture/static-bot.md), [симулятор кластера](../decisions/accepted/architecture/cluster-core.md) и контракты для клиента, поллинга и тестов Telegram.
 
@@ -220,7 +220,7 @@ Relega организована как строго слоистый Rust worksp
 
 ## Выполнение Telegram-ботов
 
-При включённой фиче `telegram` тип [`Bot<S, E, D>`](../../crates/core/src/bot.rs) по умолчанию работает с событиями `Update`, а `ChatActor<S>` задаёт псевдоним для `Actor<S, Update>`. Точка вызова Telegram в [`text_scene`](../../src/text_scene.rs) находится в фасаде; клиент также можно вызывать из фоновых задач без ядра.
+При включённой фиче `telegram` тип [`Bot<S, E, D>`](../../crates/core/src/bot.rs) по умолчанию работает с событиями `Update`, а `ChatActor<S>` задаёт псевдоним для `Actor<S, Update>`. Точка вызова Telegram в [`text_scene`](../../src/telegram/text_scene.rs) находится в фасаде; клиент также можно вызывать из фоновых задач без ядра.
 
 В [принятом ADR](../decisions/accepted/architecture/static-bot.md) подробно разобраны типы плагинов, семантика переходов и результаты бенчмарков. [Сквозной тест](../../tests/scenes.rs) проверяет публичный API. [`Router`](../../crates/core/src/router.rs) реализует `Plugin`, как только группе маршрутов больше не требуются незакрытые проверки прав. Обычные функции-обработчики принимают событие, опциональное доказательство `Grant<G>` и извлечённые параметры. В [примере админки](../../examples/admin_feature/admin.rs) диспетчеризация зависит от активного шага, а гарды и middleware оборачивают всю группу целиком.
 

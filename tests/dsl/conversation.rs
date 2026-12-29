@@ -2,8 +2,8 @@
 //! middleware, label-based button clicks, and sessions.
 
 use relega::bot::{Bot, Program};
-use relega::client::requests::{AnswerCallbackQuery, EditMessageReplyMarkup};
-use relega::session::by_chat;
+use relega::telegram::client::requests::{AnswerCallbackQuery, EditMessageReplyMarkup};
+use relega::telegram::session::by_chat;
 use relega_testing::mock::{self, MockClient};
 use relega_testing::{ButtonSlot, conversation};
 

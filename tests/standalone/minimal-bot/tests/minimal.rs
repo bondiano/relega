@@ -7,9 +7,9 @@ use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 
 use relega::bot::{ChatActor, Outcome, Program};
-use relega::client::Execute;
-use relega::client::requests::SendMessage;
-use relega::model::{Message, Update};
+use relega::telegram::client::Execute;
+use relega::telegram::client::requests::SendMessage;
+use relega::telegram::model::{Message, Update};
 use relega_standalone_minimal_bot::{CounterSession, minimal_app};
 use serde_json::json;
 

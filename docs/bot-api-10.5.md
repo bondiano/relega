@@ -15,7 +15,7 @@ Wire [`DraftRegistry`](../crates/tokio/src/draft.rs) into `Registry::with_draft_
 How the sequence avoids deadlock: while the chat actor holds its own mailbox turn streaming `sendMessageDraft` deltas every 250 ms, `Registry` inspects `stopped_message_generation` at ingress and signals `DraftRegistry` directly without waiting in the mailbox queue.
 
 ```rust
-use relega::client::stream::{DraftTarget, stream_draft};
+use relega::telegram::client::stream::{DraftTarget, stream_draft};
 use relega::runtime::{DraftRegistry, Registry, TokioStreamClock};
 
 let drafts = DraftRegistry::new();
@@ -42,11 +42,11 @@ stream_draft(
 
 ## Structured rich messages (`sendRichMessage`)
 
-[`relega::rich::RichMessage`](../crates/core/src/rich.rs) builds Bot API 10.x `InputRichMessage` documents from typed blocks without hand-constructing nested JSON trees:
+[`relega::telegram::rich::RichMessage`](../crates/core/src/rich.rs) builds Bot API 10.x `InputRichMessage` documents from typed blocks without hand-constructing nested JSON trees:
 
 ```rust
-use relega::prelude::*;
-use relega::client::requests::SendRichMessage;
+use relega::telegram::prelude::*;
+use relega::telegram::client::requests::SendRichMessage;
 
 let doc = RichMessage::new()
     .heading("Order #42")
@@ -59,7 +59,7 @@ let doc = RichMessage::new()
 api.execute(SendRichMessage::new(chat_id, doc)).await?;
 ```
 
-Pair with [`relega::client::rich::RichMessageUploads`](../crates/telegram-client/src/rich.rs) when attaching local files or byte buffers via `attach://` inside rich photo or document blocks.
+Pair with [`relega::telegram::client::rich::RichMessageUploads`](../crates/telegram-client/src/rich.rs) when attaching local files or byte buffers via `attach://` inside rich photo or document blocks.
 
 > [!NOTE]
 > In Bot API 10.5, expandable block quotations (`RichBlockExpandableBlockQuotation` and `InputRichBlockExpandableBlockQuotation`) replace the 10.4 `text` field with `blocks: Vec<RichBlock>` / `Vec<InputRichBlock>`. `RichMessage::expandable_quote(body)` constructs the 10.5 structure automatically.

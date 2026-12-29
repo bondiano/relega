@@ -715,7 +715,7 @@ pub fn derive_bot_commands(input: TokenStream) -> TokenStream {
 /// Container options (`#[callback(...)]`):
 /// - `prefix = "..."` (required): non-empty namespace prefix (`1..=64` UTF-8 bytes, no overlap with separator).
 /// - `separator = ":"` (optional): field delimiter (defaults to `":"`).
-/// - `crate = relega_core` (optional): override path to the crate exposing `keyboard::CallbackData` (defaults to `::relega`).
+/// - `crate = relega_core` (optional): override path to the crate exposing `keyboard::CallbackData` (defaults to `::relega::telegram`).
 ///
 /// Variant option:
 /// - `#[callback(rename = "...")]` overrides the default `snake_case` wire tag on enum variants.

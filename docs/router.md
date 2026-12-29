@@ -17,7 +17,7 @@ Reading the graph top to bottom:
 4. Any update returning `Change::Pass` reaches mounted `FlowRegistry` / `Dialog` plugins further down the pipeline.
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 let router = Router::new()
     .on(bot_commands::<Cmd>(), on_command)
@@ -31,7 +31,7 @@ let router = Router::new()
 > [!IMPORTANT]
 > Always declare specific matchers (`bot_commands`, `exact`, `prefix`, `callback_data`) **above** catch-all matchers such as `text` or `fallback`. Putting `.on(text, ...)` before `.on(exact("ping"), ...)` shadows `"ping"`.
 
-Every handler returns `Result<Change<S>, E>` (or `BotResult<S>` via `relega::prelude::*`):
+Every handler returns `Result<Change<S>, E>` (or `BotResult<S>` via `relega::telegram::prelude::*`):
 
 - `Ok(Change::Handled)` — stop dispatch; leave the actor's session unchanged.
 - `Ok(Change::Set(next_state))` — stop dispatch and commit `next_state` as the actor's new session.
@@ -42,8 +42,8 @@ Every handler returns `Result<Change<S>, E>` (or `BotResult<S>` via `relega::pre
 Built-in matchers operate uniformly over `&Update` and cover all 29 Bot API update kinds. Combine matchers and predicates directly with `&`, `|`, and `!`:
 
 ```rust
-use relega::prelude::*;
-use relega::router::{is_reply, prefix, private, group, chat_member_transition};
+use relega::telegram::prelude::*;
+use relega::telegram::router::{is_reply, prefix, private, group, chat_member_transition};
 
 let router = Router::new()
     .on(text() & private(), handle_private_text)
@@ -67,9 +67,9 @@ let router = Router::new()
 | **Specialized updates** | `inline_query`, `chosen_inline_result`, `pre_checkout_query`, `shipping_query`, `successful_payment`, `purchased_paid_media`, `message_reaction`, `reaction_emoji`, `chat_member_transition`, `my_chat_member_transition`, `chat_join_request`, `business_connection`, `business_message`, `widget_query`, `shared_widget_query`, `stopped_message_generation`, `web_app_data` |
 | **Custom** | `on_message(\|msg\| ...)` (message-only predicate with inferred `&Message` type), `fallback`, `unknown` |
 
-### Model extensions (`relega::extensions`)
+### Model extensions (`relega::telegram::extensions`)
 
-Handlers working directly with `Message`, `User`, or `Chat` can import `UserExt`, `ChatExt`, and `MessageExt` (included in `relega::prelude::*`):
+Handlers working directly with `Message`, `User`, or `Chat` can import `UserExt`, `ChatExt`, and `MessageExt` (included in `relega::telegram::prelude::*`):
 
 - `user.full_name()` and `user.mention_html()`
 - `chat.title_or_name()`, `chat.is_private()`, `chat.is_supergroup()`
@@ -80,7 +80,7 @@ Handlers working directly with `Message`, `User`, or `Chat` can import `UserExt`
 Derive `#[derive(BotCommands)]` to unify command parsing, argument validation, aliases, and `setMyCommands` descriptions in one enum:
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 #[derive(BotCommands, Debug, PartialEq, Eq)]
 enum Cmd {

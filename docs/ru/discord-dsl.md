@@ -5,8 +5,7 @@
 ## Слэш-команды, выборы и контекстные меню
 
 ```rust
-use relega::discord::{ContextCommands, SlashChoice, SlashCommands};
-use relega::discord::types::{MessageId, Permissions, UserId};
+use relega::discord::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SlashChoice)]
 enum DeployEnv {

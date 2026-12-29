@@ -11,30 +11,32 @@
 
 use pretty_assertions::assert_eq;
 use relega::bot::{Bot, Change, Outcome, Program};
-use relega::client::middleware::{CallbackAnswerTracker, ClientDefaults};
-use relega::client::requests::{
+use relega::scope::TurnScope;
+use relega::telegram::client::middleware::{CallbackAnswerTracker, ClientDefaults};
+use relega::telegram::client::requests::{
     AnswerCallbackQuery, DeleteMessage, EditMessageText, SendMessage, SendPhoto, SendRichMessage,
 };
-use relega::client::rich::RichMessageUploads;
-use relega::client::stream::{
+use relega::telegram::client::rich::RichMessageUploads;
+use relega::telegram::client::stream::{
     DraftConfig, DraftStopReason, DraftTarget, IterChunkStream, ManualCancelSignal,
     ManualStreamClock, NeverCancel, StreamConfig, stream_draft, stream_draft_with_edit_fallback,
     stream_rich_draft,
 };
-use relega::client::{Execute, FileSource, InputFile};
-use relega::format::{
+use relega::telegram::client::{Execute, FileSource, InputFile};
+use relega::telegram::format::{
     MessageTextExt, StyledText, blockquote, bold, date_time, html, italic, markdown_v2,
     mention_user,
 };
-use relega::keyboard::{CallbackData, InlineKeyboard, KeyboardError, inline_callback_data};
-use relega::model::{LinkPreviewOptions, Message};
-use relega::reply::{AnswerOnError, answer_toast_scoped, callback_answer_layer};
-use relega::rich::{RichMessage, url_button};
-use relega::router::{
+use relega::telegram::keyboard::{
+    CallbackData, InlineKeyboard, KeyboardError, inline_callback_data,
+};
+use relega::telegram::model::{LinkPreviewOptions, Message};
+use relega::telegram::reply::{AnswerOnError, answer_toast_scoped, callback_answer_layer};
+use relega::telegram::rich::{RichMessage, url_button};
+use relega::telegram::router::{
     Callback, Photo, Router, State, Text, callback_data, photo, text as match_text,
 };
-use relega::scope::TurnScope;
-use relega::{CallbackData as DeriveCallbackData, ParseMode, text};
+use relega::telegram::{CallbackData as DeriveCallbackData, ParseMode, text};
 use relega_testing::mock::{self, error_response, interactive_response, stateful_telegram};
 use relega_testing::{AlbumPhoto, complete, conversation};
 use serde_json::{from_value, json};

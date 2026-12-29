@@ -1,15 +1,15 @@
 //! Example 00 Echo bot as a standalone external consumer of `relega` (Bot API 10.5).
 
 use relega::bot::{Bot, Change, Context, Plugin, Program};
-use relega::client::Execute;
-use relega::client::requests::SendMessage;
-use relega::update::parse_command;
+use relega::telegram::client::Execute;
+use relega::telegram::client::requests::SendMessage;
+use relega::telegram::update::parse_command;
 
 /// Assemble the standalone Echo program with a leading passthrough plugin.
 ///
 /// Generic bounds:
 /// - `A: Execute<SendMessage> + Send` so the same builder accepts both `MockClient`
-///   in tests and `relega::Telegram` in production, while remaining `Send + Sync`
+///   in tests and `relega::telegram::Telegram` in production, while remaining `Send + Sync`
 ///   across Tokio actor tasks (`Execute` implies `Sync`).
 /// - `A::Error: Send` so plugin handler futures remain `Send`.
 pub fn app<A>(api: A) -> impl Program<(), A::Error, A>

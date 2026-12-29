@@ -15,9 +15,7 @@
 
 ```rust
 use std::future::{Future, ready};
-use relega::omni::{
-    ChannelOptions, OmniActor, OmniCommands, OmniCtx, OmniEvent, omni_dialog,
-};
+use relega::omni::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, OmniCommands)]

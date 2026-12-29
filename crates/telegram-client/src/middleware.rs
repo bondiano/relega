@@ -518,7 +518,7 @@ impl Transformer for GetMeCache {
 ///
 /// Install this transformer on [`Client`](crate::Client) via
 /// [`Client::with_callback_answer_tracker`](crate::Client::with_callback_answer_tracker)
-/// and pass a clone into `relega::reply::CallbackAnswerLayer::with_tracker`.
+/// and pass a clone into `relega::telegram::reply::CallbackAnswerLayer::with_tracker`.
 /// Only actively watched `callback_query_id`s are retained in memory; dropping
 /// [`CallbackAnswerWatch`] releases its entry immediately.
 #[derive(Clone, Default)]

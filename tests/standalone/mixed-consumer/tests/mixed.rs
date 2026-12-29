@@ -2,7 +2,7 @@
 //! a custom-event web actor in the same consumer crate.
 
 use relega::bot::Outcome;
-use relega::model::Update;
+use relega::telegram::model::Update;
 use relega_standalone_mixed_consumer::exercise_mixed_web_and_telegram;
 use serde_json::json;
 

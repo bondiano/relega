@@ -40,7 +40,7 @@ Relega's DSLs verify all of these invariants at `cargo build` time while keeping
 Unifies slash-command matching, typed argument parsing, usage errors, and Telegram's `setMyCommands` catalog in one enum:
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 #[derive(BotCommands, Debug, PartialEq, Eq)]
 enum Cmd {
@@ -67,7 +67,7 @@ enum Cmd {
 Replaces manual `"ord:cancel:42"` string splitting with a typed struct or enum:
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 #[derive(CallbackData, Debug, Clone, PartialEq, Eq)]
 #[callback(prefix = "counter")]
@@ -125,7 +125,7 @@ When each stage needs async handlers, extractors, middleware, or authorization p
 
 ```rust
 use relega::{BotCommands, Scene, impl_scene};
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 #[derive(Scene, Default, Clone)]
 #[scene(name = "admin_media")]
@@ -353,7 +353,7 @@ Renaming `CheckoutStep::Address` to `CheckoutStep::ShippingAddress` in Rust keep
 Composes nested [`StyledText`](../crates/core/src/format.rs) fragments that render safely to Telegram HTML, `MarkdownV2`, or UTF-16 `MessageEntity` arrays (including `bold`, `italic`, `underline`, `strikethrough`, `spoiler`, `code`, `pre`, `link`, `blockquote`, `expandable_blockquote`, `date_time`, and `mention_user`):
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 let msg = text![
     "Hello, ",

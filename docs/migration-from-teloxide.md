@@ -15,7 +15,7 @@ This guide maps common `teloxide` patterns to their Relega equivalents and highl
 | `Dialogue<S, Storage>` | `State<S>` + `#[derive(Scene)]` / `relega-flow` / `dialog!` | Choose in-memory `Scene`, crash-safe `FlowEngine`, or single-message `dialog!` |
 | `Dispatcher::builder(...).build().dispatch()` | `polling_from_env(router)?.run().await` (or `Registry` + `Polling`) | Bounded per-key actor mailboxes, supervision, graceful shutdown, and backpressure |
 | `webhooks::axum` | `WebhookHandle::setup(...)` + `relega_axum::webhook_router` | Constant-time secret check before reading body bytes, streaming 413 cap, optional `WebhookIpFilter` |
-| `teloxide::utils::html` | `relega::format::{StyledText, text!, html, markdown_v2}` | Nested formatting tree (pass directly to `ctx.answer(text![...])`) + HTML/MarkdownV2 parsers + `MessageTextExt` |
+| `teloxide::utils::html` | `relega::telegram::format::{StyledText, text!, html, markdown_v2}` | Nested formatting tree (pass directly to `ctx.answer(text![...])`) + HTML/MarkdownV2 parsers + `MessageTextExt` |
 | `Request::send().await` | `ctx.answer(...).await?` or `api.execute(SendMessage::new(...)).await` | Lazy `IntoFuture` helpers on `Ctx`, plus 194 plain `Request` structs for direct transport control |
 | `bot.throttle(...)` | `RequestQueue` (`Client::with_transformer`) | Priority lanes, per-chat pacing, and automatic 1000/s `paid_broadcast` lane |
 
@@ -37,7 +37,7 @@ async fn answer(bot: Bot, msg: Message, cmd: Command) -> ResponseResult<()> {
 ### After (Relega)
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 async fn answer(cmd: Command, ctx: Ctx) -> BotResult<Session> {
     match cmd {

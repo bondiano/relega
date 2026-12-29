@@ -13,7 +13,7 @@ Every call flows through the same typed pipeline: `ClientDefaults` fills omitted
 All 194 methods follow the same convention: `::new(...)` takes required parameters in spec order, optional fields use identically named setters, and `api.execute(req)` infers the return type:
 
 ```rust
-use relega::client::{Execute, model::Message, requests::SendMessage};
+use relega::telegram::client::{Execute, model::Message, requests::SendMessage};
 
 async fn greet<A: Execute<SendMessage>>(api: &A, chat_id: i64) -> Result<Message, A::Error> {
     api.execute(
@@ -73,7 +73,7 @@ To point at a self-hosted Telegram Bot API server, call `.base_url("http://127.0
 [`ClientDefaults`](../crates/telegram-client/src/middleware.rs) injects global defaults (`parse_mode`, `link_preview_options`, `protect_content`, `disable_notification`, `allow_paid_broadcast`) into every applicable request **without overriding** fields set explicitly on an individual request:
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 let api = relega::telegram(token)?.with_defaults(
     ClientDefaults::new()
@@ -87,7 +87,7 @@ let api = relega::telegram(token)?.with_defaults(
 Wrap any `Client<T>` with middleware that inspects, logs, modifies, or short-circuits outgoing `RawRequest`s before they hit the transport (`A -> B -> transport -> B -> A`):
 
 ```rust
-use relega::client::middleware::transformer_fn;
+use relega::telegram::client::middleware::transformer_fn;
 
 let api = api.with_transformer(transformer_fn(|req, next| async move {
     let method = req.method;
@@ -105,7 +105,7 @@ Call `req.modify_json(|val| { ... })` to rewrite outgoing JSON parameters.
 - **Outbound albums (`Album`):** validates item count (`2..=10`) and media compatibility before reading any bytes:
 
 ```rust
-use relega::client::{Album, InputFile, requests::SendMediaGroup};
+use relega::telegram::client::{Album, InputFile, requests::SendMediaGroup};
 
 let album = Album::new()
     .photo(InputFile::id("cached-file-id"))
@@ -135,4 +135,4 @@ By default `Client::new(transport)` performs **one attempt**. Inspect every fail
 
 - **Priority `RequestQueue` (`relega-tokio`):** enforces Telegram's global and per-chat rate limits with priority lanes so time-critical calls like `answerPreCheckoutQuery` (10-second deadline) jump ahead of background broadcasts. Requests with `.allow_paid_broadcast(true)` automatically use Telegram's 1000/s `paid_broadcast` lane.
 - **Checkpointed broadcasts (`Broadcast` / `broadcast_text` / `broadcast_copy`):** supports crash-resumable campaigns via `.checkpoint(store, "campaign-id").checkpoint_every(n).run_checked().await` (with recipient-list fingerprint validation and exclusive locking; enable `relega` feature `storage` for `KvBroadcastCheckpointStore`).
-- **Multi-bot & Managed Bots:** share one HTTP connection pool across sibling tokens via `api.with_transport(api.transport().with_token(other_token)?)`, resolve managed bot tokens with [`relega::client::managed_bot::resolve_managed_bot_token`](../crates/telegram-client/src/managed_bot.rs), and host N bots inside one shared `(BotId, K)` registry with `multi_bot_registry`, `ActiveBot<Telegram>`, `MultiBotPolling`, and `MultiBotWebhook`.
+- **Multi-bot & Managed Bots:** share one HTTP connection pool across sibling tokens via `api.with_transport(api.transport().with_token(other_token)?)`, resolve managed bot tokens with [`relega::telegram::client::managed_bot::resolve_managed_bot_token`](../crates/telegram-client/src/managed_bot.rs), and host N bots inside one shared `(BotId, K)` registry with `multi_bot_registry`, `ActiveBot<Telegram>`, `MultiBotPolling`, and `MultiBotWebhook`.

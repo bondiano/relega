@@ -10,18 +10,19 @@ use std::time::Duration;
 
 use pretty_assertions::assert_eq;
 use relega::bot::{Actor, Bot, Change, ChatActor, Context, Outcome, Program, Provides};
-use relega::client::ClientError;
-use relega::command_args::usage_reply;
 use relega::middleware::{
     ManualMillisClock, PanicInfo, SharedRateLimiter, catch_panic, filter_layer, logging, on_error,
     rate_limit,
 };
-use relega::model::{CallbackQuery, Update};
 use relega::rate_limit::RateLimitConfig;
-use relega::roles::{Role, RoleCache, RoleCacheKey, RoleFreshness};
+use relega::scope::TurnScope;
+use relega::telegram::client::ClientError;
+use relega::telegram::command_args::usage_reply;
+use relega::telegram::model::{CallbackQuery, Update};
+use relega::telegram::roles::{Role, RoleCache, RoleCacheKey, RoleFreshness};
 #[cfg(feature = "regex")]
-use relega::router::regex;
-use relega::router::{
+use relega::telegram::router::regex;
+use relega::telegram::router::{
     Access, Callback, Command, FromContext, Grant, MatchContext, Matcher as _, MatcherExt as _,
     Next, Photo, Predicate as _, PredicateExt as _, Res, Routable, RouteMatch, Router, State, Text,
     allow_chats, allow_users, and, callback, callback_prefix, channel, channel_post, chat_type,
@@ -30,8 +31,7 @@ use relega::router::{
     is_reply, is_topic, is_via_bot, not, or, photo, predicate, prefix, private, substring, suffix,
     supergroup, text, via_bot, web_app_data,
 };
-use relega::scope::TurnScope;
-use relega::update::Initiator;
+use relega::telegram::update::Initiator;
 use relega_testing::complete;
 use relega_testing::factory::Factory;
 use relega_testing::mock::{self, MockClient};
@@ -531,7 +531,7 @@ fn full_matcher_combinator_matrix_and_named_route_diagnostics() {
             .is_some()
     );
 
-    // Also verify `relega::router::web_app_data` matcher routes `message.web_app_data` cleanly.
+    // Also verify `relega::telegram::router::web_app_data` matcher routes `message.web_app_data` cleanly.
     let wad_update: Update = serde_json::from_value(json!({
         "update_id": 24,
         "message": {

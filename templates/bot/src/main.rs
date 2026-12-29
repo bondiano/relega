@@ -3,7 +3,7 @@
 //! Run with:
 //! `BOT_TOKEN=123456:ABC... cargo run`
 
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 use tracing_subscriber::EnvFilter;
 
 #[derive(BotCommands, Debug)]

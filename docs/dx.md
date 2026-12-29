@@ -80,7 +80,7 @@ Cross-compilation for ESP32 runs separately from `cargo relega check`. Build the
 
 | Crate | Purpose | Boundaries (`cargo relega graph`) |
 | --- | --- | --- |
-| [`relega`](../src/lib.rs) | Facade with Telegram models, client, `prelude`, router/scenes, `Ctx`, `CallbackAnswerLayer`, `business`, and actor APIs | `reqwest` and `flow` enabled by default; `dialog`, `i18n`, `fluent`, `webapp`, `regex`, `ureq`, `tokio`, `axum`, `metrics`, and `storage` are opt-in |
+| [`relega`](../src/lib.rs) | Umbrella facade with neutral `core`, umbrella `prelude`, and channel facades (`telegram`, `discord`, `omni`, `web`) each with its own `prelude` | `telegram`, `reqwest`, and `flow` enabled by default; `discord*`, `omni*`, `web`, `dialog`, `i18n`, `fluent`, `webapp`, `regex`, `ureq`, `tokio`, `axum`, `metrics`, and `storage` are opt-in |
 | [`relega-core`](../crates/core/README.md) | Typed actors, aggregates, messaging contracts, plugins, routes, short waits, scenes, formatting, keyboards, and optional CBOR (`RLCB`) | `no_std` with `alloc`. `cbor`, `regex`, and `telegram` are feature-gated |
 | [`relega-macros`](../crates/macros/README.md) | `#[derive(BotCommands)]`, `#[derive(CallbackData)]`, `#[derive(Scene)]`, `#[derive(FlowStep)]`, `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`, `dialog!`, `t!`, and `t_plural!` | Standard `proc_macro` only; zero external dependencies |
 | [`relega-telegram-types`](../crates/telegram-types/README.md) | Generated Telegram Bot API 10.5 types, serde codecs, `method_info`, `update_info`, primitives (`ChatId`, `TelegramEnvironment`) | Runtime dependencies limited to `serde` and `serde_json`. Totality check covers decoding paths |

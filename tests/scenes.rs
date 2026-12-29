@@ -11,12 +11,12 @@ use std::sync::Mutex;
 use std::task::{Context as TaskContext, Waker};
 
 use profile::Profile;
-use relega::ChatId;
 use relega::bot::{Bot, Change, ChatActor, Context, Outcome, Plugin, Program, Provides};
-use relega::client::{Execute, requests::SendMessage};
-use relega::model::{Message, Update};
 use relega::scene::Transition::Stay;
-use relega::{text_scene, text_scene_with};
+use relega::telegram::ChatId;
+use relega::telegram::client::{Execute, requests::SendMessage};
+use relega::telegram::model::{Message, Update};
+use relega::telegram::{text_scene, text_scene_with};
 use relega_testing::{complete, conversation};
 use serde_json::json;
 
@@ -264,7 +264,7 @@ fn cancelling_a_pending_send_releases_the_actor_without_committing() {
 fn scene_sends_the_encoded_request_to_the_incoming_forum_topic() {
     use std::io;
 
-    use relega::client::{Client, Transport};
+    use relega::telegram::client::{Client, Transport};
     use serde_json::Value;
 
     struct Forum;
@@ -345,8 +345,8 @@ fn telegram_rejection_points_at_the_input_and_shows_the_failed_request() {
 #[cfg(feature = "std")]
 #[test]
 fn choice_prompt_answers_callback_and_does_not_arm_wait_when_send_fails() {
-    use relega::ChoicePrompt;
-    use relega::client::requests::AnswerCallbackQuery;
+    use relega::telegram::ChoicePrompt;
+    use relega::telegram::client::requests::AnswerCallbackQuery;
     use relega::wait::ChoiceSpec;
     use relega_testing::factory::Factory;
     use relega_testing::mock::{error_response, ok_response, routed_client};

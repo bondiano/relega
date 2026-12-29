@@ -18,7 +18,7 @@ Deployment, shutdown, upgrade, and recovery playbook covering polling, webhooks,
 
 ### Startup to First Update
 
-1. Construct the HTTP transport (`relega::Telegram::from_env()` or `Client::new(ReqwestTransport::new(token)?)`), optionally wrapped with `RetryPolicy::telega()` and `RequestQueue::new(QueueConfig::telegram())`.
+1. Construct the HTTP transport (`relega::telegram::Telegram::from_env()` or `Client::new(ReqwestTransport::new(token)?)`), optionally wrapped with `RetryPolicy::telega()` and `RequestQueue::new(QueueConfig::telegram())`.
 2. Start the keyed actor registry (`Registry::new(program, default_state)` or `Registry::keyed_with_loader(...)`).
 3. Configure `Polling::new(api, actors)`:
    - `allowed_updates` is derived statically from registered plugins (`Program::metadata()`). Pass `.allowed_updates(...)` only when overriding manually.

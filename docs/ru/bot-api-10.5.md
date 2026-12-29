@@ -15,7 +15,7 @@ Bot API 10.5 добавляет нативный стриминг чернови
 Как схема избегает дедлока: пока актор чата удерживает собственный ход в mailbox и отправляет дельты `sendMessageDraft` каждые 250 мс, `Registry` перехватывает `stopped_message_generation` на входе и сразу подаёт сигнал в `DraftRegistry`, не дожидаясь очереди mailbox.
 
 ```rust
-use relega::client::stream::{DraftTarget, stream_draft};
+use relega::telegram::client::stream::{DraftTarget, stream_draft};
 use relega::runtime::{DraftRegistry, Registry, TokioStreamClock};
 
 let drafts = DraftRegistry::new();
@@ -42,11 +42,11 @@ stream_draft(
 
 ## Структурированные rich-сообщения (`sendRichMessage`)
 
-[`relega::rich::RichMessage`](../../crates/core/src/rich.rs) собирает документы `InputRichMessage` из Bot API 10.x из типизированных блоков без ручной сборки вложенного JSON:
+[`relega::telegram::rich::RichMessage`](../../crates/core/src/rich.rs) собирает документы `InputRichMessage` из Bot API 10.x из типизированных блоков без ручной сборки вложенного JSON:
 
 ```rust
-use relega::prelude::*;
-use relega::client::requests::SendRichMessage;
+use relega::telegram::prelude::*;
+use relega::telegram::client::requests::SendRichMessage;
 
 let doc = RichMessage::new()
     .heading("Order #42")
@@ -59,7 +59,7 @@ let doc = RichMessage::new()
 api.execute(SendRichMessage::new(chat_id, doc)).await?;
 ```
 
-Для вложения локальных файлов или буферов байтов через `attach://` внутри rich-блоков фото или документов используйте [`relega::client::rich::RichMessageUploads`](../../crates/telegram-client/src/rich.rs).
+Для вложения локальных файлов или буферов байтов через `attach://` внутри rich-блоков фото или документов используйте [`relega::telegram::client::rich::RichMessageUploads`](../../crates/telegram-client/src/rich.rs).
 
 > [!NOTE]
 > В Bot API 10.5 раскрывающиеся цитаты (`RichBlockExpandableBlockQuotation` и `InputRichBlockExpandableBlockQuotation`) заменяют поле `text` из версии 10.4 на `blocks: Vec<RichBlock>` / `Vec<InputRichBlock>`. Вызов `RichMessage::expandable_quote(body)` автоматически собирает структуру 10.5.

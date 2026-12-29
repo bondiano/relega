@@ -91,7 +91,7 @@ For Telegram (or custom-event) scenes whose handlers run async I/O, middleware, 
 
 ```rust
 use relega::{BotCommands, Scene, impl_scene};
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 #[derive(Scene, Default, Clone)]
 #[scene(name = "admin_media")]

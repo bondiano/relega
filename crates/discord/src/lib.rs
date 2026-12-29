@@ -11,6 +11,7 @@ pub mod custom_id;
 pub mod interaction;
 pub mod markdown;
 pub mod modal;
+pub mod prelude;
 pub mod router;
 
 #[cfg(feature = "axum")]

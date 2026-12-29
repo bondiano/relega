@@ -6,17 +6,19 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
 use pretty_assertions::assert_eq;
-use relega::ChatId;
 use relega::bot::{Bot, Change, ChatActor, Outcome, Plugin, Program};
-use relega::client::reactions::{SupportedReaction, clear_reactions, set_reaction, set_reactions};
-use relega::client::requests::{
+use relega::metadata::UpdateInterest;
+use relega::telegram::ChatId;
+use relega::telegram::client::reactions::{
+    SupportedReaction, clear_reactions, set_reaction, set_reactions,
+};
+use relega::telegram::client::requests::{
     AnswerWidgetQuery, DeleteBusinessAccountGift, EditMessageWidgetData, EditSharedWidgetData,
     GetChatShareThemeBackdrops, GetUniqueGift, SendSharedWidget, SendWidget, SetMessageReaction,
     VerifyChat, VerifyUser,
 };
-use relega::client::{ClientError, Execute, Request as _};
-use relega::metadata::UpdateInterest;
-use relega::model::{
+use relega::telegram::client::{ClientError, Execute, Request as _};
+use relega::telegram::model::{
     BotSubscriptionUpdated, BusinessConnection, BusinessMessagesDeleted, ChatBoostRemoved,
     ChatBoostUpdated, ChatFullInfo, ChatJoinRequest, ChatMemberUpdated, ChatShareTheme,
     InlineQueryResult, InputMessageContent, ManagedBotUpdated, Message, MessageEntity,
@@ -24,17 +26,17 @@ use relega::model::{
     PollAnswer, ReactionType, ReactionTypeEmoji, ReactionTypePaid, RichBlock, RichText,
     SharedWidgetQuery, TonWalletCard, TonWalletTransfer, Update, WidgetQuery, WidgetQueryType,
 };
-use relega::reactions::{ReactionCountSummary, ReactionDiff, ReactionKey};
-use relega::router::{
+use relega::telegram::reactions::{ReactionCountSummary, ReactionDiff, ReactionKey};
+use relega::telegram::router::{
     Router, Text, business_connection, business_message, channel_post, chat_boost,
     chat_join_request, chat_member, deleted_business_messages, edited_business_message,
     edited_channel_post, edited_message, guest_message, managed_bot, message_reaction,
     message_reaction_count, my_chat_member, poll, poll_answer, reaction_emoji, removed_chat_boost,
     shared_widget_query, stopped_message_generation, subscription, text, widget_query,
 };
-use relega::target::{ChatTarget, EditTarget, MessageBinding};
-use relega::update::{ReplyTarget, UpdateView};
-use relega::update_info::UpdateKind;
+use relega::telegram::target::{ChatTarget, EditTarget, MessageBinding};
+use relega::telegram::update::{ReplyTarget, UpdateView};
+use relega::telegram::update_info::UpdateKind;
 use relega_testing::complete;
 use relega_testing::mock::{self, ok_response, stateful_client};
 use serde_json::{Value, json};
@@ -1097,8 +1099,8 @@ fn precision_untagged_inline_rich_quotes_ton_wallet_themes_and_verification() {
 
 #[test]
 fn deep_link_from_bot_validates_locally_before_get_me() {
-    use relega::deep_link::{DeepLinkError, DeepLinkKind};
-    use relega::deep_link_api::{
+    use relega::telegram::deep_link::{DeepLinkError, DeepLinkKind};
+    use relega::telegram::deep_link_api::{
         BotDeepLinkError, deep_link_bytes_from_bot, deep_link_from_bot, deep_link_url_from_bot,
     };
 

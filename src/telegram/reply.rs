@@ -5,9 +5,9 @@
 //! the API call, guaranteeing each callback query is answered at most once across handlers,
 //! dialog windows, and automatic fallbacks.
 
+use ::core::fmt;
+use ::core::marker::PhantomData;
 use alloc::string::String;
-use core::fmt;
-use core::marker::PhantomData;
 
 use relega_core::bot::{Change, Context, Plugin, Provides};
 use relega_core::metadata::PluginMeta;
@@ -21,7 +21,7 @@ use relega_telegram_client::reply::{answer_alert, answer_quietly, answer_toast};
 use relega_telegram_client::requests::AnswerCallbackQuery;
 use relega_telegram_types::model::Update;
 
-use crate::ctx::DefaultClient;
+use super::ctx::DefaultClient;
 
 /// Answer `callback_query_id` with a toast notification, claiming the single per-turn answer slot
 /// in `scope`.

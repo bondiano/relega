@@ -40,7 +40,7 @@ DSL в Relega проверяют все эти инварианты на эта�
 Объединяет сопоставление слэш-команд, типизированный разбор аргументов, ошибки использования и каталог `setMyCommands` для Telegram в одном перечислении:
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 #[derive(BotCommands, Debug, PartialEq, Eq)]
 enum Cmd {
@@ -67,7 +67,7 @@ enum Cmd {
 Заменяет ручное разбиение строк вроде `"ord:cancel:42"` на типизированную структуру или enum:
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 #[derive(CallbackData, Debug, Clone, PartialEq, Eq)]
 #[callback(prefix = "counter")]
@@ -125,7 +125,7 @@ scene! {
 
 ```rust
 use relega::{BotCommands, Scene, impl_scene};
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 #[derive(Scene, Default, Clone)]
 #[scene(name = "admin_media")]
@@ -353,7 +353,7 @@ enum CheckoutStep {
 Собирает вложенные фрагменты [`StyledText`](../../crates/core/src/format.rs), которые безопасно рендерятся в Telegram HTML, `MarkdownV2` или массивы UTF-16 `MessageEntity` (включая `bold`, `italic`, `underline`, `strikethrough`, `spoiler`, `code`, `pre`, `link`, `blockquote`, `expandable_blockquote`, `date_time` и `mention_user`):
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 let msg = text![
     "Hello, ",

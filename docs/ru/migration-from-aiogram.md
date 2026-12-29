@@ -38,7 +38,7 @@ async def cancel_order(query: CallbackQuery, callback_data: OrderCb):
 ### Стало (Relega)
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 #[derive(CallbackData, Debug, Clone)]
 #[callback(prefix = "ord")]

@@ -44,7 +44,7 @@ The key determines which events share state. The adapter determines how to read 
 ![Standalone Discord Adapter Flow (D2)](diagrams/d2/07-discord-adapter-flow.svg)
 *(Source: [`07-discord-adapter-flow.d2`](diagrams/d2/07-discord-adapter-flow.d2) · [PNG](diagrams/d2/07-discord-adapter-flow.png))*
 
-The [room plugin](../examples/room/src/lib.rs) is shared by the device text input and the WebSocket server. The Telegram test shares the registration rules through [`text_scene_with`](../src/text_scene.rs). Only the adapter needs an HTTP client or a socket. A direct sensor command needs neither. For HTTP, WebSocket, CBOR, MQTT, and peer transport rules, see [transport choices](messaging.md#transports).
+The [room plugin](../examples/room/src/lib.rs) is shared by the device text input and the WebSocket server. The Telegram test shares the registration rules through [`text_scene_with`](../src/telegram/text_scene.rs). Only the adapter needs an HTTP client or a socket. A direct sensor command needs neither. For HTTP, WebSocket, CBOR, MQTT, and peer transport rules, see [transport choices](messaging.md#transports).
 
 The [decision records](decisions/README.md) cover [static composition](decisions/accepted/architecture/static-bot.md), [cluster simulation](decisions/accepted/architecture/cluster-core.md), and the Telegram-specific contracts for the client, polling, and tests.
 
@@ -216,7 +216,7 @@ In the [registry](../crates/tokio/src/registry.rs), Tokio manages actor tasks, b
 
 ## Telegram bot execution
 
-With the `telegram` feature, [`Bot<S, E, D>`](../crates/core/src/bot.rs) defaults to `Update` events and `ChatActor<S>` aliases `Actor<S, Update>`. The Telegram call site in [`text_scene`](../src/text_scene.rs) lives in the facade; the client can also be used from background tasks without the core.
+With the `telegram` feature, [`Bot<S, E, D>`](../crates/core/src/bot.rs) defaults to `Update` events and `ChatActor<S>` aliases `Actor<S, Update>`. The Telegram call site in [`text_scene`](../src/telegram/text_scene.rs) lives in the facade; the client can also be used from background tasks without the core.
 
 The [accepted ADR](decisions/accepted/architecture/static-bot.md) details plugin types, transition semantics, and benchmark results. The [end-to-end test](../tests/scenes.rs) exercises the public API. [`Router`](../crates/core/src/router.rs) implements `Plugin` once a route group no longer requires pending permission grants. Plain handler functions receive the event, an optional `Grant<G>`, and extracted parameters. In the [admin example](../examples/admin_feature/admin.rs), dispatch depends on the active step while guards and middleware wrap the entire group.
 

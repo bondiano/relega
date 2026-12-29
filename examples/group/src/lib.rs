@@ -102,7 +102,7 @@ pub enum GroupBotError<E> {
 
 /// Shared services wired into the group bot, backed by one key-value store.
 pub struct GroupDeps<A, S, C = SystemClock> {
-    /// Telegram API client (`MockClient` in tests, `relega::Telegram` in production).
+    /// Telegram API client (`MockClient` in tests, `relega::telegram::Telegram` in production).
     pub api: A,
     /// Versioned personal session store (`{chat_id}:{user_id}`).
     pub sessions: VersionedSessionStore<S, GroupSessionCodec>,

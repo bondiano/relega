@@ -13,7 +13,7 @@
 Все 194 метода следуют единому соглашению: `::new(...)` принимает обязательные параметры в порядке спецификации, необязательные поля задаются сеттерами с теми же именами, а `api.execute(req)` сам выводит тип возвращаемого значения:
 
 ```rust
-use relega::client::{Execute, model::Message, requests::SendMessage};
+use relega::telegram::client::{Execute, model::Message, requests::SendMessage};
 
 async fn greet<A: Execute<SendMessage>>(api: &A, chat_id: i64) -> Result<Message, A::Error> {
     api.execute(
@@ -73,7 +73,7 @@ let api = Telegram::new(transport);
 [`ClientDefaults`](../../crates/telegram-client/src/middleware.rs) добавляет общие параметры по умолчанию (`parse_mode`, `link_preview_options`, `protect_content`, `disable_notification`, `allow_paid_broadcast`) в каждый подходящий запрос, **не перезаписывая** поля, явно заданные на конкретном запросе:
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 let api = relega::telegram(token)?.with_defaults(
     ClientDefaults::new()
@@ -87,7 +87,7 @@ let api = relega::telegram(token)?.with_defaults(
 Оборачивайте любой `Client<T>` в middleware, которое инспектирует, логирует, изменяет или перехватывает исходящие `RawRequest` до отправки в транспорт (`A -> B -> transport -> B -> A`):
 
 ```rust
-use relega::client::middleware::transformer_fn;
+use relega::telegram::client::middleware::transformer_fn;
 
 let api = api.with_transformer(transformer_fn(|req, next| async move {
     let method = req.method;
@@ -105,7 +105,7 @@ let api = api.with_transformer(transformer_fn(|req, next| async move {
 - **Исходящие альбомы (`Album`):** проверяет число элементов (`2..=10`) и совместимость типов медиа ещё до чтения байтов:
 
 ```rust
-use relega::client::{Album, InputFile, requests::SendMediaGroup};
+use relega::telegram::client::{Album, InputFile, requests::SendMediaGroup};
 
 let album = Album::new()
     .photo(InputFile::id("cached-file-id"))
@@ -135,4 +135,4 @@ api.execute(SendMediaGroup::new(chat_id, album)).await?;
 
 - **Приоритетная очередь `RequestQueue` (`relega-tokio`):** соблюдает глобальные и початовые лимиты Telegram с разделением по приоритетным линиям, поэтому срочные вызовы вроде `answerPreCheckoutQuery` (дедлайн 10 секунд) обходят фоновые рассылки. Запросы с `.allow_paid_broadcast(true)` автоматически попадают в платную линию Telegram `paid_broadcast` на 1000 запросов/с.
 - **Рассылки с контрольными точками (`Broadcast` / `broadcast_text` / `broadcast_copy`):** поддерживают возобновление кампаний после сбоя через `.checkpoint(store, "campaign-id").checkpoint_every(n).run_checked().await` (с проверкой отпечатка списка получателей и эксклюзивной блокировкой; для `KvBroadcastCheckpointStore` включите фичу `storage` у `relega`).
-- **Мультибот и управляемые боты (Managed Bots):** переиспользуйте один пул HTTP-соединений между несколькими токенами через `api.with_transport(api.transport().with_token(other_token)?)`, получайте токены управляемых ботов через [`relega::client::managed_bot::resolve_managed_bot_token`](../../crates/telegram-client/src/managed_bot.rs) и обслуживайте N ботов в одном общем реестре `(BotId, K)` с помощью `multi_bot_registry`, `ActiveBot<Telegram>`, `MultiBotPolling` и `MultiBotWebhook`.
+- **Мультибот и управляемые боты (Managed Bots):** переиспользуйте один пул HTTP-соединений между несколькими токенами через `api.with_transport(api.transport().with_token(other_token)?)`, получайте токены управляемых ботов через [`relega::telegram::client::managed_bot::resolve_managed_bot_token`](../../crates/telegram-client/src/managed_bot.rs) и обслуживайте N ботов в одном общем реестре `(BotId, K)` с помощью `multi_bot_registry`, `ActiveBot<Telegram>`, `MultiBotPolling` и `MultiBotWebhook`.

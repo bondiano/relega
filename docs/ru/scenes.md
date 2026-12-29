@@ -91,7 +91,7 @@ scene! {
 
 ```rust
 use relega::{BotCommands, Scene, impl_scene};
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 #[derive(Scene, Default, Clone)]
 #[scene(name = "admin_media")]

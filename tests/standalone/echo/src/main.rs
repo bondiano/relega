@@ -4,7 +4,7 @@ use std::env;
 use std::error::Error;
 
 use relega::runtime::{Polling, Registry};
-use relega::{ReqwestTransport, Telegram};
+use relega::telegram::{ReqwestTransport, Telegram};
 use relega_standalone_echo::app;
 use tokio::select;
 use tokio::signal;

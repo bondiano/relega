@@ -4,7 +4,7 @@
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use relega::client::requests::SendMessage;
+use relega::telegram::client::requests::SendMessage;
 use relega_standalone_echo::app;
 use relega_testing::factory::{self, Factory};
 use relega_testing::mock;

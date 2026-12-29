@@ -15,7 +15,7 @@
 | `Dialogue<S, Storage>` | `State<S>` + `#[derive(Scene)]` / `relega-flow` / `dialog!` | На выбор: `Scene` в памяти, отказоустойчивый `FlowEngine` или односообщенческий `dialog!` |
 | `Dispatcher::builder(...).build().dispatch()` | `polling_from_env(router)?.run().await` (или `Registry` + `Polling`) | Ограниченные очереди акторов по ключам, супервизия, корректная остановка и backpressure |
 | `webhooks::axum` | `WebhookHandle::setup(...)` + `relega_axum::webhook_router` | Проверка секрета за постоянное время до чтения тела запроса, потоковое ограничение `413` и опциональный `WebhookIpFilter` |
-| `teloxide::utils::html` | `relega::format::{StyledText, text!, html, markdown_v2}` | Вложенное дерево форматирования (передаётся напрямую в `ctx.answer(text![...])`), парсеры HTML/MarkdownV2 и `MessageTextExt` |
+| `teloxide::utils::html` | `relega::telegram::format::{StyledText, text!, html, markdown_v2}` | Вложенное дерево форматирования (передаётся напрямую в `ctx.answer(text![...])`), парсеры HTML/MarkdownV2 и `MessageTextExt` |
 | `Request::send().await` | `ctx.answer(...).await?` или `api.execute(SendMessage::new(...)).await` | Ленивые хелперы `IntoFuture` на `Ctx`, плюс 194 обычные структуры `Request` для прямого контроля над транспортом |
 | `bot.throttle(...)` | `RequestQueue` (`Client::with_transformer`) | Приоритетные полосы, ограничение скорости на чат и автоматическая полоса `paid_broadcast` до 1000/с |
 
@@ -37,7 +37,7 @@ async fn answer(bot: Bot, msg: Message, cmd: Command) -> ResponseResult<()> {
 ### Стало (Relega)
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 async fn answer(cmd: Command, ctx: Ctx) -> BotResult<Session> {
     match cmd {

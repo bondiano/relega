@@ -2,14 +2,14 @@
 
 [Документация](README.md) · [README проекта](../../README.md) · [Роутер](router.md) · [Bot API 10.5](bot-api-10.5.md) · [Диалоги](dialogs.md)
 
-Relega включает эргономичный экстрактор хода [`Ctx`](../../src/ctx.rs) для повседневных ответов, вложенное форматирование без ручного экранирования через `text![]` / `StyledText`, документы `RichMessage` из Bot API 10.x, нативный стриминг черновиков для LLM, типизированные inline-клавиатуры и автоматический ответ на callback-запросы.
+Relega включает эргономичный экстрактор хода [`Ctx`](../../src/telegram/ctx.rs) для повседневных ответов, вложенное форматирование без ручного экранирования через `text![]` / `StyledText`, документы `RichMessage` из Bot API 10.x, нативный стриминг черновиков для LLM, типизированные inline-клавиатуры и автоматический ответ на callback-запросы.
 
 ## Эргономичные ответы через `Ctx`
 
 Извлеките `ctx: Ctx` (`Ctx<A = Telegram>`) в любом обработчике, чтобы получить ленивые билдеры запросов, реализующие `IntoFuture`, уже адресованные в текущий чат, ветку форума (`message_thread_id`) или бизнес-подключение:
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 async fn on_start(ctx: Ctx) -> BotResult {
     ctx.answer(text!["Welcome to ", bold("Relega"), "!"])
@@ -39,10 +39,10 @@ async fn on_start(ctx: Ctx) -> BotResult {
 
 ## Форматирование без экранирования (`StyledText` и `text![]`)
 
-Сырые строки HTML или MarkdownV2 ломаются в момент, когда пользовательский ввод содержит неэкранированный символ `_`, `*` или `<`. [`relega::format::StyledText`](../../crates/core/src/format.rs) представляет форматирование в виде вложенного дерева и корректно рендерит его в Telegram HTML, `MarkdownV2` или позиционные массивы UTF-16 `MessageEntity`:
+Сырые строки HTML или MarkdownV2 ломаются в момент, когда пользовательский ввод содержит неэкранированный символ `_`, `*` или `<`. [`relega::telegram::format::StyledText`](../../crates/core/src/format.rs) представляет форматирование в виде вложенного дерева и корректно рендерит его в Telegram HTML, `MarkdownV2` или позиционные массивы UTF-16 `MessageEntity`:
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 let body = text![
     "Order ",
@@ -58,18 +58,18 @@ ctx.answer(body).await?;
 
 Доступные примитивы: `bold`, `italic`, `underline`, `strikethrough`, `spoiler`, `code`, `pre`, `link`, `blockquote`, `expandable_blockquote`, а также `date_time` (`<tg-time>`), `mention_user` (`text_mention`) и `custom_emoji`.
 
-- **Парсинг внешней разметки:** преобразуйте готовые строки HTML или MarkdownV2 в `StyledText` с помощью `relega::format::html::parse` и `relega::format::markdown_v2::parse`.
+- **Парсинг внешней разметки:** преобразуйте готовые строки HTML или MarkdownV2 в `StyledText` с помощью `relega::telegram::format::html::parse` и `relega::telegram::format::markdown_v2::parse`.
 - **Обратный экспорт входящих сообщений:** `MessageTextExt` превращает любое входящее `Message` из Telegram (текст + `entities`) обратно в `msg.to_styled_text()`, `msg.to_html()` или `msg.to_markdown_v2()`.
 - **Разбиение сообщений без потерь:** `StyledText::split_utf16(4096)` делит длинные ответы по лимиту Telegram в 4096 кодовых единиц UTF-16, аккуратно переоткрывая активные стили в каждом фрагменте.
 
 <a id="structured-rich-messages"></a>
 ## Структурированные rich-сообщения
 
-Для карточек Bot API 10.x (`sendRichMessage` / `sendRichMessageDraft`) используйте [`relega::rich::RichMessage`](../../crates/core/src/rich.rs):
+Для карточек Bot API 10.x (`sendRichMessage` / `sendRichMessageDraft`) используйте [`relega::telegram::rich::RichMessage`](../../crates/core/src/rich.rs):
 
 ```rust
-use relega::prelude::*;
-use relega::client::requests::SendRichMessage;
+use relega::telegram::prelude::*;
+use relega::telegram::client::requests::SendRichMessage;
 
 let card = RichMessage::new()
     .heading("Release Checklist")
@@ -83,14 +83,14 @@ let card = RichMessage::new()
 ctx.execute(SendRichMessage::new(*chat_id, card)).await?;
 ```
 
-Для прикрепления бинарных файлов внутри rich-блоков фото или документов используйте [`relega::client::rich::RichMessageUploads`](../../crates/telegram-client/src/rich.rs).
+Для прикрепления бинарных файлов внутри rich-блоков фото или документов используйте [`relega::telegram::client::rich::RichMessageUploads`](../../crates/telegram-client/src/rich.rs).
 
 <a id="streaming-and-native-drafts"></a>
 ## Стриминг и нативные черновики
 
 ![Нативный стриминг черновиков Bot API 10.5 и отмена до mailbox](../diagrams/d2/10-draft-streaming.svg)
 
-В [`relega::client::stream`](../../crates/telegram-client/src/stream.rs) доступны две стратегии стриминга:
+В [`relega::telegram::client::stream`](../../crates/telegram-client/src/stream.rs) доступны две стратегии стриминга:
 
 1. **Нативный стриминг черновиков Bot API 10.5 (`stream_draft` / `stream_rich_draft`):**
    - Троттлит промежуточные обновления (по умолчанию раз в `250 ms`) и стримит напрямую через `sendMessageDraft` / `sendRichMessageDraft`.
@@ -104,7 +104,7 @@ ctx.execute(SendRichMessage::new(*chat_id, card)).await?;
 Собирайте валидированные inline-клавиатуры через `InlineKeyboard::builder()` и типизированные данные `#[derive(CallbackData)]`:
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 #[derive(CallbackData, Debug, Clone, PartialEq, Eq)]
 #[callback(prefix = "page")]
@@ -127,5 +127,5 @@ ctx.answer("Page 2").keyboard(kb).await?;
 
 ## Индикаторы набора и входящие альбомы
 
-- **Повторяющиеся действия чата:** оборачивайте долгие обработчики в `handler.with_typing()` или `handler.with_chat_action(ChatAction::UploadPhoto)` (реэкспортированы в `relega::prelude::*`). Внутри [`ChatActionGuard`](../../crates/tokio/src/chat_action.rs) срабатывает сразу и повторяет отправку каждые 4 секунды (с сохранением форумных веток), пока обработчик не завершится или не будет отменён (`drop`).
-- **Входящие медиагруппы (альбомы):** [`relega::album`](../../crates/core/src/album.rs) собирает серии фото и видео с общим `media_group_id` по чатам с помощью дебаунса по скользящему окну, с изоляцией между чатами, сбросом при graceful shutdown и обходом активного ожидания. Матчите готовые альбомы напрямую через `.on(album, handle_album)` и извлекайте `incoming: IncomingAlbum`.
+- **Повторяющиеся действия чата:** оборачивайте долгие обработчики в `handler.with_typing()` или `handler.with_chat_action(ChatAction::UploadPhoto)` (реэкспортированы в `relega::telegram::prelude::*`). Внутри [`ChatActionGuard`](../../crates/tokio/src/chat_action.rs) срабатывает сразу и повторяет отправку каждые 4 секунды (с сохранением форумных веток), пока обработчик не завершится или не будет отменён (`drop`).
+- **Входящие медиагруппы (альбомы):** [`relega::telegram::album`](../../crates/core/src/album.rs) собирает серии фото и видео с общим `media_group_id` по чатам с помощью дебаунса по скользящему окну, с изоляцией между чатами, сбросом при graceful shutdown и обходом активного ожидания. Матчите готовые альбомы напрямую через `.on(album, handle_album)` и извлекайте `incoming: IncomingAlbum`.

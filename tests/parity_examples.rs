@@ -9,22 +9,23 @@ use std::time::Duration;
 use std::vec::IntoIter;
 
 use relega::bot::{Bot, Change, ChatActor, Outcome, Program, Provides};
-use relega::client::requests::{
-    AnswerCallbackQuery, SendDice, SendMediaGroup, SendMessage, SendPhoto,
-};
-use relega::client::stream::{StreamClock, StreamConfig, TextChunkStream, stream_text};
-use relega::client::{Album, AlbumError, ClientError, Execute, InputFile};
-use relega::format::StyledText;
-use relega::keyboard::{InlineKeyboard, ReplyKeyboard, inline_raw_callback};
 use relega::metadata::{CommandSyncConfig, CommandSyncOp};
 use relega::middleware::{ManualMillisClock, SharedRateLimiter, rate_limit};
-use relega::model::{CallbackQuery, KeyboardButton};
 use relega::rate_limit::RateLimitConfig;
-use relega::router::{Command, Res, Router, State, Text, callback_prefix, command, text};
 use relega::scene::Transition::Go;
-use relega::target::ChatTarget;
-use relega::update::Initiator;
-use relega::{Scene, impl_scene, text_scene_with};
+use relega::telegram::client::requests::{
+    AnswerCallbackQuery, SendDice, SendMediaGroup, SendMessage, SendPhoto,
+};
+use relega::telegram::client::stream::{StreamClock, StreamConfig, TextChunkStream, stream_text};
+use relega::telegram::client::{Album, AlbumError, ClientError, Execute, InputFile};
+use relega::telegram::format::StyledText;
+use relega::telegram::keyboard::{InlineKeyboard, ReplyKeyboard, inline_raw_callback};
+use relega::telegram::model::{CallbackQuery, KeyboardButton};
+use relega::telegram::router::{Command, Res, Router, State, Text, callback_prefix, command, text};
+use relega::telegram::target::ChatTarget;
+use relega::telegram::text_scene_with;
+use relega::telegram::update::Initiator;
+use relega::{Scene, impl_scene};
 use relega_testing::factory::Factory;
 use relega_testing::mock::{
     self, MockClient, error_response, interactive_response, stateful_client,

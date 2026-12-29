@@ -1,33 +1,40 @@
 //! Telegram Bot API 10.5 channel facade.
 //!
-//! Import `use relega::telegram::prelude::*;` when building multi-channel bots
-//! that combine Telegram with Discord or Web adapters in the same crate.
+//! Import `use relega::telegram::prelude::*;` for everyday Telegram bots, or import
+//! explicitly from `relega::telegram::{client, ctx, format, keyboard, model, router, runner, ...}`.
 
 #[cfg(feature = "std")]
-pub use crate::business;
+pub mod business;
 #[cfg(feature = "std")]
-pub use crate::command_args;
+pub mod command_args;
 #[cfg(feature = "std")]
-pub use crate::ctx::{self, BotError, BotResult, Ctx, CtxError, OutgoingText};
+pub mod ctx;
 #[cfg(feature = "std")]
-pub use crate::deep_link_api;
-pub use crate::prelude;
+pub mod deep_link_api;
+pub mod prelude;
 #[cfg(feature = "std")]
-pub use crate::reply;
+pub mod reply;
 #[cfg(feature = "tokio")]
-pub use crate::runner::{self, HandlerActionExt, PollingApp, SessionScope, run_polling_program};
-#[cfg(all(feature = "tokio", feature = "reqwest"))]
-pub use crate::runner::{
-    polling, polling_from_env, polling_from_env_with_session, polling_with_session,
-};
-pub use crate::text_scene::{text_scene, text_scene_with};
+pub mod runner;
+mod text_scene;
 #[cfg(feature = "std")]
-pub use crate::wait_choice::ChoicePrompt;
+mod wait_choice;
+
+#[cfg(feature = "std")]
+pub use ctx::{BotError, BotResult, Ctx, CtxError, OutgoingText};
+#[cfg(feature = "tokio")]
+pub use runner::{HandlerActionExt, PollingApp, SessionScope, run_polling_program};
+#[cfg(all(feature = "tokio", feature = "reqwest"))]
+pub use runner::{polling, polling_from_env, polling_from_env_with_session, polling_with_session};
+pub use text_scene::{text_scene, text_scene_with};
+#[cfg(feature = "std")]
+pub use wait_choice::ChoicePrompt;
 
 pub use relega_core::{
     Error, album, deep_link, extensions, format, keyboard, parse_allowed_updates, reactions, rich,
-    roles, session, text, update,
+    roles, router, session, text, update,
 };
+pub use relega_macros::CallbackData;
 pub use relega_telegram_client as client;
 #[cfg(feature = "std")]
 pub use relega_telegram_client::DynClient;

@@ -4,13 +4,13 @@
 //! handling (`Ctrl+C` / `SIGTERM`) into a concise builder while preserving direct
 //! access to the lower-level runtime primitives when needed.
 
+use ::core::error::Error;
+use ::core::fmt;
+use ::core::future::Future;
+use ::core::marker::PhantomData;
 use alloc::boxed::Box;
 #[cfg(feature = "reqwest")]
 use alloc::string::String;
-use core::error::Error;
-use core::fmt;
-use core::future::Future;
-use core::marker::PhantomData;
 #[cfg(feature = "reqwest")]
 use std::env;
 
@@ -26,11 +26,13 @@ use relega_telegram_client::requests::{
     SetMyCommands,
 };
 use relega_telegram_client::{Client, ClientError, Execute, Transport};
+#[cfg(feature = "reqwest")]
+use relega_telegram_reqwest::{ReqwestTransport, Telegram, telegram};
 use relega_telegram_types::model::{BotFullInfo, Update};
 use relega_tokio::{Polling, Registry, Running, WithChatAction};
 
-use crate::ctx::{BotError, DefaultClient};
-use crate::reply::AutoCallbackAnswerPlugin;
+use super::ctx::{BotError, DefaultClient};
+use super::reply::AutoCallbackAnswerPlugin;
 
 /// Extension methods attaching a repeating [`ChatAction`] directly to any route handler
 /// using the default client (`Telegram`).
@@ -70,7 +72,7 @@ type StartHook = Box<dyn FnOnce(&BotFullInfo) + Send + 'static>;
 /// Start a stateless echo bot in a few lines:
 ///
 /// ```rust,ignore
-/// use relega::prelude::*;
+/// use relega::telegram::prelude::*;
 ///
 /// async fn echo(Text(body): Text, ctx: Ctx) -> BotResult {
 ///     ctx.answer(body).await?;
@@ -80,7 +82,7 @@ type StartHook = Box<dyn FnOnce(&BotFullInfo) + Send + 'static>;
 /// #[tokio::main]
 /// async fn main() -> Result<(), BotError> {
 ///     let router = Router::new().on(text, echo);
-///     relega::polling_from_env(router)?.run().await
+///     polling_from_env(router)?.run().await
 /// }
 /// ```
 #[must_use = "call `.run().await` or `.run_until(...).await` to start polling"]
@@ -452,12 +454,12 @@ fn unit_session() {}
 /// Stateless [`PollingApp`] (`Session = ()`, `Error = BotError`, `Deps = Telegram`)
 /// returned by [`polling`] and [`polling_from_env`].
 #[cfg(feature = "reqwest")]
-pub type StatelessPollingApp<P> = PollingApp<P, (), fn(), BotError, crate::ReqwestTransport>;
+pub type StatelessPollingApp<P> = PollingApp<P, (), fn(), BotError, ReqwestTransport>;
 
 /// Stateful [`PollingApp`] (`Error = BotError`, `Deps = Telegram`) returned by
 /// [`polling_with_session`] and [`polling_from_env_with_session`].
 #[cfg(feature = "reqwest")]
-pub type StatefulPollingApp<P, S, Init> = PollingApp<P, S, Init, BotError, crate::ReqwestTransport>;
+pub type StatefulPollingApp<P, S, Init> = PollingApp<P, S, Init, BotError, ReqwestTransport>;
 
 /// Build a stateless [`PollingApp`] (`Session = ()`, `Error = BotError`, `Deps = Telegram`)
 /// for a bot token.
@@ -471,9 +473,9 @@ pub type StatefulPollingApp<P, S, Init> = PollingApp<P, S, Init, BotError, crate
 #[cfg(feature = "reqwest")]
 pub fn polling<P>(token: impl Into<String>, plugin: P) -> Result<StatelessPollingApp<P>, BotError>
 where
-    P: Plugin<(), BotError, crate::Telegram, Update> + 'static,
+    P: Plugin<(), BotError, Telegram, Update> + 'static,
 {
-    let client = crate::telegram(token)?;
+    let client = telegram(token)?;
     Ok(PollingApp::from_client(
         client,
         plugin,
@@ -488,7 +490,7 @@ where
 #[cfg(feature = "reqwest")]
 pub fn polling_from_env<P>(plugin: P) -> Result<StatelessPollingApp<P>, BotError>
 where
-    P: Plugin<(), BotError, crate::Telegram, Update> + 'static,
+    P: Plugin<(), BotError, Telegram, Update> + 'static,
 {
     let token = env::var("BOT_TOKEN")?;
     polling(token, plugin)
@@ -510,9 +512,9 @@ pub fn polling_with_session<P, S, Init>(
 where
     S: Send + Sync + 'static,
     Init: Fn() -> S + Send + Sync + 'static,
-    P: Plugin<S, BotError, crate::Telegram, Update> + 'static,
+    P: Plugin<S, BotError, Telegram, Update> + 'static,
 {
-    let client = crate::telegram(token)?;
+    let client = telegram(token)?;
     Ok(PollingApp::from_client(client, plugin, init_session))
 }
 
@@ -528,7 +530,7 @@ pub fn polling_from_env_with_session<P, S, Init>(
 where
     S: Send + Sync + 'static,
     Init: Fn() -> S + Send + Sync + 'static,
-    P: Plugin<S, BotError, crate::Telegram, Update> + 'static,
+    P: Plugin<S, BotError, Telegram, Update> + 'static,
 {
     let token = env::var("BOT_TOKEN")?;
     polling_with_session(token, plugin, init_session)
@@ -538,5 +540,5 @@ where
 #[cfg(feature = "reqwest")]
 const _: () = {
     const fn assert_provides<D: Provides<T>, T>() {}
-    assert_provides::<crate::Telegram, crate::Telegram>();
+    assert_provides::<Telegram, Telegram>();
 };

@@ -15,10 +15,11 @@ use relega_telegram_types::update_info::UpdateKind;
 /// to the next plugin. Input is passed verbatim.
 ///
 /// ```
-/// use relega::{Scene, impl_scene, text_scene};
+/// use relega::{Scene, impl_scene};
 /// use relega::bot::{Bot, Program};
-/// use relega::client::{Execute, requests::SendMessage};
 /// use relega::scene::Transition::Go;
+/// use relega::telegram::client::{Execute, requests::SendMessage};
+/// use relega::telegram::text_scene;
 ///
 /// #[derive(Scene)]
 /// enum Greeting { Idle, Sent }

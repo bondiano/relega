@@ -1,78 +1,58 @@
-//! Curated, clash-free prelude for everyday Relega Telegram bots.
+//! Umbrella clash-free prelude for multi-channel and transport-agnostic Relega apps.
 //!
-//! Import with `use relega::prelude::*;` to bring the core routing, keyboard,
-//! formatting, reply, and client execution primitives into scope without polluting
-//! your namespace with generated model names.
+//! Always available (including `#![no_std]` with `default-features = false`).
+//!
+//! Combines [`crate::core::prelude`] with:
+//! - Enabled Relega facade modules (`telegram`, `discord`, `omni`, `web`, `runtime`, `flow`,
+//!   `i18n`) — deliberately omitting bare `core` and `axum` so glob imports never shadow
+//!   Rust's `core` crate or an application's direct `axum` dependency.
+//! - Strictly additive, non-colliding shared layers (`runtime`, neutral `flow`, `i18n`,
+//!   and `omni`) when their feature flags are enabled.
+//!
+//! Channel-specific types with colliding names (`Ctx`, `CtxError`, `Client`, `ClientError`,
+//! `Request`, `Execute`, `User`, `Message`, Discord's `Grant`, etc.) stay scoped inside
+//! their channel facades and preludes:
+//! - Telegram bots: `use relega::telegram::prelude::*;`
+//! - Discord bots: `use relega::discord::prelude::*;`
+//! - Omni-channel bots: `use relega::omni::prelude::*;`
+//! - WebSocket actors: `use relega::web::prelude::*;`
+//! - Strictly `#![no_std]` core only: `use relega::core::prelude::*;`
 
-pub use relega_core::bot::{Bot, Change, Context, Outcome, Plugin, Program, Provides};
-pub use relega_core::command::{BotCommands, CommandArgsError, CommandOutcome, CommandTrigger};
-pub use relega_core::extensions::{ChatExt, CommunityEvent, MessageExt, UserExt};
-pub use relega_core::format::{
-    MessageTextExt, StyledText, blockquote, bold, code, expandable_blockquote, italic, link, pre,
-    spoiler, strikethrough, underline,
-};
-pub use relega_core::keyboard::{
-    CallbackCodec, CallbackData, InlineKeyboard, KeyboardError, Pagination, ReplyKeyboard,
-    inline_callback, inline_callback_data, inline_url, text_button,
-};
-pub use relega_core::metadata::CommandSyncConfig;
-pub use relega_core::rich::{RichMessage, callback_button, url_button};
-pub use relega_core::router::{
-    Access, Callback, ChatMemberTransitions, Command, DeepLinkStart, FromContext, Grant,
-    MatcherExt, Middleware, Next, Photo, PredicateExt, Res, Router, State, Text, bot_commands,
-    bot_commands_for, callback, callback_codec, callback_data, callback_prefix, callback_query,
-    channel, chat_member_transition, command, command_args, command_for, deep_link_start, exact,
-    group, my_chat_member_transition, on_message, photo, prefix, private, supergroup, text,
-    text as match_text,
-};
-pub use relega_core::scene::Scene;
-#[cfg(feature = "std")]
-pub use relega_core::scope::TurnScope;
-pub use relega_core::session::{SessionKey, by_chat, by_chat_and_sender, by_user};
-pub use relega_core::update::UpdateView;
-pub use relega_macros::{BotCommands, CallbackData, Scene};
-#[cfg(feature = "std")]
-pub use relega_telegram_client::DynClient;
-pub use relega_telegram_client::chat_action::ChatAction;
-#[cfg(feature = "std")]
-pub use relega_telegram_client::middleware::{CallbackAnswerTracker, ClientDefaults, GetMeCache};
-pub use relega_telegram_client::requests::{
-    AnswerCallbackQuery, CopyMessage, DeleteMessage, EditMessageReplyMarkup, EditMessageText,
-    GetMe, SendChatAction, SendDocument, SendMessage, SendMessageDraft, SendPhoto, SendRichMessage,
-    SendRichMessageDraft,
-};
-pub use relega_telegram_client::{
-    Album, Client, ClientError, Execute, FileSource, InputFile, Request,
-};
-#[cfg(feature = "reqwest")]
-pub use relega_telegram_reqwest::{Telegram, telegram};
-pub use relega_telegram_types::model::{InlineKeyboardMarkup, Message, Update, User};
-pub use relega_telegram_types::target::{CallbackTarget, ChatTarget, EditTarget, ReplyTarget};
-pub use relega_telegram_types::{ChatId, ParseMode, RenderedText, TelegramEnvironment};
+pub use crate::core::prelude::*;
+
+#[cfg(feature = "discord")]
+pub use crate::discord;
+#[cfg(feature = "flow")]
+pub use crate::flow;
+#[cfg(feature = "i18n")]
+pub use crate::i18n;
+#[cfg(feature = "omni")]
+pub use crate::omni;
+#[cfg(feature = "tokio")]
+pub use crate::runtime;
+#[cfg(feature = "telegram")]
+pub use crate::telegram;
+#[cfg(feature = "web")]
+pub use crate::web;
+
+#[cfg(feature = "storage")]
+pub use relega_tokio::DurableActors;
 #[cfg(feature = "tokio")]
 pub use relega_tokio::{
-    HandlerChatActionExt, WithChatAction, shutdown_signal, with_chat_action, with_typing,
+    ActorSystem, Actors, CloseReason, Registry, SubscriptionGuard, Ticket, TimeoutLayer, TopicHub,
+    TopicSubscriber, handler_timeout, shutdown_signal,
 };
 
-#[cfg(feature = "std")]
-pub use crate::business::{Business, BusinessConnections, BusinessConnectionsPlugin};
-#[cfg(feature = "std")]
-pub use crate::command_args::{
-    CommandUsageLayer, command_usage_layer, command_usage_layer_on, default_command_usage_layer,
-    default_command_usage_layer_on, usage_reply,
+#[cfg(feature = "flow")]
+pub use relega_flow::{
+    Flow, FlowAction, FlowBuilder, FlowEngine, FlowError, FlowOutcome, FlowRegistry, FlowStep,
+    FlowStore, KvFlowStore, StepId,
 };
-#[cfg(feature = "std")]
-pub use crate::ctx::{BotError, BotResult, Ctx, CtxError, OutgoingText};
-#[cfg(feature = "std")]
-pub use crate::reply::{
-    AnswerOnError, AutoCallbackAnswer, AutoCallbackAnswerPlugin, CallbackAnswerLayer,
-    answer_alert_scoped, answer_callback_once, answer_quietly_scoped, answer_toast_scoped,
-    auto_callback_answer, auto_callback_answer_on, callback_answer_layer,
-};
-#[cfg(feature = "tokio")]
-pub use crate::runner::{HandlerActionExt, PollingApp, SessionScope, run_polling_program};
-#[cfg(all(feature = "tokio", feature = "reqwest"))]
-pub use crate::runner::{
-    polling, polling_from_env, polling_from_env_with_session, polling_with_session,
-};
-pub use crate::text;
+
+#[cfg(feature = "fluent")]
+pub use relega_i18n::FluentCatalog;
+#[cfg(feature = "i18n")]
+pub use relega_i18n::{Catalog, I18nError};
+
+#[cfg(feature = "omni")]
+pub use relega_omni::prelude::*;

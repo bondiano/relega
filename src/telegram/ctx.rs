@@ -2,14 +2,14 @@
 //! builders, `OutgoingText` (accepting plain strings, `StyledText`, and `RenderedText`),
 //! and application-level `BotError` / `BotResult` aliases.
 
+use ::core::error::Error;
+use ::core::fmt;
+use ::core::future::{Future, IntoFuture};
+use ::core::pin::Pin;
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::error::Error;
-use core::fmt;
-use core::future::{Future, IntoFuture};
-use core::pin::Pin;
 
 use relega_core::bot::{Change, Context, Provides};
 use relega_core::format::StyledText;
@@ -48,7 +48,7 @@ pub type BotResult<S = ()> = Result<Change<S>, BotError>;
 /// Default client type parameter for [`Ctx`] (`Telegram` when `reqwest` is enabled,
 /// otherwise [`relega_telegram_client::DynClient`]).
 #[cfg(feature = "reqwest")]
-pub type DefaultClient = crate::Telegram;
+pub type DefaultClient = relega_telegram_reqwest::Telegram;
 
 /// Default client type parameter for [`Ctx`] when the `reqwest` feature is disabled.
 #[cfg(not(feature = "reqwest"))]
@@ -217,7 +217,7 @@ impl From<&RenderedText> for OutgoingText {
 /// and [`TurnScope`] into lazy `IntoFuture` reply/edit/callback helpers.
 ///
 /// ```rust,ignore
-/// use relega::prelude::*;
+/// use relega::telegram::prelude::*;
 ///
 /// async fn greet(Text(name): Text, ctx: Ctx) -> BotResult {
 ///     ctx.answer(text!["Hello, ", bold(name), "!"]).await?;

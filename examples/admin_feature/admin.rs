@@ -6,11 +6,11 @@
 //! middleware, typed `CallbackCodec` revision guards, and fallthrough to sibling
 //! plugins.
 
-use relega::album::IncomingAlbum;
 use relega::bot::{Change, Context, Plugin};
-use relega::keyboard::{CallbackCodec, InlineKeyboard, inline_callback};
-use relega::model::{CallbackQuery, Update};
-use relega::router::{
+use relega::telegram::album::IncomingAlbum;
+use relega::telegram::keyboard::{CallbackCodec, InlineKeyboard, inline_callback};
+use relega::telegram::model::{CallbackQuery, Update};
+use relega::telegram::router::{
     Access, Callback, CommandArgsError, FromContext, Grant, Next, Photo, Res, Router, State, Text,
     album, bot_commands, bot_commands_for, callback_codec, callback_prefix, exact, photo, private,
 };

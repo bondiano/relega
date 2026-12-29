@@ -15,10 +15,7 @@ Relega lets you write **one stateful actor**, **one command enum (`#[derive(Omni
 
 ```rust
 use std::future::{Future, ready};
-use relega::omni::{
-    ChannelOptions, OmniActor, OmniCommands, OmniCtx, OmniEvent, OmniRichText, OmniRuntime,
-    omni_dialog,
-};
+use relega::omni::prelude::*;
 use relega_storage::MemoryStore;
 use serde::{Deserialize, Serialize};
 

@@ -80,7 +80,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --no-default-features -p
 
 | Крейт | Назначение | Границы (`cargo relega graph`) |
 | --- | --- | --- |
-| [`relega`](../../src/lib.rs) | Фасад с моделями Telegram, клиентом, `prelude`, роутером/сценами, `Ctx`, `CallbackAnswerLayer`, `business` и API акторов | `reqwest` и `flow` включены по умолчанию; `dialog`, `i18n`, `fluent`, `webapp`, `regex`, `ureq`, `tokio`, `axum`, `metrics` и `storage` подключаются опционально |
+| [`relega`](../../src/lib.rs) | Зонтичный фасад с нейтральным `core`, общей `prelude` и канальными фасадами (`telegram`, `discord`, `omni`, `web`), каждый со своей `prelude` | `telegram`, `reqwest` и `flow` включены по умолчанию; `discord*`, `omni*`, `web`, `dialog`, `i18n`, `fluent`, `webapp`, `regex`, `ureq`, `tokio`, `axum`, `metrics` и `storage` подключаются опционально |
 | [`relega-core`](../../crates/core/README.md) | Типизированные акторы, агрегаты, контракты сообщений, плагины, маршруты, короткие ожидания, сцены, форматирование, клавиатуры и опциональный CBOR (`RLCB`) | `no_std` с `alloc`. `cbor`, `regex` и `telegram` вынесены под фичи |
 | [`relega-macros`](../../crates/macros/README.md) | `#[derive(BotCommands)]`, `#[derive(CallbackData)]`, `#[derive(Scene)]`, `#[derive(FlowStep)]`, `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`, `dialog!`, `t!` и `t_plural!` | Только стандартный `proc_macro`; без внешних зависимостей |
 | [`relega-telegram-types`](../../crates/telegram-types/README.md) | Сгенерированные типы Telegram Bot API 10.5, serde-кодеки, `method_info`, `update_info`, примитивы (`ChatId`, `TelegramEnvironment`) | Зависимости рантайма ограничены `serde` и `serde_json`. Проверка тотальности покрывает пути декодирования |

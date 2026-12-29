@@ -22,7 +22,7 @@ Relega разделяет сервисы приложения, состояни�
 Опишите структуру зависимостей с общими ресурсами бота (пул соединений к БД, клиент Telegram, каталог i18n, сборщик метрик) и реализуйте `Provides<T>` для каждого сервиса:
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 #[derive(Clone)]
 struct AppDeps {
@@ -69,7 +69,7 @@ async fn my_bookings(Res(db): Res<DbPool>, ctx: Ctx) -> BotResult {
 Вместо того чтобы повторять проверки `if !is_admin(user)` в каждом обработчике и рисковать забыть их на новом маршруте, повесьте `.authorize(check, on_deny)` на роутер или сцену:
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 struct MediaAdmin {
     collection_id: i64,
@@ -123,7 +123,7 @@ let admin_routes = Router::new()
 
 ```rust
 use relega::bot::Context;
-use relega::model::Update;
+use relega::telegram::model::Update;
 use relega::router::FromContext;
 
 struct UpdateId(i64);

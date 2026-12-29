@@ -5,8 +5,7 @@ Relega's zero-dependency `relega-macros` crate extends the same compile-time saf
 ## Slash Commands, Choices & Context Menus
 
 ```rust
-use relega::discord::{ContextCommands, SlashChoice, SlashCommands};
-use relega::discord::types::{MessageId, Permissions, UserId};
+use relega::discord::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SlashChoice)]
 enum DeployEnv {
