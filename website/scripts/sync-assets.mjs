@@ -21,7 +21,10 @@ function syncDir(srcRel, dstRel) {
 syncDir('docs/diagrams', 'diagrams');
 syncDir('docs/assets', 'assets');
 
-// Clear previous dist/ before Astro + Pagefind run so stale post-build redirects are never indexed
+// Clear previous dist/ and Astro content stores before Astro + Pagefind run so
+// Expressive Code CSS hashes and post-build redirects never go stale across builds
 rmSync(path.join(websiteDir, 'dist'), { recursive: true, force: true });
+rmSync(path.join(websiteDir, '.astro'), { recursive: true, force: true });
+rmSync(path.join(websiteDir, 'node_modules', '.astro'), { recursive: true, force: true });
 
 console.log('Synced docs/diagrams and docs/assets into website/public/');

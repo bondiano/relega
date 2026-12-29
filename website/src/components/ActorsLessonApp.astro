@@ -1,0 +1,338 @@
+---
+import '../styles/tokens.css';
+import '../styles/header.css';
+import '../styles/actors-course.css';
+import SiteHeader from './SiteHeader.astro';
+import SiteFooter from './SiteFooter.astro';
+import { ACTORS_LESSONS, pickLessonCopy, type ActorLesson } from '../lib/actors-course';
+import { highlightCode } from '../lib/highlight';
+import { alternateLocaleUrl, withBase, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+  lesson: ActorLesson;
+}
+
+const { locale, lesson } = Astro.props;
+const isRu = locale === 'ru';
+const copy = pickLessonCopy(lesson, locale);
+const pathname = Astro.url.pathname;
+const enAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'en')}`;
+const ruAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'ru')}`;
+
+const prefix = isRu ? '/ru' : '';
+const hubUrl = withBase(`${prefix}/course/`);
+const courseIndexUrl = withBase(`${prefix}/course/actors/`);
+const distUrl = withBase(`${prefix}/course/distributed-systems/`);
+const docUrl = lesson.docSlug ? withBase(`${prefix}/docs/${lesson.docSlug}/`) : null;
+
+const currentIdx = ACTORS_LESSONS.findIndex((item) => item.slug === lesson.slug);
+const prevLesson = currentIdx > 0 ? ACTORS_LESSONS[currentIdx - 1] : null;
+const nextLesson = currentIdx < ACTORS_LESSONS.length - 1 ? ACTORS_LESSONS[currentIdx + 1] : null;
+
+const renderedCode = await Promise.all(
+  copy.codeBlocks.map(async (block) => ({
+    ...block,
+    html: await highlightCode(block.code, block.lang),
+  })),
+);
+
+const ui = isRu
+  ? {
+      sidebarTitle: 'Уроки курса',
+      courseIndex: '← Программа курса',
+      allCourses: 'Все курсы',
+      relatedDoc: 'Связанная глава документации',
+      quizTitle: 'Мини-квиз для зачёта урока',
+      markDoneBtn: 'Отметить урок пройденным',
+      doneLabel: 'Урок засчитан',
+      nextCourse: 'Курс 02: Распределённые системы →',
+      lessonOf: `Урок ${lesson.num} из 10`,
+    }
+  : {
+      sidebarTitle: 'Course Lessons',
+      courseIndex: '← Course syllabus',
+      allCourses: 'All courses',
+      relatedDoc: 'Related documentation chapter',
+      quizTitle: 'Mini-Quiz to Complete This Lesson',
+      markDoneBtn: 'Mark lesson completed',
+      doneLabel: 'Lesson completed',
+      nextCourse: 'Course 02: Distributed Systems →',
+      lessonOf: `Lesson ${lesson.num} of 10`,
+    };
+---
+
+<!doctype html>
+<html lang={locale} data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>{lesson.num} · {copy.title} · Relega</title>
+    <meta name="description" content={copy.summary} />
+    <link rel="icon" href={withBase('/favicon.svg')} type="image/svg+xml" />
+    <link rel="alternate" hreflang="en" href={enAlt} />
+    <link rel="alternate" hreflang="ru" href={ruAlt} />
+    <script is:inline>
+      (() => {
+        try {
+          const stored = localStorage.getItem('starlight-theme');
+          document.documentElement.dataset.theme = stored === 'dark' || stored === 'light' ? stored : 'light';
+        } catch {}
+      })();
+    </script>
+  </head>
+  <body
+    class="relega-actors-course"
+    data-locale={locale}
+    data-lesson-slug={lesson.slug}
+    data-lab-id={lesson.lab ?? ''}
+  >
+    <header class="relega-masthead-outer">
+      <SiteHeader
+        locale={locale}
+        active="course"
+        pathname={pathname}
+        searchMode="pagefind"
+        includeMobileDrawer={true}
+      />
+    </header>
+
+    <div class="ac-main-wrap">
+      <div class="ac-shell">
+        <aside class="ac-sidebar" aria-label={ui.sidebarTitle}>
+          <div class="ac-sidebar-head">
+            <span>{ui.sidebarTitle}</span>
+            <span id="ac-progress-count">0/10</span>
+          </div>
+          <nav class="ac-nav">
+            {
+              ACTORS_LESSONS.map((item) => {
+                const itemCopy = pickLessonCopy(item, locale);
+                const href = withBase(`${prefix}/course/actors/${item.slug}/`);
+                return (
+                  <a
+                    href={href}
+                    class:list={['ac-nav-link', item.slug === lesson.slug && 'is-active']}
+                    data-nav-slug={item.slug}
+                  >
+                    <span class="ac-nav-num" data-nav-num={item.num}>{item.num}</span>
+                    <span>{itemCopy.shortTitle}</span>
+                  </a>
+                );
+              })
+            }
+          </nav>
+        </aside>
+
+        <article class="ac-article">
+          <div class="ac-article-top">
+            <span>
+              <a href={hubUrl}>{ui.allCourses}</a> / <a href={courseIndexUrl}>{ui.courseIndex}</a>
+            </span>
+            <span>{ui.lessonOf} · {copy.duration}</span>
+          </div>
+
+          <h1>{copy.title}</h1>
+          <p class="ac-article-lead">{copy.summary}</p>
+
+          {
+            copy.sections.map((section) => (
+              <section class="ac-section">
+                <h2>{section.heading}</h2>
+                {section.paragraphs.map((p) => <p>{p}</p>)}
+                {section.bullets && (
+                  <ul>
+                    {section.bullets.map((b) => <li>{b}</li>)}
+                  </ul>
+                )}
+                {section.callout && (
+                  <div class="ac-callout">
+                    <span class="ac-callout-label">{section.callout.label}</span>
+                    <p>{section.callout.text}</p>
+                  </div>
+                )}
+              </section>
+            ))
+          }
+
+          {
+            lesson.lab && copy.labTitle && (
+              <section class="ac-lab-block" aria-labelledby="ac-lab-heading">
+                <div class="ac-lab-head">
+                  <h2 id="ac-lab-heading">{copy.labTitle}</h2>
+                  {copy.labIntro && <p>{copy.labIntro}</p>}
+                </div>
+                <div id="ac-lab-mount" class="ac-lab-mount" />
+              </section>
+            )
+          }
+
+          {
+            renderedCode.map((block) => (
+              <div class="ac-code-card relega-dark-shiki">
+                <div class="ac-code-head">
+                  <span>{block.title}</span>
+                  <span>{block.lang.toUpperCase()}</span>
+                </div>
+                <Fragment set:html={block.html} />
+              </div>
+            ))
+          }
+
+          {
+            docUrl && (
+              <p>
+                <a href={docUrl}>{ui.relatedDoc} →</a>
+              </p>
+            )
+          }
+
+          <section class="ac-quiz" aria-labelledby="ac-quiz-heading">
+            <h2 id="ac-quiz-heading">{ui.quizTitle}</h2>
+            <div id="ac-quiz-root">
+              {
+                copy.quiz.map((q, qIdx) => (
+                  <div class="ac-quiz-item" data-quiz-idx={qIdx} data-correct={q.correctIndex}>
+                    <p class="ac-quiz-prompt">{qIdx + 1}. {q.prompt}</p>
+                    <div class="ac-quiz-options">
+                      {q.options.map((opt, oIdx) => (
+                        <button type="button" class="ac-quiz-opt" data-opt-idx={oIdx}>
+                          {opt}
+                        </button>
+                      ))}
+                    </div>
+                    <p class="ac-quiz-explain" hidden>{q.explanation}</p>
+                  </div>
+                ))
+              }
+            </div>
+            <div class="ac-quiz-footer">
+              <span id="ac-quiz-score">0 / {copy.quiz.length}</span>
+              <button
+                type="button"
+                class="btn-secondary"
+                id="ac-mark-done"
+                data-done-text={ui.doneLabel}
+              >
+                {ui.markDoneBtn}
+              </button>
+            </div>
+          </section>
+
+          <nav class="ac-pager" aria-label="Lesson pagination">
+            {
+              prevLesson ? (
+                <a
+                  class="btn-limestone"
+                  href={withBase(`${prefix}/course/actors/${prevLesson.slug}/`)}
+                >
+                  ← {prevLesson.num} · {pickLessonCopy(prevLesson, locale).shortTitle}
+                </a>
+              ) : (
+                <a class="btn-limestone" href={courseIndexUrl}>{ui.courseIndex}</a>
+              )
+            }
+            {
+              nextLesson ? (
+                <a
+                  class="btn-primary"
+                  href={withBase(`${prefix}/course/actors/${nextLesson.slug}/`)}
+                >
+                  {nextLesson.num} · {pickLessonCopy(nextLesson, locale).shortTitle} →
+                </a>
+              ) : (
+                <a class="btn-primary" href={distUrl}>{ui.nextCourse}</a>
+              )
+            }
+          </nav>
+        </article>
+      </div>
+    </div>
+
+    <footer class="relega-footer-plinth">
+      <div class="relega-footer-plinth-inner">
+        <SiteFooter locale={locale} variant="plinth" />
+      </div>
+    </footer>
+
+    <script>
+      import { mountActorsLab, type ActorsLabId } from '../lib/actors-labs';
+      import { markActorLessonComplete, readCourseProgress } from '../lib/course-progress';
+
+      const body = document.body;
+      const locale = body.dataset.locale === 'ru' ? 'ru' : 'en';
+      const slug = body.dataset.lessonSlug || '';
+      const labId = body.dataset.labId as ActorsLabId | '';
+
+      if (labId) {
+        const mountEl = document.getElementById('ac-lab-mount');
+        if (mountEl) {
+          mountActorsLab(labId, mountEl, locale);
+        }
+      }
+
+      function syncSidebar() {
+        const state = readCourseProgress();
+        const done = new Set(state.actors.completed);
+        const countEl = document.getElementById('ac-progress-count');
+        if (countEl) countEl.textContent = `${done.size}/10`;
+        document.querySelectorAll<HTMLElement>('[data-nav-slug]').forEach((link) => {
+          const s = link.dataset.navSlug;
+          const numEl = link.querySelector<HTMLElement>('[data-nav-num]');
+          if (s && done.has(s)) {
+            link.classList.add('is-done');
+            if (numEl) numEl.textContent = '✓';
+          }
+        });
+        const markBtn = document.getElementById('ac-mark-done');
+        if (markBtn && done.has(slug)) {
+          markBtn.textContent = `✓ ${markBtn.dataset.doneText || 'Completed'}`;
+        }
+      }
+
+      const quizRoot = document.getElementById('ac-quiz-root');
+      const scoreEl = document.getElementById('ac-quiz-score');
+      const items = quizRoot ? Array.from(quizRoot.querySelectorAll<HTMLElement>('.ac-quiz-item')) : [];
+      const correctAnswered = new Set<number>();
+      const totalQuestions = items.length;
+
+      quizRoot?.addEventListener('click', (ev) => {
+        const btn = ev.target instanceof Element ? ev.target.closest<HTMLButtonElement>('.ac-quiz-opt') : null;
+        if (!btn) return;
+        const card = btn.closest<HTMLElement>('.ac-quiz-item');
+        if (!card) return;
+        const qIdx = Number(card.dataset.quizIdx);
+        const correct = Number(card.dataset.correct);
+        const chosen = Number(btn.dataset.optIdx);
+
+        card.querySelectorAll<HTMLButtonElement>('.ac-quiz-opt').forEach((optBtn) => {
+          optBtn.classList.remove('is-correct', 'is-wrong');
+          const oIdx = Number(optBtn.dataset.optIdx);
+          if (oIdx === correct) optBtn.classList.add('is-correct');
+          else if (oIdx === chosen) optBtn.classList.add('is-wrong');
+        });
+        const explain = card.querySelector<HTMLElement>('.ac-quiz-explain');
+        if (explain) explain.hidden = false;
+
+        if (chosen === correct) {
+          correctAnswered.add(qIdx);
+        }
+        if (scoreEl) scoreEl.textContent = `${correctAnswered.size} / ${totalQuestions}`;
+        if (correctAnswered.size === totalQuestions && slug) {
+          markActorLessonComplete(slug, correctAnswered.size);
+          syncSidebar();
+        }
+      });
+
+      document.getElementById('ac-mark-done')?.addEventListener('click', () => {
+        if (slug) {
+          markActorLessonComplete(slug, correctAnswered.size);
+          syncSidebar();
+        }
+      });
+
+      syncSidebar();
+    </script>
+  </body>
+</html>

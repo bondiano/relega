@@ -1,0 +1,193 @@
+---
+import '../styles/tokens.css';
+import '../styles/header.css';
+import '../styles/observer-course.css';
+import SiteHeader from './SiteHeader.astro';
+import SiteFooter from './SiteFooter.astro';
+import { alternateLocaleUrl, withBase, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const isRu = locale === 'ru';
+const pathname = Astro.url.pathname;
+const enAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'en')}`;
+const ruAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'ru')}`;
+const prefix = isRu ? '/ru' : '';
+const hubUrl = withBase(`${prefix}/course/`);
+
+const ui = isRu
+  ? {
+      metaTitle: 'Мини-курс по администрированию через TUI (relega-observer в браузере)',
+      metaDescription:
+        '10 практических инцидентов и Chaos Lab прямо в браузере в настоящем Rust TUI relega-observer (WebAssembly + ratzilla поверх relega-cluster::sim и MemoryDurableHost).',
+      heading: 'TUI-администрирование: relega-observer',
+      backHub: '← Все курсы',
+      loading: 'Загрузка WebAssembly relega-observer (ratatui + relega-cluster::sim)…',
+      focusHint: 'Кликните по терминалу для управления с клавиатуры или мыши',
+      noColor: 'NO_COLOR',
+      noMotion: '--no-motion',
+      keypad: 'Клавиши',
+      expand: 'Широкий TUI',
+      chaosLabel: 'Chaos Lab:',
+      chaosSplit: 'Разрыв {1,2} | {3}',
+      chaosHeal: 'Восстановить сеть',
+      chaosCrash: 'Уронить node-2',
+      chaosRestart: 'Поднять node-2',
+      chaosDrop: 'Потеря пакета',
+      chaosDelay: 'Задержка пакета',
+      chaosDisk: 'Сбой диска',
+      chaosPanic: 'Паника актора',
+      chaosBurst: 'Всплеск mailbox',
+      chaosUnknown: 'Unknown Outbox',
+    }
+  : {
+      metaTitle: 'TUI Cluster & Actor Operations Mini-Course (relega-observer in Browser)',
+      metaDescription:
+        '10 hands-on production incidents plus an open Chaos Lab running the real Rust relega-observer TUI in WebAssembly over relega-cluster::sim and MemoryDurableHost.',
+      heading: 'TUI Operations: relega-observer',
+      backHub: '← All courses',
+      loading: 'Loading relega-observer WebAssembly (ratatui + relega-cluster::sim)…',
+      focusHint: 'Click terminal to drive with keyboard or mouse',
+      noColor: 'NO_COLOR',
+      noMotion: '--no-motion',
+      keypad: 'Keypad',
+      expand: 'Wide TUI',
+      chaosLabel: 'Chaos Lab:',
+      chaosSplit: 'Split {1,2} | {3}',
+      chaosHeal: 'Heal network',
+      chaosCrash: 'Crash node-2',
+      chaosRestart: 'Restart node-2',
+      chaosDrop: 'Drop packet',
+      chaosDelay: 'Delay packet',
+      chaosDisk: 'Fail disk write',
+      chaosPanic: 'Actor panic',
+      chaosBurst: 'Mailbox burst',
+      chaosUnknown: 'Unknown Outbox',
+    };
+---
+
+<!doctype html>
+<html lang={locale} data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>{ui.metaTitle}</title>
+    <meta name="description" content={ui.metaDescription} />
+    <link rel="icon" href={withBase('/favicon.svg')} type="image/svg+xml" />
+    <link rel="alternate" hreflang="en" href={enAlt} />
+    <link rel="alternate" hreflang="ru" href={ruAlt} />
+    <script is:inline>
+      (() => {
+        try {
+          const stored = localStorage.getItem('starlight-theme');
+          document.documentElement.dataset.theme = stored === 'dark' || stored === 'light' ? stored : 'light';
+        } catch {}
+      })();
+    </script>
+  </head>
+  <body class="relega-observer-course" data-locale={locale}>
+    <header class="relega-masthead-outer">
+      <SiteHeader
+        locale={locale}
+        active="course"
+        pathname={pathname}
+        searchMode="pagefind"
+        includeMobileDrawer={true}
+      />
+    </header>
+
+    <main class="obs-main">
+      <section class="obs-topbar">
+        <div class="obs-topbar-left">
+          <a class="btn-limestone" href={hubUrl} style="padding:0.32rem 0.68rem;font-size:0.82rem">{ui.backHub}</a>
+          <h1>{ui.heading}</h1>
+        </div>
+        <div class="obs-case-pills" id="obs-case-pills" role="navigation" aria-label="Incident cases" />
+      </section>
+
+      <div class="obs-workstation" id="obs-workstation">
+        <aside class="obs-dossier" id="obs-dossier" aria-label="Incident dossier" />
+
+        <section class="obs-stage" id="obs-stage" aria-label="Live relega-observer TUI">
+          <div class="obs-stage-bar" id="obs-stage-bar">
+            <div class="obs-stage-meta">
+              <span class="obs-focus-dot" aria-hidden="true"></span>
+              <strong id="obs-active-node">node-1 · hub</strong>
+              <span>{ui.focusHint}</span>
+            </div>
+            <div class="obs-stage-tools">
+              <button type="button" class="obs-tool-btn" data-obs-act="toggle-color">{ui.noColor}</button>
+              <button type="button" class="obs-tool-btn" data-obs-act="toggle-motion">{ui.noMotion}</button>
+              <button type="button" class="obs-tool-btn" data-obs-act="toggle-keypad">{ui.keypad}</button>
+              <button type="button" class="obs-tool-btn" data-obs-act="toggle-expand">{ui.expand}</button>
+            </div>
+          </div>
+
+          <div class="obs-chaos-bar" id="obs-chaos-bar" hidden>
+            <span class="obs-chaos-label">{ui.chaosLabel}</span>
+            <button type="button" class="obs-chaos-btn" data-chaos="split">{ui.chaosSplit}</button>
+            <button type="button" class="obs-chaos-btn" data-chaos="heal">{ui.chaosHeal}</button>
+            <button type="button" class="obs-chaos-btn" data-chaos="crash_node">{ui.chaosCrash}</button>
+            <button type="button" class="obs-chaos-btn" data-chaos="restart_node">{ui.chaosRestart}</button>
+            <button type="button" class="obs-chaos-btn" data-chaos="drop_packet">{ui.chaosDrop}</button>
+            <button type="button" class="obs-chaos-btn" data-chaos="delay_packet">{ui.chaosDelay}</button>
+            <button type="button" class="obs-chaos-btn" data-chaos="fail_disk">{ui.chaosDisk}</button>
+            <button type="button" class="obs-chaos-btn" data-chaos="actor_panic">{ui.chaosPanic}</button>
+            <button type="button" class="obs-chaos-btn" data-chaos="mailbox_burst">{ui.chaosBurst}</button>
+            <button type="button" class="obs-chaos-btn" data-chaos="inject_unknown">{ui.chaosUnknown}</button>
+            <span class="obs-chaos-status" id="obs-chaos-status" />
+          </div>
+
+          <div class="obs-terminal-host" id="obs-terminal">
+            <div class="obs-loading" id="obs-loading">
+              <span>{ui.loading}</span>
+            </div>
+          </div>
+
+          <div class="obs-keypad" aria-label="On-screen TUI controls">
+            <div class="obs-keypad-row">
+              <button type="button" class="obs-key" data-vkey="0">0:Hub</button>
+              <button type="button" class="obs-key" data-vkey="1">1:Over</button>
+              <button type="button" class="obs-key" data-vkey="2">2:Act</button>
+              <button type="button" class="obs-key" data-vkey="3">3:Rte</button>
+              <button type="button" class="obs-key" data-vkey="4">4:Dur</button>
+              <button type="button" class="obs-key" data-vkey="5">5:Clu</button>
+              <button type="button" class="obs-key" data-vkey="6">6:Tap</button>
+              <button type="button" class="obs-key" data-vkey="7">7:Agt</button>
+              <button type="button" class="obs-key" data-vkey="8">8:Chn</button>
+            </div>
+            <div class="obs-keypad-row">
+              <button type="button" class="obs-key" data-vkey="ArrowUp">↑</button>
+              <button type="button" class="obs-key" data-vkey="ArrowDown">↓</button>
+              <button type="button" class="obs-key" data-vkey="Tab">Tab</button>
+              <button type="button" class="obs-key" data-vkey="Enter">Enter</button>
+              <button type="button" class="obs-key" data-vkey="Escape">Esc</button>
+              <button type="button" class="obs-key" data-vkey="p" data-vctrl="1">Ctrl+P</button>
+              <button type="button" class="obs-key" data-vkey="[">[ Node</button>
+              <button type="button" class="obs-key" data-vkey="]">Node ]</button>
+              <button type="button" class="obs-key" data-vkey="y">y</button>
+            </div>
+            <div class="obs-keypad-row" id="obs-keypad-context" />
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <footer class="relega-footer-plinth">
+      <div class="relega-footer-plinth-inner">
+        <SiteFooter locale={locale} variant="plinth" />
+      </div>
+    </footer>
+
+    <script>
+      import { mountObserverWorkstation } from '../lib/observer-workstation';
+
+      const locale = document.body.dataset.locale === 'ru' ? 'ru' : 'en';
+      void mountObserverWorkstation(locale);
+    </script>
+  </body>
+</html>

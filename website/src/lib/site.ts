@@ -53,14 +53,14 @@ export interface SectionMeta {
 }
 
 /**
- * 7 documentation sections mapped onto the 5 Relega Atlas layer colors.
+ * 7 documentation sections mapped onto the 5 industrial drafting layer pigments.
  * Keys match the group labels configured in astro.config.mjs.
  */
 export const SECTION_TRACKS: SectionMeta[] = [
   {
     id: 'getting-started',
     layer: 'core',
-    code: 'BUS-01',
+    code: 'SEC-01',
     en: 'Getting Started',
     ru: 'Быстрый старт',
     defaultOpen: true,
@@ -68,42 +68,42 @@ export const SECTION_TRACKS: SectionMeta[] = [
   {
     id: 'telegram',
     layer: 'channels',
-    code: 'BUS-02',
+    code: 'SEC-02',
     en: 'Building Telegram Bots',
     ru: 'Telegram-боты',
   },
   {
     id: 'discord-omni',
     layer: 'channels',
-    code: 'BUS-03',
+    code: 'SEC-03',
     en: 'Discord & Omni-Channel',
     ru: 'Discord и омниканальность',
   },
   {
     id: 'testing-ops',
     layer: 'runtime',
-    code: 'BUS-04',
+    code: 'SEC-04',
     en: 'Testing & Production',
     ru: 'Тестирование и продакшен',
   },
   {
     id: 'beyond-telegram',
     layer: 'cluster',
-    code: 'BUS-05',
+    code: 'SEC-05',
     en: 'Beyond Telegram',
     ru: 'За пределами Telegram',
   },
   {
     id: 'migrations',
     layer: 'storage',
-    code: 'BUS-06',
+    code: 'SEC-06',
     en: 'Migrations & Landscape',
     ru: 'Миграции и обзор экосистемы',
   },
   {
     id: 'reference',
     layer: 'runtime',
-    code: 'BUS-07',
+    code: 'SEC-07',
     en: 'Reference & Internals',
     ru: 'Справочник и устройство проекта',
   },
@@ -118,7 +118,8 @@ export const UI_COPY = {
   en: {
     brandLabel: 'Relega home',
     navDocs: 'Docs',
-    navAtlas: 'Atlas',
+    navAtlas: 'Architecture',
+    navCourse: 'Courses',
     navApi: 'API',
     search: 'Search',
     searchPlaceholder: 'Search documentation…',
@@ -129,11 +130,13 @@ export const UI_COPY = {
     langLabel: 'Language',
     docsIntroSection: 'Overview',
     zoomHint: 'Click diagram to inspect larger',
-    footerTagline: 'Typed Rust framework for stateful actors, Telegram Bot API 10.5, native Discord v10, and multi-channel systems.',
+    footerTagline:
+      'Typed Rust framework for stateful actors, double-entry transactional ledgers, Paxos clusters, and Telegram/Discord/LLM bots.',
     footerLinks: {
       docs: 'Documentation',
-      atlas: 'Interactive Atlas',
-      api: 'Rustdoc API',
+      atlas: 'Architecture',
+      course: 'Courses',
+      api: 'API Reference',
       examples: 'Examples',
       github: 'GitHub',
     },
@@ -144,7 +147,8 @@ export const UI_COPY = {
   ru: {
     brandLabel: 'Relega, главная',
     navDocs: 'Документация',
-    navAtlas: 'Атлас',
+    navAtlas: 'Архитектура',
+    navCourse: 'Курсы',
     navApi: 'API',
     search: 'Поиск',
     searchPlaceholder: 'Поиск по документации…',
@@ -155,10 +159,12 @@ export const UI_COPY = {
     langLabel: 'Язык',
     docsIntroSection: 'Введение',
     zoomHint: 'Нажмите на схему, чтобы открыть крупнее',
-    footerTagline: 'Типизированный Rust-фреймворк для stateful-акторов, Telegram Bot API 10.5, нативного Discord v10 и омниканальных систем.',
+    footerTagline:
+      'Типизированный Rust-фреймворк для stateful-акторов, транзакционных леджеров, Paxos-кластеров и ботов Telegram/Discord/LLM.',
     footerLinks: {
       docs: 'Документация',
-      atlas: 'Интерактивный атлас',
+      atlas: 'Архитектура',
+      course: 'Курсы',
       api: 'Справочник API',
       examples: 'Примеры',
       github: 'GitHub',

@@ -1,0 +1,159 @@
+---
+import '../styles/tokens.css';
+import '../styles/header.css';
+import '../styles/actors-course.css';
+import SiteHeader from './SiteHeader.astro';
+import SiteFooter from './SiteFooter.astro';
+import { ACTORS_LESSONS, pickLessonCopy } from '../lib/actors-course';
+import { alternateLocaleUrl, withBase, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const isRu = locale === 'ru';
+const pathname = Astro.url.pathname;
+const enAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'en')}`;
+const ruAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'ru')}`;
+const prefix = isRu ? '/ru' : '';
+const hubUrl = withBase(`${prefix}/course/`);
+const firstLessonUrl = withBase(`${prefix}/course/actors/${ACTORS_LESSONS[0].slug}/`);
+const distUrl = withBase(`${prefix}/course/distributed-systems/`);
+
+const ui = isRu
+  ? {
+      metaTitle: 'Базовый курс по акторам на Rust и Relega',
+      metaDescription:
+        '10 последовательных уроков и 5 интерактивных лабораторий по акторной модели в Rust и Relega: mailbox, backpressure, decide -> evolve, карантин, outbox и Consistent Hash Ring.',
+      heading: 'Базовый курс по акторам',
+      lead: '10 уроков, 5 интерактивных лабораторий в браузере и квизы. Разбираем акторную модель с нуля на реальных типах relega-core, relega-tokio, relega-storage и relega-cluster-net.',
+      startBtn: 'Начать с урока 01',
+      hubBtn: '← Все курсы',
+      nextCourseBtn: 'Далее: Распределённые системы →',
+      labBadge: 'Лаборатория',
+    }
+  : {
+      metaTitle: 'Actor Model Fundamentals in Rust & Relega',
+      metaDescription:
+        '10 lessons and 5 browser-native interactive labs teaching the Actor Model with real Relega crates: bounded mailboxes, decide -> evolve, quarantine budgets, fenced outboxes, and consistent hashing.',
+      heading: 'Actor Model Fundamentals',
+      lead: '10 structured lessons, 5 interactive labs, and comprehension quizzes grounded in real relega-core, relega-tokio, relega-storage, and relega-cluster-net primitives.',
+      startBtn: 'Start Lesson 01',
+      hubBtn: '← All courses',
+      nextCourseBtn: 'Next: Distributed Systems →',
+      labBadge: 'Interactive Lab',
+    };
+---
+
+<!doctype html>
+<html lang={locale} data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>{ui.metaTitle}</title>
+    <meta name="description" content={ui.metaDescription} />
+    <link rel="icon" href={withBase('/favicon.svg')} type="image/svg+xml" />
+    <link rel="alternate" hreflang="en" href={enAlt} />
+    <link rel="alternate" hreflang="ru" href={ruAlt} />
+    <script is:inline>
+      (() => {
+        try {
+          const stored = localStorage.getItem('starlight-theme');
+          document.documentElement.dataset.theme = stored === 'dark' || stored === 'light' ? stored : 'light';
+        } catch {}
+      })();
+    </script>
+  </head>
+  <body class="relega-actors-course" data-locale={locale}>
+    <header class="relega-masthead-outer">
+      <SiteHeader
+        locale={locale}
+        active="course"
+        pathname={pathname}
+        searchMode="pagefind"
+        includeMobileDrawer={true}
+      />
+    </header>
+
+    <div class="ac-main-wrap">
+      <section class="ac-hero">
+        <div class="ac-hero-inner">
+          <div>
+            <h1>{ui.heading}</h1>
+            <p>{ui.lead}</p>
+          </div>
+          <div class="ac-hero-actions">
+            <a class="btn-limestone" href={hubUrl}>{ui.hubBtn}</a>
+            <a class="btn-primary" href={firstLessonUrl} id="ac-continue-btn">{ui.startBtn}</a>
+          </div>
+        </div>
+      </section>
+
+      <main class="ac-index-body">
+        <ol class="ac-syllabus">
+          {
+            ACTORS_LESSONS.map((lesson) => {
+              const c = pickLessonCopy(lesson, locale);
+              const href = withBase(`${prefix}/course/actors/${lesson.slug}/`);
+              return (
+                <li class="ac-syllabus-item" data-lesson-slug={lesson.slug}>
+                  <a href={href}>
+                    <span class="ac-syllabus-num" data-lesson-num={lesson.num}>{lesson.num}</span>
+                    <span class="ac-syllabus-copy">
+                      <strong>{c.title}</strong>
+                      <span>{c.summary}</span>
+                    </span>
+                    <span class="ac-syllabus-tags">
+                      {lesson.lab && <span class="ac-pill ac-pill--lab">{ui.labBadge}</span>}
+                      <span class="ac-pill">{c.duration}</span>
+                    </span>
+                  </a>
+                </li>
+              );
+            })
+          }
+        </ol>
+
+        <div class="ac-pager">
+          <a class="btn-limestone" href={hubUrl}>{ui.hubBtn}</a>
+          <a class="btn-secondary" href={distUrl}>{ui.nextCourseBtn}</a>
+        </div>
+      </main>
+    </div>
+
+    <footer class="relega-footer-plinth">
+      <div class="relega-footer-plinth-inner">
+        <SiteFooter locale={locale} variant="plinth" />
+      </div>
+    </footer>
+
+    <script>
+      import { readCourseProgress } from '../lib/course-progress';
+
+      const done = new Set(readCourseProgress().actors.completed);
+      const isRu = document.body.dataset.locale === 'ru';
+      let nextUnfinishedHref: string | null = null;
+      document.querySelectorAll<HTMLElement>('[data-lesson-slug]').forEach((item) => {
+        const slug = item.dataset.lessonSlug;
+        if (!slug) return;
+        const numEl = item.querySelector<HTMLElement>('[data-lesson-num]');
+        if (done.has(slug)) {
+          item.classList.add('is-done');
+          if (numEl) numEl.textContent = '✓';
+        } else if (!nextUnfinishedHref) {
+          nextUnfinishedHref = item.querySelector('a')?.getAttribute('href') ?? null;
+        }
+      });
+
+      const cta = document.getElementById('ac-continue-btn') as HTMLAnchorElement | null;
+      if (cta && done.size > 0 && nextUnfinishedHref) {
+        cta.href = nextUnfinishedHref;
+        cta.textContent = isRu
+          ? `Продолжить (${done.size}/10)`
+          : `Continue (${done.size}/10)`;
+      }
+    </script>
+  </body>
+</html>

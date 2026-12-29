@@ -1,0 +1,19 @@
+---
+import ActorsLessonApp from '../../../../../components/ActorsLessonApp.astro';
+import { ACTORS_LESSONS, type ActorLesson } from '../../../../../lib/actors-course';
+
+export function getStaticPaths() {
+  return ACTORS_LESSONS.map((lesson) => ({
+    params: { slug: lesson.slug },
+    props: { lesson },
+  }));
+}
+
+interface Props {
+  lesson: ActorLesson;
+}
+
+const { lesson } = Astro.props;
+---
+
+<ActorsLessonApp locale="ru" lesson={lesson} />

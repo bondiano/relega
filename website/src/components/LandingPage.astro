@@ -4,9 +4,11 @@ import '../styles/header.css';
 import '../styles/landing.css';
 import SiteHeader from './SiteHeader.astro';
 import SiteFooter from './SiteFooter.astro';
-import HeroBlueprint from './HeroBlueprint.astro';
+import HeroParallaxStack from './HeroParallaxStack.astro';
 import CodePanel from './CodePanel.astro';
+import { highlightCode } from '../lib/highlight';
 import { LANDING_COPY } from '../lib/landing-content';
+import { formatRichText } from '../lib/rich-text';
 import { alternateLocaleUrl, withBase, type Locale } from '../lib/site';
 
 interface Props {
@@ -16,28 +18,20 @@ interface Props {
 const { locale } = Astro.props;
 const copy = LANDING_COPY[locale];
 const docPrefix = locale === 'ru' ? '/ru/docs/' : '/docs/';
-const atlasBase = locale === 'ru' ? withBase('/ru/atlas/') : withBase('/atlas/');
+const archBase = locale === 'ru' ? withBase('/ru/atlas/') : withBase('/atlas/');
+const courseBase = locale === 'ru' ? withBase('/ru/course/') : withBase('/course/');
 const quickStartHref = withBase(`${docPrefix}bot-api-10.5/`);
+const heroLeadParts = copy.heroLead.split('#![no_std]');
 const pathname = Astro.url.pathname;
 const enAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'en')}`;
 const ruAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'ru')}`;
 
-const miniAtlasLayers =
-  locale === 'ru'
-    ? [
-        { id: 'channels', title: 'Адаптеры', sub: 'Telegram · Discord · Web · ESP32' },
-        { id: 'runtime', title: 'Рантайм', sub: 'relega-tokio · FIFO-очереди' },
-        { id: 'core', title: 'Ядро', sub: 'relega-core · #![no_std]' },
-        { id: 'storage', title: 'Хранилище', sub: 'SQLite · Postgres · Redis' },
-        { id: 'cluster', title: 'Кластер', sub: 'Paxos · TCP+mTLS · TLA+' },
-      ]
-    : [
-        { id: 'channels', title: 'Adapters', sub: 'Telegram · Discord · Web · ESP32' },
-        { id: 'runtime', title: 'Runtime', sub: 'relega-tokio · FIFO queues' },
-        { id: 'core', title: 'Core', sub: 'relega-core · #![no_std]' },
-        { id: 'storage', title: 'Storage', sub: 'SQLite · Postgres · Redis' },
-        { id: 'cluster', title: 'Cluster', sub: 'Paxos · TCP+mTLS · TLA+' },
-      ];
+const heroHighlightedTabs = await Promise.all(
+  copy.heroCodeTabs.map(async (tab) => ({
+    ...tab,
+    html: await highlightCode(tab.code, 'rust'),
+  }))
+);
 ---
 
 <!doctype html>
@@ -67,9 +61,7 @@ const miniAtlasLayers =
           const theme =
             stored === 'dark' || stored === 'light'
               ? stored
-              : window.matchMedia('(prefers-color-scheme: dark)').matches
-                ? 'dark'
-                : 'light';
+              : 'light';
           document.documentElement.dataset.theme = theme;
         } catch {}
       })();
@@ -87,171 +79,342 @@ const miniAtlasLayers =
     </header>
 
     <main id="main-content">
-      <!-- Hero Blueprint -->
-      <section class="landing-hero">
-        <div class="landing-hero-inner">
-          <div class="landing-hero-copy">
-            <h1>
-              {copy.heroTitleStart}
-              <span>{copy.heroTitleAccent}</span>
-            </h1>
-            <p class="landing-hero-lead">{copy.heroLead}</p>
-            <div class="landing-hero-actions">
-              <a class="btn-primary" href={quickStartHref}>
-                <span>{copy.heroPrimaryCta}</span>
+      <!-- First Viewport: Asymmetric Anodized Charcoal | Millimeter Spine | Limestone 2.5D Parallax Double-Spread -->
+      <section class="hero-spread" aria-labelledby="hero-title">
+        <div class="hero-bay">
+          <h1 id="hero-title">
+            {copy.heroTitleLine1}<br />{copy.heroTitleLine2}
+          </h1>
+          <p class="hero-bay-lead">
+            {heroLeadParts.length === 2 ? (
+              <>
+                {heroLeadParts[0]}
+                <span class="hero-inline-nostd">#![no_std]</span>
+                {heroLeadParts[1]}
+              </>
+            ) : (
+              copy.heroLead
+            )}
+          </p>
+
+          <div class="hero-actions">
+            <a class="btn-primary" href={quickStartHref}>{copy.heroPrimaryCta}</a>
+            <a class="btn-secondary" href={archBase}>{copy.heroArchCta}</a>
+            <a class="btn-secondary" href={courseBase}>{copy.heroCourseCta}</a>
+
+            <div class="hero-install-rail">
+              <span><span class="hero-install-sigil">$ </span>{copy.installCmd}</span>
+              <button
+                type="button"
+                class="hero-install-copy"
+                data-copy-code={copy.installCmd}
+                data-copy-label={copy.copyLabel}
+                data-copied-label={copy.copiedLabel}
+                aria-label={copy.copyLabel}
+                title={copy.copyLabel}
+              >
                 <svg
                   viewBox="0 0 24 24"
-                  width="17"
-                  height="17"
+                  width="15"
+                  height="15"
                   fill="none"
                   stroke="currentColor"
-                  stroke-width="2"
+                  stroke-width="1.9"
                   stroke-linecap="round"
                   stroke-linejoin="round"
                   aria-hidden="true"
                 >
-                  <path d="M5 12h14m-6-6 6 6-6 6" />
+                  <rect x="8" y="8" width="12" height="13" rx="2" />
+                  <path d="M15 5V3H4v12h1" />
                 </svg>
-              </a>
-              <a class="btn-secondary" href={atlasBase}>{copy.heroSecondaryCta}</a>
-            </div>
-            <div class="install-strip">
-              <code><span class="prompt-sigil">$</span>{copy.installCmd}</code>
-              <button
-                type="button"
-                class="install-copy-btn"
-                data-copy-code={copy.installCmd}
-                data-copy-label={copy.copyLabel}
-                data-copied-label={copy.copiedLabel}
-              >
-                {copy.copyLabel}
               </button>
             </div>
           </div>
 
-          <HeroBlueprint locale={locale} />
-        </div>
-      </section>
-
-      <!-- 6-Stop 45-degree PCB Bus Journey -->
-      <div class="pcb-route">
-        <!-- Stop 1: Channels (Blue) -->
-        <section class="pcb-stop" data-layer="channels" data-shift="0" aria-labelledby="stop-channels">
-          <span class="pcb-node-marker" aria-hidden="true"></span>
-          <div class="pcb-stop-head">
-            <h2 id="stop-channels">{copy.stops.channels.title}</h2>
-            <p>{copy.stops.channels.lead}</p>
-          </div>
-
-          <div class="channel-tabs-bar" role="tablist" aria-label={copy.stops.channels.title}>
+          <div class="hero-ledger-frame">
+            <div class="hero-ledger-bar">
+              <span class="hero-ledger-dots" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
+              <div class="hero-ledger-tabs" role="tablist">
+                {
+                  heroHighlightedTabs.map((tab, i) => (
+                    <button
+                      type="button"
+                      role="tab"
+                      class="hero-ledger-tab"
+                      aria-selected={i === 0 ? 'true' : 'false'}
+                      data-hero-code-tab={tab.id}
+                    >
+                      {tab.label}
+                    </button>
+                  ))
+                }
+              </div>
+            </div>
             {
-              copy.stops.channels.tabs.map((tab, idx) => (
-                <button
-                  type="button"
-                  role="tab"
-                  class="channel-tab"
-                  id={`tab-${tab.id}`}
-                  aria-controls={`panel-${tab.id}`}
-                  aria-selected={idx === 0 ? 'true' : 'false'}
-                  data-channel-tab={tab.id}
-                >
-                  {tab.label}
-                </button>
+              heroHighlightedTabs.map((tab, i) => (
+                <div
+                  class="hero-ledger-panel"
+                  role="tabpanel"
+                  data-hero-code-panel={tab.id}
+                  hidden={i !== 0}
+                  set:html={tab.html}
+                />
               ))
             }
           </div>
+        </div>
 
-          {
-            copy.stops.channels.tabs.map((tab, idx) => (
-              <div
-                id={`panel-${tab.id}`}
-                role="tabpanel"
-                aria-labelledby={`tab-${tab.id}`}
-                class="channel-panel"
-                data-channel-panel={tab.id}
-                hidden={idx !== 0}
-              >
-                <div class="channel-split">
-                  <CodePanel
-                    code={tab.code}
-                    lang="rust"
-                    title={tab.file}
-                    badge={tab.badge}
-                    focusLines={tab.focusLines}
-                    copyLabel={copy.copyLabel}
-                    copiedLabel={copy.copiedLabel}
-                  />
-                  <div class="channel-aside">
-                    <p>{tab.summary}</p>
-                    <a class="inline-action-link" href={withBase(`${docPrefix}${tab.docSlug}/`)}>
-                      <span>{tab.docLabel}</span>
-                      <span aria-hidden="true">→</span>
-                    </a>
-                  </div>
-                </div>
-              </div>
-            ))
-          }
-        </section>
+        <div class="hero-spine-ruler" aria-hidden="true"></div>
 
-        <!-- Stop 2: Compile-Time Guarantees (Core Teal, shift right via 45-deg PCB bend) -->
-        <section class="pcb-stop" data-layer="core" data-shift="1" aria-labelledby="stop-compile">
-          <svg class="pcb-bend pcb-bend--right" viewBox="0 0 76 76" preserveAspectRatio="none" aria-hidden="true">
-            <path d="M0 0 L0 10 L76 66 L76 76" />
-          </svg>
-          <span class="pcb-node-marker" aria-hidden="true"></span>
-          <div class="pcb-stop-head">
-            <h2 id="stop-compile">{copy.stops.compileTime.title}</h2>
-            <p>{copy.stops.compileTime.lead}</p>
+        <HeroParallaxStack locale={locale} />
+      </section>
+
+      <!-- Bottom Indexed 3-Column Catalog Strip (anchors fold) -->
+      <nav class="hero-catalog-strip" aria-label={locale === 'ru' ? 'Основные разделы' : 'Primary tracks'}>
+        {
+          copy.catalog.map((item) => {
+            const href = item.href.startsWith('#') ? item.href : withBase(item.href);
+            return (
+              <a class="hero-catalog-item" href={href}>
+                <span class="hero-catalog-num">{item.num}</span>
+                <span class="hero-catalog-icon" aria-hidden="true">
+                  {item.icon === 'bots' && (
+                    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="6" y="7" width="12" height="10" rx="2" />
+                      <path d="M12 3v4M9 11h.01M15 11h.01M9 14h6M3 12h3M18 12h3" />
+                    </svg>
+                  )}
+                  {item.icon === 'ledger' && (
+                    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="3" y="4" width="7" height="6" rx="1" />
+                      <rect x="14" y="4" width="7" height="6" rx="1" />
+                      <rect x="8.5" y="14" width="7" height="6" rx="1" />
+                      <path d="M10 7h4M6.5 10v2h11v-2M12 12v2" />
+                    </svg>
+                  )}
+                  {item.icon === 'course' && (
+                    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="6" cy="7" r="2.5" />
+                      <circle cx="18" cy="7" r="2.5" />
+                      <circle cx="12" cy="17.5" r="2.5" />
+                      <path d="M8.5 7h7M7.3 9.2l3.4 6M16.7 9.2l-3.4 6" />
+                    </svg>
+                  )}
+                </span>
+                <span class="hero-catalog-body">
+                  <strong>{item.title}</strong>
+                  <p>{item.desc}</p>
+                </span>
+              </a>
+            );
+          })
+        }
+      </nav>
+
+      <!-- PLATE 01: Applied Channels & LLM Streaming Bots -->
+      <section class="dossier-band dossier-band--sheet" id="stop-channels" aria-labelledby="h-channels">
+        <div class="dossier-inner">
+          <div class="dossier-head">
+            <h2 id="h-channels">{copy.stops.channels.title}</h2>
+            <p>{copy.stops.channels.lead}</p>
           </div>
 
-          <div class="compile-split">
+          <div class="channels-grid">
+            <figure class="plate-figure">
+              <img
+                src={withBase('/assets/plates/section-channels-llm.png')}
+                width="1344"
+                height="756"
+                loading="lazy"
+                alt={copy.stops.channels.plateCaption}
+              />
+              <figcaption>{copy.stops.channels.plateCaption}</figcaption>
+            </figure>
+
+            <div>
+              <div class="channel-tabs-bar" role="tablist" aria-label={copy.stops.channels.title}>
+                {
+                  copy.stops.channels.tabs.map((tab, idx) => (
+                    <button
+                      type="button"
+                      role="tab"
+                      class="channel-tab"
+                      id={`tab-${tab.id}`}
+                      aria-controls={`panel-${tab.id}`}
+                      aria-selected={idx === 0 ? 'true' : 'false'}
+                      data-channel-tab={tab.id}
+                    >
+                      {tab.label}
+                    </button>
+                  ))
+                }
+              </div>
+
+              {
+                copy.stops.channels.tabs.map((tab, idx) => (
+                  <div
+                    id={`panel-${tab.id}`}
+                    role="tabpanel"
+                    aria-labelledby={`tab-${tab.id}`}
+                    class="channel-panel"
+                    data-channel-panel={tab.id}
+                    hidden={idx !== 0}
+                  >
+                    <CodePanel
+                      code={tab.code}
+                      lang="rust"
+                      title={tab.file}
+                      badge={tab.badge}
+                      focusLines={tab.focusLines}
+                      copyLabel={copy.copyLabel}
+                      copiedLabel={copy.copiedLabel}
+                    />
+                    <div class="channel-summary-box">
+                      <p set:html={formatRichText(tab.summary)} />
+                      <a class="inline-action-link" href={withBase(`${docPrefix}${tab.docSlug}/`)}>
+                        <span>{tab.docLabel}</span>
+                        <span aria-hidden="true">→</span>
+                      </a>
+                    </div>
+                  </div>
+                ))
+              }
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PLATE 02: Transactional Actors in the Spirit of TigerBeetle -->
+      <section class="dossier-band dossier-band--charcoal" id="stop-ledger" aria-labelledby="h-ledger">
+        <div class="dossier-inner">
+          <div class="dossier-head">
+            <h2 id="h-ledger">{copy.stops.ledger.title}</h2>
+            <p set:html={formatRichText(copy.stops.ledger.lead)} />
+          </div>
+
+          <div class="ledger-layout">
             <CodePanel
-              code={copy.stops.compileTime.code}
+              code={copy.stops.ledger.code}
               lang="rust"
-              title={copy.stops.compileTime.codeTitle}
-              badge={copy.stops.compileTime.codeBadge}
-              focusLines={copy.stops.compileTime.focusLines}
+              title={copy.stops.ledger.codeTitle}
+              badge={copy.stops.ledger.codeBadge}
+              focusLines={copy.stops.ledger.focusLines}
               copyLabel={copy.copyLabel}
               copiedLabel={copy.copiedLabel}
             />
-            <div class="diag-plate">
-              <div>
-                <h3>{copy.stops.compileTime.plateTitle}</h3>
-                <p class="diag-plate-lead">{copy.stops.compileTime.plateLead}</p>
+
+            <div class="ledger-right-col">
+              <figure class="plate-figure">
+                <img
+                  src={withBase('/assets/plates/section-ledger-relay.png')}
+                  width="1276"
+                  height="718"
+                  loading="lazy"
+                  alt={copy.stops.ledger.plateCaption}
+                />
+                <figcaption>{copy.stops.ledger.plateCaption}</figcaption>
+              </figure>
+
+              <div class="invariants-panel">
+                <h3>{copy.stops.ledger.plateTitle}</h3>
+                <p>{copy.stops.ledger.plateLead}</p>
+                <ul class="invariants-list">
+                  {
+                    copy.stops.ledger.guarantees.map((g) => (
+                      <li>
+                        <code>{g.symbol}</code>
+                        <span set:html={formatRichText(g.check)} />
+                      </li>
+                    ))
+                  }
+                </ul>
+                <div class="invariants-actions">
+                  <a class="btn-primary" href={`${archBase}#ledger`}>
+                    <span>{copy.stops.ledger.archCta}</span>
+                    <span aria-hidden="true">→</span>
+                  </a>
+                  <a class="btn-secondary" href={withBase(`${docPrefix}dsl/`)}>
+                    {copy.stops.ledger.dslLink}
+                  </a>
+                </div>
               </div>
-              <ul class="diag-list">
-                {
-                  copy.stops.compileTime.guarantees.map((g) => (
-                    <li>
-                      <code>{g.symbol}</code>
-                      <span>{g.check}</span>
-                    </li>
-                  ))
-                }
-              </ul>
-              <a class="inline-action-link" href={withBase(`${docPrefix}dsl/`)}>
-                <span>{copy.stops.compileTime.docLabel}</span>
-                <span aria-hidden="true">→</span>
-              </a>
             </div>
           </div>
-        </section>
+        </div>
+      </section>
 
-        <!-- Stop 3: Framework Comparison (Runtime Purple, return left via 45-deg bend) -->
-        <section
-          class="pcb-stop"
-          data-layer="runtime"
-          data-shift="0"
-          data-from="1"
-          aria-labelledby="stop-compare"
-        >
-          <svg class="pcb-bend pcb-bend--left" viewBox="0 0 76 76" preserveAspectRatio="none" aria-hidden="true">
-            <path d="M76 0 L76 10 L0 66 L0 76" />
-          </svg>
-          <span class="pcb-node-marker" aria-hidden="true"></span>
-          <div class="pcb-stop-head">
-            <h2 id="stop-compare">{copy.stops.compare.title}</h2>
+      <!-- PLATE 03: Interactive Distributed Systems Lab -->
+      <section class="dossier-band dossier-band--limestone" id="stop-course" aria-labelledby="h-course">
+        <div class="dossier-inner">
+          <div class="dossier-head">
+            <h2 id="h-course">{copy.stops.course.title}</h2>
+            <p>{copy.stops.course.lead}</p>
+            <div class="course-highlights-bar">
+              {
+                copy.stops.course.highlights.map((item) => (
+                  <span class="course-highlight-chip">
+                    <span class="course-highlight-dot" aria-hidden="true" />
+                    <span>{item}</span>
+                  </span>
+                ))
+              }
+            </div>
+          </div>
+
+          <div class="course-spread">
+            <figure class="plate-figure">
+              <img
+                src={withBase('/assets/plates/section-paxos-quorum.png')}
+                width="1344"
+                height="756"
+                loading="lazy"
+                alt={copy.stops.course.plateCaption}
+              />
+              <figcaption>{copy.stops.course.plateCaption}</figcaption>
+            </figure>
+
+            <div>
+              <div class="course-syllabus-list">
+                {
+                  copy.stops.course.lessons.map((lesson) => (
+                    <a class="course-syllabus-row" href={`${courseBase}#${lesson.id}`}>
+                      <span class="course-syllabus-num">{lesson.num}</span>
+                      <span class="course-syllabus-body">
+                        <span class="course-syllabus-title-line">
+                          <strong>{lesson.title}</strong>
+                          <span class="course-syllabus-badge">{lesson.badge}</span>
+                        </span>
+                        <span>{lesson.concept}</span>
+                      </span>
+                      <span class="course-syllabus-arrow" aria-hidden="true">→</span>
+                    </a>
+                  ))
+                }
+              </div>
+
+              <div class="course-cta-row">
+                <a class="btn-primary" href={courseBase}>
+                  <span>{copy.stops.course.ctaLabel}</span>
+                  <span aria-hidden="true">→</span>
+                </a>
+                <a class="btn-limestone" href={archBase}>
+                  {copy.stops.course.archLinkLabel}
+                </a>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PLATE 04: Framework Comparison -->
+      <section class="dossier-band dossier-band--sheet" id="stop-compare" aria-labelledby="h-compare">
+        <div class="dossier-inner">
+          <div class="dossier-head">
+            <h2 id="h-compare">{copy.stops.compare.title}</h2>
             <p>{copy.stops.compare.lead}</p>
           </div>
 
@@ -275,7 +438,7 @@ const miniAtlasLayers =
                   />
                   <div class="compare-meta">
                     <h3>{item.framework}</h3>
-                    <p>{item.note}</p>
+                    <p set:html={formatRichText(item.note)} />
                   </div>
                 </article>
               ))
@@ -285,20 +448,18 @@ const miniAtlasLayers =
           <div class="compare-migrations">
             <span>{copy.stops.compare.migrationPrefix}:</span>
             <a href={withBase(`${docPrefix}migration-from-teloxide/`)}>teloxide</a>
-            <a href={withBase(`${docPrefix}migration-from-aiogram/`)}>aiogram v3</a>
+            <a href={withBase(`${docPrefix}migration-from-aiogram/`)}>aiogram</a>
             <a href={withBase(`${docPrefix}migration-from-telega/`)}>Telega (Gleam)</a>
           </div>
-        </section>
+        </div>
+      </section>
 
-        <!-- Stop 4: Live Dialogs & Offline Tests (Storage Ochre, shift right) -->
-        <section class="pcb-stop" data-layer="storage" data-shift="1" aria-labelledby="stop-dialogs">
-          <svg class="pcb-bend pcb-bend--right" viewBox="0 0 76 76" preserveAspectRatio="none" aria-hidden="true">
-            <path d="M0 0 L0 10 L76 66 L76 76" />
-          </svg>
-          <span class="pcb-node-marker" aria-hidden="true"></span>
-          <div class="pcb-stop-head">
-            <h2 id="stop-dialogs">{copy.stops.dialogsAndTests.title}</h2>
-            <p>{copy.stops.dialogsAndTests.lead}</p>
+      <!-- PLATE 05: Live Dialogs & Offline Tests -->
+      <section class="dossier-band dossier-band--limestone" id="stop-dialogs" aria-labelledby="h-dialogs">
+        <div class="dossier-inner">
+          <div class="dossier-head">
+            <h2 id="h-dialogs">{copy.stops.dialogsAndTests.title}</h2>
+            <p set:html={formatRichText(copy.stops.dialogsAndTests.lead)} />
           </div>
 
           <div class="dual-split">
@@ -312,7 +473,7 @@ const miniAtlasLayers =
                 copyLabel={copy.copyLabel}
                 copiedLabel={copy.copiedLabel}
               />
-              <p>{copy.stops.dialogsAndTests.dialogNote}</p>
+              <p set:html={formatRichText(copy.stops.dialogsAndTests.dialogNote)} />
               <a class="inline-action-link" href={withBase(`${docPrefix}dialogs/`)}>
                 <span>{copy.stops.dialogsAndTests.dialogLinkLabel}</span>
                 <span aria-hidden="true">→</span>
@@ -329,29 +490,21 @@ const miniAtlasLayers =
                 copyLabel={copy.copyLabel}
                 copiedLabel={copy.copiedLabel}
               />
-              <p>{copy.stops.dialogsAndTests.testNote}</p>
+              <p set:html={formatRichText(copy.stops.dialogsAndTests.testNote)} />
               <a class="inline-action-link" href={withBase(`${docPrefix}testing/`)}>
                 <span>{copy.stops.dialogsAndTests.testLinkLabel}</span>
                 <span aria-hidden="true">→</span>
               </a>
             </div>
           </div>
-        </section>
+        </div>
+      </section>
 
-        <!-- Stop 5: Scale & Interactive Atlas Preview (Cluster Crimson, return left) -->
-        <section
-          class="pcb-stop"
-          data-layer="cluster"
-          data-shift="0"
-          data-from="1"
-          aria-labelledby="stop-scale"
-        >
-          <svg class="pcb-bend pcb-bend--left" viewBox="0 0 76 76" preserveAspectRatio="none" aria-hidden="true">
-            <path d="M76 0 L76 10 L0 66 L0 76" />
-          </svg>
-          <span class="pcb-node-marker" aria-hidden="true"></span>
-          <div class="pcb-stop-head">
-            <h2 id="stop-scale">{copy.stops.scale.title}</h2>
+      <!-- PLATE 06: Scale & Architecture Dossier Close -->
+      <section class="dossier-band dossier-band--sheet" id="stop-scale" aria-labelledby="h-scale">
+        <div class="dossier-inner">
+          <div class="dossier-head">
+            <h2 id="h-scale">{copy.stops.scale.title}</h2>
             <p>{copy.stops.scale.lead}</p>
           </div>
 
@@ -364,125 +517,88 @@ const miniAtlasLayers =
                     data-layer={tier.layer}
                     href={withBase(`${docPrefix}${tier.docSlug}/`)}
                   >
-                    <span class="scale-pad" aria-hidden="true" />
+                    <span class="scale-dot" aria-hidden="true" />
                     <div class="scale-item-body">
                       <div class="scale-item-head">
                         <strong>{tier.stage}</strong>
                         <code>{tier.crate}</code>
                       </div>
-                      <p>{tier.detail}</p>
+                      <p set:html={formatRichText(tier.detail)} />
                     </div>
-                    <span class="scale-item-arrow" aria-hidden="true">
-                      →
-                    </span>
+                    <span aria-hidden="true">→</span>
                   </a>
                 ))
               }
             </div>
 
-            <aside class="atlas-teaser">
+            <aside class="dossier-callout-card">
+              <h3>{copy.stops.scale.dossierTitle}</h3>
+              <p>{copy.stops.scale.dossierLead}</p>
+              <div class="tla-proof-box">{copy.stops.scale.tlaNote}</div>
               <div>
-                <h3>{copy.stops.scale.atlasTitle}</h3>
-                <p>{copy.stops.scale.atlasLead}</p>
+                <a class="btn-primary" href={archBase}>
+                  <span>{copy.stops.scale.dossierCta}</span>
+                  <span aria-hidden="true">→</span>
+                </a>
               </div>
-              <div class="atlas-mini-stack">
-                {
-                  miniAtlasLayers.map((layer) => (
-                    <a
-                      class="atlas-mini-layer"
-                      data-layer={layer.id}
-                      href={`${atlasBase}#layer/${layer.id}`}
-                    >
-                      <span class="atlas-mini-layer-left">
-                        <span class="atlas-mini-dot" aria-hidden="true" />
-                        <span>{layer.title}</span>
-                      </span>
-                      <code>{layer.sub}</code>
-                    </a>
-                  ))
-                }
-              </div>
-              <div class="tla-proof-strip">{copy.stops.scale.tlaNote}</div>
-              <a class="btn-primary" href={atlasBase}>
-                <span>{copy.stops.scale.atlasCta}</span>
-                <span aria-hidden="true">→</span>
-              </a>
             </aside>
           </div>
-        </section>
-
-        <!-- Stop 6: Terminal Node -->
-        <section class="pcb-stop" data-layer="channels" data-shift="0" aria-labelledby="stop-terminal">
-          <span class="pcb-node-marker" aria-hidden="true"></span>
-          <div class="pcb-stop-head">
-            <h2 id="stop-terminal">{copy.stops.terminal.title}</h2>
-            <p>{copy.stops.terminal.lead}</p>
-          </div>
-
-          <div class="terminal-grid">
-            {
-              copy.stops.terminal.cards.map((card) => (
-                <a
-                  class="terminal-card"
-                  data-layer={card.layer}
-                  href={card.external ? card.href : withBase(card.href)}
-                  target={card.external ? '_blank' : undefined}
-                  rel={card.external ? 'noopener noreferrer' : undefined}
-                >
-                  <div class="terminal-card-body">
-                    <span class="terminal-card-title">
-                      <span class="terminal-card-pad" aria-hidden="true" />
-                      <span>{card.title}</span>
-                    </span>
-                    <p>{card.desc}</p>
-                  </div>
-                  <span class="terminal-card-chevron" aria-hidden="true">
-                    {card.external ? '↗' : '→'}
-                  </span>
-                </a>
-              ))
-            }
-          </div>
-        </section>
-      </div>
+        </div>
+      </section>
     </main>
 
-    <div class="landing-footer-wrap">
-      <SiteFooter locale={locale} />
-    </div>
+    <footer class="relega-footer-plinth">
+      <div class="relega-footer-plinth-inner">
+        <SiteFooter locale={locale} variant="plinth" />
+      </div>
+    </footer>
 
     <script is:inline>
       (() => {
-        // Channel tabs switching
+        // Hero code ledger tabs
+        const hTabs = Array.from(document.querySelectorAll('[data-hero-code-tab]'));
+        const hPanels = Array.from(document.querySelectorAll('[data-hero-code-panel]'));
+        hTabs.forEach((tab) => {
+          tab.addEventListener('click', () => {
+            const target = tab.getAttribute('data-hero-code-tab');
+            hTabs.forEach((b) =>
+              b.setAttribute('aria-selected', b.getAttribute('data-hero-code-tab') === target ? 'true' : 'false')
+            );
+            hPanels.forEach((p) => {
+              p.hidden = p.getAttribute('data-hero-code-panel') !== target;
+            });
+          });
+        });
+
+        // Applied channel tabs
         const tabs = Array.from(document.querySelectorAll('[data-channel-tab]'));
         const panels = Array.from(document.querySelectorAll('[data-channel-panel]'));
         tabs.forEach((tab) => {
           tab.addEventListener('click', () => {
             const target = tab.getAttribute('data-channel-tab');
-            tabs.forEach((btn) => {
-              btn.setAttribute(
-                'aria-selected',
-                btn.getAttribute('data-channel-tab') === target ? 'true' : 'false'
-              );
-            });
+            tabs.forEach((btn) =>
+              btn.setAttribute('aria-selected', btn.getAttribute('data-channel-tab') === target ? 'true' : 'false')
+            );
             panels.forEach((panel) => {
               panel.hidden = panel.getAttribute('data-channel-panel') !== target;
             });
           });
         });
 
-        // Copy buttons (install strip + code panels)
+        // Copy buttons
         document.querySelectorAll('[data-copy-code]').forEach((btn) => {
           btn.addEventListener('click', async () => {
             const code = btn.getAttribute('data-copy-code') || '';
             const label = btn.getAttribute('data-copy-label') || 'Copy';
             const copied = btn.getAttribute('data-copied-label') || 'Copied';
-            const textSlot = btn.querySelector('span') || btn;
+            const textSlot = btn.querySelector('span');
             try {
               await navigator.clipboard.writeText(code);
-              textSlot.textContent = copied;
+              btn.classList.add('is-copied');
+              if (textSlot) textSlot.textContent = copied;
               setTimeout(() => {
-                textSlot.textContent = label;
+                btn.classList.remove('is-copied');
+                if (textSlot) textSlot.textContent = label;
               }, 1600);
             } catch {}
           });

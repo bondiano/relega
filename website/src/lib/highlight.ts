@@ -7,7 +7,7 @@ function getHighlighter(): Promise<Highlighter> {
   if (!highlighterPromise) {
     highlighterPromise = createHighlighter({
       themes: [relegaLightTheme, relegaDarkTheme],
-      langs: ['rust', 'python', 'toml', 'bash'],
+      langs: ['rust', 'python', 'ts', 'json', 'toml', 'bash'],
     });
   }
   return highlighterPromise;
@@ -15,7 +15,7 @@ function getHighlighter(): Promise<Highlighter> {
 
 export async function highlightCode(
   code: string,
-  lang: 'rust' | 'python' | 'toml' | 'bash',
+  lang: 'rust' | 'python' | 'ts' | 'json' | 'toml' | 'bash',
   focusLines: number[] = []
 ): Promise<string> {
   const highlighter = await getHighlighter();

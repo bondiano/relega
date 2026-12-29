@@ -12,7 +12,8 @@ const { sidebar } = Astro.locals.starlightRoute;
 const locale = localeFromPath(Astro.url.pathname);
 const t = UI_COPY[locale];
 const atlasUrl = locale === 'ru' ? withBase('/ru/atlas/') : withBase('/atlas/');
-const apiUrl = withBase('/api/relega/index.html');
+const courseUrl = locale === 'ru' ? withBase('/ru/course/') : withBase('/course/');
+const apiUrl = locale === 'ru' ? withBase('/ru/api/') : withBase('/api/');
 const enUrl = alternateLocaleUrl(Astro.url.pathname, 'en');
 const ruUrl = alternateLocaleUrl(Astro.url.pathname, 'ru');
 
@@ -76,6 +77,7 @@ function countLinks(entry: SidebarEntry): number {
 <div class="relega-mobile-sidebar-extra md:sl-hidden">
   <div class="relega-mobile-sidebar-links">
     <a href={atlasUrl}>{t.navAtlas}</a>
+    <a href={courseUrl}>{t.navCourse}</a>
     <a href={apiUrl}>{t.navApi}</a>
     <a href={GITHUB_REPO} target="_blank" rel="noopener noreferrer">GitHub ↗</a>
   </div>

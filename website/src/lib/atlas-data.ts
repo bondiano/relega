@@ -1,64 +1,84 @@
 import type { Locale } from './site';
 
-export interface AtlasLayer {
-  id: 'channels' | 'runtime' | 'core' | 'storage' | 'cluster';
+export interface ArchLayer {
+  id: 'channels' | 'runtime' | 'core' | 'cluster';
+  num: string;
   title: string;
   sub: string;
-  icon: string;
+  plate: string;
   summary: string;
   points: Array<[string, string, string]>;
   files: string[];
   flows: string[];
-  proof: string;
 }
 
-export interface AtlasMode {
+export interface ArchApproach {
+  id: string;
+  num: string;
+  layer: 'channels' | 'runtime' | 'core' | 'storage' | 'cluster';
+  title: string;
+  crate: string;
+  problemTitle: string;
+  problem: string;
+  solutionTitle: string;
+  solution: string;
+  code: string;
+}
+
+export interface ArchFlow {
   id: string;
   title: string;
-  icon: string;
-  layers: string[];
-  flow: string;
   summary: string;
-  notes: Array<[string, string]>;
-}
-
-export interface AtlasFlow {
-  id: string;
-  title: string;
-  proof: string;
-  steps: Array<[string, string, string, string]>;
-}
-
-export interface AtlasCheck {
-  id: string;
-  title: string;
-  detail: string;
-  path: string;
-  command: string;
-  passed: number;
-}
-
-export interface AtlasExchange {
   actors: string[];
   arrows: Array<[number, number, string]>;
+  steps: Array<['channels' | 'runtime' | 'core' | 'storage' | 'cluster', string, string, string]>;
 }
 
-export interface AtlasLocaleBundle {
+export interface LedgerScenarioMeta {
+  id: 'transfer' | 'twophase' | 'linked';
+  label: string;
+  title: string;
+  desc: string;
+  codeTitle: string;
+  code: string;
+}
+
+export interface ArchLocaleBundle {
   metaTitle: string;
   metaDescription: string;
   nav: Array<[string, string, string, string]>;
   ui: {
-    homeTitleLine1: string;
-    homeTitleLine2: string;
+    homeStamp: string;
+    homeTitle: string;
     homeLead: string;
-    homeCta: string;
-    modesHeading: string;
+    ctaLedger: string;
+    ctaApproaches: string;
+    ctaFlows: string;
+    layersHeading: string;
     backMap: string;
     backFlows: string;
     scenariosHeading: string;
-    checkHeading: string;
     filesHeading: string;
-    participantsHeading: string;
+    viewStack: string;
+    viewRoutes: string;
+    hintStack: string;
+    hintRoutes: string;
+    hintFlow: string;
+    approachesStamp: string;
+    approachesTitle: string;
+    approachesLead: string;
+    ledgerStamp: string;
+    ledgerTitle: string;
+    ledgerLead: string;
+    ledgerInvariantOk: string;
+    ledgerColAccount: string;
+    ledgerColDebits: string;
+    ledgerColPending: string;
+    ledgerColCredits: string;
+    ledgerColAvail: string;
+    ledgerJournalHeading: string;
+    ledgerReset: string;
+    flowsStamp: string;
     flowsTitle: string;
     flowsLead: string;
     stepOf: (step: number, total: number) => string;
@@ -68,1623 +88,957 @@ export interface AtlasLocaleBundle {
     autoplay: string;
     restart: string;
     next: string;
-    howToVerify: string;
-    stageAria: string;
-    viewStack: string;
-    viewLinks: string;
-    zoomOut: string;
-    zoomIn: string;
-    zoomReset: string;
-    expand: string;
-    collapse: string;
-    hintStack: string;
-    hintFlow: string;
-    hintDevice: string;
-    hintRoutes: string;
-    checksTitle: string;
-    checksLead: string;
-    checksNotice: string;
-    passedPrefix: string;
-    noResult: string;
-    copyCommand: string;
-    copiedToast: string;
-    copyFallbackToast: string;
-    otherWaysTitle: string;
-    otherWaysBody: string;
     searchPlaceholder: string;
     searchEmpty: string;
     searchTypes: {
       layer: string;
-      mode: string;
+      approach: string;
+      ledger: string;
       flow: string;
-      test: string;
     };
-    diagram: {
-      stackAria: string;
-      deviceAria: string;
-      routesAria: string;
-      sequenceAria: string;
-      stepAria: (n: number, label: string) => string;
-      deviceNodes: [string, string, string, string, string, string];
-      routeNodes: [string, string, string, string, string, string, string, string, string, string];
-    };
+    routeNodes: [string, string, string, string, string, string, string, string, string, string];
   };
-  layers: AtlasLayer[];
-  modes: AtlasMode[];
-  flows: AtlasFlow[];
-  checks: AtlasCheck[];
-  exchanges: Record<string, AtlasExchange>;
+  layers: ArchLayer[];
+  approaches: ArchApproach[];
+  ledgerScenarios: LedgerScenarioMeta[];
+  flows: ArchFlow[];
 }
 
-/**
- * Maps internal docs/*.md references inside Atlas directly to localized Starlight routes.
- */
-export const ATLAS_DOC_ROUTES: Record<string, string> = {
+export const ARCH_DOC_ROUTES: Record<string, string> = {
   'docs/architecture.md': 'architecture/',
   'docs/messaging.md': 'messaging/',
   'docs/storage.md': 'storage/',
   'docs/cluster.md': 'cluster/',
   'docs/diagrams/README.md': 'diagrams/',
   'docs/dx.md': 'dx/',
-  'docs/testing.md': 'testing/',
   'docs/discord-guide.md': 'discord-guide/',
   'docs/omni-channel.md': 'omni-channel/',
+  'docs/bot-api-10.5.md': 'bot-api-10.5/',
+  'docs/esp32.md': 'esp32/',
 };
 
-function makeCheck(
-  id: string,
-  title: string,
-  detail: string,
-  path: string,
-  args: string,
-  passed: number
-): AtlasCheck {
-  return {
-    id,
-    title,
-    detail,
-    path,
-    command: `cargo test --locked -p relega${id === 'scene' ? ' ' : '-'}${args}`,
-    passed,
-  };
+const CODE_TRANSFER = `// Double-entry actor in Relega (#![no_std] Aggregate)
+pub struct TransferCmd {
+    pub id: u128,        // end-to-end idempotency key
+    pub debit_acct: u64,
+    pub credit_acct: u64,
+    pub amount: u64,     // integer minor units, never floats
 }
 
-export const ATLAS_DATA: Record<Locale, AtlasLocaleBundle> = {
-  en: {
-    metaTitle: 'Architecture Atlas — Relega',
-    metaDescription:
-      'Interactive engineering blueprint of Relega: 5 architecture layers, step-by-step message flows, crash recovery, and Cargo verification suites.',
-    nav: [
-      ['map', 'layers', 'System map', 'Map'],
-      ['flows', 'route', 'Scenarios', 'Flows'],
-      ['checks', 'checks', 'Verification', 'Checks'],
-    ],
-    ui: {
-      homeTitleLine1: 'Relega',
-      homeTitleLine2: 'Architecture',
-      homeLead:
-        'How the Rust framework ingests messages, manages per-key actor state, and recovers cleanly from crashes.',
-      homeCta: 'Trace a message',
-      modesHeading: 'Execution modes',
-      backMap: 'System map',
-      backFlows: 'All scenarios',
-      scenariosHeading: 'Scenarios',
-      checkHeading: 'Verification',
-      filesHeading: 'Project files & docs',
-      participantsHeading: 'Participating layers',
-      flowsTitle: 'Scenarios',
-      flowsLead: 'Trace where each decision happens and what survives when a failure hits.',
-      stepOf: (s, total) => `Step ${s} of ${total}`,
-      stepCount: (n) => `${n} steps`,
-      previousStep: 'Previous step',
-      pause: 'Pause',
-      autoplay: 'Autoplay',
-      restart: 'Restart',
-      next: 'Next',
-      howToVerify: 'How to verify',
-      stageAria: 'Interactive architecture diagram',
-      viewStack: 'Layers',
-      viewLinks: 'Routes',
-      zoomOut: 'Zoom out',
-      zoomIn: 'Zoom in',
-      zoomReset: 'Reset zoom',
-      expand: 'Fullscreen',
-      collapse: 'Back to notes',
-      hintStack: 'Select a layer on the diagram',
-      hintFlow: 'Select any step on the diagram',
-      hintDevice: 'Direct call on embedded hardware',
-      hintRoutes: 'Three hosts executing the same program',
-      checksTitle: 'Verification',
-      checksLead:
-        'Selected local Relega test suites. Expand any row to inspect the source file and copy the exact Cargo command.',
-      checksNotice:
-        'These suites use local processes and fault models. Live Telegram/Discord APIs and physical ESP32 hardware runs are verified separately.',
-      passedPrefix: 'Passed · ',
-      noResult: 'Not run',
-      copyCommand: 'Copy command',
-      copiedToast: 'Command copied',
-      copyFallbackToast: 'Command selected — copy from keyboard.',
-      otherWaysTitle: 'Other verification layers',
-      otherWaysBody:
-        'Rust suites verify the implementation, TLA+ models check protocol safety invariants, and D2 diagrams document every control and data path.',
-      searchPlaceholder: 'Layer, scenario, crate, or test…',
-      searchEmpty: 'Nothing found. Try “queue”, “outbox”, “Paxos”, or “SQLite”.',
-      searchTypes: {
-        layer: 'Layer',
-        mode: 'Mode',
-        flow: 'Scenario',
-        test: 'Test',
-      },
-      diagram: {
-        stackAria: 'Five architecture layers',
-        deviceAria: 'Direct execution without Tokio',
-        routesAria: 'Three paths from adapter to program',
-        sequenceAria: 'Interaction sequence',
-        stepAria: (n, label) => `Step ${n}. ${label}`,
-        deviceNodes: [
-          'Firmware',
-          'Visit command',
-          'Entity',
-          'State & ID',
-          'Aggregate',
-          'decide → evolve',
-        ],
-        routeNodes: [
-          'Adapter',
-          'Event & key',
-          'Registry',
-          'FIFO queue',
-          'DurableHost',
-          'SQLite journal',
-          'Cluster',
-          'Replica log',
-          'Program',
-          'Rules & state',
-        ],
-      },
-    },
-    layers: [
-      {
-        id: 'channels',
-        title: 'Adapters',
-        sub: 'External channels',
-        icon: 'send',
-        summary:
-          'An adapter turns raw platform input into an application event. It chooses the session key and keeps the reply target separate from actor state.',
-        points: [
-          [
-            'Telegram',
-            'Extracts chat and sender keys from each Update. Long polling confirms only the contiguous admitted prefix via offset; the Axum webhook in Logged mode returns HTTP 200 strictly after durable write.',
-            'crates/tokio/src/webhook.rs',
-          ],
-          [
-            'WebChat & WebRooms',
-            'WebChat binds state to a conversation ID while the live socket carries replies. WebRooms enforces membership, separates room and private addresses, and replays missed events from last_cursor.',
-            'examples/webrooms/README.md',
-          ],
-          [
-            'Native Discord v10 & Omni',
-            'Gateway v10 delivers messages and interactions with guild/channel/user keys and distinct ReplyTarget variants. Omni-Channel links Telegram, Discord, and Web onto one shared actor via /link.',
-            'docs/discord-guide.md',
-          ],
-          [
-            'ESP32 Device',
-            'Firmware sends commands directly without Telegram types. Over MQTT 5, PUBACK proves broker hop receipt while WireFrame::Ack confirms application commit.',
-            'crates/device/src/mqtt5.rs',
-          ],
-          [
-            'Bot API Client & Ecosystem',
-            'relega-telegram-types ships generated Bot API 10.5 schemas; relega-telegram-client builds typed requests, streaming drafts, and payments; relega-telegram-http shares policy checks across reqwest and ureq.',
-            'crates/telegram-client/README.md',
-          ],
-        ],
-        files: [
-          'src/lib.rs',
-          'crates/telegram-types/README.md',
-          'crates/telegram-http/README.md',
-          'crates/telegram-reqwest/README.md',
-          'crates/telegram-ureq/README.md',
-          'crates/axum/src/lib.rs',
-          'crates/telegram-webapp/README.md',
-          'crates/device/README.md',
-          'docs/omni-channel.md',
-        ],
-        flows: ['telegram', 'web', 'discord', 'device'],
-        proof: 'ingress',
-      },
-      {
-        id: 'runtime',
-        title: 'Runtime',
-        sub: 'relega-tokio',
-        icon: 'runtime',
-        summary:
-          'The host decides when a turn executes and who owns state. Inside one Registry, events sharing a key run strictly sequentially while sibling keys proceed in parallel.',
-        points: [
-          [
-            'Per-key FIFO queue',
-            'Registry::keyed derives a key and enqueues into a bounded FIFO mailbox. One actor runs one turn at a time so double-clicks cannot race and slow chats never stall neighbors.',
-            'crates/tokio/src/registry.rs',
-          ],
-          [
-            'Admission & outcome',
-            'A local Ticket proves in-memory enqueue; awaiting it yields the turn Outcome. Dropping the ticket leaves admitted work queued, while process crash discards in-memory queues.',
-            'crates/tokio/README.md',
-          ],
-          [
-            'Supervision & shutdown',
-            'RestartBudget bounds panic restarts and quarantines misbehaving keys without harming siblings. Health probes and graceful drain deadlines separate overload from planned shutdown.',
-            'crates/tokio/tests/supervision.rs',
-          ],
-          [
-            'Scheduling',
-            'JobRunner and Scheduler feed timed work into handlers. A durable host commits schedule advancement and timer admission inside one atomic transaction.',
-            'crates/tokio/src/jobs.rs',
-          ],
-        ],
-        files: [
-          'crates/tokio/src/polling.rs',
-          'crates/tokio/src/telemetry.rs',
-          'crates/testing/tests/rig.rs',
-        ],
-        flows: ['telegram', 'schedule'],
-        proof: 'queues',
-      },
-      {
-        id: 'core',
-        title: 'Core',
-        sub: 'relega-core',
-        icon: 'core',
-        summary:
-          'Your application defines events, state, and transition rules. One pure program drives thousands of isolated actors across any channel or host.',
-        points: [
-          [
-            'Program & Actor',
-            'Actor::receive runs your program on one event: Change::Pass forwards, Handled finishes, Set commits new state. Errors preserve prior state while already-sent side effects remain external.',
-            'crates/core/src/bot.rs',
-          ],
-          [
-            'Router, scenes & dialogs',
-            'Static plugin chains wire middleware, Grant<T> permissions, and inferred allowed_updates. relega-flow and relega-i18n add persistent flows, @<rev>-fenced live dialogs, 9 widgets, and compile-time i18n.',
-            'crates/flow/README.md',
-          ],
-          [
-            'Addressed aggregates',
-            'Address pairs a namespace with an entity ID. Pure decide() emits past-tense facts or typed refusals with zero I/O; evolve() applies facts deterministically.',
-            'crates/core/src/domain.rs',
-          ],
-          [
-            'Message contracts & retries',
-            'Tell requests admission, Ask awaits result, Query reads cleanly, Signal permits drops. Producer-scoped receipts distinguish independent sources and flag conflicting retries.',
-            'crates/core/src/messaging.rs',
-          ],
-          [
-            'Channel-neutral #![no_std]',
-            'With default features disabled, relega-core compiles under #![no_std] + alloc. Telegram, Discord, regex, and CBOR opt in independently — sensor builds pull zero HTTP or Tokio.',
-            'crates/core/README.md',
-          ],
-        ],
-        files: [
-          'crates/core/src/scene.rs',
-          'crates/core/src/router.rs',
-          'crates/flow/README.md',
-          'crates/i18n/README.md',
-          'crates/macros/README.md',
-          'examples/room/src/lib.rs',
-          'crates/testing/README.md',
-        ],
-        flows: ['telegram', 'identity', 'schedule'],
-        proof: 'identity',
-      },
-      {
-        id: 'storage',
-        title: 'Storage',
-        sub: 'relega-storage',
-        icon: 'database',
-        summary:
-          'Durable hosts separate command admission, state commit, and external delivery. Each boundary carries its own explicit receipt.',
-        points: [
-          [
-            'Versioned sessions',
-            'Stores persist key, schema version, and state with compare-and-swap versioning and owner-epoch fencing against stale writers.',
-            'crates/storage/src/session.rs',
-          ],
-          [
-            'Two transactions',
-            'SQLite runs with WAL and synchronous=FULL. Tx1 records intake and receipt; Tx2 commits turn outcome, snapshot, and outbox effects atomically.',
-            'crates/sqlite/src/durable.rs',
-          ],
-          [
-            'Outbox & Unknown delivery',
-            'Before calling an external endpoint, the dispatcher claims the effect. A lost response on a non-idempotent call records Unknown and blocks dependent effects for that key until reconciled.',
-            'crates/storage/src/durable.rs',
-          ],
-          [
-            'Fact streams & replay',
-            'Each subscription tracks its own cursor and confirms contiguous prefixes. If history was compacted, Gap demands a compatible snapshot before resuming live replay.',
-            'crates/storage/src/event_sourcing.rs',
-          ],
-          [
-            'Workflows & timers',
-            'Long-running processes persist named steps and data instead of futures. Waiting frees the actor; a later command or timer resumes from the stored step.',
-            'crates/storage/src/workflow.rs',
-          ],
-          [
-            'PostgreSQL & Redis/Valkey',
-            'PostgreSQL implements KeyValueStore and transactional DurableHost (with OS crash tests), while Redis/Valkey provides atomic Lua CAS and native TTL.',
-            'crates/postgres/src/lib.rs',
-          ],
-        ],
-        files: [
-          'crates/redis/src/lib.rs',
-          'crates/storage/src/schedule.rs',
-          'crates/storage/src/dedup.rs',
-          'docs/messaging.md',
-          'docs/storage.md',
-        ],
-        flows: ['durable', 'unknown', 'web', 'schedule'],
-        proof: 'commit',
-      },
-      {
-        id: 'cluster',
-        title: 'Cluster',
-        sub: 'relega-cluster',
-        icon: 'network',
-        summary:
-          'A replicated consensus log orders commands and assigns key ownership. In a three-voter cluster, any two voters form a quorum.',
-        points: [
-          [
-            'Sans-I/O protocol & driver',
-            'Replica::step consumes events synchronously and returns actions. Simulation executes them deterministically in memory; cluster-net drives real TCP, mTLS, disk, and timers.',
-            'crates/cluster/src/replica.rs',
-          ],
-          [
-            'Paxos & disk fsync',
-            'Rounds collect quorum Promise then Accepted votes. Voters persist state with fsync before answering dependent RPCs; without a majority, no new slot can decide.',
-            'crates/cluster-net/src/disk.rs',
-          ],
-          [
-            'Ownership claims',
-            'SWIM detects peers and HRW ranks candidates, but only a committed Claim grants execution rights. The owner reads snapshot + input, computes off-protocol, and proposes Finish.',
-            'crates/cluster-net/src/placement.rs',
-          ],
-          [
-            'Live handoff & fencing',
-            'Drain stops new turns on the old owner and Activate hands over with a higher epoch. On failure, Recover fences stale tickets so late Finish proposals are rejected.',
-            'crates/cluster/src/chat.rs',
-          ],
-          [
-            'External delivery claims',
-            'DiskClaimLog records each attempt before calling external APIs using DeliveryId(key, seq, idx). Non-idempotent receivers require explicit reconciliation on lost responses.',
-            'crates/cluster-net/src/delivery.rs',
-          ],
-        ],
-        files: [
-          'crates/cluster/tests/reconfig_and_compaction.rs',
-          'crates/cluster-net/src/node.rs',
-          'crates/cluster-telegram/src/lib.rs',
-          'crates/cluster/src/sim.rs',
-          'specs/tla/README.md',
-          'docs/cluster.md',
-        ],
-        flows: ['quorum', 'handoff', 'unknown'],
-        proof: 'votes',
-      },
-    ],
-    modes: [
-      {
-        id: 'local',
-        title: 'Local actor',
-        icon: 'laptop',
-        layers: ['channels', 'runtime', 'core'],
-        flow: 'telegram',
-        summary:
-          'Best when in-process memory is enough. One Registry owns a dedicated FIFO queue and state for every active key.',
-        notes: [
-          [
-            'Who decides',
-            'Actor::receive can run directly or inside Tokio Registry, where same-key turns execute serially while different keys run concurrently.',
-          ],
-          [
-            'What survives a crash',
-            'State survives socket reconnects while the process stays up. Process restart clears in-memory queues and state; external API calls already sent may have succeeded.',
-          ],
-        ],
-      },
-      {
-        id: 'durable',
-        title: 'SQLite durable host',
-        icon: 'database',
-        layers: ['channels', 'core', 'storage'],
-        flow: 'durable',
-        summary:
-          'For a single node that must resume cleanly after crashes. Durable admission and result commit execute in two explicit transactions.',
-        notes: [
-          [
-            'Who decides',
-            'Your program computes transitions from the stored input and snapshot. SqliteDurableHost commits outcome, snapshot, and outbox effects before dispatching externally.',
-          ],
-          [
-            'What survives a crash',
-            'Inputs, receipts, state versions, and pending outbox effects survive restarts. Ambiguous external calls are isolated as Unknown until reconciled.',
-          ],
-        ],
-      },
-      {
-        id: 'replicated',
-        title: 'Replicated cluster',
-        icon: 'network',
-        layers: ['channels', 'core', 'cluster'],
-        flow: 'handoff',
-        summary:
-          'For multiple nodes sharing a replicated consensus log. A quorum orders per-key commands while an epoch-fenced owner runs the handler.',
-        notes: [
-          [
-            'Who decides',
-            'The log grants ownership for a specific epoch. The active owner runs application logic and commits Finish back into the quorum log.',
-          ],
-          [
-            'What survives a crash',
-            'Snapshots, queues, and pending effects move cleanly to the next owner. Losing quorum halts new writes safely instead of splitting state.',
-          ],
-        ],
-      },
-      {
-        id: 'device',
-        title: 'ESP32 device',
-        icon: 'chip',
-        layers: ['channels', 'core'],
-        flow: 'device',
-        summary:
-          'For embedded hardware running local #![no_std] decisions without Tokio. The board owns sensor readings while a server owns desired configuration.',
-        notes: [
-          [
-            'Who decides',
-            'Local Entity applies commands serially and tracks one pending unacknowledged fact; new commands wait until that fact is confirmed.',
-          ],
-          [
-            'What survives a crash',
-            'FlashStore alternates two CRC32-verified slots across writes. Power-cut recovery is verified on host flash models; physical board tests run separately.',
-          ],
-        ],
-      },
-    ],
-    flows: [
-      {
-        id: 'telegram',
-        title: 'Telegram message',
-        proof: 'scene',
-        steps: [
-          [
-            'channels',
-            'Command /name arrives',
-            'In a private chat, a user starts registration. The client fetches an Update via getUpdates, reads the text, and determines where to reply.',
-            'getUpdates → Update',
-          ],
-          [
-            'runtime',
-            'Per-key queue selected',
-            'By default the key combines chat and sender IDs. Registry places the event into that key’s bounded FIFO mailbox and returns an admission Ticket.',
-            '(chat, sender) → Registry',
-          ],
-          [
-            'core',
-            'Actor executes turn',
-            'Actor invokes the shared program. The plugin feeds the text to Profile::step; Idle + /name transitions to Name with a prompt.',
-            'Idle + /name → Name',
-          ],
-          [
-            'channels',
-            'Plugin sends prompt',
-            'The Telegram plugin executes SendMessage("What is your name?"). In direct local mode the HTTP call happens during the turn.',
-            'SendMessage → Bot API',
-          ],
-          [
-            'core',
-            'State commits',
-            'Change::Set replaces session state with Profile::Name so the next message lands on the name-entry step. On error, prior state remains intact.',
-            'Change::Set(Profile::Name)',
-          ],
-          [
-            'runtime',
-            'Queue advances',
-            'The mailbox moves to the next queued event. Long polling advances offset across the admitted prefix without claiming the user read the message.',
-            'Ticket → Outcome',
-          ],
-        ],
-      },
-      {
-        id: 'durable',
-        title: 'Webhook + SQLite commit',
-        proof: 'webhook',
-        steps: [
-          [
-            'channels',
-            'Axum receives webhook',
-            'In Logged mode the adapter checks the secret header, size limit, and payload format before touching the host.',
-            'POST → Update',
-          ],
-          [
-            'storage',
-            'Intake persisted (Tx1)',
-            'The first transaction stores the input and dedup receipt. Retrying the same ID returns the stored receipt; crashing afterwards keeps the command queued.',
-            'Tx1 · admit',
-          ],
-          [
-            'channels',
-            'Telegram gets HTTP 200',
-            'HTTP 200 is sent only after durable commit. Inline Bot API webhook replies are disabled in Logged mode because the turn may still be pending.',
-            'HTTP 200 · admitted',
-          ],
-          [
-            'core',
-            'Program computes turn',
-            'The worker loads the head input and current snapshot, then computes the next state and outgoing effects.',
-            'input + snapshot → decision',
-          ],
-          [
-            'storage',
-            'Outcome committed (Tx2)',
-            'The second transaction writes result, new snapshot, and outbox effects together. Duplicate deliveries inside the dedup window never rerun the turn.',
-            'Tx2 · complete_turn',
-          ],
-          [
-            'channels',
-            'Outbox dispatches reply',
-            'A dispatcher claims the outbox effect and sends it externally, marking Delivered once confirmed.',
-            'outbox → Delivered',
-          ],
-        ],
-      },
-      {
-        id: 'unknown',
-        title: 'Lost external response',
-        proof: 'commit',
-        steps: [
-          [
-            'storage',
-            'Turn already committed',
-            'The state change is durable and outbox[0] is queued for delivery. Command receipt and effect delivery status are tracked separately.',
-            'Committed · outbox[0]',
-          ],
-          [
-            'storage',
-            'Attempt claimed on disk',
-            'The host claims the effect before dialing the remote service, leaving an auditable trail even if the process crashes mid-flight.',
-            'claim_next_effect',
-          ],
-          [
-            'channels',
-            'Connection drops',
-            'The receiver may have executed the action, but the response was lost. Blindly retrying a non-idempotent call could create a duplicate order.',
-            'send → timeout',
-          ],
-          [
-            'storage',
-            'Key pauses for reconciliation',
-            'The ambiguous non-idempotent effect becomes Unknown and blocks dependent effects on this key while unrelated keys keep flowing.',
-            'Unknown → BlockedByUnknown',
-          ],
-          [
-            'storage',
-            'Authorized reconciliation',
-            'Once an authorized check confirms the receiver executed the call, reconcile_unknown marks it Delivered and unblocks the queue.',
-            'reconcile_unknown → Delivered',
-          ],
-        ],
-      },
-      {
-        id: 'web',
-        title: 'WebRooms reconnect',
-        proof: 'rooms',
-        steps: [
-          [
-            'channels',
-            'Browser reconnects',
-            'The server checks session auth, Origin, and room membership. The client sends its last confirmed position using WebSocket protocol v2.',
-            'v = 2 · last_cursor',
-          ],
-          [
-            'core',
-            'Address resolved',
-            'Shared room state and private member dialogs have separate addresses. Reconnecting swaps the socket while preserving identity.',
-            'room ≠ (room, user)',
-          ],
-          [
-            'storage',
-            'Missed facts queried',
-            'The host reads published facts after last_cursor. Refusals advance the input queue without inventing fake stream facts.',
-            'poll_subscription',
-          ],
-          [
-            'channels',
-            'Replay before live',
-            'Missed history streams before live broadcasts switch in. Acknowledgments advance strictly across contiguous prefixes.',
-            'replay → live',
-          ],
-          [
-            'storage',
-            'Compacted gap handling',
-            'If last_cursor predates compaction, the server emits Gap so the client resyncs from a compatible snapshot and cursor.',
-            'Gap → resync_required',
-          ],
-        ],
-      },
-      {
-        id: 'identity',
-        title: 'Two producers, same ID',
-        proof: 'identity',
-        steps: [
-          [
-            'channels',
-            'Two sensors send Visit',
-            'Sensors A and B independently number their first command as 1, both targeting the same room address.',
-            'A / 1 · B / 1',
-          ],
-          [
-            'core',
-            'Source-scoped receipt',
-            'Receipt keys include producer identity, so both commands are distinct and the room aggregate applies two Visited events.',
-            '0 → 1 → 2',
-          ],
-          [
-            'core',
-            'Sensor A retries',
-            'Retrying A / 1 with identical payload matches the existing receipt. Changing immutable payload fields raises a Conflict.',
-            'A / 1 → duplicate',
-          ],
-          [
-            'core',
-            'Exact count preserved',
-            'After three transmissions the room records exactly two visits. Caller timeout ends waiting without rolling back an admitted write.',
-            'Query → 2',
-          ],
-        ],
-      },
-      {
-        id: 'quorum',
-        title: 'Quorum consensus round',
-        proof: 'votes',
-        steps: [
-          [
-            'cluster',
-            'Ballot opens',
-            'The proposer picks a ballot number for a log slot and broadcasts Prepare. The Sans-I/O protocol emits actions for the network driver.',
-            'Prepare → 3 voters',
-          ],
-          [
-            'cluster',
-            'Promises fsynced',
-            'Each voter writes its promise to disk via fsync before returning Promise along with any previously accepted value.',
-            'fsync → Promise',
-          ],
-          [
-            'cluster',
-            'Value selected',
-            'With a majority of promises, the proposer respects the highest-ballot accepted value if present, then sends Accept.',
-            '2 of 3 → Accept',
-          ],
-          [
-            'cluster',
-            'Quorum decides slot',
-            'Voters persist votes before returning Accepted. Once a majority agrees, the slot is Decided and the contiguous prefix applies.',
-            'Accepted × 2 → Decided',
-          ],
-          [
-            'cluster',
-            'Minority partition safety',
-            'A lone voter cannot decide new slots. When connectivity returns, lagging replicas catch up from the quorum log or snapshot.',
-            '1 of 3 · no quorum',
-          ],
-        ],
-      },
-      {
-        id: 'handoff',
-        title: 'Owner handoff & fencing',
-        proof: 'handoff',
-        steps: [
-          [
-            'cluster',
-            'Node A owns the key',
-            'A committed Claim lets node A start a turn in epoch 1. Ownership comes from the log, never mere liveness guesses.',
-            'Claim → Begin · epoch 1',
-          ],
-          [
-            'cluster',
-            'Handoff starts',
-            'Drain stops node A from starting new turns while new inputs keep queueing. In planned transfer, Activate follows cleanly.',
-            'Drain(A → B)',
-          ],
-          [
-            'cluster',
-            'Node A crashes mid-turn',
-            'Here A stalls before Finish. The quorum commits Recover with epoch 2 for node B; any late Finish(1) from A is fenced as Stale.',
-            'Finish(1) → Stale',
-          ],
-          [
-            'core',
-            'Node B resumes from log',
-            'Node B reads the last committed snapshot and pending input, recomputing the transition without migrating tasks or sockets.',
-            'Begin(2) → decision',
-          ],
-          [
-            'cluster',
-            'Single commit in epoch 2',
-            'Finish(2) commits the new snapshot and outbox effects atomically. External delivery tracks its own claims separately.',
-            'Finish(2) → snapshot + effects',
-          ],
-        ],
-      },
-      {
-        id: 'schedule',
-        title: 'Timer vs cancel race',
-        proof: 'schedule',
-        steps: [
-          [
-            'runtime',
-            'Deadline arrives',
-            'The scheduler sees a due timer at the exact moment a user tries to cancel the job.',
-            'due ↔ cancel',
-          ],
-          [
-            'storage',
-            'One atomic winner',
-            'In a durable host, timer command admission and schedule advancement share one transaction. If cancel committed first, no timer fires.',
-            'admit + advance',
-          ],
-          [
-            'core',
-            'Workflow resumes step',
-            'The program loads step name and payload without persisting async futures; retries map to the same firing.',
-            'WorkflowMachine → step',
-          ],
-          [
-            'storage',
-            'Crash recovery',
-            'After restart, the new process finds the admitted timer input or its committed outcome cleanly.',
-            'restart → resume',
-          ],
-        ],
-      },
-      {
-        id: 'device',
-        title: 'ESP32 & MQTT 5',
-        proof: 'mqtt',
-        steps: [
-          [
-            'core',
-            'Local reading recorded',
-            'The on-device aggregate applies Visit and produces one pending Visited fact until acknowledged.',
-            'Visit → Visited',
-          ],
-          [
-            'channels',
-            'Packet staged to flash',
-            'The engine checks CBOR and MQTT bounds; FlashStore writes the inactive slot with CRC32 verification.',
-            'CBOR → FlashStore',
-          ],
-          [
-            'channels',
-            'Broker hop confirmed',
-            'QoS 1 PUBLISH receives PUBACK, proving the broker accepted the packet — not yet application commit.',
-            'PUBLISH → PUBACK',
-          ],
-          [
-            'channels',
-            'Application acknowledges',
-            'WireFrame::Ack completes the command end-to-end. Re-sending with the original ID stays idempotent after reconnect.',
-            'WireFrame::Ack',
-          ],
-        ],
-      },
-      {
-        id: 'discord',
-        title: 'Discord interaction',
-        proof: 'discord',
-        steps: [
-          [
-            'channels',
-            'Gateway delivers event',
-            'The adapter parses MESSAGE_CREATE or INTERACTION_CREATE and separates channel replies from interaction updates.',
-            'Gateway → DiscordEvent',
-          ],
-          [
-            'channels',
-            'Key & target derived',
-            'Guild member keys combine guild, channel, and user; shared rooms can explicitly scope to (guild, channel).',
-            'GuildMember · ReplyTarget',
-          ],
-          [
-            'core',
-            'Shared scene runs',
-            'The exact same Profile scene used in Telegram handles confirmation and transitions Confirm + yes → Saved.',
-            'Confirm + yes → Saved',
-          ],
-          [
-            'storage',
-            'Durable outbox commit',
-            'With durable persistence enabled, state and outgoing HTTP reply commit atomically into SQLite.',
-            'SqliteDurableHost → outbox',
-          ],
-          [
-            'channels',
-            'HTTP response dispatched',
-            'ReplyTarget selects the exact Discord REST call; lost responses stay Unknown rather than blindly double-posting.',
-            'ReplyTarget → HTTP',
-          ],
-        ],
-      },
-    ],
-    checks: [
-      makeCheck('scene', 'Telegram registration scene', 'Shared scene across independent actors, API errors, and cancel-in-flight without live tokens.', 'tests/scenes.rs', '--test scenes', 8),
-      makeCheck('ingress', 'Axum webhook intake', 'Secret validation, body size caps, HTTP status mapping, and AckBoundary modes.', 'crates/axum/tests/webhook.rs', 'axum --test webhook', 5),
-      makeCheck('poll', 'Long polling loop', 'Local HTTP server verifies offset prefix confirmation and update dispatch.', 'crates/tokio/tests/poll_http.rs', 'tokio --test poll_http', 4),
-      makeCheck('client', 'Client middleware & retry', 'Transformer ordering, retry policies, and redacted transport error handling.', 'crates/telegram-client/tests/middleware_retry.rs', 'telegram-client --test middleware_retry', 8),
-      makeCheck('queues', 'Per-key FIFO mailboxes', 'Ordering guarantees, backpressure rejection, and independent sibling progress.', 'crates/tokio/tests/events.rs', 'tokio --test events', 2),
-      makeCheck('supervision', 'Restart budgets & quarantine', 'Panic isolation, restart quotas, sibling availability, and host health.', 'crates/tokio/tests/supervision.rs', 'tokio --test supervision', 8),
-      makeCheck('identity', 'Command identity & dedup', 'Producer-scoped receipts, idempotent retries, payload conflicts, and operation kinds.', 'crates/core/tests/messaging.rs', 'core --test messaging', 5),
-      makeCheck('store', 'Versioned SQLite sessions', 'Conditional CAS writes, recovery, stale-epoch fencing, and failure logs.', 'crates/sqlite/tests/sqlite_kv.rs', 'sqlite --test sqlite_kv', 3),
-      makeCheck('webhook', 'Durable webhook recovery', 'Write stalls, process stop, and outbox resume after restart.', 'crates/sqlite/tests/webhook_durable.rs', 'sqlite --test webhook_durable', 1),
-      makeCheck('commit', 'Turns, outbox & streams', 'Crash injection across Tx1/Tx2, Unknown gating, cursors, and Gap recovery.', 'crates/sqlite/tests/durable_turns.rs', 'sqlite --test durable_turns', 8),
-      makeCheck('schedule', 'Timer vs cancel races', 'Virtual clocks, injected faults, and atomic timer admission.', 'crates/sqlite/tests/schedules.rs', 'sqlite --test schedules', 4),
-      makeCheck('replay', 'Event-sourced compaction', 'Full replay, snapshot + tail, version conflicts, and interrupted compaction recovery.', 'crates/sqlite/tests/event_sourcing.rs', 'sqlite --test event_sourcing', 3),
-      makeCheck('mqtt', 'MQTT 5 & FlashStore', 'Host MQTT 5 exchange, QoS 1 acks, and CBOR codec checks (physical ESP32 board separate).', 'crates/device/tests/mqtt5_and_cross_version.rs', 'device --test mqtt5_and_cross_version', 5),
-      makeCheck('discord', 'Discord adapter & durable outbox', 'Recorded Discord events, ReplyTarget routing, reconnects, and SQLite outbox.', 'examples/discord/src/tests.rs', 'discord --features durable --bin relega-discord', 4),
-      makeCheck('webchat', 'WebChat socket swaps', 'Reconnects, concurrent tabs, frame filtering, and conversation isolation.', 'examples/webchat/src/tests.rs', 'webchat --bin relega-webchat', 4),
-      makeCheck('wire', 'Live replica reconfiguration', 'Growing 3→5 voters on disk, chunked InstallSnapshot, and crash during compaction.', 'crates/cluster-net/tests/reconfig_and_compaction.rs', 'cluster-net --test reconfig_and_compaction', 6),
-      makeCheck('joint', 'Simulated Joint Consensus', 'Two-commit Joint Consensus and snapshot recovery in the deterministic simulator.', 'crates/cluster/tests/reconfig_and_compaction.rs', 'cluster --test reconfig_and_compaction', 3),
-      makeCheck('rooms', 'WebRooms history & revocation', 'Replay after restart, access revocation, cursor gaps, and gateway transfer.', 'examples/webrooms/src/tests.rs', 'webrooms --features durable --tests', 10),
-      makeCheck('votes', 'Quorum & disk fsync', 'Three local voters, minority halt, restarts, and lag catch-up without duplicate slots.', 'crates/cluster-net/tests/disk_and_quorum.rs', 'cluster-net --test disk_and_quorum', 6),
-      makeCheck('handoff', 'Cluster key handoff', 'Planned transfer, return to prior owner, and Finish vs Recover fencing races.', 'crates/cluster-net/tests/network_and_handoff.rs', 'cluster-net --test network_and_handoff', 5),
-      makeCheck('external', 'Cluster external delivery', 'Post-handoff delivery, deduplication, dual gateways, and manual reconciliation.', 'crates/cluster-net/tests/external_delivery.rs', 'cluster-net --test external_delivery', 3),
-      makeCheck('distributed', 'Faults & TLA+ trace check', 'Partitions, linearizable history validation, and trace comparison against TLA+.', 'crates/cluster-net/tests/distributed_verification.rs', 'cluster-net --test distributed_verification', 5),
-      makeCheck('process', 'Clustered workflows', 'Multi-step booking, duplicate confirmation, and compensation across handoffs.', 'crates/cluster-net/tests/workflows_and_handoff.rs', 'cluster-net --test workflows_and_handoff', 3),
-    ],
-    exchanges: {
-      telegram: {
-        actors: ['Telegram', 'Adapter', 'Registry', 'Program'],
-        arrows: [
-          [0, 1, 'Update /name'],
-          [1, 2, 'dispatch'],
-          [2, 3, 'Actor::receive'],
-          [3, 0, 'SendMessage'],
-          [3, 2, 'Change::Set'],
-          [2, 1, 'Outcome'],
-        ],
-      },
-      durable: {
-        actors: ['Telegram', 'Axum', 'Host', 'Program'],
-        arrows: [
-          [0, 1, 'POST'],
-          [1, 2, 'admit'],
-          [1, 0, 'HTTP 200'],
-          [2, 3, 'Input & snapshot'],
-          [3, 2, 'complete_turn'],
-          [2, 0, 'Outbox send'],
-        ],
-      },
-      unknown: {
-        actors: ['Program', 'Host', 'Dispatcher', 'Receiver'],
-        arrows: [
-          [0, 1, 'Outcome'],
-          [2, 1, 'Claim'],
-          [2, 3, 'No reply'],
-          [2, 1, 'Unknown'],
-          [2, 1, 'Reconcile'],
-        ],
-      },
-      web: {
-        actors: ['Browser', 'Gateway', 'Host'],
-        arrows: [
-          [0, 1, 'last_cursor'],
-          [1, 2, 'Address & auth'],
-          [2, 1, 'Facts after cursor'],
-          [1, 0, 'replay → live'],
-          [2, 1, 'Compacted · Gap'],
-        ],
-      },
-      identity: {
-        actors: ['Sensor A', 'Sensor B', 'Host', 'Room'],
-        arrows: [
-          [0, 2, 'Visit · A / 1'],
-          [1, 2, 'Visit · B / 1'],
-          [0, 2, 'Retry A / 1'],
-          [3, 2, 'Count = 2'],
-        ],
-      },
-      quorum: {
-        actors: ['Proposer', 'Voters', 'Disks'],
-        arrows: [
-          [0, 1, 'Prepare'],
-          [1, 2, 'fsync promise'],
-          [0, 1, 'Accept'],
-          [1, 0, 'Accepted × 2'],
-          [1, 0, 'Partition · 1 vote'],
-        ],
-      },
-      handoff: {
-        actors: ['Node A', 'Log', 'Node B', 'Program'],
-        arrows: [
-          [0, 1, 'Begin · 1'],
-          [0, 1, 'Drain'],
-          [2, 1, 'Recover'],
-          [2, 3, 'New turn'],
-          [2, 1, 'Finish · 2'],
-        ],
-      },
-      schedule: {
-        actors: ['Scheduler', 'Host', 'Program'],
-        arrows: [
-          [0, 1, 'Deadline due'],
-          [1, 0, 'Admit committed'],
-          [1, 2, 'Timer command'],
-          [1, 2, 'After restart'],
-        ],
-      },
-      device: {
-        actors: ['Sensor', 'Device', 'Broker', 'App'],
-        arrows: [
-          [0, 1, 'Visit'],
-          [1, 2, 'PUBLISH'],
-          [2, 1, 'PUBACK'],
-          [3, 1, 'WireFrame::Ack'],
-        ],
-      },
-      discord: {
-        actors: ['Discord', 'Adapter', 'Program', 'SQLite'],
-        arrows: [
-          [0, 1, 'Gateway'],
-          [1, 2, 'Key & event'],
-          [2, 1, 'Transition'],
-          [1, 3, 'Commit'],
-          [1, 0, 'HTTP reply'],
-        ],
-      },
-    },
-  },
+impl Aggregate for Ledger {
+    fn decide(&self, cmd: &TransferCmd) -> Result<Event, Refusal> {
+        if let Some(prev) = self.receipts.get(&cmd.id) {
+            return if prev.amount == cmd.amount {
+                Err(Refusal::Duplicate(prev.seq))
+            } else {
+                Err(Refusal::Conflict) // mutated payload!
+            };
+        }
+        ensure!(
+            self.available(cmd.debit_acct) >= cmd.amount,
+            Refusal::ExceedsCredits
+        );
+        Ok(Event::Posted {
+            id: cmd.id, debit: cmd.debit_acct,
+            credit: cmd.credit_acct, amount: cmd.amount,
+        })
+    }
+}`;
+
+const CODE_TWOPHASE = `// Two-phase pending transfer: Reserve -> PostPending or VoidPending
+impl Aggregate for Ledger {
+    fn decide(&self, cmd: &TwoPhaseCmd) -> Result<LedgerEvent, Refusal> {
+        match *cmd {
+            TwoPhaseCmd::CreatePending { id, debit, credit, amount } => {
+                // Immediately reduces sender's available balance via debits_pending
+                ensure!(self.available(debit) >= amount, Refusal::ExceedsCredits);
+                Ok(LedgerEvent::PendingCreated { id, debit, credit, amount })
+            }
+            TwoPhaseCmd::PostPending { pending_id } => {
+                let hold = self.pending.get(&pending_id).ok_or(Refusal::NotFound)?;
+                Ok(LedgerEvent::PendingPosted { id: pending_id, amount: hold.amount })
+            }
+            TwoPhaseCmd::VoidPending { pending_id } => {
+                let hold = self.pending.get(&pending_id).ok_or(Refusal::NotFound)?;
+                Ok(LedgerEvent::PendingVoided { id: pending_id, amount: hold.amount })
+            }
+        }
+    }
+}`;
+
+const CODE_LINKED = `// Linked atomic chain + DurableHost two-transaction outbox
+// Either ALL transfers in the linked batch satisfy invariants, or NONE mutate state.
+fn decide_linked_batch(ledger: &Ledger, batch: &[TransferCmd]) -> Result<Vec<LedgerEvent>, Refusal> {
+    let mut staged = ledger.clone();
+    let mut events = Vec::with_capacity(batch.len());
+    for cmd in batch {
+        let ev = staged.decide(cmd)?; // any refusal aborts entire linked chain
+        staged.evolve(&ev);
+        events.push(ev);
+    }
+    Ok(events)
+}
+// DurableHost commits (new_state + receipt + Outbox::Webhook) in ONE SQLite/Postgres TX.
+// If process crashes mid-HTTP send, outbox marks delivery as Unknown — never double-debits.`;
+
+export const ARCH_DATA: Record<Locale, ArchLocaleBundle> = {
   ru: {
-    metaTitle: 'Атлас архитектуры — Relega',
+    metaTitle: 'Архитектура — Relega',
     metaDescription:
-      'Интерактивный инженерный атлас Relega: 5 слоёв архитектуры, маршруты сообщений, восстановление после сбоев и команды запуска тестов Cargo.',
+      'Интерактивный разбор архитектуры Relega: 4 слоя системы, инженерные подходы (FIFO, Sans-I/O, Outbox, Fencing), транзакционные акторы в духе TigerBeetle и прикладные сценарии.',
     nav: [
-      ['map', 'layers', 'Карта системы', 'Карта'],
-      ['flows', 'route', 'Сценарии', 'Сценарии'],
-      ['checks', 'checks', 'Проверки', 'Проверки'],
+      ['map', '01', 'Карта слоёв', 'Карта'],
+      ['approaches', '02', 'Подходы и инварианты', 'Подходы'],
+      ['ledger', '03', 'Транзакционные акторы', 'Транзакции'],
+      ['flows', '04', 'Прикладные сценарии', 'Сценарии'],
     ],
     ui: {
-      homeTitleLine1: 'Архитектура',
-      homeTitleLine2: 'Relega',
+      homeStamp: 'ИНЖЕНЕРНЫЙ РАЗБОР · RELEGA CORE',
+      homeTitle: 'Архитектура Relega',
       homeLead:
-        'Как Rust-фреймворк принимает сообщения, управляет состоянием акторов и восстанавливается после сбоев.',
-      homeCta: 'Путь сообщения',
-      modesHeading: 'Режимы работы',
-      backMap: 'Карта системы',
+        'Как одно `#![no_std]`-ядро разделяет чистые доменные решения (`decide → evolve`), владение состоянием (FIFO / SQLite / Paxos) и канальный I/O — для транзакционных систем, Telegram/LLM и Discord.',
+      ctaLedger: 'Стенд транзакций (TigerBeetle)',
+      ctaApproaches: 'Подходы и инварианты',
+      ctaFlows: 'Прикладные сценарии',
+      layersHeading: 'Четыре слоя системы',
+      backMap: 'К карте слоёв',
       backFlows: 'Все сценарии',
-      scenariosHeading: 'Сценарии',
-      checkHeading: 'Проверка',
-      filesHeading: 'Файлы проекта и главы',
-      participantsHeading: 'Участники',
-      flowsTitle: 'Сценарии',
-      flowsLead: 'Проследите, где принимается решение и что произойдёт при сбое.',
+      scenariosHeading: 'Связанные сценарии',
+      filesHeading: 'Исходники и главы документации',
+      viewStack: '4 слоя (изометрия)',
+      viewRoutes: 'Граф маршрутов',
+      hintStack: 'Нажмите на любой слой схемы для разбора границ',
+      hintRoutes: 'Три хоста владения исполняют один и тот же Program',
+      hintFlow: 'Нажимайте шаги прямо на схеме последовательности',
+      approachesStamp: 'РАЗБОР ИНЖЕНЕРНЫХ ПОДХОДОВ',
+      approachesTitle: 'Почему Relega устроена именно так',
+      approachesLead:
+        'Вместо общих лозунгов — пять конкретных архитектурных границ: что ломается в наивной async-реализации и какой механизм Relega закрывает проблему на уровне типов или протокола.',
+      ledgerStamp: 'ИНТЕРАКТИВНЫЙ СТЕНД · В ДУХЕ TIGERBEETLE',
+      ledgerTitle: 'Транзакционные акторы и двойная запись',
+      ledgerLead:
+        'Живой актор финансового леджера поверх Relega `Aggregate`: строгая сериализация по ключу, двойная запись (`Σ Дебеты = Σ Кредиты`), 128-битная идемпотентность, двухфазные холды и атомарные связки.',
+      ledgerInvariantOk: 'ИНВАРИАНТ OK · Σ ДЕБЕТ = Σ КРЕДИТ',
+      ledgerColAccount: 'Счёт (Actor Key)',
+      ledgerColDebits: 'Debits Posted',
+      ledgerColPending: 'Pending Hold',
+      ledgerColCredits: 'Credits Posted',
+      ledgerColAvail: 'Доступно',
+      ledgerJournalHeading: 'Неизменяемый журнал переводов и квитанций (WAL / Receipts)',
+      ledgerReset: 'Сбросить стенд',
+      flowsStamp: 'ПРИКЛАДНЫЕ И КЛАСТЕРНЫЕ СЦЕНАРИИ',
+      flowsTitle: 'Трассировка реальных сценариев',
+      flowsLead:
+        'Пошагово проследите, как событие проходит через адаптер, FIFO-очередь, ядро, журнал и восстановление после сбоя — для Telegram/LLM, Discord, омниканальности, SQLite WAL, Paxos и ESP32.',
       stepOf: (s, total) => `Шаг ${s} из ${total}`,
-      stepCount: (n) => `${n} шаг${n < 5 ? 'а' : 'ов'}`,
-      previousStep: 'Предыдущий шаг',
+      stepCount: (n) => `${n} шагов`,
+      previousStep: 'Назад',
       pause: 'Пауза',
-      autoplay: 'Автовоспроизведение',
+      autoplay: 'Авто',
       restart: 'Сначала',
-      next: 'Дальше',
-      howToVerify: 'Как это проверить',
-      stageAria: 'Интерактивная схема',
-      viewStack: 'Слои',
-      viewLinks: 'Связи',
-      zoomOut: 'Уменьшить',
-      zoomIn: 'Увеличить',
-      zoomReset: 'Сбросить масштаб',
-      expand: 'На весь экран',
-      collapse: 'Вернуться к описанию',
-      hintStack: 'Выберите слой на схеме',
-      hintFlow: 'Выберите шаг на схеме',
-      hintDevice: 'Прямой вызов на устройстве',
-      hintRoutes: 'Три способа выполнить одну программу',
-      checksTitle: 'Проверки',
-      checksLead:
-        'Выборка локальных тестов Relega. Раскройте строку, чтобы увидеть исходник и команду для запуска из корня проекта.',
-      checksNotice:
-        'Проверки используют локальные процессы и модели отказов. Внешние API Telegram и Discord, а также физическая плата ESP32 в этот прогон не входят.',
-      passedPrefix: 'Пройдено · ',
-      noResult: 'Нет результата',
-      copyCommand: 'Скопировать команду',
-      copiedToast: 'Команда скопирована',
-      copyFallbackToast: 'Команда выделена. Скопируйте её с клавиатуры.',
-      otherWaysTitle: 'Другие способы проверки',
-      otherWaysBody:
-        'Тесты на Rust проверяют реализацию. Модели TLA+ описывают протокол и его инварианты. Диаграммы D2 показывают последовательности вызовов.',
-      searchPlaceholder: 'Слой, сценарий, модуль или проверка…',
-      searchEmpty: 'Ничего не найдено. Попробуйте «очередь», outbox, Paxos или SQLite.',
+      next: 'Далее',
+      searchPlaceholder: 'Слой, подход, транзакция или сценарий…',
+      searchEmpty: 'Ничего не найдено. Попробуйте «FIFO», «Paxos», «outbox» или «TigerBeetle».',
       searchTypes: {
         layer: 'Слой',
-        mode: 'Режим',
+        approach: 'Подход',
+        ledger: 'Транзакции',
         flow: 'Сценарий',
-        test: 'Тест',
       },
-      diagram: {
-        stackAria: 'Пять слоёв архитектуры',
-        deviceAria: 'Вызов без Tokio',
-        routesAria: 'Три пути от адаптера к программе',
-        sequenceAria: 'Последовательность взаимодействий',
-        stepAria: (n, label) => `Шаг ${n}. ${label}`,
-        deviceNodes: [
-          'Прошивка',
-          'Команда Visit',
-          'Entity',
-          'Состояние и ID',
-          'Агрегат',
-          'decide → evolve',
-        ],
-        routeNodes: [
-          'Адаптер',
-          'Событие и ключ',
-          'Registry',
-          'Очередь FIFO',
-          'DurableHost',
-          'Журнал SQLite',
-          'Кластер',
-          'Журнал реплик',
-          'Программа',
-          'Правила и состояние',
-        ],
-      },
+      routeNodes: [
+        'Адаптер канала',
+        'Событие и ключ',
+        'Tokio Registry',
+        'FIFO-очередь в RAM',
+        'DurableHost',
+        'SQLite / Postgres WAL',
+        'Paxos Cluster',
+        'Реплицируемый лог',
+        'Ядро Program',
+        'decide → evolve',
+      ],
     },
     layers: [
       {
         id: 'channels',
-        title: 'Адаптеры',
-        sub: 'Внешние каналы',
-        icon: 'send',
+        num: '01',
+        title: 'Каналы и адаптеры',
+        sub: 'Telegram · Discord · Omni · Web · ESP32',
+        plate: 'hero-layers/layer-1-channels.png',
         summary:
-          'Адаптер превращает входящие данные в событие приложения. Он выбирает ключ сессии и отдельно определяет, куда отправить ответ.',
+          'Адаптер переводит внешний протокол в типизированное событие и извлекает ключ актора, не смешивая сетевой транспорт с состоянием домена.',
         points: [
           [
-            'Telegram',
-            'Из Update получаем ключ чата и отправителя. При polling следующий getUpdates с повышенным offset подтверждает принятый префикс. Вебхук Axum в режиме Logged отвечает 200 только после устойчивой записи.',
-            'crates/tokio/src/webhook.rs',
+            'Telegram и LLM-стриминг',
+            'Извлекает ключ `(chat_id, sender_id)`. Поддерживает нативный `sendMessageDraft` через `DraftRegistry` для стриминга ответов LLM и подтверждает polling offset только после приёма.',
+            'docs/bot-api-10.5.md',
           ],
           [
-            'WebChat и WebRooms',
-            'В WebChat состояние привязано к диалогу, а соединение служит для ответа. WebRooms проверяет доступ и разделяет общий адрес комнаты и личный адрес участника. После разрыва клиент передаёт last_cursor.',
-            'examples/webrooms/README.md',
-          ],
-          [
-            'Discord v10 и Omni',
-            'Gateway v10 передаёт сообщения и взаимодействия с ключами сервера, канала и участника. Омниканальный слой связывает Telegram, Discord и Web в одну сессию через /link.',
+            'Нативный Discord-клиент',
+            '552 сгенерированные модели OpenAPI, шардинг Gateway, Components V2, авто-defer до 3 секунд и доказательство прав `require_perm` без сторонних обёрток.',
             'docs/discord-guide.md',
           ],
           [
-            'Устройство ESP32',
-            'Прошивка передаёт текст или команду без объекта Telegram. В режиме MQTT подтверждение PUBACK доказывает приём брокером. Окончательный результат даёт отдельный ответ приложения.',
-            'crates/device/src/mqtt5.rs',
+            'Омниканальные сессии (`relega-omni`)',
+            'Нормализует Telegram, Discord и WebSockets в один `OmniEvent`. Одноразовый код `/link <code>` связывает разные каналы с одним живым актором.',
+            'docs/omni-channel.md',
           ],
           [
-            'Клиент Bot API и экосистема',
-            'relega-telegram-types содержит сгенерированные типы Bot API 10.5. relega-telegram-client собирает все 194 типизированных запроса, стриминг и платежи. relega-telegram-http делит общие правила между reqwest и ureq.',
-            'crates/telegram-client/README.md',
+            'Встраиваемые устройства и MQTT 5',
+            'На ESP32 прошивка передаёт команды напрямую в `Aggregate` без HTTP и Telegram-типов, подтверждая коммит через `WireFrame::Ack`.',
+            'docs/esp32.md',
           ],
         ],
-        files: [
-          'src/lib.rs',
-          'crates/telegram-types/README.md',
-          'crates/telegram-http/README.md',
-          'crates/telegram-reqwest/README.md',
-          'crates/telegram-ureq/README.md',
-          'crates/axum/src/lib.rs',
-          'crates/telegram-webapp/README.md',
-          'crates/device/README.md',
-          'docs/omni-channel.md',
-        ],
-        flows: ['telegram', 'web', 'discord', 'device'],
-        proof: 'ingress',
+        files: ['docs/bot-api-10.5.md', 'docs/discord-guide.md', 'docs/omni-channel.md', 'docs/esp32.md'],
+        flows: ['telegram-llm', 'discord', 'omni', 'esp32'],
       },
       {
         id: 'runtime',
-        title: 'Рантайм',
-        sub: 'relega-tokio',
-        icon: 'runtime',
+        num: '02',
+        title: 'Рантайм и очереди FIFO',
+        sub: 'relega-tokio · Registry · Supervision',
+        plate: 'hero-layers/layer-2-runtime.png',
         summary:
-          'Хост решает, когда выполнить ход и кто владеет состоянием. Внутри одного Registry события с одинаковым ключом обрабатываются по очереди.',
+          'Управляет жизненным циклом акторов в процессе: ровно один владелец и ограниченная FIFO-очередь на каждый ключ исключают гонки и блокировки чужих пользователей.',
         points: [
           [
-            'Очередь на ключ',
-            'Registry::keyed вычисляет ключ и передаёт событие в ограниченную очередь FIFO. Один актор выполняет один ход за раз. Другие ключи продолжают работу независимо.',
-            'crates/tokio/src/registry.rs',
-          ],
-          [
-            'Приём и результат',
-            'Локальный Ticket выдаётся после помещения в память. Ожидание показывает результат хода. Если вызывающий перестал ждать, уже принятое событие остаётся в очереди. При перезапуске процесса эта очередь теряется.',
+            'Изоляция по ключу (Per-Key Mailbox)',
+            'Повторный клик пользователя или второй запрос по тому же счёту встают строго в хвост очереди того же актора — параллельная мутация невозможна.',
             'crates/tokio/README.md',
           ],
           [
-            'Сбои и остановка',
-            'Политика повторного запуска ограничивает число перезапусков проблемного актора. Когда лимит исчерпан, ключ попадает в карантин. Метрики и health помогают отличить перегрузку от штатной остановки.',
-            'crates/tokio/tests/supervision.rs',
+            'Ограниченное обратное давление (Backpressure)',
+            'Переполнение очереди конкретного ключа возвращает контролируемый отказ, не обрушивая память всего сервиса и не тормозя другие ключи.',
+            'docs/architecture.md',
           ],
           [
-            'Расписание',
-            'JobRunner и Scheduler передают задачи обработчику. Устойчивый хост связывает приём команды таймера с продвижением расписания в одной транзакции.',
-            'crates/tokio/src/jobs.rs',
+            'Изоляция паник и плавный drain',
+            'Паника в одном обработчике не роняет диспетчер. При `SIGTERM` раннер прекращает приём новых апдейтов и аккуратно дорабатывает принятые ходы.',
+            'docs/operations.md',
           ],
         ],
-        files: [
-          'crates/tokio/src/polling.rs',
-          'crates/tokio/src/telemetry.rs',
-          'crates/testing/tests/rig.rs',
-        ],
-        flows: ['telegram', 'schedule'],
-        proof: 'queues',
+        files: ['docs/architecture.md', 'crates/tokio/README.md', 'docs/messaging.md'],
+        flows: ['telegram-llm', 'discord', 'durable-crash'],
       },
       {
         id: 'core',
-        title: 'Ядро',
-        sub: 'relega-core',
-        icon: 'core',
+        num: '03',
+        title: 'Ядро #![no_std] и DSL',
+        sub: 'relega-core · Aggregate · Grant<T> · DialogForm',
+        plate: 'hero-layers/layer-3-core.png',
         summary:
-          'Приложение описывает событие, состояние и правила перехода. Одна программа обслуживает много акторов, у каждого своё состояние.',
+          'Чистое ядро без зависимости от Tokio, HTTP и баз данных. Содержит модель актора, чистый `Aggregate` (`decide → evolve`), статический DI и compile-time доказательства прав.',
         points: [
           [
-            'Program и Actor',
-            'Actor::receive передаёт событие программе. Change::Pass передаёт управление дальше, Handled завершает ход, Set заменяет состояние. Ошибка сохраняет прежнее состояние, но уже отправленное сообщение отозвать нельзя.',
-            'crates/core/src/bot.rs',
-          ],
-          [
-            'Router, плагины, сцены и диалоги',
-            'Плагины соединены в типизированную цепочку с middleware, правами и статическим выводом allowed_updates. relega-flow и relega-i18n добавляют персистентные флоу, живые диалоги с ревизией @<rev>, 9 виджетов и локализацию.',
-            'crates/flow/README.md',
-          ],
-          [
-            'Адрес и доменная команда',
-            'Address задаёт пространство имён и ID сущности. Агрегат решает, принять ли Visit: decide выдаёт событие Visited или отказ, а evolve применяет факт к состоянию без ввода-вывода.',
+            'Чистые агрегаты `decide → evolve`',
+            '`decide(&state, &cmd)` валидирует инварианты без I/O и возвращает факт или бизнес-отказ; `evolve(&mut state, &event)` детерминированно применяет факт.',
             'crates/core/src/domain.rs',
           ],
           [
-            'Сообщения и повторы',
-            'Tell запрашивает приём, Ask ожидает результат, Query читает без записи, Signal допускает потерю. Идентификатор источника разделяет независимые клиенты, а повтор с изменённым телом конфликтует с квитанцией.',
-            'crates/core/src/messaging.rs',
+            'Static DI (`Res<T>`) и права (`Grant<T>`)',
+            'Отсутствующая зависимость не собирается в `cargo build`. `Grant<T>` помечен `!Sync + !Clone`, чтобы доказательство прав нельзя было сохранить в сессию.',
+            'docs/dependency-injection.md',
           ],
           [
-            'Независимость от канала',
-            'Без фич по умолчанию ядро собирается под no_std и alloc. Типы Telegram, Discord, regex и кодек CBOR подключаются отдельно. Сборка для датчика обходится без HTTP и Tokio.',
-            'crates/core/README.md',
+            'Живые диалоги и защита `@rev`',
+            '`DialogForm` и `dialog!` компилируют многошаговые экраны с проверкой длины callback ≤64 байт и отсечкой устаревших нажатий по номеру ревизии.',
+            'docs/dialogs.md',
           ],
         ],
-        files: [
-          'crates/core/src/scene.rs',
-          'crates/core/src/router.rs',
-          'crates/flow/README.md',
-          'crates/i18n/README.md',
-          'crates/macros/README.md',
-          'examples/room/src/lib.rs',
-          'crates/testing/README.md',
-        ],
-        flows: ['telegram', 'identity', 'schedule'],
-        proof: 'identity',
-      },
-      {
-        id: 'storage',
-        title: 'Хранилище',
-        sub: 'relega-storage',
-        icon: 'database',
-        summary:
-          'Хост с журналом разделяет приём команды, запись результата и внешнюю отправку. У каждой стадии своё подтверждение.',
-        points: [
-          [
-            'Сессии и версии',
-            'Store сохраняет ключ, версию схемы и состояние. Условная запись сверяет версию, а эпоха владельца защищает от устаревшего писателя.',
-            'crates/storage/src/session.rs',
-          ],
-          [
-            'Две транзакции',
-            'SQLite работает с WAL и synchronous=FULL. Первая транзакция записывает вход и квитанцию. Вторая фиксирует результат, снимок и отложенные действия вместе.',
-            'crates/sqlite/src/durable.rs',
-          ],
-          [
-            'Исходящие действия',
-            'Перед отправкой диспетчер резервирует действие из outbox. Потеря ответа после неидемпотентной операции оставляет Unknown. Зависимые действия ждут сверки.',
-            'crates/storage/src/durable.rs',
-          ],
-          [
-            'Поток фактов и восстановление',
-            'Каждая подписка хранит свой курсор и подтверждает непрерывный префикс. Если история сжата, Gap требует совместимого снимка.',
-            'crates/storage/src/event_sourcing.rs',
-          ],
-          [
-            'Задачи и процессы',
-            'Для возобновления процесса хранят имя шага и данные. Ожидание освобождает актор; следующая команда или таймер продолжает процесс.',
-            'crates/storage/src/workflow.rs',
-          ],
-          [
-            'PostgreSQL и Redis/Valkey',
-            'PostgreSQL реализует KeyValueStore и транзакционный DurableHost (с краш-тестами), а Redis и Valkey дают атомарный Lua CAS и нативный TTL.',
-            'crates/postgres/src/lib.rs',
-          ],
-        ],
-        files: [
-          'crates/redis/src/lib.rs',
-          'crates/storage/src/schedule.rs',
-          'crates/storage/src/dedup.rs',
-          'docs/messaging.md',
-          'docs/storage.md',
-        ],
-        flows: ['durable', 'unknown', 'web', 'schedule'],
-        proof: 'commit',
+        files: ['crates/core/src/lib.rs', 'crates/core/src/domain.rs', 'docs/architecture.md'],
+        flows: ['telegram-llm', 'omni', 'esp32'],
       },
       {
         id: 'cluster',
-        title: 'Кластер',
-        sub: 'relega-cluster',
-        icon: 'network',
+        num: '04',
+        title: 'Хранилище и Paxos-кластер',
+        sub: 'SQLite WAL · PostgreSQL · relega-cluster · mTLS',
+        plate: 'hero-layers/layer-4-cluster.png',
         summary:
-          'Реплицируемый журнал задаёт порядок команд и владельца ключа. В конфигурации из трёх голосующих узлов для решения нужны два.',
+          'Отвечает за то, что переживёт падение процесса и разрыв сети: двутранзакционный `DurableHost` с outbox и zero-dep Sans-I/O Multi-Slot Paxos.',
         points: [
           [
-            'Протокол и драйвер',
-            'Replica::step синхронно принимает событие и возвращает действия. В симуляции их исполняет Network. В живом кластере драйвер cluster-net обслуживает TCP, mTLS, диск и таймеры.',
-            'crates/cluster/src/replica.rs',
+            'Двутранзакционный `DurableHost`',
+            'SQLite WAL (`synchronous=FULL`) и PostgreSQL фиксируют состояние, квитанцию и отложенные outbox-эффекты в одной ACID-транзакции.',
+            'docs/storage.md',
           ],
           [
-            'Paxos и запись на диск',
-            'Раунд собирает Promise, затем Accepted от кворума. Голосующий узел подтверждает ответ только после fsync на диск. Без большинства новое решение невозможно.',
-            'crates/cluster-net/src/disk.rs',
+            'Sans-I/O Multi-Slot Paxos (`relega-cluster`)',
+            '`Replica::step(&mut self, Event) -> Vec<Action>` не трогает часы, сокеты и диски. Зависимости крейта — пустое множество (проверено `cargo relega graph`).',
+            'docs/cluster.md',
           ],
           [
-            'Право на ход',
-            'SWIM обнаруживает узлы, HRW ранжирует кандидатов. Только зафиксированный Claim даёт право работать. Обработчик вычисляет результат вне протокола и предлагает Finish.',
-            'crates/cluster-net/src/placement.rs',
+            'Epoch Fencing и Joint Consensus',
+            'При передаче владения (`Drain → Activate` или `Recover`) эпоха растёт: запоздавший `Finish` от старого воркера получает `Rejected(Stale)`.',
+            'docs/cluster.md',
           ],
           [
-            'Смена владельца',
-            'Drain останавливает запуск новых ходов у прежнего владельца, Activate передаёт право с новой эпохой. При аварии Recover ограждает старые билеты.',
-            'crates/cluster/src/chat.rs',
-          ],
-          [
-            'Доставка вне кластера',
-            'DiskClaimLog фиксирует попытку перед вызовом получателя по DeliveryId(key, seq, idx). Получатель без защиты от дублей требует сверки при потере ответа.',
-            'crates/cluster-net/src/delivery.rs',
+            'Формальная верификация TLA+ / TLC',
+            'Протоколы консенсуса, передачи владения и компакции специфицированы в `specs/tla/` (0 нарушений на >105M состояний) и проверены 64-seed DST.',
+            'docs/diagrams/README.md',
           ],
         ],
-        files: [
-          'crates/cluster/tests/reconfig_and_compaction.rs',
-          'crates/cluster-net/src/node.rs',
-          'crates/cluster-telegram/src/lib.rs',
-          'crates/cluster/src/sim.rs',
-          'specs/tla/README.md',
-          'docs/cluster.md',
-        ],
-        flows: ['quorum', 'handoff', 'unknown'],
-        proof: 'votes',
+        files: ['docs/storage.md', 'docs/cluster.md', 'docs/messaging.md'],
+        flows: ['durable-crash', 'paxos-handoff'],
       },
     ],
-    modes: [
+    approaches: [
       {
-        id: 'local',
-        title: 'Локальный актор',
-        icon: 'laptop',
-        layers: ['channels', 'runtime', 'core'],
-        flow: 'telegram',
-        summary:
-          'Для диалога, которому достаточно памяти процесса. Один Registry хранит отдельную очередь и состояние на каждый активный ключ.',
-        notes: [
-          [
-            'Кто принимает решение',
-            'Вызов Actor::receive возможен напрямую. При работе через Tokio события одного ключа идут по порядку, другие ключи выполняются параллельно.',
-          ],
-          [
-            'Что переживёт сбой',
-            'Состояние переживает смену соединения, пока жив актор. Перезапуск процесса очищает память. Прямой вызов внешнего API мог уже сработать.',
-          ],
-        ],
+        id: 'fifo-vs-locks',
+        num: '01',
+        layer: 'runtime',
+        title: 'Per-Key FIFO-актор вместо общих мьютексов и гонок',
+        crate: 'relega-tokio::Registry',
+        problemTitle: 'Наивный подход (async-обработчики + общий пул)',
+        problem:
+          'Два быстрых нажатия кнопки оплаты или два сообщения в один чат исполняются параллельно. Два хендлера читают один и тот же баланс, оба проходят проверку и списывают деньги дважды, а ручные `Mutex<HashMap>` создают дедлоки и блокируют весь процесс.',
+        solutionTitle: 'Подход Relega (один актор и FIFO-очередь на ключ)',
+        solution:
+          '`Registry` назначает каждому ключу (счёт, чат, комната) единственного владельца с ограниченной FIFO-очередью. Второй запрос того же пользователя ждёт завершения первого хода, но соседние тысячи пользователей обрабатываются полностью параллельно без общих блокировок.',
+        code: `// Ключ определяет границу сериализации: по счёту, по чату или по связке каналов
+let registry = Registry::keyed(program, |ev: &TransferEvent| ev.debit_account_id)
+    .mailbox_capacity(64);`,
       },
       {
-        id: 'durable',
-        title: 'Хост с SQLite',
-        icon: 'database',
-        layers: ['channels', 'core', 'storage'],
-        flow: 'durable',
-        summary:
-          'Для одного процесса, которому нужно продолжить работу после перезапуска. Устойчивый приём и сохранение результата идут в двух транзакциях.',
-        notes: [
-          [
-            'Кто принимает решение',
-            'Приложение вычисляет переход по сохранённому входу и снимку. SqliteDurableHost записывает результат и очередь внешних действий до отправки.',
-          ],
-          [
-            'Что переживёт сбой',
-            'Сохраняются вход, квитанция, версия состояния и незавершённые эффекты. Если получатель мог принять отправку, её судьбу выясняют отдельно.',
-          ],
-        ],
+        id: 'sans-io',
+        num: '02',
+        layer: 'core',
+        title: 'Чистый decide → evolve и Sans-I/O ядро протокола',
+        crate: 'relega-core · relega-cluster',
+        problemTitle: 'Наивный подход (логика перемешана с SQL и HTTP)',
+        problem:
+          'Бизнес-правила вызывают `reqwest` и `sqlx` прямо внутри обработчика. Протестировать редкую гонку или сбой сети невозможно без Docker и нестабильных моков, а код нельзя перенести с сервера на embedded.',
+        solutionTitle: 'Подход Relega (синхронный шаг -> список действий)',
+        solution:
+          'И бизнес-агрегат (`Aggregate::decide/evolve`), и весь кластерный консенсус (`Replica::step(&mut self, Event) -> Vec<Action>`) не знают о времени, сокетах и дисках. Один и тот же код работает на сервере, в ESP32 `#![no_std]` и в детерминированном симуляторе `sim::Network`.',
+        code: `// Никаких async/Tokio/сокетов внутри ядра консенсуса:
+let actions: Vec<Action> = replica.step(Event::Receive { from: peer, msg });
+// Драйвер (Tokio TCP+mTLS или sim::Network) сам исполняет Persist / Send / Timer`,
       },
       {
-        id: 'replicated',
-        title: 'Кластер',
-        icon: 'network',
-        layers: ['channels', 'core', 'cluster'],
-        flow: 'handoff',
-        summary:
-          'Для нескольких процессов с общим реплицируемым журналом. Записи по ключу упорядочивает кворум, а переход вычисляет назначенный обработчик.',
-        notes: [
-          [
-            'Кто принимает решение',
-            'Протокол выдаёт право на ход в конкретной эпохе. Обработчик применяет правила приложения и предлагает журналу зафиксировать результат.',
-          ],
-          [
-            'Что переживёт сбой',
-            'Снимок, очередь и отложенные действия доступны следующему владельцу. При потере большинства запись останавливается.',
-          ],
-        ],
+        id: 'two-tx-outbox',
+        num: '03',
+        layer: 'storage',
+        title: 'Двутранзакционный ход и честная граница Outbox Unknown',
+        crate: 'relega-storage · relega-sqlite · relega-postgres',
+        problemTitle: 'Наивный подход (HTTP-запрос внутри транзакции БД)',
+        problem:
+          'Если вызвать внешний API внутри SQL-транзакции и процесс упадёт до `COMMIT`, платёж ушёл во внешний мир, а база откатилась. Если сначала `COMMIT`, а потом HTTP и процесс упал — эффект потерян навсегда.',
+        solutionTitle: 'Подход Relega (ACID Outbox + явный статус Unknown)',
+        solution:
+          '`TX 1` принимает вход; чистый обработчик вычисляет новое состояние и отложенные эффекты; `TX 2` атомарно сохраняет `(state + receipt + outbox)` с `fsync`. Внешний диспетчер отправляет эффект после коммита; при обрыве связи с неидемпотентным API запись честно помечается `Unknown` до сверки.',
+        code: `// TX 2 (SQLite WAL synchronous=FULL / PostgreSQL) фиксирует всё целиком:
+// [new_state, receipt(cmd_id), inbox_cursor, outbox_intents[]] -> COMMIT
+// Только после fsync OutboxDispatcher отправляет внешний вызов с DeliveryId.`,
       },
       {
-        id: 'device',
-        title: 'Устройство ESP32',
-        icon: 'chip',
-        layers: ['channels', 'core'],
-        flow: 'device',
-        summary:
-          'Для автономного устройства, которому нужны локальные решения без Tokio. Контроллер владеет показаниями, а сервер хранит желаемую конфигурацию.',
-        notes: [
-          [
-            'Кто принимает решение',
-            'Локальный Entity последовательно применяет команды и держит последний результат и один неподтверждённый факт.',
-          ],
-          [
-            'Что переживёт сбой',
-            'Отдельный FlashStore чередует два слота и сверяет CRC32. Отключение питания проверено на модели памяти; испытания на физической плате идут отдельно.',
-          ],
-        ],
+        id: 'epoch-fencing',
+        num: '04',
+        layer: 'cluster',
+        title: 'Epoch Fencing и живая передача владения без split-brain',
+        crate: 'relega-cluster · relega-cluster-net',
+        problemTitle: 'Наивный подход (таймаут heartbeat = перехват владения)',
+        problem:
+          'Узел A «завис» на GC или потерял сеть на 5 секунд. Узел B решил, что A мёртв, и начал обрабатывать запросы счёта. Затем узел A «проснулся» и записал устаревший результат поверх новых данных.',
+        solutionTitle: 'Подход Relega (монотонные эпохи и кворумный Recover)',
+        solution:
+          'Доступность по SWIM/HRW никогда не даёт права на запись. Только кворумная запись `Claim`/`Recover` в Paxos-логе выдаёт новому воркеру более высокую эпоху (`epoch + 1`). Любой запоздавший `Finish` старого зомби-воркера детерминированно отвергается как `Rejected(Stale)`.',
+        code: `// Плановый переезд:   Drain(epoch=4) -> Activate(worker=B, epoch=5)
+// Аварийный перехват: Recover(worker=B, epoch=5)
+// Запоздалый Finish от A(epoch=4) -> Outcome::Rejected(StaleEpoch)`,
+      },
+      {
+        id: 'compile-time',
+        num: '05',
+        layer: 'channels',
+        title: 'Инварианты на этапе компиляции вместо паник в проде',
+        crate: 'relega-macros · relega-core',
+        problemTitle: 'Наивный подход (строковые роуты и динамический DI)',
+        problem:
+          'Callback превышает лимит 64 байта Telegram, зависимость забыли положить в контейнер, или обработчик администратора забыл проверить роль — всё это успешно компилируется и падает у пользователя.',
+        solutionTitle: 'Подход Relega (Grant<T>, Res<T>, const-проверки)',
+        solution:
+          '`CallbackData` считает максимальную длину в байтах на `const`-этапе, `Res<T>` проверяет `Provides<T>` на `AppDeps` во время `cargo build`, а `Grant<IsAdmin>` (`!Sync + !Clone`) физически не позволяет вызвать админ-хендлер без прохождения `authorize`-гейта.',
+        code: `async fn refund(
+    OrderAction::Refund(id): OrderAction, // const assert: <= 64 bytes
+    _admin: Grant<IsAdmin>,               // !Sync + !Clone proof token
+    ledger: Res<LedgerStore>,             // checked against AppDeps at build time
+) -> BotResult`,
+      },
+    ],
+    ledgerScenarios: [
+      {
+        id: 'transfer',
+        label: '01 · Двойная запись и идемпотентность',
+        title: 'Атомарный перевод + защита от дублей и подмены',
+        desc: 'Каждая операция несёт 128-битный `TransferId`. Попробуйте провести перевод, затем повторить тот же сетевой пакет (`Duplicate`) и отправить тот же ID с изменённой суммой (`Conflict`).',
+        codeTitle: 'double_entry_actor.rs',
+        code: CODE_TRANSFER,
+      },
+      {
+        id: 'twophase',
+        label: '02 · Двухфазный холд (Reserve → Post / Void)',
+        title: 'Резервирование средств как в TigerBeetle PENDING',
+        desc: 'Шаг 1 блокирует `400` в `debits_pending` (доступный баланс падает мгновенно — повторная трата получит `ExceedsCredits`). Шаг 2 атомарно подтверждает списание (`Post`) или снимает холд (`Void`).',
+        codeTitle: 'two_phase_hold.rs',
+        code: CODE_TWOPHASE,
+      },
+      {
+        id: 'linked',
+        label: '03 · Связанная пачка + краш перед Outbox',
+        title: 'Linked Events (all-or-nothing) и граница Unknown при сбое',
+        desc: 'Связка «Платёж `300` + Комиссия `15`» откатывается целиком при нехватке даже `1` единицы. Симуляция сбоя ОС показывает, как SQLite WAL сохраняет перевод, помечая внешний вебхук как `Unknown`.',
+        codeTitle: 'linked_batch_outbox.rs',
+        code: CODE_LINKED,
       },
     ],
     flows: [
       {
-        id: 'telegram',
-        title: 'Сообщение в Telegram',
-        proof: 'scene',
-        steps: [
-          ['channels', 'Приходит команда /name', 'В личном чате пользователь начинает регистрацию. Клиент получает Update через getUpdates. Адаптер читает текст и определяет, куда отправить ответ.', 'getUpdates → Update'],
-          ['runtime', 'Выбирается очередь', 'По умолчанию ключ складывается из чата и отправителя. Registry ставит событие в очередь этого ключа. Ticket подтверждает приём в память.', '(chat, sender) → Registry'],
-          ['core', 'Актор выполняет ход', 'Actor вызывает общую программу. Плагин передаёт текст в Profile::step. Состояние Idle и команда /name дают следующий шаг Name и вопрос пользователю.', 'Idle + /name → Name'],
-          ['channels', 'Плагин отправляет вопрос', 'Telegram-плагин вызывает SendMessage с текстом «What is your name?». В прямом режиме внешний вызов происходит внутри обработки.', 'SendMessage → Bot API'],
-          ['core', 'Меняется состояние', 'После успешной обработки Change::Set заменяет состояние. Следующий текст от того же пользователя попадёт в шаг ввода имени. При ошибке состояние останется прежним.', 'Change::Set(Profile::Name)'],
-          ['runtime', 'Очередь идёт дальше', 'Можно обработать следующий вход того же ключа. При polling смещение подтверждает приём обновлений, но не доказывает прочтение.', 'Ticket → Outcome'],
+        id: 'telegram-llm',
+        title: 'Telegram: стриминг LLM через FIFO-актор',
+        summary: 'Как потоковый ответ языковой модели не конфликтует с новыми сообщениями пользователя.',
+        actors: ['Telegram', 'Adapter', 'FIFO Actor', 'LLM + Draft'],
+        arrows: [
+          [0, 1, 'Update #812 (Text)'],
+          [1, 2, 'enqueue(chat, user)'],
+          [2, 3, 'stream_draft(tokens)'],
+          [3, 0, 'sendMessageDraft × N'],
+          [2, 1, 'Change::Set(history)'],
         ],
-      },
-      {
-        id: 'durable',
-        title: 'Вебхук и запись в SQLite',
-        proof: 'webhook',
         steps: [
-          ['channels', 'Axum получает запрос', 'В режиме Logged адаптер проверяет секрет вебхука, размер и формат тела запроса. Невалидный запрос не доходит до обработчика.', 'POST → Update'],
-          ['storage', 'Фиксируется вход', 'Первая транзакция сохраняет вход и квитанцию. Повтор с тем же ID находит прежний результат. Сбой после фиксации сохраняет команду для обработки.', 'Tx1 · admit'],
-          ['channels', 'Telegram получает 200', 'Успешный HTTP-ответ разрешён после записи. Отправка метода Bot API в теле ответа для Logged отключена.', 'HTTP 200 · принято'],
-          ['core', 'Программа решает', 'Обработчик получает следующий вход и снимок. Он вычисляет изменение состояния и описывает, что следует отправить после записи.', 'input + snapshot → decision'],
-          ['storage', 'Фиксируется результат', 'Вторая транзакция сохраняет результат, новое состояние и отложенные действия вместе. Повтор входа не породит новый ход в окне дедупликации.', 'Tx2 · complete_turn'],
-          ['channels', 'Ответ уходит отдельно', 'Диспетчер берёт действие из outbox. Внешний получатель подтверждает конкретную отправку, после чего хост отмечает её результат.', 'outbox → Delivered'],
-        ],
-      },
-      {
-        id: 'unknown',
-        title: 'Потерянный ответ',
-        proof: 'commit',
-        steps: [
-          ['storage', 'Результат уже сохранён', 'Команда завершена. Первое действие в исходящей очереди готово к отправке. Квитанция команды и статус действия независимы.', 'Committed · outbox[0]'],
-          ['storage', 'Отправка резервируется', 'Хост фиксирует попытку до обращения к получателю. Это оставляет след даже при аварийном завершении процесса.', 'claim_next_effect'],
-          ['channels', 'Связь обрывается', 'Получатель мог выполнить действие, но ответ потерялся. Повтор без защиты от дублей способен создать второй заказ или сообщение.', 'send → timeout'],
-          ['storage', 'Очередь ждёт сверки', 'Неопределённая неидемпотентная отправка получает статус Unknown. Зависимые действия этого ключа остановлены, остальные ключи продолжают работу.', 'Unknown → BlockedByUnknown'],
-          ['storage', 'Проверяется получатель', 'Если у получателя нашлась запись о доставке, уполномоченный обработчик подтверждает результат и освобождает очередь.', 'reconcile_unknown → Delivered'],
-        ],
-      },
-      {
-        id: 'web',
-        title: 'Возврат в WebRooms',
-        proof: 'rooms',
-        steps: [
-          ['channels', 'Браузер подключается снова', 'Сервер проверяет сессию, Origin и членство в комнате. Клиент сообщает последнюю подтверждённую позицию в протоколе WebSocket v2.', 'v = 2 · last_cursor'],
-          ['core', 'Выбирается адрес', 'Общая комната и личный диалог участника имеют разные адреса. Переподключение меняет сокет, но оставляет адрес прежним.', 'room ≠ (room, user)'],
-          ['storage', 'Читаются пропущенные факты', 'Сервер выбирает записи после курсора. Позиция потока меняется только для опубликованных фактов.', 'poll_subscription'],
-          ['channels', 'Сначала история, затем эфир', 'Если нужные факты доступны, браузер получает пропущенное перед новыми сообщениями. Подтверждение продвигает только непрерывный префикс.', 'replay → live'],
-          ['storage', 'Если история сократилась', 'При слишком старом курсоре сервер возвращает Gap. Для возобновления нужен совместимый снимок и актуальная позиция.', 'Gap → resync_required'],
-        ],
-      },
-      {
-        id: 'identity',
-        title: 'Два источника и один ID',
-        proof: 'identity',
-        steps: [
-          ['channels', 'Два счётчика отправляют Visit', 'Датчики A и B независимо присвоили первой команде номер 1. В обоих случаях адрес назначения указывает на одну комнату.', 'A / 1 · B / 1'],
-          ['core', 'Учитывается отправитель', 'Область квитанции включает идентичность источника. Команды различны; агрегат принимает оба визита и применяет два события Visited.', '0 → 1 → 2'],
-          ['core', 'Первый датчик повторяет запрос', 'Сообщение A / 1 с тем же содержимым находит квитанцию. Если изменить неизменяемые поля, хост сообщит о конфликте.', 'A / 1 → duplicate'],
-          ['core', 'Значение остаётся прежним', 'После трёх отправок в комнате два посещения. Истечение таймаута у вызывающего завершает ожидание, но не отменяет принятый запрос.', 'Query → 2'],
-        ],
-      },
-      {
-        id: 'quorum',
-        title: 'Решение кворума',
-        proof: 'votes',
-        steps: [
-          ['cluster', 'Начинается раунд', 'Для позиции журнала инициатор выбирает номер раунда и рассылает Prepare. Протокол выдаёт действия, сетью занимается драйвер.', 'Prepare → 3 узла'],
-          ['cluster', 'Записываются обещания', 'Узел фиксирует обещание на диске через fsync перед зависимым ответом. В Promise он сообщает о ранее принятом значении, если оно есть.', 'fsync → Promise'],
-          ['cluster', 'Выбирается значение', 'Собрав большинство, инициатор учитывает ранее принятое значение с наибольшим номером раунда, затем рассылает Accept.', '2 из 3 → Accept'],
-          ['cluster', 'Голоса становятся устойчивыми', 'Реплики записывают голоса до Accepted. Большинство за одно значение объявляет решение; применяется непрерывная часть журнала.', 'Accepted × 2 → Decided'],
-          ['cluster', 'При потере большинства', 'Один из трёх узлов не завершит новое решение самостоятельно. После восстановления связи отставшая реплика догоняет журнал.', '1 из 3 · нет кворума'],
-        ],
-      },
-      {
-        id: 'handoff',
-        title: 'Смена владельца',
-        proof: 'handoff',
-        steps: [
-          ['cluster', 'Узел A владеет ключом', 'Claim зафиксирован в журнале. Старый обработчик начал ход в первой эпохе. Владение задаётся журналом, а не проверкой доступности.', 'Claim → Begin · epoch 1'],
-          ['cluster', 'Начинается перенос', 'Drain останавливает запуск новых ходов у A, входы продолжают приниматься. При штатном переносе следом срабатывает Activate.', 'Drain(A → B)'],
-          ['cluster', 'Прежний узел падает', 'A не успевает завершить ход. Кворум фиксирует Recover и новую эпоху для B. Запоздалый Finish первой эпохи отклоняется как Stale.', 'Finish(1) → Stale'],
-          ['core', 'Новый обработчик продолжает', 'B читает зафиксированный снимок и незавершённый вход. Программа вычисляет переход заново, без переноса задач и сокетов.', 'Begin(2) → decision'],
-          ['cluster', 'Результат фиксируется один раз', 'Finish с действующим билетом записывает снимок и действия. Доставка действий учитывается отдельно.', 'Finish(2) → snapshot + effects'],
-        ],
-      },
-      {
-        id: 'schedule',
-        title: 'Таймер и отмена',
-        proof: 'schedule',
-        steps: [
-          ['runtime', 'Наступает дедлайн', 'Планировщик видит задачу с ближайшим сроком. В то же время пользователь пытается её отменить.', 'due ↔ cancel'],
-          ['storage', 'Побеждает одна операция', 'При атомарном запуске приём команды и перенос срока записываются в одной транзакции. Если первой зафиксирована отмена, команда не появится.', 'admit + advance'],
-          ['core', 'Процесс продолжает шаг', 'Программа загружает имя шага и данные процесса без сохранённого Future. Повтор сопоставляется с тем же срабатыванием.', 'WorkflowMachine → step'],
-          ['storage', 'После сбоя', 'Новый процесс находит принятый вход или его результат без дублирования запуска.', 'restart → resume'],
-        ],
-      },
-      {
-        id: 'device',
-        title: 'ESP32 и MQTT',
-        proof: 'mqtt',
-        steps: [
-          ['core', 'Появляется наблюдение', 'Локальный агрегат применяет команду и получает факт. Пока он ожидает подтверждения, у Entity нет места для следующего факта.', 'Visit → Visited'],
-          ['channels', 'Готовится пакет', 'Движок проверяет размер CBOR и MQTT. FlashStore пишет в неактивный слот и сверяет контрольную сумму CRC32.', 'CBOR → FlashStore'],
-          ['channels', 'Брокер подтверждает приём', 'PUBLISH с QoS 1 получает PUBACK. Это подтверждает транспортную стадию, а не обработку приложением.', 'PUBLISH → PUBACK'],
-          ['channels', 'Отвечает приложение', 'Для завершения операции нужен WireFrame::Ack. При восстановлении важен прежний ID.', 'WireFrame::Ack'],
+          ['channels', 'Приём Update из Telegram', 'Адаптер извлекает ключ `(chat_id, user_id)` и проверяет, что апдейт не дубликат по offset.', 'Update { id: 812, key: (chat, user) }'],
+          ['runtime', 'Постановка в FIFO-очередь ключа', 'Пока текущий ход LLM не завершится, второе сообщение того же пользователя ждёт в очереди без гонки состояния.', 'Mailbox::push(key) -> Ticket(#812)'],
+          ['core', 'Запуск обработчика с `Res<LlmClient>`', 'Компилятор гарантировал наличие `LlmClient` в `AppDeps`. История диалога передаётся по мутабельному владению `State<ChatMem>`.', 'ask(Text, Res<LlmClient>, State<ChatMem>)'],
+          ['channels', 'Нативный стриминг черновика', '`DraftRegistry` троттлит обновления и отправляет живые чанки через `sendMessageDraft`, а в конце фиксирует итоговое сообщение.', 'DraftRegistry::flush -> sendMessageDraft'],
+          ['core', 'Атомарное обновление памяти сессии', 'Только после завершения хода актор применяет `Change::Set(new_history)` и берёт следующее сообщение из очереди.', 'Ok(Change::Set(history))'],
         ],
       },
       {
         id: 'discord',
-        title: 'Взаимодействие в Discord',
-        proof: 'discord',
+        title: 'Discord: Components V2 и авто-defer',
+        summary: 'Обработка slash-команды с гарантированным ответом до 3-секундного дедлайна Discord.',
+        actors: ['Discord GW', 'DiscordRouter', 'Watchdog', 'Handler'],
+        arrows: [
+          [0, 1, 'INTERACTION_CREATE'],
+          [1, 2, 'arm auto_defer(2.2s)'],
+          [1, 3, 'require_perm(MANAGE_GUILD)'],
+          [3, 0, 'reply_v2(ui! { container })'],
+        ],
         steps: [
-          ['channels', 'Gateway присылает событие', 'Адаптер распознаёт MESSAGE_CREATE или INTERACTION_CREATE. Ответ на кнопку и сообщение в канале адресуются по-разному.', 'Gateway → DiscordEvent'],
-          ['channels', 'Вычисляется ключ', 'В группе ключ включает сервер, канал и пользователя. Для общего состояния выбирается пара сервера и канала.', 'GuildMember · ReplyTarget'],
-          ['core', 'Продолжается регистрация', 'Текст получает та же сцена Profile, что и в Telegram. Подтверждение словом yes переводит Confirm в Saved.', 'Confirm + yes → Saved'],
-          ['storage', 'Фиксируется исходящее действие', 'В режиме durable результат и действие записываются в SQLite. Повторный ID возвращает сохранённый результат.', 'SqliteDurableHost → outbox'],
-          ['channels', 'Доставляется ответ', 'Тип ReplyTarget определяет вызов HTTP. При потере подтверждения исход остаётся неопределённым.', 'ReplyTarget → HTTP'],
+          ['channels', 'Событие Gateway / Ed25519 Webhook', 'Нативный `relega-discord-types` парсит команду `/deploy` без сторонних обёрток.', 'Interaction::ApplicationCommand(OpsCmd::Deploy)'],
+          ['runtime', 'Страховка дедлайна 3 секунды', 'Таймер `auto_defer(2_200ms)` автоматически отправит `DeferredChannelMessage`, если внешняя БД задерживается.', 'Watchdog::arm(Duration::from_millis(2200))'],
+          ['core', 'Проверка прав и выдача `Grant`', 'Кеш ролей вычисляет права гильдии; `ctx.require_perm` возвращает доказательство, без которого операция не выполняется.', 'let _grant = ctx.require_perm(MANAGE_GUILD)?'],
+          ['channels', 'Рендер Components V2 через `ui!`', 'Макрос `ui!` собирает типизированный контейнер с кнопками Ship / Cancel и отправляет эфемерный ответ.', 'ctx.reply_v2(panel, ephemeral: true)'],
+        ],
+      },
+      {
+        id: 'omni',
+        title: 'Омниканальность: один актор на Telegram + Discord + Web',
+        summary: 'Привязка аккаунтов через одноразовый код /link <code> с общей живой сессией.',
+        actors: ['Telegram', 'Discord', 'OmniRouter', 'Shared Actor'],
+        arrows: [
+          [0, 2, '/link 849-201'],
+          [2, 3, 'bind(TG, LinkedAccount#7)'],
+          [1, 2, 'click "Escalate P1"'],
+          [2, 3, 'same OmniKey::LinkedAccount(7)'],
+          [3, 0, 'sync screen update'],
+        ],
+        steps: [
+          ['channels', 'Запрос привязки в Telegram', 'Пользователь вводит одноразовый код, выданный веб-порталом или Discord-ботом.', 'OmniCommand::Link { code: "849-201" }'],
+          ['storage', 'Атомарное связывание ключа', 'SQLite-таблица связей переводит оба канала на единый адрес OmniKey::LinkedAccount(7).', 'LinkStore::commit(tg_id -> account_7)'],
+          ['channels', 'Клик в Discord по той же заявке', 'Нажатие кнопки Escalate P1 в Discord нормализуется в тот же OmniEvent.', 'OmniEvent::Action("esc") from Discord'],
+          ['core', 'Один OmniActor обрабатывает событие', 'Актор читает единое состояние тикета и обновляет приоритет без дублирования бизнес-логики.', 'OmniActor::on_event(&mut state, ev)'],
+          ['channels', 'Рендер под возможности каждого канала', 'ChannelOptions применяет ephemeral в Discord, disable_notification в Telegram и JSON-событие в Web.', 'OmniScreen::render(ChannelOptions)'],
+        ],
+      },
+      {
+        id: 'durable-crash',
+        title: 'SQLite WAL: падение процесса между коммитом и HTTP',
+        summary: 'Как двутранзакционный DurableHost переживает SIGKILL без двойного списания.',
+        actors: ['Ingress', 'SQLite WAL', 'Actor Core', 'Outbox'],
+        arrows: [
+          [0, 1, 'TX 1: admit(cmd_id=41)'],
+          [1, 2, 'load state + decide/evolve'],
+          [2, 1, 'TX 2: COMMIT state + outbox'],
+          [1, 3, 'dispatch -> SIGKILL mid-HTTP!'],
+          [3, 1, 'reboot -> status = Unknown'],
+        ],
+        steps: [
+          ['storage', 'TX 1: фиксация входящей команды', 'Команда записывается в журнал приёма с fsync до подтверждения клиенту (HTTP 200 / offset).', 'BEGIN IMMEDIATE -> INSERT inbox(cmd_id=41) -> COMMIT'],
+          ['core', 'Чистое вычисление хода', 'Aggregate::decide → evolve вычисляет новое состояние и отложенный Outbox-интент без сетевых вызовов.', 'Outcome::Commit { state, effects: [Notify] }'],
+          ['storage', 'TX 2: единый атомарный коммит', 'Новое состояние, квитанция cmd_id=41 и запись outbox фиксируются одной транзакцией (PRAGMA synchronous=FULL).', 'COMMIT (state_v2 + receipt_41 + outbox_1)'],
+          ['cluster', 'Обрыв связи / SIGKILL во время отправки', 'Процесс успел записать pre-send claim, отправил HTTP-пакет и упал до получения ответа.', 'PreSendClaim(DeliveryId) -> CRASH'],
+          ['storage', 'Честное восстановление после рестарта', 'Повтор cmd_id=41 вернёт Duplicate (состояние не искажено). Неподтверждённый эффект получает статус Unknown до идемпотентной сверки.', 'Recovery -> Outbox::Unknown (reconcile required)'],
+        ],
+      },
+      {
+        id: 'paxos-handoff',
+        title: 'Paxos-кластер: передача владения и отсечка зомби-воркера',
+        summary: 'Как epoch fencing гарантирует ровно одного активного писателя при сетевом лаге.',
+        actors: ['Worker A (e=4)', 'Paxos Quorum', 'Worker B (e=5)'],
+        arrows: [
+          [0, 1, 'lag / heartbeat lost'],
+          [2, 1, 'Propose Recover(key, e=5)'],
+          [1, 2, 'Quorum Commit (epoch=5)'],
+          [0, 1, 'late Finish(epoch=4)'],
+          [1, 0, 'Rejected(StaleEpoch)'],
+        ],
+        steps: [
+          ['cluster', 'Зависание старого владельца A (epoch 4)', 'Воркер A перестал отвечать на пробы SWIM, но физически процесс ещё жив и дорабатывает старый ход.', 'Worker A holds Ticket(epoch=4, seq=12)'],
+          ['cluster', 'Кандидат B запрашивает Recover', 'SWIM/HRW лишь предлагает кандидата — право владения выдаёт только кворумная запись в Paxos.', 'Replica::propose(Command::Recover { worker: B })'],
+          ['cluster', 'Кворум 2 из 3 фиксирует epoch = 5 на диск', 'DiskReplicaStore выполняет atomic rename + fsync на большинстве голосующих узлов.', 'Committed { owner: B, epoch: 5 }'],
+          ['cluster', 'Запоздавший Finish от зомби-воркера A', 'Воркер A отвис и пытается закоммитить результат со старым билетом эпохи 4.', 'Command::Finish { epoch: 4, snapshot_stale }'],
+          ['core', 'Детерминированный отказ Machine', 'Конечный автомат в каждой реплике сравнивает 4 < 5 и отвергает запись без единого повреждения состояния.', 'Outcome::Rejected(StaleEpoch { got: 4, current: 5 })'],
+        ],
+      },
+      {
+        id: 'esp32',
+        title: 'ESP32 #![no_std]: FlashStore и MQTT 5 без Tokio',
+        summary: 'Тот же самый Aggregate работает прямо на микроконтроллере с ограниченной RAM.',
+        actors: ['Sensor IRQ', 'Local Entity', 'FlashStore', 'MQTT 5'],
+        arrows: [
+          [0, 1, 'Command::Visit(id=7)'],
+          [1, 1, 'decide → evolve (#![no_std])'],
+          [1, 2, 'write dual-slot CRC32'],
+          [1, 3, 'publish WireFrame (QoS 1)'],
+          [3, 1, 'WireFrame::Ack -> clear pending'],
+        ],
+        steps: [
+          ['channels', 'Локальный сигнал прошивки', 'Прошивка формирует команду с монотонным ID без heap-аллокаций HTTP или Tokio.', 'Visit { cmd_id: 7, sensor: 0x04 }'],
+          ['core', 'Синхронный шаг Aggregate', 'Entity проверяет, что предыдущий факт уже подтверждён, и вызывает чистый decide → evolve.', 'Entity::apply(Visit) -> Ok(Visited)'],
+          ['storage', 'Двухслотовая запись во флеш (CRC32)', 'FlashStore чередует два слота с контрольной суммой IEEE CRC32, переживая обрыв питания.', 'FlashStore::commit(slot_b, crc32_ok)'],
+          ['channels', 'Отправка кадра по MQTT 5', 'Sans-I/O движок MQTT 5 кодирует канонический CBOR-кадр и ждёт прикладного подтверждения.', 'Mqtt5::publish(cbor_frame)'],
+          ['core', 'Снятие блокировки после Ack', 'PUBACK подтверждает только брокер; лишь WireFrame::Ack от сервера освобождает слот pending на плате.', 'Entity::ack(cmd_id=7) -> Idle'],
         ],
       },
     ],
-    checks: [
-      makeCheck('scene', 'Регистрация в Telegram', 'Общая сцена для независимых акторов, отказ API и отмена во время отправки без настоящего бота.', 'tests/scenes.rs', '--test scenes', 8),
-      makeCheck('ingress', 'Входящий вебхук', 'Секрет, ограничения тела, ошибки HTTP и режим обработки Axum.', 'crates/axum/tests/webhook.rs', 'axum --test webhook', 5),
-      makeCheck('poll', 'Long polling', 'Локальный HTTP-сервер проверяет опрос Telegram и передачу обновлений обработчикам.', 'crates/tokio/tests/poll_http.rs', 'tokio --test poll_http', 4),
-      makeCheck('client', 'Повтор запроса клиента', 'Порядок преобразований запроса, правила повтора и обработка ошибок транспорта.', 'crates/telegram-client/tests/middleware_retry.rs', 'telegram-client --test middleware_retry', 8),
-      makeCheck('queues', 'Очереди по ключу', 'Порядок FIFO, отказ при переполнении и независимый прогресс другой очереди.', 'crates/tokio/tests/events.rs', 'tokio --test events', 2),
-      makeCheck('supervision', 'Перезапуск и карантин', 'Бюджет перезапусков, доступность соседних ключей и состояние хоста.', 'crates/tokio/tests/supervision.rs', 'tokio --test supervision', 8),
-      makeCheck('identity', 'Идентичность команды', 'Одинаковые номера команд у разных источников, повтор, конфликт и границы операций.', 'crates/core/tests/messaging.rs', 'core --test messaging', 5),
-      makeCheck('store', 'Версии и сессии', 'Условные записи в SQLite, восстановление регистрации, защита от устаревшего владельца и журнал ошибок.', 'crates/sqlite/tests/sqlite_kv.rs', 'sqlite --test sqlite_kv', 3),
-      makeCheck('webhook', 'Вебхук с журналом', 'Задержка записи, остановка процесса и восстановление отправки из outbox.', 'crates/sqlite/tests/webhook_durable.rs', 'sqlite --test webhook_durable', 1),
-      makeCheck('commit', 'Приём, отправка и подписки', 'Сбои на границах транзакций, Unknown, независимые курсоры и восстановление после Gap.', 'crates/sqlite/tests/durable_turns.rs', 'sqlite --test durable_turns', 8),
-      makeCheck('schedule', 'Таймер против отмены', 'Искусственные часы, сбой между операциями и атомарный приём команды таймера.', 'crates/sqlite/tests/schedules.rs', 'sqlite --test schedules', 4),
-      makeCheck('replay', 'Состояние из журнала', 'Полная история и снимок с хвостом событий, конфликт версий и восстановление при прерывании сжатия.', 'crates/sqlite/tests/event_sourcing.rs', 'sqlite --test event_sourcing', 3),
-      makeCheck('mqtt', 'MQTT и память устройства', 'Обмен MQTT, подтверждения и проверка возможностей на хосте (испытания на плате идут отдельно).', 'crates/device/tests/mqtt5_and_cross_version.rs', 'device --test mqtt5_and_cross_version', 5),
-      makeCheck('discord', 'Discord и потеря ответа', 'Подготовленные события, адрес ответа, переподключение и SQLite.', 'examples/discord/src/tests.rs', 'discord --features durable --bin relega-discord', 4),
-      makeCheck('webchat', 'Смена соединения WebChat', 'Повторное подключение, одновременные соединения, фильтрация фреймов и разделение диалогов.', 'examples/webchat/src/tests.rs', 'webchat --bin relega-webchat', 4),
-      makeCheck('wire', 'Смена реплик на диске', 'Рост с трёх до пяти узлов, чанковый снимок и авария процесса во время сжатия.', 'crates/cluster-net/tests/reconfig_and_compaction.rs', 'cluster-net --test reconfig_and_compaction', 6),
-      makeCheck('joint', 'Перенос и сжатие журнала', 'Смена состава с двойным большинством и восстановление из снимка в симуляторе.', 'crates/cluster/tests/reconfig_and_compaction.rs', 'cluster --test reconfig_and_compaction', 3),
-      makeCheck('rooms', 'История WebRooms', 'Повтор команды после рестарта, отзыв доступа, разрыв курсора и перенос между шлюзами.', 'examples/webrooms/src/tests.rs', 'webrooms --features durable --tests', 10),
-      makeCheck('votes', 'Кворум и запись на диск', 'Три локальных узла, потеря большинства, перезапуск и догоняющая репликация.', 'crates/cluster-net/tests/disk_and_quorum.rs', 'cluster-net --test disk_and_quorum', 6),
-      makeCheck('handoff', 'Передача ключа', 'Смена владельца, возврат к прежнему узлу и гонка завершения с восстановлением.', 'crates/cluster-net/tests/network_and_handoff.rs', 'cluster-net --test network_and_handoff', 5),
-      makeCheck('external', 'Доставка из кластера', 'Отправка после переноса, устранение дублей, два шлюза и ручная сверка.', 'crates/cluster-net/tests/external_delivery.rs', 'cluster-net --test external_delivery', 3),
-      makeCheck('distributed', 'Сбои на узлах', 'Разрыв связей, проверка согласованности истории операций и сверка с трассой TLA+.', 'crates/cluster-net/tests/distributed_verification.rs', 'cluster-net --test distributed_verification', 5),
-      makeCheck('process', 'Долгий процесс', 'Бронирование, повтор подтверждения и компенсация в кластере.', 'crates/cluster-net/tests/workflows_and_handoff.rs', 'cluster-net --test workflows_and_handoff', 3),
+  },
+  en: {
+    metaTitle: 'Architecture — Relega',
+    metaDescription:
+      'Interactive architecture breakdown of Relega: 4 system strata, engineering approaches (FIFO, Sans-I/O, Outbox, Fencing), TigerBeetle-style transactional actors, and applied scenarios.',
+    nav: [
+      ['map', '01', 'System Map', 'Map'],
+      ['approaches', '02', 'Approaches & Invariants', 'Approaches'],
+      ['ledger', '03', 'Transactional Actors', 'Ledgers'],
+      ['flows', '04', 'Applied Scenarios', 'Flows'],
     ],
-    exchanges: {
-      telegram: {
-        actors: ['Telegram', 'Адаптер', 'Registry', 'Программа'],
-        arrows: [
-          [0, 1, 'Update /name'],
-          [1, 2, 'dispatch'],
-          [2, 3, 'Actor::receive'],
-          [3, 0, 'SendMessage'],
-          [3, 2, 'Change::Set'],
-          [2, 1, 'Outcome'],
-        ],
+    ui: {
+      homeStamp: 'ENGINEERING BREAKDOWN · RELEGA CORE',
+      homeTitle: 'Relega Architecture',
+      homeLead:
+        'How one `#![no_std]` core separates pure domain decisions (`decide → evolve`), state ownership (FIFO / SQLite / Paxos), and channel I/O — powering transactional ledgers, Telegram/LLM, and Discord.',
+      ctaLedger: 'Transactional Workbench (TigerBeetle)',
+      ctaApproaches: 'Approaches & Invariants',
+      ctaFlows: 'Applied Scenarios',
+      layersHeading: 'Four system strata',
+      backMap: 'Back to system map',
+      backFlows: 'All scenarios',
+      scenariosHeading: 'Related scenarios',
+      filesHeading: 'Source files & docs chapters',
+      viewStack: '4 Strata (Isometric)',
+      viewRoutes: 'Route Graph',
+      hintStack: 'Click any stratum on the diagram to inspect boundaries',
+      hintRoutes: 'Three ownership hosts executing the exact same Program',
+      hintFlow: 'Click any step directly on the sequence diagram',
+      approachesStamp: 'CORE ENGINEERING APPROACHES',
+      approachesTitle: 'Why Relega is designed this way',
+      approachesLead:
+        'No slogans — five concrete architectural boundaries comparing what breaks in naive async code against the exact type-level or protocol mechanism Relega enforces.',
+      ledgerStamp: 'INTERACTIVE WORKBENCH · TIGERBEETLE SPIRIT',
+      ledgerTitle: 'Transactional Actors & Double-Entry Accounting',
+      ledgerLead:
+        'A live financial ledger actor built on Relega `Aggregate`: per-key strict serialization, double-entry balance (`Σ Debits = Σ Credits`), 128-bit idempotency, two-phase holds, and linked batches.',
+      ledgerInvariantOk: 'INVARIANT OK · Σ DEBITS = Σ CREDITS',
+      ledgerColAccount: 'Account (Actor Key)',
+      ledgerColDebits: 'Debits Posted',
+      ledgerColPending: 'Pending Hold',
+      ledgerColCredits: 'Credits Posted',
+      ledgerColAvail: 'Available',
+      ledgerJournalHeading: 'Immutable Transfer & Receipt Journal (WAL / Receipts)',
+      ledgerReset: 'Reset Workbench',
+      flowsStamp: 'APPLIED & CLUSTER SCENARIOS',
+      flowsTitle: 'Step-by-step trace player',
+      flowsLead:
+        'Trace how an event crosses adapters, FIFO mailboxes, pure core logic, durable storage, and crash recovery across Telegram/LLM, Discord, Omni-Channel, SQLite WAL, Paxos, and ESP32.',
+      stepOf: (s, total) => `Step ${s} of ${total}`,
+      stepCount: (n) => `${n} steps`,
+      previousStep: 'Prev',
+      pause: 'Pause',
+      autoplay: 'Auto',
+      restart: 'Restart',
+      next: 'Next',
+      searchPlaceholder: 'Layer, approach, ledger, or flow…',
+      searchEmpty: 'Nothing found. Try “FIFO”, “Paxos”, “outbox”, or “TigerBeetle”.',
+      searchTypes: {
+        layer: 'Layer',
+        approach: 'Approach',
+        ledger: 'Ledger',
+        flow: 'Scenario',
       },
-      durable: {
-        actors: ['Telegram', 'Axum', 'Хост', 'Программа'],
-        arrows: [
-          [0, 1, 'POST'],
-          [1, 2, 'admit'],
-          [1, 0, 'HTTP 200'],
-          [2, 3, 'Вход и снимок'],
-          [3, 2, 'complete_turn'],
-          [2, 0, 'Отправка из outbox'],
-        ],
-      },
-      unknown: {
-        actors: ['Программа', 'Хост', 'Диспетчер', 'Получатель'],
-        arrows: [
-          [0, 1, 'Результат'],
-          [2, 1, 'Резерв'],
-          [2, 3, 'Нет ответа'],
-          [2, 1, 'Unknown'],
-          [2, 1, 'Сверка'],
-        ],
-      },
-      web: {
-        actors: ['Браузер', 'Шлюз', 'Хост'],
-        arrows: [
-          [0, 1, 'last_cursor'],
-          [1, 2, 'Адрес и права'],
-          [2, 1, 'Факты за курсором'],
-          [1, 0, 'replay → live'],
-          [2, 1, 'Разрыв · Gap'],
-        ],
-      },
-      identity: {
-        actors: ['Датчик A', 'Датчик B', 'Хост', 'Комната'],
-        arrows: [
-          [0, 2, 'Visit · A / 1'],
-          [1, 2, 'Visit · B / 1'],
-          [0, 2, 'Повтор A / 1'],
-          [3, 2, 'Счётчик = 2'],
-        ],
-      },
-      quorum: {
-        actors: ['Инициатор', 'Узлы', 'Диски'],
-        arrows: [
-          [0, 1, 'Prepare'],
-          [1, 2, 'Запись обещания'],
-          [0, 1, 'Accept'],
-          [1, 0, 'Accepted × 2'],
-          [1, 0, 'При сбое · 1 голос'],
-        ],
-      },
-      handoff: {
-        actors: ['Узел A', 'Журнал', 'Узел B', 'Программа'],
-        arrows: [
-          [0, 1, 'Begin · 1'],
-          [0, 1, 'Drain'],
-          [2, 1, 'Recover'],
-          [2, 3, 'Новый ход'],
-          [2, 1, 'Finish · 2'],
-        ],
-      },
-      schedule: {
-        actors: ['Планировщик', 'Хост', 'Программа'],
-        arrows: [
-          [0, 1, 'Срок наступил'],
-          [1, 0, 'Приём подтверждён'],
-          [1, 2, 'Команда таймера'],
-          [1, 2, 'После перезапуска'],
-        ],
-      },
-      device: {
-        actors: ['Датчик', 'Устройство', 'Брокер', 'Приложение'],
-        arrows: [
-          [0, 1, 'Visit'],
-          [1, 2, 'PUBLISH'],
-          [2, 1, 'PUBACK'],
-          [3, 1, 'WireFrame::Ack'],
-        ],
-      },
-      discord: {
-        actors: ['Discord', 'Адаптер', 'Программа', 'SQLite'],
-        arrows: [
-          [0, 1, 'Gateway'],
-          [1, 2, 'Ключ и текст'],
-          [2, 1, 'Переход'],
-          [1, 3, 'Сохранение'],
-          [1, 0, 'Ответ HTTP'],
-        ],
-      },
+      routeNodes: [
+        'Channel Adapter',
+        'Event & key',
+        'Tokio Registry',
+        'RAM FIFO queue',
+        'DurableHost',
+        'SQLite / Postgres WAL',
+        'Paxos Cluster',
+        'Replicated log',
+        'Program Core',
+        'decide → evolve',
+      ],
     },
+    layers: [
+      {
+        id: 'channels',
+        num: '01',
+        title: 'Channels & Adapters',
+        sub: 'Telegram · Discord · Omni · Web · ESP32',
+        plate: 'hero-layers/layer-1-channels.png',
+        summary:
+          'Adapters translate external wire formats into typed events and extract the actor key without coupling network transport to domain state.',
+        points: [
+          [
+            'Telegram & LLM Streaming',
+            'Extracts `(chat_id, sender_id)`. Supports native `sendMessageDraft` via `DraftRegistry` for streaming LLM outputs and advances polling offsets strictly after admission.',
+            'docs/bot-api-10.5.md',
+          ],
+          [
+            'Native Discord Client',
+            '552 generated OpenAPI models, Gateway sharding, Components V2, automatic <3s deferral, and `require_perm` capability checks with no external wrapper crates.',
+            'docs/discord-guide.md',
+          ],
+          [
+            'Omni-Channel Sessions (`relega-omni`)',
+            'Normalizes Telegram, Discord, and WebSockets into one `OmniEvent`. One-time `/link <code>` binds multiple platforms onto a single shared actor.',
+            'docs/omni-channel.md',
+          ],
+          [
+            'Embedded ESP32 & MQTT 5',
+            'Firmware sends commands directly to `Aggregate` with zero HTTP or Telegram crates, confirming commit via `WireFrame::Ack`.',
+            'docs/esp32.md',
+          ],
+        ],
+        files: ['docs/bot-api-10.5.md', 'docs/discord-guide.md', 'docs/omni-channel.md', 'docs/esp32.md'],
+        flows: ['telegram-llm', 'discord', 'omni', 'esp32'],
+      },
+      {
+        id: 'runtime',
+        num: '02',
+        title: 'FIFO Runtime & Supervision',
+        sub: 'relega-tokio · Registry · Backpressure',
+        plate: 'hero-layers/layer-2-runtime.png',
+        summary:
+          'Owns in-process actor lifecycles: strictly one owner and one bounded FIFO mailbox per key eliminate race conditions and cross-user head-of-line stalls.',
+        points: [
+          [
+            'Per-Key Mailbox Serialization',
+            'Double-clicks or concurrent transfers targeting the same key queue strictly in arrival order while unrelated keys run concurrently.',
+            'crates/tokio/README.md',
+          ],
+          [
+            'Bounded Backpressure',
+            'Overflowing a single hot key fails cleanly rather than exhausting global process RAM or starving quiet actors.',
+            'docs/architecture.md',
+          ],
+          [
+            'Panic Isolation & Graceful Drain',
+            'A handler panic stays isolated to one turn. On `SIGTERM`, runners stop admitting new updates and drain in-flight work cleanly.',
+            'docs/operations.md',
+          ],
+        ],
+        files: ['docs/architecture.md', 'crates/tokio/README.md', 'docs/messaging.md'],
+        flows: ['telegram-llm', 'discord', 'durable-crash'],
+      },
+      {
+        id: 'core',
+        num: '03',
+        title: '#![no_std] Core & DSLs',
+        sub: 'relega-core · Aggregate · Grant<T> · DialogForm',
+        plate: 'hero-layers/layer-3-core.png',
+        summary:
+          'Pure core free of Tokio, HTTP, and database drivers. Houses the actor model, pure `Aggregate` (`decide → evolve`), static DI, and compile-time capability proofs.',
+        points: [
+          [
+            'Pure Aggregates (`decide → evolve`)',
+            '`decide(&state, &cmd)` validates invariants with zero I/O and returns a past-tense fact or refusal; `evolve(&mut state, &event)` applies facts deterministically.',
+            'crates/core/src/domain.rs',
+          ],
+          [
+            'Static DI (`Res<T>`) & Permissions (`Grant<T>`)',
+            'Missing dependencies fail `cargo build`. `Grant<T>` is `!Sync + !Clone` so authorization proofs can never leak into persisted session state.',
+            'docs/dependency-injection.md',
+          ],
+          [
+            'Live Dialogs & `@rev` Fencing',
+            '`DialogForm` and `dialog!` compile single-message flows with const-checked ≤64-byte callbacks and stale-click revision fencing.',
+            'docs/dialogs.md',
+          ],
+        ],
+        files: ['crates/core/src/lib.rs', 'crates/core/src/domain.rs', 'docs/architecture.md'],
+        flows: ['telegram-llm', 'omni', 'esp32'],
+      },
+      {
+        id: 'cluster',
+        num: '04',
+        title: 'Storage & Paxos Cluster',
+        sub: 'SQLite WAL · PostgreSQL · relega-cluster · mTLS',
+        plate: 'hero-layers/layer-4-cluster.png',
+        summary:
+          'Defines what survives OS crashes and network partitions: two-transaction `DurableHost` with outbox and zero-dependency Sans-I/O Multi-Slot Paxos.',
+        points: [
+          [
+            'Two-Transaction `DurableHost`',
+            'SQLite WAL (`synchronous=FULL`) and PostgreSQL commit state, receipts, and deferred outbox intents inside a single ACID transaction.',
+            'docs/storage.md',
+          ],
+          [
+            'Sans-I/O Multi-Slot Paxos (`relega-cluster`)',
+            '`Replica::step(&mut self, Event) -> Vec<Action>` never touches clocks, sockets, or files. Zero external dependencies enforced by `cargo relega graph`.',
+            'docs/cluster.md',
+          ],
+          [
+            'Epoch Fencing & Joint Consensus',
+            'Planned `Drain → Activate` and unplanned `Recover` bump the owner epoch: any zombie worker’s late `Finish` is deterministically rejected as `Stale`.',
+            'docs/cluster.md',
+          ],
+          [
+            'Formal TLA+ / TLC Verification',
+            'Consensus, ownership handoff, and compaction specs in `specs/tla/` pass TLC (0 violations across >105M states) plus 64-seed DST.',
+            'docs/diagrams/README.md',
+          ],
+        ],
+        files: ['docs/storage.md', 'docs/cluster.md', 'docs/messaging.md'],
+        flows: ['durable-crash', 'paxos-handoff'],
+      },
+    ],
+    approaches: [
+      {
+        id: 'fifo-vs-locks',
+        num: '01',
+        layer: 'runtime',
+        title: 'Per-Key FIFO Actors instead of shared locks & races',
+        crate: 'relega-tokio::Registry',
+        problemTitle: 'Naive approach (free async handlers + shared pool)',
+        problem:
+          'Two rapid clicks or duplicate transfer packets execute concurrently. Both handlers read the same balance, both pass validation, and double-spend occurs — while ad-hoc `Mutex<HashMap>` invites deadlocks and global contention.',
+        solutionTitle: 'Relega mechanism (one owner & FIFO mailbox per key)',
+        solution:
+          '`Registry` assigns each key (account, chat, room) a single owner backed by a bounded FIFO queue. Concurrent inputs for one key serialize cleanly while thousands of other keys execute in full parallel.',
+        code: `let registry = Registry::keyed(program, |ev: &TransferEvent| ev.debit_account_id)
+    .mailbox_capacity(64);`,
+      },
+      {
+        id: 'sans-io',
+        num: '02',
+        layer: 'core',
+        title: 'Pure decide → evolve & Sans-I/O protocol core',
+        crate: 'relega-core · relega-cluster',
+        problemTitle: 'Naive approach (domain rules tangled with SQL & HTTP)',
+        problem:
+          'Business logic awaits `reqwest` and `sqlx` inline. Testing rare partitions or crash windows demands flaky Docker mocks, and the core cannot run on embedded hardware.',
+        solutionTitle: 'Relega mechanism (synchronous step -> emitted actions)',
+        solution:
+          'Both domain aggregates (`decide`/`evolve`) and consensus (`Replica::step(&mut self, Event) -> Vec<Action>`) never touch clocks, sockets, or disks. Identical code runs on servers, ESP32 `#![no_std]`, and the deterministic simulator `sim::Network`.',
+        code: `let actions: Vec<Action> = replica.step(Event::Receive { from: peer, msg });
+// External driver (Tokio TCP+mTLS or sim::Network) executes Persist / Send / Timer`,
+      },
+      {
+        id: 'two-tx-outbox',
+        num: '03',
+        layer: 'storage',
+        title: 'Two-Transaction Turns & Honest Outbox Unknown Boundary',
+        crate: 'relega-storage · relega-sqlite · relega-postgres',
+        problemTitle: 'Naive approach (HTTP call inside a DB transaction)',
+        problem:
+          'Sending HTTP before `COMMIT` leaks external side effects if the process dies before commit; sending HTTP after `COMMIT` loses the effect if the host crashes in between.',
+        solutionTitle: 'Relega mechanism (ACID Outbox + explicit Unknown state)',
+        solution:
+          '`TX 1` admits input; pure handler computes next state & deferred effects; `TX 2` atomically commits `(state + receipt + outbox)` with `fsync`. If a non-idempotent remote call crashes mid-flight, it stays `Unknown` until reconciled.',
+        code: `// TX 2 (SQLite WAL synchronous=FULL / PostgreSQL) commits atomically:
+// [new_state, receipt(cmd_id), inbox_cursor, outbox_intents[]] -> COMMIT`,
+      },
+      {
+        id: 'epoch-fencing',
+        num: '04',
+        layer: 'cluster',
+        title: 'Epoch Fencing & Live Ownership Handoff without split-brain',
+        crate: 'relega-cluster · relega-cluster-net',
+        problemTitle: 'Naive approach (missed heartbeat = immediate takeover)',
+        problem:
+          'Node A stalls for 5 seconds. Node B assumes A died and writes new state. Node A wakes up and overwrites newer commits with stale memory.',
+        solutionTitle: 'Relega mechanism (monotonic epochs + quorum Recover)',
+        solution:
+          'SWIM/HRW reachability never authorizes writes. Only a quorum-committed `Claim`/`Recover` bumps the epoch; any late `Finish` from a zombie worker is deterministically rejected as `StaleEpoch`.',
+        code: `// Planned handoff:   Drain(epoch=4) -> Activate(worker=B, epoch=5)
+// Unplanned crash:   Recover(worker=B, epoch=5)
+// Zombie Finish(4):  Outcome::Rejected(StaleEpoch)`,
+      },
+      {
+        id: 'compile-time',
+        num: '05',
+        layer: 'channels',
+        title: 'Compile-time boundaries instead of 3 AM production panics',
+        crate: 'relega-macros · relega-core',
+        problemTitle: 'Naive approach (string callbacks & dynamic DI maps)',
+        problem:
+          'Oversized Telegram callbacks (>64 bytes), missing runtime dependencies, or forgotten permission checks compile fine and crash on real user traffic.',
+        solutionTitle: 'Relega mechanism (Grant<T>, Res<T>, const assertions)',
+        solution:
+          '`CallbackData` const-checks the 64-byte budget, `Res<T>` verifies `Provides<T>` on `AppDeps` at `cargo build`, and `Grant<IsAdmin>` (`!Sync + !Clone`) makes unguarded admin handlers unrepresentable.',
+        code: `async fn refund(
+    OrderAction::Refund(id): OrderAction, // const assert: <= 64 bytes
+    _admin: Grant<IsAdmin>,               // !Sync + !Clone proof token
+    ledger: Res<LedgerStore>,             // checked against AppDeps at build time
+) -> BotResult`,
+      },
+    ],
+    ledgerScenarios: [
+      {
+        id: 'transfer',
+        label: '01 · Double-Entry & Idempotency',
+        title: 'Atomic Transfer + Duplicate & Tampered Retry Defense',
+        desc: 'Every command carries a 128-bit `TransferId`. Execute a transfer, then replay the exact same network packet (`Duplicate`) and replay with a mutated amount (`Conflict`).',
+        codeTitle: 'double_entry_actor.rs',
+        code: CODE_TRANSFER,
+      },
+      {
+        id: 'twophase',
+        label: '02 · Two-Phase Hold (Reserve → Post / Void)',
+        title: 'Pending Escrow Reservations (TigerBeetle PENDING Style)',
+        desc: 'Step 1 locks `400` into `debits_pending` (immediately lowering available balance so concurrent spends fail with `ExceedsCredits`). Step 2 atomically posts (`Post`) or voids (`Void`) the hold.',
+        codeTitle: 'two_phase_hold.rs',
+        code: CODE_TWOPHASE,
+      },
+      {
+        id: 'linked',
+        label: '03 · Linked Batch & Outbox Crash',
+        title: 'Linked Events (All-or-Nothing) & Unknown Outbox Recovery',
+        desc: 'A linked `Payment(300)` + `Fee(15)` chain rolls back completely if any leg fails. Simulating an OS crash demonstrates SQLite WAL preserving the ledger while marking the webhook `Unknown`.',
+        codeTitle: 'linked_batch_outbox.rs',
+        code: CODE_LINKED,
+      },
+    ],
+    flows: [
+      {
+        id: 'telegram-llm',
+        title: 'Telegram: LLM Streaming via FIFO Actor',
+        summary: 'How streaming LLM drafts stay race-free when users send rapid follow-up messages.',
+        actors: ['Telegram', 'Adapter', 'FIFO Actor', 'LLM + Draft'],
+        arrows: [
+          [0, 1, 'Update #812 (Text)'],
+          [1, 2, 'enqueue(chat, user)'],
+          [2, 3, 'stream_draft(tokens)'],
+          [3, 0, 'sendMessageDraft × N'],
+          [2, 1, 'Change::Set(history)'],
+        ],
+        steps: [
+          ['channels', 'Ingest Telegram Update', 'Adapter derives `(chat_id, user_id)` and tracks contiguous polling offsets.', 'Update { id: 812, key: (chat, user) }'],
+          ['runtime', 'Enqueue in Per-Key Mailbox', 'Follow-up messages from the same user wait cleanly in FIFO order without racing state.', 'Mailbox::push(key) -> Ticket(#812)'],
+          ['core', 'Run Handler with `Res<LlmClient>`', 'Static DI guarantees `LlmClient` exists in `AppDeps`; `State<ChatMem>` owns conversation context.', 'ask(Text, Res<LlmClient>, State<ChatMem>)'],
+          ['channels', 'Native Draft Streaming', '`DraftRegistry` throttles token chunks over `sendMessageDraft` and finalizes the message.', 'DraftRegistry::flush -> sendMessageDraft'],
+          ['core', 'Atomic State Transition', 'Only after the turn finishes does the actor commit `Change::Set(history)` and pop the next message.', 'Ok(Change::Set(history))'],
+        ],
+      },
+      {
+        id: 'discord',
+        title: 'Discord: Components V2 & Auto-Defer',
+        summary: 'Handling slash commands safely within Discord’s 3-second interaction deadline.',
+        actors: ['Discord GW', 'DiscordRouter', 'Watchdog', 'Handler'],
+        arrows: [
+          [0, 1, 'INTERACTION_CREATE'],
+          [1, 2, 'arm auto_defer(2.2s)'],
+          [1, 3, 'require_perm(MANAGE_GUILD)'],
+          [3, 0, 'reply_v2(ui! { container })'],
+        ],
+        steps: [
+          ['channels', 'Gateway / Ed25519 Ingress', 'Native `relega-discord-types` decodes `/deploy` with no external wrapper crates.', 'Interaction::ApplicationCommand(OpsCmd::Deploy)'],
+          ['runtime', '3-Second Deadline Watchdog', '`auto_defer(2_200ms)` sends `DeferredChannelMessage` automatically if upstream I/O slows down.', 'Watchdog::arm(Duration::from_millis(2200))'],
+          ['core', 'Permission Proof Check', 'Role cache evaluates guild permissions; `ctx.require_perm` produces a typed capability grant.', 'let _grant = ctx.require_perm(MANAGE_GUILD)?'],
+          ['channels', 'Components V2 Reply via `ui!`', 'The `ui!` macro compiles an ephemeral container with Ship / Cancel buttons.', 'ctx.reply_v2(panel, ephemeral: true)'],
+        ],
+      },
+      {
+        id: 'omni',
+        title: 'Omni-Channel: One Actor Across Telegram, Discord & Web',
+        summary: 'Linking accounts with one-time /link <code> to share a single live session.',
+        actors: ['Telegram', 'Discord', 'OmniRouter', 'Shared Actor'],
+        arrows: [
+          [0, 2, '/link 849-201'],
+          [2, 3, 'bind(TG, LinkedAccount#7)'],
+          [1, 2, 'click "Escalate P1"'],
+          [2, 3, 'same OmniKey::LinkedAccount(7)'],
+          [3, 0, 'sync screen update'],
+        ],
+        steps: [
+          ['channels', 'Link Request on Telegram', 'User submits the one-time code generated on Discord or Web.', 'OmniCommand::Link { code: "849-201" }'],
+          ['storage', 'Atomic Key Binding', 'SQLite link store maps both channels onto OmniKey::LinkedAccount(7).', 'LinkStore::commit(tg_id -> account_7)'],
+          ['channels', 'Action Clicked in Discord', 'Clicking Escalate P1 normalizes into the exact same OmniEvent.', 'OmniEvent::Action("esc") from Discord'],
+          ['core', 'Single Shared OmniActor', 'Actor updates ticket state once with zero duplicated channel logic.', 'OmniActor::on_event(&mut state, ev)'],
+          ['channels', 'Per-Channel Rendering', 'ChannelOptions applies Discord ephemeral, Telegram silent notification, and Web JSON tags.', 'OmniScreen::render(ChannelOptions)'],
+        ],
+      },
+      {
+        id: 'durable-crash',
+        title: 'SQLite WAL: OS Crash Between Commit & Outbound HTTP',
+        summary: 'How two-transaction DurableHost survives SIGKILL with zero double-spend.',
+        actors: ['Ingress', 'SQLite WAL', 'Actor Core', 'Outbox'],
+        arrows: [
+          [0, 1, 'TX 1: admit(cmd_id=41)'],
+          [1, 2, 'load state + decide/evolve'],
+          [2, 1, 'TX 2: COMMIT state + outbox'],
+          [1, 3, 'dispatch -> SIGKILL mid-HTTP!'],
+          [3, 1, 'reboot -> status = Unknown'],
+        ],
+        steps: [
+          ['storage', 'TX 1: Durable Admission', 'Command persists with fsync before acknowledging the client.', 'BEGIN IMMEDIATE -> INSERT inbox(cmd_id=41) -> COMMIT'],
+          ['core', 'Pure Decision & Evolution', 'Aggregate::decide → evolve computes next state and deferred effects with zero I/O.', 'Outcome::Commit { state, effects: [Notify] }'],
+          ['storage', 'TX 2: Single Atomic Commit', 'State, receipt, cursor, and outbox intents commit together under PRAGMA synchronous=FULL.', 'COMMIT (state_v2 + receipt_41 + outbox_1)'],
+          ['cluster', 'Crash Mid-HTTP Dispatch', 'Worker writes a pre-send claim, fires HTTP, and dies before receiving the reply.', 'PreSendClaim(DeliveryId) -> CRASH'],
+          ['storage', 'Honest Reboot Recovery', 'Retrying cmd_id=41 returns Duplicate. The in-flight non-idempotent effect stays Unknown until reconciled.', 'Recovery -> Outbox::Unknown (reconcile required)'],
+        ],
+      },
+      {
+        id: 'paxos-handoff',
+        title: 'Paxos Cluster: Live Ownership Handoff & Zombie Fencing',
+        summary: 'How monotonic epochs prevent split-brain writes when a stalled worker wakes up.',
+        actors: ['Worker A (e=4)', 'Paxos Quorum', 'Worker B (e=5)'],
+        arrows: [
+          [0, 1, 'lag / heartbeat lost'],
+          [2, 1, 'Propose Recover(key, e=5)'],
+          [1, 2, 'Quorum Commit (epoch=5)'],
+          [0, 1, 'late Finish(epoch=4)'],
+          [1, 0, 'Rejected(StaleEpoch)'],
+        ],
+        steps: [
+          ['cluster', 'Worker A (epoch 4) Stalls', 'Worker A misses SWIM probes while still holding an in-flight ticket from epoch 4.', 'Worker A holds Ticket(epoch=4, seq=12)'],
+          ['cluster', 'Candidate B Proposes Recover', 'HRW placement only nominates B — ownership authority comes strictly from Paxos quorum.', 'Replica::propose(Command::Recover { worker: B })'],
+          ['cluster', '2-of-3 Quorum Commits epoch = 5', 'DiskReplicaStore persists the new owner epoch via atomic rename + fsync.', 'Committed { owner: B, epoch: 5 }'],
+          ['cluster', 'Zombie Worker A Sends Late Finish', 'Worker A recovers from pause and proposes Finish under expired epoch 4.', 'Command::Finish { epoch: 4, snapshot_stale }'],
+          ['core', 'Deterministic Machine Rejection', 'Every replica compares 4 < 5 and rejects the stale commit with zero corruption.', 'Outcome::Rejected(StaleEpoch { got: 4, current: 5 })'],
+        ],
+      },
+      {
+        id: 'esp32',
+        title: 'ESP32 #![no_std]: FlashStore & MQTT 5 with Zero Tokio',
+        summary: 'Running the exact same Aggregate directly on a microcontroller.',
+        actors: ['Sensor IRQ', 'Local Entity', 'FlashStore', 'MQTT 5'],
+        arrows: [
+          [0, 1, 'Command::Visit(id=7)'],
+          [1, 1, 'decide → evolve (#![no_std])'],
+          [1, 2, 'write dual-slot CRC32'],
+          [1, 3, 'publish WireFrame (QoS 1)'],
+          [3, 1, 'WireFrame::Ack -> clear pending'],
+        ],
+        steps: [
+          ['channels', 'Firmware Interrupt Command', 'Firmware emits a monotonic command ID with zero HTTP or Tokio overhead.', 'Visit { cmd_id: 7, sensor: 0x04 }'],
+          ['core', 'Synchronous Aggregate Step', 'Local Entity verifies no unacknowledged fact is pending and runs decide → evolve.', 'Entity::apply(Visit) -> Ok(Visited)'],
+          ['storage', 'Dual-Slot CRC32 Flash Commit', 'FlashStore alternates A/B flash pages with IEEE CRC32 checksums to survive power loss.', 'FlashStore::commit(slot_b, crc32_ok)'],
+          ['channels', 'Sans-I/O MQTT 5 Dispatch', 'Canonical CBOR payload publishes over MQTT 5 QoS 1 awaiting application ack.', 'Mqtt5::publish(cbor_frame)'],
+          ['core', 'Release Pending Slot on Ack', 'PUBACK confirms the broker hop; WireFrame::Ack from the server clears pending state.', 'Entity::ack(cmd_id=7) -> Idle'],
+        ],
+      },
+    ],
   },
 };

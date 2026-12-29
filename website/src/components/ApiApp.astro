@@ -1,0 +1,88 @@
+---
+import '../styles/tokens.css';
+import '../styles/header.css';
+import '../styles/api.css';
+import SiteHeader from './SiteHeader.astro';
+import SiteFooter from './SiteFooter.astro';
+import { alternateLocaleUrl, withBase, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const isRu = locale === 'ru';
+const pathname = Astro.url.pathname;
+const enAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'en')}`;
+const ruAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'ru')}`;
+
+const metaTitle = isRu
+  ? 'Справочник API всех крейтов — Relega'
+  : 'Workspace Rust API Reference — Relega';
+const metaDescription = isRu
+  ? 'Полная документация API по всем крейтам workspace Relega: структуры, трейты, макросы, сигнатуры, модули и быстрый поиск.'
+  : 'Complete API reference across all Relega workspace crates: structs, enums, traits, macros, signatures, modules, and instant global search.';
+---
+
+<!doctype html>
+<html lang={locale} data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>{metaTitle}</title>
+    <meta name="description" content={metaDescription} />
+    <link rel="icon" href={withBase('/favicon.svg')} type="image/svg+xml" />
+    <link rel="alternate" hreflang="en" href={enAlt} />
+    <link rel="alternate" hreflang="ru" href={ruAlt} />
+    <meta property="og:title" content={metaTitle} />
+    <meta property="og:description" content={metaDescription} />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Relega" />
+    <meta property="og:image" content="https://bondiano.github.io/relega/social-preview.png" />
+    <script is:inline>
+      (() => {
+        try {
+          const stored = localStorage.getItem('starlight-theme');
+          const theme = stored === 'dark' || stored === 'light' ? stored : 'light';
+          document.documentElement.dataset.theme = theme;
+        } catch {}
+      })();
+    </script>
+  </head>
+  <body class="relega-api" data-api-locale={locale}>
+    <header class="relega-masthead-outer">
+      <SiteHeader
+        locale={locale}
+        active="api"
+        pathname={pathname}
+        searchMode="pagefind"
+        includeMobileDrawer={true}
+      />
+    </header>
+
+    <div id="api-subbar" class="api-subbar"></div>
+
+    <div class="api-shell">
+      <aside id="api-sidebar" class="api-sidebar" aria-label={isRu ? 'Крейты workspace' : 'Workspace crates'}></aside>
+      <main id="api-main" class="api-main" tabindex="-1">
+        <div class="api-loading">
+          {isRu ? 'Загрузка индекса API…' : 'Loading workspace API index…'}
+        </div>
+      </main>
+    </div>
+
+    <footer class="relega-footer-plinth">
+      <div class="relega-footer-plinth-inner">
+        <SiteFooter locale={locale} variant="plinth" />
+      </div>
+    </footer>
+
+    <script>
+      import { mountApiExplorer } from '../lib/api-client';
+
+      const locale = document.body.dataset.apiLocale === 'ru' ? 'ru' : 'en';
+      mountApiExplorer(locale);
+    </script>
+  </body>
+</html>

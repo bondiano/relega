@@ -1,0 +1,680 @@
+/* Relega Distributed Systems Course — Braun / Ulm Drafting Manual & Live Cluster Lab */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body.relega-course {
+  margin: 0;
+  padding-top: var(--relega-header-h);
+  font-family: var(--relega-font-sans);
+  font-size: 15.5px;
+  line-height: 1.58;
+  background-color: var(--relega-paper);
+  background-image: var(--relega-tex-limestone);
+  background-size: 384px 384px;
+  color: var(--relega-text);
+}
+
+:root[data-theme='dark'] body.relega-course {
+  background-color: #17191f;
+  background-image: var(--relega-tex-charcoal);
+}
+
+.course-lesson-link.is-done .lesson-num {
+  background: var(--relega-layer-core);
+  color: #ffffff;
+  border-color: var(--relega-layer-core);
+}
+
+.lesson-complete-btn.is-done {
+  border-color: var(--relega-layer-core);
+  color: var(--relega-layer-core);
+}
+
+/* Course Hero Band */
+.course-hero {
+  border-bottom: 2px solid var(--relega-line-strong);
+  background: var(--relega-bg);
+  padding: clamp(1.3rem, 2.4vw, 1.95rem) clamp(1.2rem, 3.5vw, 3rem);
+}
+
+.course-hero-inner {
+  max-width: 1320px;
+  margin-inline: auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.88fr);
+  gap: 1.75rem;
+  align-items: center;
+}
+
+.course-stamp {
+  display: inline-block;
+  font-family: var(--relega-font-mono);
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--relega-accent);
+  margin-bottom: 0.5rem;
+}
+
+.course-hero h1 {
+  margin: 0 0 0.7rem;
+  font-size: clamp(2rem, 3.5vw, 3.1rem);
+  font-weight: 700;
+  line-height: 1.06;
+  letter-spacing: -0.028em;
+  color: var(--relega-text);
+}
+
+.course-lead {
+  margin: 0 0 1.25rem;
+  max-width: 58ch;
+  font-size: 1rem;
+  line-height: 1.6;
+  color: var(--relega-muted);
+}
+
+.course-hero-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+
+.course-hero-plate {
+  margin: 0;
+  width: 100%;
+  max-width: 500px;
+  justify-self: end;
+  border: 1px solid var(--relega-line-strong);
+  border-radius: 9px;
+  overflow: hidden;
+  background: #e7e6d8;
+  box-shadow: var(--relega-shadow-md);
+}
+
+.course-hero-plate img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.course-hero-plate figcaption {
+  padding: 0.5rem 0.85rem;
+  border-top: 1px solid #c9c4b3;
+  background: #efece2;
+  font-family: var(--relega-font-mono);
+  font-size: 0.72rem;
+  color: #4f4e47;
+}
+
+/* Main Shell: Left Lesson Rail + Right Interactive Workbench */
+.course-shell {
+  max-width: 1320px;
+  margin-inline: auto;
+  padding: 1.45rem clamp(1.1rem, 3.5vw, 3rem) 4rem;
+  display: grid;
+  grid-template-columns: 270px minmax(0, 1fr);
+  gap: 2rem;
+  align-items: start;
+}
+
+.course-sidebar {
+  position: sticky;
+  top: calc(var(--relega-header-h) + 1.25rem);
+  border: 1px solid var(--relega-line-strong);
+  border-radius: 9px;
+  background: var(--relega-chrome);
+  padding: 0.95rem;
+  box-shadow: var(--relega-shadow-sm);
+}
+
+.course-sidebar-title {
+  font-family: var(--relega-font-mono);
+  font-size: 0.73rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--relega-muted);
+  padding: 0 0.25rem 0.65rem;
+  border-bottom: 1px solid var(--relega-line);
+  margin-bottom: 0.6rem;
+}
+
+.course-lesson-nav {
+  display: grid;
+  gap: 0.4rem;
+}
+
+.course-lesson-link {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.62rem 0.7rem;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  text-decoration: none;
+  color: var(--relega-text);
+  transition: background-color 140ms var(--relega-ease), border-color 140ms var(--relega-ease);
+}
+
+.course-lesson-link:hover {
+  background: var(--relega-surface);
+  border-color: var(--relega-line-strong);
+  text-decoration: none;
+}
+
+.course-lesson-link.is-active {
+  background: #181a20;
+  border-color: #cf4520;
+  color: #efece0;
+  box-shadow: 0 2px 0 #701f0a;
+}
+
+.lesson-num {
+  font-family: var(--relega-font-mono);
+  font-size: 0.76rem;
+  font-weight: 700;
+  width: 28px;
+  height: 28px;
+  border-radius: 5px;
+  border: 1px solid var(--relega-line-strong);
+  background: var(--relega-paper);
+  color: var(--relega-accent);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.course-lesson-link.is-active .lesson-num {
+  background: #cf4520;
+  border-color: #cf4520;
+  color: #fffaf4;
+}
+
+.lesson-info {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.lesson-info strong {
+  font-size: 0.9rem;
+  line-height: 1.2;
+}
+
+.lesson-info small {
+  font-family: var(--relega-font-mono);
+  font-size: 0.66rem;
+  color: var(--relega-muted);
+}
+
+.course-lesson-link.is-active .lesson-info small {
+  color: #e4b861;
+}
+
+/* Lesson Main Content */
+.course-main {
+  display: grid;
+  gap: 1.5rem;
+  min-width: 0;
+}
+
+.lesson-header {
+  display: grid;
+  gap: 0.45rem;
+}
+
+.lesson-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.lesson-ref {
+  font-family: var(--relega-font-mono);
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--relega-muted);
+}
+
+.lesson-cap-pill {
+  display: inline-block;
+  white-space: nowrap;
+  font-family: var(--relega-font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 0.16rem 0.55rem;
+  border-radius: 4px;
+  background: #181a20;
+  color: #e4b861;
+}
+
+.lesson-header h2 {
+  margin: 0;
+  font-size: clamp(1.55rem, 2.5vw, 2.15rem);
+  font-weight: 700;
+  line-height: 1.12;
+  letter-spacing: -0.024em;
+}
+
+.lesson-tagline {
+  margin: 0;
+  font-size: 0.98rem;
+  color: var(--relega-muted);
+}
+
+/* Interactive Cluster Simulator Deck (Matte Charcoal Apparatus Console) */
+.sim-deck {
+  border-radius: 10px;
+  border: 1px solid #353b48;
+  background-color: #181a20;
+  background-image: var(--relega-tex-charcoal);
+  background-size: 384px 384px;
+  color: #efece0;
+  padding: 1.15rem;
+  display: grid;
+  gap: 1rem;
+  box-shadow: var(--relega-shadow-md);
+}
+
+.sim-deck-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+}
+
+.sim-controls-left,
+.sim-controls-right {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.sim-deck-bar .btn-primary,
+.sim-deck-bar .btn-secondary {
+  min-height: 38px;
+  padding: 0 0.9rem;
+  font-size: 0.84rem;
+}
+
+/* Mechanical Partition Knife Switch Button */
+.btn-knife {
+  min-height: 38px;
+  padding: 0 0.95rem;
+  border-radius: 7px;
+  border: 1px solid #b47b19;
+  background: linear-gradient(180deg, #3c321c 0%, #272013 100%);
+  color: #f3d284;
+  font-family: var(--relega-font-sans);
+  font-size: 0.84rem;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 3px 0 #141008;
+  transition: transform 120ms var(--relega-ease), background 140ms var(--relega-ease);
+}
+
+.btn-knife:hover {
+  transform: translateY(-1px);
+  background: linear-gradient(180deg, #4b3d22 0%, #312716 100%);
+}
+
+.btn-knife.is-partitioned {
+  border-color: #4ec8b3;
+  background: linear-gradient(180deg, #1b4f46 0%, #123630 100%);
+  color: #82f0dc;
+  box-shadow: 0 3px 0 #091d1a;
+}
+
+/* Telemetry Stats Strip */
+.sim-stats-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.55rem;
+}
+
+.sim-stat {
+  padding: 0.5rem 0.7rem;
+  border-radius: 6px;
+  border: 1px solid #2f3542;
+  background: #121419;
+  display: grid;
+  gap: 2px;
+}
+
+.sim-stat span {
+  font-family: var(--relega-font-mono);
+  font-size: 0.67rem;
+  text-transform: uppercase;
+  color: #8b8d92;
+}
+
+.sim-stat strong {
+  font-family: var(--relega-font-mono);
+  font-size: 0.8rem;
+  color: #efece0;
+}
+
+.sim-stat strong.is-ok { color: #5cd0bc; }
+.sim-stat strong.is-warn { color: #e4b861; }
+.sim-stat strong.is-err { color: #f27263; }
+
+/* Stage Grid: Left SVG Network Canvas + Right State & Wire Inspectors */
+.sim-stage-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.9fr);
+  gap: 1rem;
+  align-items: stretch;
+}
+
+.sim-canvas-wrap {
+  border-radius: 8px;
+  border: 1px solid #353b48;
+  background-color: #e8e6d8;
+  background-image: var(--relega-tex-limestone);
+  background-size: 384px 384px;
+  padding: 0.5rem;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.sim-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.sim-edge {
+  stroke: #4d6e96;
+  stroke-width: 2.2;
+  opacity: 0.8;
+}
+
+.sim-edge.is-broken {
+  stroke: #cf4520;
+  stroke-dasharray: 5 6;
+  opacity: 0.35;
+}
+
+.sim-fault-line {
+  stroke: #cf4520;
+  stroke-width: 2.5;
+  stroke-dasharray: 8 6;
+}
+
+.sim-node {
+  cursor: pointer;
+}
+
+.sim-node-ring {
+  fill: #efece0;
+  stroke: #181a20;
+  stroke-width: 2;
+}
+
+.sim-node-core {
+  fill: #1d4e89;
+  transition: fill 150ms var(--relega-ease);
+}
+
+.sim-node:hover .sim-node-core {
+  fill: #cf4520;
+}
+
+.sim-node.is-dead .sim-node-ring {
+  fill: #d4d1c4;
+  stroke: #9e3020;
+  stroke-dasharray: 4 3;
+}
+
+.sim-node.is-dead .sim-node-core {
+  fill: #4c4e54;
+}
+
+.sim-node-id {
+  fill: #fffaf4;
+  font-family: var(--relega-font-mono);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.sim-node-side {
+  fill: rgba(255, 250, 244, 0.78);
+  font-family: var(--relega-font-mono);
+  font-size: 8.5px;
+  font-weight: 700;
+}
+
+.sim-node-pill {
+  fill: #181a20;
+  stroke: #464e5e;
+  stroke-width: 1;
+}
+
+.sim-node-val {
+  fill: #efece0;
+  font-family: var(--relega-font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+}
+
+.sim-canvas-hint {
+  text-align: center;
+  font-family: var(--relega-font-mono);
+  font-size: 0.72rem;
+  color: #56544c;
+  padding: 0.25rem 0;
+}
+
+.sim-inspectors {
+  display: grid;
+  gap: 0.75rem;
+  align-content: start;
+}
+
+.sim-box {
+  border-radius: 7px;
+  border: 1px solid #303643;
+  background: #121419;
+  overflow: hidden;
+}
+
+.sim-box-head {
+  padding: 0.45rem 0.7rem;
+  background: #1e222b;
+  border-bottom: 1px solid #303643;
+  font-family: var(--relega-font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #a6a59c;
+}
+
+.sim-nodes-list {
+  padding: 0.45rem 0.65rem;
+  display: grid;
+  gap: 0.32rem;
+  font-family: var(--relega-font-mono);
+  font-size: 0.75rem;
+}
+
+.sim-node-row {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.sim-node-row.is-dead {
+  opacity: 0.5;
+}
+
+.sim-node-tag {
+  padding: 0.08rem 0.36rem;
+  border-radius: 3px;
+  background: #232833;
+  color: #84b7f0;
+  font-weight: 700;
+}
+
+.sim-node-state {
+  color: #e4e1d4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sim-wire-list {
+  padding: 0.5rem 0.65rem;
+  max-height: 225px;
+  overflow-y: auto;
+  display: grid;
+  gap: 0.35rem;
+  font-family: var(--relega-font-mono);
+  font-size: 0.72rem;
+}
+
+.wire-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.45rem;
+  align-items: baseline;
+  color: #c8c7be;
+}
+
+.wire-tag {
+  padding: 0.08rem 0.32rem;
+  border-radius: 3px;
+  font-size: 0.64rem;
+  font-weight: 700;
+}
+
+.wire-tag--ok { background: rgba(78, 200, 179, 0.18); color: #5cd0bc; }
+.wire-tag--drop { background: rgba(240, 106, 94, 0.22); color: #f27263; }
+.wire-tag--warn { background: rgba(224, 178, 84, 0.22); color: #e4b861; }
+.wire-tag--info { background: rgba(116, 169, 235, 0.2); color: #84b7f0; }
+
+/* Lab Callout & Theory */
+.lab-callout {
+  padding: 1rem 1.2rem;
+  border-radius: 8px;
+  border: 1px solid var(--relega-accent);
+  background: var(--relega-tint);
+  display: grid;
+  gap: 0.35rem;
+}
+
+:root[data-theme='dark'] .lab-callout {
+  background: #2b1e1b;
+}
+
+.lab-callout-label {
+  font-family: var(--relega-font-mono);
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--relega-accent);
+}
+
+.lab-callout p {
+  margin: 0;
+  font-size: 0.94rem;
+  color: var(--relega-text);
+}
+
+.lesson-theory {
+  display: grid;
+  gap: 0.75rem;
+  padding: 1.25rem 1.35rem;
+  border-radius: 9px;
+  border: 1px solid var(--relega-line-strong);
+  background: var(--relega-chrome);
+}
+
+.lesson-theory p {
+  margin: 0;
+  max-width: 74ch;
+  font-size: 0.96rem;
+  line-height: 1.65;
+  color: var(--relega-prose);
+}
+
+.lesson-code-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+.lesson-code-card {
+  border-radius: 9px;
+  border: 1px solid #353b48;
+  background: #181a20;
+  color: #eae7dc;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.lesson-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.5rem 0.85rem;
+  background: #222630;
+  border-bottom: 1px solid #303643;
+  font-family: var(--relega-font-mono);
+  font-size: 0.73rem;
+  font-weight: 700;
+  color: #e4b861;
+}
+
+.lesson-code-card pre {
+  margin: 0;
+  padding: 0.9rem 0.95rem;
+  font-family: var(--relega-font-mono);
+  font-size: 0.75rem;
+  line-height: 1.54;
+  overflow-x: auto;
+}
+
+.lesson-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-top: 0.5rem;
+}
+
+.course-footer-wrap {
+  max-width: 1320px;
+  margin-inline: auto;
+  padding: 0 clamp(1.1rem, 3.5vw, 3rem) 2.5rem;
+}
+
+@media (max-width: 1080px) {
+  .course-hero-inner,
+  .course-shell,
+  .sim-stage-grid,
+  .lesson-code-grid {
+    grid-template-columns: 1fr;
+  }
+  .course-sidebar {
+    position: static;
+  }
+  .course-lesson-nav {
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  }
+}
+
+@media (max-width: 680px) {
+  .sim-stats-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

@@ -1,0 +1,88 @@
+---
+import '../styles/tokens.css';
+import '../styles/header.css';
+import '../styles/course.css';
+import SiteHeader from './SiteHeader.astro';
+import SiteFooter from './SiteFooter.astro';
+import { COURSE_DATA } from '../lib/course-data';
+import { highlightCode } from '../lib/highlight';
+import { alternateLocaleUrl, withBase, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const bundle = COURSE_DATA[locale];
+const pathname = Astro.url.pathname;
+const enAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'en')}`;
+const ruAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'ru')}`;
+
+const highlightedCode: Record<string, { protocol: string; relega: string }> = {};
+for (const lesson of bundle.lessons) {
+  highlightedCode[lesson.id] = {
+    protocol: await highlightCode(lesson.protocolJson, 'json'),
+    relega: await highlightCode(lesson.relegaCode, 'rust'),
+  };
+}
+---
+
+<!doctype html>
+<html lang={locale} data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>{bundle.metaTitle}</title>
+    <meta name="description" content={bundle.metaDescription} />
+    <link rel="icon" href={withBase('/favicon.svg')} type="image/svg+xml" />
+    <link rel="alternate" hreflang="en" href={enAlt} />
+    <link rel="alternate" hreflang="ru" href={ruAlt} />
+    <meta property="og:title" content={bundle.metaTitle} />
+    <meta property="og:description" content={bundle.metaDescription} />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Relega" />
+    <meta property="og:image" content="https://bondiano.github.io/relega/social-preview.png" />
+    <script is:inline>
+      (() => {
+        try {
+          const stored = localStorage.getItem('starlight-theme');
+          const theme = stored === 'dark' || stored === 'light' ? stored : 'light';
+          document.documentElement.dataset.theme = theme;
+        } catch {}
+      })();
+    </script>
+  </head>
+  <body class="relega-course" data-course-locale={locale}>
+    <header class="relega-masthead-outer">
+      <SiteHeader
+        locale={locale}
+        active="course"
+        pathname={pathname}
+        searchMode="pagefind"
+        includeMobileDrawer={true}
+      />
+    </header>
+
+    <main id="course-app"></main>
+
+    <script
+      id="course-highlighted-code"
+      type="application/json"
+      set:html={JSON.stringify(highlightedCode).replace(/</g, '\\u003c')}
+    />
+
+    <footer class="relega-footer-plinth">
+      <div class="relega-footer-plinth-inner">
+        <SiteFooter locale={locale} variant="plinth" />
+      </div>
+    </footer>
+
+    <script>
+      import { mountCourse } from '../lib/course-sim';
+
+      const locale = document.body.dataset.courseLocale === 'ru' ? 'ru' : 'en';
+      mountCourse(locale);
+    </script>
+  </body>
+</html>

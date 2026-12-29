@@ -1,20 +1,19 @@
 import type { ThemeRegistration } from 'shiki';
 
 /**
- * Relega Light — high-contrast drafting ink on crisp Atlas paper (#f8faff).
- * Uses the five Relega Atlas layer hues for semantic syntax roles.
+ * Relega Drafting Light — crisp archival drafting ink on warm limestone (#eae7dc).
  */
 export const relegaLightTheme: ThemeRegistration = {
   name: 'relega-light',
   type: 'light',
   colors: {
-    'editor.background': '#f8faff',
-    'editor.foreground': '#161d2e',
+    'editor.background': '#eae7dc',
+    'editor.foreground': '#181a20',
   },
   tokenColors: [
     {
       scope: ['comment', 'punctuation.definition.comment', 'string.comment'],
-      settings: { foreground: '#637189', fontStyle: 'italic' },
+      settings: { foreground: '#6d6b62', fontStyle: 'italic' },
     },
     {
       scope: [
@@ -24,69 +23,69 @@ export const relegaLightTheme: ThemeRegistration = {
         'storage.type',
         'storage.modifier',
       ],
-      settings: { foreground: '#6736bc' },
+      settings: { foreground: '#b53a18', fontStyle: 'bold' },
     },
     {
       scope: ['keyword.operator', 'punctuation', 'meta.brace'],
-      settings: { foreground: '#4a5872' },
+      settings: { foreground: '#53555b' },
     },
     {
       scope: ['entity.name.type', 'support.type', 'entity.other.inherited-class', 'storage.type.primitive'],
-      settings: { foreground: '#006b5d' },
+      settings: { foreground: '#146a5d' },
     },
     {
       scope: ['entity.name.function', 'support.function', 'meta.function-call entity.name.function'],
-      settings: { foreground: '#1c53cf', fontStyle: 'bold' },
+      settings: { foreground: '#1d4e89', fontStyle: 'bold' },
     },
     {
       scope: ['entity.name.function.macro', 'support.macro', 'meta.macro'],
-      settings: { foreground: '#b5224c' },
+      settings: { foreground: '#9d3224' },
     },
     {
       scope: ['string', 'string.quoted', 'punctuation.definition.string'],
-      settings: { foreground: '#0c704e' },
+      settings: { foreground: '#226546' },
     },
     {
       scope: ['constant.numeric', 'constant.language', 'constant.character', 'constant.other'],
-      settings: { foreground: '#9b4b00' },
+      settings: { foreground: '#965c0a' },
     },
     {
       scope: ['variable.parameter', 'variable.other', 'entity.name.variable'],
-      settings: { foreground: '#161d2e' },
+      settings: { foreground: '#181a20' },
     },
     {
       scope: ['entity.other.attribute-name', 'meta.attribute', 'support.type.property-name'],
-      settings: { foreground: '#9b4b00' },
+      settings: { foreground: '#965c0a' },
     },
     {
       scope: ['entity.name.tag', 'markup.heading'],
-      settings: { foreground: '#1c53cf', fontStyle: 'bold' },
+      settings: { foreground: '#1d4e89', fontStyle: 'bold' },
     },
     {
       scope: ['markup.inserted', 'diff.inserted'],
-      settings: { foreground: '#0c704e' },
+      settings: { foreground: '#146a5d' },
     },
     {
       scope: ['markup.deleted', 'diff.deleted'],
-      settings: { foreground: '#b5224c' },
+      settings: { foreground: '#b8332a' },
     },
   ],
 };
 
 /**
- * Relega Dark — crisp luminous engineering ink on cosmic navy-slate (#121b30).
+ * Relega Apparatus Dark — warm limestone & brass/vermilion/cobalt ink on matte charcoal (#191c22).
  */
 export const relegaDarkTheme: ThemeRegistration = {
   name: 'relega-dark',
   type: 'dark',
   colors: {
-    'editor.background': '#121b30',
-    'editor.foreground': '#eef2fb',
+    'editor.background': '#191c22',
+    'editor.foreground': '#eae7dc',
   },
   tokenColors: [
     {
       scope: ['comment', 'punctuation.definition.comment', 'string.comment'],
-      settings: { foreground: '#7c8fae', fontStyle: 'italic' },
+      settings: { foreground: '#7c818a', fontStyle: 'italic' },
     },
     {
       scope: [
@@ -96,51 +95,51 @@ export const relegaDarkTheme: ThemeRegistration = {
         'storage.type',
         'storage.modifier',
       ],
-      settings: { foreground: '#c4abff' },
+      settings: { foreground: '#e58e64' },
     },
     {
       scope: ['keyword.operator', 'punctuation', 'meta.brace'],
-      settings: { foreground: '#9fb0cc' },
+      settings: { foreground: '#9ea3ad' },
     },
     {
       scope: ['entity.name.type', 'support.type', 'entity.other.inherited-class', 'storage.type.primitive'],
-      settings: { foreground: '#5be0cb' },
+      settings: { foreground: '#5cd0bc' },
     },
     {
       scope: ['entity.name.function', 'support.function', 'meta.function-call entity.name.function'],
-      settings: { foreground: '#8ab8ff', fontStyle: 'bold' },
+      settings: { foreground: '#84b7f0', fontStyle: 'bold' },
     },
     {
       scope: ['entity.name.function.macro', 'support.macro', 'meta.macro'],
-      settings: { foreground: '#ff96b0' },
+      settings: { foreground: '#f0826c' },
     },
     {
       scope: ['string', 'string.quoted', 'punctuation.definition.string'],
-      settings: { foreground: '#72e0b6' },
+      settings: { foreground: '#9cd295' },
     },
     {
       scope: ['constant.numeric', 'constant.language', 'constant.character', 'constant.other'],
-      settings: { foreground: '#ffc46b' },
+      settings: { foreground: '#e4b861' },
     },
     {
       scope: ['variable.parameter', 'variable.other', 'entity.name.variable'],
-      settings: { foreground: '#eef2fb' },
+      settings: { foreground: '#eae7dc' },
     },
     {
       scope: ['entity.other.attribute-name', 'meta.attribute', 'support.type.property-name'],
-      settings: { foreground: '#ffc46b' },
+      settings: { foreground: '#e4b861' },
     },
     {
       scope: ['entity.name.tag', 'markup.heading'],
-      settings: { foreground: '#8ab8ff', fontStyle: 'bold' },
+      settings: { foreground: '#84b7f0', fontStyle: 'bold' },
     },
     {
       scope: ['markup.inserted', 'diff.inserted'],
-      settings: { foreground: '#72e0b6' },
+      settings: { foreground: '#5cd0bc' },
     },
     {
       scope: ['markup.deleted', 'diff.deleted'],
-      settings: { foreground: '#ff96b0' },
+      settings: { foreground: '#f0826c' },
     },
   ],
 };

@@ -3,7 +3,9 @@ import '../styles/tokens.css';
 import '../styles/header.css';
 import '../styles/atlas.css';
 import SiteHeader from './SiteHeader.astro';
-import { ATLAS_DATA } from '../lib/atlas-data';
+import SiteFooter from './SiteFooter.astro';
+import { ARCH_DATA } from '../lib/atlas-data';
+import { highlightCode } from '../lib/highlight';
 import { UI_COPY, alternateLocaleUrl, withBase, type Locale } from '../lib/site';
 
 interface Props {
@@ -11,11 +13,21 @@ interface Props {
 }
 
 const { locale } = Astro.props;
-const bundle = ATLAS_DATA[locale];
+const bundle = ARCH_DATA[locale];
 const t = UI_COPY[locale];
 const pathname = Astro.url.pathname;
 const enAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'en')}`;
 const ruAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'ru')}`;
+
+const highlightedApproaches: Record<string, string> = {};
+for (const a of bundle.approaches) {
+  highlightedApproaches[a.id] = await highlightCode(a.code, 'rust');
+}
+
+const highlightedLedgers: Record<string, string> = {};
+for (const sc of bundle.ledgerScenarios) {
+  highlightedLedgers[sc.id] = await highlightCode(sc.code, 'rust');
+}
 ---
 
 <!doctype html>
@@ -38,18 +50,13 @@ const ruAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'ru')}`;
       (() => {
         try {
           const stored = localStorage.getItem('starlight-theme');
-          const theme =
-            stored === 'dark' || stored === 'light'
-              ? stored
-              : window.matchMedia('(prefers-color-scheme: dark)').matches
-                ? 'dark'
-                : 'light';
+          const theme = stored === 'dark' || stored === 'light' ? stored : 'light';
           document.documentElement.dataset.theme = theme;
         } catch {}
       })();
     </script>
   </head>
-  <body class="relega-atlas" data-atlas-locale={locale}>
+  <body class="relega-arch" data-arch-locale={locale}>
     <header class="relega-masthead-outer">
       <SiteHeader
         locale={locale}
@@ -60,14 +67,20 @@ const ruAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'ru')}`;
       />
     </header>
 
-    <div class="atlas-subbar">
-      <nav id="navigation" class="atlas-subnav" aria-label={t.menu}></nav>
+    <div class="arch-subbar">
+      <nav id="navigation" class="arch-subnav" aria-label={t.menu}></nav>
+      <a
+        class="arch-course-shortcut"
+        href={locale === 'ru' ? withBase('/ru/course/') : withBase('/course/')}
+      >
+        <span>{locale === 'ru' ? 'Курс распределённых сетей →' : 'Distributed Systems Course →'}</span>
+      </a>
     </div>
 
-    <div class="atlas-root">
+    <div class="arch-root">
       <main id="page" tabindex="-1"></main>
 
-      <dialog id="search" aria-label={t.search}>
+      <dialog id="search" class="arch-search-dialog" aria-label={t.search}>
         <div class="search-line">
           <span data-icon="search"></span>
           <input
@@ -80,7 +93,7 @@ const ruAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'ru')}`;
           />
           <button
             type="button"
-            class="icon-button"
+            class="arch-icon-btn"
             data-icon="close"
             aria-label={t.close}
             data-action="close-search"
@@ -94,10 +107,9 @@ const ruAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'ru')}`;
         <p style="padding:2rem">
           {
             locale === 'ru'
-              ? 'Включите JavaScript для интерактивной карты.'
-              : 'Enable JavaScript for the interactive architecture map.'
-          }
-          {' '}
+              ? 'Включите JavaScript для интерактивного разбора архитектуры.'
+              : 'Enable JavaScript for the interactive architecture explorer.'
+          }{' '}
           <a href={withBase(locale === 'ru' ? '/ru/docs/architecture/' : '/docs/architecture/')}>
             {locale === 'ru' ? 'Текстовая документация' : 'Architecture guide'}
           </a>
@@ -105,11 +117,23 @@ const ruAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'ru')}`;
       </noscript>
     </div>
 
-    <script>
-      import { mountAtlas } from '../lib/atlas-client';
+    <footer class="relega-footer-plinth">
+      <div class="relega-footer-plinth-inner">
+        <SiteFooter locale={locale} variant="plinth" />
+      </div>
+    </footer>
 
-      const locale = document.body.dataset.atlasLocale === 'ru' ? 'ru' : 'en';
-      mountAtlas(locale);
+    <script
+      id="arch-highlighted-code"
+      type="application/json"
+      set:html={JSON.stringify({ approaches: highlightedApproaches, ledgers: highlightedLedgers }).replace(/</g, '\\u003c')}
+    />
+
+    <script>
+      import { mountArchitecture } from '../lib/atlas-client';
+
+      const locale = document.body.dataset.archLocale === 'ru' ? 'ru' : 'en';
+      mountArchitecture(locale);
     </script>
   </body>
 </html>

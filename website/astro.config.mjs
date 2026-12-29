@@ -13,7 +13,7 @@ export default defineConfig({
         ru: 'Relega',
       },
       description:
-        'Typed Rust framework for stateful actors, Telegram Bot API 10.5, native Discord API v10, and Omni-Channel systems.',
+        'Typed Rust framework for stateful actors, transactional ledgers, Paxos clusters, and Telegram, Discord, and Omni-Channel systems.',
       favicon: '/favicon.svg',
       defaultLocale: 'root',
       locales: {
@@ -35,7 +35,7 @@ export default defineConfig({
         themeCssSelector: (theme) =>
           theme.type === 'dark' ? '[data-theme="dark"]' : '[data-theme="light"]',
         styleOverrides: {
-          borderRadius: '10px',
+          borderRadius: '6px',
           borderWidth: '1px',
           borderColor: 'var(--relega-code-border)',
           codeFontFamily: 'var(--relega-font-mono)',
@@ -91,6 +91,7 @@ export default defineConfig({
         },
       ],
       components: {
+        ThemeProvider: './src/components/starlight/ThemeProvider.astro',
         Header: './src/components/starlight/Header.astro',
         Sidebar: './src/components/starlight/Sidebar.astro',
         PageTitle: './src/components/starlight/PageTitle.astro',

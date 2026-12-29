@@ -1,0 +1,24 @@
+---
+/**
+ * Custom Starlight ThemeProvider that defaults to the warm limestone light theme
+ * when no explicit user preference is stored in localStorage ('starlight-theme'),
+ * keeping Landing, Docs, Architecture, and Course visually unified on first visit.
+ */
+---
+
+<script is:inline>
+  window.StarlightThemeProvider = (() => {
+    const storedTheme =
+      typeof localStorage !== 'undefined' && localStorage.getItem('starlight-theme');
+    const theme = storedTheme === 'dark' || storedTheme === 'light' ? storedTheme : 'light';
+    document.documentElement.dataset.theme = theme;
+    return {
+      updatePickers(nextTheme = storedTheme || 'light') {
+        document.querySelectorAll('starlight-theme-select').forEach((picker) => {
+          const select = picker.querySelector('select');
+          if (select) select.value = nextTheme;
+        });
+      },
+    };
+  })();
+</script>

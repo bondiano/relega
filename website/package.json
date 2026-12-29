@@ -3,7 +3,9 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "sync-assets": "bun scripts/sync-assets.mjs",
+    "render-diagrams": "bun scripts/render-diagrams.mjs",
+    "build-api-data": "bun scripts/build-api-data.mjs",
+    "sync-assets": "bun scripts/sync-assets.mjs && bun scripts/build-api-data.mjs",
     "dev": "bun run sync-assets && astro dev",
     "build": "bun run sync-assets && astro build && bun scripts/post-build.mjs",
     "preview": "astro preview",

@@ -1,0 +1,412 @@
+---
+import '../styles/tokens.css';
+import '../styles/header.css';
+import '../styles/course-hub.css';
+import SiteHeader from './SiteHeader.astro';
+import SiteFooter from './SiteFooter.astro';
+import { alternateLocaleUrl, withBase, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const isRu = locale === 'ru';
+const pathname = Astro.url.pathname;
+const enAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'en')}`;
+const ruAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'ru')}`;
+
+const prefix = isRu ? '/ru' : '';
+const actorsUrl = withBase(`${prefix}/course/actors/`);
+const distUrl = withBase(`${prefix}/course/distributed-systems/`);
+const observerUrl = withBase(`${prefix}/course/observer/`);
+const docsUrl = withBase(`${prefix}/docs/`);
+const atlasUrl = withBase(`${prefix}/atlas/`);
+
+const copy = isRu
+  ? {
+      metaTitle: 'Интерактивные курсы Relega: акторы, распределённые системы и TUI',
+      metaDescription:
+        'Три практических курса в браузере: базовый курс по акторной модели на Rust и Relega, симулятор распределённых систем и мини-курс по администрированию через реальный WASM TUI relega-observer.',
+      heading: 'Интерактивные курсы Relega',
+      lead: 'Три последовательных практикума прямо в браузере. Прогресс сохраняется локально, сервер и регистрация не нужны.',
+      overallLabel: 'Общий прогресс трилогии',
+      resetBtn: 'Сбросить прогресс',
+      resetConfirm: 'Сбросить весь сохранённый прогресс по трём курсам?',
+      startCta: 'Открыть курс',
+      continueCta: 'Продолжить',
+      doneCta: 'Повторить курс',
+      docsLink: 'Документация',
+      atlasLink: 'Архитектура',
+      trackHeading: 'Рекомендуемая последовательность',
+      courses: [
+        {
+          id: 'actors',
+          step: '01',
+          layer: 'core',
+          href: actorsUrl,
+          title: 'Базовый курс по акторам',
+          level: 'Фундамент · Rust & Relega',
+          stats: '10 уроков · 5 лабораторий · квизы',
+          total: 10,
+          unit: 'уроков',
+          summary:
+            'От гонок и дедлоков на мьютексах к виртуальному реестру акторов, ограниченному mailbox, чистому ядру decide -> evolve, карантину, outbox и детерминированным тестам без sleep.',
+          highlights: [
+            'Ограниченные очереди, приоритеты и backpressure',
+            'Изоляция отказов в Relega: PanicPolicy, RestartBudget, Quarantine',
+            'Двухтранзакционный durable-ход, Unknown-эффекты и Consistent Hash Ring',
+          ],
+        },
+        {
+          id: 'distributed',
+          step: '02',
+          layer: 'cluster',
+          href: distUrl,
+          title: 'Распределённые системы',
+          level: 'Кластер · Gossip & Multi-Paxos',
+          stats: '6 уроков · живой 5-узловой симулятор',
+          total: 6,
+          unit: 'уроков',
+          summary:
+            'Практикум по мотивам Maelstrom (Gossip Glomers): от Echo и генерации ID к рассылке при разрыве сети, CRDT G-Counter, реплицированному логу на Paxos и компромиссу CAP.',
+          highlights: [
+            'Интерактивный рубильник сетевой партиции, падения и перезапуск узлов',
+            'Проверка инвариантов линеаризуемости и конвергенции в реальном времени',
+            'Связь каждого протокола с крейтами relega-core и relega-cluster',
+          ],
+        },
+        {
+          id: 'observer',
+          step: '03',
+          layer: 'runtime',
+          href: observerUrl,
+          title: 'Администрирование через TUI',
+          level: 'Эксплуатация · WASM relega-observer',
+          stats: '10 инцидентов · Chaos Lab · реальный TUI',
+          total: 10,
+          unit: 'кейсов',
+          summary:
+            'Настоящий Rust-интерфейс relega-observer в браузере (WebAssembly поверх relega-cluster::sim и MemoryDurableHost). Разбор аварийных ситуаций с живой автопроверкой состояния.',
+          highlights: [
+            'Снятие карантина, правка JSON с ревизией, Reconcile для Unknown-эффектов',
+            'Компакция WAL, Drain/Undrain узла, Joint Consensus Reconfigure Voters',
+            'Свободная песочница Chaos Lab с сетевыми разрывами, сбоями диска, паниками и всплесками нагрузки',
+          ],
+        },
+      ],
+    }
+  : {
+      metaTitle: 'Relega Interactive Courses: Actors, Distributed Systems & TUI Operations',
+      metaDescription:
+        'Three hands-on browser courses: Actor Model fundamentals in Rust & Relega, interactive Distributed Systems simulator, and cluster administration through the real relega-observer TUI compiled to WebAssembly.',
+      heading: 'Relega Interactive Courses',
+      lead: 'Three progressive hands-on tracks running entirely in your browser. Progress is saved locally with no sign-up or backend required.',
+      overallLabel: 'Overall trilogy progress',
+      resetBtn: 'Reset progress',
+      resetConfirm: 'Reset all saved progress across all three courses?',
+      startCta: 'Start course',
+      continueCta: 'Continue',
+      doneCta: 'Review course',
+      docsLink: 'Documentation',
+      atlasLink: 'Architecture',
+      trackHeading: 'Recommended learning sequence',
+      courses: [
+        {
+          id: 'actors',
+          step: '01',
+          layer: 'core',
+          href: actorsUrl,
+          title: 'Actor Model Fundamentals',
+          level: 'Foundation · Rust & Relega',
+          stats: '10 lessons · 5 interactive labs · quizzes',
+          total: 10,
+          unit: 'lessons',
+          summary:
+            'Move from lock races and deadlocks to virtual actor registries, bounded priority mailboxes, pure decide -> evolve cores, quarantine budgets, fenced outboxes, and sleep-free deterministic tests.',
+          highlights: [
+            'Bounded mailboxes, priority lanes, OverflowPolicy, and InFlightBudget',
+            'Relega fault isolation: PanicPolicy, sliding RestartBudget, Quarantine',
+            'Two-Tx durable turns, Unknown outbox effects, and Consistent Hash Rings',
+          ],
+        },
+        {
+          id: 'distributed',
+          step: '02',
+          layer: 'cluster',
+          href: distUrl,
+          title: 'Distributed Systems Lab',
+          level: 'Cluster · Gossip & Multi-Paxos',
+          stats: '6 lessons · live 5-node mesh simulator',
+          total: 6,
+          unit: 'lessons',
+          summary:
+            'Inspired by Fly.io Gossip Glomers (Maelstrom 1–6): Echo envelopes, coordinator-free IDs, partition-tolerant gossip, CRDT G-Counter, Paxos replicated logs, and CAP trade-offs.',
+          highlights: [
+            'Mechanical network-partition breaker and per-node crash/reboot',
+            'Live linearizability and convergence invariant checks on every turn',
+            'Direct mapping from each protocol to relega-core and relega-cluster',
+          ],
+        },
+        {
+          id: 'observer',
+          step: '03',
+          layer: 'runtime',
+          href: observerUrl,
+          title: 'TUI Cluster & Actor Operations',
+          level: 'Operations · WASM relega-observer',
+          stats: '10 incident cases · Chaos Lab · real TUI',
+          total: 10,
+          unit: 'cases',
+          summary:
+            'Run the real Rust relega-observer TUI in your browser over WebAssembly backed by relega-cluster::sim and MemoryDurableHost. Resolve live production incidents verified by automated invariants.',
+          highlights: [
+            'Unquarantine actors, patch JSON with expected_revision, reconcile Unknown outbox',
+            'Compact WAL shards, Drain/Undrain nodes, Joint Consensus voter reconfiguration',
+            'Open Chaos Lab sandbox to inject partitions, disk faults, panics, and bursts',
+          ],
+        },
+      ],
+    };
+---
+
+<!doctype html>
+<html lang={locale} data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>{copy.metaTitle}</title>
+    <meta name="description" content={copy.metaDescription} />
+    <link rel="icon" href={withBase('/favicon.svg')} type="image/svg+xml" />
+    <link rel="alternate" hreflang="en" href={enAlt} />
+    <link rel="alternate" hreflang="ru" href={ruAlt} />
+    <meta property="og:title" content={copy.metaTitle} />
+    <meta property="og:description" content={copy.metaDescription} />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Relega" />
+    <meta property="og:image" content="https://bondiano.github.io/relega/social-preview.png" />
+    <script is:inline>
+      (() => {
+        try {
+          const legacyHashes = new Set([
+            '#echo',
+            '#unique-ids',
+            '#broadcast',
+            '#g-counter',
+            '#kafka-log',
+            '#transactions',
+          ]);
+          if (legacyHashes.has(window.location.hash)) {
+            window.location.replace('./distributed-systems/' + window.location.hash);
+            return;
+          }
+          const stored = localStorage.getItem('starlight-theme');
+          const theme = stored === 'dark' || stored === 'light' ? stored : 'light';
+          document.documentElement.dataset.theme = theme;
+        } catch {}
+      })();
+    </script>
+  </head>
+  <body class="relega-course-hub" data-locale={locale}>
+    <header class="relega-masthead-outer">
+      <SiteHeader
+        locale={locale}
+        active="course"
+        pathname={pathname}
+        searchMode="pagefind"
+        includeMobileDrawer={true}
+      />
+    </header>
+
+    <main class="hub-main">
+      <section class="hub-hero">
+        <div class="hub-hero-inner">
+          <div class="hub-hero-copy">
+            <h1>{copy.heading}</h1>
+            <p class="hub-lead">{copy.lead}</p>
+            <div class="hub-hero-actions">
+              <a class="btn-primary" href={actorsUrl}>{copy.courses[0].title}</a>
+              <a class="btn-secondary" href={observerUrl}>{copy.courses[2].title}</a>
+              <a class="btn-limestone" href={atlasUrl}>{copy.atlasLink}</a>
+              <a class="btn-limestone" href={docsUrl}>{copy.docsLink}</a>
+            </div>
+          </div>
+
+          <aside class="hub-telemetry" aria-label={copy.overallLabel}>
+            <div class="hub-telemetry-head">
+              <span class="hub-telemetry-label">{copy.overallLabel}</span>
+              <span class="hub-telemetry-fraction" id="hub-total-fraction">0 / 26</span>
+            </div>
+            <div class="hub-bar" role="progressbar" aria-valuemin="0" aria-valuemax="26" aria-valuenow="0" id="hub-total-bar">
+              <div class="hub-bar-fill" id="hub-total-fill" style="width: 0%"></div>
+            </div>
+            <div class="hub-telemetry-breakdown">
+              <div class="hub-mini-stat">
+                <span>01</span>
+                <strong id="hub-stat-actors">0 / 10</strong>
+              </div>
+              <div class="hub-mini-stat">
+                <span>02</span>
+                <strong id="hub-stat-distributed">0 / 6</strong>
+              </div>
+              <div class="hub-mini-stat">
+                <span>03</span>
+                <strong id="hub-stat-observer">0 / 10</strong>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="hub-reset-btn"
+              id="hub-reset-progress"
+              data-confirm={copy.resetConfirm}
+            >
+              {copy.resetBtn}
+            </button>
+          </aside>
+        </div>
+      </section>
+
+      <section class="hub-tracks" aria-labelledby="hub-tracks-heading">
+        <div class="hub-tracks-inner">
+          <h2 id="hub-tracks-heading" class="hub-section-heading">{copy.trackHeading}</h2>
+
+          <ol class="hub-course-list">
+            {
+              copy.courses.map((course) => (
+                <li class="hub-course-card" data-course-id={course.id} data-layer={course.layer}>
+                  <div class="hub-course-meta">
+                    <span class="hub-course-step">{course.step}</span>
+                    <span class="hub-course-level">{course.level}</span>
+                    <span class="hub-course-stats">{course.stats}</span>
+                  </div>
+
+                  <div class="hub-course-body">
+                    <div class="hub-course-main">
+                      <h3>
+                        <a href={course.href}>{course.title}</a>
+                      </h3>
+                      <p class="hub-course-summary">{course.summary}</p>
+                      <ul class="hub-course-highlights">
+                        {course.highlights.map((item) => (
+                          <li>{item}</li>
+                        ))}
+                      </ul>
+                    </div>
+
+                    <div class="hub-course-side">
+                      <div class="hub-course-progress">
+                        <div class="hub-course-progress-row">
+                          <span class="hub-course-progress-count" data-progress-count={course.id}>
+                            0 / {course.total} {course.unit}
+                          </span>
+                          <span class="hub-course-progress-pct" data-progress-pct={course.id}>
+                            0%
+                          </span>
+                        </div>
+                        <div class="hub-bar hub-bar--compact">
+                          <div
+                            class="hub-bar-fill"
+                            data-progress-fill={course.id}
+                            style="width: 0%"
+                          />
+                        </div>
+                      </div>
+
+                      <a
+                        class="btn-primary hub-course-cta"
+                        href={course.href}
+                        data-cta={course.id}
+                        data-start={copy.startCta}
+                        data-continue={copy.continueCta}
+                        data-done={copy.doneCta}
+                      >
+                        {copy.startCta}
+                      </a>
+                    </div>
+                  </div>
+                </li>
+              ))
+            }
+          </ol>
+        </div>
+      </section>
+    </main>
+
+    <footer class="relega-footer-plinth">
+      <div class="relega-footer-plinth-inner">
+        <SiteFooter locale={locale} variant="plinth" />
+      </div>
+    </footer>
+
+    <script>
+      import {
+        COURSE_TOTALS,
+        PROGRESS_EVENT,
+        progressSummary,
+        readCourseProgress,
+        resetAllCourseProgress,
+      } from '../lib/course-progress';
+
+      const isRu = document.body.dataset.locale === 'ru';
+      const units = isRu
+        ? { actors: 'уроков', distributed: 'уроков', observer: 'кейсов' }
+        : { actors: 'lessons', distributed: 'lessons', observer: 'cases' };
+
+      function renderProgress() {
+        const summary = progressSummary(readCourseProgress());
+        const totalFrac = document.getElementById('hub-total-fraction');
+        const totalFill = document.getElementById('hub-total-fill');
+        const totalBar = document.getElementById('hub-total-bar');
+        const pctTotal = Math.round((summary.totalDone / summary.totalSteps) * 100);
+        if (totalFrac) totalFrac.textContent = `${summary.totalDone} / ${summary.totalSteps}`;
+        if (totalFill) totalFill.style.width = `${pctTotal}%`;
+        if (totalBar) totalBar.setAttribute('aria-valuenow', String(summary.totalDone));
+
+        const statMap: Record<string, [number, number]> = {
+          actors: [summary.actorsDone, COURSE_TOTALS.actors],
+          distributed: [summary.distributedDone, COURSE_TOTALS.distributed],
+          observer: [summary.observerDone, COURSE_TOTALS.observer],
+        };
+
+        for (const [id, [done, total]] of Object.entries(statMap)) {
+          const mini = document.getElementById(`hub-stat-${id}`);
+          if (mini) mini.textContent = `${done} / ${total}`;
+
+          const pct = Math.round((done / total) * 100);
+          const countEl = document.querySelector<HTMLElement>(`[data-progress-count="${id}"]`);
+          const pctEl = document.querySelector<HTMLElement>(`[data-progress-pct="${id}"]`);
+          const fillEl = document.querySelector<HTMLElement>(`[data-progress-fill="${id}"]`);
+          const ctaEl = document.querySelector<HTMLAnchorElement>(`[data-cta="${id}"]`);
+          const unit = units[id as keyof typeof units];
+
+          if (countEl) countEl.textContent = `${done} / ${total} ${unit}`;
+          if (pctEl) pctEl.textContent = `${pct}%`;
+          if (fillEl) fillEl.style.width = `${pct}%`;
+          if (ctaEl) {
+            if (done >= total) {
+              ctaEl.textContent = ctaEl.dataset.done ?? ctaEl.textContent;
+            } else if (done > 0) {
+              ctaEl.textContent = ctaEl.dataset.continue ?? ctaEl.textContent;
+            } else {
+              ctaEl.textContent = ctaEl.dataset.start ?? ctaEl.textContent;
+            }
+          }
+        }
+      }
+
+      renderProgress();
+      window.addEventListener(PROGRESS_EVENT, renderProgress);
+      window.addEventListener('storage', renderProgress);
+
+      const resetBtn = document.getElementById('hub-reset-progress');
+      resetBtn?.addEventListener('click', () => {
+        const msg = resetBtn.dataset.confirm || 'Reset progress?';
+        if (window.confirm(msg)) {
+          resetAllCourseProgress();
+          renderProgress();
+        }
+      });
+    </script>
+  </body>
+</html>

@@ -1,23 +1,79 @@
 /* Relega Design System Tokens
- * Visual DNA: Atlas crisp drafting paper & 5 layer colors + Cosmic Navy-Slate dark theme
- * Typography: Self-hosted Manrope (Latin + Cyrillic) & JetBrains Mono (Latin + Cyrillic)
+ * World: Braun / Ulm Precision Drafting Apparatus & Archival Engineering Dossier
+ * Surfaces: Warm drafted limestone paper (#EAE6DC / #F2EFE6) + Matte anodized charcoal (#181A20)
+ * Typography: Self-hosted Carlito (Latin + Cyrillic) & JetBrains Mono (Latin + Cyrillic)
  */
 
 @font-face {
-  font-family: 'Manrope';
-  src: url('/relega/fonts/manrope-latin.woff2') format('woff2');
-  font-weight: 400 800;
+  font-family: 'Carlito';
+  src: url('/relega/fonts/carlito-400-latin.woff2') format('woff2');
+  font-weight: 400;
   font-style: normal;
   font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
 @font-face {
-  font-family: 'Manrope';
-  src: url('/relega/fonts/manrope-cyrillic.woff2') format('woff2');
-  font-weight: 400 800;
+  font-family: 'Carlito';
+  src: url('/relega/fonts/carlito-400-latin-ext.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: 'Carlito';
+  src: url('/relega/fonts/carlito-400-cyrillic.woff2') format('woff2');
+  font-weight: 400;
   font-style: normal;
   font-display: swap;
   unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+
+@font-face {
+  font-family: 'Carlito';
+  src: url('/relega/fonts/carlito-400-cyrillic-ext.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+}
+
+@font-face {
+  font-family: 'Carlito';
+  src: url('/relega/fonts/carlito-700-latin.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: 'Carlito';
+  src: url('/relega/fonts/carlito-700-latin-ext.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: 'Carlito';
+  src: url('/relega/fonts/carlito-700-cyrillic.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+
+@font-face {
+  font-family: 'Carlito';
+  src: url('/relega/fonts/carlito-700-cyrillic-ext.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
 }
 
 @font-face {
@@ -51,67 +107,82 @@
 :root[data-theme='light'] {
   color-scheme: light;
 
-  --relega-font-sans: 'Manrope', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --relega-font-sans: 'Carlito', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --relega-font-display: 'Carlito', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --relega-font-mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
   --relega-ease: cubic-bezier(0.16, 1, 0.3, 1);
-  --relega-header-h: 64px;
+  --relega-header-h: 56px;
 
-  /* Light surfaces — Relega Atlas crisp engineering paper */
-  --relega-bg: #ffffff;
-  --relega-paper: #f8faff;
-  --relega-surface: #f2f5fb;
-  --relega-surface-hover: #e9effa;
-  --relega-chrome: #ffffff;
-  --relega-dots: #d8e1f0;
-  --relega-code-bg: #f8faff;
-  --relega-code-border: #dfe6f2;
+  /* Textures */
+  --relega-tex-limestone: url('/relega/assets/plates/limestone-texture.png');
+  --relega-tex-charcoal: url('/relega/assets/plates/charcoal-texture.png');
 
-  /* Light ink & rules */
-  --relega-text: #161d2e;
-  --relega-prose: #313f57;
-  --relega-muted: #54627a;
-  --relega-quiet: #67768f;
-  --relega-line: #e3e8f1;
-  --relega-line-strong: #cbd5e6;
+  /* Light surfaces — Warm Drafted Limestone Archival Paper */
+  --relega-bg: #f1eee5;
+  --relega-paper: #e8e6d9;
+  --relega-surface: #e3dfd2;
+  --relega-surface-hover: #dad5c6;
+  --relega-chrome: #f6f4ec;
+  --relega-dots: #c1bca8;
+  --relega-code-bg: #eae7dc;
+  --relega-code-border: #cbc6b5;
 
-  /* Primary relay-blue & semantic accents */
-  --relega-accent: #235ce9;
-  --relega-accent-hover: #1749c6;
-  --relega-button: #245eed;
-  --relega-button-hover: #154bd6;
-  --relega-tint: #edf3ff;
-  --relega-selection-bg: #c6dcff;
-  --relega-selection-fg: #102452;
+  /* Light ink & architectural drafting rules */
+  --relega-text: #181a20;
+  --relega-prose: #2b2e35;
+  --relega-muted: #55575d;
+  --relega-quiet: #717378;
+  --relega-line: #d0cbb9;
+  --relega-line-strong: #aaa38e;
 
-  /* Contrast sign panel (Flick-inspired engineering console/callout plate) */
-  --relega-sign-bg: #131b2e;
-  --relega-sign-fg: #f3f6fc;
-  --relega-sign-muted: #9eb0cc;
+  /* Primary signal vermilion & industrial drafting accents */
+  --relega-accent: #c8441e;
+  --relega-accent-hover: #a83413;
+  --relega-button: #cf4520;
+  --relega-button-hover: #b83816;
+  --relega-tint: #f3e2d8;
+  --relega-selection-bg: #e7c2ae;
+  --relega-selection-fg: #181a20;
 
-  /* 5 Relega Atlas layer colors */
-  --relega-layer-channels: #1d63cb;
-  --relega-layer-runtime: #7240c8;
-  --relega-layer-core: #007566;
-  --relega-layer-storage: #a55005;
-  --relega-layer-cluster: #c32654;
+  /* Anodized Charcoal Apparatus Plate (always dark contrast surface) */
+  --relega-bay-bg: #181a20;
+  --relega-bay-surface: #21242c;
+  --relega-bay-surface-2: #282c36;
+  --relega-bay-line: #313642;
+  --relega-bay-line-strong: #464e5e;
+  --relega-bay-fg: #efece0;
+  --relega-bay-prose: #d2d0c5;
+  --relega-bay-muted: #9b9c95;
+  --relega-sign-bg: #181a20;
+  --relega-sign-fg: #efece0;
+  --relega-sign-muted: #a2a29b;
+
+  /* 5 Relega Layer Industrial Pigments */
+  --relega-layer-channels: #1d4e89;
+  --relega-layer-runtime: #9b6712;
+  --relega-layer-core: #146a5d;
+  --relega-layer-storage: #a84e1b;
+  --relega-layer-cluster: #be3626;
 
   /* Status colors */
-  --relega-green: #117c5c;
-  --relega-amber: #985400;
+  --relega-green: #146a5d;
+  --relega-amber: #a36610;
+  --relega-brass: #b47b19;
+  --relega-cobalt: #1d4e89;
 
-  /* Elevation */
-  --relega-shadow-sm: 0 2px 6px rgba(20, 35, 72, 0.05), 0 0 0 1px rgba(24, 42, 82, 0.06);
-  --relega-shadow-md: 0 6px 20px rgba(20, 35, 72, 0.08), 0 0 0 1px rgba(24, 42, 82, 0.07);
-  --relega-shadow-dialog: 0 24px 72px rgba(10, 20, 46, 0.24);
+  /* Tactile mechanical elevation */
+  --relega-shadow-sm: 0 2px 4px rgba(20, 22, 26, 0.08), 0 0 0 1px rgba(24, 26, 32, 0.08);
+  --relega-shadow-md: 0 8px 22px rgba(20, 22, 26, 0.12), 0 0 0 1px rgba(24, 26, 32, 0.09);
+  --relega-shadow-dialog: 0 24px 64px rgba(10, 12, 16, 0.36);
 
   /* Starlight token bridge */
   --sl-font: var(--relega-font-sans);
   --sl-font-mono: var(--relega-font-mono);
   --sl-nav-height: var(--relega-header-h);
   --sl-sidebar-width: 18.25rem;
-  --sl-content-width: 49rem;
+  --sl-content-width: 50rem;
   --sl-color-white: var(--relega-text);
-  --sl-color-gray-1: #232d42;
+  --sl-color-gray-1: #22252d;
   --sl-color-gray-2: var(--relega-prose);
   --sl-color-gray-3: var(--relega-muted);
   --sl-color-gray-4: var(--relega-quiet);
@@ -120,7 +191,7 @@
   --sl-color-gray-7: var(--relega-paper);
   --sl-color-black: var(--relega-bg);
   --sl-color-bg: var(--relega-bg);
-  --sl-color-bg-nav: var(--relega-bg);
+  --sl-color-bg-nav: var(--relega-bay-bg);
   --sl-color-bg-sidebar: var(--relega-paper);
   --sl-color-bg-inline-code: var(--relega-surface);
   --sl-color-text: var(--relega-prose);
@@ -132,63 +203,65 @@
   --sl-color-hairline: var(--relega-line);
   --sl-color-hairline-light: var(--relega-line);
   --sl-color-hairline-shade: var(--relega-line);
-  --sl-color-backdrop-overlay: rgba(14, 23, 46, 0.44);
+  --sl-color-backdrop-overlay: rgba(12, 14, 18, 0.62);
 }
 
 :root[data-theme='dark'] {
   color-scheme: dark;
 
-  /* Dark surfaces — Cosmic Navy-Slate */
-  --relega-bg: #0f1628;
-  --relega-paper: #141d34;
-  --relega-surface: #1a2540;
-  --relega-surface-hover: #213052;
-  --relega-chrome: #18223a;
-  --relega-dots: #253354;
-  --relega-code-bg: #121b30;
-  --relega-code-border: #253352;
+  /* Dark surfaces — Matte Anodized Charcoal Apparatus */
+  --relega-bg: #17191f;
+  --relega-paper: #1d2028;
+  --relega-surface: #232731;
+  --relega-surface-hover: #2c313e;
+  --relega-chrome: #20242d;
+  --relega-dots: #353b4a;
+  --relega-code-bg: #13151a;
+  --relega-code-border: #2f3440;
 
   /* Dark ink & rules */
-  --relega-text: #f2f5fc;
-  --relega-prose: #ccd6e9;
-  --relega-muted: #9bacc9;
-  --relega-quiet: #7d91b3;
-  --relega-line: #253350;
-  --relega-line-strong: #34476c;
+  --relega-text: #efece0;
+  --relega-prose: #d4d2c7;
+  --relega-muted: #9e9e96;
+  --relega-quiet: #797a75;
+  --relega-line: #2e333f;
+  --relega-line-strong: #464e5e;
 
-  /* Primary relay-blue (dark) */
-  --relega-accent: #91b6ff;
-  --relega-accent-hover: #b6d0ff;
-  --relega-button: #2a63ec;
-  --relega-button-hover: #3b72f5;
-  --relega-tint: #1b2f57;
-  --relega-selection-bg: #294985;
-  --relega-selection-fg: #f2f5fc;
+  /* Primary signal vermilion (dark) */
+  --relega-accent: #eb663f;
+  --relega-accent-hover: #f5825e;
+  --relega-button: #cf4520;
+  --relega-button-hover: #df542e;
+  --relega-tint: #34211c;
+  --relega-selection-bg: #6b2e1d;
+  --relega-selection-fg: #f6f3e8;
 
-  /* Contrast sign panel (dark) */
-  --relega-sign-bg: #18233c;
-  --relega-sign-fg: #f2f5fc;
-  --relega-sign-muted: #9bacc9;
+  /* Anodized Bay */
+  --relega-sign-bg: #121419;
+  --relega-sign-fg: #efece0;
+  --relega-sign-muted: #a2a29b;
 
-  /* 5 Relega Atlas layer colors (dark) */
-  --relega-layer-channels: #80baff;
-  --relega-layer-runtime: #bea2ff;
-  --relega-layer-core: #51d9c4;
-  --relega-layer-storage: #ffbc5d;
-  --relega-layer-cluster: #ff95ac;
+  /* 5 Layer Pigments (dark calibrated for WCAG AA) */
+  --relega-layer-channels: #74a9eb;
+  --relega-layer-runtime: #e0b254;
+  --relega-layer-core: #4ec8b3;
+  --relega-layer-storage: #eb9356;
+  --relega-layer-cluster: #f27263;
 
   /* Status colors */
-  --relega-green: #64daba;
-  --relega-amber: #ffc065;
+  --relega-green: #4ec8b3;
+  --relega-amber: #e0b254;
+  --relega-brass: #d49f3f;
+  --relega-cobalt: #74a9eb;
 
   /* Elevation */
-  --relega-shadow-sm: 0 3px 10px rgba(3, 8, 22, 0.34), 0 0 0 1px rgba(176, 200, 255, 0.1);
-  --relega-shadow-md: 0 10px 28px rgba(3, 8, 22, 0.45), 0 0 0 1px rgba(176, 200, 255, 0.12);
-  --relega-shadow-dialog: 0 28px 80px rgba(2, 6, 18, 0.72);
+  --relega-shadow-sm: 0 3px 10px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(239, 236, 224, 0.08);
+  --relega-shadow-md: 0 12px 30px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(239, 236, 224, 0.1);
+  --relega-shadow-dialog: 0 28px 80px rgba(0, 0, 0, 0.78);
 
   /* Starlight token bridge */
   --sl-color-white: var(--relega-text);
-  --sl-color-gray-1: #dfe7f5;
+  --sl-color-gray-1: #e4e1d4;
   --sl-color-gray-2: var(--relega-prose);
   --sl-color-gray-3: var(--relega-muted);
   --sl-color-gray-4: var(--relega-quiet);
@@ -197,22 +270,22 @@
   --sl-color-gray-7: var(--relega-paper);
   --sl-color-black: var(--relega-bg);
   --sl-color-bg: var(--relega-bg);
-  --sl-color-bg-nav: var(--relega-bg);
+  --sl-color-bg-nav: var(--relega-bay-bg);
   --sl-color-bg-sidebar: var(--relega-paper);
   --sl-color-bg-inline-code: var(--relega-surface);
   --sl-color-text: var(--relega-prose);
   --sl-color-text-accent: var(--relega-accent);
-  --sl-color-text-invert: #0f1628;
+  --sl-color-text-invert: #17191f;
   --sl-color-accent-low: var(--relega-tint);
   --sl-color-accent: var(--relega-accent);
   --sl-color-accent-high: var(--relega-accent-hover);
   --sl-color-hairline: var(--relega-line);
   --sl-color-hairline-light: var(--relega-line);
   --sl-color-hairline-shade: var(--relega-line);
-  --sl-color-backdrop-overlay: rgba(4, 8, 20, 0.72);
+  --sl-color-backdrop-overlay: rgba(5, 6, 9, 0.78);
 }
 
-/* Layer utility classes */
+/* Layer pigment bindings */
 [data-layer='channels'],
 .layer-channels {
   --track: var(--relega-layer-channels);
@@ -236,6 +309,148 @@
 [data-layer='cluster'],
 .layer-cluster {
   --track: var(--relega-layer-cluster);
+}
+
+/* Shared Tactile Sculpted Hardware Buttons (Braun / Ulm Push-Button Vocabulary) */
+.btn-hw,
+.btn-primary,
+.btn-secondary,
+.btn-limestone {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  min-height: 44px;
+  padding: 0.62rem 1.15rem;
+  border-radius: 7px;
+  font-family: var(--relega-font-sans);
+  font-size: 0.94rem;
+  font-weight: 700;
+  letter-spacing: -0.005em;
+  line-height: 1.22;
+  text-align: center;
+  text-decoration: none;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    transform 120ms var(--relega-ease),
+    box-shadow 140ms var(--relega-ease),
+    background 140ms var(--relega-ease),
+    border-color 140ms var(--relega-ease),
+    color 140ms var(--relega-ease);
+}
+
+.btn-primary {
+  border: 1px solid #7f240c;
+  background: linear-gradient(180deg, #df562e 0%, #c6401b 100%);
+  color: #fffaf4;
+  text-shadow: 0 1px 0 rgba(88, 20, 4, 0.45);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 224, 206, 0.38),
+    inset 0 -1px 0 rgba(95, 22, 6, 0.45),
+    0 3px 0 #701f0a,
+    0 6px 14px rgba(14, 16, 20, 0.28);
+}
+
+.btn-primary:hover {
+  background: linear-gradient(180deg, #ea633a 0%, #d14822 100%);
+  color: #ffffff;
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 232, 218, 0.48),
+    inset 0 -1px 0 rgba(95, 22, 6, 0.45),
+    0 4px 0 #701f0a,
+    0 9px 18px rgba(14, 16, 20, 0.34);
+  text-decoration: none;
+}
+
+.btn-primary:active {
+  transform: translateY(2px);
+  box-shadow:
+    inset 0 2px 4px rgba(72, 16, 4, 0.42),
+    0 1px 0 #701f0a,
+    0 2px 4px rgba(14, 16, 20, 0.22);
+}
+
+/* Brushed dark steel button (used on charcoal bays & dark theme) */
+.btn-secondary {
+  border: 1px solid #484f5d;
+  background: linear-gradient(180deg, #3c424d 0%, #2b2f38 100%);
+  color: #efece0;
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.45);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.4),
+    0 3px 0 #111318,
+    0 6px 12px rgba(0, 0, 0, 0.28);
+}
+
+.btn-secondary:hover {
+  border-color: #656f82;
+  background: linear-gradient(180deg, #464d5a 0%, #333843 100%);
+  color: #ffffff;
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.4),
+    0 4px 0 #111318,
+    0 8px 16px rgba(0, 0, 0, 0.34);
+  text-decoration: none;
+}
+
+.btn-secondary:active {
+  transform: translateY(2px);
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.5),
+    0 1px 0 #111318;
+}
+
+/* Milled limestone mechanical keycap button (used on warm light drafting paper) */
+.btn-limestone {
+  border: 1px solid #a8a18c;
+  background: linear-gradient(180deg, #f8f6ee 0%, #e4e0d2 100%);
+  color: #181a20;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    inset 0 -1px 0 rgba(130, 124, 106, 0.32),
+    0 3px 0 #9f9882,
+    0 5px 10px rgba(24, 26, 32, 0.12);
+}
+
+.btn-limestone:hover {
+  border-color: #7f7865;
+  background: linear-gradient(180deg, #fdfcf7 0%, #ebe7da 100%);
+  color: #181a20;
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 4px 0 #9f9882,
+    0 8px 16px rgba(24, 26, 32, 0.16);
+  text-decoration: none;
+}
+
+.btn-limestone:active {
+  transform: translateY(2px);
+  box-shadow:
+    inset 0 2px 4px rgba(80, 74, 58, 0.25),
+    0 1px 0 #9f9882;
+}
+
+:root[data-theme='dark'] .btn-limestone {
+  border: 1px solid #484f5d;
+  background: linear-gradient(180deg, #353a45 0%, #252931 100%);
+  color: #efece0;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 3px 0 #0f1116,
+    0 5px 12px rgba(0, 0, 0, 0.35);
+}
+
+:root[data-theme='dark'] .btn-limestone:hover {
+  border-color: #677083;
+  background: linear-gradient(180deg, #404654 0%, #2d323c 100%);
+  color: #ffffff;
 }
 
 /* Global browser surface craft */
@@ -268,7 +483,44 @@ samp {
   font-variant-ligatures: none;
 }
 
-/* Smooth cross-document navigation transitions */
+/* Precision inline code chips (uniform across Landing, Docs, Architecture, Course) */
+code.inline-code {
+  display: inline;
+  padding: 0.1em 0.36em;
+  border-radius: 4px;
+  border: 1px solid var(--relega-code-border);
+  background: var(--relega-surface);
+  color: var(--relega-text);
+  font-size: 0.87em;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ledger-console code.inline-code,
+.dossier-band--charcoal code.inline-code,
+.sim-deck code.inline-code {
+  background: #232732;
+  border-color: #3a4150;
+  color: #efece0;
+}
+
+/* Shiki syntax highlighting inside dark apparatus code consoles (Course & Architecture) */
+.relega-dark-shiki pre.shiki {
+  margin: 0;
+  padding: 0.92rem 1rem;
+  background: transparent !important;
+  font-family: var(--relega-font-mono);
+  font-size: 0.775rem;
+  line-height: 1.56;
+  overflow-x: auto;
+}
+
+.relega-dark-shiki pre.shiki span {
+  color: var(--shiki-dark) !important;
+  font-style: var(--shiki-dark-font-style);
+  font-weight: var(--shiki-dark-font-weight);
+}
+
 @view-transition {
   navigation: auto;
 }

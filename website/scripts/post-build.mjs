@@ -69,12 +69,13 @@ for (const slug of LEGACY_SLUGS) {
   count += 2;
 }
 
-// Legacy subdirectory chapter indexes from mdBook
+// Legacy subdirectory chapter indexes from mdBook & legacy rustdoc entry URL
 writeRedirect('diagrams/index.html', `${BASE}/docs/diagrams/`, 'Diagrams');
 writeRedirect('ru/diagrams/index.html', `${BASE}/ru/docs/diagrams/`, 'Диаграммы');
 writeRedirect('decisions/index.html', `${BASE}/docs/decisions/`, 'Decisions');
 writeRedirect('ru/decisions/index.html', `${BASE}/ru/docs/decisions/`, 'Архитектурные решения');
-count += 4;
+writeRedirect('api/relega/index.html', `${BASE}/api/#crate/relega`, 'API Reference — relega');
+count += 5;
 
 // Write .nojekyll so GitHub Pages serves _astro/, _pagefind/, and rustdoc assets verbatim
 writeFileSync(path.join(distDir, '.nojekyll'), '', 'utf8');
