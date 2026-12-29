@@ -5,6 +5,7 @@
 use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
+#[cfg(target_has_atomic = "ptr")]
 use alloc::sync::Arc;
 #[cfg(feature = "std")]
 use core::fmt;
@@ -69,6 +70,7 @@ impl<T: Translator + ?Sized> Translator for &mut T {
     }
 }
 
+#[cfg(target_has_atomic = "ptr")]
 impl<T: Translator + ?Sized> Translator for Arc<T> {
     fn lookup(&self, locale: &str, key: &str) -> Option<&str> {
         (**self).lookup(locale, key)

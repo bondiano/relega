@@ -15,7 +15,7 @@ readme = "README.md"
 workspace = true
 
 [dependencies]
-relega-telegram-client.workspace = true
+relega-telegram-client = { workspace = true, features = ["std"] }
 relega-telegram-http.workspace = true
 ureq.workspace = true
 

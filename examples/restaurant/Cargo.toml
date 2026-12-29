@@ -11,7 +11,7 @@ publish = false
 workspace = true
 
 [dependencies]
-relega-telegram-client.workspace = true
+relega-telegram-client = { workspace = true, features = ["std"] }
 relega-core = { workspace = true, features = ["std", "telegram"] }
 relega-flow = { workspace = true, features = ["dialog"] }
 relega-i18n = { workspace = true, features = ["telegram"] }

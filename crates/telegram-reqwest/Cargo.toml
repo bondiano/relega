@@ -17,7 +17,7 @@ workspace = true
 [dependencies]
 bytes.workspace = true
 http-body.workspace = true
-relega-telegram-client.workspace = true
+relega-telegram-client = { workspace = true, features = ["std"] }
 relega-telegram-http.workspace = true
 reqwest.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util"] }

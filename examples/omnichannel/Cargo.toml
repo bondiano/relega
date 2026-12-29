@@ -18,7 +18,7 @@ relega-i18n = { workspace = true, features = ["telegram", "discord"] }
 relega-omni = { workspace = true, features = ["all-runners"] }
 relega-sqlite.workspace = true
 relega-storage.workspace = true
-relega-telegram-client.workspace = true
+relega-telegram-client = { workspace = true, features = ["std"] }
 relega-telegram-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true

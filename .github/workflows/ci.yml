@@ -89,7 +89,9 @@ jobs:
       - name: Run concurrent key-owner rig tests
         run: cargo test --locked -p relega-testing --features tokio
       - name: Run standalone Bot API 10.5 echo consumer outside the workspace
-        run: cargo relega test consumer
+        run: |
+          cargo fetch --locked
+          cargo relega test consumer
       - name: Run workspace tests
         run: just nextest --profile ci
       - name: Build documentation

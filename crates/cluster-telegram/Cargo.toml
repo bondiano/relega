@@ -25,6 +25,6 @@ thiserror.workspace = true
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 rcgen = "0.14"
-relega-axum.workspace = true
+relega-axum = { workspace = true, features = ["telegram"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }

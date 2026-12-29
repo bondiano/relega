@@ -59,7 +59,7 @@ relega-discord-types = { workspace = true, optional = true }
 relega-i18n = { workspace = true, optional = true }
 relega-macros.workspace = true
 relega-storage.workspace = true
-relega-telegram-client = { workspace = true, optional = true }
+relega-telegram-client = { workspace = true, features = ["std"], optional = true }
 relega-telegram-reqwest = { workspace = true, optional = true }
 relega-telegram-types = { workspace = true, optional = true }
 serde.workspace = true

@@ -29,7 +29,7 @@ relega-discord = { workspace = true, optional = true }
 relega-discord-cache = { workspace = true, optional = true }
 relega-discord-client = { workspace = true, features = ["std"], optional = true }
 relega-discord-types = { workspace = true, optional = true }
-relega-telegram-client = { workspace = true, features = ["serde-deserialize"] }
+relega-telegram-client = { workspace = true, features = ["std", "serde-deserialize"] }
 relega-core = { workspace = true, features = ["std", "telegram"] }
 relega-flow = { workspace = true, optional = true, features = ["dialog"] }
 relega-omni = { workspace = true, optional = true, features = ["all-channels"] }
