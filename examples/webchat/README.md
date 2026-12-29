@@ -1,6 +1,6 @@
 # Local WebSocket Chat with a Relega Actor
 
-[Project](../../README.md) · [Examples](../README.md) · [Portable Room](../room/README.md) · [Session Ownership](../../docs/decisions/accepted/architecture/session-actors.md) · [Messaging & Recovery](../../docs/messaging.md)
+[Project](../../README.md) · [Examples](../README.md) · [Portable Room](../room/README.md) · [Session Ownership](../../docs/decisions/accepted/architecture/session-actors.md) · [Messaging & Recovery](https://bondiano.github.io/relega/docs/messaging/)
 
 From the repository root, run `cargo run --locked -p relega-webchat` and open [the local client](http://127.0.0.1:3000/). The server uses Axum and Tokio with zero Telegram dependencies. The HTML client has no build step and requires no bot token or external service.
 

@@ -1,0 +1,60 @@
+---
+title: "Миграция с `teloxide` на Relega"
+description: "В этом руководстве собраны аналоги типовых паттернов teloxide в Relega и разобраны главные архитектурные отличия."
+sidebar:
+  label: "Миграция с teloxide"
+---
+
+В этом руководстве собраны аналоги типовых паттернов `teloxide` в Relega и разобраны главные архитектурные отличия.
+
+## Соответствие базовых концепций
+
+| `teloxide` | Relega | Примечания |
+| --- | --- | --- |
+| `Bot::from_env()` | `relega::telegram(env::var("BOT_TOKEN")?)?` | Возвращает `Telegram` (`Client<ReqwestTransport>`). Для глобальных `parse_mode`, `protect_content` и других опций используйте `ClientDefaults` |
+| `dptree::entry().branch(...)` | `Router::new().on(...).on(...)` | Статическая маршрутизация с проверкой типов в порядке объявления; никаких паник `TypeMap` в рантайме для `Res<T>` и `State<S>` |
+| `#[derive(BotCommands)]` | `#[derive(BotCommands)]` | Работает в паре с `.on(bot_commands::<Cmd>(), ok)` + `default_command_usage_layer()`, `.on_result(...)` и автоматической синхронизацией `setMyCommands` |
+| `dptree::deps![...]` | `Bot::new(deps)` + `Provides<T>` + `Res<T>` / `Ctx` | Отсутствующие зависимости ловятся на **этапе компиляции**, а не в рантайме (`Provides<T> for T` встроен) |
+| `Dialogue<S, Storage>` | `State<S>` + `#[derive(Scene)]` / `relega-flow` / `dialog!` | На выбор: `Scene` в памяти, отказоустойчивый `FlowEngine` или односообщенческий `dialog!` |
+| `Dispatcher::builder(...).build().dispatch()` | `polling_from_env(router)?.run().await` (или `Registry` + `Polling`) | Ограниченные очереди акторов по ключам, супервизия, корректная остановка и backpressure |
+| `webhooks::axum` | `WebhookHandle::setup(...)` + `relega_axum::webhook_router` | Проверка секрета за постоянное время до чтения тела запроса, потоковое ограничение `413` и опциональный `WebhookIpFilter` |
+| `teloxide::utils::html` | `relega::telegram::format::{StyledText, text!, html, markdown_v2}` | Вложенное дерево форматирования (передаётся напрямую в `ctx.answer(text![...])`), парсеры HTML/MarkdownV2 и `MessageTextExt` |
+| `Request::send().await` | `ctx.answer(...).await?` или `api.execute(SendMessage::new(...)).await` | Ленивые хелперы `IntoFuture` на `Ctx`, плюс 194 обычные структуры `Request` для прямого контроля над транспортом |
+| `bot.throttle(...)` | `RequestQueue` (`Client::with_transformer`) | Приоритетные полосы, ограничение скорости на чат и автоматическая полоса `paid_broadcast` до 1000/с |
+
+## Сравнение сигнатур обработчиков
+
+### Было (`teloxide`)
+
+```rust
+async fn answer(bot: Bot, msg: Message, cmd: Command) -> ResponseResult<()> {
+    match cmd {
+        Command::Help => {
+            bot.send_message(msg.chat.id, Command::descriptions().to_string()).await?;
+        }
+    }
+    Ok(())
+}
+```
+
+### Стало (Relega)
+
+```rust
+use relega::telegram::prelude::*;
+
+async fn answer(cmd: Command, ctx: Ctx) -> BotResult<Session> {
+    match cmd {
+        Command::Help => {
+            ctx.answer("Available commands...").await?;
+        }
+    }
+    Ok(Change::Handled)
+}
+```
+
+## Главные отличия
+
+1. **Явные переходы состояния:** обработчики возвращают `Ok(Change::Handled)`, `Ok(Change::Set(next_state))` или `Ok(Change::Pass)` вместо мутации хранилища диалога посреди выполнения. Если ход завершился с ошибкой, зафиксированное состояние остаётся нетронутым.
+2. **DI и авторизация на этапе компиляции:** `Res<T>` требует `Deps: Provides<T>`, а `Grant<Admin>` требует `.authorize(...)` на внешнем роутере. Пропуск любого из условий вызывает ошибку компиляции.
+3. **Оффлайн-тесты с детерминированным поведением:** замените самописные моки на `relega_testing::conversation()` и `stateful_telegram()`, чтобы проверять целые сценарии с командами, callback-кнопками и диалогами без сетевого ввода-вывода.
+4. **Нативные возможности Bot API 10.5:** встроены `sendMessageDraft` / `sendRichMessageDraft` + `DraftRegistry` (`stopped_message_generation`), конструктор `RichMessage`, `#[derive(CallbackData)]` и запуск нескольких ботов внутри одного `Registry`.

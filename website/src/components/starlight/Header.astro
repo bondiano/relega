@@ -1,0 +1,14 @@
+---
+import SiteHeader from '../SiteHeader.astro';
+import { localeFromPath } from '../../lib/site';
+
+const locale = localeFromPath(Astro.url.pathname);
+---
+
+<SiteHeader
+  locale={locale}
+  active="docs"
+  pathname={Astro.url.pathname}
+  searchMode="pagefind"
+  includeMobileDrawer={false}
+/>

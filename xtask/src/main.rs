@@ -85,15 +85,15 @@ enum CliCommand {
     },
     /// Build workspace documentation with `-D warnings`
     Doc,
-    /// Build or serve the generated bilingual mdBook documentation site (`target/book`)
+    /// Build or serve the generated bilingual Astro + Starlight documentation site (`target/book`)
     Book {
-        /// Serve the bilingual book (`/` EN and `/ru/` RU) locally with automatic rebuilds
+        /// Serve the bilingual site (`/relega/` EN and `/relega/ru/` RU) locally with automatic rebuilds
         #[arg(long)]
         serve: bool,
         /// Port to bind when `--serve` is enabled
         #[arg(long, default_value_t = 3000)]
         port: u16,
-        /// Open the built or served book in the default browser
+        /// Open the built or served site in the default browser
         #[arg(long)]
         open: bool,
         /// Also build workspace rustdoc and bundle it under `target/book/api`
@@ -102,13 +102,6 @@ enum CliCommand {
         /// Optional language to open (`en` or `ru`)
         #[arg(long, value_enum)]
         lang: Option<BookLangArg>,
-    },
-    /// Internal mdBook preprocessor invoked by `book.toml`
-    #[command(hide = true)]
-    BookPreprocess {
-        /// Optional `supports <renderer>` probe from mdBook
-        #[arg(value_name = "ARG")]
-        args: Vec<String>,
     },
     /// Run TLA+ / TLC formal model checking on `specs/tla/`
     Tla,
@@ -248,14 +241,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     lang,
                 },
             )?;
-        }
-        CliCommand::BookPreprocess { args } => {
-            let supports = if args.first().map(String::as_str) == Some("supports") {
-                args.get(1).map(String::as_str)
-            } else {
-                None
-            };
-            return book::preprocess(supports);
         }
         CliCommand::Tla => tla::run(root())?,
         CliCommand::Bench { suite } => bench::run(suite)?,

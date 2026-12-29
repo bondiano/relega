@@ -1,6 +1,6 @@
 # Embedded Telegram Webhook (`relega-webhook-example`)
 
-[Project](../../README.md) · [Examples](../README.md) · [Telegram Guide (Ack Boundary)](../../docs/telegram-guide.md#ack) · [Operations Guide](../../docs/operations.md)
+[Project](../../README.md) · [Examples](../README.md) · [Telegram Guide (Ack Boundary)](https://bondiano.github.io/relega/docs/telegram-guide/#ack) · [Operations Guide](https://bondiano.github.io/relega/docs/operations/)
 
 Demonstrates embedding a Relega Telegram webhook inside an existing Axum 0.8 HTTP application alongside application-owned routes (`/status`) and a structured JSON health probe (`/healthz`).
 
@@ -16,7 +16,7 @@ Demonstrates embedding a Relega Telegram webhook inside an existing Axum 0.8 HTT
 ## Guarantees and Failure Boundaries
 
 - **Secret token authentication:** Incoming `POST /telegram/webhook` requests are validated against `X-Telegram-Bot-Api-Secret-Token` before reaching actor dispatch.
-- **In-memory acknowledgment semantics:** Under `AckBoundary::InMemory`, HTTP 200 acknowledges admission to the in-memory actor registry rather than durable disk persistence; a process crash drops in-memory `CounterSession` counts. See the [acknowledgment boundary guide](../../docs/telegram-guide.md#ack) for durable webhook admission options.
+- **In-memory acknowledgment semantics:** Under `AckBoundary::InMemory`, HTTP 200 acknowledges admission to the in-memory actor registry rather than durable disk persistence; a process crash drops in-memory `CounterSession` counts. See the [acknowledgment boundary guide](https://bondiano.github.io/relega/docs/telegram-guide/#ack) for durable webhook admission options.
 - **Offline binary behavior:** Running `cargo run` uses `LocalDemoApi` (no live Bot API token required) and binds to `BIND_ADDR` (default `127.0.0.1:8080`). Optional env vars: `WEBHOOK_PUBLIC_URL`, `WEBHOOK_SECRET`.
 
 ## Run and Test

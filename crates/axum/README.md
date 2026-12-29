@@ -125,7 +125,7 @@ Key suites: [webhook edge & CIDR tests](https://github.com/bondiano/relega/blob/
 
 ## Related crates & docs
 
-- [Operations Guide (Webhook Mode)](https://github.com/bondiano/relega/blob/main/docs/operations.md#2-webhook-mode-relega-axum) · [Telegram Guide (Ack Boundary)](https://github.com/bondiano/relega/blob/main/docs/telegram-guide.md#ack) · [Webhook Example](https://github.com/bondiano/relega/blob/main/examples/webhook/README.md) · [WebRooms Example](https://github.com/bondiano/relega/blob/main/examples/webrooms/README.md)
+- [Operations Guide (Webhook Mode)](https://bondiano.github.io/relega/docs/operations/#2-webhook-mode-relega-axum) · [Telegram Guide (Ack Boundary)](https://bondiano.github.io/relega/docs/telegram-guide/#ack) · [Webhook Example](https://github.com/bondiano/relega/blob/main/examples/webhook/README.md) · [WebRooms Example](https://github.com/bondiano/relega/blob/main/examples/webrooms/README.md)
 - Sibling crates: [`relega-tokio`](https://github.com/bondiano/relega/blob/main/crates/tokio/README.md) · [`relega-core`](https://github.com/bondiano/relega/blob/main/crates/core/README.md) · [`relega-cluster-telegram`](https://github.com/bondiano/relega/blob/main/crates/cluster-telegram/README.md)
 
 ## License

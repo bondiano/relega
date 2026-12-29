@@ -100,7 +100,7 @@ Use `Network::for_entities([1, 2, 3], 8, 2)`, `Durable::for_entities`, or `Machi
 | Entity | `ChatKey::entity(namespace, id)` (`scope = ""`) | `(namespace, id, command_id)` |
 
 - Allocate one `namespace` per tenant and entity kind; `Command::enqueue(key, command_id, payload)` preserves both integers exactly. Replaying the same ID and bytes returns the original sequence even after processing; changing bytes or destination under a bot-scoped receipt returns `ConflictingUpdate`.
-- Route retries to the same partition. For independent producers submitting to one entity without pre-coordinating IDs, use multi-producer [`MessageEnvelope`](https://github.com/bondiano/relega/blob/main/crates/core/src/messaging.rs) ([envelope reference](https://github.com/bondiano/relega/blob/main/docs/messaging.md#envelope)).
+- Route retries to the same partition. For independent producers submitting to one entity without pre-coordinating IDs, use multi-producer [`MessageEnvelope`](https://github.com/bondiano/relega/blob/main/crates/core/src/messaging.rs) ([envelope reference](https://bondiano.github.io/relega/docs/messaging/#envelope)).
 - `Finish` commits snapshot, cursor, and ordered intents together. Publishers address the head pending intent by `(key, seq, index)` and propose `Command::Ack { key, owner, seq, index }` after confirmed delivery; only `Outcome::Acknowledged` pops the head (late, duplicate, or out-of-order acks leave the queue untouched). If delivery is uncertain, reconcile before retrying — fencing a former owner cannot undo an already-sent external call. Live disk pre-send claims (`DiskClaimLog`), `Unknown` blocking, and reconciliation live in [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md).
 
 <a id="driver"></a>
@@ -137,7 +137,7 @@ Key suites: [driver persist-before-reply & halt](https://github.com/bondiano/rel
 
 ## Related crates & docs
 
-- [Cluster Guide](https://github.com/bondiano/relega/blob/main/docs/cluster.md) · [Architecture (Cluster)](https://github.com/bondiano/relega/blob/main/docs/architecture.md#cluster) · [Formal TLA+ Specs](https://github.com/bondiano/relega/blob/main/specs/tla/README.md) · [Reconfig & Compaction ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/cluster-reconfig-compaction.md)
+- [Cluster Guide](https://bondiano.github.io/relega/docs/cluster/) · [Architecture (Cluster)](https://bondiano.github.io/relega/docs/architecture/#cluster) · [Formal TLA+ Specs](https://github.com/bondiano/relega/blob/main/specs/tla/README.md) · [Reconfig & Compaction ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/cluster-reconfig-compaction.md)
 - Live runtime & bridge: [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md) · [`relega-cluster-telegram`](https://github.com/bondiano/relega/blob/main/crates/cluster-telegram/README.md)
 
 ## License

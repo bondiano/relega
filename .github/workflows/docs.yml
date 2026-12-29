@@ -4,10 +4,9 @@ on:
   push:
     branches: [main]
     paths:
-      - "book.toml"
-      - ".config/mdbook/**"
-      - ".config/mdbook-ru/**"
-      - "docs/**"
+      - "website/**"
+      - "docs/diagrams/**"
+      - "docs/assets/**"
       - "README.md"
       - "xtask/src/book.rs"
       - "xtask/src/main.rs"
@@ -33,10 +32,13 @@ jobs:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
+      - uses: oven-sh/setup-bun@v2
         with:
-          tool: mdbook@0.4.52
-      - name: Build mdBook site and bundle rustdoc API
+          bun-version: latest
+      - name: Install website dependencies
+        working-directory: website
+        run: bun install --frozen-lockfile
+      - name: Build Astro + Starlight site and bundle rustdoc API
         run: cargo relega book --with-api
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3

@@ -1,6 +1,6 @@
 # Relega Discord Adapter
 
-[Project](../../README.md) · [Examples](../README.md) · [Architecture](../../docs/architecture.md) · [Messaging & Recovery](../../docs/messaging.md#recovery) · [Storage](../../docs/storage.md)
+[Project](../../README.md) · [Examples](../README.md) · [Architecture](https://bondiano.github.io/relega/docs/architecture/) · [Messaging & Recovery](https://bondiano.github.io/relega/docs/messaging/#recovery) · [Storage](https://bondiano.github.io/relega/docs/storage/)
 
 Standalone Discord Gateway and REST adapter running the exact [`Profile::step`](../shared/profile.rs) registration scene shared with Telegram ([`tests/scenes.rs`](../../tests/scenes.rs)) and WebSocket ([`examples/webchat`](../webchat/README.md)), with zero Telegram dependencies.
 

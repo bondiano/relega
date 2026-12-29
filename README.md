@@ -24,7 +24,7 @@
   <a href="#omni-channel">Omni-Channel</a> ·
   <a href="#live-uis">Live UIs</a> ·
   <a href="#offline-testing">Testing</a> ·
-  <a href="https://github.com/bondiano/relega/blob/main/docs/README.md">Docs</a> ·
+  <a href="https://bondiano.github.io/relega/docs/">Docs</a> ·
   <a href="https://github.com/bondiano/relega/blob/main/examples/README.md">Examples</a>
 </p>
 
@@ -72,7 +72,7 @@ async fn main() -> Result<(), BotError> {
 BOT_TOKEN="123456:your-token" cargo run
 ```
 
-Derives `allowed_updates`, publishes `/commands`, isolates per-user actors, and drains on `Ctrl+C`. Webhooks, Stars payments, Mini Apps, and LLM draft streaming → [Starter template](https://github.com/bondiano/relega/blob/main/templates/bot/README.md) · [Telegram Docs](https://github.com/bondiano/relega/blob/main/docs/README.md#getting-started--telegram-bots)
+Derives `allowed_updates`, publishes `/commands`, isolates per-user actors, and drains on `Ctrl+C`. Webhooks, Stars payments, Mini Apps, and LLM draft streaming → [Starter template](https://github.com/bondiano/relega/blob/main/templates/bot/README.md) · [Telegram Docs](https://bondiano.github.io/relega/docs/#getting-started--telegram-bots)
 
 ## Native Discord v10
 
@@ -108,7 +108,7 @@ let router = DiscordRouter::new()
     });
 ```
 
-Components V2, Modals V2, Gateway v10 sharding, Voice DAVE E2EE + pure-Rust Lavalink v4, and Activities → [Discord Guide](https://github.com/bondiano/relega/blob/main/docs/discord-guide.md) · [Discord DSLs](https://github.com/bondiano/relega/blob/main/docs/discord-dsl.md)
+Components V2, Modals V2, Gateway v10 sharding, Voice DAVE E2EE + pure-Rust Lavalink v4, and Activities → [Discord Guide](https://bondiano.github.io/relega/docs/discord-guide/) · [Discord DSLs](https://bondiano.github.io/relega/docs/discord-dsl/)
 
 ## Omni-Channel
 
@@ -139,7 +139,7 @@ if let Some(Ok(DeskCmd::Open { subject })) = ev.parse_command::<DeskCmd>() {
 }
 ```
 
-→ [Omni-Channel Guide](https://github.com/bondiano/relega/blob/main/docs/omni-channel.md) · [`examples/omnichannel`](https://github.com/bondiano/relega/blob/main/examples/omnichannel/README.md)
+→ [Omni-Channel Guide](https://bondiano.github.io/relega/docs/omni-channel/) · [`examples/omnichannel`](https://github.com/bondiano/relega/blob/main/examples/omnichannel/README.md)
 
 ## Live UIs
 
@@ -158,7 +158,7 @@ pub struct Registration {
 }
 ```
 
-Plus `dialog!` (9 managed widgets + nested subdialogs), `Scene`, `CallbackData`, `DiscordModal`, `text![]`, and compile-time `t!` i18n → [Dialogs](https://github.com/bondiano/relega/blob/main/docs/dialogs.md) · [All DSLs](https://github.com/bondiano/relega/blob/main/docs/dsl.md)
+Plus `dialog!` (9 managed widgets + nested subdialogs), `Scene`, `CallbackData`, `DiscordModal`, `text![]`, and compile-time `t!` i18n → [Dialogs](https://bondiano.github.io/relega/docs/dialogs/) · [All DSLs](https://bondiano.github.io/relega/docs/dsl/)
 
 ## Offline testing
 
@@ -179,7 +179,7 @@ fn counter_flow() {
 }
 ```
 
-Also includes `discord_conversation()`, cross-channel `omni_conversation()`, and `insta` dialog snapshots → [Testing Guide](https://github.com/bondiano/relega/blob/main/docs/testing.md)
+Also includes `discord_conversation()`, cross-channel `omni_conversation()`, and `insta` dialog snapshots → [Testing Guide](https://bondiano.github.io/relega/docs/testing/)
 
 ## Scale anywhere
 
@@ -187,10 +187,10 @@ Also includes `discord_conversation()`, cross-channel `omni_conversation()`, and
 
 | Stage | What you add | Guide |
 | --- | --- | --- |
-| **Prototype** | In-memory per-key actors, zero external services | [Architecture](https://github.com/bondiano/relega/blob/main/docs/architecture.md) |
-| **Production** | SQLite WAL, PostgreSQL 17, or Redis/Valkey + durable turns | [Storage](https://github.com/bondiano/relega/blob/main/docs/storage.md) · [Operations](https://github.com/bondiano/relega/blob/main/docs/operations.md) |
-| **Edge & Web** | Axum WebSockets or `#![no_std]` ESP32 (`FlashStore` + MQTT 5) | [Portable Agents](https://github.com/bondiano/relega/blob/main/docs/portable-agents.md) · [ESP32](https://github.com/bondiano/relega/blob/main/docs/esp32.md) |
-| **Multi-node** | Live TCP+mTLS Paxos cluster with automatic actor handoff | [Clusters](https://github.com/bondiano/relega/blob/main/docs/cluster.md) |
+| **Prototype** | In-memory per-key actors, zero external services | [Architecture](https://bondiano.github.io/relega/docs/architecture/) |
+| **Production** | SQLite WAL, PostgreSQL 17, or Redis/Valkey + durable turns | [Storage](https://bondiano.github.io/relega/docs/storage/) · [Operations](https://bondiano.github.io/relega/docs/operations/) |
+| **Edge & Web** | Axum WebSockets or `#![no_std]` ESP32 (`FlashStore` + MQTT 5) | [Portable Agents](https://bondiano.github.io/relega/docs/portable-agents/) · [ESP32](https://bondiano.github.io/relega/docs/esp32/) |
+| **Multi-node** | Live TCP+mTLS Paxos cluster with automatic actor handoff | [Clusters](https://bondiano.github.io/relega/docs/cluster/) |
 
 ## Examples
 
@@ -207,9 +207,9 @@ Every example runs locally with zero external tokens or databases ([all 13 examp
 
 ## Documentation
 
-- **Book:** [English](https://bondiano.github.io/relega/) · [Русский](https://bondiano.github.io/relega/ru/) · [Docs Hub](https://github.com/bondiano/relega/blob/main/docs/README.md) · [Interactive Atlas](https://github.com/bondiano/relega/blob/main/docs/atlas/index.html)
-- **Migrate from:** [teloxide](https://github.com/bondiano/relega/blob/main/docs/migration-from-teloxide.md) · [aiogram v3](https://github.com/bondiano/relega/blob/main/docs/migration-from-aiogram.md) · [Telega](https://github.com/bondiano/relega/blob/main/docs/migration-from-telega.md)
-- **Reference:** [Architecture](https://github.com/bondiano/relega/blob/main/docs/architecture.md) · [Messaging & Recovery](https://github.com/bondiano/relega/blob/main/docs/messaging.md) · [Development](https://github.com/bondiano/relega/blob/main/docs/dx.md) · [LLM Guide](https://github.com/bondiano/relega/blob/main/docs/llm-guide.md) ([`llms.txt`](https://github.com/bondiano/relega/blob/main/llms.txt))
+- **Book:** [English](https://bondiano.github.io/relega/) · [Русский](https://bondiano.github.io/relega/ru/) · [Docs Hub](https://bondiano.github.io/relega/docs/) · [Interactive Atlas](https://bondiano.github.io/relega/atlas/)
+- **Migrate from:** [teloxide](https://bondiano.github.io/relega/docs/migration-from-teloxide/) · [aiogram v3](https://bondiano.github.io/relega/docs/migration-from-aiogram/) · [Telega](https://bondiano.github.io/relega/docs/migration-from-telega/)
+- **Reference:** [Architecture](https://bondiano.github.io/relega/docs/architecture/) · [Messaging & Recovery](https://bondiano.github.io/relega/docs/messaging/) · [Development](https://bondiano.github.io/relega/docs/dx/) · [LLM Guide](https://bondiano.github.io/relega/docs/llm-guide/) ([`llms.txt`](https://github.com/bondiano/relega/blob/main/llms.txt))
 
 ---
 

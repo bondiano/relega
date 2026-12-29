@@ -124,7 +124,7 @@ Key suites: [catalog, BCP-47, symlinks & Telegram tests](https://github.com/bond
 
 ## Related crates & docs
 
-- [Compile-Time DSLs (`t!` / `t_plural!`)](https://github.com/bondiano/relega/blob/main/docs/dsl.md) · [Telegram Guide](https://github.com/bondiano/relega/blob/main/docs/telegram-guide.md) · [Restaurant RU/EN Example](https://github.com/bondiano/relega/blob/main/examples/restaurant/README.md)
+- [Compile-Time DSLs (`t!` / `t_plural!`)](https://bondiano.github.io/relega/docs/dsl/) · [Telegram Guide](https://bondiano.github.io/relega/docs/telegram-guide/) · [Restaurant RU/EN Example](https://github.com/bondiano/relega/blob/main/examples/restaurant/README.md)
 - Sibling crates: [`relega-core`](https://github.com/bondiano/relega/blob/main/crates/core/README.md) · [`relega-macros`](https://github.com/bondiano/relega/blob/main/crates/macros/README.md) · [`relega-flow`](https://github.com/bondiano/relega/blob/main/crates/flow/README.md)
 
 ## License

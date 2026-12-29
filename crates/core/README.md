@@ -125,7 +125,7 @@ The [`domain`](https://github.com/bondiano/relega/blob/main/crates/core/src/doma
 | `Stale` | Command ID older than the last committed ID |
 | `Pending` | Previous outgoing fact not yet acknowledged with matching `(address, id)` |
 
-For multi-producer identity and delivery semantics across independent clients, [`messaging`](https://github.com/bondiano/relega/blob/main/crates/core/src/messaging.rs) provides `#![no_std]` `Tell`/`Ask`/`Query`/`Signal`, `ProducerId`, `ProducerCounter`, `MessageEnvelope`, `ReceiptScopeMigration`, `SignalQueue`, and `MessageHost`. Enable `features = ["cbor"]` for bounded canonical RFC 8949 binary frames (`RLCB`, [`cbor.rs`](https://github.com/bondiano/relega/blob/main/crates/core/src/cbor.rs)), and see [`docs/messaging.md`](https://github.com/bondiano/relega/blob/main/docs/messaging.md#delivery) for durable SQLite/PostgreSQL and cluster hosts.
+For multi-producer identity and delivery semantics across independent clients, [`messaging`](https://github.com/bondiano/relega/blob/main/crates/core/src/messaging.rs) provides `#![no_std]` `Tell`/`Ask`/`Query`/`Signal`, `ProducerId`, `ProducerCounter`, `MessageEnvelope`, `ReceiptScopeMigration`, `SignalQueue`, and `MessageHost`. Enable `features = ["cbor"]` for bounded canonical RFC 8949 binary frames (`RLCB`, [`cbor.rs`](https://github.com/bondiano/relega/blob/main/crates/core/src/cbor.rs)), and see [`docs/messaging.md`](https://bondiano.github.io/relega/docs/messaging/#delivery) for durable SQLite/PostgreSQL and cluster hosts.
 
 ## Telegram bindings
 
@@ -159,7 +159,7 @@ cargo run --locked --example admin_feature
 
 ## Related crates & docs
 
-- [Project README](https://github.com/bondiano/relega/blob/main/README.md) · [Architecture](https://github.com/bondiano/relega/blob/main/docs/architecture.md) · [Portable Agents](https://github.com/bondiano/relega/blob/main/docs/portable-agents.md) · [Telegram Guide](https://github.com/bondiano/relega/blob/main/docs/telegram-guide.md) · [Messaging & Recovery](https://github.com/bondiano/relega/blob/main/docs/messaging.md)
+- [Project README](https://github.com/bondiano/relega/blob/main/README.md) · [Architecture](https://bondiano.github.io/relega/docs/architecture/) · [Portable Agents](https://bondiano.github.io/relega/docs/portable-agents/) · [Telegram Guide](https://bondiano.github.io/relega/docs/telegram-guide/) · [Messaging & Recovery](https://bondiano.github.io/relega/docs/messaging/)
 - Sibling crates: [`relega-macros`](https://github.com/bondiano/relega/blob/main/crates/macros/README.md) · [`relega-telegram-types`](https://github.com/bondiano/relega/blob/main/crates/telegram-types/README.md) · [`relega-tokio`](https://github.com/bondiano/relega/blob/main/crates/tokio/README.md) · [`relega-flow`](https://github.com/bondiano/relega/blob/main/crates/flow/README.md) · [`relega-testing`](https://github.com/bondiano/relega/blob/main/crates/testing/README.md)
 
 ## License

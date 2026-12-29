@@ -1,51 +1,35 @@
-//! Bilingual `mdBook` documentation site builder (EN + RU), HTML link verifier,
-//! and built-in preprocessor.
+//! Bilingual Astro + Starlight documentation site builder (EN + RU + Atlas),
+//! local preview server with file watcher, and full-document HTML/CSS asset verifier.
 //!
-//! Keeps Markdown files in `docs/` (English) and `docs/ru/` (Russian) directly
-//! browsable on GitHub while generating a unified static site under `target/book/`:
-//! - English edition at `target/book/` (`book.toml`, `src = "docs"`).
-//! - Russian edition at `target/book/ru/` (`docs/ru/book.toml`, `src = "."`).
-//! - Strips raw GitHub breadcrumb bars right below `# Title`.
-//! - Converts GitHub alert blockquotes (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`,
-//!   `> [!WARNING]`, `> [!CAUTION]`) into localized `.relega-callout` blocks.
-//! - Rewrites `README.md` chapters to `index.html`, preserves shared static assets
-//!   (`diagrams/`, `assets/`, `atlas/`), and rewrites links escaping `docs/` (or
-//!   unlisted `.md` files such as individual ADRs) to canonical GitHub URLs.
+//! Builds the static site from `website/` via Bun into `target/book/`:
+//! - English landing & docs at `/relega/` and `/relega/docs/`.
+//! - Russian landing & docs at `/relega/ru/` and `/relega/ru/docs/`.
+//! - Bilingual Interactive Atlas at `/relega/atlas/` (EN) and `/relega/ru/atlas/` (RU).
+//! - Optional workspace rustdoc API reference under `target/book/api/`.
+//! - Verifies every local `href`, `src`, and CSS `url(...)` across the entire generated
+//!   HTML/CSS tree (including `<head>` stylesheets, scripts, fonts, diagrams, and links).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::env;
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
 use miette::{IntoDiagnostic, Result, WrapErr, bail};
-use serde_json::Value;
 
 use crate::command;
 
-const GITHUB_BLOB_BASE: &str = "https://github.com/bondiano/relega/blob/main/";
+const SITE_BASE: &str = "/relega";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BookLang {
     En,
     Ru,
-}
-
-impl BookLang {
-    fn from_code(code: &str) -> Self {
-        if code.eq_ignore_ascii_case("ru") {
-            Self::Ru
-        } else {
-            Self::En
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,15 +47,10 @@ pub(super) struct BookOptions {
 }
 
 pub(super) fn run(repo_root: &Path, opts: BookOptions) -> Result<()> {
-    let exe = env::current_exe()
-        .into_diagnostic()
-        .wrap_err("failed to resolve current xtask executable path")?;
-    let preprocessor_cmd = format!("{} book-preprocess", shell_quote(&exe));
-
     match opts.mode {
-        BookMode::Serve { port } => serve_book(repo_root, &preprocessor_cmd, opts, port),
+        BookMode::Serve { port } => serve_book(repo_root, opts, port),
         BookMode::Build => {
-            let book_dir = build_book(repo_root, &preprocessor_cmd, opts.with_api)?;
+            let book_dir = build_book(repo_root, opts.with_api)?;
             if opts.open {
                 let index = match opts.lang {
                     Some(BookLang::Ru) => book_dir.join("ru/index.html"),
@@ -93,13 +72,8 @@ fn open_in_browser(target: &str) {
     let _ = Command::new(opener).arg(target).status();
 }
 
-fn serve_book(
-    repo_root: &Path,
-    preprocessor_cmd: &str,
-    opts: BookOptions,
-    port: u16,
-) -> Result<()> {
-    let book_dir = build_book(repo_root, preprocessor_cmd, opts.with_api)?;
+fn serve_book(repo_root: &Path, opts: BookOptions, port: u16) -> Result<()> {
+    let book_dir = build_book(repo_root, opts.with_api)?;
     let listener = TcpListener::bind(("127.0.0.1", port))
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to bind local docs server on 127.0.0.1:{port}"))?;
@@ -109,12 +83,12 @@ fn serve_book(
         .wrap_err("failed to query bound local address")?
         .port();
 
-    let base_url = format!("http://127.0.0.1:{bound_port}");
-    println!("Serving bilingual Relega book from {}:", book_dir.display());
-    println!("  English: {base_url}/");
-    println!("  Русский: {base_url}/ru/");
+    let base_url = format!("http://127.0.0.1:{bound_port}{SITE_BASE}");
+    println!("Serving bilingual Relega site from {}:", book_dir.display());
+    println!("  English: {base_url}/  (Docs: {base_url}/docs/ · Atlas: {base_url}/atlas/)");
+    println!("  Русский: {base_url}/ru/ (Доки: {base_url}/ru/docs/ · Атлас: {base_url}/ru/atlas/)");
     println!(
-        "Watching book.toml, docs/, .config/mdbook/, .config/mdbook-ru/ for changes (Ctrl+C to stop)"
+        "Watching website/src/, website/public/, website/astro.config.mjs, docs/diagrams/, docs/assets/ (Ctrl+C to stop)"
     );
 
     if opts.open {
@@ -128,7 +102,6 @@ fn serve_book(
     let build_lock = Arc::new(RwLock::new(()));
     spawn_book_watcher(
         repo_root.to_path_buf(),
-        preprocessor_cmd.to_owned(),
         opts.with_api,
         Arc::clone(&build_lock),
     );
@@ -147,12 +120,7 @@ fn serve_book(
     Ok(())
 }
 
-fn spawn_book_watcher(
-    repo_root: PathBuf,
-    preprocessor_cmd: String,
-    with_api: bool,
-    build_lock: Arc<RwLock<()>>,
-) {
+fn spawn_book_watcher(repo_root: PathBuf, with_api: bool, build_lock: Arc<RwLock<()>>) {
     thread::spawn(move || {
         let mut last_snapshot = watch_fingerprint(&repo_root);
         loop {
@@ -169,9 +137,9 @@ fn spawn_book_watcher(
             let Ok(_write_guard) = build_lock.write() else {
                 break;
             };
-            match build_book(&repo_root, &preprocessor_cmd, with_api) {
-                Ok(_) => println!("Rebuilt bilingual book after source change."),
-                Err(err) => eprintln!("Book rebuild failed: {err:#}"),
+            match build_book(&repo_root, with_api) {
+                Ok(_) => println!("Rebuilt bilingual Relega site after source change."),
+                Err(err) => eprintln!("Site rebuild failed: {err:#}"),
             }
         }
     });
@@ -179,7 +147,15 @@ fn spawn_book_watcher(
 
 fn watch_fingerprint(repo_root: &Path) -> BTreeMap<PathBuf, (u64, Option<SystemTime>)> {
     let mut out = BTreeMap::new();
-    for rel in ["book.toml", "docs", ".config/mdbook", ".config/mdbook-ru"] {
+    for rel in [
+        "website/astro.config.mjs",
+        "website/package.json",
+        "website/src",
+        "website/public/fonts",
+        "website/scripts",
+        "docs/diagrams",
+        "docs/assets",
+    ] {
         collect_watch_entries(&repo_root.join(rel), &mut out);
     }
     out
@@ -368,23 +344,35 @@ fn decode_hex_nibble(b: u8) -> Option<u8> {
 fn resolve_serve_target(book_dir: &Path, request_path: &str) -> ServeTarget {
     if !request_path.starts_with('/') || request_path.contains('\0') || request_path.contains('\\')
     {
-        return ServeTarget::NotFound(not_found_page(book_dir, request_path));
+        return ServeTarget::NotFound(not_found_page(book_dir));
     }
 
-    let trimmed = request_path.trim_start_matches('/');
+    // Convenience redirects when opening http://127.0.0.1:<port>/ locally.
+    if request_path == "/" || request_path == SITE_BASE {
+        return ServeTarget::Redirect(format!("{SITE_BASE}/"));
+    }
+    if request_path == "/ru" || request_path == "/ru/" {
+        return ServeTarget::Redirect(format!("{SITE_BASE}/ru/"));
+    }
+
+    let site_prefix = format!("{SITE_BASE}/");
+    let rel_path = request_path
+        .strip_prefix(&site_prefix)
+        .unwrap_or_else(|| request_path.trim_start_matches('/'));
+
     let mut candidate = book_dir.to_path_buf();
-    for segment in trimmed.split('/') {
+    for segment in rel_path.split('/') {
         if segment.is_empty() || segment == "." {
             continue;
         }
         if segment == ".." {
-            return ServeTarget::NotFound(not_found_page(book_dir, request_path));
+            return ServeTarget::NotFound(not_found_page(book_dir));
         }
         candidate.push(segment);
     }
 
     if candidate.is_dir() {
-        if request_path != "/" && !request_path.ends_with('/') {
+        if !request_path.ends_with('/') {
             return ServeTarget::Redirect(format!("{request_path}/"));
         }
         let index = candidate.join("index.html");
@@ -392,17 +380,20 @@ fn resolve_serve_target(book_dir: &Path, request_path: &str) -> ServeTarget {
             return ServeTarget::File(index);
         }
         let api_index = candidate.join("relega/index.html");
-        if request_path == "/api/" && is_inside_root(book_dir, &api_index) && api_index.is_file() {
-            return ServeTarget::Redirect(String::from("/api/relega/index.html"));
+        if (request_path == "/api/" || request_path == format!("{SITE_BASE}/api/"))
+            && is_inside_root(book_dir, &api_index)
+            && api_index.is_file()
+        {
+            return ServeTarget::Redirect(format!("{SITE_BASE}/api/relega/index.html"));
         }
-        return ServeTarget::NotFound(not_found_page(book_dir, request_path));
+        return ServeTarget::NotFound(not_found_page(book_dir));
     }
 
     if candidate.is_file() && is_inside_root(book_dir, &candidate) {
         return ServeTarget::File(candidate);
     }
 
-    ServeTarget::NotFound(not_found_page(book_dir, request_path))
+    ServeTarget::NotFound(not_found_page(book_dir))
 }
 
 fn is_inside_root(root: &Path, candidate: &Path) -> bool {
@@ -415,15 +406,13 @@ fn is_inside_root(root: &Path, candidate: &Path) -> bool {
     canon_candidate.starts_with(&canon_root)
 }
 
-fn not_found_page(book_dir: &Path, request_path: &str) -> Option<PathBuf> {
-    if request_path == "/ru" || request_path.starts_with("/ru/") {
-        let ru_404 = book_dir.join("ru/404.html");
-        if ru_404.is_file() {
-            return Some(ru_404);
-        }
+fn not_found_page(book_dir: &Path) -> Option<PathBuf> {
+    let fallback = book_dir.join("404.html");
+    if fallback.is_file() {
+        Some(fallback)
+    } else {
+        None
     }
-    let en_404 = book_dir.join("404.html");
-    if en_404.is_file() { Some(en_404) } else { None }
 }
 
 fn content_type_for(path: &Path) -> &'static str {
@@ -438,6 +427,8 @@ fn content_type_for(path: &Path) -> &'static str {
         "application/javascript; charset=utf-8"
     } else if ext.eq_ignore_ascii_case("json") {
         "application/json; charset=utf-8"
+    } else if ext.eq_ignore_ascii_case("xml") {
+        "application/xml; charset=utf-8"
     } else if ext.eq_ignore_ascii_case("svg") {
         "image/svg+xml"
     } else if ext.eq_ignore_ascii_case("png") {
@@ -454,6 +445,14 @@ fn content_type_for(path: &Path) -> &'static str {
         "font/woff"
     } else if ext.eq_ignore_ascii_case("ttf") {
         "font/ttf"
+    } else if ext.eq_ignore_ascii_case("wasm") {
+        "application/wasm"
+    } else if ext.eq_ignore_ascii_case("pf_meta")
+        || ext.eq_ignore_ascii_case("pf_index")
+        || ext.eq_ignore_ascii_case("pf_fragment")
+        || ext.eq_ignore_ascii_case("pagefind")
+    {
+        "application/octet-stream"
     } else if ext.eq_ignore_ascii_case("txt")
         || ext.eq_ignore_ascii_case("md")
         || ext.eq_ignore_ascii_case("d2")
@@ -492,145 +491,62 @@ fn write_simple_response(
     write_http_response(stream, status, "text/plain; charset=utf-8", body, send_body)
 }
 
-fn build_book(repo_root: &Path, preprocessor_cmd: &str, with_api: bool) -> Result<PathBuf> {
+fn build_book(repo_root: &Path, with_api: bool) -> Result<PathBuf> {
+    let website_dir = repo_root.join("website");
+    let dist_dir = website_dir.join("dist");
     let book_dir = repo_root.join("target/book");
-    let ru_dir = repo_root.join("docs/ru");
 
-    // 1. Build English edition into `target/book/`.
-    run_mdbook_build(repo_root, preprocessor_cmd)?;
+    // 1. Install JS dependencies via Bun when `website/node_modules` is absent.
+    if !website_dir.join("node_modules").exists() {
+        run_bun(&website_dir, &["install", "--frozen-lockfile"])?;
+    }
 
-    // Remove any non-`.md` files copied from `docs/ru/` into `target/book/ru/` before
-    // building the dedicated Russian edition cleanly into `target/book/ru/`.
-    let ru_out = book_dir.join("ru");
-    if ru_out.exists() {
-        fs::remove_dir_all(&ru_out)
+    // 2. Build the bilingual Astro + Starlight site + Pagefind index + redirects.
+    run_bun(&website_dir, &["run", "build"])?;
+
+    // 3. Copy `website/dist/` cleanly into `target/book/`.
+    if book_dir.exists() {
+        fs::remove_dir_all(&book_dir)
             .into_diagnostic()
-            .wrap_err_with(|| format!("failed to clean {}", ru_out.display()))?;
+            .wrap_err_with(|| format!("failed to clean {}", book_dir.display()))?;
     }
+    copy_dir_recursive(&dist_dir, &book_dir)?;
 
-    // 2. Build Russian edition into `target/book/ru/` when `docs/ru/book.toml` exists.
-    if ru_dir.join("book.toml").exists() {
-        run_mdbook_build(&ru_dir, preprocessor_cmd)?;
-    }
-
-    // 3. Optionally bundle workspace rustdoc API reference under `target/book/api/`.
+    // 4. Optionally bundle workspace rustdoc API reference under `target/book/api/`.
     if with_api {
         build_and_copy_api_docs(repo_root, &book_dir)?;
     }
 
-    // 4. Write `.nojekyll` so GitHub Pages serves underscore-prefixed rustdoc/search assets verbatim.
+    // 5. Ensure `.nojekyll` is present for GitHub Pages `_astro/`, `pagefind/`, and rustdoc.
     let nojekyll = book_dir.join(".nojekyll");
     fs::write(&nojekyll, "")
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to write {}", nojekyll.display()))?;
 
-    // 5. Verify every local link and image across both EN and RU generated HTML pages.
-    let checked = verify_generated_html(&book_dir)?;
+    // 6. Verify every local HTML link/asset and CSS url() across the entire generated site.
+    let (html_count, css_count) = verify_generated_site(&book_dir, with_api)?;
     println!(
-        "Bilingual book built at {} ({checked} HTML pages verified across EN + RU, 0 broken local links)",
+        "Bilingual site built at {} ({html_count} HTML pages + {css_count} CSS files verified across EN + RU + Atlas, 0 broken local links or assets)",
         book_dir.display()
     );
     Ok(book_dir)
 }
 
-fn run_mdbook_build(book_root: &Path, preprocessor_cmd: &str) -> Result<()> {
-    let status = Command::new("mdbook")
-        .current_dir(book_root)
-        .env("MDBOOK_PREPROCESSOR__RELEGA__COMMAND", preprocessor_cmd)
-        .arg("build")
+fn run_bun(website_dir: &Path, args: &[&str]) -> Result<()> {
+    let status = Command::new("bun")
+        .current_dir(website_dir)
+        .args(args)
         .status()
         .into_diagnostic()
-        .wrap_err("failed to run `mdbook build` — install mdBook with `cargo install mdbook`")?;
+        .wrap_err("failed to run `bun` — install Bun from https://bun.sh")?;
     if !status.success() {
         bail!(
-            "mdbook build in {} exited with {status}",
-            book_root.display()
+            "bun {} in {} exited with {status}",
+            args.join(" "),
+            website_dir.display()
         );
     }
     Ok(())
-}
-
-pub(super) fn preprocess(supports: Option<&str>) -> Result<ExitCode> {
-    if let Some(renderer) = supports {
-        return Ok(if renderer == "html" {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        });
-    }
-
-    let mut input = String::new();
-    io::stdin()
-        .read_to_string(&mut input)
-        .into_diagnostic()
-        .wrap_err("failed to read mdBook preprocessor stdin")?;
-
-    let mut payload: Value = serde_json::from_str(&input)
-        .into_diagnostic()
-        .wrap_err("failed to parse mdBook preprocessor JSON payload")?;
-    let Some(items) = payload.as_array_mut() else {
-        bail!("mdBook preprocessor expected a 2-element JSON array");
-    };
-    if items.len() != 2 {
-        bail!(
-            "mdBook preprocessor expected [context, book], got {} elements",
-            items.len()
-        );
-    }
-
-    let context = items.remove(0);
-    let mut book = items.remove(0);
-
-    let lang = context
-        .pointer("/config/book/language")
-        .and_then(Value::as_str)
-        .map_or(BookLang::En, BookLang::from_code);
-    let book_src_rel = resolve_book_src_rel(&context);
-
-    let mut chapter_paths = BTreeSet::new();
-    collect_chapter_paths(&book, &mut chapter_paths);
-    transform_book(&mut book, &book_src_rel, lang, &chapter_paths);
-
-    let out = serde_json::to_string(&book)
-        .into_diagnostic()
-        .wrap_err("failed to serialize preprocessed mdBook JSON")?;
-    io::stdout()
-        .write_all(out.as_bytes())
-        .into_diagnostic()
-        .wrap_err("failed to write preprocessed mdBook JSON")?;
-    Ok(ExitCode::SUCCESS)
-}
-
-/// Determine the book's source directory relative to the git repository root
-/// (`"docs"` for English, `"docs/ru"` for Russian).
-fn resolve_book_src_rel(context: &Value) -> PathBuf {
-    let repo_root = crate::root();
-    let root_path = context
-        .get("root")
-        .and_then(Value::as_str)
-        .map_or_else(|| repo_root.to_path_buf(), PathBuf::from);
-    let src_cfg = context
-        .pointer("/config/book/src")
-        .and_then(Value::as_str)
-        .unwrap_or("src");
-    let joined = root_path.join(src_cfg);
-    let canon_repo = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let canon_src = fs::canonicalize(&joined).unwrap_or(joined);
-    canon_src
-        .strip_prefix(&canon_repo)
-        .map_or_else(|_| PathBuf::from("docs"), Path::to_path_buf)
-}
-
-fn shell_quote(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    if raw
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':'))
-    {
-        raw.into_owned()
-    } else {
-        format!("'{}'", raw.replace('\'', "'\\''"))
-    }
 }
 
 fn build_and_copy_api_docs(repo_root: &Path, book_dir: &Path) -> Result<()> {
@@ -676,466 +592,122 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn collect_chapter_paths(book: &Value, out: &mut BTreeSet<String>) {
-    let Some(sections) = book.get("sections").and_then(Value::as_array) else {
-        return;
-    };
-    for section in sections {
-        collect_section_paths(section, out);
-    }
-}
-
-fn collect_section_paths(section: &Value, out: &mut BTreeSet<String>) {
-    let Some(chapter) = section.get("Chapter") else {
-        return;
-    };
-    if let Some(path) = chapter.get("source_path").and_then(Value::as_str) {
-        out.insert(normalize_slashes(path));
-    }
-    if let Some(sub_items) = chapter.get("sub_items").and_then(Value::as_array) {
-        for sub in sub_items {
-            collect_section_paths(sub, out);
-        }
-    }
-}
-
-fn transform_book(
-    book: &mut Value,
-    book_src_rel: &Path,
-    lang: BookLang,
-    chapter_paths: &BTreeSet<String>,
-) {
-    let Some(sections) = book.get_mut("sections").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for section in sections {
-        transform_section(section, book_src_rel, lang, chapter_paths);
-    }
-}
-
-fn transform_section(
-    section: &mut Value,
-    book_src_rel: &Path,
-    lang: BookLang,
-    chapter_paths: &BTreeSet<String>,
-) {
-    let Some(chapter) = section.get_mut("Chapter") else {
-        return;
-    };
-    let source_path = chapter
-        .get("source_path")
-        .and_then(Value::as_str)
-        .map(normalize_slashes);
-    if let Some(path) = source_path.as_deref()
-        && let Some(content) = chapter.get("content").and_then(Value::as_str)
-    {
-        let transformed = preprocess_markdown(content, path, book_src_rel, lang, chapter_paths);
-        if let Some(slot) = chapter.get_mut("content") {
-            *slot = Value::String(transformed);
-        }
-    }
-    if let Some(sub_items) = chapter.get_mut("sub_items").and_then(Value::as_array_mut) {
-        for sub in sub_items {
-            transform_section(sub, book_src_rel, lang, chapter_paths);
-        }
-    }
-}
-
-fn normalize_slashes(raw: &str) -> String {
-    raw.replace('\\', "/")
-}
-
-fn preprocess_markdown(
-    markdown: &str,
-    chapter_path: &str,
-    book_src_rel: &Path,
-    lang: BookLang,
-    chapter_paths: &BTreeSet<String>,
-) -> String {
-    let without_nav = strip_top_breadcrumb(markdown);
-    let with_links = rewrite_links(&without_nav, chapter_path, book_src_rel, chapter_paths);
-    transform_github_alerts(&with_links, lang)
-}
-
-/// Remove the raw-GitHub top-of-page `[Home](...) · [Guide](...)` breadcrumb line
-/// directly under `# Title` when rendering inside `mdBook`.
-fn strip_top_breadcrumb(markdown: &str) -> String {
-    let lines: Vec<&str> = markdown.lines().collect();
-    let mut out = Vec::with_capacity(lines.len());
-    let mut i = 0;
-    let mut seen_h1 = false;
-    let mut stripped_nav = false;
-
-    while i < lines.len() {
-        let trimmed = lines[i].trim();
-        if !seen_h1 && trimmed.starts_with("# ") {
-            seen_h1 = true;
-            out.push(lines[i]);
-            i += 1;
-            continue;
-        }
-        if seen_h1 && !stripped_nav && is_breadcrumb_line(trimmed) {
-            stripped_nav = true;
-            if i + 1 < lines.len() && lines[i + 1].trim().is_empty() {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if seen_h1 && !trimmed.is_empty() {
-            stripped_nav = true;
-        }
-        out.push(lines[i]);
-        i += 1;
-    }
-
-    let mut result = out.join("\n");
-    if markdown.ends_with('\n') {
-        result.push('\n');
-    }
-    result
-}
-
-fn is_breadcrumb_line(trimmed: &str) -> bool {
-    if !trimmed.contains(" · ") {
-        return false;
-    }
-    let parts: Vec<&str> = trimmed.split(" · ").collect();
-    parts.len() >= 2
-        && parts
-            .iter()
-            .all(|part| part.trim().starts_with('[') && part.trim().ends_with(')'))
-}
-
-fn rewrite_links(
-    markdown: &str,
-    chapter_path: &str,
-    book_src_rel: &Path,
-    chapter_paths: &BTreeSet<String>,
-) -> String {
-    let mut out = String::with_capacity(markdown.len() + 256);
-    let mut in_fence = false;
-
-    for line in markdown.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            out.push_str(line);
-            continue;
-        }
-        if in_fence {
-            out.push_str(line);
-            continue;
-        }
-        rewrite_links_in_line(line, chapter_path, book_src_rel, chapter_paths, &mut out);
-    }
-
-    out
-}
-
-fn rewrite_links_in_line(
-    line: &str,
-    chapter_path: &str,
-    book_src_rel: &Path,
-    chapter_paths: &BTreeSet<String>,
-    out: &mut String,
-) {
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut in_code = false;
-
-    while i < len {
-        if bytes[i] == b'`' {
-            in_code = !in_code;
-            out.push('`');
-            i += 1;
-            continue;
-        }
-        if !in_code
-            && bytes[i] == b']'
-            && i + 1 < len
-            && bytes[i + 1] == b'('
-            && let Some(close) = find_link_close(bytes, i + 2)
-        {
-            let target = &line[i + 2..close];
-            let rewritten = rewrite_target(target, chapter_path, book_src_rel, chapter_paths);
-            out.push_str("](");
-            out.push_str(&rewritten);
-            out.push(')');
-            i = close + 1;
-            continue;
-        }
-        let Some(ch) = line[i..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-}
-
-fn find_link_close(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut depth = 0_usize;
-    let mut i = start;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => depth += 1,
-            b')' => {
-                if depth == 0 {
-                    return Some(i);
-                }
-                depth -= 1;
-            }
-            b'\n' | b'\r' => return None,
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn rewrite_target(
-    target: &str,
-    chapter_path: &str,
-    book_src_rel: &Path,
-    chapter_paths: &BTreeSet<String>,
-) -> String {
-    let trimmed = target.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('#')
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("mailto:")
-    {
-        return target.to_owned();
-    }
-
-    let (raw_path, anchor) = match trimmed.split_once('#') {
-        Some((p, a)) => (p, Some(a)),
-        None => (trimmed, None),
-    };
-    if raw_path.is_empty() {
-        return target.to_owned();
-    }
-
-    let chapter_full = book_src_rel.join(chapter_path);
-    let chapter_dir = chapter_full
-        .parent()
-        .map_or_else(|| book_src_rel.to_path_buf(), Path::to_path_buf);
-    let resolved = normalize_rel_path(&chapter_dir.join(raw_path));
-    let Some(repo_rel) = resolved else {
-        return target.to_owned();
-    };
-    let repo_rel_str = normalize_slashes(&repo_rel.to_string_lossy());
-
-    // Link to repository root README.md -> current edition's `index.html`.
-    if repo_rel_str == "README.md" {
-        let depth = Path::new(chapter_path)
-            .parent()
-            .map_or(0, |p| p.components().count());
-        let mut back = String::new();
-        for _ in 0..depth {
-            back.push_str("../");
-        }
-        back.push_str("index.html");
-        return back;
-    }
-
-    let is_md = Path::new(&repo_rel_str)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
-
-    // Link to another chapter inside THIS language edition's `SUMMARY.md`.
-    let src_prefix = format!("{}/", normalize_slashes(&book_src_rel.to_string_lossy()));
-    if is_md
-        && let Some(in_edition) = repo_rel_str.strip_prefix(&src_prefix)
-        && chapter_paths.contains(in_edition)
-    {
-        if let Some(rewritten_readme) = rewrite_readme_to_index(raw_path, anchor) {
-            return rewritten_readme;
-        }
-        return target.to_owned();
-    }
-
-    // Link to shared non-Markdown assets under `docs/` (`diagrams/`, `assets/`, `atlas/`):
-    // both EN (`target/book/`) and RU (`target/book/ru/`) resolve these directly on disk.
-    if !is_md && repo_rel_str.starts_with("docs/") {
-        return target.to_owned();
-    }
-
-    // Anything outside `docs/` or an unlisted `.md` (such as individual ADRs under
-    // `docs/decisions/accepted/...`) rewrites to canonical GitHub blob URLs.
-    let mut url = format!("{GITHUB_BLOB_BASE}{repo_rel_str}");
-    if let Some(fragment) = anchor {
-        let _ = write!(url, "#{fragment}");
-    }
-    url
-}
-
-fn rewrite_readme_to_index(raw_path: &str, anchor: Option<&str>) -> Option<String> {
-    let prefix = if raw_path == "README.md" {
-        ""
-    } else {
-        raw_path.strip_suffix("/README.md")?
-    };
-    let mut out = if prefix.is_empty() {
-        String::from("index.html")
-    } else {
-        format!("{prefix}/index.html")
-    };
-    if let Some(fragment) = anchor {
-        let _ = write!(out, "#{fragment}");
-    }
-    Some(out)
-}
-
-fn normalize_rel_path(path: &Path) -> Option<PathBuf> {
-    let mut parts = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(seg) => parts.push(seg.to_os_string()),
-            Component::ParentDir => {
-                parts.pop()?;
-            }
-            Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    let mut out = PathBuf::new();
-    for seg in parts {
-        out.push(seg);
-    }
-    Some(out)
-}
-
-/// Convert GitHub alert blockquotes (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`,
-/// `> [!WARNING]`, `> [!CAUTION]`) into styled, localized `.relega-callout` HTML blocks.
-fn transform_github_alerts(markdown: &str, lang: BookLang) -> String {
-    let lines: Vec<&str> = markdown.lines().collect();
-    let mut out = Vec::with_capacity(lines.len());
-    let mut i = 0;
-    let mut in_fence = false;
-
-    while i < lines.len() {
-        let trimmed = lines[i].trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            out.push(lines[i].to_owned());
-            i += 1;
-            continue;
-        }
-        if !in_fence && let Some((kind, title, icon)) = parse_alert_header(trimmed, lang) {
-            i += 1;
-            let mut body_lines = Vec::new();
-            while i < lines.len() {
-                let next = lines[i].trim_start();
-                if let Some(rest) = next.strip_prefix('>') {
-                    body_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            let body = body_lines.join("\n");
-            out.push(format!(
-                "<div class=\"relega-callout relega-callout--{kind}\">\n<div class=\"relega-callout-title\">{icon}<span>{title}</span></div>\n<div class=\"relega-callout-body\">\n\n{body}\n\n</div>\n</div>"
-            ));
-            continue;
-        }
-        out.push(lines[i].to_owned());
-        i += 1;
-    }
-
-    let mut result = out.join("\n");
-    if markdown.ends_with('\n') {
-        result.push('\n');
-    }
-    result
-}
-
-fn parse_alert_header(
-    trimmed: &str,
-    lang: BookLang,
-) -> Option<(&'static str, &'static str, &'static str)> {
-    const INFO_ICON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>"#;
-    const TIP_ICON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z"/></svg>"#;
-    const WARN_ICON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>"#;
-
-    let rest = trimmed.strip_prefix('>')?.trim();
-    match (rest, lang) {
-        ("[!NOTE]", BookLang::En) => Some(("note", "Note", INFO_ICON)),
-        ("[!NOTE]", BookLang::Ru) => Some(("note", "Примечание", INFO_ICON)),
-        ("[!TIP]", BookLang::En) => Some(("tip", "Tip", TIP_ICON)),
-        ("[!TIP]", BookLang::Ru) => Some(("tip", "Совет", TIP_ICON)),
-        ("[!IMPORTANT]", BookLang::En) => Some(("note", "Important", INFO_ICON)),
-        ("[!IMPORTANT]", BookLang::Ru) => Some(("note", "Важно", INFO_ICON)),
-        ("[!WARNING]", BookLang::En) => Some(("warning", "Warning", WARN_ICON)),
-        ("[!WARNING]", BookLang::Ru) => Some(("warning", "Предупреждение", WARN_ICON)),
-        ("[!CAUTION]", BookLang::En) => Some(("caution", "Caution", WARN_ICON)),
-        ("[!CAUTION]", BookLang::Ru) => Some(("caution", "Осторожно", WARN_ICON)),
-        _ => None,
-    }
-}
-
-/// Verify that every local `href` / `src` inside generated book HTML files (both EN
-/// and RU) resolves to an existing file in `book_dir`.
-fn verify_generated_html(book_dir: &Path) -> Result<usize> {
+/// Verify that every local `href` / `src` across ALL generated HTML files (including
+/// `<head>` stylesheets, scripts, icons, images, and navigation links) and every
+/// `url(...)` inside generated CSS files resolves to an existing file in `book_dir`.
+fn verify_generated_site(book_dir: &Path, with_api: bool) -> Result<(usize, usize)> {
     let mut html_files = Vec::new();
-    collect_html_files(book_dir, &mut html_files)?;
+    let mut css_files = Vec::new();
+    collect_site_files(book_dir, &mut html_files, &mut css_files)?;
     html_files.sort();
+    css_files.sort();
 
     let mut errors = Vec::new();
-    let mut verified_count = 0_usize;
+    let mut checked_html = 0_usize;
     for file in &html_files {
         let rel = file.strip_prefix(book_dir).unwrap_or(file);
-        if rel.starts_with("atlas")
-            || rel.starts_with("api")
-            || rel == Path::new("print.html")
-            || rel == Path::new("ru/print.html")
-            || rel == Path::new("404.html")
-            || rel == Path::new("ru/404.html")
-        {
+        if rel.starts_with("api") {
             continue;
         }
-        verified_count += 1;
+        checked_html += 1;
         let html = fs::read_to_string(file)
             .into_diagnostic()
             .wrap_err_with(|| format!("failed to read {}", file.display()))?;
-        for target in extract_main_hrefs(&html) {
-            if target.is_empty()
-                || target.starts_with('#')
-                || target.starts_with("http://")
-                || target.starts_with("https://")
-                || target.starts_with("mailto:")
-                || target.starts_with("javascript:")
-                || target.starts_with("data:")
-            {
-                continue;
+        for target in extract_all_html_targets(&html) {
+            if let Some(msg) = check_local_target(book_dir, file, target, with_api) {
+                errors.push(format!("{}: {msg}", rel.display()));
             }
-            let path_only = target.split('#').next().unwrap_or("");
-            let path_only = path_only.split('?').next().unwrap_or("");
-            if path_only.is_empty() {
-                continue;
-            }
-            let base = file.parent().unwrap_or(book_dir);
-            let candidate = base.join(path_only);
-            if !candidate.exists() {
-                errors.push(format!("{}: broken local target `{target}`", rel.display()));
+        }
+    }
+
+    let mut checked_css = 0_usize;
+    for file in &css_files {
+        let rel = file.strip_prefix(book_dir).unwrap_or(file);
+        if rel.starts_with("api") || rel.starts_with("pagefind") {
+            continue;
+        }
+        checked_css += 1;
+        let css = fs::read_to_string(file)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to read {}", file.display()))?;
+        for target in extract_css_urls(&css) {
+            if let Some(msg) = check_local_target(book_dir, file, target, with_api) {
+                errors.push(format!("{}: {msg}", rel.display()));
             }
         }
     }
 
     if !errors.is_empty() {
         bail!(
-            "generated book has broken local links:\n  {}",
+            "generated site has broken local links or assets ({} errors):\n  {}",
+            errors.len(),
             errors.join("\n  ")
         );
     }
-    Ok(verified_count)
+    Ok((checked_html, checked_css))
 }
 
-fn collect_html_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+fn check_local_target(
+    book_dir: &Path,
+    source_file: &Path,
+    raw_target: &str,
+    with_api: bool,
+) -> Option<String> {
+    let target = raw_target.trim();
+    if target.is_empty()
+        || target.starts_with('#')
+        || target.starts_with("http://")
+        || target.starts_with("https://")
+        || target.starts_with("mailto:")
+        || target.starts_with("javascript:")
+        || target.starts_with("data:")
+    {
+        return None;
+    }
+
+    let path_only = target.split('#').next().unwrap_or("");
+    let path_only = path_only.split('?').next().unwrap_or("");
+    if path_only.is_empty() {
+        return None;
+    }
+
+    let candidate = if let Some(abs) = path_only.strip_prefix('/') {
+        let site_prefix = SITE_BASE.trim_start_matches('/');
+        let Some(under_base) = abs
+            .strip_prefix(&format!("{site_prefix}/"))
+            .or_else(|| (abs == site_prefix).then_some(""))
+        else {
+            return Some(format!(
+                "absolute target `{target}` escapes site base `{SITE_BASE}/`"
+            ));
+        };
+        if !with_api && (under_base == "api" || under_base.starts_with("api/")) {
+            return None;
+        }
+        book_dir.join(under_base)
+    } else {
+        let base = source_file.parent().unwrap_or(book_dir);
+        base.join(path_only)
+    };
+
+    let exists = if candidate.is_dir() {
+        candidate.join("index.html").is_file()
+    } else {
+        candidate.is_file()
+    };
+
+    if exists {
+        None
+    } else {
+        Some(format!("broken local target `{target}`"))
+    }
+}
+
+fn collect_site_files(
+    dir: &Path,
+    html_out: &mut Vec<PathBuf>,
+    css_out: &mut Vec<PathBuf>,
+) -> Result<()> {
     for entry in fs::read_dir(dir)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", dir.display()))?
@@ -1143,170 +715,179 @@ fn collect_html_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         let entry = entry.into_diagnostic()?;
         let path = entry.path();
         if entry.file_type().into_diagnostic()?.is_dir() {
-            collect_html_files(&path, out)?;
+            collect_site_files(&path, html_out, css_out)?;
         } else if path.extension() == Some(OsStr::new("html")) {
-            out.push(path);
+            html_out.push(path);
+        } else if path.extension() == Some(OsStr::new("css")) {
+            css_out.push(path);
         }
     }
     Ok(())
 }
 
-fn extract_main_hrefs(html: &str) -> Vec<&str> {
-    let Some((_, after_main)) = html.split_once("<main>") else {
-        return Vec::new();
-    };
-    let body = after_main
-        .split_once("</main>")
-        .map_or(after_main, |(inner, _)| inner);
-
+/// Extract every `href="..."` and `src="..."` across the full HTML document,
+/// skipping `<script>...</script>` inline blocks where JS string templates may live.
+fn extract_all_html_targets(html: &str) -> Vec<&str> {
     let mut targets = Vec::new();
+    let bytes = html.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Skip inline <script ...>...</script> bodies while still checking <script src="...">.
+        if html[i..].starts_with("<script") {
+            if let Some(tag_end) = html[i..].find('>') {
+                let open_tag = &html[i..=i + tag_end];
+                extract_attrs_from_fragment(open_tag, &mut targets);
+                i += tag_end + 1;
+                if let Some(close_rel) = html[i..].find("</script>") {
+                    i += close_rel + "</script>".len();
+                    continue;
+                }
+            }
+            break;
+        }
+        if let Some(next_script) = html[i..].find("<script") {
+            extract_attrs_from_fragment(&html[i..i + next_script], &mut targets);
+            i += next_script;
+        } else {
+            extract_attrs_from_fragment(&html[i..], &mut targets);
+            break;
+        }
+    }
+    targets
+}
+
+fn extract_attrs_from_fragment<'a>(fragment: &'a str, out: &mut Vec<&'a str>) {
     for attr in ["href=\"", "src=\""] {
-        let mut cursor = body;
-        while let Some((_, rest)) = cursor.split_once(attr) {
+        let mut cursor = fragment;
+        while let Some((before, rest)) = cursor.split_once(attr) {
+            // Avoid matching `data-href="` or `data-src="` or `foo-src="`.
+            let valid_boundary = before.as_bytes().last().is_none_or(u8::is_ascii_whitespace);
             if let Some((val, tail)) = rest.split_once('"') {
-                targets.push(val);
+                if valid_boundary {
+                    out.push(val);
+                }
                 cursor = tail;
             } else {
                 break;
             }
         }
     }
-    targets
+}
+
+fn extract_css_urls(css: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut cursor = css;
+    while let Some((_, rest)) = cursor.split_once("url(") {
+        let Some((raw_inner, tail)) = rest.split_once(')') else {
+            break;
+        };
+        let cleaned = raw_inner.trim().trim_matches('"').trim_matches('\'');
+        if !cleaned.is_empty() {
+            out.push(cleaned);
+        }
+        cursor = tail;
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
     use std::process;
 
     use pretty_assertions::assert_eq;
 
     #[test]
-    fn strips_top_github_breadcrumb_only() {
-        let src = "# Router\n\n[Documentation Hub](README.md) · [Project README](../README.md)\n\nIntro paragraph.\n";
-        assert_eq!(strip_top_breadcrumb(src), "# Router\n\nIntro paragraph.\n");
-    }
-
-    #[test]
-    fn rewrites_repo_links_and_preserves_book_links_for_en_and_ru() {
-        let chapters = BTreeSet::from([
-            String::from("README.md"),
-            String::from("router.md"),
-            String::from("decisions/README.md"),
-        ]);
-
-        let en_src = "See [Router](router.md#commands), [Decisions](decisions/README.md), [Client](../crates/telegram-client/README.md#retry), [ADR](decisions/accepted/architecture/esp32.md), [Root](../README.md), and [Diagram](diagrams/d2/01.svg).\n";
-        let en_got = rewrite_links(en_src, "dsl.md", Path::new("docs"), &chapters);
-        assert_eq!(
-            en_got,
-            "See [Router](router.md#commands), [Decisions](decisions/index.html), [Client](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md#retry), [ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/esp32.md), [Root](index.html), and [Diagram](diagrams/d2/01.svg).\n"
-        );
-
-        let ru_src = "См. [Роутер](router.md), [ADR](../decisions/accepted/architecture/esp32.md), [Клиент](../../crates/telegram-client/README.md), [Корень](../../README.md) и [Схема](../diagrams/d2/08.svg).\n";
-        let ru_got = rewrite_links(ru_src, "dsl.md", Path::new("docs/ru"), &chapters);
-        assert_eq!(
-            ru_got,
-            "См. [Роутер](router.md), [ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/esp32.md), [Клиент](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md), [Корень](index.html) и [Схема](../diagrams/d2/08.svg).\n"
-        );
-    }
-
-    #[test]
-    fn converts_github_alerts_with_localized_titles() {
-        let src = "> [!WARNING]\n> Keep `BOT_TOKEN` out of logs.\n";
-        let en = transform_github_alerts(src, BookLang::En);
-        assert!(en.contains("relega-callout relega-callout--warning"));
-        assert!(en.contains("<span>Warning</span>"));
-
-        let ru = transform_github_alerts(src, BookLang::Ru);
-        assert!(ru.contains("<span>Предупреждение</span>"));
-    }
-
-    #[test]
     fn decodes_percent_encoded_paths_and_rejects_malformed_hex() {
         assert_eq!(
-            percent_decode_path("/ru/index.html").as_deref(),
-            Some("/ru/index.html")
+            percent_decode_path("/relega/ru/index.html").as_deref(),
+            Some("/relega/ru/index.html")
         );
         assert_eq!(
-            percent_decode_path("/assets/my%20file.svg").as_deref(),
-            Some("/assets/my file.svg")
-        );
-        assert_eq!(
-            percent_decode_path("/%D1%80%D1%83/").as_deref(),
-            Some("/ру/")
+            percent_decode_path("/relega/assets/my%20file.svg").as_deref(),
+            Some("/relega/assets/my file.svg")
         );
         assert_eq!(percent_decode_path("/bad%2"), None);
         assert_eq!(percent_decode_path("/bad%ZZ"), None);
     }
 
     #[test]
-    fn resolves_bilingual_routes_redirects_and_blocks_traversal() {
+    fn resolves_bilingual_base_routes_redirects_and_blocks_traversal() {
         let root = env::temp_dir().join(format!("relega-book-serve-test-{}", process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("ru")).expect("create ru dir");
+        fs::create_dir_all(root.join("ru/docs/router")).expect("create ru router dir");
+        fs::create_dir_all(root.join("atlas")).expect("create atlas dir");
         fs::create_dir_all(root.join("api/relega")).expect("create api dir");
         fs::write(root.join("index.html"), "en").expect("write en index");
-        fs::write(root.join("404.html"), "en 404").expect("write en 404");
-        fs::write(root.join("ru/index.html"), "ru").expect("write ru index");
-        fs::write(root.join("ru/404.html"), "ru 404").expect("write ru 404");
-        fs::write(root.join("ru/router.html"), "ru router").expect("write ru router");
+        fs::write(root.join("404.html"), "404").expect("write 404");
+        fs::write(root.join("ru/docs/router/index.html"), "ru router").expect("write ru router");
+        fs::write(root.join("atlas/index.html"), "atlas").expect("write atlas");
         fs::write(root.join("api/relega/index.html"), "api").expect("write api index");
 
         assert_eq!(
             resolve_serve_target(&root, "/"),
+            ServeTarget::Redirect(String::from("/relega/"))
+        );
+        assert_eq!(
+            resolve_serve_target(&root, "/relega/"),
             ServeTarget::File(root.join("index.html"))
         );
         assert_eq!(
-            resolve_serve_target(&root, "/ru"),
-            ServeTarget::Redirect(String::from("/ru/"))
+            resolve_serve_target(&root, "/relega/ru/docs/router"),
+            ServeTarget::Redirect(String::from("/relega/ru/docs/router/"))
         );
         assert_eq!(
-            resolve_serve_target(&root, "/ru/"),
-            ServeTarget::File(root.join("ru/index.html"))
+            resolve_serve_target(&root, "/relega/ru/docs/router/"),
+            ServeTarget::File(root.join("ru/docs/router/index.html"))
         );
         assert_eq!(
-            resolve_serve_target(&root, "/ru/router.html"),
-            ServeTarget::File(root.join("ru/router.html"))
+            resolve_serve_target(&root, "/relega/atlas/index.html"),
+            ServeTarget::File(root.join("atlas/index.html"))
         );
         assert_eq!(
-            resolve_serve_target(&root, "/api/"),
-            ServeTarget::Redirect(String::from("/api/relega/index.html"))
+            resolve_serve_target(&root, "/relega/api/"),
+            ServeTarget::Redirect(String::from("/relega/api/relega/index.html"))
         );
         assert_eq!(
-            resolve_serve_target(&root, "/../Cargo.toml"),
+            resolve_serve_target(&root, "/relega/../Cargo.toml"),
             ServeTarget::NotFound(Some(root.join("404.html")))
-        );
-        assert_eq!(
-            resolve_serve_target(&root, "/ru/missing.html"),
-            ServeTarget::NotFound(Some(root.join("ru/404.html")))
         );
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn maps_common_static_content_types() {
-        assert_eq!(
-            content_type_for(Path::new("index.html")),
-            "text/html; charset=utf-8"
-        );
-        assert_eq!(
-            content_type_for(Path::new("relega.css")),
-            "text/css; charset=utf-8"
-        );
-        assert_eq!(
-            content_type_for(Path::new("relega.js")),
-            "application/javascript; charset=utf-8"
-        );
-        assert_eq!(
-            content_type_for(Path::new("08-router.svg")),
-            "image/svg+xml"
-        );
-        assert_eq!(content_type_for(Path::new("hero.jpg")), "image/jpeg");
-        assert_eq!(content_type_for(Path::new("manrope.woff2")), "font/woff2");
-        assert_eq!(
-            content_type_for(Path::new("noext")),
-            "application/octet-stream"
-        );
+    fn catches_broken_head_stylesheets_and_css_font_urls() {
+        let root = env::temp_dir().join(format!("relega-book-verify-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("_astro")).expect("create _astro");
+        fs::create_dir_all(root.join("fonts")).expect("create fonts");
+        fs::create_dir_all(root.join("ru")).expect("create ru");
+        fs::write(root.join("fonts/manrope.woff2"), "font").expect("write font");
+        fs::write(
+            root.join("_astro/site.css"),
+            "@font-face{src:url(/relega/fonts/manrope.woff2)}",
+        )
+        .expect("write css");
+        fs::write(
+            root.join("index.html"),
+            "<html><head><link rel=\"stylesheet\" href=\"/relega/_astro/site.css\"></head><body><a href=\"/relega/api/relega/index.html\">API</a></body></html>",
+        )
+        .expect("write ok html");
+
+        let (html_n, css_n) = verify_generated_site(&root, false).expect("valid site passes");
+        assert_eq!((html_n, css_n), (1, 1));
+
+        // Simulate the historical RU bug where a stylesheet path escaped `/relega/`.
+        fs::write(
+            root.join("ru/index.html"),
+            "<html><head><link rel=\"stylesheet\" href=\"../../.config/mdbook/relega.css\"></head></html>",
+        )
+        .expect("write broken ru html");
+        assert!(verify_generated_site(&root, false).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

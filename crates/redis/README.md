@@ -107,7 +107,7 @@ Key suite: [live Redis/Valkey KV, sessions, dedup, schedules & flows](https://gi
 
 ## Related crates & docs
 
-- [Storage & Persistence Guide](https://github.com/bondiano/relega/blob/main/docs/storage.md#backends) · [Messaging & Recovery](https://github.com/bondiano/relega/blob/main/docs/messaging.md)
+- [Storage & Persistence Guide](https://bondiano.github.io/relega/docs/storage/#backends) · [Messaging & Recovery](https://bondiano.github.io/relega/docs/messaging/)
 - Sibling backends: [`relega-storage`](https://github.com/bondiano/relega/blob/main/crates/storage/README.md) · [`relega-sqlite`](https://github.com/bondiano/relega/blob/main/crates/sqlite/README.md) · [`relega-postgres`](https://github.com/bondiano/relega/blob/main/crates/postgres/README.md)
 
 ## License

@@ -1,0 +1,29 @@
+---
+import { GITHUB_REPO, UI_COPY, withBase, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const t = UI_COPY[locale];
+const homeUrl = locale === 'ru' ? withBase('/ru/') : withBase('/');
+const docsUrl = locale === 'ru' ? withBase('/ru/docs/') : withBase('/docs/');
+const atlasUrl = locale === 'ru' ? withBase('/ru/atlas/') : withBase('/atlas/');
+const apiUrl = withBase('/api/relega/index.html');
+const examplesUrl = `${GITHUB_REPO}/blob/main/examples/README.md`;
+---
+
+<div class="relega-site-footer" data-pagefind-ignore>
+  <a class="relega-site-footer-brand" href={homeUrl}>
+    <img src={withBase('/relega.svg')} width="22" height="22" alt="" aria-hidden="true" />
+    <span>Relega</span>
+  </a>
+  <nav class="relega-site-footer-links" aria-label={t.menu}>
+    <a href={docsUrl}>{t.footerLinks.docs}</a>
+    <a href={atlasUrl}>{t.footerLinks.atlas}</a>
+    <a href={apiUrl}>{t.footerLinks.api}</a>
+    <a href={examplesUrl} target="_blank" rel="noopener noreferrer">{t.footerLinks.examples}</a>
+    <a href={GITHUB_REPO} target="_blank" rel="noopener noreferrer">{t.footerLinks.github}</a>
+  </nav>
+</div>

@@ -103,7 +103,7 @@ Key suite: [key mapping, sharding, webhook failover, polling recovery & `Unknown
 
 ## Related crates & docs
 
-- [Cluster Guide](../../docs/cluster.md) · [Telegram Acknowledgment Boundary](../../docs/telegram-guide.md#ack) · [Messaging & Recovery](../../docs/messaging.md)
+- [Cluster Guide](https://bondiano.github.io/relega/docs/cluster/) · [Telegram Acknowledgment Boundary](https://bondiano.github.io/relega/docs/telegram-guide/#ack) · [Messaging & Recovery](https://bondiano.github.io/relega/docs/messaging/)
 - Sibling crates: [`relega-cluster-net`](../cluster-net/README.md) · [`relega-cluster`](../cluster/README.md) · [`relega-tokio`](../tokio/README.md) · [`relega-axum`](../axum/README.md)
 
 ## License

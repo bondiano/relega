@@ -1,0 +1,72 @@
+---
+import EditLink from 'virtual:starlight/components/EditLink';
+import Pagination from 'virtual:starlight/components/Pagination';
+import SiteFooter from '../SiteFooter.astro';
+import { UI_COPY, localeFromPath } from '../../lib/site';
+
+const locale = localeFromPath(Astro.url.pathname);
+const t = UI_COPY[locale];
+---
+
+<footer class="relega-doc-footer" data-zoom-hint={t.zoomHint} data-close-label={t.close}>
+  <div class="relega-doc-meta">
+    <EditLink />
+  </div>
+  <Pagination />
+  <SiteFooter locale={locale} />
+</footer>
+
+<script is:inline>
+  (() => {
+    const imgs = document.querySelectorAll('.sl-markdown-content img[src*="diagrams/"]');
+    if (!imgs.length || typeof HTMLDialogElement === 'undefined') return;
+    if (document.getElementById('relega-diagram-lightbox')) return;
+
+    const footer = document.querySelector('.relega-doc-footer');
+    const zoomHint = footer?.getAttribute('data-zoom-hint') || 'Click diagram to inspect larger';
+    const closeLabel = footer?.getAttribute('data-close-label') || 'Close';
+
+    const dialog = document.createElement('dialog');
+    dialog.id = 'relega-diagram-lightbox';
+    dialog.className = 'relega-lightbox';
+    dialog.innerHTML =
+      '<div class="relega-lightbox-bar">' +
+      '  <span class="relega-lightbox-caption"></span>' +
+      '  <button type="button" class="relega-icon-btn" data-lb-close aria-label="' +
+      closeLabel +
+      '"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="m6 6 12 12M6 18 18 6"/></svg></button>' +
+      '</div>' +
+      '<div class="relega-lightbox-body"><img alt=""></div>';
+    document.body.appendChild(dialog);
+
+    const caption = dialog.querySelector('.relega-lightbox-caption');
+    const targetImg = dialog.querySelector('.relega-lightbox-body img');
+
+    dialog.querySelector('[data-lb-close]')?.addEventListener('click', () => dialog.close());
+    dialog.addEventListener('click', (ev) => {
+      if (ev.target === dialog) dialog.close();
+    });
+
+    imgs.forEach((img) => {
+      if (!img.title) img.title = zoomHint;
+      img.addEventListener('click', () => {
+        targetImg.src = img.src;
+        targetImg.alt = img.alt || '';
+        caption.textContent = img.alt || '';
+        dialog.showModal();
+      });
+    });
+  })();
+</script>
+
+<style>
+  .relega-doc-footer {
+    margin-top: 2.5rem;
+  }
+  .relega-doc-meta {
+    display: flex;
+    justify-content: flex-end;
+    font-size: 0.84rem;
+    color: var(--relega-muted);
+  }
+</style>

@@ -172,7 +172,7 @@ cargo test --locked -p relega-i18n --features fluent
 
 ## Related crates & docs
 
-- [DSL Guide](https://github.com/bondiano/relega/blob/main/docs/dsl.md) · [Live-Message Dialogs](https://github.com/bondiano/relega/blob/main/docs/dialogs.md) · [Telegram Guide](https://github.com/bondiano/relega/blob/main/docs/telegram-guide.md)
+- [DSL Guide](https://bondiano.github.io/relega/docs/dsl/) · [Live-Message Dialogs](https://bondiano.github.io/relega/docs/dialogs/) · [Telegram Guide](https://bondiano.github.io/relega/docs/telegram-guide/)
 - Consumer crates: [`relega-core`](https://github.com/bondiano/relega/blob/main/crates/core/README.md) · [`relega-flow`](https://github.com/bondiano/relega/blob/main/crates/flow/README.md) · [`relega-i18n`](https://github.com/bondiano/relega/blob/main/crates/i18n/README.md) · [`relega-tokio`](https://github.com/bondiano/relega/blob/main/crates/tokio/README.md)
 
 ## License

@@ -187,7 +187,7 @@ Key suites: [conversation tests](https://github.com/bondiano/relega/blob/main/cr
 
 ## Related crates & docs
 
-- [Testing Guide](https://github.com/bondiano/relega/blob/main/docs/testing.md) · [Conversation Test Boundaries ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/testing/conversation.md) · [Telegram Guide](https://github.com/bondiano/relega/blob/main/docs/telegram-guide.md)
+- [Testing Guide](https://bondiano.github.io/relega/docs/testing/) · [Conversation Test Boundaries ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/testing/conversation.md) · [Telegram Guide](https://bondiano.github.io/relega/docs/telegram-guide/)
 - Sibling crates: [`relega-core`](https://github.com/bondiano/relega/blob/main/crates/core/README.md) · [`relega-telegram-client`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md) · [`relega-flow`](https://github.com/bondiano/relega/blob/main/crates/flow/README.md) · [`relega-tokio`](https://github.com/bondiano/relega/blob/main/crates/tokio/README.md)
 
 ## License

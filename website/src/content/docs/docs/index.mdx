@@ -1,0 +1,84 @@
+---
+title: Relega Documentation
+description: Typed Rust framework for stateful per-key actors, Telegram Bot API 10.5, native Discord API v10, and Omni-Channel shared actors.
+sidebar:
+  label: Introduction
+---
+
+Relega is a typed Rust framework for stateful actors, **Telegram Bot API 10.5**, **native Discord API v10**, and **Omni-Channel shared actors** — built around per-key FIFO mailboxes, zero-dependency compile-time DSLs, pluggable persistence, and a `#![no_std]` core.
+
+## Choose your path
+
+<div class="relega-hub-grid">
+  <a class="relega-hub-card" data-layer="channels" href="/relega/docs/bot-api-10.5/">
+    <span class="relega-hub-card-head"><span class="relega-hub-pad"></span>Telegram Bot API 10.5</span>
+    <p>Start with native draft streaming, routers, formatted replies, and the starter template.</p>
+  </a>
+  <a class="relega-hub-card" data-layer="runtime" href="/relega/docs/discord-guide/">
+    <span class="relega-hub-card-head"><span class="relega-hub-pad"></span>Native Discord API v10</span>
+    <p>Components V2, Modals V2, Gateway v10 sharding, Voice DAVE/Lavalink, and Activities with zero twilight.</p>
+  </a>
+  <a class="relega-hub-card" data-layer="core" href="/relega/docs/omni-channel/">
+    <span class="relega-hub-card-head"><span class="relega-hub-pad"></span>Omni-Channel Shared Actors</span>
+    <p>Share one stateful actor and live session across Telegram, Discord, and Web with atomic /link account linking.</p>
+  </a>
+  <a class="relega-hub-card" data-layer="storage" href="/relega/docs/dialogs/">
+    <span class="relega-hub-card-head"><span class="relega-hub-pad"></span>Multi-Step UIs &amp; DSLs</span>
+    <p>Compare short waits, scenes, persistent flows, and single-message dialogs with @rev fencing.</p>
+  </a>
+  <a class="relega-hub-card" data-layer="cluster" href="/relega/atlas/">
+    <span class="relega-hub-card-head"><span class="relega-hub-pad"></span>Interactive Architecture Atlas</span>
+    <p>Explore the 5 isometric architecture layers, step-by-step message flows, and exact Cargo test suites.</p>
+  </a>
+  <a class="relega-hub-card" data-layer="storage" href="/relega/docs/operations/">
+    <span class="relega-hub-card-head"><span class="relega-hub-pad"></span>Production &amp; Persistence</span>
+    <p>Wire DI and Grant proofs, SQLite WAL, PostgreSQL 17, Redis/Valkey, webhooks, and Prometheus metrics.</p>
+  </a>
+</div>
+
+## Getting started & Telegram bots
+
+| Guide | Covers |
+| --- | --- |
+| [Bot API 10.5](/relega/docs/bot-api-10.5/) | Native draft streaming (`sendMessageDraft` + `DraftRegistry`), `RichMessage`, HTML widgets, `BotFullInfo`, `setMySettings`, and schema codegen |
+| [Compile-Time DSLs](/relega/docs/dsl/) | Complete guide to `BotCommands`, `CallbackData`, `scene!`, `Scene`/`impl_scene!`, `FlowStep`, `DialogForm`, `RadioChoice`, `dialog!`, `text![]`, `t!`/`t_plural!`, and `conversation()` |
+| [Router & Commands](/relega/docs/router/) | Declaration-order routing, `&`/`\|`/`!` matchers, `BotCommands`, automatic `@bot` filtering, static `allowed_updates`, `setMyCommands` sync, middleware, and `RoleChecker` |
+| [Client & Transports](/relega/docs/client/) | Standalone `Execute<R>`, `reqwest` async, `ureq` sync, `!Send` local, custom transports, `TelegramEnvironment::Test`, `ClientDefaults`, transformers, retries, files/albums/downloads, `RequestQueue`, broadcasts, and multi-bot |
+| [Replies, Formatting & Streaming](/relega/docs/replies/) | `Ctx` lazy helpers, `text![]` / `StyledText`, HTML/MarkdownV2 round-tripping, `RichMessage`, `stream_draft` & `stream_text`, keyboards, `CallbackData`, auto callback answering, albums, and typing indicators |
+| [Short Waits & Scenes](/relega/docs/scenes/) | Nonblocking `WaitHandle` continuations, `telegram_wait_bypass`, pure `scene!`, and async `#[derive(Scene)]` + `impl_scene!` |
+| [Persistent Flows](/relega/docs/flows/) | `#[derive(FlowStep)]`, `Flow::builder`, `FlowEngine`, `FlowRegistry`, versioned persistence, dual deadlines, subflows, fork/join, and `DurableFlowDriver` |
+| [Live-Message Dialogs](/relega/docs/dialogs/) | Single-message UIs (`dialog!`, `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`), `ShowMode`, 9 managed widgets, `@<rev>` fencing, nested subdialogs, and graph export |
+| [Dependency Injection & Permissions](/relega/docs/dependency-injection/) | `Provides<T>` + `Res<T>`, `State<S>`, `TurnScope`, `!Sync` `Grant<T>` capability proofs, and `.authorize(check, on_deny)` |
+| [Storage, Sessions & Schedules](/relega/docs/storage/) | `KeyValueStore`, `VersionedSessionStore`, `SharedStore`, SQLite WAL, PostgreSQL 17, Redis/Valkey, two-transaction `DurableHost`, schedules, and event-sourced compaction |
+| [Telegram Ecosystem & Intake](/relega/docs/telegram-guide/) | Deep links, inline mode, Telegram Stars & fiat payments, paid media, `relega-i18n`, `relega-telegram-webapp`, Business connections, metrics, and polling/webhook `AckBoundary` |
+
+## Discord API v10 & Omni-Channel
+
+| Guide | Covers |
+| --- | --- |
+| [Discord API v10 Stack](/relega/docs/discord-guide/) | 552 OpenAPI 3.1.0 models & 250 REST requests, Sans-I/O rate limiter, Gateway v10 sharding (`zlib`/`zstd`), bounded cache, Axum Ed25519 Interactions, Voice v8 + DAVE E2EE + Lavalink v4, Activities OAuth2/PKCE, and Cluster Discord |
+| [Discord Compile-Time DSLs](/relega/docs/discord-dsl/) | `SlashCommands`, `SlashChoice`, `ContextCommands`, `CustomId`, `DiscordModal`, `ui!`, `embed!`, `md!`, `discord_dialog!`, auto-defer 3s watchdog, static intent inference, and `discord_conversation()` |
+| [Omni-Channel Shared Actors](/relega/docs/omni-channel/) | `relega-omni`, `#[derive(OmniCommands)]`, `omni_dialog!`, `OmniScreen`/`OmniForm`/`OmniRichText`, per-channel `ChannelOptions`, atomic `/link <code>` account linking, and `omni_conversation()` |
+
+## Testing, deployment & beyond Telegram
+
+| Guide | Covers |
+| --- | --- |
+| [Testing](/relega/docs/testing/) | Layered test tiers, offline `conversation()`, `stateful_telegram()`, `DialogDriver` + `insta` snapshots, concurrent key-owner rig, OS crash matrices, and Docker backend suites |
+| [Deployment & Operations](/relega/docs/operations/) | Polling vs. Axum webhooks, reverse-proxy TLS, secret verification, Telegram CIDR filtering, `/healthz`, graceful drain, Prometheus metrics, and Grafana |
+| [Portable Agents (No Telegram)](/relega/docs/portable-agents/) | Local WebSocket agents (`relega-webchat`), custom event types (`relega-core` + `relega-tokio`), shared cross-channel scenes, and pure aggregates (`relega-room`) |
+| [Architecture](/relega/docs/architecture/) | Layer boundaries, actor execution, channel adapters, durable turns, Sans-I/O cluster split, and workspace dependency topology |
+| [Messaging, Delivery & Recovery](/relega/docs/messaging/) | Operation contracts (`Tell`/`Ask`/`Query`/`Publish`/`Subscribe`/`Signal`/`Schedule`), identity scopes, delivery policies, and `Unknown` outbox reconciliation |
+| [Distributed Clusters](/relega/docs/cluster/) | Sans-I/O Paxos core (`relega-cluster`), live TCP+mTLS voters (`relega-cluster-net`), `DiskReplicaStore`, SWIM/HRW, live handoff, Joint Consensus, and [TLA+ specs](https://github.com/bondiano/relega/blob/main/specs/tla/README.md) |
+| [Embedded & ESP32](/relega/docs/esp32/) | `#![no_std]` + `alloc` architecture, Standalone/Edge/Remote roles, `FlashStore` + canonical CBOR + MQTT 5 (`relega-device`), and ESP32-C3/C6/Xtensa toolchains |
+
+## Migrations, reference & internals
+
+| Document | Covers |
+| --- | --- |
+| [Migrating from `teloxide`](/relega/docs/migration-from-teloxide/) · [from `aiogram` v3](/relega/docs/migration-from-aiogram/) · [from Telega](/relega/docs/migration-from-telega/) | Side-by-side concept mappings and idiomatic Rust translations |
+| [Rust Telegram Bot Libraries](/relega/docs/rust-telegram-bots/) | Survey of 38 Rust bot crates across Bot API cadence, load/failure behavior, and trade-offs |
+| [Development & Workspace Layout](/relega/docs/dx/) | `cargo relega` command reference, full workspace crate table, crate dependency boundaries, and quality gates |
+| [Process Diagrams (D2 & TLA+)](/relega/docs/diagrams/) · [Interactive Atlas](/relega/atlas/) | Visual architecture diagrams, TLC protocol graphs, and interactive explorer |
+| [Architecture Decisions (ADRs)](/relega/docs/decisions/) | Accepted ADRs, implemented design specs, and rejected alternatives |
+| [LLM Coding Guide](/relega/docs/llm-guide/) · [`llms.txt`](https://github.com/bondiano/relega/blob/main/llms.txt) | Compact coding conventions and repository index for AI assistants |

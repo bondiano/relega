@@ -122,11 +122,11 @@ cargo build --locked --release -p relega-device --target riscv32imc-unknown-none
 cargo build --locked --release -p relega-device --target riscv32imac-unknown-none-elf
 ```
 
-See [ESP32 builds](https://github.com/bondiano/relega/blob/main/docs/esp32.md#builds) for classic Xtensa ESP32 (`xtensa-esp32-none-elf`) cross-compilation. Key test suite: [MQTT 5, power-cut flash & cross-version CBOR matrix](https://github.com/bondiano/relega/blob/main/crates/device/tests/mqtt5_and_cross_version.rs).
+See [ESP32 builds](https://bondiano.github.io/relega/docs/esp32/#builds) for classic Xtensa ESP32 (`xtensa-esp32-none-elf`) cross-compilation. Key test suite: [MQTT 5, power-cut flash & cross-version CBOR matrix](https://github.com/bondiano/relega/blob/main/crates/device/tests/mqtt5_and_cross_version.rs).
 
 ## Related crates & docs
 
-- [Embedded & ESP32 Guide](https://github.com/bondiano/relega/blob/main/docs/esp32.md) · [Messaging & Recovery](https://github.com/bondiano/relega/blob/main/docs/messaging.md) · [Portable Room Example](https://github.com/bondiano/relega/blob/main/examples/room/README.md) · [ESP32 Bot Example](https://github.com/bondiano/relega/blob/main/examples/esp32.rs)
+- [Embedded & ESP32 Guide](https://bondiano.github.io/relega/docs/esp32/) · [Messaging & Recovery](https://bondiano.github.io/relega/docs/messaging/) · [Portable Room Example](https://github.com/bondiano/relega/blob/main/examples/room/README.md) · [ESP32 Bot Example](https://github.com/bondiano/relega/blob/main/examples/esp32.rs)
 - Sibling crates: [`relega-core`](https://github.com/bondiano/relega/blob/main/crates/core/README.md) · [`relega-cluster`](https://github.com/bondiano/relega/blob/main/crates/cluster/README.md)
 
 ## License

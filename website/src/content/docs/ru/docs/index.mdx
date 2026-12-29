@@ -1,0 +1,84 @@
+---
+title: Документация Relega
+description: Типизированный Rust-фреймворк для stateful-акторов по ключам, Telegram Bot API 10.5, нативного Discord API v10 и омниканальных систем.
+sidebar:
+  label: Введение
+---
+
+Relega объединяет типизированный Rust-фреймворк для stateful-акторов, **Telegram Bot API 10.5**, нативный стек **Discord API v10** и **омниканальных общих акторов** (Telegram + Discord + Web). В основе лежат FIFO-очереди на каждый ключ, compile-time DSL без внешних зависимостей, подключаемые хранилища и переносимое `#![no_std]`-ядро.
+
+## Выберите маршрут чтения
+
+<div class="relega-hub-grid">
+  <a class="relega-hub-card" data-layer="channels" href="/relega/ru/docs/bot-api-10.5/">
+    <span class="relega-hub-card-head"><span class="relega-hub-pad"></span>Telegram Bot API 10.5</span>
+    <p>Нативный стриминг черновиков, роутер команд, форматирование ответов и стартовый шаблон.</p>
+  </a>
+  <a class="relega-hub-card" data-layer="runtime" href="/relega/ru/docs/discord-guide/">
+    <span class="relega-hub-card-head"><span class="relega-hub-pad"></span>Нативный Discord API v10</span>
+    <p>Components V2, Modals V2, шардинг Gateway v10, Voice DAVE/Lavalink и Activities без twilight.</p>
+  </a>
+  <a class="relega-hub-card" data-layer="core" href="/relega/ru/docs/omni-channel/">
+    <span class="relega-hub-card-head"><span class="relega-hub-pad"></span>Омниканальные акторы</span>
+    <p>Один stateful-актор и общая сессия в Telegram, Discord и Web с атомарной привязкой /link.</p>
+  </a>
+  <a class="relega-hub-card" data-layer="storage" href="/relega/ru/docs/dialogs/">
+    <span class="relega-hub-card-head"><span class="relega-hub-pad"></span>Многошаговые UI и DSL</span>
+    <p>Короткие ожидания, сцены, персистентные флоу и односообщенческие диалоги с защитой @rev.</p>
+  </a>
+  <a class="relega-hub-card" data-layer="cluster" href="/relega/ru/atlas/">
+    <span class="relega-hub-card-head"><span class="relega-hub-pad"></span>Интерактивный атлас архитектуры</span>
+    <p>Пять изометрических слоёв системы, пошаговые сценарии сообщений и команды запуска тестов.</p>
+  </a>
+  <a class="relega-hub-card" data-layer="storage" href="/relega/ru/docs/operations/">
+    <span class="relega-hub-card-head"><span class="relega-hub-pad"></span>Продакшен и хранилища</span>
+    <p>Внедрение зависимостей, доказательства Grant, SQLite WAL, PostgreSQL 17, Redis/Valkey, вебхуки и метрики.</p>
+  </a>
+</div>
+
+## Быстрый старт и Telegram-боты
+
+| Глава | Что внутри |
+| --- | --- |
+| [Bot API 10.5](/relega/ru/docs/bot-api-10.5/) | Нативный стриминг черновиков (`sendMessageDraft` + `DraftRegistry`), `RichMessage`, HTML-виджеты, `BotFullInfo`, `setMySettings` и кодогенерация |
+| [DSL на этапе компиляции](/relega/ru/docs/dsl/) | Полный разбор `BotCommands`, `CallbackData`, `scene!`, `Scene`/`impl_scene!`, `FlowStep`, `DialogForm`, `RadioChoice`, `dialog!`, `text![]`, `t!`/`t_plural!` и `conversation()` |
+| [Роутер и команды](/relega/ru/docs/router/) | Роутинг в порядке объявления, матчеры `&`/`\|`/`!`, `BotCommands`, автофильтрация `@bot`, статический вывод `allowed_updates`, синхронизация `setMyCommands`, middleware и `RoleChecker` |
+| [Клиент и транспорты](/relega/ru/docs/client/) | Автономный `Execute<R>`, асинхронный `reqwest`, синхронный `ureq`, `!Send` local, кастомные транспорты, `TelegramEnvironment::Test`, `ClientDefaults`, трансформеры, ретраи, файлы/альбомы/загрузки, `RequestQueue`, рассылки и мультибот |
+| [Ответы, форматирование и стриминг](/relega/ru/docs/replies/) | Ленивые методы `Ctx`, `text![]` / `StyledText`, парсинг и обратный экспорт HTML/MarkdownV2, `RichMessage`, `stream_draft` и `stream_text`, клавиатуры, `CallbackData`, автоответ на callback, альбомы и индикаторы набора |
+| [Короткие ожидания и сцены](/relega/ru/docs/scenes/) | Неблокирующие продолжения `WaitHandle`, `telegram_wait_bypass`, чистый `scene!` и асинхронный `#[derive(Scene)]` + `impl_scene!` |
+| [Персистентные флоу](/relega/ru/docs/flows/) | `#[derive(FlowStep)]`, `Flow::builder`, `FlowEngine`, `FlowRegistry`, версионированное хранение, двойные дедлайны, сабфлоу, fork/join и `DurableFlowDriver` |
+| [Живые диалоги](/relega/ru/docs/dialogs/) | Односообщенческие экраны (`dialog!`, `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`), `ShowMode`, 9 встроенных виджетов, защита `@<rev>`, вложенные субдиалоги и экспорт графов |
+| [Внедрение зависимостей и права доступа](/relega/ru/docs/dependency-injection/) | `Provides<T>` + `Res<T>`, `State<S>`, `TurnScope`, `!Sync`-доказательства `Grant<T>` и `.authorize(check, on_deny)` |
+| [Хранение состояния, сессии и расписание](/relega/ru/docs/storage/) | `KeyValueStore`, `VersionedSessionStore`, `SharedStore`, SQLite WAL, PostgreSQL 17, Redis/Valkey, двутранзакционный `DurableHost`, расписание и компакция event sourcing |
+| [Экосистема Telegram и границы приёма](/relega/ru/docs/telegram-guide/) | Deep links, inline-режим, Telegram Stars и фиатные платежи, платные медиа, `relega-i18n`, `relega-telegram-webapp`, Telegram Business, метрики и границы подтверждения (`AckBoundary`) |
+
+## Discord API v10 и омниканальные боты
+
+| Глава | Что внутри |
+| --- | --- |
+| [Стек Discord API v10](/relega/ru/docs/discord-guide/) | 552 модели OpenAPI 3.1.0 и 250 REST-операций, Sans-I/O лимитер, Gateway v10 (`zlib`/`zstd`), кеш с расчётом прав, Axum Ed25519 Interactions, Voice v8 + DAVE E2EE + Lavalink v4, Activities OAuth2/PKCE и кластер Discord |
+| [Compile-time DSL для Discord](/relega/ru/docs/discord-dsl/) | `SlashCommands`, `SlashChoice`, `ContextCommands`, `CustomId`, `DiscordModal`, `ui!`, `embed!`, `md!`, `discord_dialog!`, авто-defer до 3 секунд, статический вывод интентов и `discord_conversation()` |
+| [Омниканальные акторы](/relega/ru/docs/omni-channel/) | `relega-omni`, `#[derive(OmniCommands)]`, `omni_dialog!`, `OmniScreen`/`OmniForm`/`OmniRichText`, настройки каналов `ChannelOptions`, одноразовая привязка `/link <code>` и `omni_conversation()` |
+
+## Тестирование, эксплуатация и работа без Telegram
+
+| Глава | Что внутри |
+| --- | --- |
+| [Тестирование](/relega/ru/docs/testing/) | Пирамида тестов: оффлайн `conversation()`, `stateful_telegram()`, `DialogDriver` + `insta`-снэпшоты, конкурентный rig, матрицы падений ОС и тесты реальных БД в Docker |
+| [Деплой и эксплуатация](/relega/ru/docs/operations/) | Polling против Axum-вебхуков, TLS на прокси, проверка секрета, фильтрация CIDR Telegram, `/healthz`, graceful drain, метрики Prometheus и дашборд Grafana |
+| [Переносимые агенты без Telegram](/relega/ru/docs/portable-agents/) | Локальный WebSocket-агент (`relega-webchat`), собственные типы событий (`relega-core` + `relega-tokio`), общие сцены между каналами и чистые агрегаты (`relega-room`) |
+| [Архитектура](/relega/ru/docs/architecture/) | Границы слоёв, акторная модель, канальные адаптеры, надёжные ходы, Sans-I/O кластер и топология workspace |
+| [Сообщения, доставка и восстановление](/relega/ru/docs/messaging/) | Контракты операций (`Tell`/`Ask`/`Query`/`Publish`/`Subscribe`/`Signal`/`Schedule`), области идентичности, политики доставки и разбор `Unknown` в outbox |
+| [Распределённые кластеры](/relega/ru/docs/cluster/) | Sans-I/O ядро Paxos (`relega-cluster`), живой TCP+mTLS кластер (`relega-cluster-net`), `DiskReplicaStore`, SWIM/HRW, живая передача владения, Joint Consensus и [TLA+ спецификации](https://github.com/bondiano/relega/blob/main/specs/tla/README.md) |
+| [Встраиваемые системы и ESP32](/relega/ru/docs/esp32/) | `#![no_std]` + `alloc`, роли владения `Standalone`/`Edge`/`Remote`, `FlashStore` + канонический CBOR + MQTT 5 (`relega-device`) и сборка под ESP32-C3/C6/Xtensa |
+
+## Миграции, справочник и внутреннее устройство
+
+| Раздел | Что внутри |
+| --- | --- |
+| [С `teloxide`](/relega/ru/docs/migration-from-teloxide/) · [с `aiogram` v3](/relega/ru/docs/migration-from-aiogram/) · [с Telega](/relega/ru/docs/migration-from-telega/) | Таблицы соответствий и идиоматичные переводы на Relega |
+| [Обзор библиотек Telegram-ботов на Rust](/relega/ru/docs/rust-telegram-bots/) | Сравнение 38 Rust-крейтов по скорости поддержки Bot API, поведению под нагрузкой и компромиссам |
+| [Разработка и структура workspace](/relega/ru/docs/dx/) | Справочник команд `cargo relega`, полная таблица крейтов, границы зависимостей и проверки качества |
+| [Диаграммы процессов (D2 и TLA+)](/relega/ru/docs/diagrams/) · [Интерактивный атлас](/relega/ru/atlas/) | Визуальные схемы архитектуры, графы TLC и интерактивный обзор |
+| [Архитектурные решения (ADR)](/relega/ru/docs/decisions/) | Принятые ADR, реализованные спецификации и отклонённые варианты |
+| [Гайд для LLM](/relega/ru/docs/llm-guide/) · [`llms.txt`](https://github.com/bondiano/relega/blob/main/llms.txt) | Компактные правила генерации кода и индекс репозитория для ИИ-ассистентов |

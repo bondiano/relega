@@ -1,6 +1,6 @@
 # Relega Group Bot
 
-[Project](../../README.md) · [Examples](../README.md) · [Telegram Guide](../../docs/telegram-guide.md) · [Storage & Scheduling](../../docs/storage.md)
+[Project](../../README.md) · [Examples](../README.md) · [Telegram Guide](https://bondiano.github.io/relega/docs/telegram-guide/) · [Storage & Scheduling](https://bondiano.github.io/relega/docs/storage/)
 
 Telegram group bot demonstrating three isolated persistence scopes, versioned session migration, typed slash commands with scoped menus, and crash-safe background reminders sharing one file-backed SQLite store (`WAL`, verified `PRAGMA synchronous=FULL`).
 

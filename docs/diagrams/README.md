@@ -1,6 +1,6 @@
 # Relega Process & Architecture Diagrams
 
-[Architecture](../architecture.md) · [Formal Specs](../../specs/tla/README.md) · [Cluster](../cluster.md) · [Storage](../storage.md)
+[Architecture](https://bondiano.github.io/relega/docs/architecture/) · [Formal Specs](../../specs/tla/README.md) · [Cluster](https://bondiano.github.io/relega/docs/cluster/) · [Storage](https://bondiano.github.io/relega/docs/storage/)
 
 This directory contains two complementary sets of verified process diagrams:
 

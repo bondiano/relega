@@ -7,3 +7,8 @@ Thumbs.db
 /.gemini/
 /target/
 /tmp/
+/website/node_modules/
+/website/dist/
+/website/.astro/
+/website/public/diagrams/
+/website/public/assets/

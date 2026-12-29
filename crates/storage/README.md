@@ -120,7 +120,7 @@ Key suites: [storage contracts, sessions, dedup & schedules](https://github.com/
 
 ## Related crates & docs
 
-- [Storage & Persistence Guide](https://github.com/bondiano/relega/blob/main/docs/storage.md) · [Messaging & Recovery](https://github.com/bondiano/relega/blob/main/docs/messaging.md)
+- [Storage & Persistence Guide](https://bondiano.github.io/relega/docs/storage/) · [Messaging & Recovery](https://bondiano.github.io/relega/docs/messaging/)
 - Concrete backends: [`relega-sqlite`](https://github.com/bondiano/relega/blob/main/crates/sqlite/README.md) · [`relega-postgres`](https://github.com/bondiano/relega/blob/main/crates/postgres/README.md) · [`relega-redis`](https://github.com/bondiano/relega/blob/main/crates/redis/README.md)
 
 ## License

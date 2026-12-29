@@ -107,7 +107,7 @@ cargo test --locked -p relega-telegram-webapp
 
 ## Related crates & docs
 
-- [Telegram Guide](https://github.com/bondiano/relega/blob/main/docs/telegram-guide.md) · [Architecture](https://github.com/bondiano/relega/blob/main/docs/architecture.md)
+- [Telegram Guide](https://bondiano.github.io/relega/docs/telegram-guide/) · [Architecture](https://bondiano.github.io/relega/docs/architecture/)
 - Sibling crates: [`relega-telegram-types`](https://github.com/bondiano/relega/blob/main/crates/telegram-types/README.md) · [`relega-telegram-client`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md) · [`relega-axum`](https://github.com/bondiano/relega/blob/main/crates/axum/README.md)
 
 ## License

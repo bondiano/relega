@@ -44,7 +44,7 @@ nextest *args:
 doc:
     cargo relega doc
 
-# Build the generated mdBook documentation site into target/book
+# Build the generated bilingual Astro + Starlight documentation site into target/book
 book *args:
     cargo relega book {{args}}
 

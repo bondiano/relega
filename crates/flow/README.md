@@ -121,7 +121,7 @@ cargo test --locked -p relega-restaurant
 
 ## Related crates & docs
 
-- [Persistent Flows Guide](https://github.com/bondiano/relega/blob/main/docs/flows.md) · [Live-Message Dialogs Guide](https://github.com/bondiano/relega/blob/main/docs/dialogs.md) · [Compile-Time DSLs](https://github.com/bondiano/relega/blob/main/docs/dsl.md) · [Restaurant Example](https://github.com/bondiano/relega/blob/main/examples/restaurant/README.md)
+- [Persistent Flows Guide](https://bondiano.github.io/relega/docs/flows/) · [Live-Message Dialogs Guide](https://bondiano.github.io/relega/docs/dialogs/) · [Compile-Time DSLs](https://bondiano.github.io/relega/docs/dsl/) · [Restaurant Example](https://github.com/bondiano/relega/blob/main/examples/restaurant/README.md)
 - Sibling crates: [`relega-core`](https://github.com/bondiano/relega/blob/main/crates/core/README.md) · [`relega-macros`](https://github.com/bondiano/relega/blob/main/crates/macros/README.md) · [`relega-storage`](https://github.com/bondiano/relega/blob/main/crates/storage/README.md) · [`relega-testing`](https://github.com/bondiano/relega/blob/main/crates/testing/README.md)
 
 ## License

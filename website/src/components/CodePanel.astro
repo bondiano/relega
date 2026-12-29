@@ -1,0 +1,61 @@
+---
+import { highlightCode } from '../lib/highlight';
+
+interface Props {
+  code: string;
+  lang?: 'rust' | 'python' | 'toml' | 'bash';
+  title?: string;
+  badge?: string;
+  focusLines?: number[];
+  copyLabel?: string;
+  copiedLabel?: string;
+}
+
+const {
+  code,
+  lang = 'rust',
+  title,
+  badge,
+  focusLines = [],
+  copyLabel = 'Copy',
+  copiedLabel = 'Copied',
+} = Astro.props;
+
+const html = await highlightCode(code, lang, focusLines);
+---
+
+<div class="code-panel">
+  {
+    (title || badge) && (
+      <div class="code-panel-bar">
+        <span class="code-panel-title">{title ?? lang}</span>
+        {badge && <span class="code-panel-badge">{badge}</span>}
+        <button
+          type="button"
+          class="code-panel-copy"
+          data-copy-code={code.trimEnd()}
+          data-copy-label={copyLabel}
+          data-copied-label={copiedLabel}
+          aria-label={copyLabel}
+        >
+          <svg
+            viewBox="0 0 24 24"
+            width="14"
+            height="14"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="8" y="8" width="12" height="13" rx="2" />
+            <path d="M15 5V3H4v12h1" />
+          </svg>
+          <span>{copyLabel}</span>
+        </button>
+      </div>
+    )
+  }
+  <div class="code-panel-body" set:html={html} />
+</div>

@@ -1,6 +1,6 @@
 # Relega Store Bot
 
-[Project](../../README.md) · [Examples](../README.md) · [Telegram Guide](../../docs/telegram-guide.md) · [Storage](../../docs/storage.md) · [Messaging & Recovery](../../docs/messaging.md)
+[Project](../../README.md) · [Examples](../README.md) · [Telegram Guide](https://bondiano.github.io/relega/docs/telegram-guide/) · [Storage](https://bondiano.github.io/relega/docs/storage/) · [Messaging & Recovery](https://bondiano.github.io/relega/docs/messaging/)
 
 Offline-verified Telegram Store bot demonstrating deep links, paginated inline search, Telegram Stars and fiat invoices, shipping and pre-checkout validation under priority queuing, SQLite durable idempotent fulfillment with `Unknown` outbox tracking, Stars refunds/subscriptions, and paid media.
 

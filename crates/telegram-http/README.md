@@ -103,7 +103,7 @@ cargo test --locked -p relega-telegram-http
 
 ## Related crates & docs
 
-- [Client & Transports Guide](https://github.com/bondiano/relega/blob/main/docs/client.md) · [HTTP Transports ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/http-transports.md)
+- [Client & Transports Guide](https://bondiano.github.io/relega/docs/client/) · [HTTP Transports ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/http-transports.md)
 - Sibling crates: [`relega-telegram-client`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md) · [`relega-telegram-reqwest`](https://github.com/bondiano/relega/blob/main/crates/telegram-reqwest/README.md) · [`relega-telegram-ureq`](https://github.com/bondiano/relega/blob/main/crates/telegram-ureq/README.md)
 
 ## License

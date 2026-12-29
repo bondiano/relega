@@ -138,7 +138,7 @@ Key suite: [auth, read-only guard, redaction, mailbox mutations, reproducer, dur
 
 ## Related crates & docs
 
-- [Operations Guide](https://github.com/bondiano/relega/blob/main/docs/operations.md) · [Architecture](https://github.com/bondiano/relega/blob/main/docs/architecture.md)
+- [Operations Guide](https://bondiano.github.io/relega/docs/operations/) · [Architecture](https://bondiano.github.io/relega/docs/architecture/)
 - Companion TUI & instrumented crates: [`relega-observer`](https://github.com/bondiano/relega/blob/main/crates/observer/README.md) · [`relega-tokio`](https://github.com/bondiano/relega/blob/main/crates/tokio/README.md) · [`relega-storage`](https://github.com/bondiano/relega/blob/main/crates/storage/README.md) · [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md)
 
 ## License

@@ -166,7 +166,7 @@ Synchronous helpers take `DownloadOptions` as the last argument; async custom li
 With `std`, chain `.with_transformer(...)`, `.with_default_parse_mode(...)`, `.with_defaults(ClientDefaults::new()...)`, `.with_callback_answer_tracker(...)`, `.with_get_me_cache(...)` (with `.invalidate()`), or `.with_retry(policy, sleeper)` directly on `Client<T>`.
 
 - `RetryPolicy::telega()` allows 4 total attempts, 1 s base delay, 30 s backoff cap, upper-half jitter, and `retry_after` up to 60 s. Network and server errors default to `RetryOn::OnlyIdempotent` (`Never` disables; `Always` can duplicate writes). Synchronous code can use `retry::execute_sync_with_retry`.
-- Direct `Client<T>` calls stay stateless and surface `Outcome::Unknown`; for durable outbox persistence, `BlockedByUnknown` gating, and authorized reconciliation ([Messaging & Delivery](https://github.com/bondiano/relega/blob/main/docs/messaging.md#delivery)), use [`SqliteDurableHost`](https://github.com/bondiano/relega/blob/main/crates/sqlite/README.md), [`PostgresDurableHost`](https://github.com/bondiano/relega/blob/main/crates/postgres/README.md), or [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md).
+- Direct `Client<T>` calls stay stateless and surface `Outcome::Unknown`; for durable outbox persistence, `BlockedByUnknown` gating, and authorized reconciliation ([Messaging & Delivery](https://bondiano.github.io/relega/docs/messaging/#delivery)), use [`SqliteDurableHost`](https://github.com/bondiano/relega/blob/main/crates/sqlite/README.md), [`PostgresDurableHost`](https://github.com/bondiano/relega/blob/main/crates/postgres/README.md), or [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md).
 
 <a id="outbound"></a>
 
@@ -229,7 +229,7 @@ Key suites: [addressing & Bot API 10.5](https://github.com/bondiano/relega/blob/
 
 ## Related crates & docs
 
-- [Client & Transports Guide](https://github.com/bondiano/relega/blob/main/docs/client.md) · [Bot API 10.5](https://github.com/bondiano/relega/blob/main/docs/bot-api-10.5.md) · [Client Independence ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/client.md) · [Porting Notes](https://github.com/bondiano/relega/blob/main/crates/telegram-client/PORTING.md)
+- [Client & Transports Guide](https://bondiano.github.io/relega/docs/client/) · [Bot API 10.5](https://bondiano.github.io/relega/docs/bot-api-10.5/) · [Client Independence ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/client.md) · [Porting Notes](https://github.com/bondiano/relega/blob/main/crates/telegram-client/PORTING.md)
 - Transports & sibling crates: [`relega-telegram-types`](https://github.com/bondiano/relega/blob/main/crates/telegram-types/README.md) · [`relega-telegram-http`](https://github.com/bondiano/relega/blob/main/crates/telegram-http/README.md) · [`relega-telegram-reqwest`](https://github.com/bondiano/relega/blob/main/crates/telegram-reqwest/README.md) · [`relega-telegram-ureq`](https://github.com/bondiano/relega/blob/main/crates/telegram-ureq/README.md) · [`relega-tokio`](https://github.com/bondiano/relega/blob/main/crates/tokio/README.md)
 
 ## License

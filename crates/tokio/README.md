@@ -67,7 +67,7 @@ let outcome = ticket.await?;
 
 - Returning `None` from the key selector rejects the event before spawning an actor, returning `Rejected<Input>.update` to the caller.
 - Use `Registry::keyed_with_loader(program, load, route)` to load session state asynchronously (see [event tests](https://github.com/bondiano/relega/blob/main/crates/tokio/tests/events.rs)).
-- A ticket confirms admission into memory; dropping it stops observation while leaving queued work in the registry. Neither admission nor awaiting a ticket proves a remote client received a reply, nor does the loader automatically persist changes or deduplicate retries (see [acknowledgment boundaries](https://github.com/bondiano/relega/blob/main/docs/messaging.md#acknowledgments)).
+- A ticket confirms admission into memory; dropping it stops observation while leaving queued work in the registry. Neither admission nor awaiting a ticket proves a remote client received a reply, nor does the loader automatically persist changes or deduplicate retries (see [acknowledgment boundaries](https://bondiano.github.io/relega/docs/messaging/#acknowledgments)).
 
 <a id="running"></a>
 
@@ -160,7 +160,7 @@ Defaults: `offset = 0`, `timeout = 30s`, `limit = 100` (capped by free capacity;
 2. While 43 waits, 49 waits behind it. Only one batch stays in memory (no re-fetch, no duplicate dispatch of 44).
 3. Once 43 admits, cursor becomes `45`; once 49 admits, cursor becomes `50`, and the next poll starts without waiting for handlers to finish.
 
-In default in-memory mode, a crash can lose an admitted update or repeat a side effect. For crash-safe intake, opt into `Polling::durable_ingress` ([`SqliteDurableHost`](https://github.com/bondiano/relega/blob/main/crates/sqlite/README.md), verified across crashes in [`durable_turns.rs`](https://github.com/bondiano/relega/blob/main/crates/sqlite/tests/durable_turns.rs)) or `Polling::cluster_ingress` ([`relega-cluster-telegram`](https://github.com/bondiano/relega/blob/main/crates/cluster-telegram/README.md)). See [acknowledgment boundaries](https://github.com/bondiano/relega/blob/main/docs/telegram-guide.md#ack).
+In default in-memory mode, a crash can lose an admitted update or repeat a side effect. For crash-safe intake, opt into `Polling::durable_ingress` ([`SqliteDurableHost`](https://github.com/bondiano/relega/blob/main/crates/sqlite/README.md), verified across crashes in [`durable_turns.rs`](https://github.com/bondiano/relega/blob/main/crates/sqlite/tests/durable_turns.rs)) or `Polling::cluster_ingress` ([`relega-cluster-telegram`](https://github.com/bondiano/relega/blob/main/crates/cluster-telegram/README.md)). See [acknowledgment boundaries](https://bondiano.github.io/relega/docs/telegram-guide/#ack).
 
 ### Errors, lifecycle, and design notes
 
@@ -193,7 +193,7 @@ Key tests: [actors & shutdown](https://github.com/bondiano/relega/blob/main/crat
 
 ## Related crates & docs
 
-- [Operations Guide](https://github.com/bondiano/relega/blob/main/docs/operations.md) · [Telegram Guide](https://github.com/bondiano/relega/blob/main/docs/telegram-guide.md) · [Architecture](https://github.com/bondiano/relega/blob/main/docs/architecture.md) · [Session Actors ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/session-actors.md)
+- [Operations Guide](https://bondiano.github.io/relega/docs/operations/) · [Telegram Guide](https://bondiano.github.io/relega/docs/telegram-guide/) · [Architecture](https://bondiano.github.io/relega/docs/architecture/) · [Session Actors ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/session-actors.md)
 - Sibling crates: [`relega-core`](https://github.com/bondiano/relega/blob/main/crates/core/README.md) · [`relega-axum`](https://github.com/bondiano/relega/blob/main/crates/axum/README.md) · [`relega-telegram-client`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md) · [`relega-inspect`](https://github.com/bondiano/relega/blob/main/crates/inspect/README.md)
 
 ## License

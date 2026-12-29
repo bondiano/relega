@@ -126,7 +126,7 @@ Key tests: [loopback HTTP & disconnect semantics](https://github.com/bondiano/re
 
 ## Related crates & docs
 
-- [Client & Transports Guide](https://github.com/bondiano/relega/blob/main/docs/client.md) · [Architecture (HTTP & Runtime)](https://github.com/bondiano/relega/blob/main/docs/architecture.md#http-and-runtime) · [HTTP Transports ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/http-transports.md)
+- [Client & Transports Guide](https://bondiano.github.io/relega/docs/client/) · [Architecture (HTTP & Runtime)](https://bondiano.github.io/relega/docs/architecture/#http-and-runtime) · [HTTP Transports ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/http-transports.md)
 - Sibling crates: [`relega-telegram-client`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md) · [`relega-telegram-http`](https://github.com/bondiano/relega/blob/main/crates/telegram-http/README.md) · [`relega-telegram-ureq`](https://github.com/bondiano/relega/blob/main/crates/telegram-ureq/README.md)
 
 ## License

@@ -1,6 +1,6 @@
 # Portable Room Model (Device, WebSocket, and Cluster Simulation)
 
-[Project](../../README.md) · [Examples](../README.md) · [WebSocket Demo](../webchat/README.md) · [Cluster](../../docs/cluster.md) · [ESP32 Guide](../../docs/esp32.md)
+[Project](../../README.md) · [Examples](../README.md) · [WebSocket Demo](../webchat/README.md) · [Cluster](https://bondiano.github.io/relega/docs/cluster/) · [ESP32 Guide](https://bondiano.github.io/relega/docs/esp32/)
 
 The [room library](src/lib.rs) is `#![no_std]` with `alloc`. Its only normal dependency is `relega-core` with default features disabled. It provides three portable domain building blocks reused across embedded devices, WebSocket servers, and replicated clusters:
 
@@ -12,7 +12,7 @@ The text path calls `Room::decide` directly: every `/visit` counts a new arrival
 
 ## Firmware Integration (ESP32)
 
-The commands below cross-compile the library and [device adapter](examples/device.rs) as release `rlib` artifacts. Install the board toolchain first (see [ESP32 builds](../../docs/esp32.md#builds)).
+The commands below cross-compile the library and [device adapter](examples/device.rs) as release `rlib` artifacts. Install the board toolchain first (see [ESP32 builds](https://bondiano.github.io/relega/docs/esp32/#builds)).
 
 | Chip | Target | Build |
 | --- | --- | --- |
@@ -26,7 +26,7 @@ The commands below cross-compile the library and [device adapter](examples/devic
 ## Guarantees and Failure Boundaries
 
 - **Single unconfirmed fact gate (`tests/portable.rs`):** Submitting ID `42` with count `3` twice keeps `total = 3` and leaves the original pending fact intact. Submitting ID `42` with a different count returns `SubmitError::Conflict`. Submitting ID `45` while `42` is unacknowledged returns `SubmitError::Pending`. After acknowledging `42`, retrying `45` advances the total to `5`, and a late acknowledgment for `42` cannot retire `45`. Rejected commands retain their receipt without emitting a pending fact.
-- **Volatile RAM boundary on `Entity`:** An in-memory `Entity` loses state, receipts, and pending facts on power reset. See [ESP32 ownership roles](../../docs/esp32.md#roles), [`relega-device`](../../crates/device/README.md) for the host-verified `#![no_std]` `FlashStore` + MQTT 5 engine, and [flash persistence](../../docs/esp32.md#flash) for the host-vs-hardware evidence boundary.
+- **Volatile RAM boundary on `Entity`:** An in-memory `Entity` loses state, receipts, and pending facts on power reset. See [ESP32 ownership roles](https://bondiano.github.io/relega/docs/esp32/#roles), [`relega-device`](../../crates/device/README.md) for the host-verified `#![no_std]` `FlashStore` + MQTT 5 engine, and [flash persistence](https://bondiano.github.io/relega/docs/esp32/#flash) for the host-vs-hardware evidence boundary.
 - **CBOR wire compatibility (`tests/cbor_device.rs`):** Verifies the shared golden CBOR wire fixtures decode on the device side and apply cleanly into `Entity<i64, Room>`.
 - **Multi-host replication parity (`tests/replication.rs`):** Runs identical visits through a local `Entity` and a three-voter `Network::for_entities` cluster simulation (`Begin` -> pure `decide`/`evolve` -> `Finish`). Verifies planned ownership handoff before delivery, rejection of stale owner acknowledgments, duplicate retry convergence, and voter crash/restart recovery to the same total (`5`) with zero orphaned outbox entries. Live multi-process TCP+mTLS execution with external delivery lives in [`relega-cluster-net`](../../crates/cluster-net/src/lib.rs); tune explicit log compaction (`Event::Compact`) and receipt pruning (`Command::PruneReceipts`) before placing a voter on a constrained board.
 

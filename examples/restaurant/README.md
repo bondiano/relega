@@ -1,6 +1,6 @@
 # Bella Vista Restaurant Bot
 
-[Project](../../README.md) · [Examples](../README.md) · [Telegram Guide](../../docs/telegram-guide.md) · [Storage](../../docs/storage.md) · [Testing](../../docs/testing.md)
+[Project](../../README.md) · [Examples](../README.md) · [Telegram Guide](https://bondiano.github.io/relega/docs/telegram-guide/) · [Storage](https://bondiano.github.io/relega/docs/storage/) · [Testing](https://bondiano.github.io/relega/docs/testing/)
 
 Full-featured Telegram live-message dialog bot built with Relega's `dialog!` DSL, `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`, `DialogEnv`, `relega-i18n` TOML catalogs, SQLite operational-key commits, durable outbox tracking, and `insta` frame and graph snapshots.
 

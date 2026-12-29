@@ -5,29 +5,29 @@
 ## Core Entry Points
 
 - [README.md](README.md): Project overview, features, quick start, DSL overview, and crate map.
-- [docs/README.md](docs/README.md): Central documentation hub (`docs/SUMMARY.md` builds into `target/book` via `cargo relega book`).
-- [docs/bot-api-10.5.md](docs/bot-api-10.5.md): Bot API 10.5 features (`sendMessageDraft`, `RichMessage`, HTML widgets, `BotFullInfo`, `setMySettings`).
-- [docs/discord-guide.md](docs/discord-guide.md): Native Discord API v10 stack (552 schemas, 250 REST ops, Sans-I/O rate limiter & Gateway v10, Axum Ed25519 Interactions, Voice v8 + DAVE E2EE + pure-Rust Lavalink v4, Activities OAuth2 PKCE, Cluster Discord).
-- [docs/discord-dsl.md](docs/discord-dsl.md): Discord compile-time DSLs (`SlashCommands`, `SlashChoice`, `ContextCommands`, `CustomId`, `DiscordModal`, `ui!`, `embed!`, `md!`, `discord_dialog!`, `discord_conversation()`).
-- [docs/omni-channel.md](docs/omni-channel.md): Omni-Channel shared actors (`relega-omni`, `OmniCommands`, `omni_dialog!`, `OmniScreen`/`OmniForm`, `ChannelOptions`, atomic `/link <code>` `IdentityLinker`, `omni_conversation()`).
-- [docs/dsl.md](docs/dsl.md): Compile-time DSL guide (`dialog!`, `#[derive(DialogForm)]`, `#[derive(Scene)]`/`impl_scene!`, `#[derive(BotCommands)]`, `#[derive(CallbackData)]`, `text![]`, `t!`/`t_plural!`, `conversation()`).
-- [docs/router.md](docs/router.md): Declaration-order routing, matchers, commands, middleware, and `RoleChecker`.
-- [docs/client.md](docs/client.md): Transport-independent client (`reqwest`, `ureq`, `!Send`, custom), `ClientDefaults`, retries, `RequestQueue`, broadcasts, and multi-bot.
-- [docs/replies.md](docs/replies.md): `Ctx`, `text![]`/`StyledText`, `RichMessage`, native draft streaming, keyboards, and albums.
-- [docs/scenes.md](docs/scenes.md): Nonblocking short waits (`WaitHandle`) and pure/async scenes.
-- [docs/flows.md](docs/flows.md): Persistent flows (`FlowEngine`, `FlowRegistry`, subflows, fork/join, `DurableFlowDriver`).
-- [docs/dialogs.md](docs/dialogs.md): Live-message single-message dialogs (`dialog!`, `#[derive(DialogForm)]`, 9 widgets, nested subdialogs).
-- [docs/dependency-injection.md](docs/dependency-injection.md): `Provides<T>`/`Res<T>`, `TurnScope`, and `!Sync` `Grant<T>` capability proofs.
-- [docs/llm-guide.md](docs/llm-guide.md): Compact coding guide for LLMs generating idiomatic Relega Rust code.
-- [docs/telegram-guide.md](docs/telegram-guide.md): Deep links, inline mode, Stars/payments, i18n, Mini Apps, Business, metrics, and intake acknowledgment boundaries.
-- [docs/portable-agents.md](docs/portable-agents.md): Running stateful agents without Telegram (WebSockets, custom events, pure aggregates, and owner handoff).
-- [docs/architecture.md](docs/architecture.md): Layer boundaries, ownership model, actor lifecycle, and channel adapters.
-- [docs/storage.md](docs/storage.md): `KeyValueStore`, `DurableHost`, SQLite, PostgreSQL, Redis/Valkey, and session persistence.
-- [docs/testing.md](docs/testing.md): Deterministic `conversation()`, `stateful_telegram()`, `expect_call::<R>()`, and `DialogDriver`.
-- [docs/operations.md](docs/operations.md): Production deployment, webhooks, Telegram IP filtering, Prometheus `metrics`, and Grafana dashboard (`examples/grafana/relega.json`).
-- [docs/migration-from-teloxide.md](docs/migration-from-teloxide.md): Migrating from `teloxide` to Relega.
-- [docs/migration-from-aiogram.md](docs/migration-from-aiogram.md): Migrating from Python `aiogram` v3 to Relega.
-- [docs/migration-from-telega.md](docs/migration-from-telega.md): Migrating from `telega-gleam` to Relega.
+- [website/src/content/docs/docs/index.mdx](website/src/content/docs/docs/index.mdx): Central documentation hub (builds with Astro + Starlight into `target/book` via `cargo relega book`, published at https://bondiano.github.io/relega/).
+- [website/src/content/docs/docs/bot-api-10.5.md](website/src/content/docs/docs/bot-api-10.5.md): Bot API 10.5 features (`sendMessageDraft`, `RichMessage`, HTML widgets, `BotFullInfo`, `setMySettings`).
+- [website/src/content/docs/docs/discord-guide.md](website/src/content/docs/docs/discord-guide.md): Native Discord API v10 stack (552 schemas, 250 REST ops, Sans-I/O rate limiter & Gateway v10, Axum Ed25519 Interactions, Voice v8 + DAVE E2EE + pure-Rust Lavalink v4, Activities OAuth2 PKCE, Cluster Discord).
+- [website/src/content/docs/docs/discord-dsl.md](website/src/content/docs/docs/discord-dsl.md): Discord compile-time DSLs (`SlashCommands`, `SlashChoice`, `ContextCommands`, `CustomId`, `DiscordModal`, `ui!`, `embed!`, `md!`, `discord_dialog!`, `discord_conversation()`).
+- [website/src/content/docs/docs/omni-channel.md](website/src/content/docs/docs/omni-channel.md): Omni-Channel shared actors (`relega-omni`, `OmniCommands`, `omni_dialog!`, `OmniScreen`/`OmniForm`, `ChannelOptions`, atomic `/link <code>` `IdentityLinker`, `omni_conversation()`).
+- [website/src/content/docs/docs/dsl.md](website/src/content/docs/docs/dsl.md): Compile-time DSL guide (`dialog!`, `#[derive(DialogForm)]`, `#[derive(Scene)]`/`impl_scene!`, `#[derive(BotCommands)]`, `#[derive(CallbackData)]`, `text![]`, `t!`/`t_plural!`, `conversation()`).
+- [website/src/content/docs/docs/router.md](website/src/content/docs/docs/router.md): Declaration-order routing, matchers, commands, middleware, and `RoleChecker`.
+- [website/src/content/docs/docs/client.md](website/src/content/docs/docs/client.md): Transport-independent client (`reqwest`, `ureq`, `!Send`, custom), `ClientDefaults`, retries, `RequestQueue`, broadcasts, and multi-bot.
+- [website/src/content/docs/docs/replies.md](website/src/content/docs/docs/replies.md): `Ctx`, `text![]`/`StyledText`, `RichMessage`, native draft streaming, keyboards, and albums.
+- [website/src/content/docs/docs/scenes.md](website/src/content/docs/docs/scenes.md): Nonblocking short waits (`WaitHandle`) and pure/async scenes.
+- [website/src/content/docs/docs/flows.md](website/src/content/docs/docs/flows.md): Persistent flows (`FlowEngine`, `FlowRegistry`, subflows, fork/join, `DurableFlowDriver`).
+- [website/src/content/docs/docs/dialogs.md](website/src/content/docs/docs/dialogs.md): Live-message single-message dialogs (`dialog!`, `#[derive(DialogForm)]`, 9 widgets, nested subdialogs).
+- [website/src/content/docs/docs/dependency-injection.md](website/src/content/docs/docs/dependency-injection.md): `Provides<T>`/`Res<T>`, `TurnScope`, and `!Sync` `Grant<T>` capability proofs.
+- [website/src/content/docs/docs/llm-guide.md](website/src/content/docs/docs/llm-guide.md): Compact coding guide for LLMs generating idiomatic Relega Rust code.
+- [website/src/content/docs/docs/telegram-guide.md](website/src/content/docs/docs/telegram-guide.md): Deep links, inline mode, Stars/payments, i18n, Mini Apps, Business, metrics, and intake acknowledgment boundaries.
+- [website/src/content/docs/docs/portable-agents.md](website/src/content/docs/docs/portable-agents.md): Running stateful agents without Telegram (WebSockets, custom events, pure aggregates, and owner handoff).
+- [website/src/content/docs/docs/architecture.md](website/src/content/docs/docs/architecture.md): Layer boundaries, ownership model, actor lifecycle, and channel adapters.
+- [website/src/content/docs/docs/storage.md](website/src/content/docs/docs/storage.md): `KeyValueStore`, `DurableHost`, SQLite, PostgreSQL, Redis/Valkey, and session persistence.
+- [website/src/content/docs/docs/testing.md](website/src/content/docs/docs/testing.md): Deterministic `conversation()`, `stateful_telegram()`, `expect_call::<R>()`, and `DialogDriver`.
+- [website/src/content/docs/docs/operations.md](website/src/content/docs/docs/operations.md): Production deployment, webhooks, Telegram IP filtering, Prometheus `metrics`, and Grafana dashboard (`examples/grafana/relega.json`).
+- [website/src/content/docs/docs/migration-from-teloxide.md](website/src/content/docs/docs/migration-from-teloxide.md): Migrating from `teloxide` to Relega.
+- [website/src/content/docs/docs/migration-from-aiogram.md](website/src/content/docs/docs/migration-from-aiogram.md): Migrating from Python `aiogram` v3 to Relega.
+- [website/src/content/docs/docs/migration-from-telega.md](website/src/content/docs/docs/migration-from-telega.md): Migrating from `telega-gleam` to Relega.
 - [templates/bot/src/main.rs](templates/bot/src/main.rs): Minimal ready-to-run starter bot template.
 
 ## Workspace Crates

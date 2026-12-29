@@ -117,7 +117,7 @@ Key suite: [headless `TestBackend` MVU roundtrip across all 7 screens, modals, `
 
 ## Related crates & docs
 
-- [Operations Guide](https://github.com/bondiano/relega/blob/main/docs/operations.md) · [Development (DX)](https://github.com/bondiano/relega/blob/main/docs/dx.md)
+- [Operations Guide](https://bondiano.github.io/relega/docs/operations/) · [Development (DX)](https://bondiano.github.io/relega/docs/dx/)
 - Companion server & instrumented crates: [`relega-inspect`](https://github.com/bondiano/relega/blob/main/crates/inspect/README.md) · [`relega-tokio`](https://github.com/bondiano/relega/blob/main/crates/tokio/README.md) · [`relega-storage`](https://github.com/bondiano/relega/blob/main/crates/storage/README.md) · [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md)
 
 ## License

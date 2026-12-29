@@ -1,0 +1,793 @@
+/* Starlight Docs Overrides
+ * Electronics + Universes visual language:
+ * - Full-width header with scroll-linked reading progress hairline
+ * - PCB via-pad + signal-bus collapsible sidebar in the 5 Relega Atlas layer colors
+ * - PCB trace section marker above H1
+ * - Full-border callouts (no one-sided stripe), crisp tables, drafting-grid diagram cards + zoom lightbox
+ */
+
+/* ── Header integration inside Starlight's fixed .header ─────────────────── */
+
+.page > header.header {
+  padding: 0 !important;
+  border-bottom: 1px solid var(--relega-line);
+  background: var(--relega-bg);
+  view-transition-name: relega-header;
+}
+
+/* Scroll-linked reading progress line along header bottom */
+.page > header.header::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  bottom: -1px;
+  width: 100%;
+  height: 2px;
+  background: var(--relega-accent);
+  transform-origin: 0 50%;
+  transform: scaleX(0);
+  pointer-events: none;
+}
+
+@supports (animation-timeline: scroll()) {
+  .page > header.header::after {
+    animation-name: relega-read-progress;
+    animation-timing-function: linear;
+    animation-fill-mode: both;
+    animation-timeline: scroll(root);
+  }
+}
+
+@keyframes relega-read-progress {
+  to {
+    transform: scaleX(1);
+  }
+}
+
+@media (max-width: 49.999rem) {
+  :root[data-has-sidebar] .page > header.header {
+    padding-inline-end: calc(var(--sl-menu-button-size) + 1rem) !important;
+  }
+}
+
+/* Mobile menu button styling in Starlight 0.43 (Popover API) */
+button.sl-menu-button {
+  top: calc((var(--relega-header-h) - 36px) / 2) !important;
+  inset-inline-end: 0.85rem !important;
+  width: 36px !important;
+  height: 36px !important;
+  padding: 0 !important;
+  align-items: center !important;
+  justify-content: center !important;
+  border-radius: 9px !important;
+  border: 1px solid var(--relega-line) !important;
+  background-color: var(--relega-surface) !important;
+  color: var(--relega-text) !important;
+  box-shadow: none !important;
+}
+
+button.sl-menu-button:hover,
+button.sl-menu-button:has(~ :popover-open) {
+  border-color: var(--relega-line-strong) !important;
+  background-color: var(--relega-tint) !important;
+  color: var(--relega-accent) !important;
+}
+
+/* ── Sidebar: PCB Via-Pads + Signal Bus ─────────────────────────────────── */
+
+.sidebar-pane {
+  background: var(--relega-paper) !important;
+  border-inline-end: 1px solid var(--relega-line) !important;
+  view-transition-name: relega-docs-sidebar;
+}
+
+.sidebar-content {
+  padding: 1.1rem 0.9rem 2.75rem 1.05rem !important;
+  gap: 0.25rem !important;
+}
+
+.relega-sidebar-nav {
+  --bus-x: 0.72rem;
+  --bus-indent: 1.8rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+/* Top-level Intro / standalone doc link */
+.relega-nav-root-link {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  min-height: 36px;
+  padding: 0.35rem 0.65rem 0.35rem var(--bus-indent);
+  border-radius: 8px;
+  color: var(--relega-prose);
+  font-size: 0.92rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  text-decoration: none;
+  margin-bottom: 0.35rem;
+  transition: background-color 140ms var(--relega-ease), color 140ms var(--relega-ease);
+}
+
+.relega-nav-root-link:hover {
+  background: var(--relega-surface-hover);
+  color: var(--relega-text);
+}
+
+.relega-nav-root-link[aria-current='page'] {
+  background: var(--relega-tint);
+  color: var(--relega-accent);
+}
+
+/* Via-pad node for root link */
+.relega-nav-root-link::before {
+  content: '';
+  position: absolute;
+  left: var(--bus-x);
+  top: 50%;
+  width: 11px;
+  height: 11px;
+  margin: -5.5px 0 0 -5.5px;
+  border-radius: 50%;
+  border: 2px solid var(--relega-accent);
+  background: var(--relega-paper);
+  transition: background-color 150ms var(--relega-ease), transform 150ms var(--relega-ease);
+}
+
+.relega-nav-root-link[aria-current='page']::before {
+  background: var(--relega-accent);
+  box-shadow: 0 0 0 2.5px var(--relega-paper);
+}
+
+/* Collapsible PCB track group */
+.relega-nav-group {
+  --bus-soft: color-mix(in srgb, var(--track) 46%, var(--relega-paper));
+  margin: 0.1rem 0;
+}
+
+.relega-nav-group > summary {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 38px;
+  padding: 0.25rem 0.5rem 0.25rem var(--bus-indent);
+  border-radius: 8px;
+  color: var(--relega-text);
+  font-size: 0.91rem;
+  font-weight: 700;
+  letter-spacing: -0.012em;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: background-color 140ms var(--relega-ease), color 140ms var(--relega-ease);
+}
+
+.relega-nav-group > summary::-webkit-details-marker {
+  display: none;
+}
+
+.relega-nav-group > summary:hover {
+  background: color-mix(in srgb, var(--track) 8%, transparent);
+}
+
+/* PCB Via-Pad / Relay Contact on group summary */
+.relega-nav-pad {
+  position: absolute;
+  left: var(--bus-x);
+  top: 50%;
+  width: 14px;
+  height: 14px;
+  margin: -7px 0 0 -7px;
+  border-radius: 50%;
+  border: 2px solid var(--track);
+  background: var(--relega-paper);
+  display: grid;
+  place-items: center;
+  transition: transform 170ms var(--relega-ease), background-color 170ms var(--relega-ease);
+}
+
+.relega-nav-pad::after {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--track);
+  opacity: 0.45;
+  transform: scale(0.7);
+  transition: opacity 160ms var(--relega-ease), transform 160ms var(--relega-ease);
+}
+
+.relega-nav-group > summary:hover .relega-nav-pad::after {
+  opacity: 0.85;
+  transform: scale(0.95);
+}
+
+/* Energized/closed relay contact when expanded */
+.relega-nav-group[open] > summary .relega-nav-pad {
+  background: color-mix(in srgb, var(--track) 16%, var(--relega-paper));
+}
+
+.relega-nav-group[open] > summary .relega-nav-pad::after {
+  opacity: 1;
+  transform: scale(1.1);
+}
+
+.relega-nav-label {
+  min-width: 0;
+  line-height: 1.3;
+}
+
+.relega-nav-count {
+  margin-inline-start: auto;
+  font-size: 0.72rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  color: var(--relega-quiet);
+  padding: 0.08rem 0.38rem;
+  border-radius: 5px;
+  background: var(--relega-surface);
+}
+
+.relega-nav-chevron {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-right: 1.6px solid var(--relega-quiet);
+  border-bottom: 1.6px solid var(--relega-quiet);
+  transform: rotate(-45deg);
+  transition: transform 160ms var(--relega-ease), border-color 160ms var(--relega-ease);
+}
+
+.relega-nav-group[open] > summary .relega-nav-chevron {
+  transform: rotate(45deg);
+  border-color: var(--track);
+}
+
+/* Nested items along vertical PCB signal bus */
+.relega-nav-list {
+  position: relative;
+  list-style: none;
+  margin: 0.1rem 0 0.5rem;
+  padding: 0.1rem 0 0.55rem var(--bus-indent);
+}
+
+/* Vertical copper/layer signal trace */
+.relega-nav-list::before {
+  content: '';
+  position: absolute;
+  left: calc(var(--bus-x) - 1px);
+  top: -0.35rem;
+  bottom: 7px;
+  width: 2px;
+  background: var(--bus-soft);
+}
+
+/* Terminal end-pad on signal trace */
+.relega-nav-list::after {
+  content: '';
+  position: absolute;
+  left: calc(var(--bus-x) - 3.5px);
+  bottom: 2px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.8px solid var(--bus-soft);
+  background: var(--relega-paper);
+}
+
+.relega-nav-list li {
+  margin: 1px 0;
+}
+
+.relega-nav-list a {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-height: 31px;
+  margin-inline-start: -0.45rem;
+  padding: 0.28rem 0.55rem 0.28rem 0.55rem;
+  border-radius: 7px;
+  color: var(--relega-muted);
+  font-size: 0.87rem;
+  font-weight: 550;
+  line-height: 1.35;
+  text-decoration: none;
+  transition: background-color 140ms var(--relega-ease), color 140ms var(--relega-ease);
+}
+
+/* Solder pad on the vertical signal trace */
+.relega-nav-list a::before {
+  content: '';
+  position: absolute;
+  left: calc(var(--bus-x) - var(--bus-indent) + 0.45rem);
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  margin: -3.5px 0 0 -3.5px;
+  border-radius: 50%;
+  border: 1.8px solid var(--bus-soft);
+  background: var(--relega-paper);
+  transition: border-color 140ms var(--relega-ease), background-color 140ms var(--relega-ease), transform 140ms var(--relega-ease);
+}
+
+.relega-nav-list a:hover {
+  color: var(--relega-text);
+  background: color-mix(in srgb, var(--track) 7%, transparent);
+  text-decoration: none;
+}
+
+.relega-nav-list a:hover::before {
+  border-color: var(--track);
+  background: color-mix(in srgb, var(--track) 28%, var(--relega-paper));
+}
+
+.relega-nav-list a[aria-current='page'] {
+  color: var(--relega-text);
+  background: color-mix(in srgb, var(--track) 13%, transparent);
+  font-weight: 700;
+}
+
+.relega-nav-list a[aria-current='page']::before {
+  width: 10px;
+  height: 10px;
+  margin: -5px 0 0 -5px;
+  border: 0;
+  background: var(--track);
+  box-shadow: 0 0 0 2.5px var(--relega-paper);
+}
+
+/* Subtle 45-degree tap spur from active node to active page row */
+.relega-nav-list a[aria-current='page']::after {
+  content: '';
+  position: absolute;
+  left: calc(var(--bus-x) - var(--bus-indent) + 0.45rem + 5px);
+  top: 50%;
+  width: 10px;
+  height: 2px;
+  margin-top: -1px;
+  background: var(--track);
+  border-radius: 1px;
+}
+
+/* ── Section PCB Trace above Page H1 ────────────────────────────────────── */
+
+.relega-section-bus {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin: 0.25rem 0 0.65rem;
+  color: var(--relega-muted);
+  font-size: 0.84rem;
+  font-weight: 700;
+  letter-spacing: -0.005em;
+}
+
+.relega-section-trace {
+  display: inline-flex;
+  align-items: center;
+  color: var(--track);
+  flex-shrink: 0;
+}
+
+.relega-section-trace svg {
+  width: 44px;
+  height: 14px;
+  display: block;
+}
+
+.relega-page-title {
+  margin: 0 !important;
+  font-size: clamp(1.95rem, 3.2vw, 2.55rem) !important;
+  font-weight: 800 !important;
+  line-height: 1.14 !important;
+  letter-spacing: -0.035em !important;
+  color: var(--relega-text) !important;
+  text-wrap: balance;
+}
+
+.relega-page-lead {
+  margin: 0.8rem 0 0;
+  max-width: 64ch;
+  font-size: 1.04rem;
+  line-height: 1.62;
+  color: var(--relega-muted);
+}
+
+/* ── Reading Column & Typography ────────────────────────────────────────── */
+
+.content-panel {
+  border-top: 0 !important;
+  padding: 1.75rem clamp(1.1rem, 2.5vw, 2.25rem) !important;
+}
+
+.content-panel + .content-panel {
+  padding-top: 0.5rem !important;
+  border-top: 1px solid var(--relega-line) !important;
+}
+
+.sl-markdown-content {
+  font-size: 0.985rem;
+  line-height: 1.72;
+  color: var(--relega-prose);
+}
+
+.sl-markdown-content :is(p, li) {
+  max-width: 72ch;
+}
+
+.sl-markdown-content h2 {
+  margin-top: 2.75rem;
+  font-size: 1.55rem;
+  font-weight: 800;
+  letter-spacing: -0.028em;
+  color: var(--relega-text);
+  line-height: 1.22;
+}
+
+.sl-markdown-content h3 {
+  margin-top: 2rem;
+  font-size: 1.2rem;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  color: var(--relega-text);
+}
+
+.sl-markdown-content h4 {
+  margin-top: 1.5rem;
+  font-size: 1.02rem;
+  font-weight: 700;
+  color: var(--relega-text);
+}
+
+.sl-markdown-content strong {
+  color: var(--relega-text);
+  font-weight: 700;
+}
+
+.sl-markdown-content a {
+  color: var(--relega-accent);
+  font-weight: 550;
+  text-underline-offset: 0.22em;
+}
+
+.sl-markdown-content a:hover {
+  color: var(--relega-accent-hover);
+}
+
+.sl-markdown-content :not(pre) > code {
+  background: var(--relega-surface);
+  border: 1px solid var(--relega-code-border);
+  border-radius: 5px;
+  padding: 0.12em 0.38em;
+  font-size: 0.86em;
+  font-weight: 500;
+  color: var(--relega-text);
+}
+
+.sl-markdown-content a > code {
+  color: var(--relega-accent);
+  background: var(--relega-tint);
+  border-color: transparent;
+}
+
+/* ── Full-border Semantic Callouts (no one-sided stripe!) ───────────────── */
+
+.starlight-aside {
+  border-inline-start: 1px solid var(--relega-line) !important;
+  border: 1px solid var(--relega-line) !important;
+  border-radius: 12px !important;
+  padding: 1rem 1.2rem !important;
+  background: var(--relega-paper) !important;
+}
+
+.starlight-aside--note {
+  background: color-mix(in srgb, var(--relega-layer-channels) 6%, var(--relega-bg)) !important;
+  border-color: color-mix(in srgb, var(--relega-layer-channels) 28%, var(--relega-line)) !important;
+}
+.starlight-aside--note .starlight-aside__title {
+  color: var(--relega-layer-channels) !important;
+}
+
+.starlight-aside--tip {
+  background: color-mix(in srgb, var(--relega-layer-core) 7%, var(--relega-bg)) !important;
+  border-color: color-mix(in srgb, var(--relega-layer-core) 30%, var(--relega-line)) !important;
+}
+.starlight-aside--tip .starlight-aside__title {
+  color: var(--relega-layer-core) !important;
+}
+
+.starlight-aside--caution {
+  background: color-mix(in srgb, var(--relega-layer-storage) 7%, var(--relega-bg)) !important;
+  border-color: color-mix(in srgb, var(--relega-layer-storage) 30%, var(--relega-line)) !important;
+}
+.starlight-aside--caution .starlight-aside__title {
+  color: var(--relega-layer-storage) !important;
+}
+
+.starlight-aside--danger {
+  background: color-mix(in srgb, var(--relega-layer-cluster) 7%, var(--relega-bg)) !important;
+  border-color: color-mix(in srgb, var(--relega-layer-cluster) 30%, var(--relega-line)) !important;
+}
+.starlight-aside--danger .starlight-aside__title {
+  color: var(--relega-layer-cluster) !important;
+}
+
+.starlight-aside__title {
+  font-size: 0.88rem !important;
+  font-weight: 750 !important;
+  letter-spacing: -0.005em;
+}
+
+/* ── Tables ─────────────────────────────────────────────────────────────── */
+
+.sl-markdown-content table {
+  display: table;
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--relega-line);
+  border-radius: 11px;
+  overflow: hidden;
+  font-size: 0.9rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.sl-markdown-content th {
+  background: var(--relega-surface);
+  color: var(--relega-text);
+  font-weight: 750;
+  font-size: 0.82rem;
+  padding: 0.65rem 0.85rem;
+  border-bottom: 1px solid var(--relega-line);
+  text-align: left;
+}
+
+.sl-markdown-content td {
+  padding: 0.65rem 0.85rem;
+  border-bottom: 1px solid var(--relega-line);
+  color: var(--relega-prose);
+  vertical-align: top;
+}
+
+.sl-markdown-content tr:last-child td {
+  border-bottom: 0;
+}
+
+.sl-markdown-content tbody tr:nth-child(2n) {
+  background: color-mix(in srgb, var(--relega-surface) 42%, transparent);
+}
+
+/* ── D2 / TLA+ Diagram Cards & Zoom Lightbox ────────────────────────────── */
+
+.sl-markdown-content img[src*='diagrams/'] {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  max-height: 620px;
+  margin: 1.5rem auto;
+  padding: 1rem;
+  border-radius: 12px;
+  border: 1px solid var(--relega-line);
+  background-color: #f8faff;
+  background-image: radial-gradient(#dce4f2 0.85px, transparent 1px);
+  background-size: 18px 18px;
+  cursor: zoom-in;
+  transition: border-color 160ms var(--relega-ease), box-shadow 160ms var(--relega-ease);
+}
+
+.sl-markdown-content img[src*='diagrams/']:hover {
+  border-color: var(--relega-accent);
+  box-shadow: var(--relega-shadow-md);
+}
+
+:root[data-theme='dark'] .sl-markdown-content img[src*='diagrams/'] {
+  background-color: #eef3fb;
+  border-color: var(--relega-line-strong);
+}
+
+dialog.relega-lightbox {
+  max-width: 95vw;
+  max-height: 92vh;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--relega-line-strong);
+  border-radius: 16px;
+  background: var(--relega-bg);
+  color: var(--relega-text);
+  box-shadow: var(--relega-shadow-dialog);
+  overflow: hidden;
+}
+
+dialog.relega-lightbox::backdrop {
+  background: rgba(6, 11, 24, 0.78);
+  backdrop-filter: blur(4px);
+}
+
+.relega-lightbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.75rem 1.1rem;
+  border-bottom: 1px solid var(--relega-line);
+  background: var(--relega-paper);
+}
+
+.relega-lightbox-caption {
+  font-size: 0.88rem;
+  font-weight: 650;
+  color: var(--relega-muted);
+}
+
+.relega-lightbox-body {
+  padding: 1.25rem;
+  overflow: auto;
+  max-height: calc(92vh - 58px);
+  background-color: #f8faff;
+  background-image: radial-gradient(#dce4f2 0.85px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.relega-lightbox-body img {
+  display: block;
+  max-width: none;
+  max-height: 78vh;
+  margin: 0 auto;
+}
+
+/* ── Right-hand TOC ─────────────────────────────────────────────────────── */
+
+.right-sidebar {
+  border-inline-start: 1px solid var(--relega-line) !important;
+}
+
+.right-sidebar-panel h2 {
+  font-size: 0.76rem !important;
+  font-weight: 750 !important;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--relega-quiet) !important;
+  margin-bottom: 0.65rem !important;
+}
+
+.right-sidebar-panel a {
+  font-size: 0.82rem !important;
+  color: var(--relega-muted) !important;
+  border-radius: 6px;
+  padding: 0.25rem 0.5rem !important;
+  transition: color 140ms var(--relega-ease), background-color 140ms var(--relega-ease);
+}
+
+.right-sidebar-panel a:hover {
+  color: var(--relega-text) !important;
+  background: var(--relega-surface);
+}
+
+.right-sidebar-panel a[aria-current='true'] {
+  color: var(--relega-accent) !important;
+  background: var(--relega-tint);
+  font-weight: 700 !important;
+}
+
+/* ── Prev / Next Pagination Cards ───────────────────────────────────────── */
+
+.relega-pager {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem;
+  margin-top: 2rem;
+}
+
+.relega-pager-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+  padding: 0.95rem 1.15rem;
+  border-radius: 12px;
+  border: 1px solid var(--relega-line);
+  background: var(--relega-bg);
+  text-decoration: none;
+  transition: border-color 150ms var(--relega-ease), background-color 150ms var(--relega-ease), transform 150ms var(--relega-ease);
+}
+
+.relega-pager-card:hover {
+  border-color: var(--relega-accent);
+  background: var(--relega-tint);
+  transform: translateY(-1px);
+  text-decoration: none;
+}
+
+.relega-pager-card--next {
+  grid-column: 2;
+  text-align: right;
+}
+
+.relega-pager-dir {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--relega-muted);
+}
+
+.relega-pager-title {
+  font-size: 0.98rem;
+  font-weight: 750;
+  letter-spacing: -0.015em;
+  color: var(--relega-text);
+}
+
+.relega-pager-card:hover .relega-pager-title {
+  color: var(--relega-accent);
+}
+
+@media (max-width: 640px) {
+  .relega-pager {
+    grid-template-columns: 1fr;
+  }
+  .relega-pager-card--next {
+    grid-column: 1;
+    text-align: left;
+  }
+}
+
+/* ── Docs Intro Hub Cards (used inside docs/index.mdx & ru/docs/index.mdx) ── */
+
+.relega-hub-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem;
+  margin: 1.5rem 0 2rem;
+}
+
+@media (max-width: 720px) {
+  .relega-hub-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.relega-hub-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 1.15rem 1.25rem;
+  border-radius: 12px;
+  border: 1px solid var(--relega-line);
+  background: var(--relega-paper);
+  text-decoration: none !important;
+  transition: border-color 160ms var(--relega-ease), transform 160ms var(--relega-ease), background-color 160ms var(--relega-ease);
+}
+
+.relega-hub-card:hover {
+  border-color: var(--track, var(--relega-accent));
+  background: var(--relega-bg);
+  transform: translateY(-1px);
+}
+
+.relega-hub-card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  color: var(--relega-text);
+  font-size: 0.98rem;
+  font-weight: 750;
+  letter-spacing: -0.015em;
+}
+
+.relega-hub-pad {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid var(--track, var(--relega-accent));
+  background: color-mix(in srgb, var(--track, var(--relega-accent)) 22%, transparent);
+  flex-shrink: 0;
+}
+
+.relega-hub-card p {
+  margin: 0 !important;
+  font-size: 0.88rem;
+  line-height: 1.55;
+  color: var(--relega-muted);
+}

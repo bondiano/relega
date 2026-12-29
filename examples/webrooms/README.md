@@ -1,6 +1,6 @@
 # Authenticated WebSocket Rooms with Recovery
 
-[Project](../../README.md) · [Examples](../README.md) · [Messaging & Recovery](../../docs/messaging.md) · [Storage](../../docs/storage.md) · [Cluster](../../docs/cluster.md)
+[Project](../../README.md) · [Examples](../README.md) · [Messaging & Recovery](https://bondiano.github.io/relega/docs/messaging/) · [Storage](https://bondiano.github.io/relega/docs/storage/) · [Cluster](https://bondiano.github.io/relega/docs/cluster/)
 
 Multi-user authenticated WebSocket rooms built on Relega's portable actor stack (`#[actor]`, `DynActors`, `ActorSystem`, `DurableActors`, `DynDurableHost`, `EntityExecutor` / `ClusterAggregate`, `TopicHub`, and `relega-axum::ws`) — with **zero Telegram dependencies**.
 

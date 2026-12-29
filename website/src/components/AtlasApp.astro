@@ -1,0 +1,115 @@
+---
+import '../styles/tokens.css';
+import '../styles/header.css';
+import '../styles/atlas.css';
+import SiteHeader from './SiteHeader.astro';
+import { ATLAS_DATA } from '../lib/atlas-data';
+import { UI_COPY, alternateLocaleUrl, withBase, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const bundle = ATLAS_DATA[locale];
+const t = UI_COPY[locale];
+const pathname = Astro.url.pathname;
+const enAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'en')}`;
+const ruAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'ru')}`;
+---
+
+<!doctype html>
+<html lang={locale} data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>{bundle.metaTitle}</title>
+    <meta name="description" content={bundle.metaDescription} />
+    <link rel="icon" href={withBase('/favicon.svg')} type="image/svg+xml" />
+    <link rel="alternate" hreflang="en" href={enAlt} />
+    <link rel="alternate" hreflang="ru" href={ruAlt} />
+    <meta property="og:title" content={bundle.metaTitle} />
+    <meta property="og:description" content={bundle.metaDescription} />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Relega" />
+    <meta property="og:image" content="https://bondiano.github.io/relega/social-preview.png" />
+    <script is:inline>
+      (() => {
+        try {
+          const stored = localStorage.getItem('starlight-theme');
+          const theme =
+            stored === 'dark' || stored === 'light'
+              ? stored
+              : window.matchMedia('(prefers-color-scheme: dark)').matches
+                ? 'dark'
+                : 'light';
+          document.documentElement.dataset.theme = theme;
+        } catch {}
+      })();
+    </script>
+  </head>
+  <body class="relega-atlas" data-atlas-locale={locale}>
+    <header class="relega-masthead-outer">
+      <SiteHeader
+        locale={locale}
+        active="atlas"
+        pathname={pathname}
+        searchMode="atlas"
+        includeMobileDrawer={true}
+      />
+    </header>
+
+    <div class="atlas-subbar">
+      <nav id="navigation" class="atlas-subnav" aria-label={t.menu}></nav>
+    </div>
+
+    <div class="atlas-root">
+      <main id="page" tabindex="-1"></main>
+
+      <dialog id="search" aria-label={t.search}>
+        <div class="search-line">
+          <span data-icon="search"></span>
+          <input
+            id="query"
+            type="search"
+            autocomplete="off"
+            placeholder={bundle.ui.searchPlaceholder}
+            aria-label={t.search}
+            aria-controls="hits"
+          />
+          <button
+            type="button"
+            class="icon-button"
+            data-icon="close"
+            aria-label={t.close}
+            data-action="close-search"
+          />
+        </div>
+        <div id="hits"></div>
+      </dialog>
+
+      <div id="toast" role="status"></div>
+      <noscript>
+        <p style="padding:2rem">
+          {
+            locale === 'ru'
+              ? 'Включите JavaScript для интерактивной карты.'
+              : 'Enable JavaScript for the interactive architecture map.'
+          }
+          {' '}
+          <a href={withBase(locale === 'ru' ? '/ru/docs/architecture/' : '/docs/architecture/')}>
+            {locale === 'ru' ? 'Текстовая документация' : 'Architecture guide'}
+          </a>
+        </p>
+      </noscript>
+    </div>
+
+    <script>
+      import { mountAtlas } from '../lib/atlas-client';
+
+      const locale = document.body.dataset.atlasLocale === 'ru' ? 'ru' : 'en';
+      mountAtlas(locale);
+    </script>
+  </body>
+</html>

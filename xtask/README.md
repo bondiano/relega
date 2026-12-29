@@ -1,10 +1,10 @@
 # xtask
 
-[Project root](../README.md) · [Development (DX)](../docs/dx.md) · [Architecture](../docs/architecture.md) · [just recipes](../justfile)
+[Project root](../README.md) · [Development (DX)](https://bondiano.github.io/relega/docs/dx/) · [Architecture](https://bondiano.github.io/relega/docs/architecture/) · [just recipes](../justfile)
 
 Workspace automation, guardrails, and codegen utility. Invoked from the repository root as `cargo relega <command>` or `cargo xtask <command>` (configured in [`.cargo/config.toml`](../.cargo/config.toml)).
 
-See [the command reference](../docs/dx.md#cargo-relega-command-reference) for arguments and [behavior checks](../docs/dx.md#behavior) for the smallest relevant test. `cargo relega --help` and `cargo relega test --help` list the implemented subcommands and suites.
+See [the command reference](https://bondiano.github.io/relega/docs/dx/#cargo-relega-command-reference) for arguments and [behavior checks](https://bondiano.github.io/relega/docs/dx/#behavior) for the smallest relevant test. `cargo relega --help` and `cargo relega test --help` list the implemented subcommands and suites.
 
 ## Boundaries and dependencies
 
@@ -45,6 +45,6 @@ cargo relega check
 | `test backends` | Live Docker verification of [`relega-postgres`](../crates/postgres/README.md) (PostgreSQL 17, including durable turn and compaction child-process crash matrices) and [`relega-redis`](../crates/redis/README.md) (Redis 7.4 and Valkey 8 separately) with zero skips |
 | `tla` | Exhaustive TLC model checking across `RelegaConsensus.tla`, `RelegaOwnershipHandoff.tla`, and `RelegaReconfigCompaction.tla` (`3->3`/`3->5`/`5->3`) |
 | `bench` | Release-mode cluster actor load, 100k-key scale, isolation, and auto-migration benchmarks (`crates/cluster-net/tests/cluster_bench.rs`) |
-| `check` | Run `lint`, `cargo test --workspace --locked`, opt-in feature suites (`cbor-fixtures`, `relega-flow` default/`dialog`, `relega-testing/dialog`, `relega-i18n` default/`telegram`, `relega/regex`, `durable`), and `doc` (denying Rustdoc warnings). `test backends`, `tla`, `bench`, [board builds](../docs/esp32.md#builds), and Markdown links run separately |
+| `check` | Run `lint`, `cargo test --workspace --locked`, opt-in feature suites (`cbor-fixtures`, `relega-flow` default/`dialog`, `relega-testing/dialog`, `relega-i18n` default/`telegram`, `relega/regex`, `durable`), and `doc` (denying Rustdoc warnings). `test backends`, `tla`, `bench`, [board builds](https://bondiano.github.io/relega/docs/esp32/#builds), and Markdown links run separately |
 
 `api-watch` uses upstream network access and runs independently of `check`.

@@ -110,7 +110,7 @@ Key suites: [KV conformance](https://github.com/bondiano/relega/blob/main/crates
 
 ## Related crates & docs
 
-- [Storage & Persistence Guide](https://github.com/bondiano/relega/blob/main/docs/storage.md#backends) · [Operations Guide](https://github.com/bondiano/relega/blob/main/docs/operations.md) · [Group Bot Example](https://github.com/bondiano/relega/blob/main/examples/group/README.md) · [Restaurant Example](https://github.com/bondiano/relega/blob/main/examples/restaurant/README.md)
+- [Storage & Persistence Guide](https://bondiano.github.io/relega/docs/storage/#backends) · [Operations Guide](https://bondiano.github.io/relega/docs/operations/) · [Group Bot Example](https://github.com/bondiano/relega/blob/main/examples/group/README.md) · [Restaurant Example](https://github.com/bondiano/relega/blob/main/examples/restaurant/README.md)
 - Sibling backends: [`relega-storage`](https://github.com/bondiano/relega/blob/main/crates/storage/README.md) · [`relega-postgres`](https://github.com/bondiano/relega/blob/main/crates/postgres/README.md) · [`relega-redis`](https://github.com/bondiano/relega/blob/main/crates/redis/README.md)
 
 ## License

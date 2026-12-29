@@ -1,0 +1,288 @@
+/* Relega Design System Tokens
+ * Visual DNA: Atlas crisp drafting paper & 5 layer colors + Cosmic Navy-Slate dark theme
+ * Typography: Self-hosted Manrope (Latin + Cyrillic) & JetBrains Mono (Latin + Cyrillic)
+ */
+
+@font-face {
+  font-family: 'Manrope';
+  src: url('/relega/fonts/manrope-latin.woff2') format('woff2');
+  font-weight: 400 800;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Manrope';
+  src: url('/relega/fonts/manrope-cyrillic.woff2') format('woff2');
+  font-weight: 400 800;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/relega/fonts/jetbrains-mono-latin.woff2') format('woff2');
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/relega/fonts/jetbrains-mono-latin-ext.woff2') format('woff2');
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/relega/fonts/jetbrains-mono-cyrillic.woff2') format('woff2');
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+
+:root,
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  --relega-font-sans: 'Manrope', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --relega-font-mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  --relega-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --relega-header-h: 64px;
+
+  /* Light surfaces — Relega Atlas crisp engineering paper */
+  --relega-bg: #ffffff;
+  --relega-paper: #f8faff;
+  --relega-surface: #f2f5fb;
+  --relega-surface-hover: #e9effa;
+  --relega-chrome: #ffffff;
+  --relega-dots: #d8e1f0;
+  --relega-code-bg: #f8faff;
+  --relega-code-border: #dfe6f2;
+
+  /* Light ink & rules */
+  --relega-text: #161d2e;
+  --relega-prose: #313f57;
+  --relega-muted: #54627a;
+  --relega-quiet: #67768f;
+  --relega-line: #e3e8f1;
+  --relega-line-strong: #cbd5e6;
+
+  /* Primary relay-blue & semantic accents */
+  --relega-accent: #235ce9;
+  --relega-accent-hover: #1749c6;
+  --relega-button: #245eed;
+  --relega-button-hover: #154bd6;
+  --relega-tint: #edf3ff;
+  --relega-selection-bg: #c6dcff;
+  --relega-selection-fg: #102452;
+
+  /* Contrast sign panel (Flick-inspired engineering console/callout plate) */
+  --relega-sign-bg: #131b2e;
+  --relega-sign-fg: #f3f6fc;
+  --relega-sign-muted: #9eb0cc;
+
+  /* 5 Relega Atlas layer colors */
+  --relega-layer-channels: #1d63cb;
+  --relega-layer-runtime: #7240c8;
+  --relega-layer-core: #007566;
+  --relega-layer-storage: #a55005;
+  --relega-layer-cluster: #c32654;
+
+  /* Status colors */
+  --relega-green: #117c5c;
+  --relega-amber: #985400;
+
+  /* Elevation */
+  --relega-shadow-sm: 0 2px 6px rgba(20, 35, 72, 0.05), 0 0 0 1px rgba(24, 42, 82, 0.06);
+  --relega-shadow-md: 0 6px 20px rgba(20, 35, 72, 0.08), 0 0 0 1px rgba(24, 42, 82, 0.07);
+  --relega-shadow-dialog: 0 24px 72px rgba(10, 20, 46, 0.24);
+
+  /* Starlight token bridge */
+  --sl-font: var(--relega-font-sans);
+  --sl-font-mono: var(--relega-font-mono);
+  --sl-nav-height: var(--relega-header-h);
+  --sl-sidebar-width: 18.25rem;
+  --sl-content-width: 49rem;
+  --sl-color-white: var(--relega-text);
+  --sl-color-gray-1: #232d42;
+  --sl-color-gray-2: var(--relega-prose);
+  --sl-color-gray-3: var(--relega-muted);
+  --sl-color-gray-4: var(--relega-quiet);
+  --sl-color-gray-5: var(--relega-line-strong);
+  --sl-color-gray-6: var(--relega-surface);
+  --sl-color-gray-7: var(--relega-paper);
+  --sl-color-black: var(--relega-bg);
+  --sl-color-bg: var(--relega-bg);
+  --sl-color-bg-nav: var(--relega-bg);
+  --sl-color-bg-sidebar: var(--relega-paper);
+  --sl-color-bg-inline-code: var(--relega-surface);
+  --sl-color-text: var(--relega-prose);
+  --sl-color-text-accent: var(--relega-accent);
+  --sl-color-text-invert: #ffffff;
+  --sl-color-accent-low: var(--relega-tint);
+  --sl-color-accent: var(--relega-accent);
+  --sl-color-accent-high: var(--relega-accent-hover);
+  --sl-color-hairline: var(--relega-line);
+  --sl-color-hairline-light: var(--relega-line);
+  --sl-color-hairline-shade: var(--relega-line);
+  --sl-color-backdrop-overlay: rgba(14, 23, 46, 0.44);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Dark surfaces — Cosmic Navy-Slate */
+  --relega-bg: #0f1628;
+  --relega-paper: #141d34;
+  --relega-surface: #1a2540;
+  --relega-surface-hover: #213052;
+  --relega-chrome: #18223a;
+  --relega-dots: #253354;
+  --relega-code-bg: #121b30;
+  --relega-code-border: #253352;
+
+  /* Dark ink & rules */
+  --relega-text: #f2f5fc;
+  --relega-prose: #ccd6e9;
+  --relega-muted: #9bacc9;
+  --relega-quiet: #7d91b3;
+  --relega-line: #253350;
+  --relega-line-strong: #34476c;
+
+  /* Primary relay-blue (dark) */
+  --relega-accent: #91b6ff;
+  --relega-accent-hover: #b6d0ff;
+  --relega-button: #2a63ec;
+  --relega-button-hover: #3b72f5;
+  --relega-tint: #1b2f57;
+  --relega-selection-bg: #294985;
+  --relega-selection-fg: #f2f5fc;
+
+  /* Contrast sign panel (dark) */
+  --relega-sign-bg: #18233c;
+  --relega-sign-fg: #f2f5fc;
+  --relega-sign-muted: #9bacc9;
+
+  /* 5 Relega Atlas layer colors (dark) */
+  --relega-layer-channels: #80baff;
+  --relega-layer-runtime: #bea2ff;
+  --relega-layer-core: #51d9c4;
+  --relega-layer-storage: #ffbc5d;
+  --relega-layer-cluster: #ff95ac;
+
+  /* Status colors */
+  --relega-green: #64daba;
+  --relega-amber: #ffc065;
+
+  /* Elevation */
+  --relega-shadow-sm: 0 3px 10px rgba(3, 8, 22, 0.34), 0 0 0 1px rgba(176, 200, 255, 0.1);
+  --relega-shadow-md: 0 10px 28px rgba(3, 8, 22, 0.45), 0 0 0 1px rgba(176, 200, 255, 0.12);
+  --relega-shadow-dialog: 0 28px 80px rgba(2, 6, 18, 0.72);
+
+  /* Starlight token bridge */
+  --sl-color-white: var(--relega-text);
+  --sl-color-gray-1: #dfe7f5;
+  --sl-color-gray-2: var(--relega-prose);
+  --sl-color-gray-3: var(--relega-muted);
+  --sl-color-gray-4: var(--relega-quiet);
+  --sl-color-gray-5: var(--relega-line-strong);
+  --sl-color-gray-6: var(--relega-surface);
+  --sl-color-gray-7: var(--relega-paper);
+  --sl-color-black: var(--relega-bg);
+  --sl-color-bg: var(--relega-bg);
+  --sl-color-bg-nav: var(--relega-bg);
+  --sl-color-bg-sidebar: var(--relega-paper);
+  --sl-color-bg-inline-code: var(--relega-surface);
+  --sl-color-text: var(--relega-prose);
+  --sl-color-text-accent: var(--relega-accent);
+  --sl-color-text-invert: #0f1628;
+  --sl-color-accent-low: var(--relega-tint);
+  --sl-color-accent: var(--relega-accent);
+  --sl-color-accent-high: var(--relega-accent-hover);
+  --sl-color-hairline: var(--relega-line);
+  --sl-color-hairline-light: var(--relega-line);
+  --sl-color-hairline-shade: var(--relega-line);
+  --sl-color-backdrop-overlay: rgba(4, 8, 20, 0.72);
+}
+
+/* Layer utility classes */
+[data-layer='channels'],
+.layer-channels {
+  --track: var(--relega-layer-channels);
+}
+
+[data-layer='runtime'],
+.layer-runtime {
+  --track: var(--relega-layer-runtime);
+}
+
+[data-layer='core'],
+.layer-core {
+  --track: var(--relega-layer-core);
+}
+
+[data-layer='storage'],
+.layer-storage {
+  --track: var(--relega-layer-storage);
+}
+
+[data-layer='cluster'],
+.layer-cluster {
+  --track: var(--relega-layer-cluster);
+}
+
+/* Global browser surface craft */
+html {
+  font-family: var(--relega-font-sans);
+  background-color: var(--relega-bg);
+  color: var(--relega-text);
+  caret-color: var(--relega-accent);
+  scrollbar-color: var(--relega-line-strong) transparent;
+  text-underline-offset: 0.2em;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::selection {
+  background: var(--relega-selection-bg);
+  color: var(--relega-selection-fg);
+}
+
+:focus-visible {
+  outline: 2px solid var(--relega-accent);
+  outline-offset: 2px;
+}
+
+code,
+pre,
+kbd,
+samp {
+  font-family: var(--relega-font-mono);
+  font-variant-ligatures: none;
+}
+
+/* Smooth cross-document navigation transitions */
+@view-transition {
+  navigation: auto;
+}
+
+::view-transition-group(*),
+::view-transition-old(*),
+::view-transition-new(*) {
+  animation-duration: 180ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation-duration: 0ms;
+  }
+}

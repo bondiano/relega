@@ -34,7 +34,7 @@ Compact visualization configs ([`RelegaConsensusViz.cfg`](RelegaConsensusViz.cfg
 TLA2TOOLS_JAR=/path/to/tla2tools.jar python3 specs/tla/export_diagrams.py
 ```
 
-See [`docs/diagrams/README.md`](../../docs/diagrams/README.md) and [`docs/architecture.md`](../../docs/architecture.md#formal-tla-diagrams) for the rendered SVG/PNG diagrams.
+See [`docs/diagrams/README.md`](https://bondiano.github.io/relega/docs/diagrams/) and [`docs/architecture.md`](https://bondiano.github.io/relega/docs/architecture/#formal-tla-diagrams) for the rendered SVG/PNG diagrams.
 
 ## Complementary Executable Verification in Rust
 

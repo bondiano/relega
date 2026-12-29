@@ -1,0 +1,121 @@
+---
+import {
+  GITHUB_REPO,
+  UI_COPY,
+  alternateLocaleUrl,
+  localeFromPath,
+  trackForGroupLabel,
+  withBase,
+} from '../../lib/site';
+
+const { sidebar } = Astro.locals.starlightRoute;
+const locale = localeFromPath(Astro.url.pathname);
+const t = UI_COPY[locale];
+const atlasUrl = locale === 'ru' ? withBase('/ru/atlas/') : withBase('/atlas/');
+const apiUrl = withBase('/api/relega/index.html');
+const enUrl = alternateLocaleUrl(Astro.url.pathname, 'en');
+const ruUrl = alternateLocaleUrl(Astro.url.pathname, 'ru');
+
+type SidebarEntry = (typeof sidebar)[number];
+
+function containsCurrent(entry: SidebarEntry): boolean {
+  if (entry.type === 'link') return entry.isCurrent;
+  return entry.entries.some(containsCurrent);
+}
+
+function countLinks(entry: SidebarEntry): number {
+  if (entry.type === 'link') return 1;
+  return entry.entries.reduce((acc, child) => acc + countLinks(child), 0);
+}
+---
+
+<nav class="relega-sidebar-nav" aria-label={t.navDocs}>
+  {
+    sidebar.map((entry) => {
+      if (entry.type === 'link') {
+        return (
+          <a
+            class="relega-nav-root-link"
+            href={entry.href}
+            aria-current={entry.isCurrent ? 'page' : undefined}
+          >
+            {entry.label}
+          </a>
+        );
+      }
+      const track = trackForGroupLabel(entry.label);
+      const activeHere = containsCurrent(entry);
+      const isOpen = Boolean(track.defaultOpen || activeHere || !entry.collapsed);
+      const count = countLinks(entry);
+      return (
+        <details class="relega-nav-group" data-layer={track.layer} open={isOpen}>
+          <summary>
+            <span class="relega-nav-pad" aria-hidden="true" />
+            <span class="relega-nav-label">{entry.label}</span>
+            <span class="relega-nav-count">{count}</span>
+            <span class="relega-nav-chevron" aria-hidden="true" />
+          </summary>
+          <ul class="relega-nav-list">
+            {entry.entries.map((child) => {
+              if (child.type !== 'link') return null;
+              return (
+                <li>
+                  <a href={child.href} aria-current={child.isCurrent ? 'page' : undefined}>
+                    {child.label}
+                  </a>
+                </li>
+              );
+            })}
+          </ul>
+        </details>
+      );
+    })
+  }
+</nav>
+
+<div class="relega-mobile-sidebar-extra md:sl-hidden">
+  <div class="relega-mobile-sidebar-links">
+    <a href={atlasUrl}>{t.navAtlas}</a>
+    <a href={apiUrl}>{t.navApi}</a>
+    <a href={GITHUB_REPO} target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+  </div>
+  <div class="relega-locale-switch" role="group" aria-label={t.langLabel}>
+    <a href={enUrl} aria-current={locale === 'en' ? 'true' : undefined}>EN</a>
+    <a href={ruUrl} aria-current={locale === 'ru' ? 'true' : undefined}>RU</a>
+  </div>
+</div>
+
+<style>
+  .relega-mobile-sidebar-extra {
+    margin-top: 1.5rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--relega-line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  @media (min-width: 50rem) {
+    .relega-mobile-sidebar-extra {
+      display: none;
+    }
+  }
+
+  .relega-mobile-sidebar-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+  }
+
+  .relega-mobile-sidebar-links a {
+    color: var(--relega-muted);
+    font-size: 0.86rem;
+    font-weight: 650;
+    text-decoration: none;
+  }
+
+  .relega-mobile-sidebar-links a:hover {
+    color: var(--relega-accent);
+  }
+</style>

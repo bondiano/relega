@@ -116,7 +116,7 @@ Key suites (9 integration files, 50 tests): [disk & quorum](https://github.com/b
 
 ## Related crates & docs
 
-- [Distributed Clusters Guide](https://github.com/bondiano/relega/blob/main/docs/cluster.md) · [Messaging & Recovery](https://github.com/bondiano/relega/blob/main/docs/messaging.md) · [TLA+ Ownership Handoff Graph](https://github.com/bondiano/relega/blob/main/docs/diagrams/tla/ownership-handoff-graph.svg)
+- [Distributed Clusters Guide](https://bondiano.github.io/relega/docs/cluster/) · [Messaging & Recovery](https://bondiano.github.io/relega/docs/messaging/) · [TLA+ Ownership Handoff Graph](https://github.com/bondiano/relega/blob/main/docs/diagrams/tla/ownership-handoff-graph.svg)
 - Sibling crates: [`relega-cluster`](https://github.com/bondiano/relega/blob/main/crates/cluster/README.md) · [`relega-cluster-telegram`](https://github.com/bondiano/relega/blob/main/crates/cluster-telegram/README.md) · [`relega-inspect`](https://github.com/bondiano/relega/blob/main/crates/inspect/README.md)
 
 ## License

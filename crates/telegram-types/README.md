@@ -117,7 +117,7 @@ Key test suites: [serde & migration fixtures](https://github.com/bondiano/relega
 
 ## Related crates & docs
 
-- [Project README](https://github.com/bondiano/relega/blob/main/README.md) · [Bot API 10.5 Guide](https://github.com/bondiano/relega/blob/main/docs/bot-api-10.5.md) · [Code Generator](https://github.com/bondiano/relega/blob/main/codegen/README.md) · [Architecture](https://github.com/bondiano/relega/blob/main/docs/architecture.md)
+- [Project README](https://github.com/bondiano/relega/blob/main/README.md) · [Bot API 10.5 Guide](https://bondiano.github.io/relega/docs/bot-api-10.5/) · [Code Generator](https://github.com/bondiano/relega/blob/main/codegen/README.md) · [Architecture](https://bondiano.github.io/relega/docs/architecture/)
 - Downstream crates: [`relega-telegram-client`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md) · [`relega-core`](https://github.com/bondiano/relega/blob/main/crates/core/README.md) · [`relega-telegram-webapp`](https://github.com/bondiano/relega/blob/main/crates/telegram-webapp/README.md)
 
 ## License

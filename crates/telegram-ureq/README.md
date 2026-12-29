@@ -135,7 +135,7 @@ Key tests: [loopback HTTP & disconnects](https://github.com/bondiano/relega/blob
 
 ## Related crates & docs
 
-- [Client & Transports Guide](https://github.com/bondiano/relega/blob/main/docs/client.md) · [HTTP Transports ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/http-transports.md) · [Custom Transports](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md#choosing-an-execution-mode)
+- [Client & Transports Guide](https://bondiano.github.io/relega/docs/client/) · [HTTP Transports ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/http-transports.md) · [Custom Transports](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md#choosing-an-execution-mode)
 - Sibling crates: [`relega-telegram-client`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md) · [`relega-telegram-http`](https://github.com/bondiano/relega/blob/main/crates/telegram-http/README.md) · [`relega-telegram-reqwest`](https://github.com/bondiano/relega/blob/main/crates/telegram-reqwest/README.md)
 
 ## License

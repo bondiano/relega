@@ -1,0 +1,1016 @@
+/* Relega Landing Page — Electronics (45° PCB Traces & Via-Pads) + Universes (Orbital Blueprint) */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body.relega-landing {
+  margin: 0;
+  padding-top: var(--relega-header-h);
+  background: var(--relega-bg);
+  color: var(--relega-text);
+  font-family: var(--relega-font-sans);
+  font-size: 16px;
+  line-height: 1.62;
+  font-weight: 450;
+}
+
+/* ── Hero ────────────────────────────────────────────────────────────────── */
+
+.landing-hero {
+  position: relative;
+  border-bottom: 1px solid var(--relega-line);
+  background-color: var(--relega-paper);
+  background-image: radial-gradient(var(--relega-dots) 0.9px, transparent 1px);
+  background-size: 22px 22px;
+  overflow: clip;
+}
+
+.landing-hero-inner {
+  max-width: 1380px;
+  margin-inline: auto;
+  padding: clamp(2.8rem, 5.5vw, 5.25rem) clamp(1.1rem, 4vw, 3.25rem);
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.08fr);
+  align-items: center;
+  gap: clamp(2rem, 4vw, 4.25rem);
+}
+
+.landing-hero-copy {
+  display: grid;
+  gap: 1.35rem;
+  min-width: 0;
+}
+
+.landing-hero-copy h1 {
+  margin: 0;
+  font-size: clamp(2.35rem, 4.6vw, 4rem);
+  font-weight: 800;
+  line-height: 1.04;
+  letter-spacing: -0.04em;
+  color: var(--relega-text);
+  text-wrap: balance;
+}
+
+.landing-hero-copy h1 span {
+  display: block;
+  color: var(--relega-accent);
+}
+
+.landing-hero-lead {
+  margin: 0;
+  max-width: 50ch;
+  font-size: clamp(1.02rem, 1.25vw, 1.16rem);
+  line-height: 1.65;
+  color: var(--relega-muted);
+  text-wrap: pretty;
+}
+
+.landing-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  padding-top: 0.25rem;
+}
+
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+  min-height: 48px;
+  padding: 0 1.4rem;
+  border-radius: 11px;
+  background: var(--relega-button);
+  color: #ffffff;
+  font-size: 0.96rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  text-decoration: none;
+  box-shadow: 0 3px 8px rgba(24, 71, 216, 0.22);
+  transition: background-color 160ms var(--relega-ease), transform 160ms var(--relega-ease), box-shadow 160ms var(--relega-ease);
+}
+
+.btn-primary:hover {
+  background: var(--relega-button-hover);
+  color: #ffffff;
+  transform: translateY(-1px);
+  box-shadow: 0 6px 16px rgba(24, 71, 216, 0.28);
+  text-decoration: none;
+}
+
+.btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+  min-height: 48px;
+  padding: 0 1.3rem;
+  border-radius: 11px;
+  border: 1px solid var(--relega-line-strong);
+  background: var(--relega-bg);
+  color: var(--relega-text);
+  font-size: 0.95rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  text-decoration: none;
+  transition: border-color 160ms var(--relega-ease), color 160ms var(--relega-ease), background-color 160ms var(--relega-ease);
+}
+
+.btn-secondary:hover {
+  border-color: var(--relega-accent);
+  color: var(--relega-accent);
+  background: var(--relega-tint);
+  text-decoration: none;
+}
+
+.install-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.85rem;
+  width: fit-content;
+  max-width: 100%;
+  padding: 0.55rem 0.65rem 0.55rem 1rem;
+  border-radius: 10px;
+  border: 1px solid var(--relega-line-strong);
+  background: var(--relega-bg);
+  box-shadow: var(--relega-shadow-sm);
+}
+
+.install-strip code {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--relega-text);
+  white-space: nowrap;
+}
+
+.install-strip .prompt-sigil {
+  color: var(--relega-accent);
+  user-select: none;
+  margin-inline-end: 0.45rem;
+}
+
+.install-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38rem;
+  height: 30px;
+  padding: 0 0.65rem;
+  border: 1px solid var(--relega-line);
+  border-radius: 7px;
+  background: var(--relega-surface);
+  color: var(--relega-muted);
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color 140ms var(--relega-ease), color 140ms var(--relega-ease), background-color 140ms var(--relega-ease);
+}
+
+.install-copy-btn:hover {
+  border-color: var(--relega-accent);
+  color: var(--relega-accent);
+  background: var(--relega-tint);
+}
+
+/* Hero Blueprint SVG */
+.hero-blueprint {
+  width: 100%;
+  max-width: 640px;
+  margin-inline: auto;
+}
+
+.hero-blueprint-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  filter: drop-shadow(0 12px 30px rgba(15, 25, 56, 0.08));
+}
+
+:root[data-theme='dark'] .hero-blueprint-svg {
+  filter: drop-shadow(0 14px 36px rgba(2, 6, 18, 0.5));
+}
+
+.bp-core-title {
+  font-family: var(--relega-font-sans);
+  font-size: 13px;
+  font-weight: 800;
+  fill: var(--relega-text);
+  letter-spacing: -0.02em;
+}
+
+.bp-core-sub {
+  font-family: var(--relega-font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  fill: var(--relega-muted);
+}
+
+.bp-node-title {
+  font-family: var(--relega-font-sans);
+  font-size: 13.5px;
+  font-weight: 800;
+  fill: var(--relega-text);
+  letter-spacing: -0.02em;
+}
+
+.bp-node-sub {
+  font-family: var(--relega-font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  fill: var(--relega-muted);
+}
+
+.pcb-trace {
+  opacity: 0.42;
+}
+
+.pcb-pulse {
+  stroke-dasharray: 26 240;
+  stroke-dashoffset: 266;
+  opacity: 0.95;
+  animation: pcb-signal 4.4s linear infinite;
+}
+
+.pcb-pulse--delay-1 {
+  animation-delay: -0.9s;
+}
+.pcb-pulse--delay-2 {
+  animation-delay: -1.8s;
+}
+.pcb-pulse--delay-3 {
+  animation-delay: -2.7s;
+}
+.pcb-pulse--delay-4 {
+  animation-delay: -3.5s;
+}
+
+@keyframes pcb-signal {
+  from {
+    stroke-dashoffset: 266;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pcb-pulse {
+    animation: none;
+    opacity: 0;
+  }
+}
+
+/* ── 6-Stop PCB Bus Journey ──────────────────────────────────────────────── */
+
+.pcb-route {
+  --bus-pad-x: 24px;
+  --bus-w: 3px;
+  max-width: 1280px;
+  margin-inline: auto;
+  padding: 0 clamp(1.1rem, 4vw, 3.25rem) 4rem;
+  position: relative;
+}
+
+.pcb-stop {
+  --track: var(--relega-accent);
+  position: relative;
+  padding: 3.5rem 0 2.5rem 3.75rem;
+}
+
+/* Vertical copper trace segment down each stop */
+.pcb-stop::before {
+  content: '';
+  position: absolute;
+  left: calc(var(--bus-pad-x) - var(--bus-w) / 2);
+  top: 0;
+  bottom: 0;
+  width: var(--bus-w);
+  background: color-mix(in srgb, var(--track) 55%, var(--relega-line));
+}
+
+.pcb-stop:last-of-type::before {
+  bottom: auto;
+  height: 4.7rem;
+}
+
+/* PCB Via-pad + orbital halo anchored at each stop heading */
+.pcb-node-marker {
+  position: absolute;
+  left: var(--bus-pad-x);
+  top: 4.35rem;
+  width: 24px;
+  height: 24px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: 2.5px solid var(--track);
+  background: var(--relega-bg);
+  display: grid;
+  place-items: center;
+  z-index: 2;
+}
+
+.pcb-node-marker::before {
+  content: '';
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--track);
+}
+
+.pcb-node-marker::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
+  border-radius: 50%;
+  border: 1px dashed color-mix(in srgb, var(--track) 42%, transparent);
+}
+
+/* 45-degree PCB bend connector on wide screens when shifting columns */
+.pcb-bend {
+  display: none;
+}
+
+@media (min-width: 72rem) {
+  .pcb-stop[data-shift='1'] {
+    margin-inline-start: 4.75rem;
+  }
+
+  .pcb-stop[data-shift='1']::before {
+    top: 76px;
+  }
+
+  .pcb-stop[data-shift='0'][data-from='1']::before {
+    top: 76px;
+  }
+
+  .pcb-bend {
+    display: block;
+    position: absolute;
+    top: 0;
+    height: 76px;
+    width: 4.75rem;
+    overflow: visible;
+    pointer-events: none;
+    z-index: 1;
+  }
+
+  .pcb-bend--right {
+    left: calc(var(--bus-pad-x) - 4.75rem);
+  }
+
+  .pcb-bend--left {
+    left: var(--bus-pad-x);
+  }
+
+  .pcb-bend path {
+    fill: none;
+    stroke: color-mix(in srgb, var(--track) 55%, var(--relega-line));
+    stroke-width: 3;
+    stroke-linecap: butt;
+    stroke-linejoin: round;
+    vector-effect: non-scaling-stroke;
+  }
+}
+
+.pcb-stop-head {
+  max-width: 68ch;
+  margin-bottom: 1.75rem;
+}
+
+.pcb-stop-head h2 {
+  margin: 0 0 0.7rem;
+  font-size: clamp(1.65rem, 2.7vw, 2.3rem);
+  font-weight: 800;
+  line-height: 1.14;
+  letter-spacing: -0.032em;
+  color: var(--relega-text);
+  text-wrap: balance;
+}
+
+.pcb-stop-head p {
+  margin: 0;
+  font-size: 1.02rem;
+  line-height: 1.65;
+  color: var(--relega-muted);
+}
+
+/* ── Code Panels (Shiki dual-theme + focus lines + copy) ─────────────────── */
+
+.code-panel {
+  border-radius: 12px;
+  border: 1px solid var(--relega-code-border);
+  background: var(--relega-code-bg);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.code-panel-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.65rem;
+  padding: 0.55rem 0.85rem;
+  border-bottom: 1px solid var(--relega-code-border);
+  background: var(--relega-surface);
+  font-size: 0.8rem;
+}
+
+.code-panel-title {
+  font-family: var(--relega-font-mono);
+  font-weight: 600;
+  color: var(--relega-text);
+  white-space: nowrap;
+}
+
+.code-panel-badge {
+  padding: 0.12rem 0.5rem;
+  border-radius: 6px;
+  background: var(--relega-tint);
+  color: var(--relega-accent);
+  font-size: 0.74rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.code-panel-copy {
+  margin-inline-start: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  height: 26px;
+  padding: 0 0.55rem;
+  border: 1px solid var(--relega-line);
+  border-radius: 6px;
+  background: var(--relega-bg);
+  color: var(--relega-muted);
+  font-family: inherit;
+  font-size: 0.74rem;
+  font-weight: 650;
+  cursor: pointer;
+  transition: color 140ms var(--relega-ease), border-color 140ms var(--relega-ease);
+}
+
+.code-panel-copy:hover {
+  border-color: var(--relega-accent);
+  color: var(--relega-accent);
+}
+
+.code-panel-body pre.shiki {
+  margin: 0;
+  padding: 1rem 0;
+  background: transparent !important;
+  overflow-x: auto;
+  font-size: 0.845rem;
+  line-height: 1.62;
+  tab-size: 4;
+}
+
+.code-panel-body pre.shiki code {
+  display: grid;
+}
+
+.code-panel-body pre.shiki .line {
+  padding-inline: 1.15rem;
+  min-height: 1.62em;
+}
+
+.code-panel-body pre.shiki .line.is-focus {
+  background: color-mix(in srgb, var(--track, var(--relega-accent)) 9%, transparent);
+}
+
+:root[data-theme='light'] .shiki span {
+  color: var(--shiki-light);
+  font-style: var(--shiki-light-font-style);
+  font-weight: var(--shiki-light-font-weight);
+}
+
+:root[data-theme='dark'] .shiki span {
+  color: var(--shiki-dark);
+  font-style: var(--shiki-dark-font-style);
+  font-weight: var(--shiki-dark-font-weight);
+}
+
+/* ── Stop 1: Channel Tabs ────────────────────────────────────────────────── */
+
+.channel-tabs-bar {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  padding: 4px;
+  border-radius: 11px;
+  border: 1px solid var(--relega-line);
+  background: var(--relega-surface);
+  margin-bottom: 1.15rem;
+}
+
+.channel-tab {
+  height: 36px;
+  padding: 0 0.95rem;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--relega-muted);
+  font-family: inherit;
+  font-size: 0.88rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 150ms var(--relega-ease), color 150ms var(--relega-ease);
+}
+
+.channel-tab:hover {
+  color: var(--relega-text);
+}
+
+.channel-tab[aria-selected='true'] {
+  background: var(--relega-bg);
+  color: var(--relega-accent);
+  box-shadow: var(--relega-shadow-sm);
+}
+
+.channel-panel[hidden] {
+  display: none;
+}
+
+.channel-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 0.85fr);
+  align-items: start;
+  gap: 1.75rem;
+}
+
+.channel-aside {
+  display: grid;
+  gap: 1rem;
+  padding: 1.25rem;
+  border-radius: 12px;
+  border: 1px solid var(--relega-line);
+  background: var(--relega-paper);
+}
+
+.channel-aside p {
+  margin: 0;
+  font-size: 0.95rem;
+  line-height: 1.65;
+  color: var(--relega-prose);
+}
+
+.inline-action-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  width: fit-content;
+  color: var(--relega-accent);
+  font-size: 0.92rem;
+  font-weight: 750;
+  text-decoration: none;
+}
+
+.inline-action-link:hover {
+  color: var(--relega-accent-hover);
+  text-decoration: underline;
+}
+
+/* ── Stop 2: Compile-time Guarantees Split ───────────────────────────────── */
+
+.compile-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.18fr) minmax(0, 0.95fr);
+  align-items: start;
+  gap: 1.75rem;
+}
+
+.diag-plate {
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--relega-layer-core) 32%, var(--relega-line));
+  background: var(--relega-sign-bg);
+  color: var(--relega-sign-fg);
+  padding: 1.4rem 1.5rem;
+  display: grid;
+  gap: 1rem;
+}
+
+.diag-plate h3 {
+  margin: 0;
+  font-size: 1.1rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--relega-sign-fg);
+}
+
+.diag-plate-lead {
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: var(--relega-sign-muted);
+}
+
+.diag-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.7rem;
+}
+
+.diag-list li {
+  display: grid;
+  gap: 0.18rem;
+  padding-top: 0.7rem;
+  border-top: 1px solid rgba(158, 176, 204, 0.18);
+}
+
+.diag-list code {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: #5be0cb;
+}
+
+.diag-list span {
+  font-size: 0.87rem;
+  line-height: 1.5;
+  color: var(--relega-sign-muted);
+}
+
+.diag-plate .inline-action-link {
+  color: #8ab8ff;
+}
+
+.diag-plate .inline-action-link:hover {
+  color: #b6d0ff;
+}
+
+/* ── Stop 3: 3-Framework Comparison ──────────────────────────────────────── */
+
+.compare-stack {
+  display: grid;
+  gap: 1.35rem;
+}
+
+.compare-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(0, 0.85fr);
+  align-items: center;
+  gap: 1.5rem;
+  padding: 1.1rem;
+  border-radius: 14px;
+  border: 1px solid var(--relega-line);
+  background: var(--relega-paper);
+}
+
+.compare-row--relega {
+  border-color: color-mix(in srgb, var(--relega-accent) 45%, var(--relega-line));
+  background: color-mix(in srgb, var(--relega-tint) 42%, var(--relega-bg));
+}
+
+.compare-meta {
+  display: grid;
+  gap: 0.55rem;
+}
+
+.compare-meta h3 {
+  margin: 0;
+  font-size: 1.12rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--relega-text);
+}
+
+.compare-meta p {
+  margin: 0;
+  font-size: 0.92rem;
+  line-height: 1.6;
+  color: var(--relega-prose);
+}
+
+.compare-migrations {
+  margin-top: 1rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+  font-size: 0.88rem;
+  color: var(--relega-muted);
+}
+
+.compare-migrations a {
+  padding: 0.25rem 0.65rem;
+  border-radius: 7px;
+  background: var(--relega-tint);
+  color: var(--relega-accent);
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.compare-migrations a:hover {
+  background: var(--relega-button);
+  color: #ffffff;
+}
+
+/* ── Stop 4: Live Dialogs + Offline Tests ────────────────────────────────── */
+
+.dual-split {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.5rem;
+  align-items: start;
+}
+
+.dual-col {
+  display: grid;
+  gap: 0.85rem;
+  min-width: 0;
+}
+
+.dual-col p {
+  margin: 0;
+  font-size: 0.93rem;
+  line-height: 1.62;
+  color: var(--relega-muted);
+}
+
+/* ── Stop 5: Scale & Interactive Atlas Preview ───────────────────────────── */
+
+.scale-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.95fr);
+  gap: 1.75rem;
+  align-items: start;
+}
+
+.scale-list {
+  display: grid;
+  border-top: 1px solid var(--relega-line);
+}
+
+.scale-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 0.85rem;
+  padding: 1rem 0.65rem;
+  border-bottom: 1px solid var(--relega-line);
+  text-decoration: none;
+  color: inherit;
+  transition: background-color 150ms var(--relega-ease);
+}
+
+.scale-item:hover {
+  background: var(--relega-surface);
+  text-decoration: none;
+}
+
+.scale-pad {
+  margin-top: 0.32rem;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2.5px solid var(--track);
+  background: var(--relega-bg);
+}
+
+.scale-item:hover .scale-pad {
+  background: var(--track);
+}
+
+.scale-item-body {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.scale-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.55rem;
+}
+
+.scale-item-head strong {
+  font-size: 0.98rem;
+  font-weight: 800;
+  color: var(--relega-text);
+}
+
+.scale-item-head code {
+  font-size: 0.78rem;
+  color: var(--track);
+  font-weight: 600;
+}
+
+.scale-item-body p {
+  margin: 0;
+  font-size: 0.89rem;
+  line-height: 1.55;
+  color: var(--relega-muted);
+}
+
+.scale-item-arrow {
+  color: var(--relega-quiet);
+  margin-top: 0.2rem;
+  transition: transform 150ms var(--relega-ease), color 150ms var(--relega-ease);
+}
+
+.scale-item:hover .scale-item-arrow {
+  color: var(--track);
+  transform: translateX(3px);
+}
+
+/* Atlas Blueprint Teaser Card */
+.atlas-teaser {
+  border-radius: 14px;
+  border: 1px solid var(--relega-line);
+  background-color: var(--relega-paper);
+  background-image: radial-gradient(var(--relega-dots) 0.9px, transparent 1px);
+  background-size: 18px 18px;
+  padding: 1.4rem;
+  display: grid;
+  gap: 1rem;
+}
+
+.atlas-teaser h3 {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--relega-text);
+}
+
+.atlas-teaser p {
+  margin: 0;
+  font-size: 0.91rem;
+  line-height: 1.6;
+  color: var(--relega-muted);
+}
+
+.atlas-mini-stack {
+  display: grid;
+  gap: 0.45rem;
+}
+
+.atlas-mini-layer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.58rem 0.85rem;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--track) 34%, var(--relega-line));
+  background: var(--relega-chrome);
+  color: var(--relega-text);
+  font-size: 0.86rem;
+  font-weight: 750;
+  text-decoration: none;
+  transition: transform 160ms var(--relega-ease), border-color 160ms var(--relega-ease);
+}
+
+.atlas-mini-layer:hover {
+  border-color: var(--track);
+  transform: translateX(4px);
+  text-decoration: none;
+}
+
+.atlas-mini-layer-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.atlas-mini-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--track);
+}
+
+.atlas-mini-layer code {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--relega-muted);
+}
+
+.tla-proof-strip {
+  padding: 0.7rem 0.9rem;
+  border-radius: 9px;
+  border: 1px solid var(--relega-line);
+  background: var(--relega-bg);
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: var(--relega-muted);
+}
+
+/* ── Stop 6: Terminal Entry Rows ─────────────────────────────────────────── */
+
+.terminal-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.9rem;
+}
+
+.terminal-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1.15rem 1.25rem;
+  border-radius: 12px;
+  border: 1px solid var(--relega-line);
+  background: var(--relega-paper);
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 160ms var(--relega-ease), background-color 160ms var(--relega-ease), transform 160ms var(--relega-ease);
+}
+
+.terminal-card:hover {
+  border-color: var(--track);
+  background: var(--relega-bg);
+  transform: translateY(-2px);
+  text-decoration: none;
+}
+
+.terminal-card-body {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.terminal-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-size: 1rem;
+  font-weight: 800;
+  letter-spacing: -0.015em;
+  color: var(--relega-text);
+}
+
+.terminal-card-pad {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid var(--track);
+  background: color-mix(in srgb, var(--track) 22%, transparent);
+}
+
+.terminal-card-body p {
+  margin: 0;
+  font-size: 0.89rem;
+  line-height: 1.55;
+  color: var(--relega-muted);
+}
+
+.terminal-card-chevron {
+  color: var(--relega-quiet);
+  flex-shrink: 0;
+  margin-top: 0.2rem;
+  transition: transform 150ms var(--relega-ease), color 150ms var(--relega-ease);
+}
+
+.terminal-card:hover .terminal-card-chevron {
+  color: var(--track);
+  transform: translateX(3px);
+}
+
+.landing-footer-wrap {
+  max-width: 1280px;
+  margin-inline: auto;
+  padding: 0 clamp(1.1rem, 4vw, 3.25rem) 2.5rem;
+}
+
+/* ── Responsive ──────────────────────────────────────────────────────────── */
+
+@media (max-width: 1040px) {
+  .landing-hero-inner,
+  .channel-split,
+  .compile-split,
+  .compare-row,
+  .dual-split,
+  .scale-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 720px) {
+  .pcb-route {
+    --bus-pad-x: 13px;
+  }
+  .pcb-stop {
+    padding: 2.6rem 0 2rem 2.35rem;
+  }
+  .pcb-node-marker {
+    top: 3.35rem;
+    width: 19px;
+    height: 19px;
+  }
+  .pcb-node-marker::before {
+    width: 7px;
+    height: 7px;
+  }
+  .pcb-node-marker::after {
+    inset: -5px;
+  }
+  .terminal-grid {
+    grid-template-columns: 1fr;
+  }
+}

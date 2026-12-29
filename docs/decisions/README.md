@@ -1,6 +1,6 @@
 # Relega Architecture Decisions
 
-[Project overview](../../README.md) · [Architecture](../architecture.md) · [Messaging](../messaging.md) · [Storage](../storage.md) · [Cluster](../cluster.md)
+[Project overview](../../README.md) · [Architecture](https://bondiano.github.io/relega/docs/architecture/) · [Messaging](https://bondiano.github.io/relega/docs/messaging/) · [Storage](https://bondiano.github.io/relega/docs/storage/) · [Cluster](https://bondiano.github.io/relega/docs/cluster/)
 
 ## Accepted decisions
 
@@ -26,6 +26,7 @@ Each ADR states the problem, the decision, the alternatives considered, and the 
 | --- | --- | --- |
 | [Durable turns](proposed/architecture/durable-turns.md) | Durable intake, atomic decision, outbox, ambiguous sends, and replay | **Implemented** on SQLite (`SqliteDurableHost`) and PostgreSQL 17 (`PostgresDurableHost`) with OS child-process crash matrices covering intake, completion, outbox `Unknown`, resumable streams, schedules, and two-phase event-sourcing compaction; physical ESP32 flash power-cut runs remain separate |
 | [Leaderless distributed chats](proposed/architecture/distributed-chats.md) | Peer protocol, quorum admission, fenced ownership, and cross-process migration | **Implemented & formally verified** in [`relega-cluster-net`](../../crates/cluster-net/README.md) (TCP+mTLS voters, `DiskReplicaStore` `fsync`, SWIM/HRW placement, live handoff, Joint Consensus `Reconfigure`, chunked `InstallSnapshot`, external delivery) and [`relega-cluster-telegram`](../../crates/cluster-telegram/README.md), checked by TLC (>105M states), 64-seed DST, BFS, and Jepsen linearizability |
+| [Durable omni-channel runtime, Discord parity, agent/MCP platform, and OTel/TUI v2](proposed/architecture/durable-omni-agents-platform.md) | Four-wave architecture covering `DurableExecution` + `durable_flow!`, `relega-omni` v2, `BgManager` + `FileIdCache`, unified `relega-flow` widgets + Discord parity + pure-Rust DAVE MLS, `relega-agent` + `relega-mcp`, and `relega-otel` + `relega-observer` TUI v2 | **Proposed (in implementation)** across Waves 1–4 |
 
 Both specs share the same admission boundary. Direct `Registry` polling continues to follow the [in-memory rules](accepted/architecture/polling.md) unless opt-in durable or cluster ingress is configured.
 

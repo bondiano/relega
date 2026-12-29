@@ -1,0 +1,27 @@
+---
+import { UI_COPY, localeFromPath } from '../../lib/site';
+
+const { pagination } = Astro.locals.starlightRoute;
+const locale = localeFromPath(Astro.url.pathname);
+const t = UI_COPY[locale];
+const { prev, next } = pagination;
+---
+
+{
+  (prev || next) && (
+    <nav class="relega-pager print:hidden" aria-label={t.menu}>
+      {prev && (
+        <a class="relega-pager-card relega-pager-card--prev" href={prev.href} rel="prev">
+          <span class="relega-pager-dir">← {t.prev}</span>
+          <span class="relega-pager-title">{prev.label}</span>
+        </a>
+      )}
+      {next && (
+        <a class="relega-pager-card relega-pager-card--next" href={next.href} rel="next">
+          <span class="relega-pager-dir">{t.next} →</span>
+          <span class="relega-pager-title">{next.label}</span>
+        </a>
+      )}
+    </nav>
+  )
+}
