@@ -103,7 +103,7 @@ serde_json = { version = "1", default-features = false, features = ["alloc"] }
 tempfile = "3"
 thiserror = { version = "2", default-features = false }
 tokio = { version = "1", features = ["rt"] }
-toml = "0.8"
+toml = "1.2"
 tracing = "0.1"
 unic-langid = "0.9"
 
