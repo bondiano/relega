@@ -133,7 +133,9 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniConversation<A, S> {
     pub fn expect_reply_contains(&self, needle: &str) -> &Self {
         let turn = self.last_turn();
         let matched = turn.replies.iter().any(|r| match r {
-            OmniReply::Text { text, .. } => text.to_plain_text().contains(needle),
+            OmniReply::Text { text, .. } | OmniReply::Notice { text, .. } => {
+                text.to_plain_text().contains(needle)
+            }
             OmniReply::Screen(s) => {
                 s.title.contains(needle) || s.body.to_plain_text().contains(needle)
             }

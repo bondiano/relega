@@ -1,13 +1,13 @@
 [package]
 name = "relega-omni"
-description = "Omni-channel shared actor layer unifying Telegram, Discord, and Web with cross-channel account linking, portable screens/forms, and per-channel overrides"
+description = "Omni-channel shared actor layer unifying Telegram, Discord, and Web with cross-channel account linking, portable dialogs/forms, i18n, and live channel runners"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords = ["omnichannel", "telegram", "discord", "web", "actors"]
-categories = ["api-bindings", "asynchronous"]
+categories = ["asynchronous", "network-programming", "api-bindings"]
 readme = "README.md"
 
 [lints]
@@ -16,20 +16,54 @@ workspace = true
 [features]
 default = []
 telegram = ["dep:relega-telegram-types"]
-discord = ["dep:relega-discord-types", "dep:relega-discord"]
+discord = ["dep:relega-discord-types", "dep:relega-discord", "relega-i18n?/discord"]
 web = []
+i18n = ["dep:relega-i18n"]
 all-channels = ["telegram", "discord", "web"]
+telegram-runner = [
+    "telegram",
+    "dep:relega-telegram-client",
+    "dep:relega-telegram-reqwest",
+    "dep:tokio",
+    "dep:tracing",
+]
+discord-runner = [
+    "discord",
+    "relega-discord/gateway",
+    "relega-discord/reqwest",
+    "dep:relega-discord-client",
+    "dep:relega-discord-gateway",
+    "dep:relega-discord-reqwest",
+    "dep:tokio",
+    "dep:tracing",
+]
+web-axum = [
+    "web",
+    "dep:axum",
+    "dep:tokio",
+    "dep:tracing",
+]
+all-runners = ["telegram-runner", "discord-runner", "web-axum", "i18n"]
 
 [dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"], optional = true }
 relega-discord = { workspace = true, optional = true }
+relega-discord-client = { workspace = true, optional = true }
+relega-discord-gateway = { workspace = true, optional = true }
+relega-discord-reqwest = { workspace = true, optional = true }
 relega-discord-types = { workspace = true, optional = true }
+relega-i18n = { workspace = true, optional = true }
 relega-macros.workspace = true
 relega-storage.workspace = true
+relega-telegram-client = { workspace = true, optional = true }
+relega-telegram-reqwest = { workspace = true, optional = true }
 relega-telegram-types = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 pretty_assertions.workspace = true

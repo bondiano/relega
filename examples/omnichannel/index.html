@@ -1,0 +1,1128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Relega · Omni-Channel SupportDesk</title>
+  <style>
+    :root {
+      font: 100%/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: #172f4d;
+      background: #e9f1fb;
+      --surface: #ffffff;
+      --surface-subtle: #f5f9ff;
+      --surface-muted: #edf3fa;
+      --ink: #172f4d;
+      --muted: #4b627a;
+      --line: #d6e2ef;
+      --line-strong: #b4c8de;
+      --primary: #175cbb;
+      --primary-hover: #104994;
+      --primary-soft: #e8f1fd;
+      --success: #0b7a4b;
+      --success-soft: #e6f6ef;
+      --danger: #b5381c;
+      --danger-soft: #fdece8;
+      --warn: #945900;
+      --warn-soft: #fef4df;
+      --radius-lg: 1.15rem;
+      --radius-md: 0.75rem;
+      --radius-sm: 0.5rem;
+    }
+
+    * { box-sizing: border-box; }
+    ::selection { background: #b8dcff; color: #102a49; }
+
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      display: grid;
+      place-items: center;
+      padding: 1rem;
+      background: #e9f1fb;
+    }
+
+    .app {
+      width: min(64rem, 100%);
+      height: min(54rem, 94dvh);
+      display: grid;
+      grid-template-rows: auto auto minmax(0, 1fr) auto;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      box-shadow: 0 18px 50px rgba(18, 62, 107, 0.10);
+      overflow: hidden;
+      position: relative;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      padding: 0.9rem 1.25rem;
+      border-bottom: 1px solid var(--line);
+      background: var(--surface);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      margin-right: auto;
+    }
+
+    .brand-mark {
+      width: 2rem;
+      height: 2rem;
+      border-radius: 0.6rem;
+      background: var(--primary);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 1.125rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      line-height: 1.2;
+    }
+
+    .conn {
+      font-size: 0.78rem;
+      color: var(--muted);
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .dot {
+      width: 0.5rem;
+      height: 0.5rem;
+      border-radius: 50%;
+      background: var(--warn);
+      display: inline-block;
+    }
+    .dot.online { background: var(--success); }
+    .dot.offline { background: var(--danger); }
+
+    .channels {
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      font-size: 0.75rem;
+      font-weight: 600;
+      padding: 0.22rem 0.58rem;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: var(--surface-subtle);
+      color: var(--muted);
+    }
+
+    .pill.active {
+      border-color: #b7d3f7;
+      background: var(--primary-soft);
+      color: var(--primary);
+    }
+
+    .pill.linked {
+      border-color: #a9dfc7;
+      background: var(--success-soft);
+      color: var(--success);
+    }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.55rem;
+      padding: 0.65rem 1.25rem;
+      background: var(--surface-subtle);
+      border-bottom: 1px solid var(--line);
+      font-size: 0.84rem;
+    }
+
+    .field-inline {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      color: var(--muted);
+      font-weight: 500;
+    }
+
+    .field-inline input {
+      width: 7.5rem;
+      padding: 0.34rem 0.55rem;
+      border: 1px solid var(--line-strong);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      color: var(--ink);
+      font: inherit;
+      font-size: 0.84rem;
+    }
+
+    .field-inline input:focus-visible,
+    #composer input:focus-visible,
+    dialog input:focus-visible,
+    dialog textarea:focus-visible,
+    dialog select:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 1px;
+      border-color: var(--primary);
+    }
+
+    .spacer { flex: 1; min-width: 0.5rem; }
+
+    button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.38rem;
+      min-height: 2.15rem;
+      padding: 0 0.78rem;
+      border: 1px solid transparent;
+      border-radius: var(--radius-sm);
+      font: 600 0.84rem/1 system-ui, -apple-system, sans-serif;
+      cursor: pointer;
+      color: var(--primary);
+      background: var(--primary-soft);
+      transition: background 140ms cubic-bezier(0.22, 1, 0.36, 1),
+                  border-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+                  transform 80ms ease;
+    }
+
+    button:hover:enabled { background: #dceaff; }
+    button:active:enabled { transform: translateY(1px); }
+    button:disabled { opacity: 0.45; cursor: default; }
+    button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+    button.primary { background: var(--primary); color: #fff; }
+    button.primary:hover:enabled { background: var(--primary-hover); }
+
+    button.secondary {
+      background: var(--surface);
+      color: var(--ink);
+      border-color: var(--line-strong);
+    }
+    button.secondary:hover:enabled { background: var(--surface-muted); }
+
+    button.success { background: var(--success); color: #fff; }
+    button.success:hover:enabled { background: #08613b; }
+
+    button.danger { background: var(--danger-soft); color: var(--danger); border-color: #f3c4b9; }
+    button.danger:hover:enabled { background: #fadbd3; }
+
+    button svg {
+      width: 1rem;
+      height: 1rem;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.85;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      flex-shrink: 0;
+    }
+
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .screen-pane {
+      padding: 1.25rem;
+      overflow-y: auto;
+      border-right: 1px solid var(--line);
+      background: var(--surface);
+      scrollbar-color: #bfd0e2 var(--surface);
+    }
+
+    .log-pane {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background: var(--surface-subtle);
+      padding: 1rem 1.1rem;
+      gap: 0.65rem;
+    }
+
+    .pane-title {
+      margin: 0;
+      font-size: 0.82rem;
+      font-weight: 700;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+
+    .live-card {
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      background: var(--surface);
+      padding: 1.15rem 1.2rem;
+      box-shadow: 0 6px 20px rgba(23, 47, 77, 0.05);
+      transition: border-color 200ms ease, box-shadow 200ms ease;
+    }
+
+    .live-card.p1 {
+      border-color: #e69d8e;
+      background: #fffbfa;
+    }
+
+    .live-card.resolved {
+      border-color: #a6dcc4;
+      background: #f9fefb;
+    }
+
+    .card-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 0.85rem;
+    }
+
+    .card-head h2 {
+      margin: 0;
+      font-size: 1.4rem;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1.2;
+    }
+
+    .source-tag {
+      font-size: 0.73rem;
+      font-weight: 600;
+      padding: 0.18rem 0.5rem;
+      border-radius: 999px;
+      background: var(--surface-muted);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .source-tag.external {
+      background: var(--success-soft);
+      color: var(--success);
+    }
+
+    .card-body {
+      font-size: 0.94rem;
+      line-height: 1.55;
+      color: var(--ink);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      max-width: 68ch;
+    }
+
+    .card-body code, .entry-body code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.84em;
+      padding: 0.1rem 0.34rem;
+      border-radius: 0.32rem;
+      background: var(--surface-muted);
+      color: #133663;
+    }
+
+    .card-body pre, .entry-body pre {
+      margin: 0.5rem 0;
+      padding: 0.6rem 0.75rem;
+      border-radius: var(--radius-sm);
+      background: var(--surface-muted);
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.83rem;
+    }
+
+    .card-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+      margin-top: 1.1rem;
+      padding-top: 0.9rem;
+      border-top: 1px solid var(--line);
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+
+    .btn-row button {
+      flex: 1 1 auto;
+      min-height: 2.35rem;
+    }
+
+    .empty-screen {
+      border: 1px dashed var(--line-strong);
+      border-radius: var(--radius-md);
+      padding: 1.8rem 1.25rem;
+      text-align: center;
+      color: var(--muted);
+    }
+
+    .empty-screen h2 {
+      margin: 0 0 0.5rem;
+      font-size: 1.45rem;
+      letter-spacing: -0.025em;
+      color: var(--ink);
+    }
+
+    .empty-screen p {
+      margin: 0 auto 1rem;
+      max-width: 34ch;
+      font-size: 0.9rem;
+    }
+
+    #log {
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 0.55rem;
+      padding-right: 0.2rem;
+      scrollbar-color: #bfd0e2 var(--surface-subtle);
+    }
+
+    .entry {
+      padding: 0.58rem 0.75rem;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--line);
+      background: var(--surface);
+      font-size: 0.88rem;
+      overflow-wrap: anywhere;
+    }
+
+    .entry.user {
+      background: var(--primary-soft);
+      border-color: #c2daf8;
+      align-self: flex-end;
+      max-width: 92%;
+    }
+
+    .entry.external {
+      background: #f3fbf7;
+      border-color: #bfe6d4;
+    }
+
+    .entry-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      font-size: 0.73rem;
+      color: var(--muted);
+      margin-bottom: 0.2rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .entry-body {
+      white-space: pre-wrap;
+      line-height: 1.45;
+    }
+
+    .copy-code {
+      margin-top: 0.45rem;
+      min-height: 1.85rem;
+      font-size: 0.78rem;
+      padding: 0 0.6rem;
+    }
+
+    footer {
+      border-top: 1px solid var(--line);
+      padding: 0.75rem 1.25rem 0.95rem;
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 0.55rem;
+    }
+
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+    }
+
+    .chip {
+      min-height: 1.85rem;
+      padding: 0 0.62rem;
+      font-size: 0.79rem;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: var(--surface-subtle);
+      color: var(--ink);
+    }
+
+    .chip:hover:enabled {
+      border-color: #9ec2ef;
+      background: var(--primary-soft);
+      color: var(--primary);
+    }
+
+    #composer {
+      display: flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.3rem 0.35rem 0.3rem 0.75rem;
+      border: 1px solid var(--line-strong);
+      border-radius: var(--radius-md);
+      background: var(--surface);
+    }
+
+    #composer:focus-within {
+      border-color: var(--primary);
+      outline: 2px solid var(--primary);
+      outline-offset: -1px;
+    }
+
+    #composer input {
+      flex: 1;
+      min-width: 0;
+      border: 0;
+      outline: 0;
+      background: transparent;
+      font: inherit;
+      font-size: 0.94rem;
+      color: var(--ink);
+      caret-color: var(--primary);
+      padding: 0.35rem 0;
+    }
+
+    #composer input::placeholder { color: var(--muted); }
+
+    #toast-host {
+      position: absolute;
+      top: 4.5rem;
+      right: 1.25rem;
+      z-index: 20;
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+      pointer-events: none;
+      max-width: min(22rem, calc(100% - 2.5rem));
+    }
+
+    .toast {
+      pointer-events: auto;
+      padding: 0.62rem 0.9rem;
+      border-radius: var(--radius-sm);
+      background: #132842;
+      color: #f4f8ff;
+      font-size: 0.85rem;
+      box-shadow: 0 10px 28px rgba(16, 39, 68, 0.24);
+      animation: toast-in 200ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    @keyframes toast-in {
+      from { opacity: 0; transform: translateY(-6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    dialog {
+      width: min(29rem, calc(100% - 2rem));
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      padding: 0;
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: 0 24px 64px rgba(18, 42, 74, 0.24);
+    }
+
+    dialog::backdrop {
+      background: rgba(17, 36, 61, 0.44);
+      backdrop-filter: blur(2px);
+    }
+
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 1rem 1.2rem 0.8rem;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .modal-head h3 {
+      margin: 0;
+      font-size: 1.05rem;
+      font-weight: 700;
+    }
+
+    .modal-body {
+      padding: 1rem 1.2rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.85rem;
+    }
+
+    .modal-field {
+      display: flex;
+      flex-direction: column;
+      gap: 0.3rem;
+    }
+
+    .modal-field label {
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .modal-field .req { color: var(--danger); margin-left: 0.15rem; }
+
+    .modal-field input,
+    .modal-field textarea,
+    .modal-field select {
+      width: 100%;
+      padding: 0.55rem 0.7rem;
+      border: 1px solid var(--line-strong);
+      border-radius: var(--radius-sm);
+      font: inherit;
+      font-size: 0.92rem;
+      color: var(--ink);
+      background: var(--surface);
+    }
+
+    .modal-field textarea { min-height: 5.5rem; resize: vertical; }
+
+    .modal-error {
+      margin: 0;
+      font-size: 0.83rem;
+      color: var(--danger);
+    }
+    .modal-error:empty { display: none; }
+
+    .modal-foot {
+      display: flex;
+      justify-content: flex-end;
+      gap: 0.55rem;
+      padding: 0.85rem 1.2rem 1rem;
+      border-top: 1px solid var(--line);
+      background: var(--surface-subtle);
+    }
+
+    @media (max-width: 52rem) {
+      body { padding: 0; }
+      .app { height: 100dvh; width: 100%; border-radius: 0; border: 0; }
+      .workspace { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1.1fr) minmax(0, 0.9fr); }
+      .screen-pane { border-right: 0; border-bottom: 1px solid var(--line); padding: 1rem; }
+      footer { padding-bottom: max(0.9rem, env(safe-area-inset-bottom)); }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M4 7h16M4 12h10M4 17h13"/>
+          </svg>
+        </div>
+        <div>
+          <h1>Relega · SupportDesk</h1>
+          <div class="conn">
+            <span id="conn-dot" class="dot" aria-hidden="true"></span>
+            <span id="conn-label" role="status">Connecting…</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="channel-pills" class="channels" aria-label="Active channels"></div>
+      <span id="link-pill" class="pill" title="Current actor session key">per-channel</span>
+    </header>
+
+    <div class="toolbar">
+      <label class="field-inline">
+        Room
+        <input id="room-input" type="text" maxlength="48" autocomplete="off">
+      </label>
+      <label class="field-inline">
+        User
+        <input id="user-input" type="text" maxlength="48" autocomplete="off">
+      </label>
+      <button id="switch-peer" class="secondary" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7H4m0 0 4-4M4 7l4 4M4 17h16m0 0-4-4m4 4-4 4"/></svg>
+        Switch
+      </button>
+      <div class="spacer"></div>
+      <button id="quick-link" class="secondary" type="button" title="Generate /link code to share this session with Telegram, Discord, or another tab">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.07 0l2.83-2.83a5 5 0 0 0-7.07-7.07L11 4.93M14 11a5 5 0 0 0-7.07 0L4.1 13.83a5 5 0 0 0 7.07 7.07L13 19.07"/></svg>
+        /link
+      </button>
+      <button id="quick-lang" class="secondary" type="button" title="Switch language (RU / EN)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+        RU / EN
+      </button>
+    </div>
+
+    <div class="workspace">
+      <section class="screen-pane" aria-label="Live interactive screen">
+        <div id="screen-mount">
+          <div class="empty-screen">
+            <h2>One bot across Telegram, Discord, and Web</h2>
+            <p>Start the Support Desk dialog below. Changes made in Telegram, Discord, or a linked browser tab update this card live.</p>
+            <button id="open-desk-btn" class="primary" type="button">Open Support Desk</button>
+          </div>
+        </div>
+      </section>
+
+      <aside class="log-pane" aria-label="Conversation log">
+        <div class="pane-title">
+          <span>Activity &amp; Messages</span>
+          <span id="key-readout"></span>
+        </div>
+        <div id="log" role="log" aria-live="polite"></div>
+      </aside>
+    </div>
+
+    <footer>
+      <div class="chips" id="command-chips" role="group" aria-label="Quick commands">
+        <button class="chip" type="button" data-cmd="/start">/start</button>
+        <button class="chip" type="button" data-cmd="/new">/new</button>
+        <button class="chip" type="button" data-cmd="/list">/list</button>
+        <button class="chip" type="button" data-cmd="/status">/status</button>
+        <button class="chip" type="button" data-cmd="/lang">/lang</button>
+        <button class="chip" type="button" data-cmd="/link">/link</button>
+      </div>
+
+      <form id="composer">
+        <input id="msg-input" type="text" placeholder="Type /open VPN down, /link RLG-..., or a comment…" autocomplete="off" maxlength="1024">
+        <button id="send-btn" class="primary" type="submit" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+          Send
+        </button>
+      </form>
+    </footer>
+
+    <div id="toast-host" aria-live="polite"></div>
+  </div>
+
+  <dialog id="form-dialog" aria-labelledby="form-dialog-title">
+    <form id="omni-modal-form" method="dialog">
+      <div class="modal-head">
+        <h3 id="form-dialog-title">Form</h3>
+        <button id="form-close" class="secondary" type="button" aria-label="Close">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body" id="form-fields"></div>
+      <div class="modal-foot">
+        <button id="form-cancel" class="secondary" type="button">Cancel</button>
+        <button class="primary" type="submit">Submit</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module">
+    const $ = id => document.getElementById(id);
+    const connDot = $("conn-dot");
+    const connLabel = $("conn-label");
+    const channelPills = $("channel-pills");
+    const linkPill = $("link-pill");
+    const keyReadout = $("key-readout");
+    const roomInput = $("room-input");
+    const userInput = $("user-input");
+    const screenMount = $("screen-mount");
+    const logEl = $("log");
+    const msgInput = $("msg-input");
+    const sendBtn = $("send-btn");
+    const toastHost = $("toast-host");
+    const formDialog = $("form-dialog");
+    const formTitle = $("form-dialog-title");
+    const formFields = $("form-fields");
+    const modalForm = $("omni-modal-form");
+
+    const STORAGE_ROOM = "relega.omni.room";
+    const STORAGE_USER = "relega.omni.user";
+
+    let roomId = localStorage.getItem(STORAGE_ROOM) || "desk";
+    let userId = localStorage.getItem(STORAGE_USER) || `web-${Math.random().toString(36).slice(2, 6)}`;
+    localStorage.setItem(STORAGE_ROOM, roomId);
+    localStorage.setItem(STORAGE_USER, userId);
+
+    roomInput.value = roomId;
+    userInput.value = userId;
+
+    let socket = null;
+    let activeForm = null;
+    let reconnectTimer = null;
+
+    function browserLocale() {
+      const lang = (navigator.language || "en").toLowerCase();
+      return lang.startsWith("ru") ? "ru" : "en";
+    }
+
+    function setConnected(online, text) {
+      connDot.className = `dot ${online ? "online" : "offline"}`;
+      connLabel.textContent = text;
+      sendBtn.disabled = !online;
+    }
+
+    function showToast(text) {
+      const el = document.createElement("div");
+      el.className = "toast";
+      el.textContent = text;
+      toastHost.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = "0";
+        el.style.transition = "opacity 180ms ease";
+        setTimeout(() => el.remove(), 200);
+      }, 3600);
+    }
+
+    // Allowlist sanitizer for OmniRichText server HTML (`<b>`, `<i>`, `<code>`, `<pre>`, `<a>`).
+    function sanitizeRichHtml(rawHtml) {
+      const doc = new DOMParser().parseFromString(`<div>${rawHtml || ""}</div>`, "text/html");
+      const root = doc.body.firstChild;
+      const frag = document.createDocumentFragment();
+      const allowed = new Set(["B", "I", "CODE", "PRE", "A", "BR"]);
+
+      function walk(node, target) {
+        for (const child of node.childNodes) {
+          if (child.nodeType === Node.TEXT_NODE) {
+            target.appendChild(document.createTextNode(child.textContent || ""));
+          } else if (child.nodeType === Node.ELEMENT_NODE) {
+            if (allowed.has(child.tagName)) {
+              const el = document.createElement(child.tagName.toLowerCase());
+              if (child.tagName === "A") {
+                const href = child.getAttribute("href") || "";
+                if (/^https?:\/\//i.test(href)) {
+                  el.setAttribute("href", href);
+                  el.setAttribute("target", "_blank");
+                  el.setAttribute("rel", "noopener noreferrer");
+                }
+              }
+              walk(child, el);
+              target.appendChild(el);
+            } else {
+              walk(child, target);
+            }
+          }
+        }
+      }
+      if (root) walk(root, frag);
+      return frag;
+    }
+
+    function renderChannels(channels) {
+      channelPills.innerHTML = "";
+      for (const name of ["web", "telegram", "discord"]) {
+        const active = Array.isArray(channels) && channels.includes(name);
+        const span = document.createElement("span");
+        span.className = `pill${active ? " active" : ""}`;
+        span.textContent = active ? `${name} · live` : `${name} · off`;
+        channelPills.appendChild(span);
+      }
+    }
+
+    function updateKeyBadge(key, linked) {
+      keyReadout.textContent = key || "";
+      linkPill.textContent = linked ? "linked account" : "per-channel";
+      linkPill.className = `pill${linked ? " linked" : ""}`;
+      linkPill.title = key || "";
+    }
+
+    function appendLog({ sender, html, plain, kind = "bot" }) {
+      const item = document.createElement("div");
+      item.className = `entry ${kind}`;
+
+      const meta = document.createElement("div");
+      meta.className = "entry-meta";
+      const who = document.createElement("strong");
+      who.textContent = sender;
+      const ts = document.createElement("span");
+      ts.textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      meta.append(who, ts);
+
+      const body = document.createElement("div");
+      body.className = "entry-body";
+      if (html) {
+        body.appendChild(sanitizeRichHtml(html));
+      } else {
+        body.textContent = plain || "";
+      }
+
+      item.append(meta, body);
+
+      // Detect `/link RLG-...` codes and provide a one-click copy action.
+      const codeMatch = (plain || "").match(/RLG-[A-Z0-9]{4}-[A-Z0-9]{4}/);
+      if (codeMatch) {
+        const cmd = `/link ${codeMatch[0]}`;
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "secondary copy-code";
+        copyBtn.textContent = `Copy ${cmd}`;
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(cmd);
+            showToast(`Copied ${cmd}`);
+          } catch {
+            showToast(cmd);
+          }
+        });
+        item.appendChild(copyBtn);
+      }
+
+      logEl.appendChild(item);
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function renderScreen(screen, source) {
+      const card = document.createElement("div");
+      let accentClass = "";
+      if (screen.accent_color === 0xed4245) accentClass = " p1";
+      else if (screen.accent_color === 0x57f287) accentClass = " resolved";
+      card.className = `live-card${accentClass}`;
+
+      const head = document.createElement("div");
+      head.className = "card-head";
+      const h2 = document.createElement("h2");
+      h2.textContent = screen.title || "Support Desk";
+      const tag = document.createElement("span");
+      const isExternal = source && source !== "web";
+      tag.className = `source-tag${isExternal ? " external" : ""}`;
+      tag.textContent = isExternal ? `Live sync · ${source}` : "Live screen";
+      head.append(h2, tag);
+
+      const body = document.createElement("div");
+      body.className = "card-body";
+      body.appendChild(sanitizeRichHtml(screen.html));
+
+      card.append(head, body);
+
+      if (Array.isArray(screen.rows) && screen.rows.length > 0) {
+        const actions = document.createElement("div");
+        actions.className = "card-actions";
+        for (const row of screen.rows) {
+          const rowEl = document.createElement("div");
+          rowEl.className = "btn-row";
+          for (const btn of row) {
+            const el = document.createElement("button");
+            el.type = "button";
+            el.className = btn.style || "primary";
+            el.textContent = btn.label;
+            if (btn.url) {
+              el.addEventListener("click", () => window.open(btn.url, "_blank", "noopener,noreferrer"));
+            } else {
+              el.addEventListener("click", () => sendEvent({ type: "action", action_id: btn.action_id }));
+            }
+            rowEl.appendChild(el);
+          }
+          actions.appendChild(rowEl);
+        }
+        card.appendChild(actions);
+      }
+
+      screenMount.innerHTML = "";
+      screenMount.appendChild(card);
+    }
+
+    function openFormModal(form) {
+      activeForm = form;
+      formTitle.textContent = form.title || "Form";
+      formFields.innerHTML = "";
+
+      const errLine = document.createElement("p");
+      errLine.className = "modal-error";
+      errLine.id = "form-modal-error";
+      formFields.appendChild(errLine);
+
+      for (const field of form.fields || []) {
+        const wrap = document.createElement("div");
+        wrap.className = "modal-field";
+
+        const label = document.createElement("label");
+        const inputId = `omni-field-${field.id}`;
+        label.setAttribute("for", inputId);
+        label.textContent = field.label;
+        if (field.required) {
+          const req = document.createElement("span");
+          req.className = "req";
+          req.textContent = "*";
+          label.appendChild(req);
+        }
+        wrap.appendChild(label);
+
+        let control;
+        const kind = field.kind && field.kind.type ? field.kind.type : (field.multiline ? "multiline_text" : "short_text");
+        if (kind === "select") {
+          control = document.createElement("select");
+          for (const opt of (field.kind && field.kind.options) || []) {
+            if (opt && typeof opt === "object" && "value" in opt) {
+              const o = document.createElement("option");
+              o.value = opt.value;
+              o.textContent = opt.label;
+              control.appendChild(o);
+            }
+          }
+        } else if (kind === "multiline_text") {
+          control = document.createElement("textarea");
+          if (field.placeholder) control.placeholder = field.placeholder;
+        } else {
+          control = document.createElement("input");
+          control.type = "text";
+          if (field.placeholder) control.placeholder = field.placeholder;
+        }
+        control.id = inputId;
+        control.name = field.id;
+        if (field.required) control.required = true;
+        wrap.appendChild(control);
+        formFields.appendChild(wrap);
+      }
+
+      if (!formDialog.open) formDialog.showModal();
+      const firstInput = formFields.querySelector("input, textarea, select");
+      if (firstInput) firstInput.focus();
+    }
+
+    function handleReplies(replies, source) {
+      const isExternal = source && source !== "web";
+      for (const reply of replies || []) {
+        if (reply.kind === "screen") {
+          renderScreen(reply, source);
+          if (isExternal) {
+            appendLog({
+              sender: `Synced (${source})`,
+              plain: `${reply.title}`,
+              kind: "external",
+            });
+          }
+        } else if (reply.kind === "form") {
+          if (!isExternal) openFormModal(reply);
+        } else if (reply.kind === "notice") {
+          showToast(reply.plain || "");
+        } else if (reply.kind === "text") {
+          if (reply.web && reply.web.toast) {
+            showToast(reply.plain || "");
+          } else {
+            appendLog({
+              sender: isExternal ? `Bot (${source})` : "Bot",
+              html: reply.html,
+              plain: reply.plain,
+              kind: isExternal ? "external" : "bot",
+            });
+          }
+        }
+      }
+    }
+
+    function sendEvent(payload) {
+      if (!socket || socket.readyState !== WebSocket.OPEN) {
+        showToast("Not connected — reconnecting…");
+        return;
+      }
+      socket.send(JSON.stringify({ locale: browserLocale(), ...payload }));
+    }
+
+    function connect() {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (socket) {
+        socket.onclose = null;
+        socket.close();
+      }
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const url = `${proto}://${location.host}/ws/${encodeURIComponent(roomId)}/${encodeURIComponent(userId)}?locale=${encodeURIComponent(browserLocale())}`;
+      setConnected(false, `Connecting as ${userId}…`);
+
+      socket = new WebSocket(url);
+      socket.addEventListener("open", () => {
+        setConnected(true, `Connected · ${roomId}/${userId}`);
+        sendEvent({ type: "text", text: "/start" });
+      });
+      socket.addEventListener("message", ev => {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch { return; }
+        if (msg.type === "connected") {
+          renderChannels(msg.channels || ["web"]);
+          updateKeyBadge(msg.key, msg.linked);
+        } else if (msg.type === "turn" || msg.type === "sync") {
+          updateKeyBadge(msg.key, msg.linked);
+          handleReplies(msg.replies, msg.source);
+        } else if (msg.type === "error") {
+          showToast(msg.error || "Dispatch error");
+        }
+      });
+      socket.addEventListener("close", () => {
+        setConnected(false, "Disconnected — reconnecting…");
+        reconnectTimer = setTimeout(connect, 2000);
+      });
+    }
+
+    $("composer").addEventListener("submit", ev => {
+      ev.preventDefault();
+      const text = msgInput.value.trim();
+      if (!text) return;
+      msgInput.value = "";
+      appendLog({ sender: userId, plain: text, kind: "user" });
+      sendEvent({ type: "text", text });
+    });
+
+    $("switch-peer").addEventListener("click", () => {
+      const nextRoom = roomInput.value.trim() || "desk";
+      const nextUser = userInput.value.trim() || "guest";
+      roomId = nextRoom;
+      userId = nextUser;
+      localStorage.setItem(STORAGE_ROOM, roomId);
+      localStorage.setItem(STORAGE_USER, userId);
+      logEl.innerHTML = "";
+      connect();
+    });
+
+    $("quick-link").addEventListener("click", () => {
+      appendLog({ sender: userId, plain: "/link", kind: "user" });
+      sendEvent({ type: "text", text: "/link" });
+    });
+
+    $("quick-lang").addEventListener("click", () => {
+      appendLog({ sender: userId, plain: "/lang", kind: "user" });
+      sendEvent({ type: "text", text: "/lang" });
+    });
+
+    $("open-desk-btn").addEventListener("click", () => {
+      sendEvent({ type: "text", text: "/start" });
+    });
+
+    $("command-chips").addEventListener("click", ev => {
+      const btn = ev.target.closest("button[data-cmd]");
+      if (!btn) return;
+      const cmd = btn.getAttribute("data-cmd");
+      appendLog({ sender: userId, plain: cmd, kind: "user" });
+      sendEvent({ type: "text", text: cmd });
+    });
+
+    $("form-close").addEventListener("click", () => formDialog.close());
+    $("form-cancel").addEventListener("click", () => formDialog.close());
+
+    modalForm.addEventListener("submit", ev => {
+      ev.preventDefault();
+      if (!activeForm) return;
+      const values = {};
+      for (const field of activeForm.fields || []) {
+        const el = formFields.querySelector(`[name="${CSS.escape(field.id)}"]`);
+        if (el) values[field.id] = el.value;
+      }
+      const formId = activeForm.id;
+      formDialog.close();
+      sendEvent({ type: "form", form_id: formId, values });
+    });
+
+    connect();
+  </script>
+</body>
+</html>

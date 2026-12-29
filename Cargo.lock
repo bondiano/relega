@@ -2936,17 +2936,25 @@ dependencies = [
 name = "relega-omni"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "pretty_assertions",
  "relega-discord",
+ "relega-discord-client",
+ "relega-discord-gateway",
+ "relega-discord-reqwest",
  "relega-discord-types",
+ "relega-i18n",
  "relega-macros",
  "relega-storage",
+ "relega-telegram-client",
+ "relega-telegram-reqwest",
  "relega-telegram-types",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2956,9 +2964,12 @@ dependencies = [
  "axum",
  "pretty_assertions",
  "relega-discord",
+ "relega-discord-client",
+ "relega-i18n",
  "relega-omni",
  "relega-sqlite",
  "relega-storage",
+ "relega-telegram-client",
  "relega-telegram-types",
  "serde",
  "serde_json",

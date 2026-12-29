@@ -924,9 +924,12 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                 "normal",
                 "axum"
                     | "relega-discord"
+                    | "relega-discord-client"
+                    | "relega-i18n"
                     | "relega-omni"
                     | "relega-sqlite"
                     | "relega-storage"
+                    | "relega-telegram-client"
                     | "relega-telegram-types"
                     | "serde"
                     | "serde_json"
@@ -1179,6 +1182,7 @@ fn permitted(
             }
             "relega-omni" => {
                 matches!(to, "serde" | "serde_json" | "sha2" | "thiserror")
+                    || (kind == "normal" && optional && matches!(to, "axum" | "tokio" | "tracing"))
                     || (kind == "dev" && matches!(to, "pretty_assertions" | "tokio"))
             }
             "relega-telegram-ureq" => {
@@ -1278,9 +1282,15 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             ],
             "relega-omni" => &[
                 "relega-discord",
+                "relega-discord-client",
+                "relega-discord-gateway",
+                "relega-discord-reqwest",
                 "relega-discord-types",
+                "relega-i18n",
                 "relega-macros",
                 "relega-storage",
+                "relega-telegram-client",
+                "relega-telegram-reqwest",
                 "relega-telegram-types",
             ],
             "relega-telegram-http" => &["relega-telegram-client"],

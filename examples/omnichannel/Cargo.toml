@@ -1,6 +1,6 @@
 [package]
 name = "relega-omnichannel-example"
-description = "One shared Relega SupportDesk actor running simultaneously across Telegram, Discord, and Web over SQLite with /link cross-channel account handoff"
+description = "One bilingual Relega SupportDesk bot (omni_dialog! + OmniForm + OmniCommands + relega-i18n) running simultaneously on Telegram, Discord, and Web over SQLite with /link handoff and live WebSocket sync"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,15 +11,18 @@ publish = false
 workspace = true
 
 [dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
-relega-discord = { workspace = true, features = ["reqwest"] }
-relega-omni = { workspace = true, features = ["all-channels"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+relega-discord = { workspace = true, features = ["gateway", "reqwest"] }
+relega-discord-client.workspace = true
+relega-i18n = { workspace = true, features = ["telegram", "discord"] }
+relega-omni = { workspace = true, features = ["all-runners"] }
 relega-sqlite.workspace = true
 relega-storage.workspace = true
+relega-telegram-client.workspace = true
 relega-telegram-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]

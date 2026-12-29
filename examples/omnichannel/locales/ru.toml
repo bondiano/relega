@@ -1,0 +1,102 @@
+[cmd]
+start = "Открыть общую панель Support Desk"
+new = "Создать тикет через интерактивную форму"
+open = "Быстро создать тикет с темой"
+list = "Список всех тикетов"
+status = "Краткая сводка по тикетам"
+lang = "Переключить язык интерфейса (ru / en)"
+cancel = "Отменить активную форму или закрыть диалог"
+link = "Связать Telegram, Discord и Web в одну сессию"
+
+[omni.link]
+prompt = "Выполните /link {code} в Telegram, Discord или Web, чтобы объединить сессию."
+linked = "Аккаунт привязан! Telegram, Discord и Web теперь работают с общим Support Desk ({account_id})."
+invalid = "Код привязки недействителен, истёк или уже использован."
+
+[omni.form]
+cancel = "Отмена"
+skip = "Пропустить"
+cancelled = "Заполнение формы отменено."
+step_prompt = "Введите «{label}»:"
+choose_prompt = "Выберите «{label}»:"
+optional_hint = "(необязательно — нажмите «Пропустить»)"
+invalid_input = "Некорректное значение поля «{field}»."
+
+[omni.dialog]
+back = "Назад"
+stale = "Кнопка устарела — показан актуальный экран."
+cancelled = "Диалог Support Desk закрыт."
+
+[omni.cmd]
+usage = "Использование: {usage}"
+missing_arg = "Не указан обязательный аргумент `{arg}`. Использование: {usage}"
+invalid_arg = "Некорректное значение `{value}` для `{arg}`. Использование: {usage}"
+
+[priority]
+low = "Низкий"
+normal = "Обычный"
+high = "Высокий"
+p1 = "P1 Критический"
+
+[status]
+open = "Открыт"
+resolved = "Решён"
+
+[form.create]
+title = "Новый тикет"
+subject = "Тема"
+subject_ph = "Например: не отвечает VPN в eu-west"
+priority = "Приоритет"
+details = "Подробности"
+details_ph = "Шаги воспроизведения или влияние (необязательно)"
+
+[form.comment]
+title = "Добавить комментарий"
+body = "Комментарий"
+body_ph = "Опишите диагностику, логи или следующие шаги"
+
+[form.resolve]
+title = "Закрыть тикет"
+note = "Итог решения"
+note_ph = "Причина проблемы и применённый фикс"
+
+[form.err]
+subject = "Укажите тему тикета (минимум 3 символа)."
+comment = "Комментарий не может быть пустым."
+note = "Опишите кратко, как проблема была решена."
+
+[desk]
+list_title = "Support Desk"
+list_empty = "Тикетов пока нет. Нажмите «Новый тикет» или введите /open <тема> в Telegram, Discord или Web."
+list_summary = "Открыто: {open} · Решено: {resolved}"
+list_hint = "Выберите тикет для просмотра, эскалации, комментария или закрытия:"
+detail_title = "Тикет #{id}"
+resolved_title = "Решённый тикет #{id}"
+missing_ticket = "Тикет не найден. Возвращаемся к списку."
+lbl_subject = "Тема: "
+lbl_status = "Статус: "
+lbl_priority = "Приоритет: "
+lbl_details = "Подробности: "
+lbl_resolution = "Решение: "
+lbl_channels = "Каналы: "
+lbl_comments = "Комментарии ({count}):"
+no_comments = "Комментариев пока нет — нажмите «Комментарий» или просто напишите текст."
+status_summary = "Support Desk · всего={total}, открыто={open}, решено={resolved}, каналы={channels}"
+fallback_hint = "Введите /start для панели, /new для создания тикета или /link для привязки каналов."
+
+[desk.btn]
+new_ticket = "+ Новый тикет"
+escalate = "Эскалировать P1"
+comment = "Комментарий"
+resolve = "Решить"
+reopen = "Открыть снова"
+back_list = "← Все тикеты"
+switch_lang = "EN / RU"
+
+[desk.toast]
+created = "Тикет #{id} создан."
+escalated = "Тикет #{id} повышен до P1."
+comment_added = "Комментарий добавлен к #{id}."
+resolved = "Тикет #{id} отмечен решённым."
+reopened = "Тикет #{id} снова открыт."
+lang_switched = "Язык переключён на русский."

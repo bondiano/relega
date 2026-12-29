@@ -10,7 +10,9 @@ use relega_discord_types::components::{
 };
 #[cfg(feature = "discord")]
 use relega_discord_types::models::{
-    ButtonStyleTypes, CreateInteractionResponseBodyUnion, TextInputStyleTypes,
+    ButtonStyleTypes, CreateInteractionResponseBodyUnion, MessageComponentTypes,
+    ModalInteractionCallbackRequest, StringSelectComponentForModalRequest,
+    StringSelectOptionForRequest, TextInputStyleTypes,
 };
 #[cfg(feature = "telegram")]
 use relega_telegram_types::model::{InlineKeyboardButton, InlineKeyboardMarkup};
@@ -386,6 +388,13 @@ pub struct OmniScreen {
     pub rows: Vec<Vec<OmniButton>>,
     /// Per-channel extra presentation settings.
     pub options: ChannelOptions,
+    /// Prefer editing the originating interactive message in place when possible.
+    #[serde(default = "default_true")]
+    pub edit_in_place: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl OmniScreen {
@@ -397,6 +406,7 @@ impl OmniScreen {
             body,
             rows: Vec::new(),
             options: ChannelOptions::new(),
+            edit_in_place: true,
         }
     }
 
@@ -413,6 +423,13 @@ impl OmniScreen {
     #[must_use]
     pub fn with_options(mut self, options: ChannelOptions) -> Self {
         self.options = options;
+        self
+    }
+
+    /// Request sending a fresh message instead of editing in place.
+    #[must_use]
+    pub const fn send_new(mut self) -> Self {
+        self.edit_in_place = false;
         self
     }
 
@@ -494,9 +511,47 @@ impl OmniScreen {
             "html": self.body.to_telegram_html(),
             "plain": self.body.to_plain_text(),
             "rows": self.rows,
+            "edit_in_place": self.edit_in_place,
+            "accent_color": self.options.discord.accent_color,
             "web": self.options.web,
         })
     }
+}
+
+/// One selectable option for a [`OmniFormFieldKind::Select`] form field.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmniSelectOption {
+    /// Machine wire value submitted in `FormSubmit::values`.
+    pub value: String,
+    /// Human-visible option label.
+    pub label: String,
+}
+
+impl OmniSelectOption {
+    /// Construct a select option with `value` and visible `label`.
+    #[must_use]
+    pub fn new(value: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            label: label.into(),
+        }
+    }
+}
+
+/// Input control type of one [`OmniFormField`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OmniFormFieldKind {
+    /// Single-line text input.
+    #[default]
+    ShortText,
+    /// Multi-line paragraph textarea.
+    MultilineText,
+    /// Single-choice dropdown / inline option list (Discord Modals V2 `StringSelect`, Web `<select>`, TG buttons).
+    Select {
+        /// Selectable choices.
+        options: Vec<OmniSelectOption>,
+    },
 }
 
 /// One field in a portable [`OmniForm`].
@@ -512,10 +567,13 @@ pub struct OmniFormField {
     pub required: bool,
     /// Whether to render as a multiline paragraph textarea.
     pub multiline: bool,
+    /// Control widget kind (`ShortText`, `MultilineText`, or `Select`).
+    #[serde(default)]
+    pub kind: OmniFormFieldKind,
 }
 
-/// Portable input form compiling to Discord Modals V2, Telegram sequential step prompts,
-/// and Web JSON form schemas.
+/// Portable input form compiling to Discord Modals V2 (`TextInput` + `StringSelect`),
+/// Telegram automatic step-by-step prompts, and Web JSON form schemas.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OmniForm {
     /// Form identifier echoed on submission.
@@ -546,44 +604,102 @@ impl OmniForm {
         required: bool,
         multiline: bool,
     ) -> Self {
+        let kind = if multiline {
+            OmniFormFieldKind::MultilineText
+        } else {
+            OmniFormFieldKind::ShortText
+        };
         self.fields.push(OmniFormField {
             id: id.into(),
             label: label.into(),
             placeholder: None,
             required,
             multiline,
+            kind,
         });
         self
     }
 
-    /// Render as a Discord Modals V2 (`type: 9`, `Label` + `TextInput`) callback payload.
+    /// Append a single-choice select field (renders as Discord Modals V2 `StringSelect`, Web `<select>`,
+    /// and Telegram inline option buttons).
+    #[must_use]
+    pub fn select_field(
+        mut self,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        required: bool,
+        options: Vec<OmniSelectOption>,
+    ) -> Self {
+        self.fields.push(OmniFormField {
+            id: id.into(),
+            label: label.into(),
+            placeholder: None,
+            required,
+            multiline: false,
+            kind: OmniFormFieldKind::Select { options },
+        });
+        self
+    }
+
+    /// Render as a raw Discord Modals V2 [`ModalInteractionCallbackRequest`].
     #[cfg(feature = "discord")]
     #[must_use]
-    pub fn render_discord_modal(&self) -> CreateInteractionResponseBodyUnion {
+    pub fn render_discord_modal_request(&self) -> ModalInteractionCallbackRequest {
         let children: Vec<ModalComponent> = self
             .fields
             .iter()
             .take(5)
             .map(|f| {
-                let style = if f.multiline {
-                    TextInputStyleTypes::Paragraph
-                } else {
-                    TextInputStyleTypes::Short
+                let child = match &f.kind {
+                    OmniFormFieldKind::Select { options } => {
+                        let select_opts: Vec<StringSelectOptionForRequest> = options
+                            .iter()
+                            .take(25)
+                            .map(|opt| StringSelectOptionForRequest {
+                                default: None,
+                                description: None,
+                                emoji: None,
+                                label: opt.label.clone(),
+                                value: opt.value.clone(),
+                            })
+                            .collect();
+                        ModalLabelChild::StringSelect(StringSelectComponentForModalRequest {
+                            custom_id: f.id.clone(),
+                            disabled: None,
+                            id: None,
+                            max_values: Some(1),
+                            min_values: Some(i64::from(f.required)),
+                            options: select_opts,
+                            placeholder: f.placeholder.clone(),
+                            required: Some(f.required),
+                            r#type: MessageComponentTypes::StringSelect,
+                        })
+                    }
+                    OmniFormFieldKind::ShortText | OmniFormFieldKind::MultilineText => {
+                        let style =
+                            if f.multiline || matches!(f.kind, OmniFormFieldKind::MultilineText) {
+                                TextInputStyleTypes::Paragraph
+                            } else {
+                                TextInputStyleTypes::Short
+                            };
+                        let mut input = modal_text_input(f.id.clone(), style, f.required);
+                        input.placeholder.clone_from(&f.placeholder);
+                        ModalLabelChild::TextInput(input)
+                    }
                 };
-                let mut input = modal_text_input(f.id.clone(), style, f.required);
-                input.placeholder.clone_from(&f.placeholder);
-                ModalComponent::Label(modal_label(
-                    f.label.clone(),
-                    None,
-                    ModalLabelChild::TextInput(input),
-                ))
+                ModalComponent::Label(modal_label(f.label.clone(), None, child))
             })
             .collect();
-        CreateInteractionResponseBodyUnion::ModalInteractionCallback(modal(
-            self.id.clone(),
-            self.title.clone(),
-            children,
-        ))
+        modal(self.id.clone(), self.title.clone(), children)
+    }
+
+    /// Render as a Discord Modals V2 (`type: 9`, `Label` + `TextInput`/`StringSelect`) callback union.
+    #[cfg(feature = "discord")]
+    #[must_use]
+    pub fn render_discord_modal(&self) -> CreateInteractionResponseBodyUnion {
+        CreateInteractionResponseBodyUnion::ModalInteractionCallback(
+            self.render_discord_modal_request(),
+        )
     }
 
     /// Render the `index`-th prompt for a linear Telegram text dialog fallback.

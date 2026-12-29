@@ -155,6 +155,16 @@ discord-activities = ["discord", "relega-discord/activities"]
 omni = ["dep:relega-omni", "std"]
 omni-telegram = ["omni", "telegram", "relega-omni/telegram"]
 omni-discord = ["omni", "discord", "relega-omni/discord"]
+omni-web = ["omni", "web", "relega-omni/web-axum"]
+omni-i18n = ["omni", "i18n", "relega-omni/i18n"]
+omni-telegram-runner = ["omni-telegram", "reqwest", "tokio", "relega-omni/telegram-runner"]
+omni-discord-runner = [
+    "omni-discord",
+    "discord-gateway",
+    "discord-reqwest",
+    "relega-omni/discord-runner",
+]
+omni-runners = ["omni-telegram-runner", "omni-discord-runner", "omni-web", "omni-i18n"]
 omni-all = ["omni-telegram", "omni-discord", "web", "relega-omni/web"]
 web = ["dep:relega-axum", "relega-axum/ws", "tokio"]
 regex = ["relega-core/regex", "std"]

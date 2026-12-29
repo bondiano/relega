@@ -1,0 +1,102 @@
+[cmd]
+start = "Open the shared Support Desk workspace"
+new = "Create a new support ticket via interactive form"
+open = "Quick-create a ticket with a subject"
+list = "Browse all tickets across linked channels"
+status = "Show compact ticket desk summary"
+lang = "Switch UI language (en / ru)"
+cancel = "Cancel the active form or close the dialog"
+link = "Link Telegram, Discord, and Web into one shared session"
+
+[omni.link]
+prompt = "Run /link {code} on Telegram, Discord, or Web to share this session."
+linked = "Account linked! Telegram, Discord, and Web now share one Support Desk ({account_id})."
+invalid = "That link code is invalid, expired, or already used."
+
+[omni.form]
+cancel = "Cancel"
+skip = "Skip"
+cancelled = "Form cancelled."
+step_prompt = "Enter {label}:"
+choose_prompt = "Choose {label}:"
+optional_hint = "(optional — tap Skip to leave empty)"
+invalid_input = "Invalid value for {field}."
+
+[omni.dialog]
+back = "Back"
+stale = "That button is outdated — refreshed the latest screen."
+cancelled = "Support Desk dialog closed."
+
+[omni.cmd]
+usage = "Usage: {usage}"
+missing_arg = "Missing required argument `{arg}`. Usage: {usage}"
+invalid_arg = "Invalid value `{value}` for `{arg}`. Usage: {usage}"
+
+[priority]
+low = "Low"
+normal = "Normal"
+high = "High"
+p1 = "P1 Urgent"
+
+[status]
+open = "Open"
+resolved = "Resolved"
+
+[form.create]
+title = "New Support Ticket"
+subject = "Subject"
+subject_ph = "e.g. VPN gateway timeout in eu-west"
+priority = "Priority"
+details = "Details"
+details_ph = "Steps to reproduce or impact (optional)"
+
+[form.comment]
+title = "Add Comment"
+body = "Comment"
+body_ph = "Share diagnostics, logs, or next steps"
+
+[form.resolve]
+title = "Resolve Ticket"
+note = "Resolution Summary"
+note_ph = "Root cause and fix applied"
+
+[form.err]
+subject = "Please enter a non-empty ticket subject (at least 3 characters)."
+comment = "Comment cannot be empty."
+note = "Please provide a brief resolution summary."
+
+[desk]
+list_title = "Support Desk"
+list_empty = "No tickets yet. Tap New Ticket or run /open <subject> from Telegram, Discord, or Web."
+list_summary = "Open: {open} · Resolved: {resolved}"
+list_hint = "Select a ticket below to inspect, escalate, comment, or resolve:"
+detail_title = "Ticket #{id}"
+resolved_title = "Resolved Ticket #{id}"
+missing_ticket = "Ticket not found. Returning to list."
+lbl_subject = "Subject: "
+lbl_status = "Status: "
+lbl_priority = "Priority: "
+lbl_details = "Details: "
+lbl_resolution = "Resolution: "
+lbl_channels = "Channels: "
+lbl_comments = "Comments ({count}):"
+no_comments = "No comments yet — tap Comment or send a text reply."
+status_summary = "Support Desk · total={total}, open={open}, resolved={resolved}, channels={channels}"
+fallback_hint = "Use /start to open Support Desk, /new to file a ticket, or /link to connect channels."
+
+[desk.btn]
+new_ticket = "+ New Ticket"
+escalate = "Escalate P1"
+comment = "Comment"
+resolve = "Resolve"
+reopen = "Reopen"
+back_list = "← All Tickets"
+switch_lang = "RU / EN"
+
+[desk.toast]
+created = "Ticket #{id} created."
+escalated = "Ticket #{id} escalated to P1."
+comment_added = "Comment added to #{id}."
+resolved = "Ticket #{id} marked resolved."
+reopened = "Ticket #{id} reopened."
+lang_switched = "Language switched to English."

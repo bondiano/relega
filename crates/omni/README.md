@@ -1,10 +1,13 @@
 # relega-omni
 
-Omni-Channel shared actor layer for Relega: write **one** stateful actor, command enum (`#[derive(OmniCommands)]`), or dialog (`omni_dialog!`) and run it simultaneously across **Telegram**, **Discord**, and **Web**, with optional per-channel overrides (`ChannelOptions`) and native escape hatches (`as_telegram()`, `as_discord()`, `as_web()`).
+Omni-Channel shared actor layer for Relega: write **one** bot (`OmniBot`), command enum (`#[derive(OmniCommands)]`), typed form (`#[derive(OmniForm)]`), and state-machine dialog (`omni_dialog!`), then run it simultaneously across **Telegram**, **Discord**, and **Web** over any `relega-storage::KeyValueStore`.
 
 ## Highlights
 
-- **Cross-Channel Account Linking (`IdentityLinker<S>`)**: atomic, single-use `/link <code>` tokens backed by `relega-storage::KeyValueStore` (`get_versioned` + `compare_and_delete`) bind a user's Telegram, Discord, and Web identities onto one `OmniKey::LinkedAccount`, sharing the exact same actor state seamlessly across platforms.
-- **Portable UI (`OmniRichText`, `OmniScreen`, `OmniForm`)**: compiles one screen/form into Telegram HTML + `InlineKeyboardMarkup`, Discord Components V2 `Container` + Modals V2, and Web JSON frames.
-- **Per-Channel Extra Settings (`ChannelOptions`)**: attach `.telegram(...)`, `.discord(...)`, and `.web(...)` options (ephemeral replies, accent colors, silent notifications, Web toast tags) without branching your business logic.
-- **Strict Feature Isolation**: `telegram`, `discord`, and `web` are independent opt-in features — never pay for channels you do not enable.
+- **Unified State-Machine DSL (`omni_dialog!` + `OmniBot`)**: declare `window`s with dynamic `view`, `back` history stack, `@<rev>` stale-button fencing (with toast + live refresh), typed payload actions, `on text`, and typed `on form` handlers once for every channel.
+- **Typed Portable Forms (`#[derive(OmniForm)]`)**: compile one Rust struct (compile-time checked `<= 5` fields) into Discord Modals V2 (`TextInput` + `StringSelect`), Web HTML modal schemas (`<input>`, `<textarea>`, `<select>`), and an automatic Telegram step-by-step runner with inline `Select` buttons, `Skip`, `Cancel`, and per-field validation.
+- **Cross-Channel Account Linking (`IdentityLinker<S>`) & Live Sync**: atomic single-use `/link <code>` tokens bind Telegram, Discord, and Web onto one `OmniKey::LinkedAccount`; per-key turn serialization prevents races, and built-in pub/sub pushes Telegram/Discord updates live to connected WebSocket browsers.
+- **First-Class `relega-i18n` (`feature = "i18n"`)**: `ctx.t(...)`, automatic locale resolution (saved `/lang` -> peer locale -> default), localized framework prompts/buttons, Telegram per-locale `setMyCommands`, and Discord `description_localizations`.
+- **Opt-In Live Runners & Feature Isolation**:
+  - Core features stay lean: `telegram`, `discord`, `web`, `i18n`, `all-channels`.
+  - Opt-in live runners: `telegram-runner` (Long Polling + edit-in-place), `discord-runner` (Gateway with zero privileged intents by default + Components V2 / Modals V2 + 3s auto-defer), `web-axum` (reusable Axum WebSocket + HTTP router), `all-runners`.

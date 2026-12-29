@@ -1,0 +1,702 @@
+//! High-level declarative [`OmniBot`] builder composing [`OmniCommand`], [`OmniDialog`],
+//! [`OmniFormSpec`], automatic Telegram step-by-step form execution, stale-button recovery,
+//! and persisted locale preferences over [`crate::OmniActor`].
+
+use std::collections::BTreeMap;
+use std::future::{Future, ready};
+use std::marker::PhantomData;
+use std::mem::replace;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::channel::OmniChannel;
+use crate::dialog::{
+    DialogAdapter, DialogSessionState, DynActionOutcome, DynFormOutcome, DynNav, ErasedDialog,
+    OmniDialog,
+};
+use crate::event::{OmniCommand, OmniCommandError, OmniCommandSpec, OmniEvent, link_command_spec};
+use crate::form::{
+    FormOrigin, OmniFormSpec, PendingFormAction, PendingFormState, parse_form_action,
+};
+use crate::runtime::{BotDirective, OmniActor, OmniCtx, OmniReply};
+use crate::ui::{ChannelOptions, OmniForm, OmniFormFieldKind};
+
+/// Persisted session envelope managed automatically by [`OmniBot`].
+///
+/// Keeps user domain `state`, active dialog step + `back` history + `@<rev>` revision,
+/// in-progress Telegram linear form state, and persisted locale preference together so
+/// restarts and `/link` handoffs preserve the full conversation cleanly.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmniSession<St> {
+    /// Application domain state shared across Telegram, Discord, and Web.
+    pub state: St,
+    /// Currently active `omni_dialog!` session, if any.
+    #[serde(default)]
+    pub dialog: Option<DialogSessionState>,
+    /// Currently active Telegram step-by-step form collection, if any.
+    #[serde(default)]
+    pub pending_form: Option<PendingFormState>,
+    /// Persisted user locale preference (e.g. `"en"`, `"ru"` set via `/lang`).
+    #[serde(default)]
+    pub locale: Option<String>,
+}
+
+type CommandHandler<St, C> = Box<dyn Fn(&mut St, &OmniCtx, C) + Send + Sync>;
+type TextHandler<St> = Box<dyn Fn(&mut St, &OmniCtx, &str) + Send + Sync>;
+type FieldValidator = Box<dyn Fn(&str, Option<&str>, &OmniCtx) -> Result<(), String> + Send + Sync>;
+type BotFormRunner<St> =
+    Box<dyn Fn(&mut St, &OmniCtx, &BTreeMap<String, String>) -> Result<(), String> + Send + Sync>;
+
+struct RegisteredForm<St> {
+    validate_field: FieldValidator,
+    handle: BotFormRunner<St>,
+}
+
+/// Declarative multi-channel bot builder implementing [`OmniActor`] once for Telegram, Discord,
+/// and Web.
+///
+/// Combines:
+/// - Typed slash commands (`#[derive(OmniCommands)]`) with automatic localized usage hints
+/// - Stateful interactive dialogs (`omni_dialog!`) with `back` stack & `@<rev>` stale fencing
+/// - Typed forms (`#[derive(OmniForm)]`) with automatic Telegram step-by-step collection
+/// - Predictable interruption semantics (top-level commands interrupt active Telegram forms;
+///   `/link` preserves both active form and dialog; stale buttons emit a toast and refresh)
+pub struct OmniBot<St, C> {
+    command_handler: Option<CommandHandler<St, C>>,
+    text_handler: Option<TextHandler<St>>,
+    dialogs: BTreeMap<&'static str, Box<dyn ErasedDialog<St>>>,
+    forms: BTreeMap<&'static str, RegisteredForm<St>>,
+    include_link_command: bool,
+    _cmd: PhantomData<fn(C)>,
+}
+
+impl<St, C> Default for OmniBot<St, C>
+where
+    St: Default + Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+    C: OmniCommand + 'static,
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<St, C> OmniBot<St, C>
+where
+    St: Default + Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+    C: OmniCommand + 'static,
+{
+    /// Create an empty [`OmniBot`] for domain state `St` and command enum `C`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            command_handler: None,
+            text_handler: None,
+            dialogs: BTreeMap::new(),
+            forms: BTreeMap::new(),
+            include_link_command: true,
+            _cmd: PhantomData,
+        }
+    }
+
+    /// Control whether [`Self::command_specs`] includes the built-in `/link [code]` command
+    /// (enabled by default).
+    #[must_use]
+    pub const fn with_link_command_spec(mut self, include: bool) -> Self {
+        self.include_link_command = include;
+        self
+    }
+
+    /// Register the typed slash command handler for `C`.
+    #[must_use]
+    pub fn on_command(mut self, f: impl Fn(&mut St, &OmniCtx, C) + Send + Sync + 'static) -> Self {
+        self.command_handler = Some(Box::new(f));
+        self
+    }
+
+    /// Register a fallback plain-text handler invoked when neither an active form nor an active
+    /// dialog's `on text` consumed the message.
+    #[must_use]
+    pub fn on_text(mut self, f: impl Fn(&mut St, &OmniCtx, &str) + Send + Sync + 'static) -> Self {
+        self.text_handler = Some(Box::new(f));
+        self
+    }
+
+    /// Attach a state-machine dialog generated by `omni_dialog!`.
+    #[must_use]
+    pub fn dialog<D: OmniDialog<State = St>>(mut self, dialog: D) -> Self {
+        let _ = self.dialogs.insert(D::ID, Box::new(DialogAdapter(dialog)));
+        self
+    }
+
+    /// Attach a typed [`OmniFormSpec`] handler callable from top-level commands (`ctx.open_form::<F>()`).
+    #[must_use]
+    pub fn on_form<F: OmniFormSpec + 'static>(
+        mut self,
+        f: impl Fn(&mut St, &OmniCtx, F) + Send + Sync + 'static,
+    ) -> Self {
+        let entry = RegisteredForm {
+            validate_field: Box::new(|field_id, raw, ctx| F::validate_field(field_id, raw, ctx)),
+            handle: Box::new(
+                move |state, ctx, values| match F::from_values(values, ctx) {
+                    Ok(parsed) => {
+                        f(state, ctx, parsed);
+                        Ok(())
+                    }
+                    Err(err) => Err(err.to_string()),
+                },
+            ),
+        };
+        let _ = self.forms.insert(F::FORM_ID, entry);
+        self
+    }
+
+    /// Return all command registration specs (`C::command_specs()` plus optional `/link`).
+    #[must_use]
+    pub fn command_specs(&self) -> Vec<OmniCommandSpec> {
+        let mut specs = C::command_specs().to_vec();
+        if self.include_link_command && !specs.iter().any(|s| s.name == "link") {
+            specs.push(link_command_spec());
+        }
+        specs
+    }
+
+    fn handle_sync(&self, session: &mut OmniSession<St>, ctx: &OmniCtx, event: &OmniEvent) {
+        // 1. Top-level commands always interrupt an active Telegram linear form cleanly.
+        if let OmniEvent::Command { name, args, .. } = event {
+            match C::parse_omni(name, args) {
+                Ok(cmd) => {
+                    session.pending_form = None;
+                    if let Some(handler) = &self.command_handler {
+                        handler(&mut session.state, ctx, cmd);
+                        self.apply_directives(session, ctx);
+                    }
+                    Self::finalize_turn(session, ctx);
+                    return;
+                }
+                Err(OmniCommandError::MissingArgument(arg)) => {
+                    let usage = C::spec_for(name).map_or_else(|| format!("/{name}"), |s| s.usage());
+                    ctx.reply(
+                        ctx.t_args("omni.cmd.missing_arg", &[("arg", arg), ("usage", &usage)]),
+                    );
+                    Self::finalize_turn(session, ctx);
+                    return;
+                }
+                Err(OmniCommandError::InvalidArgument { name: arg, value }) => {
+                    let usage = C::spec_for(name).map_or_else(|| format!("/{name}"), |s| s.usage());
+                    ctx.reply(ctx.t_args(
+                        "omni.cmd.invalid_arg",
+                        &[("arg", arg), ("value", &value), ("usage", &usage)],
+                    ));
+                    Self::finalize_turn(session, ctx);
+                    return;
+                }
+                Err(OmniCommandError::UnknownCommand(_)) => {
+                    if name == "cancel" {
+                        self.handle_builtin_cancel(session, ctx);
+                        Self::finalize_turn(session, ctx);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 2. Active Telegram step-by-step form runner intercepts form callbacks and text input.
+        if session.pending_form.is_some() && self.try_handle_pending_form(session, ctx, event) {
+            Self::finalize_turn(session, ctx);
+            return;
+        }
+
+        // 3. Direct FormSubmit (Discord Modals V2 / Web modal / completed Telegram linear form).
+        if let OmniEvent::FormSubmit { form_id, values } = event {
+            self.dispatch_form_submit(session, ctx, form_id, values, None);
+            Self::finalize_turn(session, ctx);
+            return;
+        }
+
+        // 4. Interactive button clicks (`OmniEvent::Action`).
+        if let OmniEvent::Action { action_id, .. } = event {
+            if parse_form_action(action_id).is_some() {
+                // Stale Telegram form button after the form already finished/cancelled.
+                ctx.toast(ctx.t("omni.dialog.stale"));
+                self.render_active_dialog(session, ctx);
+                Self::finalize_turn(session, ctx);
+                return;
+            }
+            self.dispatch_dialog_action(session, ctx, action_id);
+            Self::finalize_turn(session, ctx);
+            return;
+        }
+
+        // 5. Ordinary text messages -> active dialog `on text` or bot fallback `.on_text(...)`.
+        if let OmniEvent::Text { text } = event {
+            if let Some(nav) = self.try_dialog_text(session, ctx, text) {
+                self.apply_nav(session, ctx, nav);
+            } else if let Some(handler) = &self.text_handler {
+                handler(&mut session.state, ctx, text);
+                self.apply_directives(session, ctx);
+            }
+            Self::finalize_turn(session, ctx);
+            return;
+        }
+
+        Self::finalize_turn(session, ctx);
+    }
+
+    fn handle_builtin_cancel(&self, session: &mut OmniSession<St>, ctx: &OmniCtx) {
+        if session.pending_form.take().is_some() {
+            ctx.toast(ctx.t("omni.form.cancelled"));
+            self.render_active_dialog(session, ctx);
+            return;
+        }
+        if session.dialog.take().is_some() {
+            ctx.reply(ctx.t("omni.dialog.cancelled"));
+        }
+    }
+
+    fn validate_pending_field(
+        &self,
+        form_id: &str,
+        field_id: &str,
+        raw: Option<&str>,
+        ctx: &OmniCtx,
+    ) -> Result<(), String> {
+        for dialog in self.dialogs.values() {
+            if let Some(res) = dialog.validate_form_field(form_id, field_id, raw, ctx) {
+                return res;
+            }
+        }
+        if let Some(reg) = self.forms.get(form_id) {
+            return (reg.validate_field)(field_id, raw, ctx);
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles Cancel, Skip, Select, and text steps for Telegram linear form runner"
+    )]
+    fn try_handle_pending_form(
+        &self,
+        session: &mut OmniSession<St>,
+        ctx: &OmniCtx,
+        event: &OmniEvent,
+    ) -> bool {
+        let Some(mut pending) = session.pending_form.take() else {
+            return false;
+        };
+
+        let Some(field) = pending.form.fields.get(pending.field_index).cloned() else {
+            return false;
+        };
+
+        match event {
+            OmniEvent::Action { action_id, .. } => {
+                let Some(action) = parse_form_action(action_id) else {
+                    // User tapped a non-form button (e.g. a dialog button): keep form cancelled or stale?
+                    // Put back only if not a known dialog action; otherwise treat as stale form button.
+                    session.pending_form = Some(pending);
+                    ctx.toast(ctx.t("omni.dialog.stale"));
+                    if let Some(screen) = session
+                        .pending_form
+                        .as_ref()
+                        .and_then(|p| p.render_step_screen(ctx))
+                    {
+                        ctx.screen(screen);
+                    }
+                    return true;
+                };
+                match action {
+                    PendingFormAction::Cancel => {
+                        ctx.toast(ctx.t("omni.form.cancelled"));
+                        if session.dialog.is_some() {
+                            self.render_active_dialog(session, ctx);
+                        } else {
+                            ctx.reply(ctx.t("omni.form.cancelled"));
+                        }
+                        true
+                    }
+                    PendingFormAction::Skip(idx) => {
+                        if idx != pending.field_index || field.required {
+                            ctx.toast(ctx.t("omni.dialog.stale"));
+                            if let Some(screen) = pending.render_step_screen(ctx) {
+                                ctx.screen(screen);
+                            }
+                            session.pending_form = Some(pending);
+                            return true;
+                        }
+                        pending.step_error = None;
+                        pending.field_index += 1;
+                        self.advance_or_submit_pending_form(session, ctx, pending);
+                        true
+                    }
+                    PendingFormAction::Select {
+                        field_index,
+                        option_index,
+                    } => {
+                        if field_index != pending.field_index {
+                            ctx.toast(ctx.t("omni.dialog.stale"));
+                            if let Some(screen) = pending.render_step_screen(ctx) {
+                                ctx.screen(screen);
+                            }
+                            session.pending_form = Some(pending);
+                            return true;
+                        }
+                        let selected = match &field.kind {
+                            OmniFormFieldKind::Select { options } => {
+                                options.get(option_index).map(|o| o.value.clone())
+                            }
+                            OmniFormFieldKind::ShortText | OmniFormFieldKind::MultilineText => None,
+                        };
+                        let Some(val) = selected else {
+                            ctx.toast(ctx.t("omni.dialog.stale"));
+                            if let Some(screen) = pending.render_step_screen(ctx) {
+                                ctx.screen(screen);
+                            }
+                            session.pending_form = Some(pending);
+                            return true;
+                        };
+                        if let Err(err) = self.validate_pending_field(
+                            &pending.form.id,
+                            &field.id,
+                            Some(&val),
+                            ctx,
+                        ) {
+                            pending.step_error = Some(err);
+                            if let Some(screen) = pending.render_step_screen(ctx) {
+                                ctx.screen(screen);
+                            }
+                            session.pending_form = Some(pending);
+                            return true;
+                        }
+                        pending.values.insert(field.id, val);
+                        pending.step_error = None;
+                        pending.field_index += 1;
+                        self.advance_or_submit_pending_form(session, ctx, pending);
+                        true
+                    }
+                }
+            }
+            OmniEvent::Text { text } => {
+                // If field is a Select, match either value or label case-insensitively as text fallback.
+                let normalized = match &field.kind {
+                    OmniFormFieldKind::Select { options } => {
+                        let trimmed = text.trim();
+                        options
+                            .iter()
+                            .find(|o| {
+                                o.value.eq_ignore_ascii_case(trimmed)
+                                    || o.label.eq_ignore_ascii_case(trimmed)
+                            })
+                            .map_or_else(|| trimmed.to_owned(), |o| o.value.clone())
+                    }
+                    OmniFormFieldKind::ShortText | OmniFormFieldKind::MultilineText => text.clone(),
+                };
+                if let Err(err) =
+                    self.validate_pending_field(&pending.form.id, &field.id, Some(&normalized), ctx)
+                {
+                    pending.step_error = Some(err);
+                    if let Some(screen) = pending.render_step_screen(ctx) {
+                        ctx.screen(screen.send_new());
+                    }
+                    session.pending_form = Some(pending);
+                    return true;
+                }
+                pending.values.insert(field.id, normalized);
+                pending.step_error = None;
+                pending.field_index += 1;
+                self.advance_or_submit_pending_form(session, ctx, pending);
+                true
+            }
+            OmniEvent::FormSubmit { .. } | OmniEvent::Command { .. } => {
+                session.pending_form = Some(pending);
+                false
+            }
+        }
+    }
+
+    fn advance_or_submit_pending_form(
+        &self,
+        session: &mut OmniSession<St>,
+        ctx: &OmniCtx,
+        pending: PendingFormState,
+    ) {
+        if pending.field_index < pending.form.fields.len() {
+            if let Some(screen) = pending.render_step_screen(ctx) {
+                ctx.screen(screen);
+            }
+            session.pending_form = Some(pending);
+        } else {
+            let form_id = pending.form.id;
+            let values = pending.values;
+            let origin = pending.origin;
+            self.dispatch_form_submit(session, ctx, &form_id, &values, Some(&origin));
+        }
+    }
+
+    fn dispatch_form_submit(
+        &self,
+        session: &mut OmniSession<St>,
+        ctx: &OmniCtx,
+        form_id: &str,
+        values: &BTreeMap<String, String>,
+        origin: Option<&FormOrigin>,
+    ) {
+        let prefer_dialog = !matches!(origin, Some(FormOrigin::Bot));
+        if prefer_dialog
+            && let Some(active) = session.dialog.as_ref()
+            && let Some(dialog) = self.dialogs.get(active.dialog_id.as_str())
+        {
+            match dialog.on_form(&active.step_wire, &mut session.state, ctx, form_id, values) {
+                DynFormOutcome::Nav(nav) => {
+                    self.apply_nav(session, ctx, nav);
+                    return;
+                }
+                DynFormOutcome::ValidationError(err) => {
+                    ctx.alert(err);
+                    self.render_active_dialog(session, ctx);
+                    return;
+                }
+                DynFormOutcome::Unhandled => {}
+            }
+        }
+
+        if let Some(reg) = self.forms.get(form_id) {
+            match (reg.handle)(&mut session.state, ctx, values) {
+                Ok(()) => {
+                    self.apply_directives(session, ctx);
+                }
+                Err(err) => {
+                    ctx.alert(err);
+                }
+            }
+        }
+    }
+
+    fn dispatch_dialog_action(
+        &self,
+        session: &mut OmniSession<St>,
+        ctx: &OmniCtx,
+        action_id: &str,
+    ) {
+        if let Some(active) = session.dialog.as_ref()
+            && let Some(dialog) = self.dialogs.get(active.dialog_id.as_str())
+        {
+            match dialog.on_action(
+                &active.step_wire,
+                &mut session.state,
+                ctx,
+                action_id,
+                active.revision,
+            ) {
+                DynActionOutcome::Nav(nav) => {
+                    self.apply_nav(session, ctx, nav);
+                    return;
+                }
+                DynActionOutcome::StaleRevision => {
+                    ctx.toast(ctx.t("omni.dialog.stale"));
+                    self.render_active_dialog(session, ctx);
+                    return;
+                }
+                DynActionOutcome::Unhandled => {}
+            }
+        }
+
+        // Clicked a button from a closed or switched dialog -> notify stale & refresh active screen.
+        if self.dialogs.values().any(|d| d.owns_action(action_id)) {
+            ctx.toast(ctx.t("omni.dialog.stale"));
+            self.render_active_dialog(session, ctx);
+        }
+    }
+
+    fn try_dialog_text(
+        &self,
+        session: &mut OmniSession<St>,
+        ctx: &OmniCtx,
+        text: &str,
+    ) -> Option<DynNav> {
+        let active = session.dialog.as_ref()?;
+        let dialog = self.dialogs.get(active.dialog_id.as_str())?;
+        dialog.on_text(&active.step_wire, &mut session.state, ctx, text)
+    }
+
+    fn apply_nav(&self, session: &mut OmniSession<St>, ctx: &OmniCtx, nav: DynNav) {
+        match nav {
+            DynNav::Goto(next_step) => {
+                if let Some(active) = session.dialog.as_mut() {
+                    let prev = replace(&mut active.step_wire, next_step);
+                    active.history.push(prev);
+                    active.revision = active.revision.saturating_add(1);
+                }
+                self.render_active_dialog(session, ctx);
+            }
+            DynNav::Replace(next_step) => {
+                if let Some(active) = session.dialog.as_mut() {
+                    active.step_wire = next_step;
+                    active.revision = active.revision.saturating_add(1);
+                }
+                self.render_active_dialog(session, ctx);
+            }
+            DynNav::Back => {
+                if let Some(active) = session.dialog.as_mut() {
+                    if let Some(prev) = active.history.pop() {
+                        active.step_wire = prev;
+                    }
+                    active.revision = active.revision.saturating_add(1);
+                }
+                self.render_active_dialog(session, ctx);
+            }
+            DynNav::Stay => {
+                if let Some(active) = session.dialog.as_mut() {
+                    active.revision = active.revision.saturating_add(1);
+                }
+                self.render_active_dialog(session, ctx);
+            }
+            DynNav::StayWithNotice(msg) => {
+                ctx.toast(msg);
+                if let Some(active) = session.dialog.as_mut() {
+                    active.revision = active.revision.saturating_add(1);
+                }
+                self.render_active_dialog(session, ctx);
+            }
+            DynNav::Form(form) => {
+                let origin =
+                    session
+                        .dialog
+                        .as_ref()
+                        .map_or(FormOrigin::Bot, |d| FormOrigin::Dialog {
+                            dialog_id: d.dialog_id.clone(),
+                        });
+                Self::emit_form(session, ctx, form, origin);
+            }
+            DynNav::Done => {
+                session.dialog = None;
+            }
+            DynNav::DoneWithText(text) => {
+                session.dialog = None;
+                ctx.reply_rich(text, ChannelOptions::new());
+            }
+        }
+    }
+
+    fn apply_directives(&self, session: &mut OmniSession<St>, ctx: &OmniCtx) {
+        let directives = ctx.take_directives();
+        for dir in directives {
+            match dir {
+                BotDirective::OpenDialog {
+                    dialog_id,
+                    step_wire,
+                } => {
+                    if let Some(dialog) = self.dialogs.get(dialog_id.as_str()) {
+                        let initial = dialog.initial_wire();
+                        let mut dstate = DialogSessionState::start(dialog_id, step_wire.clone());
+                        if step_wire != initial {
+                            dstate.history.push(initial.to_owned());
+                        }
+                        session.dialog = Some(dstate);
+                        self.render_active_dialog(session, ctx);
+                    }
+                }
+                BotDirective::RefreshDialog => {
+                    if let Some(active) = session.dialog.as_mut() {
+                        active.revision = active.revision.saturating_add(1);
+                    }
+                    self.render_active_dialog(session, ctx);
+                }
+                BotDirective::CloseDialog => {
+                    session.dialog = None;
+                }
+                BotDirective::OpenForm(form) => {
+                    Self::emit_form(session, ctx, form, FormOrigin::Bot);
+                }
+            }
+        }
+    }
+
+    fn emit_form(session: &mut OmniSession<St>, ctx: &OmniCtx, form: OmniForm, origin: FormOrigin) {
+        if ctx.channel() == OmniChannel::Telegram {
+            let pending = PendingFormState::start(form, origin);
+            if let Some(screen) = pending.render_step_screen(ctx) {
+                ctx.screen(screen);
+            }
+            session.pending_form = Some(pending);
+        } else {
+            ctx.form(form);
+        }
+    }
+
+    fn render_active_dialog(&self, session: &OmniSession<St>, ctx: &OmniCtx) {
+        let Some(active) = session.dialog.as_ref() else {
+            return;
+        };
+        let Some(dialog) = self.dialogs.get(active.dialog_id.as_str()) else {
+            return;
+        };
+        if let Some(screen) = dialog.render(
+            &active.step_wire,
+            &session.state,
+            ctx,
+            active.revision,
+            !active.history.is_empty(),
+        ) {
+            ctx.screen(screen);
+        }
+    }
+
+    fn finalize_turn(session: &mut OmniSession<St>, ctx: &OmniCtx) {
+        if let Some(loc) = ctx.take_locale_override() {
+            session.locale = Some(loc);
+        }
+
+        // Convert any directly queued `ctx.form(...)` into the Telegram step-by-step flow automatically.
+        if ctx.channel() == OmniChannel::Telegram {
+            let replies = ctx.take_replies();
+            let mut rewritten = Vec::with_capacity(replies.len());
+            for reply in replies {
+                if let OmniReply::Form(form) = reply {
+                    let origin =
+                        session
+                            .dialog
+                            .as_ref()
+                            .map_or(FormOrigin::Bot, |d| FormOrigin::Dialog {
+                                dialog_id: d.dialog_id.clone(),
+                            });
+                    let pending = PendingFormState::start(form, origin);
+                    if let Some(screen) = pending.render_step_screen(ctx) {
+                        rewritten.push(OmniReply::Screen(screen));
+                    }
+                    session.pending_form = Some(pending);
+                } else {
+                    rewritten.push(reply);
+                }
+            }
+            ctx.set_replies(rewritten);
+        }
+    }
+}
+
+impl<St, C> OmniActor for OmniBot<St, C>
+where
+    St: Default + Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+    C: OmniCommand + 'static,
+{
+    type State = OmniSession<St>;
+
+    fn saved_locale(state: &Self::State) -> Option<&str> {
+        state.locale.as_deref()
+    }
+
+    fn handle(
+        &self,
+        state: &mut Self::State,
+        ctx: &OmniCtx,
+        event: OmniEvent,
+    ) -> impl Future<Output = ()> + Send {
+        let resolved = ctx
+            .i18n()
+            .resolve_locale(state.locale.as_deref(), ctx.peer().locale.as_deref());
+        ctx.set_resolved_locale_without_override(resolved);
+        self.handle_sync(state, ctx, &event);
+        ready(())
+    }
+}

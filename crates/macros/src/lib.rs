@@ -911,8 +911,17 @@ pub fn derive_omni_commands(input: TokenStream) -> TokenStream {
     omni::expand_omni_commands(input).unwrap_or_else(|(span, message)| diagnostic(span, message))
 }
 
-/// Declare a compile-time-validated multi-channel interactive dialog (`OmniScreen`) whose
-/// fenced `@<rev>` action IDs fit both Telegram's 64-byte and Discord's 100-byte limits.
+/// Derive a typed multi-channel input form (`relega_omni::form::OmniFormSpec`) compiling to
+/// Discord Modals V2 (`TextInput` + `StringSelect`), Web HTML forms, and Telegram step-by-step
+/// prompts with compile-time validation of Discord's 5-field modal limit.
+#[proc_macro_derive(OmniForm, attributes(omni_form, field))]
+pub fn derive_omni_form(input: TokenStream) -> TokenStream {
+    omni::expand_omni_form(input).unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Declare a compile-time-validated multi-channel state-machine dialog implementing
+/// `relega_omni::dialog::OmniDialog` with typed steps, fenced `@<rev>` actions, automatic
+/// `back` stack navigation, typed `on form` handlers, `on text` handlers, and Mermaid export.
 #[proc_macro]
 pub fn omni_dialog(input: TokenStream) -> TokenStream {
     omni::expand_omni_dialog(input).unwrap_or_else(|(span, message)| diagnostic(span, message))

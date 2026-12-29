@@ -1,9 +1,15 @@
 //! Cross-channel command trait (`OmniCommand`) and normalized [`OmniEvent`] enum.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::mem::take;
 
 #[cfg(feature = "discord")]
 use relega_discord::{CommandKind, SlashCommandSpec, SlashOptionSpec, SlashOptionType};
+#[cfg(feature = "i18n")]
+use relega_i18n::Catalog;
+#[cfg(all(feature = "discord", feature = "i18n"))]
+use relega_i18n::discord::build_discord_localizations;
 #[cfg(feature = "telegram")]
 use relega_telegram_types::model::BotCommand;
 use serde::{Deserialize, Serialize};
@@ -27,16 +33,45 @@ pub struct OmniCommandSpec {
     pub name: &'static str,
     /// Short command description (`1..=100` chars).
     pub description: &'static str,
+    /// Optional i18n lookup key for localized command descriptions (e.g. `"cmd.open"`).
+    pub desc_key: Option<&'static str>,
     /// Positional/named arguments.
     pub args: &'static [OmniArgSpec],
 }
 
 impl OmniCommandSpec {
+    /// Format a concise human-readable usage string (e.g. `"/open <subject>"` or `"/lang [locale]"`).
+    #[must_use]
+    pub fn usage(self) -> String {
+        let mut out = format!("/{}", self.name);
+        for arg in self.args {
+            if arg.required {
+                let _ = write!(out, " <{}>", arg.name);
+            } else {
+                let _ = write!(out, " [{}]", arg.name);
+            }
+        }
+        out
+    }
+
     /// Convert this omni command spec into a Telegram `BotCommand` registration object.
     #[cfg(feature = "telegram")]
     #[must_use]
     pub fn to_telegram_bot_command(self) -> BotCommand {
         BotCommand::new(self.name, self.description)
+    }
+
+    /// Convert this omni command spec into a localized Telegram `BotCommand` using `catalog`.
+    #[cfg(all(feature = "telegram", feature = "i18n"))]
+    #[must_use]
+    pub fn to_telegram_bot_command_localized(self, locale: &str, catalog: &Catalog) -> BotCommand {
+        let key = self
+            .desc_key
+            .map_or_else(|| format!("cmd.{}", self.name), str::to_owned);
+        let desc = catalog
+            .lookup(locale, &key)
+            .map_or_else(|| self.description.to_owned(), str::to_owned);
+        BotCommand::new(self.name, desc)
     }
 
     /// Convert this omni command spec into a Discord `SlashCommandSpec` registration payload.
@@ -74,6 +109,39 @@ impl OmniCommandSpec {
             description_localizations: BTreeMap::new(),
         }
     }
+
+    /// Convert this omni command spec into a Discord `SlashCommandSpec` with localized descriptions
+    /// populated from `catalog`.
+    #[cfg(all(feature = "discord", feature = "i18n"))]
+    #[must_use]
+    pub fn to_discord_slash_spec_localized(self, catalog: &Catalog) -> SlashCommandSpec {
+        let mut spec = self.to_discord_slash_spec();
+        let key = self
+            .desc_key
+            .map_or_else(|| format!("cmd.{}", self.name), str::to_owned);
+        let locs = build_discord_localizations(catalog, &key);
+        if !locs.is_empty() {
+            spec.description_localizations = locs;
+        }
+        spec
+    }
+}
+
+/// Built-in `/link [code]` command spec for registering cross-channel account linking on
+/// Telegram (`setMyCommands`) and Discord (`sync_commands`).
+#[must_use]
+pub const fn link_command_spec() -> OmniCommandSpec {
+    const ARGS: &[OmniArgSpec] = &[OmniArgSpec {
+        name: "code",
+        description: "One-time link code from another channel",
+        required: false,
+    }];
+    OmniCommandSpec {
+        name: "link",
+        description: "Link Telegram, Discord, and Web into one shared session",
+        desc_key: Some("cmd.link"),
+        args: ARGS,
+    }
 }
 
 /// Errors returned when parsing a command across Telegram, Discord, or Web.
@@ -105,28 +173,82 @@ pub trait OmniCommand: Sized {
     /// Parse a command from its lowercase `name` and `(arg_name, arg_value)` pairs.
     fn parse_omni(name: &str, args: &[(String, String)]) -> Result<Self, OmniCommandError>;
 
-    /// Parse a slash command string such as `"/deploy prod v2"` (Telegram / Web text commands).
+    /// Look up the [`OmniCommandSpec`] for `name`, if declared.
+    #[must_use]
+    fn spec_for(name: &str) -> Option<&'static OmniCommandSpec> {
+        Self::command_specs().iter().find(|s| s.name == name)
+    }
+
+    /// Parse a slash command string such as `"/deploy prod v2"` or `"/open VPN is down"`.
     fn parse_slash_text(text: &str) -> Result<Self, OmniCommandError> {
         let trimmed = text.trim();
         let rest = trimmed
             .strip_prefix('/')
             .ok_or_else(|| OmniCommandError::UnknownCommand(trimmed.to_owned()))?;
-        let mut parts = rest.split_whitespace();
-        let raw_cmd = parts
-            .next()
-            .ok_or_else(|| OmniCommandError::UnknownCommand(String::new()))?;
+        let mut tokens = tokenize_command_args(rest);
+        if tokens.is_empty() {
+            return Err(OmniCommandError::UnknownCommand(String::new()));
+        }
+        let raw_cmd = tokens.remove(0);
         // Strip optional Telegram `@botusername` suffix
         let cmd = raw_cmd
             .split('@')
             .next()
-            .unwrap_or(raw_cmd)
+            .unwrap_or(&raw_cmd)
             .to_ascii_lowercase();
-        let args: Vec<(String, String)> = parts
+        let args: Vec<(String, String)> = tokens
+            .into_iter()
             .enumerate()
-            .map(|(i, tok)| (format!("_{i}"), tok.to_owned()))
+            .map(|(i, tok)| (format!("_{i}"), tok))
             .collect();
         Self::parse_omni(&cmd, &args)
     }
+}
+
+/// Tokenize command arguments with quote awareness (`"multi word"`, `'multi word'`, `\"`).
+#[must_use]
+pub fn tokenize_command_args(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    let mut had_token = false;
+
+    for ch in input.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            had_token = true;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if ch == '\\' && q == '"' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            } else {
+                current.push(ch);
+            }
+            had_token = true;
+            continue;
+        }
+        if ch.is_whitespace() {
+            if had_token {
+                out.push(take(&mut current));
+                had_token = false;
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+            had_token = true;
+        } else {
+            current.push(ch);
+            had_token = true;
+        }
+    }
+    if had_token {
+        out.push(current);
+    }
+    out
 }
 
 /// Helper used by `#[derive(OmniCommands)]` to resolve either named Discord options or
@@ -137,6 +259,28 @@ pub fn find_arg<'a>(args: &'a [(String, String)], name: &str, index: usize) -> O
         return Some(v.as_str());
     }
     args.get(index).map(|(_, v)| v.as_str())
+}
+
+/// Helper used by `#[derive(OmniCommands)]` for the final `String` / `Option<String>` argument
+/// of a command: returns the named Discord option directly, or joins remaining positional
+/// Telegram/Web tokens (`index..`) with spaces so `/open VPN is down` preserves the full phrase.
+#[must_use]
+pub fn find_rest_arg(args: &[(String, String)], name: &str, index: usize) -> Option<String> {
+    if let Some((_, v)) = args.iter().find(|(k, _)| k == name) {
+        let trimmed = v.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    let slice = args.get(index..)?;
+    if slice.is_empty() {
+        return None;
+    }
+    let joined = slice
+        .iter()
+        .map(|(_, v)| v.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Normalized inbound interaction/message event delivered to any [`crate::OmniActor`].
@@ -182,16 +326,18 @@ impl OmniEvent {
         if let Some(rest) = trimmed.strip_prefix('/')
             && !rest.is_empty()
         {
-            let mut parts = rest.split_whitespace();
-            if let Some(raw_cmd) = parts.next() {
+            let mut tokens = tokenize_command_args(rest);
+            if !tokens.is_empty() {
+                let raw_cmd = tokens.remove(0);
                 let name = raw_cmd
                     .split('@')
                     .next()
-                    .unwrap_or(raw_cmd)
+                    .unwrap_or(&raw_cmd)
                     .to_ascii_lowercase();
-                let args: Vec<(String, String)> = parts
+                let args: Vec<(String, String)> = tokens
+                    .into_iter()
                     .enumerate()
-                    .map(|(i, tok)| (format!("_{i}"), tok.to_owned()))
+                    .map(|(i, tok)| (format!("_{i}"), tok))
                     .collect();
                 return Self::Command {
                     name,
