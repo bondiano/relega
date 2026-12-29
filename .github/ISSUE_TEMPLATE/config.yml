@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation (EN | RU)
+    url: https://bondiano.github.io/relega/
+    about: Guides, architecture notes, examples, and API reference
+  - name: GitHub Discussions
+    url: https://github.com/bondiano/relega/discussions
+    about: Ask questions, share bots, or discuss architecture ideas

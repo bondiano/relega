@@ -1,0 +1,32 @@
+name: Bug Report
+description: Report a bug in any Relega crate
+labels: ["bug"]
+body:
+  - type: input
+    id: crate
+    attributes:
+      label: Crate(s) and version
+      placeholder: "e.g. relega 0.1.0, relega-discord 0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: rustc
+    attributes:
+      label: Rust toolchain & OS
+      placeholder: "e.g. rustc 1.94.0, Linux x86_64"
+    validations:
+      required: false
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Code snippet, enabled Cargo features, or steps to reproduce.
+    validations:
+      required: false
