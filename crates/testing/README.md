@@ -1,14 +1,14 @@
 # relega-testing
 
-[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](../../Cargo.toml)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](../../LICENSE-MIT)
-[![Offline](https://img.shields.io/badge/network-zero%20(offline)-0f766e)](Cargo.toml)
-[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](../../Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/bondiano/relega/blob/main/LICENSE-MIT)
+[![Offline](https://img.shields.io/badge/network-zero%20(offline)-0f766e)](https://github.com/bondiano/relega/blob/main/crates/testing/Cargo.toml)
+[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
 
-Deterministic offline testing toolkit for [Relega](../../README.md) — declarative `conversation()` DSL, stateful Telegram Bot API mock, snapshot canonicalizers, live-message `DialogDriver`, DOT/Mermaid graph exporters, and a concurrent Tokio key-owner `rig`.
+Deterministic offline testing toolkit for [Relega](https://github.com/bondiano/relega/blob/main/README.md) — declarative `conversation()` DSL, stateful Telegram Bot API mock, snapshot canonicalizers, live-message `DialogDriver`, DOT/Mermaid graph exporters, and a concurrent Tokio key-owner `rig`.
 
 <p align="center">
-  <img src="../../docs/assets/crates/testing.png" alt="relega-testing — cosmic electrical relay on a test bench projecting an oscilloscope pulse into a glowing emerald-cyan checkmark crystal" width="220" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/assets/crates/testing.png" alt="relega-testing — cosmic electrical relay on a test bench projecting an oscilloscope pulse into a glowing emerald-cyan checkmark crystal" width="220" />
   <br />
   <sub><em><code>relega-testing</code> — deterministic offline conversation tests, stateful Telegram mocks, and dialog snapshots.</em></sub>
 </p>
@@ -38,11 +38,11 @@ Add `relega-testing` under `[dev-dependencies]` (never as a normal runtime depen
 
 ## It provides
 
-- **Declarative `conversation()` DSL** ([`src/conversation.rs`](src/conversation.rs)) — `as_user`, `in_chat`, `at`, `session_key`, `send`, `send_photo`/`video`/`audio`/`voice`/`album`, `send_callback`, `send_inline_query`, `send_update`, `click` / `click_nth` / `capture_button` / `click_captured`, `expect_reply*`, `expect_keyboard`, `expect_request`, `expect_call::<R>()`, `expect_state`, `expect_outcome`, `run`, `run_stateful`, `try_run_with`
-- **Pluggable mock transports & call journal** ([`src/mock.rs`](src/mock.rs)) — `message_client()`, `interactive_client()`, `interactive_stateful_client()`, `routed_client(...)`, `stateful_client(|call, idx| ...)`, `mock::stub()` (`StubBuilder` + `StubAction`, `Gate` delays, dropped connections -> `Outcome::Unknown`/`Transient`), `Call::decode::<R>()`, `Calls::expect_call::<R>()`
-- **Byte-deterministic snapshot canonicalizers** ([`src/render.rs`](src/render.rs)) — `canonical_json`, `calls_transcript`, `keyboard_grid`, `formatted_frame`, `formatted_frame_as`, `entities_frame`, plus `window_frame` (`feature = "dialog"`)
-- **Offline `DialogDriver` & graph export (`feature = "dialog"`)** ([`src/dialog_driver.rs`](src/dialog_driver.rs), [`src/graph.rs`](src/graph.rs)) — drives live-message dialogs through real `Update`s + `FlowRegistryPlugin`, tests stale `@<rev>` clicks (`press_on_message`, `expect_stale`), and exports DOT/Mermaid graphs (`of_flow`, `of_flow_metadata`, `of_dialog`, `of_dialog_probing`, `to_dot`, `to_mermaid`)
-- **Concurrent Tokio actor `rig` (`feature = "tokio"`)** ([`src/rig.rs`](src/rig.rs)) — `rig`, `Gate`, `Factory`, `start_polling`, key-selector parity against `conversation()`, and delayed teardown testing
+- **Declarative `conversation()` DSL** ([`src/conversation.rs`](https://github.com/bondiano/relega/blob/main/crates/testing/src/conversation.rs)) — `as_user`, `in_chat`, `at`, `session_key`, `send`, `send_photo`/`video`/`audio`/`voice`/`album`, `send_callback`, `send_inline_query`, `send_update`, `click` / `click_nth` / `capture_button` / `click_captured`, `expect_reply*`, `expect_keyboard`, `expect_request`, `expect_call::<R>()`, `expect_state`, `expect_outcome`, `run`, `run_stateful`, `try_run_with`
+- **Pluggable mock transports & call journal** ([`src/mock.rs`](https://github.com/bondiano/relega/blob/main/crates/testing/src/mock.rs)) — `message_client()`, `interactive_client()`, `interactive_stateful_client()`, `routed_client(...)`, `stateful_client(|call, idx| ...)`, `mock::stub()` (`StubBuilder` + `StubAction`, `Gate` delays, dropped connections -> `Outcome::Unknown`/`Transient`), `Call::decode::<R>()`, `Calls::expect_call::<R>()`
+- **Byte-deterministic snapshot canonicalizers** ([`src/render.rs`](https://github.com/bondiano/relega/blob/main/crates/testing/src/render.rs)) — `canonical_json`, `calls_transcript`, `keyboard_grid`, `formatted_frame`, `formatted_frame_as`, `entities_frame`, plus `window_frame` (`feature = "dialog"`)
+- **Offline `DialogDriver` & graph export (`feature = "dialog"`)** ([`src/dialog_driver.rs`](https://github.com/bondiano/relega/blob/main/crates/testing/src/dialog_driver.rs), [`src/graph.rs`](https://github.com/bondiano/relega/blob/main/crates/testing/src/graph.rs)) — drives live-message dialogs through real `Update`s + `FlowRegistryPlugin`, tests stale `@<rev>` clicks (`press_on_message`, `expect_stale`), and exports DOT/Mermaid graphs (`of_flow`, `of_flow_metadata`, `of_dialog`, `of_dialog_probing`, `to_dot`, `to_mermaid`)
+- **Concurrent Tokio actor `rig` (`feature = "tokio"`)** ([`src/rig.rs`](https://github.com/bondiano/relega/blob/main/crates/testing/src/rig.rs)) — `rig`, `Gate`, `Factory`, `start_polling`, key-selector parity against `conversation()`, and delayed teardown testing
 - **Isolated plugin helpers** — `run_plugin`, `call_plugin`, and `Factory` for unit-testing single plugins
 
 ## Quick start
@@ -74,16 +74,16 @@ fn admin_upload_flow() {
 }
 ```
 
-`run` creates a fresh mock client and call log per test; Rust infers program, session, error, and dependency types without requiring `Clone` or `Serialize` on sessions (see [`tests/dsl/conversation.rs`](../../tests/dsl/conversation.rs) and [`tests/scenes.rs`](../../tests/scenes.rs)).
+`run` creates a fresh mock client and call log per test; Rust infers program, session, error, and dependency types without requiring `Clone` or `Serialize` on sessions (see [`tests/dsl/conversation.rs`](https://github.com/bondiano/relega/blob/main/tests/dsl/conversation.rs) and [`tests/scenes.rs`](https://github.com/bondiano/relega/blob/main/tests/scenes.rs)).
 
 ## Architecture
 
 `relega-testing` covers the fast offline tiers of Relega's testing pyramid — from pure unit/conversation tests and dialog snapshots up to concurrent Tokio actor rigs — without touching external networks.
 
 <p align="center">
-  <img src="../../docs/diagrams/d2/15-testing-tiers.svg" alt="Relega layered testing pyramid from unit and offline conversation/DialogDriver tests to Tokio rig, crash matrices, and formal TLC" width="520" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/diagrams/d2/15-testing-tiers.svg" alt="Relega layered testing pyramid from unit and offline conversation/DialogDriver tests to Tokio rig, crash matrices, and formal TLC" width="520" />
   <br />
-  <sub><em>Layered testing tiers anchored by offline <code>relega-testing</code> suites (<a href="../../docs/diagrams/d2/15-testing-tiers.d2">D2 source</a>).</em></sub>
+  <sub><em>Layered testing tiers anchored by offline <code>relega-testing</code> suites (<a href="https://github.com/bondiano/relega/blob/main/docs/diagrams/d2/15-testing-tiers.d2">D2 source</a>).</em></sub>
 </p>
 
 ```text
@@ -112,7 +112,7 @@ Test script (conversation() / DialogDriver / rig)
 ### Steps, sessions, and custom mocks
 
 - Each `send*` starts a new step; assertions inspect only calls made during that step in order. `expect_state` and `expect_outcome` (`Changed`/`Handled`/`Unmatched`) preserve the call cursor; `expect_call_count(n)`, `expect_no_calls()`, and `expect_no_reply()` cover the full step.
-- Defaults: private chat `123456789`, user `987654321`, timestamp `1640995200`, `update_id = 1`, selector [`by_chat_and_sender`](../core/src/session.rs). `at(unix_seconds)` sets message dates without touching runtime clocks. Pass `.session_key(by_user)` to match production key grouping, and look up sessions via `report.session(chat, user)` or exact `report.session_by_key(&key)`.
+- Defaults: private chat `123456789`, user `987654321`, timestamp `1640995200`, `update_id = 1`, selector [`by_chat_and_sender`](https://github.com/bondiano/relega/blob/main/crates/core/src/session.rs). `at(unix_seconds)` sets message dates without touching runtime clocks. Pass `.session_key(by_user)` to match production key grouping, and look up sessions via `report.session(chat, user)` or exact `report.session_by_key(&key)`.
 - Swap mocks with `routed_client`, `stateful_client`, `interactive_stateful_client` / `run_stateful`, or `mock::stub()`:
 
 ```rust
@@ -173,7 +173,7 @@ a1.await?.expect_outcome(Outcome::Handled);
 | `dialog` | no | `DialogDriver`, `render::window_frame`, `graph::{of_flow, of_dialog, to_dot, to_mermaid}` — still HTTP- and Tokio-free |
 | `tokio` | no | Concurrent key-owner `rig`, `Gate`, scripted `start_polling` (`relega-tokio`, `tokio`) |
 
-[`cargo relega graph`](../../xtask/src/graph.rs) verifies that both default and `--features dialog` builds stay HTTP- and Tokio-free, and allows `relega` to depend on `relega-testing` solely in `[dev-dependencies]`.
+[`cargo relega graph`](https://github.com/bondiano/relega/blob/main/xtask/src/graph.rs) verifies that both default and `--features dialog` builds stay HTTP- and Tokio-free, and allows `relega` to depend on `relega-testing` solely in `[dev-dependencies]`.
 
 ## Verification
 
@@ -183,13 +183,13 @@ cargo test --locked -p relega-testing --features dialog
 cargo test --locked -p relega-testing --features tokio
 ```
 
-Key suites: [conversation tests](tests/conversation.rs) · [concurrent Tokio rig](tests/rig.rs) · [dialog snapshots](../../examples/restaurant/README.md).
+Key suites: [conversation tests](https://github.com/bondiano/relega/blob/main/crates/testing/tests/conversation.rs) · [concurrent Tokio rig](https://github.com/bondiano/relega/blob/main/crates/testing/tests/rig.rs) · [dialog snapshots](https://github.com/bondiano/relega/blob/main/examples/restaurant/README.md).
 
 ## Related crates & docs
 
-- [Testing Guide](../../docs/testing.md) · [Conversation Test Boundaries ADR](../../docs/decisions/accepted/testing/conversation.md) · [Telegram Guide](../../docs/telegram-guide.md)
-- Sibling crates: [`relega-core`](../core/README.md) · [`relega-telegram-client`](../telegram-client/README.md) · [`relega-flow`](../flow/README.md) · [`relega-tokio`](../tokio/README.md)
+- [Testing Guide](https://github.com/bondiano/relega/blob/main/docs/testing.md) · [Conversation Test Boundaries ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/testing/conversation.md) · [Telegram Guide](https://github.com/bondiano/relega/blob/main/docs/telegram-guide.md)
+- Sibling crates: [`relega-core`](https://github.com/bondiano/relega/blob/main/crates/core/README.md) · [`relega-telegram-client`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md) · [`relega-flow`](https://github.com/bondiano/relega/blob/main/crates/flow/README.md) · [`relega-tokio`](https://github.com/bondiano/relega/blob/main/crates/tokio/README.md)
 
 ## License
 
-Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE), at your option.
+Dual-licensed under [MIT](https://github.com/bondiano/relega/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/bondiano/relega/blob/main/LICENSE-APACHE), at your option.

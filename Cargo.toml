@@ -15,6 +15,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
+homepage = "https://bondiano.github.io/relega/"
 repository = "https://github.com/bondiano/relega"
 keywords = ["agents", "actors", "stateful", "framework", "telegram"]
 categories = ["asynchronous", "network-programming", "api-bindings"]
@@ -116,10 +117,21 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
+include = [
+    "/src",
+    "/examples/esp32.rs",
+    "/README.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true
@@ -168,9 +180,9 @@ omni-runners = ["omni-telegram-runner", "omni-discord-runner", "omni-web", "omni
 omni-all = ["omni-telegram", "omni-discord", "web", "relega-omni/web"]
 web = ["dep:relega-axum", "relega-axum/ws", "tokio"]
 regex = ["relega-core/regex", "std"]
-flow = ["dep:relega-flow", "std"]
+flow = ["dep:relega-flow", "relega-discord?/dialog", "std"]
 dialog = ["telegram", "flow", "relega-flow/dialog"]
-i18n = ["dep:relega-i18n", "std"]
+i18n = ["dep:relega-i18n", "relega-discord?/i18n", "std"]
 fluent = ["i18n", "relega-i18n/fluent"]
 metrics = ["relega-telegram-client?/metrics", "relega-tokio?/metrics"]
 storage = ["tokio", "relega-tokio/storage"]
@@ -178,7 +190,7 @@ webapp = ["telegram", "dep:relega-telegram-webapp", "std"]
 reqwest = ["telegram", "dep:relega-telegram-reqwest", "std"]
 ureq = ["telegram", "dep:relega-telegram-ureq", "std"]
 tokio = ["dep:relega-tokio", "std"]
-axum = ["dep:relega-axum", "tokio"]
+axum = ["dep:relega-axum", "relega-discord?/axum", "tokio"]
 
 [dependencies]
 relega-discord = { workspace = true, optional = true }

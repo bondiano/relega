@@ -3,9 +3,9 @@
 //! Features:
 //! - Automatic localized `setMyCommands` synchronization (`OmniCommandSpec` + optional `relega-i18n`)
 //! - Automatic `answerCallbackQuery` (with toast/alert text for [`OmniReply::Notice`])
-//! - Edit-in-place for interactive [`OmniScreen`] updates on inline button clicks
+//! - Edit-in-place for interactive [`OmniScreen`](crate::OmniScreen) updates on inline button clicks
 //! - Automatic fallback to `sendMessage` if edit fails
-//! - Per-channel [`TelegramOptions`](crate::TelegramOptions) delivery flags
+//! - Per-channel [`TelegramOptions`] delivery flags
 
 use std::fmt::Display;
 use std::future::Future;

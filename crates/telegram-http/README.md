@@ -1,14 +1,14 @@
 # relega-telegram-http
 
-[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](../../Cargo.toml)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](../../LICENSE-MIT)
-[![IO](https://img.shields.io/badge/network%20I%2FO-none-0f766e)](Cargo.toml)
-[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](../../Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/bondiano/relega/blob/main/LICENSE-MIT)
+[![IO](https://img.shields.io/badge/network%20I%2FO-none-0f766e)](https://github.com/bondiano/relega/blob/main/crates/telegram-http/Cargo.toml)
+[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
 
-Shared, I/O-free HTTP policy layer for [`relega-telegram-reqwest`](../telegram-reqwest/README.md) and [`relega-telegram-ureq`](../telegram-ureq/README.md) — owning URL and token validation, Test DC routing, polling deadlines, multipart safety, response caps, and credential-redacted error classification.
+Shared, I/O-free HTTP policy layer for [`relega-telegram-reqwest`](https://github.com/bondiano/relega/blob/main/crates/telegram-reqwest/README.md) and [`relega-telegram-ureq`](https://github.com/bondiano/relega/blob/main/crates/telegram-ureq/README.md) — owning URL and token validation, Test DC routing, polling deadlines, multipart safety, response caps, and credential-redacted error classification.
 
 <p align="center">
-  <img src="../../docs/assets/crates/telegram-http.png" alt="relega-telegram-http — twin cosmic electrical relay coils bridged by a glowing hexagonal shield and precision voltage gauge" width="220" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/assets/crates/telegram-http.png" alt="relega-telegram-http — twin cosmic electrical relay coils bridged by a glowing hexagonal shield and precision voltage gauge" width="220" />
   <br />
   <sub><em><code>relega-telegram-http</code> — shared URL validation, Test DC routing, deadlines, and secret redaction for every HTTP transport.</em></sub>
 </p>
@@ -20,7 +20,7 @@ Shared, I/O-free HTTP policy layer for [`relega-telegram-reqwest`](../telegram-r
   <a href="#policy-rules">Policy rules</a> ·
   <a href="#features--boundaries">Features &amp; boundaries</a> ·
   <a href="#verification">Verification</a> ·
-  <a href="../../README.md">Workspace</a>
+  <a href="https://github.com/bondiano/relega/blob/main/README.md">Workspace</a>
 </p>
 
 ## Why relega-telegram-http?
@@ -32,13 +32,13 @@ Async (`reqwest`) and blocking (`ureq`) HTTP adapters face the exact same securi
 - **One security boundary for tokens & URLs.** Validates `<bot_id>:<secret>` syntax, requires `https://` (allowing plain `http://` only on `localhost` / loopback), rejects credentials/queries/fragments in `base_url`, blocks `..` traversal in file paths, and redacts secrets from `Debug` and `TransportError`.
 - **Automatic long-poll deadline math.** Computes `max(30s, getUpdates.timeout + 5s)` and rejects an explicit timeout below that margin upfront with `TransportError::PollTimeout`.
 - **Consistent Telegram error preservation.** Passes Telegram's `{"ok": false, ...}` JSON bodies through to `relega-telegram-client` even on HTTP 4xx/5xx, returning `TransportError::Status(u16)` only for non-Telegram gateway/proxy failures.
-- **Honest transient classification without hidden retries.** `TransportError::is_transient()` and `error_kind()` separate network/timeout/408/429/5xx failures from permanent errors, leaving retry policy decisions exclusively to [`relega-telegram-client`](../telegram-client/README.md#retry).
+- **Honest transient classification without hidden retries.** `TransportError::is_transient()` and `error_kind()` separate network/timeout/408/429/5xx failures from permanent errors, leaving retry policy decisions exclusively to [`relega-telegram-client`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md#retry).
 
-Applications normally depend on [`relega-telegram-reqwest`](../telegram-reqwest/README.md) or [`relega-telegram-ureq`](../telegram-ureq/README.md) rather than `relega-telegram-http` directly; for custom non-HTTP transports, [`relega-telegram-client`](../telegram-client/README.md) alone is enough.
+Applications normally depend on [`relega-telegram-reqwest`](https://github.com/bondiano/relega/blob/main/crates/telegram-reqwest/README.md) or [`relega-telegram-ureq`](https://github.com/bondiano/relega/blob/main/crates/telegram-ureq/README.md) rather than `relega-telegram-http` directly; for custom non-HTTP transports, [`relega-telegram-client`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md) alone is enough.
 
 ## It provides
 
-- **Configuration & endpoints** ([`src/lib.rs`](src/lib.rs)) — `Config` (`base_url`, `TelegramEnvironment::{Production, Test}`, `connect_timeout = 10s`, `timeout = 30s`, `max_response_bytes = 16 MiB`), `Config::validate() -> Result<Endpoint, TransportError>`, `Endpoint::{bot_id, environment, with_token, request, file_request}`
+- **Configuration & endpoints** ([`src/lib.rs`](https://github.com/bondiano/relega/blob/main/crates/telegram-http/src/lib.rs)) — `Config` (`base_url`, `TelegramEnvironment::{Production, Test}`, `connect_timeout = 10s`, `timeout = 30s`, `max_response_bytes = 16 MiB`), `Config::validate() -> Result<Endpoint, TransportError>`, `Endpoint::{bot_id, environment, with_token, request, file_request}`
 - **Test DC routing** — inserts `/test` automatically for `TelegramEnvironment::Test` on both RPC (`/bot<token>/test/<method>`) and file download (`/file/bot<token>/test/<file_path>`) endpoints
 - **Safe multipart & response handling** — `text_fields(&Multipart)` (unquoted strings, JSON arrays/objects, filename & MIME injection checks) and `response(status, body)`
 - **Structured transport errors** — 16-variant `#[non_exhaustive] TransportError` (`InvalidToken`, `InvalidBaseUrl`, `InvalidMethod`, `InvalidFilePath`, `PollTimeout`, `ResponseTooLarge`, `Status`, `Connect`, `Timeout`, `Network`, `MissingRuntime`, etc.) with `is_transient()` and `error_kind()`
@@ -63,9 +63,9 @@ assert!(deadline.as_secs() >= 35);
 Both HTTP transports delegate URL construction, Test DC path rewriting, deadline enforcement, multipart validation, and HTTP error classification to `relega-telegram-http` before touching sockets.
 
 <p align="center">
-  <img src="../../docs/diagrams/d2/20-http-transport-adapters.svg" alt="Shared relega-telegram-http policy layer beneath relega-telegram-reqwest and relega-telegram-ureq" width="520" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/diagrams/d2/20-http-transport-adapters.svg" alt="Shared relega-telegram-http policy layer beneath relega-telegram-reqwest and relega-telegram-ureq" width="520" />
   <br />
-  <sub><em>Shared HTTP policy rules bridging <code>relega-telegram-client</code> and the concrete TLS adapters (<a href="../../docs/diagrams/d2/20-http-transport-adapters.d2">D2 source</a>).</em></sub>
+  <sub><em>Shared HTTP policy rules bridging <code>relega-telegram-client</code> and the concrete TLS adapters (<a href="https://github.com/bondiano/relega/blob/main/docs/diagrams/d2/20-http-transport-adapters.d2">D2 source</a>).</em></sub>
 </p>
 
 ```text
@@ -87,7 +87,7 @@ relega-telegram-client (Client<T>)
 | `text_fields` | Validates part names, filenames (blocking `"`, `\`, control chars), and MIME types; passes strings unquoted and JSON-encodes arrays/objects while files remain binary parts |
 | `response` | Passes Telegram's `ok: false` envelope through to `relega-telegram-client` even on HTTP 4xx/5xx; returns `TransportError::Status(u16)` for any other non-success body |
 
-Adapters cap method responses at 16 MiB by default (including chunked transfers without `Content-Length`); file downloads use separate [stream and size limits](../telegram-client/README.md#files-albums-and-downloads). Neither `relega-telegram-http` nor the HTTP adapters replay POST requests after a disconnect.
+Adapters cap method responses at 16 MiB by default (including chunked transfers without `Content-Length`); file downloads use separate [stream and size limits](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md#files-albums-and-downloads). Neither `relega-telegram-http` nor the HTTP adapters replay POST requests after a disconnect.
 
 ## Features & boundaries
 
@@ -103,9 +103,9 @@ cargo test --locked -p relega-telegram-http
 
 ## Related crates & docs
 
-- [Client & Transports Guide](../../docs/client.md) · [HTTP Transports ADR](../../docs/decisions/accepted/architecture/http-transports.md)
-- Sibling crates: [`relega-telegram-client`](../telegram-client/README.md) · [`relega-telegram-reqwest`](../telegram-reqwest/README.md) · [`relega-telegram-ureq`](../telegram-ureq/README.md)
+- [Client & Transports Guide](https://github.com/bondiano/relega/blob/main/docs/client.md) · [HTTP Transports ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/http-transports.md)
+- Sibling crates: [`relega-telegram-client`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md) · [`relega-telegram-reqwest`](https://github.com/bondiano/relega/blob/main/crates/telegram-reqwest/README.md) · [`relega-telegram-ureq`](https://github.com/bondiano/relega/blob/main/crates/telegram-ureq/README.md)
 
 ## License
 
-Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE), at your option.
+Dual-licensed under [MIT](https://github.com/bondiano/relega/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/bondiano/relega/blob/main/LICENSE-APACHE), at your option.

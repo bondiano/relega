@@ -5,10 +5,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true
@@ -36,7 +40,7 @@ tracing.workspace = true
 pretty_assertions.workspace = true
 rcgen = "0.14"
 relega-core.workspace = true
-relega-room.workspace = true
+relega-room = { path = "../../examples/room" }
 relega-sqlite = { path = "../sqlite" }
 relega-storage.workspace = true
 tempfile.workspace = true

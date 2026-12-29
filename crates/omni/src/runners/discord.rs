@@ -366,33 +366,31 @@ where
                 let Some((_shard, ev)) = item else {
                     break;
                 };
-                match ev {
-                    GatewayEvent::Ready(ready) => {
-                        info!(user = %ready.user.username, "Discord omni shard ready");
-                    }
-                    GatewayEvent::Dispatch { kind, data, .. } => {
-                        if kind == GatewayDispatchKind::InteractionCreate {
-                            if let Some(env) = InteractionEnvelope::from_json(&data) {
-                                let rt = Arc::clone(&runtime);
-                                let api = Arc::clone(&client);
-                                let c = Arc::clone(&cache);
-                                tokio::spawn(async move {
-                                    if let Err(err) = handle_discord_interaction(&rt, api, c, env).await {
-                                        warn!(error = %err, "Discord interaction delivery failed");
-                                    }
-                                });
-                            }
-                        } else if kind == GatewayDispatchKind::MessageCreate {
+                if let GatewayEvent::Ready(ready) = ev {
+                    info!(user = %ready.user.username, "Discord omni shard ready");
+                } else if let GatewayEvent::Dispatch { kind, data, .. } = ev {
+                    if kind == GatewayDispatchKind::InteractionCreate {
+                        if let Some(env) = InteractionEnvelope::from_json(&data) {
                             let rt = Arc::clone(&runtime);
                             let api = Arc::clone(&client);
+                            let c = Arc::clone(&cache);
                             tokio::spawn(async move {
-                                if let Err(err) = handle_discord_message(&rt, &api, &data).await {
-                                    warn!(error = %err, "Discord message delivery failed");
+                                if let Err(err) =
+                                    handle_discord_interaction(&rt, api, c, env).await
+                                {
+                                    warn!(error = %err, "Discord interaction delivery failed");
                                 }
                             });
                         }
+                    } else if kind == GatewayDispatchKind::MessageCreate {
+                        let rt = Arc::clone(&runtime);
+                        let api = Arc::clone(&client);
+                        tokio::spawn(async move {
+                            if let Err(err) = handle_discord_message(&rt, &api, &data).await {
+                                warn!(error = %err, "Discord message delivery failed");
+                            }
+                        });
                     }
-                    _ => {}
                 }
             }
         }

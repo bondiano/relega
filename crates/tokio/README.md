@@ -1,14 +1,14 @@
 # relega-tokio
 
-[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](../../Cargo.toml)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](../../LICENSE-MIT)
-[![Runtime](https://img.shields.io/badge/runtime-Tokio%20actors-26A5E4)](Cargo.toml)
-[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](../../Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/bondiano/relega/blob/main/LICENSE-MIT)
+[![Runtime](https://img.shields.io/badge/runtime-Tokio%20actors-26A5E4)](https://github.com/bondiano/relega/blob/main/crates/tokio/Cargo.toml)
+[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
 
 Per-key supervised actor registry, bounded FIFO mailboxes, scheduler, and optional Telegram Bot API 10.5 runtime (long polling, webhook core, multi-bot hosting, draft streaming, priority outbound queue, and checkpointed broadcasts) on an application-owned Tokio runtime.
 
 <p align="center">
-  <img src="../../docs/assets/crates/tokio.png" alt="relega-tokio — cosmic electrical relay feeding three glowing vertical conduit mailboxes with queued FIFO orbs" width="220" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/assets/crates/tokio.png" alt="relega-tokio — cosmic electrical relay feeding three glowing vertical conduit mailboxes with queued FIFO orbs" width="220" />
   <br />
   <sub><em><code>relega-tokio</code> — per-key supervised actors, bounded FIFO mailboxes, polling, queues, and schedules on Tokio.</em></sub>
 </p>
@@ -30,18 +30,18 @@ Spawning an unbounded task per incoming update causes race conditions on shared 
 
 `relega-tokio` solves local actor concurrency on an application-owned Tokio runtime:
 
-- **One bounded FIFO actor per active key.** Every active key owns one task, one bounded mailbox (`try_reserve` skips busy keys without stalling siblings), global in-flight semaphore permits, idle eviction, and restart budgets with quarantine ([ADR](../../docs/decisions/accepted/architecture/session-actors.md)).
+- **One bounded FIFO actor per active key.** Every active key owns one task, one bounded mailbox (`try_reserve` skips busy keys without stalling siblings), global in-flight semaphore permits, idle eviction, and restart budgets with quarantine ([ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/session-actors.md)).
 - **Channel-neutral core, opt-in Telegram batteries.** With `default-features = false`, `relega-tokio` pulls zero Telegram or HTTP crates — powering WebSockets, Discord, and custom event streams through `Registry::keyed`.
-- **Honest polling & webhook acknowledgment boundaries.** Polling advances its offset strictly across the contiguous admitted prefix, supports durable SQLite/cluster intake, and exposes `/healthz` plus graceful drain deadlines ([ADR](../../docs/decisions/accepted/architecture/polling.md)).
+- **Honest polling & webhook acknowledgment boundaries.** Polling advances its offset strictly across the contiguous admitted prefix, supports durable SQLite/cluster intake, and exposes `/healthz` plus graceful drain deadlines ([ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/polling.md)).
 - **Production Telegram orchestration included.** Multi-bot hosting (`MultiBotPolling` / `MultiBotWebhook`), Bot API 10.5 `DraftRegistry` pre-mailbox cancellation, priority `RequestQueue` (including the 1000/s `paid_broadcast` lane), checkpointed `Broadcast`, and persistent `Scheduler` / `JobRunner`.
 
-Use `relega-tokio` directly for custom non-Telegram event runtimes or via the [`relega`](../../README.md) facade (`features = ["tokio"]`); HTTP webhook routing lives in [`relega-axum`](../axum/README.md).
+Use `relega-tokio` directly for custom non-Telegram event runtimes or via the [`relega`](https://github.com/bondiano/relega/blob/main/README.md) facade (`features = ["tokio"]`); HTTP webhook routing lives in [`relega-axum`](https://github.com/bondiano/relega/blob/main/crates/axum/README.md).
 
 ## It provides
 
-- **Actor supervision & telemetry** — [`Registry`](src/registry.rs) (`Registry::new`, `Registry::keyed`, `Registry::with_loader`, `try_dispatch`, `session(&key)`, `shutdown(grace)`), restart budgets & quarantine, health probes, structured `TelemetrySink`, flight recorder & route heatmap hooks, and opt-in Prometheus `MetricsSink` (`feature = "metrics"`)
+- **Actor supervision & telemetry** — [`Registry`](https://github.com/bondiano/relega/blob/main/crates/tokio/src/registry.rs) (`Registry::new`, `Registry::keyed`, `Registry::with_loader`, `try_dispatch`, `session(&key)`, `shutdown(grace)`), restart budgets & quarantine, health probes, structured `TelemetrySink`, flight recorder & route heatmap hooks, and opt-in Prometheus `MetricsSink` (`feature = "metrics"`)
 - **Timers, waits & persisted schedules** — short-lived in-memory `wait` timers, background `Scheduler` / `JobRunner`, and opt-in `KvScheduleBackend` + `KvBroadcastCheckpointStore` (`feature = "storage"`)
-- **Telegram runtime (`feature = "telegram"`, default)** — [`Polling`](src/polling.rs) (`durable_ingress`, `cluster_ingress`, startup `setMyCommands` sync, static `allowed_updates`), framework-agnostic [`webhook`](src/webhook.rs) core (`WebhookHandle`, `AckBoundary`), `DraftRegistry` for Bot API 10.5 `StoppedMessageGeneration` cancellation, multi-bot runtime (`multi_bot_registry`, `ActiveBot`, `MultiBotPolling`, `MultiBotWebhook`), priority outbound [`RequestQueue`](src/queue.rs) (with automatic `paid_broadcast` 1000/s lane) and checkpointed [`Broadcast`](src/broadcast.rs) (`broadcast_copy`), `RoleChecker`, inbound album assembly, `ChatActionGuard`, and Telegram session selectors
+- **Telegram runtime (`feature = "telegram"`, default)** — [`Polling`](https://github.com/bondiano/relega/blob/main/crates/tokio/src/polling.rs) (`durable_ingress`, `cluster_ingress`, startup `setMyCommands` sync, static `allowed_updates`), framework-agnostic [`webhook`](https://github.com/bondiano/relega/blob/main/crates/tokio/src/webhook.rs) core (`WebhookHandle`, `AckBoundary`), `DraftRegistry` for Bot API 10.5 `StoppedMessageGeneration` cancellation, multi-bot runtime (`multi_bot_registry`, `ActiveBot`, `MultiBotPolling`, `MultiBotWebhook`), priority outbound [`RequestQueue`](https://github.com/bondiano/relega/blob/main/crates/tokio/src/queue.rs) (with automatic `paid_broadcast` 1000/s lane) and checkpointed [`Broadcast`](https://github.com/bondiano/relega/blob/main/crates/tokio/src/broadcast.rs) (`broadcast_copy`), `RoleChecker`, inbound album assembly, `ChatActionGuard`, and Telegram session selectors
 
 <a id="application-events"></a>
 
@@ -66,14 +66,14 @@ let outcome = ticket.await?;
 ```
 
 - Returning `None` from the key selector rejects the event before spawning an actor, returning `Rejected<Input>.update` to the caller.
-- Use `Registry::keyed_with_loader(program, load, route)` to load session state asynchronously (see [event tests](tests/events.rs)).
-- A ticket confirms admission into memory; dropping it stops observation while leaving queued work in the registry. Neither admission nor awaiting a ticket proves a remote client received a reply, nor does the loader automatically persist changes or deduplicate retries (see [acknowledgment boundaries](../../docs/messaging.md#acknowledgments)).
+- Use `Registry::keyed_with_loader(program, load, route)` to load session state asynchronously (see [event tests](https://github.com/bondiano/relega/blob/main/crates/tokio/tests/events.rs)).
+- A ticket confirms admission into memory; dropping it stops observation while leaving queued work in the registry. Neither admission nor awaiting a ticket proves a remote client received a reply, nor does the loader automatically persist changes or deduplicate retries (see [acknowledgment boundaries](https://github.com/bondiano/relega/blob/main/docs/messaging.md#acknowledgments)).
 
 <a id="running"></a>
 
 ## Running a Telegram bot
 
-Enable `features = ["tokio"]` on the [`relega`](../../README.md) facade (default `reqwest` provides HTTP; set `default-features = false, features = ["tokio"]` to plug in a custom transport — `relega-tokio` itself has no normal `reqwest` dependency):
+Enable `features = ["tokio"]` on the [`relega`](https://github.com/bondiano/relega/blob/main/README.md) facade (default `reqwest` provides HTTP; set `default-features = false, features = ["tokio"]` to plug in a custom transport — `relega-tokio` itself has no normal `reqwest` dependency):
 
 ```toml
 [dependencies]
@@ -100,16 +100,16 @@ tokio::select! {
 }
 ```
 
-> **Note:** `Polling::new` deletes the bot's webhook on startup — use a dedicated test bot token against Telegram. The [echo example](examples/echo/main.rs) shares one `app(api)` plugin (`Execute<SendMessage>`) between `conversation()` tests and [loopback HTTP polling tests](tests/poll_http.rs).
+> **Note:** `Polling::new` deletes the bot's webhook on startup — use a dedicated test bot token against Telegram. The [echo example](https://github.com/bondiano/relega/blob/main/crates/tokio/examples/echo/main.rs) shares one `app(api)` plugin (`Execute<SendMessage>`) between `conversation()` tests and [loopback HTTP polling tests](https://github.com/bondiano/relega/blob/main/crates/tokio/tests/poll_http.rs).
 
 ## Architecture
 
 Each active key is owned by one supervised Tokio task holding a bounded FIFO channel and global permit budget; panics follow restart budgets and quarantine, while shutdown drains in-flight turns within the deadline.
 
 <p align="center">
-  <img src="../../docs/diagrams/d2/02-actor-lifecycle-supervision.svg" alt="Actor lifecycle, admission semaphore, bounded FIFO mailbox, panic recovery, restart budget quarantine, and graceful shutdown" width="600" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/diagrams/d2/02-actor-lifecycle-supervision.svg" alt="Actor lifecycle, admission semaphore, bounded FIFO mailbox, panic recovery, restart budget quarantine, and graceful shutdown" width="600" />
   <br />
-  <sub><em>Per-key actor supervision, admission control, and graceful shutdown (<a href="../../docs/diagrams/d2/02-actor-lifecycle-supervision.d2">D2 source</a> · see also <a href="../../docs/diagrams/d2/10-draft-streaming.svg">Bot API 10.5 draft streaming</a>).</em></sub>
+  <sub><em>Per-key actor supervision, admission control, and graceful shutdown (<a href="https://github.com/bondiano/relega/blob/main/docs/diagrams/d2/02-actor-lifecycle-supervision.d2">D2 source</a> · see also <a href="https://github.com/bondiano/relega/blob/main/docs/diagrams/d2/10-draft-streaming.svg">Bot API 10.5 draft streaming</a>).</em></sub>
 </p>
 
 ```text
@@ -129,7 +129,7 @@ Polling / Webhook / WebSocket / Custom Ingress
 | `.session_key(by_user)` | A user continues the same form in private chat (requires a real sender) |
 | `.session_key(my_key)` | Any `fn(&Update) -> Option<K>` selector (`K: Clone + Eq + Hash + Send + 'static`), e.g. per forum topic |
 
-The shared [selector](../core/src/session.rs) distinguishes user messages, posts on behalf of a channel, business connections, inline queries, callback presses (owned by the clicker), and unknown update kinds (isolated by `update_id`). The session key governs state ownership independently of `SendMessage::in_context` reply targeting (see [group admission test](tests/admission.rs)).
+The shared [selector](https://github.com/bondiano/relega/blob/main/crates/core/src/session.rs) distinguishes user messages, posts on behalf of a channel, business connections, inline queries, callback presses (owned by the clicker), and unknown update kinds (isolated by `update_id`). The session key governs state ownership independently of `SendMessage::in_context` reply targeting (see [group admission test](https://github.com/bondiano/relega/blob/main/crates/tokio/tests/admission.rs)).
 
 ```rust
 let actors = Registry::new(program, Session::default)
@@ -146,7 +146,7 @@ let outcome = ticket.await?;
 - `try_dispatch` immediately returns a ticket or `Rejected` (carrying the original update and reason: `Full`, `Capacity`, `ActorLimit`, `NoKey`, or `Closed`).
 - `actors.session(&key).await?` snapshots state through a queue slot (requiring `S: Clone` only when called).
 - Loaders (`with_loader`) default to a 10 s timeout while subsequent turns enqueue; handlers have no default deadline (`turn_timeout` bounds awaiting the future, though an outbound call may already have completed).
-- Idle actors evict after 30 minutes (`idle_timeout(None)` disables eviction). `actors.shutdown(grace).await` sets the drain deadline on the first call and shares that deadline across concurrent waiters ([actor lifecycle tests](tests/actors.rs)).
+- Idle actors evict after 30 minutes (`idle_timeout(None)` disables eviction). `actors.shutdown(grace).await` sets the drain deadline on the first call and shares that deadline across concurrent waiters ([actor lifecycle tests](https://github.com/bondiano/relega/blob/main/crates/tokio/tests/actors.rs)).
 
 ## What polling acknowledges
 
@@ -160,7 +160,7 @@ Defaults: `offset = 0`, `timeout = 30s`, `limit = 100` (capped by free capacity;
 2. While 43 waits, 49 waits behind it. Only one batch stays in memory (no re-fetch, no duplicate dispatch of 44).
 3. Once 43 admits, cursor becomes `45`; once 49 admits, cursor becomes `50`, and the next poll starts without waiting for handlers to finish.
 
-In default in-memory mode, a crash can lose an admitted update or repeat a side effect. For crash-safe intake, opt into `Polling::durable_ingress` ([`SqliteDurableHost`](../sqlite/README.md), verified across crashes in [`durable_turns.rs`](../sqlite/tests/durable_turns.rs)) or `Polling::cluster_ingress` ([`relega-cluster-telegram`](../cluster-telegram/README.md)). See [acknowledgment boundaries](../../docs/telegram-guide.md#ack).
+In default in-memory mode, a crash can lose an admitted update or repeat a side effect. For crash-safe intake, opt into `Polling::durable_ingress` ([`SqliteDurableHost`](https://github.com/bondiano/relega/blob/main/crates/sqlite/README.md), verified across crashes in [`durable_turns.rs`](https://github.com/bondiano/relega/blob/main/crates/sqlite/tests/durable_turns.rs)) or `Polling::cluster_ingress` ([`relega-cluster-telegram`](https://github.com/bondiano/relega/blob/main/crates/cluster-telegram/README.md)). See [acknowledgment boundaries](https://github.com/bondiano/relega/blob/main/docs/telegram-guide.md#ack).
 
 ### Errors, lifecycle, and design notes
 
@@ -177,7 +177,7 @@ In default in-memory mode, a crash can lose an admitted update or repeat a side 
 | `metrics` | no | Prometheus `MetricsSink` + `relega-telegram-client/metrics` |
 | `storage` | no | `KvScheduleBackend` and `KvBroadcastCheckpointStore` over `relega-storage` |
 
-[`cargo relega graph`](../../xtask/src/graph.rs) verifies that `relega-tokio` never pulls in HTTP clients (`reqwest`, `ureq`, `hyper`, `axum`), and that `--no-default-features` excludes all Telegram, storage, and metrics crates.
+[`cargo relega graph`](https://github.com/bondiano/relega/blob/main/xtask/src/graph.rs) verifies that `relega-tokio` never pulls in HTTP clients (`reqwest`, `ureq`, `hyper`, `axum`), and that `--no-default-features` excludes all Telegram, storage, and metrics crates.
 
 ## Verification
 
@@ -189,13 +189,13 @@ cargo test --locked -p relega-tokio --all-features
 cargo run --locked -p relega-tokio --example echo
 ```
 
-Key tests: [actors & shutdown](tests/actors.rs) · [admission & group keys](tests/admission.rs) · [custom events](tests/events.rs) · [loopback HTTP polling](tests/poll_http.rs) · [virtual-clock queue & broadcast](tests/queue_broadcast.rs).
+Key tests: [actors & shutdown](https://github.com/bondiano/relega/blob/main/crates/tokio/tests/actors.rs) · [admission & group keys](https://github.com/bondiano/relega/blob/main/crates/tokio/tests/admission.rs) · [custom events](https://github.com/bondiano/relega/blob/main/crates/tokio/tests/events.rs) · [loopback HTTP polling](https://github.com/bondiano/relega/blob/main/crates/tokio/tests/poll_http.rs) · [virtual-clock queue & broadcast](https://github.com/bondiano/relega/blob/main/crates/tokio/tests/queue_broadcast.rs).
 
 ## Related crates & docs
 
-- [Operations Guide](../../docs/operations.md) · [Telegram Guide](../../docs/telegram-guide.md) · [Architecture](../../docs/architecture.md) · [Session Actors ADR](../../docs/decisions/accepted/architecture/session-actors.md)
-- Sibling crates: [`relega-core`](../core/README.md) · [`relega-axum`](../axum/README.md) · [`relega-telegram-client`](../telegram-client/README.md) · [`relega-inspect`](../inspect/README.md)
+- [Operations Guide](https://github.com/bondiano/relega/blob/main/docs/operations.md) · [Telegram Guide](https://github.com/bondiano/relega/blob/main/docs/telegram-guide.md) · [Architecture](https://github.com/bondiano/relega/blob/main/docs/architecture.md) · [Session Actors ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/session-actors.md)
+- Sibling crates: [`relega-core`](https://github.com/bondiano/relega/blob/main/crates/core/README.md) · [`relega-axum`](https://github.com/bondiano/relega/blob/main/crates/axum/README.md) · [`relega-telegram-client`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md) · [`relega-inspect`](https://github.com/bondiano/relega/blob/main/crates/inspect/README.md)
 
 ## License
 
-Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE), at your option.
+Dual-licensed under [MIT](https://github.com/bondiano/relega/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/bondiano/relega/blob/main/LICENSE-APACHE), at your option.

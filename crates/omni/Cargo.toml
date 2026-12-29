@@ -5,10 +5,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 keywords = ["omnichannel", "telegram", "discord", "web", "actors"]
 categories = ["asynchronous", "network-programming", "api-bindings"]
 readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true

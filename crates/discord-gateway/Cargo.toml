@@ -5,10 +5,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 keywords = ["discord", "gateway", "websocket", "sharding", "relega"]
 categories = ["api-bindings", "asynchronous", "network-programming"]
 readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true

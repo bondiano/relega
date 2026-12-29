@@ -1,14 +1,14 @@
 # relega-inspect
 
-[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](../../Cargo.toml)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](../../LICENSE-MIT)
-[![Protocol](https://img.shields.io/badge/API-HTTP%20%7C%20JSON%20%7C%20SSE-26A5E4)](Cargo.toml)
-[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](../../Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/bondiano/relega/blob/main/LICENSE-MIT)
+[![Protocol](https://img.shields.io/badge/API-HTTP%20%7C%20JSON%20%7C%20SSE-26A5E4)](https://github.com/bondiano/relega/blob/main/crates/inspect/Cargo.toml)
+[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
 
-Embeddable loopback-first admin HTTP, JSON, and Server-Sent Events (SSE) introspection server for Relega actor runtimes ([`relega-tokio`](../tokio/README.md)), durable turn hosts ([`relega-storage`](../storage/README.md)), and live cluster nodes ([`relega-cluster-net`](../cluster-net/README.md)).
+Embeddable loopback-first admin HTTP, JSON, and Server-Sent Events (SSE) introspection server for Relega actor runtimes ([`relega-tokio`](https://github.com/bondiano/relega/blob/main/crates/tokio/README.md)), durable turn hosts ([`relega-storage`](https://github.com/bondiano/relega/blob/main/crates/storage/README.md)), and live cluster nodes ([`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md)).
 
 <p align="center">
-  <img src="../../docs/assets/crates/inspect.png" alt="relega-inspect — cosmic electrical relay illuminated through a glowing crystal magnifying lens revealing concentric telemetry rings" width="220" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/assets/crates/inspect.png" alt="relega-inspect — cosmic electrical relay illuminated through a glowing crystal magnifying lens revealing concentric telemetry rings" width="220" />
   <br />
   <sub><em><code>relega-inspect</code> — loopback-first HTTP/JSON/SSE introspection server with secret redaction and audited mailbox edits.</em></sub>
 </p>
@@ -30,17 +30,17 @@ When a stateful bot stalls in production — a stuck actor mailbox, a quarantine
 `relega-inspect` embeds an Erlang-Observer-style introspection plane directly inside your process with safe-by-default guardrails:
 
 - **Loopback / Unix socket & read-only by default.** Binds `127.0.0.1:9091` (or a Unix domain socket) with `allow_mutations: false` — every mutating endpoint (`PATCH`/`POST`) returns `403 Forbidden` and writes a `"denied"` audit entry unless explicitly opted in.
-- **Secret redaction before JSON leaves the process.** [`JsonInspectCodec`](src/codec.rs) automatically scrubs keys containing `token`, `secret`, `password`, `passwd`, `api_key`, `apikey`, `authorization`, `cookie`, `credential`, and `private_key` to `"[REDACTED]"` (plus custom redaction hooks).
+- **Secret redaction before JSON leaves the process.** [`JsonInspectCodec`](https://github.com/bondiano/relega/blob/main/crates/inspect/src/codec.rs) automatically scrubs keys containing `token`, `secret`, `password`, `passwd`, `api_key`, `apikey`, `authorization`, `cookie`, `credential`, and `private_key` to `"[REDACTED]"` (plus custom redaction hooks).
 - **Mailbox-routed mutations with optimistic concurrency.** Live state patches (RFC 7396 merge or full replace), resets, event injection, eviction, unquarantine, and wait cancellation execute strictly through the target actor's own FIFO mailbox with `expected_revision` checking (`409 Conflict` on race) and structured audit logging.
-- **Live SSE taps & one-click reproducer exports.** Stream per-actor turn taps (`/_relega/actors/{key}/tap`), runtime events (`/_relega/events`), route heatmaps + shadow warnings, durable diagnostics, and runnable Rust reproducer tests directly to [`relega-observer`](../observer/README.md) or `curl`.
+- **Live SSE taps & one-click reproducer exports.** Stream per-actor turn taps (`/_relega/actors/{key}/tap`), runtime events (`/_relega/events`), route heatmaps + shadow warnings, durable diagnostics, and runnable Rust reproducer tests directly to [`relega-observer`](https://github.com/bondiano/relega/blob/main/crates/observer/README.md) or `curl`.
 
-Embed `relega-inspect` in any Relega service to inspect it with [`relega-observer`](../observer/README.md) (`cargo relega inspect`) or standard HTTP/SSE tooling.
+Embed `relega-inspect` in any Relega service to inspect it with [`relega-observer`](https://github.com/bondiano/relega/blob/main/crates/observer/README.md) (`cargo relega inspect`) or standard HTTP/SSE tooling.
 
 ## It provides
 
-- **Non-generic server & lifecycle** ([`src/lib.rs`](src/lib.rs)) — `InspectConfig`, `InspectHost` (`new`, `with_durable`, `with_cluster`, `router`, `spawn`, `spawn_tcp`, `spawn_uds`), and `InspectHandle` (`local_addr`, `base_url`, `uds_path`, `shutdown`)
-- **Codecs & redaction** ([`src/codec.rs`](src/codec.rs)) — `InspectKey`, `InspectCodec<S, M>`, `JsonInspectCodec<S, M>`, `ReadOnlyJsonCodec<S, M>`, RFC 7396 `apply_json_merge_patch`, and `redact_sensitive_keys`
-- **Reproducer export & typed wire DTOs** ([`src/reproducer.rs`](src/reproducer.rs), [`src/wire.rs`](src/wire.rs)) — `export_actor_reproducer`, `export_cluster_reproducer`, and complete typed request/response wire structs shared with `relega-observer`
+- **Non-generic server & lifecycle** ([`src/lib.rs`](https://github.com/bondiano/relega/blob/main/crates/inspect/src/lib.rs)) — `InspectConfig`, `InspectHost` (`new`, `with_durable`, `with_cluster`, `router`, `spawn`, `spawn_tcp`, `spawn_uds`), and `InspectHandle` (`local_addr`, `base_url`, `uds_path`, `shutdown`)
+- **Codecs & redaction** ([`src/codec.rs`](https://github.com/bondiano/relega/blob/main/crates/inspect/src/codec.rs)) — `InspectKey`, `InspectCodec<S, M>`, `JsonInspectCodec<S, M>`, `ReadOnlyJsonCodec<S, M>`, RFC 7396 `apply_json_merge_patch`, and `redact_sensitive_keys`
+- **Reproducer export & typed wire DTOs** ([`src/reproducer.rs`](https://github.com/bondiano/relega/blob/main/crates/inspect/src/reproducer.rs), [`src/wire.rs`](https://github.com/bondiano/relega/blob/main/crates/inspect/src/wire.rs)) — `export_actor_reproducer`, `export_cluster_reproducer`, and complete typed request/response wire structs shared with `relega-observer`
 
 ## Quick start
 
@@ -74,9 +74,9 @@ if let Some(url) = handle.base_url() {
 Every HTTP and SSE request passes constant-time Bearer authentication and the 2 MiB body cap before hitting read-only redacted snapshots or the opt-in audited mutation gate backed by type-erased `RegistryBackend`, `DurableBackend`, and `ClusterBackend` adapters.
 
 <p align="center">
-  <img src="../../docs/diagrams/d2/27-inspect-admin-server.svg" alt="relega-inspect server flow from Observer/curl through constant-time Bearer auth to GET/SSE routes, opt-in PATCH/POST mutation gate, and type-erased InspectHost backends" width="540" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/diagrams/d2/27-inspect-admin-server.svg" alt="relega-inspect server flow from Observer/curl through constant-time Bearer auth to GET/SSE routes, opt-in PATCH/POST mutation gate, and type-erased InspectHost backends" width="540" />
   <br />
-  <sub><em>Introspection server auth, redaction, audit gate, and type-erased runtime backends (<a href="../../docs/diagrams/d2/27-inspect-admin-server.d2">D2 source</a>).</em></sub>
+  <sub><em>Introspection server auth, redaction, audit gate, and type-erased runtime backends (<a href="https://github.com/bondiano/relega/blob/main/docs/diagrams/d2/27-inspect-admin-server.d2">D2 source</a>).</em></sub>
 </p>
 
 ```text
@@ -134,13 +134,13 @@ All 19 routes mounted by `InspectHost::router()`:
 cargo test --locked -p relega-inspect
 ```
 
-Key suite: [auth, read-only guard, redaction, mailbox mutations, reproducer, durable & TCP SSE tap](tests/inspect_server.rs).
+Key suite: [auth, read-only guard, redaction, mailbox mutations, reproducer, durable & TCP SSE tap](https://github.com/bondiano/relega/blob/main/crates/inspect/tests/inspect_server.rs).
 
 ## Related crates & docs
 
-- [Operations Guide](../../docs/operations.md) · [Architecture](../../docs/architecture.md)
-- Companion TUI & instrumented crates: [`relega-observer`](../observer/README.md) · [`relega-tokio`](../tokio/README.md) · [`relega-storage`](../storage/README.md) · [`relega-cluster-net`](../cluster-net/README.md)
+- [Operations Guide](https://github.com/bondiano/relega/blob/main/docs/operations.md) · [Architecture](https://github.com/bondiano/relega/blob/main/docs/architecture.md)
+- Companion TUI & instrumented crates: [`relega-observer`](https://github.com/bondiano/relega/blob/main/crates/observer/README.md) · [`relega-tokio`](https://github.com/bondiano/relega/blob/main/crates/tokio/README.md) · [`relega-storage`](https://github.com/bondiano/relega/blob/main/crates/storage/README.md) · [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md)
 
 ## License
 
-Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE), at your option.
+Dual-licensed under [MIT](https://github.com/bondiano/relega/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/bondiano/relega/blob/main/LICENSE-APACHE), at your option.

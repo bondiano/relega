@@ -1,14 +1,14 @@
 # relega-telegram-webapp
 
-[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](../../Cargo.toml)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](../../LICENSE-MIT)
-[![Crypto](https://img.shields.io/badge/verify-HMAC--SHA256%20%7C%20Ed25519-0f766e)](src/lib.rs)
-[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](../../Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/bondiano/relega/blob/main/LICENSE-MIT)
+[![Crypto](https://img.shields.io/badge/verify-HMAC--SHA256%20%7C%20Ed25519-0f766e)](https://github.com/bondiano/relega/blob/main/crates/telegram-webapp/src/lib.rs)
+[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
 
 Type-enforced cryptographic verification for Telegram Mini Apps (`WebApp` `initData`) and Telegram Login Widget callbacks, plus `answerWebAppQuery` helpers — with zero HTTP or async-runtime dependencies.
 
 <p align="center">
-  <img src="../../docs/assets/crates/telegram-webapp.png" alt="relega-telegram-webapp — cosmic electrical relay cradling a holographic smartphone fused with a glowing cryptographic padlock shield" width="220" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/assets/crates/telegram-webapp.png" alt="relega-telegram-webapp — cosmic electrical relay cradling a holographic smartphone fused with a glowing cryptographic padlock shield" width="220" />
   <br />
   <sub><em><code>relega-telegram-webapp</code> — type-enforced cryptographic verification for Telegram Mini Apps and Login Widget payloads.</em></sub>
 </p>
@@ -20,7 +20,7 @@ Type-enforced cryptographic verification for Telegram Mini Apps (`WebApp` `initD
   <a href="#trust-boundary--guarantees">Trust boundary</a> ·
   <a href="#features--boundaries">Features &amp; boundaries</a> ·
   <a href="#verification">Verification</a> ·
-  <a href="../../README.md">Workspace</a>
+  <a href="https://github.com/bondiano/relega/blob/main/README.md">Workspace</a>
 </p>
 
 ## Why relega-telegram-webapp?
@@ -29,17 +29,17 @@ Mini App backends frequently decode `initData` JSON and trust the `user.id` befo
 
 `relega-telegram-webapp` encodes the trust boundary directly into Rust's type system:
 
-- **Unverified payloads cannot reach protected handlers.** [`InitData::parse`](src/lib.rs) produces an unverified `InitData`. `VerifiedInitData` has **no public constructor** — passing an unverified `InitData` to protected handlers or `answer_web_app_query` fails to compile.
+- **Unverified payloads cannot reach protected handlers.** [`InitData::parse`](https://github.com/bondiano/relega/blob/main/crates/telegram-webapp/src/lib.rs) produces an unverified `InitData`. `VerifiedInitData` has **no public constructor** — passing an unverified `InitData` to protected handlers or `answer_web_app_query` fails to compile.
 - **Both first-party HMAC-SHA256 & third-party Ed25519.** Supports official bot-secret verification (`BotSecretVerifier`, `"WebAppData"` key derivation) and third-party public-key verification (`ThirdPartyVerifier`, Ed25519 over `"{bot_id}:WebAppData\n..."` using Telegram's official production or test keys), plus browser Telegram Login Widget callbacks (`LoginWidgetVerifier`).
-- **Explicit freshness & deterministic clock testing.** [`VerifyPolicy`](src/lib.rs) enforces maximum payload age (default 24 h) and future clock skew (default 0 s), exposing `verify_at` / `parse_and_verify_at` so tests never depend on wall-clock time.
+- **Explicit freshness & deterministic clock testing.** [`VerifyPolicy`](https://github.com/bondiano/relega/blob/main/crates/telegram-webapp/src/lib.rs) enforces maximum payload age (default 24 h) and future clock skew (default 0 s), exposing `verify_at` / `parse_and_verify_at` so tests never depend on wall-clock time.
 - **Zero secret leakage in logs.** Bot tokens, raw `initData`, `hash`, and `signature` fields use `secrecy` redaction and never appear in `Debug`, `Display`, error messages, or `tracing` events.
 
-Use `relega-telegram-webapp` standalone or via the [`relega`](../../README.md) facade (`features = ["webapp"]`).
+Use `relega-telegram-webapp` standalone or via the [`relega`](https://github.com/bondiano/relega/blob/main/README.md) facade (`features = ["webapp"]`).
 
 ## It provides
 
-- **Mini Apps `initData` verification** ([`src/lib.rs`](src/lib.rs)) — `InitData::parse` (rejecting duplicate keys, invalid percent-encoding, malformed JSON), `BotSecretVerifier` (constant-time HMAC-SHA256 via `subtle`), `ThirdPartyVerifier` (`TELEGRAM_PROD_PUBLIC_KEY` / `TELEGRAM_TEST_PUBLIC_KEY` Ed25519 via `ed25519-dalek`), `VerifyPolicy`, `VerifiedInitData`, and `answer_web_app_query`
-- **Telegram Login Widget verification** ([`src/login_widget.rs`](src/login_widget.rs)) — `LoginWidgetData`, `LoginWidgetVerifier` (`SHA256(bot_token)` + constant-time HMAC-SHA256 + `VerifyPolicy` freshness), and `VerifiedLoginWidget`
+- **Mini Apps `initData` verification** ([`src/lib.rs`](https://github.com/bondiano/relega/blob/main/crates/telegram-webapp/src/lib.rs)) — `InitData::parse` (rejecting duplicate keys, invalid percent-encoding, malformed JSON), `BotSecretVerifier` (constant-time HMAC-SHA256 via `subtle`), `ThirdPartyVerifier` (`TELEGRAM_PROD_PUBLIC_KEY` / `TELEGRAM_TEST_PUBLIC_KEY` Ed25519 via `ed25519-dalek`), `VerifyPolicy`, `VerifiedInitData`, and `answer_web_app_query`
+- **Telegram Login Widget verification** ([`src/login_widget.rs`](https://github.com/bondiano/relega/blob/main/crates/telegram-webapp/src/login_widget.rs)) — `LoginWidgetData`, `LoginWidgetVerifier` (`SHA256(bot_token)` + constant-time HMAC-SHA256 + `VerifyPolicy` freshness), and `VerifiedLoginWidget`
 - **Environment selection** — re-exported `TelegramEnvironment` (aliased as `WebAppEnvironment`) and `public_key_bytes(environment)`
 
 ## Quick start
@@ -69,9 +69,9 @@ if let Some(user) = verified.user() {
 Untrusted query strings cross an explicit cryptographic promotion gate before any downstream handler or Bot API `answerWebAppQuery` call can consume user or chat identity.
 
 <p align="center">
-  <img src="../../docs/diagrams/d2/22-webapp-trust-boundary.svg" alt="WebApp and Login Widget trust boundary from unverified InitData::parse through HMAC-SHA256/Ed25519/Login verifiers and VerifyPolicy to VerifiedInitData" width="520" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/diagrams/d2/22-webapp-trust-boundary.svg" alt="WebApp and Login Widget trust boundary from unverified InitData::parse through HMAC-SHA256/Ed25519/Login verifiers and VerifyPolicy to VerifiedInitData" width="520" />
   <br />
-  <sub><em>Type-enforced Mini App and Login Widget cryptographic promotion boundary (<a href="../../docs/diagrams/d2/22-webapp-trust-boundary.d2">D2 source</a>).</em></sub>
+  <sub><em>Type-enforced Mini App and Login Widget cryptographic promotion boundary (<a href="https://github.com/bondiano/relega/blob/main/docs/diagrams/d2/22-webapp-trust-boundary.d2">D2 source</a>).</em></sub>
 </p>
 
 ```text
@@ -107,9 +107,9 @@ cargo test --locked -p relega-telegram-webapp
 
 ## Related crates & docs
 
-- [Telegram Guide](../../docs/telegram-guide.md) · [Architecture](../../docs/architecture.md)
-- Sibling crates: [`relega-telegram-types`](../telegram-types/README.md) · [`relega-telegram-client`](../telegram-client/README.md) · [`relega-axum`](../axum/README.md)
+- [Telegram Guide](https://github.com/bondiano/relega/blob/main/docs/telegram-guide.md) · [Architecture](https://github.com/bondiano/relega/blob/main/docs/architecture.md)
+- Sibling crates: [`relega-telegram-types`](https://github.com/bondiano/relega/blob/main/crates/telegram-types/README.md) · [`relega-telegram-client`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/README.md) · [`relega-axum`](https://github.com/bondiano/relega/blob/main/crates/axum/README.md)
 
 ## License
 
-Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE), at your option.
+Dual-licensed under [MIT](https://github.com/bondiano/relega/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/bondiano/relega/blob/main/LICENSE-APACHE), at your option.

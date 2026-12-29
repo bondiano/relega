@@ -5,10 +5,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-repository = "https://github.com/bondiano/relega"
+homepage.workspace = true
+repository.workspace = true
 keywords = ["discord", "api", "client", "no-std", "relega"]
 categories = ["api-bindings", "asynchronous", "no-std"]
 readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true

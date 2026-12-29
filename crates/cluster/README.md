@@ -1,15 +1,15 @@
 # relega-cluster
 
-[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](../../Cargo.toml)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](../../LICENSE-MIT)
-[![no_std](https://img.shields.io/badge/no__std-alloc%20%7C%200%20deps-0f766e)](Cargo.toml)
-[![Formal](https://img.shields.io/badge/TLA%2B-105M%2B%20states%20%7C%200%20errors-blueviolet)](../../specs/tla/README.md)
-[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](../../Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/bondiano/relega/blob/main/LICENSE-MIT)
+[![no_std](https://img.shields.io/badge/no__std-alloc%20%7C%200%20deps-0f766e)](https://github.com/bondiano/relega/blob/main/crates/cluster/Cargo.toml)
+[![Formal](https://img.shields.io/badge/TLA%2B-105M%2B%20states%20%7C%200%20errors-blueviolet)](https://github.com/bondiano/relega/blob/main/specs/tla/README.md)
+[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
 
-Zero-dependency, `#![no_std]` + `alloc` Sans-I/O Paxos consensus, single-owner chat/entity state machine, Joint Consensus reconfiguration, log compaction, and deterministic fault simulator for [Relega](../../README.md).
+Zero-dependency, `#![no_std]` + `alloc` Sans-I/O Paxos consensus, single-owner chat/entity state machine, Joint Consensus reconfiguration, log compaction, and deterministic fault simulator for [Relega](https://github.com/bondiano/relega/blob/main/README.md).
 
 <p align="center">
-  <img src="../../docs/assets/crates/cluster.png" alt="relega-cluster — three cosmic electrical relay coils arranged in an equilateral quorum triangle linked by synchronized consensus plasma arcs" width="220" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/assets/crates/cluster.png" alt="relega-cluster — three cosmic electrical relay coils arranged in an equilateral quorum triangle linked by synchronized consensus plasma arcs" width="220" />
   <br />
   <sub><em><code>relega-cluster</code> — zero-dependency <code>#![no_std]</code> Sans-I/O Paxos protocol and deterministic fault simulator.</em></sub>
 </p>
@@ -33,15 +33,15 @@ Consensus bugs almost never reproduce on a developer laptop — they strike duri
 - **Pure synchronous Sans-I/O (`Replica::step`).** Takes an `Event` and returns ordered `Vec<Action>` (`Send`, `Persist`, `Schedule`, `Applied`, `Retry`, `Halted`) with zero Tokio, sockets, files, wall clocks, or external crate dependencies (`core` + `alloc` only).
 - **Single-owner fencing & persist-before-reply.** Any voting member can propose commands; each key has one owner authorized to commit `Finish` (snapshot + cursor + ordered outbound intents). Probing requires two distinct members to report a timeout on the exact process boot before `Recover` advances the owner epoch and fences stale owners.
 - **Two-commit Joint Consensus & verified compaction.** Reconfigures voter groups safely (`Single(old) -> Joint { old, new } -> Single(new)` for `3->3`, `3->5`, `5->3`) and compacts logs via `PartitionSnapshot` / `InstallSnapshot` while preserving voting metadata (`counter`, `promised`, `accepted`), tickets, epochs, and outboxes.
-- **Deterministic simulation + TLA+ model checking.** [`sim::Network`](src/sim.rs) drops, duplicates, delays, partitions, fails disk writes, and crashes nodes deterministically in microseconds — backed by >105M-state TLC verification in [`specs/tla/`](../../specs/tla/README.md).
+- **Deterministic simulation + TLA+ model checking.** [`sim::Network`](https://github.com/bondiano/relega/blob/main/crates/cluster/src/sim.rs) drops, duplicates, delays, partitions, fails disk writes, and crashes nodes deterministically in microseconds — backed by >105M-state TLC verification in [`specs/tla/`](https://github.com/bondiano/relega/blob/main/specs/tla/README.md).
 
-Use `relega-cluster` for protocol integration, deterministic simulation, and `#![no_std]` replication; for live Tokio TCP+mTLS voters and `fsync` disks, use [`relega-cluster-net`](../cluster-net/README.md).
+Use `relega-cluster` for protocol integration, deterministic simulation, and `#![no_std]` replication; for live Tokio TCP+mTLS voters and `fsync` disks, use [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md).
 
 ## It provides
 
-- **Sans-I/O replica state machine** ([`src/replica.rs`](src/replica.rs), [`src/protocol.rs`](src/protocol.rs)) — `Replica::open`, `Replica::step(Event) -> Vec<Action>`, `Durable`, `VoterConfig::{Single, Joint}`, `PartitionSnapshot`, `InstallSnapshot`, and liveness [`probes`](src/replica/probes.rs)
-- **Chat & entity state machine** ([`src/chat.rs`](src/chat.rs)) — Telegram (`ReceiptScope::Bot`) and entity (`ReceiptScope::Entity`) admission receipts, single-owner `Claim`/`Begin`/`Finish`/`Fail`/`Drain`/`Activate`/`Abort`/`Recover`, ordered outbound intents with `Command::Ack`, and deterministic `Command::PruneReceipts`
-- **Deterministic network & fault simulator** ([`src/sim.rs`](src/sim.rs)) — `Network::new`, `Network::partitioned`, `Network::for_entities`, packet tampering, network splits, disk write failures, node crash/restart with monotonic boot IDs, 64-seed DST, and BFS model checker
+- **Sans-I/O replica state machine** ([`src/replica.rs`](https://github.com/bondiano/relega/blob/main/crates/cluster/src/replica.rs), [`src/protocol.rs`](https://github.com/bondiano/relega/blob/main/crates/cluster/src/protocol.rs)) — `Replica::open`, `Replica::step(Event) -> Vec<Action>`, `Durable`, `VoterConfig::{Single, Joint}`, `PartitionSnapshot`, `InstallSnapshot`, and liveness [`probes`](https://github.com/bondiano/relega/blob/main/crates/cluster/src/replica/probes.rs)
+- **Chat & entity state machine** ([`src/chat.rs`](https://github.com/bondiano/relega/blob/main/crates/cluster/src/chat.rs)) — Telegram (`ReceiptScope::Bot`) and entity (`ReceiptScope::Entity`) admission receipts, single-owner `Claim`/`Begin`/`Finish`/`Fail`/`Drain`/`Activate`/`Abort`/`Recover`, ordered outbound intents with `Command::Ack`, and deterministic `Command::PruneReceipts`
+- **Deterministic network & fault simulator** ([`src/sim.rs`](https://github.com/bondiano/relega/blob/main/crates/cluster/src/sim.rs)) — `Network::new`, `Network::partitioned`, `Network::for_entities`, packet tampering, network splits, disk write failures, node crash/restart with monotonic boot IDs, 64-seed DST, and BFS model checker
 
 ## Quick start
 
@@ -74,9 +74,9 @@ A virtual packet and a disk write each take one tick (earlier enqueuing breaks t
 Each voter executes `Replica::step` synchronously, persisting promises/accepts before replying to peers; `Finish` commits state, cursor, and outbound intents atomically in one log slot.
 
 <p align="center">
-  <img src="../../docs/diagrams/d2/04-paxos-consensus-disk.svg" alt="Multi-slot Paxos consensus with persist-before-reply and catch-up sync" width="560" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/diagrams/d2/04-paxos-consensus-disk.svg" alt="Multi-slot Paxos consensus with persist-before-reply and catch-up sync" width="560" />
   <br />
-  <sub><em>Multi-slot Paxos consensus, persist-before-reply, and lag catch-up (<a href="../../docs/diagrams/d2/04-paxos-consensus-disk.d2">D2 source</a> · see also <a href="../../docs/diagrams/tla/consensus-protocol-graph.svg">TLC-verified Paxos protocol graph</a>).</em></sub>
+  <sub><em>Multi-slot Paxos consensus, persist-before-reply, and lag catch-up (<a href="https://github.com/bondiano/relega/blob/main/docs/diagrams/d2/04-paxos-consensus-disk.d2">D2 source</a> · see also <a href="https://github.com/bondiano/relega/blob/main/docs/diagrams/tla/consensus-protocol-graph.svg">TLC-verified Paxos protocol graph</a>).</em></sub>
 </p>
 
 ```text
@@ -100,14 +100,14 @@ Use `Network::for_entities([1, 2, 3], 8, 2)`, `Durable::for_entities`, or `Machi
 | Entity | `ChatKey::entity(namespace, id)` (`scope = ""`) | `(namespace, id, command_id)` |
 
 - Allocate one `namespace` per tenant and entity kind; `Command::enqueue(key, command_id, payload)` preserves both integers exactly. Replaying the same ID and bytes returns the original sequence even after processing; changing bytes or destination under a bot-scoped receipt returns `ConflictingUpdate`.
-- Route retries to the same partition. For independent producers submitting to one entity without pre-coordinating IDs, use multi-producer [`MessageEnvelope`](../core/src/messaging.rs) ([envelope reference](../../docs/messaging.md#envelope)).
-- `Finish` commits snapshot, cursor, and ordered intents together. Publishers address the head pending intent by `(key, seq, index)` and propose `Command::Ack { key, owner, seq, index }` after confirmed delivery; only `Outcome::Acknowledged` pops the head (late, duplicate, or out-of-order acks leave the queue untouched). If delivery is uncertain, reconcile before retrying — fencing a former owner cannot undo an already-sent external call. Live disk pre-send claims (`DiskClaimLog`), `Unknown` blocking, and reconciliation live in [`relega-cluster-net`](../cluster-net/README.md).
+- Route retries to the same partition. For independent producers submitting to one entity without pre-coordinating IDs, use multi-producer [`MessageEnvelope`](https://github.com/bondiano/relega/blob/main/crates/core/src/messaging.rs) ([envelope reference](https://github.com/bondiano/relega/blob/main/docs/messaging.md#envelope)).
+- `Finish` commits snapshot, cursor, and ordered intents together. Publishers address the head pending intent by `(key, seq, index)` and propose `Command::Ack { key, owner, seq, index }` after confirmed delivery; only `Outcome::Acknowledged` pops the head (late, duplicate, or out-of-order acks leave the queue untouched). If delivery is uncertain, reconcile before retrying — fencing a former owner cannot undo an already-sent external call. Live disk pre-send claims (`DiskClaimLog`), `Unknown` blocking, and reconciliation live in [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md).
 
 <a id="driver"></a>
 
 ## Driver contract
 
-A driver feeds events sequentially into [`Replica::step(Event) -> Vec<Action>`](src/protocol.rs) and executes actions in order after validating cluster, partition, configuration version, and sender identity (timer and write IDs are scoped to partition + process boot):
+A driver feeds events sequentially into [`Replica::step(Event) -> Vec<Action>`](https://github.com/bondiano/relega/blob/main/crates/cluster/src/protocol.rs) and executes actions in order after validating cluster, partition, configuration version, and sender identity (timer and write IDs are scoped to partition + process boot):
 
 | Action | Driver responsibility |
 | --- | --- |
@@ -123,7 +123,7 @@ A driver feeds events sequentially into [`Replica::step(Event) -> Vec<Action>`](
 ## Features & boundaries
 
 - **Features:** none (`#![no_std]` + `alloc`).
-- **Dependencies (`cargo relega graph`):** **zero dependencies** in every section (normal and dev). The simulator runs entirely in RAM; live multi-process TCP+mTLS, `fsync` disks, SWIM/HRW placement, auto-migration, and external delivery live in [`relega-cluster-net`](../cluster-net/README.md), and Telegram ingress lives in [`relega-cluster-telegram`](../cluster-telegram/README.md).
+- **Dependencies (`cargo relega graph`):** **zero dependencies** in every section (normal and dev). The simulator runs entirely in RAM; live multi-process TCP+mTLS, `fsync` disks, SWIM/HRW placement, auto-migration, and external delivery live in [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md), and Telegram ingress lives in [`relega-cluster-telegram`](https://github.com/bondiano/relega/blob/main/crates/cluster-telegram/README.md).
 
 ## Verification
 
@@ -133,13 +133,13 @@ cargo relega test cluster
 cargo relega tla
 ```
 
-Key suites: [driver persist-before-reply & halt](tests/driver.rs) · [network fault matrix](tests/network.rs) · [100-node topology & splits](tests/topology.rs) · [Joint Consensus `3->3`/`3->5`/`5->3` & compaction](tests/reconfig_and_compaction.rs) · [distributed DSL chats](../../tests/distributed_chats/main.rs).
+Key suites: [driver persist-before-reply & halt](https://github.com/bondiano/relega/blob/main/crates/cluster/tests/driver.rs) · [network fault matrix](https://github.com/bondiano/relega/blob/main/crates/cluster/tests/network.rs) · [100-node topology & splits](https://github.com/bondiano/relega/blob/main/crates/cluster/tests/topology.rs) · [Joint Consensus `3->3`/`3->5`/`5->3` & compaction](https://github.com/bondiano/relega/blob/main/crates/cluster/tests/reconfig_and_compaction.rs) · [distributed DSL chats](https://github.com/bondiano/relega/blob/main/tests/distributed_chats/main.rs).
 
 ## Related crates & docs
 
-- [Cluster Guide](../../docs/cluster.md) · [Architecture (Cluster)](../../docs/architecture.md#cluster) · [Formal TLA+ Specs](../../specs/tla/README.md) · [Reconfig & Compaction ADR](../../docs/decisions/accepted/architecture/cluster-reconfig-compaction.md)
-- Live runtime & bridge: [`relega-cluster-net`](../cluster-net/README.md) · [`relega-cluster-telegram`](../cluster-telegram/README.md)
+- [Cluster Guide](https://github.com/bondiano/relega/blob/main/docs/cluster.md) · [Architecture (Cluster)](https://github.com/bondiano/relega/blob/main/docs/architecture.md#cluster) · [Formal TLA+ Specs](https://github.com/bondiano/relega/blob/main/specs/tla/README.md) · [Reconfig & Compaction ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/cluster-reconfig-compaction.md)
+- Live runtime & bridge: [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md) · [`relega-cluster-telegram`](https://github.com/bondiano/relega/blob/main/crates/cluster-telegram/README.md)
 
 ## License
 
-Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE), at your option.
+Dual-licensed under [MIT](https://github.com/bondiano/relega/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/bondiano/relega/blob/main/LICENSE-APACHE), at your option.

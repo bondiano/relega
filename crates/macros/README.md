@@ -1,14 +1,14 @@
 # relega-macros
 
-[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](../../Cargo.toml)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](../../LICENSE-MIT)
-[![Dependencies](https://img.shields.io/badge/external%20deps-0-brightgreen)](Cargo.toml)
-[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](../../Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/bondiano/relega/blob/main/LICENSE-MIT)
+[![Dependencies](https://img.shields.io/badge/external%20deps-0-brightgreen)](https://github.com/bondiano/relega/blob/main/crates/macros/Cargo.toml)
+[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
 
-Zero-dependency procedural macros for [Relega](../../README.md) — compiling commands, typed callbacks, staged scenes, actors, persistent flow steps, live-message dialogs, and localization checks directly on Rust's standard `proc_macro`.
+Zero-dependency procedural macros for [Relega](https://github.com/bondiano/relega/blob/main/README.md) — compiling commands, typed callbacks, staged scenes, actors, persistent flow steps, live-message dialogs, and localization checks directly on Rust's standard `proc_macro`.
 
 <p align="center">
-  <img src="../../docs/assets/crates/macros.png" alt="relega-macros — cosmic electrical relay spark forging crystalline geometric prism shards" width="220" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/assets/crates/macros.png" alt="relega-macros — cosmic electrical relay spark forging crystalline geometric prism shards" width="220" />
   <br />
   <sub><em><code>relega-macros</code> — zero-dependency compile-time DSLs that catch structural bot bugs before the binary builds.</em></sub>
 </p>
@@ -20,7 +20,7 @@ Zero-dependency procedural macros for [Relega](../../README.md) — compiling co
   <a href="#macro-reference">Macro reference</a> ·
   <a href="#features--boundaries">Features &amp; boundaries</a> ·
   <a href="#verification">Verification</a> ·
-  <a href="../../README.md">Workspace</a>
+  <a href="https://github.com/bondiano/relega/blob/main/README.md">Workspace</a>
 </p>
 
 ## Why relega-macros?
@@ -34,11 +34,11 @@ Hand-writing Telegram command parsers, callback codecs, actor message enums, wiz
 - **Refactor-safe persistence & navigation.** `#[derive(FlowStep)]` requires explicit `#[step("wire_name")]` literals on every variant; `dialog!` generates scoped `Nav<Step, Sub>` and per-window `<Win>Act` enums so unrendered handlers trigger `dead_code` warnings.
 - **Compile-time i18n validation.** `t!` and `t_plural!` parse `.toml`, `.json`, and `.ftl` locale files during expansion, verify keys and placeholders, and emit `include_bytes!` rebuild hooks so Cargo recompiles when translations change.
 
-Usually consumed through re-exports in [`relega`](../../README.md), [`relega-core`](../core/README.md), [`relega-flow`](../flow/README.md), and [`relega-i18n`](../i18n/README.md); depend on `relega-macros` directly only when assembling custom crates with explicit `crate = ...` paths.
+Usually consumed through re-exports in [`relega`](https://github.com/bondiano/relega/blob/main/README.md), [`relega-core`](https://github.com/bondiano/relega/blob/main/crates/core/README.md), [`relega-flow`](https://github.com/bondiano/relega/blob/main/crates/flow/README.md), and [`relega-i18n`](https://github.com/bondiano/relega/blob/main/crates/i18n/README.md); depend on `relega-macros` directly only when assembling custom crates with explicit `crate = ...` paths.
 
 ## It provides
 
-All 10 procedural macros live in [`src/lib.rs`](src/lib.rs):
+All 10 procedural macros live in [`src/lib.rs`](https://github.com/bondiano/relega/blob/main/crates/macros/src/lib.rs):
 
 | Macro | Kind | Re-exported by | Purpose |
 | --- | --- | --- | --- |
@@ -94,9 +94,9 @@ enum Media {
 Every macro expands directly inside `rustc` with zero third-party AST dependencies, lowering declarative annotations into const-checked trait implementations targeting `relega-core`, `relega-flow`, `relega-tokio`, and `relega-i18n`.
 
 <p align="center">
-  <img src="../../docs/diagrams/d2/19-macros-compile-time-dsl.svg" alt="relega-macros compile-time pipeline from user derives and DSLs through zero-dep expansion and const checks to generated trait impls" width="640" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/diagrams/d2/19-macros-compile-time-dsl.svg" alt="relega-macros compile-time pipeline from user derives and DSLs through zero-dep expansion and const checks to generated trait impls" width="640" />
   <br />
-  <sub><em>Zero-dependency macro expansion and compile-time verification pipeline (<a href="../../docs/diagrams/d2/19-macros-compile-time-dsl.d2">D2 source</a>).</em></sub>
+  <sub><em>Zero-dependency macro expansion and compile-time verification pipeline (<a href="https://github.com/bondiano/relega/blob/main/docs/diagrams/d2/19-macros-compile-time-dsl.d2">D2 source</a>).</em></sub>
 </p>
 
 ```text
@@ -158,7 +158,7 @@ Parse `.toml`, `.json`, or `.ftl` files from `dir = "..."`, `i18n.toml`, or `<CA
 ## Features & boundaries
 
 - **Features:** none (`proc-macro = true`).
-- **Dependencies:** zero external crates (`std` `proc_macro` only), enforced by [`cargo relega graph`](../../xtask/src/graph.rs).
+- **Dependencies:** zero external crates (`std` `proc_macro` only), enforced by [`cargo relega graph`](https://github.com/bondiano/relega/blob/main/xtask/src/graph.rs).
 - Generated code references `::core` and configurable crate paths so macros work cleanly in downstream `#![no_std]` crates (`relega-core`, `relega-room`).
 
 ## Verification
@@ -172,9 +172,9 @@ cargo test --locked -p relega-i18n --features fluent
 
 ## Related crates & docs
 
-- [DSL Guide](../../docs/dsl.md) · [Live-Message Dialogs](../../docs/dialogs.md) · [Telegram Guide](../../docs/telegram-guide.md)
-- Consumer crates: [`relega-core`](../core/README.md) · [`relega-flow`](../flow/README.md) · [`relega-i18n`](../i18n/README.md) · [`relega-tokio`](../tokio/README.md)
+- [DSL Guide](https://github.com/bondiano/relega/blob/main/docs/dsl.md) · [Live-Message Dialogs](https://github.com/bondiano/relega/blob/main/docs/dialogs.md) · [Telegram Guide](https://github.com/bondiano/relega/blob/main/docs/telegram-guide.md)
+- Consumer crates: [`relega-core`](https://github.com/bondiano/relega/blob/main/crates/core/README.md) · [`relega-flow`](https://github.com/bondiano/relega/blob/main/crates/flow/README.md) · [`relega-i18n`](https://github.com/bondiano/relega/blob/main/crates/i18n/README.md) · [`relega-tokio`](https://github.com/bondiano/relega/blob/main/crates/tokio/README.md)
 
 ## License
 
-Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE), at your option.
+Dual-licensed under [MIT](https://github.com/bondiano/relega/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/bondiano/relega/blob/main/LICENSE-APACHE), at your option.

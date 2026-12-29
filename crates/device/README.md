@@ -1,14 +1,14 @@
 # relega-device
 
-[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](../../Cargo.toml)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](../../LICENSE-MIT)
-[![no_std](https://img.shields.io/badge/no__std-alloc%20(ESP32)-0f766e)](Cargo.toml)
-[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](../../Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/bondiano/relega/blob/main/LICENSE-MIT)
+[![no_std](https://img.shields.io/badge/no__std-alloc%20(ESP32)-0f766e)](https://github.com/bondiano/relega/blob/main/crates/device/Cargo.toml)
+[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
 
-`#![no_std]` + `alloc` two-slot CRC32 [`FlashStore`](src/flash.rs) and Sans-I/O MQTT 5.0 `QoS` 1 client/gateway engine ([`mqtt5`](src/mqtt5.rs)) for constrained microcontrollers (ESP32-C3, ESP32-C6, classic Xtensa ESP32) and host gateways.
+`#![no_std]` + `alloc` two-slot CRC32 [`FlashStore`](https://github.com/bondiano/relega/blob/main/crates/device/src/flash.rs) and Sans-I/O MQTT 5.0 `QoS` 1 client/gateway engine ([`mqtt5`](https://github.com/bondiano/relega/blob/main/crates/device/src/mqtt5.rs)) for constrained microcontrollers (ESP32-C3, ESP32-C6, classic Xtensa ESP32) and host gateways.
 
 <p align="center">
-  <img src="../../docs/assets/crates/device.png" alt="relega-device — cosmic electrical relay fused onto a microcontroller chip with two glowing flash-memory crystal slots and radiating wireless waves" width="220" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/assets/crates/device.png" alt="relega-device — cosmic electrical relay fused onto a microcontroller chip with two glowing flash-memory crystal slots and radiating wireless waves" width="220" />
   <br />
   <sub><em><code>relega-device</code> — <code>#![no_std]</code> two-slot CRC32 flash recovery and Sans-I/O MQTT 5 for ESP32 devices.</em></sub>
 </p>
@@ -34,12 +34,12 @@ IoT devices lose power mid-write, drop broker sessions mid-publish, and reboot w
 - **Pre-allocation packet bounds & ACL anti-spoofing.** `inspect_packet_header` validates fixed-header flags, minimal varints, and `max_packet_bytes` before allocating a body; `MqttGatewayReceiver` enforces `TopicAcl` (rejecting wildcards and `..`), verifies `auth_client_id == acl.producer_id == env.source`, and refuses unconfigured durability claims fail-closed.
 - **Zero OS, Wi-Fi, or Tokio dependencies.** Depends strictly on `relega-core` (`cbor`), cross-compiling cleanly for RISC-V and Xtensa ESP32 targets while running deterministic host fault tests.
 
-Use `relega-device` for ESP32 firmware and host MQTT 5 gateways paired with [`relega-core`](../core/README.md) (`cbor`) aggregates; see [`examples/room`](../../examples/room/README.md) and [`examples/esp32.rs`](../../examples/esp32.rs).
+Use `relega-device` for ESP32 firmware and host MQTT 5 gateways paired with [`relega-core`](https://github.com/bondiano/relega/blob/main/crates/core/README.md) (`cbor`) aggregates; see [`examples/room`](https://github.com/bondiano/relega/blob/main/examples/room/README.md) and [`examples/esp32.rs`](https://github.com/bondiano/relega/blob/main/examples/esp32.rs).
 
 ## It provides
 
-- **Bounded two-slot `FlashStore` (`RLFL`)** ([`src/flash.rs`](src/flash.rs)) — `FlashBackend` trait, `FlashSlot::{A, B}`, `FlashRecord`, `LastCommandRecord`, `PendingOutput`, `FlashStats`, `FlashError::{UnsupportedSchema, UnrecoverableCorruption, ...}`, optional `max_writes` wear budget, and deterministic `MemoryFlash` (`FlashFault::{TornWrite, PartitionFull}`)
-- **Sans-I/O MQTT 5.0 `QoS` 1 codec & engines** ([`src/mqtt5.rs`](src/mqtt5.rs)) — `inspect_packet_header`, `encode_packet`, `decode_packet` (`CONNECT`, `CONNACK`, `PUBLISH` QoS 0/1, `PUBACK`, `DISCONNECT`; rejects QoS 2 and non-MQTT-5), `MqttLimits` (default `8 KiB` packet, `16` in-flight, `4 KiB` CBOR), `TopicAcl`, `MqttDeviceClient<B>`, `MqttGatewayReceiver<A>`, `DurableGatewaySink`, and `provision_device_flash`
+- **Bounded two-slot `FlashStore` (`RLFL`)** ([`src/flash.rs`](https://github.com/bondiano/relega/blob/main/crates/device/src/flash.rs)) — `FlashBackend` trait, `FlashSlot::{A, B}`, `FlashRecord`, `LastCommandRecord`, `PendingOutput`, `FlashStats`, `FlashError::{UnsupportedSchema, UnrecoverableCorruption, ...}`, optional `max_writes` wear budget, and deterministic `MemoryFlash` (`FlashFault::{TornWrite, PartitionFull}`)
+- **Sans-I/O MQTT 5.0 `QoS` 1 codec & engines** ([`src/mqtt5.rs`](https://github.com/bondiano/relega/blob/main/crates/device/src/mqtt5.rs)) — `inspect_packet_header`, `encode_packet`, `decode_packet` (`CONNECT`, `CONNACK`, `PUBLISH` QoS 0/1, `PUBACK`, `DISCONNECT`; rejects QoS 2 and non-MQTT-5), `MqttLimits` (default `8 KiB` packet, `16` in-flight, `4 KiB` CBOR), `TopicAcl`, `MqttDeviceClient<B>`, `MqttGatewayReceiver<A>`, `DurableGatewaySink`, and `provision_device_flash`
 
 ## Quick start
 
@@ -82,9 +82,9 @@ let (_msg_id, _packet_id, publish_bytes) = client.queue_reliable_command(
 Each device operates in `Standalone`, `Edge`, or `Remote` ownership mode over a two-slot `FlashStore`, framing canonical `RLCB` CBOR payloads inside bounded MQTT 5.0 packets.
 
 <p align="center">
-  <img src="../../docs/diagrams/d2/17-esp32-roles-flash.svg" alt="ESP32 Standalone/Edge/Remote roles over two-slot CRC32 FlashStore, canonical RLCB CBOR, and Sans-I/O MQTT 5 PUBACK vs WireFrame::Ack" width="520" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/diagrams/d2/17-esp32-roles-flash.svg" alt="ESP32 Standalone/Edge/Remote roles over two-slot CRC32 FlashStore, canonical RLCB CBOR, and Sans-I/O MQTT 5 PUBACK vs WireFrame::Ack" width="520" />
   <br />
-  <sub><em>ESP32 ownership roles, two-slot CRC32 flash persistence, and MQTT 5.0 ack separation (<a href="../../docs/diagrams/d2/17-esp32-roles-flash.d2">D2 source</a>).</em></sub>
+  <sub><em>ESP32 ownership roles, two-slot CRC32 flash persistence, and MQTT 5.0 ack separation (<a href="https://github.com/bondiano/relega/blob/main/docs/diagrams/d2/17-esp32-roles-flash.d2">D2 source</a>).</em></sub>
 </p>
 
 ```text
@@ -122,13 +122,13 @@ cargo build --locked --release -p relega-device --target riscv32imc-unknown-none
 cargo build --locked --release -p relega-device --target riscv32imac-unknown-none-elf
 ```
 
-See [ESP32 builds](../../docs/esp32.md#builds) for classic Xtensa ESP32 (`xtensa-esp32-none-elf`) cross-compilation. Key test suite: [MQTT 5, power-cut flash & cross-version CBOR matrix](tests/mqtt5_and_cross_version.rs).
+See [ESP32 builds](https://github.com/bondiano/relega/blob/main/docs/esp32.md#builds) for classic Xtensa ESP32 (`xtensa-esp32-none-elf`) cross-compilation. Key test suite: [MQTT 5, power-cut flash & cross-version CBOR matrix](https://github.com/bondiano/relega/blob/main/crates/device/tests/mqtt5_and_cross_version.rs).
 
 ## Related crates & docs
 
-- [Embedded & ESP32 Guide](../../docs/esp32.md) · [Messaging & Recovery](../../docs/messaging.md) · [Portable Room Example](../../examples/room/README.md) · [ESP32 Bot Example](../../examples/esp32.rs)
-- Sibling crates: [`relega-core`](../core/README.md) · [`relega-cluster`](../cluster/README.md)
+- [Embedded & ESP32 Guide](https://github.com/bondiano/relega/blob/main/docs/esp32.md) · [Messaging & Recovery](https://github.com/bondiano/relega/blob/main/docs/messaging.md) · [Portable Room Example](https://github.com/bondiano/relega/blob/main/examples/room/README.md) · [ESP32 Bot Example](https://github.com/bondiano/relega/blob/main/examples/esp32.rs)
+- Sibling crates: [`relega-core`](https://github.com/bondiano/relega/blob/main/crates/core/README.md) · [`relega-cluster`](https://github.com/bondiano/relega/blob/main/crates/cluster/README.md)
 
 ## License
 
-Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE), at your option.
+Dual-licensed under [MIT](https://github.com/bondiano/relega/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/bondiano/relega/blob/main/LICENSE-APACHE), at your option.

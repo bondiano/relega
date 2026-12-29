@@ -5,10 +5,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true
@@ -38,7 +42,7 @@ tracing.workspace = true
 [dev-dependencies]
 relega-macros.workspace = true
 relega-storage.workspace = true
-relega-testing.workspace = true
+relega-testing = { path = "../testing" }
 relega-telegram-reqwest.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util", "net", "io-util", "rt-multi-thread", "signal"] }

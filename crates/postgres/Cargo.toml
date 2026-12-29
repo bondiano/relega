@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
@@ -21,8 +22,8 @@ tokio-postgres = "0.7"
 
 [dev-dependencies]
 pretty_assertions.workspace = true
-relega-flow.workspace = true
-relega-tokio = { workspace = true, features = ["telegram"] }
+relega-flow = { path = "../flow" }
+relega-tokio = { path = "../tokio", features = ["telegram"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }

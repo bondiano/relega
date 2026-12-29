@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo.png" alt="Relega — three paper planes taking off from an electrical relay" width="180" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/logo.png" alt="Relega — three paper planes taking off from an electrical relay" width="180" />
 </p>
 
 <h1 align="center">Relega</h1>
@@ -10,12 +10,12 @@
 </p>
 
 <p align="center">
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/MSRV-1.94-blue" alt="MSRV 1.94" /></a>
-  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License MIT OR Apache-2.0" /></a>
-  <a href="codegen/telegram/api.json"><img src="https://img.shields.io/badge/Telegram%20Bot%20API-10.5-26A5E4" alt="Telegram Bot API 10.5" /></a>
-  <a href="codegen/discord/openapi.json"><img src="https://img.shields.io/badge/Discord%20API-v10%20OpenAPI%203.1-5865F2" alt="Discord API v10" /></a>
+  <a href="https://github.com/bondiano/relega/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/MSRV-1.94-blue" alt="MSRV 1.94" /></a>
+  <a href="https://github.com/bondiano/relega/blob/main/LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License MIT OR Apache-2.0" /></a>
+  <a href="https://github.com/bondiano/relega/blob/main/codegen/telegram/api.json"><img src="https://img.shields.io/badge/Telegram%20Bot%20API-10.5-26A5E4" alt="Telegram Bot API 10.5" /></a>
+  <a href="https://github.com/bondiano/relega/blob/main/codegen/discord/openapi.json"><img src="https://img.shields.io/badge/Discord%20API-v10%20OpenAPI%203.1-5865F2" alt="Discord API v10" /></a>
   <a href="https://bondiano.github.io/relega/"><img src="https://img.shields.io/badge/docs-EN%20%7C%20RU-0f766e" alt="Docs EN | RU" /></a>
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/unsafe-forbidden-brightgreen" alt="unsafe forbidden" /></a>
+  <a href="https://github.com/bondiano/relega/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/unsafe-forbidden-brightgreen" alt="unsafe forbidden" /></a>
 </p>
 
 <p align="center">
@@ -24,11 +24,11 @@
   <a href="#omni-channel">Omni-Channel</a> ·
   <a href="#live-uis">Live UIs</a> ·
   <a href="#offline-testing">Testing</a> ·
-  <a href="docs/README.md">Docs</a> ·
-  <a href="examples/README.md">Examples</a>
+  <a href="https://github.com/bondiano/relega/blob/main/docs/README.md">Docs</a> ·
+  <a href="https://github.com/bondiano/relega/blob/main/examples/README.md">Examples</a>
 </p>
 
-![Relega relay switching signal lines into per-key actor queues and outgoing messages](docs/assets/hero-book.jpg)
+![Relega relay switching signal lines into per-key actor queues and outgoing messages](https://raw.githubusercontent.com/bondiano/relega/main/docs/assets/hero-book.jpg)
 
 ## Why Relega?
 
@@ -40,7 +40,7 @@
 ## Telegram
 
 ```rust
-use relega::prelude::*;
+use relega::telegram::prelude::*;
 
 #[derive(BotCommands, Debug)]
 enum Cmd {
@@ -72,7 +72,7 @@ async fn main() -> Result<(), BotError> {
 BOT_TOKEN="123456:your-token" cargo run
 ```
 
-Derives `allowed_updates`, publishes `/commands`, isolates per-user actors, and drains on `Ctrl+C`. Webhooks, Stars payments, Mini Apps, and LLM draft streaming → [Starter template](templates/bot/README.md) · [Telegram Docs](docs/README.md#getting-started--telegram-bots)
+Derives `allowed_updates`, publishes `/commands`, isolates per-user actors, and drains on `Ctrl+C`. Webhooks, Stars payments, Mini Apps, and LLM draft streaming → [Starter template](https://github.com/bondiano/relega/blob/main/templates/bot/README.md) · [Telegram Docs](https://github.com/bondiano/relega/blob/main/docs/README.md#getting-started--telegram-bots)
 
 ## Native Discord v10
 
@@ -80,8 +80,7 @@ Zero Telegram crates, zero `twilight` (`default-features = false, features = ["d
 
 ```rust
 use std::time::Duration;
-use relega::discord::{DiscordRouter, SlashCommands, ui};
-use relega::discord::types::Permissions;
+use relega::discord::prelude::*;
 
 #[derive(SlashCommands)]
 enum OpsCmd {
@@ -109,13 +108,15 @@ let router = DiscordRouter::new()
     });
 ```
 
-Components V2, Modals V2, Gateway v10 sharding, Voice DAVE E2EE + pure-Rust Lavalink v4, and Activities → [Discord Guide](docs/discord-guide.md) · [Discord DSLs](docs/discord-dsl.md)
+Components V2, Modals V2, Gateway v10 sharding, Voice DAVE E2EE + pure-Rust Lavalink v4, and Activities → [Discord Guide](https://github.com/bondiano/relega/blob/main/docs/discord-guide.md) · [Discord DSLs](https://github.com/bondiano/relega/blob/main/docs/discord-dsl.md)
 
 ## Omni-Channel
 
 Write **one actor** for Telegram, Discord & Web (`features = ["omni-all"]`) — users link accounts once with `/link <code>` to share the exact same live session across platforms:
 
 ```rust
+use relega::omni::prelude::*;
+
 #[derive(OmniCommands)]
 enum DeskCmd {
     /// Open a ticket shared across Telegram, Discord & Web
@@ -138,11 +139,11 @@ if let Some(Ok(DeskCmd::Open { subject })) = ev.parse_command::<DeskCmd>() {
 }
 ```
 
-→ [Omni-Channel Guide](docs/omni-channel.md) · [`examples/omnichannel`](examples/omnichannel/README.md)
+→ [Omni-Channel Guide](https://github.com/bondiano/relega/blob/main/docs/omni-channel.md) · [`examples/omnichannel`](https://github.com/bondiano/relega/blob/main/examples/omnichannel/README.md)
 
 ## Live UIs
 
-![Interactive live-message dialogs and state graph routing](docs/assets/section-dialogs.jpg)
+![Interactive live-message dialogs and state graph routing](https://raw.githubusercontent.com/bondiano/relega/main/docs/assets/section-dialogs.jpg)
 
 Declare a Rust struct — compile it into a persisted, single-message wizard with Back navigation, stale-click `@rev` fencing, and const-checked 64-byte callbacks:
 
@@ -157,7 +158,7 @@ pub struct Registration {
 }
 ```
 
-Plus `dialog!` (9 managed widgets + nested subdialogs), `Scene`, `CallbackData`, `DiscordModal`, `text![]`, and compile-time `t!` i18n → [Dialogs](docs/dialogs.md) · [All DSLs](docs/dsl.md)
+Plus `dialog!` (9 managed widgets + nested subdialogs), `Scene`, `CallbackData`, `DiscordModal`, `text![]`, and compile-time `t!` i18n → [Dialogs](https://github.com/bondiano/relega/blob/main/docs/dialogs.md) · [All DSLs](https://github.com/bondiano/relega/blob/main/docs/dsl.md)
 
 ## Offline testing
 
@@ -178,38 +179,38 @@ fn counter_flow() {
 }
 ```
 
-Also includes `discord_conversation()`, cross-channel `omni_conversation()`, and `insta` dialog snapshots → [Testing Guide](docs/testing.md)
+Also includes `discord_conversation()`, cross-channel `omni_conversation()`, and `insta` dialog snapshots → [Testing Guide](https://github.com/bondiano/relega/blob/main/docs/testing.md)
 
 ## Scale anywhere
 
-![Scaling one core from ESP32 devices to replicated clusters and databases](docs/assets/section-distributed.jpg)
+![Scaling one core from ESP32 devices to replicated clusters and databases](https://raw.githubusercontent.com/bondiano/relega/main/docs/assets/section-distributed.jpg)
 
 | Stage | What you add | Guide |
 | --- | --- | --- |
-| **Prototype** | In-memory per-key actors, zero external services | [Architecture](docs/architecture.md) |
-| **Production** | SQLite WAL, PostgreSQL 17, or Redis/Valkey + durable turns | [Storage](docs/storage.md) · [Operations](docs/operations.md) |
-| **Edge & Web** | Axum WebSockets or `#![no_std]` ESP32 (`FlashStore` + MQTT 5) | [Portable Agents](docs/portable-agents.md) · [ESP32](docs/esp32.md) |
-| **Multi-node** | Live TCP+mTLS Paxos cluster with automatic actor handoff | [Clusters](docs/cluster.md) |
+| **Prototype** | In-memory per-key actors, zero external services | [Architecture](https://github.com/bondiano/relega/blob/main/docs/architecture.md) |
+| **Production** | SQLite WAL, PostgreSQL 17, or Redis/Valkey + durable turns | [Storage](https://github.com/bondiano/relega/blob/main/docs/storage.md) · [Operations](https://github.com/bondiano/relega/blob/main/docs/operations.md) |
+| **Edge & Web** | Axum WebSockets or `#![no_std]` ESP32 (`FlashStore` + MQTT 5) | [Portable Agents](https://github.com/bondiano/relega/blob/main/docs/portable-agents.md) · [ESP32](https://github.com/bondiano/relega/blob/main/docs/esp32.md) |
+| **Multi-node** | Live TCP+mTLS Paxos cluster with automatic actor handoff | [Clusters](https://github.com/bondiano/relega/blob/main/docs/cluster.md) |
 
 ## Examples
 
-Every example runs locally with zero external tokens or databases ([all 13 examples →](examples/README.md)):
+Every example runs locally with zero external tokens or databases ([all 13 examples →](https://github.com/bondiano/relega/blob/main/examples/README.md)):
 
 | Example | Highlights |
 | --- | --- |
-| [`templates/bot`](templates/bot/README.md) | Minimal stateful Telegram starter with `BotCommands` & `CallbackData` |
-| [`examples/restaurant`](examples/restaurant/README.md) | Live-message `dialog!` booking bot, widgets, RU/EN i18n & SQLite recovery |
-| [`examples/store`](examples/store/README.md) | Telegram Stars & fiat payments, inline catalog & paid media |
-| [`examples/discord`](examples/discord/README.md) | Standalone native Discord v10 bot (zero Telegram, zero `twilight`) |
-| [`examples/omnichannel`](examples/omnichannel/README.md) | One actor on Telegram, Discord & Web over SQLite with `/link <code>` |
-| [`examples/webrooms`](examples/webrooms/README.md) | Realtime WebSocket rooms with SQLite WAL & 3-voter cluster handoff |
+| [`templates/bot`](https://github.com/bondiano/relega/blob/main/templates/bot/README.md) | Minimal stateful Telegram starter with `BotCommands` & `CallbackData` |
+| [`examples/restaurant`](https://github.com/bondiano/relega/blob/main/examples/restaurant/README.md) | Live-message `dialog!` booking bot, widgets, RU/EN i18n & SQLite recovery |
+| [`examples/store`](https://github.com/bondiano/relega/blob/main/examples/store/README.md) | Telegram Stars & fiat payments, inline catalog & paid media |
+| [`examples/discord`](https://github.com/bondiano/relega/blob/main/examples/discord/README.md) | Standalone native Discord v10 bot (zero Telegram, zero `twilight`) |
+| [`examples/omnichannel`](https://github.com/bondiano/relega/blob/main/examples/omnichannel/README.md) | One actor on Telegram, Discord & Web over SQLite with `/link <code>` |
+| [`examples/webrooms`](https://github.com/bondiano/relega/blob/main/examples/webrooms/README.md) | Realtime WebSocket rooms with SQLite WAL & 3-voter cluster handoff |
 
 ## Documentation
 
-- **Book:** [English](https://bondiano.github.io/relega/) · [Русский](https://bondiano.github.io/relega/ru/) · [Docs Hub](docs/README.md) · [Interactive Atlas](docs/atlas/index.html)
-- **Migrate from:** [teloxide](docs/migration-from-teloxide.md) · [aiogram v3](docs/migration-from-aiogram.md) · [Telega](docs/migration-from-telega.md)
-- **Reference:** [Architecture](docs/architecture.md) · [Messaging & Recovery](docs/messaging.md) · [Development](docs/dx.md) · [LLM Guide](docs/llm-guide.md) ([`llms.txt`](llms.txt))
+- **Book:** [English](https://bondiano.github.io/relega/) · [Русский](https://bondiano.github.io/relega/ru/) · [Docs Hub](https://github.com/bondiano/relega/blob/main/docs/README.md) · [Interactive Atlas](https://github.com/bondiano/relega/blob/main/docs/atlas/index.html)
+- **Migrate from:** [teloxide](https://github.com/bondiano/relega/blob/main/docs/migration-from-teloxide.md) · [aiogram v3](https://github.com/bondiano/relega/blob/main/docs/migration-from-aiogram.md) · [Telega](https://github.com/bondiano/relega/blob/main/docs/migration-from-telega.md)
+- **Reference:** [Architecture](https://github.com/bondiano/relega/blob/main/docs/architecture.md) · [Messaging & Recovery](https://github.com/bondiano/relega/blob/main/docs/messaging.md) · [Development](https://github.com/bondiano/relega/blob/main/docs/dx.md) · [LLM Guide](https://github.com/bondiano/relega/blob/main/docs/llm-guide.md) ([`llms.txt`](https://github.com/bondiano/relega/blob/main/llms.txt))
 
 ---
 
-**Bot API version:** Bot API 10.5 · **Discord API:** v10 (OpenAPI 3.1.0) · Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+**Bot API version:** Bot API 10.5 · **Discord API:** v10 (OpenAPI 3.1.0) · Dual-licensed under [MIT](https://github.com/bondiano/relega/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/bondiano/relega/blob/main/LICENSE-APACHE).

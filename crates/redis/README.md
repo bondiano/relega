@@ -1,14 +1,14 @@
 # relega-redis
 
-[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](../../Cargo.toml)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](../../LICENSE-MIT)
-[![Backends](https://img.shields.io/badge/Redis%207.4%20%7C%20Valkey%208-dc382d)](Cargo.toml)
-[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](../../Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/bondiano/relega/blob/main/LICENSE-MIT)
+[![Backends](https://img.shields.io/badge/Redis%207.4%20%7C%20Valkey%208-dc382d)](https://github.com/bondiano/relega/blob/main/crates/redis/Cargo.toml)
+[![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
 
-Redis 7.4 and Valkey 8 [`KeyValueStore`](../storage/src/kv.rs) backend for [Relega](../../README.md) — featuring inline 64-bit version headers, atomic Lua 5.1 compare-and-set with native `PX` TTLs, glob-escaped opaque `SCAN`, and generation-fenced connection recovery.
+Redis 7.4 and Valkey 8 [`KeyValueStore`](https://github.com/bondiano/relega/blob/main/crates/storage/src/kv.rs) backend for [Relega](https://github.com/bondiano/relega/blob/main/README.md) — featuring inline 64-bit version headers, atomic Lua 5.1 compare-and-set with native `PX` TTLs, glob-escaped opaque `SCAN`, and generation-fenced connection recovery.
 
 <p align="center">
-  <img src="../../docs/assets/crates/redis.png" alt="relega-redis — cosmic electrical relay firing a neon magenta-cyan arc into a floating three-layer ruby-magenta crystalline cube" width="220" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/assets/crates/redis.png" alt="relega-redis — cosmic electrical relay firing a neon magenta-cyan arc into a floating three-layer ruby-magenta crystalline cube" width="220" />
   <br />
   <sub><em><code>relega-redis</code> — atomic Lua 5.1 CAS key-value persistence over Redis 7.4 and Valkey 8.</em></sub>
 </p>
@@ -20,7 +20,7 @@ Redis 7.4 and Valkey 8 [`KeyValueStore`](../storage/src/kv.rs) backend for [Rele
   <a href="#guarantees--scope">Guarantees &amp; scope</a> ·
   <a href="#features--boundaries">Features &amp; boundaries</a> ·
   <a href="#verification">Verification</a> ·
-  <a href="../../README.md">Workspace</a>
+  <a href="https://github.com/bondiano/relega/blob/main/README.md">Workspace</a>
 </p>
 
 ## Why relega-redis?
@@ -30,15 +30,15 @@ Naive Redis KV wrappers use `GET` followed by `SET` (losing concurrent updates),
 `relega-redis` implements exact `relega-storage` KV parity natively on Redis and Valkey:
 
 - **Exact 64-bit versioned Lua 5.1 CAS.** Prepends an 8-byte big-endian `u64` version header inline with every payload; three embedded Lua 5.1 scripts (`SET`, `CAS`, `CAD`) perform exact byte-carry 64-bit increments, verify `Absent` / `Version` / `Exact` atomically, leave TTL untouched on conflict, delete immediately on `Duration::ZERO`, and clear prior TTL on `None`.
-- **Safe glob-escaped opaque-cursor `SCAN`.** [`escape_redis_glob`](src/kv.rs) escapes `\`, `*`, `?`, `[`, and `]` in prefixes and applies literal post-filtering plus cross-rehash deduplication in `scan` and `scan_all`.
+- **Safe glob-escaped opaque-cursor `SCAN`.** [`escape_redis_glob`](https://github.com/bondiano/relega/blob/main/crates/redis/src/kv.rs) escapes `\`, `*`, `?`, `[`, and `]` in prefixes and applies literal post-filtering plus cross-rehash deduplication in `scan` and `scan_all`.
 - **ABA-proof multiplexed connection recovery.** Caches `redis::aio::MultiplexedConnection` under a monotonic connection generation counter, invalidating only wedged/dropped generations on I/O or timeout errors (mapping cleanly to `BackendErrorKind::Unavailable` / `Io`) and redacting URLs in `RedisConfig`'s `Debug`.
 - **Verified against both Redis 7.4 and Valkey 8.** Passes the full real-time KV conformance suite, shared sessions, dedup leases, competing schedulers, workflows, and persistent flows against both engines with zero skips.
 
-Use `relega-redis` for high-write-rate shared KV, sessions, dedup leases, schedules, and flows; for multi-record two-transaction durable turns, outbox delivery, and event-sourced compaction, use [`relega-sqlite`](../sqlite/README.md), [`relega-postgres`](../postgres/README.md), or [`relega-cluster-net`](../cluster-net/README.md).
+Use `relega-redis` for high-write-rate shared KV, sessions, dedup leases, schedules, and flows; for multi-record two-transaction durable turns, outbox delivery, and event-sourced compaction, use [`relega-sqlite`](https://github.com/bondiano/relega/blob/main/crates/sqlite/README.md), [`relega-postgres`](https://github.com/bondiano/relega/blob/main/crates/postgres/README.md), or [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md).
 
 ## It provides
 
-- **Configuration & client** ([`src/kv.rs`](src/kv.rs)) — `RedisConfig` (`connect_timeout = 5s`, `command_timeout = 5s`, `with_key_prefix`, `with_timeouts`, redacted `Debug`), `RedisKvStore` (`connect`, `connect_with_config`, `ping`, `server_info`), and `escape_redis_glob`
+- **Configuration & client** ([`src/kv.rs`](https://github.com/bondiano/relega/blob/main/crates/redis/src/kv.rs)) — `RedisConfig` (`connect_timeout = 5s`, `command_timeout = 5s`, `with_key_prefix`, `with_timeouts`, redacted `Debug`), `RedisKvStore` (`connect`, `connect_with_config`, `ping`, `server_info`), and `escape_redis_glob`
 - **Full `relega_storage::KeyValueStore` impl** — `get`, `get_versioned`, `set`, `delete`, `compare_and_delete`, `compare_and_set`, `scan` (`ScanOrder::Unordered`)
 
 ## Quick start
@@ -68,9 +68,9 @@ let shared = SharedStore::new(kv);
 Every KV mutation executes atomically inside Redis/Valkey via embedded Lua 5.1 scripts operating on the inline 8-byte big-endian version header, while scans stream opaque cursors with literal prefix matching.
 
 <p align="center">
-  <img src="../../docs/diagrams/d2/25-redis-lua-cas.svg" alt="RedisKvStore routing KeyValueStore operations through generation-fenced connection, Lua 5.1 64-bit CAS scripts, and glob-escaped SCAN to Redis 7.4 and Valkey 8" width="480" />
+  <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/diagrams/d2/25-redis-lua-cas.svg" alt="RedisKvStore routing KeyValueStore operations through generation-fenced connection, Lua 5.1 64-bit CAS scripts, and glob-escaped SCAN to Redis 7.4 and Valkey 8" width="480" />
   <br />
-  <sub><em>Generation-fenced connection, atomic Lua 5.1 CAS, and glob-escaped <code>SCAN</code> (<a href="../../docs/diagrams/d2/25-redis-lua-cas.d2">D2 source</a>).</em></sub>
+  <sub><em>Generation-fenced connection, atomic Lua 5.1 CAS, and glob-escaped <code>SCAN</code> (<a href="https://github.com/bondiano/relega/blob/main/docs/diagrams/d2/25-redis-lua-cas.d2">D2 source</a>).</em></sub>
 </p>
 
 ```text
@@ -84,7 +84,7 @@ Sessions / SharedStore / Flows / Schedules (KeyValueStore)
 ## Guarantees & scope
 
 - **TTL precision & bounds:** clamps large `Duration` values safely within Lua 5.1 / Redis `PX` bounds (`MAX_TTL_MS = 2^52 - 1`), passes `PX` as a decimal string without `tonumber`, clears TTL on `None`, deletes atomically on `Duration::ZERO` (used by `ReservationStore::release`), and preserves TTL untouched on CAS conflict.
-- **Scope boundary:** `relega-redis` provides `KeyValueStore` parity only — not `DurableHost`. Pair with [`relega-sqlite`](../sqlite/README.md), [`relega-postgres`](../postgres/README.md), or [`relega-cluster-net`](../cluster-net/README.md) when you need two-transaction durable turns and outbox reconciliation.
+- **Scope boundary:** `relega-redis` provides `KeyValueStore` parity only — not `DurableHost`. Pair with [`relega-sqlite`](https://github.com/bondiano/relega/blob/main/crates/sqlite/README.md), [`relega-postgres`](https://github.com/bondiano/relega/blob/main/crates/postgres/README.md), or [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md) when you need two-transaction durable turns and outbox reconciliation.
 
 ## Features & boundaries
 
@@ -103,13 +103,13 @@ RELEGA_REDIS_URL="redis://127.0.0.1:6379" \
   cargo test --locked -p relega-redis -- --ignored
 ```
 
-Key suite: [live Redis/Valkey KV, sessions, dedup, schedules & flows](tests/redis_integration.rs).
+Key suite: [live Redis/Valkey KV, sessions, dedup, schedules & flows](https://github.com/bondiano/relega/blob/main/crates/redis/tests/redis_integration.rs).
 
 ## Related crates & docs
 
-- [Storage & Persistence Guide](../../docs/storage.md#backends) · [Messaging & Recovery](../../docs/messaging.md)
-- Sibling backends: [`relega-storage`](../storage/README.md) · [`relega-sqlite`](../sqlite/README.md) · [`relega-postgres`](../postgres/README.md)
+- [Storage & Persistence Guide](https://github.com/bondiano/relega/blob/main/docs/storage.md#backends) · [Messaging & Recovery](https://github.com/bondiano/relega/blob/main/docs/messaging.md)
+- Sibling backends: [`relega-storage`](https://github.com/bondiano/relega/blob/main/crates/storage/README.md) · [`relega-sqlite`](https://github.com/bondiano/relega/blob/main/crates/sqlite/README.md) · [`relega-postgres`](https://github.com/bondiano/relega/blob/main/crates/postgres/README.md)
 
 ## License
 
-Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE), at your option.
+Dual-licensed under [MIT](https://github.com/bondiano/relega/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/bondiano/relega/blob/main/LICENSE-APACHE), at your option.

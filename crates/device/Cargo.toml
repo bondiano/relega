@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
@@ -18,9 +19,9 @@ relega-core = { workspace = true, features = ["cbor"] }
 
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 pretty_assertions.workspace = true
-relega-cluster-net.workspace = true
+relega-cluster-net = { path = "../cluster-net" }
 relega-core = { workspace = true, features = ["cbor", "cbor-fixtures"] }
-relega-room.workspace = true
-relega-sqlite.workspace = true
-relega-storage.workspace = true
+relega-room = { path = "../../examples/room" }
+relega-sqlite = { path = "../sqlite" }
+relega-storage = { path = "../storage" }
 tokio = { workspace = true, features = ["io-util", "macros", "rt"] }

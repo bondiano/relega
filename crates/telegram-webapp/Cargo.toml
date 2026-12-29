@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
@@ -28,5 +29,5 @@ tracing.workspace = true
 
 [dev-dependencies]
 pretty_assertions.workspace = true
-relega-testing.workspace = true
+relega-testing = { path = "../testing" }
 tokio = { workspace = true, features = ["macros", "rt"] }

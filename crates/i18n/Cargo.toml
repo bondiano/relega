@@ -5,10 +5,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true
@@ -33,5 +37,5 @@ relega-telegram-client = { workspace = true, default-features = false, optional 
 
 [dev-dependencies]
 pretty_assertions.workspace = true
-relega-testing.workspace = true
+relega-testing = { path = "../testing" }
 tempfile.workspace = true
