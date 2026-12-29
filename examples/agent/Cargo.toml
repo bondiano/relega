@@ -1,0 +1,36 @@
+[package]
+name = "relega-agent-example"
+description = "End-to-end Relega showcase combining relega-omni (Telegram + Discord + Web), CalmBridge, DurableAgentRunner + HITL approval, bidirectional relega-mcp, relega-otel (gen_ai.*), and relega-inspect (7:Agents + 8:Channels)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+relega-agent = { workspace = true, features = ["openai-compat", "inspect"] }
+relega-core = { workspace = true, features = ["std"] }
+relega-flow.workspace = true
+relega-inspect.workspace = true
+relega-mcp = { workspace = true, features = ["client", "server"] }
+relega-omni = { workspace = true, features = ["all-runners", "inspect"] }
+relega-otel.workspace = true
+relega-sqlite = { workspace = true, features = ["tokio"] }
+relega-storage.workspace = true
+relega-tokio = { workspace = true, features = ["serde", "storage"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry"] }
+
+[dev-dependencies]
+http = "1"
+http-body-util = "0.1"
+pretty_assertions.workspace = true
+tempfile.workspace = true
+tower = "0.5"

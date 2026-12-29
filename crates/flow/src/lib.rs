@@ -5,12 +5,14 @@
 //! Only serializable data and stable identifiers are written to storage; closures
 //! and suspended futures are never serialized.
 
+pub mod bg;
 pub mod compose;
 #[cfg(feature = "dialog")]
 pub mod dialog;
 #[cfg(feature = "discord-dialog")]
 pub mod discord_dialog;
 pub mod durable;
+pub mod durable_machine;
 pub mod engine;
 pub mod handler;
 pub mod instance;
@@ -19,12 +21,21 @@ pub mod plugin;
 pub mod registry;
 pub mod step;
 pub mod store;
+pub mod widgets;
 
+pub use bg::{
+    BgDialogCommand, BgDialogOp, BgDialogResult, BgError, BgFuture, BgMailboxTarget, BgManager,
+    BgUpdateMode, apply_json_merge_patch,
+};
 pub use compose::{ComposedStage, ComposedState, compose_conditional, compose_sequential};
 pub use durable::{
     ConfirmAdmitOutcome, ConfirmCommand, DurableFlowDecision, DurableFlowDriver, DurableFlowError,
     DurableFlowSnapshot, FLOW_CONFIRM_CODEC, FLOW_INSTALL_CODEC, FLOW_TIMEOUT_CODEC,
     FLOW_TIMEOUT_HANDLER, TimeoutPayload,
+};
+pub use durable_machine::{
+    DurableInput, DurableMachine, DurableMachineCtx, DurableMachineError, DurableMachineRunner,
+    MachineFuture, MachineStep, MachineTurnReport, NoopStepBarrier, StepBarrier, StepLookup,
 };
 pub use engine::{
     CancelHookFn, CompleteHookFn, ConditionPred, DeclaredTarget, DeclaredTransition, Flow,
@@ -52,13 +63,19 @@ pub use registry::{FlowRegistryPlugin, TelegramFlowCtx};
 pub use relega_core::command::{BotCommands, CommandOutcome, CommandTrigger};
 #[cfg(feature = "telegram")]
 pub use relega_macros::BotCommands;
-pub use relega_macros::FlowStep;
 #[cfg(feature = "discord-dialog")]
 pub use relega_macros::discord_dialog;
 #[cfg(feature = "dialog")]
 pub use relega_macros::{DialogForm, RadioChoice, dialog};
+pub use relega_macros::{FlowStep, durable_dialog, durable_flow};
 pub use step::{DynStep, FlowStep, StepId};
 pub use store::{
     DynFlowStore, FlowStore, FlowStoreError, KvFlowStore, SaveOutcome, StoredFlowRecord,
     flow_storage_key,
+};
+pub use widgets::{
+    CustomWidgetEventFn, CustomWidgetRenderFn, ParsedWidgetAction, PortableButtonStyle,
+    PortableSelectItem, PortableSelectMenu, PortableWidget, PortableWidgetButton,
+    PortableWidgetLabels, PortableWidgetOutcome, PortableWidgetSet, PortableWidgetStore,
+    PortableWidgetView, encode_portable_widget_action, parse_portable_widget_action,
 };

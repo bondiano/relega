@@ -7,7 +7,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use relega_inspect::wire::RoutesResponse;
+use relega_inspect_wire::wire::RoutesResponse;
 
 use super::Areas;
 use super::actors::truncate;

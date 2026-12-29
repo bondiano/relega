@@ -5,16 +5,16 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use ratatui::crossterm::event::KeyCode;
-use relega_cluster_net::ClusterTopology;
-use relega_inspect::wire::{
-    ActorDetailResponse, ActorsListResponse, AuditEntry, NodeSummaryResponse, PatchMode,
-    RouteHeatmapWire, RoutesResponse,
+use relega_inspect_wire::ClusterTopology;
+use relega_inspect_wire::wire::{
+    ActorDetailResponse, ActorsListResponse, AgentsSnapshotWire, AuditEntry, ChannelsSnapshotWire,
+    NodeSummaryResponse, PatchMode, RouteHeatmapWire, RoutesResponse,
 };
 use relega_storage::{DurableDiagnostics, UnknownEffectInfo};
 
-use crate::client::{ActorsQueryParams, NodeTarget, SseMessage};
+use crate::event::KeyCode;
 use crate::kit::{Tone, fuzzy_score};
+use crate::target::{ActorsQueryParams, NodeTarget, SseMessage};
 
 const MAX_HISTORY_POINTS: usize = 60;
 const MAX_STREAM_ENTRIES: usize = 500;
@@ -38,17 +38,23 @@ pub enum Screen {
     Cluster,
     /// Real-time SSE stream viewer for global events or targeted actor taps.
     Tap,
+    /// Durable AI Agents, HITL approvals, `ReAct` traces, budgets, and MCP servers.
+    Agents,
+    /// Omni-Channel transport health, lag/rate-limits, durable streams, and `/link` bindings.
+    Channels,
 }
 
 impl Screen {
     /// Ordered operational tabs displayed in the header and Hub rail menu.
-    pub const TABS: [Self; 6] = [
+    pub const TABS: [Self; 8] = [
         Self::Overview,
         Self::Actors,
         Self::Routes,
         Self::Durable,
         Self::Cluster,
         Self::Tap,
+        Self::Agents,
+        Self::Channels,
     ];
 
     /// Short title displayed in the header tab strip.
@@ -62,6 +68,8 @@ impl Screen {
             Self::Durable => "4:Durable",
             Self::Cluster => "5:Cluster",
             Self::Tap => "6:Live Tap",
+            Self::Agents => "7:Agents",
+            Self::Channels => "8:Channels",
         }
     }
 
@@ -76,6 +84,8 @@ impl Screen {
             Self::Durable => "Durable",
             Self::Cluster => "Cluster",
             Self::Tap => "Live Tap",
+            Self::Agents => "Agents",
+            Self::Channels => "Channels",
         }
     }
 
@@ -90,6 +100,12 @@ impl Screen {
             Self::Durable => "Unknown outbox reconciliation, exhausted inbox retry, and stream lag",
             Self::Cluster => "Multi-Paxos shards, SWIM membership peers, and ownership balance",
             Self::Tap => "Real-time SSE event stream and targeted actor turn tap",
+            Self::Agents => {
+                "Durable AI agent runs, HITL approval gates, ReAct traces, and MCP health"
+            }
+            Self::Channels => {
+                "Omni-Channel status, lag/rate-limits, durable streams, and /link table"
+            }
         }
     }
 
@@ -104,6 +120,8 @@ impl Screen {
             Self::Durable => Some(3),
             Self::Cluster => Some(4),
             Self::Tap => Some(5),
+            Self::Agents => Some(6),
+            Self::Channels => Some(7),
         }
     }
 
@@ -118,6 +136,8 @@ impl Screen {
             "durable" => Some(Self::Durable),
             "cluster" => Some(Self::Cluster),
             "tap" | "live" | "events" => Some(Self::Tap),
+            "agents" | "agent" | "hitl" | "mcp" => Some(Self::Agents),
+            "channels" | "channel" | "omni" => Some(Self::Channels),
             _ => None,
         }
     }
@@ -257,6 +277,54 @@ pub enum TapFocus {
     Events,
     /// Right JSON payload inspector.
     Payload,
+}
+
+/// Focused pane on the `7:Agents` screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentsFocus {
+    /// Left agent runs table.
+    #[default]
+    Runs,
+    /// Top-right `ReAct` trace & HITL detail panel.
+    Trace,
+    /// Bottom-right MCP servers table.
+    Mcp,
+}
+
+impl AgentsFocus {
+    /// Cycle forward or backward through the three Agents panes.
+    #[must_use]
+    pub const fn step(self, back: bool) -> Self {
+        match (self, back) {
+            (Self::Runs, false) | (Self::Mcp, true) => Self::Trace,
+            (Self::Trace, false) | (Self::Runs, true) => Self::Mcp,
+            (Self::Mcp, false) | (Self::Trace, true) => Self::Runs,
+        }
+    }
+}
+
+/// Focused pane on the `8:Channels` screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChannelsFocus {
+    /// Top-left Omni channels health & lag table.
+    #[default]
+    Channels,
+    /// Top-right active coalesced durable streams table.
+    Streams,
+    /// Bottom `/link` cross-channel bindings table.
+    Links,
+}
+
+impl ChannelsFocus {
+    /// Cycle forward or backward through the three Channels panes.
+    #[must_use]
+    pub const fn step(self, back: bool) -> Self {
+        match (self, back) {
+            (Self::Channels, false) | (Self::Links, true) => Self::Streams,
+            (Self::Streams, false) | (Self::Channels, true) => Self::Links,
+            (Self::Links, false) | (Self::Streams, true) => Self::Channels,
+        }
+    }
 }
 
 /// Actor table sort order cycled via `s`.
@@ -499,6 +567,10 @@ pub struct NodeSlot {
     pub durable: Option<DurableDiagnostics>,
     /// Latest `/_relega/cluster/topology`.
     pub cluster: Option<ClusterTopology>,
+    /// Latest `/_relega/agents`.
+    pub agents: Option<AgentsSnapshotWire>,
+    /// Latest `/_relega/channels`.
+    pub channels: Option<ChannelsSnapshotWire>,
     /// Latest `/_relega/audit`.
     pub audit: Vec<AuditEntry>,
     /// Rolling sparkline history of turns processed per poll interval.
@@ -527,6 +599,8 @@ impl NodeSlot {
             actor_detail: None,
             durable: None,
             cluster: None,
+            agents: None,
+            channels: None,
             audit: Vec::new(),
             turns_history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
             latency_history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
@@ -657,6 +731,35 @@ impl NodeSlot {
                     ))
                 },
             ),
+            Screen::Agents => self.agents.as_ref().map_or_else(
+                || Some((String::from("not attached"), Tone::Muted)),
+                |a| {
+                    let hitl = a.runs.iter().filter(|r| r.pending_hitl.is_some()).count();
+                    let tone = if hitl > 0 {
+                        Tone::Warn
+                    } else if a.runs.iter().any(|r| r.status == "blocked_by_unknown") {
+                        Tone::Error
+                    } else {
+                        Tone::Ok
+                    };
+                    Some((format!("{} runs · {hitl} hitl", a.runs.len()), tone))
+                },
+            ),
+            Screen::Channels => self.channels.as_ref().map_or_else(
+                || Some((String::from("not attached"), Tone::Muted)),
+                |c| {
+                    let degraded = c.channels.iter().any(|ch| ch.errors_total > 0);
+                    let tone = if degraded { Tone::Warn } else { Tone::Ok };
+                    Some((
+                        format!(
+                            "{} ch · {} links",
+                            c.channels.len(),
+                            c.linked_accounts.len()
+                        ),
+                        tone,
+                    ))
+                },
+            ),
         }
     }
 
@@ -689,6 +792,21 @@ impl NodeSlot {
                     .any(|p| p.state != "Alive")
                     .then_some(Tone::Warn)
             }),
+            Screen::Agents => self.agents.as_ref().and_then(|a| {
+                if a.runs.iter().any(|r| r.status == "blocked_by_unknown") {
+                    Some(Tone::Error)
+                } else if a.runs.iter().any(|r| r.pending_hitl.is_some()) {
+                    Some(Tone::Warn)
+                } else {
+                    None
+                }
+            }),
+            Screen::Channels => self.channels.as_ref().and_then(|c| {
+                c.channels
+                    .iter()
+                    .any(|ch| ch.errors_total > 0)
+                    .then_some(Tone::Warn)
+            }),
             Screen::Hub | Screen::Overview | Screen::Tap => None,
         }
     }
@@ -714,6 +832,8 @@ pub struct StreamEntry {
     pub summary: String,
     /// Pretty JSON or text payload.
     pub detail: String,
+    /// Optional W3C `OTel` `trace_id` extracted from a tapped turn record.
+    pub trace_id: Option<String>,
     /// True when the event indicates an error, panic, quarantine, or slow turn.
     pub is_alert: bool,
 }
@@ -762,6 +882,28 @@ pub enum PendingAction {
     },
     /// Trigger consensus shard compaction.
     CompactShard(usize),
+    /// Mark the local cluster node as `Draining`.
+    DrainNode,
+    /// Resume the local cluster node from `Draining` back to `Alive`.
+    UndrainNode,
+    /// Execute two-phase Joint Consensus voter reconfiguration on a shard.
+    ReconfigureVoters {
+        /// Target shard index.
+        shard: usize,
+        /// Target voter node IDs.
+        new_voters: Vec<u64>,
+    },
+    /// Approve or reject a pending HITL agent tool call.
+    HitlDecision {
+        /// Target durable agent run identifier.
+        run_id: String,
+        /// Pending approval identifier.
+        approval_id: String,
+        /// Tool name shown in audit/toast.
+        tool_name: String,
+        /// True to approve, false to reject.
+        approve: bool,
+    },
 }
 
 /// Executable command represented inside the universal Command Palette.
@@ -809,6 +951,16 @@ pub enum PaletteCommand {
     UnquarantineActor,
     /// Cancel active wait on selected actor.
     CancelWait,
+    /// Compact selected consensus shard.
+    PromptCompactShard,
+    /// Drain or resume the active cluster node.
+    PromptDrainToggle,
+    /// Open Joint Consensus voter reconfiguration modal for the selected shard.
+    OpenReconfigureVoters,
+    /// Trigger immediate catch-up sync for the selected shard.
+    TriggerShardSync,
+    /// Open deterministic cluster simulation reproducer modal.
+    OpenClusterReproducer,
 }
 
 /// One ranked entry rendered inside the Command Palette list.
@@ -915,6 +1067,19 @@ pub enum Modal {
         prompt: String,
         /// Action executed on confirmation.
         action: PendingAction,
+    },
+    /// Joint Consensus voter reconfiguration dialog (`V` on Cluster).
+    ReconfigureVoters {
+        /// Target shard index.
+        shard: usize,
+        /// Active voter IDs currently committed on the shard.
+        current_voters: Vec<u64>,
+        /// Known SWIM peer IDs available in the cluster.
+        known_peers: Vec<u64>,
+        /// Editable comma-separated target voter node IDs.
+        buffer: String,
+        /// Inline validation or quorum warning/error, if any.
+        error: Option<String>,
     },
 }
 
@@ -1035,6 +1200,22 @@ pub struct Model {
     pub tap_events: Cursor,
     /// Scroll cursor for Live Tap JSON payload inspector.
     pub tap_payload: Cursor,
+    /// Focused pane on `7:Agents`.
+    pub agents_focus: AgentsFocus,
+    /// Cursor over Agent runs table.
+    pub agents_runs: Cursor,
+    /// Cursor over selected run's `ReAct` trace rows.
+    pub agents_trace: Cursor,
+    /// Cursor over attached MCP servers table.
+    pub agents_mcp: Cursor,
+    /// Focused pane on `8:Channels`.
+    pub channels_focus: ChannelsFocus,
+    /// Cursor over Omni channels table.
+    pub channels_list: Cursor,
+    /// Cursor over coalesced durable streams table.
+    pub channels_streams: Cursor,
+    /// Cursor over `/link` cross-channel account bindings table.
+    pub channels_links: Cursor,
     /// Navigation history stack for `Backspace`.
     pub history: Vec<Place>,
     /// Monotonic counter incremented on cross-link / history jumps to trigger `sweep_in`.
@@ -1107,6 +1288,14 @@ impl Model {
             stream_entries: VecDeque::with_capacity(MAX_STREAM_ENTRIES),
             tap_events: Cursor::default(),
             tap_payload: Cursor::default(),
+            agents_focus: AgentsFocus::Runs,
+            agents_runs: Cursor::default(),
+            agents_trace: Cursor::default(),
+            agents_mcp: Cursor::default(),
+            channels_focus: ChannelsFocus::Channels,
+            channels_list: Cursor::default(),
+            channels_streams: Cursor::default(),
+            channels_links: Cursor::default(),
             history: Vec::new(),
             jump_seq: 0,
             modal: None,
@@ -1254,10 +1443,22 @@ impl Model {
             SseMessage::Tap(ev) => {
                 let route = ev.record.route_path.as_deref().unwrap_or("<unmatched>");
                 let is_alert = ev.record.error_kind.is_some();
-                let summary = format!(
-                    "#{} route={route} outcome={} exec={}us wait={}us",
-                    ev.record.seq, ev.record.outcome, ev.record.exec_us, ev.record.queue_wait_us
-                );
+                let trace_id = ev.record.trace_id.clone();
+                let summary = if let Some(tid) = &trace_id {
+                    let short: String = tid.chars().take(8).collect();
+                    format!(
+                        "#{} route={route} outcome={} exec={}us trace={short}",
+                        ev.record.seq, ev.record.outcome, ev.record.exec_us
+                    )
+                } else {
+                    format!(
+                        "#{} route={route} outcome={} exec={}us wait={}us",
+                        ev.record.seq,
+                        ev.record.outcome,
+                        ev.record.exec_us,
+                        ev.record.queue_wait_us
+                    )
+                };
                 let detail = serde_json::to_string_pretty(&ev).unwrap_or_else(|_| summary.clone());
                 StreamEntry {
                     badge: "TAP",
@@ -1265,6 +1466,7 @@ impl Model {
                     subject: ev.key,
                     summary,
                     detail,
+                    trace_id,
                     is_alert,
                 }
             }
@@ -1285,6 +1487,7 @@ impl Model {
                     subject: ev.kind,
                     summary: ev.summary,
                     detail,
+                    trace_id: None,
                     is_alert,
                 }
             }
@@ -1294,6 +1497,7 @@ impl Model {
                 subject: String::from("stream"),
                 summary: text.clone(),
                 detail: text,
+                trace_id: None,
                 is_alert: false,
             },
         };
@@ -1358,6 +1562,27 @@ impl Model {
         self.overview_stages.clamp(stages_len);
         self.overview_audit.clamp(audit_len);
         self.actors_list.clamp(actors_len);
+
+        let (runs_len, trace_len, mcp_len, ch_len, st_len, lk_len) =
+            self.node().map_or((0, 0, 0, 0, 0, 0), |node| {
+                let (runs_len, trace_len, mcp_len) = node.agents.as_ref().map_or((0, 0, 0), |a| {
+                    let trace_len = a
+                        .runs
+                        .get(self.agents_runs.row)
+                        .map_or(0, |r| r.trace.len());
+                    (a.runs.len(), trace_len, a.mcp_servers.len())
+                });
+                let (ch_len, st_len, lk_len) = node.channels.as_ref().map_or((0, 0, 0), |c| {
+                    (c.channels.len(), c.streams.len(), c.linked_accounts.len())
+                });
+                (runs_len, trace_len, mcp_len, ch_len, st_len, lk_len)
+            });
+        self.agents_runs.clamp(runs_len);
+        self.agents_trace.clamp(trace_len);
+        self.agents_mcp.clamp(mcp_len);
+        self.channels_list.clamp(ch_len);
+        self.channels_streams.clamp(st_len);
+        self.channels_links.clamp(lk_len);
         self.actors_recorder.clamp(rec_len);
         self.routes_tree.clamp(routes_len);
         self.routes_heatmap.clamp(heat_len);
@@ -1554,6 +1779,56 @@ impl Model {
                 tone: Tone::Warn,
                 command: PaletteCommand::CancelWait,
             });
+        }
+
+        // 4b. Contextual cluster operations when a ClusterNode is attached
+        if let Some(topo) = self.node().and_then(|n| n.cluster.as_ref()) {
+            let local_draining = topo
+                .peers
+                .iter()
+                .find(|p| p.node_id == topo.node_id)
+                .is_some_and(|p| p.state == "Draining");
+            candidates.push(PaletteEntry {
+                category: "Cluster Op",
+                title: if local_draining {
+                    format!("Resume Node {} (Undrain)", topo.node_id)
+                } else {
+                    format!("Drain Node {}", topo.node_id)
+                },
+                detail: String::from("D · Toggle SWIM Draining state on active node"),
+                tone: Tone::Warn,
+                command: PaletteCommand::PromptDrainToggle,
+            });
+            if let Some(shard) = topo.shards.get(self.cluster_shards.row) {
+                candidates.push(PaletteEntry {
+                    category: "Cluster Op",
+                    title: format!("Compact Shard {}", shard.shard),
+                    detail: String::from("C · Fold committed consensus log into .snap"),
+                    tone: Tone::Warn,
+                    command: PaletteCommand::PromptCompactShard,
+                });
+                candidates.push(PaletteEntry {
+                    category: "Cluster Op",
+                    title: format!("Reconfigure Voters (Shard {})", shard.shard),
+                    detail: String::from("V · Joint Consensus voter membership change"),
+                    tone: Tone::Warn,
+                    command: PaletteCommand::OpenReconfigureVoters,
+                });
+                candidates.push(PaletteEntry {
+                    category: "Cluster Op",
+                    title: format!("Trigger Sync (Shard {})", shard.shard),
+                    detail: String::from("S · Request immediate catch-up sync"),
+                    tone: Tone::Accent,
+                    command: PaletteCommand::TriggerShardSync,
+                });
+                candidates.push(PaletteEntry {
+                    category: "Cluster Op",
+                    title: format!("Cluster Reproducer (Shard {})", shard.shard),
+                    detail: String::from("x · Export deterministic Network sim test"),
+                    tone: Tone::Accent,
+                    command: PaletteCommand::OpenClusterReproducer,
+                });
+            }
         }
 
         // 5. Live actors on active node

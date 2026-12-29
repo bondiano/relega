@@ -1,0 +1,59 @@
+[package]
+name = "relega-mcp"
+description = "Bidirectional Model Context Protocol (MCP) client and server for Relega durable agents over rmcp (Streamable HTTP + stdio, fail-closed HITL tool policies, per-user non-persisted credentials, read-only default server)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords = ["mcp", "ai", "agent", "hitl", "rmcp"]
+categories = ["asynchronous", "network-programming"]
+readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["client", "server"]
+client = [
+    "rmcp/client",
+    "rmcp/transport-child-process",
+    "rmcp/transport-streamable-http-client-reqwest",
+    "rmcp/reqwest-native-tls",
+    "dep:reqwest",
+]
+server = [
+    "rmcp/server",
+    "rmcp/transport-io",
+    "rmcp/transport-streamable-http-server",
+    "dep:axum",
+    "dep:http",
+    "dep:tower",
+]
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"], optional = true }
+http = { version = "1", optional = true }
+relega-agent.workspace = true
+relega-omni = { workspace = true, default-features = false }
+relega-storage.workspace = true
+reqwest = { workspace = true, optional = true }
+rmcp = { version = "3.17", default-features = false, features = ["base64"] }
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tower = { version = "0.5", default-features = false, optional = true }
+tracing.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+pretty_assertions.workspace = true
+relega-storage.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

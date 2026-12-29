@@ -23,8 +23,10 @@ tokio = ["dep:relega-tokio", "dep:tokio"]
 dialog = ["dep:relega-flow", "dep:relega-storage"]
 discord = ["dep:relega-discord", "dep:relega-discord-cache", "dep:relega-discord-client", "dep:relega-discord-types", "dep:tokio"]
 omni = ["dep:relega-omni", "dep:relega-storage", "dep:tokio"]
+agent = ["omni", "dep:relega-agent"]
 
 [dependencies]
+relega-agent = { workspace = true, optional = true }
 relega-discord = { workspace = true, optional = true }
 relega-discord-cache = { workspace = true, optional = true }
 relega-discord-client = { workspace = true, features = ["std"], optional = true }
@@ -60,3 +62,7 @@ required-features = ["discord"]
 [[test]]
 name = "omni_conversation"
 required-features = ["omni"]
+
+[[test]]
+name = "agent_mcp_conversation"
+required-features = ["agent"]

@@ -3,6 +3,8 @@
 //! target areas ([`Areas`]) for [`crate::motion::Motion`].
 
 mod actors;
+mod agents;
+mod channels;
 mod cluster;
 mod durable;
 mod hub;
@@ -99,6 +101,8 @@ pub fn draw(frame: &mut Frame<'_>, model: &mut Model) -> Drawn {
             Screen::Durable => durable::draw(frame, body, model, palette, &mut mouse, &mut areas),
             Screen::Cluster => cluster::draw(frame, body, model, palette, &mut mouse, &mut areas),
             Screen::Tap => tap::draw(frame, body, model, palette, &mut mouse, &mut areas),
+            Screen::Agents => agents::draw(frame, body, model, palette, &mut mouse, &mut areas),
+            Screen::Channels => channels::draw(frame, body, model, palette, &mut mouse, &mut areas),
         }
         draw_toast_line(frame, toast_area, model, palette);
         draw_footer(frame, footer_area, model, palette, &mut mouse);
@@ -283,10 +287,16 @@ fn draw_footer(
             "Tab pane  ↑↓ select  r reconcile  y retry head  Enter actor  c copy  R refresh  Esc hub  q quit"
         }
         Screen::Cluster => {
-            "Tab pane  ↑↓ select  C compact shard  a add peer  y copy  r refresh  Esc hub  Ctrl+P palette  q quit"
+            "Tab pane  ↑↓ select  C compact  D drain  V voters  S sync  x repro  a peer  y copy  r refresh  Esc hub"
         }
         Screen::Tap => {
-            "Tab pane  Space pause  g global  G tail  / filter  x clear  Enter actor  y copy  Esc hub  q quit"
+            "Tab pane  Space pause  g global  G tail  / filter  x clear  Enter actor  y copy trace/json  Esc hub"
+        }
+        Screen::Agents => {
+            "Tab pane  ↑↓ select  a HITL approve  x HITL reject  Enter actor  y copy trace_id  r refresh  Esc hub"
+        }
+        Screen::Channels => {
+            "Tab pane  ↑↓ select  Enter actor  y copy  r refresh  Esc hub  Ctrl+P palette  ? help  q quit"
         }
     };
 

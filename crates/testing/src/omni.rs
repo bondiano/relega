@@ -140,6 +140,22 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniConversation<A, S> {
                 s.title.contains(needle) || s.body.to_plain_text().contains(needle)
             }
             OmniReply::Form(f) => f.title.contains(needle) || f.id.contains(needle),
+            OmniReply::Attachment { attachment, .. } => {
+                attachment
+                    .caption
+                    .as_deref()
+                    .is_some_and(|c| c.contains(needle))
+                    || match &attachment.source {
+                        relega_omni::OmniMediaSource::Bytes { filename, .. } => {
+                            filename.contains(needle)
+                        }
+                        relega_omni::OmniMediaSource::Url { url, .. } => url.contains(needle),
+                        relega_omni::OmniMediaSource::ChannelFileId { file_id, .. } => {
+                            file_id.contains(needle)
+                        }
+                    }
+            }
+            OmniReply::Stream(spec) => spec.final_text().contains(needle),
         });
         assert!(
             matched,

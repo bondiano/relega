@@ -295,7 +295,7 @@ fn draw_actor_detail(
         rec_area,
         &format!("Flight Recorder ({})", detail.flight_recorder.len()),
         Some(Line::styled(
-            " Enter: route · x:repro · y:copy ",
+            " Enter: route · x:repro · y:trace/copy ",
             palette.dim,
         )),
         rec_focused,
@@ -307,14 +307,12 @@ fn draw_actor_detail(
 
     let [rec_hdr, rec_rows] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(rec_inner);
-    let route_w = usize::from(rec_inner.width)
-        .saturating_sub(40)
-        .clamp(10, 26);
+    let route_w = usize::from(rec_inner.width).saturating_sub(49).clamp(8, 22);
     frame.render_widget(
         Line::styled(
             format!(
-                "  {:<4} {:<route_w$} {:<11} {:<12} {:>7}",
-                "#", "Route", "Outcome", "Stage", "Exec"
+                "  {:<4} {:<route_w$} {:<11} {:<10} {:<8} {:>7}",
+                "#", "Route", "Outcome", "Stage", "Trace", "Exec"
             ),
             palette.accent,
         ),
@@ -353,8 +351,12 @@ fn draw_actor_detail(
             _ => String::from("-"),
         };
         let route_txt = truncate(rec.route_path.as_deref().unwrap_or("-"), route_w);
-        let stage_short = truncate(&stage_txt, 12);
+        let stage_short = truncate(&stage_txt, 10);
         let outcome_short = truncate(&rec.outcome, 11);
+        let trace_short = rec
+            .trace_id
+            .as_deref()
+            .map_or_else(|| String::from("-"), |tid| tid.chars().take(8).collect());
         let marker = if selected { "▸ " } else { "  " };
 
         let line = Line::from(vec![
@@ -362,7 +364,8 @@ fn draw_actor_detail(
             Span::styled(format!("{:<4} ", rec.seq), palette.dim),
             Span::raw(format!("{route_txt:<route_w$} ")),
             Span::styled(format!("{outcome_short:<11} "), palette.tone(outcome_tone)),
-            Span::styled(format!("{stage_short:<12} "), palette.dim),
+            Span::styled(format!("{stage_short:<10} "), palette.dim),
+            Span::styled(format!("{trace_short:<8} "), palette.accent),
             Span::styled(format!("{:>7}", format_us(rec.exec_us)), Style::default()),
         ]);
         frame.render_widget(select(line, selected, palette), row_area);

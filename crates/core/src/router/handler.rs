@@ -48,6 +48,16 @@ impl<G> Grant<G> {
         }
     }
 
+    /// Wrap an unforgeable authorization proof type `G` in a turn-scoped `!Sync` [`Grant`].
+    ///
+    /// Callers owning private proof types (such as Discord SKU entitlements, Omni roles, or
+    /// HITL tool approvals) use this constructor to mint `!Sync` capability tokens that cannot
+    /// escape into `Sync` sessions or global services.
+    #[must_use]
+    pub const fn from_proof(proof: G) -> Self {
+        Self::new(proof)
+    }
+
     /// Borrow the authorization proof carried by this grant.
     #[must_use]
     pub const fn get(&self) -> &G {

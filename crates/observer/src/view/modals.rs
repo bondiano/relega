@@ -6,7 +6,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
-use relega_inspect::wire::PatchMode;
+use relega_inspect_wire::wire::PatchMode;
 
 use crate::kit::{
     Palette, Tone, centered_rect, clean, highlight, highlight_json_line, highlight_rust_line, pane,
@@ -431,10 +431,70 @@ pub(super) fn draw(
             frame.render_widget(Paragraph::new(footer_line), status_inner);
             popup
         }
+        Modal::ReconfigureVoters {
+            shard,
+            current_voters,
+            known_peers,
+            buffer,
+            error,
+        } => {
+            let popup = centered_rect(68, 36, area);
+            frame.render_widget(Clear, popup);
+            let title = format!("Reconfigure Voters · Shard {shard}");
+            let inner = pane_with_right(
+                frame,
+                popup,
+                &title,
+                Some(Line::styled(" Enter confirm · Esc cancel ", palette.dim)),
+                true,
+                palette,
+            );
+            let current_str = current_voters
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let peers_str = known_peers
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let status_line = match error {
+                Some(err) => Line::styled(format!("Error: {}", clean(err)), palette.rose),
+                None => Line::styled(
+                    "Runs two-phase Joint Consensus (ReconfigureJoint -> ReconfigureFinalize).",
+                    palette.dim,
+                ),
+            };
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled("Current voters: ", palette.dim),
+                    Span::styled(current_str, palette.accent),
+                ]),
+                Line::from(vec![
+                    Span::styled("Known SWIM peers: ", palette.dim),
+                    Span::styled(peers_str, palette.green),
+                ]),
+                Line::default(),
+                Line::from(vec![
+                    Span::styled("▸ Target voters: ", palette.accent),
+                    Span::raw(clean(buffer)),
+                    Span::styled("▏", palette.amber),
+                ]),
+                Line::default(),
+                status_line,
+            ];
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+            popup
+        }
         Modal::CommandPalette { .. } => centered_rect(72, 68, area),
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "complete keyboard shortcut reference across all 8 observer screens"
+)]
 fn help_lines(palette: Palette) -> Vec<Line<'static>> {
     let heading = |name: &'static str| Line::styled(name, palette.accent);
     let row = |keys: &'static str, desc: &'static str| {
@@ -450,8 +510,8 @@ fn help_lines(palette: Palette) -> Vec<Line<'static>> {
             "Open or return to the Hub launcher menu",
         ),
         row(
-            "1..6 / header click",
-            "Switch directly to Overview, Actors, Routes, Durable, Cluster, Tap",
+            "1..8 / header click",
+            "Switch to Overview, Actors, Routes, Durable, Cluster, Tap, Agents, Channels",
         ),
         row(
             "Ctrl+P / :",
@@ -521,12 +581,20 @@ fn help_lines(palette: Palette) -> Vec<Line<'static>> {
             "Reconcile Unknown effect / Retry exhausted head / Copy error",
         ),
         row(
-            "Cluster: C / a",
-            "Compact selected shard / Connect or switch to SWIM peer",
+            "Cluster: C / D / V / S / x / a",
+            "Compact / Drain-Undrain / Reconfigure voters / Sync / Reproducer / Connect peer",
         ),
         row(
             "Tap: Space / g / G",
-            "Pause stream / Global events / Jump to tail & resume LIVE follow",
+            "Pause stream / Global events / Jump to tail & resume LIVE follow (y copies trace_id)",
+        ),
+        row(
+            "Agents: a / x / y",
+            "Approve / Reject pending HITL tool call (RW mode) / Copy OTel trace_id",
+        ),
+        row(
+            "Channels: Enter / y",
+            "Jump to stream or linked actor / Copy channel, stream, or /link account ID",
         ),
     ]
 }

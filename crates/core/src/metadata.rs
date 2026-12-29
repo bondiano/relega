@@ -480,6 +480,13 @@ impl PluginMeta {
 
     /// Union two sibling metadata summaries while preserving first-description order.
     #[must_use]
+    #[cfg_attr(
+        not(feature = "telegram"),
+        expect(
+            clippy::needless_pass_by_value,
+            reason = "other is moved into merged collections when telegram feature is enabled"
+        )
+    )]
     pub fn union(self, other: Self) -> Self {
         #[cfg(feature = "telegram")]
         {

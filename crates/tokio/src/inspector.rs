@@ -56,6 +56,12 @@ pub struct TurnRecord {
     pub injected: bool,
     /// True when this entry records an admin state edit/reset rather than a normal event.
     pub admin_edit: bool,
+    /// Optional W3C `trace_id` propagated from `TurnScope` / `relega-otel`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub trace_id: Option<String>,
 }
 
 /// Bounded ring buffer of recent [`TurnRecord`]s for one actor (`None` when disabled).

@@ -702,13 +702,13 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
 pub fn build_support_desk_bot() -> SupportDeskBot {
     OmniBot::new()
         .dialog(TicketDesk)
-        .on_form::<CreateTicketForm>(|state, ctx, form| {
+        .on_form_sync::<CreateTicketForm>(|state, ctx, form| {
             let id = state.create_ticket(form.subject, form.priority, form.details, ctx.channel());
             let id_s = id.to_string();
             ctx.toast(ctx.t_args("desk.toast.created", &[("id", &id_s)]));
             ctx.open_dialog_at::<TicketDesk>(TicketDeskStep::Detail);
         })
-        .on_command(|state, ctx, cmd| {
+        .on_command_sync(|state, ctx, cmd| {
             state.touch_channel(ctx.channel());
             match cmd {
                 DeskCommand::Start | DeskCommand::List => {
@@ -759,7 +759,7 @@ pub fn build_support_desk_bot() -> SupportDeskBot {
                 }
             }
         })
-        .on_text(|_state, ctx, _text| {
+        .on_text_sync(|_state, ctx, _text| {
             ctx.reply(ctx.t("desk.fallback_hint"));
         })
 }

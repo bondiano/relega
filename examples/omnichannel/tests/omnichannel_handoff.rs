@@ -663,3 +663,58 @@ async fn live_telegram_and_discord_runners_sync_localized_commands_and_deliver_w
         assert_eq!(update_body["type"], 7); // UPDATE_MESSAGE edit-in-place!
     }
 }
+
+#[tokio::test]
+async fn telegram_omni_webhook_enforces_constant_time_secret_and_dispatches() {
+    use relega_omni::runners::telegram::{
+        TELEGRAM_WEBHOOK_SECRET_HEADER, TelegramWebhookConfig, omni_telegram_webhook_router,
+    };
+
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(dir.path().join("wh.db")).expect("open sqlite");
+    let runtime = Arc::new(build_support_desk_runtime(store));
+    let tg_mock = MockTelegramTransport::default();
+    let tg_client = Arc::new(TelegramClient::new(tg_mock.clone()));
+
+    let app = omni_telegram_webhook_router(
+        Arc::clone(&runtime),
+        tg_client,
+        TelegramWebhookConfig::new("super-secret-token"),
+    );
+
+    // 1. Missing/wrong secret token MUST fail with 401 and zero-byte body.
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/telegram/webhook")
+                .header(TELEGRAM_WEBHOOK_SECRET_HEADER, "wrong-secret")
+                .body(Body::from("{}"))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let body = to_bytes(unauth.into_body(), 1024).await.expect("bytes");
+    assert!(body.is_empty());
+
+    // 2. Valid secret dispatches update and delivers replies.
+    let upd = tg_text_update(10, 500, 1001, "/open Webhook outage", Some("en"));
+    let ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/telegram/webhook")
+                .header(TELEGRAM_WEBHOOK_SECRET_HEADER, "super-secret-token")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&upd).expect("json")))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(ok.status(), StatusCode::OK);
+    let calls = tg_mock.calls.lock().expect("lock");
+    assert!(calls.iter().any(|(m, _)| m == "sendMessage"));
+}

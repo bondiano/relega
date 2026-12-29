@@ -27,7 +27,7 @@ use relega_cluster::{
     Action, ChatKey, Command, Event, Message, NodeId, Outcome, Owner, Probe, Replica, TimerId,
     VoterConfig, WalDelta, Worker, WriteId,
 };
-use serde::{Deserialize, Serialize};
+pub use relega_inspect_wire::{ClusterTopology, PeerTopologyView, ShardTopology};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, split};
 use tokio::net::{TcpListener, TcpStream};
@@ -55,85 +55,6 @@ const MAX_CHUNK_TRANSFERS_PER_PEER: usize = 8;
 const MAX_TOTAL_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 const CHUNK_TRANSFER_TTL: Duration = Duration::from_secs(30);
 const MAX_REASSEMBLED_PACKET_BYTES: usize = DEFAULT_MAX_BYTES * 4;
-
-/// Live SWIM peer diagnostic view included in [`ClusterTopology`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerTopologyView {
-    /// Stable node identifier.
-    pub node_id: NodeId,
-    /// Monotonic process boot incarnation.
-    pub boot_id: u64,
-    /// Socket address of the peer.
-    pub addr: String,
-    /// Voter or Worker role label.
-    pub role: String,
-    /// SWIM health state label (`Alive`, `Suspect`, `Dead`, `Draining`).
-    pub state: String,
-    /// SWIM incarnation counter.
-    pub incarnation: u64,
-    /// Advertised free capacity score.
-    pub free_capacity: u32,
-}
-
-/// Live consensus and ownership summary for one voter shard hosted on this node.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShardTopology {
-    /// Partition shard index.
-    pub shard: usize,
-    /// Highest committed slot folded into `.snap`.
-    pub base_slot: u64,
-    /// Highest committed slot durable on this replica.
-    pub last_slot: u64,
-    /// Uncompacted suffix log length (`last_slot - base_slot`).
-    pub log_len: usize,
-    /// Active monotonic voter configuration version.
-    pub config_version: u64,
-    /// Whether this shard is currently in Joint Consensus transition.
-    pub is_joint_config: bool,
-    /// Active voting member IDs.
-    pub voters: Vec<NodeId>,
-    /// Current Multi-Paxos steady-state leader ballot `(counter, node)`, if held locally.
-    pub steady_leader: Option<(u64, NodeId)>,
-    /// Depth of the priority control proposal queue.
-    pub control_queue_len: usize,
-    /// Depth of the admission proposal queue.
-    pub admit_queue_len: usize,
-    /// Whether a consensus proposal is currently in flight on this shard.
-    pub has_active_proposal: bool,
-    /// Number of chats tracked in this shard's state machine.
-    pub chats_count: usize,
-    /// Number of chats currently owned by each worker node ID.
-    pub ownership_by_node: BTreeMap<NodeId, usize>,
-    /// Number of chats currently in `Draining` handoff state.
-    pub draining_chats: usize,
-    /// Total queued inbox items across all chats in this shard.
-    pub total_inbox: usize,
-    /// Total unacknowledged outbox intents across all chats in this shard.
-    pub total_outbox: usize,
-    /// Total retained admission receipts in this shard.
-    pub receipt_count: usize,
-    /// Combined `.snap` + `.wal` disk footprint in bytes.
-    pub disk_bytes: u64,
-}
-
-/// Live diagnostic topology snapshot returned by [`ClusterNode::cluster_topology`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClusterTopology {
-    /// Cluster identifier.
-    pub cluster_id: String,
-    /// Local node ID.
-    pub node_id: NodeId,
-    /// Local monotonic boot ID.
-    pub boot_id: u64,
-    /// Local role label (`Voter` or `Worker`).
-    pub role: String,
-    /// Local TCP+mTLS listen address.
-    pub listen_addr: String,
-    /// Known SWIM cluster peers.
-    pub peers: Vec<PeerTopologyView>,
-    /// Live diagnostics for every voter shard hosted on this node.
-    pub shards: Vec<ShardTopology>,
-}
 
 /// Authoritative reservation grant returned by a candidate worker for [`ClusterNode::reserve_handoff_on_peer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -655,6 +576,15 @@ impl ClusterNode {
     /// Mark this node as `Draining` in SWIM so no new chats are placed here.
     pub fn begin_drain(&self) {
         self.inner.membership.mark_self_draining();
+    }
+
+    /// Resume this node from `Draining` back to `Alive` in SWIM, restoring nominal
+    /// advertised capacity and propagating via higher incarnation.
+    ///
+    /// Returns `true` when the node transitioned out of `Draining`.
+    #[must_use]
+    pub fn end_drain(&self) -> bool {
+        self.inner.membership.resume_self_from_drain()
     }
 
     /// Control whether this node accepts incoming `ReserveHandoff` capacity reservations.

@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::marker::PhantomData;
+use std::ops::Deref;
 
 use relega_discord_types::{
     ApplicationId, ChannelId, GuildId, InteractionId, MessageId, Permissions, RoleId, Snowflake,
@@ -9,6 +10,8 @@ use relega_discord_types::{
 };
 use serde_json::Value;
 use thiserror::Error;
+
+use crate::entitlements::EntitlementInfo;
 
 /// Discord interaction category (`Interaction.type`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -65,27 +68,48 @@ pub struct MissingPermission {
     pub actual: Permissions,
 }
 
-/// Non-`Sync` capability token proving that the invoking member satisfied [`Permissions`].
+/// Non-`Sync` capability token proving that the invoking member satisfied an authorization
+/// predicate `P` (default: Discord [`Permissions`], or monetization [`crate::entitlements::Entitled<S>`]).
 ///
-/// Because `Grant` is `!Sync`, it stays scoped to the current interaction handler turn and
+/// Because `Grant<P>` is `!Sync`, it stays scoped to the current interaction handler turn and
 /// cannot be stashed in global state.
 #[derive(Debug)]
-pub struct Grant {
-    granted: Permissions,
+pub struct Grant<P = Permissions> {
+    proof: P,
     _not_sync: PhantomData<Cell<()>>,
 }
 
-impl Grant {
+impl<P> Grant<P> {
+    pub(crate) const fn from_proof(proof: P) -> Self {
+        Self {
+            proof,
+            _not_sync: PhantomData,
+        }
+    }
+
+    /// Borrow the underlying verified authorization proof.
+    #[must_use]
+    pub const fn proof(&self) -> &P {
+        &self.proof
+    }
+}
+
+impl<P> Deref for Grant<P> {
+    type Target = P;
+
+    fn deref(&self) -> &Self::Target {
+        &self.proof
+    }
+}
+
+impl Grant<Permissions> {
     /// Mint a [`Grant`] after verifying `actual.satisfies(required)`.
     pub const fn check(
         actual: Permissions,
         required: Permissions,
     ) -> Result<Self, MissingPermission> {
         if actual.satisfies(required) {
-            Ok(Self {
-                granted: required,
-                _not_sync: PhantomData,
-            })
+            Ok(Self::from_proof(required))
         } else {
             Err(MissingPermission { required, actual })
         }
@@ -94,7 +118,7 @@ impl Grant {
     /// Return the permission bits verified by this token.
     #[must_use]
     pub const fn permissions(&self) -> Permissions {
-        self.granted
+        self.proof
     }
 }
 
@@ -129,6 +153,8 @@ pub struct InteractionEnvelope {
     pub member_roles: Vec<RoleId>,
     /// Original message ID for component interactions.
     pub message_id: Option<MessageId>,
+    /// Active Discord monetization entitlements attached directly by Discord to this interaction.
+    pub entitlements: Vec<EntitlementInfo>,
     /// Raw interaction `data` JSON object.
     pub data: Value,
 }
@@ -188,6 +214,11 @@ impl InteractionEnvelope {
             .get("message")
             .and_then(|m| parse_sf(m.get("id")))
             .map(MessageId::from);
+        let entitlements = raw
+            .get("entitlements")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(EntitlementInfo::from_json).collect())
+            .unwrap_or_default();
         let data = raw.get("data").cloned().unwrap_or(Value::Null);
 
         Some(Self {
@@ -205,6 +236,7 @@ impl InteractionEnvelope {
             member_permissions,
             member_roles,
             message_id,
+            entitlements,
             data,
         })
     }

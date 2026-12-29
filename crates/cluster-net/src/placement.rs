@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use relega_cluster::NodeId;
@@ -111,6 +112,7 @@ pub fn rank_candidates(
 #[derive(Debug)]
 pub struct Membership {
     self_node: NodeId,
+    nominal_capacity: AtomicU32,
     default_voters: Vec<NodeId>,
     shard_voters: Mutex<BTreeMap<usize, (u64, Vec<NodeId>)>>,
     peers: Mutex<BTreeMap<NodeId, PeerRecord>>,
@@ -120,6 +122,7 @@ impl Membership {
     /// Initialize membership containing `self_record` and the initial `voters` list for shard 0.
     pub fn new(self_record: PeerRecord, voters: impl Into<Vec<NodeId>>) -> Self {
         let self_node = self_record.node_id;
+        let nominal_capacity = self_record.free_capacity.max(1);
         let initial_voters = voters.into();
         let mut shard_voters = BTreeMap::new();
         if !initial_voters.is_empty() {
@@ -129,6 +132,7 @@ impl Membership {
         map.insert(self_node, self_record);
         Self {
             self_node,
+            nominal_capacity: AtomicU32::new(nominal_capacity),
             default_voters: initial_voters,
             shard_voters: Mutex::new(shard_voters),
             peers: Mutex::new(map),
@@ -267,6 +271,10 @@ impl Membership {
 
     /// Update `self`'s advertised `free_capacity`, bumping `incarnation` so SWIM propagates it.
     pub fn update_self_capacity(&self, free_capacity: u32) {
+        if free_capacity > 0 {
+            self.nominal_capacity
+                .store(free_capacity, Ordering::Relaxed);
+        }
         let mut map = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(me) = map.get_mut(&self.self_node)
             && me.free_capacity != free_capacity
@@ -280,10 +288,31 @@ impl Membership {
     pub fn mark_self_draining(&self) {
         let mut map = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(me) = map.get_mut(&self.self_node) {
+            if me.free_capacity > 0 {
+                self.nominal_capacity
+                    .store(me.free_capacity, Ordering::Relaxed);
+            }
             me.state = PeerState::Draining;
             me.free_capacity = 0;
             me.incarnation = me.incarnation.saturating_add(1);
         }
+    }
+
+    /// Resume `self` from `Draining` back to `Alive`, restoring nominal capacity and bumping
+    /// `incarnation` so peers accept the state transition via SWIM gossip.
+    ///
+    /// Returns `true` if `self` transitioned from `Draining` to `Alive`.
+    pub fn resume_self_from_drain(&self) -> bool {
+        let mut map = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(me) = map.get_mut(&self.self_node)
+            && me.state == PeerState::Draining
+        {
+            me.state = PeerState::Alive;
+            me.free_capacity = self.nominal_capacity.load(Ordering::Relaxed).max(1);
+            me.incarnation = me.incarnation.saturating_add(1);
+            return true;
+        }
+        false
     }
 
     /// Mark a peer `Suspect` after a missed direct/indirect probe.
@@ -435,5 +464,55 @@ mod tests {
         // Stale update for shard 0 ignored.
         assert!(!membership.merge_shard_voters(0, 2, vec![9, 10, 11]));
         assert_eq!(membership.voters_for_shard(0), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn drain_and_resume_propagate_with_higher_incarnation() {
+        let self_rec = PeerRecord {
+            node_id: 1,
+            boot_id: 1,
+            addr: "127.0.0.1:7001".parse().expect("addr"),
+            role: NodeRole::Voter,
+            state: PeerState::Alive,
+            incarnation: 1,
+            free_capacity: 64,
+            capabilities: Vec::new(),
+        };
+        let observer_rec = PeerRecord {
+            node_id: 2,
+            boot_id: 1,
+            addr: "127.0.0.1:7002".parse().expect("addr"),
+            role: NodeRole::Voter,
+            state: PeerState::Alive,
+            incarnation: 1,
+            free_capacity: 64,
+            capabilities: Vec::new(),
+        };
+        let node1 = Membership::new(self_rec, [1, 2, 3]);
+        let node2 = Membership::new(observer_rec, [1, 2, 3]);
+
+        assert!(!node1.resume_self_from_drain());
+
+        node1.mark_self_draining();
+        let drained = node1.self_record();
+        assert_eq!(drained.state, PeerState::Draining);
+        assert_eq!(drained.free_capacity, 0);
+        assert_eq!(drained.incarnation, 2);
+        assert!(node2.merge_peer(drained));
+        assert_eq!(
+            rank_candidates("chat-1", &node2.snapshot(), None)
+                .into_iter()
+                .map(|p| p.node_id)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+
+        assert!(node1.resume_self_from_drain());
+        let resumed = node1.self_record();
+        assert_eq!(resumed.state, PeerState::Alive);
+        assert_eq!(resumed.free_capacity, 64);
+        assert_eq!(resumed.incarnation, 3);
+        assert!(node2.merge_peer(resumed));
+        assert_eq!(rank_candidates("chat-1", &node2.snapshot(), None).len(), 2);
     }
 }

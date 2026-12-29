@@ -8,7 +8,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use relega_cluster_net::ClusterTopology;
+use relega_inspect_wire::ClusterTopology;
 
 use super::Areas;
 use super::actors::truncate;
@@ -102,7 +102,10 @@ fn draw_shards(
         frame,
         area,
         &format!("Consensus Shards ({})", topo.shards.len()),
-        Some(Line::styled(" C:compact selected shard ", palette.dim)),
+        Some(Line::styled(
+            " C:compact · D:drain · V:voters · S:sync · x:repro ",
+            palette.dim,
+        )),
         focused,
         palette,
     );

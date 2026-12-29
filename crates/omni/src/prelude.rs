@@ -1,40 +1,34 @@
-//! Curated, clash-free prelude for shared Omni-Channel bots (Telegram, Discord, and Web).
-//!
-//! Import with `use relega_omni::prelude::*;` (or `use relega::omni::prelude::*;`)
-//! to bring the shared actor, session, screen/form/dialog DSLs, channel options,
-//! account linking, and enabled live channel runners into scope.
+//! Curated clash-free prelude for Relega Omni-Channel actors (`use relega_omni::prelude::*`
+//! or `use relega::omni::prelude::*`).
 
-pub use relega_macros::{OmniCommands, OmniForm, omni_dialog};
+pub use crate::{
+    BgDialogCommand, BgDialogOp, BgDialogResult, BgManager, BgUpdateMode, ChannelOptions,
+    ChannelPeer, ChannelUserId, DialogActionOutcome, DialogFormOutcome, DialogSessionState,
+    DiscordOptions, FileIdCache, FileIdCacheKey, FormValidationError, Grant, IdentityLinker,
+    LinkError, LinkToken, MediaCacheKey, OmniActor, OmniAttachment, OmniAttachmentKind, OmniBot,
+    OmniButton, OmniButtonRow, OmniButtonStyle, OmniChannel, OmniCommand, OmniCommandError,
+    OmniCommandSpec, OmniCommands, OmniCtx, OmniDialog, OmniDialogAction, OmniDialogStep,
+    OmniError, OmniEvent, OmniForm, OmniFormField, OmniFormFieldKind, OmniFormSpec, OmniI18n,
+    OmniKey, OmniMediaSource, OmniNav, OmniPushSink, OmniReply, OmniRichText, OmniRuntime,
+    OmniScreen, OmniSelectOption, OmniSession, OmniStreamCollector, OmniStreamConfig,
+    OmniStreamFrame, OmniStreamSpec, OmniTextSpan, OmniTurnResult, OmniTurnUpdate, OmniView,
+    Provides, PushTarget, Res, SessionSharePolicy, TelegramOptions, TurnScope, WebOptions,
+    link_command_spec, omni_dialog,
+};
 
-pub use crate::bot::{OmniBot, OmniSession};
-pub use crate::channel::{
-    ChannelPeer, ChannelUserId, IdentityLinker, LinkError, LinkToken, OmniChannel, OmniKey,
-    SessionSharePolicy,
-};
-pub use crate::dialog::{
-    DialogActionOutcome, DialogFormOutcome, DialogSessionState, OmniButtonRow, OmniDialog,
-    OmniDialogAction, OmniDialogStep, OmniNav, OmniView,
-};
-pub use crate::event::{
-    OmniArgSpec, OmniCommand, OmniCommandError, OmniCommandSpec, OmniEvent, link_command_spec,
-};
-pub use crate::form::{FormOrigin, FormValidationError, OmniFormSpec, PendingFormState};
-pub use crate::i18n::OmniI18n;
-#[cfg(feature = "discord-runner")]
-pub use crate::runners::discord::{
-    DiscordRunnerConfig, DiscordRunnerError, run_discord_gateway, sync_discord_commands,
-};
-#[cfg(feature = "telegram-runner")]
-pub use crate::runners::telegram::{
-    TelegramRunnerConfig, TelegramRunnerError, run_telegram_polling, sync_telegram_commands,
-};
 #[cfg(feature = "web-axum")]
 pub use crate::runners::web::{OmniWebConfig, omni_web_router};
-pub use crate::runtime::{
-    OmniActor, OmniCtx, OmniError, OmniReply, OmniRuntime, OmniTurnResult, OmniTurnUpdate,
+
+#[cfg(feature = "telegram-runner")]
+pub use crate::runners::telegram::{
+    TelegramDeliveryContext, TelegramPushSink, TelegramRunnerConfig, run_telegram_polling,
 };
-pub use crate::ui::{
-    ChannelOptions, DiscordOptions, OmniButton, OmniButtonStyle, OmniForm, OmniFormField,
-    OmniFormFieldKind, OmniRichText, OmniScreen, OmniSelectOption, OmniTextSpan, TelegramOptions,
-    WebOptions,
-};
+
+#[cfg(feature = "telegram-webhook")]
+pub use crate::runners::telegram::{TelegramWebhookConfig, omni_telegram_webhook_router};
+
+#[cfg(feature = "discord-runner")]
+pub use crate::runners::discord::{DiscordPushSink, DiscordRunnerConfig, run_discord_gateway};
+
+#[cfg(feature = "discord-webhook")]
+pub use crate::runners::discord::omni_discord_interactions_router;

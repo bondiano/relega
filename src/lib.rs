@@ -51,11 +51,17 @@ pub use relega_core::{
 };
 pub use relega_macros::{BotCommands, Scene, actor, t, t_plural};
 
+#[cfg(feature = "agent")]
+pub use relega_agent as agent;
 #[cfg(feature = "axum")]
 pub use relega_axum as axum;
 #[cfg(feature = "flow")]
 pub use relega_flow as flow;
 #[cfg(feature = "i18n")]
 pub use relega_i18n as i18n;
+#[cfg(feature = "mcp")]
+pub use relega_mcp as mcp;
+#[cfg(feature = "otel")]
+pub use relega_otel as otel;
 #[cfg(feature = "tokio")]
 pub use relega_tokio as runtime;

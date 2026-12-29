@@ -14,10 +14,13 @@ use relega_discord_types::models::{
     ModalInteractionCallbackRequest, StringSelectComponentForModalRequest,
     StringSelectOptionForRequest, TextInputStyleTypes,
 };
+use relega_storage::{FileIdCacheKey, MediaCacheKey};
 #[cfg(feature = "telegram")]
 use relega_telegram_types::model::{InlineKeyboardButton, InlineKeyboardMarkup};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::channel::OmniChannel;
 
 /// Per-channel presentation overrides for Telegram replies.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -724,6 +727,191 @@ impl OmniForm {
             "id": self.id,
             "title": self.title,
             "fields": self.fields,
+        })
+    }
+}
+
+/// Media category carried by [`OmniAttachment`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OmniAttachmentKind {
+    /// Raster photo / image.
+    Photo,
+    /// Arbitrary file / document.
+    Document,
+    /// Voice note (OGG Opus / PTT).
+    Voice,
+    /// Music / audio track.
+    Audio,
+    /// Video clip.
+    Video,
+}
+
+/// Source payload for an [`OmniAttachment`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum OmniMediaSource {
+    /// Raw bytes uploaded directly (hashed automatically or keyed by `cache_key` in [`relega_storage::FileIdCache`]).
+    Bytes {
+        /// Raw media bytes.
+        data: Vec<u8>,
+        /// Filename presented to the target channel.
+        filename: String,
+        /// Optional MIME content type (e.g. `"image/png"`, `"audio/ogg"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+        /// Optional logical cache key override (defaults to SHA-256 of `data`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_key: Option<String>,
+    },
+    /// Public HTTP(S) URL.
+    Url {
+        /// Remote media URL.
+        url: String,
+        /// Optional logical cache key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_key: Option<String>,
+    },
+    /// Channel-native `file_id` (e.g. Telegram `file_id` or Discord attachment reference).
+    ChannelFileId {
+        /// Channel that issued `file_id`.
+        channel: OmniChannel,
+        /// Native remote file identifier.
+        file_id: String,
+    },
+}
+
+/// Portable media attachment for inbound [`crate::OmniEvent::Media`] and outbound [`crate::OmniReply::Attachment`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmniAttachment {
+    /// Media category (`Photo`, `Document`, `Voice`, `Audio`, `Video`).
+    pub kind: OmniAttachmentKind,
+    /// Underlying bytes, URL, or channel `file_id`.
+    pub source: OmniMediaSource,
+    /// Optional caption accompanying the media.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+}
+
+impl OmniAttachment {
+    /// Create a photo attachment from raw bytes.
+    #[must_use]
+    pub fn photo_bytes(filename: impl Into<String>, data: Vec<u8>) -> Self {
+        Self {
+            kind: OmniAttachmentKind::Photo,
+            source: OmniMediaSource::Bytes {
+                data,
+                filename: filename.into(),
+                mime_type: Some(String::from("image/png")),
+                cache_key: None,
+            },
+            caption: None,
+        }
+    }
+
+    /// Create a document attachment from raw bytes.
+    #[must_use]
+    pub fn document_bytes(
+        filename: impl Into<String>,
+        data: Vec<u8>,
+        mime_type: Option<String>,
+    ) -> Self {
+        Self {
+            kind: OmniAttachmentKind::Document,
+            source: OmniMediaSource::Bytes {
+                data,
+                filename: filename.into(),
+                mime_type,
+                cache_key: None,
+            },
+            caption: None,
+        }
+    }
+
+    /// Create a voice/audio attachment from raw bytes.
+    #[must_use]
+    pub fn voice_bytes(filename: impl Into<String>, data: Vec<u8>) -> Self {
+        Self {
+            kind: OmniAttachmentKind::Voice,
+            source: OmniMediaSource::Bytes {
+                data,
+                filename: filename.into(),
+                mime_type: Some(String::from("audio/ogg")),
+                cache_key: None,
+            },
+            caption: None,
+        }
+    }
+
+    /// Create an attachment pointing to a remote URL.
+    #[must_use]
+    pub fn from_url(kind: OmniAttachmentKind, url: impl Into<String>) -> Self {
+        Self {
+            kind,
+            source: OmniMediaSource::Url {
+                url: url.into(),
+                cache_key: None,
+            },
+            caption: None,
+        }
+    }
+
+    /// Attach a caption to this media item.
+    #[must_use]
+    pub fn with_caption(mut self, caption: impl Into<String>) -> Self {
+        self.caption = Some(caption.into());
+        self
+    }
+
+    /// Compute the [`FileIdCacheKey`] for caching this attachment on `(channel, bot_id)`.
+    #[must_use]
+    pub fn cache_key(&self, channel: OmniChannel, bot_id: &str) -> Option<FileIdCacheKey> {
+        let media = match &self.source {
+            OmniMediaSource::Bytes {
+                data, cache_key, ..
+            } => cache_key.as_ref().map_or_else(
+                || MediaCacheKey::from_bytes(data),
+                |logical| MediaCacheKey::logical(logical.clone()),
+            ),
+            OmniMediaSource::Url { url, cache_key } => cache_key.as_ref().map_or_else(
+                || MediaCacheKey::from_bytes(url.as_bytes()),
+                |logical| MediaCacheKey::logical(logical.clone()),
+            ),
+            OmniMediaSource::ChannelFileId { .. } => return None,
+        };
+        Some(FileIdCacheKey::new(channel.as_str(), bot_id, media))
+    }
+
+    /// Render a metadata JSON summary safe for Web / WebSocket clients.
+    #[must_use]
+    pub fn render_web_json(&self) -> Value {
+        let source_summary = match &self.source {
+            OmniMediaSource::Bytes {
+                data,
+                filename,
+                mime_type,
+                ..
+            } => json!({
+                "source": "bytes",
+                "filename": filename,
+                "mime_type": mime_type,
+                "size_bytes": data.len(),
+            }),
+            OmniMediaSource::Url { url, .. } => json!({
+                "source": "url",
+                "url": url,
+            }),
+            OmniMediaSource::ChannelFileId { channel, file_id } => json!({
+                "source": "channel_file_id",
+                "channel": channel.as_str(),
+                "file_id": file_id,
+            }),
+        };
+        json!({
+            "kind": "attachment",
+            "media_kind": self.kind,
+            "caption": self.caption,
+            "media": source_summary,
         })
     }
 }

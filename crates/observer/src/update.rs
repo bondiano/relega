@@ -1,23 +1,23 @@
 //! Pure MVU state-transition function: [`update`] is the sole mutator of [`Model`]
 //! and returns asynchronous [`Command`]s for [`crate::runner`] to execute.
 
-#[cfg(unix)]
+#[cfg(all(feature = "native", unix))]
 use std::path::PathBuf;
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use relega_inspect::wire::PatchMode;
+use relega_inspect_wire::wire::PatchMode;
 use relega_storage::{ReconcileAction, UnknownEffectInfo};
 use serde_json::Value;
 
-use crate::client::{Endpoint, NodeTarget};
+use crate::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::kit::Tone;
 use crate::model::{
-    ActorFilterPreset, ActorsFocus, AddNodeField, ClusterFocus, Cursor, DurableFocus, HubFocus,
-    Modal, Model, NodeSlot, OverviewFocus, PaletteCommand, PendingAction, RoutesFocus, Screen,
-    SearchTarget, TapFocus,
+    ActorFilterPreset, ActorsFocus, AddNodeField, AgentsFocus, ChannelsFocus, ClusterFocus, Cursor,
+    DurableFocus, HubFocus, Modal, Model, NodeSlot, OverviewFocus, PaletteCommand, PendingAction,
+    RoutesFocus, Screen, SearchTarget, TapFocus,
 };
 use crate::mouse::{ClickAction, ScrollPane};
 use crate::msg::{ActivePollData, Command, Msg};
+use crate::target::{Endpoint, NodeTarget};
 
 /// Apply one [`Msg`] to `model`, returning zero or more [`Command`]s for the async runner.
 #[expect(
@@ -161,6 +161,10 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Command> {
         Msg::OpenReconcile => open_reconcile(model),
         Msg::RetryExhaustedHead => retry_exhausted_head(model, &mut cmds),
         Msg::PromptCompactShard => prompt_compact_shard(model),
+        Msg::PromptDrainToggle => prompt_drain_toggle(model),
+        Msg::OpenReconfigureVoters => open_reconfigure_voters(model),
+        Msg::TriggerShardSync => trigger_shard_sync(model, &mut cmds),
+        Msg::OpenClusterReproducer => open_cluster_reproducer(model, &mut cmds),
         Msg::ConnectSwimPeer => connect_selected_peer(model, &mut cmds),
         Msg::ToggleTapPause => {
             model.tap_paused = !model.tap_paused;
@@ -198,6 +202,8 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Command> {
             model.tap_follow = true;
             model.tap_events.jump_end(len);
         }
+        Msg::PromptHitlApprove => prompt_hitl_decision(model, true),
+        Msg::PromptHitlReject => prompt_hitl_decision(model, false),
         Msg::ModalKey(key) => handle_modal_key(model, key, &mut cmds),
         Msg::CloseModal => {
             model.modal = None;
@@ -338,6 +344,26 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Command> {
         Msg::SseReceived { node_id, message } => {
             if Some(node_id) == model.active_node_id() {
                 model.push_sse(message);
+            }
+        }
+        Msg::ClusterReproducerLoaded {
+            node_id,
+            shard,
+            result,
+        } => {
+            if Some(node_id) == model.active_node_id() {
+                match result {
+                    Ok(code) => {
+                        model.modal = Some(Modal::Reproducer {
+                            title: format!("Cluster Reproducer — shard {shard}"),
+                            code,
+                            scroll: Cursor::default(),
+                        });
+                    }
+                    Err(err) => {
+                        model.set_toast(format!("Cluster reproducer failed: {err}"), Tone::Error);
+                    }
+                }
             }
         }
         Msg::ClipboardResult(result) => match result {
@@ -608,6 +634,12 @@ fn cycle_focus(model: &mut Model, back: bool) {
                 TapFocus::Payload => TapFocus::Events,
             };
         }
+        Screen::Agents => {
+            model.agents_focus = model.agents_focus.step(back);
+        }
+        Screen::Channels => {
+            model.channels_focus = model.channels_focus.step(back);
+        }
     }
 }
 
@@ -741,6 +773,56 @@ fn handle_move(model: &mut Model, code: KeyCode, cmds: &mut Vec<Command>) {
                 model.tap_payload.move_key(code, len, false);
             }
         },
+        Screen::Agents => match model.agents_focus {
+            AgentsFocus::Runs => {
+                let len = model
+                    .node()
+                    .and_then(|n| n.agents.as_ref())
+                    .map_or(0, |a| a.runs.len());
+                let prev = model.agents_runs.row;
+                if model.agents_runs.move_key(code, len, true) && model.agents_runs.row != prev {
+                    model.agents_trace = Cursor::default();
+                }
+            }
+            AgentsFocus::Trace => {
+                let len = model
+                    .node()
+                    .and_then(|n| n.agents.as_ref())
+                    .and_then(|a| a.runs.get(model.agents_runs.row))
+                    .map_or(0, |r| r.trace.len());
+                model.agents_trace.move_key(code, len, true);
+            }
+            AgentsFocus::Mcp => {
+                let len = model
+                    .node()
+                    .and_then(|n| n.agents.as_ref())
+                    .map_or(0, |a| a.mcp_servers.len());
+                model.agents_mcp.move_key(code, len, true);
+            }
+        },
+        Screen::Channels => match model.channels_focus {
+            ChannelsFocus::Channels => {
+                let len = model
+                    .node()
+                    .and_then(|n| n.channels.as_ref())
+                    .map_or(0, |c| c.channels.len());
+                model.channels_list.move_key(code, len, true);
+            }
+            ChannelsFocus::Streams => {
+                let len = model
+                    .node()
+                    .and_then(|n| n.channels.as_ref())
+                    .map_or(0, |c| c.streams.len());
+                model.channels_streams.move_key(code, len, true);
+            }
+            ChannelsFocus::Links => {
+                let len = model
+                    .node()
+                    .and_then(|n| n.channels.as_ref())
+                    .map_or(0, |c| c.linked_accounts.len());
+                model.channels_links.move_key(code, len, true);
+            }
+        },
     }
 }
 
@@ -868,6 +950,34 @@ fn handle_enter(model: &mut Model, cmds: &mut Vec<Command>) {
                 .filtered_stream()
                 .get(model.tap_events.row)
                 .and_then(|entry| entry.actor_key.clone());
+            if let Some(key) = actor_key {
+                jump_to_actor(model, key, cmds);
+            }
+        }
+        Screen::Agents => {
+            let actor_key = model
+                .node()
+                .and_then(|n| n.agents.as_ref())
+                .and_then(|a| a.runs.get(model.agents_runs.row))
+                .map(|r| r.actor_key.clone());
+            if let Some(key) = actor_key {
+                jump_to_actor(model, key, cmds);
+            }
+        }
+        Screen::Channels => {
+            let actor_key = match model.channels_focus {
+                ChannelsFocus::Streams => model
+                    .node()
+                    .and_then(|n| n.channels.as_ref())
+                    .and_then(|c| c.streams.get(model.channels_streams.row))
+                    .map(|s| s.key.clone()),
+                ChannelsFocus::Links => model
+                    .node()
+                    .and_then(|n| n.channels.as_ref())
+                    .and_then(|c| c.linked_accounts.get(model.channels_links.row))
+                    .map(|l| l.account_id.clone()),
+                ChannelsFocus::Channels => None,
+            };
             if let Some(key) = actor_key {
                 jump_to_actor(model, key, cmds);
             }
@@ -1034,6 +1144,33 @@ fn handle_click(model: &mut Model, action: ClickAction, cmds: &mut Vec<Command>)
             let len = model.filtered_stream().len();
             model.tap_follow = len > 0 && row + 1 >= len;
         }
+        ClickAction::FocusAgents(focus) => model.agents_focus = focus,
+        ClickAction::SelectAgentRun(row) => {
+            model.agents_focus = AgentsFocus::Runs;
+            model.agents_runs.select(row);
+            model.agents_trace = Cursor::default();
+        }
+        ClickAction::SelectAgentStep(row) => {
+            model.agents_focus = AgentsFocus::Trace;
+            model.agents_trace.select(row);
+        }
+        ClickAction::SelectMcpServer(row) => {
+            model.agents_focus = AgentsFocus::Mcp;
+            model.agents_mcp.select(row);
+        }
+        ClickAction::FocusChannels(focus) => model.channels_focus = focus,
+        ClickAction::SelectChannel(row) => {
+            model.channels_focus = ChannelsFocus::Channels;
+            model.channels_list.select(row);
+        }
+        ClickAction::SelectChannelStream(row) => {
+            model.channels_focus = ChannelsFocus::Streams;
+            model.channels_streams.select(row);
+        }
+        ClickAction::SelectLinkedAccount(row) => {
+            model.channels_focus = ChannelsFocus::Links;
+            model.channels_links.select(row);
+        }
     }
 }
 
@@ -1136,6 +1273,49 @@ fn handle_wheel(model: &mut Model, pane: ScrollPane, rows: isize) {
         ScrollPane::TapPayload => {
             let len = selected_tap_payload_lines(model);
             model.tap_payload.scroll(rows, len);
+        }
+        ScrollPane::AgentsRuns => {
+            let len = model
+                .node()
+                .and_then(|n| n.agents.as_ref())
+                .map_or(0, |a| a.runs.len());
+            model.agents_runs.scroll(rows, len);
+        }
+        ScrollPane::AgentsTrace => {
+            let len = model
+                .node()
+                .and_then(|n| n.agents.as_ref())
+                .and_then(|a| a.runs.get(model.agents_runs.row))
+                .map_or(0, |r| r.trace.len());
+            model.agents_trace.scroll(rows, len);
+        }
+        ScrollPane::AgentsMcp => {
+            let len = model
+                .node()
+                .and_then(|n| n.agents.as_ref())
+                .map_or(0, |a| a.mcp_servers.len());
+            model.agents_mcp.scroll(rows, len);
+        }
+        ScrollPane::ChannelsList => {
+            let len = model
+                .node()
+                .and_then(|n| n.channels.as_ref())
+                .map_or(0, |c| c.channels.len());
+            model.channels_list.scroll(rows, len);
+        }
+        ScrollPane::ChannelsStreams => {
+            let len = model
+                .node()
+                .and_then(|n| n.channels.as_ref())
+                .map_or(0, |c| c.streams.len());
+            model.channels_streams.scroll(rows, len);
+        }
+        ScrollPane::ChannelsLinks => {
+            let len = model
+                .node()
+                .and_then(|n| n.channels.as_ref())
+                .map_or(0, |c| c.linked_accounts.len());
+            model.channels_links.scroll(rows, len);
         }
         ScrollPane::Modal => match &mut model.modal {
             Some(Modal::Help { scroll }) => scroll.scroll(rows, 40),
@@ -1389,6 +1569,102 @@ fn prompt_compact_shard(model: &mut Model) {
     }
 }
 
+fn prompt_drain_toggle(model: &mut Model) {
+    let Some(topo) = model.node().and_then(|n| n.cluster.as_ref()) else {
+        model.set_toast("No ClusterNode attached to active node", Tone::Muted);
+        return;
+    };
+    let node_id = topo.node_id;
+    let is_draining = topo
+        .peers
+        .iter()
+        .find(|p| p.node_id == node_id)
+        .is_some_and(|p| p.state == "Draining");
+    if is_draining {
+        model.modal = Some(Modal::Confirm {
+            title: String::from("Resume Node (Undrain)"),
+            prompt: format!(
+                "Resume node {node_id} from Draining back to Alive and restore placement capacity?"
+            ),
+            action: PendingAction::UndrainNode,
+        });
+    } else {
+        model.modal = Some(Modal::Confirm {
+            title: String::from("Drain Cluster Node"),
+            prompt: format!(
+                "Mark node {node_id} as Draining in SWIM (free_capacity=0, no new placements)?"
+            ),
+            action: PendingAction::DrainNode,
+        });
+    }
+}
+
+fn open_reconfigure_voters(model: &mut Model) {
+    let Some(topo) = model.node().and_then(|n| n.cluster.as_ref()) else {
+        model.set_toast("No ClusterNode attached to active node", Tone::Muted);
+        return;
+    };
+    let Some(shard) = topo.shards.get(model.cluster_shards.row) else {
+        model.set_toast("Select a consensus shard first", Tone::Warn);
+        return;
+    };
+    let buffer = shard
+        .voters
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut known_peers: Vec<u64> = topo.peers.iter().map(|p| p.node_id).collect();
+    known_peers.sort_unstable();
+    known_peers.dedup();
+    model.modal = Some(Modal::ReconfigureVoters {
+        shard: shard.shard,
+        current_voters: shard.voters.clone(),
+        known_peers,
+        buffer,
+        error: None,
+    });
+}
+
+fn trigger_shard_sync(model: &mut Model, cmds: &mut Vec<Command>) {
+    let Some(node) = model.node() else {
+        return;
+    };
+    let Some(shard) = node
+        .cluster
+        .as_ref()
+        .and_then(|c| c.shards.get(model.cluster_shards.row))
+        .map(|s| s.shard)
+    else {
+        model.set_toast("Select a consensus shard first", Tone::Warn);
+        return;
+    };
+    cmds.push(Command::TriggerShardSync {
+        node_id: node.id,
+        target: node.target.clone(),
+        shard,
+    });
+}
+
+fn open_cluster_reproducer(model: &mut Model, cmds: &mut Vec<Command>) {
+    let Some(node) = model.node() else {
+        return;
+    };
+    let Some(topo) = node.cluster.as_ref() else {
+        model.set_toast("No ClusterNode attached to active node", Tone::Muted);
+        return;
+    };
+    let shard = topo
+        .shards
+        .get(model.cluster_shards.row)
+        .map_or(0, |s| s.shard);
+    cmds.push(Command::FetchClusterReproducer {
+        node_id: node.id,
+        target: node.target.clone(),
+        shard,
+    });
+}
+
 fn connect_selected_peer(model: &mut Model, cmds: &mut Vec<Command>) {
     let peer_addr = model
         .node()
@@ -1461,9 +1737,13 @@ fn copy_current(model: &mut Model, cmds: &mut Vec<Command>) {
                     .checked_sub(1)?
                     .checked_sub(model.actors_recorder.row)?;
                 let item = rec.get(idx)?;
-                serde_json::to_string_pretty(item)
-                    .ok()
-                    .map(|json| (String::from("turn record JSON"), json))
+                if let Some(tid) = &item.trace_id {
+                    Some((String::from("OTel trace_id"), tid.clone()))
+                } else {
+                    serde_json::to_string_pretty(item)
+                        .ok()
+                        .map(|json| (String::from("turn record JSON"), json))
+                }
             }),
         },
         Screen::Routes => match model.routes_focus {
@@ -1530,7 +1810,41 @@ fn copy_current(model: &mut Model, cmds: &mut Vec<Command>) {
         Screen::Tap => model
             .filtered_stream()
             .get(model.tap_events.row)
-            .map(|entry| (String::from("event payload"), entry.detail.clone())),
+            .map(|entry| {
+                if let Some(tid) = &entry.trace_id {
+                    (String::from("OTel trace_id"), tid.clone())
+                } else {
+                    (String::from("event payload"), entry.detail.clone())
+                }
+            }),
+        Screen::Agents => model
+            .node()
+            .and_then(|n| n.agents.as_ref())
+            .and_then(|a| a.runs.get(model.agents_runs.row))
+            .map(|run| {
+                if let Some(tid) = &run.trace_id {
+                    (String::from("OTel trace_id"), tid.clone())
+                } else {
+                    (String::from("agent run ID"), run.run_id.clone())
+                }
+            }),
+        Screen::Channels => match model.channels_focus {
+            ChannelsFocus::Channels => model
+                .node()
+                .and_then(|n| n.channels.as_ref())
+                .and_then(|c| c.channels.get(model.channels_list.row))
+                .map(|ch| (String::from("channel name"), ch.channel.clone())),
+            ChannelsFocus::Streams => model
+                .node()
+                .and_then(|n| n.channels.as_ref())
+                .and_then(|c| c.streams.get(model.channels_streams.row))
+                .map(|st| (String::from("stream ID"), st.stream_id.clone())),
+            ChannelsFocus::Links => model
+                .node()
+                .and_then(|n| n.channels.as_ref())
+                .and_then(|c| c.linked_accounts.get(model.channels_links.row))
+                .map(|l| (String::from("linked account"), l.account_id.clone())),
+        },
     };
 
     if let Some((label, text)) = payload {
@@ -1572,6 +1886,12 @@ fn handle_active_poll_finished(
             }
             if let Some(cluster) = data.cluster {
                 node.cluster = Some(cluster);
+            }
+            if let Some(agents) = data.agents {
+                node.agents = Some(agents);
+            }
+            if let Some(channels) = data.channels {
+                node.channels = Some(channels);
             }
             if let Some(detail) = data.actor_detail {
                 node.actor_detail = Some(detail);
@@ -1631,7 +1951,76 @@ fn execute_pending_action(model: &Model, action: PendingAction, cmds: &mut Vec<C
                 shard,
             });
         }
+        PendingAction::DrainNode => {
+            cmds.push(Command::DrainNode { node_id, target });
+        }
+        PendingAction::UndrainNode => {
+            cmds.push(Command::UndrainNode { node_id, target });
+        }
+        PendingAction::ReconfigureVoters { shard, new_voters } => {
+            cmds.push(Command::ReconfigureVoters {
+                node_id,
+                target,
+                shard,
+                new_voters,
+            });
+        }
+        PendingAction::HitlDecision {
+            run_id,
+            approval_id,
+            approve,
+            ..
+        } => {
+            cmds.push(Command::DecideHitl {
+                node_id,
+                target,
+                run_id,
+                approval_id,
+                approve,
+            });
+        }
     }
+}
+
+fn prompt_hitl_decision(model: &mut Model, approve: bool) {
+    let Some(node) = model.node() else {
+        return;
+    };
+    let allow = node.summary.as_ref().is_some_and(|s| s.allow_mutations);
+    if !allow {
+        model.set_toast(
+            "Node is read-only (allow_mutations = false); HITL decision denied",
+            Tone::Warn,
+        );
+        return;
+    }
+    let pending = node
+        .agents
+        .as_ref()
+        .and_then(|a| a.runs.get(model.agents_runs.row))
+        .and_then(|r| {
+            r.pending_hitl
+                .as_ref()
+                .map(|h| (r.run_id.clone(), h.approval_id.clone(), h.tool_name.clone()))
+        });
+    let Some((run_id, approval_id, tool_name)) = pending else {
+        model.set_toast(
+            "Selected agent run has no pending HITL approval",
+            Tone::Muted,
+        );
+        return;
+    };
+    let verb = if approve { "Approve" } else { "Reject" };
+    model.modal = Some(Modal::Confirm {
+        title: format!("HITL {verb} Tool Call"),
+        prompt: format!("{verb} tool `{tool_name}` on run `{run_id}` (approval `{approval_id}`)?"),
+        action: PendingAction::HitlDecision {
+            run_id,
+            approval_id,
+            tool_name,
+            approve,
+        },
+    });
 }
 
 fn apply_reconcile_option(
@@ -1743,6 +2132,11 @@ fn execute_palette_command(model: &mut Model, command: PaletteCommand, cmds: &mu
         PaletteCommand::PromptEvictActor => prompt_evict_actor(model),
         PaletteCommand::UnquarantineActor => unquarantine_actor(model, cmds),
         PaletteCommand::CancelWait => cancel_wait(model, cmds),
+        PaletteCommand::PromptCompactShard => prompt_compact_shard(model),
+        PaletteCommand::PromptDrainToggle => prompt_drain_toggle(model),
+        PaletteCommand::OpenReconfigureVoters => open_reconfigure_voters(model),
+        PaletteCommand::TriggerShardSync => trigger_shard_sync(model, cmds),
+        PaletteCommand::OpenClusterReproducer => open_cluster_reproducer(model, cmds),
     }
 }
 
@@ -2226,7 +2620,105 @@ fn handle_modal_key(model: &mut Model, key: KeyEvent, cmds: &mut Vec<Command>) {
                 validation_error,
             });
         }
+        Modal::ReconfigureVoters {
+            shard,
+            current_voters,
+            known_peers,
+            mut buffer,
+            mut error,
+        } => match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Enter => match parse_voter_list(&buffer) {
+                Ok(new_voters) => {
+                    if new_voters == current_voters {
+                        error = Some(String::from("Target voter set matches current voters"));
+                        model.modal = Some(Modal::ReconfigureVoters {
+                            shard,
+                            current_voters,
+                            known_peers,
+                            buffer,
+                            error,
+                        });
+                    } else {
+                        let quorum_note = if new_voters.len() % 2 == 0 {
+                            " (warning: even voter count reduces fault tolerance)"
+                        } else {
+                            ""
+                        };
+                        model.modal = Some(Modal::Confirm {
+                            title: format!("Reconfigure Shard {shard} Voters"),
+                            prompt: format!(
+                                "Execute two-phase Joint Consensus on shard {shard}: {current_voters:?} -> {new_voters:?}{quorum_note}?"
+                            ),
+                            action: PendingAction::ReconfigureVoters { shard, new_voters },
+                        });
+                    }
+                }
+                Err(msg) => {
+                    error = Some(msg);
+                    model.modal = Some(Modal::ReconfigureVoters {
+                        shard,
+                        current_voters,
+                        known_peers,
+                        buffer,
+                        error,
+                    });
+                }
+            },
+            KeyCode::Backspace => {
+                buffer.pop();
+                error = None;
+                model.modal = Some(Modal::ReconfigureVoters {
+                    shard,
+                    current_voters,
+                    known_peers,
+                    buffer,
+                    error,
+                });
+            }
+            KeyCode::Char(c) if !ctrl && (c.is_ascii_digit() || c == ',' || c == ' ') => {
+                buffer.push(c);
+                error = None;
+                model.modal = Some(Modal::ReconfigureVoters {
+                    shard,
+                    current_voters,
+                    known_peers,
+                    buffer,
+                    error,
+                });
+            }
+            _ => {
+                model.modal = Some(Modal::ReconfigureVoters {
+                    shard,
+                    current_voters,
+                    known_peers,
+                    buffer,
+                    error,
+                });
+            }
+        },
     }
+}
+
+fn parse_voter_list(raw: &str) -> Result<Vec<u64>, String> {
+    let mut voters = Vec::new();
+    for token in raw.split([',', ' ']).filter(|s| !s.is_empty()) {
+        let id = token
+            .parse::<u64>()
+            .map_err(|_| format!("invalid node ID `{token}` (expected positive integer)"))?;
+        if id == 0 {
+            return Err(String::from("voter node IDs must be >= 1"));
+        }
+        if voters.contains(&id) {
+            return Err(format!("duplicate voter node ID `{id}`"));
+        }
+        voters.push(id);
+    }
+    if voters.is_empty() {
+        return Err(String::from("voter list cannot be empty (e.g. `1, 2, 3`)"));
+    }
+    voters.sort_unstable();
+    Ok(voters)
 }
 
 fn parse_node_endpoint(raw: &str) -> Result<Endpoint, String> {
@@ -2236,7 +2728,7 @@ fn parse_node_endpoint(raw: &str) -> Result<Endpoint, String> {
             "Enter an HTTP URL (e.g. http://127.0.0.1:9091) or UDS path",
         ));
     }
-    #[cfg(unix)]
+    #[cfg(all(feature = "native", unix))]
     if let Some(path) = trimmed.strip_prefix("uds://") {
         if path.is_empty() {
             return Err(String::from("Unix socket path cannot be empty"));
@@ -2245,7 +2737,7 @@ fn parse_node_endpoint(raw: &str) -> Result<Endpoint, String> {
             path: PathBuf::from(path),
         });
     }
-    #[cfg(unix)]
+    #[cfg(all(feature = "native", unix))]
     if trimmed.starts_with('/') || trimmed.starts_with("./") {
         return Ok(Endpoint::Uds {
             path: PathBuf::from(trimmed),
@@ -2277,14 +2769,14 @@ fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use relega_inspect::wire::PatchMode;
+    use relega_inspect_wire::wire::PatchMode;
 
     use super::update;
-    use crate::client::{Endpoint, NodeTarget, SseMessage};
+    use crate::event::{KeyCode, KeyEvent, KeyModifiers};
     use crate::model::{Modal, Model, ModelConfig, Screen};
     use crate::mouse::ScrollPane;
     use crate::msg::{Command, Msg};
+    use crate::target::{Endpoint, NodeTarget, SseMessage};
 
     fn sample_target(port: u16) -> NodeTarget {
         NodeTarget {

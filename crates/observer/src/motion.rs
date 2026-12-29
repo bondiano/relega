@@ -2,7 +2,7 @@
 //! visible-state glance before each update and triggers short `tachyonfx` effects over
 //! the drawn areas when screens, nodes, details, jumps, modals, or toasts change.
 
-use std::time::Instant;
+use std::time::Duration;
 
 use ratatui::Frame;
 
@@ -55,6 +55,7 @@ const fn modal_discriminant(modal: &Modal) -> u8 {
         Modal::Reconcile { .. } => 7,
         Modal::Reproducer { .. } => 8,
         Modal::Confirm { .. } => 9,
+        Modal::ReconfigureVoters { .. } => 10,
     }
 }
 
@@ -97,8 +98,15 @@ impl Motion {
         }
     }
 
-    /// Render the active slice of all transitions over the freshly drawn `frame`.
-    pub fn render(&mut self, frame: &mut Frame<'_>, model: &Model, areas: &Areas, now: Instant) {
+    /// Render the active slice of all transitions over the freshly drawn `frame`,
+    /// advancing active animations by `elapsed`.
+    pub fn render(
+        &mut self,
+        frame: &mut Frame<'_>,
+        model: &Model,
+        areas: &Areas,
+        elapsed: Duration,
+    ) {
         if !self.transitions.enabled() {
             return;
         }
@@ -106,7 +114,7 @@ impl Motion {
             let after = Glance::of(model);
             self.react(&before, &after, areas);
         }
-        self.transitions.render(frame, now);
+        self.transitions.render(frame, elapsed);
     }
 
     fn react(&mut self, before: &Glance, after: &Glance, areas: &Areas) {

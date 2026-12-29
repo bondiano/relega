@@ -6,6 +6,7 @@ use std::mem::take;
 
 #[cfg(feature = "discord")]
 use relega_discord::{CommandKind, SlashCommandSpec, SlashOptionSpec, SlashOptionType};
+use relega_flow::BgDialogCommand;
 #[cfg(feature = "i18n")]
 use relega_i18n::Catalog;
 #[cfg(all(feature = "discord", feature = "i18n"))]
@@ -14,6 +15,8 @@ use relega_i18n::discord::build_discord_localizations;
 use relega_telegram_types::model::BotCommand;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::ui::OmniAttachment;
 
 /// Static metadata for one argument of an [`OmniCommand`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +95,7 @@ impl OmniCommandSpec {
                 max_value: None,
                 min_length: None,
                 max_length: None,
+                options: Vec::new(),
                 name_localizations: BTreeMap::new(),
                 description_localizations: BTreeMap::new(),
             })
@@ -315,6 +319,28 @@ pub enum OmniEvent {
         /// Field values keyed by field ID.
         values: BTreeMap<String, String>,
     },
+    /// Inbound media / file / voice attachment(s) with optional caption and thread ID.
+    Media {
+        /// Attached media items.
+        attachments: Vec<OmniAttachment>,
+        /// Optional accompanying caption text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+        /// Optional originating thread or forum topic identifier.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+    },
+    /// Emoji reaction added or removed on a message.
+    Reaction {
+        /// Target message identifier on the originating channel.
+        message_id: String,
+        /// Unicode emoji or custom emoji name/ID.
+        emoji: String,
+        /// True if added, false if removed.
+        added: bool,
+    },
+    /// Proactive background dialog command routed strictly through the actor's FIFO mailbox.
+    BgDialog(BgDialogCommand),
 }
 
 impl OmniEvent {

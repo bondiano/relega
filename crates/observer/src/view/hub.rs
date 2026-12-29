@@ -148,7 +148,7 @@ fn draw_menu_rail(
     );
     mouse.scroll(area, ScrollPane::HubMenu);
 
-    let right_hint = Line::styled(" Enter / 1-6 ", palette.dim);
+    let right_hint = Line::styled(" Enter / 1-8 ", palette.dim);
     let inner = pane_with_right(frame, area, "Sections", Some(right_hint), focused, palette);
 
     let total = Screen::TABS.len();
@@ -414,6 +414,8 @@ fn draw_section_preview(frame: &mut Frame<'_>, area: Rect, model: &Model, palett
         Screen::Durable => preview_durable(node, palette),
         Screen::Cluster => preview_cluster(node, palette),
         Screen::Tap => preview_tap(model, palette),
+        Screen::Agents => preview_agents(node, palette),
+        Screen::Channels => preview_channels(node, palette),
     };
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -634,6 +636,70 @@ fn preview_tap(model: &Model, palette: Palette) -> Vec<Line<'static>> {
             ])
         })
         .collect()
+}
+
+fn preview_agents(node: &NodeSlot, palette: Palette) -> Vec<Line<'static>> {
+    let Some(a) = &node.agents else {
+        return vec![Line::styled(
+            "No AgentInspectBackend attached (InspectHost::with_agent).",
+            palette.dim,
+        )];
+    };
+    let hitl = a.runs.iter().filter(|r| r.pending_hitl.is_some()).count();
+    let mut lines = vec![Line::from(vec![
+        Span::styled("Agent Runs  ", palette.dim),
+        Span::styled(
+            format!("{} total · {hitl} HITL waiting", a.runs.len()),
+            palette.accent,
+        ),
+        Span::styled(
+            format!(" · {} MCP servers", a.mcp_servers.len()),
+            palette.dim,
+        ),
+    ])];
+    for run in a.runs.iter().take(4) {
+        lines.push(Line::from(vec![
+            Span::styled(format!("{} ", clean(&run.run_id)), palette.amber),
+            Span::styled(format!("{} ", run.status), palette.dim),
+            Span::raw(format!(
+                "({} steps, {} tok)",
+                run.steps,
+                run.input_tokens + run.output_tokens
+            )),
+        ]));
+    }
+    lines
+}
+
+fn preview_channels(node: &NodeSlot, palette: Palette) -> Vec<Line<'static>> {
+    let Some(c) = &node.channels else {
+        return vec![Line::styled(
+            "No ChannelsInspectBackend attached (InspectHost::with_channels).",
+            palette.dim,
+        )];
+    };
+    let mut lines = vec![Line::from(vec![
+        Span::styled("Omni Channels  ", palette.dim),
+        Span::styled(
+            format!(
+                "{} channels · {} streams · {} /link",
+                c.channels.len(),
+                c.streams.len(),
+                c.linked_accounts.len()
+            ),
+            palette.accent,
+        ),
+    ])];
+    for ch in c.channels.iter().take(4) {
+        lines.push(Line::from(vec![
+            Span::styled(format!("{:<10} ", clean(&ch.channel)), palette.amber),
+            Span::raw(format!(
+                "{} · {} turns · {} err · lag {}ms",
+                ch.status, ch.turns_total, ch.errors_total, ch.lag_ms
+            )),
+        ]));
+    }
+    lines
 }
 
 fn section_badge(model: &Model, screen: Screen) -> (String, Tone) {

@@ -26,6 +26,7 @@ axum = ["dep:relega-axum"]
 i18n = ["dep:relega-i18n"]
 dialog = ["dep:relega-flow"]
 voice = ["dep:relega-discord-voice"]
+voice-mls = ["voice", "relega-discord-voice/mls"]
 lavalink = ["voice", "relega-discord-voice/lavalink"]
 activities = ["dep:relega-discord-activities"]
 

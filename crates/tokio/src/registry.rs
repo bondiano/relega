@@ -3692,6 +3692,7 @@ where
     } else {
         None
     };
+    let trace_id = turn.scope.trace_id();
     task.actor_telemetry()
         .current_turn_start_ms
         .store(0, Ordering::Relaxed);
@@ -3758,6 +3759,7 @@ where
                 elapsed,
                 Some(String::from("timeout")),
                 turn.injected,
+                trace_id,
             );
             LoopControl::Continue
         }
@@ -3920,6 +3922,7 @@ where
                 elapsed,
                 err_kind,
                 turn.injected,
+                trace_id,
             );
             LoopControl::Continue
         }
@@ -3955,6 +3958,7 @@ where
                 elapsed,
                 Some(String::from("panicked")),
                 turn.injected,
+                trace_id,
             );
             let budget = task.config.limits.restart;
             let policy = task.config.limits.panic_policy;
@@ -4010,6 +4014,7 @@ fn record_turn_diagnostics<P, I, R, L, K, S, E, D, M, Out>(
     duration: Duration,
     error_kind: Option<String>,
     injected: bool,
+    trace_id: Option<String>,
 ) where
     K: Eq + Hash + Clone,
 {
@@ -4042,6 +4047,7 @@ fn record_turn_diagnostics<P, I, R, L, K, S, E, D, M, Out>(
             error_kind,
             injected,
             admin_edit: false,
+            trace_id,
         };
         if let Some(rec) = task.actor_telemetry().recorder() {
             rec.push(record.clone());
@@ -4610,6 +4616,7 @@ where
                 error_kind: None,
                 injected: false,
                 admin_edit: true,
+                trace_id: None,
             };
             if let Some(rec) = task.actor_telemetry().recorder() {
                 rec.push(record.clone());
@@ -4672,6 +4679,7 @@ where
                         error_kind: None,
                         injected: false,
                         admin_edit: true,
+                        trace_id: None,
                     };
                     if let Some(rec) = task.actor_telemetry().recorder() {
                         rec.push(record.clone());

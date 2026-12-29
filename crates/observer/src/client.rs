@@ -1,7 +1,5 @@
 //! Async HTTP/1.1 + Unix domain socket + SSE client for `relega-inspect`.
 
-use std::fmt::Write as _;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST};
@@ -10,12 +8,13 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use relega_cluster_net::ClusterTopology;
-use relega_inspect::wire::{
-    ActionResultResponse, ActorDetailResponse, ActorsListResponse, AuditEntry, CompactShardRequest,
-    ErrorResponse, InjectEventRequest, InjectEventResponse, NodeSummaryResponse, PatchStateRequest,
-    PatchStateResponse, ReconcileEffectRequest, ResetStateRequest, RetryHeadRequest,
-    RoutesResponse, RuntimeEventWire, TapEventWire,
+use relega_inspect_wire::ClusterTopology;
+use relega_inspect_wire::wire::{
+    ActionResultResponse, ActorDetailResponse, ActorsListResponse, AgentsSnapshotWire, AuditEntry,
+    ChannelsSnapshotWire, CompactShardRequest, ErrorResponse, HitlDecisionRequestWire,
+    InjectEventRequest, InjectEventResponse, NodeSummaryResponse, PatchStateRequest,
+    PatchStateResponse, ReconcileEffectRequest, ReconfigureVotersRequest, ResetStateRequest,
+    RetryHeadRequest, RoutesResponse, RuntimeEventWire, TapEventWire, TriggerSyncRequest,
 };
 use relega_storage::DurableDiagnostics;
 use serde::Serialize;
@@ -28,91 +27,11 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+pub use crate::target::{
+    ActorsQueryParams, Endpoint, InvalidEndpointUrl, NodeTarget, SseMessage, percent_encode,
+};
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Transport endpoint for a single `relega-inspect` node.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Endpoint {
-    /// HTTP/1.1 over TCP (typically loopback `127.0.0.1:9091`).
-    Tcp {
-        /// Target hostname or IP literal.
-        host: String,
-        /// Target TCP port.
-        port: u16,
-    },
-    /// HTTP/1.1 over a local Unix domain socket.
-    #[cfg(unix)]
-    Uds {
-        /// Filesystem path to the bound socket.
-        path: PathBuf,
-    },
-}
-
-impl Endpoint {
-    /// Parse an HTTP URL such as `http://127.0.0.1:9091` or `127.0.0.1:9091`.
-    pub fn parse_http_url(raw: &str) -> Result<Self, ClientError> {
-        let stripped = raw
-            .trim()
-            .strip_prefix("http://")
-            .unwrap_or_else(|| raw.trim());
-        let authority = stripped.split('/').next().unwrap_or("");
-        if authority.is_empty() {
-            return Err(ClientError::InvalidUrl(raw.to_owned()));
-        }
-        let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-            let Some((h, p_part)) = rest.split_once("]:") else {
-                return Err(ClientError::InvalidUrl(raw.to_owned()));
-            };
-            let port = p_part
-                .parse::<u16>()
-                .map_err(|_| ClientError::InvalidUrl(raw.to_owned()))?;
-            (h.to_owned(), port)
-        } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-            let port = p_str
-                .parse::<u16>()
-                .map_err(|_| ClientError::InvalidUrl(raw.to_owned()))?;
-            (h.to_owned(), port)
-        } else {
-            (authority.to_owned(), 9091)
-        };
-        if host.is_empty() {
-            return Err(ClientError::InvalidUrl(raw.to_owned()));
-        }
-        Ok(Self::Tcp { host, port })
-    }
-
-    fn host_header(&self) -> String {
-        match self {
-            Self::Tcp { host, port } => format!("{host}:{port}"),
-            #[cfg(unix)]
-            Self::Uds { .. } => String::from("localhost"),
-        }
-    }
-
-    /// Short display label for the node switcher bar.
-    #[must_use]
-    pub fn display_label(&self) -> String {
-        match self {
-            Self::Tcp { host, port } => format!("{host}:{port}"),
-            #[cfg(unix)]
-            Self::Uds { path } => path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map_or_else(|| path.display().to_string(), ToOwned::to_owned),
-        }
-    }
-}
-
-/// Configured target node for the multi-node switcher.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NodeTarget {
-    /// Display label in the switcher bar.
-    pub label: String,
-    /// Network or Unix socket endpoint.
-    pub endpoint: Endpoint,
-    /// Optional Bearer authentication token.
-    pub token: Option<String>,
-}
 
 /// Errors produced by [`InspectClient`].
 #[derive(Debug, Error)]
@@ -141,64 +60,10 @@ pub enum ClientError {
     Json(String),
 }
 
-/// Filter parameters for `GET /_relega/actors`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ActorsQueryParams {
-    /// Minimum stuck turn duration in milliseconds.
-    pub stuck_ms: Option<u64>,
-    /// Minimum mailbox depth.
-    pub min_queue: Option<usize>,
-    /// Filter by quarantined state.
-    pub quarantined: Option<bool>,
-    /// Substring search query.
-    pub search: String,
-    /// Sort column (`"key"`, `"queue"`, `"turns"`, `"errors"`, `"latency"`, `"stuck"`).
-    pub sort: &'static str,
-}
-
-impl ActorsQueryParams {
-    fn to_query_string(&self) -> String {
-        let mut qs = String::new();
-        let push_sep = |buf: &mut String| {
-            if buf.is_empty() {
-                buf.push('?');
-            } else {
-                buf.push('&');
-            }
-        };
-        if let Some(ms) = self.stuck_ms {
-            push_sep(&mut qs);
-            let _ = write!(qs, "stuck_ms={ms}");
-        }
-        if let Some(min_q) = self.min_queue {
-            push_sep(&mut qs);
-            let _ = write!(qs, "min_queue={min_q}");
-        }
-        if let Some(q) = self.quarantined {
-            push_sep(&mut qs);
-            let _ = write!(qs, "quarantined={q}");
-        }
-        if !self.search.trim().is_empty() {
-            push_sep(&mut qs);
-            let _ = write!(qs, "q={}", percent_encode(self.search.trim()));
-        }
-        if !self.sort.is_empty() {
-            push_sep(&mut qs);
-            let _ = write!(qs, "sort={}", self.sort);
-        }
-        qs
+impl From<InvalidEndpointUrl> for ClientError {
+    fn from(err: InvalidEndpointUrl) -> Self {
+        Self::InvalidUrl(err.0)
     }
-}
-
-/// Decoded Server-Sent Event pushed from a live `/_relega/events` or `/_relega/actors/{key}/tap` stream.
-#[derive(Clone, Debug)]
-pub enum SseMessage {
-    /// Live turn record from a targeted actor tap.
-    Tap(TapEventWire),
-    /// Structured runtime event from `/_relega/events`.
-    Runtime(RuntimeEventWire),
-    /// Connection status or error notice.
-    Notice(String),
 }
 
 /// Lightweight HTTP/1.1 + UDS client for `relega-inspect`.
@@ -345,6 +210,67 @@ impl InspectClient {
     ) -> Result<ActionResultResponse, ClientError> {
         self.send_json(Method::POST, "/_relega/cluster/compact", req)
             .await
+    }
+
+    /// Call `POST /_relega/cluster/drain`.
+    pub async fn cluster_drain(&self) -> Result<ActionResultResponse, ClientError> {
+        self.post_empty("/_relega/cluster/drain").await
+    }
+
+    /// Call `POST /_relega/cluster/undrain`.
+    pub async fn cluster_undrain(&self) -> Result<ActionResultResponse, ClientError> {
+        self.post_empty("/_relega/cluster/undrain").await
+    }
+
+    /// Call `POST /_relega/cluster/reconfigure`.
+    pub async fn cluster_reconfigure(
+        &self,
+        req: &ReconfigureVotersRequest,
+    ) -> Result<ActionResultResponse, ClientError> {
+        self.send_json(Method::POST, "/_relega/cluster/reconfigure", req)
+            .await
+    }
+
+    /// Call `POST /_relega/cluster/sync`.
+    pub async fn cluster_sync(
+        &self,
+        req: &TriggerSyncRequest,
+    ) -> Result<ActionResultResponse, ClientError> {
+        self.send_json(Method::POST, "/_relega/cluster/sync", req)
+            .await
+    }
+
+    /// Fetch `GET /_relega/cluster/reproducer?shard=...` as plain Rust source text.
+    pub async fn cluster_reproducer(&self, shard: Option<usize>) -> Result<String, ClientError> {
+        let path = shard.map_or_else(
+            || String::from("/_relega/cluster/reproducer"),
+            |id| format!("/_relega/cluster/reproducer?shard={id}"),
+        );
+        let (status, bytes) = self.request_raw(Method::GET, &path, None).await?;
+        if !status.is_success() {
+            return decode_response::<String>(status, &bytes);
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Fetch `GET /_relega/agents`.
+    pub async fn agents(&self) -> Result<AgentsSnapshotWire, ClientError> {
+        self.get_json("/_relega/agents").await
+    }
+
+    /// Call `POST /_relega/agents/{run_id}/hitl`.
+    pub async fn decide_hitl(
+        &self,
+        run_id: &str,
+        req: &HitlDecisionRequestWire,
+    ) -> Result<ActionResultResponse, ClientError> {
+        let path = format!("/_relega/agents/{}/hitl", percent_encode(run_id));
+        self.send_json(Method::POST, &path, req).await
+    }
+
+    /// Fetch `GET /_relega/channels`.
+    pub async fn channels(&self) -> Result<ChannelsSnapshotWire, ClientError> {
+        self.get_json("/_relega/channels").await
     }
 
     /// Spawn a background SSE reader task streaming `/_relega/events` or `/_relega/actors/{key}/tap`.
@@ -521,6 +447,9 @@ impl InspectClient {
                 });
                 Ok(sender)
             }
+            Endpoint::Virtual { name } => Err(ClientError::Connect(format!(
+                "virtual node `{name}` has no HTTP transport"
+            ))),
         }
     }
 }
@@ -561,16 +490,4 @@ fn parse_sse_frame(event_name: &str, data: &str) -> Option<SseMessage> {
             .or_else(|_| serde_json::from_str::<RuntimeEventWire>(data).map(SseMessage::Runtime))
             .ok(),
     }
-}
-
-fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
 }

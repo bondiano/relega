@@ -2,6 +2,7 @@
 //! continues the same conversation across Telegram, Discord, and Web.
 
 use std::future::{Future, ready};
+use std::sync::Arc;
 
 use pretty_assertions::assert_eq;
 use relega_omni::{
@@ -32,6 +33,11 @@ struct NotebookActor;
 
 impl OmniActor for NotebookActor {
     type State = NotebookState;
+    type Deps = ();
+
+    fn deps(&self) -> Arc<Self::Deps> {
+        Arc::new(())
+    }
 
     fn handle(
         &self,

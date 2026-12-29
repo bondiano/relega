@@ -14,25 +14,49 @@ readme = "README.md"
 [lints]
 workspace = true
 
+[features]
+default = ["native"]
+native = [
+    "dep:clap",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:relega-cluster-net",
+    "dep:relega-core",
+    "dep:relega-inspect",
+    "dep:relega-tokio",
+    "dep:tempfile",
+    "dep:tokio",
+    "ratatui/crossterm_0_29",
+]
+
 [[bin]]
 name = "relega-observer"
 path = "src/main.rs"
+required-features = ["native"]
+
+[[test]]
+name = "observer_tui"
+path = "tests/observer_tui.rs"
+required-features = ["native"]
 
 [dependencies]
-clap.workspace = true
-http = "1"
-http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
-tachyonfx = { version = "0.25", default-features = false, features = ["std-duration"] }
-relega-cluster-net.workspace = true
-relega-core = { workspace = true, features = ["std"] }
-relega-inspect.workspace = true
+clap = { workspace = true, optional = true }
+http = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", features = ["client", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+ratatui = { version = "0.30", default-features = false, features = ["std", "layout-cache"] }
+relega-cluster-net = { workspace = true, optional = true }
+relega-core = { workspace = true, features = ["std"], optional = true }
+relega-inspect = { workspace = true, optional = true }
+relega-inspect-wire.workspace = true
 relega-storage.workspace = true
-relega-tokio = { workspace = true, features = ["serde"] }
+relega-tokio = { workspace = true, features = ["serde"], optional = true }
 serde.workspace = true
 serde_json.workspace = true
-tempfile.workspace = true
+tachyonfx = { version = "0.25", default-features = false }
+tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"], optional = true }

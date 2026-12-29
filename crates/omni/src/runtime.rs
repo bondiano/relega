@@ -1,40 +1,62 @@
-//! Shared stateful [`OmniActor`] runtime with per-key turn serialization, persistent
-//! [`KeyValueStore`] state, built-in localized cross-channel `/link` handoff, live pub/sub
-//! turn notifications, and channel adapters for Telegram, Discord, and Web.
+//! Shared stateful [`OmniActor`] runtime with per-key FIFO turn serialization, persistent
+//! [`KeyValueStore`] / [`relega_storage::DurableHost`] / optional `relega_cluster_net::ClusterNode`
+//! execution, `TurnScope` + `Provides<T>` / `Res<T>` DI + `!Sync` [`Grant<G>`], coalesced
+//! durable token streaming, proactive FIFO [`OmniRuntime::push`], [`BgMailboxTarget`] support,
+//! [`FileIdCache`] integration, and live channel telemetry.
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::mem::take;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "cluster")]
+use relega_cluster_net::ClusterNode;
+use relega_core::bot::Provides;
+use relega_core::messaging::DeliveryPolicy;
+use relega_core::router::{Grant, Res};
+use relega_core::scope::TurnScope;
 #[cfg(feature = "discord")]
 use relega_discord::{InteractionEnvelope, InteractionKind};
 #[cfg(feature = "discord")]
 use relega_discord_types::{ChannelId, GuildId};
+use relega_flow::{BgDialogCommand, BgDialogResult, BgError, BgFuture, BgMailboxTarget};
 #[cfg(feature = "i18n")]
 use relega_i18n::Catalog;
-use relega_storage::{KeyValueStore, StorageError};
+use relega_storage::{
+    AdmitOutcome, AdmitRequest, DurableError, DurableHost as _, DynDurableHost, FileIdCache,
+    KeyValueStore, OutboxSpec, StorageError, TurnCommit, TurnCommitKind,
+};
 #[cfg(feature = "telegram")]
 use relega_telegram_types::model::{MaybeInaccessibleMessage, Update};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::channel::{
-    ChannelPeer, IdentityLinker, LinkError, OmniChannel, OmniKey, SessionSharePolicy,
+    ChannelPeer, IdentityLinker, LinkError, OmniChannel, OmniKey, PushTarget, SessionSharePolicy,
 };
 use crate::dialog::{OmniDialog, OmniDialogStep};
 use crate::event::OmniEvent;
 use crate::form::OmniFormSpec;
 use crate::i18n::OmniI18n;
+use crate::stream::{OmniStreamConfig, OmniStreamSpec};
 use crate::sync::KeyMutex;
-use crate::ui::{ChannelOptions, OmniForm, OmniRichText, OmniScreen};
+#[cfg(feature = "telegram")]
+use crate::ui::OmniMediaSource;
+use crate::ui::{
+    ChannelOptions, OmniAttachment, OmniAttachmentKind, OmniForm, OmniRichText, OmniScreen,
+};
+
+/// Boxed `Send` future type used across async `OmniBot`, `OmniDialog`, and `OmniPushSink` hooks.
+pub type OmniFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Outbound portable reply produced by an [`OmniActor`] turn.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reply_kind", rename_all = "snake_case")]
 pub enum OmniReply {
     /// Formatted rich text message with per-channel extra options.
     Text {
@@ -56,6 +78,15 @@ pub enum OmniReply {
         /// Per-channel presentation overrides.
         options: ChannelOptions,
     },
+    /// Portable media attachment (photo, document, voice, audio, video).
+    Attachment {
+        /// Attachment payload and metadata.
+        attachment: OmniAttachment,
+        /// Per-channel presentation overrides.
+        options: ChannelOptions,
+    },
+    /// Coalesced durable token stream (Telegram `sendMessageDraft`, Discord throttled edit, Web WS/SSE).
+    Stream(OmniStreamSpec),
 }
 
 impl OmniReply {
@@ -83,6 +114,47 @@ impl OmniReply {
                 "toast": true,
                 "web": options.web,
             }),
+            Self::Attachment {
+                attachment,
+                options,
+            } => json!({
+                "kind": "attachment",
+                "attachment": attachment.render_web_json(),
+                "web": options.web,
+            }),
+            Self::Stream(spec) => spec.render_web_json(),
+        }
+    }
+
+    /// Encode this reply into ordered durable [`OutboxSpec`] records for `DurableHost`.
+    ///
+    /// - Coalesced [`Self::Stream`] draft/edit frames carry `idempotent = true` so crash
+    ///   recovery resumes cleanly from the last unacknowledged `chunk_seq`.
+    /// - Initial message sends and non-stream outbound replies carry `idempotent = false`
+    ///   (fail-closed `Unknown` on lost responses).
+    #[must_use]
+    pub fn to_outbox_specs(&self, channel: OmniChannel, peer_target: &str) -> Vec<OutboxSpec> {
+        match self {
+            Self::Stream(spec) => {
+                let uses_draft = matches!(channel, OmniChannel::Telegram | OmniChannel::Web);
+                spec.to_outbox_specs(peer_target, uses_draft)
+            }
+            Self::Text { .. }
+            | Self::Screen(_)
+            | Self::Form(_)
+            | Self::Notice { .. }
+            | Self::Attachment { .. } => {
+                let Ok(payload) = serde_json::to_vec(self) else {
+                    return Vec::new();
+                };
+                let idempotent = matches!(self, Self::Screen(s) if s.edit_in_place)
+                    || matches!(self, Self::Notice { .. });
+                vec![OutboxSpec {
+                    target: format!("{channel}:{peer_target}"),
+                    payload,
+                    idempotent,
+                }]
+            }
         }
     }
 }
@@ -99,141 +171,218 @@ pub(crate) enum BotDirective {
     OpenForm(OmniForm),
 }
 
-/// Turn execution context passed to [`OmniActor::handle`], offering portable reply builders,
-/// localization (`ctx.t(...)`), dialog/form helpers, and native channel escape hatches
-/// (`as_telegram()`, `as_discord()`, `as_web()`).
 #[derive(Debug)]
-pub struct OmniCtx {
+struct OmniCtxCore {
     peer: ChannelPeer,
     key: OmniKey,
     native: Option<Value>,
     i18n: OmniI18n,
+    scope: TurnScope,
     locale: Mutex<String>,
     locale_override: Mutex<Option<String>>,
     replies: Mutex<Vec<OmniReply>>,
     directives: Mutex<Vec<BotDirective>>,
 }
 
-impl OmniCtx {
+/// Turn execution context passed to [`OmniActor::handle`], offering typed dependency injection
+/// (`Provides<T>` / `Res<T>`), [`TurnScope`], `!Sync` [`Grant<G>`] minting, portable replies
+/// (text, screens, forms, attachments, durable streams), localization (`ctx.t(...)`), and
+/// native channel escape hatches (`as_telegram()`, `as_discord()`, `as_web()`).
+///
+/// Cheaply [`Clone`]able (`Arc`-backed) so `async move` handlers can capture `ctx` freely
+/// across `.await` points while sharing the exact same replies, directives, and [`TurnScope`].
+#[derive(Debug)]
+pub struct OmniCtx<D = ()> {
+    core: Arc<OmniCtxCore>,
+    deps: Arc<D>,
+}
+
+impl<D> Clone for OmniCtx<D> {
+    fn clone(&self) -> Self {
+        Self {
+            core: Arc::clone(&self.core),
+            deps: Arc::clone(&self.deps),
+        }
+    }
+}
+
+impl<D> OmniCtx<D> {
     fn new(
         peer: ChannelPeer,
         key: OmniKey,
         native: Option<Value>,
         i18n: OmniI18n,
         resolved_locale: String,
+        scope: TurnScope,
+        deps: Arc<D>,
     ) -> Self {
         Self {
-            peer,
-            key,
-            native,
-            i18n,
-            locale: Mutex::new(resolved_locale),
-            locale_override: Mutex::new(None),
-            replies: Mutex::new(Vec::new()),
-            directives: Mutex::new(Vec::new()),
+            core: Arc::new(OmniCtxCore {
+                peer,
+                key,
+                native,
+                i18n,
+                scope,
+                locale: Mutex::new(resolved_locale),
+                locale_override: Mutex::new(None),
+                replies: Mutex::new(Vec::new()),
+                directives: Mutex::new(Vec::new()),
+            }),
+            deps,
         }
     }
 
-    /// Construct a lightweight test context for pure unit tests.
+    /// Construct a lightweight test context for pure unit tests with dependencies `deps`.
     #[must_use]
-    pub fn for_test(peer: ChannelPeer, key: OmniKey, i18n: OmniI18n) -> Self {
+    pub fn for_test_with_deps(peer: ChannelPeer, key: OmniKey, i18n: OmniI18n, deps: D) -> Self {
         let loc = i18n.resolve_locale(None, peer.locale.as_deref());
-        Self::new(peer, key, None, i18n, loc)
+        Self::new(peer, key, None, i18n, loc, TurnScope::new(), Arc::new(deps))
+    }
+
+    /// Borrow a unit-typed view (`OmniCtx<()>`) sharing the exact same replies, directives,
+    /// locale, and [`TurnScope`] (used by channel-agnostic helpers such as [`OmniFormSpec`]).
+    #[must_use]
+    pub fn untyped(&self) -> OmniCtx<()> {
+        OmniCtx {
+            core: Arc::clone(&self.core),
+            deps: Arc::new(()),
+        }
+    }
+
+    /// Shared per-turn [`TurnScope`] carrying trace context, extensions, and turn metadata.
+    #[must_use]
+    pub fn scope(&self) -> &TurnScope {
+        &self.core.scope
+    }
+
+    /// Borrow the full application dependency bundle `D`.
+    #[must_use]
+    pub fn deps(&self) -> &D {
+        &self.deps
+    }
+
+    /// Borrow a single service `T` provided by `D` (`D: Provides<T>`).
+    #[must_use]
+    pub fn provide<T>(&self) -> &T
+    where
+        D: Provides<T>,
+    {
+        <D as Provides<T>>::provide(&self.deps)
+    }
+
+    /// Project a cloned service handle `Res<T>` from `D` (`D: Provides<T>`).
+    #[must_use]
+    pub fn res<T: Clone>(&self) -> Res<T>
+    where
+        D: Provides<T>,
+    {
+        Res(<D as Provides<T>>::provide(&self.deps).clone())
+    }
+
+    /// Wrap an unforgeable authorization proof `G` in a turn-scoped `!Sync` [`Grant<G>`].
+    #[must_use]
+    pub const fn grant<G>(&self, proof: G) -> Grant<G> {
+        Grant::from_proof(proof)
     }
 
     /// Originating channel (`Telegram`, `Discord`, or `Web`).
     #[must_use]
-    pub const fn channel(&self) -> OmniChannel {
-        self.peer.channel()
+    pub fn channel(&self) -> OmniChannel {
+        self.core.peer.channel()
     }
 
-    /// Originating peer metadata.
+    /// Originating peer metadata (including optional `thread_id`).
     #[must_use]
-    pub const fn peer(&self) -> &ChannelPeer {
-        &self.peer
+    pub fn peer(&self) -> &ChannelPeer {
+        &self.core.peer
     }
 
     /// Resolved canonical actor key (either per-channel or shared [`OmniKey::LinkedAccount`]).
     #[must_use]
-    pub const fn key(&self) -> &OmniKey {
-        &self.key
+    pub fn key(&self) -> &OmniKey {
+        &self.core.key
     }
 
     /// Active resolved locale code for this turn (e.g. `"en"` or `"ru"`).
     #[must_use]
     pub fn locale(&self) -> String {
-        self.locale
-            .lock()
-            .map_or_else(|_| self.i18n.default_locale().to_owned(), |g| g.clone())
+        self.core.locale.lock().map_or_else(
+            |_| self.core.i18n.default_locale().to_owned(),
+            |g| g.clone(),
+        )
     }
 
     /// Update the active locale immediately for this turn and persist it in [`crate::bot::OmniSession`].
     pub fn set_locale(&self, locale: impl Into<String>) {
-        let resolved = self.i18n.resolve_locale(Some(&locale.into()), None);
-        if let Ok(mut guard) = self.locale.lock() {
+        let resolved = self.core.i18n.resolve_locale(Some(&locale.into()), None);
+        if let Ok(mut guard) = self.core.locale.lock() {
             guard.clone_from(&resolved);
         }
-        if let Ok(mut guard) = self.locale_override.lock() {
+        if let Ok(mut guard) = self.core.locale_override.lock() {
             *guard = Some(resolved);
         }
     }
 
     pub(crate) fn take_locale_override(&self) -> Option<String> {
-        self.locale_override.lock().ok().and_then(|mut g| g.take())
+        self.core
+            .locale_override
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
     }
 
     pub(crate) fn set_resolved_locale_without_override(&self, locale: String) {
-        if let Ok(mut guard) = self.locale.lock() {
+        if let Ok(mut guard) = self.core.locale.lock() {
             *guard = locale;
         }
     }
 
     pub(crate) fn i18n(&self) -> &OmniI18n {
-        &self.i18n
+        &self.core.i18n
     }
 
     /// Translate `key` using the active turn locale.
     #[must_use]
     pub fn t(&self, key: &str) -> String {
         let loc = self.locale();
-        self.i18n.translate(&loc, key, &[])
+        self.core.i18n.translate(&loc, key, &[])
     }
 
     /// Translate `key` with named interpolation arguments (`{name}`) using the active turn locale.
     #[must_use]
     pub fn t_args(&self, key: &str, args: &[(&str, &str)]) -> String {
         let loc = self.locale();
-        self.i18n.translate(&loc, key, args)
+        self.core.i18n.translate(&loc, key, args)
     }
 
     /// Translate `key` if provided and present; otherwise return `fallback`.
     #[must_use]
     pub fn t_or(&self, key: Option<&str>, fallback: &str) -> String {
         let loc = self.locale();
-        self.i18n.translate_or(&loc, key, fallback)
+        self.core.i18n.translate_or(&loc, key, fallback)
     }
 
     /// Native escape hatch returning the raw Telegram JSON payload when handling a Telegram turn.
     #[must_use]
     pub fn as_telegram(&self) -> Option<&Value> {
-        (self.peer.channel() == OmniChannel::Telegram)
-            .then_some(self.native.as_ref())
+        (self.core.peer.channel() == OmniChannel::Telegram)
+            .then_some(self.core.native.as_ref())
             .flatten()
     }
 
     /// Native escape hatch returning the raw Discord JSON payload when handling a Discord turn.
     #[must_use]
     pub fn as_discord(&self) -> Option<&Value> {
-        (self.peer.channel() == OmniChannel::Discord)
-            .then_some(self.native.as_ref())
+        (self.core.peer.channel() == OmniChannel::Discord)
+            .then_some(self.core.native.as_ref())
             .flatten()
     }
 
     /// Native escape hatch returning the raw Web JSON payload when handling a Web turn.
     #[must_use]
     pub fn as_web(&self) -> Option<&Value> {
-        (self.peer.channel() == OmniChannel::Web)
-            .then_some(self.native.as_ref())
+        (self.core.peer.channel() == OmniChannel::Web)
+            .then_some(self.core.native.as_ref())
             .flatten()
     }
 
@@ -244,23 +393,53 @@ impl OmniCtx {
 
     /// Queue a formatted rich-text reply with per-channel [`ChannelOptions`].
     pub fn reply_rich(&self, text: OmniRichText, options: ChannelOptions) {
-        if let Ok(mut guard) = self.replies.lock() {
+        if let Ok(mut guard) = self.core.replies.lock() {
             guard.push(OmniReply::Text { text, options });
         }
     }
 
     /// Queue a portable [`OmniScreen`] (renders to `InlineKeyboard` / Components V2 / Web JSON).
     pub fn screen(&self, screen: OmniScreen) {
-        if let Ok(mut guard) = self.replies.lock() {
+        if let Ok(mut guard) = self.core.replies.lock() {
             guard.push(OmniReply::Screen(screen));
         }
     }
 
     /// Queue a portable [`OmniForm`] (renders to Discord Modals V2 / Telegram step prompt / Web schema).
     pub fn form(&self, form: OmniForm) {
-        if let Ok(mut guard) = self.replies.lock() {
+        if let Ok(mut guard) = self.core.replies.lock() {
             guard.push(OmniReply::Form(form));
         }
+    }
+
+    /// Queue a portable media attachment (photo, document, voice, audio, video).
+    pub fn attachment(&self, attachment: OmniAttachment, options: ChannelOptions) {
+        if let Ok(mut guard) = self.core.replies.lock() {
+            guard.push(OmniReply::Attachment {
+                attachment,
+                options,
+            });
+        }
+    }
+
+    /// Queue a coalesced durable token stream (`OmniReply::Stream`).
+    pub fn stream(&self, spec: OmniStreamSpec) {
+        if let Ok(mut guard) = self.core.replies.lock() {
+            guard.push(OmniReply::Stream(spec));
+        }
+    }
+
+    /// Convenience helper building and queuing a coalesced durable stream from token chunks.
+    pub fn stream_chunks(
+        &self,
+        stream_id: impl Into<String>,
+        chunks: impl IntoIterator<Item = String>,
+        config: OmniStreamConfig,
+        options: ChannelOptions,
+    ) {
+        self.stream(OmniStreamSpec::from_chunks(
+            stream_id, chunks, config, options,
+        ));
     }
 
     /// Queue a transient toast/ephemeral notice (Telegram callback toast / Discord ephemeral / Web toast).
@@ -277,7 +456,7 @@ impl OmniCtx {
         let options = ChannelOptions::new()
             .with_discord(|d| d.ephemeral = true)
             .with_web(|w| w.toast = true);
-        if let Ok(mut guard) = self.replies.lock() {
+        if let Ok(mut guard) = self.core.replies.lock() {
             guard.push(OmniReply::Notice {
                 text,
                 alert,
@@ -287,15 +466,15 @@ impl OmniCtx {
     }
 
     /// Request opening `D` at its initial window (`D::INITIAL`) inside [`crate::bot::OmniBot`].
-    pub fn open_dialog<D: OmniDialog>(&self) {
-        self.open_dialog_at::<D>(D::INITIAL);
+    pub fn open_dialog<Dg: OmniDialog>(&self) {
+        self.open_dialog_at::<Dg>(Dg::INITIAL);
     }
 
-    /// Request opening `D` directly at `step` inside [`crate::bot::OmniBot`].
-    pub fn open_dialog_at<D: OmniDialog>(&self, step: D::Step) {
-        if let Ok(mut guard) = self.directives.lock() {
+    /// Request opening `Dg` directly at `step` inside [`crate::bot::OmniBot`].
+    pub fn open_dialog_at<Dg: OmniDialog>(&self, step: Dg::Step) {
+        if let Ok(mut guard) = self.core.directives.lock() {
             guard.push(BotDirective::OpenDialog {
-                dialog_id: D::ID.to_owned(),
+                dialog_id: Dg::ID.to_owned(),
                 step_wire: step.wire_id().to_owned(),
             });
         }
@@ -303,48 +482,54 @@ impl OmniCtx {
 
     /// Request re-rendering the currently active dialog (e.g. after `/lang` switches locale).
     pub fn refresh_dialog(&self) {
-        if let Ok(mut guard) = self.directives.lock() {
+        if let Ok(mut guard) = self.core.directives.lock() {
             guard.push(BotDirective::RefreshDialog);
         }
     }
 
     /// Request closing the currently active dialog.
     pub fn close_dialog(&self) {
-        if let Ok(mut guard) = self.directives.lock() {
+        if let Ok(mut guard) = self.core.directives.lock() {
             guard.push(BotDirective::CloseDialog);
         }
     }
 
     /// Request opening a typed [`OmniFormSpec`] form from a command or bot-level handler.
     pub fn open_form<F: OmniFormSpec>(&self) {
-        let built = F::build_form(self);
-        if let Ok(mut guard) = self.directives.lock() {
+        let built = F::build_form(&self.untyped());
+        if let Ok(mut guard) = self.core.directives.lock() {
             guard.push(BotDirective::OpenForm(built));
         }
     }
 
     pub(crate) fn take_directives(&self) -> Vec<BotDirective> {
-        self.directives
+        self.core
+            .directives
             .lock()
             .map(|mut g| take(&mut *g))
             .unwrap_or_default()
     }
 
     pub(crate) fn take_replies(&self) -> Vec<OmniReply> {
-        self.replies
+        self.core
+            .replies
             .lock()
             .map(|mut g| take(&mut *g))
             .unwrap_or_default()
     }
 
     pub(crate) fn set_replies(&self, next: Vec<OmniReply>) {
-        if let Ok(mut guard) = self.replies.lock() {
+        if let Ok(mut guard) = self.core.replies.lock() {
             *guard = next;
         }
     }
+}
 
-    fn into_replies(self) -> Vec<OmniReply> {
-        self.replies.into_inner().unwrap_or_default()
+impl OmniCtx<()> {
+    /// Construct a lightweight test context with `()` dependencies for pure unit tests.
+    #[must_use]
+    pub fn for_test(peer: ChannelPeer, key: OmniKey, i18n: OmniI18n) -> Self {
+        Self::for_test_with_deps(peer, key, i18n, ())
     }
 }
 
@@ -352,6 +537,11 @@ impl OmniCtx {
 pub trait OmniActor: Send + Sync {
     /// Durable state persisted across turns and shared across linked channels.
     type State: Default + Clone + Serialize + DeserializeOwned + Send + Sync;
+    /// Application dependency bundle exposed via [`OmniCtx::deps`] / [`OmniCtx::provide`] / [`OmniCtx::res`].
+    type Deps: Send + Sync + 'static;
+
+    /// Shared dependency handle attached to every turn's [`OmniCtx`].
+    fn deps(&self) -> Arc<Self::Deps>;
 
     /// Optional hook allowing [`OmniRuntime`] to read the user's persisted locale preference
     /// (used for built-in `/link` replies as well as turn context initialization).
@@ -363,9 +553,20 @@ pub trait OmniActor: Send + Sync {
     fn handle(
         &self,
         state: &mut Self::State,
-        ctx: &OmniCtx,
+        ctx: &OmniCtx<Self::Deps>,
         event: OmniEvent,
     ) -> impl Future<Output = ()> + Send;
+}
+
+/// Object-safe outbound channel delivery sink invoked by proactive [`OmniRuntime::push`]
+/// and [`BgManager`](relega_flow::BgManager) background updates.
+pub trait OmniPushSink: Send + Sync {
+    /// Deliver `replies` proactively to `peer` on this channel.
+    fn deliver_push<'a>(
+        &'a self,
+        peer: &'a ChannelPeer,
+        replies: &'a [OmniReply],
+    ) -> OmniFuture<'a, Result<(), String>>;
 }
 
 /// Errors produced by [`OmniRuntime`].
@@ -375,12 +576,18 @@ pub enum OmniError {
     /// Storage backend error.
     #[error("omni storage error: {0}")]
     Storage(#[from] StorageError),
+    /// Durable host error.
+    #[error("omni durable host error: {0}")]
+    Durable(#[from] DurableError),
     /// Account linking error.
     #[error("omni identity link error: {0}")]
     Link(#[from] LinkError),
     /// State JSON codec error.
     #[error("omni state serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    /// Proactive push sink delivery error.
+    #[error("omni push delivery error: {0}")]
+    Push(String),
 }
 
 /// Result of executing one turn inside [`OmniRuntime`].
@@ -412,13 +619,165 @@ pub struct OmniTurnUpdate {
     pub state_json: Value,
 }
 
+/// Per-channel runtime health and throughput snapshot (feeds `relega-inspect` / `relega-observer`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmniChannelTelemetry {
+    /// Channel label (`"telegram"`, `"discord"`, `"web"`).
+    pub channel: String,
+    /// Total turns dispatched from this channel.
+    pub turns_total: u64,
+    /// Total turn or push delivery errors observed on this channel.
+    pub errors_total: u64,
+    /// Total proactive pushes delivered to this channel.
+    pub pushes_total: u64,
+    /// Total coalesced durable stream frames emitted on this channel.
+    pub stream_frames_total: u64,
+    /// Last activity epoch milliseconds (`0` if idle since start).
+    pub last_activity_ms: u64,
+}
+
+/// Summary of one recent or active coalesced durable stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveStreamSummary {
+    /// Stream identifier.
+    pub stream_id: String,
+    /// Owning canonical [`OmniKey`] string.
+    pub key: String,
+    /// Channel delivering this stream.
+    pub channel: String,
+    /// Highest coalesced chunk sequence emitted.
+    pub last_chunk_seq: u64,
+    /// Whether the final frame has been committed.
+    pub finalized: bool,
+    /// Whether generation was cancelled by the user.
+    pub cancelled: bool,
+}
+
+/// Summary of one cross-channel linked account binding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedAccountSummary {
+    /// Unified account identifier (`acc_...`).
+    pub account_id: String,
+    /// Linked canonical user identities (`tg:...`, `dc:...`, `web:...`).
+    pub identities: Vec<String>,
+}
+
+/// Full live omni-channel snapshot exposed to `relega-inspect` and `relega-observer` `8:Channels`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmniChannelsSnapshot {
+    /// Per-channel telemetry rows.
+    pub channels: Vec<OmniChannelTelemetry>,
+    /// Active and recently completed durable streams.
+    pub streams: Vec<ActiveStreamSummary>,
+    /// Known linked cross-channel accounts.
+    pub linked_accounts: Vec<LinkedAccountSummary>,
+    /// Whether a `DurableHost` outbox backend is attached.
+    pub durable_enabled: bool,
+    /// Whether a `ClusterNode` replication backend is attached.
+    pub cluster_enabled: bool,
+}
+
+#[derive(Default)]
+struct OmniTelemetryState {
+    channels: RwLock<BTreeMap<OmniChannel, OmniChannelTelemetry>>,
+    streams: RwLock<Vec<ActiveStreamSummary>>,
+}
+
+impl OmniTelemetryState {
+    fn record_turn(&self, channel: OmniChannel, replies: &[OmniReply], key: &OmniKey, ok: bool) {
+        let now_ms = now_epoch_ms();
+        let mut frame_count = 0_u64;
+        let mut stream_summaries = Vec::new();
+        for reply in replies {
+            if let OmniReply::Stream(spec) = reply {
+                frame_count = frame_count.saturating_add(spec.frames.len() as u64);
+                if let Some(last) = spec.frames.last() {
+                    stream_summaries.push(ActiveStreamSummary {
+                        stream_id: spec.stream_id.clone(),
+                        key: key.to_string(),
+                        channel: channel.as_str().to_owned(),
+                        last_chunk_seq: last.chunk_seq,
+                        finalized: last.is_final,
+                        cancelled: last.cancelled,
+                    });
+                }
+            }
+        }
+        {
+            let mut guard = self
+                .channels
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let row = guard
+                .entry(channel)
+                .or_insert_with(|| OmniChannelTelemetry {
+                    channel: channel.as_str().to_owned(),
+                    ..OmniChannelTelemetry::default()
+                });
+            row.turns_total = row.turns_total.saturating_add(1);
+            if !ok {
+                row.errors_total = row.errors_total.saturating_add(1);
+            }
+            row.stream_frames_total = row.stream_frames_total.saturating_add(frame_count);
+            row.last_activity_ms = now_ms;
+        }
+        if !stream_summaries.is_empty() {
+            let mut guard = self.streams.write().unwrap_or_else(PoisonError::into_inner);
+            for summary in stream_summaries {
+                if let Some(existing) = guard.iter_mut().find(|s| s.stream_id == summary.stream_id)
+                {
+                    *existing = summary;
+                } else {
+                    if guard.len() >= 64 {
+                        guard.remove(0);
+                    }
+                    guard.push(summary);
+                }
+            }
+        }
+    }
+
+    fn record_push(&self, channel: OmniChannel, ok: bool) {
+        let now_ms = now_epoch_ms();
+        let mut guard = self
+            .channels
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let row = guard
+            .entry(channel)
+            .or_insert_with(|| OmniChannelTelemetry {
+                channel: channel.as_str().to_owned(),
+                ..OmniChannelTelemetry::default()
+            });
+        row.pushes_total = row.pushes_total.saturating_add(1);
+        if !ok {
+            row.errors_total = row.errors_total.saturating_add(1);
+        }
+        row.last_activity_ms = now_ms;
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+struct OmniDurableBinding {
+    host: DynDurableHost,
+    owner_id: String,
+    owner_epoch: u64,
+    inbox_capacity: usize,
+    receipt_ttl: Option<Duration>,
+}
+
 type TurnSubscriber = Arc<dyn Fn(&OmniTurnUpdate) + Send + Sync>;
 
 /// Persistent multi-channel runtime hosting one [`OmniActor`] simultaneously across
-/// Telegram, Discord, and Web over any [`KeyValueStore`].
-///
-/// Guarantees per-[`OmniKey`] turn serialization, atomic `/link` account migration,
-/// localized built-in `/link` replies, and live pub/sub fan-out for WebSocket clients.
+/// Telegram, Discord, and Web over [`KeyValueStore`], optional [`DynDurableHost`]
+/// (two-transaction durable turns + coalesced outbox streaming), optional
+/// `relega_cluster_net::ClusterNode`, [`FileIdCache`], proactive FIFO [`Self::push`],
+/// and [`BgMailboxTarget`] live-dialog updates.
 pub struct OmniRuntime<A, S> {
     actor: A,
     store: S,
@@ -430,6 +789,12 @@ pub struct OmniRuntime<A, S> {
     locks: KeyMutex,
     next_turn_id: AtomicU64,
     subscribers: Mutex<Vec<TurnSubscriber>>,
+    durable: Option<OmniDurableBinding>,
+    #[cfg(feature = "cluster")]
+    cluster: Option<Arc<ClusterNode>>,
+    file_cache: Option<FileIdCache<S>>,
+    push_sinks: RwLock<BTreeMap<OmniChannel, Arc<dyn OmniPushSink>>>,
+    telemetry: Arc<OmniTelemetryState>,
 }
 
 impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
@@ -448,6 +813,12 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
             locks: KeyMutex::new(),
             next_turn_id: AtomicU64::new(1),
             subscribers: Mutex::new(Vec::new()),
+            durable: None,
+            #[cfg(feature = "cluster")]
+            cluster: None,
+            file_cache: None,
+            push_sinks: RwLock::new(BTreeMap::new()),
+            telemetry: Arc::new(OmniTelemetryState::default()),
         }
     }
 
@@ -487,6 +858,62 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
         self
     }
 
+    /// Attach a transactional [`DynDurableHost`] (`MemoryDurableHost`, `SqliteDurableHost`,
+    /// `PostgresDurableHost`) so every turn commits state snapshots and outbox effects
+    /// (including coalesced `OmniReply::Stream` frames) atomically under owner fencing.
+    #[must_use]
+    pub fn with_durable_host(
+        mut self,
+        host: DynDurableHost,
+        owner_id: impl Into<String>,
+        owner_epoch: u64,
+    ) -> Self {
+        self.durable = Some(OmniDurableBinding {
+            host,
+            owner_id: owner_id.into(),
+            owner_epoch,
+            inbox_capacity: 512,
+            receipt_ttl: Some(Duration::from_secs(3_600)),
+        });
+        self
+    }
+
+    /// Attach a live replicated [`ClusterNode`] for multi-node canonical `OmniKey` routing.
+    #[cfg(feature = "cluster")]
+    #[must_use]
+    pub fn with_cluster(mut self, cluster: Arc<ClusterNode>) -> Self {
+        self.cluster = Some(cluster);
+        self
+    }
+
+    /// Attach a cross-channel [`FileIdCache`] for transparent media reuse across channels.
+    #[must_use]
+    pub fn with_file_cache(mut self, cache: FileIdCache<S>) -> Self {
+        self.file_cache = Some(cache);
+        self
+    }
+
+    /// Borrow the attached [`FileIdCache`], if configured.
+    #[must_use]
+    pub const fn file_cache(&self) -> Option<&FileIdCache<S>> {
+        self.file_cache.as_ref()
+    }
+
+    /// Borrow the attached [`DynDurableHost`], if configured.
+    #[must_use]
+    pub fn durable_host(&self) -> Option<&DynDurableHost> {
+        self.durable.as_ref().map(|d| &d.host)
+    }
+
+    /// Register an outbound [`OmniPushSink`] for proactive [`Self::push`] and [`BgManager`](relega_flow::BgManager)
+    /// updates on `channel`.
+    pub fn register_push_sink(&self, channel: OmniChannel, sink: Arc<dyn OmniPushSink>) {
+        self.push_sinks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(channel, sink);
+    }
+
     /// Borrow the attached [`OmniI18n`] translator.
     #[must_use]
     pub const fn i18n(&self) -> &OmniI18n {
@@ -519,10 +946,57 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
 
     /// Read the current persisted state for `key`, or `A::State::default()` if absent.
     pub async fn load_state(&self, key: &OmniKey) -> Result<A::State, OmniError> {
+        if let Some(durable) = &self.durable
+            && let Some(actor) = durable.host.actor(&key.storage_key()).await?
+            && !actor.snapshot.is_empty()
+        {
+            return Ok(serde_json::from_slice(&actor.snapshot)?);
+        }
         let Some(raw) = self.store.get(&key.storage_key()).await? else {
             return Ok(A::State::default());
         };
         Ok(serde_json::from_slice(&raw)?)
+    }
+
+    /// Collect a live omni-channel telemetry snapshot (channel stats, active streams, `/link` bindings).
+    #[must_use]
+    pub fn channels_snapshot(&self) -> OmniChannelsSnapshot {
+        let channels = self
+            .telemetry
+            .channels
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        let streams = self
+            .telemetry
+            .streams
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut by_acc: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (uid, acc) in self.linker.cached_bindings() {
+            by_acc.entry(acc).or_default().push(uid.canonical_id());
+        }
+        let linked_accounts = by_acc
+            .into_iter()
+            .map(|(account_id, identities)| LinkedAccountSummary {
+                account_id,
+                identities,
+            })
+            .collect();
+        #[cfg(feature = "cluster")]
+        let cluster_enabled = self.cluster.is_some();
+        #[cfg(not(feature = "cluster"))]
+        let cluster_enabled = false;
+        OmniChannelsSnapshot {
+            channels,
+            streams,
+            linked_accounts,
+            durable_enabled: self.durable.is_some(),
+            cluster_enabled,
+        }
     }
 
     /// Dispatch one inbound event from Telegram, Discord, or Web through the shared [`OmniActor`].
@@ -532,44 +1006,193 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
         event: OmniEvent,
         native: Option<Value>,
     ) -> Result<OmniTurnResult<A::State>, OmniError> {
+        self.dispatch_with_scope(peer, event, native, TurnScope::new())
+            .await
+    }
+
+    /// Dispatch one inbound event carrying an explicit [`TurnScope`] (e.g. W3C trace context).
+    pub async fn dispatch_with_scope(
+        &self,
+        peer: ChannelPeer,
+        event: OmniEvent,
+        native: Option<Value>,
+        scope: TurnScope,
+    ) -> Result<OmniTurnResult<A::State>, OmniError> {
         let source_channel = peer.channel();
 
         if self.auto_handle_link_command
             && let OmniEvent::Command { name, args, .. } = &event
             && name == "link"
         {
-            let res = self.handle_builtin_link(peer, args).await?;
+            let res = self.handle_builtin_link(peer, args, scope).await?;
+            self.telemetry
+                .record_turn(source_channel, &res.replies, &res.key, true);
             self.notify_subscribers(&res, source_channel);
             return Ok(res);
         }
 
         let key = self.linker.resolve_key(&peer, self.policy).await?;
         let _lane = self.locks.lock(key.storage_key()).await;
+        let _ = self.linker.record_peer(&key, &peer).await;
 
         let mut state = self.load_state(&key).await?;
         let resolved_locale = self
             .i18n
             .resolve_locale(A::saved_locale(&state), peer.locale.as_deref());
         let ctx = OmniCtx::new(
-            peer,
+            peer.clone(),
             key.clone(),
             native,
             self.i18n.clone(),
             resolved_locale,
+            scope,
+            self.actor.deps(),
         );
         self.actor.handle(&mut state, &ctx, event).await;
+        let replies = ctx.take_replies();
         let encoded = serde_json::to_vec(&state)?;
-        self.store.set(&key.storage_key(), &encoded, None).await?;
+
+        self.persist_turn_state(&key, &peer, &encoded, &replies)
+            .await?;
 
         let turn_id = self.next_turn_id.fetch_add(1, Ordering::Relaxed);
         let result = OmniTurnResult {
             turn_id,
             key,
             state,
-            replies: ctx.into_replies(),
+            replies,
         };
+        self.telemetry
+            .record_turn(source_channel, &result.replies, &result.key, true);
         self.notify_subscribers(&result, source_channel);
         Ok(result)
+    }
+
+    /// Proactively push `replies` to `key` strictly through its FIFO actor mailbox, selecting
+    /// target channel peers according to `target` (`LastActive`, `AllLinked`, `Specific`, or
+    /// `PreferredOrder`).
+    pub async fn push(
+        &self,
+        key: OmniKey,
+        target: PushTarget,
+        replies: Vec<OmniReply>,
+    ) -> Result<Vec<ChannelPeer>, OmniError> {
+        let _lane = self.locks.lock(key.storage_key()).await;
+        let peers_record = self.linker.load_peers(&key).await?;
+        let targets = peers_record.select(&target);
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let state = self.load_state(&key).await?;
+        let encoded = serde_json::to_vec(&state)?;
+
+        for peer in &targets {
+            self.persist_turn_state(&key, peer, &encoded, &replies)
+                .await?;
+            let sink = self
+                .push_sinks
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&peer.channel())
+                .cloned();
+            if let Some(sink) = sink {
+                match sink.deliver_push(peer, &replies).await {
+                    Ok(()) => self.telemetry.record_push(peer.channel(), true),
+                    Err(err) => {
+                        self.telemetry.record_push(peer.channel(), false);
+                        return Err(OmniError::Push(err));
+                    }
+                }
+            } else {
+                self.telemetry.record_push(peer.channel(), true);
+            }
+        }
+
+        let turn_id = self.next_turn_id.fetch_add(1, Ordering::Relaxed);
+        let source_channel = targets
+            .first()
+            .map_or(OmniChannel::Web, ChannelPeer::channel);
+        let result = OmniTurnResult {
+            turn_id,
+            key,
+            state,
+            replies,
+        };
+        self.notify_subscribers(&result, source_channel);
+        Ok(targets)
+    }
+
+    async fn persist_turn_state(
+        &self,
+        key: &OmniKey,
+        peer: &ChannelPeer,
+        encoded_state: &[u8],
+        replies: &[OmniReply],
+    ) -> Result<(), OmniError> {
+        self.store
+            .set(&key.storage_key(), encoded_state, None)
+            .await?;
+
+        if let Some(durable) = &self.durable {
+            let addr = key.storage_key();
+            let actor = match durable.host.actor(&addr).await? {
+                Some(existing)
+                    if existing.owner_id == durable.owner_id
+                        && existing.owner_epoch == durable.owner_epoch =>
+                {
+                    existing
+                }
+                _ => {
+                    durable
+                        .host
+                        .claim_owner(&addr, &durable.owner_id, durable.owner_epoch)
+                        .await?
+                }
+            };
+            let turn_nonce = self.next_turn_id.load(Ordering::Relaxed);
+            let receipt_key = format!("omni:{addr}:{}:{turn_nonce}", actor.revision);
+            let admit = durable
+                .host
+                .admit(&AdmitRequest {
+                    address: addr.clone(),
+                    receipt_key,
+                    codec: String::from("relega.omni.turn.v2"),
+                    payload: Vec::new(),
+                    policy: DeliveryPolicy::AtLeastOnce,
+                    source_id: None,
+                    source_stream: None,
+                    inbox_capacity: durable.inbox_capacity,
+                })
+                .await?;
+            let seq = match admit {
+                AdmitOutcome::Accepted { seq, .. } | AdmitOutcome::Duplicate { seq, .. } => seq,
+            };
+            let mut effects = Vec::new();
+            for reply in replies {
+                effects.extend(reply.to_outbox_specs(peer.channel(), &peer.conversation_id));
+            }
+            let _ = durable
+                .host
+                .complete_turn(TurnCommit {
+                    address: addr,
+                    expected_seq: seq,
+                    expected_revision: actor.revision,
+                    owner_id: durable.owner_id.clone(),
+                    owner_epoch: durable.owner_epoch,
+                    kind: TurnCommitKind::Commit {
+                        schema_version: 2,
+                        next_snapshot: encoded_state.to_vec(),
+                        cached_reply: None,
+                        operation_key: None,
+                        facts: Vec::new(),
+                        effects,
+                    },
+                    receipt_ttl: durable.receipt_ttl,
+                })
+                .await?;
+        }
+        Ok(())
     }
 
     fn notify_subscribers(&self, result: &OmniTurnResult<A::State>, source_channel: OmniChannel) {
@@ -594,10 +1217,15 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "atomic /link begin & complete with old-key drain, state migration, and peer merge"
+    )]
     async fn handle_builtin_link(
         &self,
         peer: ChannelPeer,
         args: &[(String, String)],
+        scope: TurnScope,
     ) -> Result<OmniTurnResult<A::State>, OmniError> {
         let supplied_code = args
             .first()
@@ -605,15 +1233,31 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
             .filter(|s| !s.is_empty());
 
         if let Some(code) = supplied_code {
+            let old_key = self.linker.resolve_key(&peer, self.policy).await?;
             match self.linker.complete_link(code, &peer.user).await {
                 Ok(account_id) => {
                     let key = OmniKey::LinkedAccount(account_id.clone());
+                    let _old_lane = if old_key == key {
+                        None
+                    } else {
+                        Some(self.locks.lock(old_key.storage_key()).await)
+                    };
                     let _lane = self.locks.lock(key.storage_key()).await;
+                    let _ = self.linker.migrate_peers(&old_key, &key).await;
+                    let _ = self.linker.record_peer(&key, &peer).await;
                     let state = self.load_state(&key).await?;
                     let locale = self
                         .i18n
                         .resolve_locale(A::saved_locale(&state), peer.locale.as_deref());
-                    let ctx = OmniCtx::new(peer, key.clone(), None, self.i18n.clone(), locale);
+                    let ctx = OmniCtx::new(
+                        peer,
+                        key.clone(),
+                        None,
+                        self.i18n.clone(),
+                        locale,
+                        scope,
+                        self.actor.deps(),
+                    );
                     let msg = ctx.t_args("omni.link.linked", &[("account_id", &account_id)]);
                     ctx.reply_rich(
                         OmniRichText::plain(msg),
@@ -624,17 +1268,25 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
                         turn_id,
                         key,
                         state,
-                        replies: ctx.into_replies(),
+                        replies: ctx.take_replies(),
                     });
                 }
                 Err(LinkError::InvalidOrExpiredCode) => {
-                    let key = self.linker.resolve_key(&peer, self.policy).await?;
+                    let key = old_key;
                     let _lane = self.locks.lock(key.storage_key()).await;
                     let state = self.load_state(&key).await?;
                     let locale = self
                         .i18n
                         .resolve_locale(A::saved_locale(&state), peer.locale.as_deref());
-                    let ctx = OmniCtx::new(peer, key.clone(), None, self.i18n.clone(), locale);
+                    let ctx = OmniCtx::new(
+                        peer,
+                        key.clone(),
+                        None,
+                        self.i18n.clone(),
+                        locale,
+                        scope,
+                        self.actor.deps(),
+                    );
                     let msg = ctx.t("omni.link.invalid");
                     ctx.reply_rich(
                         OmniRichText::plain(msg),
@@ -645,30 +1297,44 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
                         turn_id,
                         key,
                         state,
-                        replies: ctx.into_replies(),
+                        replies: ctx.take_replies(),
                     });
                 }
                 Err(other) => return Err(OmniError::Link(other)),
             }
         }
 
-        // Migrate any existing per-channel state onto the newly issued LinkedAccount key.
+        // Drain the old PerChannel key and atomically migrate existing state + peers onto LinkedAccount.
         let prior_key = self.linker.resolve_key(&peer, self.policy).await?;
         let _prior_lane = self.locks.lock(prior_key.storage_key()).await;
         let prior_state = self.load_state(&prior_key).await?;
         let tok = self.linker.begin_link(&peer.user, self.link_ttl).await?;
         let linked_key = OmniKey::LinkedAccount(tok.account_id.clone());
+        let _linked_lane = if prior_key == linked_key {
+            None
+        } else {
+            Some(self.locks.lock(linked_key.storage_key()).await)
+        };
+        let _ = self.linker.migrate_peers(&prior_key, &linked_key).await;
+        let _ = self.linker.record_peer(&linked_key, &peer).await;
         if prior_key != linked_key && self.store.get(&linked_key.storage_key()).await?.is_none() {
             let encoded = serde_json::to_vec(&prior_state)?;
-            self.store
-                .set(&linked_key.storage_key(), &encoded, None)
+            self.persist_turn_state(&linked_key, &peer, &encoded, &[])
                 .await?;
         }
         let state = self.load_state(&linked_key).await?;
         let locale = self
             .i18n
             .resolve_locale(A::saved_locale(&state), peer.locale.as_deref());
-        let ctx = OmniCtx::new(peer, linked_key.clone(), None, self.i18n.clone(), locale);
+        let ctx = OmniCtx::new(
+            peer,
+            linked_key.clone(),
+            None,
+            self.i18n.clone(),
+            locale,
+            scope,
+            self.actor.deps(),
+        );
         let msg = ctx.t_args("omni.link.prompt", &[("code", &tok.code)]);
         ctx.reply_rich(
             OmniRichText::plain(msg),
@@ -679,9 +1345,120 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
             turn_id,
             key: linked_key,
             state,
-            replies: ctx.into_replies(),
+            replies: ctx.take_replies(),
         })
     }
+}
+
+/// `TurnScope` extension populated by [`crate::bot::OmniBot`] when handling [`OmniEvent::BgDialog`].
+#[derive(Clone, Debug)]
+pub(crate) struct BgDialogTurnResult(pub(crate) BgDialogResult);
+
+impl<A, S> BgMailboxTarget for OmniRuntime<A, S>
+where
+    A: OmniActor + 'static,
+    S: KeyValueStore + Clone + 'static,
+{
+    fn enqueue_bg_command(
+        &self,
+        cmd: BgDialogCommand,
+    ) -> BgFuture<'_, Result<BgDialogResult, BgError>> {
+        Box::pin(async move {
+            let key = parse_omni_key_string(&cmd.session_key);
+            let _lane = self.locks.lock(key.storage_key()).await;
+            let peers = self
+                .linker
+                .load_peers(&key)
+                .await
+                .map_err(|e| BgError::Dispatch(e.to_string()))?;
+            let peer = peers
+                .last_active
+                .clone()
+                .unwrap_or_else(|| ChannelPeer::web("bg", cmd.session_key.clone()));
+
+            let mut state = self
+                .load_state(&key)
+                .await
+                .map_err(|e| BgError::Codec(e.to_string()))?;
+            let resolved_locale = self
+                .i18n
+                .resolve_locale(A::saved_locale(&state), peer.locale.as_deref());
+            let scope = TurnScope::new();
+            let ctx = OmniCtx::new(
+                peer.clone(),
+                key.clone(),
+                None,
+                self.i18n.clone(),
+                resolved_locale,
+                scope.clone(),
+                self.actor.deps(),
+            );
+            self.actor
+                .handle(&mut state, &ctx, OmniEvent::BgDialog(cmd))
+                .await;
+            let replies = ctx.take_replies();
+            let encoded = serde_json::to_vec(&state).map_err(|e| BgError::Codec(e.to_string()))?;
+            self.persist_turn_state(&key, &peer, &encoded, &replies)
+                .await
+                .map_err(|e| BgError::Dispatch(e.to_string()))?;
+
+            if !replies.is_empty() {
+                let sink = self
+                    .push_sinks
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&peer.channel())
+                    .cloned();
+                if let Some(sink) = sink {
+                    let _ = sink.deliver_push(&peer, &replies).await;
+                }
+            }
+
+            let turn_id = self.next_turn_id.fetch_add(1, Ordering::Relaxed);
+            let turn_res = OmniTurnResult {
+                turn_id,
+                key,
+                state,
+                replies,
+            };
+            self.notify_subscribers(&turn_res, peer.channel());
+
+            let outcome = scope.get::<BgDialogTurnResult>().map_or(
+                BgDialogResult {
+                    applied: false,
+                    new_revision: None,
+                    active_window: None,
+                },
+                |r| r.0,
+            );
+            Ok(outcome)
+        })
+    }
+}
+
+fn parse_omni_key_string(raw: &str) -> OmniKey {
+    if let Some(acc) = raw.strip_prefix("account:") {
+        return OmniKey::LinkedAccount(acc.to_owned());
+    }
+    if let Some(scope) = raw.strip_prefix("telegram:") {
+        return OmniKey::PerChannel {
+            channel: OmniChannel::Telegram,
+            scope: scope.to_owned(),
+        };
+    }
+    if let Some(scope) = raw.strip_prefix("discord:") {
+        return OmniKey::PerChannel {
+            channel: OmniChannel::Discord,
+            scope: scope.to_owned(),
+        };
+    }
+    if let Some(scope) = raw.strip_prefix("web:") {
+        return OmniKey::PerChannel {
+            channel: OmniChannel::Web,
+            scope: scope.to_owned(),
+        };
+    }
+    OmniKey::LinkedAccount(raw.to_owned())
 }
 
 /// Telegram callback query coordinates extracted for `answerCallbackQuery` and edit-in-place.
@@ -713,30 +1490,120 @@ pub fn telegram_callback_info(update: &Update) -> Option<TelegramCallbackInfo> {
     })
 }
 
-/// Adapt an incoming Telegram [`Update`] into `(ChannelPeer, OmniEvent, Value)`.
+/// Adapt an incoming Telegram [`Update`] into `(ChannelPeer, OmniEvent, Value)`,
+/// supporting text, slash commands, callback buttons, media/voice/document attachments,
+/// forum topic `message_thread_id`, and message reactions.
 #[cfg(feature = "telegram")]
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "normalizes Telegram messages, media, captions, threads, callbacks, and reactions"
+)]
 pub fn telegram_event_from_update(update: &Update) -> Option<(ChannelPeer, OmniEvent, Value)> {
     let raw = serde_json::to_value(update).ok()?;
     if let Some(msg) = &update.message {
         let user = msg.from.as_ref()?;
-        let text = msg.text.as_deref()?;
         let mut peer = ChannelPeer::telegram(msg.chat.id, user.id);
         peer.display_name = Some(user.first_name.clone());
         peer.locale.clone_from(&user.language_code);
-        return Some((peer, OmniEvent::from_text(text), raw));
+        peer.thread_id = msg.message_thread_id.map(|t| t.to_string());
+
+        if let Some(text) = msg.text.as_deref() {
+            return Some((peer, OmniEvent::from_text(text), raw));
+        }
+        let mut attachments = Vec::new();
+        if let Some(photos) = &msg.photo
+            && let Some(best) = photos.last()
+        {
+            attachments.push(OmniAttachment {
+                kind: OmniAttachmentKind::Photo,
+                source: OmniMediaSource::ChannelFileId {
+                    channel: OmniChannel::Telegram,
+                    file_id: best.file_id.clone(),
+                },
+                caption: msg.caption.clone(),
+            });
+        }
+        if let Some(doc) = &msg.document {
+            attachments.push(OmniAttachment {
+                kind: OmniAttachmentKind::Document,
+                source: OmniMediaSource::ChannelFileId {
+                    channel: OmniChannel::Telegram,
+                    file_id: doc.file_id.clone(),
+                },
+                caption: msg.caption.clone(),
+            });
+        }
+        if let Some(voice) = &msg.voice {
+            attachments.push(OmniAttachment {
+                kind: OmniAttachmentKind::Voice,
+                source: OmniMediaSource::ChannelFileId {
+                    channel: OmniChannel::Telegram,
+                    file_id: voice.file_id.clone(),
+                },
+                caption: msg.caption.clone(),
+            });
+        }
+        if let Some(audio) = &msg.audio {
+            attachments.push(OmniAttachment {
+                kind: OmniAttachmentKind::Audio,
+                source: OmniMediaSource::ChannelFileId {
+                    channel: OmniChannel::Telegram,
+                    file_id: audio.file_id.clone(),
+                },
+                caption: msg.caption.clone(),
+            });
+        }
+        if !attachments.is_empty() {
+            let thread_id = peer.thread_id.clone();
+            return Some((
+                peer,
+                OmniEvent::Media {
+                    attachments,
+                    caption: msg.caption.clone(),
+                    thread_id,
+                },
+                raw,
+            ));
+        }
     }
     if let Some(cb) = &update.callback_query {
         let data = cb.data.as_deref()?;
-        let chat_id = match cb.message.as_deref() {
-            Some(MaybeInaccessibleMessage::Message(m)) => m.chat.id,
-            Some(MaybeInaccessibleMessage::Inaccessible(m)) => m.chat.id,
-            _ => cb.from.id,
+        let (chat_id, thread_id) = match cb.message.as_deref() {
+            Some(MaybeInaccessibleMessage::Message(m)) => {
+                (m.chat.id, m.message_thread_id.map(|t| t.to_string()))
+            }
+            Some(MaybeInaccessibleMessage::Inaccessible(m)) => (m.chat.id, None),
+            _ => (cb.from.id, None),
         };
         let mut peer = ChannelPeer::telegram(chat_id, cb.from.id);
         peer.display_name = Some(cb.from.first_name.clone());
         peer.locale.clone_from(&cb.from.language_code);
+        peer.thread_id = thread_id;
         return Some((peer, OmniEvent::from_action_id(data), raw));
+    }
+    if let Some(reaction) = &update.message_reaction
+        && let Some(user) = reaction.user.as_ref()
+    {
+        let mut peer = ChannelPeer::telegram(reaction.chat.id, user.id);
+        peer.display_name = Some(user.first_name.clone());
+        let added_emoji = reaction.new_reaction.first().map(|r| format!("{r:?}"));
+        let removed_emoji = reaction.old_reaction.first().map(|r| format!("{r:?}"));
+        let (emoji, added) = if let Some(e) = added_emoji {
+            (e, true)
+        } else {
+            let e = removed_emoji?;
+            (e, false)
+        };
+        return Some((
+            peer,
+            OmniEvent::Reaction {
+                message_id: reaction.message_id.to_string(),
+                emoji,
+                added,
+            },
+            raw,
+        ));
     }
     None
 }
@@ -785,7 +1652,6 @@ pub fn discord_event_from_interaction(
             let form_id = env.custom_id()?.to_owned();
             let mut values = BTreeMap::new();
             for row in env.modal_components() {
-                // Modals V2 Label (`type: 18`) wrapping `component`, or legacy ActionRow (`type: 1`)
                 if let Some(comp) = row.get("component") {
                     extract_modal_component_value(comp, &mut values);
                 } else if let Some(children) = row.get("components").and_then(Value::as_array) {
@@ -811,7 +1677,6 @@ fn extract_modal_component_value(comp: &Value, values: &mut BTreeMap<String, Str
         let s = val.as_str().map_or_else(|| val.to_string(), str::to_owned);
         values.insert(cid.to_owned(), s);
     } else if let Some(arr) = comp.get("values").and_then(Value::as_array) {
-        // Discord Modals V2 `StringSelect` / `RadioGroup` / `CheckboxGroup` submit `"values": [...]`
         let joined: Vec<String> = arr
             .iter()
             .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
@@ -822,18 +1687,13 @@ fn extract_modal_component_value(comp: &Value, values: &mut BTreeMap<String, Str
     }
 }
 
-/// Adapt an incoming Discord Gateway `MESSAGE_CREATE` payload into `(ChannelPeer, OmniEvent, Value)`.
-///
-/// Ignores bot-authored messages and empty text messages.
+/// Adapt an incoming Discord Gateway `MESSAGE_CREATE` payload into `(ChannelPeer, OmniEvent, Value)`,
+/// supporting plain text, attachments, and thread coordinates.
 #[cfg(feature = "discord")]
 #[must_use]
 pub fn discord_event_from_message(raw: &Value) -> Option<(ChannelPeer, OmniEvent, Value)> {
     let author = raw.get("author")?;
     if author.get("bot").and_then(Value::as_bool).unwrap_or(false) {
-        return None;
-    }
-    let content = raw.get("content").and_then(Value::as_str)?.trim();
-    if content.is_empty() {
         return None;
     }
     let user_id = parse_discord_id(author.get("id"))?;
@@ -843,7 +1703,88 @@ pub fn discord_event_from_message(raw: &Value) -> Option<(ChannelPeer, OmniEvent
     if let Some(username) = author.get("username").and_then(Value::as_str) {
         peer.display_name = Some(username.to_owned());
     }
+    if let Some(thread_id) = raw
+        .get("thread")
+        .and_then(|t| parse_discord_id(t.get("id")))
+    {
+        peer.thread_id = Some(thread_id.to_string());
+    }
+
+    let content = raw
+        .get("content")
+        .and_then(Value::as_str)
+        .map_or("", str::trim);
+    let attachments: Vec<OmniAttachment> = raw
+        .get("attachments")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let url = item.get("url").and_then(Value::as_str)?.to_owned();
+                    let mime = item
+                        .get("content_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let kind = if mime.starts_with("image/") {
+                        OmniAttachmentKind::Photo
+                    } else if mime.starts_with("audio/") {
+                        OmniAttachmentKind::Audio
+                    } else if mime.starts_with("video/") {
+                        OmniAttachmentKind::Video
+                    } else {
+                        OmniAttachmentKind::Document
+                    };
+                    Some(OmniAttachment::from_url(kind, url))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if !attachments.is_empty() {
+        let caption = (!content.is_empty()).then(|| content.to_owned());
+        let thread_id = peer.thread_id.clone();
+        return Some((
+            peer,
+            OmniEvent::Media {
+                attachments,
+                caption,
+                thread_id,
+            },
+            raw.clone(),
+        ));
+    }
+    if content.is_empty() {
+        return None;
+    }
     Some((peer, OmniEvent::from_text(content), raw.clone()))
+}
+
+/// Adapt an incoming Discord `MESSAGE_REACTION_ADD` / `MESSAGE_REACTION_REMOVE` dispatch.
+#[cfg(feature = "discord")]
+#[must_use]
+pub fn discord_event_from_reaction(
+    raw: &Value,
+    added: bool,
+) -> Option<(ChannelPeer, OmniEvent, Value)> {
+    let user_id = parse_discord_id(raw.get("user_id"))?;
+    let channel_id = parse_discord_id(raw.get("channel_id"))?;
+    let guild_id = parse_discord_id(raw.get("guild_id"));
+    let message_id = parse_discord_id(raw.get("message_id"))?.to_string();
+    let emoji = raw
+        .get("emoji")
+        .and_then(|e| e.get("name"))
+        .and_then(Value::as_str)?
+        .to_owned();
+    let peer = ChannelPeer::discord(guild_id, channel_id, user_id);
+    Some((
+        peer,
+        OmniEvent::Reaction {
+            message_id,
+            emoji,
+            added,
+        },
+        raw.clone(),
+    ))
 }
 
 #[cfg(feature = "discord")]
@@ -855,7 +1796,7 @@ fn parse_discord_id(val: Option<&Value>) -> Option<u64> {
     }
 }
 
-/// Adapt an incoming Web JSON message (`{"type": "text"|"action"|"form", "locale"?: "...", ...}`)
+/// Adapt an incoming Web JSON message (`text`, `action`, `form`, `reaction`, `media`)
 /// into `(ChannelPeer, OmniEvent, Value)`.
 #[must_use]
 pub fn web_event_from_json(
@@ -866,6 +1807,9 @@ pub fn web_event_from_json(
     let mut peer = ChannelPeer::web(room_id, user_id);
     if let Some(loc) = msg.get("locale").and_then(Value::as_str) {
         peer.locale = Some(loc.to_owned());
+    }
+    if let Some(tid) = msg.get("thread_id").and_then(Value::as_str) {
+        peer.thread_id = Some(tid.to_owned());
     }
     let kind = msg.get("type").and_then(Value::as_str).unwrap_or("text");
     let event = match kind {
@@ -881,6 +1825,30 @@ pub fn web_event_from_json(
                 }
             }
             OmniEvent::FormSubmit { form_id, values }
+        }
+        "reaction" => OmniEvent::Reaction {
+            message_id: msg.get("message_id").and_then(Value::as_str)?.to_owned(),
+            emoji: msg.get("emoji").and_then(Value::as_str)?.to_owned(),
+            added: msg.get("added").and_then(Value::as_bool).unwrap_or(true),
+        },
+        "media" => {
+            let url = msg.get("url").and_then(Value::as_str)?;
+            let caption = msg
+                .get("caption")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let media_kind = match msg.get("media_kind").and_then(Value::as_str) {
+                Some("photo") => OmniAttachmentKind::Photo,
+                Some("voice") => OmniAttachmentKind::Voice,
+                Some("audio") => OmniAttachmentKind::Audio,
+                Some("video") => OmniAttachmentKind::Video,
+                _ => OmniAttachmentKind::Document,
+            };
+            OmniEvent::Media {
+                attachments: vec![OmniAttachment::from_url(media_kind, url)],
+                caption,
+                thread_id: peer.thread_id.clone(),
+            }
         }
         _ => return None,
     };

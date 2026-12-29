@@ -127,6 +127,8 @@ fn parse_expr_until_comma(items: &mut Tokens) -> String {
 
 struct SlashContainerOpts {
     crate_path: String,
+    default_integration_types: Option<String>,
+    default_contexts: Option<String>,
 }
 
 #[derive(Default)]
@@ -138,6 +140,70 @@ struct SlashVariantOpts {
     integration_types: Option<String>,
     nsfw: bool,
     group: Option<String>,
+}
+
+fn parse_install_shorthand(raw: &str, span: Span) -> Result<String, Error> {
+    let mut vals = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match part {
+            "guild" | "guild_install" => vals.push("0_u8"),
+            "user" | "user_install" => vals.push("1_u8"),
+            _ => {
+                return Err((
+                    span,
+                    "unknown `install` target; expected comma-separated `guild`, `user`",
+                ));
+            }
+        }
+    }
+    if vals.is_empty() {
+        return Err((span, "`install` must list at least one of `guild`, `user`"));
+    }
+    Ok(format!("[{}]", vals.join(", ")))
+}
+
+fn parse_contexts_shorthand(raw: &str, span: Span) -> Result<String, Error> {
+    let mut vals = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match part {
+            "guild" => vals.push("0_u8"),
+            "bot_dm" | "dm" => vals.push("1_u8"),
+            "private_channel" | "private" => vals.push("2_u8"),
+            _ => {
+                return Err((
+                    span,
+                    "unknown `contexts` target; expected comma-separated `guild`, `bot_dm`, `private_channel`",
+                ));
+            }
+        }
+    }
+    if vals.is_empty() {
+        return Err((
+            span,
+            "`contexts` must list at least one of `guild`, `bot_dm`, `private_channel`",
+        ));
+    }
+    Ok(format!("[{}]", vals.join(", ")))
+}
+
+fn parse_single_tuple_type(group: &Group) -> Result<String, Error> {
+    let mut it = group.stream().into_iter().peekable();
+    let ty = collect_type_until_comma(&mut it);
+    if ty.is_empty() {
+        return Err((
+            group.span(),
+            "expected single subcommand enum type inside tuple variant",
+        ));
+    }
+    if let Some(sep) = it.next()
+        && !(matches!(sep, TokenTree::Punct(p) if p.as_char() == ',') && it.peek().is_none())
+    {
+        return Err((
+            group.span(),
+            "subcommand tuple variants must have exactly one inner enum type",
+        ));
+    }
+    Ok(ty)
 }
 
 #[derive(Default)]
@@ -161,6 +227,8 @@ struct ParsedField {
 
 fn parse_slash_container_opts(tokens: &mut Tokens) -> Result<SlashContainerOpts, Error> {
     let mut crate_path = String::from("::relega_discord");
+    let mut default_integration_types = None;
+    let mut default_contexts = None;
     for attr in attributes(tokens) {
         let mut args = attr.stream().into_iter().peekable();
         if !is_ident(args.peek(), "command") {
@@ -175,19 +243,37 @@ fn parse_slash_container_opts(tokens: &mut Tokens) -> Result<SlashContainerOpts,
         }
         let mut items = group.stream().into_iter().peekable();
         while let Some(key) = items.next() {
+            if !matches!(items.next(), Some(TokenTree::Punct(p)) if p.as_char() == '=') {
+                return Err((key.span(), "expected `=` after container option name"));
+            }
             if is_ident(Some(&key), "crate") {
-                if !matches!(items.next(), Some(TokenTree::Punct(p)) if p.as_char() == '=') {
-                    return Err((key.span(), "expected `=` after `crate`"));
-                }
                 let path = parse_crate_opt_stream(&mut items);
                 if path.is_empty() {
                     return Err((key.span(), "expected crate path after `crate =`"));
                 }
                 crate_path = path;
+            } else if is_ident(Some(&key), "install") {
+                let Some(v) = items.next() else {
+                    return Err((key.span(), "expected string literal for `install`"));
+                };
+                let raw = parse_string_literal(&v)?;
+                default_integration_types = Some(parse_install_shorthand(&raw, v.span())?);
+            } else if is_ident(Some(&key), "integration_types") {
+                default_integration_types = Some(parse_expr_until_comma(&mut items));
+            } else if is_ident(Some(&key), "contexts") {
+                if let Some(TokenTree::Literal(_)) = items.peek() {
+                    let Some(v) = items.next() else {
+                        unreachable!();
+                    };
+                    let raw = parse_string_literal(&v)?;
+                    default_contexts = Some(parse_contexts_shorthand(&raw, v.span())?);
+                } else {
+                    default_contexts = Some(parse_expr_until_comma(&mut items));
+                }
             } else {
                 return Err((
                     key.span(),
-                    "unknown container option in `#[command(...)]`; supported: `crate`",
+                    "unknown container option in `#[command(...)]`; supported: `crate`, `install`, `integration_types`, `contexts`",
                 ));
             }
             if let Some(sep) = items.next()
@@ -197,7 +283,11 @@ fn parse_slash_container_opts(tokens: &mut Tokens) -> Result<SlashContainerOpts,
             }
         }
     }
-    Ok(SlashContainerOpts { crate_path })
+    Ok(SlashContainerOpts {
+        crate_path,
+        default_integration_types,
+        default_contexts,
+    })
 }
 
 fn parse_slash_variant_opts(attrs: &[Group]) -> Result<SlashVariantOpts, Error> {
@@ -240,7 +330,21 @@ fn parse_slash_variant_opts(attrs: &[Group]) -> Result<SlashVariantOpts, Error> 
                 } else if is_ident(Some(&key), "permissions") {
                     out.permissions = Some(parse_expr_until_comma(&mut items));
                 } else if is_ident(Some(&key), "contexts") {
-                    out.contexts = Some(parse_expr_until_comma(&mut items));
+                    if let Some(TokenTree::Literal(_)) = items.peek() {
+                        let Some(v) = items.next() else {
+                            unreachable!();
+                        };
+                        let raw = parse_string_literal(&v)?;
+                        out.contexts = Some(parse_contexts_shorthand(&raw, v.span())?);
+                    } else {
+                        out.contexts = Some(parse_expr_until_comma(&mut items));
+                    }
+                } else if is_ident(Some(&key), "install") {
+                    let Some(v) = items.next() else {
+                        return Err((key.span(), "expected string literal for `install`"));
+                    };
+                    let raw = parse_string_literal(&v)?;
+                    out.integration_types = Some(parse_install_shorthand(&raw, v.span())?);
                 } else if is_ident(Some(&key), "integration_types") {
                     out.integration_types = Some(parse_expr_until_comma(&mut items));
                 } else {
@@ -389,6 +493,18 @@ fn parse_named_fields(group: &Group) -> Result<Vec<ParsedField>, Error> {
     Ok(fields)
 }
 
+enum VariantPayload {
+    Unit,
+    Named(Vec<ParsedField>),
+    SubCommands(String),
+}
+
+enum SubPayload {
+    Unit,
+    Named(Vec<ParsedField>),
+    Group(String),
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "parses SlashCommands enum variants, validates Discord limits, and emits spec + parser impl"
@@ -429,20 +545,26 @@ pub(crate) fn expand_slash_commands(input: TokenStream) -> Result<TokenStream, E
         let Some(TokenTree::Ident(variant)) = items.next() else {
             return Err((body.span(), "expected SlashCommands enum variant"));
         };
-        let fields = match items.peek() {
+        let payload = match items.peek() {
             Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => {
                 let Some(TokenTree::Group(g)) = items.next() else {
                     return Err((variant.span(), "expected struct variant fields"));
                 };
-                Some(parse_named_fields(&g)?)
+                VariantPayload::Named(parse_named_fields(&g)?)
+            }
+            Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => {
+                let Some(TokenTree::Group(g)) = items.next() else {
+                    return Err((variant.span(), "expected tuple variant type"));
+                };
+                VariantPayload::SubCommands(parse_single_tuple_type(&g)?)
             }
             Some(TokenTree::Group(g)) => {
                 return Err((
                     g.span(),
-                    "SlashCommands variants must be unit or named-field struct variants",
+                    "SlashCommands variants must be unit, named-field struct, or single-field subcommand tuple variants",
                 ));
             }
-            _ => None,
+            _ => VariantPayload::Unit,
         };
         if let Some(sep) = items.next()
             && !matches!(&sep, TokenTree::Punct(p) if p.as_char() == ',')
@@ -489,64 +611,73 @@ pub(crate) fn expand_slash_commands(input: TokenStream) -> Result<TokenStream, E
         // Build option specs and parse expressions for this variant
         let mut opt_specs = String::new();
         let mut field_inits = String::new();
-        if let Some(ref field_list) = fields {
-            for f in field_list {
-                let wlit = Literal::string(&f.wire_name);
-                let dlit = Literal::string(f.opts.description.as_deref().unwrap_or(&f.wire_name));
-                let arg_ty = f.optional_inner.as_deref().unwrap_or(&f.ty);
-                let required = f.optional_inner.is_none();
-                let ac = f.opts.autocomplete;
-                let min_v = f
-                    .opts
-                    .min
-                    .as_deref()
-                    .map_or_else(|| "None".to_owned(), |v| format!("Some(({v}) as f64)"));
-                let max_v = f
-                    .opts
-                    .max
-                    .as_deref()
-                    .map_or_else(|| "None".to_owned(), |v| format!("Some(({v}) as f64)"));
-                let min_l = f
-                    .opts
-                    .min_len
-                    .as_deref()
-                    .map_or_else(|| "None".to_owned(), |v| format!("Some({v})"));
-                let max_l = f
-                    .opts
-                    .max_len
-                    .as_deref()
-                    .map_or_else(|| "None".to_owned(), |v| format!("Some({v})"));
-                let _ = write!(
-                    opt_specs,
-                    "{cp}::command::SlashOptionSpec {{\
-                        name: ::std::string::String::from({wlit}),\
-                        description: ::std::string::String::from({dlit}),\
-                        kind: <{arg_ty} as {cp}::command::SlashArg>::OPTION_TYPE,\
-                        required: {required},\
-                        autocomplete: {ac},\
-                        choices: <{arg_ty} as {cp}::command::SlashArg>::choices(),\
-                        min_value: {min_v},\
-                        max_value: {max_v},\
-                        min_length: {min_l},\
-                        max_length: {max_l},\
-                        name_localizations: ::std::collections::BTreeMap::new(),\
-                        description_localizations: ::std::collections::BTreeMap::new(),\
-                    }},"
-                );
-                let fident = &f.ident;
-                if required {
-                    let _ = write!(
-                        field_inits,
-                        "{fident}: {cp}::command::parse_required_option::<{arg_ty}>(options, {wlit}, resolved)?,"
-                    );
-                } else {
-                    let _ = write!(
-                        field_inits,
-                        "{fident}: {cp}::command::parse_optional_option::<{arg_ty}>(options, {wlit}, resolved)?,"
-                    );
-                }
+        let options_vec_expr = match &payload {
+            VariantPayload::SubCommands(sub_ty) => {
+                format!("<{sub_ty} as {cp}::command::SlashSubCommands>::subcommand_specs()")
             }
-        }
+            VariantPayload::Unit => String::from("::std::vec::Vec::new()"),
+            VariantPayload::Named(field_list) => {
+                for f in field_list {
+                    let wlit = Literal::string(&f.wire_name);
+                    let dlit =
+                        Literal::string(f.opts.description.as_deref().unwrap_or(&f.wire_name));
+                    let arg_ty = f.optional_inner.as_deref().unwrap_or(&f.ty);
+                    let required = f.optional_inner.is_none();
+                    let ac = f.opts.autocomplete;
+                    let min_v = f
+                        .opts
+                        .min
+                        .as_deref()
+                        .map_or_else(|| "None".to_owned(), |v| format!("Some(({v}) as f64)"));
+                    let max_v = f
+                        .opts
+                        .max
+                        .as_deref()
+                        .map_or_else(|| "None".to_owned(), |v| format!("Some(({v}) as f64)"));
+                    let min_l = f
+                        .opts
+                        .min_len
+                        .as_deref()
+                        .map_or_else(|| "None".to_owned(), |v| format!("Some({v})"));
+                    let max_l = f
+                        .opts
+                        .max_len
+                        .as_deref()
+                        .map_or_else(|| "None".to_owned(), |v| format!("Some({v})"));
+                    let _ = write!(
+                        opt_specs,
+                        "{cp}::command::SlashOptionSpec {{\
+                            name: ::std::string::String::from({wlit}),\
+                            description: ::std::string::String::from({dlit}),\
+                            kind: <{arg_ty} as {cp}::command::SlashArg>::OPTION_TYPE,\
+                            required: {required},\
+                            autocomplete: {ac},\
+                            choices: <{arg_ty} as {cp}::command::SlashArg>::choices(),\
+                            min_value: {min_v},\
+                            max_value: {max_v},\
+                            min_length: {min_l},\
+                            max_length: {max_l},\
+                            options: ::std::vec::Vec::new(),\
+                            name_localizations: ::std::collections::BTreeMap::new(),\
+                            description_localizations: ::std::collections::BTreeMap::new(),\
+                        }},"
+                    );
+                    let fident = &f.ident;
+                    if required {
+                        let _ = write!(
+                            field_inits,
+                            "{fident}: {cp}::command::parse_required_option::<{arg_ty}>(options, {wlit}, resolved)?,"
+                        );
+                    } else {
+                        let _ = write!(
+                            field_inits,
+                            "{fident}: {cp}::command::parse_optional_option::<{arg_ty}>(options, {wlit}, resolved)?,"
+                        );
+                    }
+                }
+                format!("::std::vec![{opt_specs}]")
+            }
+        };
 
         let cmd_lit = Literal::string(&cmd_name);
         let desc_lit = Literal::string(&desc);
@@ -554,14 +685,22 @@ pub(crate) fn expand_slash_commands(input: TokenStream) -> Result<TokenStream, E
             .permissions
             .as_deref()
             .map_or_else(|| "None".to_owned(), |p| format!("Some({p})"));
-        let ctx_expr = vopts.contexts.as_deref().map_or_else(
-            || "None".to_owned(),
-            |c| format!("Some(::std::vec::Vec::from({c}))"),
-        );
-        let int_expr = vopts.integration_types.as_deref().map_or_else(
-            || "None".to_owned(),
-            |c| format!("Some(::std::vec::Vec::from({c}))"),
-        );
+        let ctx_expr = vopts
+            .contexts
+            .as_deref()
+            .or(container.default_contexts.as_deref())
+            .map_or_else(
+                || "None".to_owned(),
+                |c| format!("Some(::std::vec::Vec::from({c}))"),
+            );
+        let int_expr = vopts
+            .integration_types
+            .as_deref()
+            .or(container.default_integration_types.as_deref())
+            .map_or_else(
+                || "None".to_owned(),
+                |c| format!("Some(::std::vec::Vec::from({c}))"),
+            );
         let nsfw = vopts.nsfw;
 
         let _ = write!(
@@ -570,7 +709,7 @@ pub(crate) fn expand_slash_commands(input: TokenStream) -> Result<TokenStream, E
                 name: ::std::string::String::from({cmd_lit}),\
                 description: ::std::string::String::from({desc_lit}),\
                 kind: {cp}::command::CommandKind::ChatInput,\
-                options: ::std::vec![{opt_specs}],\
+                options: {options_vec_expr},\
                 default_member_permissions: {perms_expr},\
                 integration_types: {int_expr},\
                 contexts: {ctx_expr},\
@@ -581,16 +720,25 @@ pub(crate) fn expand_slash_commands(input: TokenStream) -> Result<TokenStream, E
         );
 
         let vident = variant.to_string();
-        if fields.is_some() {
-            let _ = write!(
-                parse_arms,
-                "{cmd_lit} => ::core::result::Result::Ok(Self::{vident} {{ {field_inits} }}),"
-            );
-        } else {
-            let _ = write!(
-                parse_arms,
-                "{cmd_lit} => ::core::result::Result::Ok(Self::{vident}),"
-            );
+        match &payload {
+            VariantPayload::Named(_) => {
+                let _ = write!(
+                    parse_arms,
+                    "{cmd_lit} => ::core::result::Result::Ok(Self::{vident} {{ {field_inits} }}),"
+                );
+            }
+            VariantPayload::SubCommands(sub_ty) => {
+                let _ = write!(
+                    parse_arms,
+                    "{cmd_lit} => ::core::result::Result::Ok(Self::{vident}(<{sub_ty} as {cp}::command::SlashSubCommands>::parse_subcommand(options, resolved)?)),"
+                );
+            }
+            VariantPayload::Unit => {
+                let _ = write!(
+                    parse_arms,
+                    "{cmd_lit} => ::core::result::Result::Ok(Self::{vident}),"
+                );
+            }
         }
         count += 1;
     }
@@ -970,4 +1118,280 @@ pub(crate) fn expand_context_commands(input: TokenStream) -> Result<TokenStream,
     );
     code.parse()
         .map_err(|_| (enum_name.span(), "internal ContextCommands codegen failure"))
+}
+
+/// Expand `#[derive(SlashSubCommands)]` for nested Discord `SubCommand` (`type: 1`) and
+/// `SubCommandGroup` (`type: 2`) enums.
+#[expect(
+    clippy::too_many_lines,
+    reason = "parses nested SubCommand and SubCommandGroup variants and emits SlashSubCommands impl"
+)]
+pub(crate) fn expand_slash_subcommands(input: TokenStream) -> Result<TokenStream, Error> {
+    let mut tokens = input.into_iter().peekable();
+    let container = parse_slash_container_opts(&mut tokens)?;
+    skip_visibility(&mut tokens);
+
+    let Some(TokenTree::Ident(kw)) = tokens.next() else {
+        return Err((
+            Span::call_site(),
+            "SlashSubCommands can only be derived for an enum",
+        ));
+    };
+    if kw.to_string() != "enum" {
+        return Err((
+            kw.span(),
+            "SlashSubCommands can only be derived for an enum",
+        ));
+    }
+    let Some(TokenTree::Ident(enum_name)) = tokens.next() else {
+        return Err((kw.span(), "expected enum name"));
+    };
+    let Some(TokenTree::Group(body)) = tokens.next() else {
+        return Err((enum_name.span(), "expected enum body `{ ... }`"));
+    };
+    if body.delimiter() != Delimiter::Brace {
+        return Err((body.span(), "expected enum body `{ ... }`"));
+    }
+
+    let cp = &container.crate_path;
+    let mut items = body.stream().into_iter().peekable();
+    let mut seen_names = BTreeSet::new();
+    let mut spec_entries = String::new();
+    let mut parse_arms = String::new();
+    let mut count = 0_usize;
+
+    while items.peek().is_some() {
+        let attrs: Vec<Group> = attributes(&mut items).collect();
+        let Some(TokenTree::Ident(variant)) = items.next() else {
+            return Err((body.span(), "expected SlashSubCommands enum variant"));
+        };
+        let payload = match items.peek() {
+            Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => {
+                let Some(TokenTree::Group(g)) = items.next() else {
+                    return Err((variant.span(), "expected struct variant fields"));
+                };
+                SubPayload::Named(parse_named_fields(&g)?)
+            }
+            Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => {
+                let Some(TokenTree::Group(g)) = items.next() else {
+                    return Err((variant.span(), "expected subcommand group inner enum"));
+                };
+                SubPayload::Group(parse_single_tuple_type(&g)?)
+            }
+            Some(TokenTree::Group(g)) => {
+                return Err((
+                    g.span(),
+                    "SlashSubCommands variants must be unit, named-field struct, or single-field group tuple variants",
+                ));
+            }
+            _ => SubPayload::Unit,
+        };
+        if let Some(sep) = items.next()
+            && !matches!(&sep, TokenTree::Punct(p) if p.as_char() == ',')
+        {
+            return Err((
+                sep.span(),
+                "SlashSubCommands variants cannot have explicit discriminants",
+            ));
+        }
+
+        let vopts = parse_slash_variant_opts(&attrs)?;
+        let sub_name = vopts
+            .name
+            .clone()
+            .unwrap_or_else(|| to_kebab_or_snake(&variant.to_string()));
+        if !is_valid_discord_ident(&sub_name) {
+            return Err((
+                variant.span(),
+                "Discord subcommand name must be 1..=32 lowercase chars, digits, `-`, or `_`",
+            ));
+        }
+        let desc = vopts
+            .description
+            .clone()
+            .unwrap_or_else(|| format!("Run {sub_name}"));
+        if desc.is_empty() || desc.chars().count() > MAX_DESCRIPTION_LEN {
+            return Err((
+                variant.span(),
+                "Discord subcommand description must be 1..=100 characters",
+            ));
+        }
+        if !seen_names.insert(sub_name.clone()) {
+            return Err((variant.span(), "duplicate subcommand name"));
+        }
+
+        let sub_lit = Literal::string(&sub_name);
+        let desc_lit = Literal::string(&desc);
+        let vident = variant.to_string();
+
+        match payload {
+            SubPayload::Group(inner_ty) => {
+                let _ = write!(
+                    spec_entries,
+                    "{cp}::command::SlashOptionSpec {{\
+                        name: ::std::string::String::from({sub_lit}),\
+                        description: ::std::string::String::from({desc_lit}),\
+                        kind: {cp}::command::SlashOptionType::SubCommandGroup,\
+                        required: false,\
+                        autocomplete: false,\
+                        choices: ::std::vec::Vec::new(),\
+                        min_value: ::core::option::Option::None,\
+                        max_value: ::core::option::Option::None,\
+                        min_length: ::core::option::Option::None,\
+                        max_length: ::core::option::Option::None,\
+                        options: <{inner_ty} as {cp}::command::SlashSubCommands>::subcommand_specs(),\
+                        name_localizations: ::std::collections::BTreeMap::new(),\
+                        description_localizations: ::std::collections::BTreeMap::new(),\
+                    }},"
+                );
+                let _ = write!(
+                    parse_arms,
+                    "{sub_lit} => ::core::result::Result::Ok(Self::{vident}(<{inner_ty} as {cp}::command::SlashSubCommands>::parse_subcommand(nested, resolved)?)),"
+                );
+            }
+            SubPayload::Unit => {
+                let _ = write!(
+                    spec_entries,
+                    "{cp}::command::SlashOptionSpec {{\
+                        name: ::std::string::String::from({sub_lit}),\
+                        description: ::std::string::String::from({desc_lit}),\
+                        kind: {cp}::command::SlashOptionType::SubCommand,\
+                        required: false,\
+                        autocomplete: false,\
+                        choices: ::std::vec::Vec::new(),\
+                        min_value: ::core::option::Option::None,\
+                        max_value: ::core::option::Option::None,\
+                        min_length: ::core::option::Option::None,\
+                        max_length: ::core::option::Option::None,\
+                        options: ::std::vec::Vec::new(),\
+                        name_localizations: ::std::collections::BTreeMap::new(),\
+                        description_localizations: ::std::collections::BTreeMap::new(),\
+                    }},"
+                );
+                let _ = write!(
+                    parse_arms,
+                    "{sub_lit} => ::core::result::Result::Ok(Self::{vident}),"
+                );
+            }
+            SubPayload::Named(field_list) => {
+                let mut opt_specs = String::new();
+                let mut field_inits = String::new();
+                for f in &field_list {
+                    let wlit = Literal::string(&f.wire_name);
+                    let dlit =
+                        Literal::string(f.opts.description.as_deref().unwrap_or(&f.wire_name));
+                    let arg_ty = f.optional_inner.as_deref().unwrap_or(&f.ty);
+                    let required = f.optional_inner.is_none();
+                    let ac = f.opts.autocomplete;
+                    let min_v = f
+                        .opts
+                        .min
+                        .as_deref()
+                        .map_or_else(|| "None".to_owned(), |v| format!("Some(({v}) as f64)"));
+                    let max_v = f
+                        .opts
+                        .max
+                        .as_deref()
+                        .map_or_else(|| "None".to_owned(), |v| format!("Some(({v}) as f64)"));
+                    let min_l = f
+                        .opts
+                        .min_len
+                        .as_deref()
+                        .map_or_else(|| "None".to_owned(), |v| format!("Some({v})"));
+                    let max_l = f
+                        .opts
+                        .max_len
+                        .as_deref()
+                        .map_or_else(|| "None".to_owned(), |v| format!("Some({v})"));
+                    let _ = write!(
+                        opt_specs,
+                        "{cp}::command::SlashOptionSpec {{\
+                            name: ::std::string::String::from({wlit}),\
+                            description: ::std::string::String::from({dlit}),\
+                            kind: <{arg_ty} as {cp}::command::SlashArg>::OPTION_TYPE,\
+                            required: {required},\
+                            autocomplete: {ac},\
+                            choices: <{arg_ty} as {cp}::command::SlashArg>::choices(),\
+                            min_value: {min_v},\
+                            max_value: {max_v},\
+                            min_length: {min_l},\
+                            max_length: {max_l},\
+                            options: ::std::vec::Vec::new(),\
+                            name_localizations: ::std::collections::BTreeMap::new(),\
+                            description_localizations: ::std::collections::BTreeMap::new(),\
+                        }},"
+                    );
+                    let fident = &f.ident;
+                    if required {
+                        let _ = write!(
+                            field_inits,
+                            "{fident}: {cp}::command::parse_required_option::<{arg_ty}>(nested, {wlit}, resolved)?,"
+                        );
+                    } else {
+                        let _ = write!(
+                            field_inits,
+                            "{fident}: {cp}::command::parse_optional_option::<{arg_ty}>(nested, {wlit}, resolved)?,"
+                        );
+                    }
+                }
+                let _ = write!(
+                    spec_entries,
+                    "{cp}::command::SlashOptionSpec {{\
+                        name: ::std::string::String::from({sub_lit}),\
+                        description: ::std::string::String::from({desc_lit}),\
+                        kind: {cp}::command::SlashOptionType::SubCommand,\
+                        required: false,\
+                        autocomplete: false,\
+                        choices: ::std::vec::Vec::new(),\
+                        min_value: ::core::option::Option::None,\
+                        max_value: ::core::option::Option::None,\
+                        min_length: ::core::option::Option::None,\
+                        max_length: ::core::option::Option::None,\
+                        options: ::std::vec![{opt_specs}],\
+                        name_localizations: ::std::collections::BTreeMap::new(),\
+                        description_localizations: ::std::collections::BTreeMap::new(),\
+                    }},"
+                );
+                let _ = write!(
+                    parse_arms,
+                    "{sub_lit} => ::core::result::Result::Ok(Self::{vident} {{ {field_inits} }}),"
+                );
+            }
+        }
+        count += 1;
+    }
+
+    if count == 0 || count > MAX_OPTIONS {
+        return Err((
+            enum_name.span(),
+            "SlashSubCommands enum must declare between 1 and 25 variants",
+        ));
+    }
+
+    let code = format!(
+        "impl {cp}::command::SlashSubCommands for {enum_name} {{\
+            fn subcommand_specs() -> ::std::vec::Vec<{cp}::command::SlashOptionSpec> {{\
+                ::std::vec![{spec_entries}]\
+            }}\
+            fn parse_subcommand(\
+                options: &[::serde_json::Value],\
+                resolved: ::core::option::Option<&::serde_json::Value>,\
+            ) -> ::core::result::Result<Self, {cp}::command::CommandParseError> {{\
+                let (name, nested) = {cp}::command::extract_subcommand_option(options, 1)\
+                    .or_else(|| {cp}::command::extract_subcommand_option(options, 2))\
+                    .ok_or_else(|| {cp}::command::CommandParseError::MissingOption(::std::string::String::from(\"subcommand\")))?;\
+                let _ = (nested, resolved);\
+                match name {{\
+                    {parse_arms}\
+                    other => ::core::result::Result::Err({cp}::command::CommandParseError::UnknownCommand(::std::string::String::from(other))),\
+                }}\
+            }}\
+        }}"
+    );
+    code.parse().map_err(|_| {
+        (
+            enum_name.span(),
+            "internal SlashSubCommands codegen failure",
+        )
+    })
 }

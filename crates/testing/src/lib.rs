@@ -15,6 +15,8 @@
 //!     .run(Bot::<(), (), _>::new, || ());
 //! ```
 
+#[cfg(feature = "agent")]
+pub mod agent;
 mod check;
 mod conversation;
 #[cfg(feature = "dialog")]
@@ -37,6 +39,11 @@ use std::task::{Context as TaskContext, Poll, Waker};
 
 use relega_core::bot::{Change, Context, Plugin};
 
+#[cfg(feature = "agent")]
+pub use agent::{
+    AgentConversation, McpMock, ScriptedLlm, agent_conversation, agent_conversation_with_host,
+    mcp_mock,
+};
 pub use conversation::{
     AlbumPhoto, ButtonHandle, ButtonSlot, Conversation, Failure, Report, conversation,
 };

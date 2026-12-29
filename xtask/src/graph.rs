@@ -58,6 +58,10 @@ const ALLOWED_CORE_RUNTIME_DEPS: &[&str] = &[
     "tracing",
 ];
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "declarative table of workspace packages and build profiles verified via cargo tree"
+)]
 pub(super) fn check() -> Result<()> {
     let output = command()
         .args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
@@ -126,8 +130,12 @@ pub(super) fn check() -> Result<()> {
         ("relega-cluster-telegram", &[], Build::ClusterTelegram),
         ("relega-room", minimal, Build::Actors),
         ("relega-tokio", minimal, Build::ActorRuntime),
+        ("relega-inspect-wire", minimal, Build::InspectWire),
+        ("relega-inspect-wire", &[], Build::InspectWire),
         ("relega-inspect", &[], Build::Inspect),
+        ("relega-observer", minimal, Build::ObserverCore),
         ("relega-observer", &[], Build::Observer),
+        ("relega-observer-wasm", &[], Build::ObserverWasm),
         ("relega-webchat", &[], Build::WebChat),
         ("relega-webrooms", &[], Build::WebChat),
         ("relega-discord-example", &[], Build::Discord),
@@ -137,6 +145,9 @@ pub(super) fn check() -> Result<()> {
         ("relega-axum", &[], Build::Axum),
         ("relega", ureq_only, Build::Blocking),
         ("relega-telegram-ureq", &[], Build::Blocking),
+        ("relega-agent", &[], Build::Agent),
+        ("relega-mcp", &[], Build::Mcp),
+        ("relega-otel", &[], Build::Otel),
     ] {
         let mut tree = command();
         tree.args([
@@ -171,8 +182,11 @@ enum Build {
     ClusterNet,
     ClusterTelegram,
     ActorRuntime,
+    InspectWire,
     Inspect,
+    ObserverCore,
     Observer,
+    ObserverWasm,
     WebChat,
     Discord,
     DiscordPortable,
@@ -185,6 +199,9 @@ enum Build {
     Runtime,
     Axum,
     Blocking,
+    Agent,
+    Mcp,
+    Otel,
 }
 
 #[expect(
@@ -204,14 +221,20 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             | Build::RedisBackend
             | Build::ClusterNet
             | Build::ActorRuntime
+            | Build::InspectWire
             | Build::Inspect
+            | Build::ObserverCore
             | Build::Observer
+            | Build::ObserverWasm
             | Build::WebChat
             | Build::Discord
             | Build::DiscordPortable
             | Build::DiscordBlocking
             | Build::DiscordRuntime
             | Build::DiscordAxum
+            | Build::Agent
+            | Build::Mcp
+            | Build::Otel
     ) {
         for name in [
             "relega",
@@ -229,6 +252,7 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
                 | Build::PostgresBackend
                 | Build::RedisBackend
                 | Build::ClusterNet
+                | Build::InspectWire
                 | Build::DiscordPortable
                 | Build::DiscordBlocking
                 | Build::DiscordRuntime
@@ -245,6 +269,9 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             | Build::DiscordBlocking
             | Build::DiscordRuntime
             | Build::DiscordAxum
+            | Build::Agent
+            | Build::Mcp
+            | Build::Otel
     ) {
         for name in [
             "relega-discord-types",
@@ -317,6 +344,38 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
         bail!(
             "Mini App verification crate leaked into {build:?} build: {package} -> relega-telegram-webapp"
         );
+    }
+    if !matches!(build, Build::Otel) {
+        for name in [
+            "relega-otel",
+            "opentelemetry",
+            "opentelemetry_sdk",
+            "opentelemetry-otlp",
+            "tracing-opentelemetry",
+        ] {
+            if names.contains(name) {
+                bail!(
+                    "opt-in OpenTelemetry crate leaked into {build:?} build: {package} -> {name}"
+                );
+            }
+        }
+    }
+    if !matches!(build, Build::Agent | Build::Mcp) {
+        for name in ["relega-agent", "rig-core"] {
+            if names.contains(name) {
+                bail!("opt-in agent crate leaked into {build:?} build: {package} -> {name}");
+            }
+        }
+    }
+    if !matches!(build, Build::Mcp) {
+        for name in ["relega-mcp", "rmcp"] {
+            if names.contains(name) {
+                bail!("opt-in MCP crate leaked into {build:?} build: {package} -> {name}");
+            }
+        }
+    }
+    if names.contains("openmls") {
+        bail!("opt-in DAVE MLS crate leaked into default {build:?} build: {package} -> openmls");
     }
     if names.contains("metrics") {
         bail!("opt-in metrics crate leaked into default {build:?} build: {package} -> metrics");
@@ -445,6 +504,22 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
             "relega-sqlite",
         ],
         Build::ActorRuntime | Build::Runtime => FORBIDDEN_RUNTIME_HTTP,
+        Build::InspectWire | Build::ObserverCore | Build::ObserverWasm => &[
+            "relega-telegram-http",
+            "relega-telegram-ureq",
+            "ureq",
+            "relega-telegram-reqwest",
+            "reqwest",
+            "hyper",
+            "axum",
+            "tokio",
+            "relega-tokio",
+            "relega-cluster-net",
+            "rustls",
+            "crossterm",
+            "rusqlite",
+            "relega-sqlite",
+        ],
         Build::Inspect | Build::Observer | Build::Axum => &[
             "relega-telegram-http",
             "relega-telegram-ureq",
@@ -471,6 +546,41 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
             "axum",
             "relega-telegram-ureq",
             "ureq",
+        ],
+        Build::Agent => &[
+            "relega-telegram-http",
+            "relega-telegram-ureq",
+            "ureq",
+            "relega-telegram-reqwest",
+            "reqwest",
+            "rig-core",
+            "axum",
+            "relega-axum",
+            "rusqlite",
+            "relega-sqlite",
+            "relega-inspect",
+        ],
+        Build::Mcp => &[
+            "relega-telegram-http",
+            "relega-telegram-ureq",
+            "ureq",
+            "relega-telegram-reqwest",
+            "rig-core",
+            "rusqlite",
+            "relega-sqlite",
+            "relega-inspect",
+        ],
+        Build::Otel => &[
+            "relega-telegram-http",
+            "relega-telegram-ureq",
+            "ureq",
+            "relega-telegram-reqwest",
+            "axum",
+            "relega-axum",
+            "rusqlite",
+            "relega-sqlite",
+            "relega-tokio",
+            "relega-inspect",
         ],
     }
 }
@@ -507,6 +617,7 @@ fn check_binary_targets(from: &str, targets: &[Target], errors: &mut Vec<String>
         "xtask" => &["xtask"],
         "relega-webchat" => &["relega-webchat"],
         "relega-webrooms" => &["relega-webrooms"],
+        "relega-agent-example" => &["relega-agent-example"],
         "relega-discord-example" => &["relega-discord-example"],
         "relega-omnichannel-example" => &["relega-omnichannel-example"],
         "relega-group" => &["relega-group"],
@@ -539,6 +650,10 @@ fn is_forbidden_adapter_crate(name: &str) -> bool {
         .any(|prefix| name == *prefix || name.starts_with(&format!("{prefix}-")))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "declarative dependency allowlist covering cluster, webapp, agent, mcp, and otel crates"
+)]
 fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<bool> {
     if let Some(allowed) = permitted_runtime_addon(from, to, kind, optional)
         .or_else(|| permitted_storage_addon(from, to, kind, optional))
@@ -552,6 +667,7 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                 (
                     "normal",
                     "relega-cluster"
+                        | "relega-inspect-wire"
                         | "rustls"
                         | "serde"
                         | "serde_json"
@@ -589,6 +705,72 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
             ) | (
                 "dev",
                 "axum" | "rcgen" | "relega-axum" | "tempfile" | "tokio"
+            )
+        )),
+        "relega-agent" => Some(
+            matches!(
+                (kind, to),
+                (
+                    "normal",
+                    "relega-core"
+                        | "relega-flow"
+                        | "relega-omni"
+                        | "relega-storage"
+                        | "serde"
+                        | "serde_json"
+                        | "thiserror"
+                        | "tokio"
+                        | "tracing"
+                ) | ("dev", "pretty_assertions" | "tokio")
+            ) || (kind == "normal"
+                && optional
+                && matches!(to, "relega-inspect" | "reqwest" | "rig-core")),
+        ),
+        "relega-mcp" => Some(
+            matches!(
+                (kind, to),
+                (
+                    "normal",
+                    "relega-agent"
+                        | "relega-omni"
+                        | "relega-storage"
+                        | "rmcp"
+                        | "secrecy"
+                        | "serde"
+                        | "serde_json"
+                        | "subtle"
+                        | "thiserror"
+                        | "tokio"
+                        | "tracing"
+                ) | (
+                    "dev",
+                    "http-body-util" | "pretty_assertions" | "relega-storage" | "tokio"
+                )
+            ) || (kind == "normal"
+                && optional
+                && matches!(to, "axum" | "http" | "reqwest" | "tower")),
+        ),
+        "relega-otel" => Some(matches!(
+            (kind, to),
+            (
+                "normal",
+                "opentelemetry"
+                    | "opentelemetry-otlp"
+                    | "opentelemetry_sdk"
+                    | "relega-core"
+                    | "reqwest"
+                    | "serde"
+                    | "thiserror"
+                    | "tracing"
+                    | "tracing-opentelemetry"
+                    | "tracing-subscriber"
+            ) | (
+                "dev",
+                "opentelemetry_sdk"
+                    | "pretty_assertions"
+                    | "serde_json"
+                    | "tokio"
+                    | "tracing-subscriber"
             )
         )),
         "relega-telegram-webapp" => Some(matches!(
@@ -776,6 +958,10 @@ fn permitted_runtime_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                     "cbor4ii" | "serde" | "serde_json" | "getrandom" | "metrics" | "relega-storage"
                 )),
         ),
+        "relega-inspect-wire" => Some(
+            matches!((kind, to), ("normal", "serde"))
+                || (kind == "normal" && optional && matches!(to, "relega-storage" | "serde_json")),
+        ),
         "relega-inspect" => Some(matches!(
             (kind, to),
             (
@@ -785,6 +971,7 @@ fn permitted_runtime_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                     | "parking_lot"
                     | "relega-cluster-net"
                     | "relega-core"
+                    | "relega-inspect-wire"
                     | "relega-storage"
                     | "relega-tokio"
                     | "serde"
@@ -811,6 +998,7 @@ fn permitted_runtime_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                     | "relega-cluster-net"
                     | "relega-core"
                     | "relega-inspect"
+                    | "relega-inspect-wire"
                     | "relega-storage"
                     | "relega-tokio"
                     | "serde"
@@ -818,6 +1006,23 @@ fn permitted_runtime_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                     | "tempfile"
                     | "thiserror"
                     | "tokio"
+            )
+        )),
+        "relega-observer-wasm" => Some(matches!(
+            (kind, to),
+            (
+                "normal",
+                "ratatui"
+                    | "ratzilla"
+                    | "relega-cluster"
+                    | "relega-core"
+                    | "relega-inspect-wire"
+                    | "relega-observer"
+                    | "relega-storage"
+                    | "serde"
+                    | "serde_json"
+                    | "wasm-bindgen"
+                    | "web-sys"
             )
         )),
         "relega-axum" => Some(
@@ -898,6 +1103,31 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                 )
             ) || (kind == "normal" && optional && to == "relega-sqlite"),
         ),
+        "relega-agent-example" => Some(matches!(
+            (kind, to),
+            (
+                "normal",
+                "axum"
+                    | "relega-agent"
+                    | "relega-core"
+                    | "relega-flow"
+                    | "relega-inspect"
+                    | "relega-mcp"
+                    | "relega-omni"
+                    | "relega-otel"
+                    | "relega-sqlite"
+                    | "relega-storage"
+                    | "relega-tokio"
+                    | "serde"
+                    | "serde_json"
+                    | "tokio"
+                    | "tracing"
+                    | "tracing-subscriber"
+            ) | (
+                "dev",
+                "http" | "http-body-util" | "pretty_assertions" | "tempfile" | "tower"
+            )
+        )),
         "relega-discord-example" => Some(
             matches!(
                 (kind, to),
@@ -1064,7 +1294,8 @@ fn permitted(
             || (from == "relega-testing"
                 && matches!(
                     to,
-                    "relega-discord"
+                    "relega-agent"
+                        | "relega-discord"
                         | "relega-discord-cache"
                         | "relega-discord-client"
                         | "relega-discord-types"
@@ -1081,13 +1312,16 @@ fn permitted(
             || (from == "relega"
                 && matches!(
                     to,
-                    "relega-axum"
+                    "relega-agent"
+                        | "relega-axum"
                         | "relega-discord"
                         | "relega-discord-client"
                         | "relega-discord-types"
                         | "relega-flow"
                         | "relega-i18n"
+                        | "relega-mcp"
                         | "relega-omni"
+                        | "relega-otel"
                         | "relega-telegram-client"
                         | "relega-telegram-reqwest"
                         | "relega-telegram-types"
@@ -1165,7 +1399,23 @@ fn permitted(
                         | "tokio"
                         | "tokio-tungstenite"
                         | "url"
-                ) || (kind == "dev" && matches!(to, "pretty_assertions" | "tokio"))
+                ) || (kind == "normal"
+                    && optional
+                    && matches!(
+                        to,
+                        "getrandom"
+                            | "hkdf"
+                            | "hmac"
+                            | "hpke"
+                            | "openmls"
+                            | "openmls_basic_credential"
+                            | "openmls_memory_storage"
+                            | "openmls_traits"
+                            | "p256"
+                            | "sha2"
+                            | "tls_codec"
+                    ))
+                    || (kind == "dev" && matches!(to, "pretty_assertions" | "tokio"))
             }
             "relega-discord-activities" => {
                 matches!(to, "serde" | "serde_json" | "sha2" | "thiserror")
@@ -1182,7 +1432,12 @@ fn permitted(
             }
             "relega-omni" => {
                 matches!(to, "serde" | "serde_json" | "sha2" | "thiserror")
-                    || (kind == "normal" && optional && matches!(to, "axum" | "tokio" | "tracing"))
+                    || (kind == "normal"
+                        && optional
+                        && matches!(
+                            to,
+                            "axum" | "http" | "http-body-util" | "subtle" | "tokio" | "tracing"
+                        ))
                     || (kind == "dev" && matches!(to, "pretty_assertions" | "tokio"))
             }
             "relega-telegram-ureq" => {
@@ -1217,8 +1472,10 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-discord-types"
             | "relega-macros"
             | "relega-tokio"
+            | "relega-inspect-wire"
             | "relega-inspect"
             | "relega-observer"
+            | "relega-observer-wasm"
             | "relega-axum"
             | "relega-cluster"
             | "relega-cluster-net"
@@ -1228,6 +1485,9 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-flow"
             | "relega-i18n"
             | "relega-telegram-webapp"
+            | "relega-agent"
+            | "relega-mcp"
+            | "relega-otel"
             | "relega-sqlite"
             | "relega-postgres"
             | "relega-redis"
@@ -1235,6 +1495,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-room"
             | "relega-webchat"
             | "relega-webrooms"
+            | "relega-agent-example"
             | "relega-discord-example"
             | "relega-omnichannel-example"
             | "relega-group"
@@ -1281,17 +1542,23 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
                 "relega-macros",
             ],
             "relega-omni" => &[
+                "relega-axum",
+                "relega-cluster-net",
+                "relega-core",
                 "relega-discord",
                 "relega-discord-client",
                 "relega-discord-gateway",
                 "relega-discord-reqwest",
                 "relega-discord-types",
+                "relega-flow",
                 "relega-i18n",
+                "relega-inspect",
                 "relega-macros",
                 "relega-storage",
                 "relega-telegram-client",
                 "relega-telegram-reqwest",
                 "relega-telegram-types",
+                "relega-tokio",
             ],
             "relega-telegram-http" => &["relega-telegram-client"],
             "relega-telegram-reqwest" | "relega-telegram-ureq" => {

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use relega_discord_cache::InMemoryCache;
 use relega_discord_client::requests::{
-    CreateInteractionResponse, ExecuteWebhook, UpdateOriginalWebhookMessage,
+    CreateInteractionResponse, ExecuteWebhook, GetEntitlements, UpdateOriginalWebhookMessage,
 };
 use relega_discord_client::{Client, ClientError, DiscordFile, Transport};
 use relega_discord_types::components::{MessageComponent, validate_v2_tree};
@@ -14,10 +14,10 @@ use relega_discord_types::models::{
     CreateInteractionResponseBodyUnion, CreateMessageInteractionCallbackRequest,
     ExecuteWebhookBodyUnion, IncomingWebhookInteractionRequest, IncomingWebhookRequestPartial,
     IncomingWebhookUpdateForInteractionCallbackRequestPartial, IncomingWebhookUpdateRequestPartial,
-    InteractionCallbackTypes, ModalInteractionCallbackRequest, RichEmbed,
-    UpdateMessageInteractionCallbackRequest,
+    InteractionCallbackTypes, ModalInteractionCallbackRequest, PollCreateRequest, RichEmbed,
+    StringOrSnowflakeList, UpdateMessageInteractionCallbackRequest,
 };
-use relega_discord_types::{MessageFlags, Patch, Permissions};
+use relega_discord_types::{MessageFlags, Patch, Permissions, Snowflake};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -25,6 +25,9 @@ use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
 use crate::command::SlashOptionChoice;
+use crate::entitlements::{
+    Entitled, EntitlementCache, EntitlementInfo, MissingEntitlement, Sku, check_entitlement,
+};
 use crate::interaction::{
     AckState, Grant, InteractionEnvelope, InteractionKind, MissingPermission,
 };
@@ -54,6 +57,9 @@ pub enum CtxError<E> {
     /// Invoking user lacked required Discord permissions.
     #[error(transparent)]
     MissingPermission(#[from] MissingPermission),
+    /// Invoking user or guild lacked a required Discord monetization SKU entitlement.
+    #[error(transparent)]
+    MissingEntitlement(#[from] MissingEntitlement),
     /// Components V2 layout violated Discord limits.
     #[error("Components V2 validation failed")]
     InvalidComponents,
@@ -70,6 +76,7 @@ pub enum CtxError<E> {
 pub struct Ctx<T: Transport> {
     client: Arc<Client<T>>,
     cache: Arc<InMemoryCache>,
+    entitlements: Arc<EntitlementCache>,
     interaction: InteractionEnvelope,
     ack: Arc<Mutex<AckState>>,
     watchdog: Mutex<Option<JoinHandle<()>>>,
@@ -83,9 +90,26 @@ impl<T: Transport + 'static> Ctx<T> {
         cache: Arc<InMemoryCache>,
         interaction: InteractionEnvelope,
     ) -> Self {
+        Self::with_entitlements(
+            client,
+            cache,
+            Arc::new(EntitlementCache::new()),
+            interaction,
+        )
+    }
+
+    /// Construct a new interaction context backed by a shared [`EntitlementCache`].
+    #[must_use]
+    pub fn with_entitlements(
+        client: Arc<Client<T>>,
+        cache: Arc<InMemoryCache>,
+        entitlements: Arc<EntitlementCache>,
+        interaction: InteractionEnvelope,
+    ) -> Self {
         Self {
             client,
             cache,
+            entitlements,
             interaction,
             ack: Arc::new(Mutex::new(AckState::Pending)),
             watchdog: Mutex::new(None),
@@ -179,10 +203,54 @@ impl<T: Transport + 'static> Ctx<T> {
         self.interaction.guild_locale.as_deref()
     }
 
+    /// Borrow the shared [`EntitlementCache`] synced with Gateway monetization events.
+    #[must_use]
+    pub fn entitlements(&self) -> &EntitlementCache {
+        &self.entitlements
+    }
+
     /// Verify that the invoking member holds `required` Discord [`Permissions`], returning a
     /// `!Sync` [`Grant`] proof token.
     pub fn require_perm(&self, required: Permissions) -> Result<Grant, MissingPermission> {
         Grant::check(self.interaction.member_permissions, required)
+    }
+
+    /// Fast zero-network check verifying that the invoking user or guild holds an active
+    /// Discord monetization entitlement for SKU `S` (checking `InteractionEnvelope.entitlements`
+    /// first, then [`Self::entitlements`] cache), returning a turn-scoped `!Sync`
+    /// [`Grant<Entitled<S>>`].
+    pub fn require_entitlement<S: Sku>(&self) -> Result<Grant<Entitled<S>>, MissingEntitlement> {
+        check_entitlement(
+            &self.interaction.entitlements,
+            &self.entitlements,
+            self.interaction.user_id,
+            self.interaction.guild_id,
+        )
+    }
+
+    /// Verify an entitlement for SKU `S` using `InteractionEnvelope.entitlements` +
+    /// [`EntitlementCache`], falling back to a live REST `GET /applications/{app}/entitlements`
+    /// query on cache miss and caching any active results.
+    pub async fn require_entitlement_or_fetch<S: Sku>(
+        &self,
+    ) -> Result<Grant<Entitled<S>>, CtxError<T::Error>> {
+        if let Ok(grant) = self.require_entitlement::<S>() {
+            return Ok(grant);
+        }
+        let mut req = GetEntitlements::new(self.interaction.application_id)
+            .user_id(self.interaction.user_id)
+            .sku_ids(StringOrSnowflakeList::List(vec![Snowflake::new(S::SKU_ID)]))
+            .exclude_ended(true)
+            .exclude_deleted(true);
+        if let Some(gid) = self.interaction.guild_id {
+            req = req.guild_id(gid);
+        }
+        let fetched = self.client.execute(req).await?;
+        for resp in &fetched.0 {
+            self.entitlements
+                .upsert(EntitlementInfo::from_response(resp));
+        }
+        Ok(self.require_entitlement::<S>()?)
     }
 
     /// Explicitly defer the interaction (`"Bot is thinking..."`).
@@ -432,6 +500,51 @@ impl<T: Transport + 'static> Ctx<T> {
         );
         self.client.execute(req).await?;
         *guard = AckState::Responded;
+        Ok(())
+    }
+
+    /// Send a Discord API v10 native Poll reply (handles initial ACK, deferred edit, or follow-up).
+    pub async fn reply_poll(
+        &self,
+        poll: PollCreateRequest,
+        content: Option<String>,
+    ) -> Result<(), CtxError<T::Error>> {
+        let mut guard = self.ack.lock().await;
+        match *guard {
+            AckState::Pending => {
+                let req = CreateInteractionResponse::new(
+                    self.interaction.id,
+                    self.interaction.token.clone(),
+                    CreateInteractionResponseBodyUnion::CreateMessageInteractionCallback(
+                        CreateMessageInteractionCallbackRequest {
+                            data: Some(IncomingWebhookInteractionRequest {
+                                content,
+                                poll: Some(poll),
+                                ..Default::default()
+                            }),
+                            r#type: InteractionCallbackTypes::ChannelMessageWithSource,
+                        },
+                    ),
+                );
+                self.client.execute(req).await?;
+                *guard = AckState::Responded;
+            }
+            AckState::Deferred { .. } | AckState::Responded => {
+                let req = ExecuteWebhook::new(
+                    self.interaction.application_id,
+                    self.interaction.token.clone(),
+                    ExecuteWebhookBodyUnion::IncomingWebhookRequestPartial(
+                        IncomingWebhookRequestPartial {
+                            content,
+                            poll: Some(poll),
+                            ..Default::default()
+                        },
+                    ),
+                );
+                self.client.execute(req).await?;
+                *guard = AckState::Responded;
+            }
+        }
         Ok(())
     }
 

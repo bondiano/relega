@@ -19,7 +19,8 @@ use tokio::time::timeout;
 use crate::command::{ContextCommands, SlashCommandSpec, SlashCommands};
 use crate::ctx::{Ctx, CtxError, DEFAULT_AUTO_DEFER_AFTER};
 use crate::custom_id::CustomId;
-use crate::interaction::{InteractionEnvelope, InteractionKind};
+use crate::entitlements::{Entitled, EntitlementCache, EntitlementInfo, MissingEntitlement, Sku};
+use crate::interaction::{Grant, InteractionEnvelope, InteractionKind};
 use crate::modal::DiscordModal;
 
 type BoxHandlerFuture<E> = Pin<Box<dyn Future<Output = Result<(), CtxError<E>>> + Send>>;
@@ -134,6 +135,7 @@ pub struct DiscordRouter<T: Transport + 'static> {
     modal_handlers: Vec<ModalEntry<T>>,
     autocomplete_handlers: Vec<AutocompleteEntry<T>>,
     dispatch_handlers: Vec<(GatewayDispatchKind, DispatchHandler<T>)>,
+    entitlements: Arc<EntitlementCache>,
     waits: Arc<WaitRegistry>,
 }
 
@@ -159,8 +161,16 @@ impl<T: Transport + 'static> DiscordRouter<T> {
             modal_handlers: Vec::new(),
             autocomplete_handlers: Vec::new(),
             dispatch_handlers: Vec::new(),
+            entitlements: Arc::new(EntitlementCache::new()),
             waits: Arc::new(WaitRegistry::new()),
         }
+    }
+
+    /// Borrow the shared [`EntitlementCache`] kept synchronized with Gateway
+    /// `ENTITLEMENT_CREATE` / `ENTITLEMENT_UPDATE` / `ENTITLEMENT_DELETE` events.
+    #[must_use]
+    pub fn entitlements(&self) -> Arc<EntitlementCache> {
+        Arc::clone(&self.entitlements)
     }
 
     /// Explicitly opt into Discord privileged intents (`MESSAGE_CONTENT`, `GUILD_MEMBERS`, `GUILD_PRESENCES`).
@@ -230,6 +240,54 @@ impl<T: Transport + 'static> DiscordRouter<T> {
                     let resolved = ctx.interaction().data.get("resolved");
                     match C::parse_interaction(name, ctx.interaction().options(), resolved) {
                         Ok(cmd) => h(ctx, cmd).await,
+                        Err(err) => {
+                            let _ = ctx.reply_ephemeral(format!("Invalid command: {err}")).await;
+                            Ok(())
+                        }
+                    }
+                })
+            }),
+        });
+        self
+    }
+
+    /// Register a monetization-gated `#[derive(SlashCommands)]` handler requiring active SKU `S`.
+    ///
+    /// Checks `InteractionEnvelope.entitlements`, then the shared [`EntitlementCache`], and
+    /// mints a turn-scoped `!Sync` [`Grant<Entitled<S>>`] for `handler` — or invokes `on_denied`
+    /// when the user/guild is not entitled.
+    #[must_use]
+    pub fn slash_entitled<C, S, Denied, DeniedFut, H, Fut>(
+        mut self,
+        on_denied: Denied,
+        handler: H,
+    ) -> Self
+    where
+        C: SlashCommands + Send + 'static,
+        S: Sku,
+        Denied: Fn(Arc<Ctx<T>>, C, MissingEntitlement) -> DeniedFut + Send + Sync + 'static,
+        DeniedFut: Future<Output = Result<(), CtxError<T::Error>>> + Send + 'static,
+        H: Fn(Arc<Ctx<T>>, C, Grant<Entitled<S>>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), CtxError<T::Error>>> + Send + 'static,
+    {
+        let specs = C::command_specs();
+        let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
+        self.command_specs.extend(specs);
+        let on_denied = Arc::new(on_denied);
+        let handler = Arc::new(handler);
+        self.slash_handlers.push(SlashEntry {
+            names,
+            handler: Arc::new(move |ctx| {
+                let on_denied = Arc::clone(&on_denied);
+                let h = Arc::clone(&handler);
+                Box::pin(async move {
+                    let name = ctx.interaction().command_name().unwrap_or("");
+                    let resolved = ctx.interaction().data.get("resolved");
+                    match C::parse_interaction(name, ctx.interaction().options(), resolved) {
+                        Ok(cmd) => match ctx.require_entitlement::<S>() {
+                            Ok(grant) => h(ctx, cmd, grant).await,
+                            Err(missing) => on_denied(ctx, cmd, missing).await,
+                        },
                         Err(err) => {
                             let _ = ctx.reply_ephemeral(format!("Invalid command: {err}")).await;
                             Ok(())
@@ -419,6 +477,72 @@ impl<T: Transport + 'static> DiscordRouter<T> {
         self
     }
 
+    /// Register an `ENTITLEMENT_CREATE` Gateway handler (also updates [`Self::entitlements`]).
+    #[must_use]
+    pub fn on_entitlement_create<H, Fut>(mut self, handler: H) -> Self
+    where
+        H: Fn(Arc<Client<T>>, EntitlementInfo) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let h = Arc::new(handler);
+        self.dispatch_handlers.push((
+            GatewayDispatchKind::EntitlementCreate,
+            Arc::new(move |client, _cache, data| {
+                let h = Arc::clone(&h);
+                Box::pin(async move {
+                    if let Some(info) = EntitlementInfo::from_json(&data) {
+                        h(client, info).await;
+                    }
+                })
+            }),
+        ));
+        self
+    }
+
+    /// Register an `ENTITLEMENT_UPDATE` Gateway handler (also updates [`Self::entitlements`]).
+    #[must_use]
+    pub fn on_entitlement_update<H, Fut>(mut self, handler: H) -> Self
+    where
+        H: Fn(Arc<Client<T>>, EntitlementInfo) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let h = Arc::new(handler);
+        self.dispatch_handlers.push((
+            GatewayDispatchKind::EntitlementUpdate,
+            Arc::new(move |client, _cache, data| {
+                let h = Arc::clone(&h);
+                Box::pin(async move {
+                    if let Some(info) = EntitlementInfo::from_json(&data) {
+                        h(client, info).await;
+                    }
+                })
+            }),
+        ));
+        self
+    }
+
+    /// Register an `ENTITLEMENT_DELETE` Gateway handler (also removes from [`Self::entitlements`]).
+    #[must_use]
+    pub fn on_entitlement_delete<H, Fut>(mut self, handler: H) -> Self
+    where
+        H: Fn(Arc<Client<T>>, EntitlementInfo) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let h = Arc::new(handler);
+        self.dispatch_handlers.push((
+            GatewayDispatchKind::EntitlementDelete,
+            Arc::new(move |client, _cache, data| {
+                let h = Arc::clone(&h);
+                Box::pin(async move {
+                    if let Some(info) = EntitlementInfo::from_json(&data) {
+                        h(client, info).await;
+                    }
+                })
+            }),
+        ));
+        self
+    }
+
     /// Dispatch a single parsed [`InteractionEnvelope`] through the router.
     pub async fn dispatch_interaction(
         &self,
@@ -442,7 +566,12 @@ impl<T: Transport + 'static> DiscordRouter<T> {
             return Ok(RouteOutcome::Unhandled);
         };
 
-        let ctx = Arc::new(Ctx::new(client, cache, env));
+        let ctx = Arc::new(Ctx::with_entitlements(
+            client,
+            cache,
+            Arc::clone(&self.entitlements),
+            env,
+        ));
         if let Some(delay) = self.auto_defer_after {
             ctx.arm_auto_defer(delay, self.auto_defer_ephemeral);
         }
@@ -460,6 +589,17 @@ impl<T: Transport + 'static> DiscordRouter<T> {
         data: Value,
     ) -> Result<RouteOutcome, CtxError<T::Error>> {
         cache.apply_dispatch(kind, &data);
+        if matches!(
+            kind,
+            GatewayDispatchKind::EntitlementCreate | GatewayDispatchKind::EntitlementUpdate
+        ) && let Some(info) = EntitlementInfo::from_json(&data)
+        {
+            self.entitlements.upsert(info);
+        } else if *kind == GatewayDispatchKind::EntitlementDelete
+            && let Some(info) = EntitlementInfo::from_json(&data)
+        {
+            self.entitlements.remove(info.id);
+        }
         if *kind == GatewayDispatchKind::InteractionCreate
             && let Some(env) = InteractionEnvelope::from_json(&data)
         {

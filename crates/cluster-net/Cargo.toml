@@ -26,6 +26,7 @@ worker = ["dep:relega-core", "dep:relega-storage"]
 rcgen = { version = "0.14", optional = true }
 relega-cluster.workspace = true
 relega-core = { workspace = true, default-features = false, features = ["std"], optional = true }
+relega-inspect-wire = { workspace = true, default-features = false }
 relega-storage = { workspace = true, optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 serde.workspace = true

@@ -8,9 +8,11 @@
 pub mod command;
 pub mod ctx;
 pub mod custom_id;
+pub mod entitlements;
 pub mod interaction;
 pub mod markdown;
 pub mod modal;
+pub mod polls;
 pub mod prelude;
 pub mod router;
 
@@ -34,17 +36,22 @@ pub use relega_flow::discord_dialog as flow_dialog;
 #[cfg(feature = "i18n")]
 pub use relega_i18n as i18n;
 pub use relega_macros::{
-    ContextCommands, CustomId, DiscordModal, SlashChoice, SlashCommands, discord_dialog, embed, md,
-    ui,
+    ContextCommands, CustomId, DiscordModal, SlashChoice, SlashCommands, SlashSubCommands,
+    discord_dialog, embed, md, ui,
 };
 
 pub use command::{
     CommandKind, CommandParseError, ContextCommands, SlashArg, SlashChoice, SlashCommandSpec,
-    SlashCommands, SlashOptionChoice, SlashOptionSpec, SlashOptionType, sync_commands,
+    SlashCommands, SlashOptionChoice, SlashOptionSpec, SlashOptionType, SlashSubCommands,
+    sync_commands,
 };
 pub use ctx::{Ctx, CtxError, ReplyOptions};
 pub use custom_id::{CustomId, CustomIdError, FencedCustomId};
+pub use entitlements::{
+    Entitled, EntitlementCache, EntitlementInfo, MissingEntitlement, Sku, SkuId, check_entitlement,
+};
 pub use interaction::{AckState, Grant, InteractionEnvelope, InteractionKind, MissingPermission};
 pub use markdown::{TimestampStyle, escape_markdown, split_message};
 pub use modal::{DiscordModal, ModalDecodeError, ModalFieldParse};
+pub use polls::{PollAnswerDraft, PollBuildError, PollBuilder, PollEmojiDraft};
 pub use router::{DiscordRouter, PrivilegedIntentError, RouteOutcome, WaitRegistry};

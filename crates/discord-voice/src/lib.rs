@@ -2,6 +2,8 @@
 //! protocol bridge, and pure-Rust Lavalink v4 client (zero C/FFI).
 
 pub mod dave;
+#[cfg(feature = "mls")]
+pub mod dave_mls;
 pub mod fsm;
 #[cfg(feature = "lavalink")]
 pub mod lavalink;
@@ -11,6 +13,8 @@ pub use dave::{
     DAVE_MAGIC_MARKER, DAVE_PROTOCOL_VERSION_1, DaveBinaryFrame, DaveError, DaveMediaCipher,
     DaveSession, DaveSupplementalFooter, StaticKeyDaveSession,
 };
+#[cfg(feature = "mls")]
+pub use dave_mls::{DaveCrypto, DaveOpenMlsProvider, OpenMlsDaveSession};
 pub use fsm::{
     SpeakingFlags, VoiceCloseAction, VoiceCommand, VoiceError, VoiceEvent, VoiceGatewayConfig,
     VoiceGatewayFsm, VoicePhase, VoiceTransportMode,

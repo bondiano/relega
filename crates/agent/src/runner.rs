@@ -1,0 +1,1545 @@
+//! Durable `ReAct` Agent Runner built over [`relega_storage::DurableHost`],
+//! [`relega_storage::StepJournal`], [`relega_storage::AwakeableRegistry`], and [`ScheduleOp`].
+//!
+//! Guarantees:
+//! - Every LLM call (`llm:<iter>`), memory compaction (`summary:<epoch>`), and tool execution
+//!   (`tool:<iter>:<idx>:<name>`) receives a deterministic `step_id` stored in `StepJournal`
+//!   inside a single durable `DurableHost` snapshot commit.
+//! - Crash recovery at step N replays completed steps `1..N-1` from `StepJournal` with **0
+//!   duplicate LLM token spend** and **0 duplicate non-idempotent tool invocations**.
+//! - Non-idempotent tools flush `StepStatus::Pending` BEFORE invoking side effects; if the
+//!   process crashes or receives an ambiguous transport error mid-call, the step transitions
+//!   fail-closed to `StepStatus::Unknown` and blocks until reconciled via
+//!   [`DurableAgentRunner::reconcile_tool_step`].
+//! - HITL-gated tools suspend cleanly on a durable [`AwakeableId`] + [`ScheduleOp`] timeout,
+//!   releasing the worker and returning an `@rev`-fenced `[Approve / Edit Args / Reject]`
+//!   [`OmniScreen`]; approving mints a turn-scoped `!Sync Grant<ToolApproved>` and resumes the loop.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use relega_core::messaging::DeliveryPolicy;
+use relega_omni::{ChannelPeer, OmniKey, OmniScreen};
+use relega_storage::{
+    AdmitOutcome, AdmitRequest, AwakeableId, DurableError, DurableExecutionEnvelope, DurableHost,
+    ExecutionError, ExecutionStatus, ScheduleOp, ScheduleSpec, StepReconcileAction, StepStatus,
+    TurnCommit, TurnCommitKind,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use thiserror::Error;
+use tracing::{debug, info, warn};
+
+use crate::budget::{AgentBudget, BudgetUsage, BudgetViolation};
+use crate::hitl::{
+    ApprovalAudit, ApprovalStatus, PendingApproval, ToolApprovalPolicy, ToolApproved,
+    compute_args_diff, validate_json_schema,
+};
+use crate::memory::{AgentMemory, MemoryPolicy, MemoryStore};
+use crate::provider::{ChatMessage, LlmProvider, LlmRequest, LlmResponse, ProviderError};
+use crate::tool::{ToolContext, ToolOutput, ToolRegistry};
+
+/// Durable codec tag used for agent turn admissions on `DurableHost`.
+pub const AGENT_TURN_CODEC: &str = "relega.agent.turn.v1";
+/// Durable `ScheduleOp` handler name for HITL approval timeouts.
+pub const AGENT_HITL_TIMEOUT_HANDLER: &str = "relega.agent.hitl_timeout";
+/// Current schema version of persisted [`AgentRunState`].
+pub const AGENT_RUN_SCHEMA_VERSION: u32 = 1;
+
+/// Configuration for [`DurableAgentRunner`].
+#[derive(Clone, Debug)]
+pub struct AgentConfig {
+    /// Logical agent identifier (e.g. `"support-agent"`).
+    pub agent_id: String,
+    /// Model identifier forwarded to [`LlmProvider`].
+    pub model: String,
+    /// Optional system prompt prepended on every LLM turn.
+    pub system_prompt: Option<String>,
+    /// Optional sampling temperature.
+    pub temperature: Option<f32>,
+    /// Optional per-call output token cap.
+    pub max_tokens: Option<u32>,
+    /// Safety budget & loop-detection limits.
+    pub budget: AgentBudget,
+    /// Conversation memory retention & durable summarization policy.
+    pub memory_policy: MemoryPolicy,
+    /// Number of long-term RAG entries fetched per run when a [`MemoryStore`] is attached.
+    pub rag_top_k: usize,
+    /// Durable `DurableHost` owner identifier.
+    pub owner_id: String,
+    /// Durable `DurableHost` fencing epoch.
+    pub owner_epoch: u64,
+    /// Bounded inbox capacity used on `DurableHost::admit`.
+    pub inbox_capacity: usize,
+}
+
+impl AgentConfig {
+    /// Create a sensible default agent config targeting `model`.
+    #[must_use]
+    pub fn new(agent_id: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            agent_id: agent_id.into(),
+            model: model.into(),
+            system_prompt: None,
+            temperature: Some(0.2),
+            max_tokens: Some(1024),
+            budget: AgentBudget::default(),
+            memory_policy: MemoryPolicy::default(),
+            rag_top_k: 4,
+            owner_id: String::from("agent-worker-1"),
+            owner_epoch: 1,
+            inbox_capacity: 64,
+        }
+    }
+
+    /// Attach a system prompt.
+    #[must_use]
+    pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.system_prompt = Some(prompt.into());
+        self
+    }
+
+    /// Override the safety budget.
+    #[must_use]
+    pub fn with_budget(mut self, budget: AgentBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// Override the memory retention & summarization policy.
+    #[must_use]
+    pub fn with_memory_policy(mut self, policy: MemoryPolicy) -> Self {
+        self.memory_policy = policy;
+        self
+    }
+
+    /// Set durable host owner identity and fencing epoch.
+    #[must_use]
+    pub fn with_owner(mut self, owner_id: impl Into<String>, owner_epoch: u64) -> Self {
+        self.owner_id = owner_id.into();
+        self.owner_epoch = owner_epoch;
+        self
+    }
+}
+
+/// High-level lifecycle status of an agent run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRunStatus {
+    /// Actively advancing through `ReAct` steps.
+    Running,
+    /// Suspended on an `Awakeable` awaiting HITL approval.
+    AwaitingApproval,
+    /// Halted fail-closed because a non-idempotent tool step is `Unknown`.
+    BlockedByUnknown,
+    /// Completed with a final assistant response.
+    Completed,
+    /// Halted due to budget or loop guard violation.
+    BudgetExceeded,
+    /// Failed with a terminal error.
+    Failed,
+}
+
+/// One step entry in an agent run's structured `ReAct` trace (feeds `relega-observer` `7:Agents`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStepTrace {
+    /// Deterministic `step_id` in `StepJournal`.
+    pub step_id: String,
+    /// Step category (`"llm"`, `"tool"`, `"summary"`, `"hitl"`).
+    pub kind: String,
+    /// Human-readable summary (model/tool name, status, truncated output — never raw secrets).
+    pub summary: String,
+    /// Step status (`"completed"`, `"pending"`, `"unknown"`, `"failed"`, `"replayed"`).
+    pub status: String,
+    /// Input tokens attributed to this step (0 for non-LLM steps).
+    pub input_tokens: u64,
+    /// Output tokens attributed to this step (0 for non-LLM steps).
+    pub output_tokens: u64,
+    /// Estimated cost in microdollars.
+    pub cost_microdollars: u64,
+    /// Execution latency in milliseconds.
+    pub latency_ms: u64,
+}
+
+/// Durable persisted state of one agent run stored inside [`DurableExecutionEnvelope`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRunState {
+    /// Unique durable run identifier.
+    pub run_id: String,
+    /// Agent identifier (`AgentConfig::agent_id`).
+    pub agent_id: String,
+    /// Target model identifier.
+    pub model: String,
+    /// Canonical omni-channel actor key.
+    pub actor_key: String,
+    /// Originating peer.
+    pub peer: ChannelPeer,
+    /// Current lifecycle status.
+    pub status: AgentRunStatus,
+    /// Current `ReAct` iteration index (`0`, `1`, ...).
+    pub iteration: u32,
+    /// Persisted conversation memory + running summary.
+    pub memory: AgentMemory,
+    /// Persisted budget usage & duplicate tool-call loop counters.
+    pub usage: BudgetUsage,
+    /// Currently pending HITL approval ticket, if suspended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approval: Option<PendingApproval>,
+    /// Final answer text once [`AgentRunStatus::Completed`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_answer: Option<String>,
+    /// Last error or budget violation description, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// Optional W3C `traceparent` propagating across durable resumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
+    /// Ordered `ReAct` step trace for `relega-inspect` / `relega-observer` `7:Agents`.
+    #[serde(default)]
+    pub trace: Vec<AgentStepTrace>,
+    /// Next step nonce for `DurableHost` receipts.
+    #[serde(default)]
+    pub receipt_seq: u64,
+}
+
+/// Result returned by [`DurableAgentRunner::start_or_resume`] or HITL resolution methods.
+#[derive(Clone, Debug)]
+pub enum AgentTurnOutcome {
+    /// Agent completed cleanly and produced a final answer.
+    Completed {
+        /// Run identifier.
+        run_id: String,
+        /// Final assistant answer text.
+        answer: String,
+        /// Streamable chunks for `OmniReply::Stream`.
+        chunks: Vec<String>,
+        /// Cumulative budget usage.
+        usage: BudgetUsage,
+    },
+    /// Agent suspended cleanly on a HITL `Awakeable`; worker is released until human decides
+    /// or the durable timeout fires.
+    AwaitingApproval {
+        /// Run identifier.
+        run_id: String,
+        /// Persisted approval ticket.
+        approval: Box<PendingApproval>,
+        /// Portable `@rev`-fenced `[Approve / Edit Args / Reject]` card ready to send to `target`.
+        card: OmniScreen,
+    },
+    /// Agent halted fail-closed because a non-idempotent tool step is `Unknown` until reconciled.
+    BlockedByUnknown {
+        /// Run identifier.
+        run_id: String,
+        /// Ambiguous non-idempotent tool `step_id`.
+        step_id: String,
+    },
+    /// Agent halted because a budget ceiling or infinite tool-loop guard triggered.
+    BudgetExceeded {
+        /// Run identifier.
+        run_id: String,
+        /// Specific budget violation.
+        violation: BudgetViolation,
+        /// Usage recorded up to termination.
+        usage: BudgetUsage,
+    },
+}
+
+/// Errors produced by [`DurableAgentRunner`].
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum AgentError {
+    /// Durable storage backend error.
+    #[error("durable host error: {0}")]
+    Durable(#[from] DurableError),
+    /// Durable execution envelope / journal error.
+    #[error("durable execution error: {0}")]
+    Execution(#[from] ExecutionError),
+    /// Underlying LLM provider failure.
+    #[error("LLM provider error: {0}")]
+    Provider(#[from] ProviderError),
+    /// Referenced run ID does not exist in durable storage.
+    #[error("agent run `{0}` not found")]
+    RunNotFound(String),
+    /// No pending HITL approval matched the supplied `approval_id`.
+    #[error("pending HITL approval `{0}` not found")]
+    ApprovalNotFound(String),
+    /// Approver was not authorized by `ApprovalTarget`.
+    #[error("user `{actor}` is not authorized to decide HITL approval `{approval_id}`")]
+    UnauthorizedApprover {
+        /// Approval ID.
+        approval_id: String,
+        /// Unauthorized actor canonical ID.
+        actor: String,
+    },
+    /// Clicked HITL card button carried a stale `@rev`.
+    #[error("stale HITL approval card revision (expected @{expected}, got @{got})")]
+    StaleApprovalRevision {
+        /// Live card revision.
+        expected: u64,
+        /// Clicked button revision.
+        got: u64,
+    },
+    /// Edited tool arguments failed JSON schema revalidation.
+    #[error("edited tool arguments failed schema validation: {0}")]
+    InvalidEditedArgs(String),
+    /// JSON serialization failure.
+    #[error("agent JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Lightweight telemetry snapshot of one agent run exposed to `relega-inspect` & `relega-observer`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRunSnapshot {
+    /// Durable run identifier.
+    pub run_id: String,
+    /// Agent identifier.
+    pub agent_id: String,
+    /// Model identifier.
+    pub model: String,
+    /// Owning canonical actor key.
+    pub actor_key: String,
+    /// Current lifecycle status.
+    pub status: AgentRunStatus,
+    /// Cumulative `ReAct` steps executed.
+    pub steps: u32,
+    /// Configured `max_steps` ceiling.
+    pub max_steps: u32,
+    /// Cumulative input tokens.
+    pub input_tokens: u64,
+    /// Cumulative output tokens.
+    pub output_tokens: u64,
+    /// Cumulative estimated cost in microdollars.
+    pub cost_microdollars: u64,
+    /// Configured `max_cost_microdollars` ceiling.
+    pub max_cost_microdollars: u64,
+    /// Pending HITL approval ticket if currently paused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approval: Option<PendingApproval>,
+    /// Optional W3C `traceparent` / trace ID for correlation in Flight Recorder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
+    /// Ordered `ReAct` trace entries.
+    #[serde(default)]
+    pub trace: Vec<AgentStepTrace>,
+    /// Last updated epoch ms.
+    pub updated_at_ms: u64,
+}
+
+/// Status row for an attached MCP server mirrored into `relega-observer` `7:Agents`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerTelemetry {
+    /// Server name.
+    pub name: String,
+    /// Transport (`"streamable_http"` or `"stdio"`).
+    pub transport: String,
+    /// Connection status (`"connected"`, `"degraded"`, `"disconnected"`).
+    pub status: String,
+    /// Total discovered tools.
+    pub tools_count: usize,
+    /// Number of tools gated behind fail-closed HITL approval.
+    pub hitl_gated_tools: usize,
+}
+
+/// Shared in-memory live telemetry registry fed by [`DurableAgentRunner`] and consumed by
+/// Wave 4's `relega-inspect` `AgentInspectBackend` & `relega-observer` `7:Agents`.
+#[derive(Clone, Debug, Default)]
+pub struct AgentTelemetryRegistry {
+    runs: Arc<RwLock<BTreeMap<String, AgentRunSnapshot>>>,
+    mcp_servers: Arc<RwLock<Vec<McpServerTelemetry>>>,
+}
+
+impl AgentTelemetryRegistry {
+    /// Create an empty telemetry registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record or update a live run snapshot.
+    pub fn record_run(&self, state: &AgentRunState, budget: &AgentBudget) {
+        let snap = AgentRunSnapshot {
+            run_id: state.run_id.clone(),
+            agent_id: state.agent_id.clone(),
+            model: state.model.clone(),
+            actor_key: state.actor_key.clone(),
+            status: state.status,
+            steps: state.usage.steps,
+            max_steps: budget.max_steps,
+            input_tokens: state.usage.input_tokens,
+            output_tokens: state.usage.output_tokens,
+            cost_microdollars: state.usage.cost_microdollars,
+            max_cost_microdollars: budget.max_cost_microdollars,
+            pending_approval: state.pending_approval.clone(),
+            traceparent: state.traceparent.clone(),
+            trace: state.trace.clone(),
+            updated_at_ms: now_epoch_ms(),
+        };
+        let mut guard = self.runs.write().unwrap_or_else(PoisonError::into_inner);
+        let _ = guard.insert(state.run_id.clone(), snap);
+    }
+
+    /// Replace the advertised list of attached MCP servers.
+    pub fn set_mcp_servers(&self, servers: Vec<McpServerTelemetry>) {
+        let mut guard = self
+            .mcp_servers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = servers;
+    }
+
+    /// List all tracked agent run snapshots.
+    #[must_use]
+    pub fn list_runs(&self) -> Vec<AgentRunSnapshot> {
+        self.runs
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Look up one run snapshot by `run_id`.
+    #[must_use]
+    pub fn get_run(&self, run_id: &str) -> Option<AgentRunSnapshot> {
+        self.runs
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(run_id)
+            .cloned()
+    }
+
+    /// List registered MCP server health rows.
+    #[must_use]
+    pub fn mcp_servers(&self) -> Vec<McpServerTelemetry> {
+        self.mcp_servers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Durable `ReAct` agent execution engine backed by [`LlmProvider`], [`ToolRegistry`], and
+/// [`DurableHost`].
+pub struct DurableAgentRunner<P, H> {
+    config: AgentConfig,
+    provider: Arc<P>,
+    tools: ToolRegistry,
+    host: H,
+    memory_store: Option<Arc<dyn MemoryStore>>,
+    telemetry: AgentTelemetryRegistry,
+}
+
+impl<P, H> DurableAgentRunner<P, H>
+where
+    P: LlmProvider,
+    H: DurableHost,
+{
+    /// Construct a new durable agent runner.
+    #[must_use]
+    pub fn new(config: AgentConfig, provider: Arc<P>, tools: ToolRegistry, host: H) -> Self {
+        Self {
+            config,
+            provider,
+            tools,
+            host,
+            memory_store: None,
+            telemetry: AgentTelemetryRegistry::new(),
+        }
+    }
+
+    /// Attach an external RAG / vector [`MemoryStore`].
+    #[must_use]
+    pub fn with_memory_store(mut self, store: Arc<dyn MemoryStore>) -> Self {
+        self.memory_store = Some(store);
+        self
+    }
+
+    /// Attach a shared [`AgentTelemetryRegistry`] (e.g. wired into `relega-inspect`).
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: AgentTelemetryRegistry) -> Self {
+        self.telemetry = telemetry;
+        self
+    }
+
+    /// Borrow the live [`AgentTelemetryRegistry`].
+    #[must_use]
+    pub const fn telemetry(&self) -> &AgentTelemetryRegistry {
+        &self.telemetry
+    }
+
+    /// Borrow the underlying [`DurableHost`].
+    #[must_use]
+    pub const fn host(&self) -> &H {
+        &self.host
+    }
+
+    /// Borrow the active [`AgentConfig`].
+    #[must_use]
+    pub const fn config(&self) -> &AgentConfig {
+        &self.config
+    }
+
+    fn durable_address(run_id: &str) -> String {
+        format!("agent:{run_id}")
+    }
+
+    /// Start a new durable `ReAct` run for `user_prompt` (or resume an existing `run_id` after
+    /// crash/restart without re-burning tokens for completed steps or re-running non-idempotent tools).
+    pub async fn start_or_resume(
+        &self,
+        run_id: impl Into<String>,
+        actor_key: &OmniKey,
+        peer: ChannelPeer,
+        user_prompt: impl Into<String>,
+        traceparent: Option<String>,
+    ) -> Result<AgentTurnOutcome, AgentError> {
+        let run_id = run_id.into();
+        let address = Self::durable_address(&run_id);
+
+        let mut env = if let Some(mut existing) = self.load_envelope(&address).await? {
+            // Fail-closed: any non-idempotent tool step left `Pending` by an abrupt crash
+            // immediately transitions to `StepStatus::Unknown` before resuming!
+            let promoted = existing
+                .journal
+                .fail_closed_interrupted_non_idempotent(now_epoch_ms());
+            if let Some(unknown_step) = promoted.into_iter().next() {
+                let mut st: AgentRunState = serde_json::from_value(existing.state_json.clone())?;
+                let reason = format!(
+                    "non-idempotent step `{unknown_step}` interrupted by crash; reconciliation required"
+                );
+                st.status = AgentRunStatus::BlockedByUnknown;
+                st.last_error = Some(reason.clone());
+                st.trace.push(AgentStepTrace {
+                    step_id: unknown_step.clone(),
+                    kind: String::from("tool"),
+                    summary: format!("interrupted non-idempotent step `{unknown_step}` -> Unknown"),
+                    status: String::from("unknown"),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cost_microdollars: 0,
+                    latency_ms: 0,
+                });
+                existing.status = ExecutionStatus::BlockedByUnknown {
+                    step_id: unknown_step.clone(),
+                    reason,
+                };
+                existing.save_state(&st)?;
+                self.persist_envelope(&address, &mut st, &existing, Vec::new())
+                    .await?;
+                return Ok(AgentTurnOutcome::BlockedByUnknown {
+                    run_id,
+                    step_id: unknown_step,
+                });
+            }
+            existing
+        } else {
+            let mut memory = AgentMemory::default();
+            memory.push(ChatMessage::user(user_prompt));
+            let init = AgentRunState {
+                run_id: run_id.clone(),
+                agent_id: self.config.agent_id.clone(),
+                model: self.config.model.clone(),
+                actor_key: actor_key.storage_key(),
+                peer,
+                status: AgentRunStatus::Running,
+                iteration: 0,
+                memory,
+                usage: BudgetUsage::start(now_epoch_ms()),
+                pending_approval: None,
+                final_answer: None,
+                last_error: None,
+                traceparent,
+                trace: Vec::new(),
+                receipt_seq: 0,
+            };
+            DurableExecutionEnvelope::new(
+                run_id.clone(),
+                self.config.agent_id.clone(),
+                AGENT_RUN_SCHEMA_VERSION,
+                &init,
+            )?
+        };
+
+        self.drive_loop(&address, &mut env, None).await
+    }
+
+    /// Resume an existing run directly by `run_id` (e.g. after process restart or reconciliation).
+    pub async fn resume(&self, run_id: &str) -> Result<AgentTurnOutcome, AgentError> {
+        let address = Self::durable_address(run_id);
+        let mut env = self
+            .load_envelope(&address)
+            .await?
+            .ok_or_else(|| AgentError::RunNotFound(run_id.to_owned()))?;
+
+        let promoted = env
+            .journal
+            .fail_closed_interrupted_non_idempotent(now_epoch_ms());
+        if let Some(unknown_step) = promoted.into_iter().next() {
+            let mut st: AgentRunState = serde_json::from_value(env.state_json.clone())?;
+            let reason = format!(
+                "non-idempotent step `{unknown_step}` interrupted by crash; reconciliation required"
+            );
+            st.status = AgentRunStatus::BlockedByUnknown;
+            st.last_error = Some(reason.clone());
+            env.status = ExecutionStatus::BlockedByUnknown {
+                step_id: unknown_step.clone(),
+                reason,
+            };
+            env.save_state(&st)?;
+            self.persist_envelope(&address, &mut st, &env, Vec::new())
+                .await?;
+            return Ok(AgentTurnOutcome::BlockedByUnknown {
+                run_id: run_id.to_owned(),
+                step_id: unknown_step,
+            });
+        }
+
+        self.drive_loop(&address, &mut env, None).await
+    }
+
+    /// Approve (optionally with edited arguments) a pending HITL approval card, verifying
+    /// click-time authorization, `@rev` fence, and JSON schema, minting `!Sync Grant<ToolApproved>`,
+    /// and resuming the durable `ReAct` loop immediately!
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "verifies approver identity, linked account, roles, revision fence, schema validation, awakeable settlement, and timer cancel atomically"
+    )]
+    pub async fn decide_approval(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        expected_rev: Option<u64>,
+        actor_peer: &ChannelPeer,
+        linked_account: Option<&str>,
+        user_roles: &[String],
+        approve: bool,
+        edited_args: Option<Value>,
+        rejection_note: Option<String>,
+    ) -> Result<(PendingApproval, AgentTurnOutcome), AgentError> {
+        let address = Self::durable_address(run_id);
+        let mut env = self
+            .load_envelope(&address)
+            .await?
+            .ok_or_else(|| AgentError::RunNotFound(run_id.to_owned()))?;
+        let mut state: AgentRunState = serde_json::from_value(env.state_json.clone())?;
+
+        let Some(mut pending) = state.pending_approval.take() else {
+            return Err(AgentError::ApprovalNotFound(approval_id.to_owned()));
+        };
+        if pending.approval_id != approval_id || pending.status != ApprovalStatus::Pending {
+            state.pending_approval = Some(pending);
+            return Err(AgentError::ApprovalNotFound(approval_id.to_owned()));
+        }
+        if let Some(rev) = expected_rev
+            && rev != pending.revision
+        {
+            state.pending_approval = Some(pending.clone());
+            return Err(AgentError::StaleApprovalRevision {
+                expected: pending.revision,
+                got: rev,
+            });
+        }
+        if !pending.is_authorized(actor_peer, linked_account, user_roles) {
+            state.pending_approval = Some(pending);
+            return Err(AgentError::UnauthorizedApprover {
+                approval_id: approval_id.to_owned(),
+                actor: actor_peer.user.canonical_id(),
+            });
+        }
+
+        let decider = actor_peer.user.canonical_id();
+        let now = now_epoch_ms();
+        let awk_id = AwakeableId::new(pending.awakeable_id.clone());
+        pending.revision = pending.revision.saturating_add(1);
+        pending.decided_by = Some(decider.clone());
+
+        let mut granted_audit = None;
+        if approve {
+            let final_args = match edited_args {
+                Some(new_args) => {
+                    validate_json_schema(&pending.parameters_schema, &new_args)
+                        .map_err(AgentError::InvalidEditedArgs)?;
+                    pending.audit_diff = compute_args_diff(&pending.original_args, &new_args);
+                    new_args
+                }
+                None => pending.effective_args.clone(),
+            };
+            pending.effective_args = final_args;
+            pending.status = ApprovalStatus::Approved;
+            let audit = ApprovalAudit {
+                approval_id: pending.approval_id.clone(),
+                tool_name: pending.tool_name.clone(),
+                approved_by: decider.clone(),
+                edited_args_diff: pending.audit_diff.clone(),
+            };
+            let _ = env.awakeables.resolve(
+                &awk_id,
+                serde_json::to_vec(&json!({
+                    "approved": true,
+                    "args": pending.effective_args,
+                    "audit": audit,
+                }))?,
+                Some(decider),
+                now,
+            )?;
+            granted_audit = Some(audit);
+        } else {
+            pending.status = ApprovalStatus::Rejected;
+            pending.decision_note =
+                rejection_note.or_else(|| Some(String::from("Rejected by human")));
+            let _ = env.awakeables.reject(
+                &awk_id,
+                pending
+                    .decision_note
+                    .clone()
+                    .unwrap_or_else(|| String::from("Rejected")),
+                false,
+                now,
+            )?;
+        }
+
+        state.trace.push(AgentStepTrace {
+            step_id: pending.step_id.clone(),
+            kind: String::from("hitl"),
+            summary: format!(
+                "HITL {} -> {:?} by {}",
+                pending.tool_name,
+                pending.status,
+                pending.decided_by.as_deref().unwrap_or("unknown")
+            ),
+            status: format!("{:?}", pending.status).to_ascii_lowercase(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_microdollars: 0,
+            latency_ms: 0,
+        });
+
+        let updated_ticket = pending.clone();
+        // Keep the resolved ticket attached briefly so drive_loop consumes the decision cleanly.
+        state.pending_approval = Some(pending);
+        state.status = AgentRunStatus::Running;
+        env.status = ExecutionStatus::Running;
+        env.active_schedule_id = None;
+        env.save_state(&state)?;
+        let cancel_timer = vec![ScheduleOp::Cancel {
+            schedule_id: format!("hitl_timeout:{}", updated_ticket.approval_id),
+        }];
+        self.persist_envelope(&address, &mut state, &env, cancel_timer)
+            .await?;
+
+        let outcome = self.drive_loop(&address, &mut env, granted_audit).await?;
+        Ok((updated_ticket, outcome))
+    }
+
+    /// Approve or reject directly from a privileged operator interface (such as `relega-observer`
+    /// TUI when `allow_mutations = true`), bypassing end-user peer matching with an explicit
+    /// operator audit label.
+    pub async fn operator_decide_approval(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        operator_id: &str,
+        approve: bool,
+        note: Option<String>,
+    ) -> Result<(PendingApproval, AgentTurnOutcome), AgentError> {
+        let address = Self::durable_address(run_id);
+        let mut env = self
+            .load_envelope(&address)
+            .await?
+            .ok_or_else(|| AgentError::RunNotFound(run_id.to_owned()))?;
+        let mut state: AgentRunState = serde_json::from_value(env.state_json.clone())?;
+        let Some(mut pending) = state.pending_approval.take() else {
+            return Err(AgentError::ApprovalNotFound(approval_id.to_owned()));
+        };
+        if pending.approval_id != approval_id || pending.status != ApprovalStatus::Pending {
+            state.pending_approval = Some(pending);
+            return Err(AgentError::ApprovalNotFound(approval_id.to_owned()));
+        }
+        let now = now_epoch_ms();
+        let awk_id = AwakeableId::new(pending.awakeable_id.clone());
+        pending.revision = pending.revision.saturating_add(1);
+        pending.decided_by = Some(operator_id.to_owned());
+
+        let granted_audit = if approve {
+            pending.status = ApprovalStatus::Approved;
+            let audit = ApprovalAudit {
+                approval_id: pending.approval_id.clone(),
+                tool_name: pending.tool_name.clone(),
+                approved_by: operator_id.to_owned(),
+                edited_args_diff: None,
+            };
+            let _ = env.awakeables.resolve(
+                &awk_id,
+                serde_json::to_vec(&json!({
+                    "approved": true,
+                    "args": pending.effective_args,
+                    "audit": audit,
+                }))?,
+                Some(operator_id.to_owned()),
+                now,
+            )?;
+            Some(audit)
+        } else {
+            pending.status = ApprovalStatus::Rejected;
+            pending.decision_note = note.or_else(|| Some(String::from("Rejected by operator")));
+            let _ = env.awakeables.reject(
+                &awk_id,
+                pending
+                    .decision_note
+                    .clone()
+                    .unwrap_or_else(|| String::from("Rejected")),
+                false,
+                now,
+            )?;
+            None
+        };
+
+        let updated_ticket = pending.clone();
+        state.pending_approval = Some(pending);
+        state.status = AgentRunStatus::Running;
+        env.status = ExecutionStatus::Running;
+        env.active_schedule_id = None;
+        env.save_state(&state)?;
+        let cancel_timer = vec![ScheduleOp::Cancel {
+            schedule_id: format!("hitl_timeout:{}", updated_ticket.approval_id),
+        }];
+        self.persist_envelope(&address, &mut state, &env, cancel_timer)
+            .await?;
+
+        let outcome = self.drive_loop(&address, &mut env, granted_audit).await?;
+        Ok((updated_ticket, outcome))
+    }
+
+    /// Handle the durable `ScheduleOp` HITL timeout: auto-rejects the pending approval,
+    /// bumps `@rev` so the old card buttons can no longer be clicked, returns the updated
+    /// card for in-place edit, and resumes the `ReAct` loop informing the LLM of the timeout.
+    pub async fn handle_approval_timeout(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+    ) -> Result<(PendingApproval, AgentTurnOutcome), AgentError> {
+        let address = Self::durable_address(run_id);
+        let mut env = self
+            .load_envelope(&address)
+            .await?
+            .ok_or_else(|| AgentError::RunNotFound(run_id.to_owned()))?;
+        let mut state: AgentRunState = serde_json::from_value(env.state_json.clone())?;
+        let Some(mut pending) = state.pending_approval.take() else {
+            return Err(AgentError::ApprovalNotFound(approval_id.to_owned()));
+        };
+        if pending.approval_id != approval_id || pending.status != ApprovalStatus::Pending {
+            state.pending_approval = Some(pending);
+            return Err(AgentError::ApprovalNotFound(approval_id.to_owned()));
+        }
+
+        let now = now_epoch_ms();
+        let awk_id = AwakeableId::new(pending.awakeable_id.clone());
+        pending.revision = pending.revision.saturating_add(1);
+        pending.status = ApprovalStatus::TimedOut;
+        pending.decided_by = Some(String::from("system:timeout"));
+        pending.decision_note = Some(String::from("Approval timed out and was auto-rejected"));
+        let _ =
+            env.awakeables
+                .reject(&awk_id, String::from("HITL approval timed out"), true, now)?;
+
+        let updated_ticket = pending.clone();
+        state.pending_approval = Some(pending);
+        state.status = AgentRunStatus::Running;
+        env.status = ExecutionStatus::Running;
+        env.active_schedule_id = None;
+        env.save_state(&state)?;
+        self.persist_envelope(&address, &mut state, &env, Vec::new())
+            .await?;
+
+        let outcome = self.drive_loop(&address, &mut env, None).await?;
+        Ok((updated_ticket, outcome))
+    }
+
+    /// Reconcile a non-idempotent tool step stuck in fail-closed `StepStatus::Unknown` and
+    /// resume the durable `ReAct` loop.
+    pub async fn reconcile_tool_step(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        action: StepReconcileAction,
+    ) -> Result<AgentTurnOutcome, AgentError> {
+        let address = Self::durable_address(run_id);
+        let mut env = self
+            .load_envelope(&address)
+            .await?
+            .ok_or_else(|| AgentError::RunNotFound(run_id.to_owned()))?;
+        let mut state: AgentRunState = serde_json::from_value(env.state_json.clone())?;
+        let _ = env
+            .journal
+            .reconcile_step(step_id, action, now_epoch_ms())?;
+        state.status = AgentRunStatus::Running;
+        state.last_error = None;
+        env.status = ExecutionStatus::Running;
+        env.save_state(&state)?;
+        self.persist_envelope(&address, &mut state, &env, Vec::new())
+            .await?;
+        self.drive_loop(&address, &mut env, None).await
+    }
+
+    /// Load the latest persisted [`AgentRunState`] for `run_id`, if present.
+    pub async fn inspect_run(&self, run_id: &str) -> Result<Option<AgentRunState>, AgentError> {
+        let address = Self::durable_address(run_id);
+        let Some(env) = self.load_envelope(&address).await? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_value(env.state_json)?))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "durable ReAct loop coordinating memory compaction, journaled LLM steps, HITL awakeables, and tool barriers"
+    )]
+    async fn drive_loop(
+        &self,
+        address: &str,
+        env: &mut DurableExecutionEnvelope,
+        mut pending_grant_audit: Option<ApprovalAudit>,
+    ) -> Result<AgentTurnOutcome, AgentError> {
+        let mut state: AgentRunState = serde_json::from_value(env.state_json.clone())?;
+
+        if state.status == AgentRunStatus::Completed
+            && let Some(answer) = state.final_answer.clone()
+        {
+            return Ok(AgentTurnOutcome::Completed {
+                run_id: state.run_id.clone(),
+                chunks: vec![answer.clone()],
+                answer,
+                usage: state.usage.clone(),
+            });
+        }
+        if state.status == AgentRunStatus::BlockedByUnknown
+            && let Some(rec) = env.journal.first_unknown()
+        {
+            return Ok(AgentTurnOutcome::BlockedByUnknown {
+                run_id: state.run_id.clone(),
+                step_id: rec.step_id.clone(),
+            });
+        }
+        if state.status == AgentRunStatus::AwaitingApproval
+            && let Some(pending) = state.pending_approval.clone()
+            && pending.status == ApprovalStatus::Pending
+        {
+            let card = pending.render_omni_screen();
+            return Ok(AgentTurnOutcome::AwaitingApproval {
+                run_id: state.run_id.clone(),
+                approval: Box::new(pending),
+                card,
+            });
+        }
+
+        loop {
+            // 1. Optional durable memory summarization (`WindowWithSummary`)
+            state.memory.trim_sliding_window(&self.config.memory_policy);
+            if let Some((epoch, prompt, to_compress)) = state
+                .memory
+                .pending_summarization(&self.config.memory_policy)
+            {
+                let sum_step_id = format!("summary:{epoch}");
+                let summary_text =
+                    if let Some(cached) = env.journal.get_completed::<String>(&sum_step_id)? {
+                        cached
+                    } else {
+                        let mut msgs = vec![ChatMessage::system(prompt)];
+                        if let Some(prev) = &state.memory.running_summary {
+                            msgs.push(ChatMessage::system(format!("Previous summary:\n{prev}")));
+                        }
+                        msgs.extend(to_compress);
+                        let resp = self
+                            .provider
+                            .complete(LlmRequest {
+                                model: self.config.model.clone(),
+                                messages: msgs,
+                                tools: Vec::new(),
+                                temperature: Some(0.0),
+                                max_tokens: Some(512),
+                                traceparent: state.traceparent.clone(),
+                            })
+                            .await?;
+                        let text = resp.content.unwrap_or_default();
+                        env.journal.record_completed(
+                            sum_step_id.clone(),
+                            true,
+                            &text,
+                            now_epoch_ms(),
+                        )?;
+                        state.trace.push(AgentStepTrace {
+                            step_id: sum_step_id,
+                            kind: String::from("summary"),
+                            summary: format!("compacted memory epoch {epoch}"),
+                            status: String::from("completed"),
+                            input_tokens: resp.usage.input_tokens,
+                            output_tokens: resp.usage.output_tokens,
+                            cost_microdollars: resp.usage.estimated_cost_microdollars,
+                            latency_ms: 0,
+                        });
+                        text
+                    };
+                if let MemoryPolicy::WindowWithSummary { keep_recent, .. } =
+                    self.config.memory_policy
+                {
+                    state.memory.apply_summary(summary_text, keep_recent);
+                    env.save_state(&state)?;
+                    self.persist_envelope(address, &mut state, env, Vec::new())
+                        .await?;
+                }
+            }
+
+            // 2. Durable LLM step (`llm:<iteration>`) — replay from StepJournal if already done!
+            let iter = state.iteration;
+            let llm_step_id = format!("llm:{iter}");
+            let (llm_resp, replayed) = if let Some(cached) =
+                env.journal.get_completed::<LlmResponse>(&llm_step_id)?
+            {
+                debug!(run_id = %state.run_id, step_id = %llm_step_id, "replaying journaled LLM step");
+                (cached, true)
+            } else {
+                if let Err(violation) = state
+                    .usage
+                    .check_before_step(&self.config.budget, now_epoch_ms())
+                {
+                    return self
+                        .halt_budget_exceeded(address, &mut state, env, violation)
+                        .await;
+                }
+
+                // Optional long-term RAG memory retrieval on iteration 0
+                let rag_entries = if iter == 0
+                    && let Some(store) = &self.memory_store
+                    && let Some(query) = latest_user_query(&state.memory)
+                {
+                    store
+                        .search(&state.actor_key, query, self.config.rag_top_k)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
+                let prompt_messages = state
+                    .memory
+                    .build_prompt_messages(self.config.system_prompt.as_deref(), &rag_entries);
+                let started = now_epoch_ms();
+                let resp = self
+                    .provider
+                    .complete(LlmRequest {
+                        model: self.config.model.clone(),
+                        messages: prompt_messages,
+                        tools: self.tools.schemas(),
+                        temperature: self.config.temperature,
+                        max_tokens: self.config.max_tokens,
+                        traceparent: state.traceparent.clone(),
+                    })
+                    .await?;
+                let latency_ms = now_epoch_ms().saturating_sub(started);
+
+                if let Err(violation) = state.usage.record_llm_call(
+                    &self.config.budget,
+                    resp.usage.input_tokens,
+                    resp.usage.output_tokens,
+                    resp.usage.estimated_cost_microdollars,
+                ) {
+                    return self
+                        .halt_budget_exceeded(address, &mut state, env, violation)
+                        .await;
+                }
+
+                env.journal
+                    .record_completed(llm_step_id.clone(), true, &resp, now_epoch_ms())?;
+                state.memory.push(ChatMessage::Assistant {
+                    content: resp.content.clone(),
+                    tool_calls: resp.tool_calls.clone(),
+                });
+                state.trace.push(AgentStepTrace {
+                    step_id: llm_step_id.clone(),
+                    kind: String::from("llm"),
+                    summary: format!(
+                        "{} -> {} tool_calls",
+                        self.config.model,
+                        resp.tool_calls.len()
+                    ),
+                    status: String::from("completed"),
+                    input_tokens: resp.usage.input_tokens,
+                    output_tokens: resp.usage.output_tokens,
+                    cost_microdollars: resp.usage.estimated_cost_microdollars,
+                    latency_ms,
+                });
+                env.save_state(&state)?;
+                self.persist_envelope(address, &mut state, env, Vec::new())
+                    .await?;
+                (resp, false)
+            };
+
+            let _ = replayed;
+
+            // 3. No tool calls -> final answer!
+            if llm_resp.tool_calls.is_empty() {
+                let answer = llm_resp.content.unwrap_or_default();
+                state.status = AgentRunStatus::Completed;
+                state.final_answer = Some(answer.clone());
+                state.pending_approval = None;
+                env.status = ExecutionStatus::Completed;
+                env.output_json = Some(Value::String(answer.clone()));
+                env.save_state(&state)?;
+                self.persist_envelope(address, &mut state, env, Vec::new())
+                    .await?;
+                info!(
+                    run_id = %state.run_id,
+                    steps = state.usage.steps,
+                    input_tokens = state.usage.input_tokens,
+                    output_tokens = state.usage.output_tokens,
+                    "durable agent run completed"
+                );
+                return Ok(AgentTurnOutcome::Completed {
+                    run_id: state.run_id.clone(),
+                    chunks: vec![answer.clone()],
+                    answer,
+                    usage: state.usage.clone(),
+                });
+            }
+
+            // 4. Execute each requested tool call deterministically with StepJournal + HITL
+            for (idx, call) in llm_resp.tool_calls.iter().enumerate() {
+                let tool_step_id = format!("tool:{iter}:{idx}:{}", call.name);
+
+                // Already finished before a restart? Skip cleanly without re-executing!
+                if let Some(rec) = env.journal.get(&tool_step_id) {
+                    match &rec.status {
+                        StepStatus::Completed { .. } => continue,
+                        StepStatus::Unknown { reason, .. } => {
+                            state.status = AgentRunStatus::BlockedByUnknown;
+                            env.status = ExecutionStatus::BlockedByUnknown {
+                                step_id: tool_step_id.clone(),
+                                reason: reason.clone(),
+                            };
+                            env.save_state(&state)?;
+                            self.persist_envelope(address, &mut state, env, Vec::new())
+                                .await?;
+                            return Ok(AgentTurnOutcome::BlockedByUnknown {
+                                run_id: state.run_id.clone(),
+                                step_id: tool_step_id,
+                            });
+                        }
+                        StepStatus::Pending | StepStatus::Failed { .. } => {}
+                    }
+                }
+
+                let Some(tool) = self.tools.get(&call.name) else {
+                    let err_msg = format!("unknown tool `{}`", call.name);
+                    env.journal.record_completed(
+                        tool_step_id.clone(),
+                        true,
+                        &ToolOutput::text(&err_msg),
+                        now_epoch_ms(),
+                    )?;
+                    state.memory.push(ChatMessage::tool_result(
+                        &call.id, &call.name, err_msg, true,
+                    ));
+                    continue;
+                };
+
+                let schema = tool.schema();
+                let mut effective_args = call.arguments.clone();
+                let mut approved_audit: Option<ApprovalAudit> = None;
+
+                // 4a. Check HITL ApprovalPolicy
+                if let ToolApprovalPolicy::RequireApproval {
+                    target,
+                    timeout_secs,
+                    allow_arg_edit,
+                } = &schema.approval
+                {
+                    let existing_for_step = state
+                        .pending_approval
+                        .as_ref()
+                        .filter(|p| p.step_id == tool_step_id)
+                        .cloned();
+
+                    match existing_for_step {
+                        None => {
+                            // Pause run, allocate Awakeable + ScheduleOp timeout, free worker!
+                            let approval_id = format!("{}:{tool_step_id}", state.run_id);
+                            let seq = env.next_seq();
+                            let awk = AwakeableId::for_execution(address, &state.run_id, seq);
+                            let now = now_epoch_ms();
+                            let expires = now.saturating_add(timeout_secs.saturating_mul(1_000));
+                            let schedule_id = format!("hitl_timeout:{approval_id}");
+                            env.awakeables.register(
+                                awk.clone(),
+                                "hitl_approval",
+                                now,
+                                Some(expires),
+                                Some(schedule_id.clone()),
+                            )?;
+                            let ticket = PendingApproval {
+                                approval_id: approval_id.clone(),
+                                run_id: state.run_id.clone(),
+                                step_id: tool_step_id.clone(),
+                                awakeable_id: awk.as_str().to_owned(),
+                                tool_name: call.name.clone(),
+                                tool_description: schema.description.clone(),
+                                parameters_schema: schema.parameters.clone(),
+                                original_args: call.arguments.clone(),
+                                effective_args: call.arguments.clone(),
+                                requester_user: state.peer.user.canonical_id(),
+                                target: target.clone(),
+                                allow_arg_edit: *allow_arg_edit,
+                                revision: 1,
+                                created_at_ms: now,
+                                expires_at_ms: expires,
+                                status: ApprovalStatus::Pending,
+                                decided_by: None,
+                                decision_note: None,
+                                audit_diff: None,
+                            };
+                            let card = ticket.render_omni_screen();
+                            state.pending_approval = Some(ticket.clone());
+                            state.status = AgentRunStatus::AwaitingApproval;
+                            env.status = ExecutionStatus::WaitingAwakeable {
+                                id: awk,
+                                tag: String::from("hitl_approval"),
+                            };
+                            env.active_schedule_id = Some(schedule_id.clone());
+                            env.save_state(&state)?;
+
+                            let timeout_payload = serde_json::to_vec(&json!({
+                                "run_id": state.run_id,
+                                "approval_id": approval_id,
+                            }))?;
+                            let schedule_ops = vec![ScheduleOp::Upsert(ScheduleSpec::one_shot(
+                                schedule_id,
+                                address,
+                                AGENT_HITL_TIMEOUT_HANDLER,
+                                timeout_payload,
+                                expires.max(now.saturating_add(1_000)),
+                            ))];
+                            self.persist_envelope(address, &mut state, env, schedule_ops)
+                                .await?;
+
+                            return Ok(AgentTurnOutcome::AwaitingApproval {
+                                run_id: state.run_id.clone(),
+                                approval: Box::new(ticket),
+                                card,
+                            });
+                        }
+                        Some(ticket) if ticket.status == ApprovalStatus::Pending => {
+                            let card = ticket.render_omni_screen();
+                            return Ok(AgentTurnOutcome::AwaitingApproval {
+                                run_id: state.run_id.clone(),
+                                approval: Box::new(ticket),
+                                card,
+                            });
+                        }
+                        Some(ticket) if ticket.status == ApprovalStatus::Approved => {
+                            effective_args = ticket.effective_args.clone();
+                            approved_audit = pending_grant_audit.take().or_else(|| {
+                                Some(ApprovalAudit {
+                                    approval_id: ticket.approval_id.clone(),
+                                    tool_name: ticket.tool_name.clone(),
+                                    approved_by: ticket
+                                        .decided_by
+                                        .clone()
+                                        .unwrap_or_else(|| String::from("approved")),
+                                    edited_args_diff: ticket.audit_diff.clone(),
+                                })
+                            });
+                            state.pending_approval = None;
+                        }
+                        Some(ticket) => {
+                            // Rejected or TimedOut -> record deterministic tool error & continue ReAct!
+                            let reason = ticket
+                                .decision_note
+                                .unwrap_or_else(|| format!("HITL status: {:?}", ticket.status));
+                            state.pending_approval = None;
+                            env.journal.record_completed(
+                                tool_step_id.clone(),
+                                true,
+                                &ToolOutput::text(&reason),
+                                now_epoch_ms(),
+                            )?;
+                            state
+                                .memory
+                                .push(ChatMessage::tool_result(&call.id, &call.name, reason, true));
+                            env.save_state(&state)?;
+                            self.persist_envelope(address, &mut state, env, Vec::new())
+                                .await?;
+                            continue;
+                        }
+                    }
+                }
+
+                // 4b. Duplicate tool-call loop guard
+                let canonical_args = effective_args.to_string();
+                if let Err(violation) =
+                    state
+                        .usage
+                        .record_tool_call(&self.config.budget, &call.name, &canonical_args)
+                {
+                    return self
+                        .halt_budget_exceeded(address, &mut state, env, violation)
+                        .await;
+                }
+
+                // 4c. Pre-step barrier for non-idempotent tools: flush `Pending` BEFORE side effect!
+                if !schema.idempotent {
+                    env.journal
+                        .record_pending(tool_step_id.clone(), false, now_epoch_ms());
+                    env.save_state(&state)?;
+                    self.persist_envelope(address, &mut state, env, Vec::new())
+                        .await?;
+                }
+
+                // 4d. Invoke tool (minting `!Sync Grant<ToolApproved>` when HITL-approved)
+                let tool_ctx = ToolContext {
+                    run_id: state.run_id.clone(),
+                    step_id: tool_step_id.clone(),
+                    actor_key: parse_actor_key(&state.actor_key, &state.peer),
+                    peer: state.peer.clone(),
+                    traceparent: state.traceparent.clone(),
+                    approval_audit: approved_audit.clone(),
+                };
+                let started = now_epoch_ms();
+                let exec_res = if let Some(audit) = approved_audit {
+                    let grant = ToolApproved::mint(audit);
+                    tool.execute_approved(&tool_ctx, effective_args, grant)
+                        .await
+                } else {
+                    tool.execute(&tool_ctx, effective_args).await
+                };
+                let latency_ms = now_epoch_ms().saturating_sub(started);
+
+                match exec_res {
+                    Ok(output) => {
+                        env.journal.record_completed(
+                            tool_step_id.clone(),
+                            schema.idempotent,
+                            &output,
+                            now_epoch_ms(),
+                        )?;
+                        state.memory.push(ChatMessage::tool_result(
+                            &call.id,
+                            &call.name,
+                            &output.content,
+                            false,
+                        ));
+                        state.trace.push(AgentStepTrace {
+                            step_id: tool_step_id,
+                            kind: String::from("tool"),
+                            summary: format!("{} -> ok", call.name),
+                            status: String::from("completed"),
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cost_microdollars: 0,
+                            latency_ms,
+                        });
+                    }
+                    Err(err) if !schema.idempotent && err.ambiguous_effect => {
+                        warn!(
+                            run_id = %state.run_id,
+                            step_id = %tool_step_id,
+                            error = %err.message,
+                            "non-idempotent tool failed ambiguously; transitioning fail-closed to Unknown"
+                        );
+                        env.journal.record_unknown(
+                            tool_step_id.clone(),
+                            err.message.clone(),
+                            None,
+                            now_epoch_ms(),
+                        );
+                        state.status = AgentRunStatus::BlockedByUnknown;
+                        state.last_error = Some(err.message.clone());
+                        env.status = ExecutionStatus::BlockedByUnknown {
+                            step_id: tool_step_id.clone(),
+                            reason: err.message,
+                        };
+                        state.trace.push(AgentStepTrace {
+                            step_id: tool_step_id.clone(),
+                            kind: String::from("tool"),
+                            summary: format!("{} -> Unknown (fail-closed)", call.name),
+                            status: String::from("unknown"),
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cost_microdollars: 0,
+                            latency_ms,
+                        });
+                        env.save_state(&state)?;
+                        self.persist_envelope(address, &mut state, env, Vec::new())
+                            .await?;
+                        return Ok(AgentTurnOutcome::BlockedByUnknown {
+                            run_id: state.run_id.clone(),
+                            step_id: tool_step_id,
+                        });
+                    }
+                    Err(err) => {
+                        env.journal.record_completed(
+                            tool_step_id.clone(),
+                            schema.idempotent,
+                            &ToolOutput::text(&err.message),
+                            now_epoch_ms(),
+                        )?;
+                        state.memory.push(ChatMessage::tool_result(
+                            &call.id,
+                            &call.name,
+                            &err.message,
+                            true,
+                        ));
+                        state.trace.push(AgentStepTrace {
+                            step_id: tool_step_id,
+                            kind: String::from("tool"),
+                            summary: format!("{} -> err: {}", call.name, err.message),
+                            status: String::from("failed"),
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cost_microdollars: 0,
+                            latency_ms,
+                        });
+                    }
+                }
+                env.save_state(&state)?;
+                self.persist_envelope(address, &mut state, env, Vec::new())
+                    .await?;
+            }
+
+            // Advance to next ReAct iteration
+            state.iteration = state.iteration.saturating_add(1);
+            env.save_state(&state)?;
+            self.persist_envelope(address, &mut state, env, Vec::new())
+                .await?;
+        }
+    }
+
+    async fn halt_budget_exceeded(
+        &self,
+        address: &str,
+        state: &mut AgentRunState,
+        env: &mut DurableExecutionEnvelope,
+        violation: BudgetViolation,
+    ) -> Result<AgentTurnOutcome, AgentError> {
+        let msg = violation.to_string();
+        state.status = AgentRunStatus::BudgetExceeded;
+        state.last_error = Some(msg.clone());
+        env.status = ExecutionStatus::Failed(msg);
+        env.save_state(state)?;
+        self.persist_envelope(address, state, env, Vec::new())
+            .await?;
+        Ok(AgentTurnOutcome::BudgetExceeded {
+            run_id: state.run_id.clone(),
+            violation,
+            usage: state.usage.clone(),
+        })
+    }
+
+    async fn load_envelope(
+        &self,
+        address: &str,
+    ) -> Result<Option<DurableExecutionEnvelope>, AgentError> {
+        let Some(actor) = self.host.actor(address).await? else {
+            return Ok(None);
+        };
+        if actor.snapshot.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(DurableExecutionEnvelope::decode_bytes(
+            &actor.snapshot,
+        )?))
+    }
+
+    async fn persist_envelope(
+        &self,
+        address: &str,
+        state: &mut AgentRunState,
+        env: &DurableExecutionEnvelope,
+        schedule_ops: Vec<ScheduleOp>,
+    ) -> Result<(), AgentError> {
+        let actor = match self.host.actor(address).await? {
+            Some(existing)
+                if existing.owner_id == self.config.owner_id
+                    && existing.owner_epoch == self.config.owner_epoch =>
+            {
+                existing
+            }
+            _ => {
+                self.host
+                    .claim_owner(address, &self.config.owner_id, self.config.owner_epoch)
+                    .await?
+            }
+        };
+        state.receipt_seq = state.receipt_seq.saturating_add(1);
+        let receipt_key = format!("agent:{address}:{}:{}", actor.revision, state.receipt_seq);
+        let admit = self
+            .host
+            .admit(&AdmitRequest {
+                address: address.to_owned(),
+                receipt_key,
+                codec: String::from(AGENT_TURN_CODEC),
+                payload: Vec::new(),
+                policy: DeliveryPolicy::AtLeastOnce,
+                source_id: None,
+                source_stream: None,
+                inbox_capacity: self.config.inbox_capacity,
+            })
+            .await?;
+        let seq = match admit {
+            AdmitOutcome::Accepted { seq, .. } | AdmitOutcome::Duplicate { seq, .. } => seq,
+        };
+        let mut updated_env = env.clone();
+        updated_env.save_state(state)?;
+        let encoded = updated_env.encode_bytes()?;
+
+        let _ = self
+            .host
+            .complete_turn_guarded(
+                TurnCommit {
+                    address: address.to_owned(),
+                    expected_seq: seq,
+                    expected_revision: actor.revision,
+                    owner_id: self.config.owner_id.clone(),
+                    owner_epoch: self.config.owner_epoch,
+                    kind: TurnCommitKind::Commit {
+                        schema_version: AGENT_RUN_SCHEMA_VERSION,
+                        next_snapshot: encoded,
+                        cached_reply: None,
+                        operation_key: None,
+                        facts: Vec::new(),
+                        effects: Vec::new(),
+                    },
+                    receipt_ttl: None,
+                },
+                &schedule_ops,
+                None,
+            )
+            .await?;
+        self.telemetry.record_run(state, &self.config.budget);
+        Ok(())
+    }
+}
+
+fn latest_user_query(memory: &AgentMemory) -> Option<&str> {
+    memory.messages.iter().rev().find_map(|m| match m {
+        ChatMessage::User { content } => Some(content.as_str()),
+        _ => None,
+    })
+}
+
+fn parse_actor_key(raw: &str, peer: &ChannelPeer) -> OmniKey {
+    if let Some(acc) = raw.strip_prefix("acc:") {
+        OmniKey::LinkedAccount(acc.to_owned())
+    } else {
+        OmniKey::PerChannel {
+            channel: peer.channel(),
+            scope: format!("{}:{}", peer.conversation_id, peer.user.canonical_id()),
+        }
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}

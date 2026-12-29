@@ -14,8 +14,9 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use relega_inspect::wire::{
-    CompactShardRequest, InjectEventRequest, PatchStateRequest, ReconcileEffectRequest,
+use relega_inspect_wire::wire::{
+    CompactShardRequest, HitlDecisionRequestWire, InjectEventRequest, PatchStateRequest,
+    ReconcileEffectRequest, ReconfigureVotersRequest, TriggerSyncRequest,
 };
 use serde_json::Value;
 use tempfile::Builder;
@@ -24,6 +25,7 @@ use tokio::task::{JoinHandle, yield_now};
 
 use crate::client::{ActorsQueryParams, InspectClient, NodeTarget};
 use crate::demo::DemoSandbox;
+use crate::event::InputEvent;
 use crate::input;
 use crate::kit::{MouseGuard, copy_osc52};
 use crate::model::{Model, ModelConfig};
@@ -111,6 +113,7 @@ pub async fn run_tui(
     let health_interval = options.refresh_interval.max(MIN_HEALTH_INTERVAL);
     let mut next_poll = Instant::now() + options.refresh_interval;
     let mut next_health = Instant::now() + health_interval;
+    let mut last_frame = Instant::now();
     let mut redraw = true;
 
     let result = loop {
@@ -158,9 +161,12 @@ pub async fn run_tui(
 
         // 5. Render frame + active `tachyonfx` transitions.
         if redraw || motion.running() {
+            let draw_now = Instant::now();
+            let elapsed = draw_now.saturating_duration_since(last_frame);
+            last_frame = draw_now;
             if let Err(err) = terminal.draw(|frame| {
                 let drawn = view::draw(frame, &mut model);
-                motion.render(frame, &model, &drawn.areas, Instant::now());
+                motion.render(frame, &model, &drawn.areas, elapsed);
                 mouse = drawn.mouse;
             }) {
                 break Err(err);
@@ -179,7 +185,9 @@ pub async fn run_tui(
             while first || event::poll(Duration::ZERO)? {
                 first = false;
                 let ev = event::read()?;
-                if let Some(msg) = input::message(&ev, &model, &mouse) {
+                if let Ok(input_ev) = InputEvent::try_from(&ev)
+                    && let Some(msg) = input::message(&input_ev, &model, &mouse)
+                {
                     motion.before(&model);
                     let cmds = update(&mut model, msg);
                     redraw = true;
@@ -558,6 +566,133 @@ async fn execute_command(
                     .await;
             });
         }
+        Command::DrainNode { node_id, target } => {
+            tokio::spawn(async move {
+                let client = InspectClient::new(target);
+                let result = client
+                    .cluster_drain()
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|resp| {
+                        if resp.ok {
+                            Ok(resp.detail)
+                        } else {
+                            Err(resp.detail)
+                        }
+                    });
+                let _ = tx
+                    .send(Msg::MutationFinished {
+                        node_id,
+                        result,
+                        clear_detail: false,
+                        refetch_key: None,
+                    })
+                    .await;
+            });
+        }
+        Command::UndrainNode { node_id, target } => {
+            tokio::spawn(async move {
+                let client = InspectClient::new(target);
+                let result = client
+                    .cluster_undrain()
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|resp| {
+                        if resp.ok {
+                            Ok(resp.detail)
+                        } else {
+                            Err(resp.detail)
+                        }
+                    });
+                let _ = tx
+                    .send(Msg::MutationFinished {
+                        node_id,
+                        result,
+                        clear_detail: false,
+                        refetch_key: None,
+                    })
+                    .await;
+            });
+        }
+        Command::ReconfigureVoters {
+            node_id,
+            target,
+            shard,
+            new_voters,
+        } => {
+            tokio::spawn(async move {
+                let client = InspectClient::new(target);
+                let req = ReconfigureVotersRequest { shard, new_voters };
+                let result = client
+                    .cluster_reconfigure(&req)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|resp| {
+                        if resp.ok {
+                            Ok(resp.detail)
+                        } else {
+                            Err(resp.detail)
+                        }
+                    });
+                let _ = tx
+                    .send(Msg::MutationFinished {
+                        node_id,
+                        result,
+                        clear_detail: false,
+                        refetch_key: None,
+                    })
+                    .await;
+            });
+        }
+        Command::TriggerShardSync {
+            node_id,
+            target,
+            shard,
+        } => {
+            tokio::spawn(async move {
+                let client = InspectClient::new(target);
+                let req = TriggerSyncRequest { shard };
+                let result = client
+                    .cluster_sync(&req)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|resp| {
+                        if resp.ok {
+                            Ok(resp.detail)
+                        } else {
+                            Err(resp.detail)
+                        }
+                    });
+                let _ = tx
+                    .send(Msg::MutationFinished {
+                        node_id,
+                        result,
+                        clear_detail: false,
+                        refetch_key: None,
+                    })
+                    .await;
+            });
+        }
+        Command::FetchClusterReproducer {
+            node_id,
+            target,
+            shard,
+        } => {
+            tokio::spawn(async move {
+                let client = InspectClient::new(target);
+                let result = client
+                    .cluster_reproducer(Some(shard))
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx
+                    .send(Msg::ClusterReproducerLoaded {
+                        node_id,
+                        shard,
+                        result,
+                    })
+                    .await;
+            });
+        }
         Command::StartStream {
             node_id,
             target,
@@ -622,6 +757,36 @@ async fn execute_command(
             let result = copy_osc52(&text).map(|()| label).map_err(|e| e.to_string());
             let _ = tx.send(Msg::ClipboardResult(result)).await;
         }
+        Command::DecideHitl {
+            node_id,
+            target,
+            run_id,
+            approval_id,
+            approve,
+        } => {
+            tokio::spawn(async move {
+                let client = InspectClient::new(target);
+                let req = HitlDecisionRequestWire {
+                    approval_id,
+                    approve,
+                    operator_id: Some(String::from("relega-observer")),
+                    note: None,
+                };
+                let result = client
+                    .decide_hitl(&run_id, &req)
+                    .await
+                    .map(|resp| resp.detail)
+                    .map_err(|e| e.to_string());
+                let _ = tx
+                    .send(Msg::MutationFinished {
+                        node_id,
+                        result,
+                        clear_detail: false,
+                        refetch_key: None,
+                    })
+                    .await;
+            });
+        }
     }
 }
 
@@ -633,6 +798,8 @@ async fn poll_node_snapshot(
     let summary = client.summary().await.map_err(|e| e.to_string())?;
     let has_durable = summary.has_durable;
     let has_cluster = summary.has_cluster;
+    let has_agents = summary.has_agents;
+    let has_channels = summary.has_channels;
 
     let (actors_res, routes_res, audit_res) = tokio::join!(
         client.actors(actors_query),
@@ -647,6 +814,16 @@ async fn poll_node_snapshot(
     };
     let cluster = if has_cluster {
         client.cluster_topology().await.ok()
+    } else {
+        None
+    };
+    let agents = if has_agents {
+        client.agents().await.ok()
+    } else {
+        None
+    };
+    let channels = if has_channels {
+        client.channels().await.ok()
     } else {
         None
     };
@@ -671,6 +848,8 @@ async fn poll_node_snapshot(
         audit: audit_res.ok(),
         durable,
         cluster,
+        agents,
+        channels,
         actor_detail,
     })
 }

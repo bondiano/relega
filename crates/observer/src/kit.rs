@@ -4,14 +4,18 @@
 //! matching, and lightweight JSON/Rust syntax highlighters.
 
 use std::fmt::Debug;
+#[cfg(feature = "native")]
 use std::io::{self, Write as _};
 use std::ops::Range;
+#[cfg(feature = "native")]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ratatui::Frame;
 use ratatui::buffer::Cell;
+#[cfg(feature = "native")]
 use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+#[cfg(feature = "native")]
 use ratatui::crossterm::execute;
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -19,7 +23,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Padding, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
-use tachyonfx::{CellFilter, Effect, EffectManager, Interpolation, Motion, fx};
+use tachyonfx::{
+    CellFilter, Duration as FxDuration, Effect, EffectManager, Interpolation, Motion, fx,
+};
 
 /// Primary Relega Relay-Blue accent (`#8db4ff`).
 pub const RELAY_BLUE: Color = Color::Rgb(141, 180, 255);
@@ -487,6 +493,7 @@ pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 }
 
 /// Copy `text` to the host clipboard via the terminal OSC 52 escape sequence.
+#[cfg(feature = "native")]
 pub fn copy_osc52(text: &str) -> io::Result<()> {
     let encoded = base64_encode(text.as_bytes());
     let mut stdout = io::stdout();
@@ -784,13 +791,16 @@ fn is_rust_keyword(word: &str) -> bool {
 }
 
 /// RAII mouse-capture guard that nests safely and restores mouse reporting on drop.
+#[cfg(feature = "native")]
 #[derive(Debug)]
 pub struct MouseGuard {
     active: bool,
 }
 
+#[cfg(feature = "native")]
 static MOUSE_CAPTURES: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(feature = "native")]
 impl MouseGuard {
     /// Enable terminal mouse capture if not already enabled by an enclosing guard.
     pub fn enter() -> io::Result<Self> {
@@ -816,6 +826,7 @@ impl MouseGuard {
     }
 }
 
+#[cfg(feature = "native")]
 impl Drop for MouseGuard {
     fn drop(&mut self) {
         if self.active {
@@ -829,7 +840,6 @@ impl Drop for MouseGuard {
 pub struct Transitions<K: Clone + Debug + Default + Ord + 'static> {
     effects: EffectManager<K>,
     enabled: bool,
-    last_frame: Option<Instant>,
 }
 
 impl<K: Clone + Debug + Default + Ord + 'static> Transitions<K> {
@@ -839,7 +849,6 @@ impl<K: Clone + Debug + Default + Ord + 'static> Transitions<K> {
         Self {
             effects: EffectManager::default(),
             enabled,
-            last_frame: None,
         }
     }
 
@@ -854,7 +863,6 @@ impl<K: Clone + Debug + Default + Ord + 'static> Transitions<K> {
         self.enabled = enabled;
         if !enabled {
             self.effects = EffectManager::default();
-            self.last_frame = None;
         }
     }
 
@@ -873,17 +881,15 @@ impl<K: Clone + Debug + Default + Ord + 'static> Transitions<K> {
     }
 
     /// Apply this frame's slice of every active transition over the drawn buffer.
-    pub fn render(&mut self, frame: &mut Frame<'_>, now: Instant) {
+    pub fn render(&mut self, frame: &mut Frame<'_>, elapsed: Duration) {
         if !self.enabled {
             return;
         }
-        let elapsed = self
-            .last_frame
-            .map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
+        let fx_elapsed =
+            FxDuration::from_millis(u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX));
         let area = frame.area();
         self.effects
-            .process_effects(elapsed, frame.buffer_mut(), area);
-        self.last_frame = self.effects.is_running().then_some(now);
+            .process_effects(fx_elapsed, frame.buffer_mut(), area);
     }
 }
 

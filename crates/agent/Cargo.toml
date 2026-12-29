@@ -1,0 +1,42 @@
+[package]
+name = "relega-agent"
+description = "Durable AI Agent ReAct loop, Human-in-the-Loop (HITL) tool approval with !Sync Grant<ToolApproved>, Rasa CALM deterministic-first bridge, provider-agnostic LLM trait, budgets, and durable memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords = ["ai", "agent", "hitl", "durable", "llm"]
+categories = ["asynchronous", "network-programming"]
+readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+openai-compat = ["dep:reqwest"]
+rig = ["dep:rig-core"]
+inspect = ["dep:relega-inspect"]
+
+[dependencies]
+relega-core = { workspace = true, default-features = false, features = ["std"] }
+relega-flow = { workspace = true, default-features = false }
+relega-inspect = { workspace = true, optional = true }
+relega-omni = { workspace = true, default-features = false }
+relega-storage.workspace = true
+reqwest = { workspace = true, optional = true }
+rig-core = { version = "0.47", default-features = false, features = ["reqwest", "native-tls"], optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }

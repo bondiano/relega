@@ -36,14 +36,15 @@ use tokio::task::JoinHandle;
 
 use crate::audit::AuditLog;
 use crate::backend::{
-    ActorBackend, BackendError, ClusterBackend, ClusterNodeBackend, DurableBackend,
-    DurableHostBackend, RegistryActors, RegistryBackend,
+    ActorBackend, AgentInspectBackend, BackendError, ChannelsInspectBackend, ClusterBackend,
+    ClusterNodeBackend, DurableBackend, DurableHostBackend, RegistryActors, RegistryBackend,
 };
 use crate::codec::{InspectCodec, InspectKey};
 use crate::reproducer::export_cluster_reproducer;
 use crate::wire::{
-    CompactShardRequest, ErrorResponse, InjectEventRequest, NodeSummaryResponse, PatchStateRequest,
-    ReconcileEffectRequest, ResetStateRequest, RetryHeadRequest, RuntimeEventWire, TapEventWire,
+    CompactShardRequest, ErrorResponse, HitlDecisionRequestWire, InjectEventRequest,
+    NodeSummaryResponse, PatchStateRequest, ReconcileEffectRequest, ReconfigureVotersRequest,
+    ResetStateRequest, RetryHeadRequest, RuntimeEventWire, TapEventWire, TriggerSyncRequest,
 };
 
 const MAX_ADMIN_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -140,6 +141,8 @@ struct InspectState {
     actors: Arc<dyn ActorBackend>,
     durable: Option<Arc<dyn DurableBackend>>,
     cluster: Option<Arc<dyn ClusterBackend>>,
+    agent: Option<Arc<dyn AgentInspectBackend>>,
+    channels: Option<Arc<dyn ChannelsInspectBackend>>,
     audit: AuditLog,
 }
 
@@ -197,6 +200,8 @@ impl InspectHost {
                 actors: Arc::new(backend),
                 durable: None,
                 cluster: None,
+                agent: None,
+                channels: None,
                 audit,
             }),
         }
@@ -215,6 +220,24 @@ impl InspectHost {
     pub fn with_cluster(mut self, node: ClusterNode) -> Self {
         let state = Arc::make_mut_or_clone(&mut self.state);
         state.cluster = Some(Arc::new(ClusterNodeBackend::new(node)));
+        self
+    }
+
+    /// Attach a decoupled [`AgentInspectBackend`] so `/_relega/agents` and
+    /// `/_relega/agents/{run_id}/hitl` become active for `relega-observer` `7:Agents`.
+    #[must_use]
+    pub fn with_agent(mut self, backend: Arc<dyn AgentInspectBackend>) -> Self {
+        let state = Arc::make_mut_or_clone(&mut self.state);
+        state.agent = Some(backend);
+        self
+    }
+
+    /// Attach a decoupled [`ChannelsInspectBackend`] so `/_relega/channels` becomes active
+    /// for `relega-observer` `8:Channels`.
+    #[must_use]
+    pub fn with_channels(mut self, backend: Arc<dyn ChannelsInspectBackend>) -> Self {
+        let state = Arc::make_mut_or_clone(&mut self.state);
+        state.channels = Some(backend);
         self
     }
 
@@ -258,6 +281,16 @@ impl InspectHost {
                 get(handle_cluster_reproducer),
             )
             .route("/_relega/cluster/compact", post(handle_cluster_compact))
+            .route("/_relega/cluster/drain", post(handle_cluster_drain))
+            .route("/_relega/cluster/undrain", post(handle_cluster_undrain))
+            .route(
+                "/_relega/cluster/reconfigure",
+                post(handle_cluster_reconfigure),
+            )
+            .route("/_relega/cluster/sync", post(handle_cluster_sync))
+            .route("/_relega/agents", get(handle_agents_snapshot))
+            .route("/_relega/agents/{run_id}/hitl", post(handle_agent_hitl))
+            .route("/_relega/channels", get(handle_channels_snapshot))
             .with_state(Arc::clone(&self.state))
     }
 
@@ -330,6 +363,8 @@ impl ArcMutHelper for Arc<InspectState> {
                 actors: Arc::clone(&arc.actors),
                 durable: arc.durable.clone(),
                 cluster: arc.cluster.clone(),
+                agent: arc.agent.clone(),
+                channels: arc.channels.clone(),
                 audit: AuditLog::new(arc.config.audit_capacity),
             };
             *arc = Arc::new(cloned);
@@ -519,6 +554,8 @@ async fn handle_summary(State(state): State<Arc<InspectState>>, headers: HeaderM
         registry,
         has_durable: state.durable.is_some(),
         has_cluster: state.cluster.is_some(),
+        has_agents: state.agent.is_some(),
+        has_channels: state.channels.is_some(),
     };
     json_response(StatusCode::OK, &payload)
 }
@@ -1148,6 +1185,255 @@ async fn handle_cluster_compact(
             map_backend_error(err)
         }
     }
+}
+
+async fn handle_cluster_drain(
+    State(state): State<Arc<InspectState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(cluster) = &state.cluster else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "cluster_not_configured",
+            "no ClusterNode attached to this InspectHost",
+        );
+    };
+    if let Err(resp) = check_mutations_allowed(&state, "cluster_drain", "local_node") {
+        return resp;
+    }
+    match cluster.drain_node().await {
+        Ok(resp) => {
+            state.audit.record(
+                "cluster_drain",
+                "local_node",
+                None,
+                "ok",
+                resp.detail.clone(),
+            );
+            json_response(StatusCode::OK, &resp)
+        }
+        Err(err) => {
+            state.audit.record(
+                "cluster_drain",
+                "local_node",
+                None,
+                "error",
+                format!("{err:?}"),
+            );
+            map_backend_error(err)
+        }
+    }
+}
+
+async fn handle_cluster_undrain(
+    State(state): State<Arc<InspectState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(cluster) = &state.cluster else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "cluster_not_configured",
+            "no ClusterNode attached to this InspectHost",
+        );
+    };
+    if let Err(resp) = check_mutations_allowed(&state, "cluster_undrain", "local_node") {
+        return resp;
+    }
+    match cluster.undrain_node().await {
+        Ok(resp) => {
+            state.audit.record(
+                "cluster_undrain",
+                "local_node",
+                None,
+                "ok",
+                resp.detail.clone(),
+            );
+            json_response(StatusCode::OK, &resp)
+        }
+        Err(err) => {
+            state.audit.record(
+                "cluster_undrain",
+                "local_node",
+                None,
+                "error",
+                format!("{err:?}"),
+            );
+            map_backend_error(err)
+        }
+    }
+}
+
+async fn handle_cluster_reconfigure(
+    State(state): State<Arc<InspectState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(cluster) = &state.cluster else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "cluster_not_configured",
+            "no ClusterNode attached to this InspectHost",
+        );
+    };
+    let req: ReconfigureVotersRequest = match parse_json_body(&body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    let target = format!("shard:{}", req.shard);
+    if let Err(resp) = check_mutations_allowed(&state, "cluster_reconfigure", &target) {
+        return resp;
+    }
+    match cluster.reconfigure_voters(req.shard, req.new_voters).await {
+        Ok(resp) => {
+            state.audit.record(
+                "cluster_reconfigure",
+                &target,
+                None,
+                "ok",
+                resp.detail.clone(),
+            );
+            json_response(StatusCode::OK, &resp)
+        }
+        Err(err) => {
+            state.audit.record(
+                "cluster_reconfigure",
+                &target,
+                None,
+                "error",
+                format!("{err:?}"),
+            );
+            map_backend_error(err)
+        }
+    }
+}
+
+async fn handle_cluster_sync(
+    State(state): State<Arc<InspectState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(cluster) = &state.cluster else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "cluster_not_configured",
+            "no ClusterNode attached to this InspectHost",
+        );
+    };
+    let req: TriggerSyncRequest = match parse_json_body(&body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    let target = format!("shard:{}", req.shard);
+    if let Err(resp) = check_mutations_allowed(&state, "cluster_sync", &target) {
+        return resp;
+    }
+    match cluster.trigger_sync(req.shard).await {
+        Ok(resp) => {
+            state
+                .audit
+                .record("cluster_sync", &target, None, "ok", resp.detail.clone());
+            json_response(StatusCode::OK, &resp)
+        }
+        Err(err) => {
+            state
+                .audit
+                .record("cluster_sync", &target, None, "error", format!("{err:?}"));
+            map_backend_error(err)
+        }
+    }
+}
+
+async fn handle_agents_snapshot(
+    State(state): State<Arc<InspectState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(agent) = &state.agent else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "agents_not_configured",
+            "no AgentInspectBackend attached to this InspectHost",
+        );
+    };
+    let snap = agent.snapshot().await;
+    json_response(StatusCode::OK, &snap)
+}
+
+async fn handle_agent_hitl(
+    State(state): State<Arc<InspectState>>,
+    Path(run_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(agent) = &state.agent else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "agents_not_configured",
+            "no AgentInspectBackend attached to this InspectHost",
+        );
+    };
+    let req: HitlDecisionRequestWire = match parse_json_body(&body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    let action = if req.approve {
+        "hitl_approve"
+    } else {
+        "hitl_reject"
+    };
+    let target = format!("{run_id}:{}", req.approval_id);
+    if let Err(resp) = check_mutations_allowed(&state, action, &target) {
+        return resp;
+    }
+    match agent.decide_hitl(&run_id, req).await {
+        Ok(resp) => {
+            state
+                .audit
+                .record(action, &target, None, "ok", resp.detail.clone());
+            json_response(StatusCode::OK, &resp)
+        }
+        Err(err) => {
+            state
+                .audit
+                .record(action, &target, None, "error", err.clone());
+            error_response(StatusCode::BAD_REQUEST, "hitl_error", &err)
+        }
+    }
+}
+
+async fn handle_channels_snapshot(
+    State(state): State<Arc<InspectState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(channels) = &state.channels else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "channels_not_configured",
+            "no ChannelsInspectBackend attached to this InspectHost",
+        );
+    };
+    let snap = channels.snapshot().await;
+    json_response(StatusCode::OK, &snap)
 }
 
 // ---------------------------------------------------------------------------

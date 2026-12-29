@@ -1,0 +1,62 @@
+[package]
+name = "relega-observer-wasm"
+description = "Browser WebAssembly bridge and deterministic simulation workbench running the real relega-observer ratatui TUI over relega-cluster and relega-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords = ["relega", "tui", "wasm", "ratatui", "ratzilla"]
+categories = ["wasm", "visualization"]
+readme = "README.md"
+
+[lints.rust]
+# Pure simulation modules (`world`, `scenarios`, `evaluator`) enforce `#![forbid(unsafe_code)]`;
+# only `wasm.rs` allows `unsafe_code` strictly for `#[wasm_bindgen]` FFI macro expansion.
+unsafe_code = "deny"
+unused_must_use = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+absolute_paths = "warn"
+disallowed_methods = "warn"
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+module_name_repetitions = "allow"
+assert_is_empty = "allow"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ratatui = { version = "0.30", default-features = false, features = ["std", "layout-cache"] }
+relega-cluster.workspace = true
+relega-core = { workspace = true, default-features = false }
+relega-inspect-wire.workspace = true
+relega-observer = { path = "../observer", default-features = false }
+relega-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ratzilla = "0.3.1"
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = [
+    "Clipboard",
+    "Document",
+    "Element",
+    "EventTarget",
+    "Navigator",
+    "Performance",
+    "WheelEvent",
+    "Window",
+] }

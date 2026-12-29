@@ -3,11 +3,13 @@
 
 use std::ops::Range;
 
-use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
+use crate::event::{MouseButton, MouseEvent, MouseEventKind};
+
 use crate::model::{
-    ActorsFocus, ClusterFocus, DurableFocus, HubFocus, OverviewFocus, RoutesFocus, Screen, TapFocus,
+    ActorsFocus, AgentsFocus, ChannelsFocus, ClusterFocus, DurableFocus, HubFocus, OverviewFocus,
+    RoutesFocus, Screen, TapFocus,
 };
 use crate::msg::Msg;
 
@@ -72,6 +74,22 @@ pub enum ClickAction {
     FocusTap(TapFocus),
     /// Select a stream event row by index.
     SelectStream(usize),
+    /// Focus a pane on `7:Agents`.
+    FocusAgents(AgentsFocus),
+    /// Select an agent run row by index.
+    SelectAgentRun(usize),
+    /// Select an agent `ReAct` trace step row by index.
+    SelectAgentStep(usize),
+    /// Select an MCP server row by index.
+    SelectMcpServer(usize),
+    /// Focus a pane on `8:Channels`.
+    FocusChannels(ChannelsFocus),
+    /// Select an Omni channel row by index.
+    SelectChannel(usize),
+    /// Select an active durable stream row by index.
+    SelectChannelStream(usize),
+    /// Select a `/link` account row by index.
+    SelectLinkedAccount(usize),
     /// Choose and execute an item in the Command Palette.
     PaletteRow(usize),
     /// Choose and apply a durable reconciliation action.
@@ -117,6 +135,18 @@ pub enum ScrollPane {
     TapEvents,
     /// Live Tap JSON payload inspector.
     TapPayload,
+    /// `7:Agents` runs list.
+    AgentsRuns,
+    /// `7:Agents` `ReAct` trace table.
+    AgentsTrace,
+    /// `7:Agents` MCP servers table.
+    AgentsMcp,
+    /// `8:Channels` Omni channels table.
+    ChannelsList,
+    /// `8:Channels` active durable streams table.
+    ChannelsStreams,
+    /// `8:Channels` `/link` account bindings table.
+    ChannelsLinks,
     /// Active scrollable modal (`Help`, `Reproducer`, `CommandPalette`, `StateEditor`).
     Modal,
 }
@@ -192,10 +222,10 @@ impl MouseMap {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::layout::Rect;
 
     use super::{ClickAction, MouseMap, ScrollPane};
+    use crate::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use crate::model::Screen;
     use crate::msg::Msg;
 

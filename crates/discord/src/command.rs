@@ -85,6 +85,8 @@ pub struct SlashOptionSpec {
     pub min_length: Option<u16>,
     /// Optional maximum string length.
     pub max_length: Option<u16>,
+    /// Optional nested subcommand / option specs (used when `kind` is `SubCommand` or `SubCommandGroup`).
+    pub options: Vec<Self>,
     /// Optional name localizations.
     pub name_localizations: BTreeMap<String, String>,
     /// Optional description localizations.
@@ -99,7 +101,16 @@ impl SlashOptionSpec {
         map.insert("type".to_owned(), json!(self.kind as u8));
         map.insert("name".to_owned(), json!(self.name));
         map.insert("description".to_owned(), json!(self.description));
-        map.insert("required".to_owned(), json!(self.required));
+        if !matches!(
+            self.kind,
+            SlashOptionType::SubCommand | SlashOptionType::SubCommandGroup
+        ) {
+            map.insert("required".to_owned(), json!(self.required));
+        }
+        if !self.options.is_empty() {
+            let nested: Vec<Value> = self.options.iter().map(Self::to_json_value).collect();
+            map.insert("options".to_owned(), Value::Array(nested));
+        }
         if self.autocomplete {
             map.insert("autocomplete".to_owned(), json!(true));
         }
@@ -437,6 +448,38 @@ pub fn parse_optional_option<A: SlashArg>(
             },
             other => other,
         })
+}
+
+/// Trait implemented by `#[derive(SlashSubCommands)]` for nested `SubCommand` and
+/// `SubCommandGroup` trees embedded inside a parent `#[derive(SlashCommands)]` variant.
+pub trait SlashSubCommands: Sized {
+    /// Return Discord API v10 `SubCommand` (`type: 1`) and `SubCommandGroup` (`type: 2`) specs.
+    fn subcommand_specs() -> Vec<SlashOptionSpec>;
+
+    /// Parse the nested `options` array carried by a parent command or subcommand group.
+    fn parse_subcommand(
+        options: &[Value],
+        resolved: Option<&Value>,
+    ) -> Result<Self, CommandParseError>;
+}
+
+/// Extract the selected nested subcommand or subcommand group `(name, nested_options)` from
+/// an incoming Discord `options` slice.
+pub fn extract_subcommand_option(
+    options: &[Value],
+    expected_type: u64,
+) -> Option<(&str, &[Value])> {
+    let entry = options.iter().find(|opt| {
+        opt.get("type").and_then(Value::as_u64) == Some(expected_type)
+            || opt.get("options").is_some()
+            || opt.get("value").is_none()
+    })?;
+    let name = entry.get("name").and_then(Value::as_str)?;
+    let nested = entry
+        .get("options")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    Some((name, nested))
 }
 
 /// Trait implemented by `#[derive(SlashCommands)]`.

@@ -3,17 +3,19 @@
 //! integration tests against the built-in `DemoSandbox`.
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::Duration;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
 use relega_cluster_net::{ClusterTopology, PeerTopologyView, ShardTopology};
-use relega_inspect::wire::{PatchMode, PatchStateRequest, TapEventWire, TurnRecordWire};
+use relega_inspect::wire::{
+    HitlDecisionRequestWire, PatchMode, PatchStateRequest, TapEventWire, TurnRecordWire,
+};
 use relega_observer::client::{ActorsQueryParams, Endpoint, InspectClient, NodeTarget, SseMessage};
 use relega_observer::demo::DemoSandbox;
+use relega_observer::event::{
+    InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use relega_observer::input;
 use relega_observer::model::{ActorsFocus, Modal, Model, ModelConfig, OverviewFocus, Screen};
 use relega_observer::motion::Motion;
@@ -103,6 +105,15 @@ async fn demo_sandbox_mvu_roundtrip_and_all_screens_render_cleanly() {
     assert_eq!(summary.node_name, "demo-node-1");
     assert!(summary.allow_mutations);
     assert!(summary.has_durable);
+    assert!(summary.has_agents);
+    assert!(summary.has_channels);
+
+    let agents = client.agents().await.expect("agents");
+    assert!(!agents.runs.is_empty());
+    assert!(!agents.mcp_servers.is_empty());
+    let channels = client.channels().await.expect("channels");
+    assert_eq!(channels.channels.len(), 3);
+    assert!(!channels.linked_accounts.is_empty());
 
     let routes = client.routes().await.expect("routes");
     assert!(!routes.shadowed.is_empty(), "demo includes shadowed route");
@@ -166,6 +177,8 @@ async fn demo_sandbox_mvu_roundtrip_and_all_screens_render_cleanly() {
                 audit: Some(audit),
                 durable: Some(durable),
                 cluster: Some(demo_cluster()),
+                agents: Some(agents),
+                channels: Some(channels),
                 actor_detail: Some(detail),
             })),
         },
@@ -189,6 +202,7 @@ async fn demo_sandbox_mvu_roundtrip_and_all_screens_render_cleanly() {
                     error_kind: None,
                     injected: false,
                     admin_edit: false,
+                    trace_id: Some(String::from("4bf92f3577b34da6a3ce929d0e0e4736")),
                 },
             }),
         },
@@ -210,7 +224,7 @@ async fn demo_sandbox_mvu_roundtrip_and_all_screens_render_cleanly() {
     terminal
         .draw(|frame| {
             let drawn = view::draw(frame, &mut model);
-            motion.render(frame, &model, &drawn.areas, Instant::now());
+            motion.render(frame, &model, &drawn.areas, Duration::from_millis(16));
         })
         .expect("motion render");
     assert!(motion.running());
@@ -321,13 +335,73 @@ async fn demo_sandbox_mvu_roundtrip_and_all_screens_render_cleanly() {
     assert!(cluster_txt.contains("b4@n1"));
     assert!(cluster_txt.contains("SWIM Peers"));
 
-    // 6. Live Tap + cross-link Enter -> Actor
+    // 6. Live Tap + trace_id copy + cross-link Enter -> Actor
     let _ = press(&mut model, KeyCode::Char('6'), KeyModifiers::NONE);
     let (tap_txt, _) = draw_frame(&mut model, 140, 42);
     assert!(tap_txt.contains("Global Runtime Events"));
     assert!(tap_txt.contains("Event Payload"));
+    assert!(tap_txt.contains("4bf92f35"));
+    let tap_copy = press(&mut model, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(tap_copy.iter().any(|c| matches!(
+        c,
+        Command::CopyClipboard { label, text }
+            if label.contains("trace_id") && text == "4bf92f3577b34da6a3ce929d0e0e4736"
+    )));
     let _ = press(&mut model, KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(model.screen, Screen::Actors);
+
+    // 7. Agents screen: ReAct trace, budgets, MCP servers, trace_id copy, direct HITL Approve!
+    let _ = press(&mut model, KeyCode::Char('7'), KeyModifiers::NONE);
+    assert_eq!(model.screen, Screen::Agents);
+    let (agents_txt, _) = draw_frame(&mut model, 140, 42);
+    assert!(agents_txt.contains("run-refund-1042"));
+    assert!(agents_txt.contains("HITL PENDING"));
+    assert!(agents_txt.contains("billing-mcp"));
+    assert!(agents_txt.contains("ReAct Trace"));
+    let agent_copy = press(&mut model, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(agent_copy.iter().any(|c| matches!(
+        c,
+        Command::CopyClipboard { label, text }
+            if label.contains("trace_id") && text == "4bf92f3577b34da6a3ce929d0e0e4736"
+    )));
+    // Press `a` -> Confirm modal -> `Enter` -> Command::DecideHitl { approve: true }!
+    let _ = press(&mut model, KeyCode::Char('a'), KeyModifiers::NONE);
+    assert!(matches!(model.modal, Some(Modal::Confirm { .. })));
+    let hitl_cmds = press(&mut model, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(hitl_cmds.iter().any(|c| matches!(
+        c,
+        Command::DecideHitl {
+            run_id,
+            approval_id,
+            approve: true,
+            ..
+        } if run_id == "run-refund-1042" && approval_id == "appr-refund-1042"
+    )));
+    // Also exercise the live HTTP `POST /_relega/agents/{run_id}/hitl` round-trip on DemoSandbox!
+    let hitl_resp = client
+        .decide_hitl(
+            "run-refund-1042",
+            &HitlDecisionRequestWire {
+                approval_id: String::from("appr-refund-1042"),
+                approve: true,
+                operator_id: Some(String::from("test-operator")),
+                note: None,
+            },
+        )
+        .await
+        .expect("live hitl approve");
+    assert!(hitl_resp.ok);
+    let after_hitl = client.agents().await.expect("agents after hitl");
+    assert!(after_hitl.runs[0].pending_hitl.is_none());
+
+    // 8. Channels screen: Omni channels, lag/429s, active durable stream, and /link table!
+    let _ = press(&mut model, KeyCode::Char('8'), KeyModifiers::NONE);
+    assert_eq!(model.screen, Screen::Channels);
+    let (channels_txt, _) = draw_frame(&mut model, 140, 42);
+    assert!(channels_txt.contains("Omni Channels"));
+    assert!(channels_txt.contains("telegram"));
+    assert!(channels_txt.contains("str-demo-01"));
+    assert!(channels_txt.contains("acc_demo_alice"));
 
     // Command Palette fuzzy search & execution
     let _ = press(&mut model, KeyCode::Char('p'), KeyModifiers::CONTROL);
@@ -362,6 +436,8 @@ async fn demo_sandbox_mvu_roundtrip_and_all_screens_render_cleanly() {
         Screen::Durable,
         Screen::Cluster,
         Screen::Tap,
+        Screen::Agents,
+        Screen::Channels,
     ] {
         model.screen = screen;
         let (narrow_txt, _) = draw_frame(&mut model, 72, 22);
@@ -412,7 +488,7 @@ fn add_node_and_health_ping_and_mouse_click_flow() {
     // Clicking the brand mark from Overview navigates back to Hub via MouseMap.
     model.screen = Screen::Overview;
     let (_, drawn) = draw_frame(&mut model, 120, 32);
-    let click = Event::Mouse(MouseEvent {
+    let click = InputEvent::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 2,
         row: 0,
@@ -424,4 +500,84 @@ fn add_node_and_health_ping_and_mouse_click_flow() {
 
     // Unused MouseMap check: empty map ignores clicks cleanly.
     assert!(input::message(&click, &model, &MouseMap::default()).is_none());
+}
+
+#[test]
+fn cluster_screen_admin_actions_drain_reconfigure_sync_and_reproducer() {
+    let target = NodeTarget {
+        label: String::from("node-1"),
+        endpoint: Endpoint::Virtual {
+            name: String::from("node-1"),
+        },
+        token: None,
+    };
+    let mut model = Model::new(
+        vec![target],
+        ModelConfig {
+            initial_screen: Screen::Cluster,
+            color: true,
+            motion: false,
+            first_is_demo: false,
+        },
+    );
+    let node_id = model.active_node_id().expect("node");
+    if let Some(slot) = model.node_mut() {
+        slot.connected = true;
+        slot.connecting = false;
+        slot.cluster = Some(demo_cluster());
+    }
+
+    // D prompts Drain confirmation -> y emits Command::DrainNode.
+    let _ = press(&mut model, KeyCode::Char('D'), KeyModifiers::NONE);
+    let (drain_txt, _) = draw_frame(&mut model, 120, 34);
+    assert!(drain_txt.contains("Drain Cluster Node"));
+    let cmds = press(&mut model, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(cmds.iter().any(|c| matches!(c, Command::DrainNode { .. })));
+
+    // V opens ReconfigureVoters modal -> replace with "1, 2, 4" -> Enter confirms -> y emits Command::ReconfigureVoters.
+    let _ = press(&mut model, KeyCode::Char('V'), KeyModifiers::NONE);
+    let (reconf_txt, _) = draw_frame(&mut model, 120, 34);
+    assert!(reconf_txt.contains("Reconfigure Voters"));
+    for _ in 0..10 {
+        let _ = press(&mut model, KeyCode::Backspace, KeyModifiers::NONE);
+    }
+    for ch in "1, 2, 4".chars() {
+        let _ = press(&mut model, KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    let _ = press(&mut model, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(model.modal, Some(Modal::Confirm { .. })));
+    let cmds = press(&mut model, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::ReconfigureVoters {
+            shard: 0,
+            new_voters,
+            ..
+        } if new_voters == &[1, 2, 4]
+    )));
+
+    // S triggers catch-up sync.
+    let cmds = press(&mut model, KeyCode::Char('S'), KeyModifiers::NONE);
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::TriggerShardSync { shard: 0, .. }))
+    );
+
+    // x requests ClusterReproducer and displays it in Modal::Reproducer once loaded.
+    let cmds = press(&mut model, KeyCode::Char('x'), KeyModifiers::NONE);
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::FetchClusterReproducer { shard: 0, .. }))
+    );
+    let _ = update(
+        &mut model,
+        Msg::ClusterReproducerLoaded {
+            node_id,
+            shard: 0,
+            result: Ok(String::from("#[test]\nfn repro_cluster_shard() {}")),
+        },
+    );
+    let (repro_txt, _) = draw_frame(&mut model, 120, 34);
+    assert!(repro_txt.contains("Cluster Reproducer"));
+    assert!(repro_txt.contains("repro_cluster_shard"));
 }

@@ -1,0 +1,24 @@
+[package]
+name = "relega-inspect-wire"
+description = "Pure transport-agnostic JSON wire DTOs, cluster topology views, and reproducer formatters for relega-inspect and relega-observer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords = ["relega", "actors", "inspect", "wire", "wasm"]
+categories = ["asynchronous", "encoding"]
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[features]
+default = ["wire"]
+wire = ["dep:relega-storage", "dep:serde_json"]
+
+[dependencies]
+relega-storage = { workspace = true, optional = true }
+serde.workspace = true
+serde_json = { workspace = true, optional = true }

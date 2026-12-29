@@ -1,0 +1,37 @@
+//! Durable AI Agent Loop, Human-in-the-Loop (HITL) Tool Approval with `!Sync Grant<ToolApproved>`,
+//! Rasa CALM deterministic-first bridge (`CalmBridge`), provider-agnostic [`LlmProvider`]
+//! (`openai-compat` + opt-in `rig-core`), [`AgentBudget`], and [`AgentMemory`].
+
+pub mod budget;
+pub mod calm;
+pub mod hitl;
+#[cfg(feature = "inspect")]
+pub mod inspect_bridge;
+pub mod memory;
+pub mod provider;
+pub mod runner;
+pub mod tool;
+
+pub use budget::{AgentBudget, BudgetUsage, BudgetViolation};
+pub use calm::{CalmBridge, CalmDecision, CalmDialogSpec, CalmRouteOutcome};
+pub use hitl::{
+    ApprovalAudit, ApprovalStatus, ApprovalTarget, HitlCardAction, PendingApproval,
+    ToolApprovalPolicy, ToolApproved, compute_args_diff, validate_json_schema,
+};
+#[cfg(feature = "inspect")]
+pub use inspect_bridge::AgentInspectAdapter;
+pub use memory::{AgentMemory, InMemoryMemoryStore, MemoryEntry, MemoryPolicy, MemoryStore};
+#[cfg(feature = "openai-compat")]
+pub use provider::OpenAiCompatProvider;
+#[cfg(feature = "rig")]
+pub use provider::RigCompletionProvider;
+pub use provider::{
+    ChatMessage, LlmFuture, LlmProvider, LlmRequest, LlmResponse, LlmStreamResponse, ProviderError,
+    TokenUsage, ToolCall, ToolSchema,
+};
+pub use runner::{
+    AGENT_HITL_TIMEOUT_HANDLER, AGENT_RUN_SCHEMA_VERSION, AGENT_TURN_CODEC, AgentConfig,
+    AgentError, AgentRunSnapshot, AgentRunState, AgentRunStatus, AgentStepTrace,
+    AgentTelemetryRegistry, AgentTurnOutcome, DurableAgentRunner, McpServerTelemetry,
+};
+pub use tool::{AgentTool, FnTool, ToolContext, ToolError, ToolFuture, ToolOutput, ToolRegistry};

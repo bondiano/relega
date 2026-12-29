@@ -19,6 +19,7 @@ Each ADR states the problem, the decision, the alternatives considered, and the 
 | [ESP32 and `no_std`](accepted/architecture/esp32.md) | Portable library boundary and handler ownership on targets without atomic pointers |
 | [Cluster protocol core](accepted/architecture/cluster-core.md) | Sans-I/O design and deterministic network simulation. Physical storage and a real network driver are outside this guarantee |
 | [Joint Consensus reconfiguration and compaction](accepted/architecture/cluster-reconfig-compaction.md) | Two-commit Joint Consensus (`Single -> Joint -> Single`), separate consensus-log compaction preserving voting metadata/tickets/epochs, and authenticated chunked `InstallSnapshot` |
+| [Durable omni-channel runtime, Discord parity, agent/MCP platform, and OTel/TUI v2](accepted/architecture/durable-omni-agents-platform.md) | Four-wave architecture shipping `DurableExecution` + `durable_flow!`, `relega-omni` v2, `BgManager` + `FileIdCache`, unified 9-widget `relega-flow` + Discord v10 parity + pure-Rust `openmls` DAVE E2EE, `relega-agent` + bidirectional `relega-mcp`, and isolated `relega-otel` + decoupled `relega-observer` TUI v2 (`7:Agents`, `8:Channels`) |
 
 ## Implemented design specs (retained under `proposed/` for stable links)
 
@@ -26,7 +27,6 @@ Each ADR states the problem, the decision, the alternatives considered, and the 
 | --- | --- | --- |
 | [Durable turns](proposed/architecture/durable-turns.md) | Durable intake, atomic decision, outbox, ambiguous sends, and replay | **Implemented** on SQLite (`SqliteDurableHost`) and PostgreSQL 17 (`PostgresDurableHost`) with OS child-process crash matrices covering intake, completion, outbox `Unknown`, resumable streams, schedules, and two-phase event-sourcing compaction; physical ESP32 flash power-cut runs remain separate |
 | [Leaderless distributed chats](proposed/architecture/distributed-chats.md) | Peer protocol, quorum admission, fenced ownership, and cross-process migration | **Implemented & formally verified** in [`relega-cluster-net`](../../crates/cluster-net/README.md) (TCP+mTLS voters, `DiskReplicaStore` `fsync`, SWIM/HRW placement, live handoff, Joint Consensus `Reconfigure`, chunked `InstallSnapshot`, external delivery) and [`relega-cluster-telegram`](../../crates/cluster-telegram/README.md), checked by TLC (>105M states), 64-seed DST, BFS, and Jepsen linearizability |
-| [Durable omni-channel runtime, Discord parity, agent/MCP platform, and OTel/TUI v2](proposed/architecture/durable-omni-agents-platform.md) | Four-wave architecture covering `DurableExecution` + `durable_flow!`, `relega-omni` v2, `BgManager` + `FileIdCache`, unified `relega-flow` widgets + Discord parity + pure-Rust DAVE MLS, `relega-agent` + `relega-mcp`, and `relega-otel` + `relega-observer` TUI v2 | **Proposed (in implementation)** across Waves 1–4 |
 
 Both specs share the same admission boundary. Direct `Registry` polling continues to follow the [in-memory rules](accepted/architecture/polling.md) unless opt-in durable or cluster ingress is configured.
 

@@ -30,8 +30,16 @@ pub use relega_discord_types::{
 };
 #[cfg(feature = "dialog")]
 pub use relega_flow::discord_dialog::{
-    DiscordDialogError, DiscordDialogScreen, DiscordDialogSession, DiscordDialogStore,
-    DiscordDialogTransition,
+    DiscordDialogError, DiscordDialogForm, DiscordDialogScreen, DiscordDialogSession,
+    DiscordDialogStore, DiscordDialogTransition, DiscordFormField, DiscordFormFieldKind,
+    DiscordSubdialogFrame, DiscordWidgetRenderOptions, render_widgets_to_discord_children,
+    render_widgets_to_discord_v2,
+};
+#[cfg(feature = "dialog")]
+pub use relega_flow::widgets::{
+    PortableButtonStyle, PortableSelectItem, PortableSelectMenu, PortableWidget,
+    PortableWidgetButton, PortableWidgetLabels, PortableWidgetOutcome, PortableWidgetSet,
+    PortableWidgetStore, PortableWidgetView,
 };
 #[cfg(feature = "i18n")]
 pub use relega_i18n::discord::{
@@ -40,19 +48,24 @@ pub use relega_i18n::discord::{
 #[cfg(feature = "i18n")]
 pub use relega_i18n::{Catalog, I18nError, TranslateSource, t, t_plural};
 pub use relega_macros::{
-    ContextCommands, CustomId, DiscordModal, SlashChoice, SlashCommands, discord_dialog, embed, md,
-    ui,
+    ContextCommands, CustomId, DiscordModal, SlashChoice, SlashCommands, SlashSubCommands,
+    discord_dialog, embed, md, ui,
 };
 
 pub use crate::command::{
     CommandKind, CommandParseError, ContextCommands, SlashArg, SlashChoice, SlashCommandSpec,
-    SlashCommands, SlashOptionChoice, SlashOptionSpec, SlashOptionType, sync_commands,
+    SlashCommands, SlashOptionChoice, SlashOptionSpec, SlashOptionType, SlashSubCommands,
+    sync_commands,
 };
 pub use crate::ctx::{Ctx, CtxError, ReplyOptions};
 pub use crate::custom_id::{CustomId, CustomIdError, FencedCustomId};
+pub use crate::entitlements::{
+    Entitled, EntitlementCache, EntitlementInfo, MissingEntitlement, Sku, SkuId, check_entitlement,
+};
 pub use crate::interaction::{
     AckState, Grant, InteractionEnvelope, InteractionKind, MissingPermission,
 };
 pub use crate::markdown::{TimestampStyle, escape_markdown, split_message};
 pub use crate::modal::{DiscordModal, ModalDecodeError, ModalFieldParse};
+pub use crate::polls::{PollAnswerDraft, PollBuildError, PollBuilder, PollEmojiDraft};
 pub use crate::router::{DiscordRouter, PrivilegedIntentError, RouteOutcome, WaitRegistry};

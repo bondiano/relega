@@ -5,11 +5,12 @@
 //! - `OmniBot` interruption semantics (top-level commands, `/link`, `/cancel`, stale buttons)
 //! - `IdentityLinker` single-use tokens, per-key turn serialization, and pub/sub turn updates
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pretty_assertions::assert_eq;
+use relega_core::bot::Provides;
 use relega_omni::form::OmniFormSpec as _;
 use relega_omni::{
     ChannelOptions, ChannelPeer, ChannelUserId, IdentityLinker, LinkError, OmniBot, OmniButton,
@@ -132,13 +133,14 @@ omni_dialog! {
 fn build_shop_bot() -> OmniBot<CartState, ShopCmd> {
     OmniBot::new()
         .dialog(CheckoutFlow)
-        .on_form::<ShippingForm>(|state, ctx, form| {
+        .on_form::<ShippingForm, _, _>(|mut state, ctx, form| async move {
             state.shipping_recipient = Some(form.recipient);
             state.shipping_speed = Some(form.speed);
             state.shipping_comment = form.comment;
             ctx.open_dialog::<CheckoutFlow>();
+            state
         })
-        .on_command(|state, ctx, cmd| {
+        .on_command(|mut state, ctx, cmd| async move {
             state.last_channel = Some(ctx.channel());
             match cmd {
                 ShopCmd::Add { item, qty } => {
@@ -157,6 +159,7 @@ fn build_shop_bot() -> OmniBot<CartState, ShopCmd> {
                     ctx.open_form::<ShippingForm>();
                 }
             }
+            state
         })
 }
 
@@ -484,4 +487,341 @@ async fn identity_linker_dialog_back_stale_and_telegram_linear_form_work_end_to_
         interrupted.replies[0].to_web_json()["plain"],
         "items=1 paid=true"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1: Async DI + Grants + DurableHost + Coalesced Streams + Push + BgManager + Media/Reactions
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct PricingService {
+    currency: String,
+}
+
+#[derive(Clone, Debug)]
+struct AppDeps {
+    pricing: PricingService,
+}
+
+impl Provides<PricingService> for AppDeps {
+    fn provide(&self) -> &PricingService {
+        &self.pricing
+    }
+}
+
+struct AdminProof {
+    actor: String,
+}
+
+#[derive(Debug, PartialEq, Eq, OmniCommands)]
+enum OpsCmd {
+    /// Open async dashboard dialog
+    Dash,
+    /// Admin-only stream report
+    Report,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct OpsState {
+    banner: String,
+    media_count: usize,
+    reactions: Vec<(String, bool)>,
+    authorized_by: Option<String>,
+}
+
+omni_dialog! {
+    OpsDialog for OpsState {
+        id: "ops",
+        deps: AppDeps,
+        initial: Home,
+
+        window Home("home") {
+            view async: |state, ctx, ui| {
+                let pricing = ctx.res::<PricingService>();
+                tokio::task::yield_now().await;
+                ui.title(format!("Ops ({})", pricing.0.currency))
+                    .text(format!("Banner: {}", state.banner))
+                    .buttons(|row| {
+                        row.primary(OpsDialogAction::HomeRefresh, "Refresh");
+                    });
+            };
+            on async action Refresh("ref") => |state, ctx| {
+                let pricing = ctx.provide::<PricingService>();
+                tokio::task::yield_now().await;
+                state.banner = format!("refreshed-{}", pricing.currency);
+                OmniNav::stay()
+            };
+        }
+    }
+}
+
+#[derive(Default)]
+struct RecordingPushSink {
+    delivered: Mutex<Vec<(OmniChannel, String, usize)>>,
+}
+
+impl relega_omni::OmniPushSink for RecordingPushSink {
+    fn deliver_push<'a>(
+        &'a self,
+        peer: &'a ChannelPeer,
+        replies: &'a [OmniReply],
+    ) -> relega_omni::OmniFuture<'a, Result<(), String>> {
+        let ch = peer.channel();
+        let conv = peer.conversation_id.clone();
+        let len = replies.len();
+        self.delivered.lock().expect("lock").push((ch, conv, len));
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Wave 1 integration test verifying DI, Grants, DurableHost, streams, push, BgManager, and media/reactions"
+)]
+async fn wave1_async_di_grants_durable_streams_push_bg_manager_and_media_work() {
+    use relega_flow::{BgManager, BgUpdateMode};
+    use relega_omni::{OmniAttachment, OmniStreamConfig, PushTarget};
+    use relega_storage::{DynDurableHost, FileIdCache, MemoryDurableHost, SystemClock};
+
+    let deps = AppDeps {
+        pricing: PricingService {
+            currency: String::from("EUR"),
+        },
+    };
+
+    let bot = OmniBot::<OpsState, OpsCmd, AppDeps>::with_deps(deps)
+        .dialog_with_deps(OpsDialog)
+        .on_command_authorized(
+            |_st, ctx, cmd| {
+                let allowed =
+                    !matches!(cmd, OpsCmd::Report) || ctx.peer().user == ChannelUserId::Telegram(1);
+                let who = ctx.peer().user.canonical_id();
+                async move { allowed.then_some(AdminProof { actor: who }) }
+            },
+            |st, ctx, _cmd| async move {
+                ctx.reply("Access denied");
+                st
+            },
+            |mut st, ctx, cmd, grant| async move {
+                let pricing = ctx.res::<PricingService>();
+                st.authorized_by = Some(grant.get().actor.clone());
+                match cmd {
+                    OpsCmd::Dash => {
+                        ctx.open_dialog::<OpsDialog>();
+                    }
+                    OpsCmd::Report => {
+                        ctx.stream_chunks(
+                            "rep-1",
+                            [
+                                String::from("Revenue: "),
+                                String::from("42 "),
+                                pricing.0.currency.clone(),
+                            ],
+                            OmniStreamConfig {
+                                max_batch_bytes: 4,
+                                ..OmniStreamConfig::default()
+                            },
+                            ChannelOptions::default(),
+                        );
+                    }
+                }
+                st
+            },
+        )
+        .on_media(|mut st, ctx, attachments, caption| async move {
+            st.media_count += attachments.len();
+            ctx.reply(format!(
+                "media={} cap={}",
+                st.media_count,
+                caption.unwrap_or_default()
+            ));
+            st
+        })
+        .on_reaction(|mut st, ctx, _msg_id, emoji, added| async move {
+            st.reactions.push((emoji.clone(), added));
+            ctx.toast(format!("react:{emoji}:{added}"));
+            st
+        });
+
+    let kv = MemoryStore::default();
+    let durable = MemoryDurableHost::new(SystemClock);
+    let file_cache = FileIdCache::new(kv.clone());
+    let rt = Arc::new(
+        OmniRuntime::new(bot, kv)
+            .with_durable_host(DynDurableHost::new(durable.clone()), "omni-node-1", 1)
+            .with_file_cache(file_cache),
+    );
+
+    let tg_sink = Arc::new(RecordingPushSink::default());
+    let dc_sink = Arc::new(RecordingPushSink::default());
+    rt.register_push_sink(OmniChannel::Telegram, tg_sink.clone());
+    rt.register_push_sink(OmniChannel::Discord, dc_sink.clone());
+
+    let admin_tg = ChannelPeer::telegram(10, 1);
+    let guest_dc = ChannelPeer::discord(Some(5), 60, 2);
+
+    // 1. Unauthorized user denied on /report
+    let denied = rt
+        .dispatch(guest_dc.clone(), OmniEvent::from_text("/report"), None)
+        .await
+        .expect("guest report");
+    assert_eq!(denied.replies[0].to_web_json()["plain"], "Access denied");
+
+    // 2. Authorized admin opens async DI dialog (`OpsDialog` with `view async:` and `Res<PricingService>`)
+    let dash = rt
+        .dispatch(admin_tg.clone(), OmniEvent::from_text("/dash"), None)
+        .await
+        .expect("admin dash");
+    let OmniReply::Screen(screen) = &dash.replies[0] else {
+        panic!("expected OpsDialog screen");
+    };
+    assert_eq!(screen.title, "Ops (EUR)");
+    assert_eq!(dash.state.state.authorized_by.as_deref(), Some("tg:1"));
+
+    // 3. Async action click in OpsDialog
+    let rev1 = dash.state.dialog.as_ref().expect("dlg").revision;
+    let refreshed = rt
+        .dispatch(
+            admin_tg.clone(),
+            OmniEvent::from_action_id(format!("ops:home:ref@{rev1}")),
+            None,
+        )
+        .await
+        .expect("async refresh");
+    assert_eq!(refreshed.state.state.banner, "refreshed-EUR");
+    let rev2 = refreshed.state.dialog.as_ref().expect("dlg").revision;
+    assert_eq!(rev2, rev1 + 1);
+
+    // 4. BgManager proactive live-dialog update strictly through actor FIFO mailbox (bumps @rev!)
+    let bg = BgManager::new(Arc::clone(&rt));
+    let bg_res = bg
+        .patch_state(
+            refreshed.key.to_string(),
+            Some("ops"),
+            json!({ "banner": "bg-updated" }),
+            BgUpdateMode::EditInPlace,
+        )
+        .await
+        .expect("bg patch");
+    assert!(bg_res.applied);
+    assert_eq!(bg_res.new_revision, Some(rev2 + 1));
+    let loaded_after_bg = rt.load_state(&refreshed.key).await.expect("load after bg");
+    assert_eq!(loaded_after_bg.state.banner, "bg-updated");
+    assert_eq!(
+        tg_sink.delivered.lock().expect("lock").len(),
+        1,
+        "BgManager must proactively deliver the updated live dialog screen to the active channel"
+    );
+
+    // 5. Coalesced durable stream via DurableHost outbox
+    let rep = rt
+        .dispatch(admin_tg.clone(), OmniEvent::from_text("/report"), None)
+        .await
+        .expect("admin report");
+    let OmniReply::Stream(spec) = &rep.replies[0] else {
+        panic!("expected OmniReply::Stream");
+    };
+    assert_eq!(spec.final_text(), "Revenue: 42 EUR");
+    assert!(spec.frames.len() >= 2);
+    let addr = rep.key.storage_key();
+    let pending = durable.outbox_for(&addr);
+    assert!(
+        pending.iter().any(|e| e.idempotent),
+        "coalesced draft frames must be marked idempotent=true in DurableHost outbox"
+    );
+
+    // 6. Media & Reaction events
+    let media_turn = rt
+        .dispatch(
+            admin_tg.clone(),
+            OmniEvent::Media {
+                attachments: vec![OmniAttachment::photo_bytes("chart.png", vec![1, 2, 3])],
+                caption: Some(String::from("Q4")),
+                thread_id: None,
+            },
+            None,
+        )
+        .await
+        .expect("media");
+    assert_eq!(media_turn.state.state.media_count, 1);
+
+    let react_turn = rt
+        .dispatch(
+            admin_tg.clone(),
+            OmniEvent::Reaction {
+                message_id: String::from("42"),
+                emoji: String::from("🔥"),
+                added: true,
+            },
+            None,
+        )
+        .await
+        .expect("reaction");
+    assert_eq!(
+        react_turn.state.state.reactions,
+        vec![(String::from("🔥"), true)]
+    );
+
+    // 7. Link Discord peer and verify PushTarget::AllLinked & LastActive proactive FIFO push
+    let link_res = rt
+        .dispatch(admin_tg.clone(), OmniEvent::from_text("/link"), None)
+        .await
+        .expect("link");
+    let code = link_res.replies[0].to_web_json()["plain"]
+        .as_str()
+        .expect("plain")
+        .split_whitespace()
+        .find(|w| w.starts_with("RLG-"))
+        .expect("code")
+        .to_owned();
+    let linked_dc = rt
+        .dispatch(
+            guest_dc.clone(),
+            OmniEvent::from_text(format!("/link {code}")),
+            None,
+        )
+        .await
+        .expect("link dc");
+    assert_eq!(linked_dc.key, link_res.key);
+
+    let pushed_last = rt
+        .push(
+            linked_dc.key.clone(),
+            PushTarget::LastActive,
+            vec![OmniReply::Text {
+                text: OmniRichText::plain("Alert: CPU high"),
+                options: ChannelOptions::default(),
+            }],
+        )
+        .await
+        .expect("push last active");
+    assert_eq!(
+        pushed_last
+            .iter()
+            .map(ChannelPeer::channel)
+            .collect::<Vec<_>>(),
+        vec![OmniChannel::Discord]
+    );
+
+    let pushed_all = rt
+        .push(
+            linked_dc.key.clone(),
+            PushTarget::AllLinked,
+            vec![OmniReply::Text {
+                text: OmniRichText::plain("Broadcast"),
+                options: ChannelOptions::default(),
+            }],
+        )
+        .await
+        .expect("push all linked");
+    assert_eq!(pushed_all.len(), 2);
+    assert_eq!(tg_sink.delivered.lock().expect("lock").len(), 2);
+    assert_eq!(dc_sink.delivered.lock().expect("lock").len(), 2);
+
+    // 8. Telemetry snapshot reflects channels, streams, linked accounts, and durable flag
+    let snap = rt.channels_snapshot();
+    assert!(snap.durable_enabled);
+    assert!(!snap.streams.is_empty());
+    assert!(!snap.linked_accounts.is_empty());
 }

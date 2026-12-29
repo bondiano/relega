@@ -5,6 +5,7 @@ Thumbs.db
 !.env.example
 
 /.gemini/
+/.impeccable/
 /target/
 /tmp/
 /website/node_modules/
@@ -12,3 +13,5 @@ Thumbs.db
 /website/.astro/
 /website/public/diagrams/
 /website/public/assets/
+/website/public/api-data/
+/website/public/wasm/

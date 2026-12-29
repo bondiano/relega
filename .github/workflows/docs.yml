@@ -7,6 +7,13 @@ on:
       - "website/**"
       - "docs/diagrams/**"
       - "docs/assets/**"
+      - "crates/inspect-wire/**"
+      - "crates/observer/**"
+      - "crates/observer-wasm/**"
+      - "crates/cluster/**"
+      - "crates/storage/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "README.md"
       - "xtask/src/book.rs"
       - "xtask/src/main.rs"
@@ -31,14 +38,22 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+      - name: Install wasm-bindgen-cli matching Cargo.lock
+        run: |
+          WB_VER=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+          echo "Installing wasm-bindgen-cli v${WB_VER}"
+          if ! command -v wasm-bindgen >/dev/null 2>&1 || [ "$(wasm-bindgen --version | awk '{print $2}')" != "$WB_VER" ]; then
+            cargo install --locked --force wasm-bindgen-cli --version "$WB_VER"
+          fi
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
       - name: Install website dependencies
         working-directory: website
         run: bun install --frozen-lockfile
-      - name: Build Astro + Starlight site and bundle rustdoc API
+      - name: Build WASM TUI, Astro + Starlight site, and rustdoc API
         run: cargo relega book --with-api
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3

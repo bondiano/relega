@@ -155,6 +155,9 @@ fn watch_fingerprint(repo_root: &Path) -> BTreeMap<PathBuf, (u64, Option<SystemT
         "website/scripts",
         "docs/diagrams",
         "docs/assets",
+        "crates/inspect-wire/src",
+        "crates/observer/src",
+        "crates/observer-wasm/src",
     ] {
         collect_watch_entries(&repo_root.join(rel), &mut out);
     }
@@ -496,12 +499,15 @@ fn build_book(repo_root: &Path, with_api: bool) -> Result<PathBuf> {
     let dist_dir = website_dir.join("dist");
     let book_dir = repo_root.join("target/book");
 
-    // 1. Install JS dependencies via Bun when `website/node_modules` is absent.
+    // 1. Build the live browser WebAssembly bundle for `/course/observer/` (`relega-observer-wasm`).
+    build_observer_wasm(repo_root, &website_dir)?;
+
+    // 2. Install JS dependencies via Bun when `website/node_modules` is absent.
     if !website_dir.join("node_modules").exists() {
         run_bun(&website_dir, &["install", "--frozen-lockfile"])?;
     }
 
-    // 2. Build the bilingual Astro + Starlight site + Pagefind index + redirects.
+    // 3. Build the bilingual Astro + Starlight site + Pagefind index + redirects.
     run_bun(&website_dir, &["run", "build"])?;
 
     // 3. Copy `website/dist/` cleanly into `target/book/`.
@@ -512,7 +518,8 @@ fn build_book(repo_root: &Path, with_api: bool) -> Result<PathBuf> {
     }
     copy_dir_recursive(&dist_dir, &book_dir)?;
 
-    // 4. Optionally bundle workspace rustdoc API reference under `target/book/api/`.
+    // 4. Optionally bundle raw cargo rustdoc under `target/book/rustdoc/`
+    //    (our native Braun/Ulm workspace API explorer ships at `target/book/api/` & `ru/api/`).
     if with_api {
         build_and_copy_api_docs(repo_root, &book_dir)?;
     }
@@ -530,6 +537,55 @@ fn build_book(repo_root: &Path, with_api: bool) -> Result<PathBuf> {
         book_dir.display()
     );
     Ok(book_dir)
+}
+
+fn build_observer_wasm(repo_root: &Path, website_dir: &Path) -> Result<()> {
+    let build_status = command()
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "--target",
+            "wasm32-unknown-unknown",
+            "-p",
+            "relega-observer-wasm",
+        ])
+        .status()
+        .into_diagnostic()
+        .wrap_err(
+            "failed to build relega-observer-wasm — ensure `rustup target add wasm32-unknown-unknown` is installed",
+        )?;
+    if !build_status.success() {
+        bail!(
+            "cargo build --target wasm32-unknown-unknown -p relega-observer-wasm failed ({build_status})"
+        );
+    }
+
+    let wasm_bin =
+        repo_root.join("target/wasm32-unknown-unknown/release/relega_observer_wasm.wasm");
+    let out_dir = website_dir.join("public/wasm/observer");
+    if out_dir.exists() {
+        fs::remove_dir_all(&out_dir)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to clean {}", out_dir.display()))?;
+    }
+    fs::create_dir_all(&out_dir)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to create {}", out_dir.display()))?;
+
+    let bindgen_status = Command::new("wasm-bindgen")
+        .args(["--target", "web", "--no-typescript", "--out-dir"])
+        .arg(&out_dir)
+        .arg(&wasm_bin)
+        .status()
+        .into_diagnostic()
+        .wrap_err(
+            "failed to run `wasm-bindgen` — install `wasm-bindgen-cli` matching Cargo.lock's wasm-bindgen version",
+        )?;
+    if !bindgen_status.success() {
+        bail!("wasm-bindgen failed ({bindgen_status})");
+    }
+    Ok(())
 }
 
 fn run_bun(website_dir: &Path, args: &[&str]) -> Result<()> {
@@ -560,13 +616,13 @@ fn build_and_copy_api_docs(repo_root: &Path, book_dir: &Path) -> Result<()> {
         bail!("cargo doc failed ({status})");
     }
     let src_doc = repo_root.join("target/doc");
-    let dst_api = book_dir.join("api");
-    if dst_api.exists() {
-        fs::remove_dir_all(&dst_api)
+    let dst_rustdoc = book_dir.join("rustdoc");
+    if dst_rustdoc.exists() {
+        fs::remove_dir_all(&dst_rustdoc)
             .into_diagnostic()
-            .wrap_err_with(|| format!("failed to clean {}", dst_api.display()))?;
+            .wrap_err_with(|| format!("failed to clean {}", dst_rustdoc.display()))?;
     }
-    copy_dir_recursive(&src_doc, &dst_api)?;
+    copy_dir_recursive(&src_doc, &dst_rustdoc)?;
     Ok(())
 }
 
@@ -606,7 +662,7 @@ fn verify_generated_site(book_dir: &Path, with_api: bool) -> Result<(usize, usiz
     let mut checked_html = 0_usize;
     for file in &html_files {
         let rel = file.strip_prefix(book_dir).unwrap_or(file);
-        if rel.starts_with("api") {
+        if rel.starts_with("rustdoc") {
             continue;
         }
         checked_html += 1;
@@ -623,7 +679,7 @@ fn verify_generated_site(book_dir: &Path, with_api: bool) -> Result<(usize, usiz
     let mut checked_css = 0_usize;
     for file in &css_files {
         let rel = file.strip_prefix(book_dir).unwrap_or(file);
-        if rel.starts_with("api") || rel.starts_with("pagefind") {
+        if rel.starts_with("rustdoc") || rel.starts_with("pagefind") {
             continue;
         }
         checked_css += 1;
@@ -681,7 +737,7 @@ fn check_local_target(
                 "absolute target `{target}` escapes site base `{SITE_BASE}/`"
             ));
         };
-        if !with_api && (under_base == "api" || under_base.starts_with("api/")) {
+        if !with_api && (under_base == "rustdoc" || under_base.starts_with("rustdoc/")) {
             return None;
         }
         book_dir.join(under_base)

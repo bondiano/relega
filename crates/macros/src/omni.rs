@@ -928,11 +928,13 @@ struct DialogActionDecl {
     ident: Ident,
     wire: String,
     payload: Option<(String, String)>, // (arg_name, ty)
+    is_async: bool,
     handler: String,
 }
 
 struct DialogFormDecl {
     form_ty: String,
+    is_async: bool,
     handler: String,
 }
 
@@ -946,10 +948,27 @@ struct DialogWindowDecl {
     ident: Ident,
     wire: String,
     back: WindowBack,
+    view_async: bool,
     view: String,
     actions: Vec<DialogActionDecl>,
     forms: Vec<DialogFormDecl>,
-    on_text: Option<String>,
+    on_text: Option<(bool, String)>,
+}
+
+fn split_closure_params_body(raw: &str, expected: usize) -> Option<(Vec<String>, String)> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix('|')?;
+    let end_bar = rest.find('|')?;
+    let params: Vec<String> = rest[..end_bar]
+        .split(',')
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if params.len() != expected {
+        return None;
+    }
+    let body = rest[end_bar + 1..].trim().to_owned();
+    Some((params, body))
 }
 
 /// Expand `omni_dialog!` into a full state-machine multi-channel dialog implementing
@@ -1012,13 +1031,14 @@ pub(crate) fn expand_omni_dialog(input: TokenStream) -> Result<TokenStream, Erro
     let mut bit = body.stream().into_iter().peekable();
     let mut dialog_id: Option<String> = None;
     let mut initial_step: Option<Ident> = None;
+    let mut deps_ty = String::from("()");
     let mut windows: Vec<DialogWindowDecl> = Vec::new();
 
     while let Some(tok) = bit.next() {
         let TokenTree::Ident(kw) = tok else {
             return Err((
                 tok.span(),
-                "expected `id`, `initial`, or `window` in omni_dialog!",
+                "expected `id`, `initial`, `deps`, or `window` in omni_dialog!",
             ));
         };
         match kw.to_string().as_str() {
@@ -1033,6 +1053,17 @@ pub(crate) fn expand_omni_dialog(input: TokenStream) -> Result<TokenStream, Erro
                 if matches!(bit.peek(), Some(TokenTree::Punct(p)) if p.as_char() == ',') {
                     let _ = bit.next();
                 }
+            }
+            "deps" => {
+                if !matches!(bit.next(), Some(TokenTree::Punct(p)) if p.as_char() == ':') {
+                    return Err((kw.span(), "expected `:` after `deps`"));
+                }
+                let ty = collect_type_until_comma_or_end(&mut bit);
+                let trimmed = ty.trim();
+                if trimmed.is_empty() {
+                    return Err((kw.span(), "expected dependency type after `deps:`"));
+                }
+                trimmed.clone_into(&mut deps_ty);
             }
             "initial" => {
                 if !matches!(bit.next(), Some(TokenTree::Punct(p)) if p.as_char() == ':') {
@@ -1162,9 +1193,17 @@ pub(crate) fn expand_omni_dialog(input: TokenStream) -> Result<TokenStream, Erro
     let mut action_enc_arms = String::new();
     let mut action_dec_arms = String::new();
     let mut render_arms = String::new();
+    let mut render_async_arms = String::new();
     let mut on_action_arms = String::new();
+    let mut on_action_async_arms = String::new();
     let mut on_text_arms = String::new();
+    let mut on_text_async_arms = String::new();
     let mut on_form_arms = String::new();
+    let mut on_form_async_arms = String::new();
+    let mut has_async_view = false;
+    let mut has_async_action = false;
+    let mut has_async_text = false;
+    let mut has_async_form = false;
     let mut validate_form_arms = String::new();
     let mut mermaid = String::from("stateDiagram-v2\n");
     let _ = writeln!(mermaid, "    [*] --> {init_ident}");
@@ -1198,16 +1237,44 @@ pub(crate) fn expand_omni_dialog(input: TokenStream) -> Result<TokenStream, Erro
         };
 
         let view_expr = &w.view;
-        let _ = write!(
-            render_arms,
-            "{step_enum}::{wident} => {{\n\
-                let mut ui = ::relega_omni::dialog::OmniView::new(rev);\n\
-                let view_fn: fn(&{state_ty}, &::relega_omni::OmniCtx, &mut ::relega_omni::dialog::OmniView) = {view_expr};\n\
-                view_fn(state, ctx, &mut ui);\n\
-                {back_stmt}\n\
-                ui.finish()\n\
-            }},"
-        );
+        if w.view_async {
+            has_async_view = true;
+            let (params, body) = split_closure_params_body(view_expr, 3).ok_or((
+                w.ident.span(),
+                "omni_dialog! `view async:` expects `|state, ctx, ui| { ... };`",
+            ))?;
+            let (p_st, p_ctx, p_ui) = (&params[0], &params[1], &params[2]);
+            let _ = write!(
+                render_arms,
+                "{step_enum}::{wident} => ::relega_omni::OmniScreen::new(\"\", ::relega_omni::OmniRichText::new()),"
+            );
+            let _ = write!(
+                render_async_arms,
+                "{step_enum}::{wident} => {{\n\
+                    let mut ui = ::relega_omni::dialog::OmniView::new(rev);\n\
+                    {{\n\
+                        let {p_st}: &{state_ty} = state;\n\
+                        let {p_ctx}: &::relega_omni::OmniCtx<{deps_ty}> = ctx;\n\
+                        let {p_ui}: &mut ::relega_omni::dialog::OmniView = &mut ui;\n\
+                        {body}\n\
+                    }}\n\
+                    {back_stmt}\n\
+                    ui.finish()\n\
+                }},"
+            );
+        } else {
+            let sync_arm = format!(
+                "{step_enum}::{wident} => {{\n\
+                    let mut ui = ::relega_omni::dialog::OmniView::new(rev);\n\
+                    let view_fn: fn(&{state_ty}, &::relega_omni::OmniCtx<{deps_ty}>, &mut ::relega_omni::dialog::OmniView) = {view_expr};\n\
+                    view_fn(state, ctx, &mut ui);\n\
+                    {back_stmt}\n\
+                    ui.finish()\n\
+                }},"
+            );
+            render_arms.push_str(&sync_arm);
+            render_async_arms.push_str(&sync_arm);
+        }
 
         for a in &w.actions {
             let av = format!("{wident}{}", a.ident);
@@ -1231,13 +1298,37 @@ pub(crate) fn expand_omni_dialog(input: TokenStream) -> Result<TokenStream, Erro
                     }}"
                 );
                 let handler_expr = &a.handler;
-                let _ = write!(
-                    on_action_arms,
-                    "({step_enum}::{wident}, {action_enum}::{av}(payload)) => {{\n\
-                        let f: fn(&mut {state_ty}, &::relega_omni::OmniCtx, {arg_ty}) -> ::relega_omni::dialog::OmniNav<{step_enum}> = {handler_expr};\n\
-                        ::relega_omni::dialog::DialogActionOutcome::Nav(f(state, ctx, payload))\n\
-                    }},"
-                );
+                if a.is_async {
+                    has_async_action = true;
+                    let (params, body) = split_closure_params_body(handler_expr, 3).ok_or((
+                        a.ident.span(),
+                        "omni_dialog! `on async action` with payload expects `|state, ctx, arg| { ... };`",
+                    ))?;
+                    let (p_st, p_ctx, p_arg) = (&params[0], &params[1], &params[2]);
+                    let _ = write!(
+                        on_action_arms,
+                        "({step_enum}::{wident}, {action_enum}::{av}(_)) => ::relega_omni::dialog::DialogActionOutcome::Unhandled,"
+                    );
+                    let _ = write!(
+                        on_action_async_arms,
+                        "({step_enum}::{wident}, {action_enum}::{av}(payload)) => {{\n\
+                            let {p_st}: &mut {state_ty} = state;\n\
+                            let {p_ctx}: &::relega_omni::OmniCtx<{deps_ty}> = ctx;\n\
+                            let {p_arg}: {arg_ty} = payload;\n\
+                            let nav: ::relega_omni::dialog::OmniNav<{step_enum}> = {{ {body} }};\n\
+                            ::relega_omni::dialog::DialogActionOutcome::Nav(nav)\n\
+                        }},"
+                    );
+                } else {
+                    let sync_arm = format!(
+                        "({step_enum}::{wident}, {action_enum}::{av}(payload)) => {{\n\
+                            let f: fn(&mut {state_ty}, &::relega_omni::OmniCtx<{deps_ty}>, {arg_ty}) -> ::relega_omni::dialog::OmniNav<{step_enum}> = {handler_expr};\n\
+                            ::relega_omni::dialog::DialogActionOutcome::Nav(f(state, ctx, payload))\n\
+                        }},"
+                    );
+                    on_action_arms.push_str(&sync_arm);
+                    on_action_async_arms.push_str(&sync_arm);
+                }
             } else {
                 let _ = write!(action_variants, "{av},");
                 let _ = write!(
@@ -1251,43 +1342,113 @@ pub(crate) fn expand_omni_dialog(input: TokenStream) -> Result<TokenStream, Erro
                     }}"
                 );
                 let handler_expr = &a.handler;
-                let _ = write!(
-                    on_action_arms,
-                    "({step_enum}::{wident}, {action_enum}::{av}) => {{\n\
-                        let f: fn(&mut {state_ty}, &::relega_omni::OmniCtx) -> ::relega_omni::dialog::OmniNav<{step_enum}> = {handler_expr};\n\
-                        ::relega_omni::dialog::DialogActionOutcome::Nav(f(state, ctx))\n\
-                    }},"
-                );
+                if a.is_async {
+                    has_async_action = true;
+                    let (params, body) = split_closure_params_body(handler_expr, 2).ok_or((
+                        a.ident.span(),
+                        "omni_dialog! `on async action` expects `|state, ctx| { ... };`",
+                    ))?;
+                    let (p_st, p_ctx) = (&params[0], &params[1]);
+                    let _ = write!(
+                        on_action_arms,
+                        "({step_enum}::{wident}, {action_enum}::{av}) => ::relega_omni::dialog::DialogActionOutcome::Unhandled,"
+                    );
+                    let _ = write!(
+                        on_action_async_arms,
+                        "({step_enum}::{wident}, {action_enum}::{av}) => {{\n\
+                            let {p_st}: &mut {state_ty} = state;\n\
+                            let {p_ctx}: &::relega_omni::OmniCtx<{deps_ty}> = ctx;\n\
+                            let nav: ::relega_omni::dialog::OmniNav<{step_enum}> = {{ {body} }};\n\
+                            ::relega_omni::dialog::DialogActionOutcome::Nav(nav)\n\
+                        }},"
+                    );
+                } else {
+                    let sync_arm = format!(
+                        "({step_enum}::{wident}, {action_enum}::{av}) => {{\n\
+                            let f: fn(&mut {state_ty}, &::relega_omni::OmniCtx<{deps_ty}>) -> ::relega_omni::dialog::OmniNav<{step_enum}> = {handler_expr};\n\
+                            ::relega_omni::dialog::DialogActionOutcome::Nav(f(state, ctx))\n\
+                        }},"
+                    );
+                    on_action_arms.push_str(&sync_arm);
+                    on_action_async_arms.push_str(&sync_arm);
+                }
             }
         }
 
-        if let Some(text_handler) = &w.on_text {
+        if let Some((text_async, text_handler)) = &w.on_text {
             let _ = writeln!(mermaid, "    {wident} --> {wident} : text");
-            let _ = write!(
-                on_text_arms,
-                "{step_enum}::{wident} => {{\n\
-                    let f: fn(&mut {state_ty}, &::relega_omni::OmniCtx, &str) -> ::relega_omni::dialog::OmniNav<{step_enum}> = {text_handler};\n\
-                    ::core::option::Option::Some(f(state, ctx, text))\n\
-                }},"
-            );
+            if *text_async {
+                has_async_text = true;
+                let (params, body) = split_closure_params_body(text_handler, 3).ok_or((
+                    w.ident.span(),
+                    "omni_dialog! `on async text` expects `|state, ctx, text| { ... };`",
+                ))?;
+                let (p_st, p_ctx, p_txt) = (&params[0], &params[1], &params[2]);
+                let _ = write!(
+                    on_text_async_arms,
+                    "{step_enum}::{wident} => {{\n\
+                        let {p_st}: &mut {state_ty} = state;\n\
+                        let {p_ctx}: &::relega_omni::OmniCtx<{deps_ty}> = ctx;\n\
+                        let {p_txt}: &str = text;\n\
+                        let nav: ::relega_omni::dialog::OmniNav<{step_enum}> = {{ {body} }};\n\
+                        ::core::option::Option::Some(nav)\n\
+                    }},"
+                );
+            } else {
+                let sync_arm = format!(
+                    "{step_enum}::{wident} => {{\n\
+                        let f: fn(&mut {state_ty}, &::relega_omni::OmniCtx<{deps_ty}>, &str) -> ::relega_omni::dialog::OmniNav<{step_enum}> = {text_handler};\n\
+                        ::core::option::Option::Some(f(state, ctx, text))\n\
+                    }},"
+                );
+                on_text_arms.push_str(&sync_arm);
+                on_text_async_arms.push_str(&sync_arm);
+            }
         }
 
         for f in &w.forms {
             let fty = &f.form_ty;
             let fhandler = &f.handler;
             let _ = writeln!(mermaid, "    {wident} --> {wident} : form_{fty}");
-            let _ = write!(
-                on_form_arms,
-                "{step_enum}::{wident} if form_id == <{fty} as ::relega_omni::form::OmniFormSpec>::FORM_ID => {{\n\
-                    match <{fty} as ::relega_omni::form::OmniFormSpec>::from_values(values, ctx) {{\n\
-                        ::core::result::Result::Ok(parsed) => {{\n\
-                            let f: fn(&mut {state_ty}, &::relega_omni::OmniCtx, {fty}) -> ::relega_omni::dialog::OmniNav<{step_enum}> = {fhandler};\n\
-                            ::relega_omni::dialog::DialogFormOutcome::Nav(f(state, ctx, parsed))\n\
+            if f.is_async {
+                has_async_form = true;
+                let (params, body) = split_closure_params_body(fhandler, 3).ok_or((
+                    w.ident.span(),
+                    "omni_dialog! `on async form` expects `|state, ctx, form| { ... };`",
+                ))?;
+                let (p_st, p_ctx, p_form) = (&params[0], &params[1], &params[2]);
+                let _ = write!(
+                    on_form_async_arms,
+                    "{step_enum}::{wident} if form_id == <{fty} as ::relega_omni::form::OmniFormSpec>::FORM_ID => {{\n\
+                        let untyped = ctx.untyped();\n\
+                        match <{fty} as ::relega_omni::form::OmniFormSpec>::from_values(values, &untyped) {{\n\
+                            ::core::result::Result::Ok(parsed) => {{\n\
+                                let {p_st}: &mut {state_ty} = state;\n\
+                                let {p_ctx}: &::relega_omni::OmniCtx<{deps_ty}> = ctx;\n\
+                                let {p_form}: {fty} = parsed;\n\
+                                let nav: ::relega_omni::dialog::OmniNav<{step_enum}> = {{ {body} }};\n\
+                                ::relega_omni::dialog::DialogFormOutcome::Nav(nav)\n\
+                            }}\n\
+                            ::core::result::Result::Err(err) => ::relega_omni::dialog::DialogFormOutcome::ValidationError(err.to_string()),\n\
                         }}\n\
-                        ::core::result::Result::Err(err) => ::relega_omni::dialog::DialogFormOutcome::ValidationError(err.to_string()),\n\
-                    }}\n\
-                }},"
-            );
+                    }},"
+                );
+            } else {
+                let sync_arm = format!(
+                    "{step_enum}::{wident} if form_id == <{fty} as ::relega_omni::form::OmniFormSpec>::FORM_ID => {{\n\
+                        let untyped = ctx.untyped();\n\
+                        match <{fty} as ::relega_omni::form::OmniFormSpec>::from_values(values, &untyped) {{\n\
+                            ::core::result::Result::Ok(parsed) => {{\n\
+                                let f: fn(&mut {state_ty}, &::relega_omni::OmniCtx<{deps_ty}>, {fty}) -> ::relega_omni::dialog::OmniNav<{step_enum}> = {fhandler};\n\
+                                ::relega_omni::dialog::DialogFormOutcome::Nav(f(state, ctx, parsed))\n\
+                            }}\n\
+                            ::core::result::Result::Err(err) => ::relega_omni::dialog::DialogFormOutcome::ValidationError(err.to_string()),\n\
+                        }}\n\
+                    }},"
+                );
+                on_form_arms.push_str(&sync_arm);
+                on_form_async_arms.push_str(&sync_arm);
+            }
         }
     }
 
@@ -1343,6 +1504,119 @@ pub(crate) fn expand_omni_dialog(input: TokenStream) -> Result<TokenStream, Erro
         )
     };
 
+    let on_action_async_dispatch = if action_variants.is_empty() {
+        String::from("::relega_omni::dialog::DialogActionOutcome::Unhandled")
+    } else {
+        format!(
+            "let ::core::option::Option::Some((act, rev)) = {action_enum}::decode_fenced(action_id) else {{\n\
+                return ::relega_omni::dialog::DialogActionOutcome::Unhandled;\n\
+            }};\n\
+            if rev != current_rev {{\n\
+                return ::relega_omni::dialog::DialogActionOutcome::StaleRevision {{\n\
+                    expected: current_rev,\n\
+                    got: rev,\n\
+                }};\n\
+            }}\n\
+            match (step, act) {{\n\
+                {on_action_async_arms}\n\
+                _ => ::relega_omni::dialog::DialogActionOutcome::StaleRevision {{\n\
+                    expected: current_rev,\n\
+                    got: rev,\n\
+                }},\n\
+            }}"
+        )
+    };
+
+    let render_async_method = if has_async_view {
+        format!(
+            "fn render_async<'a>(\n\
+                &'a self,\n\
+                step: Self::Step,\n\
+                state: &'a Self::State,\n\
+                ctx: &'a ::relega_omni::OmniCtx<Self::Deps>,\n\
+                rev: u64,\n\
+                can_back: bool,\n\
+            ) -> ::relega_omni::OmniFuture<'a, ::relega_omni::OmniScreen> {{\n\
+                ::std::boxed::Box::pin(async move {{\n\
+                    match step {{ {render_async_arms} }}\n\
+                }})\n\
+            }}\n"
+        )
+    } else {
+        String::new()
+    };
+
+    let on_action_async_method = if has_async_action {
+        format!(
+            "fn on_action_async<'a>(\n\
+                &'a self,\n\
+                step: Self::Step,\n\
+                state: &'a mut Self::State,\n\
+                ctx: &'a ::relega_omni::OmniCtx<Self::Deps>,\n\
+                action_id: &'a str,\n\
+                current_rev: u64,\n\
+            ) -> ::relega_omni::OmniFuture<'a, ::relega_omni::dialog::DialogActionOutcome<Self::Step>> {{\n\
+                ::std::boxed::Box::pin(async move {{\n\
+                    if let ::core::option::Option::Some(back_rev) = ::relega_omni::dialog::parse_back_action({did_lit}, action_id) {{\n\
+                        if back_rev != current_rev {{\n\
+                            return ::relega_omni::dialog::DialogActionOutcome::StaleRevision {{\n\
+                                expected: current_rev,\n\
+                                got: back_rev,\n\
+                            }};\n\
+                        }}\n\
+                        return ::relega_omni::dialog::DialogActionOutcome::Nav(::relega_omni::dialog::OmniNav::Back);\n\
+                    }}\n\
+                    {on_action_async_dispatch}\n\
+                }})\n\
+            }}\n"
+        )
+    } else {
+        String::new()
+    };
+
+    let on_text_async_method = if has_async_text {
+        format!(
+            "fn on_text_async<'a>(\n\
+                &'a self,\n\
+                step: Self::Step,\n\
+                state: &'a mut Self::State,\n\
+                ctx: &'a ::relega_omni::OmniCtx<Self::Deps>,\n\
+                text: &'a str,\n\
+            ) -> ::relega_omni::OmniFuture<'a, ::core::option::Option<::relega_omni::dialog::OmniNav<Self::Step>>> {{\n\
+                ::std::boxed::Box::pin(async move {{\n\
+                    match step {{\n\
+                        {on_text_async_arms}\n\
+                        _ => ::core::option::Option::None,\n\
+                    }}\n\
+                }})\n\
+            }}\n"
+        )
+    } else {
+        String::new()
+    };
+
+    let on_form_async_method = if has_async_form {
+        format!(
+            "fn on_form_async<'a>(\n\
+                &'a self,\n\
+                step: Self::Step,\n\
+                state: &'a mut Self::State,\n\
+                ctx: &'a ::relega_omni::OmniCtx<Self::Deps>,\n\
+                form_id: &'a str,\n\
+                values: &'a ::std::collections::BTreeMap<::std::string::String, ::std::string::String>,\n\
+            ) -> ::relega_omni::OmniFuture<'a, ::relega_omni::dialog::DialogFormOutcome<Self::Step>> {{\n\
+                ::std::boxed::Box::pin(async move {{\n\
+                    match step {{\n\
+                        {on_form_async_arms}\n\
+                        _ => ::relega_omni::dialog::DialogFormOutcome::Unhandled,\n\
+                    }}\n\
+                }})\n\
+            }}\n"
+        )
+    } else {
+        String::new()
+    };
+
     let mermaid_lit = Literal::string(&mermaid);
     let code = format!(
         "/// Generated step enum for the `{name}` omni-channel dialog.\n\
@@ -1395,23 +1669,25 @@ pub(crate) fn expand_omni_dialog(input: TokenStream) -> Result<TokenStream, Erro
         impl ::relega_omni::dialog::OmniDialog for {name} {{\n\
             type State = {state_ty};\n\
             type Step = {step_enum};\n\
+            type Deps = {deps_ty};\n\
             const ID: &'static str = {did_lit};\n\
             const INITIAL: Self::Step = {step_enum}::{init_ident};\n\
             fn render(\n\
                 &self,\n\
                 step: Self::Step,\n\
                 state: &Self::State,\n\
-                ctx: &::relega_omni::OmniCtx,\n\
+                ctx: &::relega_omni::OmniCtx<Self::Deps>,\n\
                 rev: u64,\n\
                 can_back: bool,\n\
             ) -> ::relega_omni::OmniScreen {{\n\
                 match step {{ {render_arms} }}\n\
             }}\n\
+            {render_async_method}\
             fn on_action(\n\
                 &self,\n\
                 step: Self::Step,\n\
                 state: &mut Self::State,\n\
-                ctx: &::relega_omni::OmniCtx,\n\
+                ctx: &::relega_omni::OmniCtx<Self::Deps>,\n\
                 action_id: &str,\n\
                 current_rev: u64,\n\
             ) -> ::relega_omni::dialog::DialogActionOutcome<Self::Step> {{\n\
@@ -1426,11 +1702,12 @@ pub(crate) fn expand_omni_dialog(input: TokenStream) -> Result<TokenStream, Erro
                 }}\n\
                 {on_action_dispatch}\n\
             }}\n\
+            {on_action_async_method}\
             fn on_text(\n\
                 &self,\n\
                 step: Self::Step,\n\
                 state: &mut Self::State,\n\
-                ctx: &::relega_omni::OmniCtx,\n\
+                ctx: &::relega_omni::OmniCtx<Self::Deps>,\n\
                 text: &str,\n\
             ) -> ::core::option::Option<::relega_omni::dialog::OmniNav<Self::Step>> {{\n\
                 match step {{\n\
@@ -1438,11 +1715,12 @@ pub(crate) fn expand_omni_dialog(input: TokenStream) -> Result<TokenStream, Erro
                     _ => ::core::option::Option::None,\n\
                 }}\n\
             }}\n\
+            {on_text_async_method}\
             fn on_form(\n\
                 &self,\n\
                 step: Self::Step,\n\
                 state: &mut Self::State,\n\
-                ctx: &::relega_omni::OmniCtx,\n\
+                ctx: &::relega_omni::OmniCtx<Self::Deps>,\n\
                 form_id: &str,\n\
                 values: &::std::collections::BTreeMap<::std::string::String, ::std::string::String>,\n\
             ) -> ::relega_omni::dialog::DialogFormOutcome<Self::Step> {{\n\
@@ -1451,6 +1729,7 @@ pub(crate) fn expand_omni_dialog(input: TokenStream) -> Result<TokenStream, Erro
                     _ => ::relega_omni::dialog::DialogFormOutcome::Unhandled,\n\
                 }}\n\
             }}\n\
+            {on_form_async_method}\
             fn validate_form_field(\n\
                 &self,\n\
                 form_id: &str,\n\
@@ -1479,10 +1758,11 @@ fn parse_window_body(
 ) -> Result<DialogWindowDecl, Error> {
     let mut sit = wbody.stream().into_iter().peekable();
     let mut back = WindowBack::None;
+    let mut view_async = false;
     let mut view: Option<String> = None;
     let mut actions = Vec::new();
     let mut forms = Vec::new();
-    let mut on_text: Option<String> = None;
+    let mut on_text: Option<(bool, String)> = None;
 
     while let Some(tok) = sit.next() {
         let TokenTree::Ident(kw) = tok else {
@@ -1507,12 +1787,21 @@ fn parse_window_body(
                 }
             }
             "view" => {
+                if matches!(sit.peek(), Some(TokenTree::Ident(id)) if id.to_string() == "async") {
+                    let _ = sit.next();
+                    view_async = true;
+                }
                 if !matches!(sit.next(), Some(TokenTree::Punct(p)) if p.as_char() == ':') {
                     return Err((kw.span(), "expected `:` after `view`"));
                 }
                 view = Some(collect_until_semi(&mut sit)?);
             }
             "on" => {
+                let mut is_async = false;
+                if matches!(sit.peek(), Some(TokenTree::Ident(id)) if id.to_string() == "async") {
+                    let _ = sit.next();
+                    is_async = true;
+                }
                 let Some(TokenTree::Ident(kind)) = sit.next() else {
                     return Err((kw.span(), "expected `action`, `form`, or `text` after `on`"));
                 };
@@ -1534,6 +1823,7 @@ fn parse_window_body(
                             ident: aident,
                             wire: awire,
                             payload,
+                            is_async,
                             handler,
                         });
                     }
@@ -1554,13 +1844,14 @@ fn parse_window_body(
                         let handler = collect_until_semi(&mut sit)?;
                         forms.push(DialogFormDecl {
                             form_ty: fty,
+                            is_async,
                             handler,
                         });
                     }
                     "text" => {
                         consume_fat_arrow(&mut sit, kind.span())?;
                         let handler = collect_until_semi(&mut sit)?;
-                        on_text = Some(handler);
+                        on_text = Some((is_async, handler));
                     }
                     _ => {
                         return Err((
@@ -1588,6 +1879,7 @@ fn parse_window_body(
         ident: wident,
         wire: wwire,
         back,
+        view_async,
         view,
         actions,
         forms,

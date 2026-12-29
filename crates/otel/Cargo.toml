@@ -1,0 +1,37 @@
+[package]
+name = "relega-otel"
+description = "Isolated OpenTelemetry OTLP exporter, W3C traceparent propagation across TurnScope/DurableHost/ClusterNode/Agent/MCP, and GenAI semantic conventions (gen_ai.*) with privacy-first defaults"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords = ["opentelemetry", "otlp", "genai", "tracing", "telemetry"]
+categories = ["asynchronous", "development-tools::profiling"]
+readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[dependencies]
+opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto", "reqwest-client"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "rt-tokio"] }
+relega-core = { workspace = true, default-features = false, features = ["std"] }
+reqwest.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-opentelemetry = { version = "0.34", default-features = false, features = ["metrics"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
+
+[dev-dependencies]
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "rt-tokio", "testing"] }
+pretty_assertions.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }

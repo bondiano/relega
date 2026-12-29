@@ -13,7 +13,9 @@ pub mod conformance;
 pub mod dedup;
 pub mod durable;
 pub mod event_sourcing;
+pub mod execution;
 pub mod executor;
+pub mod file_cache;
 pub mod kv;
 pub mod schedule;
 pub mod session;
@@ -39,7 +41,16 @@ pub use event_sourcing::{
     StreamRevisionGuard, SubscriberRetentionMode, VerifiedCheckpoint, address_stream_id,
     compute_prune_boundary, crc32_ieee, replay_aggregate, validate_checkpoint_promotion,
 };
+pub use execution::{
+    AwakeableId, AwakeableRecord, AwakeableRegistry, AwakeableStatus, DurableExecutionEnvelope,
+    EXEC_AWAKEABLE_CODEC, EXEC_INPUT_CODEC, EXEC_RECONCILE_CODEC, EXEC_SLEEP_HANDLER,
+    EXEC_START_CODEC, EXEC_TIMEOUT_HANDLER, ExecutionError, ExecutionStatus, StepJournal,
+    StepReconcileAction, StepRecord, StepStatus,
+};
 pub use executor::{CommittedEntry, DynEntityExecutor, EntityExecutor, SubmitOutcome};
+pub use file_cache::{
+    CachedFileEntry, FileIdCache, FileIdCacheConfig, FileIdCacheKey, MediaCacheKey, sha256_hex,
+};
 pub use kv::{
     BackendErrorKind, CasExpected, CasOutcome, DynKeyValueStore, FaultSchedule, FaultyStore,
     KeyValueStore, MemoryStore, NamespacedStore, ScanPage, StorageError, StoredValue, Version,

@@ -10,6 +10,7 @@ mod discord_commands;
 mod discord_custom_id;
 mod discord_modal;
 mod discord_ui;
+mod durable_flow;
 mod omni;
 mod radio_choice;
 mod translate;
@@ -839,10 +840,19 @@ pub fn t_plural(input: TokenStream) -> TokenStream {
 
 /// Derive strongly typed Discord Slash Commands (`SlashCommands`) with compile-time
 /// validation of command/option names (`1..=32`), descriptions (`1..=100`), option caps (`<= 25`),
-/// and required-before-optional ordering.
+/// required-before-optional ordering, User-Installable Apps (`install` / `contexts`), and nested
+/// `SubCommand` / `SubCommandGroup` tuple variants.
 #[proc_macro_derive(SlashCommands, attributes(command, arg))]
 pub fn derive_slash_commands(input: TokenStream) -> TokenStream {
     discord_commands::expand_slash_commands(input)
+        .unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Derive nested Discord `SubCommand` (`type: 1`) and `SubCommandGroup` (`type: 2`) enums
+/// (`SlashSubCommands`) embeddable inside `#[derive(SlashCommands)]` tuple variants.
+#[proc_macro_derive(SlashSubCommands, attributes(command, arg))]
+pub fn derive_slash_subcommands(input: TokenStream) -> TokenStream {
+    discord_commands::expand_slash_subcommands(input)
         .unwrap_or_else(|(span, message)| diagnostic(span, message))
 }
 
@@ -925,4 +935,21 @@ pub fn derive_omni_form(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn omni_dialog(input: TokenStream) -> TokenStream {
     omni::expand_omni_dialog(input).unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Compile a linear imperative async dialog/workflow (`let`, `if`/`else`, `match`,
+/// `while`/`loop`, `wait_text!`, `wait_action!`, `awakeable!`, `try_awakeable!`, `step!`,
+/// `sleep!`) into a versioned serializable `relega_flow::DurableMachine`.
+#[proc_macro]
+pub fn durable_flow(input: TokenStream) -> TokenStream {
+    durable_flow::expand_durable_flow_macro(input)
+        .unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Attribute form of `durable_flow!` transforming an annotated async function into a
+/// versioned serializable `relega_flow::DurableMachine`.
+#[proc_macro_attribute]
+pub fn durable_dialog(attr: TokenStream, item: TokenStream) -> TokenStream {
+    durable_flow::expand_durable_dialog_attr(attr, item)
+        .unwrap_or_else(|(span, message)| diagnostic(span, message))
 }

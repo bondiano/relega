@@ -13,6 +13,7 @@ use crate::router::{FromContext, Routable, RouteMatch};
 struct TurnScopeInner {
     answered_callback_id: Option<String>,
     route_match: Option<RouteMatch>,
+    traceparent: Option<String>,
     extensions: Vec<(TypeId, Box<dyn Any + Send + Sync>)>,
 }
 
@@ -238,6 +239,34 @@ impl TurnScope {
         guard.route_match.clone()
     }
 
+    /// Attach a W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`) to this turn scope
+    /// for end-to-end correlation across `DurableHost`, `ClusterNode`, `relega-agent`,
+    /// `relega-mcp`, Flight Recorder, and `relega-otel` without pulling OpenTelemetry into
+    /// `relega-core`.
+    pub fn set_traceparent(&self, traceparent: impl Into<String>) {
+        let mut guard = self
+            .materialize()
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.traceparent = Some(traceparent.into());
+    }
+
+    /// Read the W3C `traceparent` attached to this turn, if any.
+    #[must_use]
+    pub fn traceparent(&self) -> Option<String> {
+        let slot = self.slot.get()?;
+        let guard = slot.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.traceparent.clone()
+    }
+
+    /// Extract the 32-hex W3C `trace_id` segment from the attached `traceparent`, if valid.
+    #[must_use]
+    pub fn trace_id(&self) -> Option<String> {
+        let tp = self.traceparent()?;
+        extract_w3c_trace_id(&tp).map(str::to_owned)
+    }
+
     /// Record that `callback_query_id` has been answered during this turn.
     pub fn mark_callback_answered(&self, callback_query_id: &str) {
         let mut guard = self
@@ -403,6 +432,36 @@ impl TurnScope {
 impl<U: Routable, S, D> FromContext<S, D, U> for TurnScope {
     fn from_context(ctx: &Context<'_, S, D, U>, _: &U::Message) -> Self {
         ctx.scope()
+    }
+}
+
+/// Extract the 32-character lowercase hex `trace_id` from a W3C `traceparent` string
+/// (`"00-<32hex>-<16hex>-<2hex>"`).
+#[must_use]
+pub fn extract_w3c_trace_id(traceparent: &str) -> Option<&str> {
+    let mut parts = traceparent.trim().split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let span_id = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some()
+        || version.len() != 2
+        || trace_id.len() != 32
+        || span_id.len() != 16
+        || flags.len() != 2
+    {
+        return None;
+    }
+    let valid_hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+    if valid_hex(version)
+        && valid_hex(trace_id)
+        && valid_hex(span_id)
+        && valid_hex(flags)
+        && !trace_id.bytes().all(|b| b == b'0')
+    {
+        Some(trace_id)
+    } else {
+        None
     }
 }
 

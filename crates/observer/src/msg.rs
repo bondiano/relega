@@ -1,17 +1,17 @@
 //! MVU messages ([`Msg`]) and asynchronous side-effect commands ([`Command`]).
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use relega_cluster_net::ClusterTopology;
-use relega_inspect::wire::{
-    ActorDetailResponse, ActorsListResponse, AuditEntry, NodeSummaryResponse, PatchMode,
-    RoutesResponse,
+use relega_inspect_wire::ClusterTopology;
+use relega_inspect_wire::wire::{
+    ActorDetailResponse, ActorsListResponse, AgentsSnapshotWire, AuditEntry, ChannelsSnapshotWire,
+    NodeSummaryResponse, PatchMode, RoutesResponse,
 };
 use relega_storage::{DurableDiagnostics, ReconcileAction, UnknownEffectInfo};
 use serde_json::Value;
 
-use crate::client::{ActorsQueryParams, NodeTarget, SseMessage};
+use crate::event::{KeyCode, KeyEvent};
 use crate::model::Screen;
 use crate::mouse::{ClickAction, ScrollPane};
+use crate::target::{ActorsQueryParams, NodeTarget, SseMessage};
 
 /// Snapshot bundle returned by one background active-node poll.
 #[derive(Clone, Debug)]
@@ -28,6 +28,10 @@ pub struct ActivePollData {
     pub durable: Option<DurableDiagnostics>,
     /// Latest `/_relega/cluster/topology` if attached and fetched.
     pub cluster: Option<ClusterTopology>,
+    /// Latest `/_relega/agents` if attached and fetched.
+    pub agents: Option<AgentsSnapshotWire>,
+    /// Latest `/_relega/channels` if attached and fetched.
+    pub channels: Option<ChannelsSnapshotWire>,
     /// Latest `/_relega/actors/{key}` for the selected actor if fetched.
     pub actor_detail: Option<ActorDetailResponse>,
 }
@@ -118,6 +122,14 @@ pub enum Msg {
     RetryExhaustedHead,
     /// Prompt confirmation before compacting the selected shard (`C` on Cluster).
     PromptCompactShard,
+    /// Prompt confirmation before draining or resuming the local cluster node (`D` on Cluster).
+    PromptDrainToggle,
+    /// Open the Joint Consensus voter reconfiguration modal for the selected shard (`V` on Cluster).
+    OpenReconfigureVoters,
+    /// Trigger immediate catch-up sync for the selected shard (`S` on Cluster).
+    TriggerShardSync,
+    /// Fetch and preview a deterministic cluster simulation reproducer (`x` on Cluster).
+    OpenClusterReproducer,
     /// Add or switch to the selected SWIM peer as an inspect target (`a` on Cluster).
     ConnectSwimPeer,
     /// Pause or resume live SSE stream ingestion (`Space` on Live Tap).
@@ -128,6 +140,10 @@ pub enum Msg {
     ClearStream,
     /// Jump to the tail of Live Tap and re-enable auto-follow (`G` / `End` on Live Tap).
     JumpTapEnd,
+    /// Prompt HITL approval confirmation for the selected paused agent run (`a` on `7:Agents`).
+    PromptHitlApprove,
+    /// Prompt HITL rejection confirmation for the selected paused agent run (`x` on `7:Agents`).
+    PromptHitlReject,
     /// Key event routed to the currently open modal overlay.
     ModalKey(KeyEvent),
     /// Close the active modal overlay.
@@ -191,6 +207,15 @@ pub enum Msg {
         node_id: u64,
         /// Decoded SSE payload.
         message: SseMessage,
+    },
+    /// Result of fetching a cluster shard reproducer (`GET /_relega/cluster/reproducer`).
+    ClusterReproducerLoaded {
+        /// Stable ID of the queried node.
+        node_id: u64,
+        /// Shard index requested.
+        shard: usize,
+        /// Rendered Rust test skeleton or error message.
+        result: Result<String, String>,
     },
     /// Outcome of an OSC 52 clipboard write.
     ClipboardResult(Result<String, String>),
@@ -306,6 +331,19 @@ pub enum Command {
         /// Actor routing key.
         key: String,
     },
+    /// Submit an operator HITL Approve/Reject decision via `POST /_relega/agents/{run_id}/hitl`.
+    DecideHitl {
+        /// Stable node ID.
+        node_id: u64,
+        /// Connection descriptor.
+        target: NodeTarget,
+        /// Agent run identifier.
+        run_id: String,
+        /// Pending approval identifier.
+        approval_id: String,
+        /// True to approve, false to reject.
+        approve: bool,
+    },
     /// Reconcile an unknown durable outbox effect.
     ReconcileEffect {
         /// Stable node ID.
@@ -328,6 +366,49 @@ pub enum Command {
     },
     /// Trigger shard consensus compaction.
     CompactShard {
+        /// Stable node ID.
+        node_id: u64,
+        /// Connection descriptor.
+        target: NodeTarget,
+        /// Shard index.
+        shard: usize,
+    },
+    /// Mark the local cluster node as `Draining` via `POST /_relega/cluster/drain`.
+    DrainNode {
+        /// Stable node ID.
+        node_id: u64,
+        /// Connection descriptor.
+        target: NodeTarget,
+    },
+    /// Resume the local cluster node from `Draining` via `POST /_relega/cluster/undrain`.
+    UndrainNode {
+        /// Stable node ID.
+        node_id: u64,
+        /// Connection descriptor.
+        target: NodeTarget,
+    },
+    /// Reconfigure a shard's voters via Joint Consensus (`POST /_relega/cluster/reconfigure`).
+    ReconfigureVoters {
+        /// Stable node ID.
+        node_id: u64,
+        /// Connection descriptor.
+        target: NodeTarget,
+        /// Shard index.
+        shard: usize,
+        /// Target voter node IDs.
+        new_voters: Vec<u64>,
+    },
+    /// Trigger immediate catch-up sync on a shard (`POST /_relega/cluster/sync`).
+    TriggerShardSync {
+        /// Stable node ID.
+        node_id: u64,
+        /// Connection descriptor.
+        target: NodeTarget,
+        /// Shard index.
+        shard: usize,
+    },
+    /// Fetch a deterministic cluster simulation reproducer (`GET /_relega/cluster/reproducer`).
+    FetchClusterReproducer {
         /// Stable node ID.
         node_id: u64,
         /// Connection descriptor.

@@ -24,13 +24,44 @@ use crate::audit::now_epoch_ms;
 use crate::codec::{InspectCodec, InspectKey, apply_json_merge_patch};
 use crate::reproducer::export_actor_reproducer;
 use crate::wire::{
-    ActionResultResponse, ActorDetailResponse, ActorRowWire, ActorsListResponse, HealthSnapshot,
+    ActionResultResponse, ActorDetailResponse, ActorRowWire, ActorsListResponse,
+    AgentsSnapshotWire, ChannelsSnapshotWire, HealthSnapshot, HitlDecisionRequestWire,
     InjectEventResponse, PatchMode, PatchStateResponse, QuarantinedWire, RegistrySummaryWire,
     RouteHeatmapWire, RouteInfoWire, RoutesResponse, RuntimeEventWire, ShadowWarningWire,
     StageCountWire, TapEventWire, TurnRecordWire,
 };
 
-pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+/// Boxed `Send` future returned by type-erased [`AgentInspectBackend`] and
+/// [`ChannelsInspectBackend`] extension traits.
+pub type InspectFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub(crate) type BoxFuture<'a, T> = InspectFuture<'a, T>;
+
+/// Decoupled, object-safe inspection backend for durable AI agents and MCP servers
+/// (`GET /_relega/agents`, `POST /_relega/agents/{run_id}/hitl`).
+///
+/// Defined inside `relega-inspect` over wire DTOs so `relega-inspect` and `relega-observer`
+/// stay completely isolated from `relega-agent` and `relega-mcp`.
+pub trait AgentInspectBackend: Send + Sync {
+    /// Snapshot active/paused agent runs, `ReAct` traces, budgets, and MCP server health.
+    fn snapshot(&self) -> InspectFuture<'_, AgentsSnapshotWire>;
+
+    /// Apply a direct operator HITL Approve/Reject decision when `allow_mutations = true`.
+    fn decide_hitl<'a>(
+        &'a self,
+        run_id: &'a str,
+        req: HitlDecisionRequestWire,
+    ) -> InspectFuture<'a, Result<ActionResultResponse, String>>;
+}
+
+/// Decoupled, object-safe inspection backend for Omni-Channel runtimes (`GET /_relega/channels`).
+///
+/// Defined inside `relega-inspect` over wire DTOs so `relega-inspect` and `relega-observer`
+/// stay completely isolated from `relega-omni`.
+pub trait ChannelsInspectBackend: Send + Sync {
+    /// Snapshot per-channel health/lag/rate-limits, active durable streams, and `/link` bindings.
+    fn snapshot(&self) -> InspectFuture<'_, ChannelsSnapshotWire>;
+}
 
 /// Errors returned by type-erased inspector backends mapped to HTTP status codes.
 #[derive(Debug)]
@@ -106,6 +137,17 @@ pub(crate) trait ClusterBackend: Send + Sync {
         &self,
         shard: usize,
         up_to_slot: Option<u64>,
+    ) -> BoxFuture<'_, Result<ActionResultResponse, BackendError>>;
+    fn drain_node(&self) -> BoxFuture<'_, Result<ActionResultResponse, BackendError>>;
+    fn undrain_node(&self) -> BoxFuture<'_, Result<ActionResultResponse, BackendError>>;
+    fn reconfigure_voters(
+        &self,
+        shard: usize,
+        new_voters: Vec<u64>,
+    ) -> BoxFuture<'_, Result<ActionResultResponse, BackendError>>;
+    fn trigger_sync(
+        &self,
+        shard: usize,
     ) -> BoxFuture<'_, Result<ActionResultResponse, BackendError>>;
 }
 
@@ -254,6 +296,7 @@ fn map_turn_record(r: TurnRecord) -> TurnRecordWire {
         error_kind: r.error_kind,
         injected: r.injected,
         admin_edit: r.admin_edit,
+        trace_id: r.trace_id,
     }
 }
 
@@ -759,6 +802,86 @@ impl ClusterBackend for ClusterNodeBackend {
             Ok(ActionResultResponse {
                 ok: true,
                 detail: format!("shard {shard} compacted to base_slot={base}"),
+            })
+        })
+    }
+
+    fn drain_node(&self) -> BoxFuture<'_, Result<ActionResultResponse, BackendError>> {
+        Box::pin(async move {
+            self.node.begin_drain();
+            let node_id = self.node.self_record().node_id;
+            Ok(ActionResultResponse {
+                ok: true,
+                detail: format!("node {node_id} marked Draining in SWIM"),
+            })
+        })
+    }
+
+    fn undrain_node(&self) -> BoxFuture<'_, Result<ActionResultResponse, BackendError>> {
+        Box::pin(async move {
+            let resumed = self.node.end_drain();
+            let rec = self.node.self_record();
+            let detail = if resumed {
+                format!(
+                    "node {} resumed Alive (capacity={})",
+                    rec.node_id, rec.free_capacity
+                )
+            } else {
+                format!(
+                    "node {} was not Draining (state={:?})",
+                    rec.node_id, rec.state
+                )
+            };
+            Ok(ActionResultResponse {
+                ok: resumed,
+                detail,
+            })
+        })
+    }
+
+    fn reconfigure_voters(
+        &self,
+        shard: usize,
+        new_voters: Vec<u64>,
+    ) -> BoxFuture<'_, Result<ActionResultResponse, BackendError>> {
+        Box::pin(async move {
+            if new_voters.is_empty() {
+                return Err(BackendError::BadRequest(String::from(
+                    "new_voters must contain at least one voter node ID",
+                )));
+            }
+            let mut deduped = new_voters.clone();
+            deduped.sort_unstable();
+            deduped.dedup();
+            if deduped.len() != new_voters.len() {
+                return Err(BackendError::BadRequest(String::from(
+                    "new_voters must not contain duplicate node IDs",
+                )));
+            }
+            let cfg_ver = self
+                .node
+                .reconfigure_voters(shard, deduped.clone(), Duration::from_secs(5))
+                .await
+                .map_err(|e| BackendError::Conflict(e.to_string()))?;
+            Ok(ActionResultResponse {
+                ok: true,
+                detail: format!("shard {shard} voters={deduped:?} finalized at cfg v{cfg_ver}"),
+            })
+        })
+    }
+
+    fn trigger_sync(
+        &self,
+        shard: usize,
+    ) -> BoxFuture<'_, Result<ActionResultResponse, BackendError>> {
+        Box::pin(async move {
+            self.node
+                .trigger_sync(shard)
+                .await
+                .map_err(|e| BackendError::Conflict(e.to_string()))?;
+            Ok(ActionResultResponse {
+                ok: true,
+                detail: format!("shard {shard} catch-up sync triggered"),
             })
         })
     }

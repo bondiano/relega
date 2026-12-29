@@ -1,19 +1,18 @@
-//! Pure mapping from terminal [`Event`]s (keyboard, mouse, resize) to MVU [`Msg`]s.
+//! Pure mapping from terminal [`InputEvent`]s (keyboard, mouse, resize) to MVU [`Msg`]s.
 
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-
+use crate::event::{InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::model::{HubFocus, Model, Screen};
 use crate::mouse::MouseMap;
 use crate::msg::Msg;
 
 /// Translate one terminal event into an MVU [`Msg`], consulting `mouse` for hit-testing.
 #[must_use]
-pub fn message(event: &Event, model: &Model, mouse: &MouseMap) -> Option<Msg> {
+pub fn message(event: &InputEvent, model: &Model, mouse: &MouseMap) -> Option<Msg> {
     match event {
-        Event::Key(key) if key.kind != KeyEventKind::Release => key_message(*key, model),
-        Event::Mouse(ev) => mouse.message(*ev),
-        Event::Resize(_, _) => Some(Msg::Resize),
-        _ => None,
+        InputEvent::Key(key) if key.kind != KeyEventKind::Release => key_message(*key, model),
+        InputEvent::Mouse(ev) => mouse.message(*ev),
+        InputEvent::Resize(_, _) => Some(Msg::Resize),
+        InputEvent::Key(_) => None,
     }
 }
 
@@ -47,6 +46,8 @@ pub fn key_message(key: KeyEvent, model: &Model) -> Option<Msg> {
         KeyCode::Char('4') => return Some(Msg::GoScreen(Screen::Durable)),
         KeyCode::Char('5') => return Some(Msg::GoScreen(Screen::Cluster)),
         KeyCode::Char('6') => return Some(Msg::GoScreen(Screen::Tap)),
+        KeyCode::Char('7') => return Some(Msg::GoScreen(Screen::Agents)),
+        KeyCode::Char('8') => return Some(Msg::GoScreen(Screen::Channels)),
         KeyCode::Tab => return Some(Msg::TabPane { back: false }),
         KeyCode::BackTab => return Some(Msg::TabPane { back: true }),
         KeyCode::Char('[') => return Some(Msg::PrevNode),
@@ -62,6 +63,8 @@ pub fn key_message(key: KeyEvent, model: &Model) -> Option<Msg> {
         Screen::Durable => durable_key(key.code),
         Screen::Cluster => cluster_key(key.code),
         Screen::Tap => tap_key(key.code),
+        Screen::Agents => agents_key(key.code),
+        Screen::Channels => channels_key(key.code),
     }
 }
 
@@ -141,6 +144,10 @@ fn cluster_key(code: KeyCode) -> Option<Msg> {
         KeyCode::Enter => Some(Msg::Enter),
         KeyCode::Char('r') => Some(Msg::RefreshNow),
         KeyCode::Char('C') => Some(Msg::PromptCompactShard),
+        KeyCode::Char('D') => Some(Msg::PromptDrainToggle),
+        KeyCode::Char('V') => Some(Msg::OpenReconfigureVoters),
+        KeyCode::Char('S') => Some(Msg::TriggerShardSync),
+        KeyCode::Char('x') => Some(Msg::OpenClusterReproducer),
         KeyCode::Char('a') => Some(Msg::ConnectSwimPeer),
         KeyCode::Char('y') => Some(Msg::CopyCurrent),
         code if is_move_key(code) => Some(Msg::Move(code)),
@@ -159,6 +166,28 @@ fn tap_key(code: KeyCode) -> Option<Msg> {
         KeyCode::Char('y') => Some(Msg::CopyCurrent),
         KeyCode::Char('r') => Some(Msg::RefreshNow),
         code if is_move_key(code) && code != KeyCode::Char('g') => Some(Msg::Move(code)),
+        _ => None,
+    }
+}
+
+fn agents_key(code: KeyCode) -> Option<Msg> {
+    match code {
+        KeyCode::Enter => Some(Msg::Enter),
+        KeyCode::Char('a') => Some(Msg::PromptHitlApprove),
+        KeyCode::Char('x') => Some(Msg::PromptHitlReject),
+        KeyCode::Char('y') => Some(Msg::CopyCurrent),
+        KeyCode::Char('r') => Some(Msg::RefreshNow),
+        code if is_move_key(code) => Some(Msg::Move(code)),
+        _ => None,
+    }
+}
+
+fn channels_key(code: KeyCode) -> Option<Msg> {
+    match code {
+        KeyCode::Enter => Some(Msg::Enter),
+        KeyCode::Char('y') => Some(Msg::CopyCurrent),
+        KeyCode::Char('r') => Some(Msg::RefreshNow),
+        code if is_move_key(code) => Some(Msg::Move(code)),
         _ => None,
     }
 }

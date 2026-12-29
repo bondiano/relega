@@ -1,7 +1,9 @@
 //! Channel identity types, `OmniKey` scoping, and atomic one-time `/link <code>` account linking.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use relega_storage::{KeyValueStore, StorageError};
@@ -82,6 +84,9 @@ pub struct ChannelPeer {
     pub conversation_id: String,
     /// Optional guild / workspace / supergroup scope.
     pub workspace_id: Option<String>,
+    /// Optional thread / forum topic identifier (Telegram `message_thread_id`, Discord thread, Web sub-room).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
     /// Optional user display name.
     pub display_name: Option<String>,
     /// Optional BCP-47 locale tag (e.g. `"ru"`, `"en-US"`).
@@ -96,6 +101,7 @@ impl ChannelPeer {
             user: ChannelUserId::Telegram(user_id),
             conversation_id: chat_id.to_string(),
             workspace_id: None,
+            thread_id: None,
             display_name: None,
             locale: None,
         }
@@ -108,6 +114,7 @@ impl ChannelPeer {
             user: ChannelUserId::Discord(user_id),
             conversation_id: channel_id.to_string(),
             workspace_id: guild_id.map(|g| g.to_string()),
+            thread_id: None,
             display_name: None,
             locale: None,
         }
@@ -120,15 +127,86 @@ impl ChannelPeer {
             user: ChannelUserId::Web(user_id.into()),
             conversation_id: room_id.into(),
             workspace_id: None,
+            thread_id: None,
             display_name: None,
             locale: None,
         }
+    }
+
+    /// Attach a thread or forum topic identifier to this peer.
+    #[must_use]
+    pub fn with_thread(mut self, thread_id: impl Into<String>) -> Self {
+        self.thread_id = Some(thread_id.into());
+        self
     }
 
     /// Originating channel.
     #[must_use]
     pub const fn channel(&self) -> OmniChannel {
         self.user.channel()
+    }
+}
+
+/// Target channel selection policy for proactive [`crate::OmniRuntime::push`] notifications.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum PushTarget {
+    /// Deliver to the channel peer that most recently interacted with this actor (default).
+    #[default]
+    LastActive,
+    /// Fan out to every linked channel peer recorded for this account.
+    AllLinked,
+    /// Deliver strictly to one specific channel (no-op if not linked/known).
+    Specific {
+        /// Target platform.
+        channel: OmniChannel,
+    },
+    /// Try channels in preference order and deliver to the first known peer.
+    PreferredOrder {
+        /// Ordered channel preference list.
+        channels: Vec<OmniChannel>,
+    },
+}
+
+/// Snapshot of known channel peers and last active channel for one [`OmniKey`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedPeersRecord {
+    /// Last active peer recorded on this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_active: Option<ChannelPeer>,
+    /// Most recent known peer per [`OmniChannel`].
+    #[serde(default)]
+    pub peers_by_channel: BTreeMap<OmniChannel, ChannelPeer>,
+}
+
+impl LinkedPeersRecord {
+    /// Record an inbound peer interaction, updating both `last_active` and `peers_by_channel`.
+    pub fn record(&mut self, peer: ChannelPeer) {
+        self.peers_by_channel.insert(peer.channel(), peer.clone());
+        self.last_active = Some(peer);
+    }
+
+    /// Select target peers according to `policy`.
+    #[must_use]
+    pub fn select(&self, policy: &PushTarget) -> Vec<ChannelPeer> {
+        match policy {
+            PushTarget::LastActive => self.last_active.iter().cloned().collect(),
+            PushTarget::AllLinked => self.peers_by_channel.values().cloned().collect(),
+            PushTarget::Specific { channel } => self
+                .peers_by_channel
+                .get(channel)
+                .cloned()
+                .into_iter()
+                .collect(),
+            PushTarget::PreferredOrder { channels } => {
+                for ch in channels {
+                    if let Some(peer) = self.peers_by_channel.get(ch) {
+                        return vec![peer.clone()];
+                    }
+                }
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -159,6 +237,15 @@ pub enum OmniKey {
 }
 
 impl OmniKey {
+    /// Construct an isolated per-channel [`OmniKey`] for `peer`.
+    #[must_use]
+    pub fn per_channel(peer: &ChannelPeer) -> Self {
+        Self::PerChannel {
+            channel: peer.channel(),
+            scope: format!("{}:{}", peer.conversation_id, peer.user.canonical_id()),
+        }
+    }
+
     /// Deterministic storage key representation.
     #[must_use]
     pub fn storage_key(&self) -> String {
@@ -209,7 +296,8 @@ struct PendingLinkRecord {
 }
 
 /// Cross-channel account linker persisted in any [`KeyValueStore`] (`MemoryStore`, `SqliteStore`,
-/// `PostgresStore`, `RedisStore`).
+/// `PostgresStore`, `RedisStore`) with a fast local in-memory resolution cache invalidated on link
+/// mutations and per-key peer tracking for proactive push.
 ///
 /// Uses [`KeyValueStore::get_versioned`] + [`KeyValueStore::compare_and_delete`] so every
 /// `/link <code>` token is strictly single-use even under concurrent completion attempts.
@@ -218,6 +306,7 @@ pub struct IdentityLinker<S> {
     store: S,
     nonce: AtomicU64,
     namespace: String,
+    cache: RwLock<BTreeMap<ChannelUserId, Option<String>>>,
 }
 
 impl<S: KeyValueStore> IdentityLinker<S> {
@@ -228,6 +317,7 @@ impl<S: KeyValueStore> IdentityLinker<S> {
             store,
             nonce: AtomicU64::new(1),
             namespace: String::from("omni"),
+            cache: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -238,6 +328,7 @@ impl<S: KeyValueStore> IdentityLinker<S> {
             store,
             nonce: AtomicU64::new(1),
             namespace: namespace.into(),
+            cache: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -245,16 +336,96 @@ impl<S: KeyValueStore> IdentityLinker<S> {
         format!("{}:id:{}", self.namespace, user.canonical_id())
     }
 
+    fn peers_key(&self, key: &OmniKey) -> String {
+        format!("{}:peers:{}", self.namespace, key.storage_key())
+    }
+
     fn code_key(&self, normalized_code: &str) -> String {
         format!("{}:link_code:{normalized_code}", self.namespace)
     }
 
-    /// Look up the unified account ID bound to `user`, if already linked.
-    pub async fn linked_account(&self, user: &ChannelUserId) -> Result<Option<String>, LinkError> {
-        let Some(raw) = self.store.get(&self.identity_key(user)).await? else {
-            return Ok(None);
+    /// Invalidate the cached account binding for `user` (called automatically on `/link`).
+    pub fn invalidate_cache(&self, user: &ChannelUserId) {
+        self.cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(user);
+    }
+
+    /// Record an active channel peer for `key` so proactive [`crate::OmniRuntime::push`]
+    /// knows the last active channel and all linked channels.
+    pub async fn record_peer(&self, key: &OmniKey, peer: &ChannelPeer) -> Result<(), LinkError> {
+        let mut record = self.load_peers(key).await?;
+        record.record(peer.clone());
+        let encoded = serde_json::to_vec(&record)?;
+        self.store.set(&self.peers_key(key), &encoded, None).await?;
+        Ok(())
+    }
+
+    /// Load the known channel peers and last active peer for `key`.
+    pub async fn load_peers(&self, key: &OmniKey) -> Result<LinkedPeersRecord, LinkError> {
+        let Some(raw) = self.store.get(&self.peers_key(key)).await? else {
+            return Ok(LinkedPeersRecord::default());
         };
-        Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
+        Ok(serde_json::from_slice(&raw)?)
+    }
+
+    /// Merge all recorded peers from `old_key` into `linked_key` during `/link` migration.
+    pub async fn migrate_peers(
+        &self,
+        old_key: &OmniKey,
+        linked_key: &OmniKey,
+    ) -> Result<(), LinkError> {
+        if old_key == linked_key {
+            return Ok(());
+        }
+        let old = self.load_peers(old_key).await?;
+        let mut target = self.load_peers(linked_key).await?;
+        for (ch, peer) in old.peers_by_channel {
+            target.peers_by_channel.entry(ch).or_insert(peer);
+        }
+        if target.last_active.is_none() {
+            target.last_active = old.last_active;
+        }
+        let encoded = serde_json::to_vec(&target)?;
+        self.store
+            .set(&self.peers_key(linked_key), &encoded, None)
+            .await?;
+        Ok(())
+    }
+
+    /// Inspect all currently cached user-to-account bindings (for `relega-inspect` / TUI).
+    #[must_use]
+    pub fn cached_bindings(&self) -> Vec<(ChannelUserId, String)> {
+        self.cache
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(|(u, acc)| acc.as_ref().map(|a| (u.clone(), a.clone())))
+            .collect()
+    }
+
+    /// Look up the unified account ID bound to `user`, if already linked (checks fast RAM cache first).
+    pub async fn linked_account(&self, user: &ChannelUserId) -> Result<Option<String>, LinkError> {
+        if let Some(cached) = self
+            .cache
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(user)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let fetched = self
+            .store
+            .get(&self.identity_key(user))
+            .await?
+            .map(|raw| String::from_utf8_lossy(&raw).into_owned());
+        self.cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(user.clone(), fetched.clone());
+        Ok(fetched)
     }
 
     /// Issue a one-time `/link <code>` token valid for `ttl`, binding `origin` to an account ID
@@ -271,6 +442,10 @@ impl<S: KeyValueStore> IdentityLinker<S> {
             self.store
                 .set(&self.identity_key(origin), created.as_bytes(), None)
                 .await?;
+            self.cache
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(origin.clone(), Some(created.clone()));
             created
         };
 
@@ -317,12 +492,19 @@ impl<S: KeyValueStore> IdentityLinker<S> {
         self.store
             .set(&self.identity_key(target), rec.account_id.as_bytes(), None)
             .await?;
+        {
+            let mut guard = self.cache.write().unwrap_or_else(PoisonError::into_inner);
+            guard.insert(rec.origin, Some(rec.account_id.clone()));
+            guard.insert(target.clone(), Some(rec.account_id.clone()));
+        }
         Ok(rec.account_id)
     }
 
     /// Remove any cross-channel account binding for `user`.
     pub async fn unlink(&self, user: &ChannelUserId) -> Result<bool, LinkError> {
-        Ok(self.store.delete(&self.identity_key(user)).await?)
+        let deleted = self.store.delete(&self.identity_key(user)).await?;
+        self.invalidate_cache(user);
+        Ok(deleted)
     }
 
     /// Resolve the canonical [`OmniKey`] for `peer` under `policy`.
