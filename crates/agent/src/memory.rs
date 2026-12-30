@@ -1,19 +1,20 @@
-//! Conversation memory policies (`WindowWithSummary`) and pluggable external vector/RAG
-//! [`MemoryStore`] contract.
+//! Conversation memory policies (`WindowWithSummary`) and pluggable long-term hybrid
+//! [`MemoryStore`] contracts re-exported from [`relega_storage::agent_memory`].
 
-use std::cmp::Reverse;
-use std::collections::BTreeMap;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Mutex, PoisonError};
+#[cfg(any(feature = "openai-compat", feature = "gemini"))]
+use std::fmt;
 
+pub use relega_storage::agent_memory::{
+    AgentMemoryStore as MemoryStore, EmbeddingProvider, HybridSearchConfig,
+    InMemoryAgentMemoryStore as InMemoryMemoryStore, MemoryEntry, MemoryFuture, NoEmbeddings,
+};
+#[cfg(any(feature = "openai-compat", feature = "gemini"))]
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+#[cfg(any(feature = "openai-compat", feature = "gemini"))]
+use serde_json::{Value, json};
 
 use crate::provider::ChatMessage;
-
-/// Boxed `Send` future returned by async [`MemoryStore`] backends.
-pub type MemoryFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Memory retention strategy applied to the agent's conversation history.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,105 +146,224 @@ impl AgentMemory {
     }
 }
 
-/// One searchable long-term memory record returned by [`MemoryStore`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MemoryEntry {
-    /// Stable record identifier.
-    pub id: String,
-    /// Textual fact / document chunk.
-    pub content: String,
-    /// Optional structured metadata (channel, tags, timestamps).
-    #[serde(default)]
-    pub metadata: Value,
-    /// Optional similarity score (`0.0..=1.0`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub score: Option<f32>,
+/// Built-in OpenAI-compatible `/embeddings` client (`OpenAI`, Ollama `/v1`, vLLM, llama.cpp)
+/// implementing [`EmbeddingProvider`] (`feature = "openai-compat"`).
+#[cfg(feature = "openai-compat")]
+#[derive(Clone)]
+pub struct OpenAiCompatEmbedder {
+    client: Client,
+    base_url: String,
+    api_key: Option<String>,
+    model: String,
+    dimensions: Option<usize>,
 }
 
-/// Pluggable external RAG / vector database store for long-term agent memory.
-pub trait MemoryStore: Send + Sync {
-    /// Persist or upsert a memory entry scoped to `namespace` (e.g. canonical `OmniKey`).
-    fn upsert<'a>(
-        &'a self,
-        namespace: &'a str,
-        entry: MemoryEntry,
-    ) -> MemoryFuture<'a, Result<(), String>>;
-
-    /// Retrieve up to `limit` most relevant entries for `query` inside `namespace`.
-    fn search<'a>(
-        &'a self,
-        namespace: &'a str,
-        query: &'a str,
-        limit: usize,
-    ) -> MemoryFuture<'a, Result<Vec<MemoryEntry>, String>>;
+#[cfg(feature = "openai-compat")]
+impl fmt::Debug for OpenAiCompatEmbedder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiCompatEmbedder")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("dimensions", &self.dimensions)
+            .finish_non_exhaustive()
+    }
 }
 
-/// Zero-dependency in-memory lexical [`MemoryStore`] suitable for offline tests and local runs.
-#[derive(Debug, Default)]
-pub struct InMemoryMemoryStore {
-    buckets: Mutex<BTreeMap<String, Vec<MemoryEntry>>>,
-}
-
-impl InMemoryMemoryStore {
-    /// Create an empty in-memory [`MemoryStore`].
+#[cfg(feature = "openai-compat")]
+impl OpenAiCompatEmbedder {
+    /// Construct an embeddings client targeting `base_url` (e.g. `"https://api.openai.com/v1"`
+    /// or `"http://127.0.0.1:11434/v1"` for local Ollama).
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            client: Client::new(),
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            api_key,
+            model: model.into(),
+            dimensions: None,
+        }
+    }
+
+    /// Advertise and request fixed output `dimensions` when supported by the embedding model.
+    #[must_use]
+    pub const fn with_dimensions(mut self, dimensions: usize) -> Self {
+        self.dimensions = Some(dimensions);
+        self
     }
 }
 
-impl MemoryStore for InMemoryMemoryStore {
-    fn upsert<'a>(
-        &'a self,
-        namespace: &'a str,
-        entry: MemoryEntry,
-    ) -> MemoryFuture<'a, Result<(), String>> {
-        let mut guard = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
-        let list = guard.entry(namespace.to_owned()).or_default();
-        if let Some(existing) = list.iter_mut().find(|e| e.id == entry.id) {
-            *existing = entry;
-        } else {
-            list.push(entry);
-        }
-        Box::pin(async { Ok(()) })
+#[cfg(feature = "openai-compat")]
+impl EmbeddingProvider for OpenAiCompatEmbedder {
+    fn dimensions(&self) -> Option<usize> {
+        self.dimensions
     }
 
-    fn search<'a>(
-        &'a self,
-        namespace: &'a str,
-        query: &'a str,
-        limit: usize,
-    ) -> MemoryFuture<'a, Result<Vec<MemoryEntry>, String>> {
-        let terms: Vec<String> = query
-            .to_ascii_lowercase()
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|t| t.len() >= 2)
-            .map(str::to_owned)
-            .collect();
-        let guard = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut scored: Vec<(usize, MemoryEntry)> = guard
-            .get(namespace)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter_map(|e| {
-                        let hay = e.content.to_ascii_lowercase();
-                        let hits = terms.iter().filter(|t| hay.contains(t.as_str())).count();
-                        if hits == 0 && !terms.is_empty() {
-                            return None;
-                        }
-                        let mut cloned = e.clone();
-                        let denom = terms.len().max(1);
-                        let num_u16 = u16::try_from(hits).unwrap_or(u16::MAX);
-                        let den_u16 = u16::try_from(denom).unwrap_or(u16::MAX);
-                        cloned.score = Some(f32::from(num_u16) / f32::from(den_u16));
-                        Some((hits, cloned))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        scored.sort_by_key(|a| Reverse(a.0));
-        let results: Vec<MemoryEntry> = scored.into_iter().take(limit).map(|(_, e)| e).collect();
-        Box::pin(async move { Ok(results) })
+    fn embed<'a>(&'a self, text: &'a str) -> MemoryFuture<'a, Result<Vec<f32>, String>> {
+        Box::pin(async move {
+            let url = format!("{}/embeddings", self.base_url);
+            let mut body = json!({
+                "model": self.model,
+                "input": text,
+            });
+            if let Some(dims) = self.dimensions
+                && let Some(obj) = body.as_object_mut()
+            {
+                let _ = obj.insert(String::from("dimensions"), json!(dims));
+            }
+            let payload = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+            let mut req = self
+                .client
+                .post(url)
+                .header("content-type", "application/json")
+                .body(payload);
+            if let Some(key) = &self.api_key {
+                req = req.bearer_auth(key);
+            }
+            let resp = req.send().await.map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            let raw = resp.bytes().await.map_err(|e| e.to_string())?;
+            if !(200..300).contains(&status) {
+                return Err(format!(
+                    "embeddings HTTP {status}: {}",
+                    String::from_utf8_lossy(&raw)
+                ));
+            }
+            let parsed: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            let arr = parsed
+                .get("data")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|item| item.get("embedding"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| String::from("missing data[0].embedding in response"))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for v in arr {
+                let Some(f) = v.as_f64() else {
+                    return Err(String::from("non-numeric embedding component"));
+                };
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "embedding vectors are stored as f32"
+                )]
+                out.push(f as f32);
+            }
+            Ok(out)
+        })
+    }
+}
+
+/// Built-in Google Gemini `:embedContent` client implementing [`EmbeddingProvider`]
+/// (`feature = "gemini"`).
+#[cfg(feature = "gemini")]
+#[derive(Clone)]
+pub struct GeminiEmbedder {
+    client: Client,
+    base_url: String,
+    api_key: String,
+    model: String,
+    dimensions: Option<usize>,
+}
+
+#[cfg(feature = "gemini")]
+impl fmt::Debug for GeminiEmbedder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeminiEmbedder")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("dimensions", &self.dimensions)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "gemini")]
+impl GeminiEmbedder {
+    /// Construct a Gemini embeddings client (e.g. model `"text-embedding-004"`).
+    #[must_use]
+    pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            client: Client::new(),
+            base_url: String::from("https://generativelanguage.googleapis.com/v1beta"),
+            api_key: api_key.into(),
+            model: model.into(),
+            dimensions: None,
+        }
+    }
+
+    /// Override the API base URL (e.g. for local mocks or proxies).
+    #[must_use]
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        base_url
+            .into()
+            .trim_end_matches('/')
+            .clone_into(&mut self.base_url);
+        self
+    }
+
+    /// Advertise and request `outputDimensionality` when supported.
+    #[must_use]
+    pub const fn with_dimensions(mut self, dimensions: usize) -> Self {
+        self.dimensions = Some(dimensions);
+        self
+    }
+}
+
+#[cfg(feature = "gemini")]
+impl EmbeddingProvider for GeminiEmbedder {
+    fn dimensions(&self) -> Option<usize> {
+        self.dimensions
+    }
+
+    fn embed<'a>(&'a self, text: &'a str) -> MemoryFuture<'a, Result<Vec<f32>, String>> {
+        Box::pin(async move {
+            let url = format!("{}/models/{}:embedContent", self.base_url, self.model);
+            let mut body = json!({
+                "content": { "parts": [{ "text": text }] },
+            });
+            if let Some(dims) = self.dimensions
+                && let Some(obj) = body.as_object_mut()
+            {
+                let _ = obj.insert(String::from("outputDimensionality"), json!(dims));
+            }
+            let payload = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+            let resp = self
+                .client
+                .post(url)
+                .header("content-type", "application/json")
+                .header("x-goog-api-key", &self.api_key)
+                .body(payload)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            let raw = resp.bytes().await.map_err(|e| e.to_string())?;
+            if !(200..300).contains(&status) {
+                return Err(format!(
+                    "gemini embedContent HTTP {status}: {}",
+                    String::from_utf8_lossy(&raw)
+                ));
+            }
+            let parsed: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            let arr = parsed
+                .get("embedding")
+                .and_then(|e| e.get("values"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| String::from("missing embedding.values in response"))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for v in arr {
+                let Some(f) = v.as_f64() else {
+                    return Err(String::from("non-numeric embedding component"));
+                };
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "embedding vectors are stored as f32"
+                )]
+                out.push(f as f32);
+            }
+            Ok(out)
+        })
     }
 }

@@ -559,6 +559,7 @@ async fn hitl_timeout_non_idempotent_unknown_budget_loop_and_calm_zero_token_byp
             content: String::from("Customer prefers EUR invoices"),
             metadata: Value::Null,
             score: None,
+            embedding: None,
         },
     )
     .await

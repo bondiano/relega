@@ -21,7 +21,14 @@ pub use hitl::{
 };
 #[cfg(feature = "inspect")]
 pub use inspect_bridge::AgentInspectAdapter;
-pub use memory::{AgentMemory, InMemoryMemoryStore, MemoryEntry, MemoryPolicy, MemoryStore};
+#[cfg(feature = "gemini")]
+pub use memory::GeminiEmbedder;
+#[cfg(feature = "openai-compat")]
+pub use memory::OpenAiCompatEmbedder;
+pub use memory::{
+    AgentMemory, EmbeddingProvider, HybridSearchConfig, InMemoryMemoryStore, MemoryEntry,
+    MemoryPolicy, MemoryStore, NoEmbeddings,
+};
 #[cfg(feature = "anthropic")]
 pub use provider::AnthropicProvider;
 #[cfg(feature = "gemini")]

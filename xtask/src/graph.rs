@@ -856,7 +856,7 @@ fn permitted_storage_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
             (kind, to),
             (
                 "normal",
-                "relega-core" | "relega-storage" | "tokio" | "tokio-postgres"
+                "relega-core" | "relega-storage" | "serde_json" | "tokio" | "tokio-postgres"
             ) | (
                 "dev",
                 "pretty_assertions"

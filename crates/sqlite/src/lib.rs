@@ -7,6 +7,7 @@
 pub mod async_durable;
 pub mod durable;
 pub mod kv;
+pub mod memory;
 
 #[cfg(feature = "tokio")]
 pub use async_durable::{
@@ -15,3 +16,4 @@ pub use async_durable::{
 };
 pub use durable::{CrashPoint, SqliteDurableHost, TurnFailure};
 pub use kv::SqliteStore;
+pub use memory::{DEFAULT_MEMORY_TABLE, SqliteMemoryStore};

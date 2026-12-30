@@ -23,18 +23,21 @@ use relega_flow::{
     Flow, FlowEngine, FlowInstance, FlowOutcome, FlowStep, FlowStore as _, KvFlowStore,
     StepDecision, TextStep, WaitInput, WaitKind, callback_step,
 };
-use relega_postgres::{PgCrashPoint, PgPool, PostgresDurableHost, PostgresKvStore};
+use relega_postgres::{
+    PgCrashPoint, PgPool, PostgresDurableHost, PostgresKvStore, PostgresMemoryStore,
+};
 use relega_storage::conformance::verify_kv_backend;
 use relega_storage::{
-    AdmitOutcome, AdmitRequest, BackendErrorKind, CasExpected, CasOutcome, CheckpointState, Clock,
-    CodecError, DurableEffectId, DurableError, DurableHost, EffectStatus, EventSourcedReplayEngine,
-    EventSourcingError, FactCodec, FactSpec, FailureLog, KeyValueStore as _, KvScheduleStore,
-    ManualClock, ManualReplayer, OutboxSpec, OwnerEpoch, ReconcileAction, Recurrence,
-    ReplayOutcome, RetentionPolicy, ScheduleOp, ScheduleSpec, SessionCodec, SessionScope,
-    SharedStore, SnapshotCodec, StorageError, StoreKey, StreamRevisionGuard,
-    SubscriberRetentionMode, SubscriptionPoll, TurnCommit, TurnCommitKind, TurnFailure,
-    VerifiedCheckpoint, VersionedSessionStore, WorkflowDecision, WorkflowMachine, WorkflowState,
-    WorkflowStatus, address_stream_id, replay_aggregate,
+    AdmitOutcome, AdmitRequest, AgentMemoryStore as _, BackendErrorKind, CasExpected, CasOutcome,
+    CheckpointState, Clock, CodecError, DurableEffectId, DurableError, DurableHost, EffectStatus,
+    EmbeddingProvider, EventSourcedReplayEngine, EventSourcingError, FactCodec, FactSpec,
+    FailureLog, KeyValueStore as _, KvScheduleStore, ManualClock, ManualReplayer, MemoryEntry,
+    MemoryFuture, OutboxSpec, OwnerEpoch, ReconcileAction, Recurrence, ReplayOutcome,
+    RetentionPolicy, ScheduleOp, ScheduleSpec, SessionCodec, SessionScope, SharedStore,
+    SnapshotCodec, StorageError, StoreKey, StreamRevisionGuard, SubscriberRetentionMode,
+    SubscriptionPoll, TurnCommit, TurnCommitKind, TurnFailure, VerifiedCheckpoint,
+    VersionedSessionStore, WorkflowDecision, WorkflowMachine, WorkflowState, WorkflowStatus,
+    address_stream_id, replay_aggregate,
 };
 use relega_tokio::{
     BackgroundContextFactory, ContextRetryPolicy, JobRunner, OwnerDispatchFn, Registry,
@@ -3284,4 +3287,92 @@ async fn postgres_event_sourcing_compaction_and_crash_matrix() {
         no_fb,
         EventSourcingError::CorruptCheckpointWithoutFallback { .. }
     ));
+}
+
+struct PgTopicEmbedder;
+
+impl EmbeddingProvider for PgTopicEmbedder {
+    fn dimensions(&self) -> Option<usize> {
+        Some(3)
+    }
+
+    fn embed<'a>(&'a self, text: &'a str) -> MemoryFuture<'a, Result<Vec<f32>, String>> {
+        let lower = text.to_ascii_lowercase();
+        let billing =
+            if lower.contains("refund") || lower.contains("invoice") || lower.contains("money") {
+                1.0
+            } else {
+                0.0
+            };
+        let shipping = if lower.contains("parcel") || lower.contains("delivery") {
+            1.0
+        } else {
+            0.0
+        };
+        let other = if billing == 0.0 && shipping == 0.0 {
+            1.0
+        } else {
+            0.0
+        };
+        Box::pin(async move { Ok(vec![billing, shipping, other]) })
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL via RELEGA_PG_URL (run via `cargo relega test backends`)"]
+async fn postgres_hybrid_memory_store_tsvector_and_cosine_rrf() {
+    let table = unique_ident("relega_mem");
+    let mut store = PostgresMemoryStore::connect_with_table(pg_url(), &table)
+        .await
+        .expect("connect postgres memory")
+        .with_embedder(Arc::new(PgTopicEmbedder));
+
+    let _pgvec = store
+        .enable_pgvector_if_available(3)
+        .await
+        .expect("probe pgvector");
+
+    store
+        .upsert(
+            "acc:pg-1",
+            MemoryEntry::new("m1", "Invoice #77 refund approved")
+                .with_metadata(json!({ "source": "support" })),
+        )
+        .await
+        .expect("upsert m1");
+    store
+        .upsert(
+            "acc:pg-1",
+            MemoryEntry::new("m2", "Express parcel delivery scheduled"),
+        )
+        .await
+        .expect("upsert m2");
+    store
+        .upsert(
+            "acc:pg-2",
+            MemoryEntry::new("m1", "Isolated namespace refund"),
+        )
+        .await
+        .expect("upsert m3");
+
+    assert_eq!(store.count("acc:pg-1").await.expect("count"), 2);
+
+    // Semantic match without lexical overlap ("money" -> billing vector -> m1)
+    let sem = store
+        .search("acc:pg-1", "money", 1)
+        .await
+        .expect("semantic");
+    assert_eq!(sem.len(), 1);
+    assert_eq!(sem[0].id, "m1");
+
+    // Lexical tsvector + vector hybrid search
+    let lex = store
+        .search("acc:pg-1", "parcel delivery", 2)
+        .await
+        .expect("hybrid");
+    assert_eq!(lex[0].id, "m2");
+
+    assert!(store.delete("acc:pg-1", "m1").await.expect("delete"));
+    assert_eq!(store.clear_namespace("acc:pg-1").await.expect("clear"), 1);
+    assert_eq!(store.count("acc:pg-2").await.expect("isolated"), 1);
 }

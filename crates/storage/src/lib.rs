@@ -8,6 +8,7 @@
 //! implement [`KeyValueStore`] (and [`DurableHost`] for transactional backends) outside
 //! this crate and run through [`conformance::verify_kv_backend`].
 
+pub mod agent_memory;
 pub mod clock;
 pub mod conformance;
 pub mod dedup;
@@ -21,6 +22,11 @@ pub mod schedule;
 pub mod session;
 pub mod workflow;
 
+pub use agent_memory::{
+    AgentMemoryStore, EmbeddingProvider, HybridSearchConfig, InMemoryAgentMemoryStore, MemoryEntry,
+    MemoryFuture, NoEmbeddings, cosine_similarity, decode_embedding_le, encode_embedding_le,
+    format_pgvector, rrf_fuse, sanitize_fts5_query,
+};
 pub use clock::{Clock, DynClock, ManualClock, SystemClock};
 pub use conformance::ScanOrder;
 pub use dedup::{
