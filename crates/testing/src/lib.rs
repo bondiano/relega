@@ -23,6 +23,8 @@ mod conversation;
 pub mod dialog_driver;
 #[cfg(feature = "discord")]
 pub mod discord;
+#[cfg(feature = "agent")]
+pub mod eval;
 pub mod factory;
 mod gate;
 #[cfg(feature = "dialog")]
@@ -43,6 +45,11 @@ use relega_core::bot::{Change, Context, Plugin};
 pub use agent::{
     AgentConversation, McpMock, ScriptedLlm, agent_conversation, agent_conversation_with_host,
     mcp_mock,
+};
+#[cfg(feature = "agent")]
+pub use eval::{
+    EvalCase, EvalCaseResult, EvalDataset, EvalFuture, EvalJudge, EvalReport, EvalSuite,
+    EvalTrajectory, JudgeScore, LlmEvalJudge,
 };
 pub use conversation::{
     AlbumPhoto, ButtonHandle, ButtonSlot, Conversation, Failure, Report, conversation,

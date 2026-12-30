@@ -649,3 +649,125 @@ async fn inspect_durable_diagnostics_reconcile_and_tcp_sse_tap() {
 
     assert!(actors.shutdown(Duration::from_secs(2)).await);
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies both read-only 403 rejection and mutations-enabled 200 fork_run dispatch"
+)]
+async fn inspect_agent_fork_respects_allow_mutations() {
+    use relega_inspect::wire::{
+        AgentForkRequestWire, AgentRunSummaryWire, AgentsSnapshotWire, HitlDecisionRequestWire,
+    };
+    use relega_inspect::{AgentInspectBackend, InspectFuture};
+
+    struct MockAgentBackend;
+
+    impl AgentInspectBackend for MockAgentBackend {
+        fn snapshot(&self) -> InspectFuture<'_, AgentsSnapshotWire> {
+            Box::pin(async {
+                AgentsSnapshotWire {
+                    runs: vec![AgentRunSummaryWire {
+                        run_id: String::from("run-1"),
+                        agent_id: String::from("support"),
+                        actor_key: String::from("tg:1:1"),
+                        model: String::from("mock"),
+                        status: String::from("completed"),
+                        steps: 2,
+                        max_steps: 8,
+                        input_tokens: 100,
+                        output_tokens: 40,
+                        max_tokens: 10_000,
+                        cost_microdollars: 200,
+                        max_cost_microdollars: 100_000,
+                        trace_id: None,
+                        pending_hitl: None,
+                        trace: Vec::new(),
+                        updated_at_ms: 1_000,
+                    }],
+                    mcp_servers: Vec::new(),
+                }
+            })
+        }
+
+        fn decide_hitl<'a>(
+            &'a self,
+            _run_id: &'a str,
+            _req: HitlDecisionRequestWire,
+        ) -> InspectFuture<'a, Result<ActionResultResponse, String>> {
+            Box::pin(async {
+                Ok(ActionResultResponse {
+                    ok: true,
+                    detail: String::from("ok"),
+                })
+            })
+        }
+
+        fn fork_run<'a>(
+            &'a self,
+            run_id: &'a str,
+            req: AgentForkRequestWire,
+        ) -> InspectFuture<'a, Result<ActionResultResponse, String>> {
+            Box::pin(async move {
+                Ok(ActionResultResponse {
+                    ok: true,
+                    detail: format!(
+                        "forked `{run_id}` @ step {} -> `{run_id}-fork`",
+                        req.up_to_step
+                    ),
+                })
+            })
+        }
+    }
+
+    let actors = Registry::keyed(
+        build_demo_program(),
+        DemoState::default,
+        |ev: &DemoEvent| Some(ev.room.clone()),
+    )
+    .start()
+    .expect("start actors");
+
+    // Read-only host MUST reject POST /_relega/agents/{run_id}/fork with 403.
+    let readonly_host = InspectHost::new(
+        actors.clone(),
+        JsonInspectCodec::<DemoState, DemoEvent>::new(),
+        InspectConfig::default().node_name("ro-agent"),
+    )
+    .with_agent(Arc::new(MockAgentBackend));
+    let readonly_app = readonly_host.router();
+    let (status, _) = request_json(
+        &readonly_app,
+        Method::POST,
+        "/_relega/agents/run-1/fork",
+        None,
+        Some(json!({ "up_to_step": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Mutations-enabled host MUST invoke AgentInspectBackend::fork_run and record audit.
+    let writable_host = InspectHost::new(
+        actors.clone(),
+        JsonInspectCodec::<DemoState, DemoEvent>::new(),
+        InspectConfig::default()
+            .node_name("rw-agent")
+            .allow_mutations(true),
+    )
+    .with_agent(Arc::new(MockAgentBackend));
+    let writable_app = writable_host.router();
+    let (status, body) = request_json(
+        &writable_app,
+        Method::POST,
+        "/_relega/agents/run-1/fork",
+        None,
+        Some(json!({ "up_to_step": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let resp: ActionResultResponse = serde_json::from_value(body).expect("action response");
+    assert!(resp.ok);
+    assert!(resp.detail.contains("run-1-fork"));
+
+    assert!(actors.shutdown(Duration::from_secs(2)).await);
+}

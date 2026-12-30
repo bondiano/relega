@@ -60,3 +60,11 @@ conversation()
 - **Имитация сбоев:** обёртки инъекции сбоев из `relega-storage` и хуки сбоев в `SqliteDurableHost` / `PostgresDurableHost` аварийно завершают запущенный дочерний тестовый бинарник в точных точках транзакции и компакции, а затем перезапускают его во втором дочернем процессе, чтобы проверить восстановление по WAL и БД без дублирования побочных эффектов.
 - **Симуляция кластера и живые узлы:** используйте `relega-cluster::sim::Network` для детерминированных потерь, переупорядочивания пакетов, сетевых разделений и сбоев виртуальных дисков; тесты `relega-cluster-net` проверяют реальные сокеты TCP+mTLS, диски с `fsync`, реконфигурацию Joint Consensus и живую передачу владения между процессами ОС.
 - **Внешние живые smoke-тесты:** тесты с реальной сетью (например, `live_discord_smoke` в `examples/discord`) по умолчанию помечены `#[ignore]` и требуют явных переменных окружения, поэтому `cargo relega check` остаётся на 100% детерминированным в офлайне.
+
+## 5. Agent Evals и Time-Travel Replay (`relega-testing --features agent`)
+
+С фичей `relega-testing --features agent` раннер [`EvalSuite`](https://github.com/bondiano/relega/blob/main/crates/testing/src/eval.rs) прогоняет JSON-датасеты сценариев поверх любого `DurableAgentRunner` (офлайн через `ScriptedLlm` или с живым провайдером):
+
+- Проверяйте детерминированные инварианты траектории: `expected_tools`, `forbidden_tools`, `expect_hitl`, `expect_guardrail_block`, `expected_substrings`, `forbidden_substrings`, а также лимиты `max_steps`, `max_tokens` и `max_cost_microdollars`.
+- Подключайте `EvalJudge` (например, `LlmEvalJudge`) для оценки по рубрике в диапазоне `[0.0, 1.0]` и сохраняйте отчёты для CI в JSON и Markdown (`EvalReport::to_json_pretty`, `EvalReport::to_markdown`).
+- Разбирайте регрессии через `DurableAgentRunner::fork_from_step` (неизменяемое ветвление с шага `0..=N` с подменой промпта или выхода инструментов). Пример смотрите в [`crates/testing/tests/agent_evals_and_timetravel.rs`](https://github.com/bondiano/relega/blob/main/crates/testing/tests/agent_evals_and_timetravel.rs).

@@ -10,7 +10,7 @@
 //!   step journal, awakeables, and active sleep/timeout schedule IDs without live futures.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -179,6 +179,19 @@ impl StepJournal {
     #[must_use]
     pub const fn entries(&self) -> &BTreeMap<String, StepRecord> {
         &self.entries
+    }
+
+    /// Clone a filtered copy of this journal keeping only step IDs contained in `keep_ids`
+    /// (used for immutable Time-Travel Fork/Replay of durable agent runs).
+    #[must_use]
+    pub fn clone_filtered(&self, keep_ids: &BTreeSet<String>) -> Self {
+        let entries = self
+            .entries
+            .iter()
+            .filter(|(k, _)| keep_ids.contains(*k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        Self { entries }
     }
 
     /// Look up a single step record by identifier.

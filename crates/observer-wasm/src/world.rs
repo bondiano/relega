@@ -838,6 +838,20 @@ impl SimWorld {
                     refetch_key: None,
                 }]
             }
+            Command::ForkAgentRun {
+                node_id,
+                run_id,
+                up_to_step,
+                ..
+            } => {
+                let res = self.fork_agent_run(&run_id, up_to_step);
+                vec![Msg::MutationFinished {
+                    node_id,
+                    result: res,
+                    clear_detail: false,
+                    refetch_key: None,
+                }]
+            }
             Command::ReconcileEffect {
                 node_id,
                 effect,
@@ -1252,6 +1266,50 @@ impl SimWorld {
             &format!("{decision} {tool}"),
         );
         Ok(format!("HITL {decision} for `{run_id}` ({tool})"))
+    }
+
+    fn fork_agent_run(&mut self, run_id: &str, up_to_step: u32) -> Result<String, String> {
+        let now = self.clock.now_ms();
+        let Some(source) = self.agents.runs.iter().find(|r| r.run_id == run_id).cloned() else {
+            return Err(format!("agent run `{run_id}` not found"));
+        };
+        let mut branch = source;
+        let suffix = self.agents.runs.len() + 1;
+        let new_run_id = format!("{run_id}-fork-{suffix}");
+        let keep_len = usize::try_from(up_to_step)
+            .unwrap_or(0)
+            .saturating_add(1)
+            .min(branch.trace.len());
+        branch.run_id.clone_from(&new_run_id);
+        branch.pending_hitl = None;
+        branch.status = String::from("completed");
+        branch.trace.truncate(keep_len);
+        branch.trace.push(AgentStepTraceWire {
+            step_id: format!("fork_replay_{}", up_to_step.saturating_add(1)),
+            kind: String::from("llm"),
+            summary: format!("Forked from `{run_id}` @ step {up_to_step} and replayed"),
+            status: String::from("completed"),
+            input_tokens: 96,
+            output_tokens: 48,
+            cost_microdollars: 150,
+            latency_ms: 42,
+        });
+        branch.steps = u32::try_from(branch.trace.len()).unwrap_or(branch.steps);
+        branch.input_tokens = branch.input_tokens.saturating_add(96);
+        branch.output_tokens = branch.output_tokens.saturating_add(48);
+        branch.cost_microdollars = branch.cost_microdollars.saturating_add(150);
+        branch.updated_at_ms = now;
+        self.agents.runs.push(branch);
+        self.record_audit(
+            "agent_fork",
+            run_id,
+            None,
+            "ok",
+            &format!("forked into {new_run_id} @ step {up_to_step}"),
+        );
+        Ok(format!(
+            "Forked `{run_id}` at step {up_to_step} -> `{new_run_id}`"
+        ))
     }
 
     fn compact_shard(&mut self, cluster_node: u64, shard: usize) -> Result<String, String> {

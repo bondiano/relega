@@ -15,7 +15,7 @@
 //!   releasing the worker and returning an `@rev`-fenced `[Approve / Edit Args / Reject]`
 //!   [`OmniScreen`]; approving mints a turn-scoped `!Sync Grant<ToolApproved>` and resumes the loop.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -46,7 +46,8 @@ use crate::hitl::{
 use crate::memory::{AgentMemory, MemoryPolicy, MemoryStore};
 use crate::multi::{HANDOFF_TOOL_PREFIX, HandoffRecord, HandoffTarget};
 use crate::provider::{
-    AgentStreamSink, ChatMessage, LlmProvider, LlmRequest, LlmResponse, ProviderError, ToolSchema,
+    AgentStreamSink, ChatMessage, LlmProvider, LlmRequest, LlmResponse, ProviderError, ToolCall,
+    ToolSchema,
 };
 use crate::structured::{
     AgentOutput, StructuredOutputSpec, StructuredTurnOutcome, parse_and_validate_structured,
@@ -400,9 +401,46 @@ pub enum AgentError {
         /// Latest validation/deserialization diagnostic.
         last_error: String,
     },
+    /// Time-travel fork step index was out of range for the source run's trace.
+    #[error("fork step index {requested} out of bounds for run `{run_id}` (trace len {trace_len})")]
+    InvalidForkStep {
+        /// Source run ID.
+        run_id: String,
+        /// Requested inclusive trace index.
+        requested: usize,
+        /// Available trace length.
+        trace_len: usize,
+    },
     /// JSON serialization failure.
     #[error("agent JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+/// Optional overrides applied when creating a Time-Travel fork via
+/// [`DurableAgentRunner::fork_from_step`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForkOverride {
+    /// Custom identifier for the forked branch run (defaults to `<source>#fork-<step>-<ts>`).
+    pub new_run_id: Option<String>,
+    /// Optional user prompt injected after the forked checkpoint.
+    pub replace_prompt: Option<String>,
+    /// Optional replacement tool output applied if step `up_to_step` is a `tool:*` step.
+    pub replace_tool_output: Option<String>,
+}
+
+/// Result returned by [`DurableAgentRunner::fork_from_step`].
+#[derive(Clone, Debug)]
+pub struct ForkResult {
+    /// Immutable source run identifier.
+    pub source_run_id: String,
+    /// Newly created forked run identifier.
+    pub forked_run_id: String,
+    /// Inclusive trace index where the fork branched.
+    pub forked_from_step: usize,
+    /// Number of journaled steps preserved from `source_run_id`.
+    pub copied_steps: usize,
+    /// Outcome produced by replaying/resuming the forked branch from step `forked_from_step + 1`.
+    pub outcome: AgentTurnOutcome,
 }
 
 /// Lightweight telemetry snapshot of one agent run exposed to `relega-inspect` & `relega-observer`.
@@ -1277,6 +1315,181 @@ where
             return Ok(None);
         };
         Ok(Some(serde_json::from_value(env.state_json)?))
+    }
+
+    /// Time-Travel Fork & Replay: create a brand-new immutable branch run preserving
+    /// `StepJournal` steps `0..=up_to_step` from `source_run_id` (leaving the original audit trail
+    /// untouched), optionally overriding the prompt or step `up_to_step`'s tool output, and
+    /// resume execution from step `up_to_step + 1` with zero duplicate LLM calls for kept steps.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "reconstructs branched memory, filtered StepJournal, optional override, and executes resumed loop"
+    )]
+    pub async fn fork_from_step(
+        &self,
+        source_run_id: &str,
+        up_to_step: usize,
+        override_spec: ForkOverride,
+    ) -> Result<ForkResult, AgentError> {
+        let src_address = Self::durable_address(source_run_id);
+        let src_env = self
+            .load_envelope(&src_address)
+            .await?
+            .ok_or_else(|| AgentError::RunNotFound(source_run_id.to_owned()))?;
+        let src_state: AgentRunState = serde_json::from_value(src_env.state_json.clone())?;
+
+        if src_state.trace.is_empty() || up_to_step >= src_state.trace.len() {
+            return Err(AgentError::InvalidForkStep {
+                run_id: source_run_id.to_owned(),
+                requested: up_to_step,
+                trace_len: src_state.trace.len(),
+            });
+        }
+
+        let kept_trace = src_state.trace[..=up_to_step].to_vec();
+        let keep_ids: BTreeSet<String> = kept_trace.iter().map(|t| t.step_id.clone()).collect();
+        let mut forked_journal = src_env.journal.clone_filtered(&keep_ids);
+        let copied_steps = kept_trace.len();
+
+        let forked_run_id = override_spec
+            .new_run_id
+            .unwrap_or_else(|| format!("{source_run_id}#fork-{up_to_step}-{}", now_epoch_ms()));
+        let fork_address = Self::durable_address(&forked_run_id);
+
+        // Apply optional tool-output override on the terminal kept step when it is a tool call.
+        let last_step_id = kept_trace
+            .last()
+            .map(|t| t.step_id.clone())
+            .unwrap_or_default();
+        if let Some(new_tool_out) = &override_spec.replace_tool_output
+            && last_step_id.starts_with("tool:")
+        {
+            let idempotent = forked_journal
+                .get(&last_step_id)
+                .is_none_or(|rec| rec.idempotent);
+            forked_journal.record_completed(
+                last_step_id.clone(),
+                idempotent,
+                &ToolOutput::text(new_tool_out.clone()),
+                now_epoch_ms(),
+            )?;
+        }
+
+        // Reconstruct conversation memory deterministically from initial user prompt + kept steps.
+        let mut rebuilt_messages = Vec::new();
+        if let Some(first_user) = src_state
+            .memory
+            .messages
+            .iter()
+            .find(|m| matches!(m, ChatMessage::User { .. }))
+        {
+            rebuilt_messages.push(first_user.clone());
+        }
+
+        let mut last_llm_calls: BTreeMap<u32, Vec<ToolCall>> = BTreeMap::new();
+        let mut highest_iter: u32 = 0;
+        let mut last_was_llm_with_pending_tools = false;
+
+        for step in &kept_trace {
+            if let Some(iter_str) = step.step_id.strip_prefix("llm:")
+                && let Ok(iter_num) = iter_str.parse::<u32>()
+                && let Some(resp) = forked_journal.get_completed::<LlmResponse>(&step.step_id)?
+            {
+                highest_iter = highest_iter.max(iter_num);
+                last_was_llm_with_pending_tools = !resp.tool_calls.is_empty();
+                let _ = last_llm_calls.insert(iter_num, resp.tool_calls.clone());
+                rebuilt_messages.push(ChatMessage::Assistant {
+                    content: resp.content,
+                    tool_calls: resp.tool_calls,
+                });
+            } else if let Some(rest) = step.step_id.strip_prefix("tool:") {
+                let mut parts = rest.splitn(3, ':');
+                if let (Some(iter_s), Some(idx_s), Some(tool_name)) =
+                    (parts.next(), parts.next(), parts.next())
+                    && let (Ok(iter_num), Ok(idx_num)) =
+                        (iter_s.parse::<u32>(), idx_s.parse::<usize>())
+                {
+                    highest_iter = highest_iter.max(iter_num);
+                    let call_id = last_llm_calls
+                        .get(&iter_num)
+                        .and_then(|calls| calls.get(idx_num))
+                        .map_or_else(|| format!("fork_call_{iter_num}_{idx_num}"), |c| c.id.clone());
+                    let content = forked_journal
+                        .get_completed::<ToolOutput>(&step.step_id)?
+                        .map_or_else(String::new, |o| o.content);
+                    rebuilt_messages.push(ChatMessage::tool_result(
+                        call_id, tool_name, content, false,
+                    ));
+                    let total_for_iter = last_llm_calls.get(&iter_num).map_or(0, Vec::len);
+                    last_was_llm_with_pending_tools = idx_num.saturating_add(1) < total_for_iter;
+                }
+            }
+        }
+
+        if let Some(new_prompt) = override_spec.replace_prompt {
+            rebuilt_messages.push(ChatMessage::user(new_prompt));
+            last_was_llm_with_pending_tools = false;
+        }
+
+        let next_iteration = if last_was_llm_with_pending_tools {
+            highest_iter
+        } else {
+            highest_iter.saturating_add(1)
+        };
+
+        let mut fork_memory = src_state.memory.clone();
+        fork_memory.messages = rebuilt_messages;
+
+        let mut fork_trace = kept_trace;
+        fork_trace.push(AgentStepTrace {
+            step_id: format!("fork:{source_run_id}@{up_to_step}"),
+            kind: String::from("fork"),
+            summary: format!("branched from `{source_run_id}` step #{up_to_step}"),
+            status: String::from("completed"),
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_microdollars: 0,
+            latency_ms: 0,
+        });
+
+        let mut fork_state = AgentRunState {
+            run_id: forked_run_id.clone(),
+            agent_id: src_state.agent_id,
+            model: src_state.model,
+            actor_key: src_state.actor_key,
+            peer: src_state.peer,
+            status: AgentRunStatus::Running,
+            iteration: next_iteration,
+            memory: fork_memory,
+            usage: BudgetUsage::start(now_epoch_ms()),
+            pending_approval: None,
+            final_answer: None,
+            last_error: None,
+            traceparent: src_state.traceparent,
+            trace: fork_trace,
+            handoffs: src_state.handoffs,
+            receipt_seq: 0,
+        };
+
+        let mut fork_env = DurableExecutionEnvelope::new(
+            forked_run_id.clone(),
+            fork_state.agent_id.clone(),
+            AGENT_RUN_SCHEMA_VERSION,
+            &fork_state,
+        )?;
+        fork_env.journal = forked_journal;
+        fork_env.save_state(&fork_state)?;
+        self.persist_envelope(&fork_address, &mut fork_state, &fork_env, Vec::new())
+            .await?;
+
+        let outcome = self.drive_loop(&fork_address, &mut fork_env, None).await?;
+        Ok(ForkResult {
+            source_run_id: source_run_id.to_owned(),
+            forked_run_id,
+            forked_from_step: up_to_step,
+            copied_steps,
+            outcome,
+        })
     }
 
     #[expect(

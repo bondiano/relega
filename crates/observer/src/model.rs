@@ -904,6 +904,13 @@ pub enum PendingAction {
         /// True to approve, false to reject.
         approve: bool,
     },
+    /// Time-travel fork and replay an agent run into a new branch from a chosen step.
+    ForkAgentRun {
+        /// Source agent run identifier.
+        run_id: String,
+        /// Last preserved 0-based `ReAct` step index.
+        up_to_step: u32,
+    },
 }
 
 /// Executable command represented inside the universal Command Palette.

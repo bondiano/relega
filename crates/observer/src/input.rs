@@ -175,6 +175,7 @@ fn agents_key(code: KeyCode) -> Option<Msg> {
         KeyCode::Enter => Some(Msg::Enter),
         KeyCode::Char('a') => Some(Msg::PromptHitlApprove),
         KeyCode::Char('x') => Some(Msg::PromptHitlReject),
+        KeyCode::Char('f') => Some(Msg::PromptForkAgentRun),
         KeyCode::Char('y') => Some(Msg::CopyCurrent),
         KeyCode::Char('r') => Some(Msg::RefreshNow),
         code if is_move_key(code) => Some(Msg::Move(code)),

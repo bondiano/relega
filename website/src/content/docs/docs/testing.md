@@ -58,3 +58,11 @@ See [`crates/testing/tests/dialog_snapshots.rs`](https://github.com/bondiano/rel
 - **Simulated crashes:** `relega-storage` fault wrappers and `SqliteDurableHost` / `PostgresDurableHost` crash hooks allow aborting a spawned child test binary at exact transaction and compaction points, then restarting in a second child process to verify WAL/database recovery without duplicating side effects.
 - **Cluster simulation vs. live nodes:** use `relega-cluster::sim::Network` for deterministic packet drops, reorders, partitions, and virtual disk failures; use `relega-cluster-net` tests to validate real TCP+mTLS sockets, `fsync` disks, Joint Consensus reconfiguration, and live handoff across OS processes.
 - **External live smoke tests:** live network tests (such as `live_discord_smoke` in `examples/discord`) are `#[ignore]`d by default and require explicit opt-in environment variables so `cargo relega check` stays 100% deterministic offline.
+
+## 5. Agent Evals & Time-Travel Replay (`relega-testing --features agent`)
+
+With `relega-testing --features agent`, [`EvalSuite`](https://github.com/bondiano/relega/blob/main/crates/testing/src/eval.rs) runs JSON scenario datasets against any `DurableAgentRunner` (offline with `ScriptedLlm` or against a live provider):
+
+- Assert deterministic trajectory invariants: `expected_tools`, `forbidden_tools`, `expect_hitl`, `expect_guardrail_block`, `expected_substrings`, `forbidden_substrings`, and `max_steps` / `max_tokens` / `max_cost_microdollars`.
+- Attach an `EvalJudge` such as `LlmEvalJudge` to grade open-ended rubrics on `[0.0, 1.0]` and export JSON or Markdown CI scorecards (`EvalReport::to_json_pretty`, `EvalReport::to_markdown`).
+- Debug regressions with `DurableAgentRunner::fork_from_step` (immutable branch replay from step `0..=N` with prompt or tool-output overrides). See [`crates/testing/tests/agent_evals_and_timetravel.rs`](https://github.com/bondiano/relega/blob/main/crates/testing/tests/agent_evals_and_timetravel.rs).

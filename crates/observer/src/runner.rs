@@ -15,8 +15,8 @@ use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use relega_inspect_wire::wire::{
-    CompactShardRequest, HitlDecisionRequestWire, InjectEventRequest, PatchStateRequest,
-    ReconcileEffectRequest, ReconfigureVotersRequest, TriggerSyncRequest,
+    AgentForkRequestWire, CompactShardRequest, HitlDecisionRequestWire, InjectEventRequest,
+    PatchStateRequest, ReconcileEffectRequest, ReconfigureVotersRequest, TriggerSyncRequest,
 };
 use serde_json::Value;
 use tempfile::Builder;
@@ -774,6 +774,36 @@ async fn execute_command(
                 };
                 let result = client
                     .decide_hitl(&run_id, &req)
+                    .await
+                    .map(|resp| resp.detail)
+                    .map_err(|e| e.to_string());
+                let _ = tx
+                    .send(Msg::MutationFinished {
+                        node_id,
+                        result,
+                        clear_detail: false,
+                        refetch_key: None,
+                    })
+                    .await;
+            });
+        }
+        Command::ForkAgentRun {
+            node_id,
+            target,
+            run_id,
+            up_to_step,
+        } => {
+            tokio::spawn(async move {
+                let client = InspectClient::new(target);
+                let req = AgentForkRequestWire {
+                    up_to_step: up_to_step as usize,
+                    new_run_id: None,
+                    replace_prompt: None,
+                    replace_tool_output: None,
+                    operator_id: Some(String::from("relega-observer")),
+                };
+                let result = client
+                    .fork_agent_run(&run_id, &req)
                     .await
                     .map(|resp| resp.detail)
                     .map_err(|e| e.to_string());

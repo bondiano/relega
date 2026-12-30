@@ -144,6 +144,8 @@ pub enum Msg {
     PromptHitlApprove,
     /// Prompt HITL rejection confirmation for the selected paused agent run (`x` on `7:Agents`).
     PromptHitlReject,
+    /// Prompt Time-Travel Fork/Replay confirmation from the selected `ReAct` step (`f` on `7:Agents`).
+    PromptForkAgentRun,
     /// Key event routed to the currently open modal overlay.
     ModalKey(KeyEvent),
     /// Close the active modal overlay.
@@ -343,6 +345,17 @@ pub enum Command {
         approval_id: String,
         /// True to approve, false to reject.
         approve: bool,
+    },
+    /// Fork and replay an agent run from step `0..=up_to_step` via `POST /_relega/agents/{run_id}/fork`.
+    ForkAgentRun {
+        /// Stable node ID.
+        node_id: u64,
+        /// Connection descriptor.
+        target: NodeTarget,
+        /// Source agent run identifier.
+        run_id: String,
+        /// Last preserved 0-based `ReAct` step index.
+        up_to_step: u32,
     },
     /// Reconcile an unknown durable outbox effect.
     ReconcileEffect {

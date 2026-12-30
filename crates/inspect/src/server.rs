@@ -42,7 +42,8 @@ use crate::backend::{
 use crate::codec::{InspectCodec, InspectKey};
 use crate::reproducer::export_cluster_reproducer;
 use crate::wire::{
-    CompactShardRequest, ErrorResponse, HitlDecisionRequestWire, InjectEventRequest,
+    AgentForkRequestWire, CompactShardRequest, ErrorResponse, HitlDecisionRequestWire,
+    InjectEventRequest,
     NodeSummaryResponse, PatchStateRequest, ReconcileEffectRequest, ReconfigureVotersRequest,
     ResetStateRequest, RetryHeadRequest, RuntimeEventWire, TapEventWire, TriggerSyncRequest,
 };
@@ -290,6 +291,7 @@ impl InspectHost {
             .route("/_relega/cluster/sync", post(handle_cluster_sync))
             .route("/_relega/agents", get(handle_agents_snapshot))
             .route("/_relega/agents/{run_id}/hitl", post(handle_agent_hitl))
+            .route("/_relega/agents/{run_id}/fork", post(handle_agent_fork))
             .route("/_relega/channels", get(handle_channels_snapshot))
             .with_state(Arc::clone(&self.state))
     }
@@ -1414,6 +1416,46 @@ async fn handle_agent_hitl(
                 .audit
                 .record(action, &target, None, "error", err.clone());
             error_response(StatusCode::BAD_REQUEST, "hitl_error", &err)
+        }
+    }
+}
+
+async fn handle_agent_fork(
+    State(state): State<Arc<InspectState>>,
+    Path(run_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(agent) = &state.agent else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "agents_not_configured",
+            "no AgentInspectBackend attached to this InspectHost",
+        );
+    };
+    let req: AgentForkRequestWire = match parse_json_body(&body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    let target = format!("{run_id}@{}", req.up_to_step);
+    if let Err(resp) = check_mutations_allowed(&state, "agent_fork", &target) {
+        return resp;
+    }
+    match agent.fork_run(&run_id, req).await {
+        Ok(resp) => {
+            state
+                .audit
+                .record("agent_fork", &target, None, "ok", resp.detail.clone());
+            json_response(StatusCode::OK, &resp)
+        }
+        Err(err) => {
+            state
+                .audit
+                .record("agent_fork", &target, None, "error", err.clone());
+            error_response(StatusCode::BAD_REQUEST, "fork_error", &err)
         }
     }
 }

@@ -204,6 +204,7 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Command> {
         }
         Msg::PromptHitlApprove => prompt_hitl_decision(model, true),
         Msg::PromptHitlReject => prompt_hitl_decision(model, false),
+        Msg::PromptForkAgentRun => prompt_fork_agent_run(model),
         Msg::ModalKey(key) => handle_modal_key(model, key, &mut cmds),
         Msg::CloseModal => {
             model.modal = None;
@@ -1979,6 +1980,14 @@ fn execute_pending_action(model: &Model, action: PendingAction, cmds: &mut Vec<C
                 approve,
             });
         }
+        PendingAction::ForkAgentRun { run_id, up_to_step } => {
+            cmds.push(Command::ForkAgentRun {
+                node_id,
+                target,
+                run_id,
+                up_to_step,
+            });
+        }
     }
 }
 
@@ -2019,6 +2028,43 @@ fn prompt_hitl_decision(model: &mut Model, approve: bool) {
             approval_id,
             tool_name,
             approve,
+        },
+    });
+}
+
+fn prompt_fork_agent_run(model: &mut Model) {
+    let Some(node) = model.node() else {
+        return;
+    };
+    let allow = node.summary.as_ref().is_some_and(|s| s.allow_mutations);
+    if !allow {
+        model.set_toast(
+            "Node is read-only (allow_mutations = false); fork/replay denied",
+            Tone::Warn,
+        );
+        return;
+    }
+    let Some(run) = node
+        .agents
+        .as_ref()
+        .and_then(|a| a.runs.get(model.agents_runs.row))
+    else {
+        model.set_toast("Select an agent run first to fork/replay", Tone::Muted);
+        return;
+    };
+    let max_step = run.steps.saturating_sub(1);
+    let selected_step = u32::try_from(model.agents_trace.row)
+        .unwrap_or(0)
+        .min(max_step);
+    let run_id = run.run_id.clone();
+    model.modal = Some(Modal::Confirm {
+        title: String::from("Time-Travel Fork & Replay"),
+        prompt: format!(
+            "Fork run `{run_id}` into a new branch preserving steps 0..={selected_step} and replay?"
+        ),
+        action: PendingAction::ForkAgentRun {
+            run_id,
+            up_to_step: selected_step,
         },
     });
 }
@@ -2902,5 +2948,104 @@ mod tests {
             &model.modal,
             Some(Modal::AddNode { error: Some(_), .. })
         ));
+    }
+
+    #[test]
+    fn agents_screen_fork_prompts_and_emits_fork_command() {
+        use relega_inspect_wire::wire::{
+            AgentRunSummaryWire, AgentStepTraceWire, AgentsSnapshotWire, HealthSnapshot,
+            NodeSummaryResponse, RegistrySummaryWire,
+        };
+
+        let mut model = Model::new(vec![sample_target(9091)], ModelConfig::default());
+        model.screen = Screen::Agents;
+        let node = model.node_mut().expect("node");
+        node.summary = Some(NodeSummaryResponse {
+            node_name: String::from("test-node"),
+            uptime_ms: 1_000,
+            allow_mutations: true,
+            has_durable: true,
+            has_cluster: false,
+            has_agents: true,
+            has_channels: false,
+            health: HealthSnapshot {
+                status: String::from("healthy"),
+                sessions: 1,
+                in_flight: 0,
+                limit: 32,
+            },
+            registry: RegistrySummaryWire {
+                active_actors: 1,
+                busy_actors: 0,
+                quarantined_keys: 0,
+                in_flight: 0,
+                max_in_flight: 32,
+                max_actors: 1024,
+                total_queued_turns: 0,
+                max_queue_depth: 0,
+                active_waits: 0,
+                active_timers: 0,
+                stages: Vec::new(),
+            },
+        });
+        node.agents = Some(AgentsSnapshotWire {
+            runs: vec![AgentRunSummaryWire {
+                run_id: String::from("run-42"),
+                agent_id: String::from("support"),
+                actor_key: String::from("tg:1:42"),
+                model: String::from("gpt-4o-mini"),
+                status: String::from("completed"),
+                steps: 2,
+                max_steps: 8,
+                input_tokens: 120,
+                output_tokens: 40,
+                max_tokens: 10_000,
+                cost_microdollars: 250,
+                max_cost_microdollars: 100_000,
+                trace_id: None,
+                pending_hitl: None,
+                trace: vec![
+                    AgentStepTraceWire {
+                        step_id: String::from("llm_0"),
+                        kind: String::from("llm"),
+                        summary: String::from("tool call"),
+                        status: String::from("completed"),
+                        input_tokens: 60,
+                        output_tokens: 20,
+                        cost_microdollars: 125,
+                        latency_ms: 100,
+                    },
+                    AgentStepTraceWire {
+                        step_id: String::from("llm_1"),
+                        kind: String::from("llm"),
+                        summary: String::from("final answer"),
+                        status: String::from("completed"),
+                        input_tokens: 60,
+                        output_tokens: 20,
+                        cost_microdollars: 125,
+                        latency_ms: 90,
+                    },
+                ],
+                updated_at_ms: 2_000,
+            }],
+            mcp_servers: Vec::new(),
+        });
+        model.agents_trace.select(1);
+
+        let _ = update(&mut model, Msg::PromptForkAgentRun);
+        assert!(matches!(&model.modal, Some(Modal::Confirm { .. })));
+
+        let cmds = update(
+            &mut model,
+            Msg::ModalKey(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+        );
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            Command::ForkAgentRun {
+                run_id,
+                up_to_step: 1,
+                ..
+            } if run_id == "run-42"
+        )));
     }
 }

@@ -10,11 +10,12 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use relega_inspect_wire::ClusterTopology;
 use relega_inspect_wire::wire::{
-    ActionResultResponse, ActorDetailResponse, ActorsListResponse, AgentsSnapshotWire, AuditEntry,
-    ChannelsSnapshotWire, CompactShardRequest, ErrorResponse, HitlDecisionRequestWire,
-    InjectEventRequest, InjectEventResponse, NodeSummaryResponse, PatchStateRequest,
-    PatchStateResponse, ReconcileEffectRequest, ReconfigureVotersRequest, ResetStateRequest,
-    RetryHeadRequest, RoutesResponse, RuntimeEventWire, TapEventWire, TriggerSyncRequest,
+    ActionResultResponse, ActorDetailResponse, ActorsListResponse, AgentForkRequestWire,
+    AgentsSnapshotWire, AuditEntry, ChannelsSnapshotWire, CompactShardRequest, ErrorResponse,
+    HitlDecisionRequestWire, InjectEventRequest, InjectEventResponse, NodeSummaryResponse,
+    PatchStateRequest, PatchStateResponse, ReconcileEffectRequest, ReconfigureVotersRequest,
+    ResetStateRequest, RetryHeadRequest, RoutesResponse, RuntimeEventWire, TapEventWire,
+    TriggerSyncRequest,
 };
 use relega_storage::DurableDiagnostics;
 use serde::Serialize;
@@ -265,6 +266,16 @@ impl InspectClient {
         req: &HitlDecisionRequestWire,
     ) -> Result<ActionResultResponse, ClientError> {
         let path = format!("/_relega/agents/{}/hitl", percent_encode(run_id));
+        self.send_json(Method::POST, &path, req).await
+    }
+
+    /// Call `POST /_relega/agents/{run_id}/fork`.
+    pub async fn fork_agent_run(
+        &self,
+        run_id: &str,
+        req: &AgentForkRequestWire,
+    ) -> Result<ActionResultResponse, ClientError> {
+        let path = format!("/_relega/agents/{}/fork", percent_encode(run_id));
         self.send_json(Method::POST, &path, req).await
     }
 

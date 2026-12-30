@@ -66,3 +66,7 @@ required-features = ["omni"]
 [[test]]
 name = "agent_mcp_conversation"
 required-features = ["agent"]
+
+[[test]]
+name = "agent_evals_and_timetravel"
+required-features = ["agent"]

@@ -115,11 +115,13 @@ let tools = ToolRegistry::new()
 - **Typed structured output (`run_structured<T>`):** derive JSON Schema automatically with `schemars::JsonSchema` (`StructuredOutputSpec::for_type::<T>(...)`). Malformed JSON or schema violations trigger journaled corrective retries up to `max_retries` before returning typed `AgentOutput<T>`.
 - **Three-stage guardrails (`GuardrailPipeline`):** compose `InputGuardrail`, `ToolGuardrail`, and `OutputGuardrail` checks with built-in `PiiRedactionGuardrail` (emails, JWTs, API keys, phones, Luhn-checked cards), `PromptInjectionGuardrail`, and `ToolPolicyGuardrail` (allowlist/denylist/size cap). Blocked turns fail closed with `AgentTurnOutcome::GuardrailBlocked` and record audit traces in `StepJournal`.
 
-## Offline testing & live TUI operations
+## Offline testing, Agent Evals & Time-Travel Replay
 
 - **Deterministic offline tests (`relega-testing`):** use `ScriptedLlm` and `agent_conversation()` (`crates/testing/src/agent.rs`) to script multi-step tool calls, HITL approve/edit/reject flows, budget violations, and restarts with zero API keys or network traffic.
+- **Declarative Agent Evals (`EvalSuite`, `EvalDataset`, `LlmEvalJudge`):** load JSON evaluation datasets (`EvalDataset::from_json_str`), assert expected/forbidden tools, HITL triggers, guardrail blocks, answer substrings, step/token/cost budgets, and optionally score rubrics with `LlmEvalJudge` before exporting CI-ready JSON or Markdown scorecards (`EvalReport::to_json_pretty` / `to_markdown`).
+- **Time-Travel Fork & Replay (`fork_from_step`):** clone any persisted run into a new immutable branch `run_id` preserving `StepJournal` entries `0..=up_to_step` (with optional prompt or tool-output overrides) and replay from `up_to_step + 1` with zero duplicate LLM or tool executions for kept steps. Available programmatically via `DurableAgentRunner::fork_from_step`, over HTTP (`POST /_relega/agents/{run_id}/fork` when `allow_mutations = true`), and directly from `relega-observer` (`7:Agents` -> `f`).
 - **Real OS crash verification:** see [`examples/agent/tests/sqlite_os_crash_recovery.rs`](https://github.com/bondiano/relega/blob/main/examples/agent/tests/sqlite_os_crash_recovery.rs) for child-process `abort()` recovery tests proving zero duplicate token spend.
-- **Live TUI screen `7:Agents`:** attach `AgentInspectAdapter` (`inspect` feature) via `InspectHost::with_agent(...)` to inspect active runs, ReAct step traces, budget gauges, MCP server health, and approve or reject HITL gates directly from `relega-observer`.
+- **Live TUI screen `7:Agents`:** attach `AgentInspectAdapter` (`inspect` feature) via `InspectHost::with_agent(...)` to inspect active runs, ReAct step traces, budget gauges, MCP server health, approve/reject HITL gates (`a` / `x`), and trigger Time-Travel Fork/Replay (`f`) directly from `relega-observer`.
 
 Run the full zero-key showcase locally:
 

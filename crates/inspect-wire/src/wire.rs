@@ -567,6 +567,25 @@ pub struct HitlDecisionRequestWire {
     pub note: Option<String>,
 }
 
+/// Request body for `POST /_relega/agents/{run_id}/fork` (Time-Travel Fork & Replay).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentForkRequestWire {
+    /// Inclusive trace step index (`0..=up_to_step`) to preserve from `source_run_id`.
+    pub up_to_step: usize,
+    /// Optional custom ID for the branched run (auto-generated when omitted).
+    #[serde(default)]
+    pub new_run_id: Option<String>,
+    /// Optional prompt replacement/override injected after step `up_to_step`.
+    #[serde(default)]
+    pub replace_prompt: Option<String>,
+    /// Optional tool-output override applied when step `up_to_step` is a tool call.
+    #[serde(default)]
+    pub replace_tool_output: Option<String>,
+    /// Optional operator audit identifier (defaults to `"observer-tui"`).
+    #[serde(default)]
+    pub operator_id: Option<String>,
+}
+
 /// One Omni-Channel transport health row reported inside [`ChannelsSnapshotWire`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OmniChannelWire {

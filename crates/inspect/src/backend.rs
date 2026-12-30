@@ -25,10 +25,10 @@ use crate::codec::{InspectCodec, InspectKey, apply_json_merge_patch};
 use crate::reproducer::export_actor_reproducer;
 use crate::wire::{
     ActionResultResponse, ActorDetailResponse, ActorRowWire, ActorsListResponse,
-    AgentsSnapshotWire, ChannelsSnapshotWire, HealthSnapshot, HitlDecisionRequestWire,
-    InjectEventResponse, PatchMode, PatchStateResponse, QuarantinedWire, RegistrySummaryWire,
-    RouteHeatmapWire, RouteInfoWire, RoutesResponse, RuntimeEventWire, ShadowWarningWire,
-    StageCountWire, TapEventWire, TurnRecordWire,
+    AgentForkRequestWire, AgentsSnapshotWire, ChannelsSnapshotWire, HealthSnapshot,
+    HitlDecisionRequestWire, InjectEventResponse, PatchMode, PatchStateResponse, QuarantinedWire,
+    RegistrySummaryWire, RouteHeatmapWire, RouteInfoWire, RoutesResponse, RuntimeEventWire,
+    ShadowWarningWire, StageCountWire, TapEventWire, TurnRecordWire,
 };
 
 /// Boxed `Send` future returned by type-erased [`AgentInspectBackend`] and
@@ -52,6 +52,20 @@ pub trait AgentInspectBackend: Send + Sync {
         run_id: &'a str,
         req: HitlDecisionRequestWire,
     ) -> InspectFuture<'a, Result<ActionResultResponse, String>>;
+
+    /// Fork and replay an agent run from a chosen step index when `allow_mutations = true`.
+    fn fork_run<'a>(
+        &'a self,
+        run_id: &'a str,
+        req: AgentForkRequestWire,
+    ) -> InspectFuture<'a, Result<ActionResultResponse, String>> {
+        let _ = (run_id, req);
+        Box::pin(async {
+            Err(String::from(
+                "attached AgentInspectBackend does not support time-travel fork/replay",
+            ))
+        })
+    }
 }
 
 /// Decoupled, object-safe inspection backend for Omni-Channel runtimes (`GET /_relega/channels`).

@@ -5,15 +5,15 @@ use std::sync::Arc;
 
 use relega_core::scope::extract_w3c_trace_id;
 use relega_inspect::wire::{
-    ActionResultResponse, AgentRunSummaryWire, AgentStepTraceWire, AgentsSnapshotWire,
-    HitlApprovalWire, HitlDecisionRequestWire, McpServerWire,
+    ActionResultResponse, AgentForkRequestWire, AgentRunSummaryWire, AgentStepTraceWire,
+    AgentsSnapshotWire, HitlApprovalWire, HitlDecisionRequestWire, McpServerWire,
 };
 use relega_inspect::{AgentInspectBackend, InspectFuture};
 use relega_storage::DurableHost;
 
 use crate::hitl::{ApprovalStatus, ApprovalTarget};
 use crate::provider::LlmProvider;
-use crate::runner::{AgentRunStatus, DurableAgentRunner};
+use crate::runner::{AgentRunStatus, DurableAgentRunner, ForkOverride};
 
 /// Adapter exposing a live [`DurableAgentRunner`] to [`relega_inspect::InspectHost::with_agent`].
 pub struct AgentInspectAdapter<P, H> {
@@ -138,6 +138,39 @@ where
                 detail: format!(
                     "HITL `{}` ({}) -> {:?} by {operator}",
                     ticket.tool_name, ticket.approval_id, ticket.status
+                ),
+            })
+        })
+    }
+
+    fn fork_run<'a>(
+        &'a self,
+        run_id: &'a str,
+        req: AgentForkRequestWire,
+    ) -> InspectFuture<'a, Result<ActionResultResponse, String>> {
+        Box::pin(async move {
+            let operator = req.operator_id.as_deref().unwrap_or("observer-tui");
+            let forked = self
+                .runner
+                .fork_from_step(
+                    run_id,
+                    req.up_to_step,
+                    ForkOverride {
+                        new_run_id: req.new_run_id,
+                        replace_prompt: req.replace_prompt,
+                        replace_tool_output: req.replace_tool_output,
+                    },
+                )
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok(ActionResultResponse {
+                ok: true,
+                detail: format!(
+                    "Forked `{}` at step #{} ({} copied) -> `{}` by {operator}",
+                    forked.source_run_id,
+                    forked.forked_from_step,
+                    forked.copied_steps,
+                    forked.forked_run_id
                 ),
             })
         })

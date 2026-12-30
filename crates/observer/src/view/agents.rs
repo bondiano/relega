@@ -199,7 +199,7 @@ fn draw_runs_table(
         area,
         &format!("Agent Runs ({})", snap.runs.len()),
         Some(Line::styled(
-            " a:approve · x:reject · y:trace ",
+            " a:approve · x:reject · f:fork · y:trace ",
             palette.dim,
         )),
         focused,

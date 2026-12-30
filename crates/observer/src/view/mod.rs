@@ -293,7 +293,7 @@ fn draw_footer(
             "Tab pane  Space pause  g global  G tail  / filter  x clear  Enter actor  y copy trace/json  Esc hub"
         }
         Screen::Agents => {
-            "Tab pane  ↑↓ select  a HITL approve  x HITL reject  Enter actor  y copy trace_id  r refresh  Esc hub"
+            "Tab pane  ↑↓ select  a HITL approve  x HITL reject  f fork/replay  Enter actor  y copy trace_id  r refresh  Esc hub"
         }
         Screen::Channels => {
             "Tab pane  ↑↓ select  Enter actor  y copy  r refresh  Esc hub  Ctrl+P palette  ? help  q quit"

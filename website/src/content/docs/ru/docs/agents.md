@@ -113,11 +113,13 @@ let tools = ToolRegistry::new()
 - **Типизированный Structured Output (`run_structured<T>`):** схема JSON Schema выводится из Rust-типа через `schemars::JsonSchema` (`StructuredOutputSpec::for_type::<T>(...)`). Ошибки синтаксиса или схемы запускают журналируемые корректирующие повторы до `max_retries` с возвратом типизированного `AgentOutput<T>`.
 - **Трёхэтапные guardrails (`GuardrailPipeline`):** проверяйте `InputGuardrail`, `ToolGuardrail` и `OutputGuardrail` с встроенными `PiiRedactionGuardrail` (email, JWT, API-ключи, телефоны, карты по алгоритму Луна), `PromptInjectionGuardrail` и `ToolPolicyGuardrail` (белый/чёрный список, лимит байтов аргументов). Блокировки останавливают запуск fail-closed с `AgentTurnOutcome::GuardrailBlocked` и записью в `StepJournal`.
 
-## Оффлайн-тесты и TUI-операции
+## Оффлайн-тесты, Agent Evals и Time-Travel Replay
 
 - **Детерминированные оффлайн-тесты (`relega-testing`):** `ScriptedLlm` и `agent_conversation()` (`crates/testing/src/agent.rs`) позволяют прогонять цепочки инструментов, сценарии HITL (одобрение, правка аргументов, отказ), лимиты бюджета и перезапуски без API-ключей и сети.
+- **Декларативные прогоны Agent Evals (`EvalSuite`, `EvalDataset`, `LlmEvalJudge`):** загружайте JSON-датасеты (`EvalDataset::from_json_str`), проверяйте обязательные и запрещённые инструменты, паузы HITL, блокировки guardrails, подстроки ответа, бюджеты шагов/токенов/стоимости, подключайте `LlmEvalJudge` по рубрикам и выгружайте отчёты для CI в JSON и Markdown (`EvalReport::to_json_pretty`, `to_markdown`).
+- **Time-Travel Fork и Replay (`fork_from_step`):** клонируйте любой сохранённый запуск в новую неизменяемую ветку `run_id`, сохраняя записи `StepJournal` для шагов `0..=up_to_step` (с опциональной подменой промпта или результатов инструментов), и воспроизводите с шага `up_to_step + 1` без повторных вызовов LLM и инструментов на сохранённом префиксе. Доступно из Rust (`DurableAgentRunner::fork_from_step`), по HTTP (`POST /_relega/agents/{run_id}/fork` при `allow_mutations = true`) и с экрана `7:Agents` в `relega-observer` по клавише `f`.
 - **Проверка реальных падений процесса ОС:** в [`examples/agent/tests/sqlite_os_crash_recovery.rs`](https://github.com/bondiano/relega/blob/main/examples/agent/tests/sqlite_os_crash_recovery.rs) дочерний процесс падает по `abort()`, подтверждая отсутствие повторного списания токенов.
-- **Живой экран `7:Agents` в `relega-observer`:** подключите `AgentInspectAdapter` (фича `inspect`) через `InspectHost::with_agent(...)`, чтобы видеть активные запуски, пошаговые трассы ReAct, счётчики бюджета, статус MCP-серверов и одобрять или отклонять HITL прямо из терминала.
+- **Живой экран `7:Agents` в `relega-observer`:** подключите `AgentInspectAdapter` (фича `inspect`) через `InspectHost::with_agent(...)`, чтобы видеть активные запуски, пошаговые трассы ReAct, счётчики бюджета, статус MCP-серверов, одобрять/отклонять HITL (`a` / `x`) и делать fork/replay (`f`) прямо из терминала.
 
 Локальный запуск полного примера без внешних ключей:
 
