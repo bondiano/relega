@@ -43,9 +43,9 @@ use crate::codec::{InspectCodec, InspectKey};
 use crate::reproducer::export_cluster_reproducer;
 use crate::wire::{
     AgentForkRequestWire, CompactShardRequest, ErrorResponse, HitlDecisionRequestWire,
-    InjectEventRequest,
-    NodeSummaryResponse, PatchStateRequest, ReconcileEffectRequest, ReconfigureVotersRequest,
-    ResetStateRequest, RetryHeadRequest, RuntimeEventWire, TapEventWire, TriggerSyncRequest,
+    InjectEventRequest, NodeSummaryResponse, PatchStateRequest, ReconcileEffectRequest,
+    ReconfigureVotersRequest, ResetStateRequest, RetryHeadRequest, RuntimeEventWire, TapEventWire,
+    TriggerSyncRequest,
 };
 
 const MAX_ADMIN_BODY_BYTES: usize = 2 * 1024 * 1024;

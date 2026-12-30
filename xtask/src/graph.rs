@@ -382,10 +382,8 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             }
         }
     }
-    if !matches!(build, Build::A2a) {
-        if names.contains("relega-a2a") {
-            bail!("opt-in A2A crate leaked into {build:?} build: {package} -> relega-a2a");
-        }
+    if !matches!(build, Build::A2a) && names.contains("relega-a2a") {
+        bail!("opt-in A2A crate leaked into {build:?} build: {package} -> relega-a2a");
     }
     if !matches!(build, Build::Mcp) {
         for name in ["relega-mcp", "rmcp"] {

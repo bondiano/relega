@@ -27,13 +27,13 @@ pub use auth::{
     BearerTokenValidator, CredentialProvider, McpCredentials, McpFuture, McpServerAuth,
     NoCredentials, PerUserCredentialStore, redact_sensitive_json,
 };
+#[cfg(all(feature = "client", feature = "server"))]
+pub use client::HumanBridgeElicitationAdapter;
 #[cfg(feature = "client")]
 pub use client::{
     ElicitationRequest, ElicitationResponse, McpBridgedTool, McpClientPool, McpClientServerConfig,
     McpElicitationHandler, McpSamplingConfig, McpSamplingUsage, McpToolPolicy, McpTransportConfig,
 };
-#[cfg(all(feature = "client", feature = "server"))]
-pub use client::HumanBridgeElicitationAdapter;
 pub use oauth::{
     Jwk, JwkSet, JwtClaims, OAuth2JwksConfig, OAuth2JwksValidator, OAuthProtectedResourceMetadata,
     PkceChallenge, WELL_KNOWN_OAUTH_PROTECTED_RESOURCE, base64url_decode, base64url_encode,

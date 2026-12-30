@@ -256,10 +256,7 @@ impl A2aMessage {
                 A2aPart::Text { text } => out.push(text.clone()),
                 A2aPart::Data { data } => out.push(data.to_string()),
                 A2aPart::File { name, uri, .. } => {
-                    let label = name
-                        .as_deref()
-                        .or(uri.as_deref())
-                        .unwrap_or("attachment");
+                    let label = name.as_deref().or(uri.as_deref()).unwrap_or("attachment");
                     out.push(format!("[file: {label}]"));
                 }
             }

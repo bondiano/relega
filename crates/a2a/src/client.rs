@@ -57,10 +57,7 @@ impl A2aClient {
 
     /// Discover a remote agent's [`AgentCard`] at `GET <base_url>/.well-known/agent.json`.
     pub async fn discover_agent_card(&self, base_url: &str) -> Result<AgentCard, A2aError> {
-        let url = format!(
-            "{}/.well-known/agent.json",
-            base_url.trim_end_matches('/')
-        );
+        let url = format!("{}/.well-known/agent.json", base_url.trim_end_matches('/'));
         let resp = self
             .http
             .get(&url)

@@ -23,8 +23,8 @@ pub use client::{A2aClient, A2aRemoteAgentTool};
 pub use server::{A2aServer, A2aServerConfig, WELL_KNOWN_AGENT_CARD};
 pub use types::{
     A2aMessage, A2aPart, A2aStreamEvent, AgentAuthentication, AgentCapabilities, AgentCard,
-    AgentProvider, AgentSkill, Artifact, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
-    Task, TaskArtifactUpdateEvent, TaskCancelParams, TaskQueryParams, TaskSendParams, TaskState,
+    AgentProvider, AgentSkill, Artifact, JsonRpcError, JsonRpcRequest, JsonRpcResponse, Task,
+    TaskArtifactUpdateEvent, TaskCancelParams, TaskQueryParams, TaskSendParams, TaskState,
     TaskStatus, TaskStatusUpdateEvent,
 };
 

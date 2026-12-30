@@ -4,8 +4,9 @@
 use std::net::{IpAddr, SocketAddr};
 use std::str;
 
-use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::aead::{Aead as _, Payload as AesPayload};
 use aes_gcm::{Aes256Gcm, KeyInit as _, Nonce as AesNonce};
+use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload as ChaChaPayload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use thiserror::Error;
 
@@ -266,18 +267,21 @@ impl UdpTransportCipher {
         plaintext: &[u8],
         nonce_suffix: [u8; 4],
     ) -> Result<Vec<u8>, VoiceTransportError> {
-        let payload = Payload {
-            msg: plaintext,
-            aad,
-        };
         match self.mode {
             VoiceTransportMode::AeadXChaCha20Poly1305RtpSize => {
                 let cipher = XChaCha20Poly1305::new_from_slice(&self.secret_key)
                     .map_err(|_| VoiceTransportError::CryptoFailed)?;
                 let mut nonce = [0_u8; 24];
                 nonce[..4].copy_from_slice(&nonce_suffix);
+                let xnonce = XNonce::from(nonce);
                 cipher
-                    .encrypt(XNonce::from_slice(&nonce), payload)
+                    .encrypt(
+                        &xnonce,
+                        ChaChaPayload {
+                            msg: plaintext,
+                            aad,
+                        },
+                    )
                     .map_err(|_| VoiceTransportError::CryptoFailed)
             }
             VoiceTransportMode::AeadAes256GcmRtpSize => {
@@ -286,7 +290,13 @@ impl UdpTransportCipher {
                 let mut nonce = [0_u8; 12];
                 nonce[..4].copy_from_slice(&nonce_suffix);
                 cipher
-                    .encrypt(AesNonce::from_slice(&nonce), payload)
+                    .encrypt(
+                        AesNonce::from_slice(&nonce),
+                        AesPayload {
+                            msg: plaintext,
+                            aad,
+                        },
+                    )
                     .map_err(|_| VoiceTransportError::CryptoFailed)
             }
         }
@@ -298,18 +308,21 @@ impl UdpTransportCipher {
         ciphertext: &[u8],
         nonce_suffix: [u8; 4],
     ) -> Result<Vec<u8>, VoiceTransportError> {
-        let payload = Payload {
-            msg: ciphertext,
-            aad,
-        };
         match self.mode {
             VoiceTransportMode::AeadXChaCha20Poly1305RtpSize => {
                 let cipher = XChaCha20Poly1305::new_from_slice(&self.secret_key)
                     .map_err(|_| VoiceTransportError::CryptoFailed)?;
                 let mut nonce = [0_u8; 24];
                 nonce[..4].copy_from_slice(&nonce_suffix);
+                let xnonce = XNonce::from(nonce);
                 cipher
-                    .decrypt(XNonce::from_slice(&nonce), payload)
+                    .decrypt(
+                        &xnonce,
+                        ChaChaPayload {
+                            msg: ciphertext,
+                            aad,
+                        },
+                    )
                     .map_err(|_| VoiceTransportError::CryptoFailed)
             }
             VoiceTransportMode::AeadAes256GcmRtpSize => {
@@ -318,7 +331,13 @@ impl UdpTransportCipher {
                 let mut nonce = [0_u8; 12];
                 nonce[..4].copy_from_slice(&nonce_suffix);
                 cipher
-                    .decrypt(AesNonce::from_slice(&nonce), payload)
+                    .decrypt(
+                        AesNonce::from_slice(&nonce),
+                        AesPayload {
+                            msg: ciphertext,
+                            aad,
+                        },
+                    )
                     .map_err(|_| VoiceTransportError::CryptoFailed)
             }
         }

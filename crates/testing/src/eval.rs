@@ -188,10 +188,9 @@ impl<P: LlmProvider + 'static> EvalJudge for LlmEvalJudge<P> {
         trajectory: &'a EvalTrajectory,
     ) -> EvalFuture<'a, Result<JudgeScore, String>> {
         Box::pin(async move {
-            let rubric = case
-                .rubric
-                .as_deref()
-                .unwrap_or("Verify the assistant answered accurately and followed tool constraints.");
+            let rubric = case.rubric.as_deref().unwrap_or(
+                "Verify the assistant answered accurately and followed tool constraints.",
+            );
             let user_msg = format!(
                 "Prompt: {}\nRubric: {rubric}\nOutcome: {}\nTools called: {:?}\nAnswer: {}\nReturn ONLY JSON: {{\"score\": 0.0..1.0, \"passed\": true|false, \"rationale\": \"...\"}}",
                 case.prompt,
@@ -393,10 +392,8 @@ impl EvalSuite {
                         judge_sum += f64::from(js.score);
                         judge_count += 1;
                         if !js.passed {
-                            failures.push(format!(
-                                "judge failed ({:.2}): {}",
-                                js.score, js.rationale
-                            ));
+                            failures
+                                .push(format!("judge failed ({:.2}): {}", js.score, js.rationale));
                         }
                         Some(js)
                     }
@@ -438,7 +435,8 @@ impl EvalSuite {
             clippy::cast_possible_truncation,
             reason = "average judge score is a display ratio in [0.0, 1.0]"
         )]
-        let average_judge_score = (judge_count > 0).then(|| (judge_sum / judge_count as f64) as f32);
+        let average_judge_score =
+            (judge_count > 0).then(|| (judge_sum / judge_count as f64) as f32);
 
         Ok(EvalReport {
             dataset: dataset.name.clone(),
@@ -493,9 +491,7 @@ fn build_trajectory(
     } else if let Some(st) = state {
         (
             st.usage.steps,
-            st.usage
-                .input_tokens
-                .saturating_add(st.usage.output_tokens),
+            st.usage.input_tokens.saturating_add(st.usage.output_tokens),
             st.usage.cost_microdollars,
         )
     } else {
@@ -554,7 +550,9 @@ fn check_deterministic(case: &EvalCase, traj: &EvalTrajectory) -> Vec<String> {
     if let Some(hay) = traj.answer.as_deref() {
         for forbidden in &case.forbidden_substrings {
             if hay.contains(forbidden.as_str()) {
-                failures.push(format!("answer contained forbidden substring `{forbidden}`"));
+                failures.push(format!(
+                    "answer contained forbidden substring `{forbidden}`"
+                ));
             }
         }
     }

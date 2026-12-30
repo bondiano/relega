@@ -1270,7 +1270,13 @@ impl SimWorld {
 
     fn fork_agent_run(&mut self, run_id: &str, up_to_step: u32) -> Result<String, String> {
         let now = self.clock.now_ms();
-        let Some(source) = self.agents.runs.iter().find(|r| r.run_id == run_id).cloned() else {
+        let Some(source) = self
+            .agents
+            .runs
+            .iter()
+            .find(|r| r.run_id == run_id)
+            .cloned()
+        else {
             return Err(format!("agent run `{run_id}` not found"));
         };
         let mut branch = source;

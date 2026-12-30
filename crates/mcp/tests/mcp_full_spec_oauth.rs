@@ -274,7 +274,10 @@ async fn mcp_resources_prompts_elicitation_and_budget_capped_sampling() {
     assert_eq!(prompts[0].name, "triage_incident");
 
     let mut prompt_args = Map::new();
-    prompt_args.insert(String::from("service"), Value::String(String::from("billing")));
+    prompt_args.insert(
+        String::from("service"),
+        Value::String(String::from("billing")),
+    );
     let chat_msgs = pool
         .get_prompt_messages("ops", "triage_incident", Some(prompt_args))
         .await
@@ -457,7 +460,10 @@ async fn mcp_oauth2_rfc9728_metadata_and_remote_jwks_eddsa_auth() {
         extra_headers.insert(String::from("Authorization"), format!("Bearer {jwt}"));
     }
     let pool = McpClientPool::new();
-    let discovered = pool.connect(cfg).await.expect("connect with EdDSA OAuth JWT");
+    let discovered = pool
+        .connect(cfg)
+        .await
+        .expect("connect with EdDSA OAuth JWT");
     assert_eq!(discovered, 1);
 
     let bob = pool

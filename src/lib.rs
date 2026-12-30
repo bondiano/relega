@@ -67,7 +67,7 @@ pub use relega_i18n as i18n;
 pub use relega_mcp as mcp;
 #[cfg(feature = "otel")]
 pub use relega_otel as otel;
-#[cfg(feature = "voice")]
-pub use relega_voice as voice;
 #[cfg(feature = "tokio")]
 pub use relega_tokio as runtime;
+#[cfg(feature = "voice")]
+pub use relega_voice as voice;

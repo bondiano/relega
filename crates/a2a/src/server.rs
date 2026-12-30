@@ -242,7 +242,9 @@ where
             let result = serde_json::to_value(task).unwrap_or(Value::Null);
             Json(JsonRpcResponse::ok(rpc_id, result)).into_response()
         }
-        Err(err) => Json(JsonRpcResponse::err(rpc_id, ERR_INTERNAL, err.to_string())).into_response(),
+        Err(err) => {
+            Json(JsonRpcResponse::err(rpc_id, ERR_INTERNAL, err.to_string())).into_response()
+        }
     }
 }
 
@@ -455,7 +457,9 @@ where
             format!("task `{}` not found", params.id),
         ))
         .into_response(),
-        Err(err) => Json(JsonRpcResponse::err(rpc_id, ERR_INTERNAL, err.to_string())).into_response(),
+        Err(err) => {
+            Json(JsonRpcResponse::err(rpc_id, ERR_INTERNAL, err.to_string())).into_response()
+        }
     }
 }
 
@@ -497,7 +501,9 @@ where
             format!("task `{}` not found", params.id),
         ))
         .into_response(),
-        Err(err) => Json(JsonRpcResponse::err(rpc_id, ERR_INTERNAL, err.to_string())).into_response(),
+        Err(err) => {
+            Json(JsonRpcResponse::err(rpc_id, ERR_INTERNAL, err.to_string())).into_response()
+        }
     }
 }
 

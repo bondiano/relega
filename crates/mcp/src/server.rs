@@ -655,15 +655,16 @@ impl RelegaMcpServer {
             format!("/{mount_path}")
         };
 
-        let protected = Router::new()
-            .route(&path, any_service(service))
-            .layer(middleware::from_fn(
-                move |req: Request<Body>, next: Next| {
-                    let auth = auth.clone();
-                    let www_auth = www_auth_header.clone();
-                    async move { bearer_auth_middleware(auth, www_auth, req, next).await }
-                },
-            ));
+        let protected =
+            Router::new()
+                .route(&path, any_service(service))
+                .layer(middleware::from_fn(
+                    move |req: Request<Body>, next: Next| {
+                        let auth = auth.clone();
+                        let www_auth = www_auth_header.clone();
+                        async move { bearer_auth_middleware(auth, www_auth, req, next).await }
+                    },
+                ));
 
         if let Some(meta) = oauth_meta {
             let meta_arc = Arc::new(meta);
@@ -1111,8 +1112,8 @@ impl ServerHandler for RelegaMcpServer {
                 ));
             };
             redact_sensitive_json(&mut state);
-            let contents = ResourceContents::text(state.to_string(), uri)
-                .with_mime_type("application/json");
+            let contents =
+                ResourceContents::text(state.to_string(), uri).with_mime_type("application/json");
             return Ok(ReadResourceResult::new(vec![contents]).into());
         }
 

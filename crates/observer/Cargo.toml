@@ -51,7 +51,7 @@ ratatui = { version = "0.30", default-features = false, features = ["std", "layo
 relega-cluster-net = { workspace = true, optional = true }
 relega-core = { workspace = true, features = ["std"], optional = true }
 relega-inspect = { workspace = true, optional = true }
-relega-inspect-wire.workspace = true
+relega-inspect-wire = { workspace = true, features = ["wire"] }
 relega-storage.workspace = true
 relega-tokio = { workspace = true, features = ["serde"], optional = true }
 serde.workspace = true

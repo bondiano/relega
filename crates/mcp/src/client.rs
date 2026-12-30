@@ -448,10 +448,9 @@ impl ClientHandler for RelegaMcpClientHandler {
         }
 
         let remaining_tokens = cfg.max_tokens.saturating_sub(used_tokens);
-        let requested_max = u32::try_from(
-            u64::from(params.max_tokens).min(remaining_tokens.max(1)),
-        )
-        .unwrap_or(params.max_tokens);
+        let requested_max =
+            u32::try_from(u64::from(params.max_tokens).min(remaining_tokens.max(1)))
+                .unwrap_or(params.max_tokens);
 
         let llm_req = LlmRequest {
             model: cfg.default_model.clone(),
@@ -476,8 +475,10 @@ impl ClientHandler for RelegaMcpClientHandler {
             .fetch_add(resp.usage.estimated_cost_microdollars, Ordering::SeqCst);
 
         let text = resp.content.unwrap_or_default();
-        let mut out =
-            CreateMessageResult::new(SamplingMessage::assistant_text(text), cfg.default_model.clone());
+        let mut out = CreateMessageResult::new(
+            SamplingMessage::assistant_text(text),
+            cfg.default_model.clone(),
+        );
         out.stop_reason = Some(String::from(CreateMessageResult::STOP_REASON_END_TURN));
         Ok(out)
     }

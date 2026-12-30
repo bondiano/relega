@@ -20,7 +20,7 @@ futures-core = "0.3"
 parking_lot.workspace = true
 relega-cluster-net.workspace = true
 relega-core = { workspace = true, features = ["std"] }
-relega-inspect-wire.workspace = true
+relega-inspect-wire = { workspace = true, features = ["wire"] }
 relega-storage.workspace = true
 relega-tokio = { workspace = true, features = ["serde"] }
 serde.workspace = true

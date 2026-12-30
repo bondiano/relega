@@ -75,7 +75,7 @@ relega-telegram-client = { path = "crates/telegram-client", version = "0.1.0", d
 relega-telegram-http = { path = "crates/telegram-http", version = "0.1.0" }
 relega-cluster = { path = "crates/cluster", version = "0.1.0" }
 relega-cluster-net = { path = "crates/cluster-net", version = "0.1.0" }
-relega-inspect-wire = { path = "crates/inspect-wire", version = "0.1.0" }
+relega-inspect-wire = { path = "crates/inspect-wire", version = "0.1.0", default-features = false }
 relega-inspect = { path = "crates/inspect", version = "0.1.0" }
 relega-telegram-reqwest = { path = "crates/telegram-reqwest", version = "0.1.0" }
 relega-telegram-ureq = { path = "crates/telegram-ureq", version = "0.1.0" }
@@ -96,7 +96,7 @@ fluent-bundle = "0.16"
 hmac = "0.13"
 http-body = "1"
 insta = "1"
-metrics = "0.24"
+metrics = "0.25"
 miette = "7"
 parking_lot = "0.12"
 pretty_assertions = "1"
@@ -115,7 +115,7 @@ serde_json = { version = "1", default-features = false, features = ["alloc"] }
 tempfile = "3"
 thiserror = { version = "2", default-features = false }
 tokio = { version = "1", features = ["rt"] }
-toml = "0.8"
+toml = "1.2"
 tracing = "0.1"
 unic-langid = "0.9"
 

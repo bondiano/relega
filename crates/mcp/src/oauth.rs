@@ -115,11 +115,7 @@ impl PkceChallenge {
             .duration_since(UNIX_EPOCH)
             .map_or(0_u128, |d| d.as_nanos());
         seed.extend_from_slice(&now_nanos.to_le_bytes());
-        seed.extend_from_slice(
-            &PKCE_COUNTER
-                .fetch_add(1, Ordering::Relaxed)
-                .to_le_bytes(),
-        );
+        seed.extend_from_slice(&PKCE_COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
         for _ in 0..4 {
             let mut hasher = RandomState::new().build_hasher();
             hasher.write(&seed);
@@ -603,7 +599,9 @@ fn verify_single_jwk(jwk: &Jwk, alg: &str, signing_input: &[u8], sig_bytes: &[u8
             return false;
         };
         let signature = Signature::from_bytes(&sig_arr);
-        verifying_key.verify_strict(signing_input, &signature).is_ok()
+        verifying_key
+            .verify_strict(signing_input, &signature)
+            .is_ok()
     } else if alg == "HS256" {
         if jwk.kty != "oct" {
             return false;

@@ -46,11 +46,6 @@ pub use agent::{
     AgentConversation, McpMock, ScriptedLlm, agent_conversation, agent_conversation_with_host,
     mcp_mock,
 };
-#[cfg(feature = "agent")]
-pub use eval::{
-    EvalCase, EvalCaseResult, EvalDataset, EvalFuture, EvalJudge, EvalReport, EvalSuite,
-    EvalTrajectory, JudgeScore, LlmEvalJudge,
-};
 pub use conversation::{
     AlbumPhoto, ButtonHandle, ButtonSlot, Conversation, Failure, Report, conversation,
 };
@@ -59,6 +54,11 @@ pub use dialog_driver::{DialogDriver, DriverError, RenderedButton, media_client,
 #[cfg(feature = "discord")]
 pub use discord::{
     DiscordConversation, DiscordMockTransport, RecordedDiscordTurn, discord_conversation,
+};
+#[cfg(feature = "agent")]
+pub use eval::{
+    EvalCase, EvalCaseResult, EvalDataset, EvalFuture, EvalJudge, EvalReport, EvalSuite,
+    EvalTrajectory, JudgeScore, LlmEvalJudge,
 };
 pub use gate::{Gate, Pause, WaitEntered};
 #[cfg(feature = "omni")]

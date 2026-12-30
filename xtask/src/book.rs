@@ -929,7 +929,7 @@ mod tests {
         .expect("write css");
         fs::write(
             root.join("index.html"),
-            "<html><head><link rel=\"stylesheet\" href=\"/relega/_astro/site.css\"></head><body><a href=\"/relega/api/relega/index.html\">API</a></body></html>",
+            "<html><head><link rel=\"stylesheet\" href=\"/relega/_astro/site.css\"></head><body><a href=\"/relega/rustdoc/relega/index.html\">API</a></body></html>",
         )
         .expect("write ok html");
 

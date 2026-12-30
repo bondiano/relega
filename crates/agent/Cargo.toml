@@ -32,7 +32,6 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 bytes = { workspace = true, optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 relega-core = { workspace = true, default-features = false, features = ["std"] }
-relega-flow = { workspace = true, default-features = false }
 relega-inspect = { workspace = true, optional = true }
 relega-omni = { workspace = true, default-features = false }
 relega-storage.workspace = true

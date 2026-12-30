@@ -15,6 +15,10 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::{
+    AgentError, AgentRunState, AgentTurnOutcome, ChannelStreamSink, ChatMessage,
+    DurableAgentRunner, LlmProvider,
+};
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
@@ -25,10 +29,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use bytes::Bytes;
 use futures_util::stream::unfold;
-use crate::{
-    AgentError, AgentRunState, AgentTurnOutcome, ChannelStreamSink, ChatMessage,
-    DurableAgentRunner, LlmProvider,
-};
 use relega_omni::{ChannelPeer, OmniKey};
 use relega_storage::DurableHost;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -327,10 +327,6 @@ where
         .with_state(state)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "handles Bearer auth, live SSE channel forwarding, DurableAgentRunner launch, and terminal AG-UI event flush"
-)]
 async fn handle_agui_run<P, H>(
     State(state): State<Arc<AgUiState<P, H>>>,
     headers: HeaderMap,
@@ -429,14 +425,7 @@ where
         });
 
         let outcome_res = runner
-            .start_or_resume_with_sink(
-                run_id.clone(),
-                &key,
-                peer,
-                prompt,
-                traceparent,
-                Some(sink),
-            )
+            .start_or_resume_with_sink(run_id.clone(), &key, peer, prompt, traceparent, Some(sink))
             .await;
 
         // `sink` was moved into `start_or_resume_with_sink`, so `frame_rx` closes automatically.

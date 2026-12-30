@@ -1465,13 +1465,15 @@ where
                     let call_id = last_llm_calls
                         .get(&iter_num)
                         .and_then(|calls| calls.get(idx_num))
-                        .map_or_else(|| format!("fork_call_{iter_num}_{idx_num}"), |c| c.id.clone());
+                        .map_or_else(
+                            || format!("fork_call_{iter_num}_{idx_num}"),
+                            |c| c.id.clone(),
+                        );
                     let content = forked_journal
                         .get_completed::<ToolOutput>(&step.step_id)?
                         .map_or_else(String::new, |o| o.content);
-                    rebuilt_messages.push(ChatMessage::tool_result(
-                        call_id, tool_name, content, false,
-                    ));
+                    rebuilt_messages
+                        .push(ChatMessage::tool_result(call_id, tool_name, content, false));
                     let total_for_iter = last_llm_calls.get(&iter_num).map_or(0, Vec::len);
                     last_was_llm_with_pending_tools = idx_num.saturating_add(1) < total_for_iter;
                 }
@@ -2354,7 +2356,9 @@ where
             now_epoch_ms(),
         )?;
         state.status = AgentRunStatus::GuardrailBlocked;
-        state.last_error = Some(format!("{guardrail_stage} guardrail ({category}): {reason}"));
+        state.last_error = Some(format!(
+            "{guardrail_stage} guardrail ({category}): {reason}"
+        ));
         state.trace.push(AgentStepTrace {
             step_id: step_id.to_owned(),
             kind: String::from("guardrail"),

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use relega_agent::{
     AgentConfig, AgentError, AgentRunStatus, AgentTool, AgentTurnOutcome, DurableAgentRunner,
-    ForkOverride, GuardrailPipeline, LlmResponse, TokenUsage, PromptInjectionGuardrail,
+    ForkOverride, GuardrailPipeline, LlmResponse, PromptInjectionGuardrail, TokenUsage,
     ToolApprovalPolicy, ToolCall, ToolContext, ToolError, ToolFuture, ToolOutput, ToolRegistry,
     ToolSchema,
 };
@@ -143,9 +143,7 @@ async fn eval_suite_runs_json_dataset_with_deterministic_checks_and_llm_judge() 
                 tools,
                 host,
             )
-            .with_guardrails(
-                GuardrailPipeline::new().with_input(PromptInjectionGuardrail::new()),
-            )
+            .with_guardrails(GuardrailPipeline::new().with_input(PromptInjectionGuardrail::new()))
         })
         .await
         .expect("eval suite completes");

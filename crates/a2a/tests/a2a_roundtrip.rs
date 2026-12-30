@@ -232,7 +232,11 @@ async fn a2a_discovery_jsonrpc_sse_and_remote_agent_tool_delegation() {
 
     // 5. Parent DurableAgentRunner discovers remote A2A agent as a tool and delegates to it!
     let remote_tool = client
-        .discover_tool(&base_url, "ask_billing_agent", ToolApprovalPolicy::AutoApprove)
+        .discover_tool(
+            &base_url,
+            "ask_billing_agent",
+            ToolApprovalPolicy::AutoApprove,
+        )
         .await
         .expect("discover tool");
     let parent_llm = Arc::new(StreamingLlm(Mutex::new(VecDeque::from([

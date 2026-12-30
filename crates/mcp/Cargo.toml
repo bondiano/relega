@@ -33,7 +33,6 @@ server = [
     "dep:axum",
     "dep:http",
     "dep:reqwest",
-    "dep:tower",
 ]
 
 [dependencies]
@@ -53,7 +52,6 @@ sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
-tower = { version = "0.5", default-features = false, optional = true }
 tracing.workspace = true
 
 [dev-dependencies]

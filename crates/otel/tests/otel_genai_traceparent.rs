@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
 use pretty_assertions::assert_eq;
 use relega_core::scope::TurnScope;
 use relega_otel::{
@@ -53,6 +53,18 @@ fn w3c_traceparent_roundtrips_through_turn_scope_headers_and_durable_envelope() 
     assert!(TraceCarrier::parse("not-a-traceparent", None).is_err());
     let generated = TraceCarrier::generate();
     assert_eq!(generated.trace_id().len(), 32);
+}
+
+fn span_attrs(spans: &[SpanData], name: &str) -> BTreeMap<String, String> {
+    let exported = spans
+        .iter()
+        .find(|s| s.name == name)
+        .unwrap_or_else(|| panic!("missing span {name}"));
+    exported
+        .attributes
+        .iter()
+        .map(|kv| (kv.key.as_str().to_owned(), kv.value.as_str().into_owned()))
+        .collect()
 }
 
 #[test]
@@ -129,15 +141,7 @@ fn genai_spans_propagate_trace_id_and_omit_prompts_by_default() {
         );
     }
 
-    let chat_exported = spans
-        .iter()
-        .find(|s| s.name == "gen_ai.chat")
-        .expect("chat span");
-    let chat_attrs: BTreeMap<String, String> = chat_exported
-        .attributes
-        .iter()
-        .map(|kv| (kv.key.as_str().to_owned(), kv.value.as_str().into_owned()))
-        .collect();
+    let chat_attrs = span_attrs(&spans, "gen_ai.chat");
     assert_eq!(
         chat_attrs.get(attrs::OPERATION_NAME).map(String::as_str),
         Some("chat")
@@ -159,15 +163,7 @@ fn genai_spans_propagate_trace_id_and_omit_prompts_by_default() {
     assert!(!chat_attrs.contains_key(attrs::OUTPUT_MESSAGES));
 
     // Opt-in tool span captured arguments explicitly
-    let tool_exported = spans
-        .iter()
-        .find(|s| s.name == "gen_ai.execute_tool")
-        .expect("tool span");
-    let tool_attrs: BTreeMap<String, String> = tool_exported
-        .attributes
-        .iter()
-        .map(|kv| (kv.key.as_str().to_owned(), kv.value.as_str().into_owned()))
-        .collect();
+    let tool_attrs = span_attrs(&spans, "gen_ai.execute_tool");
     assert_eq!(
         tool_attrs.get(attrs::TOOL_NAME).map(String::as_str),
         Some("refund_payment")

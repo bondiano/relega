@@ -33,4 +33,4 @@ tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sig
 futures-util = { version = "0.3", features = ["sink"] }
 relega-cluster-net = { workspace = true, features = ["test-pki", "worker"] }
 tempfile.workspace = true
-tokio-tungstenite = "0.29"
+tokio-tungstenite = "0.30"
