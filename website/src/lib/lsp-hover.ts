@@ -5,6 +5,7 @@ interface HoverMember {
   name: string;
   sig: string;
   doc?: string;
+  line?: number;
 }
 
 interface HoverEntry {
@@ -50,6 +51,38 @@ interface HoverPayload {
   aliases?: Record<string, string>;
 }
 
+interface RawCrateItem {
+  kind: 'struct' | 'enum' | 'trait' | 'fn' | 'type' | 'const' | 'macro';
+  name: string;
+  module: string;
+  sig: string;
+  cfg?: string;
+  doc: string;
+  summary: string;
+  members?: HoverMember[];
+  methods?: HoverMember[];
+  file: string;
+  line: number;
+}
+
+interface RawCrateModule {
+  name: string;
+  file: string;
+  doc: string;
+  count: number;
+}
+
+interface RawCrateJson {
+  name: string;
+  version: string;
+  description: string;
+  noStd: boolean;
+  relDir: string;
+  crateDoc?: string;
+  modules: RawCrateModule[];
+  items: RawCrateItem[];
+}
+
 const GUIDE_TITLES: Record<Locale, Record<string, string>> = {
   en: {
     architecture: 'Architecture',
@@ -58,14 +91,30 @@ const GUIDE_TITLES: Record<Locale, Record<string, string>> = {
     cluster: 'Cluster',
     flows: 'Flows',
     dialogs: 'Dialogs',
+    scenes: 'Scenes',
+    router: 'Router',
+    client: 'Client',
+    replies: 'Replies',
+    'dependency-injection': 'DI & Grants',
+    'telegram-guide': 'Telegram Guide',
+    'bot-api-10.5': 'Bot API 10.5',
+    'flood-limits': 'Flood Limits',
+    transformers: 'Transformers',
+    'telegram-business': 'Business',
+    proxy: 'Proxy',
+    scaling: 'Scaling',
+    reliability: 'Reliability',
     dsl: 'DSL',
     testing: 'Testing',
     agents: 'AI Agents',
     mcp: 'MCP',
+    protocols: 'AG-UI & A2A',
     otel: 'Telemetry',
     'omni-channel': 'Omni-Channel',
     'discord-guide': 'Discord',
+    'discord-dsl': 'Discord DSL',
     esp32: 'ESP32',
+    'portable-agents': 'Portable Agents',
   },
   ru: {
     architecture: 'Архитектура',
@@ -74,16 +123,100 @@ const GUIDE_TITLES: Record<Locale, Record<string, string>> = {
     cluster: 'Кластер',
     flows: 'Потоки',
     dialogs: 'Диалоги',
+    scenes: 'Сцены',
+    router: 'Роутер',
+    client: 'Клиент',
+    replies: 'Ответы',
+    'dependency-injection': 'DI и права',
+    'telegram-guide': 'Telegram',
+    'bot-api-10.5': 'Bot API 10.5',
+    'flood-limits': 'Лимиты',
+    transformers: 'Трансформеры',
+    'telegram-business': 'Business',
+    proxy: 'Прокси',
+    scaling: 'Масштабирование',
+    reliability: 'Надёжность',
     dsl: 'DSL',
     testing: 'Тестирование',
     agents: 'AI-агенты',
     mcp: 'MCP',
+    protocols: 'AG-UI и A2A',
     otel: 'Телеметрия',
     'omni-channel': 'Омниканальность',
     'discord-guide': 'Discord',
+    'discord-dsl': 'Discord DSL',
     esp32: 'ESP32',
+    'portable-agents': 'Переносимость',
   },
 };
+
+function inferGuideSlug(crateName: string, moduleName?: string, itemName?: string): string | undefined {
+  const mod = moduleName || '';
+  if (crateName === 'relega-core') {
+    if (mod.startsWith('router')) return 'router';
+    if (mod.startsWith('scene')) return 'scenes';
+    if (mod.startsWith('format') || mod.startsWith('text')) return 'replies';
+    if (mod.startsWith('scope') || mod.startsWith('di') || itemName === 'Grant' || itemName === 'Provides' || itemName === 'Res') {
+      return 'dependency-injection';
+    }
+    if (mod.startsWith('wait') || mod.startsWith('middleware')) return 'operations';
+    return 'architecture';
+  }
+  if (crateName === 'relega-flow') {
+    if (mod.includes('dialog')) return 'dialogs';
+    return 'flows';
+  }
+  if (crateName === 'relega-tokio') {
+    if (mod.includes('queue') || mod.includes('rate')) return 'flood-limits';
+    if (mod.includes('durable')) return 'storage';
+    if (mod.includes('polling') || mod.includes('webhook')) return 'telegram-guide';
+    return 'operations';
+  }
+  if (crateName === 'relega-agent') {
+    if (mod.includes('agui')) return 'protocols';
+    return 'agents';
+  }
+  const byCrate: Record<string, string> = {
+    'relega-storage': 'storage',
+    'relega-sqlite': 'storage',
+    'relega-postgres': 'storage',
+    'relega-redis': 'storage',
+    'relega-cluster': 'cluster',
+    'relega-cluster-net': 'cluster',
+    'relega-cluster-telegram': 'cluster',
+    'relega-cluster-discord': 'cluster',
+    'relega-macros': 'dsl',
+    'relega-i18n': 'dsl',
+    'relega-testing': 'testing',
+    'relega-observer': 'operations',
+    'relega-inspect': 'operations',
+    'relega-inspect-wire': 'operations',
+    'relega-mcp': 'mcp',
+    'relega-a2a': 'protocols',
+    'relega-otel': 'otel',
+    'relega-omni': 'omni-channel',
+    'relega-device': 'esp32',
+    'relega-axum': 'operations',
+    'relega-telegram-client': 'client',
+    'relega-telegram-http': 'client',
+    'relega-telegram-reqwest': 'client',
+    'relega-telegram-ureq': 'client',
+    'relega-telegram-types': 'bot-api-10.5',
+    'relega-telegram-webapp': 'telegram-guide',
+    'relega-discord': 'discord-guide',
+    'relega-discord-client': 'discord-guide',
+    'relega-discord-gateway': 'discord-guide',
+    'relega-discord-http': 'discord-guide',
+    'relega-discord-types': 'discord-guide',
+    'relega-discord-cache': 'discord-guide',
+    'relega-discord-ratelimit': 'discord-guide',
+    'relega-discord-reqwest': 'discord-guide',
+    'relega-discord-ureq': 'discord-guide',
+    'relega-discord-voice': 'discord-guide',
+    'relega-discord-activities': 'discord-guide',
+  };
+  return byCrate[crateName];
+}
 
 const COPY = {
   en: {
@@ -217,6 +350,34 @@ function highlightRustSig(code: string): string {
   return out;
 }
 
+function trimHoverDoc(doc: string): string {
+  if (!doc) return '';
+  const lines = doc.split('\n');
+  const out: string[] = [];
+  let len = 0;
+  let inCode = false;
+  for (const raw of lines) {
+    const t = raw.trim();
+    if (t.startsWith('```')) {
+      if (out.length > 0) break;
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode) continue;
+    if (/^#{1,3}\s+/.test(t) && out.length > 0) break;
+    if (!t) {
+      if (out.length > 0 && out[out.length - 1] !== '') out.push('');
+      if (len > 260) break;
+      continue;
+    }
+    out.push(t);
+    len += t.length;
+    if (len > 520) break;
+  }
+  while (out.length && out[out.length - 1] === '') out.pop();
+  return out.join('\n').trim();
+}
+
 function renderHoverInlineDoc(md: string): string {
   const escaped = escapeHtml(md);
   return escaped
@@ -248,7 +409,8 @@ function renderHoverMarkdown(md: string): string {
 
 let mounted = false;
 let payloadPromise: Promise<HoverPayload | null> | null = null;
-const crateFallbackCache = new Map<string, Promise<HoverEntry | null>>();
+const crateJsonCache = new Map<string, Promise<RawCrateJson | null>>();
+const resolvedEntryCache = new Map<string, HoverEntry | null>();
 
 function loadHoverPayload(): Promise<HoverPayload | null> {
   if (!payloadPromise) {
@@ -259,50 +421,156 @@ function loadHoverPayload(): Promise<HoverPayload | null> {
   return payloadPromise;
 }
 
+function loadCrateJson(crateName: string): Promise<RawCrateJson | null> {
+  let promise = crateJsonCache.get(crateName);
+  if (!promise) {
+    promise = fetch(`${SITE_BASE}/api-data/crates/${encodeURIComponent(crateName)}.json`)
+      .then((res) => (res.ok ? (res.json() as Promise<RawCrateJson>) : null))
+      .catch(() => null);
+    crateJsonCache.set(crateName, promise);
+  }
+  return promise;
+}
+
+function buildEntryFromCrate(
+  crateData: RawCrateJson,
+  itemName: string,
+  memberName?: string,
+): HoverEntry | null {
+  const rustCrate = crateData.name.replace(/-/g, '_');
+
+  // Module target: `mod:<modName>`
+  if (itemName.startsWith('mod:')) {
+    const modName = itemName.slice(4);
+    const modInfo = crateData.modules.find((m) => m.name === modName);
+    return {
+      kind: 'mod',
+      name: modName,
+      path: `${rustCrate}::${modName}`,
+      crate: crateData.name,
+      module: modName,
+      sig: `pub mod ${modName}`,
+      doc: trimHoverDoc(modInfo?.doc || crateData.description),
+      file: modInfo?.file || `${crateData.relDir}/src/lib.rs`,
+      line: 1,
+      apiCrate: crateData.name,
+      apiMod: modName,
+      docSlug: inferGuideSlug(crateData.name, modName),
+    };
+  }
+
+  const it = crateData.items.find((x) => x.name === itemName);
+  if (!it) return null;
+
+  const modPath = it.module === 'root' ? '' : `::${it.module}`;
+  const fullPath = `${rustCrate}${modPath}::${it.name}`;
+  const docSlug = inferGuideSlug(crateData.name, it.module === 'root' ? '' : it.module, it.name);
+
+  if (memberName) {
+    const member = (it.members || []).find((m) => m.name === memberName);
+    const method = !member ? (it.methods || []).find((m) => m.name === memberName) : undefined;
+    const target = member ?? method;
+    if (target) {
+      const isConst = Boolean(method && /^pub\s+const\s+/.test(target.sig));
+      const mKind: HoverEntry['kind'] = member
+        ? it.kind === 'enum'
+          ? 'variant'
+          : it.kind === 'trait'
+            ? 'method'
+            : 'field'
+        : isConst
+          ? 'const'
+          : 'method';
+      return {
+        kind: mKind,
+        name: target.name,
+        parent: it.name,
+        path: `${fullPath}::${target.name}`,
+        crate: crateData.name,
+        module: it.module === 'root' ? '' : it.module,
+        sig:
+          mKind === 'variant'
+            ? `${it.name}::${target.sig}`
+            : mKind === 'field'
+              ? `pub ${target.sig}`
+              : target.sig,
+        parentSig: it.sig,
+        doc: target.doc || trimHoverDoc(it.summary || it.doc),
+        file: it.file,
+        line: target.line || it.line,
+        apiCrate: crateData.name,
+        apiItem: it.name,
+        docSlug,
+      };
+    }
+  }
+
+  const membersPreview = (it.members || []).slice(0, 6);
+  const methodsPreview = !membersPreview.length ? (it.methods || []).slice(0, 5) : [];
+
+  return {
+    kind: it.kind,
+    name: it.name,
+    path: fullPath,
+    crate: crateData.name,
+    module: it.module === 'root' ? '' : it.module,
+    sig: it.sig,
+    cfg: it.cfg,
+    doc: trimHoverDoc(it.doc || it.summary),
+    members: membersPreview.length ? membersPreview : undefined,
+    membersTotal: it.members?.length,
+    methods: methodsPreview.length ? methodsPreview : undefined,
+    methodsTotal: it.methods?.length,
+    file: it.file,
+    line: it.line,
+    apiCrate: crateData.name,
+    apiItem: it.name,
+    docSlug,
+  };
+}
+
 async function resolveEntry(symId: string): Promise<HoverEntry | null> {
+  if (resolvedEntryCache.has(symId)) {
+    return resolvedEntryCache.get(symId) ?? null;
+  }
+
+  // 1. Direct crate-scoped doc symbol (`relega-core::Router` or `relega-core::Router::layer` or `relega-macros::#[derive(BotCommands)]`)
+  const crateMatch = symId.match(/^(relega(?:-[a-z0-9-]+)?)::(.+)$/);
+  if (crateMatch) {
+    const [, crateName, rest] = crateMatch;
+    // Check prebuilt lsp-hover.json first if it explicitly carries this key (e.g. `relega-cluster::sim::Network`)
+    const payload = await loadHoverPayload();
+    if (payload?.entries[symId]) {
+      resolvedEntryCache.set(symId, payload.entries[symId]);
+      return payload.entries[symId];
+    }
+
+    const sepIdx = rest.indexOf('::');
+    const itemName = sepIdx === -1 ? rest : rest.slice(0, sepIdx);
+    const memberName = sepIdx === -1 ? undefined : rest.slice(sepIdx + 2);
+    const crateData = await loadCrateJson(crateName);
+    const entry = crateData ? buildEntryFromCrate(crateData, itemName, memberName) : null;
+    resolvedEntryCache.set(symId, entry);
+    return entry;
+  }
+
+  // 2. Prebuilt course/crate/internal/DSL hover index
   const payload = await loadHoverPayload();
   if (payload) {
     const direct = payload.entries[symId];
-    if (direct) return direct;
+    if (direct) {
+      resolvedEntryCache.set(symId, direct);
+      return direct;
+    }
     const aliased = payload.aliases?.[symId];
-    if (aliased && payload.entries[aliased]) return payload.entries[aliased];
+    if (aliased && payload.entries[aliased]) {
+      resolvedEntryCache.set(symId, payload.entries[aliased]);
+      return payload.entries[aliased];
+    }
   }
 
-  // Fallback for ad-hoc `relega-crate::ItemName` symbols not in the prebuilt course subset
-  const m = symId.match(/^(relega(?:-[a-z0-9-]+)?)::([A-Za-z0-9_!]+)$/);
-  if (!m) return null;
-  const [, crateName, itemName] = m;
-  const cacheKey = `${crateName}::${itemName}`;
-  if (!crateFallbackCache.has(cacheKey)) {
-    crateFallbackCache.set(
-      cacheKey,
-      fetch(`${SITE_BASE}/api-data/crates/${encodeURIComponent(crateName)}.json`)
-        .then((res) => (res.ok ? res.json() : null))
-        .then((crateData) => {
-          if (!crateData?.items) return null;
-          const it = crateData.items.find((x: { name: string }) => x.name === itemName);
-          if (!it) return null;
-          const modPath = it.module === 'root' ? '' : `::${it.module}`;
-          return {
-            kind: it.kind,
-            name: it.name,
-            path: `${crateName.replace(/-/g, '_')}${modPath}::${it.name}`,
-            crate: crateName,
-            module: it.module === 'root' ? '' : it.module,
-            sig: it.sig,
-            doc: it.summary || it.doc || '',
-            members: (it.members || []).slice(0, 6),
-            membersTotal: it.members?.length,
-            file: it.file,
-            line: it.line,
-            apiCrate: crateName,
-            apiItem: it.name,
-          } as HoverEntry;
-        })
-        .catch(() => null),
-    );
-  }
-  return crateFallbackCache.get(cacheKey)!;
+  resolvedEntryCache.set(symId, null);
+  return null;
 }
 
 function buildApiLink(locale: Locale, entry: HoverEntry): string | null {
@@ -317,11 +585,47 @@ function buildApiLink(locale: Locale, entry: HoverEntry): string | null {
 function buildGuideLink(locale: Locale, docSlug?: string): { href: string; label: string } | null {
   if (!docSlug) return null;
   const prefix = locale === 'ru' ? '/ru' : '';
+  const href = withBase(`${prefix}/docs/${docSlug}/`);
+  // Don't show a redundant "Guide: X" pill when the reader is already on that exact guide page
+  const current = window.location.pathname.replace(/\/+$/, '');
+  const target = href.replace(/\/+$/, '');
+  if (current === target) return null;
   const title = GUIDE_TITLES[locale][docSlug] ?? docSlug;
   return {
-    href: withBase(`${prefix}/docs/${docSlug}/`),
+    href,
     label: `${COPY[locale].guidePrefix} ${title}`,
   };
+}
+
+function prefetchPageSymbols() {
+  const syms = document.querySelectorAll<HTMLElement>('[data-sym]');
+  if (!syms.length) return;
+  let needsHoverPayload = false;
+  const crateCounts = new Map<string, number>();
+
+  syms.forEach((el) => {
+    const id = el.dataset.sym;
+    if (!id) return;
+    const m = id.match(/^(relega(?:-[a-z0-9-]+)?)::/);
+    if (m) {
+      crateCounts.set(m[1], (crateCounts.get(m[1]) || 0) + 1);
+    } else {
+      needsHoverPayload = true;
+    }
+  });
+
+  if (needsHoverPayload) {
+    void loadHoverPayload();
+  }
+
+  // Prefetch the top 3 most referenced crates on the current page so first hover is instant
+  const topCrates = [...crateCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([name]) => name);
+  for (const name of topCrates) {
+    void loadCrateJson(name);
+  }
 }
 
 export function mountLspHover(locale: Locale): void {
@@ -330,12 +634,11 @@ export function mountLspHover(locale: Locale): void {
 
   const t = COPY[locale];
 
-  // Prefetch hover data smoothly when the browser is idle so first hover is instant
   if ('requestIdleCallback' in window) {
     (window as Window & { requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number })
-      .requestIdleCallback(() => void loadHoverPayload(), { timeout: 1500 });
+      .requestIdleCallback(() => prefetchPageSymbols(), { timeout: 1500 });
   } else {
-    window.setTimeout(() => void loadHoverPayload(), 600);
+    window.setTimeout(() => prefetchPageSymbols(), 600);
   }
 
   const card = document.createElement('div');
@@ -346,7 +649,6 @@ export function mountLspHover(locale: Locale): void {
   document.body.appendChild(card);
 
   let activeAnchor: HTMLElement | null = null;
-  let activeSymId: string | null = null;
   let openTimer: number | null = null;
   let closeTimer: number | null = null;
   let openScrollY = 0;
@@ -369,7 +671,6 @@ export function mountLspHover(locale: Locale): void {
       activeAnchor.classList.remove('is-lsp-active');
     }
     activeAnchor = null;
-    activeSymId = null;
     card.classList.remove('is-visible');
     card.setAttribute('aria-hidden', 'true');
     card.hidden = true;
@@ -382,9 +683,8 @@ export function mountLspHover(locale: Locale): void {
     const margin = 12;
     const gap = 8;
 
-    // Measure actual card height while hidden-opacity but laid out
     const cardRect = card.getBoundingClientRect();
-    const cardW = cardRect.width || Math.min(460, vw - margin * 2);
+    const cardW = cardRect.width || Math.min(492, vw - margin * 2);
     const cardH = cardRect.height || 220;
 
     const spaceBelow = vh - rect.bottom - margin;
@@ -518,7 +818,6 @@ export function mountLspHover(locale: Locale): void {
       activeAnchor.classList.remove('is-lsp-active');
     }
     activeAnchor = anchor;
-    activeSymId = symId;
     activeAnchor.classList.add('is-lsp-active');
     openScrollY = window.scrollY;
 
@@ -654,7 +953,6 @@ export function mountLspHover(locale: Locale): void {
     { passive: true },
   );
 
-  // Close popover if user clicks anywhere outside the card & active symbol
   document.addEventListener('pointerdown', (ev) => {
     if (card.hidden) return;
     const target = ev.target instanceof Element ? ev.target : null;

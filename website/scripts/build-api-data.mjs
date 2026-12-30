@@ -52,6 +52,7 @@ const LAYER_GROUPS = [
         'relega-omni',
         'relega-agent',
         'relega-mcp',
+        'relega-a2a',
         'relega-tokio',
         'relega-axum',
         'relega-otel',
@@ -465,6 +466,7 @@ function parseRustFile(absPath, relPath, moduleName) {
   let cfgBuf = [];
   let isMacroExport = false;
   let procMacroKind = null;
+  let procMacroDeriveName = null;
   let inBlockComment = false;
 
   for (let i = 0; i < lines.length; i++) {
@@ -491,7 +493,13 @@ function parseRustFile(absPath, relPath, moduleName) {
         if (mCfg) cfgBuf.push(mCfg[1]);
         if (/^#\[macro_export\]/.test(t)) isMacroExport = true;
         const mProc = t.match(/^#\[(proc_macro(?:_derive|_attribute)?)\b/);
-        if (mProc) procMacroKind = mProc[1];
+        if (mProc) {
+          procMacroKind = mProc[1];
+          if (mProc[1] === 'proc_macro_derive') {
+            const mDerive = t.match(/^#\[proc_macro_derive\(\s*([A-Za-z0-9_]+)/);
+            procMacroDeriveName = mDerive ? mDerive[1] : null;
+          }
+        }
         continue;
       }
       if (!t || t.startsWith('//!') || t.startsWith('//')) {
@@ -500,6 +508,7 @@ function parseRustFile(absPath, relPath, moduleName) {
           cfgBuf = [];
           isMacroExport = false;
           procMacroKind = null;
+          procMacroDeriveName = null;
         }
         continue;
       }
@@ -516,6 +525,7 @@ function parseRustFile(absPath, relPath, moduleName) {
         cfgBuf = [];
         isMacroExport = false;
         procMacroKind = null;
+        procMacroDeriveName = null;
       }
       // Inherent impl block (`impl<...> TypeName<...> { ... }`, excluding `impl Trait for Type`)
       else if (/^impl(?:\s*<|\s+)/.test(t)) {
@@ -552,6 +562,18 @@ function parseRustFile(absPath, relPath, moduleName) {
             }
             if (mt.startsWith('#[') || mt.startsWith('//') || !mt) {
               if (!mt) mDoc = [];
+              continue;
+            }
+            const mAssocConst = mt.match(/^pub\s+const\s+([A-Z][A-Za-z0-9_]*)\s*:/);
+            if (mAssocConst) {
+              const constSig = collectSignature(block, k, false).replace(/\s*=\s*.+$/, '');
+              methods.push({
+                name: mAssocConst[1],
+                sig: constSig,
+                doc: firstSummaryLine(cleanDocLines(mDoc)),
+                line: i + k + 1,
+              });
+              mDoc = [];
               continue;
             }
             const mFn = mt.match(/^pub\s+(?:(?:async|const|unsafe)\s+)*fn\s+([a-zA-Z0-9_]+)/);
@@ -644,8 +666,14 @@ function parseRustFile(absPath, relPath, moduleName) {
 
         if (procMacroKind && mFn) {
           kind = 'macro';
-          name = procMacroKind === 'proc_macro_derive' ? `#[derive(${mFn[1]})]` : `${mFn[1]}!`;
-          sig = `#[${procMacroKind}] ${collectSignature(lines, i, true)}`;
+          name =
+            procMacroKind === 'proc_macro_derive'
+              ? `#[derive(${procMacroDeriveName || mFn[1]})]`
+              : `${mFn[1]}!`;
+          sig =
+            procMacroKind === 'proc_macro_derive' && procMacroDeriveName
+              ? `#[proc_macro_derive(${procMacroDeriveName})] ${collectSignature(lines, i, true)}`
+              : `#[${procMacroKind}] ${collectSignature(lines, i, true)}`;
         } else if (mStruct) {
           kind = 'struct';
           name = mStruct[1];
@@ -702,11 +730,13 @@ function parseRustFile(absPath, relPath, moduleName) {
         cfgBuf = [];
         isMacroExport = false;
         procMacroKind = null;
+        procMacroDeriveName = null;
       } else {
         docBuf = [];
         cfgBuf = [];
         isMacroExport = false;
         procMacroKind = null;
+        procMacroDeriveName = null;
       }
     }
 
@@ -1263,8 +1293,42 @@ function buildLspHoverIndex(parsedCrates) {
     JSON.stringify({ entries, aliases: manifest.aliases || {} }),
     'utf8'
   );
+
+  // Also emit build-time full-workspace doc symbol lookup table (used ONLY by Astro Rehype at build time)
+  const docItems = {};
+  for (const crate of parsedCrates) {
+    for (const item of crate.items) {
+      const list = docItems[item.name] || (docItems[item.name] = []);
+      const memberNames = [];
+      for (const m of item.members || []) memberNames.push(m.name);
+      for (const m of item.methods || []) {
+        if (!memberNames.includes(m.name)) memberNames.push(m.name);
+      }
+      list.push({
+        crate: crate.name,
+        kind: item.kind,
+        module: item.module === 'root' ? '' : item.module,
+        members: memberNames.length ? memberNames : undefined,
+      });
+    }
+  }
+
+  writeFileSync(
+    path.join(outDir, 'doc-symbols.json'),
+    JSON.stringify({
+      crates: parsedCrates.map((c) => c.name),
+      crateGuides: manifest.crateGuides || {},
+      items: docItems,
+      internals: manifest.internals || {},
+      dslMarkers: manifest.dslMarkers || {},
+      qualifiedOnly: manifest.qualifiedOnly || {},
+      aliases: manifest.aliases || {},
+    }),
+    'utf8'
+  );
+
   console.log(
-    `Emitted LSP hover index (${Object.keys(entries).length} symbols, ${Object.keys(manifest.aliases || {}).length} aliases) into website/public/api-data/lsp-hover.json`
+    `Emitted LSP hover index (${Object.keys(entries).length} symbols, ${Object.keys(manifest.aliases || {}).length} aliases) & doc-symbols (${Object.keys(docItems).length} unique names) into website/public/api-data/`
   );
 }
 

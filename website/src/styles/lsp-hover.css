@@ -15,6 +15,8 @@ code.inline-code--compound {
 }
 
 code.inline-code--sym {
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
   border-color: color-mix(in srgb, var(--relega-accent) 26%, var(--relega-code-border));
   background: color-mix(in srgb, var(--relega-accent) 5%, var(--relega-surface));
   transition:
@@ -63,6 +65,57 @@ span.relega-sym.is-lsp-active {
 
 span.relega-sym--static {
   cursor: help;
+}
+
+/* Starlight Markdown docs harmonization */
+.sl-markdown-content a.relega-sym,
+.sl-markdown-content a.relega-sym:visited {
+  font-weight: 500;
+}
+
+.sl-markdown-content :not(pre) > code.inline-code--sym {
+  border-color: color-mix(in srgb, var(--relega-accent) 26%, var(--relega-code-border));
+  background: color-mix(in srgb, var(--relega-accent) 5%, var(--relega-surface));
+}
+
+.sl-markdown-content :not(pre) > code.inline-code--compound {
+  border-color: color-mix(in srgb, var(--relega-accent) 24%, var(--relega-code-border));
+  background: color-mix(in srgb, var(--relega-accent) 4%, var(--relega-surface));
+}
+
+.sl-markdown-content :not(pre) > code.inline-code--sym:hover,
+.sl-markdown-content :not(pre) > code.inline-code--sym:has(.is-lsp-active),
+.sl-markdown-content :not(pre) > code.inline-code--compound:has(.is-lsp-active) {
+  border-color: var(--relega-accent);
+  background: var(--relega-tint);
+}
+
+.sl-markdown-content a.relega-sym--existing {
+  text-decoration: none;
+}
+
+.sl-markdown-content a.relega-sym--existing > code {
+  color: var(--relega-accent);
+  background: color-mix(in srgb, var(--relega-accent) 6%, var(--relega-surface));
+  border-color: color-mix(in srgb, var(--relega-accent) 28%, var(--relega-code-border));
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+  text-decoration-color: color-mix(in srgb, var(--relega-accent) 62%, transparent);
+  transition:
+    border-color 120ms var(--relega-ease),
+    background-color 120ms var(--relega-ease),
+    color 120ms var(--relega-ease);
+}
+
+.sl-markdown-content a.relega-sym--existing:hover > code,
+.sl-markdown-content a.relega-sym--existing:focus-visible > code,
+.sl-markdown-content a.relega-sym--existing.is-lsp-active > code {
+  color: var(--relega-accent-hover);
+  background: var(--relega-tint);
+  border-color: var(--relega-accent);
+  text-decoration-style: solid;
 }
 
 /* Inline code inside headings shouldn't inflate height awkwardly */

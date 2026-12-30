@@ -20,6 +20,7 @@
     "relega-inspect-wire": "operations",
     "relega-agent": "agents",
     "relega-mcp": "mcp",
+    "relega-a2a": "protocols",
     "relega-otel": "otel",
     "relega-omni": "omni-channel",
     "relega-discord": "discord-guide",
@@ -78,6 +79,7 @@
 
     "durable_flow!": { "crate": "relega-macros", "docSlug": "flows" },
     "durable_dialog!": { "crate": "relega-macros", "docSlug": "dialogs" },
+    "actor!": { "crate": "relega-macros", "docSlug": "dsl" },
 
     "Worker": { "crate": "relega-cluster", "docSlug": "cluster" },
     "ClusterAggregate": { "crate": "relega-cluster-net", "docSlug": "cluster" },
@@ -191,6 +193,7 @@
     "evolve": "Aggregate::evolve",
     "OutboxSpecs": "OutboxSpec",
     "#[durable_dialog]": "durable_dialog!",
+    "#[actor]": "actor!",
     "CompactShard": "CompactShardRequest",
     "Reconcile::ConfirmDelivered": "ReconcileAction::ConfirmDelivered",
     "Reconcile::RequeuePending": "ReconcileAction::RequeuePending",

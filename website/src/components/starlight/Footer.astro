@@ -16,6 +16,13 @@ const t = UI_COPY[locale];
   <SiteFooter locale={locale} />
 </footer>
 
+<script>
+  import { mountLspHover } from '../../lib/lsp-hover';
+  import { localeFromPath } from '../../lib/site';
+
+  mountLspHover(localeFromPath(window.location.pathname));
+</script>
+
 <script is:inline>
   (() => {
     document.querySelectorAll('.sl-markdown-content table').forEach((table) => {
