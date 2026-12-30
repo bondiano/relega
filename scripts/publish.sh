@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Topological crates.io release script for all 43 publishable crates in the Relega workspace.
+# Topological crates.io release script for all 45 publishable crates in the Relega workspace.
 #
 # Usage:
 #   ./scripts/publish.sh --list       # Print exact topological publish order
-#   ./scripts/publish.sh --dry-run    # Verify packaging for all 43 crates + dry-run publish for leaf crates
-#   ./scripts/publish.sh --execute    # Publish all 43 crates in strict DAG order (uses CARGO_REGISTRY_TOKEN or ~/.cargo/credentials.toml)
+#   ./scripts/publish.sh --dry-run    # Verify packaging for all 45 crates + dry-run publish for leaf crates
+#   ./scripts/publish.sh --execute    # Publish all 45 crates in strict DAG order (uses CARGO_REGISTRY_TOKEN or ~/.cargo/credentials.toml)
 #
 # Environment variables:
 #   PUBLISH_DELAY_SECS=5    Minimum seconds to wait after sparse-index visibility (default: 5)
@@ -46,7 +46,7 @@ LEAF_CRATES=(
   relega-cli
 )
 
-# All 43 publishable crates in strict dependency order.
+# All 45 publishable crates in strict dependency order.
 # New crates that unblock dependents (`relega-inspect-wire`, `relega-otel`, `relega-agent`,
 # `relega-a2a`, `relega-mcp`, `relega-voice`) are interleaved naturally so crates.io
 # rate-limit windows overlap with existing crate publishes.
@@ -93,7 +93,9 @@ ALL_CRATES=(
   relega-observer
   # Tier 6: Omni-Channel & AI agent stack
   relega-omni
+  relega-slack
   relega-agent
+  relega-sandbox
   relega-a2a
   relega-mcp
   relega-voice

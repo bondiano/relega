@@ -100,6 +100,7 @@ impl LlmProvider for ScriptedSamplingLlm {
             .ok_or_else(|| ProviderError::Api {
                 status: 500,
                 message: String::from("sampling queue empty"),
+                retry_after_ms: None,
             });
         Box::pin(async move { next })
     }
@@ -208,6 +209,7 @@ async fn mcp_resources_prompts_elicitation_and_budget_capped_sampling() {
                 input_tokens: 25,
                 output_tokens: 10,
                 estimated_cost_microdollars: 80,
+                ..TokenUsage::default()
             },
             ..LlmResponse::default()
         },
@@ -283,7 +285,10 @@ async fn mcp_resources_prompts_elicitation_and_budget_capped_sampling() {
         .await
         .expect("get prompt");
     assert_eq!(chat_msgs.len(), 2);
-    assert!(matches!(&chat_msgs[0], ChatMessage::User { content } if content.contains("billing")));
+    assert!(
+        matches!(&chat_msgs[0], ChatMessage::User { .. })
+            && chat_msgs[0].text_content().contains("billing")
+    );
     assert!(
         matches!(&chat_msgs[1], ChatMessage::Assistant { content: Some(c), .. } if c.contains("billing"))
     );

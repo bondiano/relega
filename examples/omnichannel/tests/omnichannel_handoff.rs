@@ -326,13 +326,13 @@ async fn single_sqlite_bot_runs_across_telegram_discord_and_web_with_forms_i18n_
     assert_eq!(dc_cmt.state.state.tickets[1].comments.len(), 1);
     assert_eq!(
         dc_cmt.state.state.tickets[1].comments[0].channel,
-        OmniChannel::Discord
+        OmniChannel::DISCORD
     );
 
     // 6. Link Web via Axum router, inspect HTML/meta/healthz, and resolve ticket #2 on Web!
     let web_tok = runtime
         .linker()
-        .begin_link(&ChannelUserId::Discord(2002), Duration::from_secs(60))
+        .begin_link(&ChannelUserId::discord(2002), Duration::from_secs(60))
         .await
         .expect("web link tok");
     let app = web_router_with_channels(
@@ -392,9 +392,9 @@ async fn single_sqlite_bot_runs_across_telegram_discord_and_web_with_forms_i18n_
     assert_eq!(
         tg_status.state.state.channels_seen,
         vec![
-            OmniChannel::Telegram,
-            OmniChannel::Discord,
-            OmniChannel::Web
+            OmniChannel::TELEGRAM,
+            OmniChannel::DISCORD,
+            OmniChannel::WEB
         ]
     );
 }

@@ -8,17 +8,24 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use relega_agent::{AgentTurnOutcome, DurableAgentRunner, LlmProvider};
+use relega_agent::{
+    AgentTurnOutcome, DurableAgentRunner, HttpResilienceConfig, LlmProvider,
+    is_retryable_http_status, parse_retry_after,
+};
 use relega_omni::{ChannelPeer, OmniKey};
 use relega_storage::DurableHost;
 #[cfg(feature = "providers")]
-use reqwest::Client;
-#[cfg(feature = "providers")]
 use reqwest::multipart::{Form, Part};
+#[cfg(feature = "providers")]
+use reqwest::{Client, RequestBuilder};
 #[cfg(feature = "providers")]
 use secrecy::{ExposeSecret as _, SecretString};
 #[cfg(feature = "providers")]
 use serde_json::{Value, json};
+#[cfg(feature = "providers")]
+use tokio::time::sleep;
+#[cfg(feature = "providers")]
+use tracing::warn;
 
 use crate::VoiceError;
 use crate::audio::{AudioFormat, AudioFrame, encode_wav_pcm16};
@@ -59,11 +66,88 @@ pub trait TtsProvider: Send + Sync {
     ) -> ProviderFuture<'a, Result<Vec<AudioFrame>, VoiceError>>;
 }
 
+#[cfg(feature = "providers")]
+fn build_voice_http_client(resilience: &HttpResilienceConfig) -> Client {
+    Client::builder()
+        .connect_timeout(resilience.connect_timeout)
+        .timeout(resilience.request_timeout)
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+#[cfg(feature = "providers")]
+async fn send_voice_http_with_retry<F>(
+    provider_label: &str,
+    resilience: &HttpResilienceConfig,
+    mut build_req: F,
+) -> Result<Vec<u8>, VoiceError>
+where
+    F: FnMut() -> Result<RequestBuilder, VoiceError>,
+{
+    let mut attempt = 0_u32;
+    loop {
+        let req = build_req()?;
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let status_u16 = status.as_u16();
+                let retry_after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_retry_after);
+                let body = resp.bytes().await.map_err(|e| {
+                    VoiceError::Provider(format!("{provider_label} body read failed: {e}"))
+                })?;
+                if status.is_success() {
+                    return Ok(body.to_vec());
+                }
+                if attempt < resilience.max_retries && is_retryable_http_status(status_u16) {
+                    let delay = resilience.backoff_delay(attempt, retry_after);
+                    warn!(
+                        provider = provider_label,
+                        status = status_u16,
+                        attempt = attempt + 1,
+                        delay_ms = delay.as_millis(),
+                        "retrying transient voice provider HTTP error"
+                    );
+                    attempt += 1;
+                    sleep(delay).await;
+                    continue;
+                }
+                return Err(VoiceError::Provider(format!(
+                    "{provider_label} HTTP {status}: {}",
+                    String::from_utf8_lossy(&body)
+                )));
+            }
+            Err(err) => {
+                if attempt < resilience.max_retries {
+                    let delay = resilience.backoff_delay(attempt, None);
+                    warn!(
+                        provider = provider_label,
+                        attempt = attempt + 1,
+                        delay_ms = delay.as_millis(),
+                        error = %err,
+                        "retrying transient voice provider transport error"
+                    );
+                    attempt += 1;
+                    sleep(delay).await;
+                    continue;
+                }
+                return Err(VoiceError::Provider(format!(
+                    "{provider_label} request failed: {err}"
+                )));
+            }
+        }
+    }
+}
+
 /// `OpenAI` Whisper / `gpt-4o-transcribe` multipart HTTP STT provider.
 #[cfg(feature = "providers")]
 #[derive(Clone)]
 pub struct OpenAiWhisperStt {
     client: Client,
+    resilience: HttpResilienceConfig,
     base_url: String,
     api_key: SecretString,
     model: String,
@@ -71,15 +155,26 @@ pub struct OpenAiWhisperStt {
 
 #[cfg(feature = "providers")]
 impl OpenAiWhisperStt {
-    /// Construct an `OpenAI` Whisper STT client targeting `https://api.openai.com`.
+    /// Construct an `OpenAI` Whisper STT client targeting `https://api.openai.com` with default
+    /// [`HttpResilienceConfig`].
     #[must_use]
     pub fn new(api_key: impl Into<SecretString>) -> Self {
+        let resilience = HttpResilienceConfig::default();
         Self {
-            client: Client::new(),
+            client: build_voice_http_client(&resilience),
+            resilience,
             base_url: String::from("https://api.openai.com"),
             api_key: api_key.into(),
             model: String::from("whisper-1"),
         }
+    }
+
+    /// Override HTTP connect/request timeouts and retry policy.
+    #[must_use]
+    pub fn with_resilience(mut self, resilience: HttpResilienceConfig) -> Self {
+        self.client = build_voice_http_client(&resilience);
+        self.resilience = resilience;
+        self
     }
 
     /// Override the base URL (for example an OpenAI-compatible proxy or local mock server).
@@ -109,36 +204,25 @@ impl SttProvider for OpenAiWhisperStt {
         let wav = wav_bytes.to_vec();
         let lang = language.map(str::to_owned);
         Box::pin(async move {
-            let file_part = Part::bytes(wav)
-                .file_name("utterance.wav")
-                .mime_str("audio/wav")
-                .map_err(|e| VoiceError::Provider(format!("invalid multipart mime: {e}")))?;
-            let mut form = Form::new()
-                .text("model", self.model.clone())
-                .part("file", file_part);
-            if let Some(ref l) = lang {
-                form = form.text("language", l.clone());
-            }
             let url = format!("{}/v1/audio/transcriptions", self.base_url);
-            let resp = self
-                .client
-                .post(&url)
-                .bearer_auth(self.api_key.expose_secret())
-                .multipart(form)
-                .send()
-                .await
-                .map_err(|e| VoiceError::Provider(format!("OpenAI STT request failed: {e}")))?;
-            let status = resp.status();
-            let body = resp
-                .bytes()
-                .await
-                .map_err(|e| VoiceError::Provider(format!("OpenAI STT body read failed: {e}")))?;
-            if !status.is_success() {
-                return Err(VoiceError::Provider(format!(
-                    "OpenAI STT HTTP {status}: {}",
-                    String::from_utf8_lossy(&body)
-                )));
-            }
+            let body = send_voice_http_with_retry("OpenAI STT", &self.resilience, || {
+                let file_part = Part::bytes(wav.clone())
+                    .file_name("utterance.wav")
+                    .mime_str("audio/wav")
+                    .map_err(|e| VoiceError::Provider(format!("invalid multipart mime: {e}")))?;
+                let mut form = Form::new()
+                    .text("model", self.model.clone())
+                    .part("file", file_part);
+                if let Some(ref l) = lang {
+                    form = form.text("language", l.clone());
+                }
+                Ok(self
+                    .client
+                    .post(&url)
+                    .bearer_auth(self.api_key.expose_secret())
+                    .multipart(form))
+            })
+            .await?;
             let v: Value = serde_json::from_slice(&body)
                 .map_err(|e| VoiceError::Serialization(e.to_string()))?;
             let text = v
@@ -161,6 +245,7 @@ impl SttProvider for OpenAiWhisperStt {
 #[derive(Clone)]
 pub struct DeepgramStt {
     client: Client,
+    resilience: HttpResilienceConfig,
     base_url: String,
     api_key: SecretString,
     model: String,
@@ -168,15 +253,26 @@ pub struct DeepgramStt {
 
 #[cfg(feature = "providers")]
 impl DeepgramStt {
-    /// Construct a Deepgram STT client targeting `https://api.deepgram.com`.
+    /// Construct a Deepgram STT client targeting `https://api.deepgram.com` with default
+    /// [`HttpResilienceConfig`].
     #[must_use]
     pub fn new(api_key: impl Into<SecretString>) -> Self {
+        let resilience = HttpResilienceConfig::default();
         Self {
-            client: Client::new(),
+            client: build_voice_http_client(&resilience),
+            resilience,
             base_url: String::from("https://api.deepgram.com"),
             api_key: api_key.into(),
             model: String::from("nova-3"),
         }
+    }
+
+    /// Override HTTP connect/request timeouts and retry policy.
+    #[must_use]
+    pub fn with_resilience(mut self, resilience: HttpResilienceConfig) -> Self {
+        self.client = build_voice_http_client(&resilience);
+        self.resilience = resilience;
+        self
     }
 
     /// Override the base URL (for example a self-hosted Deepgram endpoint or local test mock).
@@ -211,29 +307,18 @@ impl SttProvider for DeepgramStt {
                 url.push_str("&language=");
                 url.push_str(l);
             }
-            let resp = self
-                .client
-                .post(&url)
-                .header(
-                    "Authorization",
-                    format!("Token {}", self.api_key.expose_secret()),
-                )
-                .header("Content-Type", "audio/wav")
-                .body(wav)
-                .send()
-                .await
-                .map_err(|e| VoiceError::Provider(format!("Deepgram STT request failed: {e}")))?;
-            let status = resp.status();
-            let body = resp
-                .bytes()
-                .await
-                .map_err(|e| VoiceError::Provider(format!("Deepgram body read failed: {e}")))?;
-            if !status.is_success() {
-                return Err(VoiceError::Provider(format!(
-                    "Deepgram STT HTTP {status}: {}",
-                    String::from_utf8_lossy(&body)
-                )));
-            }
+            let body = send_voice_http_with_retry("Deepgram STT", &self.resilience, || {
+                Ok(self
+                    .client
+                    .post(&url)
+                    .header(
+                        "Authorization",
+                        format!("Token {}", self.api_key.expose_secret()),
+                    )
+                    .header("Content-Type", "audio/wav")
+                    .body(wav.clone()))
+            })
+            .await?;
             let v: Value = serde_json::from_slice(&body)
                 .map_err(|e| VoiceError::Serialization(e.to_string()))?;
             let alt = &v["results"]["channels"][0]["alternatives"][0];
@@ -257,6 +342,7 @@ impl SttProvider for DeepgramStt {
 #[derive(Clone)]
 pub struct OpenAiTts {
     client: Client,
+    resilience: HttpResilienceConfig,
     base_url: String,
     api_key: SecretString,
     model: String,
@@ -265,16 +351,27 @@ pub struct OpenAiTts {
 
 #[cfg(feature = "providers")]
 impl OpenAiTts {
-    /// Construct an `OpenAI` TTS client (`gpt-4o-mini-tts` / `alloy`).
+    /// Construct an `OpenAI` TTS client (`gpt-4o-mini-tts` / `alloy`) with default
+    /// [`HttpResilienceConfig`].
     #[must_use]
     pub fn new(api_key: impl Into<SecretString>) -> Self {
+        let resilience = HttpResilienceConfig::default();
         Self {
-            client: Client::new(),
+            client: build_voice_http_client(&resilience),
+            resilience,
             base_url: String::from("https://api.openai.com"),
             api_key: api_key.into(),
             model: String::from("gpt-4o-mini-tts"),
             voice: String::from("alloy"),
         }
+    }
+
+    /// Override HTTP connect/request timeouts and retry policy.
+    #[must_use]
+    pub fn with_resilience(mut self, resilience: HttpResilienceConfig) -> Self {
+        self.client = build_voice_http_client(&resilience);
+        self.resilience = resilience;
+        self
     }
 
     /// Override base URL (for example a local mock server).
@@ -312,26 +409,15 @@ impl TtsProvider for OpenAiTts {
             }))
             .map_err(|e| VoiceError::Serialization(e.to_string()))?;
             let url = format!("{}/v1/audio/speech", self.base_url);
-            let resp = self
-                .client
-                .post(&url)
-                .bearer_auth(self.api_key.expose_secret())
-                .header("Content-Type", "application/json")
-                .body(payload)
-                .send()
-                .await
-                .map_err(|e| VoiceError::Provider(format!("OpenAI TTS request failed: {e}")))?;
-            let status = resp.status();
-            let body = resp
-                .bytes()
-                .await
-                .map_err(|e| VoiceError::Provider(format!("OpenAI TTS body read failed: {e}")))?;
-            if !status.is_success() {
-                return Err(VoiceError::Provider(format!(
-                    "OpenAI TTS HTTP {status}: {}",
-                    String::from_utf8_lossy(&body)
-                )));
-            }
+            let body = send_voice_http_with_retry("OpenAI TTS", &self.resilience, || {
+                Ok(self
+                    .client
+                    .post(&url)
+                    .bearer_auth(self.api_key.expose_secret())
+                    .header("Content-Type", "application/json")
+                    .body(payload.clone()))
+            })
+            .await?;
             let raw = AudioFrame::from_le_bytes(&body, AudioFormat::OPENAI_24K_MONO, 0)?;
             let converted = raw.convert(format)?;
             Ok(converted.chunk_20ms())
@@ -344,6 +430,7 @@ impl TtsProvider for OpenAiTts {
 #[derive(Clone)]
 pub struct ElevenLabsTts {
     client: Client,
+    resilience: HttpResilienceConfig,
     base_url: String,
     api_key: SecretString,
     voice_id: String,
@@ -352,16 +439,26 @@ pub struct ElevenLabsTts {
 
 #[cfg(feature = "providers")]
 impl ElevenLabsTts {
-    /// Construct an `ElevenLabs` TTS client.
+    /// Construct an `ElevenLabs` TTS client with default [`HttpResilienceConfig`].
     #[must_use]
     pub fn new(api_key: impl Into<SecretString>, voice_id: impl Into<String>) -> Self {
+        let resilience = HttpResilienceConfig::default();
         Self {
-            client: Client::new(),
+            client: build_voice_http_client(&resilience),
+            resilience,
             base_url: String::from("https://api.elevenlabs.io"),
             api_key: api_key.into(),
             voice_id: voice_id.into(),
             model_id: String::from("eleven_flash_v2_5"),
         }
+    }
+
+    /// Override HTTP connect/request timeouts and retry policy.
+    #[must_use]
+    pub fn with_resilience(mut self, resilience: HttpResilienceConfig) -> Self {
+        self.client = build_voice_http_client(&resilience);
+        self.resilience = resilience;
+        self
     }
 
     /// Override base URL (for example a local mock server).
@@ -399,26 +496,15 @@ impl TtsProvider for ElevenLabsTts {
                 "{}/v1/text-to-speech/{}?output_format=pcm_24000",
                 self.base_url, self.voice_id
             );
-            let resp = self
-                .client
-                .post(&url)
-                .header("xi-api-key", self.api_key.expose_secret())
-                .header("Content-Type", "application/json")
-                .body(payload)
-                .send()
-                .await
-                .map_err(|e| VoiceError::Provider(format!("ElevenLabs TTS request failed: {e}")))?;
-            let status = resp.status();
-            let body = resp
-                .bytes()
-                .await
-                .map_err(|e| VoiceError::Provider(format!("ElevenLabs body read failed: {e}")))?;
-            if !status.is_success() {
-                return Err(VoiceError::Provider(format!(
-                    "ElevenLabs TTS HTTP {status}: {}",
-                    String::from_utf8_lossy(&body)
-                )));
-            }
+            let body = send_voice_http_with_retry("ElevenLabs TTS", &self.resilience, || {
+                Ok(self
+                    .client
+                    .post(&url)
+                    .header("xi-api-key", self.api_key.expose_secret())
+                    .header("Content-Type", "application/json")
+                    .body(payload.clone()))
+            })
+            .await?;
             let raw = AudioFrame::from_le_bytes(&body, AudioFormat::OPENAI_24K_MONO, 0)?;
             let converted = raw.convert(format)?;
             Ok(converted.chunk_20ms())

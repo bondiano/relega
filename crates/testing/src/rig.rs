@@ -21,8 +21,8 @@ use relega_telegram_client::{Execute, Request};
 use relega_telegram_types::ChatId;
 use relega_telegram_types::model::Update;
 use relega_tokio::{
-    Actors, ConfigError, Fresh, Initialize, Loader, PollError, Polling, Registry, RejectReason,
-    Rejected, Retry, Running, Ticket, TurnError,
+    Actors, ConfigError, Fresh, Initialize, Loader, PollError, Polling, PollingAckMode, Registry,
+    RejectReason, Rejected, Retry, Running, Ticket, TurnError,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -222,8 +222,19 @@ where
         &self,
         batches: impl IntoIterator<Item = Vec<Update>>,
     ) -> Result<PollHarness, ConfigError> {
+        self.start_polling_with_mode(batches, PollingAckMode::default())
+    }
+
+    /// Start an in-memory polling loop with an explicit [`PollingAckMode`].
+    pub fn start_polling_with_mode(
+        &self,
+        batches: impl IntoIterator<Item = Vec<Update>>,
+        mode: PollingAckMode,
+    ) -> Result<PollHarness, ConfigError> {
         let (feed, requests) = UpdateFeed::new(batches);
-        let running = Polling::from_updates(feed, self.actors.clone(), |_| Retry::Stop).start()?;
+        let running = Polling::from_updates(feed, self.actors.clone(), |_| Retry::Stop)
+            .ack_mode(mode)
+            .start()?;
         Ok(PollHarness { running, requests })
     }
 

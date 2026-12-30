@@ -125,6 +125,10 @@ pub enum ConfigError {
     /// A negative offset would silently discard older updates.
     #[error("initial offset must be nonnegative")]
     Offset,
+    #[cfg(feature = "telegram")]
+    /// Pipelined durable polling requires configuring durable or cluster ingress.
+    #[error("durable pipelined polling requires durable_ingress or cluster_ingress")]
+    DurablePipelinedRequiresIngress,
 }
 
 /// Why an event was returned to its caller before being accepted.
@@ -2642,6 +2646,19 @@ where
                 }
             }
         }
+    }
+
+    #[cfg(feature = "telegram")]
+    pub(crate) fn mailbox_is_full(&self, key: &K) -> bool {
+        if !matches!(self.config.overflow, OverflowPolicy::Reject) {
+            return false;
+        }
+        let shard = self.shared.shard(key).read();
+        matches!(
+            shard.entries.get(key),
+            Some(SlotState::Active(entry))
+                if !entry.mailbox.is_closed() && entry.mailbox.free_capacity() == 0
+        )
     }
 
     #[cfg(feature = "telegram")]

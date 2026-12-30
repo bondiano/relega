@@ -104,6 +104,7 @@ impl LlmProvider for ScriptedProvider {
             .ok_or_else(|| ProviderError::Api {
                 status: 500,
                 message: String::from("exhausted"),
+                retry_after_ms: None,
             });
         Box::pin(async move { next })
     }

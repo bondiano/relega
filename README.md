@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Stateful actors, bots &amp; durable AI agents in Rust.</strong><br />
-  Telegram Bot API 10.5 · Native Discord API v10 · Omni-Channel (Telegram + Discord + Web) · Durable ReAct / HITL / MCP / OpenTelemetry.
+  Telegram Bot API 10.5 · Native Discord API v10 · Native Slack · Omni-Channel (Open `ChannelId`) · Durable AI Agents, Multi-Agent Graphs, Sandboxes, MCP &amp; OpenTelemetry.
 </p>
 
 <p align="center">
@@ -35,7 +35,7 @@
 
 - **One actor per user** — isolated FIFO mailboxes prevent double-click races, state corruption, and slow-chat stalls.
 - **Bugs fail at `cargo build`** — missing dependencies, missing permissions, oversized callbacks, broken dialog jumps, and missing i18n keys never reach production.
-- **Telegram, native Discord, or both at once** — Bot API 10.5, 100% native Discord v10 (zero `twilight`), or one shared actor across Telegram, Discord & Web. Compile only the channels you enable.
+- **Telegram, native Discord, native Slack, or all at once** — Bot API 10.5 (with `PollingAckMode` pipelining), 100% native Discord v10 (zero `twilight`), native Slack (`relega-slack`), or one shared actor across Telegram, Discord, Slack, Web &amp; custom external channels. Compile only the channels you enable.
 - **One `#![no_std]` core, any scale** — run the same handlers in RAM, on SQLite / PostgreSQL / Redis, on ESP32, or on a replicated TCP+mTLS cluster.
 
 ## Telegram
@@ -113,7 +113,7 @@ Components V2, Modals V2, Gateway v10 sharding, Voice DAVE E2EE + pure-Rust Lava
 
 ## Omni-Channel
 
-Write **one actor** for Telegram, Discord & Web (`features = ["omni-all"]`) — users link accounts once with `/link <code>` to share the exact same live session across platforms:
+Write **one actor** for Telegram, Discord, Slack, Web &amp; custom adapters (`features = ["omni-all", "omni-slack"]`) — open `ChannelId` + `ChannelCapabilities` graceful degradation + `/link <code>` account linking share the exact same live session across platforms:
 
 ```rust
 use relega::omni::prelude::*;
@@ -144,7 +144,7 @@ if let Some(Ok(DeskCmd::Open { subject })) = ev.parse_command::<DeskCmd>() {
 
 ## Durable AI Agents, MCP & OTel
 
-Run crash-safe AI agents across Telegram, Discord & Web (`features = ["agent-openai", "mcp-client", "mcp-server", "otel"]`) backed by `StepJournal`, `!Sync Grant<ToolApproved>`, Rasa CALM deterministic-first routing, bidirectional `rmcp`, and `gen_ai.*` OpenTelemetry spans:
+Run crash-safe AI agents across Telegram, Discord, Slack &amp; Web (`features = ["agent-providers", "sandbox", "mcp-client", "mcp-server", "otel"]`) backed by `StepJournal`, resilient `FallbackProvider` + `ModelRouter`, reference-first multimodal `ChatMessage` + reasoning signatures, zero-dep `#[relega_tool]` typed parallel read-only tools, isolated `relega-sandbox` (Container + WASI), 2-phase `SKILL.md`, `MemoryProvenance`, declarative `relega_agent::graph` multi-agent DAGs, `!Sync Grant<ToolApproved>`, Rasa CALM, bidirectional `rmcp`, and `gen_ai.*` OpenTelemetry spans:
 
 ```rust
 use relega::agent::{
@@ -218,7 +218,7 @@ Also includes `discord_conversation()`, cross-channel `omni_conversation()`, and
 | **Prototype** | In-memory per-key actors, zero external services | [Architecture](https://bondiano.github.io/relega/docs/architecture/) |
 | **Production** | SQLite WAL, PostgreSQL 17, or Redis/Valkey + durable turns | [Storage](https://bondiano.github.io/relega/docs/storage/) · [Operations](https://bondiano.github.io/relega/docs/operations/) |
 | **Edge & Web** | Axum WebSockets or `#![no_std]` ESP32 (`FlashStore` + MQTT 5) | [Portable Agents](https://bondiano.github.io/relega/docs/portable-agents/) · [ESP32](https://bondiano.github.io/relega/docs/esp32/) |
-| **Multi-node** | Live TCP+mTLS Paxos cluster with automatic actor handoff | [Clusters](https://bondiano.github.io/relega/docs/cluster/) |
+| **Multi-node** | Live TCP+mTLS Paxos cluster with Kubernetes DNS seeds (`SeedEndpoint::HostPort`), Helm StatefulSet &amp; automatic actor handoff | [Clusters](https://bondiano.github.io/relega/docs/cluster/) · [`deploy/`](https://github.com/bondiano/relega/tree/main/deploy) |
 
 ## Examples
 
@@ -237,7 +237,7 @@ Every example runs locally with zero external tokens or databases ([all 13 examp
 ## Documentation
 
 - **Book:** [English](https://bondiano.github.io/relega/) · [Русский](https://bondiano.github.io/relega/ru/) · [Docs Hub](https://bondiano.github.io/relega/docs/) · [Interactive Atlas](https://bondiano.github.io/relega/atlas/)
-- **CLI Scaffolding:** `cargo install relega-cli && relega new my-bot --template telegram|discord|omni|agent` ([`crates/cli`](https://github.com/bondiano/relega/blob/main/crates/cli/README.md))
+- **CLI Scaffolding &amp; Deploy Kits:** `cargo install relega-cli && relega new my-bot --template telegram|discord|omni|agent --deploy docker|compose|k8s|all` ([`crates/cli`](https://github.com/bondiano/relega/blob/main/crates/cli/README.md) · [`deploy/`](https://github.com/bondiano/relega/tree/main/deploy))
 - **Benchmarks:** [6-Framework Comparison & S1–S6 Scenarios](https://bondiano.github.io/relega/docs/benchmarks/) (`relega-bench` vs teloxide, telers, paperplane-tg, grammY, aiogram)
 - **Migrate from:** [teloxide](https://bondiano.github.io/relega/docs/migration-from-teloxide/) · [aiogram v3](https://bondiano.github.io/relega/docs/migration-from-aiogram/) · [grammY](https://bondiano.github.io/relega/docs/migration-from-grammy/) · [Telega](https://bondiano.github.io/relega/docs/migration-from-telega/) · [serenity / poise](https://bondiano.github.io/relega/docs/migration-from-serenity/) · [discord.js](https://bondiano.github.io/relega/docs/migration-from-discordjs/)
 - **AI & Observability:** [Durable AI Agents](https://bondiano.github.io/relega/docs/agents/) · [Bidirectional MCP](https://bondiano.github.io/relega/docs/mcp/) · [AG-UI & A2A](https://bondiano.github.io/relega/docs/protocols/) · [Voice AI](https://bondiano.github.io/relega/docs/voice/) · [OpenTelemetry (`gen_ai.*`)](https://bondiano.github.io/relega/docs/otel/)

@@ -27,6 +27,6 @@ pub enum CliError {
 
 pub use doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 pub use templates::{
-    GeneratedProject, OverwritePolicy, ProjectOptions, StorageBackend, TemplateKind,
+    DeployKit, GeneratedProject, OverwritePolicy, ProjectOptions, StorageBackend, TemplateKind,
     generate_project, validate_project_name,
 };

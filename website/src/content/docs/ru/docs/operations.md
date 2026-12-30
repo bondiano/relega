@@ -27,6 +27,10 @@ sidebar:
    - Список `allowed_updates` выводится статически из зарегистрированных плагинов (`Program::metadata()`). Передавайте `.allowed_updates(...)`, только если переопределяете его вручную.
    - Для публикации меню команд при старте подключите `.sync_commands(CommandSyncConfig::new())`. Ошибка на этом шаге прерывает запуск до вызова `on_start`.
    - Для надёжного приёма подключите `.durable_ingress(SqliteDurableHost::open(path)?)` (или `PostgresDurableHost`), чтобы смещение Telegram (`offset`) сдвигалось **только после** коммита `Tx1` с обновлением и квитанцией `(bot_id, update_id)`.
+   - Задайте режим подтверждения смещения [`PollingAckMode`](https://github.com/bondiano/relega/blob/main/crates/tokio/src/polling.rs) через `.ack_mode(...)`:
+     - `PollingAckMode::OnCompleteBarrier` (по умолчанию): ждёт завершения текущего батча до сдвига `offset`.
+     - `PollingAckMode::DurablePipelined { max_in_flight }`: сдвигает `offset` сразу после коммита `DurableIngress::admit`, ограничивает окно активных ходов через `max_in_flight` и ведёт локальный чекпоинт завершённого префикса (`Progress::completed_offset`, `Running::completed_offset`). Требует подключённый `.durable_ingress(...)`.
+     - `PollingAckMode::InMemoryPipelined { max_in_flight }`: сдвигает `offset` после постановки обновлений в ограниченные почтовые ящики акторов (при `Full` применяет backpressure без пропусков и дренирует активные ходы на `Ctrl+C`; при `SIGKILL` незавершённые ходы в RAM теряются).
 4. `Polling::start()` вызывает `getMe` (`BotFullInfo`), `deleteWebhook`, опциональную синхронизацию команд, `on_start` и запускает long polling.
 
 > **Примечание:** вызов `deleteWebhook` удаляет любой активный вебхук на этом токене бота. Никогда не запускайте одновременно воркеры polling и вебхука с одним и тем же токеном.
@@ -168,23 +172,20 @@ ReadWritePaths=/var/lib/relega
 WantedBy=multi-user.target
 ```
 
-### Минимальный контейнер (`Dockerfile`)
+### Готовые Deploy Kits (`deploy/` и `relega new --deploy`)
 
-```dockerfile
-FROM rust:1.100-bookworm AS builder
-WORKDIR /app
-COPY . .
-RUN cargo build --release --locked --bin my-relega-bot
+Готовые шаблоны развёртывания лежат в каталоге [`deploy/`](https://github.com/bondiano/relega/tree/main/deploy), а команда `relega new --deploy docker|compose|k8s|all` генерирует их под выбранный проект и хранилище:
 
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --create-home relega
-USER relega
-WORKDIR /var/lib/relega
-COPY --from=builder /app/target/release/my-relega-bot /usr/local/bin/my-relega-bot
-STOPSIGNAL SIGINT
-ENTRYPOINT ["/usr/local/bin/my-relega-bot"]
+- **Многоступенчатый контейнер ([`deploy/Dockerfile`](https://github.com/bondiano/relega/blob/main/deploy/Dockerfile)):** цель `runtime-distroless` (`gcr.io/distroless/cc-debian12:nonroot`) для минимального образа и `runtime-cluster` (non-root Debian slim с `curl`) для Kubernetes `preStop` дренирования кластера.
+- **Стек с наблюдаемостью ([`deploy/docker-compose.yml`](https://github.com/bondiano/relega/blob/main/deploy/docker-compose.yml)):** бот, PostgreSQL 17 (`pgvector`), Valkey 8 / Redis, Jaeger v2 (OTLP HTTP `4318`), Prometheus и Grafana с предзагруженным дашбордом [`examples/grafana/relega.json`](https://github.com/bondiano/relega/blob/main/examples/grafana/relega.json).
+- **Helm-чарт Kubernetes StatefulSet ([`deploy/helm/relega/`](https://github.com/bondiano/relega/tree/main/deploy/helm/relega)):** `StatefulSet` на 3 голосующих узла `relega-cluster-net`, headless Service с DNS-сидами (`SeedEndpoint::HostPort`), mTLS-секреты, `PodDisruptionBudget` для сохранения кворума, пробы `/healthz` и `/readyz`, а также `lifecycle.preStop` с вызовом `POST /_relega/cluster/drain`.
+
+```sh
+# Создать новый проект сразу с Docker, Compose и манифестами Kubernetes:
+relega new my-agent --template agent --storage postgres --otel --deploy all
+
+# Или отрендерить Helm-чарт из репозитория:
+helm template relega deploy/helm/relega --set image.repository=ghcr.io/your-org/relega-bot
 ```
 
-При использовании SQLite примонтируйте постоянный том хоста в `/var/lib/relega`, а в режиме вебхуков направьте проверку готовности оркестратора на `GET /healthz`.
+При использовании SQLite или `DiskReplicaStore` примонтируйте постоянный том в `/var/lib/relega`, а пробу готовности оркестратора направьте на `GET /readyz` (или `GET /healthz` для режима вебхуков).

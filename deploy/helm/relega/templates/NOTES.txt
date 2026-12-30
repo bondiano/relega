@@ -1,0 +1,11 @@
+Relega has been deployed!
+
+  Release:   {{ .Release.Name }}
+  Namespace: {{ .Release.Namespace }}
+  Replicas:  {{ .Values.replicaCount }}
+  Headless:  {{ include "relega.headlessServiceName" . }}.{{ .Release.Namespace }}.svc.cluster.local
+  Seeds:     {{ include "relega.clusterSeeds" . }}
+
+Inspect live actors, agents, channels, and Paxos cluster topology:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "relega.fullname" . }} 9091:{{ .Values.service.inspectPort }}
+  relega-observer --url http://127.0.0.1:9091

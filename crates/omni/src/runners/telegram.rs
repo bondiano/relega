@@ -455,7 +455,7 @@ where
     S: KeyValueStore + Clone,
 {
     if let Some(cache) = &delivery.file_cache
-        && let Some(cache_key) = attachment.cache_key(OmniChannel::Telegram, &delivery.bot_key)
+        && let Some(cache_key) = attachment.cache_key(&OmniChannel::TELEGRAM, &delivery.bot_key)
         && matches!(
             attachment.source,
             OmniMediaSource::Bytes { .. } | OmniMediaSource::Url { .. }
@@ -787,7 +787,7 @@ where
         file_cache: runtime.file_cache().cloned(),
     };
     runtime.register_push_sink(
-        OmniChannel::Telegram,
+        OmniChannel::TELEGRAM,
         Arc::new(TelegramPushSink::new(Arc::clone(&client), delivery.clone())),
     );
 
@@ -961,7 +961,7 @@ where
         file_cache: runtime.file_cache().cloned(),
     };
     runtime.register_push_sink(
-        OmniChannel::Telegram,
+        OmniChannel::TELEGRAM,
         Arc::new(TelegramPushSink::new(Arc::clone(&client), delivery.clone())),
     );
     let secret = Arc::new(config.secret_token.into_bytes());

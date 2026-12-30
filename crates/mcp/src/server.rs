@@ -155,16 +155,10 @@ where
             let key = parse_omni_key(&request.target_key);
             let policy = match request.target.as_deref().unwrap_or("last_active") {
                 "all_linked" => PushTarget::AllLinked,
-                "telegram" => PushTarget::Specific {
-                    channel: OmniChannel::Telegram,
+                "last_active" | "" => PushTarget::LastActive,
+                channel_name => PushTarget::Specific {
+                    channel: OmniChannel::new(channel_name),
                 },
-                "discord" => PushTarget::Specific {
-                    channel: OmniChannel::Discord,
-                },
-                "web" => PushTarget::Specific {
-                    channel: OmniChannel::Web,
-                },
-                _ => PushTarget::LastActive,
             };
             let reply = OmniReply::Text {
                 text: OmniRichText::plain(request.message),
@@ -1313,12 +1307,20 @@ fn parse_omni_key(raw: &str) -> OmniKey {
         OmniKey::LinkedAccount(acc.to_owned())
     } else if let Some(rest) = raw.strip_prefix("tg:") {
         OmniKey::PerChannel {
-            channel: OmniChannel::Telegram,
+            channel: OmniChannel::TELEGRAM,
             scope: rest.to_owned(),
         }
     } else if let Some(rest) = raw.strip_prefix("dc:") {
         OmniKey::PerChannel {
-            channel: OmniChannel::Discord,
+            channel: OmniChannel::DISCORD,
+            scope: rest.to_owned(),
+        }
+    } else if let Some((prefix, rest)) = raw.split_once(':')
+        && !prefix.is_empty()
+        && !rest.is_empty()
+    {
+        OmniKey::PerChannel {
+            channel: OmniChannel::new(prefix),
             scope: rest.to_owned(),
         }
     } else {

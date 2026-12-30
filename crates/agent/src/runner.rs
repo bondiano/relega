@@ -17,12 +17,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use relega_core::messaging::DeliveryPolicy;
 use relega_omni::{
-    ChannelOptions, ChannelPeer, OmniKey, OmniReply, OmniScreen, OmniStreamCollector,
-    OmniStreamConfig, OmniStreamSpec,
+    ChannelOptions, ChannelPeer, OmniAttachment, OmniKey, OmniReply, OmniScreen,
+    OmniStreamCollector, OmniStreamConfig, OmniStreamSpec,
 };
 use relega_storage::{
     AdmitOutcome, AdmitRequest, AwakeableId, DurableError, DurableExecutionEnvelope, DurableHost,
@@ -34,32 +34,46 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 use crate::budget::{AgentBudget, BudgetUsage, BudgetViolation};
-use crate::guardrail::{GuardrailContext, GuardrailPipeline, GuardrailStage, StageOutcome};
+use crate::guardrail::{
+    GuardrailContext, GuardrailPipeline, GuardrailStage, PromptInjectionGuardrail, StageOutcome,
+};
 use crate::hitl::{
     ApprovalAudit, ApprovalStatus, PendingApproval, ToolApprovalPolicy, ToolApproved,
     compute_args_diff, validate_json_schema,
 };
-use crate::memory::{AgentMemory, MemoryPolicy, MemoryStore};
+use crate::media::{ContentPart, MediaError, MediaResolver, PromptCachePolicy};
+use crate::memory::{
+    AgentMemory, MemoryPolicy, MemorySearchFilter, MemoryStore, filter_untrusted_rag_entries,
+};
 use crate::multi::{HANDOFF_TOOL_PREFIX, HandoffRecord, HandoffTarget};
 use crate::provider::{
     AgentStreamSink, ChatMessage, LlmProvider, LlmRequest, LlmResponse, ProviderError, ToolCall,
     ToolSchema,
 };
+use crate::resilience::{ModelRole, ModelRouter};
+use crate::skills::{LOAD_SKILL_TOOL_NAME, LoadSkillTool, SkillCatalog};
 use crate::structured::{
     AgentOutput, StructuredOutputSpec, StructuredTurnOutcome, parse_and_validate_structured,
 };
-use crate::tool::{AgentTool, ToolContext, ToolOutput, ToolRegistry};
+use crate::tool::{AgentTool, ToolContext, ToolError, ToolOutput, ToolRegistry};
 
 /// Durable codec tag used for agent turn admissions on `DurableHost`.
 pub const AGENT_TURN_CODEC: &str = "relega.agent.turn.v1";
 /// Durable `ScheduleOp` handler name for HITL approval timeouts.
 pub const AGENT_HITL_TIMEOUT_HANDLER: &str = "relega.agent.hitl_timeout";
-/// Current schema version of persisted [`AgentRunState`].
-pub const AGENT_RUN_SCHEMA_VERSION: u32 = 1;
+/// Current schema version of persisted [`AgentRunState`] (bumped to `2` in v0.3.0 for multimodal
+/// [`ChatMessage`] + reasoning + provenance).
+pub const AGENT_RUN_SCHEMA_VERSION: u32 = 2;
+/// Default maximum concurrent read-only auto-approved tools in a parallel barrier batch.
+pub const DEFAULT_MAX_PARALLEL_TOOLS: usize = 8;
+/// Default per-tool execution timeout in milliseconds (30 seconds).
+pub const DEFAULT_TOOL_TIMEOUT_MS: u64 = 30_000;
 
 /// Configuration for [`DurableAgentRunner`].
 #[derive(Clone, Debug)]
@@ -93,6 +107,17 @@ pub struct AgentConfig {
     pub stream_config: OmniStreamConfig,
     /// Maximum multi-agent handoffs permitted within one run (loop guard; default: `8`).
     pub max_handoffs: usize,
+    /// Maximum concurrent idempotent auto-approved tools in a parallel batch (default: `8`).
+    pub max_parallel_tools: usize,
+    /// Per-tool execution timeout in milliseconds (default: `30_000`; `0` disables timeout).
+    pub tool_timeout_ms: u64,
+    /// Unified prompt cache policy applied to primary LLM calls.
+    pub cache_policy: PromptCachePolicy,
+    /// Optional thinking/reasoning token budget forwarded to reasoning-capable models.
+    pub reasoning_budget_tokens: Option<u32>,
+    /// Explicit opt-in required before [`crate::MemoryProvenance::ExternalUntrusted`] RAG entries
+    /// are retrieved (wrapped in `<untrusted_memory>` and scanned by `PromptInjectionGuardrail`).
+    pub allow_untrusted_memory: bool,
 }
 
 impl AgentConfig {
@@ -114,7 +139,47 @@ impl AgentConfig {
             stream_responses: true,
             stream_config: OmniStreamConfig::default(),
             max_handoffs: 8,
+            max_parallel_tools: DEFAULT_MAX_PARALLEL_TOOLS,
+            tool_timeout_ms: DEFAULT_TOOL_TIMEOUT_MS,
+            cache_policy: PromptCachePolicy::Disabled,
+            reasoning_budget_tokens: None,
+            allow_untrusted_memory: false,
         }
+    }
+
+    /// Cap concurrent idempotent auto-approved tool calls inside a parallel batch (default: `8`).
+    #[must_use]
+    pub const fn with_max_parallel_tools(mut self, max_parallel_tools: usize) -> Self {
+        self.max_parallel_tools = max_parallel_tools;
+        self
+    }
+
+    /// Set the per-tool execution timeout in milliseconds (`0` disables the timeout).
+    #[must_use]
+    pub const fn with_tool_timeout_ms(mut self, tool_timeout_ms: u64) -> Self {
+        self.tool_timeout_ms = tool_timeout_ms;
+        self
+    }
+
+    /// Set the unified [`PromptCachePolicy`] sent to `OpenAI`, Anthropic, and Gemini providers.
+    #[must_use]
+    pub fn with_cache_policy(mut self, policy: PromptCachePolicy) -> Self {
+        self.cache_policy = policy;
+        self
+    }
+
+    /// Enable extended thinking / reasoning with a per-call token budget.
+    #[must_use]
+    pub const fn with_reasoning_budget_tokens(mut self, budget_tokens: u32) -> Self {
+        self.reasoning_budget_tokens = Some(budget_tokens);
+        self
+    }
+
+    /// Opt in to retrieving [`crate::MemoryProvenance::ExternalUntrusted`] RAG entries.
+    #[must_use]
+    pub const fn with_allow_untrusted_memory(mut self, allow: bool) -> Self {
+        self.allow_untrusted_memory = allow;
+        self
     }
 
     /// Cap the number of in-session multi-agent handoffs permitted in one run.
@@ -411,6 +476,9 @@ pub enum AgentError {
         /// Available trace length.
         trace_len: usize,
     },
+    /// Multimodal media ingestion or lazy resolution error.
+    #[error("multimodal media error: {0}")]
+    Media(#[from] MediaError),
     /// JSON serialization failure.
     #[error("agent JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
@@ -583,6 +651,9 @@ pub struct DurableAgentRunner<P, H> {
     host: H,
     memory_store: Option<Arc<dyn MemoryStore>>,
     stream_sink: Option<Arc<dyn AgentStreamSink>>,
+    model_router: Option<Arc<ModelRouter>>,
+    media_resolver: Option<Arc<MediaResolver>>,
+    skills: Option<Arc<SkillCatalog>>,
     guardrails: GuardrailPipeline,
     handoffs: BTreeMap<String, HandoffTarget>,
     telemetry: AgentTelemetryRegistry,
@@ -603,10 +674,42 @@ where
             host,
             memory_store: None,
             stream_sink: None,
+            model_router: None,
+            media_resolver: None,
+            skills: None,
             guardrails: GuardrailPipeline::new(),
             handoffs: BTreeMap::new(),
             telemetry: AgentTelemetryRegistry::new(),
         }
+    }
+
+    /// Attach a role-aware [`ModelRouter`] for routing `Summarizer` and `StructuredRetry` turns
+    /// to specialized/lower-cost models.
+    #[must_use]
+    pub fn with_model_router(mut self, router: Arc<ModelRouter>) -> Self {
+        self.model_router = Some(router);
+        self
+    }
+
+    /// Attach a lazy [`MediaResolver`] backed by a [`crate::BlobStore`] and channel fetchers to
+    /// ingest [`OmniAttachment`]s and resolve `BlobRef`/`ChannelFile` references before LLM calls.
+    #[must_use]
+    pub fn with_media_resolver(mut self, resolver: Arc<MediaResolver>) -> Self {
+        self.media_resolver = Some(resolver);
+        self
+    }
+
+    /// Attach a 2-phase `SKILL.md` [`SkillCatalog`]: appends the Phase-1 frontmatter catalog to
+    /// the system prompt and registers the read-only `load_skill` tool if not already present.
+    #[must_use]
+    pub fn with_skills(mut self, catalog: Arc<SkillCatalog>) -> Self {
+        if self.tools.get(LOAD_SKILL_TOOL_NAME).is_none() {
+            self.tools = self
+                .tools
+                .register(LoadSkillTool::new(Arc::clone(&catalog)));
+        }
+        self.skills = Some(catalog);
+        self
     }
 
     /// Attach an external RAG / vector [`MemoryStore`].
@@ -681,18 +784,85 @@ where
             .await
     }
 
+    /// Start or resume a durable multimodal `ReAct` run from ordered [`ContentPart`]s.
+    pub async fn start_or_resume_parts(
+        &self,
+        run_id: impl Into<String>,
+        actor_key: &OmniKey,
+        peer: ChannelPeer,
+        parts: Vec<ContentPart>,
+        traceparent: Option<String>,
+    ) -> Result<AgentTurnOutcome, AgentError> {
+        self.start_or_resume_parts_with_sink(run_id, actor_key, peer, parts, traceparent, None)
+            .await
+    }
+
+    /// Start or resume a durable multimodal `ReAct` run directly from optional user text plus
+    /// channel [`OmniAttachment`]s (photos, PDFs, voice notes from Telegram/Discord/Slack/Web),
+    /// offloading raw bytes into the configured [`MediaResolver`] / [`crate::BlobStore`] so
+    /// `StepJournal` stays small and channel tokens never enter durable storage.
+    pub async fn start_or_resume_with_media(
+        &self,
+        run_id: impl Into<String>,
+        actor_key: &OmniKey,
+        peer: ChannelPeer,
+        text: Option<String>,
+        attachments: &[OmniAttachment],
+        traceparent: Option<String>,
+    ) -> Result<AgentTurnOutcome, AgentError> {
+        let mut parts = Vec::with_capacity(attachments.len().saturating_add(1));
+        if let Some(t) = text
+            && !t.is_empty()
+        {
+            parts.push(ContentPart::text(t));
+        }
+        let fallback_resolver;
+        let resolver = if let Some(r) = self.media_resolver.as_deref() {
+            r
+        } else {
+            fallback_resolver = MediaResolver::new();
+            &fallback_resolver
+        };
+        for att in attachments {
+            let media_ref = resolver.ingest_omni_attachment(att).await?;
+            parts.push(ContentPart::media(media_ref));
+        }
+        self.start_or_resume_parts_with_sink(run_id, actor_key, peer, parts, traceparent, None)
+            .await
+    }
+
     /// Variant of [`Self::start_or_resume`] attaching a per-request [`AgentStreamSink`] for live
     /// SSE adapters (such as AG-UI or A2A `tasks/sendSubscribe`) without mutating the shared runner.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "handles crash fail-closed promotion, input guardrails, initial envelope creation, and durable loop entry"
-    )]
     pub async fn start_or_resume_with_sink(
         &self,
         run_id: impl Into<String>,
         actor_key: &OmniKey,
         peer: ChannelPeer,
         user_prompt: impl Into<String>,
+        traceparent: Option<String>,
+        stream_sink: Option<Arc<dyn AgentStreamSink>>,
+    ) -> Result<AgentTurnOutcome, AgentError> {
+        self.start_or_resume_parts_with_sink(
+            run_id,
+            actor_key,
+            peer,
+            vec![ContentPart::text(user_prompt)],
+            traceparent,
+            stream_sink,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles crash fail-closed promotion, multimodal input guardrails, initial envelope creation, and durable loop entry"
+    )]
+    async fn start_or_resume_parts_with_sink(
+        &self,
+        run_id: impl Into<String>,
+        actor_key: &OmniKey,
+        peer: ChannelPeer,
+        parts: Vec<ContentPart>,
         traceparent: Option<String>,
         stream_sink: Option<Arc<dyn AgentStreamSink>>,
     ) -> Result<AgentTurnOutcome, AgentError> {
@@ -736,7 +906,6 @@ where
             }
             existing
         } else {
-            let raw_prompt = user_prompt.into();
             let gctx = GuardrailContext {
                 run_id: run_id.clone(),
                 agent_id: self.config.agent_id.clone(),
@@ -744,91 +913,111 @@ where
                 traceparent: traceparent.clone(),
             };
             let mut init_trace = Vec::new();
-            let sanitized_prompt = match self.guardrails.run_input(&gctx, &raw_prompt).await {
-                StageOutcome::Proceed {
-                    content,
-                    modifications,
-                } => {
-                    if !modifications.is_empty() {
-                        init_trace.push(AgentStepTrace {
-                            step_id: String::from("guardrail:input"),
-                            kind: String::from("guardrail"),
-                            summary: format!("input sanitized: {}", modifications.join(", ")),
-                            status: String::from("modified"),
-                            input_tokens: 0,
-                            output_tokens: 0,
-                            cost_microdollars: 0,
-                            latency_ms: 0,
-                        });
+            let mut sanitized_parts = Vec::with_capacity(parts.len());
+            for part in parts {
+                match part {
+                    ContentPart::Text { text } => {
+                        match self.guardrails.run_input(&gctx, &text).await {
+                            StageOutcome::Proceed {
+                                content,
+                                modifications,
+                            } => {
+                                if !modifications.is_empty() {
+                                    init_trace.push(AgentStepTrace {
+                                        step_id: String::from("guardrail:input"),
+                                        kind: String::from("guardrail"),
+                                        summary: format!(
+                                            "input sanitized: {}",
+                                            modifications.join(", ")
+                                        ),
+                                        status: String::from("modified"),
+                                        input_tokens: 0,
+                                        output_tokens: 0,
+                                        cost_microdollars: 0,
+                                        latency_ms: 0,
+                                    });
+                                }
+                                sanitized_parts.push(ContentPart::Text { text: content });
+                            }
+                            StageOutcome::Blocked {
+                                guardrail,
+                                category,
+                                reason,
+                            } => {
+                                warn!(
+                                    run_id = %run_id,
+                                    guardrail = %guardrail,
+                                    category = %category,
+                                    "input guardrail blocked agent run"
+                                );
+                                let mut blocked_state = AgentRunState {
+                                    run_id: run_id.clone(),
+                                    agent_id: self.config.agent_id.clone(),
+                                    model: self.config.model.clone(),
+                                    actor_key: actor_key.storage_key(),
+                                    peer,
+                                    status: AgentRunStatus::GuardrailBlocked,
+                                    iteration: 0,
+                                    memory: AgentMemory::default(),
+                                    usage: BudgetUsage::start(now_epoch_ms()),
+                                    pending_approval: None,
+                                    final_answer: None,
+                                    last_error: Some(format!(
+                                        "input guardrail ({category}): {reason}"
+                                    )),
+                                    traceparent,
+                                    trace: vec![AgentStepTrace {
+                                        step_id: String::from("guardrail:input"),
+                                        kind: String::from("guardrail"),
+                                        summary: format!(
+                                            "{guardrail} blocked ({category}): {reason}"
+                                        ),
+                                        status: String::from("blocked"),
+                                        input_tokens: 0,
+                                        output_tokens: 0,
+                                        cost_microdollars: 0,
+                                        latency_ms: 0,
+                                    }],
+                                    handoffs: Vec::new(),
+                                    receipt_seq: 0,
+                                };
+                                let mut blocked_env = DurableExecutionEnvelope::new(
+                                    run_id.clone(),
+                                    self.config.agent_id.clone(),
+                                    AGENT_RUN_SCHEMA_VERSION,
+                                    &blocked_state,
+                                )?;
+                                blocked_env.journal.record_completed(
+                                    String::from("guardrail:input"),
+                                    true,
+                                    &json!({ "stage": "input", "category": category, "reason": reason }),
+                                    now_epoch_ms(),
+                                )?;
+                                blocked_env.status = ExecutionStatus::Failed(reason.clone());
+                                blocked_env.save_state(&blocked_state)?;
+                                self.persist_envelope(
+                                    &address,
+                                    &mut blocked_state,
+                                    &blocked_env,
+                                    Vec::new(),
+                                )
+                                .await?;
+                                return Ok(AgentTurnOutcome::GuardrailBlocked {
+                                    run_id,
+                                    stage: GuardrailStage::Input,
+                                    category,
+                                    reason,
+                                    usage: blocked_state.usage,
+                                });
+                            }
+                        }
                     }
-                    content
+                    other => sanitized_parts.push(other),
                 }
-                StageOutcome::Blocked {
-                    guardrail,
-                    category,
-                    reason,
-                } => {
-                    warn!(
-                        run_id = %run_id,
-                        guardrail = %guardrail,
-                        category = %category,
-                        "input guardrail blocked agent run"
-                    );
-                    let mut blocked_state = AgentRunState {
-                        run_id: run_id.clone(),
-                        agent_id: self.config.agent_id.clone(),
-                        model: self.config.model.clone(),
-                        actor_key: actor_key.storage_key(),
-                        peer,
-                        status: AgentRunStatus::GuardrailBlocked,
-                        iteration: 0,
-                        memory: AgentMemory::default(),
-                        usage: BudgetUsage::start(now_epoch_ms()),
-                        pending_approval: None,
-                        final_answer: None,
-                        last_error: Some(format!("input guardrail ({category}): {reason}")),
-                        traceparent,
-                        trace: vec![AgentStepTrace {
-                            step_id: String::from("guardrail:input"),
-                            kind: String::from("guardrail"),
-                            summary: format!("{guardrail} blocked ({category}): {reason}"),
-                            status: String::from("blocked"),
-                            input_tokens: 0,
-                            output_tokens: 0,
-                            cost_microdollars: 0,
-                            latency_ms: 0,
-                        }],
-                        handoffs: Vec::new(),
-                        receipt_seq: 0,
-                    };
-                    let mut blocked_env = DurableExecutionEnvelope::new(
-                        run_id.clone(),
-                        self.config.agent_id.clone(),
-                        AGENT_RUN_SCHEMA_VERSION,
-                        &blocked_state,
-                    )?;
-                    blocked_env.journal.record_completed(
-                        String::from("guardrail:input"),
-                        true,
-                        &json!({ "stage": "input", "category": category, "reason": reason }),
-                        now_epoch_ms(),
-                    )?;
-                    blocked_env.status = ExecutionStatus::Failed(reason.clone());
-                    blocked_env.save_state(&blocked_state)?;
-                    self.persist_envelope(&address, &mut blocked_state, &blocked_env, Vec::new())
-                        .await?;
-                    return Ok(AgentTurnOutcome::GuardrailBlocked {
-                        run_id,
-                        stage: GuardrailStage::Input,
-                        category,
-                        reason,
-                        usage: blocked_state.usage,
-                    });
-                }
-            };
+            }
 
             let mut memory = AgentMemory::default();
-            memory.push(ChatMessage::user(sanitized_prompt));
+            memory.push(ChatMessage::user_parts(sanitized_parts));
             let init = AgentRunState {
                 run_id: run_id.clone(),
                 agent_id: self.config.agent_id.clone(),
@@ -855,7 +1044,7 @@ where
             )?
         };
 
-        self.drive_loop_with_sink(&address, &mut env, None, stream_sink)
+        self.drive_loop_with_options(&address, &mut env, None, stream_sink, ModelRole::Primary)
             .await
     }
 
@@ -951,7 +1140,15 @@ where
                             env.save_state(&state)?;
                             self.persist_envelope(&address, &mut state, &env, Vec::new())
                                 .await?;
-                            outcome = self.drive_loop(&address, &mut env, None).await?;
+                            outcome = self
+                                .drive_loop_with_options(
+                                    &address,
+                                    &mut env,
+                                    None,
+                                    None,
+                                    ModelRole::StructuredRetry,
+                                )
+                                .await?;
                         }
                     }
                 }
@@ -1452,6 +1649,7 @@ where
                 let _ = last_llm_calls.insert(iter_num, resp.tool_calls.clone());
                 rebuilt_messages.push(ChatMessage::Assistant {
                     content: resp.content,
+                    reasoning: resp.reasoning,
                     tool_calls: resp.tool_calls,
                 });
             } else if let Some(rest) = step.step_id.strip_prefix("tool:") {
@@ -1552,20 +1750,38 @@ where
         env: &mut DurableExecutionEnvelope,
         pending_grant_audit: Option<ApprovalAudit>,
     ) -> Result<AgentTurnOutcome, AgentError> {
-        self.drive_loop_with_sink(address, env, pending_grant_audit, None)
+        self.drive_loop_with_options(address, env, pending_grant_audit, None, ModelRole::Primary)
             .await
+    }
+
+    async fn drive_loop_with_sink(
+        &self,
+        address: &str,
+        env: &mut DurableExecutionEnvelope,
+        pending_grant_audit: Option<ApprovalAudit>,
+        override_sink: Option<Arc<dyn AgentStreamSink>>,
+    ) -> Result<AgentTurnOutcome, AgentError> {
+        self.drive_loop_with_options(
+            address,
+            env,
+            pending_grant_audit,
+            override_sink,
+            ModelRole::Primary,
+        )
+        .await
     }
 
     #[expect(
         clippy::too_many_lines,
-        reason = "durable ReAct loop coordinating memory compaction, journaled LLM steps, HITL awakeables, and tool barriers"
+        reason = "durable ReAct loop coordinating memory compaction, journaled LLM steps, HITL awakeables, and parallel/barrier tool batches"
     )]
-    async fn drive_loop_with_sink(
+    async fn drive_loop_with_options(
         &self,
         address: &str,
         env: &mut DurableExecutionEnvelope,
         mut pending_grant_audit: Option<ApprovalAudit>,
         override_sink: Option<Arc<dyn AgentStreamSink>>,
+        llm_role: ModelRole,
     ) -> Result<AgentTurnOutcome, AgentError> {
         let mut state: AgentRunState = serde_json::from_value(env.state_json.clone())?;
 
@@ -1628,17 +1844,21 @@ where
                             msgs.push(ChatMessage::system(format!("Previous summary:\n{prev}")));
                         }
                         msgs.extend(to_compress);
-                        let resp = self
-                            .provider
-                            .complete(LlmRequest {
-                                model: self.config.model.clone(),
-                                messages: msgs,
-                                tools: Vec::new(),
-                                temperature: Some(0.0),
-                                max_tokens: Some(512),
-                                traceparent: state.traceparent.clone(),
-                            })
-                            .await?;
+                        let sum_req = LlmRequest {
+                            model: self.config.model.clone(),
+                            messages: msgs,
+                            tools: Vec::new(),
+                            temperature: Some(0.0),
+                            max_tokens: Some(512),
+                            traceparent: state.traceparent.clone(),
+                            cache_policy: PromptCachePolicy::Disabled,
+                            reasoning_budget_tokens: None,
+                        };
+                        let resp = if let Some(router) = &self.model_router {
+                            router.complete_role(ModelRole::Summarizer, sum_req).await?
+                        } else {
+                            self.provider.complete(sum_req).await?
+                        };
                         let text = resp.content.unwrap_or_default();
                         env.journal.record_completed(
                             sum_step_id.clone(),
@@ -1692,24 +1912,45 @@ where
                         .await;
                 }
 
-                // Optional long-term RAG memory retrieval on iteration 0
+                // Optional long-term RAG memory retrieval on iteration 0 (provenance-filtered + injection-guarded)
                 let rag_entries = if iter == 0
                     && let Some(store) = &self.memory_store
                     && let Some(query) = latest_user_query(&state.memory)
                 {
-                    store
-                        .search(&state.actor_key, query, self.config.rag_top_k)
+                    let filter = MemorySearchFilter {
+                        allow_untrusted: self.config.allow_untrusted_memory,
+                        allowed_provenances: None,
+                    };
+                    let fetched = store
+                        .search_filtered(&state.actor_key, &query, self.config.rag_top_k, &filter)
                         .await
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    if self.config.allow_untrusted_memory {
+                        let (safe, dropped) =
+                            filter_untrusted_rag_entries(fetched, &PromptInjectionGuardrail::new());
+                        if dropped > 0 {
+                            warn!(
+                                run_id = %state.run_id,
+                                dropped,
+                                "filtered prompt-injection patterns from untrusted RAG memory"
+                            );
+                        }
+                        safe
+                    } else {
+                        fetched
+                    }
                 } else {
                     Vec::new()
                 };
 
-                let active_prompt = self.active_system_prompt(&state);
+                let active_prompt = self.active_system_prompt_rendered(&state);
                 let active_model = self.active_model(&state);
-                let prompt_messages = state
+                let mut prompt_messages = state
                     .memory
-                    .build_prompt_messages(active_prompt, &rag_entries);
+                    .build_prompt_messages(active_prompt.as_deref(), &rag_entries);
+                if let Some(resolver) = &self.media_resolver {
+                    prompt_messages = materialize_messages(resolver, prompt_messages).await?;
+                }
                 let started = now_epoch_ms();
                 let llm_req = LlmRequest {
                     model: active_model.to_owned(),
@@ -1718,6 +1959,8 @@ where
                     temperature: self.config.temperature,
                     max_tokens: self.config.max_tokens,
                     traceparent: state.traceparent.clone(),
+                    cache_policy: self.config.cache_policy.clone(),
+                    reasoning_budget_tokens: self.config.reasoning_budget_tokens,
                 };
                 let (resp, chunks) = if self.config.stream_responses {
                     let stream_id = format!("{}:llm:{iter}", state.run_id);
@@ -1746,12 +1989,28 @@ where
                             }
                         }
                     };
-                    let provider_fut = self.provider.stream_complete_to(llm_req, Some(delta_tx));
+                    let provider_fut = async {
+                        if let Some(router) = &self.model_router
+                            && llm_role != ModelRole::Primary
+                        {
+                            router.stream_role(llm_role, llm_req, Some(delta_tx)).await
+                        } else {
+                            self.provider
+                                .stream_complete_to(llm_req, Some(delta_tx))
+                                .await
+                        }
+                    };
                     let (stream_res, ()) = tokio::join!(provider_fut, forward_fut);
                     let streamed = stream_res?;
                     (streamed.response, streamed.chunks)
                 } else {
-                    let resp = self.provider.complete(llm_req).await?;
+                    let resp = if let Some(router) = &self.model_router
+                        && llm_role != ModelRole::Primary
+                    {
+                        router.complete_role(llm_role, llm_req).await?
+                    } else {
+                        self.provider.complete(llm_req).await?
+                    };
                     let chunks = resp
                         .content
                         .as_ref()
@@ -1762,10 +2021,12 @@ where
                 };
                 let latency_ms = now_epoch_ms().saturating_sub(started);
 
-                if let Err(violation) = state.usage.record_llm_call(
+                if let Err(violation) = state.usage.record_llm_usage(
                     &self.config.budget,
                     resp.usage.input_tokens,
+                    resp.usage.cached_input_tokens,
                     resp.usage.output_tokens,
+                    resp.usage.reasoning_tokens,
                     resp.usage.estimated_cost_microdollars,
                 ) {
                     return self
@@ -1777,6 +2038,7 @@ where
                     .record_completed(llm_step_id.clone(), true, &resp, now_epoch_ms())?;
                 state.memory.push(ChatMessage::Assistant {
                     content: resp.content.clone(),
+                    reasoning: resp.reasoning.clone(),
                     tool_calls: resp.tool_calls.clone(),
                 });
                 state.trace.push(AgentStepTrace {
@@ -1872,8 +2134,55 @@ where
                 });
             }
 
-            // 4. Execute each requested tool call deterministically with Handoffs + Guardrails + StepJournal + HITL
-            for (idx, call) in llm_resp.tool_calls.iter().enumerate() {
+            // 4. Execute requested tool calls with barrier-batched concurrency:
+            //    - Consecutive `idempotent && AutoApprove` non-handoff tools execute concurrently
+            //      via `JoinSet` bounded by `max_parallel_tools` with per-tool `tool_timeout_ms`
+            //      and error isolation, committing to `StepJournal` and `AgentMemory` strictly in
+            //      original `idx` order.
+            //    - Any non-idempotent tool, HITL tool, handoff (`transfer_to_*`), unknown tool, or
+            //      already-journaled step acts as an ordering barrier.
+            let mut cursor = 0_usize;
+            while cursor < llm_resp.tool_calls.len() {
+                if self.is_parallel_batch_eligible(
+                    &state,
+                    env,
+                    iter,
+                    cursor,
+                    &llm_resp.tool_calls[cursor],
+                ) {
+                    let batch_start = cursor;
+                    let mut batch_end = cursor + 1;
+                    while batch_end < llm_resp.tool_calls.len()
+                        && self.is_parallel_batch_eligible(
+                            &state,
+                            env,
+                            iter,
+                            batch_end,
+                            &llm_resp.tool_calls[batch_end],
+                        )
+                    {
+                        batch_end += 1;
+                    }
+                    if let Some(early_outcome) = self
+                        .execute_parallel_tool_batch(
+                            address,
+                            &mut state,
+                            env,
+                            iter,
+                            batch_start,
+                            &llm_resp.tool_calls[batch_start..batch_end],
+                        )
+                        .await?
+                    {
+                        return Ok(early_outcome);
+                    }
+                    cursor = batch_end;
+                    continue;
+                }
+
+                let idx = cursor;
+                cursor += 1;
+                let call = &llm_resp.tool_calls[idx];
                 // 4.0 Multi-agent handoff (`transfer_to_<specialist>`)
                 if let Some(target_id) = call.name.strip_prefix(HANDOFF_TOOL_PREFIX)
                     && let Some(target) = self.handoffs.get(target_id)
@@ -2171,40 +2480,37 @@ where
                     approval_audit: approved_audit.clone(),
                 };
                 let started = now_epoch_ms();
-                let exec_res = if let Some(audit) = approved_audit {
-                    let grant = ToolApproved::mint(audit);
-                    tool.execute_approved(&tool_ctx, effective_args, grant)
-                        .await
+                let exec_fut = async {
+                    if let Some(audit) = approved_audit {
+                        let grant = ToolApproved::mint(audit);
+                        tool.execute_approved(&tool_ctx, effective_args, grant)
+                            .await
+                    } else {
+                        tool.execute(&tool_ctx, effective_args).await
+                    }
+                };
+                let exec_res = if self.config.tool_timeout_ms > 0 {
+                    if let Ok(res) =
+                        timeout(Duration::from_millis(self.config.tool_timeout_ms), exec_fut).await
+                    {
+                        res
+                    } else {
+                        let msg = format!(
+                            "tool `{}` timed out after {}ms",
+                            call.name, self.config.tool_timeout_ms
+                        );
+                        if schema.idempotent {
+                            Err(ToolError::definite(msg))
+                        } else {
+                            Err(ToolError::ambiguous(msg))
+                        }
+                    }
                 } else {
-                    tool.execute(&tool_ctx, effective_args).await
+                    exec_fut.await
                 };
                 let latency_ms = now_epoch_ms().saturating_sub(started);
 
                 match exec_res {
-                    Ok(output) => {
-                        env.journal.record_completed(
-                            tool_step_id.clone(),
-                            schema.idempotent,
-                            &output,
-                            now_epoch_ms(),
-                        )?;
-                        state.memory.push(ChatMessage::tool_result(
-                            &call.id,
-                            &call.name,
-                            &output.content,
-                            false,
-                        ));
-                        state.trace.push(AgentStepTrace {
-                            step_id: tool_step_id,
-                            kind: String::from("tool"),
-                            summary: format!("{} -> ok", call.name),
-                            status: String::from("completed"),
-                            input_tokens: 0,
-                            output_tokens: 0,
-                            cost_microdollars: 0,
-                            latency_ms,
-                        });
-                    }
                     Err(err) if !schema.idempotent && err.ambiguous_effect => {
                         warn!(
                             run_id = %state.run_id,
@@ -2242,29 +2548,16 @@ where
                             step_id: tool_step_id,
                         });
                     }
-                    Err(err) => {
-                        env.journal.record_completed(
-                            tool_step_id.clone(),
+                    other => {
+                        record_tool_outcome(
+                            &mut state,
+                            env,
+                            call,
+                            tool_step_id,
                             schema.idempotent,
-                            &ToolOutput::text(&err.message),
-                            now_epoch_ms(),
-                        )?;
-                        state.memory.push(ChatMessage::tool_result(
-                            &call.id,
-                            &call.name,
-                            &err.message,
-                            true,
-                        ));
-                        state.trace.push(AgentStepTrace {
-                            step_id: tool_step_id,
-                            kind: String::from("tool"),
-                            summary: format!("{} -> err: {}", call.name, err.message),
-                            status: String::from("failed"),
-                            input_tokens: 0,
-                            output_tokens: 0,
-                            cost_microdollars: 0,
+                            other,
                             latency_ms,
-                        });
+                        )?;
                     }
                 }
                 env.save_state(&state)?;
@@ -2280,11 +2573,198 @@ where
         }
     }
 
+    fn is_parallel_batch_eligible(
+        &self,
+        state: &AgentRunState,
+        env: &DurableExecutionEnvelope,
+        iter: u32,
+        idx: usize,
+        call: &ToolCall,
+    ) -> bool {
+        if let Some(target_id) = call.name.strip_prefix(HANDOFF_TOOL_PREFIX)
+            && self.handoffs.contains_key(target_id)
+        {
+            return false;
+        }
+        let step_id = format!("tool:{iter}:{idx}:{}", call.name);
+        if env.journal.get(&step_id).is_some() {
+            return false;
+        }
+        let Some(tool) = self.resolve_active_tool(state, &call.name) else {
+            return false;
+        };
+        let schema = tool.schema();
+        schema.idempotent && matches!(schema.approval, ToolApprovalPolicy::AutoApprove)
+    }
+
+    async fn preflight_parallel_tool_batch(
+        &self,
+        address: &str,
+        state: &mut AgentRunState,
+        env: &mut DurableExecutionEnvelope,
+        iter: u32,
+        batch_start: usize,
+        batch_calls: &[ToolCall],
+    ) -> Result<Option<AgentTurnOutcome>, AgentError> {
+        let gctx = Self::guardrail_context(state);
+        for (offset, call) in batch_calls.iter().enumerate() {
+            let idx = batch_start + offset;
+            if let StageOutcome::Blocked {
+                guardrail,
+                category,
+                reason,
+            } = self
+                .guardrails
+                .run_tool(&gctx, &call.name, &call.arguments)
+                .await
+            {
+                let step_id = format!("guardrail:tool:{iter}:{idx}");
+                let outcome = self
+                    .halt_guardrail_blocked(
+                        address,
+                        state,
+                        env,
+                        GuardrailStage::Tool,
+                        &step_id,
+                        &guardrail,
+                        category,
+                        reason,
+                    )
+                    .await?;
+                return Ok(Some(outcome));
+            }
+            let canonical_args = call.arguments.to_string();
+            if let Err(violation) =
+                state
+                    .usage
+                    .record_tool_call(&self.config.budget, &call.name, &canonical_args)
+            {
+                let outcome = self
+                    .halt_budget_exceeded(address, state, env, violation)
+                    .await?;
+                return Ok(Some(outcome));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn execute_parallel_tool_batch(
+        &self,
+        address: &str,
+        state: &mut AgentRunState,
+        env: &mut DurableExecutionEnvelope,
+        iter: u32,
+        batch_start: usize,
+        batch_calls: &[ToolCall],
+    ) -> Result<Option<AgentTurnOutcome>, AgentError> {
+        if let Some(outcome) = self
+            .preflight_parallel_tool_batch(address, state, env, iter, batch_start, batch_calls)
+            .await?
+        {
+            return Ok(Some(outcome));
+        }
+
+        let concurrency = self.config.max_parallel_tools.max(1);
+        let timeout_ms = self.config.tool_timeout_ms;
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let mut join_set = JoinSet::new();
+
+        for (offset, call) in batch_calls.iter().enumerate() {
+            let idx = batch_start + offset;
+            let tool_step_id = format!("tool:{iter}:{idx}:{}", call.name);
+            let Some(tool) = self.resolve_active_tool(state, &call.name).cloned() else {
+                continue;
+            };
+            let tool_ctx = ToolContext {
+                run_id: state.run_id.clone(),
+                step_id: tool_step_id,
+                actor_key: parse_actor_key(&state.actor_key, &state.peer),
+                peer: state.peer.clone(),
+                traceparent: state.traceparent.clone(),
+                approval_audit: None,
+            };
+            let args = call.arguments.clone();
+            let tool_name = call.name.clone();
+            let sem = Arc::clone(&semaphore);
+
+            join_set.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return (
+                        offset,
+                        Err(ToolError::definite("parallel tool semaphore closed")),
+                        0_u64,
+                    );
+                };
+                let started = now_epoch_ms();
+                let res = if timeout_ms > 0 {
+                    if let Ok(r) = timeout(
+                        Duration::from_millis(timeout_ms),
+                        tool.execute(&tool_ctx, args),
+                    )
+                    .await
+                    {
+                        r
+                    } else {
+                        Err(ToolError::definite(format!(
+                            "tool `{tool_name}` timed out after {timeout_ms}ms"
+                        )))
+                    }
+                } else {
+                    tool.execute(&tool_ctx, args).await
+                };
+                let latency_ms = now_epoch_ms().saturating_sub(started);
+                (offset, res, latency_ms)
+            });
+        }
+
+        let mut results: BTreeMap<usize, (Result<ToolOutput, ToolError>, u64)> = BTreeMap::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((offset, res, latency_ms)) = joined {
+                let _ = results.insert(offset, (res, latency_ms));
+            }
+        }
+
+        // Commit strictly in original call order `batch_start..batch_end` for deterministic replay.
+        for (offset, call) in batch_calls.iter().enumerate() {
+            let idx = batch_start + offset;
+            let tool_step_id = format!("tool:{iter}:{idx}:{}", call.name);
+            let (exec_res, latency_ms) = results.remove(&offset).unwrap_or_else(|| {
+                (
+                    Err(ToolError::definite(format!(
+                        "parallel tool `{}` task panicked or was cancelled",
+                        call.name
+                    ))),
+                    0,
+                )
+            });
+            record_tool_outcome(state, env, call, tool_step_id, true, exec_res, latency_ms)?;
+        }
+
+        env.save_state(state)?;
+        self.persist_envelope(address, state, env, Vec::new())
+            .await?;
+        Ok(None)
+    }
+
     fn active_system_prompt<'a>(&'a self, state: &AgentRunState) -> Option<&'a str> {
         if let Some(target) = self.handoffs.get(&state.agent_id) {
             return Some(target.system_prompt.as_str());
         }
         self.config.system_prompt.as_deref()
+    }
+
+    fn active_system_prompt_rendered(&self, state: &AgentRunState) -> Option<String> {
+        let base = self.active_system_prompt(state);
+        let catalog = self
+            .skills
+            .as_deref()
+            .and_then(SkillCatalog::render_catalog_prompt);
+        match (base, catalog) {
+            (Some(b), Some(c)) => Some(format!("{b}\n\n{c}")),
+            (Some(b), None) => Some(b.to_owned()),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        }
     }
 
     fn active_model<'a>(&'a self, state: &'a AgentRunState) -> &'a str {
@@ -2488,9 +2968,93 @@ where
     }
 }
 
-fn latest_user_query(memory: &AgentMemory) -> Option<&str> {
+fn record_tool_outcome(
+    state: &mut AgentRunState,
+    env: &mut DurableExecutionEnvelope,
+    call: &ToolCall,
+    tool_step_id: String,
+    idempotent: bool,
+    exec_res: Result<ToolOutput, ToolError>,
+    latency_ms: u64,
+) -> Result<(), AgentError> {
+    match exec_res {
+        Ok(output) => {
+            env.journal.record_completed(
+                tool_step_id.clone(),
+                idempotent,
+                &output,
+                now_epoch_ms(),
+            )?;
+            state.memory.push(ChatMessage::tool_result(
+                &call.id,
+                &call.name,
+                &output.content,
+                false,
+            ));
+            state.trace.push(AgentStepTrace {
+                step_id: tool_step_id,
+                kind: String::from("tool"),
+                summary: format!("{} -> ok", call.name),
+                status: String::from("completed"),
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_microdollars: 0,
+                latency_ms,
+            });
+        }
+        Err(err) => {
+            env.journal.record_completed(
+                tool_step_id.clone(),
+                idempotent,
+                &ToolOutput::text(&err.message),
+                now_epoch_ms(),
+            )?;
+            state.memory.push(ChatMessage::tool_result(
+                &call.id,
+                &call.name,
+                &err.message,
+                true,
+            ));
+            state.trace.push(AgentStepTrace {
+                step_id: tool_step_id,
+                kind: String::from("tool"),
+                summary: format!("{} -> err: {}", call.name, err.message),
+                status: String::from("failed"),
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_microdollars: 0,
+                latency_ms,
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn materialize_messages(
+    resolver: &MediaResolver,
+    messages: Vec<ChatMessage>,
+) -> Result<Vec<ChatMessage>, MediaError> {
+    let mut out = Vec::with_capacity(messages.len());
+    for msg in messages {
+        match msg {
+            ChatMessage::User { parts } => {
+                let materialized = resolver.materialize_parts(&parts).await?;
+                out.push(ChatMessage::User {
+                    parts: materialized,
+                });
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+fn latest_user_query(memory: &AgentMemory) -> Option<String> {
     memory.messages.iter().rev().find_map(|m| match m {
-        ChatMessage::User { content } => Some(content.as_str()),
+        ChatMessage::User { .. } => {
+            let text = m.text_content();
+            (!text.is_empty()).then_some(text)
+        }
         _ => None,
     })
 }

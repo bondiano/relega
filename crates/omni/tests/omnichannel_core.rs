@@ -251,9 +251,9 @@ async fn identity_linker_dialog_back_stale_and_telegram_linear_form_work_end_to_
 
     // Verify atomic single-use link token behavior directly
     let linker = IdentityLinker::new(store.clone());
-    let tg_u = ChannelUserId::Telegram(100);
-    let dc_u = ChannelUserId::Discord(200);
-    let web_u = ChannelUserId::Web(String::from("alice"));
+    let tg_u = ChannelUserId::telegram(100);
+    let dc_u = ChannelUserId::discord(200);
+    let web_u = ChannelUserId::web("alice");
     let tok = linker
         .begin_link(&tg_u, Duration::from_secs(60))
         .await
@@ -595,7 +595,7 @@ async fn wave1_async_di_grants_durable_streams_push_bg_manager_and_media_work() 
         .on_command_authorized(
             |_st, ctx, cmd| {
                 let allowed =
-                    !matches!(cmd, OpsCmd::Report) || ctx.peer().user == ChannelUserId::Telegram(1);
+                    !matches!(cmd, OpsCmd::Report) || ctx.peer().user == ChannelUserId::telegram(1);
                 let who = ctx.peer().user.canonical_id();
                 async move { allowed.then_some(AdminProof { actor: who }) }
             },
@@ -655,8 +655,8 @@ async fn wave1_async_di_grants_durable_streams_push_bg_manager_and_media_work() 
 
     let tg_sink = Arc::new(RecordingPushSink::default());
     let dc_sink = Arc::new(RecordingPushSink::default());
-    rt.register_push_sink(OmniChannel::Telegram, tg_sink.clone());
-    rt.register_push_sink(OmniChannel::Discord, dc_sink.clone());
+    rt.register_push_sink(OmniChannel::TELEGRAM, tg_sink.clone());
+    rt.register_push_sink(OmniChannel::DISCORD, dc_sink.clone());
 
     let admin_tg = ChannelPeer::telegram(10, 1);
     let guest_dc = ChannelPeer::discord(Some(5), 60, 2);
@@ -801,7 +801,7 @@ async fn wave1_async_di_grants_durable_streams_push_bg_manager_and_media_work() 
             .iter()
             .map(ChannelPeer::channel)
             .collect::<Vec<_>>(),
-        vec![OmniChannel::Discord]
+        vec![OmniChannel::DISCORD]
     );
 
     let pushed_all = rt

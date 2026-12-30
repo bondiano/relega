@@ -60,6 +60,10 @@ name = "admission"
 required-features = ["telegram"]
 
 [[test]]
+name = "pipelined_polling"
+required-features = ["telegram"]
+
+[[test]]
 name = "poll_http"
 required-features = ["telegram"]
 

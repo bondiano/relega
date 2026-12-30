@@ -21,7 +21,7 @@ use relega_agent::{
 };
 use relega_omni::{ChannelPeer, OmniCommandSpec, OmniEvent, OmniKey};
 use relega_storage::{MemoryDurableHost, StepReconcileAction, SystemClock};
-use serde_json::{Value, json};
+use serde_json::json;
 
 struct ScriptedProvider {
     responses: Mutex<VecDeque<LlmResponse>>,
@@ -56,6 +56,7 @@ impl LlmProvider for ScriptedProvider {
             .ok_or_else(|| ProviderError::Api {
                 status: 500,
                 message: String::from("script exhausted"),
+                retry_after_ms: None,
             });
         Box::pin(async move { next })
     }
@@ -80,8 +81,10 @@ async fn durable_react_hitl_approval_edit_args_and_restart_replay_without_double
                 input_tokens: 120,
                 output_tokens: 30,
                 estimated_cost_microdollars: 50,
+                ..TokenUsage::default()
             },
             finish_reason: Some(String::from("tool_calls")),
+            ..LlmResponse::default()
         },
         // Step 1: HITL-gated refund tool
         LlmResponse {
@@ -95,8 +98,10 @@ async fn durable_react_hitl_approval_edit_args_and_restart_replay_without_double
                 input_tokens: 180,
                 output_tokens: 40,
                 estimated_cost_microdollars: 70,
+                ..TokenUsage::default()
             },
             finish_reason: Some(String::from("tool_calls")),
+            ..LlmResponse::default()
         },
         // Step 2: Final answer after refund completes
         LlmResponse {
@@ -106,8 +111,10 @@ async fn durable_react_hitl_approval_edit_args_and_restart_replay_without_double
                 input_tokens: 210,
                 output_tokens: 25,
                 estimated_cost_microdollars: 60,
+                ..TokenUsage::default()
             },
             finish_reason: Some(String::from("stop")),
+            ..LlmResponse::default()
         },
     ]));
 
@@ -316,8 +323,10 @@ async fn hitl_timeout_non_idempotent_unknown_budget_loop_and_calm_zero_token_byp
                 input_tokens: 50,
                 output_tokens: 20,
                 estimated_cost_microdollars: 10,
+                ..TokenUsage::default()
             },
             finish_reason: Some(String::from("tool_calls")),
+            ..LlmResponse::default()
         },
         LlmResponse {
             content: Some(String::from("Transfer reconciled.")),
@@ -326,8 +335,10 @@ async fn hitl_timeout_non_idempotent_unknown_budget_loop_and_calm_zero_token_byp
                 input_tokens: 60,
                 output_tokens: 15,
                 estimated_cost_microdollars: 10,
+                ..TokenUsage::default()
             },
             finish_reason: Some(String::from("stop")),
+            ..LlmResponse::default()
         },
     ]));
     let transfer_calls = Arc::new(AtomicUsize::new(0));
@@ -495,6 +506,7 @@ async fn hitl_timeout_non_idempotent_unknown_budget_loop_and_calm_zero_token_byp
             input_tokens: 40,
             output_tokens: 18,
             estimated_cost_microdollars: 5,
+            ..TokenUsage::default()
         },
         ..LlmResponse::default()
     }]));
@@ -554,13 +566,7 @@ async fn hitl_timeout_non_idempotent_unknown_budget_loop_and_calm_zero_token_byp
     let rag = Arc::new(InMemoryMemoryStore::new());
     rag.upsert(
         "user:1",
-        MemoryEntry {
-            id: String::from("m1"),
-            content: String::from("Customer prefers EUR invoices"),
-            metadata: Value::Null,
-            score: None,
-            embedding: None,
-        },
+        MemoryEntry::new("m1", "Customer prefers EUR invoices"),
     )
     .await
     .expect("upsert");

@@ -132,6 +132,7 @@ impl LlmProvider for ChildScriptedLlm {
             .ok_or_else(|| ProviderError::Api {
                 status: 500,
                 message: String::from("script exhausted"),
+                retry_after_ms: None,
             });
         Box::pin(async move { next })
     }
@@ -334,8 +335,10 @@ async fn child_agent_hitl_crash(dir: &Path) {
                 input_tokens: 100,
                 output_tokens: 20,
                 estimated_cost_microdollars: 15,
+                ..TokenUsage::default()
             },
             finish_reason: Some(String::from("tool_calls")),
+            ..LlmResponse::default()
         },
         LlmResponse {
             content: None,
@@ -348,8 +351,10 @@ async fn child_agent_hitl_crash(dir: &Path) {
                 input_tokens: 140,
                 output_tokens: 25,
                 estimated_cost_microdollars: 20,
+                ..TokenUsage::default()
             },
             finish_reason: Some(String::from("tool_calls")),
+            ..LlmResponse::default()
         },
     ]));
     let tools = ToolRegistry::new()
@@ -506,8 +511,10 @@ async fn real_os_child_process_sqlite_crash_matrix() {
             input_tokens: 180,
             output_tokens: 20,
             estimated_cost_microdollars: 15,
+            ..TokenUsage::default()
         },
         finish_reason: Some(String::from("stop")),
+        ..LlmResponse::default()
     }]));
     let tools = ToolRegistry::new()
         .register_fn(

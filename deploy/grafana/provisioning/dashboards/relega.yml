@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: Relega
+    orgId: 1
+    folder: Relega
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards

@@ -17,7 +17,7 @@ use relega_flow::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::channel::OmniChannel;
+use crate::adapter::{ChannelCapabilities, FormCapability};
 use crate::dialog::{
     DialogAdapter, DialogSessionState, DynActionOutcome, DynFormOutcome, DynNav, ErasedDialog,
     OmniDialog, TypedDialogAdapter,
@@ -970,7 +970,8 @@ where
     }
 
     fn emit_form(session: &mut OmniSession<St>, ctx: &OmniCtx, form: OmniForm, origin: FormOrigin) {
-        if ctx.channel() == OmniChannel::Telegram {
+        let caps = ChannelCapabilities::for_channel(&ctx.channel());
+        if caps.forms == FormCapability::LinearTextPrompts {
             let pending = PendingFormState::start(form, origin);
             if let Some(screen) = pending.render_step_screen(ctx) {
                 ctx.screen(screen);
@@ -1015,7 +1016,8 @@ where
             session.locale = Some(loc);
         }
 
-        if ctx.channel() == OmniChannel::Telegram {
+        let caps = ChannelCapabilities::for_channel(&ctx.channel());
+        if caps.forms == FormCapability::LinearTextPrompts {
             let replies = ctx.take_replies();
             let mut rewritten = Vec::with_capacity(replies.len());
             for reply in replies {

@@ -1,13 +1,17 @@
 //! A single cancellable intake loop with an admission cursor.
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     future::{Future, pending, ready},
     hash::Hash,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
+use parking_lot::Mutex;
 use relega_core::bot::Program;
 use relega_core::metadata::{
     CommandCatalog, CommandLocalizer, CommandSyncConfig, PluginMeta, UpdateInterest,
@@ -21,12 +25,19 @@ use relega_telegram_client::{
     update_info::{UPDATE_FIELDS, UpdateKind},
 };
 use thiserror::Error;
-use tokio::{runtime::Handle, sync::watch, task::JoinHandle, time::sleep};
+use tokio::{
+    pin,
+    runtime::Handle,
+    select,
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, watch},
+    task::{JoinHandle, JoinSet},
+    time::sleep,
+};
 
 use crate::commands::{CommandSyncError, publish_commands};
 use crate::lifecycle::ActorLifecycle;
 use crate::webhook::IngressFuture;
-use crate::{Actors, ConfigError, Initialize, Registry, RejectReason};
+use crate::{Actors, ConfigError, Initialize, Registry, RejectReason, TurnError};
 
 /// Bounded exponential backoff schedule used while an ingress-only polling batch waits
 /// for cluster inbox capacity or quorum recovery (resets on any progress).
@@ -52,13 +63,72 @@ pub enum Status {
     Failed,
 }
 
-/// Live polling state. The offset is the next one to request, not a durable checkpoint.
+/// Acknowledgment and pipelining mode governing Telegram `getUpdates` offset advancement.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum PollingAckMode {
+    /// Safe default: wait for all admitted actor [`crate::Ticket`]s of the current batch to
+    /// finish before advancing `offset` and requesting the next `getUpdates`.
+    ///
+    /// In ingress-only mode ([`Polling::cluster_ingress`]), where no local actor turns execute,
+    /// preserves the contiguous durable-ingress admission barrier.
+    #[default]
+    OnCompleteBarrier,
+    /// Crash-safe pipelined long polling backed by [`DurableIngress`].
+    ///
+    /// Requires [`Polling::durable_ingress`] or [`Polling::cluster_ingress`]. Persists each
+    /// update via [`DurableIngress::admit`], confirms and advances Telegram's `offset`
+    /// immediately across the contiguous admitted prefix, bounds concurrent in-flight updates
+    /// across overlapping batches to `max_in_flight`, and tracks a contiguous completed-prefix
+    /// watermark in [`Progress::completed_offset`].
+    DurablePipelined {
+        /// Maximum concurrent in-flight updates allowed across overlapping batches (`>= 1`).
+        max_in_flight: usize,
+    },
+    /// High-throughput in-memory pipelined long polling without durable ingress.
+    ///
+    /// Bounds concurrent in-flight turns across overlapping batches to `max_in_flight`,
+    /// advances Telegram's `offset` immediately after actor mailbox admission while preserving
+    /// per-key FIFO backpressure, tracks contiguous completion in [`Progress::completed_offset`],
+    /// and drains all in-flight turns on graceful shutdown.
+    InMemoryPipelined {
+        /// Maximum concurrent in-flight turns allowed across overlapping batches (`>= 1`).
+        max_in_flight: usize,
+    },
+}
+
+impl PollingAckMode {
+    const fn is_pipelined(self) -> bool {
+        matches!(
+            self,
+            Self::DurablePipelined { .. } | Self::InMemoryPipelined { .. }
+        )
+    }
+
+    const fn max_in_flight(self) -> Option<usize> {
+        match self {
+            Self::OnCompleteBarrier => None,
+            Self::DurablePipelined { max_in_flight }
+            | Self::InMemoryPipelined { max_in_flight } => Some(max_in_flight),
+        }
+    }
+}
+
+/// Live polling state.
+///
+/// `offset` is the next update identifier to request from Telegram (not a durable checkpoint on
+/// its own), `completed_offset` is the highest contiguous completed prefix watermark, and
+/// `in_flight` is the number of admitted updates currently executing or queued in actors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Progress {
     /// Current lifecycle phase.
     pub status: Status,
     /// First update not yet acknowledged by the local admission cursor.
     pub offset: i64,
+    /// Highest contiguous completed prefix watermark.
+    pub completed_offset: i64,
+    /// Number of admitted updates currently in flight.
+    pub in_flight: usize,
 }
 
 /// Decision after a failed Telegram exchange.
@@ -190,6 +260,16 @@ impl<X> Running<X> {
         self.progress.borrow().offset
     }
 
+    /// The highest contiguous completed prefix watermark.
+    pub fn completed_offset(&self) -> i64 {
+        self.progress.borrow().completed_offset
+    }
+
+    /// Number of admitted updates currently in flight.
+    pub fn in_flight(&self) -> usize {
+        self.progress.borrow().in_flight
+    }
+
     /// Observe lifecycle and cursor changes without busy polling.
     pub fn subscribe(&self) -> watch::Receiver<Progress> {
         self.progress.clone()
@@ -237,6 +317,7 @@ struct Settings {
     extra_allowed: Vec<UpdateKind>,
     drop_pending: bool,
     grace: Duration,
+    ack_mode: PollingAckMode,
     durable: Option<Arc<dyn DurableIngress>>,
     ingress_only: bool,
     retry_unknown: bool,
@@ -631,6 +712,7 @@ impl<A, B> Polling<A, B> {
                 extra_allowed: Vec::new(),
                 drop_pending: false,
                 grace: Duration::from_secs(5),
+                ack_mode: PollingAckMode::OnCompleteBarrier,
                 durable: None,
                 ingress_only: false,
                 retry_unknown: false,
@@ -722,6 +804,14 @@ impl<A, B, Start, Stop> Polling<A, B, Start, Stop> {
     /// Time to finish admitted turns after polling stops. Default five seconds.
     pub const fn shutdown_timeout(mut self, grace: Duration) -> Self {
         self.settings.grace = grace;
+        self
+    }
+
+    /// Choose the acknowledgment and pipelining mode for `getUpdates` batches.
+    ///
+    /// Defaults to [`PollingAckMode::OnCompleteBarrier`].
+    pub const fn ack_mode(mut self, mode: PollingAckMode) -> Self {
+        self.settings.ack_mode = mode;
         self
     }
 
@@ -837,6 +927,22 @@ where
         if settings.offset < 0 {
             return Err(ConfigError::Offset);
         }
+        match settings.ack_mode {
+            PollingAckMode::OnCompleteBarrier => {}
+            PollingAckMode::DurablePipelined { max_in_flight } => {
+                if settings.durable.is_none() {
+                    return Err(ConfigError::DurablePipelinedRequiresIngress);
+                }
+                if !(1..=Semaphore::MAX_PERMITS).contains(&max_in_flight) {
+                    return Err(ConfigError::Capacity("max_in_flight"));
+                }
+            }
+            PollingAckMode::InMemoryPipelined { max_in_flight } => {
+                if !(1..=Semaphore::MAX_PERMITS).contains(&max_in_flight) {
+                    return Err(ConfigError::Capacity("max_in_flight"));
+                }
+            }
+        }
         let runtime = Handle::try_current().map_err(|_| ConfigError::MissingRuntime)?;
         actors.claim_poller()?;
 
@@ -848,15 +954,28 @@ where
         let (state, progress) = watch::channel(Progress {
             status: Status::Starting,
             offset: settings.offset,
+            completed_offset: settings.offset,
+            in_flight: 0,
         });
+        let tracker = Arc::new(SharedTracker::new(settings.offset, state.clone()));
         let task = runtime.spawn(async move {
-            let result = tokio::select! {
+            let mut completion_tasks = JoinSet::new();
+            let result = select! {
                 biased;
                 _ = shutdown.changed() => Ok(()),
                 () = actors.closing() => Ok(()),
-                result = actors.poll(&api, &settings, &meta, start_hook, &state) => result,
+                result = actors.poll(
+                    &api,
+                    &settings,
+                    &meta,
+                    start_hook,
+                    &state,
+                    &tracker,
+                    &mut completion_tasks,
+                ) => result,
             };
             let drained = actors.shutdown(settings.grace).await;
+            while completion_tasks.join_next().await.is_some() {}
             let result = result.and(if drained {
                 Ok(())
             } else {
@@ -879,6 +998,305 @@ where
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TrackedState {
+    Pending,
+    InFlight,
+    Completed,
+    Aborted,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TrackedEntry {
+    next_offset: i64,
+    state: TrackedState,
+}
+
+/// Tracks out-of-order completions and advances `completed_offset` strictly across the
+/// highest contiguous completed prefix in batch arrival order.
+#[derive(Debug)]
+pub(crate) struct CompletedPrefixTracker {
+    completed_offset: i64,
+    base_seq: u64,
+    next_seq: u64,
+    entries: VecDeque<TrackedEntry>,
+    in_flight: usize,
+}
+
+impl CompletedPrefixTracker {
+    pub(crate) const fn new(initial_offset: i64) -> Self {
+        Self {
+            completed_offset: initial_offset,
+            base_seq: 0,
+            next_seq: 0,
+            entries: VecDeque::new(),
+            in_flight: 0,
+        }
+    }
+
+    pub(crate) fn register(&mut self, next_offset: i64) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.entries.push_back(TrackedEntry {
+            next_offset,
+            state: TrackedState::Pending,
+        });
+        seq
+    }
+
+    pub(crate) fn register_batch(&mut self, next_offsets: impl IntoIterator<Item = i64>) -> u64 {
+        let start = self.next_seq;
+        for next_offset in next_offsets {
+            let _ = self.register(next_offset);
+        }
+        start
+    }
+
+    fn entry_mut(&mut self, seq: u64) -> Option<&mut TrackedEntry> {
+        let delta = seq.checked_sub(self.base_seq)?;
+        let idx = usize::try_from(delta).ok()?;
+        self.entries.get_mut(idx)
+    }
+
+    pub(crate) fn mark_in_flight(&mut self, seq: u64) {
+        if let Some(entry) = self.entry_mut(seq)
+            && entry.state == TrackedState::Pending
+        {
+            entry.state = TrackedState::InFlight;
+            self.in_flight += 1;
+        }
+    }
+
+    pub(crate) fn mark_completed(&mut self, seq: u64) -> i64 {
+        if let Some(entry) = self.entry_mut(seq) {
+            match entry.state {
+                TrackedState::Pending => {
+                    entry.state = TrackedState::Completed;
+                }
+                TrackedState::InFlight => {
+                    entry.state = TrackedState::Completed;
+                    self.in_flight = self.in_flight.saturating_sub(1);
+                }
+                TrackedState::Completed | TrackedState::Aborted => {}
+            }
+            while let Some(front) = self.entries.front() {
+                if front.state != TrackedState::Completed {
+                    break;
+                }
+                self.completed_offset = front.next_offset;
+                self.entries.pop_front();
+                self.base_seq += 1;
+            }
+        }
+        self.completed_offset
+    }
+
+    pub(crate) fn mark_aborted(&mut self, seq: u64) {
+        if let Some(entry) = self.entry_mut(seq) {
+            match entry.state {
+                TrackedState::InFlight => {
+                    entry.state = TrackedState::Aborted;
+                    self.in_flight = self.in_flight.saturating_sub(1);
+                }
+                TrackedState::Pending => {
+                    entry.state = TrackedState::Aborted;
+                }
+                TrackedState::Completed | TrackedState::Aborted => {}
+            }
+        }
+    }
+
+    pub(crate) const fn completed_offset(&self) -> i64 {
+        self.completed_offset
+    }
+
+    pub(crate) const fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+}
+
+struct SharedTracker {
+    inner: Mutex<CompletedPrefixTracker>,
+    state: watch::Sender<Progress>,
+}
+
+impl SharedTracker {
+    const fn new(initial_offset: i64, state: watch::Sender<Progress>) -> Self {
+        Self {
+            inner: Mutex::new(CompletedPrefixTracker::new(initial_offset)),
+            state,
+        }
+    }
+
+    fn register_batch(&self, next_offsets: impl IntoIterator<Item = i64>) -> u64 {
+        self.inner.lock().register_batch(next_offsets)
+    }
+
+    fn mark_in_flight(&self, seq: u64) {
+        let mut guard = self.inner.lock();
+        guard.mark_in_flight(seq);
+        let completed_offset = guard.completed_offset();
+        let in_flight = guard.in_flight();
+        self.state.send_modify(|p| {
+            p.completed_offset = completed_offset;
+            p.in_flight = in_flight;
+        });
+    }
+
+    fn mark_completed(&self, seq: u64) {
+        let mut guard = self.inner.lock();
+        let completed_offset = guard.mark_completed(seq);
+        let in_flight = guard.in_flight();
+        self.state.send_modify(|p| {
+            p.completed_offset = completed_offset;
+            p.in_flight = in_flight;
+        });
+    }
+
+    fn mark_aborted(&self, seq: u64) {
+        let mut guard = self.inner.lock();
+        guard.mark_aborted(seq);
+        let completed_offset = guard.completed_offset();
+        let in_flight = guard.in_flight();
+        self.state.send_modify(|p| {
+            p.completed_offset = completed_offset;
+            p.in_flight = in_flight;
+        });
+    }
+}
+
+struct BatchBarrier {
+    remaining: AtomicUsize,
+    done: Notify,
+}
+
+impl BatchBarrier {
+    fn new() -> Self {
+        Self {
+            remaining: AtomicUsize::new(0),
+            done: Notify::new(),
+        }
+    }
+
+    fn add_one(&self) {
+        self.remaining.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn finish_one(&self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.done.notify_waiters();
+        }
+    }
+
+    async fn wait(&self) {
+        loop {
+            let notified = self.done.notified();
+            pin!(notified);
+            notified.as_mut().enable();
+            if self.remaining.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct BarrierGuard(Arc<BatchBarrier>);
+
+impl Drop for BarrierGuard {
+    fn drop(&mut self) {
+        self.0.finish_one();
+    }
+}
+
+enum PendingItem<K> {
+    Skipped,
+    IngressOnly {
+        blocking_key: String,
+        update: Box<Update>,
+    },
+    Actor {
+        actor_key: K,
+        ingress_key: Option<String>,
+        update: Box<Update>,
+        scope: TurnScope,
+        durably_admitted: bool,
+    },
+}
+
+impl<K: Eq + Hash> PendingItem<K> {
+    fn update(&self) -> Option<&Update> {
+        match self {
+            Self::Skipped => None,
+            Self::IngressOnly { update, .. } | Self::Actor { update, .. } => Some(update),
+        }
+    }
+
+    const fn is_durably_admitted(&self) -> bool {
+        match self {
+            Self::Skipped | Self::IngressOnly { .. } => false,
+            Self::Actor {
+                durably_admitted, ..
+            } => *durably_admitted,
+        }
+    }
+
+    const fn mark_durably_admitted(&mut self) {
+        if let Self::Actor {
+            durably_admitted, ..
+        } = self
+        {
+            *durably_admitted = true;
+        }
+    }
+
+    fn is_blocked(&self, blocked_keys: &HashSet<String>, blocked_actors: &HashSet<K>) -> bool {
+        match self {
+            Self::Skipped => false,
+            Self::IngressOnly { blocking_key, .. } => blocked_keys.contains(blocking_key),
+            Self::Actor {
+                actor_key,
+                ingress_key,
+                ..
+            } => {
+                ingress_key
+                    .as_ref()
+                    .is_some_and(|key| blocked_keys.contains(key))
+                    || blocked_actors.contains(actor_key)
+            }
+        }
+    }
+
+    fn mark_blocked(&self, blocked_keys: &mut HashSet<String>, blocked_actors: &mut HashSet<K>)
+    where
+        K: Clone,
+    {
+        match self {
+            Self::Skipped => {}
+            Self::IngressOnly { blocking_key, .. } => {
+                blocked_keys.insert(blocking_key.clone());
+            }
+            Self::Actor {
+                actor_key,
+                ingress_key,
+                ..
+            } => {
+                if let Some(key) = ingress_key {
+                    blocked_keys.insert(key.clone());
+                } else {
+                    blocked_actors.insert(actor_key.clone());
+                }
+            }
+        }
+    }
+}
+
+struct PendingEntry<K> {
+    next_offset: i64,
+    seq: u64,
+    item: Option<PendingItem<K>>,
+}
+
 #[derive(Default)]
 struct Backoff(u32);
 
@@ -886,7 +1304,9 @@ impl Backoff {
     async fn pause(&mut self, policy: Retry) {
         let delay = match policy {
             Retry::After(delay) => delay,
-            _ => Duration::from_secs((1_u64 << self.0.min(6)).min(60)),
+            Retry::Stop | Retry::Backoff | Retry::Conflict => {
+                Duration::from_secs((1_u64 << self.0.min(6)).min(60))
+            }
         };
         self.0 = self.0.saturating_add(1);
         tracing::warn!(attempt = self.0, ?delay, "retrying Telegram polling");
@@ -906,13 +1326,12 @@ where
     D: Sync + 'static,
     Out: Send + 'static,
 {
-    async fn poll<A: Source>(
+    async fn prepare_source<A: Source>(
         &self,
         api: &A,
         options: &Settings,
         meta: &PluginMeta,
         start: impl FnOnce(&BotFullInfo) + Send,
-        state: &watch::Sender<Progress>,
     ) -> Result<(), PollError<A::Error>> {
         let mut delays = Backoff::default();
         let bot_info = loop {
@@ -936,23 +1355,65 @@ where
             self.set_bot_info(me.clone());
             start(me);
         }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal polling loop receives runtime-owned handles, tracker, and completion join set"
+    )]
+    async fn poll<A: Source>(
+        &self,
+        api: &A,
+        options: &Settings,
+        meta: &PluginMeta,
+        start: impl FnOnce(&BotFullInfo) + Send,
+        state: &watch::Sender<Progress>,
+        tracker: &Arc<SharedTracker>,
+        completion_tasks: &mut JoinSet<()>,
+    ) -> Result<(), PollError<A::Error>> {
+        self.prepare_source(api, options, meta, start).await?;
         state.send_modify(|p| p.status = Status::Running);
-        let interval = options.interval.unwrap_or(if options.timeout == 0 {
+        let default_interval = if options.timeout == 0 {
             Duration::from_secs(1)
         } else {
             Duration::from_millis(10)
-        });
+        };
+        let effective_interval = options.interval.unwrap_or(default_interval);
+        let is_pipelined = options.ack_mode.is_pipelined();
+        let pipeline_sem = options
+            .ack_mode
+            .max_in_flight()
+            .map(|cap| Arc::new(Semaphore::new(cap)));
         let mut capacity = self.changes();
         let mut recovered = false;
-        delays = Backoff::default();
+        let mut delays = Backoff::default();
         loop {
             if self.is_closed() {
                 return Err(PollError::Closed);
             }
+            let _ = capacity.borrow_and_update();
+            if let Some(sem) = &pipeline_sem
+                && !options.ingress_only
+                && sem.available_permits() == 0
+            {
+                let permit = select! {
+                    biased;
+                    () = self.closing() => return Err(PollError::Closed),
+                    acquired = sem.acquire() => acquired.map_err(|_| PollError::Closed)?,
+                };
+                drop(permit);
+                continue;
+            }
+            let sem_avail = pipeline_sem
+                .as_ref()
+                .map_or(usize::MAX, |sem| sem.available_permits());
             let limit = if options.ingress_only {
-                usize::from(options.limit)
+                sem_avail.min(usize::from(options.limit))
             } else {
-                self.available().min(usize::from(options.limit))
+                self.available()
+                    .min(sem_avail)
+                    .min(usize::from(options.limit))
             };
             if limit == 0 {
                 capacity.changed().await.map_err(|_| PollError::Closed)?;
@@ -960,17 +1421,28 @@ where
             }
             let mut request = GetUpdates::new()
                 .offset(state.borrow().offset)
-                .limit(i64::try_from(limit).expect("limit <= 100"))
+                .limit(i64::try_from(limit).unwrap_or(100))
                 .timeout(i64::from(options.timeout));
             if let Some(allowed) = &options.allowed {
                 request = request.allowed_updates(allowed.clone());
             }
             match api.fetch(request).await {
                 Ok(batch) => {
-                    self.admit_batch(batch, state, options).await?;
+                    let batch_empty = batch.is_empty();
+                    self.admit_batch(
+                        batch,
+                        state,
+                        options,
+                        tracker,
+                        pipeline_sem.as_ref(),
+                        completion_tasks,
+                    )
+                    .await?;
                     delays = Backoff::default();
                     recovered = false;
-                    sleep(interval).await;
+                    if !is_pipelined || batch_empty || options.interval.is_some() {
+                        sleep(effective_interval).await;
+                    }
                 }
                 Err(error) => match api.retry(&error) {
                     Retry::Conflict if !recovered => {
@@ -995,95 +1467,19 @@ where
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "ordered batch admission loop preserving per-key order, canonical ingress keys, exponential backoff, and contiguous cursor advancement"
-    )]
-    async fn admit_batch<X>(
+    fn prepare_batch<X>(
         &self,
         updates: Vec<Update>,
-        state: &watch::Sender<Progress>,
         options: &Settings,
-    ) -> Result<(), PollError<X>> {
-        enum PendingItem<K> {
-            Skipped,
-            IngressOnly {
-                blocking_key: String,
-                update: Box<Update>,
-            },
-            Actor {
-                actor_key: K,
-                ingress_key: Option<String>,
-                update: Box<Update>,
-                scope: TurnScope,
-            },
-        }
-
-        impl<K: Eq + Hash> PendingItem<K> {
-            fn update(&self) -> Option<&Update> {
-                match self {
-                    Self::Skipped => None,
-                    Self::IngressOnly { update, .. } | Self::Actor { update, .. } => Some(update),
-                }
-            }
-
-            fn is_blocked(
-                &self,
-                blocked_keys: &HashSet<String>,
-                blocked_actors: &HashSet<K>,
-            ) -> bool {
-                match self {
-                    Self::Skipped => false,
-                    Self::IngressOnly { blocking_key, .. } => blocked_keys.contains(blocking_key),
-                    Self::Actor {
-                        actor_key,
-                        ingress_key,
-                        ..
-                    } => {
-                        ingress_key
-                            .as_ref()
-                            .is_some_and(|key| blocked_keys.contains(key))
-                            || blocked_actors.contains(actor_key)
-                    }
-                }
-            }
-
-            fn mark_blocked(
-                &self,
-                blocked_keys: &mut HashSet<String>,
-                blocked_actors: &mut HashSet<K>,
-            ) where
-                K: Clone,
-            {
-                match self {
-                    Self::Skipped => {}
-                    Self::IngressOnly { blocking_key, .. } => {
-                        blocked_keys.insert(blocking_key.clone());
-                    }
-                    Self::Actor {
-                        actor_key,
-                        ingress_key,
-                        ..
-                    } => {
-                        if let Some(key) = ingress_key {
-                            blocked_keys.insert(key.clone());
-                        } else {
-                            blocked_actors.insert(actor_key.clone());
-                        }
-                    }
-                }
-            }
-        }
-
+        tracker: &SharedTracker,
+    ) -> Result<Vec<PendingEntry<K>>, PollError<X>> {
         let durable = options.durable.as_deref();
-        // Keep only this batch. Never fetch the tail again while another chat's
-        // earlier turn is waiting. The cursor moves through the accepted prefix.
-        let mut pending = Vec::with_capacity(updates.len());
+        let mut prepared = Vec::with_capacity(updates.len());
         for (index, update) in updates.into_iter().enumerate() {
             let id = update.update_id;
             let next = id.checked_add(1).ok_or(PollError::Overflow { index })?;
             let Some(scope) = self.run_early_filters(&update) else {
-                pending.push((next, Some(PendingItem::Skipped)));
+                prepared.push((next, PendingItem::Skipped));
                 continue;
             };
             let ingress_key = durable.and_then(|ingress| ingress.blocking_key(&update));
@@ -1105,58 +1501,146 @@ where
                     ingress_key,
                     update: Box::new(update),
                     scope,
+                    durably_admitted: false,
                 }
             };
-            pending.push((next, Some(item)));
+            prepared.push((next, item));
         }
+
+        let start_seq = tracker.register_batch(prepared.iter().map(|(next, _)| *next));
+        let entries = (start_seq..)
+            .zip(prepared)
+            .map(|(seq, (next_offset, item))| PendingEntry {
+                next_offset,
+                seq,
+                item: Some(item),
+            })
+            .collect();
+        Ok(entries)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "ordered batch admission loop preserving per-key FIFO order, semaphore bounds, durable ingress, and barrier/pipelined cursor semantics"
+    )]
+    async fn admit_batch<X>(
+        &self,
+        updates: Vec<Update>,
+        state: &watch::Sender<Progress>,
+        options: &Settings,
+        tracker: &Arc<SharedTracker>,
+        pipeline_sem: Option<&Arc<Semaphore>>,
+        completion_tasks: &mut JoinSet<()>,
+    ) -> Result<(), PollError<X>> {
+        while completion_tasks.try_join_next().is_some() {}
+        if updates.is_empty() {
+            return Ok(());
+        }
+
+        let durable = options.durable.as_deref();
+        let barrier_mode =
+            matches!(options.ack_mode, PollingAckMode::OnCompleteBarrier) && !options.ingress_only;
+        let batch_barrier = barrier_mode.then(|| Arc::new(BatchBarrier::new()));
+
+        // Keep only this batch. Never fetch the tail again while another chat's
+        // earlier turn is waiting. The cursor moves through the accepted prefix.
+        let mut pending = self.prepare_batch(updates, options, tracker)?;
         let mut changed = self.changes();
         let mut first = 0;
         let mut backoff_step = 0usize;
         while first < pending.len() {
+            let _ = changed.borrow_and_update();
             let mut blocked_keys: HashSet<String> = HashSet::new();
             let mut blocked_actors: HashSet<K> = HashSet::new();
             let mut advanced = false;
-            for (index, (_, entry)) in pending.iter_mut().enumerate().skip(first) {
-                let Some(item) = entry.take() else {
+            let mut blocked_on_sem = false;
+            let mut durable_full_or_unknown = false;
+            for (index, entry) in pending.iter_mut().enumerate().skip(first) {
+                let Some(mut item) = entry.item.take() else {
                     continue;
                 };
                 if matches!(item, PendingItem::Skipped) {
+                    tracker.mark_completed(entry.seq);
                     advanced = true;
                     continue;
                 }
                 if item.is_blocked(&blocked_keys, &blocked_actors) {
-                    *entry = Some(item);
+                    entry.item = Some(item);
                     continue;
                 }
+                let permit: Option<OwnedSemaphorePermit> = if let Some(sem) = pipeline_sem {
+                    let Ok(acquired) = Arc::clone(sem).try_acquire_owned() else {
+                        entry.item = Some(item);
+                        blocked_on_sem = true;
+                        break;
+                    };
+                    Some(acquired)
+                } else {
+                    None
+                };
+
                 if let Some(ingress) = durable
+                    && !item.is_durably_admitted()
                     && let Some(update_ref) = item.update()
                 {
+                    if !options.ingress_only {
+                        if self.available() == 0 {
+                            drop(permit);
+                            entry.item = Some(item);
+                            break;
+                        }
+                        if let PendingItem::Actor {
+                            actor_key,
+                            ingress_key,
+                            ..
+                        } = &item
+                            && self.mailbox_is_full(actor_key)
+                        {
+                            drop(permit);
+                            if let Some(key) = ingress_key {
+                                blocked_keys.insert(key.clone());
+                            }
+                            blocked_actors.insert(actor_key.clone());
+                            entry.item = Some(item);
+                            continue;
+                        }
+                    }
                     let id = update_ref.update_id;
                     match ingress.admit(update_ref).await {
                         Ok(IngressAdmission::Accepted) => {
                             if options.ingress_only {
+                                drop(permit);
+                                tracker.mark_completed(entry.seq);
                                 advanced = true;
                                 continue;
                             }
+                            item.mark_durably_admitted();
                         }
                         Ok(IngressAdmission::Duplicate | IngressAdmission::DuplicateSeq(_)) => {
                             // Already durably admitted earlier: do not launch a second turn.
+                            drop(permit);
+                            tracker.mark_completed(entry.seq);
                             advanced = true;
                             continue;
                         }
                         Ok(IngressAdmission::Full) => {
+                            drop(permit);
                             item.mark_blocked(&mut blocked_keys, &mut blocked_actors);
-                            *entry = Some(item);
+                            entry.item = Some(item);
+                            durable_full_or_unknown = true;
                             continue;
                         }
                         Ok(IngressAdmission::Unknown) if options.retry_unknown => {
                             // Break the pass early so shard-wide quorum loss does not serially
                             // stall on deadline for every remaining update in the batch.
+                            drop(permit);
                             item.mark_blocked(&mut blocked_keys, &mut blocked_actors);
-                            *entry = Some(item);
+                            entry.item = Some(item);
+                            durable_full_or_unknown = true;
                             break;
                         }
                         Ok(IngressAdmission::Unknown) => {
+                            drop(permit);
                             return Err(PollError::DurableIngress {
                                 index,
                                 id,
@@ -1164,12 +1648,15 @@ where
                             });
                         }
                         Err(detail) => {
+                            drop(permit);
                             return Err(PollError::DurableIngress { index, id, detail });
                         }
                     }
                 }
                 match item {
                     PendingItem::Skipped | PendingItem::IngressOnly { .. } => {
+                        drop(permit);
+                        tracker.mark_completed(entry.seq);
                         advanced = true;
                     }
                     PendingItem::Actor {
@@ -1177,12 +1664,30 @@ where
                         ingress_key,
                         update,
                         scope,
+                        durably_admitted,
                     } => match self.admit_with_scope(actor_key.clone(), update, scope.clone()) {
                         Ok(ticket) => {
-                            drop(ticket);
+                            tracker.mark_in_flight(entry.seq);
+                            let seq = entry.seq;
+                            let tracker_ref = Arc::clone(tracker);
+                            let barrier_guard = batch_barrier.as_ref().map(|barrier| {
+                                barrier.add_one();
+                                BarrierGuard(Arc::clone(barrier))
+                            });
+                            completion_tasks.spawn(async move {
+                                let outcome = ticket.await;
+                                if matches!(outcome, Err(TurnError::ActorStopped)) {
+                                    tracker_ref.mark_aborted(seq);
+                                } else {
+                                    tracker_ref.mark_completed(seq);
+                                }
+                                drop(barrier_guard);
+                                drop(permit);
+                            });
                             advanced = true;
                         }
                         Err(rejected) => {
+                            drop(permit);
                             match rejected.reason {
                                 RejectReason::Full => {
                                     if let Some(key) = &ingress_key {
@@ -1191,11 +1696,12 @@ where
                                     blocked_actors.insert(actor_key.clone());
                                 }
                                 RejectReason::Capacity => {
-                                    *entry = Some(PendingItem::Actor {
+                                    entry.item = Some(PendingItem::Actor {
                                         actor_key,
                                         ingress_key,
                                         update: rejected.update,
                                         scope,
+                                        durably_admitted,
                                     });
                                     break;
                                 }
@@ -1207,33 +1713,36 @@ where
                                     });
                                 }
                             }
-                            *entry = Some(PendingItem::Actor {
+                            entry.item = Some(PendingItem::Actor {
                                 actor_key,
                                 ingress_key,
                                 update: rejected.update,
                                 scope,
+                                durably_admitted,
                             });
                         }
                     },
                 }
             }
             let before = first;
-            while first < pending.len() && pending[first].1.is_none() {
+            while first < pending.len() && pending[first].item.is_none() {
                 first += 1;
             }
             if first > before {
                 advanced = true;
-                let next_offset = pending[first - 1].0;
-                if let Some(ingress) = durable
-                    && let Err(detail) = ingress.confirm_offset(next_offset).await
-                {
-                    return Err(PollError::DurableIngress {
-                        index: first - 1,
-                        id: next_offset - 1,
-                        detail,
-                    });
+                if !barrier_mode {
+                    let next_offset = pending[first - 1].next_offset;
+                    if let Some(ingress) = durable
+                        && let Err(detail) = ingress.confirm_offset(next_offset).await
+                    {
+                        return Err(PollError::DurableIngress {
+                            index: first - 1,
+                            id: next_offset - 1,
+                            detail,
+                        });
+                    }
+                    state.send_modify(|p| p.offset = next_offset);
                 }
-                state.send_modify(|p| p.offset = next_offset);
             }
             if advanced {
                 backoff_step = 0;
@@ -1243,9 +1752,44 @@ where
                     let delay = INGRESS_BACKOFF_STEPS[backoff_step];
                     backoff_step = (backoff_step + 1).min(INGRESS_BACKOFF_STEPS.len() - 1);
                     sleep(delay).await;
+                } else if blocked_on_sem {
+                    if let Some(sem) = pipeline_sem {
+                        let probe = select! {
+                            biased;
+                            () = self.closing() => return Err(PollError::Closed),
+                            acquired = sem.acquire() => acquired.map_err(|_| PollError::Closed)?,
+                        };
+                        drop(probe);
+                    }
+                } else if durable_full_or_unknown {
+                    let delay = INGRESS_BACKOFF_STEPS[backoff_step];
+                    backoff_step = (backoff_step + 1).min(INGRESS_BACKOFF_STEPS.len() - 1);
+                    select! {
+                        biased;
+                        res = changed.changed() => {
+                            res.map_err(|_| PollError::Closed)?;
+                        }
+                        () = sleep(delay) => {}
+                    }
                 } else {
                     changed.changed().await.map_err(|_| PollError::Closed)?;
                 }
+            }
+        }
+        if let Some(barrier) = batch_barrier {
+            barrier.wait().await;
+            if let Some(last) = pending.last() {
+                let next_offset = last.next_offset;
+                if let Some(ingress) = durable
+                    && let Err(detail) = ingress.confirm_offset(next_offset).await
+                {
+                    return Err(PollError::DurableIngress {
+                        index: pending.len() - 1,
+                        id: next_offset - 1,
+                        detail,
+                    });
+                }
+                state.send_modify(|p| p.offset = next_offset);
             }
         }
         Ok(())
@@ -1424,5 +1968,91 @@ mod tests {
 
         poller.stop();
         poller.wait().await.expect("poller stopped cleanly");
+    }
+
+    #[test]
+    fn completed_prefix_tracker_advances_strictly_across_contiguous_prefix() {
+        let mut tracker = CompletedPrefixTracker::new(40);
+        assert_eq!(tracker.completed_offset(), 40);
+        assert_eq!(tracker.in_flight(), 0);
+
+        // Register updates 41, 43, 44 (with gap 42).
+        let s0 = tracker.register(42);
+        let s1 = tracker.register(44);
+        let s2 = tracker.register(45);
+        tracker.mark_in_flight(s0);
+        tracker.mark_in_flight(s1);
+        tracker.mark_in_flight(s2);
+        assert_eq!(tracker.in_flight(), 3);
+        assert_eq!(tracker.completed_offset(), 40);
+
+        // Out-of-order completion: last item finishes first -> watermark MUST stay at 40.
+        assert_eq!(tracker.mark_completed(s2), 40);
+        assert_eq!(tracker.in_flight(), 2);
+
+        // Middle item finishes second -> watermark MUST still stay at 40.
+        assert_eq!(tracker.mark_completed(s1), 40);
+        assert_eq!(tracker.in_flight(), 1);
+
+        // First item finishes -> contiguous prefix collapses straight to 45!
+        assert_eq!(tracker.mark_completed(s0), 45);
+        assert_eq!(tracker.in_flight(), 0);
+
+        // Duplicate/idempotent completion on already popped sequence is a safe no-op.
+        assert_eq!(tracker.mark_completed(s0), 45);
+        assert_eq!(tracker.in_flight(), 0);
+    }
+
+    #[test]
+    fn completed_prefix_tracker_respects_pending_unadmitted_holes_and_aborts() {
+        let mut tracker = CompletedPrefixTracker::new(10);
+        // Simulate head-of-line blocked batch: [10 (admitted), 11 (pending/full), 12 (admitted)].
+        let base = tracker.register_batch([11, 12, 13]);
+        tracker.mark_in_flight(base);
+        tracker.mark_in_flight(base + 2);
+        assert_eq!(tracker.in_flight(), 2);
+
+        // 12 finishes first, then 10 finishes -> watermark stops at 11 because 11 is still Pending!
+        assert_eq!(tracker.mark_completed(base + 2), 10);
+        assert_eq!(tracker.mark_completed(base), 11);
+        assert_eq!(tracker.in_flight(), 0);
+
+        // Once 11 is admitted and completes, watermark collapses across 11 and 12 -> 13!
+        tracker.mark_in_flight(base + 1);
+        assert_eq!(tracker.in_flight(), 1);
+        assert_eq!(tracker.mark_completed(base + 1), 13);
+        assert_eq!(tracker.in_flight(), 0);
+
+        // Skipped/duplicate entries complete directly from Pending without affecting in_flight.
+        let s_skip = tracker.register(14);
+        assert_eq!(tracker.mark_completed(s_skip), 14);
+        assert_eq!(tracker.in_flight(), 0);
+
+        // Aborted turn decrements in_flight but MUST NOT advance completed_offset past itself.
+        let s_abort = tracker.register(15);
+        let s_after = tracker.register(16);
+        tracker.mark_in_flight(s_abort);
+        tracker.mark_in_flight(s_after);
+        assert_eq!(tracker.mark_completed(s_after), 14);
+        tracker.mark_aborted(s_abort);
+        assert_eq!(tracker.in_flight(), 0);
+        assert_eq!(tracker.completed_offset(), 14);
+    }
+
+    #[test]
+    fn completed_prefix_tracker_handles_lower_update_id_after_idle_reset() {
+        let mut tracker = CompletedPrefixTracker::new(50);
+        let s0 = tracker.register(51);
+        let s1 = tracker.register(52);
+        tracker.mark_in_flight(s0);
+        tracker.mark_in_flight(s1);
+        assert_eq!(tracker.mark_completed(s1), 50);
+        assert_eq!(tracker.mark_completed(s0), 52);
+
+        // Telegram resets update_id to 10 after long idle window.
+        let s2 = tracker.register(11);
+        tracker.mark_in_flight(s2);
+        assert_eq!(tracker.mark_completed(s2), 11);
+        assert_eq!(tracker.in_flight(), 0);
     }
 }

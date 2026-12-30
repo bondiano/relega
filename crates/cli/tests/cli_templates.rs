@@ -4,8 +4,8 @@ use std::fs;
 
 use pretty_assertions::assert_eq;
 use relega_cli::{
-    CheckStatus, CliError, OverwritePolicy, ProjectOptions, StorageBackend, TemplateKind,
-    generate_project, run_doctor, validate_project_name,
+    CheckStatus, CliError, DeployKit, OverwritePolicy, ProjectOptions, StorageBackend,
+    TemplateKind, generate_project, run_doctor, validate_project_name,
 };
 use tempfile::tempdir;
 
@@ -81,7 +81,10 @@ fn generates_all_four_templates_with_storage_and_addon_features() {
             otel,
             mcp,
             voice,
-            relega_version: String::from("0.2"),
+            slack: false,
+            sandbox: false,
+            deploy: DeployKit::None,
+            relega_version: String::from("0.3"),
             overwrite: OverwritePolicy::Refuse,
         };
         let created = generate_project(tmp.path(), &opts).expect("generate project");
@@ -116,4 +119,47 @@ fn generates_all_four_templates_with_storage_and_addon_features() {
                 .any(|c| c.name == "relega-features" && c.status == CheckStatus::Ok)
         );
     }
+}
+
+#[test]
+fn generates_deploy_kits_for_docker_compose_and_kubernetes_statefulset() {
+    let tmp = tempdir().expect("tempdir");
+    let opts = ProjectOptions {
+        name: String::from("prod-agent"),
+        template: TemplateKind::Agent,
+        storage: StorageBackend::Postgres,
+        otel: true,
+        mcp: true,
+        voice: false,
+        slack: true,
+        sandbox: true,
+        deploy: DeployKit::All,
+        relega_version: String::from("0.3"),
+        overwrite: OverwritePolicy::Refuse,
+    };
+    let created = generate_project(tmp.path(), &opts).expect("generate with deploy kits");
+    assert!(created.root.join("Dockerfile").exists());
+    assert!(created.root.join(".dockerignore").exists());
+    assert!(created.root.join("docker-compose.yml").exists());
+    assert!(created.root.join("deploy/prometheus.yml").exists());
+    assert!(created.root.join("deploy/k8s/statefulset.yaml").exists());
+    assert!(created.root.join("deploy/k8s/service.yaml").exists());
+    assert!(created.root.join("deploy/k8s/pdb.yaml").exists());
+
+    let cargo_toml = fs::read_to_string(created.root.join("Cargo.toml")).expect("Cargo.toml");
+    assert!(cargo_toml.contains("omni-slack"));
+    assert!(cargo_toml.contains("sandbox"));
+    assert!(cargo_toml.contains("version = \"0.3\""));
+
+    let compose =
+        fs::read_to_string(created.root.join("docker-compose.yml")).expect("docker-compose.yml");
+    assert!(compose.contains("pgvector/pgvector:pg17"));
+    assert!(compose.contains("jaegertracing/jaeger"));
+
+    let sts = fs::read_to_string(created.root.join("deploy/k8s/statefulset.yaml"))
+        .expect("statefulset.yaml");
+    assert!(sts.contains("/_relega/cluster/drain"));
+    assert!(sts.contains("prod-agent-0.prod-agent-headless.default.svc.cluster.local:7000"));
+    assert!(sts.contains("/healthz"));
+    assert!(sts.contains("/readyz"));
 }

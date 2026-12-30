@@ -39,6 +39,7 @@ impl LlmProvider for StreamingLlm {
             .ok_or_else(|| ProviderError::Api {
                 status: 500,
                 message: String::from("queue empty"),
+                retry_after_ms: None,
             });
         Box::pin(async move { next })
     }
@@ -53,6 +54,7 @@ impl LlmProvider for StreamingLlm {
             let (chunks, response) = next.ok_or_else(|| ProviderError::Api {
                 status: 500,
                 message: String::from("queue empty"),
+                retry_after_ms: None,
             })?;
             if let Some(tx) = delta_tx {
                 for ch in &chunks {

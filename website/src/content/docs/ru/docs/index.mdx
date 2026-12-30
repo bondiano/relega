@@ -80,13 +80,13 @@ Relega — типизированный Rust-фреймворк для **statefu
 | --- | --- |
 | [Нативный стек Discord](/relega/ru/docs/discord-guide/) | 552 модели OpenAPI и 250 REST-операций, Sans-I/O лимитер, Gateway с шардингом (`zlib`/`zstd`), кеш с расчётом прав, Axum Ed25519 Interactions, Voice DAVE E2EE + Lavalink, Activities OAuth2/PKCE и кластер Discord |
 | [Compile-time DSL для Discord](/relega/ru/docs/discord-dsl/) | `SlashCommands`, `SlashChoice`, `ContextCommands`, `CustomId`, `DiscordModal`, `ui!`, `embed!`, `md!`, `discord_dialog!`, авто-defer до 3 секунд, статический вывод интентов и `discord_conversation()` |
-| [Омниканальные акторы](/relega/ru/docs/omni-channel/) | `relega-omni`, `#[derive(OmniCommands)]`, `omni_dialog!`, `OmniScreen`/`OmniForm`/`OmniRichText`, настройки каналов `ChannelOptions`, одноразовая привязка `/link <code>` и `omni_conversation()` |
+| [Омниканальные акторы](/relega/ru/docs/omni-channel/) | `relega-omni` и `relega-slack`: открытый `ChannelId`, `ChannelCapabilities`, `#[derive(OmniCommands)]`, `omni_dialog!`, `OmniScreen`/`OmniForm`/`OmniRichText`, `ChannelOptionExt`, нативный Slack (Block Kit, Socket Mode, Events API), `/link <code>` и `omni_conversation()` |
 
 ## AI-агенты, MCP и наблюдаемость
 
 | Глава | Что внутри |
 | --- | --- |
-| [Надёжные AI-агенты](/relega/ru/docs/agents/) | `relega-agent`: журналируемый `DurableAgentRunner` ReAct, HITL-карточки с `Edit Args` и `!Sync Grant<ToolApproved>`, `CalmBridge`, `AgentBudget`, `AgentMemory`, `openai-compat` и `rig` |
+| [Надёжные AI-агенты](/relega/ru/docs/agents/) | `relega-agent` и `relega-sandbox`: журналируемый `DurableAgentRunner`, графы `relega_agent::graph`, `FallbackProvider`/`ModelRouter`, мультимодальный `ContentPart`/`MediaResolver`, `#[relega_tool]` и параллельные read-only инструменты, песочницы Container/WASI, 2-фазные `SKILL.md`, `MemoryProvenance`, HITL и `CalmBridge` |
 | [Двунаправленный MCP](/relega/ru/docs/mcp/) | `relega-mcp` (`rmcp`): клиент `McpClientPool` (Streamable HTTP и stdio) с fail-closed HITL и несериализуемыми секретами, плюс read-only по умолчанию `RelegaMcpServer` |
 | [OpenTelemetry и `gen_ai.*`](/relega/ru/docs/otel/) | Изолированный `relega-otel`: экспорт OTLP HTTP/protobuf, сквозной W3C `traceparent` через акторы/outbox/кластер/MCP, спаны `gen_ai.*` и `capture_prompt_content = false` по умолчанию |
 
@@ -95,7 +95,7 @@ Relega — типизированный Rust-фреймворк для **statefu
 | Глава | Что внутри |
 | --- | --- |
 | [Тестирование](/relega/ru/docs/testing/) | Пирамида тестов: оффлайн `conversation()`, `stateful_telegram()`, `DialogDriver` + `insta`-снэпшоты, конкурентный rig, матрицы падений ОС и тесты реальных БД в Docker |
-| [Деплой и эксплуатация](/relega/ru/docs/operations/) | Polling против Axum-вебхуков, TLS на прокси, проверка секрета, фильтрация CIDR Telegram, `/healthz`, graceful drain, метрики Prometheus и дашборд Grafana |
+| [Деплой и эксплуатация](/relega/ru/docs/operations/) | Конвейерный `PollingAckMode`, Axum-вебхуки, TLS на прокси, проверка секрета, `/healthz`/`/readyz`, graceful drain, Deploy Kits в `deploy/` (Docker, Compose, Helm), `relega new --deploy`, Prometheus и Grafana |
 | [Переносимые агенты без Telegram](/relega/ru/docs/portable-agents/) | Локальный WebSocket-агент (`relega-webchat`), собственные типы событий (`relega-core` + `relega-tokio`), общие сцены между каналами и чистые агрегаты (`relega-room`) |
 | [Архитектура](/relega/ru/docs/architecture/) | Границы слоёв, акторная модель, канальные адаптеры, надёжные ходы, Sans-I/O кластер и топология workspace |
 | [Сообщения, доставка и восстановление](/relega/ru/docs/messaging/) | Контракты операций (`Tell`/`Ask`/`Query`/`Publish`/`Subscribe`/`Signal`/`Schedule`), области идентичности, политики доставки и разбор `Unknown` в outbox |

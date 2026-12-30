@@ -2,7 +2,7 @@
 
 Reproducible loopback HTTP comparison harness driving six Telegram bot frameworks against the exact same `relega-bench mock` Bot API server:
 
-- `relega-bot` (`relega` 0.2, Tokio + Axum + per-chat actors + constant-time webhook secret check)
+- `relega-bot` (`relega` 0.3, Tokio + Axum + per-chat actors + constant-time webhook secret check + `PollingAckMode::{OnCompleteBarrier, InMemoryPipelined, DurablePipelined}`)
 - `teloxide-bot` (`teloxide` 0.17.0)
 - `telers-bot` (`telers` 1.0.0-beta.13)
 - `paperplane-bot` (`paperplane-tg` 1.1.0)

@@ -43,8 +43,42 @@ pub enum OverwritePolicy {
     Force,
 }
 
+/// Optional production deployment kit generated alongside the starter project.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeployKit {
+    /// Do not generate container or Kubernetes manifests (default).
+    #[default]
+    None,
+    /// Generate multi-stage `Dockerfile` and `.dockerignore`.
+    Docker,
+    /// Generate `Dockerfile`, `.dockerignore`, `docker-compose.yml`, and Prometheus/Grafana config.
+    Compose,
+    /// Generate `Dockerfile`, `.dockerignore`, and Kubernetes `StatefulSet` + Services + PDB YAML.
+    K8s,
+    /// Generate Docker, Docker Compose, and Kubernetes `StatefulSet` deployment kits.
+    All,
+}
+
+impl DeployKit {
+    const fn includes_docker(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    const fn includes_compose(self) -> bool {
+        matches!(self, Self::Compose | Self::All)
+    }
+
+    const fn includes_k8s(self) -> bool {
+        matches!(self, Self::K8s | Self::All)
+    }
+}
+
 /// Input options for [`generate_project`].
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI project generator flags represent independent optional integrations"
+)]
 pub struct ProjectOptions {
     /// Valid Cargo crate/directory name.
     pub name: String,
@@ -58,7 +92,13 @@ pub struct ProjectOptions {
     pub mcp: bool,
     /// Include `relega/voice` pure-Rust voice pipeline.
     pub voice: bool,
-    /// Relega crate version string written into `Cargo.toml` (for example `"0.2"`).
+    /// Include `relega/slack` / `relega/omni-slack` native Slack adapter.
+    pub slack: bool,
+    /// Include `relega-sandbox` execution backend.
+    pub sandbox: bool,
+    /// Production deployment artifacts to scaffold (`--deploy docker|compose|k8s|all`).
+    pub deploy: DeployKit,
+    /// Relega crate version string written into `Cargo.toml` (for example `"0.3"`).
     pub relega_version: String,
     /// Overwrite behavior when the target directory already exists.
     pub overwrite: OverwritePolicy,
@@ -105,15 +145,45 @@ pub fn generate_project(
     let env_example = render_env_example(opts);
     let readme = render_readme(opts);
 
-    let files = [
-        ("Cargo.toml", cargo_toml),
-        ("src/main.rs", main_rs),
-        (".env.example", env_example),
-        ("README.md", readme),
+    let mut files = vec![
+        (String::from("Cargo.toml"), cargo_toml),
+        (String::from("src/main.rs"), main_rs),
+        (String::from(".env.example"), env_example),
+        (String::from("README.md"), readme),
     ];
+
+    if opts.deploy.includes_docker() {
+        files.push((String::from("Dockerfile"), render_dockerfile(opts)));
+        files.push((String::from(".dockerignore"), render_dockerignore()));
+    }
+    if opts.deploy.includes_compose() {
+        files.push((
+            String::from("docker-compose.yml"),
+            render_docker_compose(opts),
+        ));
+        files.push((
+            String::from("deploy/prometheus.yml"),
+            render_prometheus_yml(opts),
+        ));
+    }
+    if opts.deploy.includes_k8s() {
+        files.push((
+            String::from("deploy/k8s/statefulset.yaml"),
+            render_k8s_statefulset(opts),
+        ));
+        files.push((
+            String::from("deploy/k8s/service.yaml"),
+            render_k8s_services(opts),
+        ));
+        files.push((String::from("deploy/k8s/pdb.yaml"), render_k8s_pdb(opts)));
+    }
+
     let mut files_written = Vec::with_capacity(files.len());
     for (rel, content) in files {
-        let path = root.join(rel);
+        let path = root.join(&rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         fs::write(&path, content)?;
         files_written.push(path);
     }
@@ -143,6 +213,12 @@ fn render_cargo_toml(opts: &ProjectOptions) -> String {
     }
     if opts.voice {
         features.push("voice-all");
+    }
+    if opts.slack {
+        features.push("omni-slack");
+    }
+    if opts.sandbox {
+        features.push("sandbox");
     }
 
     let feat_list = features
@@ -441,6 +517,11 @@ fn render_env_example(opts: &ProjectOptions) -> String {
             out.push_str("REDIS_URL=redis://127.0.0.1:6379/\n");
         }
     }
+    if opts.slack {
+        out.push_str("SLACK_BOT_TOKEN=xoxb-your-slack-bot-token\n");
+        out.push_str("SLACK_APP_TOKEN=xapp-your-slack-app-token\n");
+        out.push_str("SLACK_SIGNING_SECRET=your-slack-signing-secret\n");
+    }
     if opts.otel {
         out.push_str("OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318\n");
     }
@@ -448,8 +529,314 @@ fn render_env_example(opts: &ProjectOptions) -> String {
 }
 
 fn render_readme(opts: &ProjectOptions) -> String {
-    format!(
+    let mut out = format!(
         "# {}\n\nGenerated with `relega new --template {:?} --storage {:?}`.\n\n## Run\n\n```bash\ncp .env.example .env\ncargo run\n```\n",
         opts.name, opts.template, opts.storage
+    );
+    if opts.deploy.includes_docker() {
+        out.push_str("\n## Container & Deployment\n\n```bash\ndocker build -t ");
+        out.push_str(&opts.name);
+        out.push_str(":latest .\n");
+        if opts.deploy.includes_compose() {
+            out.push_str("docker compose up -d\n");
+        }
+        if opts.deploy.includes_k8s() {
+            out.push_str("kubectl apply -f deploy/k8s/\n");
+        }
+        out.push_str("```\n");
+    }
+    out
+}
+
+fn render_dockerignore() -> String {
+    String::from("target/\n.git/\n.env\n*.db\n*.db-wal\n*.db-shm\n")
+}
+
+fn render_dockerfile(opts: &ProjectOptions) -> String {
+    let bin = &opts.name;
+    format!(
+        r#"# syntax=docker/dockerfile:1.7
+FROM rust:1.94-bookworm AS builder
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY . .
+RUN cargo build --release --bin {bin} && cp /app/target/release/{bin} /usr/local/bin/app
+
+FROM debian:bookworm-slim AS runtime-cluster
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libssl3 && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 10001 --create-home --shell /usr/sbin/nologin relega \
+    && mkdir -p /var/lib/relega /etc/relega/tls && chown -R 10001:10001 /var/lib/relega /etc/relega
+COPY --from=builder /usr/local/bin/app /usr/local/bin/app
+USER 10001:10001
+WORKDIR /var/lib/relega
+EXPOSE 8080 7000 9091
+ENTRYPOINT ["/usr/local/bin/app"]
+
+FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+COPY --from=builder /usr/local/bin/app /usr/local/bin/app
+USER 65532:65532
+EXPOSE 8080 9091
+ENTRYPOINT ["/usr/local/bin/app"]
+"#
+    )
+}
+
+fn compose_storage_fragments(
+    storage: StorageBackend,
+) -> (&'static str, &'static str, &'static str) {
+    match storage {
+        StorageBackend::Postgres => (
+            "      postgres:\n        condition: service_healthy\n",
+            r#"
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: relega
+      POSTGRES_PASSWORD: relega
+      POSTGRES_DB: relega
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relega -d relega"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+"#,
+            "  postgres_data:\n",
+        ),
+        StorageBackend::Redis => (
+            "      redis:\n        condition: service_healthy\n",
+            r#"
+  redis:
+    image: valkey/valkey:8-alpine
+    restart: unless-stopped
+    command: ["valkey-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+"#,
+            "  redis_data:\n",
+        ),
+        StorageBackend::Memory | StorageBackend::Sqlite => ("", "", ""),
+    }
+}
+
+fn render_docker_compose(opts: &ProjectOptions) -> String {
+    let name = &opts.name;
+    let (storage_dep, storage_svc, storage_vol) = compose_storage_fragments(opts.storage);
+    let mut depends = String::from(storage_dep);
+    depends.push_str("      jaeger:\n        condition: service_started\n");
+
+    let mut extra_services = String::from(storage_svc);
+    extra_services.push_str(
+        r#"
+  jaeger:
+    image: jaegertracing/jaeger:2.4.0
+    restart: unless-stopped
+    ports:
+      - "16686:16686"
+      - "4318:4318"
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    ports:
+      - "3000:3000"
+"#,
+    );
+
+    let mut volumes = String::from("  relega_data:\n");
+    volumes.push_str(storage_vol);
+
+    format!(
+        r#"name: {name}
+
+services:
+  app:
+    build:
+      context: .
+      target: runtime-cluster
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_SERVICE_NAME: {name}
+      RELEGA_INSPECT_ADDR: 0.0.0.0:9091
+    depends_on:
+{depends}    ports:
+      - "8080:8080"
+      - "9091:9091"
+    volumes:
+      - relega_data:/var/lib/relega
+{extra_services}
+volumes:
+{volumes}"#
+    )
+}
+
+fn render_prometheus_yml(opts: &ProjectOptions) -> String {
+    format!(
+        "global:\n  scrape_interval: 15s\nscrape_configs:\n  - job_name: {}\n    metrics_path: /metrics\n    static_configs:\n      - targets: [\"app:8080\"]\n",
+        opts.name
+    )
+}
+
+fn render_k8s_services(opts: &ProjectOptions) -> String {
+    let name = &opts.name;
+    format!(
+        r"apiVersion: v1
+kind: Service
+metadata:
+  name: {name}-headless
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: {name}
+  ports:
+    - name: cluster
+      port: 7000
+      targetPort: cluster
+    - name: inspect
+      port: 9091
+      targetPort: inspect
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {name}
+spec:
+  type: ClusterIP
+  selector:
+    app: {name}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+    - name: inspect
+      port: 9091
+      targetPort: inspect
+"
+    )
+}
+
+fn render_k8s_statefulset(opts: &ProjectOptions) -> String {
+    let name = &opts.name;
+    format!(
+        r#"apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {name}
+spec:
+  serviceName: {name}-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: {name}
+  template:
+    metadata:
+      labels:
+        app: {name}
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      containers:
+        - name: {name}
+          image: ghcr.io/your-org/{name}:latest
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: cluster
+              containerPort: 7000
+            - name: inspect
+              containerPort: 9091
+          env:
+            - name: RELEGA_DATA_DIR
+              value: /var/lib/relega
+            - name: RELEGA_CLUSTER_SEEDS
+              value: "1={name}-0.{name}-headless.default.svc.cluster.local:7000,2={name}-1.{name}-headless.default.svc.cluster.local:7000,3={name}-2.{name}-headless.default.svc.cluster.local:7000"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - "curl -fsS -X POST http://127.0.0.1:9091/_relega/cluster/drain || true; sleep 20"
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/relega
+            - name: cluster-mtls
+              mountPath: /etc/relega/tls
+              readOnly: true
+      volumes:
+        - name: cluster-mtls
+          secret:
+            secretName: {name}-cluster-mtls
+            defaultMode: 0400
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi
+"#
+    )
+}
+
+fn render_k8s_pdb(opts: &ProjectOptions) -> String {
+    let name = &opts.name;
+    format!(
+        r"apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {name}
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: {name}
+"
     )
 }

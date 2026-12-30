@@ -9,7 +9,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::fmt;
-use std::future::Future;
+use std::future::{Future, pending};
 use std::io;
 use std::mem;
 use std::net::SocketAddr;
@@ -37,8 +37,12 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::debug;
 
+use crate::discovery::{
+    DnsDiscoveryConfig, HostResolver, ResolvedSeeds, SeedEndpoint, TokioHostResolver,
+    resolve_host_port, resolve_seed_endpoints,
+};
 use crate::disk::{DiskCrashPoint, DiskError, DiskReplicaStore};
-use crate::placement::{Membership, NodeRole, PeerRecord, PeerState};
+use crate::placement::{Membership, NodeRole, PeerAddrChange, PeerRecord, PeerState};
 use crate::tls::{
     NodeTlsMaterial, TlsError, build_client_config, build_server_config, extract_verified_node_id,
     peer_server_name,
@@ -110,7 +114,7 @@ pub enum ClusterError {
 }
 
 /// Startup configuration for one [`ClusterNode`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NodeConfig {
     /// Logical cluster identifier checked during every mTLS handshake.
     pub cluster_id: String,
@@ -134,6 +138,13 @@ pub struct NodeConfig {
     pub listen_addr: SocketAddr,
     /// Initial seed peers `(node_id, addr)` for discovery.
     pub seeds: Vec<(NodeId, SocketAddr)>,
+    /// Typed seed endpoints `(node_id, endpoint)` supporting fixed socket addresses and
+    /// dynamically resolved DNS `host:port` records (such as Kubernetes headless Services).
+    pub seed_endpoints: Vec<(NodeId, SeedEndpoint)>,
+    /// Startup retry and periodic refresh settings for DNS seed discovery.
+    pub dns_discovery: DnsDiscoveryConfig,
+    /// Optional custom asynchronous host resolver (defaults to [`TokioHostResolver`]).
+    pub host_resolver: Option<Arc<dyn HostResolver>>,
     /// Directory storing real voter images and persistent `boot_id`.
     pub data_dir: PathBuf,
     /// Reject startup if an expected voter image is missing.
@@ -152,6 +163,39 @@ pub struct NodeConfig {
     pub capabilities: Vec<String>,
     /// Mutual TLS certificates and private key for this node.
     pub tls: NodeTlsMaterial,
+}
+
+impl fmt::Debug for NodeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeConfig")
+            .field("cluster_id", &self.cluster_id)
+            .field("node_id", &self.node_id)
+            .field("role", &self.role)
+            .field("voters", &self.voters)
+            .field("shards", &self.shards)
+            .field("entity_scope", &self.entity_scope)
+            .field("capacity", &self.capacity)
+            .field("max_attempts", &self.max_attempts)
+            .field("config_version", &self.config_version)
+            .field("listen_addr", &self.listen_addr)
+            .field("seeds", &self.seeds)
+            .field("seed_endpoints", &self.seed_endpoints)
+            .field("dns_discovery", &self.dns_discovery)
+            .field(
+                "host_resolver",
+                &self.host_resolver.as_ref().map(|_| "<HostResolver>"),
+            )
+            .field("data_dir", &self.data_dir)
+            .field("require_existing_disk", &self.require_existing_disk)
+            .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("max_pending_admits", &self.max_pending_admits)
+            .field("auto_compact_wal_entries", &self.auto_compact_wal_entries)
+            .field("auto_compact_wal_bytes", &self.auto_compact_wal_bytes)
+            .field("initial_free_capacity", &self.initial_free_capacity)
+            .field("capabilities", &self.capabilities)
+            .field("tls", &self.tls)
+            .finish()
+    }
 }
 
 impl NodeConfig {
@@ -175,6 +219,9 @@ impl NodeConfig {
             config_version: 1,
             listen_addr: "127.0.0.1:0".parse().expect("loopback"),
             seeds: Vec::new(),
+            seed_endpoints: Vec::new(),
+            dns_discovery: DnsDiscoveryConfig::default(),
+            host_resolver: None,
             data_dir,
             require_existing_disk: false,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
@@ -200,6 +247,31 @@ impl NodeConfig {
             shards: Vec::new(),
             ..Self::voter(cluster_id, node_id, voters, data_dir, tls)
         }
+    }
+
+    /// Configure typed seed endpoints (`SocketAddr` or DNS `host:port`) for startup
+    /// resolution and periodic background refresh.
+    #[must_use]
+    pub fn with_seed_endpoints(
+        mut self,
+        endpoints: impl IntoIterator<Item = (NodeId, SeedEndpoint)>,
+    ) -> Self {
+        self.seed_endpoints = endpoints.into_iter().collect();
+        self
+    }
+
+    /// Configure startup retry and periodic background refresh settings for DNS discovery.
+    #[must_use]
+    pub fn with_dns_discovery(mut self, config: DnsDiscoveryConfig) -> Self {
+        self.dns_discovery = config;
+        self
+    }
+
+    /// Override the asynchronous [`HostResolver`] used for [`SeedEndpoint::HostPort`] seeds.
+    #[must_use]
+    pub fn with_host_resolver(mut self, resolver: Arc<dyn HostResolver>) -> Self {
+        self.host_resolver = Some(resolver);
+        self
     }
 }
 
@@ -391,7 +463,9 @@ struct PendingCompact {
 
 struct PeerTx {
     conn_id: u64,
+    addr: SocketAddr,
     tx: mpsc::Sender<WireFrame>,
+    evict_tx: watch::Sender<bool>,
 }
 
 struct NodeInner {
@@ -445,7 +519,8 @@ impl fmt::Debug for ClusterNode {
 
 impl ClusterNode {
     /// Start a live TCP + mTLS cluster node, opening real voter disk images (for voters),
-    /// binding its listener, and connecting to configured seeds.
+    /// binding its listener, resolving configured static and DNS seeds, and starting background
+    /// gossip and DNS refresh loops.
     pub async fn start(config: NodeConfig) -> Result<Self, ClusterError> {
         let boot = DiskReplicaStore::next_boot_id(&config.data_dir, config.node_id)?;
         let worker = Worker {
@@ -457,10 +532,17 @@ impl ClusterNode {
         let listener = TcpListener::bind(config.listen_addr).await?;
         let listen_addr = listener.local_addr()?;
 
+        let (resolver, initial_seeds, dynamic_seeds) = resolve_initial_seeds(&config).await;
+
         let (shard_handles, shard_runners, initial_shard_voters) =
             bootstrap_shards(&config, worker)?;
-        let membership =
-            build_initial_membership(&config, &initial_shard_voters, boot, listen_addr);
+        let membership = build_initial_membership(
+            &config,
+            &initial_seeds,
+            &initial_shard_voters,
+            boot,
+            listen_addr,
+        );
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let inner = Arc::new(NodeInner {
@@ -508,8 +590,19 @@ impl ClusterNode {
         }
         {
             let node = Arc::clone(&inner);
-            let sd = shutdown_rx;
+            let sd = shutdown_rx.clone();
             tasks.spawn(run_gossip_and_sync_loop(node, sd));
+        }
+        if !dynamic_seeds.is_empty() && !config.dns_discovery.refresh_interval.is_zero() {
+            let node = Arc::clone(&inner);
+            let sd = shutdown_rx;
+            tasks.spawn(run_dns_refresh_loop(
+                node,
+                dynamic_seeds,
+                resolver,
+                config.dns_discovery.refresh_interval,
+                sd,
+            ));
         }
 
         let handle = Self {
@@ -517,7 +610,7 @@ impl ClusterNode {
             tasks: Arc::new(Mutex::new(tasks)),
         };
 
-        for &(peer_id, addr) in &config.seeds {
+        for (peer_id, addr) in initial_seeds {
             if peer_id != handle.node_id() {
                 let _ = handle.connect_peer(peer_id, addr).await;
             }
@@ -646,21 +739,7 @@ impl ClusterNode {
         peer_id: NodeId,
         addr: SocketAddr,
     ) -> Result<(), ClusterError> {
-        let voters = self.inner.membership.voters();
-        self.inner.membership.merge_peer(PeerRecord {
-            node_id: peer_id,
-            boot_id: 0,
-            addr,
-            role: if voters.contains(&peer_id) {
-                NodeRole::Voter
-            } else {
-                NodeRole::Worker
-            },
-            state: PeerState::Alive,
-            incarnation: 0,
-            free_capacity: 100,
-            capabilities: Vec::new(),
-        });
+        let _ = self.inner.membership.update_peer_addr(peer_id, addr);
         ensure_peer_connection(&self.inner, peer_id, addr).await
     }
 
@@ -1306,8 +1385,72 @@ fn is_blocked(inner: &NodeInner, peer: NodeId) -> bool {
         .contains(&peer)
 }
 
+type InitialSeedPlan = (
+    Arc<dyn HostResolver>,
+    Vec<(NodeId, SocketAddr)>,
+    Vec<(NodeId, String, u16)>,
+);
+
+async fn resolve_initial_seeds(config: &NodeConfig) -> InitialSeedPlan {
+    let resolver: Arc<dyn HostResolver> = config
+        .host_resolver
+        .clone()
+        .unwrap_or_else(|| Arc::new(TokioHostResolver));
+
+    let remote_seed_endpoints: Vec<(NodeId, SeedEndpoint)> = config
+        .seed_endpoints
+        .iter()
+        .filter(|(peer_id, _)| *peer_id != config.node_id)
+        .cloned()
+        .collect();
+
+    let resolved_seeds = if remote_seed_endpoints.is_empty() {
+        ResolvedSeeds::default()
+    } else {
+        resolve_seed_endpoints(
+            &remote_seed_endpoints,
+            resolver.as_ref(),
+            &config.dns_discovery,
+        )
+        .await
+    };
+
+    for (peer_id, endpoint, err) in &resolved_seeds.unresolved {
+        debug!(
+            peer_id,
+            endpoint = %endpoint,
+            error = %err,
+            "seed endpoint unresolved at startup; periodic DNS refresh will retry"
+        );
+    }
+
+    let mut merged_seeds: BTreeMap<NodeId, SocketAddr> = BTreeMap::new();
+    for &(peer_id, addr) in &config.seeds {
+        if peer_id != config.node_id {
+            merged_seeds.insert(peer_id, addr);
+        }
+    }
+    for &(peer_id, addr) in &resolved_seeds.resolved {
+        if peer_id != config.node_id {
+            merged_seeds.insert(peer_id, addr);
+        }
+    }
+    let initial_seeds: Vec<(NodeId, SocketAddr)> = merged_seeds.into_iter().collect();
+
+    let dynamic_seeds: Vec<(NodeId, String, u16)> = remote_seed_endpoints
+        .into_iter()
+        .filter_map(|(peer_id, endpoint)| match endpoint {
+            SeedEndpoint::HostPort { host, port } => Some((peer_id, host, port)),
+            SeedEndpoint::Addr(_) => None,
+        })
+        .collect();
+
+    (resolver, initial_seeds, dynamic_seeds)
+}
+
 fn build_initial_membership(
     config: &NodeConfig,
+    initial_seeds: &[(NodeId, SocketAddr)],
     shard_voters: &[(usize, u64, Vec<NodeId>)],
     boot: u64,
     listen_addr: SocketAddr,
@@ -1329,22 +1472,9 @@ fn build_initial_membership(
     for (shard, ver, voters) in shard_voters {
         membership.set_shard_voters(*shard, *ver, voters.clone());
     }
-    for &(peer_id, addr) in &config.seeds {
+    for &(peer_id, addr) in initial_seeds {
         if peer_id != config.node_id {
-            membership.merge_peer(PeerRecord {
-                node_id: peer_id,
-                boot_id: 0,
-                addr,
-                role: if initial_voters.contains(&peer_id) {
-                    NodeRole::Voter
-                } else {
-                    NodeRole::Worker
-                },
-                state: PeerState::Alive,
-                incarnation: 0,
-                free_capacity: 100,
-                capabilities: Vec::new(),
-            });
+            let _ = membership.update_peer_addr(peer_id, addr);
         }
     }
     membership
@@ -2342,6 +2472,7 @@ async fn handle_inbound_connection(
 
     let peer_id = peer.node_id;
     let peer_role = peer.role;
+    let peer_addr = peer.addr;
     node.membership.merge_peer(peer);
     let live_cfg_ver = node
         .membership
@@ -2362,9 +2493,9 @@ async fn handle_inbound_connection(
     .await?;
 
     let (reader, writer) = split(tls_stream);
-    let (conn_id, rx) = register_peer_channel(&node, peer_id);
+    let (conn_id, rx, evict_rx) = register_peer_channel(&node, peer_id, peer_addr);
     drive_peer_io(
-        node, peer_id, peer_role, conn_id, rx, reader, writer, shutdown,
+        node, peer_id, peer_role, conn_id, rx, evict_rx, reader, writer, shutdown,
     )
     .await;
     Ok(())
@@ -2392,14 +2523,23 @@ async fn ensure_peer_connection(
     }
     let lock = peer_dial_lock(node, peer_id);
     let _dial_guard = lock.lock().await;
-    if node
-        .peers
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&peer_id)
-        .is_some_and(|p| !p.tx.is_closed())
-    {
-        return Ok(());
+    let stale = {
+        let mut peers = node.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = peers.get(&peer_id) {
+            if !existing.tx.is_closed() && existing.addr == addr {
+                return Ok(());
+            }
+            if existing.addr == addr {
+                None
+            } else {
+                peers.remove(&peer_id)
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(stale) = stale {
+        let _ = stale.evict_tx.send(true);
     }
     let tcp = timeout(Duration::from_millis(500), TcpStream::connect(addr))
         .await
@@ -2437,26 +2577,67 @@ async fn ensure_peer_connection(
     )?;
 
     let (reader, writer) = split(tls_stream);
-    let (conn_id, rx) = register_peer_channel(node, peer_id);
+    let (conn_id, rx, evict_rx) = register_peer_channel(node, peer_id, addr);
     let node_ref = Arc::clone(node);
     let sd = node.shutdown_tx.subscribe();
     tokio::spawn(async move {
         drive_peer_io(
-            node_ref, peer_id, peer_role, conn_id, rx, reader, writer, sd,
+            node_ref, peer_id, peer_role, conn_id, rx, evict_rx, reader, writer, sd,
         )
         .await;
     });
     Ok(())
 }
 
-fn register_peer_channel(node: &NodeInner, peer_id: NodeId) -> (u64, mpsc::Receiver<WireFrame>) {
+fn register_peer_channel(
+    node: &NodeInner,
+    peer_id: NodeId,
+    addr: SocketAddr,
+) -> (u64, mpsc::Receiver<WireFrame>, watch::Receiver<bool>) {
     let conn_id = node.next_conn_id.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel::<WireFrame>(256);
+    let (evict_tx, evict_rx) = watch::channel(false);
     node.peers
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(peer_id, PeerTx { conn_id, tx });
-    (conn_id, rx)
+        .insert(
+            peer_id,
+            PeerTx {
+                conn_id,
+                addr,
+                tx,
+                evict_tx,
+            },
+        );
+    (conn_id, rx, evict_rx)
+}
+
+async fn drop_stale_peer_connection(node: &Arc<NodeInner>, peer_id: NodeId, new_addr: SocketAddr) {
+    let lock = peer_dial_lock(node, peer_id);
+    let _dial_guard = lock.lock().await;
+    let stale = {
+        let mut peers = node.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        if peers.get(&peer_id).is_some_and(|p| p.addr != new_addr) {
+            peers.remove(&peer_id)
+        } else {
+            None
+        }
+    };
+    if let Some(stale) = stale {
+        let _ = stale.evict_tx.send(true);
+    }
+}
+
+async fn wait_evicted(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    pending::<()>().await;
 }
 
 fn process_join_ack(node: &NodeInner, reply: WireFrame) -> Result<NodeRole, ClusterError> {
@@ -2535,7 +2716,7 @@ fn remove_peer_if_same(node: &NodeInner, peer_id: NodeId, conn_id: u64) {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "peer connection driver owns authenticated peer identity, role, split stream halves, and shutdown signal"
+    reason = "peer connection driver owns authenticated peer identity, role, split stream halves, eviction, and shutdown signals"
 )]
 async fn drive_peer_io<R, W>(
     node: Arc<NodeInner>,
@@ -2543,6 +2724,7 @@ async fn drive_peer_io<R, W>(
     peer_role: NodeRole,
     conn_id: u64,
     mut rx: mpsc::Receiver<WireFrame>,
+    evict_rx: watch::Receiver<bool>,
     reader: R,
     mut writer: W,
     shutdown: watch::Receiver<bool>,
@@ -2562,7 +2744,15 @@ async fn drive_peer_io<R, W>(
             }
         }
     });
-    run_peer_reader(Arc::clone(&node), peer_id, peer_role, reader, shutdown).await;
+    run_peer_reader(
+        Arc::clone(&node),
+        peer_id,
+        peer_role,
+        reader,
+        evict_rx,
+        shutdown,
+    )
+    .await;
     remove_peer_if_same(&node, peer_id, conn_id);
     let _ = timeout(Duration::from_millis(100), writer_task).await;
 }
@@ -2572,17 +2762,19 @@ async fn run_peer_reader<R>(
     peer_id: NodeId,
     peer_role: NodeRole,
     mut reader: R,
+    mut evict_rx: watch::Receiver<bool>,
     mut shutdown: watch::Receiver<bool>,
 ) where
     R: AsyncRead + Unpin,
 {
     loop {
-        if *shutdown.borrow() || is_blocked(&node, peer_id) {
+        if *shutdown.borrow() || *evict_rx.borrow() || is_blocked(&node, peer_id) {
             return;
         }
         let res = tokio::select! {
             biased;
             _ = shutdown.changed() => return,
+            () = wait_evicted(&mut evict_rx) => return,
             frame = read_frame(&mut reader, node.max_frame_bytes) => frame,
         };
         let Ok(frame) = res else {
@@ -3102,6 +3294,97 @@ fn send_frame_to_peer<'a>(
             .ok_or(ClusterError::Unknown)?;
         tx.send(frame).await.map_err(|_| ClusterError::Unknown)
     })
+}
+
+async fn run_dns_refresh_loop(
+    node: Arc<NodeInner>,
+    dynamic_seeds: Vec<(NodeId, String, u16)>,
+    resolver: Arc<dyn HostResolver>,
+    refresh_interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    return;
+                }
+                continue;
+            }
+            () = sleep(refresh_interval) => {}
+        }
+        if *shutdown.borrow() {
+            return;
+        }
+        for (peer_id, host, port) in &dynamic_seeds {
+            if *shutdown.borrow() {
+                return;
+            }
+            let peer_id = *peer_id;
+            let port = *port;
+            let lookup_result = tokio::select! {
+                biased;
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        return;
+                    }
+                    continue;
+                }
+                res = resolve_host_port(host, port, resolver.as_ref()) => res,
+            };
+            let new_addr = match lookup_result {
+                Ok(addr) => addr,
+                Err(err) => {
+                    debug!(
+                        peer_id,
+                        host = %host,
+                        port,
+                        error = %err,
+                        "periodic DNS refresh failed for seed endpoint"
+                    );
+                    continue;
+                }
+            };
+            match node.membership.update_peer_addr(peer_id, new_addr) {
+                PeerAddrChange::Unchanged => {}
+                PeerAddrChange::Added => {
+                    debug!(
+                        peer_id,
+                        addr = %new_addr,
+                        "previously unresolved DNS seed resolved"
+                    );
+                    tokio::select! {
+                        biased;
+                        res = shutdown.changed() => {
+                            if res.is_err() || *shutdown.borrow() {
+                                return;
+                            }
+                        }
+                        _ = ensure_peer_connection(&node, peer_id, new_addr) => {}
+                    }
+                }
+                PeerAddrChange::Changed(old_addr) => {
+                    debug!(
+                        peer_id,
+                        old_addr = %old_addr,
+                        new_addr = %new_addr,
+                        "DNS seed address changed; dropping stale connection and reconnecting"
+                    );
+                    drop_stale_peer_connection(&node, peer_id, new_addr).await;
+                    tokio::select! {
+                        biased;
+                        res = shutdown.changed() => {
+                            if res.is_err() || *shutdown.borrow() {
+                                return;
+                            }
+                        }
+                        _ = ensure_peer_connection(&node, peer_id, new_addr) => {}
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn run_gossip_and_sync_loop(node: Arc<NodeInner>, mut shutdown: watch::Receiver<bool>) {

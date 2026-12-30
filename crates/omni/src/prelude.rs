@@ -2,18 +2,19 @@
 //! or `use relega::omni::prelude::*`).
 
 pub use crate::{
-    BgDialogCommand, BgDialogOp, BgDialogResult, BgManager, BgUpdateMode, ChannelOptions,
-    ChannelPeer, ChannelUserId, DialogActionOutcome, DialogFormOutcome, DialogSessionState,
-    DiscordOptions, FileIdCache, FileIdCacheKey, FormValidationError, Grant, IdentityLinker,
-    LinkError, LinkToken, MediaCacheKey, OmniActor, OmniAttachment, OmniAttachmentKind, OmniBot,
-    OmniButton, OmniButtonRow, OmniButtonStyle, OmniChannel, OmniCommand, OmniCommandError,
+    BgDialogCommand, BgDialogOp, BgDialogResult, BgManager, BgUpdateMode, ChannelCapabilities,
+    ChannelId, ChannelOptionExt, ChannelOptions, ChannelPeer, ChannelUserId, DialogActionOutcome,
+    DialogFormOutcome, DialogSessionState, DiscordOptions, FileIdCache, FileIdCacheKey,
+    FormCapability, FormValidationError, Grant, IdentityLinker, InvalidChannelId, LinkError,
+    LinkToken, MediaCacheKey, OmniActor, OmniAttachment, OmniAttachmentKind, OmniBot, OmniButton,
+    OmniButtonRow, OmniButtonStyle, OmniChannel, OmniChannelAdapter, OmniCommand, OmniCommandError,
     OmniCommandSpec, OmniCommands, OmniCtx, OmniDialog, OmniDialogAction, OmniDialogStep,
     OmniError, OmniEvent, OmniForm, OmniFormField, OmniFormFieldKind, OmniFormSpec, OmniI18n,
     OmniKey, OmniMediaSource, OmniNav, OmniPushSink, OmniReply, OmniRichText, OmniRuntime,
     OmniScreen, OmniSelectOption, OmniSession, OmniStreamCollector, OmniStreamConfig,
     OmniStreamFrame, OmniStreamSpec, OmniTextSpan, OmniTurnResult, OmniTurnUpdate, OmniView,
-    Provides, PushTarget, Res, SessionSharePolicy, TelegramOptions, TurnScope, WebOptions,
-    link_command_spec, omni_dialog,
+    Provides, PushTarget, Res, SessionSharePolicy, StreamingCapability, TelegramOptions, TurnScope,
+    WebOptions, adapt_screen_to_capabilities, link_command_spec, omni_dialog,
 };
 
 #[cfg(feature = "web-axum")]

@@ -22,6 +22,7 @@ Each ADR states the problem, the decision, the alternatives considered, and the 
 | [ESP32 and `no_std`](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/esp32.md) | Portable library boundary and handler ownership on targets without atomic pointers |
 | [Cluster protocol core](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/cluster-core.md) | Sans-I/O design and deterministic network simulation. Physical storage and a real network driver are outside this guarantee |
 | [Joint Consensus reconfiguration and compaction](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/cluster-reconfig-compaction.md) | Two-commit Joint Consensus (`Single -> Joint -> Single`), separate consensus-log compaction preserving voting metadata/tickets/epochs, and authenticated chunked `InstallSnapshot` |
+| [v0.3.0 Resilience, Multimodal, Parallel Tools, Sandbox, Graphs, Open Channels & Deploy Kits](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/v030-resilience-multimodal-sandbox-graph-slack.md) | Pipelined long polling (`PollingAckMode`), unified HTTP resilience & `ModelRouter`, reference-first multimodal `ChatMessage`, zero-dep `#[relega_tool]` & barrier-batched parallelism, `relega-sandbox`, 2-phase `SKILL.md`, `MemoryProvenance`, `relega_agent::graph`, open `ChannelId` + `relega-slack`, and Kubernetes DNS seeds + Deploy Kits |
 
 ## Implemented design specs (retained under `proposed/` for stable links)
 

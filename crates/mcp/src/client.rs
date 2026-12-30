@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use relega_agent::{
     AgentTool, ApprovalTarget, ChatMessage, LlmProvider, LlmRequest, McpServerTelemetry,
-    ToolApprovalPolicy, ToolContext, ToolError, ToolFuture, ToolOutput, ToolRegistry, ToolSchema,
+    PromptCachePolicy, ToolApprovalPolicy, ToolContext, ToolError, ToolFuture, ToolOutput,
+    ToolRegistry, ToolSchema,
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use rmcp::ErrorData as McpProtocolError;
@@ -459,6 +460,8 @@ impl ClientHandler for RelegaMcpClientHandler {
             temperature: params.temperature,
             max_tokens: Some(requested_max),
             traceparent: None,
+            cache_policy: PromptCachePolicy::Disabled,
+            reasoning_budget_tokens: None,
         };
         let resp = cfg
             .provider

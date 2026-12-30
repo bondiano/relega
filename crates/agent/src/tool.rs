@@ -4,13 +4,16 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
+use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use relega_core::router::Grant;
 use relega_omni::{ChannelPeer, OmniKey};
+use schemars::{JsonSchema, schema_for};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::hitl::{ApprovalAudit, ToolApprovalPolicy, ToolApproved};
 use crate::provider::ToolSchema;
@@ -242,6 +245,67 @@ impl ToolRegistry {
         self.register_fn(schema, func)
     }
 
+    /// Register a strongly typed tool whose JSON Schema and argument decoding are derived
+    /// automatically from `Args: DeserializeOwned + JsonSchema`.
+    #[must_use]
+    pub fn register_typed<Args, F, Fut>(
+        self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        idempotent: bool,
+        func: F,
+    ) -> Self
+    where
+        Args: DeserializeOwned + JsonSchema + Send + 'static,
+        F: Fn(ToolContext, Args) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ToolOutput, ToolError>> + Send + 'static,
+    {
+        let name_str = name.into();
+        let params =
+            serde_json::to_value(schema_for!(Args)).unwrap_or_else(|_| json!({ "type": "object" }));
+        let mut schema = ToolSchema::read_only(name_str.clone(), description, params);
+        schema.idempotent = idempotent;
+        let func = Arc::new(func);
+        self.register_fn(schema, move |ctx, raw_args| {
+            let func = Arc::clone(&func);
+            let tool_name = name_str.clone();
+            async move {
+                let parsed: Args = serde_json::from_value(raw_args).map_err(|err| {
+                    ToolError::definite(format!("invalid arguments for tool `{tool_name}`: {err}"))
+                })?;
+                func(ctx, parsed).await
+            }
+        })
+    }
+
+    /// Register a strongly typed HITL-gated tool (`Args: DeserializeOwned + JsonSchema`)
+    /// delivering a verified turn-scoped `!Sync Grant<ToolApproved>` to `func`.
+    #[must_use]
+    pub fn register_typed_hitl<Args, F, Fut>(
+        self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        policy: ToolApprovalPolicy,
+        func: F,
+    ) -> Self
+    where
+        Args: DeserializeOwned + JsonSchema + Send + 'static,
+        F: Fn(ToolContext, Args, Grant<ToolApproved>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ToolOutput, ToolError>> + Send + 'static,
+    {
+        let name_str = name.into();
+        let params =
+            serde_json::to_value(schema_for!(Args)).unwrap_or_else(|_| json!({ "type": "object" }));
+        let schema = ToolSchema::read_only(name_str, description, params)
+            .non_idempotent()
+            .require_approval(policy);
+        self.register(TypedHitlTool::<Args, F, Fut> {
+            schema,
+            func: Arc::new(func),
+            _marker: PhantomData,
+        })
+    }
+
     /// Look up a registered tool by name.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&Arc<dyn AgentTool>> {
@@ -264,5 +328,52 @@ impl ToolRegistry {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.tools.is_empty()
+    }
+}
+
+struct TypedHitlTool<Args, F, Fut> {
+    schema: ToolSchema,
+    func: Arc<F>,
+    _marker: PhantomData<fn(Args) -> Fut>,
+}
+
+impl<Args, F, Fut> AgentTool for TypedHitlTool<Args, F, Fut>
+where
+    Args: DeserializeOwned + JsonSchema + Send + 'static,
+    F: Fn(ToolContext, Args, Grant<ToolApproved>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<ToolOutput, ToolError>> + Send + 'static,
+{
+    fn schema(&self) -> ToolSchema {
+        self.schema.clone()
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+        _args: Value,
+    ) -> ToolFuture<'a, Result<ToolOutput, ToolError>> {
+        Box::pin(async {
+            Err(ToolError::definite(
+                "tool requires verified HITL Grant<ToolApproved>",
+            ))
+        })
+    }
+
+    fn execute_approved<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        args: Value,
+        grant: Grant<ToolApproved>,
+    ) -> ToolFuture<'a, Result<ToolOutput, ToolError>> {
+        let func = Arc::clone(&self.func);
+        let tool_name = self.schema.name.clone();
+        let mut enriched = ctx.clone();
+        enriched.approval_audit = Some(grant.get().audit().clone());
+        Box::pin(async move {
+            let parsed: Args = serde_json::from_value(args).map_err(|err| {
+                ToolError::definite(format!("invalid arguments for tool `{tool_name}`: {err}"))
+            })?;
+            func(enriched, parsed, grant).await
+        })
     }
 }

@@ -2,16 +2,17 @@
 //!
 //! Architecture invariant:
 //! - Slash commands (`OmniEvent::Command`), button actions (`OmniEvent::Action`), form submits
-//!   (`OmniEvent::FormSubmit`), and active strict dialog steps execute **deterministically at
-//!   0 LLM tokens** — the LLM is never consulted.
+//!   (`OmniEvent::FormSubmit`), active strict dialog steps, and deterministic `SKILL.md` keyword
+//!   triggers execute **deterministically at 0 LLM tokens** — the LLM is never consulted.
 //! - Free-form natural language (`OmniEvent::Text` when no strict dialog/form holds focus) is
-//!   routed to [`CalmBridge`], which classifies user intent into one of 5 typed decisions:
+//!   routed to [`CalmBridge`], which classifies user intent into typed decisions:
 //!   1. [`CalmDecision::DispatchCommand`] — invoke a deterministic typed `OmniCommand`
 //!   2. [`CalmDecision::StartDialog`] — launch a deterministic `omni_dialog!` with prefilled slots
 //!   3. [`CalmDecision::AnswerStream`] — stream a read-only conversational answer (`OmniReply::Stream`)
 //!   4. [`CalmDecision::Clarify`] — ask a structured disambiguation question with buttons
 //!   5. [`CalmDecision::RunAgentLoop`] — escalate a complex multi-step task into `DurableAgentRunner`
 //!      (where all critical mutations still require HITL `!Sync Grant<ToolApproved>`).
+//!   6. [`CalmDecision::ActivateSkill`] — deterministically load a triggered `SKILL.md` playbook at 0 tokens.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -20,7 +21,10 @@ use relega_omni::{OmniCommandSpec, OmniEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::media::PromptCachePolicy;
 use crate::provider::{ChatMessage, LlmProvider, LlmRequest, ProviderError, TokenUsage};
+use crate::resilience::{ModelRole, ModelRouter};
+use crate::skills::SkillCatalog;
 
 /// Descriptor of one deterministic dialog startable by [`CalmBridge`] with prefilled slots.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +79,15 @@ pub enum CalmDecision {
         /// Normalized goal statement for the `ReAct` loop.
         goal: String,
     },
+    /// Deterministically activate a matched `SKILL.md` playbook (0 LLM tokens when triggered by keyword).
+    ActivateSkill {
+        /// Matched skill identifier from [`SkillCatalog`].
+        skill_name: String,
+        /// Full Phase-2 playbook instructions body.
+        instructions: String,
+        /// Original user goal utterance.
+        goal: String,
+    },
 }
 
 /// Outcome of routing one [`OmniEvent`] through [`CalmBridge`].
@@ -83,11 +96,11 @@ pub enum CalmRouteOutcome {
     /// Event bypassed the LLM completely (**0 tokens**) and should be handled deterministically
     /// by `OmniBot` / `omni_dialog!` / `Aggregate`.
     DeterministicBypass,
-    /// Free-text utterance was classified by [`CalmBridge`].
+    /// Free-text utterance was classified by [`CalmBridge`] (or matched a deterministic skill trigger).
     Planned {
         /// Typed CALM decision.
         decision: CalmDecision,
-        /// Token & cost accounting for the single planning call.
+        /// Token & cost accounting for the planning call (`0` tokens on deterministic skill triggers).
         usage: TokenUsage,
     },
 }
@@ -98,6 +111,8 @@ pub struct CalmBridge<P> {
     model: String,
     commands: Vec<OmniCommandSpec>,
     dialogs: Vec<CalmDialogSpec>,
+    skills: Option<Arc<SkillCatalog>>,
+    model_router: Option<Arc<ModelRouter>>,
     allow_agent_escalation: bool,
     extra_instructions: Option<String>,
 }
@@ -111,6 +126,8 @@ impl<P: LlmProvider> CalmBridge<P> {
             model: model.into(),
             commands: Vec::new(),
             dialogs: Vec::new(),
+            skills: None,
+            model_router: None,
             allow_agent_escalation: true,
             extra_instructions: None,
         }
@@ -127,6 +144,20 @@ impl<P: LlmProvider> CalmBridge<P> {
     #[must_use]
     pub fn with_dialogs(mut self, dialogs: Vec<CalmDialogSpec>) -> Self {
         self.dialogs = dialogs;
+        self
+    }
+
+    /// Attach a [`SkillCatalog`] for 0-token deterministic trigger matching before consulting the LLM.
+    #[must_use]
+    pub fn with_skills(mut self, skills: Arc<SkillCatalog>) -> Self {
+        self.skills = Some(skills);
+        self
+    }
+
+    /// Route LLM intent planning through [`ModelRouter`] using [`ModelRole::Calm`].
+    #[must_use]
+    pub fn with_model_router(mut self, router: Arc<ModelRouter>) -> Self {
+        self.model_router = Some(router);
         self
     }
 
@@ -149,6 +180,8 @@ impl<P: LlmProvider> CalmBridge<P> {
     /// - If `has_strict_active_dialog` is `true` OR the event is NOT plain free text
     ///   (`Command`, `Action`, `FormSubmit`, `Media`, `Reaction`, `BgDialog`), returns
     ///   [`CalmRouteOutcome::DeterministicBypass`] immediately with **0 LLM calls / 0 tokens**.
+    /// - If a registered [`SkillCatalog`] matches a deterministic keyword trigger, returns
+    ///   [`CalmDecision::ActivateSkill`] at **0 LLM tokens**.
     /// - Only uncaptured free-form [`OmniEvent::Text`] calls the planner LLM.
     pub async fn route(
         &self,
@@ -165,6 +198,19 @@ impl<P: LlmProvider> CalmBridge<P> {
         let trimmed = text.trim();
         if trimmed.is_empty() || trimmed.starts_with('/') {
             return Ok(CalmRouteOutcome::DeterministicBypass);
+        }
+
+        if let Some(catalog) = &self.skills
+            && let Some(skill) = catalog.match_trigger(trimmed)
+        {
+            return Ok(CalmRouteOutcome::Planned {
+                decision: CalmDecision::ActivateSkill {
+                    skill_name: skill.meta.name.clone(),
+                    instructions: skill.body.clone(),
+                    goal: trimmed.to_owned(),
+                },
+                usage: TokenUsage::default(),
+            });
         }
 
         let (decision, usage) = self.plan_free_text(trimmed, traceparent).await?;
@@ -223,17 +269,21 @@ impl<P: LlmProvider> CalmBridge<P> {
             system.push_str(extra);
         }
 
-        let resp = self
-            .provider
-            .complete(LlmRequest {
-                model: self.model.clone(),
-                messages: vec![ChatMessage::system(system), ChatMessage::user(utterance)],
-                tools: Vec::new(),
-                temperature: Some(0.0),
-                max_tokens: Some(512),
-                traceparent,
-            })
-            .await?;
+        let req = LlmRequest {
+            model: self.model.clone(),
+            messages: vec![ChatMessage::system(system), ChatMessage::user(utterance)],
+            tools: Vec::new(),
+            temperature: Some(0.0),
+            max_tokens: Some(512),
+            traceparent,
+            cache_policy: PromptCachePolicy::Disabled,
+            reasoning_budget_tokens: None,
+        };
+        let resp = if let Some(router) = &self.model_router {
+            router.complete_role(ModelRole::Calm, req).await?
+        } else {
+            self.provider.complete(req).await?
+        };
 
         let raw = resp.content.as_deref().unwrap_or("").trim();
         let decision = self.parse_and_validate_decision(raw, utterance);

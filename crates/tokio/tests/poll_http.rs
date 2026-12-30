@@ -14,7 +14,7 @@ use relega_telegram_client::{ClientError, Execute};
 use relega_telegram_reqwest::{ReqwestTransport, Telegram, TransportError};
 use relega_testing::conversation;
 use relega_testing::factory::Factory;
-use relega_tokio::{Polling, Registry, SessionKey, Status};
+use relega_tokio::{Polling, PollingAckMode, Registry, SessionKey, Status};
 use serde_json::{Value, from_slice, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -226,6 +226,7 @@ async fn overloaded_group(with_tail: bool) {
     let a1 = expect_echo(&listener, "A1").await;
     let mut running = Polling::new(api, actors.clone())
         .offset(41)
+        .ack_mode(PollingAckMode::InMemoryPipelined { max_in_flight: 5 })
         .start()
         .expect("poller");
     let mut progress = running.subscribe();

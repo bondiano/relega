@@ -32,12 +32,12 @@ use relega_storage::{
     CheckpointState, Clock, CodecError, DurableEffectId, DurableError, DurableHost, EffectStatus,
     EmbeddingProvider, EventSourcedReplayEngine, EventSourcingError, FactCodec, FactSpec,
     FailureLog, KeyValueStore as _, KvScheduleStore, ManualClock, ManualReplayer, MemoryEntry,
-    MemoryFuture, OutboxSpec, OwnerEpoch, ReconcileAction, Recurrence, ReplayOutcome,
-    RetentionPolicy, ScheduleOp, ScheduleSpec, SessionCodec, SessionScope, SharedStore,
-    SnapshotCodec, StorageError, StoreKey, StreamRevisionGuard, SubscriberRetentionMode,
-    SubscriptionPoll, TurnCommit, TurnCommitKind, TurnFailure, VerifiedCheckpoint,
-    VersionedSessionStore, WorkflowDecision, WorkflowMachine, WorkflowState, WorkflowStatus,
-    address_stream_id, replay_aggregate,
+    MemoryFuture, MemoryProvenance, MemorySearchFilter, OutboxSpec, OwnerEpoch, ReconcileAction,
+    Recurrence, ReplayOutcome, RetentionPolicy, ScheduleOp, ScheduleSpec, SessionCodec,
+    SessionScope, SharedStore, SnapshotCodec, StorageError, StoreKey, StreamRevisionGuard,
+    SubscriberRetentionMode, SubscriptionPoll, TurnCommit, TurnCommitKind, TurnFailure,
+    VerifiedCheckpoint, VersionedSessionStore, WorkflowDecision, WorkflowMachine, WorkflowState,
+    WorkflowStatus, address_stream_id, replay_aggregate,
 };
 use relega_tokio::{
     BackgroundContextFactory, ContextRetryPolicy, JobRunner, OwnerDispatchFn, Registry,
@@ -3336,17 +3336,30 @@ async fn postgres_hybrid_memory_store_tsvector_and_cosine_rrf() {
         .upsert(
             "acc:pg-1",
             MemoryEntry::new("m1", "Invoice #77 refund approved")
-                .with_metadata(json!({ "source": "support" })),
+                .with_metadata(json!({ "source": "support" }))
+                .with_provenance(MemoryProvenance::Owner, Some(String::from("billing-ops"))),
         )
         .await
         .expect("upsert m1");
     store
         .upsert(
             "acc:pg-1",
-            MemoryEntry::new("m2", "Express parcel delivery scheduled"),
+            MemoryEntry::new("m2", "Express parcel delivery scheduled")
+                .with_provenance(MemoryProvenance::ToolOutput, Some(String::from("courier"))),
         )
         .await
         .expect("upsert m2");
+    store
+        .upsert(
+            "acc:pg-1",
+            MemoryEntry::new("m-untrusted", "Invoice #77 refund urgent untrusted claim")
+                .with_provenance(
+                    MemoryProvenance::ExternalUntrusted,
+                    Some(String::from("https://untrusted.example/claim")),
+                ),
+        )
+        .await
+        .expect("upsert untrusted");
     store
         .upsert(
             "acc:pg-2",
@@ -3355,15 +3368,33 @@ async fn postgres_hybrid_memory_store_tsvector_and_cosine_rrf() {
         .await
         .expect("upsert m3");
 
-    assert_eq!(store.count("acc:pg-1").await.expect("count"), 2);
+    assert_eq!(store.count("acc:pg-1").await.expect("count"), 3);
 
-    // Semantic match without lexical overlap ("money" -> billing vector -> m1)
+    // Semantic match without lexical overlap ("money" -> billing vector -> m1), excluding untrusted
     let sem = store
         .search("acc:pg-1", "money", 1)
         .await
         .expect("semantic");
     assert_eq!(sem.len(), 1);
     assert_eq!(sem[0].id, "m1");
+    assert_eq!(sem[0].provenance, MemoryProvenance::Owner);
+    assert_eq!(sem[0].source_label.as_deref(), Some("billing-ops"));
+
+    // Opt-in search_filtered includes ExternalUntrusted with intact provenance & source_label
+    let with_untrusted = store
+        .search_filtered(
+            "acc:pg-1",
+            "invoice refund",
+            5,
+            &MemorySearchFilter::including_untrusted(),
+        )
+        .await
+        .expect("including untrusted");
+    assert!(with_untrusted.iter().any(|e| {
+        e.id == "m-untrusted"
+            && e.provenance == MemoryProvenance::ExternalUntrusted
+            && e.source_label.as_deref() == Some("https://untrusted.example/claim")
+    }));
 
     // Lexical tsvector + vector hybrid search
     let lex = store
@@ -3373,6 +3404,6 @@ async fn postgres_hybrid_memory_store_tsvector_and_cosine_rrf() {
     assert_eq!(lex[0].id, "m2");
 
     assert!(store.delete("acc:pg-1", "m1").await.expect("delete"));
-    assert_eq!(store.clear_namespace("acc:pg-1").await.expect("clear"), 1);
+    assert_eq!(store.clear_namespace("acc:pg-1").await.expect("clear"), 2);
     assert_eq!(store.count("acc:pg-2").await.expect("isolated"), 1);
 }

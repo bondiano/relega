@@ -1,6 +1,7 @@
 //! Portable rich text, interactive screens, forms, and per-channel override options that
 //! compile cleanly to Telegram, Discord (Components V2 / Modals V2), and Web JSON.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 #[cfg(feature = "discord")]
@@ -17,10 +18,12 @@ use relega_discord_types::models::{
 use relega_storage::{FileIdCacheKey, MediaCacheKey};
 #[cfg(feature = "telegram")]
 use relega_telegram_types::model::{InlineKeyboardButton, InlineKeyboardMarkup};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::channel::OmniChannel;
+use crate::adapter::{ChannelCapabilities, adapt_screen_to_capabilities};
+use crate::channel::ChannelId;
 
 /// Per-channel presentation overrides for Telegram replies.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,10 +60,17 @@ pub struct WebOptions {
     pub event_tag: Option<String>,
 }
 
+/// Extension trait implemented by channel-specific option types (such as `SlackOptions`,
+/// `WhatsAppOptions`, or `MatrixOptions`) stored inside [`ChannelOptions::extensions`].
+pub trait ChannelOptionExt: Serialize + DeserializeOwned + Default {
+    /// Canonical [`ChannelId`] owning this options extension.
+    fn channel_id() -> ChannelId;
+}
+
 /// Extra per-channel settings attached to any portable [`OmniScreen`] or [`crate::OmniReply`].
 ///
 /// Write business logic once while keeping full fine-grained control over Telegram, Discord,
-/// and Web behavior.
+/// Web, Slack, `WhatsApp`, Matrix, and custom channel behavior.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelOptions {
     /// Telegram-specific delivery flags.
@@ -69,6 +79,10 @@ pub struct ChannelOptions {
     pub discord: DiscordOptions,
     /// Web-specific rendering flags.
     pub web: WebOptions,
+    /// Open extension map storing typed per-channel option bags for add-on adapters
+    /// (Slack, `WhatsApp`, Matrix, custom channels).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<ChannelId, Value>,
 }
 
 impl ChannelOptions {
@@ -103,6 +117,40 @@ impl ChannelOptions {
     pub fn with_web(mut self, f: impl FnOnce(&mut WebOptions)) -> Self {
         f(&mut self.web);
         self
+    }
+
+    /// Mutate or insert a typed channel extension bag `T: ChannelOptionExt`.
+    #[must_use]
+    pub fn with_ext<T: ChannelOptionExt>(mut self, f: impl FnOnce(&mut T)) -> Self {
+        let mut val = self.ext::<T>();
+        f(&mut val);
+        if let Ok(encoded) = serde_json::to_value(&val) {
+            self.extensions.insert(T::channel_id(), encoded);
+        }
+        self
+    }
+
+    /// Store a typed channel extension bag `T: ChannelOptionExt`.
+    pub fn set_ext<T: ChannelOptionExt>(&mut self, value: &T) -> Result<(), serde_json::Error> {
+        let encoded = serde_json::to_value(value)?;
+        self.extensions.insert(T::channel_id(), encoded);
+        Ok(())
+    }
+
+    /// Read a typed channel extension bag `T: ChannelOptionExt`, returning `T::default()` if absent
+    /// or incompatible.
+    #[must_use]
+    pub fn ext<T: ChannelOptionExt>(&self) -> T {
+        self.extensions
+            .get(&T::channel_id())
+            .and_then(|raw| serde_json::from_value::<T>(raw.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// Borrow the raw JSON extension value for `channel`, if present.
+    #[must_use]
+    pub fn raw_ext(&self, channel: &ChannelId) -> Option<&Value> {
+        self.extensions.get(channel)
     }
 }
 
@@ -434,6 +482,13 @@ impl OmniScreen {
     pub const fn send_new(mut self) -> Self {
         self.edit_in_place = false;
         self
+    }
+
+    /// Adapt this screen to target [`ChannelCapabilities`], degrading excess or unsupported
+    /// buttons into numbered text hints and clipping text to `max_message_chars`.
+    #[must_use]
+    pub fn adapt_to_capabilities(&self, caps: &ChannelCapabilities) -> Self {
+        adapt_screen_to_capabilities(self, caps)
     }
 
     /// Render this screen into Telegram HTML text + [`InlineKeyboardMarkup`].
@@ -772,10 +827,10 @@ pub enum OmniMediaSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_key: Option<String>,
     },
-    /// Channel-native `file_id` (e.g. Telegram `file_id` or Discord attachment reference).
+    /// Channel-native `file_id` (e.g. Telegram `file_id`, Slack private file ID, or Discord attachment reference).
     ChannelFileId {
         /// Channel that issued `file_id`.
-        channel: OmniChannel,
+        channel: ChannelId,
         /// Native remote file identifier.
         file_id: String,
     },
@@ -865,7 +920,7 @@ impl OmniAttachment {
 
     /// Compute the [`FileIdCacheKey`] for caching this attachment on `(channel, bot_id)`.
     #[must_use]
-    pub fn cache_key(&self, channel: OmniChannel, bot_id: &str) -> Option<FileIdCacheKey> {
+    pub fn cache_key(&self, channel: &ChannelId, bot_id: &str) -> Option<FileIdCacheKey> {
         let media = match &self.source {
             OmniMediaSource::Bytes {
                 data, cache_key, ..

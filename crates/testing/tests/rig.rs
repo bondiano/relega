@@ -15,6 +15,7 @@ use relega_telegram_types::model::Update;
 use relega_testing::factory::Factory;
 use relega_testing::mock::{MockClient, message_client};
 use relega_testing::{Gate, conversation, rig, rig_with, rig_with_loader};
+use relega_tokio::PollingAckMode;
 use tokio::task::yield_now;
 use tokio::time::{advance, sleep, timeout};
 
@@ -161,7 +162,10 @@ async fn check_group<K: Clone + Eq + Hash + Send + Sync + 'static>(
     .expect("rig");
 
     let mut poller = harness
-        .start_polling(vec![vec![msg_a, msg_b]])
+        .start_polling_with_mode(
+            vec![vec![msg_a, msg_b]],
+            PollingAckMode::InMemoryPipelined { max_in_flight: 16 },
+        )
         .expect("poller");
     let _first_poll = poller.next_poll(LIMIT).await;
     timeout(LIMIT, gate.wait_until_entered())

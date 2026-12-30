@@ -2,6 +2,7 @@
 //! typed actor, async DI/grant handlers, durable outbox streaming, proactive push,
 //! `BgManager`, `FileIdCache`, and live polling/gateway/webhook runners.
 
+pub mod adapter;
 pub mod bot;
 pub mod channel;
 pub mod dialog;
@@ -17,10 +18,14 @@ pub mod stream;
 mod sync;
 pub mod ui;
 
+pub use adapter::{
+    ChannelCapabilities, FormCapability, OmniChannelAdapter, StreamingCapability,
+    adapt_screen_to_capabilities,
+};
 pub use bot::{OmniBot, OmniSession};
 pub use channel::{
-    ChannelPeer, ChannelUserId, IdentityLinker, LinkError, LinkToken, LinkedPeersRecord,
-    OmniChannel, OmniKey, PushTarget, SessionSharePolicy,
+    ChannelId, ChannelPeer, ChannelUserId, IdentityLinker, InvalidChannelId, LinkError, LinkToken,
+    LinkedPeersRecord, MAX_CHANNEL_ID_LEN, OmniChannel, OmniKey, PushTarget, SessionSharePolicy,
 };
 pub use dialog::{
     DialogActionOutcome, DialogFormOutcome, DialogSessionState, OmniButtonRow, OmniDialog,
@@ -48,9 +53,9 @@ pub use runtime::{
 };
 pub use stream::{OmniStreamCollector, OmniStreamConfig, OmniStreamFrame, OmniStreamSpec};
 pub use ui::{
-    ChannelOptions, DiscordOptions, OmniAttachment, OmniAttachmentKind, OmniButton,
-    OmniButtonStyle, OmniForm, OmniFormField, OmniFormFieldKind, OmniMediaSource, OmniRichText,
-    OmniScreen, OmniSelectOption, OmniTextSpan, TelegramOptions, WebOptions,
+    ChannelOptionExt, ChannelOptions, DiscordOptions, OmniAttachment, OmniAttachmentKind,
+    OmniButton, OmniButtonStyle, OmniForm, OmniFormField, OmniFormFieldKind, OmniMediaSource,
+    OmniRichText, OmniScreen, OmniSelectOption, OmniTextSpan, TelegramOptions, WebOptions,
 };
 
 #[cfg(feature = "telegram")]

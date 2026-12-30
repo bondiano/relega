@@ -27,6 +27,10 @@ Deployment, shutdown, upgrade, and recovery playbook covering polling, webhooks,
    - `allowed_updates` is derived statically from registered plugins (`Program::metadata()`). Pass `.allowed_updates(...)` only when overriding manually.
    - Opt into startup menu publication with `.sync_commands(CommandSyncConfig::new())`. Failures abort startup before `on_start` runs.
    - For durable intake, attach `.durable_ingress(SqliteDurableHost::open(path)?)` (or `PostgresDurableHost`) so Telegram offsets advance **only after** `Tx1` commits the update and `(bot_id, update_id)` receipt.
+   - Choose an explicit [`PollingAckMode`](https://github.com/bondiano/relega/blob/main/crates/tokio/src/polling.rs) via `.ack_mode(...)`:
+     - `PollingAckMode::OnCompleteBarrier` (default): safest single-batch offset barrier; waits for the batch to finish before advancing `offset`.
+     - `PollingAckMode::DurablePipelined { max_in_flight }`: advances Telegram `offset` immediately after `DurableIngress::admit` commits `Tx1`, caps concurrent turns via `max_in_flight`, and tracks a contiguous completed-prefix checkpoint (`Progress::completed_offset`, `Running::completed_offset`). Requires `.durable_ingress(...)`.
+     - `PollingAckMode::InMemoryPipelined { max_in_flight }`: advances `offset` once updates enter bounded actor mailboxes (applying backpressure without skipping on `Full` and draining in-flight turns on `Ctrl+C`; unfinished RAM turns are lost on `SIGKILL`).
 4. `Polling::start()` runs `getMe` (`BotFullInfo`), `deleteWebhook`, optional command sync, `on_start`, and begins long polling.
 
 > **Note:** Calling `deleteWebhook` clears any active webhook on the bot token. Never run polling and webhook workers against the same bot token concurrently.
@@ -168,23 +172,20 @@ ReadWritePaths=/var/lib/relega
 WantedBy=multi-user.target
 ```
 
-### Minimal Container (`Dockerfile`)
+### Ready-Made Deploy Kits (`deploy/` & `relega new --deploy`)
 
-```dockerfile
-FROM rust:1.100-bookworm AS builder
-WORKDIR /app
-COPY . .
-RUN cargo build --release --locked --bin my-relega-bot
+Relega ships production deployment kits in [`deploy/`](https://github.com/bondiano/relega/tree/main/deploy) and generates project-specific copies via `relega new --deploy docker|compose|k8s|all`:
 
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --create-home relega
-USER relega
-WORKDIR /var/lib/relega
-COPY --from=builder /app/target/release/my-relega-bot /usr/local/bin/my-relega-bot
-STOPSIGNAL SIGINT
-ENTRYPOINT ["/usr/local/bin/my-relega-bot"]
+- **Multi-stage container ([`deploy/Dockerfile`](https://github.com/bondiano/relega/blob/main/deploy/Dockerfile)):** `runtime-distroless` (`gcr.io/distroless/cc-debian12:nonroot`) for minimal stateless/DB bots, and `runtime-cluster` (non-root Debian slim with `curl`) for Kubernetes `preStop` cluster drain hooks.
+- **Full observability stack ([`deploy/docker-compose.yml`](https://github.com/bondiano/relega/blob/main/deploy/docker-compose.yml)):** bot + PostgreSQL 17 (`pgvector`) + Valkey 8 / Redis + Jaeger v2 (OTLP HTTP `4318`) + Prometheus + Grafana pre-provisioned with [`examples/grafana/relega.json`](https://github.com/bondiano/relega/blob/main/examples/grafana/relega.json).
+- **Kubernetes StatefulSet Helm chart ([`deploy/helm/relega/`](https://github.com/bondiano/relega/tree/main/deploy/helm/relega)):** 3-voter `relega-cluster-net` `StatefulSet` with headless Service DNS seed discovery (`SeedEndpoint::HostPort`), mTLS Secrets, quorum-preserving `PodDisruptionBudget`, `/healthz` + `/readyz` probes, and `lifecycle.preStop` calling `POST /_relega/cluster/drain`.
+
+```sh
+# Scaffold a standalone project with Docker, Compose, and Kubernetes manifests:
+relega new my-agent --template agent --storage postgres --otel --deploy all
+
+# Or render the workspace Helm chart directly:
+helm template relega deploy/helm/relega --set image.repository=ghcr.io/your-org/relega-bot
 ```
 
-Mount a persistent host volume at `/var/lib/relega` when using SQLite, and configure your orchestrator readiness probe against `GET /healthz` in webhook mode.
+Mount a persistent volume at `/var/lib/relega` when using SQLite or `DiskReplicaStore`, and point readiness probes at `GET /readyz` (or `GET /healthz` for webhook-only services).

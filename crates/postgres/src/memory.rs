@@ -11,8 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use relega_storage::{
     AgentMemoryStore, EmbeddingProvider, HybridSearchConfig, MemoryEntry, MemoryFuture,
-    StorageError, cosine_similarity, decode_embedding_le, encode_embedding_le, format_pgvector,
-    rrf_fuse,
+    MemoryProvenance, MemorySearchFilter, StorageError, cosine_similarity, decode_embedding_le,
+    encode_embedding_le, format_pgvector, rrf_fuse,
 };
 use serde_json::Value;
 
@@ -120,7 +120,8 @@ impl PostgresMemoryStore {
         self.pgvector_enabled
     }
 
-    /// Run idempotent schema migration creating the table and GIN full-text index.
+    /// Run idempotent schema migration creating the table, provenance columns, and GIN full-text
+    /// index.
     pub async fn migrate(&self) -> Result<(), StorageError> {
         let conn = self.pool.checkout().await?;
         let t = &self.table;
@@ -132,10 +133,15 @@ impl PostgresMemoryStore {
                 metadata_json TEXT NOT NULL,
                 search_tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('simple', content)) STORED,
                 embedding BYTEA,
+                provenance TEXT NOT NULL DEFAULT 'user',
+                source_label TEXT,
                 updated_at_ms BIGINT NOT NULL,
                 PRIMARY KEY (namespace, id)
             );
+            ALTER TABLE {t} ADD COLUMN IF NOT EXISTS provenance TEXT NOT NULL DEFAULT 'user';
+            ALTER TABLE {t} ADD COLUMN IF NOT EXISTS source_label TEXT;
             CREATE INDEX IF NOT EXISTS {t}_ns_idx ON {t} (namespace);
+            CREATE INDEX IF NOT EXISTS {t}_ns_prov_idx ON {t} (namespace, provenance);
             CREATE INDEX IF NOT EXISTS {t}_tsv_idx ON {t} USING GIN (search_tsv);"
         );
         conn.batch_execute(&sql).await.map_err(map_pg_err)
@@ -172,6 +178,7 @@ impl AgentMemoryStore for PostgresMemoryStore {
             let metadata_json =
                 serde_json::to_string(&entry.metadata).map_err(|e| e.to_string())?;
             let embedding_blob = entry.embedding.as_deref().map(encode_embedding_le);
+            let provenance = entry.provenance.as_str();
             let now_ms = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
             let conn = self.pool.checkout().await.map_err(|e| e.to_string())?;
             let t = &self.table;
@@ -179,13 +186,15 @@ impl AgentMemoryStore for PostgresMemoryStore {
             if self.pgvector_enabled {
                 let vec_literal = entry.embedding.as_deref().map(format_pgvector);
                 let sql = format!(
-                    "INSERT INTO {t} (namespace, id, content, metadata_json, embedding, embedding_vec, updated_at_ms)
-                     VALUES ($1, $2, $3, $4, $5, $6::vector, $7)
+                    "INSERT INTO {t} (namespace, id, content, metadata_json, embedding, embedding_vec, provenance, source_label, updated_at_ms)
+                     VALUES ($1, $2, $3, $4, $5, $6::vector, $7, $8, $9)
                      ON CONFLICT (namespace, id) DO UPDATE SET
                        content = EXCLUDED.content,
                        metadata_json = EXCLUDED.metadata_json,
                        embedding = EXCLUDED.embedding,
                        embedding_vec = EXCLUDED.embedding_vec,
+                       provenance = EXCLUDED.provenance,
+                       source_label = EXCLUDED.source_label,
                        updated_at_ms = EXCLUDED.updated_at_ms"
                 );
                 let _ = conn
@@ -198,6 +207,8 @@ impl AgentMemoryStore for PostgresMemoryStore {
                             &metadata_json,
                             &embedding_blob,
                             &vec_literal,
+                            &provenance,
+                            &entry.source_label,
                             &now_ms,
                         ],
                     )
@@ -205,12 +216,14 @@ impl AgentMemoryStore for PostgresMemoryStore {
                     .map_err(|e| e.to_string())?;
             } else {
                 let sql = format!(
-                    "INSERT INTO {t} (namespace, id, content, metadata_json, embedding, updated_at_ms)
-                     VALUES ($1, $2, $3, $4, $5, $6)
+                    "INSERT INTO {t} (namespace, id, content, metadata_json, embedding, provenance, source_label, updated_at_ms)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                      ON CONFLICT (namespace, id) DO UPDATE SET
                        content = EXCLUDED.content,
                        metadata_json = EXCLUDED.metadata_json,
                        embedding = EXCLUDED.embedding,
+                       provenance = EXCLUDED.provenance,
+                       source_label = EXCLUDED.source_label,
                        updated_at_ms = EXCLUDED.updated_at_ms"
                 );
                 let _ = conn
@@ -222,6 +235,8 @@ impl AgentMemoryStore for PostgresMemoryStore {
                             &entry.content,
                             &metadata_json,
                             &embedding_blob,
+                            &provenance,
+                            &entry.source_label,
                             &now_ms,
                         ],
                     )
@@ -234,18 +249,21 @@ impl AgentMemoryStore for PostgresMemoryStore {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "runs GIN tsvector query, pgvector or BYTEA cosine branch, and RRF fusion in one async method"
+        reason = "runs provenance-filtered GIN tsvector query, pgvector or BYTEA cosine branch, and RRF fusion in one async method"
     )]
-    fn search<'a>(
+    fn search_filtered<'a>(
         &'a self,
         namespace: &'a str,
         query: &'a str,
         limit: usize,
+        filter: &'a MemorySearchFilter,
     ) -> MemoryFuture<'a, Result<Vec<MemoryEntry>, String>> {
         Box::pin(async move {
-            if limit == 0 {
+            let allowed = filter.resolved_provenances();
+            if limit == 0 || allowed.is_empty() {
                 return Ok(Vec::new());
             }
+            let allowed_tags: Vec<&str> = allowed.iter().map(|p| p.as_str()).collect();
             let query_vec = if let Some(embedder) = &self.embedder {
                 let v = embedder.embed(query).await?;
                 (!v.is_empty()).then_some(v)
@@ -265,15 +283,20 @@ impl AgentMemoryStore for PostgresMemoryStore {
 
             if !query.trim().is_empty() {
                 let lex_sql = format!(
-                    "SELECT id, content, metadata_json, embedding,
+                    "SELECT id, content, metadata_json, embedding, provenance, source_label,
                             ts_rank_cd(search_tsv, plainto_tsquery('simple', $2))::float4 AS rank
                      FROM {t}
-                     WHERE namespace = $1 AND search_tsv @@ plainto_tsquery('simple', $2)
+                     WHERE namespace = $1
+                       AND provenance = ANY($4)
+                       AND search_tsv @@ plainto_tsquery('simple', $2)
                      ORDER BY rank DESC, id ASC
                      LIMIT $3"
                 );
                 let rows = conn
-                    .query(&lex_sql, &[&namespace, &query, &candidate_limit_i64])
+                    .query(
+                        &lex_sql,
+                        &[&namespace, &query, &candidate_limit_i64, &allowed_tags],
+                    )
                     .await
                     .map_err(|e| e.to_string())?;
                 for row in rows {
@@ -281,7 +304,13 @@ impl AgentMemoryStore for PostgresMemoryStore {
                     let content: String = row.get(1);
                     let meta_raw: String = row.get(2);
                     let emb_blob: Option<Vec<u8>> = row.get(3);
-                    let rank: f32 = row.get(4);
+                    let prov_raw: String = row.get(4);
+                    let source_label: Option<String> = row.get(5);
+                    let rank: f32 = row.get(6);
+                    let provenance = decode_provenance(&prov_raw);
+                    if !filter.matches(provenance) {
+                        continue;
+                    }
                     let metadata = serde_json::from_str::<Value>(&meta_raw).unwrap_or(Value::Null);
                     let embedding = emb_blob.as_deref().and_then(decode_embedding_le);
                     lexical_ranked.push((id.clone(), rank));
@@ -293,6 +322,8 @@ impl AgentMemoryStore for PostgresMemoryStore {
                             metadata,
                             score: Some(rank),
                             embedding,
+                            provenance,
+                            source_label,
                         },
                     );
                 }
@@ -314,15 +345,25 @@ impl AgentMemoryStore for PostgresMemoryStore {
             if self.pgvector_enabled {
                 let vec_literal = format_pgvector(qvec);
                 let vec_sql = format!(
-                    "SELECT id, content, metadata_json, embedding,
+                    "SELECT id, content, metadata_json, embedding, provenance, source_label,
                             (1.0 - (embedding_vec <=> $2::vector))::float4 AS sim
                      FROM {t}
-                     WHERE namespace = $1 AND embedding_vec IS NOT NULL
+                     WHERE namespace = $1
+                       AND provenance = ANY($4)
+                       AND embedding_vec IS NOT NULL
                      ORDER BY embedding_vec <=> $2::vector ASC, id ASC
                      LIMIT $3"
                 );
                 let rows = conn
-                    .query(&vec_sql, &[&namespace, &vec_literal, &candidate_limit_i64])
+                    .query(
+                        &vec_sql,
+                        &[
+                            &namespace,
+                            &vec_literal,
+                            &candidate_limit_i64,
+                            &allowed_tags,
+                        ],
+                    )
                     .await
                     .map_err(|e| e.to_string())?;
                 for row in rows {
@@ -330,7 +371,13 @@ impl AgentMemoryStore for PostgresMemoryStore {
                     let content: String = row.get(1);
                     let meta_raw: String = row.get(2);
                     let emb_blob: Option<Vec<u8>> = row.get(3);
-                    let sim: f32 = row.get(4);
+                    let prov_raw: String = row.get(4);
+                    let source_label: Option<String> = row.get(5);
+                    let sim: f32 = row.get(6);
+                    let provenance = decode_provenance(&prov_raw);
+                    if !filter.matches(provenance) {
+                        continue;
+                    }
                     let metadata = serde_json::from_str::<Value>(&meta_raw).unwrap_or(Value::Null);
                     let embedding = emb_blob.as_deref().and_then(decode_embedding_le);
                     vec_ranked.push((id.clone(), sim));
@@ -340,16 +387,20 @@ impl AgentMemoryStore for PostgresMemoryStore {
                         metadata,
                         score: Some(sim),
                         embedding,
+                        provenance,
+                        source_label,
                     });
                 }
             } else {
                 let scan_sql = format!(
-                    "SELECT id, content, metadata_json, embedding
+                    "SELECT id, content, metadata_json, embedding, provenance, source_label
                      FROM {t}
-                     WHERE namespace = $1 AND embedding IS NOT NULL"
+                     WHERE namespace = $1
+                       AND provenance = ANY($2)
+                       AND embedding IS NOT NULL"
                 );
                 let rows = conn
-                    .query(&scan_sql, &[&namespace])
+                    .query(&scan_sql, &[&namespace, &allowed_tags])
                     .await
                     .map_err(|e| e.to_string())?;
                 for row in rows {
@@ -357,6 +408,12 @@ impl AgentMemoryStore for PostgresMemoryStore {
                     let content: String = row.get(1);
                     let meta_raw: String = row.get(2);
                     let emb_blob: Vec<u8> = row.get(3);
+                    let prov_raw: String = row.get(4);
+                    let source_label: Option<String> = row.get(5);
+                    let provenance = decode_provenance(&prov_raw);
+                    if !filter.matches(provenance) {
+                        continue;
+                    }
                     let Some(emb) = decode_embedding_le(&emb_blob) else {
                         continue;
                     };
@@ -370,6 +427,8 @@ impl AgentMemoryStore for PostgresMemoryStore {
                         metadata: serde_json::from_str::<Value>(&meta_raw).unwrap_or(Value::Null),
                         score: Some(sim),
                         embedding: Some(emb),
+                        provenance,
+                        source_label,
                     });
                 }
                 vec_ranked.sort_by(|a, b| {
@@ -429,6 +488,11 @@ impl AgentMemoryStore for PostgresMemoryStore {
             Ok(usize::try_from(removed).unwrap_or(0))
         })
     }
+}
+
+fn decode_provenance(raw: &str) -> MemoryProvenance {
+    // Fail closed to ExternalUntrusted if an unexpected tag appears in storage.
+    MemoryProvenance::from_tag(raw).unwrap_or(MemoryProvenance::ExternalUntrusted)
 }
 
 fn now_epoch_ms() -> u64 {

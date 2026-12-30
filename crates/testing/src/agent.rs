@@ -65,6 +65,7 @@ impl LlmProvider for ScriptedLlm {
             .ok_or_else(|| ProviderError::Api {
                 status: 500,
                 message: String::from("ScriptedLlm queue exhausted"),
+                retry_after_ms: None,
             });
         Box::pin(async move { next })
     }

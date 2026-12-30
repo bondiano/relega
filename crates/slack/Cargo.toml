@@ -1,0 +1,53 @@
+[package]
+name = "relega-slack"
+description = "Native Slack adapter for Relega (Web API, Block Kit, Modals, Events API HMAC-SHA256, Socket Mode, and relega-omni OmniChannelAdapter with coalesced chat.update streaming)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords = ["slack", "omnichannel", "bot", "block-kit", "actors"]
+categories = ["asynchronous", "network-programming", "api-bindings"]
+readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+client = ["dep:reqwest", "dep:tokio"]
+events = ["dep:axum", "dep:hmac", "dep:sha2", "dep:subtle"]
+socket-mode = ["client", "dep:futures-util", "dep:tokio-tungstenite", "dep:tracing"]
+omni = ["dep:relega-omni"]
+full = ["client", "events", "socket-mode", "omni"]
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
+hmac = { workspace = true, optional = true }
+relega-omni = { workspace = true, default-features = false, optional = true }
+reqwest = { workspace = true, optional = true }
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
+tokio-tungstenite = { version = "0.30", features = ["native-tls"], optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+http-body-util = "0.1"
+pretty_assertions.workspace = true
+relega-storage.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tower = "0.5"
+
+[[test]]
+name = "slack_e2e"
+required-features = ["events", "socket-mode", "omni"]

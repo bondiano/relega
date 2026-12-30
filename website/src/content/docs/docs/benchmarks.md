@@ -7,7 +7,7 @@ sidebar:
 
 Relega ships a standalone, reproducible local mock Telegram Bot API and open-loop load driver (`relega-bench`) alongside identical benchmark bots for five major Telegram frameworks in [`benchmarks/compare/`](https://github.com/bondiano/relega/tree/main/benchmarks/compare):
 
-- **Relega 0.2** (Rust, `relega-axum` + `relega-tokio` per-chat actor mailboxes + constant-time secret verification)
+- **Relega 0.3** (Rust, `relega-axum` + `relega-tokio` per-chat actor mailboxes + constant-time secret verification + `PollingAckMode::{OnCompleteBarrier, InMemoryPipelined, DurablePipelined}`)
 - **teloxide 0.17.0** (Rust, `axum` webhook spawning tasks + `Dispatcher` polling)
 - **telers 1.0.0-beta.13** (Rust, `webhooks-axum` `UpdatesHandler` + `Dispatcher` polling)
 - **paperplane-tg 1.1.0** (Rust, `webhook().background(true)` + `run_polling`)
@@ -38,7 +38,7 @@ Webhook delivery is the standard production ingress for high-throughput Telegram
 
 | Framework | Runtime | Throughput | E2E p50 / p95 / p99 | HTTP 200 ACK p50 / p95 / p99 |
 | --- | --- | ---: | --- | --- |
-| **Relega 0.2** | Rust `1.100.1` (Tokio + Axum + per-chat actors) | **62,187 rps** | **44.92 ms / 68.58 ms / 70.88 ms** | **497.1 us / 1.19 ms / 2.32 ms** |
+| **Relega 0.3** | Rust `1.100.1` (Tokio + Axum + per-chat actors) | **62,207 rps** | **47.90 ms / 70.84 ms / 72.84 ms** | **490.3 us / 1.27 ms / 1.85 ms** |
 | **teloxide 0.17.0** | Rust `1.100.1` (Tokio + Axum) | 61,076 rps | 45.49 ms / 71.77 ms / 73.75 ms | 549.1 us / 1.14 ms / 2.06 ms |
 | **paperplane-tg 1.1.0** | Rust `1.100.1` (Tokio + Axum) | 52,857 rps | 52.03 ms / 83.74 ms / 86.24 ms | 636.6 us / 1.29 ms / 2.00 ms |
 | **telers 1.0.0-beta.13** | Rust `1.100.1` (Tokio + Axum) | 46,609 rps | 56.48 ms / 93.31 ms / 96.76 ms | 734.9 us / 1.35 ms / 3.36 ms |
@@ -47,24 +47,30 @@ Webhook delivery is the standard production ingress for high-throughput Telegram
 
 Key observations:
 
-- Relega leads webhook throughput (**62,187 rps**) and end-to-end p99 (**70.88 ms**) even with constant-time `X-Telegram-Bot-Api-Secret-Token` validation, streaming body-cap enforcement, and strict per-chat FIFO actor isolation enabled on every request.
-- Compared to `aiogram 3.34.0`, Relega sustains **15.3x** higher webhook throughput with **17x** lower E2E p99 latency.
-- Compared to `grammY 1.48.1` on Bun, Relega delivers **1.63x** higher throughput and **1.74x** lower E2E p99 while enforcing bounded mailboxes and zero shared-state data races.
+- Relega leads webhook throughput (**62,207 rps**) and end-to-end p99 (**72.84 ms**) even with constant-time `X-Telegram-Bot-Api-Secret-Token` validation, streaming body-cap enforcement, and strict per-chat FIFO actor isolation enabled on every request.
+- Compared to `aiogram 3.34.0`, Relega sustains **15.3x** higher webhook throughput with **16.6x** lower E2E p99 latency.
+- Compared to `grammY 1.48.1` on Bun, Relega delivers **1.63x** higher throughput and **1.69x** lower E2E p99 while enforcing bounded mailboxes and zero shared-state data races.
 
 ## Cross-Framework Long-Polling Benchmark
 
-In long-polling mode (`getUpdates`, batch size 100), framework behavior differs sharply depending on **when `offset` is acknowledged**:
+In long-polling mode (`getUpdates`, batch size 100), framework behavior differs sharply depending on **when `offset` is acknowledged**. Starting in v0.3.0, `relega-tokio::Polling` exposes three explicit `PollingAckMode` strategies so you can choose the exact durability/throughput point your workload needs:
 
 | Framework | Runtime | Throughput | E2E p50 / p95 / p99 | Offset Acknowledgment Behavior |
 | --- | --- | ---: | --- | --- |
+| **Relega 0.3 (`InMemoryPipelined { max_in_flight: 512 }`)** | Rust `1.100.1` | **78,996 rps** | **41.08 ms / 61.50 ms / 63.12 ms** | Advances `offset` after bounded actor mailbox admission (backpressure without skipping; drains on `Ctrl+C`) |
 | **paperplane-tg 1.1.0** | Rust `1.100.1` | 53,185 rps | 52.40 ms / 90.54 ms / 93.68 ms | Advances `offset` immediately and dispatches asynchronously |
 | **teloxide 0.17.0** | Rust `1.100.1` | 40,242 rps | 67.27 ms / 119.07 ms / 123.74 ms | Fire-and-forget batch dispatch |
 | **telers 1.0.0-beta.13** | Rust `1.100.1` | 21,456 rps | 125.33 ms / 223.43 ms / 232.87 ms | Spawns detached tasks per update |
 | **grammY 1.48.1** | Bun `1.4.4` | 18,909 rps | 136.38 ms / 253.76 ms / 262.47 ms | Single-threaded JS polling loop |
-| **Relega 0.2** | Rust `1.100.1` | 8,070 rps | 303.79 ms / 596.29 ms / 619.10 ms | **Safe-offset barrier**: waits for batch admission/completion before advancing `offset` |
+| **Relega 0.3 (`DurablePipelined { max_in_flight: 512 }` + SQLite WAL/FULL)** | Rust `1.100.1` | **11,115 rps** | **299.14 ms / 434.93 ms / 447.60 ms** | Advances `offset` after `Tx1` SQLite WAL+FULL `DurableIngress::admit` with contiguous completed-prefix checkpoint |
+| **Relega 0.3 (`OnCompleteBarrier`, default)** | Rust `1.100.1` | 6,654 rps | 354.15 ms / 721.50 ms / 750.98 ms | **Safe-offset barrier**: waits for batch admission/completion before advancing `offset` |
 | **aiogram 3.34.0** | CPython `3.14.10` | 4,196 rps | 626.14 ms / 1,157.28 ms / 1,186.49 ms | Python `asyncio` polling loop |
 
-Why Relega polling is intentionally lower than fire-and-forget polling: `relega-tokio::Polling` defaults to a crash-safe offset barrier that refuses to acknowledge `offset = max_update_id + 1` until the current batch finishes admitting/executing. Frameworks that advance `offset` before handlers finish can achieve higher synthetic loopback polling bursts, at the cost of silently losing in-flight updates if the process restarts. For high-throughput production workloads where you want both high RPS and crash-safe acknowledgment, use Webhook mode (or `AckBoundary::Logged` below).
+Choosing the right `PollingAckMode`:
+
+- **`InMemoryPipelined { max_in_flight }`** reaches **78,996 rps** (**1.49x** faster than `paperplane-tg`, **1.96x** faster than `teloxide`) with bounded in-flight concurrency, per-chat FIFO isolation, and clean `Ctrl+C` drain; unfinished RAM turns are lost on `SIGKILL`.
+- **`DurablePipelined { max_in_flight }`** writes every update through SQLite `WAL` + `synchronous=FULL` `DurableIngress::admit` before advancing Telegram's `offset`, sustaining **11,115 durable updates/sec** while surviving `SIGKILL` with zero lost updates and tracking a contiguous completion checkpoint (`Running::completed_offset()`).
+- **`OnCompleteBarrier`** remains the conservative default when no `DurableIngress` is attached and strict batch-by-batch completion before offset acknowledgment is desired.
 
 ## Noisy-Neighbor Isolation (S3), Backpressure (S4), Priority Lanes (S5) & Durability Cost (S6)
 

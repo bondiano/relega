@@ -150,6 +150,8 @@ pub(super) fn check() -> Result<()> {
         ("relega-mcp", &[], Build::Mcp),
         ("relega-otel", &[], Build::Otel),
         ("relega-voice", &[], Build::Voice),
+        ("relega-slack", &[], Build::Slack),
+        ("relega-sandbox", &[], Build::Sandbox),
     ] {
         let mut tree = command();
         tree.args([
@@ -206,6 +208,8 @@ enum Build {
     Mcp,
     Otel,
     Voice,
+    Slack,
+    Sandbox,
 }
 
 #[expect(
@@ -241,6 +245,8 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             | Build::Mcp
             | Build::Otel
             | Build::Voice
+            | Build::Slack
+            | Build::Sandbox
     ) {
         for name in [
             "relega",
@@ -263,6 +269,8 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
                 | Build::DiscordBlocking
                 | Build::DiscordRuntime
                 | Build::DiscordAxum
+                | Build::Slack
+                | Build::Sandbox
         ) && !names.contains("relega-core")
         {
             bail!("{package}: missing relega-core");
@@ -280,6 +288,8 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             | Build::Mcp
             | Build::Otel
             | Build::Voice
+            | Build::Slack
+            | Build::Sandbox
     ) {
         for name in [
             "relega-discord-types",
@@ -389,6 +399,16 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
         for name in ["relega-mcp", "rmcp"] {
             if names.contains(name) {
                 bail!("opt-in MCP crate leaked into {build:?} build: {package} -> {name}");
+            }
+        }
+    }
+    if !matches!(build, Build::Slack) && names.contains("relega-slack") {
+        bail!("opt-in Slack crate leaked into {build:?} build: {package} -> relega-slack");
+    }
+    if !matches!(build, Build::Sandbox) {
+        for name in ["relega-sandbox", "wasmtime", "wasmtime-wasi"] {
+            if names.contains(name) {
+                bail!("opt-in sandbox crate leaked into {build:?} build: {package} -> {name}");
             }
         }
     }
@@ -600,6 +620,21 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
             "relega-tokio",
             "relega-inspect",
         ],
+        Build::Slack | Build::Sandbox => &[
+            "relega-telegram-http",
+            "relega-telegram-ureq",
+            "ureq",
+            "relega-telegram-reqwest",
+            "reqwest",
+            "axum",
+            "relega-axum",
+            "rusqlite",
+            "relega-sqlite",
+            "relega-tokio",
+            "tokio",
+            "relega-inspect",
+            "wasmtime",
+        ],
     }
 }
 
@@ -734,6 +769,7 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                     "regex"
                         | "relega-core"
                         | "relega-flow"
+                        | "relega-macros"
                         | "relega-omni"
                         | "relega-storage"
                         | "schemars"
@@ -758,6 +794,51 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                         | "rig-core"
                         | "secrecy"
                         | "subtle"
+                )),
+        ),
+        "relega-slack" => Some(
+            matches!(
+                (kind, to),
+                ("normal", "secrecy" | "serde" | "serde_json" | "thiserror")
+                    | (
+                        "dev",
+                        "http-body-util"
+                            | "pretty_assertions"
+                            | "relega-storage"
+                            | "tokio"
+                            | "tower"
+                    )
+            ) || (kind == "normal"
+                && optional
+                && matches!(
+                    to,
+                    "axum"
+                        | "futures-util"
+                        | "hmac"
+                        | "relega-omni"
+                        | "reqwest"
+                        | "sha2"
+                        | "subtle"
+                        | "tokio"
+                        | "tokio-tungstenite"
+                        | "tracing"
+                )),
+        ),
+        "relega-sandbox" => Some(
+            matches!(
+                (kind, to),
+                ("normal", "serde" | "serde_json" | "thiserror")
+                    | ("dev", "pretty_assertions" | "relega-omni" | "tokio")
+            ) || (kind == "normal"
+                && optional
+                && matches!(
+                    to,
+                    "relega-agent"
+                        | "relega-core"
+                        | "schemars"
+                        | "tokio"
+                        | "wasmtime"
+                        | "wasmtime-wasi"
                 )),
         ),
         "relega-cli" => Some(matches!(
@@ -1414,6 +1495,8 @@ fn permitted(
                         | "relega-mcp"
                         | "relega-omni"
                         | "relega-otel"
+                        | "relega-sandbox"
+                        | "relega-slack"
                         | "relega-voice"
                         | "relega-telegram-client"
                         | "relega-telegram-reqwest"
@@ -1582,6 +1665,8 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-agent"
             | "relega-mcp"
             | "relega-otel"
+            | "relega-sandbox"
+            | "relega-slack"
             | "relega-voice"
             | "relega-sqlite"
             | "relega-postgres"

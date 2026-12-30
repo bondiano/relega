@@ -1,7 +1,9 @@
 //! Derive and declarative macros for Relega scenes, persistent flow steps,
-//! typed bot commands, dialog forms, radio choices, and strongly typed dialogs.
+//! typed bot commands, dialog forms, radio choices, strongly typed dialogs,
+//! and typed AI agent tools.
 
 mod actor;
+mod agent_tool;
 mod bot_commands;
 mod callback_data;
 mod dialog_dsl;
@@ -951,5 +953,305 @@ pub fn durable_flow(input: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn durable_dialog(attr: TokenStream, item: TokenStream) -> TokenStream {
     durable_flow::expand_durable_dialog_attr(attr, item)
+        .unwrap_or_else(|(span, message)| diagnostic(span, message))
+}
+
+/// Turn a typed `async fn` into a companion `relega_agent::AgentTool` adapter struct.
+///
+/// Preserves the original `async fn` verbatim so it remains directly callable in tests,
+/// and generates a companion `<PascalFnName>Tool` struct (or custom `struct_name`)
+/// implementing `relega_agent::AgentTool` with JSON Schema generation via
+/// `schemars::schema_for!` and typed `serde_json::from_value` decoding.
+///
+/// Optional comma-separated `key = value` arguments:
+/// - `name = "tool_name"`: override the exposed tool name (defaults to the function name).
+/// - `description = "..."`: override the LLM description (defaults to concatenated `///`
+///   doc comments on the function; missing both fails at compile time).
+/// - `idempotent = true | false`: mark whether retries are safe (defaults to `true`).
+/// - `approval = "auto" | "self_user" | "any_operator"`: HITL approval policy (defaults
+///   to `"auto"`, or `"self_user"` when a `Grant<ToolApproved>` parameter is present;
+///   combining `approval = "auto"` with `Grant<ToolApproved>` fails at compile time).
+/// - `approval_timeout_ms = 300000`: HITL approval timeout in milliseconds (defaults to
+///   `300_000`, converted to `timeout_secs` on `ToolApprovalPolicy::RequireApproval`).
+/// - `allow_edit_args = true | false`: allow approvers to edit arguments before execution
+///   (defaults to `true`).
+/// - `state = MyDeps`: hold `Arc<MyDeps>` inside the generated struct (providing
+///   `pub fn new(state: Arc<MyDeps>) -> Self`) and inject `&*self.state` (or
+///   `Arc::clone(&self.state)`) into the first parameter.
+/// - `struct_name = CustomTool`: override the generated adapter struct name.
+/// - `crate = path`: override the `relega_agent` crate path (defaults to `::relega_agent`).
+///
+/// ```
+/// # extern crate self as relega_agent;
+/// # extern crate self as serde_json;
+/// # extern crate self as schemars;
+/// # use std::future::Future;
+/// # use std::pin::{Pin, pin};
+/// # use std::sync::Arc;
+/// # use std::task::{Context, Poll, Waker};
+/// #
+/// # pub type Value = String;
+/// # pub fn to_value(s: String) -> Result<Value, &'static str> { Ok(s) }
+/// # pub trait FromVal: Sized { fn from_val(v: Value) -> Result<Self, &'static str>; }
+/// # pub fn from_value<T: FromVal>(v: Value) -> Result<T, &'static str> { T::from_val(v) }
+/// # #[macro_export]
+/// # macro_rules! json {
+/// #     ($($tt:tt)*) => { String::from("{\"type\":\"object\"}") };
+/// # }
+/// # #[macro_export]
+/// # macro_rules! schema_for {
+/// #     ($ty:ty) => { format!("{{\"title\":\"{}\"}}", stringify!($ty)) };
+/// # }
+/// #
+/// # pub type ToolFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+/// # #[derive(Clone, Debug, PartialEq, Eq)]
+/// # pub struct ToolContext { pub run_id: String }
+/// # #[derive(Clone, Debug, PartialEq, Eq)]
+/// # pub struct ToolOutput { pub content: String }
+/// # impl ToolOutput { pub fn text(s: impl Into<String>) -> Self { Self { content: s.into() } } }
+/// # #[derive(Clone, Debug, PartialEq, Eq)]
+/// # pub struct ToolError { pub message: String, pub ambiguous_effect: bool }
+/// # impl ToolError {
+/// #     pub fn definite(m: impl Into<String>) -> Self { Self { message: m.into(), ambiguous_effect: false } }
+/// # }
+/// # #[derive(Clone, Debug, PartialEq, Eq)]
+/// # pub enum ApprovalTarget {
+/// #     SelfUser,
+/// #     RoleGroup { role_id: String, allowed_users: Vec<String> },
+/// # }
+/// # #[derive(Clone, Debug, PartialEq, Eq)]
+/// # pub enum ToolApprovalPolicy {
+/// #     AutoApprove,
+/// #     RequireApproval { target: ApprovalTarget, timeout_secs: u64, allow_arg_edit: bool },
+/// # }
+/// # #[derive(Clone, Debug, PartialEq, Eq)]
+/// # pub struct ToolSchema {
+/// #     pub name: String,
+/// #     pub description: String,
+/// #     pub parameters: Value,
+/// #     pub approval: ToolApprovalPolicy,
+/// #     pub idempotent: bool,
+/// # }
+/// # #[derive(Clone, Debug, PartialEq, Eq)]
+/// # pub struct ToolApproved { pub approver: String }
+/// # #[derive(Debug)]
+/// # pub struct Grant<G>(pub G);
+/// # pub trait AgentTool: Send + Sync {
+/// #     fn schema(&self) -> ToolSchema;
+/// #     fn execute<'a>(&'a self, ctx: &'a ToolContext, args: Value) -> ToolFuture<'a, Result<ToolOutput, ToolError>>;
+/// #     fn execute_approved<'a>(&'a self, ctx: &'a ToolContext, args: Value, _grant: Grant<ToolApproved>) -> ToolFuture<'a, Result<ToolOutput, ToolError>> {
+/// #         self.execute(ctx, args)
+/// #     }
+/// # }
+/// # fn block_on<F: Future>(fut: F) -> F::Output {
+/// #     let mut fut = pin!(fut);
+/// #     let mut cx = Context::from_waker(Waker::noop());
+/// #     match fut.as_mut().poll(&mut cx) {
+/// #         Poll::Ready(v) => v,
+/// #         Poll::Pending => panic!("unexpected pending future"),
+/// #     }
+/// # }
+/// use relega_macros::relega_tool;
+///
+/// struct LookupArgs { order_id: String }
+/// # impl FromVal for LookupArgs {
+/// #     fn from_val(v: Value) -> Result<Self, &'static str> {
+/// #         v.strip_prefix("id:").map(|s| Self { order_id: s.to_owned() }).ok_or("missing id:")
+/// #     }
+/// # }
+///
+/// // Does not implement Debug or Clone — proves stateful adapter does not require them.
+/// struct AppDeps { prefix: String }
+///
+/// /// Look up an order by ID.
+/// /// Returns its current status.
+/// #[relega_tool]
+/// async fn lookup_order(args: LookupArgs) -> Result<ToolOutput, ToolError> {
+///     Ok(ToolOutput::text(format!("order:{}", args.order_id)))
+/// }
+///
+/// #[relega_tool(
+///     name = "charge_order",
+///     description = "Charge a customer order.",
+///     idempotent = false,
+///     state = AppDeps,
+///     struct_name = CustomChargeTool,
+///     crate = relega_agent,
+/// )]
+/// async fn charge(
+///     deps: &AppDeps,
+///     args: LookupArgs,
+///     ctx: &ToolContext,
+/// ) -> Result<ToolOutput, ToolError> {
+///     Ok(ToolOutput::text(format!("{}:{}:{}", deps.prefix, ctx.run_id, args.order_id)))
+/// }
+///
+/// /// Issue a customer refund after HITL approval.
+/// #[relega_tool(
+///     idempotent = false,
+///     approval = "any_operator",
+///     approval_timeout_ms = 60_000,
+///     allow_edit_args = false,
+///     state = AppDeps,
+/// )]
+/// async fn refund_order(
+///     deps: Arc<AppDeps>,
+///     ctx: &ToolContext,
+///     args: LookupArgs,
+///     grant: Grant<ToolApproved>,
+/// ) -> Result<ToolOutput, ToolError> {
+///     Ok(ToolOutput::text(format!(
+///         "{}:{}:{}:{}",
+///         deps.prefix, ctx.run_id, args.order_id, grant.0.approver
+///     )))
+/// }
+///
+/// /// Delete a record with default self_user HITL approval.
+/// #[relega_tool(idempotent = false)]
+/// async fn delete_record(
+///     args: LookupArgs,
+///     grant: Grant<ToolApproved>,
+/// ) -> Result<ToolOutput, ToolError> {
+///     Ok(ToolOutput::text(format!("deleted:{}:{}", args.order_id, grant.0.approver)))
+/// }
+///
+/// fn main() {
+///     let ctx = ToolContext { run_id: String::from("run-1") };
+///
+///     // 1. Original async fn remains directly callable.
+///     let direct = block_on(lookup_order(LookupArgs { order_id: String::from("42") }));
+///     assert_eq!(direct, Ok(ToolOutput::text("order:42")));
+///
+///     // 2. Stateless tool with doc-comment description and auto-approval.
+///     let lookup = LookupOrderTool::new();
+///     let schema = lookup.schema();
+///     assert_eq!(schema.name, "lookup_order");
+///     assert_eq!(schema.description, "Look up an order by ID.\nReturns its current status.");
+///     assert!(schema.idempotent);
+///     assert_eq!(schema.approval, ToolApprovalPolicy::AutoApprove);
+///     assert_eq!(schema.parameters, "{\"title\":\"LookupArgs\"}");
+///     assert_eq!(block_on(lookup.execute(&ctx, String::from("id:99"))), Ok(ToolOutput::text("order:99")));
+///     let bad = block_on(lookup.execute(&ctx, String::from("bad"))).unwrap_err();
+///     assert!(!bad.ambiguous_effect);
+///     assert!(bad.message.contains("invalid arguments for tool `lookup_order`"));
+///
+///     // 3. Stateful tool with &AppDeps, args before ctx, custom struct_name.
+///     let deps = Arc::new(AppDeps { prefix: String::from("prod") });
+///     let charge_tool = CustomChargeTool::new(Arc::clone(&deps));
+///     assert_eq!(charge_tool.schema().name, "charge_order");
+///     assert_eq!(charge_tool.schema().description, "Charge a customer order.");
+///     assert!(!charge_tool.schema().idempotent);
+///     assert_eq!(
+///         block_on(charge_tool.execute(&ctx, String::from("id:7"))),
+///         Ok(ToolOutput::text("prod:run-1:7"))
+///     );
+///
+///     // 4. HITL tool with Grant<ToolApproved> + any_operator fails closed on execute().
+///     let refund_tool = RefundOrderTool::new(Arc::clone(&deps));
+///     let refund_schema = refund_tool.schema();
+///     assert!(!refund_schema.idempotent);
+///     assert_eq!(
+///         refund_schema.approval,
+///         ToolApprovalPolicy::RequireApproval {
+///             target: ApprovalTarget::RoleGroup {
+///                 role_id: String::from("operator"),
+///                 allowed_users: Vec::new(),
+///             },
+///             timeout_secs: 60,
+///             allow_arg_edit: false,
+///         }
+///     );
+///     let unapproved = block_on(refund_tool.execute(&ctx, String::from("id:7"))).unwrap_err();
+///     assert!(unapproved.message.contains("Grant<ToolApproved>"));
+///     let grant = Grant(ToolApproved { approver: String::from("ops-alice") });
+///     assert_eq!(
+///         block_on(refund_tool.execute_approved(&ctx, String::from("id:7"), grant)),
+///         Ok(ToolOutput::text("prod:run-1:7:ops-alice"))
+///     );
+///
+///     // 5. HITL tool omitting `approval` defaults to `self_user` (300s, allow_arg_edit = true).
+///     let del = DeleteRecordTool;
+///     assert_eq!(
+///         del.schema().approval,
+///         ToolApprovalPolicy::RequireApproval {
+///             target: ApprovalTarget::SelfUser,
+///             timeout_secs: 300,
+///             allow_arg_edit: true,
+///         }
+///     );
+///     let grant2 = Grant(ToolApproved { approver: String::from("tg:1") });
+///     assert_eq!(
+///         block_on(del.execute_approved(&ctx, String::from("id:5"), grant2)),
+///         Ok(ToolOutput::text("deleted:5:tg:1"))
+///     );
+/// }
+/// ```
+///
+/// Missing both `description = "..."` and `///` doc comments fails at compile time:
+///
+/// ```compile_fail
+/// use relega_macros::relega_tool;
+/// struct Args;
+/// #[relega_tool]
+/// async fn missing_desc(_args: Args) -> Result<(), ()> { Ok(()) }
+/// ```
+///
+/// Combining `approval = "auto"` with a `Grant<ToolApproved>` parameter fails at compile time:
+///
+/// ```compile_fail
+/// use relega_macros::relega_tool;
+/// struct Args;
+/// struct ToolApproved;
+/// struct Grant<T>(T);
+/// /// Dangerous action.
+/// #[relega_tool(approval = "auto")]
+/// async fn auto_with_grant(_args: Args, _grant: Grant<ToolApproved>) -> Result<(), ()> { Ok(()) }
+/// ```
+///
+/// Applying `#[relega_tool]` to a non-async function fails at compile time:
+///
+/// ```compile_fail
+/// use relega_macros::relega_tool;
+/// struct Args;
+/// /// Sync tool.
+/// #[relega_tool]
+/// fn not_async(_args: Args) -> Result<(), ()> { Ok(()) }
+/// ```
+///
+/// Declaring more than one typed arguments struct fails at compile time:
+///
+/// ```compile_fail
+/// use relega_macros::relega_tool;
+/// struct ArgsA;
+/// struct ArgsB;
+/// /// Too many args structs.
+/// #[relega_tool]
+/// async fn two_args(_a: ArgsA, _b: ArgsB) -> Result<(), ()> { Ok(()) }
+/// ```
+///
+/// Omitting the typed arguments struct fails at compile time:
+///
+/// ```compile_fail
+/// use relega_macros::relega_tool;
+/// struct ToolContext;
+/// /// Missing args struct.
+/// #[relega_tool]
+/// async fn no_args(_ctx: &ToolContext) -> Result<(), ()> { Ok(()) }
+/// ```
+///
+/// Taking `&Grant<ToolApproved>` by reference fails at compile time:
+///
+/// ```compile_fail
+/// use relega_macros::relega_tool;
+/// struct Args;
+/// struct ToolApproved;
+/// struct Grant<T>(T);
+/// /// Grant by ref is not Send.
+/// #[relega_tool]
+/// async fn ref_grant(_args: Args, _grant: &Grant<ToolApproved>) -> Result<(), ()> { Ok(()) }
+/// ```
+#[proc_macro_attribute]
+pub fn relega_tool(attr: TokenStream, item: TokenStream) -> TokenStream {
+    agent_tool::expand_relega_tool(attr, item)
         .unwrap_or_else(|(span, message)| diagnostic(span, message))
 }

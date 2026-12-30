@@ -18,7 +18,8 @@ use relega_testing::{
     mock::{MockClient, message_client},
 };
 use relega_tokio::{
-    ConfigError, PollError, Polling, Registry, Retry, Status, by_chat, by_chat_and_sender,
+    ConfigError, PollError, Polling, PollingAckMode, Registry, Retry, Status, by_chat,
+    by_chat_and_sender,
 };
 use tokio::{
     sync::{Notify, mpsc},
@@ -169,6 +170,7 @@ async fn check_group<K: Clone + Eq + Hash + Send + Sync + 'static>(
         .expect("actors");
     let (source, mut calls) = feed(vec![a, b]);
     let mut running = Polling::from_updates(source, actors.clone(), |_| Retry::Stop)
+        .ack_mode(PollingAckMode::InMemoryPipelined { max_in_flight: 100 })
         .start()
         .expect("poller");
     next(&mut calls).await;
@@ -220,6 +222,7 @@ async fn full_chat_leaves_a_hole_but_other_chat_runs_once() {
     ]);
     let mut running = Polling::from_updates(api, actors, |_| Retry::Stop)
         .offset(41)
+        .ack_mode(PollingAckMode::InMemoryPipelined { max_in_flight: 5 })
         .start()
         .expect("poller");
     let request = next(&mut calls).await;
@@ -276,6 +279,7 @@ async fn cancellation_with_unaccepted_tail_never_advances_past_it() {
     let (api, mut calls) = feed(vec![message(1, 40), message(1, 41), message(1, 43)]);
     let mut running = Polling::from_updates(api, actors.clone(), |_| Retry::Stop)
         .shutdown_timeout(Duration::from_secs(1))
+        .ack_mode(PollingAckMode::InMemoryPipelined { max_in_flight: 100 })
         .start()
         .expect("poller");
     next(&mut calls).await;

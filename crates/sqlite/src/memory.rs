@@ -11,10 +11,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use relega_storage::{
     AgentMemoryStore, EmbeddingProvider, HybridSearchConfig, MemoryEntry, MemoryFuture,
-    StorageError, cosine_similarity, decode_embedding_le, encode_embedding_le, rrf_fuse,
-    sanitize_fts5_query, validate_table_name,
+    MemoryProvenance, MemorySearchFilter, StorageError, cosine_similarity, decode_embedding_le,
+    encode_embedding_le, rrf_fuse, sanitize_fts5_query, validate_table_name,
 };
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, TransactionBehavior, params, params_from_iter};
 use serde_json::Value;
 
 use crate::kv::{configure_connection, map_sqlite_err};
@@ -146,6 +147,7 @@ impl SqliteMemoryStore {
     fn upsert_sync(&self, namespace: &str, entry: &MemoryEntry) -> Result<(), String> {
         let metadata_json = serde_json::to_string(&entry.metadata).map_err(|e| e.to_string())?;
         let embedding_blob = entry.embedding.as_deref().map(encode_embedding_le);
+        let provenance = entry.provenance.as_str();
         let now_ms = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
 
         let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
@@ -156,12 +158,14 @@ impl SqliteMemoryStore {
         let t = &self.table;
         let fts = format!("{t}_fts");
         let upsert_sql = format!(
-            "INSERT INTO {t} (namespace, id, content, metadata_json, embedding, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO {t} (namespace, id, content, metadata_json, embedding, provenance, source_label, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(namespace, id) DO UPDATE SET
                content = excluded.content,
                metadata_json = excluded.metadata_json,
                embedding = excluded.embedding,
+               provenance = excluded.provenance,
+               source_label = excluded.source_label,
                updated_at_ms = excluded.updated_at_ms"
         );
         let _ = tx
@@ -173,6 +177,8 @@ impl SqliteMemoryStore {
                     entry.content,
                     metadata_json,
                     embedding_blob.as_deref(),
+                    provenance,
+                    entry.source_label.as_deref(),
                     now_ms
                 ],
             )
@@ -225,7 +231,7 @@ impl SqliteMemoryStore {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "executes FTS5 lexical query, optional vec0 or BLOB cosine branch, and RRF fusion under one lock"
+        reason = "executes provenance-filtered FTS5 lexical query, optional vec0 or BLOB cosine branch, and RRF fusion under one lock"
     )]
     fn search_sync(
         &self,
@@ -233,8 +239,10 @@ impl SqliteMemoryStore {
         query: &str,
         query_vec: Option<&[f32]>,
         limit: usize,
+        filter: &MemorySearchFilter,
     ) -> Result<Vec<MemoryEntry>, String> {
-        if limit == 0 {
+        let allowed = filter.resolved_provenances();
+        if limit == 0 || allowed.is_empty() {
             return Ok(Vec::new());
         }
         let candidate_limit = limit
@@ -251,29 +259,41 @@ impl SqliteMemoryStore {
 
         let sanitized = sanitize_fts5_query(query);
         if !sanitized.is_empty() {
+            let mut sql_params = vec![
+                SqlValue::Text(sanitized),
+                SqlValue::Text(namespace.to_owned()),
+                SqlValue::Integer(candidate_limit_i64),
+            ];
+            let prov_clause = append_provenance_filter("m.provenance", &allowed, &mut sql_params);
             let fts_sql = format!(
-                "SELECT m.id, m.content, m.metadata_json, m.embedding, bm25({fts}) AS rank
+                "SELECT m.id, m.content, m.metadata_json, m.embedding, m.provenance, m.source_label, bm25({fts}) AS rank
                  FROM {fts}
                  JOIN {t} m ON m.rowid = {fts}.rowid
-                 WHERE {fts} MATCH ?1 AND m.namespace = ?2
+                 WHERE {fts} MATCH ?1 AND m.namespace = ?2{prov_clause}
                  ORDER BY rank ASC, m.id ASC
                  LIMIT ?3"
             );
             let mut stmt = conn.prepare(&fts_sql).map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map(params![sanitized, namespace, candidate_limit_i64], |r| {
+                .query_map(params_from_iter(sql_params), |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, Option<Vec<u8>>>(3)?,
-                        r.get::<_, f64>(4)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, f64>(6)?,
                     ))
                 })
                 .map_err(|e| e.to_string())?;
             for row in rows {
-                let (id, content, meta_raw, emb_blob, bm25_rank) =
+                let (id, content, meta_raw, emb_blob, prov_raw, source_label, bm25_rank) =
                     row.map_err(|e| e.to_string())?;
+                let provenance = decode_provenance(&prov_raw);
+                if !filter.matches(provenance) {
+                    continue;
+                }
                 let metadata = serde_json::from_str::<Value>(&meta_raw).unwrap_or(Value::Null);
                 let embedding = emb_blob.as_deref().and_then(decode_embedding_le);
                 // SQLite bm25() returns negative scores where more-negative means better match.
@@ -291,6 +311,8 @@ impl SqliteMemoryStore {
                         metadata,
                         score: Some(lex_score),
                         embedding,
+                        provenance,
+                        source_label,
                     },
                 );
             }
@@ -312,30 +334,46 @@ impl SqliteMemoryStore {
         if self.vec0_enabled {
             let vec_table = format!("{t}_vec");
             let qblob = encode_embedding_le(qvec);
+            let vec_k = if allowed.len() < MemoryProvenance::ALL.len() {
+                candidate_limit.saturating_mul(4)
+            } else {
+                candidate_limit
+            };
+            let vec_k_i64 = i64::try_from(vec_k).unwrap_or(i64::MAX);
+            let mut sql_params = vec![
+                SqlValue::Blob(qblob),
+                SqlValue::Integer(vec_k_i64),
+                SqlValue::Text(namespace.to_owned()),
+            ];
+            let prov_clause = append_provenance_filter("m.provenance", &allowed, &mut sql_params);
             let vec_sql = format!(
-                "SELECT m.id, m.content, m.metadata_json, m.embedding, v.distance
+                "SELECT m.id, m.content, m.metadata_json, m.embedding, m.provenance, m.source_label, v.distance
                  FROM {vec_table} v
                  JOIN {t} m ON m.rowid = v.rowid
-                 WHERE v.embedding MATCH ?1 AND v.k = ?2 AND m.namespace = ?3
+                 WHERE v.embedding MATCH ?1 AND v.k = ?2 AND m.namespace = ?3{prov_clause}
                  ORDER BY v.distance ASC, m.id ASC"
             );
             let mut stmt = conn.prepare(&vec_sql).map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map(
-                    params![qblob.as_slice(), candidate_limit_i64, namespace],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, Option<Vec<u8>>>(3)?,
-                            r.get::<_, f64>(4)?,
-                        ))
-                    },
-                )
+                .query_map(params_from_iter(sql_params), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<Vec<u8>>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, f64>(6)?,
+                    ))
+                })
                 .map_err(|e| e.to_string())?;
             for row in rows {
-                let (id, content, meta_raw, emb_blob, dist) = row.map_err(|e| e.to_string())?;
+                let (id, content, meta_raw, emb_blob, prov_raw, source_label, dist) =
+                    row.map_err(|e| e.to_string())?;
+                let provenance = decode_provenance(&prov_raw);
+                if !filter.matches(provenance) {
+                    continue;
+                }
                 let metadata = serde_json::from_str::<Value>(&meta_raw).unwrap_or(Value::Null);
                 let embedding = emb_blob.as_deref().and_then(decode_embedding_le);
                 #[expect(
@@ -350,27 +388,39 @@ impl SqliteMemoryStore {
                     metadata,
                     score: Some(sim),
                     embedding,
+                    provenance,
+                    source_label,
                 });
             }
+            vec_ranked.truncate(candidate_limit);
         } else {
+            let mut sql_params = vec![SqlValue::Text(namespace.to_owned())];
+            let prov_clause = append_provenance_filter("provenance", &allowed, &mut sql_params);
             let scan_sql = format!(
-                "SELECT id, content, metadata_json, embedding
+                "SELECT id, content, metadata_json, embedding, provenance, source_label
                  FROM {t}
-                 WHERE namespace = ?1 AND embedding IS NOT NULL"
+                 WHERE namespace = ?1 AND embedding IS NOT NULL{prov_clause}"
             );
             let mut stmt = conn.prepare(&scan_sql).map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map(params![namespace], |r| {
+                .query_map(params_from_iter(sql_params), |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, Vec<u8>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 })
                 .map_err(|e| e.to_string())?;
             for row in rows {
-                let (id, content, meta_raw, emb_blob) = row.map_err(|e| e.to_string())?;
+                let (id, content, meta_raw, emb_blob, prov_raw, source_label) =
+                    row.map_err(|e| e.to_string())?;
+                let provenance = decode_provenance(&prov_raw);
+                if !filter.matches(provenance) {
+                    continue;
+                }
                 let Some(emb) = decode_embedding_le(&emb_blob) else {
                     continue;
                 };
@@ -384,6 +434,8 @@ impl SqliteMemoryStore {
                     metadata: serde_json::from_str::<Value>(&meta_raw).unwrap_or(Value::Null),
                     score: Some(sim),
                     embedding: Some(emb),
+                    provenance,
+                    source_label,
                 });
             }
             vec_ranked.sort_by(|a, b| {
@@ -513,20 +565,24 @@ impl AgentMemoryStore for SqliteMemoryStore {
         })
     }
 
-    fn search<'a>(
+    fn search_filtered<'a>(
         &'a self,
         namespace: &'a str,
         query: &'a str,
         limit: usize,
+        filter: &'a MemorySearchFilter,
     ) -> MemoryFuture<'a, Result<Vec<MemoryEntry>, String>> {
         Box::pin(async move {
+            if limit == 0 || filter.resolved_provenances().is_empty() {
+                return Ok(Vec::new());
+            }
             let query_vec = if let Some(embedder) = &self.embedder {
                 let vec = embedder.embed(query).await?;
                 (!vec.is_empty()).then_some(vec)
             } else {
                 None
             };
-            self.search_sync(namespace, query, query_vec.as_deref(), limit)
+            self.search_sync(namespace, query, query_vec.as_deref(), limit, filter)
         })
     }
 
@@ -546,6 +602,27 @@ impl AgentMemoryStore for SqliteMemoryStore {
     }
 }
 
+fn append_provenance_filter(
+    column: &str,
+    allowed: &[MemoryProvenance],
+    sql_params: &mut Vec<SqlValue>,
+) -> String {
+    if allowed.len() == MemoryProvenance::ALL.len() {
+        return String::new();
+    }
+    let mut placeholders = Vec::with_capacity(allowed.len());
+    for prov in allowed {
+        sql_params.push(SqlValue::Text(prov.as_str().to_owned()));
+        placeholders.push(format!("?{}", sql_params.len()));
+    }
+    format!(" AND {column} IN ({})", placeholders.join(", "))
+}
+
+fn decode_provenance(raw: &str) -> MemoryProvenance {
+    // Fail closed to ExternalUntrusted if an unexpected tag appears in storage.
+    MemoryProvenance::from_tag(raw).unwrap_or(MemoryProvenance::ExternalUntrusted)
+}
+
 fn migrate_memory_tables(conn: &Connection, table: &str) -> Result<(), StorageError> {
     let fts = format!("{table}_fts");
     let sql = format!(
@@ -555,6 +632,8 @@ fn migrate_memory_tables(conn: &Connection, table: &str) -> Result<(), StorageEr
             content TEXT NOT NULL,
             metadata_json TEXT NOT NULL,
             embedding BLOB,
+            provenance TEXT NOT NULL DEFAULT 'user',
+            source_label TEXT,
             updated_at_ms INTEGER NOT NULL,
             PRIMARY KEY (namespace, id)
         );
@@ -566,7 +645,30 @@ fn migrate_memory_tables(conn: &Connection, table: &str) -> Result<(), StorageEr
             tokenize = 'unicode61'
         );"
     );
-    conn.execute_batch(&sql).map_err(map_sqlite_err)
+    conn.execute_batch(&sql).map_err(map_sqlite_err)?;
+
+    let pragma = format!("PRAGMA table_info({table})");
+    let existing_cols: Vec<String> = {
+        let mut stmt = conn.prepare(&pragma).map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(map_sqlite_err)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_err)?
+    };
+    if !existing_cols.iter().any(|c| c == "provenance") {
+        let alter =
+            format!("ALTER TABLE {table} ADD COLUMN provenance TEXT NOT NULL DEFAULT 'user';");
+        conn.execute_batch(&alter).map_err(map_sqlite_err)?;
+    }
+    if !existing_cols.iter().any(|c| c == "source_label") {
+        let alter = format!("ALTER TABLE {table} ADD COLUMN source_label TEXT;");
+        conn.execute_batch(&alter).map_err(map_sqlite_err)?;
+    }
+    let prov_idx = format!(
+        "CREATE INDEX IF NOT EXISTS {table}_ns_prov_idx ON {table} (namespace, provenance);"
+    );
+    conn.execute_batch(&prov_idx).map_err(map_sqlite_err)
 }
 
 fn now_epoch_ms() -> u64 {

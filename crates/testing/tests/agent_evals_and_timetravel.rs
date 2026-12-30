@@ -114,6 +114,7 @@ async fn eval_suite_runs_json_dataset_with_deterministic_checks_and_llm_judge() 
                             input_tokens: 40,
                             output_tokens: 15,
                             estimated_cost_microdollars: 100,
+                            ..TokenUsage::default()
                         },
                         ..LlmResponse::default()
                     },
@@ -123,6 +124,7 @@ async fn eval_suite_runs_json_dataset_with_deterministic_checks_and_llm_judge() 
                             input_tokens: 60,
                             output_tokens: 20,
                             estimated_cost_microdollars: 120,
+                            ..TokenUsage::default()
                         },
                         ..LlmResponse::default()
                     },
@@ -197,6 +199,7 @@ async fn time_travel_fork_preserves_source_and_replays_without_reexecuting_kept_
                 input_tokens: 40,
                 output_tokens: 15,
                 estimated_cost_microdollars: 100,
+                ..TokenUsage::default()
             },
             ..LlmResponse::default()
         },
@@ -207,6 +210,7 @@ async fn time_travel_fork_preserves_source_and_replays_without_reexecuting_kept_
                 input_tokens: 60,
                 output_tokens: 20,
                 estimated_cost_microdollars: 120,
+                ..TokenUsage::default()
             },
             ..LlmResponse::default()
         },
@@ -217,6 +221,7 @@ async fn time_travel_fork_preserves_source_and_replays_without_reexecuting_kept_
                 input_tokens: 65,
                 output_tokens: 22,
                 estimated_cost_microdollars: 130,
+                ..TokenUsage::default()
             },
             ..LlmResponse::default()
         },

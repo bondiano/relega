@@ -67,6 +67,10 @@ pub use relega_i18n as i18n;
 pub use relega_mcp as mcp;
 #[cfg(feature = "otel")]
 pub use relega_otel as otel;
+#[cfg(feature = "sandbox")]
+pub use relega_sandbox as sandbox;
+#[cfg(feature = "slack")]
+pub use relega_slack as slack;
 #[cfg(feature = "tokio")]
 pub use relega_tokio as runtime;
 #[cfg(feature = "voice")]

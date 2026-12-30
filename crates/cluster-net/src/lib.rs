@@ -9,6 +9,7 @@
 
 pub mod automigrate;
 pub mod delivery;
+pub mod discovery;
 pub mod disk;
 #[cfg(feature = "worker")]
 pub mod entity;
@@ -25,6 +26,10 @@ pub use automigrate::{
 pub use delivery::{
     DeliveryError, DeliveryId, DeliveryOutcome, EffectReceiver, ExternalDeliveryWorker,
     ReconcileRequest, Reconciliation, ReconciliationAuth,
+};
+pub use discovery::{
+    DiscoveryError, DnsDiscoveryConfig, HostResolver, ResolvedSeeds, SeedEndpoint,
+    TokioHostResolver, resolve_seed_endpoints,
 };
 pub use disk::{
     ClaimMutation, ClaimState, DiskClaimLog, DiskCrashPoint, DiskError, DiskReplicaStore,

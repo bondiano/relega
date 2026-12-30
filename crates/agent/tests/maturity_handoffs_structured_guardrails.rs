@@ -21,7 +21,7 @@ use relega_omni::{ChannelPeer, OmniKey};
 use relega_storage::{MemoryDurableHost, SystemClock};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 struct RecordingLlm {
     responses: Mutex<VecDeque<LlmResponse>>,
@@ -69,6 +69,7 @@ impl LlmProvider for RecordingLlm {
             .ok_or_else(|| ProviderError::Api {
                 status: 500,
                 message: String::from("queue empty"),
+                retry_after_ms: None,
             });
         Box::pin(async move { next })
     }
@@ -81,49 +82,47 @@ struct TicketResolution {
     approved: bool,
 }
 
+fn tool_call_resp(id: &str, name: &str, arguments: Value, tokens: (u64, u64, u64)) -> LlmResponse {
+    LlmResponse {
+        tool_calls: vec![ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments,
+        }],
+        usage: TokenUsage {
+            input_tokens: tokens.0,
+            output_tokens: tokens.1,
+            estimated_cost_microdollars: tokens.2,
+            ..TokenUsage::default()
+        },
+        finish_reason: Some(String::from("tool_calls")),
+        ..LlmResponse::default()
+    }
+}
+
 #[tokio::test]
 async fn handoff_switches_specialist_prompt_model_and_tools_durably() {
     let llm = Arc::new(RecordingLlm::new([
         // Iteration 0 (triage agent): hands off to billing specialist
-        LlmResponse {
-            content: None,
-            tool_calls: vec![ToolCall {
-                id: String::from("c1"),
-                name: String::from("transfer_to_billing"),
-                arguments: json!({ "reason": "invoice dispute" }),
-            }],
-            usage: TokenUsage {
-                input_tokens: 20,
-                output_tokens: 8,
-                estimated_cost_microdollars: 10,
-            },
-            finish_reason: Some(String::from("tool_calls")),
-        },
+        tool_call_resp(
+            "c1",
+            "transfer_to_billing",
+            json!({ "reason": "invoice dispute" }),
+            (20, 8, 10),
+        ),
         // Iteration 1 (billing specialist): calls its private `issue_credit` tool
-        LlmResponse {
-            content: None,
-            tool_calls: vec![ToolCall {
-                id: String::from("c2"),
-                name: String::from("issue_credit"),
-                arguments: json!({ "cents": 500 }),
-            }],
-            usage: TokenUsage {
-                input_tokens: 30,
-                output_tokens: 10,
-                estimated_cost_microdollars: 15,
-            },
-            finish_reason: Some(String::from("tool_calls")),
-        },
+        tool_call_resp("c2", "issue_credit", json!({ "cents": 500 }), (30, 10, 15)),
         // Iteration 2 (billing specialist): returns final answer
         LlmResponse {
             content: Some(String::from("Credited $5.00 to your account.")),
-            tool_calls: Vec::new(),
             usage: TokenUsage {
                 input_tokens: 40,
                 output_tokens: 12,
                 estimated_cost_microdollars: 20,
+                ..TokenUsage::default()
             },
             finish_reason: Some(String::from("stop")),
+            ..LlmResponse::default()
         },
     ]));
 
@@ -207,8 +206,10 @@ async fn subagent_delegation_runs_isolated_child_actor_durably() {
             input_tokens: 15,
             output_tokens: 7,
             estimated_cost_microdollars: 5,
+            ..TokenUsage::default()
         },
         finish_reason: Some(String::from("stop")),
+        ..LlmResponse::default()
     }]));
     let child_runner = Arc::new(DurableAgentRunner::new(
         AgentConfig::new("researcher", "gpt-4o-mini"),
@@ -227,12 +228,14 @@ async fn subagent_delegation_runs_isolated_child_actor_durably() {
             }],
             usage: TokenUsage::default(),
             finish_reason: Some(String::from("tool_calls")),
+            ..LlmResponse::default()
         },
         LlmResponse {
             content: Some(String::from("Research complete: Found 3 relevant RFCs.")),
             tool_calls: Vec::new(),
             usage: TokenUsage::default(),
             finish_reason: Some(String::from("stop")),
+            ..LlmResponse::default()
         },
     ]));
 
@@ -287,6 +290,7 @@ async fn structured_output_retries_on_schema_violation_then_succeeds() {
             tool_calls: Vec::new(),
             usage: TokenUsage::default(),
             finish_reason: Some(String::from("stop")),
+            ..LlmResponse::default()
         },
         // Attempt 2: valid JSON fenced in markdown matching TicketResolution schema
         LlmResponse {
@@ -296,6 +300,7 @@ async fn structured_output_retries_on_schema_violation_then_succeeds() {
             tool_calls: Vec::new(),
             usage: TokenUsage::default(),
             finish_reason: Some(String::from("stop")),
+            ..LlmResponse::default()
         },
     ]));
 
@@ -342,6 +347,7 @@ async fn structured_output_retries_on_schema_violation_then_succeeds() {
         tool_calls: Vec::new(),
         usage: TokenUsage::default(),
         finish_reason: Some(String::from("stop")),
+        ..LlmResponse::default()
     }]));
     let strict_runner = DurableAgentRunner::new(
         AgentConfig::new("triage", "gpt-4o-mini"),
@@ -415,6 +421,7 @@ async fn guardrails_block_injection_redact_pii_and_enforce_tool_policy() {
         tool_calls: Vec::new(),
         usage: TokenUsage::default(),
         finish_reason: Some(String::from("stop")),
+        ..LlmResponse::default()
     }]));
     let runner_pii = DurableAgentRunner::new(
         AgentConfig::new("safe", "gpt-4o-mini"),
@@ -468,6 +475,7 @@ async fn guardrails_block_injection_redact_pii_and_enforce_tool_policy() {
         }],
         usage: TokenUsage::default(),
         finish_reason: Some(String::from("tool_calls")),
+        ..LlmResponse::default()
     }]));
     let runner_tool = DurableAgentRunner::new(
         AgentConfig::new("safe", "gpt-4o-mini"),

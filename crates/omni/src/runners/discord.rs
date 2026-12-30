@@ -530,7 +530,7 @@ where
     let client = Arc::new(reqwest_discord(config.token.clone())?);
     let cache = Arc::new(InMemoryCache::new(CacheConfig::default()));
     runtime.register_push_sink(
-        OmniChannel::Discord,
+        OmniChannel::DISCORD,
         Arc::new(DiscordPushSink::new(Arc::clone(&client))),
     );
 
@@ -661,7 +661,7 @@ where
     T::Error: Display,
 {
     runtime.register_push_sink(
-        OmniChannel::Discord,
+        OmniChannel::DISCORD,
         Arc::new(DiscordPushSink::new(Arc::clone(&client))),
     );
     let cache = Arc::new(InMemoryCache::new(CacheConfig::default()));

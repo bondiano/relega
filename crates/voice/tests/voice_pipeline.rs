@@ -17,14 +17,16 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt as _, StreamExt as _};
 use pretty_assertions::assert_eq;
 use relega_agent::{
-    AgentConfig, AgentTool, ChatMessage, DurableAgentRunner, LlmProvider, LlmRequest, LlmResponse,
-    ProviderError, TokenUsage, ToolApprovalPolicy, ToolContext, ToolError, ToolFuture, ToolOutput,
-    ToolRegistry, ToolSchema,
+    AgentConfig, AgentTool, ChatMessage, DurableAgentRunner, HttpResilienceConfig, LlmProvider,
+    LlmRequest, LlmResponse, ProviderError, TokenUsage, ToolApprovalPolicy, ToolContext, ToolError,
+    ToolFuture, ToolOutput, ToolRegistry, ToolSchema,
 };
 use relega_discord_voice::{DaveMediaCipher, UdpTransportCipher, VoiceTransportMode};
 use relega_omni::{ChannelPeer, OmniKey};
 use relega_storage::MemoryDurableHost;
-use relega_voice::pipeline::ProviderFuture;
+use relega_voice::pipeline::{
+    DeepgramStt, ElevenLabsTts, OpenAiTts, OpenAiWhisperStt, ProviderFuture,
+};
 use relega_voice::{
     AudioCodec as _, AudioFormat, AudioFrame, BargeInController, DiscordVoiceBridge,
     GeminiLiveClient, GeminiLiveConfig, InMemoryVoiceTransport, OpenAiRealtimeClient,
@@ -256,19 +258,18 @@ impl LlmProvider for StubLlm {
             .messages
             .iter()
             .rev()
-            .find_map(|m| match m {
-                ChatMessage::User { content } => Some(content.clone()),
-                _ => None,
-            })
+            .find_map(|m| matches!(m, ChatMessage::User { .. }).then(|| m.text_content()))
             .unwrap_or_default();
         Box::pin(async move {
             Ok(LlmResponse {
                 content: Some(format!("Heard: {last_user}")),
+                reasoning: Vec::new(),
                 tool_calls: Vec::new(),
                 usage: TokenUsage {
                     input_tokens: 10,
                     output_tokens: 5,
                     estimated_cost_microdollars: 1,
+                    ..TokenUsage::default()
                 },
                 finish_reason: Some(String::from("stop")),
             })
@@ -630,4 +631,104 @@ async fn openai_realtime_and_gemini_live_clients_stream_audio_and_execute_tools(
         Some(RealtimeEvent::Interrupted)
     );
     gl_server.await.expect("gl server join");
+}
+
+#[tokio::test]
+async fn voice_http_stt_tts_retry_on_429_503_and_respect_timeout() {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    type MockResponseQueue = Arc<Mutex<VecDeque<(&'static str, Vec<u8>)>>>;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let pcm_sample: Vec<u8> = vec![0_u8; 960];
+    let queue: MockResponseQueue = Arc::new(Mutex::new(VecDeque::from([
+        ("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0.01\r\n", b"limit".to_vec()),
+        ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n", br#"{"text":"hello whisper"}"#.to_vec()),
+        ("HTTP/1.1 503 Service Unavailable\r\n", b"busy".to_vec()),
+        ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n", br#"{"results":{"channels":[{"alternatives":[{"transcript":"hello deepgram","confidence":0.95}]}]}}"#.to_vec()),
+        ("HTTP/1.1 502 Bad Gateway\r\n", b"gw".to_vec()),
+        ("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n", pcm_sample.clone()),
+        ("HTTP/1.1 529 Overloaded\r\n", b"overloaded".to_vec()),
+        ("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n", pcm_sample),
+    ])));
+
+    let hits_srv = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let next = queue.lock().expect("lock").pop_front();
+            let Some((head, body)) = next else { break };
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = vec![0_u8; 16 * 1024];
+            let _ = stream.read(&mut buf).await;
+            let resp_head = format!(
+                "{head}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp_head.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let cfg = HttpResilienceConfig::default()
+        .with_timeouts(
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .with_retries(2, Duration::from_millis(5), Duration::from_millis(20));
+
+    let whisper = OpenAiWhisperStt::new(SecretString::from("k"))
+        .with_base_url(&base_url)
+        .with_resilience(cfg.clone());
+    assert_eq!(
+        whisper
+            .transcribe(b"RIFF", None)
+            .await
+            .expect("whisper")
+            .text,
+        "hello whisper"
+    );
+
+    let deepgram = DeepgramStt::new(SecretString::from("k"))
+        .with_base_url(&base_url)
+        .with_resilience(cfg.clone());
+    assert_eq!(
+        deepgram
+            .transcribe(b"RIFF", None)
+            .await
+            .expect("deepgram")
+            .text,
+        "hello deepgram"
+    );
+
+    let oai_tts = OpenAiTts::new(SecretString::from("k"))
+        .with_base_url(&base_url)
+        .with_resilience(cfg.clone());
+    assert!(
+        !oai_tts
+            .synthesize("hi", AudioFormat::OPENAI_24K_MONO)
+            .await
+            .expect("oai tts")
+            .is_empty()
+    );
+
+    let el_tts = ElevenLabsTts::new(SecretString::from("k"), "voice1")
+        .with_base_url(&base_url)
+        .with_resilience(cfg);
+    assert!(
+        !el_tts
+            .synthesize("hi", AudioFormat::OPENAI_24K_MONO)
+            .await
+            .expect("elevenlabs tts")
+            .is_empty()
+    );
+
+    assert_eq!(hits.load(Ordering::SeqCst), 8);
 }

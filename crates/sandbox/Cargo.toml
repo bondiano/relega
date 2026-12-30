@@ -1,0 +1,45 @@
+[package]
+name = "relega-sandbox"
+description = "Isolated code and command execution sandboxes for Relega durable AI agents (hardened Docker/Podman CLI container runner, embedded wasmtime WASI preview1/preview2 sandbox, and fail-closed HITL AgentTool)"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.98"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords = ["sandbox", "wasmtime", "wasi", "docker", "ai-agent"]
+categories = ["asynchronous", "wasm", "development-tools"]
+readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+container = ["dep:tokio"]
+wasm = ["dep:tokio", "dep:wasmtime", "dep:wasmtime-wasi"]
+agent = ["dep:relega-agent", "dep:relega-core", "dep:schemars"]
+full = ["container", "wasm", "agent"]
+
+[dependencies]
+relega-agent = { workspace = true, default-features = false, optional = true }
+relega-core = { workspace = true, default-features = false, features = ["std"], optional = true }
+schemars = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"], optional = true }
+wasmtime = { version = "52.0.1", default-features = false, features = ["cranelift", "runtime", "std", "component-model", "wat", "compile-time-builtins"], optional = true }
+wasmtime-wasi = { version = "52.0.1", optional = true }
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+relega-omni = { workspace = true, default-features = false }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[[test]]
+name = "sandbox_tests"
+required-features = ["container", "wasm", "agent"]

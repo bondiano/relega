@@ -1,5 +1,8 @@
-//! Channel identity types, `OmniKey` scoping, and atomic one-time `/link <code>` account linking.
+//! Open channel identity types ([`ChannelId`], [`ChannelUserId`], [`ChannelPeer`]), `OmniKey`
+//! scoping, and atomic one-time `/link <code>` account linking across Telegram, Discord, Web,
+//! Slack, `WhatsApp`, Matrix, and custom third-party adapters.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,70 +10,295 @@ use std::sync::{PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use relega_storage::{KeyValueStore, StorageError};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
-/// Originating messaging/web platform for an [`crate::OmniEvent`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum OmniChannel {
-    /// Telegram Bot API channel.
-    Telegram,
-    /// Discord API v10 channel (Gateway or HTTP Interactions).
-    Discord,
-    /// Browser / WebSocket / HTTP Web channel.
-    Web,
+/// Maximum length of a canonical [`ChannelId`] wire tag.
+pub const MAX_CHANNEL_ID_LEN: usize = 32;
+
+/// Validation error returned by [`ChannelId::try_new`].
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error(
+    "invalid channel id `{0}`: must be 1..=32 lowercase ASCII alphanumeric, `-`, or `_` characters"
+)]
+pub struct InvalidChannelId(pub String);
+
+/// Open, extensible identifier for an originating messaging or web platform.
+///
+/// Built-in constants cover [`Self::TELEGRAM`], [`Self::DISCORD`], [`Self::WEB`], [`Self::SLACK`],
+/// [`Self::WHATSAPP`], and [`Self::MATRIX`], while external channel crates can define their own
+/// identifiers via [`Self::from_static`] or [`Self::try_new`] without modifying `relega-omni`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChannelId(Cow<'static, str>);
+
+/// Convenient alias for [`ChannelId`] preserving historical `OmniChannel` terminology.
+pub type OmniChannel = ChannelId;
+
+impl Default for ChannelId {
+    fn default() -> Self {
+        Self::WEB
+    }
 }
 
-impl OmniChannel {
-    /// Stable lowercase wire tag (`"telegram"`, `"discord"`, `"web"`).
+impl ChannelId {
+    /// Telegram Bot API channel (`"telegram"`).
+    pub const TELEGRAM: Self = Self(Cow::Borrowed("telegram"));
+    /// Native Discord API v10 channel (`"discord"`).
+    pub const DISCORD: Self = Self(Cow::Borrowed("discord"));
+    /// Browser / WebSocket / HTTP Web channel (`"web"`).
+    pub const WEB: Self = Self(Cow::Borrowed("web"));
+    /// Slack Socket Mode / Events API / Block Kit channel (`"slack"`).
+    pub const SLACK: Self = Self(Cow::Borrowed("slack"));
+    /// `WhatsApp` Cloud API channel (`"whatsapp"`).
+    pub const WHATSAPP: Self = Self(Cow::Borrowed("whatsapp"));
+    /// Matrix protocol channel (`"matrix"`).
+    pub const MATRIX: Self = Self(Cow::Borrowed("matrix"));
+
+    /// Construct a compile-time channel identifier from a static lowercase tag.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Telegram => "telegram",
-            Self::Discord => "discord",
-            Self::Web => "web",
+    pub const fn from_static(id: &'static str) -> Self {
+        Self(Cow::Borrowed(id))
+    }
+
+    /// Construct and validate a normalized lowercase channel identifier.
+    ///
+    /// # Errors
+    /// Returns [`InvalidChannelId`] if empty, longer than [`MAX_CHANNEL_ID_LEN`], or containing
+    /// characters outside `[a-z0-9_-]`.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, InvalidChannelId> {
+        let normalized = raw.into().trim().to_ascii_lowercase();
+        if normalized.is_empty()
+            || normalized.len() > MAX_CHANNEL_ID_LEN
+            || !normalized
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        {
+            return Err(InvalidChannelId(normalized));
+        }
+        Ok(Self::from_normalized(normalized))
+    }
+
+    /// Construct a channel identifier normalizing `raw` to lowercase ASCII.
+    ///
+    /// Built-in identifiers reuse static zero-allocation constants.
+    #[must_use]
+    pub fn new(raw: impl Into<String>) -> Self {
+        let normalized = raw.into().trim().to_ascii_lowercase();
+        Self::from_normalized(normalized)
+    }
+
+    fn from_normalized(normalized: String) -> Self {
+        match normalized.as_str() {
+            "telegram" => Self::TELEGRAM,
+            "discord" => Self::DISCORD,
+            "web" => Self::WEB,
+            "slack" => Self::SLACK,
+            "whatsapp" => Self::WHATSAPP,
+            "matrix" => Self::MATRIX,
+            _ => Self(Cow::Owned(normalized)),
+        }
+    }
+
+    /// Stable lowercase wire tag (`"telegram"`, `"discord"`, `"web"`, `"slack"`, ...).
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
+
+    /// True when this identifier refers to Telegram.
+    #[must_use]
+    pub fn is_telegram(&self) -> bool {
+        self.as_str() == "telegram"
+    }
+
+    /// True when this identifier refers to Discord.
+    #[must_use]
+    pub fn is_discord(&self) -> bool {
+        self.as_str() == "discord"
+    }
+
+    /// True when this identifier refers to Web.
+    #[must_use]
+    pub fn is_web(&self) -> bool {
+        self.as_str() == "web"
+    }
+
+    /// True when this identifier refers to Slack.
+    #[must_use]
+    pub fn is_slack(&self) -> bool {
+        self.as_str() == "slack"
+    }
+
+    /// True when this identifier refers to `WhatsApp`.
+    #[must_use]
+    pub fn is_whatsapp(&self) -> bool {
+        self.as_str() == "whatsapp"
+    }
+
+    /// True when this identifier refers to Matrix.
+    #[must_use]
+    pub fn is_matrix(&self) -> bool {
+        self.as_str() == "matrix"
+    }
+}
+
+impl AsRef<str> for ChannelId {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl From<&'static str> for ChannelId {
+    fn from(value: &'static str) -> Self {
+        match value {
+            "telegram" => Self::TELEGRAM,
+            "discord" => Self::DISCORD,
+            "web" => Self::WEB,
+            "slack" => Self::SLACK,
+            "whatsapp" => Self::WHATSAPP,
+            "matrix" => Self::MATRIX,
+            other => Self::new(other),
         }
     }
 }
 
-impl fmt::Display for OmniChannel {
+impl From<String> for ChannelId {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl fmt::Display for ChannelId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-/// Strongly typed per-platform user identifier.
+impl Serialize for ChannelId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ChannelId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(Self::new(s))
+    }
+}
+
+/// Unified per-platform user identifier scoped by [`ChannelId`].
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "channel", content = "id", rename_all = "lowercase")]
-pub enum ChannelUserId {
-    /// Telegram user ID (`i64`).
-    Telegram(i64),
-    /// Discord user Snowflake (`u64`).
-    Discord(u64),
-    /// Web authenticated subject / session user ID.
-    Web(String),
+pub struct ChannelUserId {
+    /// Platform owning this user identifier.
+    pub channel: ChannelId,
+    /// Platform-native user identifier encoded canonically as a string.
+    pub id: String,
 }
 
 impl ChannelUserId {
-    /// Platform owning this user identifier.
+    /// Construct a user identifier on any open [`ChannelId`].
     #[must_use]
-    pub const fn channel(&self) -> OmniChannel {
-        match self {
-            Self::Telegram(_) => OmniChannel::Telegram,
-            Self::Discord(_) => OmniChannel::Discord,
-            Self::Web(_) => OmniChannel::Web,
+    pub fn new(channel: ChannelId, id: impl Into<String>) -> Self {
+        Self {
+            channel,
+            id: id.into(),
         }
     }
 
-    /// Canonical storage key suffix (`"tg:123"`, `"dc:456"`, `"web:alice"`).
+    /// Construct a Telegram user identifier (`i64`).
+    #[must_use]
+    pub fn telegram(user_id: i64) -> Self {
+        Self {
+            channel: ChannelId::TELEGRAM,
+            id: user_id.to_string(),
+        }
+    }
+
+    /// Construct a Discord Snowflake user identifier (`u64`).
+    #[must_use]
+    pub fn discord(user_id: u64) -> Self {
+        Self {
+            channel: ChannelId::DISCORD,
+            id: user_id.to_string(),
+        }
+    }
+
+    /// Construct a Web authenticated subject / session user identifier.
+    #[must_use]
+    pub fn web(user_id: impl Into<String>) -> Self {
+        Self {
+            channel: ChannelId::WEB,
+            id: user_id.into(),
+        }
+    }
+
+    /// Construct a Slack user identifier (e.g. `"U012AB3CD"`).
+    #[must_use]
+    pub fn slack(user_id: impl Into<String>) -> Self {
+        Self {
+            channel: ChannelId::SLACK,
+            id: user_id.into(),
+        }
+    }
+
+    /// Construct a `WhatsApp` user identifier (E.164 / `wa_id`).
+    #[must_use]
+    pub fn whatsapp(wa_id: impl Into<String>) -> Self {
+        Self {
+            channel: ChannelId::WHATSAPP,
+            id: wa_id.into(),
+        }
+    }
+
+    /// Construct a Matrix user identifier (e.g. `"@alice:example.org"`).
+    #[must_use]
+    pub fn matrix(mxid: impl Into<String>) -> Self {
+        Self {
+            channel: ChannelId::MATRIX,
+            id: mxid.into(),
+        }
+    }
+
+    /// Borrow the owning [`ChannelId`].
+    #[must_use]
+    pub fn channel_ref(&self) -> &ChannelId {
+        &self.channel
+    }
+
+    /// Clone the owning [`ChannelId`] (zero-allocation for built-in channels).
+    #[must_use]
+    pub fn channel(&self) -> ChannelId {
+        self.channel.clone()
+    }
+
+    /// Raw channel-native identifier string.
+    #[must_use]
+    pub fn raw_id(&self) -> &str {
+        &self.id
+    }
+
+    /// Parse as a numeric Telegram `i64` user ID when `channel == ChannelId::TELEGRAM`.
+    #[must_use]
+    pub fn as_telegram_id(&self) -> Option<i64> {
+        self.channel.is_telegram().then(|| self.id.parse().ok())?
+    }
+
+    /// Parse as a numeric Discord `u64` Snowflake when `channel == ChannelId::DISCORD`.
+    #[must_use]
+    pub fn as_discord_id(&self) -> Option<u64> {
+        self.channel.is_discord().then(|| self.id.parse().ok())?
+    }
+
+    /// Canonical storage key suffix (`"tg:123"`, `"dc:456"`, `"web:alice"`, `"slack:U012"`, ...).
     #[must_use]
     pub fn canonical_id(&self) -> String {
-        match self {
-            Self::Telegram(id) => format!("tg:{id}"),
-            Self::Discord(id) => format!("dc:{id}"),
-            Self::Web(id) => format!("web:{id}"),
+        match self.channel.as_str() {
+            "telegram" => format!("tg:{}", self.id),
+            "discord" => format!("dc:{}", self.id),
+            "web" => format!("web:{}", self.id),
+            other => format!("{other}:{}", self.id),
         }
     }
 }
@@ -82,9 +310,10 @@ pub struct ChannelPeer {
     pub user: ChannelUserId,
     /// Conversation / chat / channel / room identifier on that platform.
     pub conversation_id: String,
-    /// Optional guild / workspace / supergroup scope.
+    /// Optional guild / workspace / Slack team / supergroup scope.
     pub workspace_id: Option<String>,
-    /// Optional thread / forum topic identifier (Telegram `message_thread_id`, Discord thread, Web sub-room).
+    /// Optional thread / forum topic identifier (Telegram `message_thread_id`, Discord thread,
+    /// Slack `thread_ts`, Matrix thread root, Web sub-room).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     /// Optional user display name.
@@ -98,7 +327,7 @@ impl ChannelPeer {
     #[must_use]
     pub fn telegram(chat_id: i64, user_id: i64) -> Self {
         Self {
-            user: ChannelUserId::Telegram(user_id),
+            user: ChannelUserId::telegram(user_id),
             conversation_id: chat_id.to_string(),
             workspace_id: None,
             thread_id: None,
@@ -111,7 +340,7 @@ impl ChannelPeer {
     #[must_use]
     pub fn discord(guild_id: Option<u64>, channel_id: u64, user_id: u64) -> Self {
         Self {
-            user: ChannelUserId::Discord(user_id),
+            user: ChannelUserId::discord(user_id),
             conversation_id: channel_id.to_string(),
             workspace_id: guild_id.map(|g| g.to_string()),
             thread_id: None,
@@ -124,8 +353,68 @@ impl ChannelPeer {
     #[must_use]
     pub fn web(room_id: impl Into<String>, user_id: impl Into<String>) -> Self {
         Self {
-            user: ChannelUserId::Web(user_id.into()),
+            user: ChannelUserId::web(user_id),
             conversation_id: room_id.into(),
+            workspace_id: None,
+            thread_id: None,
+            display_name: None,
+            locale: None,
+        }
+    }
+
+    /// Convenience constructor for a Slack peer.
+    #[must_use]
+    pub fn slack(
+        team_id: Option<String>,
+        channel_id: impl Into<String>,
+        user_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            user: ChannelUserId::slack(user_id),
+            conversation_id: channel_id.into(),
+            workspace_id: team_id,
+            thread_id: None,
+            display_name: None,
+            locale: None,
+        }
+    }
+
+    /// Convenience constructor for a `WhatsApp` peer.
+    #[must_use]
+    pub fn whatsapp(conversation_id: impl Into<String>, wa_id: impl Into<String>) -> Self {
+        Self {
+            user: ChannelUserId::whatsapp(wa_id),
+            conversation_id: conversation_id.into(),
+            workspace_id: None,
+            thread_id: None,
+            display_name: None,
+            locale: None,
+        }
+    }
+
+    /// Convenience constructor for a Matrix peer.
+    #[must_use]
+    pub fn matrix(room_id: impl Into<String>, mxid: impl Into<String>) -> Self {
+        Self {
+            user: ChannelUserId::matrix(mxid),
+            conversation_id: room_id.into(),
+            workspace_id: None,
+            thread_id: None,
+            display_name: None,
+            locale: None,
+        }
+    }
+
+    /// Construct a peer for any open custom [`ChannelId`].
+    #[must_use]
+    pub fn custom(
+        channel: ChannelId,
+        conversation_id: impl Into<String>,
+        user_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            user: ChannelUserId::new(channel, user_id),
+            conversation_id: conversation_id.into(),
             workspace_id: None,
             thread_id: None,
             display_name: None,
@@ -140,10 +429,23 @@ impl ChannelPeer {
         self
     }
 
-    /// Originating channel.
+    /// Attach a workspace / team / guild identifier to this peer.
     #[must_use]
-    pub const fn channel(&self) -> OmniChannel {
+    pub fn with_workspace(mut self, workspace_id: impl Into<String>) -> Self {
+        self.workspace_id = Some(workspace_id.into());
+        self
+    }
+
+    /// Originating [`ChannelId`].
+    #[must_use]
+    pub fn channel(&self) -> ChannelId {
         self.user.channel()
+    }
+
+    /// Borrow the originating [`ChannelId`].
+    #[must_use]
+    pub fn channel_ref(&self) -> &ChannelId {
+        self.user.channel_ref()
     }
 }
 
@@ -159,12 +461,12 @@ pub enum PushTarget {
     /// Deliver strictly to one specific channel (no-op if not linked/known).
     Specific {
         /// Target platform.
-        channel: OmniChannel,
+        channel: ChannelId,
     },
     /// Try channels in preference order and deliver to the first known peer.
     PreferredOrder {
         /// Ordered channel preference list.
-        channels: Vec<OmniChannel>,
+        channels: Vec<ChannelId>,
     },
 }
 
@@ -174,9 +476,9 @@ pub struct LinkedPeersRecord {
     /// Last active peer recorded on this key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_active: Option<ChannelPeer>,
-    /// Most recent known peer per [`OmniChannel`].
+    /// Most recent known peer per [`ChannelId`].
     #[serde(default)]
-    pub peers_by_channel: BTreeMap<OmniChannel, ChannelPeer>,
+    pub peers_by_channel: BTreeMap<ChannelId, ChannelPeer>,
 }
 
 impl LinkedPeersRecord {
@@ -211,7 +513,7 @@ impl LinkedPeersRecord {
 }
 
 /// Controls whether an [`crate::OmniRuntime`] isolates state per platform or shares one actor
-/// across linked Telegram, Discord, and Web identities.
+/// across linked Telegram, Discord, Web, Slack, and custom identities.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SessionSharePolicy {
     /// Always isolate actor state per `(channel, conversation, user)`.
@@ -228,11 +530,11 @@ pub enum OmniKey {
     /// Isolated per-channel session key.
     PerChannel {
         /// Originating channel.
-        channel: OmniChannel,
+        channel: ChannelId,
         /// Channel-scoped conversation/user key.
         scope: String,
     },
-    /// Unified cross-channel account key shared across Telegram, Discord, and Web.
+    /// Unified cross-channel account key shared across all linked platforms.
     LinkedAccount(String),
 }
 

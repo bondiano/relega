@@ -22,6 +22,7 @@ sidebar:
 | [ESP32 и `no_std`](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/esp32.md) | Граница переносимой библиотеки и владение обработчиками на таргетах без атомарных указателей |
 | [Ядро кластерного протокола](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/cluster-core.md) | Дизайн Sans-I/O и детерминированная симуляция сети. Физическое хранилище и реальный сетевой драйвер вынесены за эту гарантию |
 | [Реконфигурация Joint Consensus и компакция](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/cluster-reconfig-compaction.md) | Двухкоммитный Joint Consensus (`Single -> Joint -> Single`), отдельная компакция журнала консенсуса с сохранением метаданных голосования, тикетов и эпох, а также аутентифицированный чанковый `InstallSnapshot` |
+| [Архитектура v0.3.0: устойчивость, мультимодальность, параллельные тулы, песочница, графы, открытые каналы и Deploy Kits](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/v030-resilience-multimodal-sandbox-graph-slack.md) | Конвейерный long polling (`PollingAckMode`), единая HTTP-устойчивость и `ModelRouter`, ссылочный мультимодальный `ChatMessage`, zero-dep `#[relega_tool]` и барьерный параллелизм, `relega-sandbox`, 2-фазные `SKILL.md`, `MemoryProvenance`, `relega_agent::graph`, открытый `ChannelId` с `relega-slack`, а также DNS-сиды кластера и Deploy Kits |
 
 ## Реализованные проектные спецификации (сохранены в `proposed/` ради стабильных ссылок)
 

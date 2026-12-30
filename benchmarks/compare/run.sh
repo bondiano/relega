@@ -86,7 +86,7 @@ run_one() {
       fi
       sleep 0.1
     done
-    BOT_TOKEN="$TOKEN" API_BASE_URL="$api_url" MODE="polling" WEBHOOK_LISTEN="127.0.0.1:${bot_port}" \
+    BOT_TOKEN="$TOKEN" API_BASE_URL="$api_url" MODE="$mode" WEBHOOK_LISTEN="127.0.0.1:${bot_port}" \
       "${cmd[@]}" >"$log_out" 2>&1 &
     local bot_pid=$!
     wait "$mock_pid" || true
@@ -108,6 +108,11 @@ for mode in webhook polling; do
   run_one grammy     "$mode" 18085 18095 bun run "$COMPARE_DIR/grammy-bot/bot.ts"
   run_one aiogram    "$mode" 18086 18096 uv run --project "$COMPARE_DIR/aiogram-bot" python "$COMPARE_DIR/aiogram-bot/bot.py"
 done
+
+echo ""
+echo "==> Running Relega v0.3.0 pipelined long-polling modes (InMemoryPipelined & DurablePipelined)"
+run_one relega polling-inmemory-pipelined 18087 18097 "$RELEGA_BIN"
+run_one relega polling-durable-pipelined  18088 18098 "$RELEGA_BIN"
 
 echo ""
 echo "==> Running Relega internal scenarios (S1..S6 incl. S3 noisy-neighbor & S6 durability)"

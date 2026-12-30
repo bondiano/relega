@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use relega_agent::{
     AgentConfig, AgentTurnOutcome, AnthropicProvider, ChannelStreamSink, ChatMessage,
-    DurableAgentRunner, GeminiProvider, LlmProvider, LlmRequest, OpenAiCompatProvider, ToolOutput,
-    ToolRegistry, ToolSchema,
+    DurableAgentRunner, GeminiProvider, LlmProvider, LlmRequest, OpenAiCompatProvider,
+    PromptCachePolicy, ToolOutput, ToolRegistry, ToolSchema,
 };
 use relega_omni::{
     ChannelOptions, ChannelPeer, OmniKey, OmniReply, OmniStreamConfig, OmniStreamFrame,
@@ -133,6 +133,8 @@ async fn openai_sse_streams_text_and_tool_calls_incrementally() {
         traceparent: Some(String::from(
             "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
         )),
+        cache_policy: PromptCachePolicy::Disabled,
+        reasoning_budget_tokens: None,
     };
 
     let streamed = provider
@@ -249,6 +251,8 @@ async fn anthropic_complete_and_sse_streaming_with_prompt_caching() {
         temperature: Some(0.2),
         max_tokens: Some(512),
         traceparent: None,
+        cache_policy: PromptCachePolicy::Disabled,
+        reasoning_budget_tokens: None,
     };
 
     let resp = provider
@@ -345,6 +349,8 @@ async fn gemini_complete_and_sse_streaming_keeps_api_key_in_header() {
         temperature: Some(0.0),
         max_tokens: Some(128),
         traceparent: None,
+        cache_policy: PromptCachePolicy::Disabled,
+        reasoning_budget_tokens: None,
     };
 
     let resp = provider

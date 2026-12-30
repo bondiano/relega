@@ -185,7 +185,7 @@ impl DeskState {
         details: Option<String>,
         channel: OmniChannel,
     ) -> u64 {
-        self.touch_channel(channel);
+        self.touch_channel(channel.clone());
         self.next_id = self.next_id.saturating_add(1);
         let id = self.next_id;
         self.tickets.push(Ticket {
@@ -360,7 +360,7 @@ fn format_channels(channels: &[OmniChannel]) -> String {
     }
     channels
         .iter()
-        .map(|c| c.as_str())
+        .map(OmniChannel::as_str)
         .collect::<Vec<_>>()
         .join(", ")
 }

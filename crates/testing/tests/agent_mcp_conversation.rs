@@ -49,8 +49,10 @@ async fn agent_conversation_and_mcp_mock_verify_hitl_and_zero_extra_tokens_on_re
                     input_tokens: 40,
                     output_tokens: 15,
                     estimated_cost_microdollars: 10,
+                    ..TokenUsage::default()
                 },
                 finish_reason: Some(String::from("tool_calls")),
+                ..LlmResponse::default()
             },
             LlmResponse {
                 content: None,
@@ -63,8 +65,10 @@ async fn agent_conversation_and_mcp_mock_verify_hitl_and_zero_extra_tokens_on_re
                     input_tokens: 60,
                     output_tokens: 20,
                     estimated_cost_microdollars: 15,
+                    ..TokenUsage::default()
                 },
                 finish_reason: Some(String::from("tool_calls")),
+                ..LlmResponse::default()
             },
             LlmResponse {
                 content: Some(String::from("Credited $25 to A-1 after approval.")),
@@ -73,8 +77,10 @@ async fn agent_conversation_and_mcp_mock_verify_hitl_and_zero_extra_tokens_on_re
                     input_tokens: 70,
                     output_tokens: 12,
                     estimated_cost_microdollars: 12,
+                    ..TokenUsage::default()
                 },
                 finish_reason: Some(String::from("stop")),
+                ..LlmResponse::default()
             },
         ],
         tools,

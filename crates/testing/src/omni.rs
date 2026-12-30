@@ -70,6 +70,23 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniConversation<A, S> {
         self
     }
 
+    /// Switch active user to a Slack peer.
+    pub fn as_slack(
+        &mut self,
+        team_id: Option<String>,
+        channel_id: impl Into<String>,
+        user_id: impl Into<String>,
+    ) -> &mut Self {
+        self.active_peer = ChannelPeer::slack(team_id, channel_id, user_id);
+        self
+    }
+
+    /// Switch active user to any custom [`ChannelPeer`].
+    pub fn as_peer(&mut self, peer: ChannelPeer) -> &mut Self {
+        self.active_peer = peer;
+        self
+    }
+
     /// Send a text message or `/command ...` from the currently active channel peer.
     pub async fn send(&mut self, text: impl Into<String>) -> &mut Self {
         let text = text.into();

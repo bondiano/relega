@@ -80,13 +80,13 @@ Relega is a typed Rust framework for **stateful actors and distributed systems**
 | --- | --- |
 | [Native Discord Stack](/relega/docs/discord-guide/) | 552 OpenAPI models & 250 REST requests, Sans-I/O rate limiter, Gateway sharding (`zlib`/`zstd`), bounded cache, Axum Ed25519 Interactions, Voice DAVE E2EE + Lavalink, Activities OAuth2/PKCE, and Cluster Discord |
 | [Discord Compile-Time DSLs](/relega/docs/discord-dsl/) | `SlashCommands`, `SlashChoice`, `ContextCommands`, `CustomId`, `DiscordModal`, `ui!`, `embed!`, `md!`, `discord_dialog!`, auto-defer 3s watchdog, static intent inference, and `discord_conversation()` |
-| [Omni-Channel Shared Actors](/relega/docs/omni-channel/) | `relega-omni`, `#[derive(OmniCommands)]`, `omni_dialog!`, `OmniScreen`/`OmniForm`/`OmniRichText`, per-channel `ChannelOptions`, atomic `/link <code>` account linking, and `omni_conversation()` |
+| [Omni-Channel Shared Actors](/relega/docs/omni-channel/) | `relega-omni` & `relega-slack`: open `ChannelId`, `ChannelCapabilities`, `#[derive(OmniCommands)]`, `omni_dialog!`, `OmniScreen`/`OmniForm`/`OmniRichText`, `ChannelOptionExt`, native Slack Block Kit/Socket Mode/Events API, atomic `/link <code>`, and `omni_conversation()` |
 
 ## AI Agents, MCP & Observability
 
 | Guide | Covers |
 | --- | --- |
-| [Durable AI Agents](/relega/docs/agents/) | `relega-agent`: journaled `DurableAgentRunner` ReAct loop, HITL approval cards with `Edit Args` & `!Sync Grant<ToolApproved>`, Rasa `CalmBridge`, `AgentBudget`, `AgentMemory`, `openai-compat` & `rig` |
+| [Durable AI Agents](/relega/docs/agents/) | `relega-agent` & `relega-sandbox`: journaled `DurableAgentRunner`, `relega_agent::graph` multi-agent DAGs, `FallbackProvider`/`ModelRouter`, multimodal `ContentPart`/`MediaResolver`, `#[relega_tool]` + parallel read-only tools, Container/WASI sandboxes, 2-phase `SKILL.md`, `MemoryProvenance`, HITL & `CalmBridge` |
 | [Bidirectional MCP](/relega/docs/mcp/) | `relega-mcp` (`rmcp`): Streamable HTTP & stdio `McpClientPool` with fail-closed HITL policies & non-persisted credentials, plus read-only-by-default `RelegaMcpServer` |
 | [OpenTelemetry & `gen_ai.*`](/relega/docs/otel/) | Isolated `relega-otel`: OTLP HTTP/protobuf export, W3C `traceparent` across turns/outboxes/clusters/MCP, `gen_ai.*` spans, and `capture_prompt_content = false` privacy default |
 
@@ -95,7 +95,7 @@ Relega is a typed Rust framework for **stateful actors and distributed systems**
 | Guide | Covers |
 | --- | --- |
 | [Testing](/relega/docs/testing/) | Layered test tiers, offline `conversation()`, `stateful_telegram()`, `DialogDriver` + `insta` snapshots, concurrent key-owner rig, OS crash matrices, and Docker backend suites |
-| [Deployment & Operations](/relega/docs/operations/) | Polling vs. Axum webhooks, reverse-proxy TLS, secret verification, Telegram CIDR filtering, `/healthz`, graceful drain, Prometheus metrics, and Grafana |
+| [Deployment & Operations](/relega/docs/operations/) | `PollingAckMode` pipelining, Axum webhooks, reverse-proxy TLS, secret verification, `/healthz`/`/readyz`, graceful drain, `deploy/` Docker/Compose/Helm kits, `relega new --deploy`, Prometheus & Grafana |
 | [Portable Agents (No Telegram)](/relega/docs/portable-agents/) | Local WebSocket agents (`relega-webchat`), custom event types (`relega-core` + `relega-tokio`), shared cross-channel scenes, and pure aggregates (`relega-room`) |
 | [Architecture](/relega/docs/architecture/) | Layer boundaries, actor execution, channel adapters, durable turns, Sans-I/O cluster split, and workspace dependency topology |
 | [Messaging, Delivery & Recovery](/relega/docs/messaging/) | Operation contracts (`Tell`/`Ask`/`Query`/`Publish`/`Subscribe`/`Signal`/`Schedule`), identity scopes, delivery policies, and `Unknown` outbox reconciliation |

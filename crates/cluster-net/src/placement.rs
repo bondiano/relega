@@ -103,6 +103,17 @@ pub fn rank_candidates(
     eligible.into_iter().map(|(peer, _)| peer).collect()
 }
 
+/// Outcome of updating a remote peer's reachable socket address from seed discovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerAddrChange {
+    /// Target was `self` or already stored the same socket address.
+    Unchanged,
+    /// Previously unknown peer was added at the discovered address.
+    Added,
+    /// Existing peer moved from the returned previous address to the new address.
+    Changed(SocketAddr),
+}
+
 /// Thread-safe SWIM membership directory keeping live peer discovery strictly separate
 /// from each partition's consensus voting group.
 ///
@@ -381,6 +392,55 @@ impl Membership {
             .copied()
             .collect()
     }
+
+    fn is_known_voter(&self, node_id: NodeId) -> bool {
+        if self.default_voters.contains(&node_id) {
+            return true;
+        }
+        self.shard_voters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .any(|(_, voters)| voters.contains(&node_id))
+    }
+
+    /// Update a remote peer's reachable socket address (for example after DNS re-resolution
+    /// observes a restarted pod IP), inserting a seed entry if the peer was not yet known.
+    pub(crate) fn update_peer_addr(&self, node_id: NodeId, addr: SocketAddr) -> PeerAddrChange {
+        if node_id == self.self_node {
+            return PeerAddrChange::Unchanged;
+        }
+        let is_voter = self.is_known_voter(node_id);
+        let mut map = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        match map.get_mut(&node_id) {
+            Some(existing) if existing.addr == addr => PeerAddrChange::Unchanged,
+            Some(existing) => {
+                let previous = existing.addr;
+                existing.addr = addr;
+                PeerAddrChange::Changed(previous)
+            }
+            None => {
+                map.insert(
+                    node_id,
+                    PeerRecord {
+                        node_id,
+                        boot_id: 0,
+                        addr,
+                        role: if is_voter {
+                            NodeRole::Voter
+                        } else {
+                            NodeRole::Worker
+                        },
+                        state: PeerState::Alive,
+                        incarnation: 0,
+                        free_capacity: 100,
+                        capabilities: Vec::new(),
+                    },
+                );
+                PeerAddrChange::Added
+            }
+        }
+    }
 }
 
 const fn state_rank(state: PeerState) -> u8 {
@@ -514,5 +574,76 @@ mod tests {
         assert_eq!(resumed.incarnation, 3);
         assert!(node2.merge_peer(resumed));
         assert_eq!(rank_candidates("chat-1", &node2.snapshot(), None).len(), 2);
+    }
+
+    #[test]
+    fn update_peer_addr_handles_add_change_unchanged_and_ignores_self() {
+        let self_addr: SocketAddr = "127.0.0.1:7001".parse().expect("self addr");
+        let self_rec = PeerRecord {
+            node_id: 1,
+            boot_id: 1,
+            addr: self_addr,
+            role: NodeRole::Voter,
+            state: PeerState::Alive,
+            incarnation: 1,
+            free_capacity: 64,
+            capabilities: Vec::new(),
+        };
+        let membership = Membership::new(self_rec, [1, 2, 3]);
+
+        // Self node is never overwritten via peer seed updates.
+        let other_addr: SocketAddr = "127.0.0.1:9999".parse().expect("other addr");
+        assert_eq!(
+            membership.update_peer_addr(1, other_addr),
+            PeerAddrChange::Unchanged
+        );
+        assert_eq!(membership.addr_of(1), Some(self_addr));
+
+        // Unknown voter is inserted as NodeRole::Voter.
+        let v2_old: SocketAddr = "127.0.0.1:7002".parse().expect("v2 old");
+        assert_eq!(
+            membership.update_peer_addr(2, v2_old),
+            PeerAddrChange::Added
+        );
+        assert_eq!(membership.addr_of(2), Some(v2_old));
+        assert_eq!(membership.role_of(2), Some(NodeRole::Voter));
+        assert_eq!(
+            membership.update_peer_addr(2, v2_old),
+            PeerAddrChange::Unchanged
+        );
+
+        // Existing peer with higher boot_id/incarnation still gets its address updated by DNS.
+        assert!(membership.merge_peer(PeerRecord {
+            node_id: 2,
+            boot_id: 5,
+            addr: v2_old,
+            role: NodeRole::Voter,
+            state: PeerState::Suspect,
+            incarnation: 3,
+            free_capacity: 42,
+            capabilities: vec!["profile/v1".into()],
+        }));
+        let v2_new: SocketAddr = "127.0.0.1:7102".parse().expect("v2 new");
+        assert_eq!(
+            membership.update_peer_addr(2, v2_new),
+            PeerAddrChange::Changed(v2_old)
+        );
+        assert_eq!(membership.addr_of(2), Some(v2_new));
+        let rec = membership
+            .snapshot()
+            .into_iter()
+            .find(|p| p.node_id == 2)
+            .expect("peer 2");
+        assert_eq!(rec.boot_id, 5);
+        assert_eq!(rec.incarnation, 3);
+        assert_eq!(rec.free_capacity, 42);
+
+        // Unknown non-voter is inserted as NodeRole::Worker.
+        let worker_addr: SocketAddr = "127.0.0.1:7009".parse().expect("worker addr");
+        assert_eq!(
+            membership.update_peer_addr(9, worker_addr),
+            PeerAddrChange::Added
+        );
+        assert_eq!(membership.role_of(9), Some(NodeRole::Worker));
     }
 }

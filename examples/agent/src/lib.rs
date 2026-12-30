@@ -73,11 +73,8 @@ impl LlmProvider for ExampleLlmProvider {
                     .messages
                     .iter()
                     .rev()
-                    .find_map(|m| match m {
-                        ChatMessage::User { content } => Some(content.as_str()),
-                        _ => None,
-                    })
-                    .unwrap_or("")
+                    .find_map(|m| matches!(m, ChatMessage::User { .. }).then(|| m.text_content()))
+                    .unwrap_or_default()
                     .to_ascii_lowercase();
 
                 let resp = if is_calm {
@@ -99,8 +96,10 @@ impl LlmProvider for ExampleLlmProvider {
                             input_tokens: 48,
                             output_tokens: 24,
                             estimated_cost_microdollars: 0,
+                            ..TokenUsage::default()
                         },
                         finish_reason: Some(String::from("stop")),
+                        ..LlmResponse::default()
                     }
                 } else if !has_lookup {
                     LlmResponse {
@@ -114,8 +113,10 @@ impl LlmProvider for ExampleLlmProvider {
                             input_tokens: 120,
                             output_tokens: 32,
                             estimated_cost_microdollars: 0,
+                            ..TokenUsage::default()
                         },
                         finish_reason: Some(String::from("tool_calls")),
+                        ..LlmResponse::default()
                     }
                 } else if !has_refund {
                     LlmResponse {
@@ -129,8 +130,10 @@ impl LlmProvider for ExampleLlmProvider {
                             input_tokens: 165,
                             output_tokens: 38,
                             estimated_cost_microdollars: 0,
+                            ..TokenUsage::default()
                         },
                         finish_reason: Some(String::from("tool_calls")),
+                        ..LlmResponse::default()
                     }
                 } else {
                     LlmResponse {
@@ -142,8 +145,10 @@ impl LlmProvider for ExampleLlmProvider {
                             input_tokens: 190,
                             output_tokens: 28,
                             estimated_cost_microdollars: 0,
+                            ..TokenUsage::default()
                         },
                         finish_reason: Some(String::from("stop")),
+                        ..LlmResponse::default()
                     }
                 };
                 Box::pin(async move { Ok(resp) })

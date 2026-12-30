@@ -39,6 +39,7 @@ str0m = { version = "0.26", default-features = false, features = ["rust-crypto"]
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", features = ["native-tls"], optional = true }
+tracing.workspace = true
 
 [dev-dependencies]
 pretty_assertions.workspace = true

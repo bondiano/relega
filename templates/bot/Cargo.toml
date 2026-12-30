@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.94"
 
 [dependencies]
-relega = { version = "0.2", features = ["tokio", "reqwest", "dialog", "i18n"] }
+relega = { version = "0.3", features = ["tokio", "reqwest", "dialog", "i18n"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

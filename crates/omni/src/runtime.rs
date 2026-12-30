@@ -21,7 +21,7 @@ use relega_core::scope::TurnScope;
 #[cfg(feature = "discord")]
 use relega_discord::{InteractionEnvelope, InteractionKind};
 #[cfg(feature = "discord")]
-use relega_discord_types::{ChannelId, GuildId};
+use relega_discord_types::{ChannelId as DiscordChannelId, GuildId};
 use relega_flow::{BgDialogCommand, BgDialogResult, BgError, BgFuture, BgMailboxTarget};
 #[cfg(feature = "i18n")]
 use relega_i18n::Catalog;
@@ -36,8 +36,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
+use crate::adapter::{ChannelCapabilities, OmniChannelAdapter, StreamingCapability};
 use crate::channel::{
-    ChannelPeer, IdentityLinker, LinkError, OmniChannel, OmniKey, PushTarget, SessionSharePolicy,
+    ChannelId, ChannelPeer, IdentityLinker, LinkError, OmniChannel, OmniKey, PushTarget,
+    SessionSharePolicy,
 };
 use crate::dialog::{OmniDialog, OmniDialogStep};
 use crate::event::OmniEvent;
@@ -133,10 +135,23 @@ impl OmniReply {
     /// - Initial message sends and non-stream outbound replies carry `idempotent = false`
     ///   (fail-closed `Unknown` on lost responses).
     #[must_use]
-    pub fn to_outbox_specs(&self, channel: OmniChannel, peer_target: &str) -> Vec<OutboxSpec> {
+    pub fn to_outbox_specs(&self, channel: &ChannelId, peer_target: &str) -> Vec<OutboxSpec> {
+        let caps = ChannelCapabilities::for_channel(channel);
+        self.to_outbox_specs_with_capabilities(channel, &caps, peer_target)
+    }
+
+    /// Encode this reply into ordered durable [`OutboxSpec`] records honoring target channel
+    /// [`ChannelCapabilities`] (selecting draft vs edit-in-place streaming automatically).
+    #[must_use]
+    pub fn to_outbox_specs_with_capabilities(
+        &self,
+        channel: &ChannelId,
+        caps: &ChannelCapabilities,
+        peer_target: &str,
+    ) -> Vec<OutboxSpec> {
         match self {
             Self::Stream(spec) => {
-                let uses_draft = matches!(channel, OmniChannel::Telegram | OmniChannel::Web);
+                let uses_draft = caps.streaming == StreamingCapability::NativeDraft;
                 spec.to_outbox_specs(peer_target, uses_draft)
             }
             Self::Text { .. }
@@ -147,7 +162,7 @@ impl OmniReply {
                 let Ok(payload) = serde_json::to_vec(self) else {
                     return Vec::new();
                 };
-                let idempotent = matches!(self, Self::Screen(s) if s.edit_in_place)
+                let idempotent = matches!(self, Self::Screen(s) if s.edit_in_place && caps.supports_edit)
                     || matches!(self, Self::Notice { .. });
                 vec![OutboxSpec {
                     target: format!("{channel}:{peer_target}"),
@@ -362,28 +377,36 @@ impl<D> OmniCtx<D> {
         self.core.i18n.translate_or(&loc, key, fallback)
     }
 
+    /// Native escape hatch returning the raw platform JSON payload when handling `channel`.
+    #[must_use]
+    pub fn as_channel(&self, channel: &ChannelId) -> Option<&Value> {
+        (self.core.peer.channel_ref() == channel)
+            .then_some(self.core.native.as_ref())
+            .flatten()
+    }
+
     /// Native escape hatch returning the raw Telegram JSON payload when handling a Telegram turn.
     #[must_use]
     pub fn as_telegram(&self) -> Option<&Value> {
-        (self.core.peer.channel() == OmniChannel::Telegram)
-            .then_some(self.core.native.as_ref())
-            .flatten()
+        self.as_channel(&ChannelId::TELEGRAM)
     }
 
     /// Native escape hatch returning the raw Discord JSON payload when handling a Discord turn.
     #[must_use]
     pub fn as_discord(&self) -> Option<&Value> {
-        (self.core.peer.channel() == OmniChannel::Discord)
-            .then_some(self.core.native.as_ref())
-            .flatten()
+        self.as_channel(&ChannelId::DISCORD)
     }
 
     /// Native escape hatch returning the raw Web JSON payload when handling a Web turn.
     #[must_use]
     pub fn as_web(&self) -> Option<&Value> {
-        (self.core.peer.channel() == OmniChannel::Web)
-            .then_some(self.core.native.as_ref())
-            .flatten()
+        self.as_channel(&ChannelId::WEB)
+    }
+
+    /// Native escape hatch returning the raw Slack JSON payload when handling a Slack turn.
+    #[must_use]
+    pub fn as_slack(&self) -> Option<&Value> {
+        self.as_channel(&ChannelId::SLACK)
     }
 
     /// Queue a plain-text reply using default channel options.
@@ -684,7 +707,7 @@ struct OmniTelemetryState {
 }
 
 impl OmniTelemetryState {
-    fn record_turn(&self, channel: OmniChannel, replies: &[OmniReply], key: &OmniKey, ok: bool) {
+    fn record_turn(&self, channel: &OmniChannel, replies: &[OmniReply], key: &OmniKey, ok: bool) {
         let now_ms = now_epoch_ms();
         let mut frame_count = 0_u64;
         let mut stream_summaries = Vec::new();
@@ -709,7 +732,7 @@ impl OmniTelemetryState {
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
             let row = guard
-                .entry(channel)
+                .entry(channel.clone())
                 .or_insert_with(|| OmniChannelTelemetry {
                     channel: channel.as_str().to_owned(),
                     ..OmniChannelTelemetry::default()
@@ -737,14 +760,14 @@ impl OmniTelemetryState {
         }
     }
 
-    fn record_push(&self, channel: OmniChannel, ok: bool) {
+    fn record_push(&self, channel: &OmniChannel, ok: bool) {
         let now_ms = now_epoch_ms();
         let mut guard = self
             .channels
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         let row = guard
-            .entry(channel)
+            .entry(channel.clone())
             .or_insert_with(|| OmniChannelTelemetry {
                 channel: channel.as_str().to_owned(),
                 ..OmniChannelTelemetry::default()
@@ -794,6 +817,7 @@ pub struct OmniRuntime<A, S> {
     cluster: Option<Arc<ClusterNode>>,
     file_cache: Option<FileIdCache<S>>,
     push_sinks: RwLock<BTreeMap<OmniChannel, Arc<dyn OmniPushSink>>>,
+    channel_capabilities: RwLock<BTreeMap<ChannelId, ChannelCapabilities>>,
     telemetry: Arc<OmniTelemetryState>,
 }
 
@@ -818,6 +842,7 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
             cluster: None,
             file_cache: None,
             push_sinks: RwLock::new(BTreeMap::new()),
+            channel_capabilities: RwLock::new(BTreeMap::new()),
             telemetry: Arc::new(OmniTelemetryState::default()),
         }
     }
@@ -912,6 +937,39 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(channel, sink);
+    }
+
+    /// Register an open [`OmniChannelAdapter`], binding both its outbound push sink and its
+    /// declared [`ChannelCapabilities`] for automatic UI/form/streaming adaptation.
+    pub fn register_adapter(&self, adapter: Arc<dyn OmniChannelAdapter>) {
+        let channel = adapter.channel_id();
+        let caps = adapter.capabilities();
+        self.channel_capabilities
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(channel.clone(), caps);
+        let sink: Arc<dyn OmniPushSink> = adapter;
+        self.register_push_sink(channel, sink);
+    }
+
+    /// Register or override [`ChannelCapabilities`] for `channel`.
+    pub fn register_capabilities(&self, channel: ChannelId, caps: ChannelCapabilities) {
+        self.channel_capabilities
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(channel, caps);
+    }
+
+    /// Look up effective [`ChannelCapabilities`] for `channel` (registered adapter overrides
+    /// take precedence over built-in defaults).
+    #[must_use]
+    pub fn capabilities_for(&self, channel: &ChannelId) -> ChannelCapabilities {
+        self.channel_capabilities
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(channel)
+            .cloned()
+            .unwrap_or_else(|| ChannelCapabilities::for_channel(channel))
     }
 
     /// Borrow the attached [`OmniI18n`] translator.
@@ -1026,7 +1084,7 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
         {
             let res = self.handle_builtin_link(peer, args, scope).await?;
             self.telemetry
-                .record_turn(source_channel, &res.replies, &res.key, true);
+                .record_turn(&source_channel, &res.replies, &res.key, true);
             self.notify_subscribers(&res, source_channel);
             return Ok(res);
         }
@@ -1063,7 +1121,7 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
             replies,
         };
         self.telemetry
-            .record_turn(source_channel, &result.replies, &result.key, true);
+            .record_turn(&source_channel, &result.replies, &result.key, true);
         self.notify_subscribers(&result, source_channel);
         Ok(result)
     }
@@ -1098,21 +1156,19 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
                 .cloned();
             if let Some(sink) = sink {
                 match sink.deliver_push(peer, &replies).await {
-                    Ok(()) => self.telemetry.record_push(peer.channel(), true),
+                    Ok(()) => self.telemetry.record_push(peer.channel_ref(), true),
                     Err(err) => {
-                        self.telemetry.record_push(peer.channel(), false);
+                        self.telemetry.record_push(peer.channel_ref(), false);
                         return Err(OmniError::Push(err));
                     }
                 }
             } else {
-                self.telemetry.record_push(peer.channel(), true);
+                self.telemetry.record_push(peer.channel_ref(), true);
             }
         }
 
         let turn_id = self.next_turn_id.fetch_add(1, Ordering::Relaxed);
-        let source_channel = targets
-            .first()
-            .map_or(OmniChannel::Web, ChannelPeer::channel);
+        let source_channel = targets.first().map_or(ChannelId::WEB, ChannelPeer::channel);
         let result = OmniTurnResult {
             turn_id,
             key,
@@ -1168,9 +1224,14 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
             let seq = match admit {
                 AdmitOutcome::Accepted { seq, .. } | AdmitOutcome::Duplicate { seq, .. } => seq,
             };
+            let caps = self.capabilities_for(peer.channel_ref());
             let mut effects = Vec::new();
             for reply in replies {
-                effects.extend(reply.to_outbox_specs(peer.channel(), &peer.conversation_id));
+                effects.extend(reply.to_outbox_specs_with_capabilities(
+                    peer.channel_ref(),
+                    &caps,
+                    &peer.conversation_id,
+                ));
             }
             let _ = durable
                 .host
@@ -1440,21 +1501,12 @@ fn parse_omni_key_string(raw: &str) -> OmniKey {
     if let Some(acc) = raw.strip_prefix("account:") {
         return OmniKey::LinkedAccount(acc.to_owned());
     }
-    if let Some(scope) = raw.strip_prefix("telegram:") {
+    if let Some((prefix, scope)) = raw.split_once(':')
+        && !prefix.is_empty()
+        && !scope.is_empty()
+    {
         return OmniKey::PerChannel {
-            channel: OmniChannel::Telegram,
-            scope: scope.to_owned(),
-        };
-    }
-    if let Some(scope) = raw.strip_prefix("discord:") {
-        return OmniKey::PerChannel {
-            channel: OmniChannel::Discord,
-            scope: scope.to_owned(),
-        };
-    }
-    if let Some(scope) = raw.strip_prefix("web:") {
-        return OmniKey::PerChannel {
-            channel: OmniChannel::Web,
+            channel: ChannelId::new(prefix),
             scope: scope.to_owned(),
         };
     }
@@ -1518,7 +1570,7 @@ pub fn telegram_event_from_update(update: &Update) -> Option<(ChannelPeer, OmniE
             attachments.push(OmniAttachment {
                 kind: OmniAttachmentKind::Photo,
                 source: OmniMediaSource::ChannelFileId {
-                    channel: OmniChannel::Telegram,
+                    channel: ChannelId::TELEGRAM,
                     file_id: best.file_id.clone(),
                 },
                 caption: msg.caption.clone(),
@@ -1528,7 +1580,7 @@ pub fn telegram_event_from_update(update: &Update) -> Option<(ChannelPeer, OmniE
             attachments.push(OmniAttachment {
                 kind: OmniAttachmentKind::Document,
                 source: OmniMediaSource::ChannelFileId {
-                    channel: OmniChannel::Telegram,
+                    channel: ChannelId::TELEGRAM,
                     file_id: doc.file_id.clone(),
                 },
                 caption: msg.caption.clone(),
@@ -1538,7 +1590,7 @@ pub fn telegram_event_from_update(update: &Update) -> Option<(ChannelPeer, OmniE
             attachments.push(OmniAttachment {
                 kind: OmniAttachmentKind::Voice,
                 source: OmniMediaSource::ChannelFileId {
-                    channel: OmniChannel::Telegram,
+                    channel: ChannelId::TELEGRAM,
                     file_id: voice.file_id.clone(),
                 },
                 caption: msg.caption.clone(),
@@ -1548,7 +1600,7 @@ pub fn telegram_event_from_update(update: &Update) -> Option<(ChannelPeer, OmniE
             attachments.push(OmniAttachment {
                 kind: OmniAttachmentKind::Audio,
                 source: OmniMediaSource::ChannelFileId {
-                    channel: OmniChannel::Telegram,
+                    channel: ChannelId::TELEGRAM,
                     file_id: audio.file_id.clone(),
                 },
                 caption: msg.caption.clone(),
@@ -1614,7 +1666,7 @@ pub fn telegram_event_from_update(update: &Update) -> Option<(ChannelPeer, OmniE
 pub fn discord_event_from_interaction(
     env: &InteractionEnvelope,
 ) -> Option<(ChannelPeer, OmniEvent, Value)> {
-    let channel_id = env.channel_id.map_or(0, ChannelId::get);
+    let channel_id = env.channel_id.map_or(0, DiscordChannelId::get);
     let mut peer = ChannelPeer::discord(
         env.guild_id.map(GuildId::get),
         channel_id,

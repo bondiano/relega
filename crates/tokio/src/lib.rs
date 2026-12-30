@@ -85,7 +85,8 @@ pub use multibot::{
 };
 #[cfg(feature = "telegram")]
 pub use polling::{
-    DurableIngress, IngressAdmission, PollError, Polling, Progress, Retry, Running, Source, Status,
+    DurableIngress, IngressAdmission, PollError, Polling, PollingAckMode, Progress, Retry, Running,
+    Source, Status,
 };
 #[cfg(feature = "telegram")]
 pub use roles::{RoleChecker, RoleDenied, RoleGrant, RoleGuardLayer, RoleTarget, role_guard};

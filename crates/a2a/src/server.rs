@@ -4,7 +4,7 @@
 //!   `tasks/send`, `tasks/sendSubscribe` (live SSE streaming), `tasks/get`, and `tasks/cancel`.
 //!
 //! Every A2A `task_id` maps deterministically to durable run ID `a2a:<task_id>` and actor key
-//! `OmniKey::PerChannel { channel: OmniChannel::Web, scope: "a2a:<task_id>" }`, so task state,
+//! `OmniKey::PerChannel { channel: ChannelId::WEB, scope: "a2a:<task_id>" }`, so task state,
 //! artifacts, and crash recovery inherit Relega's full `DurableHost` guarantees.
 
 use std::collections::BTreeSet;
@@ -648,8 +648,8 @@ fn build_task_from_state(task_id: &str, state: &AgentRunState, canceled: bool) -
 fn extract_history(state: &AgentRunState) -> Vec<A2aMessage> {
     let mut out = Vec::new();
     for msg in &state.memory.messages {
-        if let ChatMessage::User { content } = msg {
-            out.push(A2aMessage::user_text(content.clone()));
+        if matches!(msg, ChatMessage::User { .. }) {
+            out.push(A2aMessage::user_text(msg.text_content()));
         } else if let ChatMessage::Assistant {
             content: Some(text),
             ..

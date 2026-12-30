@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use relega_agent::{
     AgentError, AgentRunState, AgentTurnOutcome, ChatMessage, DurableAgentRunner, LlmProvider,
-    LlmRequest, extract_json_payload,
+    LlmRequest, PromptCachePolicy, extract_json_payload,
 };
 use relega_omni::{ChannelPeer, OmniKey};
 use relega_storage::DurableHost;
@@ -212,6 +212,8 @@ impl<P: LlmProvider + 'static> EvalJudge for LlmEvalJudge<P> {
                     temperature: Some(0.0),
                     max_tokens: Some(256),
                     traceparent: None,
+                    cache_policy: PromptCachePolicy::Disabled,
+                    reasoning_budget_tokens: None,
                 })
                 .await
                 .map_err(|err| err.to_string())?;

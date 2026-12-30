@@ -15,6 +15,9 @@ pub struct AgentBudget {
     pub max_input_tokens: u64,
     /// Maximum cumulative output/completion tokens (default: `16_000`).
     pub max_output_tokens: u64,
+    /// Optional ceiling on cumulative reasoning/thinking tokens (`0` = unlimited, default `0`).
+    #[serde(default)]
+    pub max_reasoning_tokens: u64,
     /// Maximum cumulative estimated cost in microdollars (`$1.00 = 1_000_000`, default: `$0.50`).
     pub max_cost_microdollars: u64,
     /// Maximum wall-clock execution duration in milliseconds (default: `120_000` = 2 min).
@@ -30,6 +33,7 @@ impl Default for AgentBudget {
             max_steps: 12,
             max_input_tokens: 100_000,
             max_output_tokens: 16_000,
+            max_reasoning_tokens: 0,
             max_cost_microdollars: 500_000,
             max_wall_time_ms: 120_000,
             max_identical_tool_calls: 3,
@@ -62,6 +66,14 @@ pub enum BudgetViolation {
     #[error("agent exceeded max_output_tokens ({used} > {limit})")]
     MaxOutputTokensExceeded {
         /// Tokens generated.
+        used: u64,
+        /// Configured limit.
+        limit: u64,
+    },
+    /// Cumulative reasoning/thinking tokens exceeded `max_reasoning_tokens`.
+    #[error("agent exceeded max_reasoning_tokens ({used} > {limit})")]
+    MaxReasoningTokensExceeded {
+        /// Reasoning tokens consumed.
         used: u64,
         /// Configured limit.
         limit: u64,
@@ -99,8 +111,14 @@ pub struct BudgetUsage {
     pub steps: u32,
     /// Total input tokens recorded across all LLM calls.
     pub input_tokens: u64,
+    /// Total cached prompt input tokens billed at reduced cache-hit rates.
+    #[serde(default)]
+    pub cached_input_tokens: u64,
     /// Total output tokens recorded across all LLM calls.
     pub output_tokens: u64,
+    /// Total extended-thinking / reasoning tokens recorded across all LLM calls.
+    #[serde(default)]
+    pub reasoning_tokens: u64,
     /// Total estimated cost in microdollars.
     pub cost_microdollars: u64,
     /// Run start timestamp (epoch milliseconds).
@@ -151,9 +169,25 @@ impl BudgetUsage {
         output_tokens: u64,
         cost_microdollars: u64,
     ) -> Result<(), BudgetViolation> {
+        self.record_llm_usage(budget, input_tokens, 0, output_tokens, 0, cost_microdollars)
+    }
+
+    /// Record full token accounting (including `cached_input_tokens` and `reasoning_tokens`)
+    /// from one completed LLM call and enforce all budget ceilings.
+    pub fn record_llm_usage(
+        &mut self,
+        budget: &AgentBudget,
+        input_tokens: u64,
+        cached_input_tokens: u64,
+        output_tokens: u64,
+        reasoning_tokens: u64,
+        cost_microdollars: u64,
+    ) -> Result<(), BudgetViolation> {
         self.steps = self.steps.saturating_add(1);
         self.input_tokens = self.input_tokens.saturating_add(input_tokens);
+        self.cached_input_tokens = self.cached_input_tokens.saturating_add(cached_input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(output_tokens);
+        self.reasoning_tokens = self.reasoning_tokens.saturating_add(reasoning_tokens);
         self.cost_microdollars = self.cost_microdollars.saturating_add(cost_microdollars);
 
         if budget.max_input_tokens > 0 && self.input_tokens > budget.max_input_tokens {
@@ -166,6 +200,12 @@ impl BudgetUsage {
             return Err(BudgetViolation::MaxOutputTokensExceeded {
                 used: self.output_tokens,
                 limit: budget.max_output_tokens,
+            });
+        }
+        if budget.max_reasoning_tokens > 0 && self.reasoning_tokens > budget.max_reasoning_tokens {
+            return Err(BudgetViolation::MaxReasoningTokensExceeded {
+                used: self.reasoning_tokens,
+                limit: budget.max_reasoning_tokens,
             });
         }
         if budget.max_cost_microdollars > 0 && self.cost_microdollars > budget.max_cost_microdollars

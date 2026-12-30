@@ -1,0 +1,17 @@
+apiVersion: v2
+name: relega
+description: Production Helm chart for Relega stateful bots, durable AI agents, and replicated relega-cluster-net Paxos StatefulSets
+type: application
+version: 0.3.0
+appVersion: "0.3.0"
+home: https://bondiano.github.io/relega/
+sources:
+  - https://github.com/bondiano/relega
+keywords:
+  - rust
+  - actors
+  - telegram
+  - discord
+  - slack
+  - ai-agents
+  - paxos

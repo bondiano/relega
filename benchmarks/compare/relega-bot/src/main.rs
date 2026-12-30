@@ -1,17 +1,25 @@
 use std::env;
 use std::error::Error;
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use relega_axum::webhook_router;
 use relega_core::bot::{Bot, Change, Program, Provides};
+use relega_core::messaging::DeliveryPolicy;
 use relega_core::router::{Command, Res, Router as BotRouter, Text, callback_prefix, command, text};
-use relega_telegram_client::model::CallbackQuery;
+use relega_sqlite::SqliteDurableHost;
+use relega_storage::{AdmitOutcome, AdmitRequest, DurableError, SystemClock};
+use relega_telegram_client::model::{CallbackQuery, MaybeInaccessibleMessage, Update};
 use relega_telegram_client::requests::{AnswerCallbackQuery, SendMessage};
 use relega_telegram_client::{Client, ClientError, Execute};
 use relega_telegram_reqwest::{ReqwestTransport, Telegram, TransportError};
 use relega_telegram_types::target::ChatTarget;
-use relega_tokio::{AckBoundary, Polling, Registry, SecretToken, WebhookConfig, WebhookHandle};
+use relega_tokio::{
+    AckBoundary, DurableIngress, IngressAdmission, IngressFuture, Polling, PollingAckMode,
+    Registry, SecretToken, WebhookConfig, WebhookHandle,
+};
 use tokio::net::TcpListener;
 use tokio::signal::ctrl_c;
 
@@ -23,6 +31,61 @@ struct Deps {
 impl Provides<Telegram> for Deps {
     fn provide(&self) -> &Telegram {
         &self.api
+    }
+}
+
+struct SqlitePollingIngress {
+    host: Arc<SqliteDurableHost<SystemClock>>,
+    stream: String,
+}
+
+impl DurableIngress for SqlitePollingIngress {
+    fn admit<'a>(
+        &'a self,
+        update: &'a Update,
+    ) -> IngressFuture<'a, Result<IngressAdmission, String>> {
+        Box::pin(async move {
+            let payload = serde_json::to_vec(update).map_err(|e| e.to_string())?;
+            let chat_id = update
+                .message
+                .as_ref()
+                .map(|m| m.chat.id)
+                .or_else(|| {
+                    update
+                        .callback_query
+                        .as_ref()
+                        .and_then(|c| c.message.as_deref())
+                        .map(|m| match m {
+                            MaybeInaccessibleMessage::Message(msg) => msg.chat.id,
+                            MaybeInaccessibleMessage::Inaccessible(msg) => msg.chat.id,
+                            _ => 0,
+                        })
+                })
+                .unwrap_or(0);
+            match self.host.admit(&AdmitRequest {
+                address: format!("tg:bench:{chat_id}"),
+                receipt_key: format!("tg:bench:{}", update.update_id),
+                codec: String::from("telegram/update/v1"),
+                payload,
+                policy: DeliveryPolicy::EffectivelyOnce,
+                source_id: Some(update.update_id),
+                source_stream: Some(self.stream.clone()),
+                inbox_capacity: 512,
+            }) {
+                Ok(AdmitOutcome::Accepted { .. }) => Ok(IngressAdmission::Accepted),
+                Ok(AdmitOutcome::Duplicate { .. }) => Ok(IngressAdmission::Duplicate),
+                Err(DurableError::InboxFull) => Ok(IngressAdmission::Full),
+                Err(err) => Err(err.to_string()),
+            }
+        })
+    }
+
+    fn confirm_offset(&self, next_offset: i64) -> IngressFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.host
+                .confirm_source_offset(&self.stream, next_offset)
+                .map_err(|e| e.to_string())
+        })
     }
 }
 
@@ -69,6 +132,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let listen: SocketAddr = env::var("WEBHOOK_LISTEN")
         .unwrap_or_else(|_| String::from("127.0.0.1:8091"))
         .parse()?;
+    let max_in_flight: usize = env::var("POLLING_MAX_IN_FLIGHT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512);
 
     let transport = ReqwestTransport::builder(token)
         .base_url(api_base)
@@ -83,25 +150,62 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let program = Bot::new(Deps { api: api.clone() }).plugin(router);
     let actors = Registry::new(program, || ())
         .max_actors(2_048)
-        .max_in_flight(512)
+        .max_in_flight(max_in_flight)
         .mailbox_capacity(256)
         .start()?;
 
-    if mode == "polling" {
-        let mut polling = Polling::new(api, actors).timeout(1).start()?;
-        ctrl_c().await?;
-        polling.stop();
-        let _ = polling.wait().await;
-    } else {
-        let config = WebhookConfig::new("https://bench.local", "/webhook")
-            .secret_token(SecretToken::try_new(secret)?)
-            .ack_boundary(AckBoundary::InMemory {
-                allow_webhook_reply: false,
-            });
-        let handle = WebhookHandle::new(actors.clone(), config)?;
-        let app = webhook_router(handle);
-        let listener = TcpListener::bind(listen).await?;
-        axum::serve(listener, app).await?;
+    match mode.as_str() {
+        "polling" => {
+            let mut polling = Polling::new(api, actors)
+                .timeout(1)
+                .ack_mode(PollingAckMode::OnCompleteBarrier)
+                .start()?;
+            ctrl_c().await?;
+            polling.stop();
+            let _ = polling.wait().await;
+        }
+        "polling-inmemory-pipelined" => {
+            let mut polling = Polling::new(api, actors)
+                .timeout(1)
+                .ack_mode(PollingAckMode::InMemoryPipelined { max_in_flight })
+                .start()?;
+            ctrl_c().await?;
+            polling.stop();
+            let _ = polling.wait().await;
+        }
+        "polling-durable-pipelined" => {
+            let db_path: PathBuf = env::var("POLLING_SQLITE_PATH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| {
+                    env::temp_dir().join(format!("relega-bench-polling-{}.db", std::process::id()))
+                });
+            let _ = std::fs::remove_file(&db_path);
+            let host = Arc::new(SqliteDurableHost::open(&db_path)?);
+            let ingress = SqlitePollingIngress {
+                host,
+                stream: String::from("bench:polling"),
+            };
+            let mut polling = Polling::new(api, actors)
+                .timeout(1)
+                .durable_ingress(ingress)
+                .ack_mode(PollingAckMode::DurablePipelined { max_in_flight })
+                .start()?;
+            ctrl_c().await?;
+            polling.stop();
+            let _ = polling.wait().await;
+            let _ = std::fs::remove_file(&db_path);
+        }
+        _ => {
+            let config = WebhookConfig::new("https://bench.local", "/webhook")
+                .secret_token(SecretToken::try_new(secret)?)
+                .ack_boundary(AckBoundary::InMemory {
+                    allow_webhook_reply: false,
+                });
+            let handle = WebhookHandle::new(actors.clone(), config)?;
+            let app = webhook_router(handle);
+            let listener = TcpListener::bind(listen).await?;
+            axum::serve(listener, app).await?;
+        }
     }
     Ok(())
 }
