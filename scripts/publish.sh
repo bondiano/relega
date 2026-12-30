@@ -6,10 +6,10 @@ set -euo pipefail
 # Usage:
 #   ./scripts/publish.sh --list       # Print exact topological publish order
 #   ./scripts/publish.sh --dry-run    # Verify packaging for all 43 crates + dry-run publish for leaf crates
-#   ./scripts/publish.sh --execute    # Publish all 43 crates in strict DAG order (requires CARGO_REGISTRY_TOKEN)
+#   ./scripts/publish.sh --execute    # Publish all 43 crates in strict DAG order (uses CARGO_REGISTRY_TOKEN or ~/.cargo/credentials.toml)
 #
 # Environment variables:
-#   PUBLISH_DELAY_SECS=20   Seconds to sleep after each newly published crate for sparse-index propagation
+#   PUBLISH_DELAY_SECS=5    Minimum seconds to wait after sparse-index visibility (default: 5)
 #   ALLOW_DIRTY=0           Set to 1 to pass --allow-dirty during local pre-commit checks
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,7 +30,7 @@ case "${1:---dry-run}" in
     ;;
 esac
 
-PUBLISH_DELAY_SECS="${PUBLISH_DELAY_SECS:-20}"
+PUBLISH_DELAY_SECS="${PUBLISH_DELAY_SECS:-5}"
 EXTRA_FLAGS=()
 if [[ "${ALLOW_DIRTY:-0}" == "1" ]]; then
   EXTRA_FLAGS+=(--allow-dirty)
@@ -46,34 +46,36 @@ LEAF_CRATES=(
   relega-cli
 )
 
-# All 43 publishable crates in strict dependency order
+# All 43 publishable crates in strict dependency order.
+# New crates that unblock dependents (`relega-inspect-wire`, `relega-otel`, `relega-agent`,
+# `relega-a2a`, `relega-mcp`, `relega-voice`) are interleaved naturally so crates.io
+# rate-limit windows overlap with existing crate publishes.
 ALL_CRATES=(
-  # Tier 0: leaves
+  # Tier 0: leaves (existing first, then core chain)
   relega-telegram-types
   relega-discord-types
   relega-macros
   relega-cluster
-  relega-cli
   # Tier 1: core & low-level clients
   relega-core
+  relega-otel
   relega-telegram-client
   relega-discord-client
   relega-discord-activities
   relega-discord-gateway
   relega-discord-voice
-  relega-otel
   relega-device
-  # Tier 2: storage, HTTP layers, ratelimit, webapp
+  # Tier 2: storage, inspect-wire, HTTP layers, ratelimit, webapp
   relega-storage
+  relega-inspect-wire
   relega-telegram-http
   relega-telegram-webapp
   relega-discord-ratelimit
   relega-discord-cache
-  # Tier 3: concrete backends, transports, runtime, flow, i18n, inspect-wire
+  # Tier 3: concrete backends, transports, runtime, flow, i18n
   relega-sqlite
   relega-postgres
   relega-redis
-  relega-inspect-wire
   relega-telegram-reqwest
   relega-telegram-ureq
   relega-discord-http
@@ -89,16 +91,17 @@ ALL_CRATES=(
   # Tier 5: Discord umbrella & observer
   relega-discord
   relega-observer
-  relega-observer-wasm
   # Tier 6: Omni-Channel & AI agent stack
   relega-omni
   relega-agent
   relega-a2a
   relega-mcp
   relega-voice
-  # Tier 7: testing & top-level umbrella facade
+  # Tier 7: testing, top-level umbrella facade & standalone leaf tools/wasm
   relega-testing
   relega
+  relega-observer-wasm
+  relega-cli
 )
 
 if [[ "$MODE" == "list" ]]; then
@@ -149,17 +152,42 @@ if [[ "$MODE" == "dry-run" ]]; then
     cargo publish --dry-run --locked -p "$crate" "${EXTRA_FLAGS[@]}"
   done
 
-  echo "==> Dry-run succeeded! To publish live to crates.io, set CARGO_REGISTRY_TOKEN and run:"
+  echo "==> Dry-run succeeded! To publish live to crates.io, authenticate with cargo login or CARGO_REGISTRY_TOKEN and run:"
   echo "    ./scripts/publish.sh --execute"
   exit 0
 fi
 
-if [[ -z "${CARGO_REGISTRY_TOKEN:-}" ]]; then
-  echo "ERROR: CARGO_REGISTRY_TOKEN must be set for --execute" >&2
+CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+if [[ -z "${CARGO_REGISTRY_TOKEN:-}" && ! -f "$CARGO_HOME_DIR/credentials.toml" && ! -f "$CARGO_HOME_DIR/credentials" ]]; then
+  echo "ERROR: Set CARGO_REGISTRY_TOKEN or run 'cargo login' before --execute" >&2
   exit 1
 fi
 
-is_published() {
+sparse_index_url() {
+  local crate="$1"
+  local lower
+  lower="$(printf '%s' "$crate" | tr '[:upper:]' '[:lower:]')"
+  local len="${#lower}"
+  if [[ "$len" -eq 1 ]]; then
+    echo "https://index.crates.io/1/${lower}"
+  elif [[ "$len" -eq 2 ]]; then
+    echo "https://index.crates.io/2/${lower}"
+  elif [[ "$len" -eq 3 ]]; then
+    echo "https://index.crates.io/3/${lower:0:1}/${lower}"
+  else
+    echo "https://index.crates.io/${lower:0:2}/${lower:2:2}/${lower}"
+  fi
+}
+
+is_in_sparse_index() {
+  local crate="$1"
+  local version="$2"
+  local url
+  url="$(sparse_index_url "$crate")"
+  curl -fsS -H 'User-Agent: relega-release-script' "$url" 2>/dev/null | grep -Fq "\"vers\":\"${version}\""
+}
+
+is_published_api() {
   local crate="$1"
   local version="$2"
   local status
@@ -167,16 +195,99 @@ is_published() {
   [[ "$status" == "200" ]]
 }
 
+wait_for_sparse_index() {
+  local crate="$1"
+  local version="$2"
+  for _ in $(seq 1 40); do
+    if is_in_sparse_index "$crate" "$version"; then
+      return 0
+    fi
+    sleep 3
+  done
+  echo "  [warn] ${crate}@${version} not yet seen in sparse index after 120s; continuing"
+}
+
+compute_rate_limit_wait_secs() {
+  local log_file="$1"
+  python3 - "$log_file" <<'PY'
+import email.utils, re, sys, time
+text = open(sys.argv[1], errors="replace").read()
+m = re.search(r"try again after ([A-Za-z]{3},\s+\d+\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+GMT)", text)
+if m:
+    dt = email.utils.parsedate_to_datetime(m.group(1))
+    wait = int(dt.timestamp() - time.time()) + 8
+    print(max(wait, 15))
+elif "429 Too Many Requests" in text or "You have published too many" in text:
+    print(65)
+else:
+    print(0)
+PY
+}
+
+publish_one() {
+  local crate="$1"
+  local version="$2"
+  local tmp_log
+  tmp_log="$(mktemp)"
+  trap "rm -f '${tmp_log}'" RETURN
+  local index_retries=0
+
+  while true; do
+    if is_in_sparse_index "$crate" "$version"; then
+      echo "  [skip] ${crate}@${version} already in crates.io sparse index"
+      return 0
+    fi
+    if is_published_api "$crate" "$version"; then
+      echo "  [wait] ${crate}@${version} published on API, waiting for sparse index..."
+      wait_for_sparse_index "$crate" "$version"
+      return 0
+    fi
+
+    echo "  [publish] ${crate}@${version} ($(date -u '+%H:%M:%SZ'))"
+    if cargo publish --locked -p "$crate" "${EXTRA_FLAGS[@]}" >"$tmp_log" 2>&1; then
+      cat "$tmp_log"
+      echo "  [sync] waiting for ${crate}@${version} in crates.io sparse index..."
+      wait_for_sparse_index "$crate" "$version"
+      if [[ "$PUBLISH_DELAY_SECS" -gt 0 ]]; then
+        sleep "$PUBLISH_DELAY_SECS"
+      fi
+      return 0
+    fi
+
+    cat "$tmp_log" >&2
+    if grep -Fq "already exists on crates.io" "$tmp_log"; then
+      wait_for_sparse_index "$crate" "$version"
+      return 0
+    fi
+
+    local wait_secs
+    wait_secs="$(compute_rate_limit_wait_secs "$tmp_log")"
+    if [[ "$wait_secs" -gt 0 ]]; then
+      echo "  [rate-limit] crates.io asked to wait ${wait_secs}s before retrying ${crate}@${version} ($(date -u '+%H:%M:%SZ'))"
+      sleep "$wait_secs"
+      continue
+    fi
+
+    if grep -Fq "no matching package named" "$tmp_log" || grep -Fq "failed to select a version for" "$tmp_log"; then
+      index_retries=$((index_retries + 1))
+      if [[ "$index_retries" -le 8 ]]; then
+        echo "  [index-lag] dependency not yet resolved by cargo index (attempt ${index_retries}/8); waiting 15s..."
+        sleep 15
+        continue
+      fi
+    fi
+
+    echo "ERROR: cargo publish failed for ${crate}@${version}" >&2
+    return 1
+  done
+}
+
+idx=0
+total="${#ALL_CRATES[@]}"
 for crate in "${ALL_CRATES[@]}"; do
-  if is_published "$crate" "$VERSION"; then
-    echo "  [skip] ${crate}@${VERSION} already published on crates.io"
-    continue
-  fi
-  echo "  [publish] ${crate}@${VERSION}"
-  cargo publish --locked -p "$crate" "${EXTRA_FLAGS[@]}"
-  if [[ "$PUBLISH_DELAY_SECS" -gt 0 ]]; then
-    sleep "$PUBLISH_DELAY_SECS"
-  fi
+  idx=$((idx + 1))
+  echo "=== [${idx}/${total}] ${crate}@${VERSION} ==="
+  publish_one "$crate" "$VERSION"
 done
 
-echo "==> All ${#ALL_CRATES[@]} crates published at version ${VERSION}."
+echo "==> All ${total} crates published at version ${VERSION}!"
