@@ -180,6 +180,7 @@ export default defineConfig({
           collapsed: true,
           items: [
             { slug: 'docs/testing' },
+            { slug: 'docs/benchmarks' },
             { slug: 'docs/operations' },
           ],
         },

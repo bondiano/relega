@@ -7,6 +7,18 @@ sidebar:
 
 Все команды запускаются из корня репозитория. Псевдонимы `cargo relega` и `cargo xtask` настроены в [`.cargo/config.toml`](https://github.com/bondiano/relega/blob/main/.cargo/config.toml). Рецепты в [`justfile`](https://github.com/bondiano/relega/blob/main/justfile) запускают те же проверки.
 
+## Генератор проектов (`relega-cli`)
+
+Чтобы создать новый автономный проект на Relega за пределами репозитория, установите или запустите [`relega-cli`](https://github.com/bondiano/relega/blob/main/crates/cli/README.md) (бинарник `relega`):
+
+```sh
+cargo install relega-cli
+relega new my-bot --template telegram   # шаблоны: telegram | discord | omni | agent
+cd my-bot && relega doctor              # проверка тулчейна, переменных окружения и фич
+```
+
+Доступные шаблоны `--template`: `telegram` (Bot API 10.5 + `BotCommands` + офлайн-тест), `discord` (нативный Discord v10 + `SlashCommands` + `ui!`), `omni` (общий `OmniActor` для Telegram, Discord и Web) и `agent` (`DurableAgentRunner` + `ToolRegistry` + подтверждение HITL). Флаги `--storage memory|sqlite|postgres|redis` и `--ci` сразу добавляют подключение хранилища и базовый GitHub Actions CI.
+
 <a id="behavior"></a>
 
 ## Проверка конкретного поведения

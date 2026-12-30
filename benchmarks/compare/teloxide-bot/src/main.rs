@@ -48,7 +48,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
             Ok::<(), std::convert::Infallible>(())
         });
         Dispatcher::builder(bot, handler)
-            .enable_ctrlc_handler()
             .build()
             .dispatch()
             .await;

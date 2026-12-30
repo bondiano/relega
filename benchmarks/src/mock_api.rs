@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
+use std::str;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -781,7 +782,7 @@ async fn handle_bench_stats(State(state): State<Arc<SharedState>>) -> Response {
 
 async fn handle_bot_api(
     State(state): State<Arc<SharedState>>,
-    Path((token, method)): Path<(String, String)>,
+    Path((token, raw_method)): Path<(String, String)>,
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
     body: Bytes,
@@ -789,6 +790,10 @@ async fn handle_bot_api(
     if !state.config.accept_any_token && token != state.config.bot_token {
         return telegram_error_response(StatusCode::UNAUTHORIZED, 401, "Unauthorized", None);
     }
+
+    // Telegram Bot API treats method names case-insensitively (for example teloxide sends
+    // `SendMessage` / `GetUpdates`, while other clients send `sendMessage` / `getUpdates`).
+    let method = normalize_method_name(&raw_method);
 
     let params = decode_params(&headers, &body, &query);
     {
@@ -798,9 +803,15 @@ async fn handle_bot_api(
 
     match method.as_str() {
         "getMe" => {
+            let bot_id = state
+                .config
+                .bot_token
+                .split_once(':')
+                .and_then(|(id, _)| id.parse::<i64>().ok())
+                .unwrap_or(100_000);
             let payload = json!({
                 "ok": true,
-                "result": bot_full_info_json(100_000, &state.config.bot_username)
+                "result": bot_full_info_json(bot_id, &state.config.bot_username)
             });
             json_value_response(StatusCode::OK, &payload)
         }
@@ -973,6 +984,14 @@ async fn handle_outbound_mutation(
     }
 }
 
+fn normalize_method_name(raw: &str) -> String {
+    let mut bytes = raw.as_bytes().to_vec();
+    if let Some(first) = bytes.first_mut() {
+        first.make_ascii_lowercase();
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| raw.to_owned())
+}
+
 fn compute_deterministic_delay(seq: u64, base: Duration, max_jitter: Duration) -> Duration {
     if max_jitter.is_zero() {
         return base;
@@ -1003,6 +1022,11 @@ fn decode_params(headers: &HeaderMap, body: &Bytes, query: &HashMap<String, Stri
             }
             return Value::Object(map);
         }
+        if content_type.contains("multipart/form-data")
+            && let Some(val) = decode_multipart(content_type, body)
+        {
+            return val;
+        }
         if let Ok(val) = serde_json::from_slice::<Value>(body) {
             return val;
         }
@@ -1015,6 +1039,37 @@ fn decode_params(headers: &HeaderMap, body: &Bytes, query: &HashMap<String, Stri
         return Value::Object(map);
     }
     Value::Object(serde_json::Map::new())
+}
+
+fn decode_multipart(content_type: &str, body: &Bytes) -> Option<Value> {
+    let boundary = content_type.split(';').find_map(|part| {
+        let trimmed = part.trim();
+        trimmed
+            .strip_prefix("boundary=")
+            .map(|b| b.trim_matches('"'))
+    })?;
+    let raw = str::from_utf8(body).ok()?;
+    let delim = format!("--{boundary}");
+    let mut map = serde_json::Map::new();
+    for segment in raw.split(&delim) {
+        let segment = segment.trim_start_matches("\r\n");
+        if segment.is_empty() || segment.starts_with("--") {
+            continue;
+        }
+        let Some((headers_part, value_part)) = segment.split_once("\r\n\r\n") else {
+            continue;
+        };
+        let Some(name) = headers_part.split(';').find_map(|item| {
+            item.trim()
+                .strip_prefix("name=")
+                .map(|n| n.trim_matches('"'))
+        }) else {
+            continue;
+        };
+        let value = value_part.trim_end_matches("\r\n");
+        map.insert(name.to_owned(), Value::String(value.to_owned()));
+    }
+    Some(Value::Object(map))
 }
 
 fn percent_decode(input: &[u8]) -> String {

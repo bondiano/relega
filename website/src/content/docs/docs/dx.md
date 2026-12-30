@@ -7,6 +7,18 @@ sidebar:
 
 All commands run from the repository root. The `cargo relega` and `cargo xtask` aliases are configured in [`.cargo/config.toml`](https://github.com/bondiano/relega/blob/main/.cargo/config.toml). Recipes in [`justfile`](https://github.com/bondiano/relega/blob/main/justfile) run the same checks.
 
+## Project scaffolding CLI (`relega-cli`)
+
+To scaffold a new standalone Relega application outside this workspace, install or run [`relega-cli`](https://github.com/bondiano/relega/blob/main/crates/cli/README.md) (binary `relega`):
+
+```sh
+cargo install relega-cli
+relega new my-bot --template telegram   # templates: telegram | discord | omni | agent
+cd my-bot && relega doctor              # inspect toolchain, env vars, and feature flags
+```
+
+Available `--template` presets: `telegram` (Bot API 10.5 + `BotCommands` + offline test), `discord` (native Discord v10 + `SlashCommands` + `ui!`), `omni` (shared `OmniActor` on Telegram, Discord & Web), and `agent` (`DurableAgentRunner` + `ToolRegistry` + HITL approval). Use `--storage memory|sqlite|postgres|redis` and `--ci` to include storage wiring and GitHub Actions CI.
+
 <a id="behavior"></a>
 
 ## Check a behavior

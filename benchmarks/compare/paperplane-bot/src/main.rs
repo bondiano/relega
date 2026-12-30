@@ -24,7 +24,7 @@ async fn main() -> paperplane::Result<()> {
         .unwrap_or_else(|_| String::from("127.0.0.1:8094"))
         .parse()?;
 
-    let bot = Bot::builder(Token::new(token)?).api_url(api_base).build();
+    let bot = Bot::builder(Token::parse(token)?).api_url(api_base).build();
     let router = Router::new()
         .message(any(), on_message)
         .callback_query(any(), on_callback);
@@ -37,7 +37,7 @@ async fn main() -> paperplane::Result<()> {
             .webhook(bot, format!("http://{listen}/webhook"))
             .background(true)
             .prepare()?;
-        let app = handler.into_router();
+        let app = axum::Router::new().nest("/webhook", handler.into_router());
         let listener = TcpListener::bind(listen).await?;
         axum::serve(listener, app).await?;
     }

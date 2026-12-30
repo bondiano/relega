@@ -237,8 +237,10 @@ Every example runs locally with zero external tokens or databases ([all 13 examp
 ## Documentation
 
 - **Book:** [English](https://bondiano.github.io/relega/) · [Русский](https://bondiano.github.io/relega/ru/) · [Docs Hub](https://bondiano.github.io/relega/docs/) · [Interactive Atlas](https://bondiano.github.io/relega/atlas/)
-- **Migrate from:** [teloxide](https://bondiano.github.io/relega/docs/migration-from-teloxide/) · [aiogram v3](https://bondiano.github.io/relega/docs/migration-from-aiogram/) · [grammY](https://bondiano.github.io/relega/docs/migration-from-grammy/) · [Telega](https://bondiano.github.io/relega/docs/migration-from-telega/)
-- **AI & Observability:** [Durable AI Agents](https://bondiano.github.io/relega/docs/agents/) · [Bidirectional MCP](https://bondiano.github.io/relega/docs/mcp/) · [OpenTelemetry (`gen_ai.*`)](https://bondiano.github.io/relega/docs/otel/)
+- **CLI Scaffolding:** `cargo install relega-cli && relega new my-bot --template telegram|discord|omni|agent` ([`crates/cli`](https://github.com/bondiano/relega/blob/main/crates/cli/README.md))
+- **Benchmarks:** [6-Framework Comparison & S1–S6 Scenarios](https://bondiano.github.io/relega/docs/benchmarks/) (`relega-bench` vs teloxide, telers, paperplane-tg, grammY, aiogram)
+- **Migrate from:** [teloxide](https://bondiano.github.io/relega/docs/migration-from-teloxide/) · [aiogram v3](https://bondiano.github.io/relega/docs/migration-from-aiogram/) · [grammY](https://bondiano.github.io/relega/docs/migration-from-grammy/) · [Telega](https://bondiano.github.io/relega/docs/migration-from-telega/) · [serenity / poise](https://bondiano.github.io/relega/docs/migration-from-serenity/) · [discord.js](https://bondiano.github.io/relega/docs/migration-from-discordjs/)
+- **AI & Observability:** [Durable AI Agents](https://bondiano.github.io/relega/docs/agents/) · [Bidirectional MCP](https://bondiano.github.io/relega/docs/mcp/) · [AG-UI & A2A](https://bondiano.github.io/relega/docs/protocols/) · [Voice AI](https://bondiano.github.io/relega/docs/voice/) · [OpenTelemetry (`gen_ai.*`)](https://bondiano.github.io/relega/docs/otel/)
 - **Reference:** [Architecture](https://bondiano.github.io/relega/docs/architecture/) · [Messaging & Recovery](https://bondiano.github.io/relega/docs/messaging/) · [Development](https://bondiano.github.io/relega/docs/dx/) · [LLM Guide](https://bondiano.github.io/relega/docs/llm-guide/) ([`llms.txt`](https://github.com/bondiano/relega/blob/main/llms.txt))
 
 ---

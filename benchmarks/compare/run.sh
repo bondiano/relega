@@ -14,6 +14,7 @@ CHATS="${CHATS:-200}"
 CONNS="${CONNS:-40}"
 WAIT_SECS="${WAIT_SECS:-45}"
 TOKEN="123456:relega_bench_token"
+WEBHOOK_SECRET="relega-bench-secret-token"
 
 mkdir -p "$OUT_DIR"
 
@@ -44,6 +45,7 @@ run_one() {
 
   if [[ "$mode" == "webhook" ]]; then
     BOT_TOKEN="$TOKEN" API_BASE_URL="$api_url" MODE="webhook" WEBHOOK_LISTEN="127.0.0.1:${bot_port}" \
+      WEBHOOK_SECRET="$WEBHOOK_SECRET" \
       "${cmd[@]}" >"$log_out" 2>&1 &
     local bot_pid=$!
     trap "kill $bot_pid >/dev/null 2>&1 || true" RETURN
@@ -59,6 +61,7 @@ run_one() {
       --token "$TOKEN" \
       --mode webhook-load \
       --webhook-url "http://127.0.0.1:${bot_port}/webhook" \
+      --secret "$WEBHOOK_SECRET" \
       --count "$COUNT" \
       --chats "$CHATS" \
       --max-connections "$CONNS" \
