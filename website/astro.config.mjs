@@ -170,6 +170,7 @@ export default defineConfig({
             { slug: 'docs/agents' },
             { slug: 'docs/mcp' },
             { slug: 'docs/protocols' },
+            { slug: 'docs/voice' },
             { slug: 'docs/otel' },
           ],
         },

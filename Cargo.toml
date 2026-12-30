@@ -63,6 +63,7 @@ relega-agent = { path = "crates/agent", version = "0.1.0", default-features = fa
 relega-a2a = { path = "crates/a2a", version = "0.1.0", default-features = false }
 relega-mcp = { path = "crates/mcp", version = "0.1.0", default-features = false }
 relega-otel = { path = "crates/otel", version = "0.1.0" }
+relega-voice = { path = "crates/voice", version = "0.1.0", default-features = false }
 relega-telegram-types = { path = "crates/telegram-types", version = "0.1.0" }
 relega-axum = { path = "crates/axum", version = "0.1.0", default-features = false }
 relega-telegram-client = { path = "crates/telegram-client", version = "0.1.0", default-features = false }
@@ -204,6 +205,13 @@ agui = ["agent", "relega-agent/agui"]
 a2a = ["dep:relega-a2a", "agent"]
 a2a-client = ["a2a", "relega-a2a/client"]
 a2a-server = ["a2a", "relega-a2a/server"]
+voice = ["dep:relega-voice", "agent"]
+voice-opus = ["voice", "relega-voice/opus"]
+voice-webrtc = ["voice", "relega-voice/webrtc"]
+voice-discord = ["voice", "relega-voice/discord"]
+voice-providers = ["voice", "relega-voice/providers"]
+voice-realtime = ["voice", "relega-voice/realtime"]
+voice-all = ["voice-opus", "voice-webrtc", "voice-discord", "voice-providers", "voice-realtime"]
 otel = ["dep:relega-otel", "std"]
 web = ["dep:relega-axum", "relega-axum/ws", "tokio"]
 regex = ["relega-core/regex", "std"]
@@ -228,6 +236,7 @@ relega-agent = { workspace = true, optional = true }
 relega-a2a = { workspace = true, optional = true }
 relega-mcp = { workspace = true, optional = true }
 relega-otel = { workspace = true, optional = true }
+relega-voice = { workspace = true, optional = true }
 relega-telegram-types = { workspace = true, optional = true }
 relega-core = { workspace = true, default-features = false }
 relega-macros.workspace = true

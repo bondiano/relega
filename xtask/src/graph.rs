@@ -149,6 +149,7 @@ pub(super) fn check() -> Result<()> {
         ("relega-a2a", &[], Build::A2a),
         ("relega-mcp", &[], Build::Mcp),
         ("relega-otel", &[], Build::Otel),
+        ("relega-voice", &[], Build::Voice),
     ] {
         let mut tree = command();
         tree.args([
@@ -204,6 +205,7 @@ enum Build {
     A2a,
     Mcp,
     Otel,
+    Voice,
 }
 
 #[expect(
@@ -238,6 +240,7 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             | Build::A2a
             | Build::Mcp
             | Build::Otel
+            | Build::Voice
     ) {
         for name in [
             "relega",
@@ -276,6 +279,7 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             | Build::A2a
             | Build::Mcp
             | Build::Otel
+            | Build::Voice
     ) {
         for name in [
             "relega-discord-types",
@@ -364,10 +368,17 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             }
         }
     }
-    if !matches!(build, Build::Agent | Build::A2a | Build::Mcp) {
+    if !matches!(build, Build::Agent | Build::A2a | Build::Mcp | Build::Voice) {
         for name in ["relega-agent", "rig-core"] {
             if names.contains(name) {
                 bail!("opt-in agent crate leaked into {build:?} build: {package} -> {name}");
+            }
+        }
+    }
+    if !matches!(build, Build::Voice) {
+        for name in ["relega-voice", "str0m", "opus-pure"] {
+            if names.contains(name) {
+                bail!("opt-in voice crate leaked into {build:?} build: {package} -> {name}");
             }
         }
     }
@@ -569,7 +580,7 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
             "relega-sqlite",
             "relega-inspect",
         ],
-        Build::Mcp | Build::A2a => &[
+        Build::Mcp | Build::A2a | Build::Voice => &[
             "relega-telegram-http",
             "relega-telegram-ureq",
             "ureq",
@@ -748,6 +759,33 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                         | "rig-core"
                         | "secrecy"
                         | "subtle"
+                )),
+        ),
+        "relega-voice" => Some(
+            matches!(
+                (kind, to),
+                (
+                    "normal",
+                    "relega-agent"
+                        | "relega-omni"
+                        | "relega-storage"
+                        | "secrecy"
+                        | "serde"
+                        | "serde_json"
+                        | "thiserror"
+                        | "tokio"
+                        | "tracing"
+                ) | ("dev", "pretty_assertions" | "tokio")
+            ) || (kind == "normal"
+                && optional
+                && matches!(
+                    to,
+                    "futures-util"
+                        | "opus-pure"
+                        | "relega-discord-voice"
+                        | "reqwest"
+                        | "str0m"
+                        | "tokio-tungstenite"
                 )),
         ),
         "relega-a2a" => Some(
@@ -1372,6 +1410,7 @@ fn permitted(
                         | "relega-mcp"
                         | "relega-omni"
                         | "relega-otel"
+                        | "relega-voice"
                         | "relega-telegram-client"
                         | "relega-telegram-reqwest"
                         | "relega-telegram-types"
@@ -1539,6 +1578,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-agent"
             | "relega-mcp"
             | "relega-otel"
+            | "relega-voice"
             | "relega-sqlite"
             | "relega-postgres"
             | "relega-redis"
