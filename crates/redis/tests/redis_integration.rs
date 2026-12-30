@@ -16,18 +16,23 @@ use std::time::Duration;
 
 use pretty_assertions::assert_eq;
 use relega_core::bot::{Bot, Change, Context, Plugin, Program as _};
+use relega_core::messaging::{AckStatus, AdmissionLevel, DeliveryPolicy};
 use relega_flow::{
     Flow, FlowEngine, FlowInstance, FlowOutcome, FlowStep, FlowStore as _, KvFlowStore,
     StepDecision, TextStep, WaitInput, WaitKind, callback_step,
 };
-use relega_redis::{RedisConfig, RedisKvStore};
+use relega_redis::{RedisConfig, RedisDurableHost, RedisKvStore};
 use relega_storage::conformance::{ScanOrder, verify_kv_backend_realtime};
 use relega_storage::{
-    BackendErrorKind, CasExpected, CasOutcome, CodecError, DedupScope, FailureLog, FailureMode,
-    KeyValueStore as _, KvScheduleStore, ManualClock, ManualReplayer, OperationLedger, OwnerEpoch,
-    Recurrence, ReplayOutcome, ReservationStore, ReserveOutcome, ScheduleSpec, SessionCodec,
-    SessionScope, SharedStore, StoreKey, VersionedSessionStore, WorkflowDecision, WorkflowMachine,
-    WorkflowState, WorkflowStatus,
+    AdmitOutcome, AdmitRequest, BackendErrorKind, CasExpected, CasOutcome, CheckpointState,
+    CodecError, DedupScope, DurableError, DurableHost as _, EffectStatus, FactSpec, FailureLog,
+    FailureMode, KeyValueStore as _, KvScheduleStore, ManualClock, ManualReplayer, OperationLedger,
+    OutboxSpec, OwnerEpoch, ReconcileAction, Recurrence, ReplayOutcome, ReservationStore,
+    ReserveOutcome, RetentionPolicy, SCHEDULE_INBOX_CODEC, ScheduleOp, ScheduleSpec,
+    ScheduledCommandEnvelope, SessionCodec, SessionScope, SharedStore, StoreKey,
+    StreamRevisionGuard, SubscriberRetentionMode, SubscriptionPoll, TurnCommit, TurnCommitKind,
+    TurnFailure, VersionedSessionStore, WorkflowDecision, WorkflowMachine, WorkflowState,
+    WorkflowStatus,
 };
 use relega_tokio::{
     BackgroundContextFactory, ContextRetryPolicy, JobRunner, OwnerDispatchFn, Registry,
@@ -1347,4 +1352,647 @@ async fn redis_or_valkey_persistent_flow_recovery_back_dedup_and_ttl() {
             .expect("post-timeout load")
             .is_none()
     );
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies full DurableHost parity on live Redis/Valkey: Tx1/Tx2, fencing, outbox Unknown, receipt pruning, subscriptions, 3-phase CRC32 compaction, durable schedules, and diagnostics"
+)]
+#[tokio::test]
+#[ignore = "requires live Redis or Valkey server (run via `cargo relega test backends`)"]
+async fn redis_or_valkey_durable_host_full_parity() {
+    let url = redis_url();
+    let prefix = unique_prefix("durable");
+    let clock = ManualClock::new(100_000);
+    let host_a = RedisDurableHost::connect_with_clock(
+        RedisConfig::new(&url).with_key_prefix(&prefix),
+        clock.clone(),
+    )
+    .await
+    .expect("connect host a");
+    let host_b = RedisDurableHost::connect_with_clock(
+        RedisConfig::new(&url).with_key_prefix(&prefix),
+        clock.clone(),
+    )
+    .await
+    .expect("connect host b");
+
+    assert_eq!(host_a.ping().await.expect("ping"), "PONG");
+
+    // 1. Owner claim & fencing + lexicographical list_actor_addresses.
+    let actor_a1 = host_a
+        .claim_owner("order:10", "worker-a", 1)
+        .await
+        .expect("initial claim");
+    assert_eq!(actor_a1.owner_id, "worker-a");
+    assert_eq!(actor_a1.owner_epoch, 1);
+    assert_eq!(actor_a1.revision, 0);
+    assert_eq!(
+        host_b.claim_owner("order:10", "worker-b", 1).await,
+        Err(DurableError::StaleOwner)
+    );
+    let actor_a2 = host_b
+        .claim_owner("order:10", "worker-b", 2)
+        .await
+        .expect("advance epoch");
+    assert_eq!(actor_a2.owner_id, "worker-b");
+    assert_eq!(actor_a2.owner_epoch, 2);
+    host_a
+        .claim_owner("order:02", "worker-a", 1)
+        .await
+        .expect("claim order:02");
+    host_a
+        .claim_owner("user:1", "worker-a", 1)
+        .await
+        .expect("claim user:1");
+    assert_eq!(
+        host_a
+            .list_actor_addresses("order:")
+            .await
+            .expect("list order prefix"),
+        vec![String::from("order:02"), String::from("order:10")]
+    );
+
+    // 2. Tx1 Admission: BestEffort rejected, dedup, payload conflict, InboxFull.
+    let bad_policy = AdmitRequest {
+        address: String::from("order:10"),
+        receipt_key: String::from("r:bad"),
+        codec: String::from("json"),
+        payload: b"{}".to_vec(),
+        policy: DeliveryPolicy::BestEffort,
+        source_id: None,
+        source_stream: None,
+        inbox_capacity: 2,
+    };
+    assert!(matches!(
+        host_a.admit(&bad_policy).await,
+        Err(DurableError::UnsupportedPolicy(DeliveryPolicy::BestEffort))
+    ));
+
+    let req1 = AdmitRequest {
+        address: String::from("order:10"),
+        receipt_key: String::from("tg:bot:100"),
+        codec: String::from("json"),
+        payload: b"{\"cmd\":\"create\"}".to_vec(),
+        policy: DeliveryPolicy::EffectivelyOnce,
+        source_id: Some(100),
+        source_stream: Some(String::from("tg:bot")),
+        inbox_capacity: 2,
+    };
+    assert_eq!(
+        host_a.admit(&req1).await.expect("admit 1"),
+        AdmitOutcome::Accepted {
+            level: AdmissionLevel::LocalDisk,
+            seq: 1,
+        }
+    );
+    let mut conflict = req1.clone();
+    conflict.payload = b"{\"cmd\":\"tampered\"}".to_vec();
+    assert_eq!(host_a.admit(&conflict).await, Err(DurableError::Conflict));
+
+    let req2 = AdmitRequest {
+        address: String::from("order:10"),
+        receipt_key: String::from("tg:bot:101"),
+        codec: String::from("json"),
+        payload: b"{\"cmd\":\"reject-me\"}".to_vec(),
+        policy: DeliveryPolicy::EffectivelyOnce,
+        source_id: Some(101),
+        source_stream: Some(String::from("tg:bot")),
+        inbox_capacity: 2,
+    };
+    assert_eq!(
+        host_a.admit(&req2).await.expect("admit 2"),
+        AdmitOutcome::Accepted {
+            level: AdmissionLevel::LocalDisk,
+            seq: 2,
+        }
+    );
+    let req3 = AdmitRequest {
+        address: String::from("order:10"),
+        receipt_key: String::from("tg:bot:102"),
+        codec: String::from("json"),
+        payload: b"{\"cmd\":\"overflow\"}".to_vec(),
+        policy: DeliveryPolicy::EffectivelyOnce,
+        source_id: Some(102),
+        source_stream: Some(String::from("tg:bot")),
+        inbox_capacity: 2,
+    };
+    assert_eq!(host_a.admit(&req3).await, Err(DurableError::InboxFull));
+    // Duplicate still succeeds even when inbox is full!
+    assert_eq!(
+        host_a.admit(&req1).await.expect("dup when full"),
+        AdmitOutcome::Duplicate {
+            seq: 1,
+            status: AckStatus::Accepted {
+                level: AdmissionLevel::LocalDisk,
+                seq: 1,
+            },
+            cached_outcome: None,
+        }
+    );
+
+    // 3. Turn failure + exhaustion + authorized manual retry.
+    let failed = host_b
+        .record_turn_failure(&TurnFailure {
+            address: "order:10",
+            expected_seq: 1,
+            owner_id: "worker-b",
+            owner_epoch: 2,
+            safe_cause: "transient timeout",
+            backoff: Duration::from_secs(5),
+            max_attempts: 1,
+        })
+        .await
+        .expect("record failure");
+    assert!(failed.exhausted);
+    assert_eq!(failed.attempts, 1);
+    assert_eq!(
+        host_b.manual_retry_head("order:10", false).await,
+        Err(DurableError::Unauthorized)
+    );
+    let retried = host_b
+        .manual_retry_head("order:10", true)
+        .await
+        .expect("authorized retry");
+    assert!(!retried.exhausted);
+    assert_eq!(retried.attempts, 0);
+    assert_eq!(retried.last_error.as_deref(), Some("transient timeout"));
+
+    // 4. Tx2 Complete turn guarded: stale owner, stream revision conflict, commit with facts + outbox + schedule.
+    let stale_commit = TurnCommit {
+        address: String::from("order:10"),
+        expected_seq: 1,
+        expected_revision: 0,
+        owner_id: String::from("worker-a"),
+        owner_epoch: 1,
+        kind: TurnCommitKind::Reject {
+            cached_rejection: b"nope".to_vec(),
+        },
+        receipt_ttl: None,
+    };
+    assert_eq!(
+        host_a.complete_turn(stale_commit).await,
+        Err(DurableError::StaleOwner)
+    );
+
+    let wrong_stream_guard = StreamRevisionGuard::new("es:order:10", 5);
+    let bad_rev_commit = TurnCommit {
+        address: String::from("order:10"),
+        expected_seq: 1,
+        expected_revision: 0,
+        owner_id: String::from("worker-b"),
+        owner_epoch: 2,
+        kind: TurnCommitKind::Commit {
+            schema_version: 1,
+            next_snapshot: b"v1".to_vec(),
+            cached_reply: Some(b"ok-1".to_vec()),
+            operation_key: Some((String::from("charge:10"), b"paid".to_vec())),
+            facts: vec![FactSpec {
+                stream_id: String::from("es:order:10"),
+                schema_version: 1,
+                payload: b"ev1".to_vec(),
+            }],
+            effects: vec![],
+        },
+        receipt_ttl: Some(Duration::from_secs(10)),
+    };
+    assert_eq!(
+        host_b
+            .complete_turn_guarded(bad_rev_commit, &[], Some(&wrong_stream_guard))
+            .await,
+        Err(DurableError::StreamRevisionConflict {
+            expected: 5,
+            actual: 0,
+        })
+    );
+
+    let good_stream_guard = StreamRevisionGuard::new("es:order:10", 0);
+    let commit1 = TurnCommit {
+        address: String::from("order:10"),
+        expected_seq: 1,
+        expected_revision: 0,
+        owner_id: String::from("worker-b"),
+        owner_epoch: 2,
+        kind: TurnCommitKind::Commit {
+            schema_version: 1,
+            next_snapshot: b"state-v1".to_vec(),
+            cached_reply: Some(b"reply-1".to_vec()),
+            operation_key: Some((String::from("charge:10"), b"paid".to_vec())),
+            facts: vec![
+                FactSpec {
+                    stream_id: String::from("es:order:10"),
+                    schema_version: 1,
+                    payload: b"ev-1".to_vec(),
+                },
+                FactSpec {
+                    stream_id: String::from("es:order:10"),
+                    schema_version: 1,
+                    payload: b"ev-2".to_vec(),
+                },
+                FactSpec {
+                    stream_id: String::from("es:order:10"),
+                    schema_version: 1,
+                    payload: b"ev-3".to_vec(),
+                },
+            ],
+            effects: vec![
+                OutboxSpec {
+                    target: String::from("pay-api"),
+                    payload: b"debit-10".to_vec(),
+                    idempotent: false,
+                },
+                OutboxSpec {
+                    target: String::from("notify-api"),
+                    payload: b"email-10".to_vec(),
+                    idempotent: true,
+                },
+            ],
+        },
+        receipt_ttl: Some(Duration::from_secs(10)),
+    };
+    let sched_op = ScheduleOp::Upsert(ScheduleSpec::one_shot(
+        "remind:10",
+        "order:10",
+        "send_reminder",
+        b"hi".to_vec(),
+        105_000,
+    ));
+    assert_eq!(
+        host_b
+            .complete_turn_guarded(commit1, &[sched_op], Some(&good_stream_guard))
+            .await
+            .expect("commit 1"),
+        AckStatus::Committed { seq: 1 }
+    );
+    assert_eq!(host_a.stream_revision("es:order:10").await.expect("rev"), 3);
+
+    // Duplicate operation key rejected on turn 2; then turn 2 Reject leaves revision unchanged.
+    let dup_op_commit = TurnCommit {
+        address: String::from("order:10"),
+        expected_seq: 2,
+        expected_revision: 1,
+        owner_id: String::from("worker-b"),
+        owner_epoch: 2,
+        kind: TurnCommitKind::Commit {
+            schema_version: 1,
+            next_snapshot: b"state-v2".to_vec(),
+            cached_reply: None,
+            operation_key: Some((String::from("charge:10"), b"dup".to_vec())),
+            facts: vec![],
+            effects: vec![],
+        },
+        receipt_ttl: None,
+    };
+    assert_eq!(
+        host_b.complete_turn(dup_op_commit).await,
+        Err(DurableError::DuplicateOperationKey)
+    );
+    let reject2 = TurnCommit {
+        address: String::from("order:10"),
+        expected_seq: 2,
+        expected_revision: 1,
+        owner_id: String::from("worker-b"),
+        owner_epoch: 2,
+        kind: TurnCommitKind::Reject {
+            cached_rejection: b"invalid-promo".to_vec(),
+        },
+        receipt_ttl: Some(Duration::from_secs(10)),
+    };
+    assert_eq!(
+        host_b.complete_turn(reject2).await.expect("reject 2"),
+        AckStatus::Rejected { seq: 2 }
+    );
+    let updated_actor = host_a
+        .actor("order:10")
+        .await
+        .expect("actor")
+        .expect("exists");
+    assert_eq!(updated_actor.revision, 1);
+    assert_eq!(updated_actor.completed_seq, 2);
+    assert_eq!(updated_actor.snapshot, b"state-v1");
+
+    // Duplicate admit returns cached rejection bytes.
+    assert_eq!(
+        host_a.admit(&req2).await.expect("dup reject"),
+        AdmitOutcome::Duplicate {
+            seq: 2,
+            status: AckStatus::Rejected { seq: 2 },
+            cached_outcome: Some(b"invalid-promo".to_vec()),
+        }
+    );
+
+    // 5. Outbox lifecycle: non-idempotent re-claim -> Unknown + BlockedByUnknown -> reconcile.
+    let eff0 = host_b
+        .claim_next_effect("order:10", "worker-b", 2)
+        .await
+        .expect("claim eff 0")
+        .expect("effect present");
+    assert_eq!(eff0.id.index, 0);
+    assert_eq!(eff0.status, EffectStatus::Claimed);
+    // Crash before acking non-idempotent effect -> second claim transitions to Unknown and blocks!
+    assert_eq!(
+        host_b.claim_next_effect("order:10", "worker-b", 2).await,
+        Err(DurableError::BlockedByUnknown(eff0.id.clone()))
+    );
+    assert_eq!(
+        host_b
+            .reconcile_unknown(&eff0.id, ReconcileAction::ConfirmDelivered, false)
+            .await,
+        Err(DurableError::Unauthorized)
+    );
+    assert_eq!(
+        host_b
+            .reconcile_unknown(&eff0.id, ReconcileAction::ConfirmDelivered, true)
+            .await
+            .expect("reconcile"),
+        EffectStatus::Delivered
+    );
+
+    // Now eff 1 (idempotent) is claimable; retry with backoff then deliver.
+    let eff1 = host_b
+        .claim_next_effect("order:10", "worker-b", 2)
+        .await
+        .expect("claim eff 1")
+        .expect("effect 1");
+    assert_eq!(eff1.id.index, 1);
+    assert_eq!(
+        host_b
+            .mark_effect_retry_or_fail(
+                &eff1.id,
+                "worker-b",
+                2,
+                "rate-limit",
+                Some(Duration::from_secs(3)),
+                3,
+            )
+            .await
+            .expect("retry eff 1"),
+        EffectStatus::Pending
+    );
+    assert!(
+        host_b
+            .claim_next_effect("order:10", "worker-b", 2)
+            .await
+            .expect("backoff blocks early claim")
+            .is_none()
+    );
+    clock.advance(Duration::from_secs(3));
+    let eff1_retry = host_b
+        .claim_next_effect("order:10", "worker-b", 2)
+        .await
+        .expect("reclaim eff 1")
+        .expect("reclaimed");
+    assert_eq!(eff1_retry.attempts, 2);
+    host_b
+        .mark_effect_delivered(&eff1.id, "worker-b", 2)
+        .await
+        .expect("deliver eff 1");
+    assert!(
+        host_b
+            .claim_next_effect("order:10", "worker-b", 2)
+            .await
+            .expect("all delivered")
+            .is_none()
+    );
+    assert_eq!(
+        host_a.outbox_for("order:10").await.expect("outbox").len(),
+        2
+    );
+
+    // 6. Receipt pruning respects source offset pinning.
+    clock.advance(Duration::from_secs(20));
+    // source_id 100 and 101 >= confirmed(0) -> pinned!
+    assert_eq!(host_a.prune_completed_receipts().await.expect("prune 0"), 0);
+    host_a
+        .confirm_source_offset("tg:bot", 101)
+        .await
+        .expect("confirm 101");
+    assert_eq!(
+        host_a
+            .confirmed_source_offset("tg:bot")
+            .await
+            .expect("offset"),
+        101
+    );
+    // source_id 100 < 101 -> pruned; source_id 101 >= 101 -> pinned!
+    assert_eq!(host_a.prune_completed_receipts().await.expect("prune 1"), 1);
+    assert!(host_a.receipt("tg:bot:100").await.expect("r100").is_none());
+    assert!(host_a.receipt("tg:bot:101").await.expect("r101").is_some());
+
+    // 7. Subscriptions (max_in_flight + out-of-order contiguous ack) + 3-phase compaction + Gap resync.
+    assert_eq!(
+        host_a
+            .register_subscription("proj-a", "es:order:10", 2)
+            .await
+            .expect("register sub"),
+        0
+    );
+    let SubscriptionPoll::Events(batch) = host_a
+        .poll_subscription("proj-a", "es:order:10", 5)
+        .await
+        .expect("poll 2")
+    else {
+        panic!("expected events");
+    };
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].position, 1);
+    assert_eq!(batch[1].position, 2);
+    assert_eq!(
+        host_a.poll_subscription("proj-a", "es:order:10", 1).await,
+        Err(DurableError::InFlightLimit)
+    );
+    // Out-of-order ack of pos 2 buffers until pos 1 is acked.
+    assert_eq!(
+        host_a
+            .ack_subscription("proj-a", "es:order:10", 2)
+            .await
+            .expect("ack 2"),
+        0
+    );
+    assert_eq!(
+        host_a
+            .ack_subscription("proj-a", "es:order:10", 1)
+            .await
+            .expect("ack 1"),
+        2
+    );
+
+    // Stage & promote checkpoint at pos 2, test BlockActive vs AllowResyncWithCheckpoint!
+    let staged = host_a
+        .install_staging_checkpoint("es:order:10", 2, 1, b"snap-at-2".to_vec())
+        .await
+        .expect("stage cp");
+    assert_eq!(staged.state, CheckpointState::Staging);
+    let active = host_a
+        .verify_and_promote_checkpoint("es:order:10", staged.generation, |v, b| {
+            if v == 1 && b == b"snap-at-2" {
+                Ok(())
+            } else {
+                Err(String::from("bad snap"))
+            }
+        })
+        .await
+        .expect("promote cp");
+    assert_eq!(active.state, CheckpointState::Active);
+
+    // Register a lagging subscriber at pos 0 -> BlockActive prevents pruning!
+    host_a
+        .register_subscription("proj-slow", "es:order:10", 4)
+        .await
+        .expect("register slow sub");
+    let blocked_rep = host_a
+        .prune_stream_with_policy("es:order:10", 3, RetentionPolicy::default())
+        .await
+        .expect("prune blocked");
+    assert_eq!(blocked_rep.pruned_events, 0);
+    assert!(blocked_rep.retained_by_subscribers);
+
+    // AllowResyncWithCheckpoint prunes pos 1..=2, leaving earliest_pos = 3.
+    let resync_policy = RetentionPolicy {
+        audit_retain_from: None,
+        subscriber_mode: SubscriberRetentionMode::AllowResyncWithCheckpoint,
+        prune_batch_size: 1,
+    };
+    let pruned_rep = host_a
+        .prune_stream_with_policy("es:order:10", 3, resync_policy)
+        .await
+        .expect("prune with resync");
+    assert_eq!(pruned_rep.pruned_events, 2);
+    assert_eq!(pruned_rep.earliest_pos, 3);
+
+    // Lagging subscriber observes Gap with verified checkpoint, then resyncs and receives pos 3!
+    let SubscriptionPoll::Gap { report, checkpoint } = host_a
+        .poll_subscription("proj-slow", "es:order:10", 5)
+        .await
+        .expect("gap poll")
+    else {
+        panic!("expected Gap for slow sub");
+    };
+    assert_eq!(report.expected_next, 1);
+    assert_eq!(report.earliest_available, 3);
+    let cp = checkpoint.expect("active checkpoint provided");
+    assert_eq!(cp.position, 2);
+    assert_eq!(cp.snapshot, b"snap-at-2");
+    host_a
+        .resync_subscription("proj-slow", "es:order:10", cp.position)
+        .await
+        .expect("resync slow sub");
+    let SubscriptionPoll::Events(after_resync) = host_a
+        .poll_subscription("proj-slow", "es:order:10", 5)
+        .await
+        .expect("poll after resync")
+    else {
+        panic!("expected events after resync");
+    };
+    assert_eq!(after_resync.len(), 1);
+    assert_eq!(after_resync[0].position, 3);
+
+    let replay_snap = host_a
+        .load_replay_snapshot("es:order:10")
+        .await
+        .expect("replay snapshot");
+    assert_eq!(replay_snap.earliest_pos, 3);
+    assert_eq!(replay_snap.latest_pos, 3);
+    assert_eq!(replay_snap.events.len(), 1);
+    assert_eq!(replay_snap.checkpoints.len(), 1);
+
+    // 8. Schedules: competing claim_due_s4 & atomic admit_due_msg5 with InboxFull isolation + unknown handler preservation.
+    let s_comp = host_a
+        .upsert_schedule(&ScheduleSpec::one_shot(
+            "race:1",
+            "user:1",
+            "ping",
+            b"race-body".to_vec(),
+            125_000,
+        ))
+        .await
+        .expect("upsert race");
+    assert_eq!(s_comp.generation, 1);
+    clock.set(130_000);
+    let (c_a, c_b) = join!(
+        host_a.claim_due_s4("race:1", 1, 125_000),
+        host_b.claim_due_s4("race:1", 1, 125_000)
+    );
+    let mut winners = c_a.expect("claim a");
+    winners.extend(c_b.expect("claim b"));
+    assert_eq!(winners.len(), 1, "strictly one worker may win claim_due_s4");
+
+    // Fill order:02 inbox to capacity 1, then run admit_due_msg5 with:
+    // - remind:10 (known handler, order:10 inbox empty -> admits!)
+    // - full:02 (known handler, order:02 inbox full -> deferred_full!)
+    // - future_deploy:1 (unknown handler -> preserved with unknown_handler_preserved = true!)
+    host_a
+        .admit(&AdmitRequest {
+            address: String::from("order:02"),
+            receipt_key: String::from("fill:02"),
+            codec: String::from("json"),
+            payload: b"busy".to_vec(),
+            policy: DeliveryPolicy::AtLeastOnce,
+            source_id: None,
+            source_stream: None,
+            inbox_capacity: 1,
+        })
+        .await
+        .expect("fill order:02");
+    host_a
+        .upsert_schedule(
+            &ScheduleSpec::one_shot(
+                "full:02",
+                "order:02",
+                "send_reminder",
+                b"wait".to_vec(),
+                120_000,
+            )
+            .with_inbox_capacity(1),
+        )
+        .await
+        .expect("upsert full:02");
+    host_a
+        .upsert_schedule(&ScheduleSpec::one_shot(
+            "unknown:1",
+            "user:1",
+            "v2_handler",
+            b"keep-me".to_vec(),
+            120_000,
+        ))
+        .await
+        .expect("upsert unknown:1");
+
+    let known = BTreeSet::from([String::from("send_reminder")]);
+    let report_msg5 = host_a
+        .admit_due_msg5(Some(&known))
+        .await
+        .expect("admit_due_msg5");
+    assert_eq!(report_msg5.admitted.len(), 1);
+    assert_eq!(report_msg5.admitted[0].schedule_id, "remind:10");
+    assert_eq!(report_msg5.deferred_full, vec![String::from("full:02")]);
+
+    // Verify admitted ScheduledCommandEnvelope sits at head of order:10 inbox.
+    let sched_head = host_a
+        .peek_head("order:10")
+        .await
+        .expect("peek sched head")
+        .expect("head exists");
+    assert_eq!(sched_head.codec, SCHEDULE_INBOX_CODEC);
+    let env = ScheduledCommandEnvelope::decode_bytes(&sched_head.payload).expect("decode env");
+    assert_eq!(env.schedule_id, "remind:10");
+    assert_eq!(env.handler_name, "send_reminder");
+    assert_eq!(env.payload, b"hi");
+
+    // Verify unknown handler schedule was preserved intact.
+    let unk = host_a
+        .schedule("unknown:1")
+        .await
+        .expect("get unknown")
+        .expect("exists");
+    assert!(unk.active);
+    assert!(unk.unknown_handler_preserved);
+    assert_eq!(unk.payload, b"keep-me");
+
+    // 9. Unified diagnostics snapshot.
+    let diag = host_a.durable_diagnostics().await.expect("diagnostics");
+    assert_eq!(diag.actors_count, 3);
+    assert_eq!(diag.pending_inbox_total, 2);
+    assert_eq!(diag.active_schedules, 2); // full:02 + unknown:1
+    assert_eq!(diag.subscriptions.len(), 2);
 }

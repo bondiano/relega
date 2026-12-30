@@ -271,7 +271,13 @@ impl RedisKvStore {
             .await
     }
 
-    async fn get_connection(&self) -> Result<(u64, MultiplexedConnection), StorageError> {
+    pub(crate) fn key_prefix(&self) -> &str {
+        &self.inner.key_prefix
+    }
+
+    pub(crate) async fn get_connection(
+        &self,
+    ) -> Result<(u64, MultiplexedConnection), StorageError> {
         let mut guard = self.inner.conn.lock().await;
         if let Some(cached) = guard.as_ref() {
             return Ok((cached.generation, cached.conn.clone()));
@@ -296,7 +302,7 @@ impl RedisKvStore {
         Ok((generation, fresh))
     }
 
-    async fn run_cmd<T, F>(&self, generation: u64, fut: F) -> Result<T, StorageError>
+    pub(crate) async fn run_cmd<T, F>(&self, generation: u64, fut: F) -> Result<T, StorageError>
     where
         F: Future<Output = Result<T, RedisError>>,
     {

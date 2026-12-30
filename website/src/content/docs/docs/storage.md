@@ -32,11 +32,11 @@ Before choosing a backend, decide who owns mutations for each piece of state. In
 | **Memory** | `relega-storage` (`MemoryStore`, `MemoryDurableHost`) | Live process RAM only; process exit drops queues and receipts | Deterministic clock (`ManualClock`) and fault injection for fast unit and integration tests |
 | **SQLite (single host)** | `relega-sqlite` (`SqliteStore`, `SqliteDurableHost`) | One POSIX host, local file with WAL and verified `PRAGMA synchronous = FULL` | Supports key-value storage, versioned sessions, schedules, two-transaction durable turns, outbox `Unknown`, fact streams, and event sourcing. Verified across real OS child-process `abort()` crash suites |
 | **PostgreSQL (multi-worker)** | `relega-postgres` (`PostgresKvStore`, `PostgresDurableHost`) | Multiple workers sharing PostgreSQL 17 with transactional CAS and `OwnerEpoch` fencing | Full parity for KV, sessions, schedules, flows, two-transaction durable turns, outbox, streams, and event sourcing. Verified in CI via `cargo relega test backends` |
-| **Redis / Valkey (KV)** | `relega-redis` (`RedisKvStore`) | Shared key-value store with native `PX` TTL, atomic Lua 5.1 CAS, and opaque-cursor `SCAN` | Verified separately against live Redis 7.4 and Valkey 8 in CI (`cargo relega test backends`) for KV, sessions, shared counters, schedules, and persistent `relega-flow` recovery |
+| **Redis / Valkey (KV + DurableHost)** | `relega-redis` (`RedisKvStore`, `RedisDurableHost`) | Shared Redis 7.4+ / Valkey 8+ store with native `PX` TTL, atomic Lua 5.1 CAS, and full `DurableHost` parity | Verified separately against live Redis 7.4 and Valkey 8 in CI (`cargo relega test backends`) across KV, sessions, shared counters, two-transaction durable turns, outbox `Unknown`, subscriptions, CRC32 compaction, schedules, and `relega-flow` recovery |
 | **Device flash** | `relega-device` (`FlashStore`) | Single `#![no_std]` device, alternating two-slot CRC32 records with write budgets | Host-verified with simulated power cuts and cross-built for ESP32-C3/C6/Xtensa; physical board power-cut runs remain separate (see [ESP32 guide](/relega/docs/esp32/)) |
 | **Replicated cluster** | `relega-cluster-net` (`ClusterNode`, `DiskReplicaStore`) | Three- or five-voter Paxos partition with `fsync` disks and quorum commit | Survives minority host loss with live ownership handoff and Joint Consensus reconfiguration (see [Cluster guide](/relega/docs/cluster/)) |
 
-Passing key-value tests alone does not provide durable turn admission. Choose `SqliteDurableHost`, `PostgresDurableHost`, or `ClusterNode` whenever an acknowledged input must survive a crash mid-turn.
+Passing key-value tests alone does not provide durable turn admission. Choose `SqliteDurableHost`, `PostgresDurableHost`, `RedisDurableHost` (backed by Redis/Valkey AOF persistence), or `ClusterNode` whenever an acknowledged input must survive a crash mid-turn.
 
 ## 3. Key-value contract and conformance
 
@@ -67,7 +67,7 @@ Passing key-value tests alone does not provide durable turn admission. Choose `S
 
 ## 6. Two-transaction durable turns and outbox
 
-[`DurableHost`](https://github.com/bondiano/relega/blob/main/crates/storage/src/durable.rs) — implemented by [`MemoryDurableHost`](https://github.com/bondiano/relega/blob/main/crates/storage/src/durable.rs), [`SqliteDurableHost`](https://github.com/bondiano/relega/blob/main/crates/sqlite/src/durable.rs), and [`PostgresDurableHost`](https://github.com/bondiano/relega/blob/main/crates/postgres/src/durable.rs) — splits every recoverable turn into two atomic transactions:
+[`DurableHost`](https://github.com/bondiano/relega/blob/main/crates/storage/src/durable.rs) — implemented by [`MemoryDurableHost`](https://github.com/bondiano/relega/blob/main/crates/storage/src/durable.rs), [`SqliteDurableHost`](https://github.com/bondiano/relega/blob/main/crates/sqlite/src/durable.rs), [`PostgresDurableHost`](https://github.com/bondiano/relega/blob/main/crates/postgres/src/durable.rs), and [`RedisDurableHost`](https://github.com/bondiano/relega/blob/main/crates/redis/src/durable.rs) — splits every recoverable turn into two atomic transactions:
 
 1. **Transaction 1 (`admit`):** verifies the scoped identity, deduplicates identical retries (returning the original sequence or saved outcome), rejects payload conflicts, appends the input to the per-address inbox, and records the receipt. External admission (HTTP `200` or polling `offset` advancement) happens only after `Tx1` commits.
 2. **Transaction 2 (`complete_turn`):** for the inbox head, atomically checks owner epoch, state revision, and optional expected stream revision, then commits the new state snapshot, finalized receipt (`Committed` or `Rejected`), dequeued inbox cursor, published fact-stream entries, schedule changes, and outbound outbox effects together.
@@ -81,7 +81,7 @@ Passing key-value tests alone does not provide durable turn admission. Choose `S
 
 ## 8. Event sourcing and safe two-phase compaction
 
-[`EventSourcedReplayEngine`](https://github.com/bondiano/relega/blob/main/crates/storage/src/event_sourcing.rs) (backed by `SqliteDurableHost` and `PostgresDurableHost`) supports optional event-sourced state reconstruction:
+[`EventSourcedReplayEngine`](https://github.com/bondiano/relega/blob/main/crates/storage/src/event_sourcing.rs) (backed by `SqliteDurableHost`, `PostgresDurableHost`, and `RedisDurableHost`) supports optional event-sourced state reconstruction:
 
 - **Optimistic concurrency:** `complete_turn` guards against concurrent writers with an expected stream revision.
 - **Deterministic replay:** loads the latest verified CRC32 checkpoint and replays only the retained fact tail via pure `evolve` without re-triggering external side effects. Unknown event versions fail closed; corrupt checkpoints fall back cleanly or surface explicit errors.

@@ -32,11 +32,11 @@ Relega отделяет **переносимые контракты хранен
 | **Память (Memory)** | `relega-storage` (`MemoryStore`, `MemoryDurableHost`) | Только RAM живого процесса; завершение процесса сбрасывает очереди и квитанции | Детерминированные часы (`ManualClock`) и инъекция сбоев для быстрых модульных и интеграционных тестов |
 | **SQLite (один хост)** | `relega-sqlite` (`SqliteStore`, `SqliteDurableHost`) | Один POSIX-хост, локальный файл с WAL и проверенным `PRAGMA synchronous = FULL` | Поддерживает key-value хранилище, версионированные сессии, расписания, двутранзакционные надёжные ходы, outbox со статусом `Unknown`, потоки фактов и event sourcing. Проверен наборами с реальными падениями `abort()` дочерних процессов ОС |
 | **PostgreSQL (несколько воркеров)** | `relega-postgres` (`PostgresKvStore`, `PostgresDurableHost`) | Несколько воркеров с общим PostgreSQL 17, транзакционным CAS и фенсингом `OwnerEpoch` | Полный паритет по KV, сессиям, расписаниям, флоу, двутранзакционным надёжным ходам, outbox, потокам и event sourcing. Проверен в CI через `cargo relega test backends` |
-| **Redis / Valkey (KV)** | `relega-redis` (`RedisKvStore`) | Общее key-value хранилище с нативным `PX` TTL, атомарным Lua 5.1 CAS и `SCAN` с непрозрачным курсором | Проверяется в CI отдельно на живых Redis 7.4 и Valkey 8 (`cargo relega test backends`) для KV, сессий, общих счётчиков, расписаний и персистентного восстановления `relega-flow` |
+| **Redis / Valkey (KV + DurableHost)** | `relega-redis` (`RedisKvStore`, `RedisDurableHost`) | Общее хранилище Redis 7.4+ / Valkey 8+ с нативным `PX` TTL, атомарным Lua 5.1 CAS и полным паритетом `DurableHost` | Проверяется в CI отдельно на живых Redis 7.4 и Valkey 8 (`cargo relega test backends`) для KV, сессий, общих счётчиков, двутранзакционных ходов, outbox `Unknown`, подписок, CRC32-компакции, расписаний и персистентного восстановления `relega-flow` |
 | **Флеш-память устройства** | `relega-device` (`FlashStore`) | Одно `#![no_std]`-устройство, чередующиеся двухслотовые записи с CRC32 и бюджетом перезаписи | Проверен на хосте с имитацией пропадания питания и кросс-сборкой под ESP32-C3/C6/Xtensa; физические испытания с отключением питания на реальных платах вынесены отдельно (см. [руководство по ESP32](/relega/ru/docs/esp32/)) |
 | **Реплицируемый кластер** | `relega-cluster-net` (`ClusterNode`, `DiskReplicaStore`) | Партиция Paxos из трёх или пяти голосующих узлов с дисками на `fsync` и кворумным коммитом | Переживает потерю меньшинства хостов с живой передачей владения и реконфигурацией Joint Consensus (см. [руководство по кластеру](/relega/ru/docs/cluster/)) |
 
-Само по себе прохождение key-value тестов не даёт надёжного приёма ходов. Выбирайте `SqliteDurableHost`, `PostgresDurableHost` или `ClusterNode`, когда подтверждённый вход должен пережить сбой в середине хода.
+Само по себе прохождение key-value тестов не даёт надёжного приёма ходов. Выбирайте `SqliteDurableHost`, `PostgresDurableHost`, `RedisDurableHost` (с включённой AOF-персистентностью в Redis/Valkey) или `ClusterNode`, когда подтверждённый вход должен пережить сбой в середине хода.
 
 ## 3. Контракт key-value и проверка соответствия
 
@@ -69,7 +69,7 @@ Relega отделяет **переносимые контракты хранен
 
 ## 6. Двутранзакционные надёжные ходы и outbox
 
-[`DurableHost`](https://github.com/bondiano/relega/blob/main/crates/storage/src/durable.rs) (реализован в [`MemoryDurableHost`](https://github.com/bondiano/relega/blob/main/crates/storage/src/durable.rs), [`SqliteDurableHost`](https://github.com/bondiano/relega/blob/main/crates/sqlite/src/durable.rs) и [`PostgresDurableHost`](https://github.com/bondiano/relega/blob/main/crates/postgres/src/durable.rs)) делит каждый восстанавливаемый ход на две атомарные транзакции:
+[`DurableHost`](https://github.com/bondiano/relega/blob/main/crates/storage/src/durable.rs) (реализован в [`MemoryDurableHost`](https://github.com/bondiano/relega/blob/main/crates/storage/src/durable.rs), [`SqliteDurableHost`](https://github.com/bondiano/relega/blob/main/crates/sqlite/src/durable.rs), [`PostgresDurableHost`](https://github.com/bondiano/relega/blob/main/crates/postgres/src/durable.rs) и [`RedisDurableHost`](https://github.com/bondiano/relega/blob/main/crates/redis/src/durable.rs)) делит каждый восстанавливаемый ход на две атомарные транзакции:
 
 1. **Транзакция 1 (`admit`):** проверяет составную идентичность, дедуплицирует идентичные повторы (возвращая исходный порядковый номер или сохранённый результат), отклоняет конфликты полезной нагрузки, дописывает вход в inbox адреса и сохраняет квитанцию. Внешнее подтверждение приёма (HTTP `200` или сдвиг `offset` при polling) происходит только после коммита `Tx1`.
 2. **Транзакция 2 (`complete_turn`):** для первого элемента inbox атомарно проверяет эпоху владельца, ревизию состояния и опциональную ожидаемую ревизию потока, после чего вместе фиксирует новый снимок состояния, финальную квитанцию (`Committed` или `Rejected`), сдвинутый после извлечения курсор inbox, опубликованные записи потока фактов, изменения расписаний и исходящие эффекты outbox.
@@ -85,7 +85,7 @@ Relega отделяет **переносимые контракты хранен
 
 ## 8. Event sourcing и безопасная двухфазная компакция
 
-[`EventSourcedReplayEngine`](https://github.com/bondiano/relega/blob/main/crates/storage/src/event_sourcing.rs) (работает поверх `SqliteDurableHost` и `PostgresDurableHost`) поддерживает опциональное восстановление состояния через event sourcing:
+[`EventSourcedReplayEngine`](https://github.com/bondiano/relega/blob/main/crates/storage/src/event_sourcing.rs) (работает поверх `SqliteDurableHost`, `PostgresDurableHost` и `RedisDurableHost`) поддерживает опциональное восстановление состояния через event sourcing:
 
 - **Оптимистичная конкурентность:** `complete_turn` защищает от конкурирующей записи с помощью ожидаемой ревизии потока.
 - **Детерминированное воспроизведение:** загружает последнюю проверенную контрольную точку с CRC32 и проигрывает только сохранённый хвост фактов через чистую функцию `evolve`, не запуская внешние побочные эффекты повторно. Неизвестные версии событий приводят к безопасному отказу (fail closed); при повреждённых контрольных точках выполняется корректный откат или возвращается явная ошибка.

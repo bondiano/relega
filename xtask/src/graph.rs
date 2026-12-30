@@ -916,17 +916,19 @@ fn permitted_storage_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
         )),
         "relega-redis" => Some(matches!(
             (kind, to),
-            ("normal", "redis" | "relega-storage" | "tokio")
-                | (
-                    "dev",
-                    "pretty_assertions"
-                        | "relega-core"
-                        | "relega-flow"
-                        | "relega-tokio"
-                        | "serde"
-                        | "serde_json"
-                        | "tokio"
-                )
+            (
+                "normal",
+                "redis" | "relega-core" | "relega-storage" | "serde" | "serde_json" | "tokio"
+            ) | (
+                "dev",
+                "pretty_assertions"
+                    | "relega-core"
+                    | "relega-flow"
+                    | "relega-tokio"
+                    | "serde"
+                    | "serde_json"
+                    | "tokio"
+            )
         )),
         "relega-sqlite" => Some(
             matches!(

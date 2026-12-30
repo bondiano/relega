@@ -1,6 +1,6 @@
 [package]
 name = "relega-redis"
-description = "Redis and Valkey key-value storage backend with native TTL, atomic Lua CAS, and opaque-cursor SCAN"
+description = "Redis and Valkey key-value and DurableHost storage backend with native TTL, atomic Lua CAS/turns, outbox, streams, and schedules"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,7 +16,10 @@ workspace = true
 
 [dependencies]
 redis = { version = "1.8", default-features = false, features = ["script", "tokio-comp"] }
+relega-core = { workspace = true, default-features = false, features = ["std"] }
 relega-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 
 [dev-dependencies]
