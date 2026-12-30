@@ -25,8 +25,12 @@ gemini = ["dep:reqwest"]
 providers = ["openai-compat", "anthropic", "gemini"]
 rig = ["dep:rig-core"]
 inspect = ["dep:relega-inspect"]
+agui = ["dep:axum", "dep:bytes", "dep:futures-util", "dep:secrecy", "dep:subtle"]
 
 [dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"], optional = true }
+bytes = { workspace = true, optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 relega-core = { workspace = true, default-features = false, features = ["std"] }
 relega-flow = { workspace = true, default-features = false }
 relega-inspect = { workspace = true, optional = true }
@@ -36,12 +40,21 @@ regex.workspace = true
 reqwest = { workspace = true, optional = true }
 rig-core = { version = "0.47", default-features = false, features = ["reqwest", "native-tls"], optional = true }
 schemars.workspace = true
+secrecy = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+subtle = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
+http = "1"
+http-body-util = "0.1"
 pretty_assertions.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tower = "0.5"
+
+[[test]]
+name = "agui_sse"
+required-features = ["agui"]

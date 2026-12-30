@@ -51,8 +51,12 @@ pub use relega_core::{
 };
 pub use relega_macros::{BotCommands, Scene, actor, t, t_plural};
 
+#[cfg(feature = "a2a")]
+pub use relega_a2a as a2a;
 #[cfg(feature = "agent")]
 pub use relega_agent as agent;
+#[cfg(feature = "agui")]
+pub use relega_agent::agui;
 #[cfg(feature = "axum")]
 pub use relega_axum as axum;
 #[cfg(feature = "flow")]

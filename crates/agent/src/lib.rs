@@ -2,6 +2,8 @@
 //! Rasa CALM deterministic-first bridge (`CalmBridge`), provider-agnostic [`LlmProvider`]
 //! (`openai-compat` + opt-in `rig-core`), [`AgentBudget`], and [`AgentMemory`].
 
+#[cfg(feature = "agui")]
+pub mod agui;
 pub mod budget;
 pub mod calm;
 pub mod guardrail;
@@ -16,6 +18,10 @@ pub mod sse;
 pub mod structured;
 pub mod tool;
 
+#[cfg(feature = "agui")]
+pub use agui::{
+    AgUiConfig, AgUiEvent, AgUiHitlDecisionInput, AgUiMessage, AgUiRunInput, agui_router,
+};
 pub use budget::{AgentBudget, BudgetUsage, BudgetViolation};
 pub use calm::{CalmBridge, CalmDecision, CalmDialogSpec, CalmRouteOutcome};
 pub use guardrail::{

@@ -162,6 +162,7 @@ export default defineConfig({
           items: [
             { slug: 'docs/agents' },
             { slug: 'docs/mcp' },
+            { slug: 'docs/protocols' },
             { slug: 'docs/otel' },
           ],
         },

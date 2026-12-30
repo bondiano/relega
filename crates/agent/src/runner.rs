@@ -669,10 +669,6 @@ where
 
     /// Start a new durable `ReAct` run for `user_prompt` (or resume an existing `run_id` after
     /// crash/restart without re-burning tokens for completed steps or re-running non-idempotent tools).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "handles crash fail-closed promotion, input guardrails, initial envelope creation, and durable loop entry"
-    )]
     pub async fn start_or_resume(
         &self,
         run_id: impl Into<String>,
@@ -680,6 +676,25 @@ where
         peer: ChannelPeer,
         user_prompt: impl Into<String>,
         traceparent: Option<String>,
+    ) -> Result<AgentTurnOutcome, AgentError> {
+        self.start_or_resume_with_sink(run_id, actor_key, peer, user_prompt, traceparent, None)
+            .await
+    }
+
+    /// Variant of [`Self::start_or_resume`] attaching a per-request [`AgentStreamSink`] for live
+    /// SSE adapters (such as AG-UI or A2A `tasks/sendSubscribe`) without mutating the shared runner.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles crash fail-closed promotion, input guardrails, initial envelope creation, and durable loop entry"
+    )]
+    pub async fn start_or_resume_with_sink(
+        &self,
+        run_id: impl Into<String>,
+        actor_key: &OmniKey,
+        peer: ChannelPeer,
+        user_prompt: impl Into<String>,
+        traceparent: Option<String>,
+        stream_sink: Option<Arc<dyn AgentStreamSink>>,
     ) -> Result<AgentTurnOutcome, AgentError> {
         let run_id = run_id.into();
         let address = Self::durable_address(&run_id);
@@ -840,7 +855,8 @@ where
             )?
         };
 
-        self.drive_loop(&address, &mut env, None).await
+        self.drive_loop_with_sink(&address, &mut env, None, stream_sink)
+            .await
     }
 
     /// Run the durable `ReAct` loop and parse/validate the final answer against a
@@ -1028,8 +1044,7 @@ where
     /// and resuming the durable `ReAct` loop immediately!
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "verifies approver identity, linked account, roles, revision fence, schema validation, awakeable settlement, and timer cancel atomically"
+        reason = "thin delegating wrapper over decide_approval_with_sink preserving stable public signature"
     )]
     pub async fn decide_approval(
         &self,
@@ -1042,6 +1057,41 @@ where
         approve: bool,
         edited_args: Option<Value>,
         rejection_note: Option<String>,
+    ) -> Result<(PendingApproval, AgentTurnOutcome), AgentError> {
+        self.decide_approval_with_sink(
+            run_id,
+            approval_id,
+            expected_rev,
+            actor_peer,
+            linked_account,
+            user_roles,
+            approve,
+            edited_args,
+            rejection_note,
+            None,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::decide_approval`] attaching a per-request [`AgentStreamSink`] to stream
+    /// resumed assistant deltas live over SSE (AG-UI / A2A).
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "verifies approver identity, linked account, roles, revision fence, schema validation, awakeable settlement, and timer cancel atomically"
+    )]
+    pub async fn decide_approval_with_sink(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        expected_rev: Option<u64>,
+        actor_peer: &ChannelPeer,
+        linked_account: Option<&str>,
+        user_roles: &[String],
+        approve: bool,
+        edited_args: Option<Value>,
+        rejection_note: Option<String>,
+        stream_sink: Option<Arc<dyn AgentStreamSink>>,
     ) -> Result<(PendingApproval, AgentTurnOutcome), AgentError> {
         let address = Self::durable_address(run_id);
         let mut env = self
@@ -1154,7 +1204,9 @@ where
         self.persist_envelope(&address, &mut state, &env, cancel_timer)
             .await?;
 
-        let outcome = self.drive_loop(&address, &mut env, granted_audit).await?;
+        let outcome = self
+            .drive_loop_with_sink(&address, &mut env, granted_audit, stream_sink)
+            .await?;
         Ok((updated_ticket, outcome))
     }
 
@@ -1492,15 +1544,26 @@ where
         })
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "durable ReAct loop coordinating memory compaction, journaled LLM steps, HITL awakeables, and tool barriers"
-    )]
     async fn drive_loop(
         &self,
         address: &str,
         env: &mut DurableExecutionEnvelope,
+        pending_grant_audit: Option<ApprovalAudit>,
+    ) -> Result<AgentTurnOutcome, AgentError> {
+        self.drive_loop_with_sink(address, env, pending_grant_audit, None)
+            .await
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "durable ReAct loop coordinating memory compaction, journaled LLM steps, HITL awakeables, and tool barriers"
+    )]
+    async fn drive_loop_with_sink(
+        &self,
+        address: &str,
+        env: &mut DurableExecutionEnvelope,
         mut pending_grant_audit: Option<ApprovalAudit>,
+        override_sink: Option<Arc<dyn AgentStreamSink>>,
     ) -> Result<AgentTurnOutcome, AgentError> {
         let mut state: AgentRunState = serde_json::from_value(env.state_json.clone())?;
 
@@ -1657,7 +1720,7 @@ where
                 let (resp, chunks) = if self.config.stream_responses {
                     let stream_id = format!("{}:llm:{iter}", state.run_id);
                     let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<String>();
-                    let sink = self.stream_sink.clone();
+                    let sink = override_sink.clone().or_else(|| self.stream_sink.clone());
                     let stream_cfg = self.config.stream_config.clone();
 
                     let forward_fut = async move {

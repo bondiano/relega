@@ -123,7 +123,7 @@ pub struct HandoffRecord {
 /// Durable sub-agent delegation [`AgentTool`] spawning/resuming an isolated child
 /// [`DurableAgentRunner`] under a deterministic child `run_id` and actor key.
 ///
-/// Because the child runner persists its own [`StepJournal`] on `DurableHost` keyed by
+/// Because the child runner persists its own [`relega_storage::StepJournal`] on [`DurableHost`] keyed by
 /// `format!("{parent_run_id}:sub:{parent_step_id}")`, restarting the parent replays or resumes
 /// the exact child run without burning duplicate tokens.
 pub struct SubAgentTool<P, H> {

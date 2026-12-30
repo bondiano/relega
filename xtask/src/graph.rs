@@ -146,6 +146,7 @@ pub(super) fn check() -> Result<()> {
         ("relega", ureq_only, Build::Blocking),
         ("relega-telegram-ureq", &[], Build::Blocking),
         ("relega-agent", &[], Build::Agent),
+        ("relega-a2a", &[], Build::A2a),
         ("relega-mcp", &[], Build::Mcp),
         ("relega-otel", &[], Build::Otel),
     ] {
@@ -200,6 +201,7 @@ enum Build {
     Axum,
     Blocking,
     Agent,
+    A2a,
     Mcp,
     Otel,
 }
@@ -233,6 +235,7 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             | Build::DiscordRuntime
             | Build::DiscordAxum
             | Build::Agent
+            | Build::A2a
             | Build::Mcp
             | Build::Otel
     ) {
@@ -270,6 +273,7 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             | Build::DiscordRuntime
             | Build::DiscordAxum
             | Build::Agent
+            | Build::A2a
             | Build::Mcp
             | Build::Otel
     ) {
@@ -360,11 +364,16 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             }
         }
     }
-    if !matches!(build, Build::Agent | Build::Mcp) {
+    if !matches!(build, Build::Agent | Build::A2a | Build::Mcp) {
         for name in ["relega-agent", "rig-core"] {
             if names.contains(name) {
                 bail!("opt-in agent crate leaked into {build:?} build: {package} -> {name}");
             }
+        }
+    }
+    if !matches!(build, Build::A2a) {
+        if names.contains("relega-a2a") {
+            bail!("opt-in A2A crate leaked into {build:?} build: {package} -> relega-a2a");
         }
     }
     if !matches!(build, Build::Mcp) {
@@ -560,7 +569,7 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
             "relega-sqlite",
             "relega-inspect",
         ],
-        Build::Mcp => &[
+        Build::Mcp | Build::A2a => &[
             "relega-telegram-http",
             "relega-telegram-ureq",
             "ureq",
@@ -723,10 +732,43 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                         | "thiserror"
                         | "tokio"
                         | "tracing"
+                ) | (
+                    "dev",
+                    "http" | "http-body-util" | "pretty_assertions" | "tokio" | "tower"
+                )
+            ) || (kind == "normal"
+                && optional
+                && matches!(
+                    to,
+                    "axum"
+                        | "bytes"
+                        | "futures-util"
+                        | "relega-inspect"
+                        | "reqwest"
+                        | "rig-core"
+                        | "secrecy"
+                        | "subtle"
+                )),
+        ),
+        "relega-a2a" => Some(
+            matches!(
+                (kind, to),
+                (
+                    "normal",
+                    "relega-agent"
+                        | "relega-omni"
+                        | "relega-storage"
+                        | "secrecy"
+                        | "serde"
+                        | "serde_json"
+                        | "subtle"
+                        | "thiserror"
+                        | "tokio"
+                        | "tracing"
                 ) | ("dev", "pretty_assertions" | "tokio")
             ) || (kind == "normal"
                 && optional
-                && matches!(to, "relega-inspect" | "reqwest" | "rig-core")),
+                && matches!(to, "axum" | "bytes" | "futures-util" | "http" | "reqwest")),
         ),
         "relega-mcp" => Some(
             matches!(
@@ -1317,7 +1359,8 @@ fn permitted(
             || (from == "relega"
                 && matches!(
                     to,
-                    "relega-agent"
+                    "relega-a2a"
+                        | "relega-agent"
                         | "relega-axum"
                         | "relega-discord"
                         | "relega-discord-client"
@@ -1490,6 +1533,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-flow"
             | "relega-i18n"
             | "relega-telegram-webapp"
+            | "relega-a2a"
             | "relega-agent"
             | "relega-mcp"
             | "relega-otel"

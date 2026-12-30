@@ -60,6 +60,7 @@ relega-discord-activities = { path = "crates/discord-activities", version = "0.1
 relega-discord = { path = "crates/discord", version = "0.1.0", default-features = false }
 relega-omni = { path = "crates/omni", version = "0.1.0", default-features = false }
 relega-agent = { path = "crates/agent", version = "0.1.0", default-features = false }
+relega-a2a = { path = "crates/a2a", version = "0.1.0", default-features = false }
 relega-mcp = { path = "crates/mcp", version = "0.1.0", default-features = false }
 relega-otel = { path = "crates/otel", version = "0.1.0" }
 relega-telegram-types = { path = "crates/telegram-types", version = "0.1.0" }
@@ -199,6 +200,10 @@ agent-rig = ["agent", "relega-agent/rig"]
 mcp = ["dep:relega-mcp", "agent"]
 mcp-client = ["mcp", "relega-mcp/client"]
 mcp-server = ["mcp", "relega-mcp/server"]
+agui = ["agent", "relega-agent/agui"]
+a2a = ["dep:relega-a2a", "agent"]
+a2a-client = ["a2a", "relega-a2a/client"]
+a2a-server = ["a2a", "relega-a2a/server"]
 otel = ["dep:relega-otel", "std"]
 web = ["dep:relega-axum", "relega-axum/ws", "tokio"]
 regex = ["relega-core/regex", "std"]
@@ -220,6 +225,7 @@ relega-discord-types = { workspace = true, optional = true }
 relega-discord-client = { workspace = true, default-features = false, optional = true }
 relega-omni = { workspace = true, optional = true }
 relega-agent = { workspace = true, optional = true }
+relega-a2a = { workspace = true, optional = true }
 relega-mcp = { workspace = true, optional = true }
 relega-otel = { workspace = true, optional = true }
 relega-telegram-types = { workspace = true, optional = true }
