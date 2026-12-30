@@ -50,6 +50,7 @@ where
                     AgentRunStatus::BlockedByUnknown => "blocked_by_unknown",
                     AgentRunStatus::Completed => "completed",
                     AgentRunStatus::BudgetExceeded => "budget_exceeded",
+                    AgentRunStatus::GuardrailBlocked => "guardrail_blocked",
                     AgentRunStatus::Failed => "failed",
                 };
                 let trace_id = run

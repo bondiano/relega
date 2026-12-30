@@ -3446,6 +3446,7 @@ name = "relega-agent"
 version = "0.1.0"
 dependencies = [
  "pretty_assertions",
+ "regex",
  "relega-core",
  "relega-flow",
  "relega-inspect",
@@ -3453,6 +3454,7 @@ dependencies = [
  "relega-storage",
  "reqwest",
  "rig-core",
+ "schemars",
  "serde",
  "serde_json",
  "thiserror",

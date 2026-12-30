@@ -108,6 +108,13 @@ let tools = ToolRegistry::new()
 | `GeminiProvider` | `gemini` (`agent-gemini`) | Native Google Gemini (`:generateContent` / `:streamGenerateContent?alt=sse`), `functionCall`, header-based `x-goog-api-key` auth |
 | `RigCompletionProvider` | `rig` (`agent-rig`) | Any `rig-core` completion model (20+ providers) |
 
+## Multi-agent handoffs, structured output & guardrails
+
+- **In-session handoffs (`HandoffTarget`):** register specialist agents with `.with_handoff(HandoffTarget::new("billing", ...).with_model(...).with_tools(...))`. Relega synthesizes a `transfer_to_<specialist>` tool, journals each transfer (`handoff:<iter>:<id>`), switches system prompt, model, and tools while preserving memory, and guards against ping-pong loops via `max_handoffs`.
+- **Durable sub-agent delegation (`SubAgentTool`):** wrap another `DurableAgentRunner` as an `AgentTool` running under its own deterministic child actor key (`<parent_run_id>:sub:<step_id>`) and `StepJournal` so crashes never duplicate child token spend.
+- **Typed structured output (`run_structured<T>`):** derive JSON Schema automatically with `schemars::JsonSchema` (`StructuredOutputSpec::for_type::<T>(...)`). Malformed JSON or schema violations trigger journaled corrective retries up to `max_retries` before returning typed `AgentOutput<T>`.
+- **Three-stage guardrails (`GuardrailPipeline`):** compose `InputGuardrail`, `ToolGuardrail`, and `OutputGuardrail` checks with built-in `PiiRedactionGuardrail` (emails, JWTs, API keys, phones, Luhn-checked cards), `PromptInjectionGuardrail`, and `ToolPolicyGuardrail` (allowlist/denylist/size cap). Blocked turns fail closed with `AgentTurnOutcome::GuardrailBlocked` and record audit traces in `StepJournal`.
+
 ## Offline testing & live TUI operations
 
 - **Deterministic offline tests (`relega-testing`):** use `ScriptedLlm` and `agent_conversation()` (`crates/testing/src/agent.rs`) to script multi-step tool calls, HITL approve/edit/reject flows, budget violations, and restarts with zero API keys or network traffic.

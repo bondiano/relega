@@ -4,17 +4,25 @@
 
 pub mod budget;
 pub mod calm;
+pub mod guardrail;
 pub mod hitl;
 #[cfg(feature = "inspect")]
 pub mod inspect_bridge;
 pub mod memory;
+pub mod multi;
 pub mod provider;
 pub mod runner;
 pub mod sse;
+pub mod structured;
 pub mod tool;
 
 pub use budget::{AgentBudget, BudgetUsage, BudgetViolation};
 pub use calm::{CalmBridge, CalmDecision, CalmDialogSpec, CalmRouteOutcome};
+pub use guardrail::{
+    GuardrailContext, GuardrailDecision, GuardrailFuture, GuardrailPipeline, GuardrailStage,
+    InputGuardrail, OutputGuardrail, PiiRedactionGuardrail, PromptInjectionGuardrail, StageOutcome,
+    ToolGuardrail, ToolPolicyGuardrail,
+};
 pub use hitl::{
     ApprovalAudit, ApprovalStatus, ApprovalTarget, HitlCardAction, PendingApproval,
     ToolApprovalPolicy, ToolApproved, compute_args_diff, validate_json_schema,
@@ -29,6 +37,7 @@ pub use memory::{
     AgentMemory, EmbeddingProvider, HybridSearchConfig, InMemoryMemoryStore, MemoryEntry,
     MemoryPolicy, MemoryStore, NoEmbeddings,
 };
+pub use multi::{HANDOFF_TOOL_PREFIX, HandoffRecord, HandoffTarget, SubAgentTool};
 #[cfg(feature = "anthropic")]
 pub use provider::AnthropicProvider;
 #[cfg(feature = "gemini")]
@@ -47,4 +56,8 @@ pub use runner::{
     AgentTelemetryRegistry, AgentTurnOutcome, DurableAgentRunner, McpServerTelemetry,
 };
 pub use sse::{SseEvent, SseParser};
+pub use structured::{
+    AgentOutput, StructuredOutputSpec, StructuredTurnOutcome, extract_json_payload,
+    parse_and_validate_structured,
+};
 pub use tool::{AgentTool, FnTool, ToolContext, ToolError, ToolFuture, ToolOutput, ToolRegistry};

@@ -32,8 +32,10 @@ relega-flow = { workspace = true, default-features = false }
 relega-inspect = { workspace = true, optional = true }
 relega-omni = { workspace = true, default-features = false }
 relega-storage.workspace = true
+regex.workspace = true
 reqwest = { workspace = true, optional = true }
 rig-core = { version = "0.47", default-features = false, features = ["reqwest", "native-tls"], optional = true }
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

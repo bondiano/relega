@@ -534,6 +534,20 @@ fn outcome_to_json(outcome: &AgentTurnOutcome) -> Value {
             "violation": violation,
             "usage": usage,
         }),
+        AgentTurnOutcome::GuardrailBlocked {
+            run_id,
+            stage,
+            category,
+            reason,
+            usage,
+        } => json!({
+            "kind": "guardrail_blocked",
+            "run_id": run_id,
+            "stage": stage,
+            "category": category,
+            "reason": reason,
+            "usage": usage,
+        }),
     }
 }
 

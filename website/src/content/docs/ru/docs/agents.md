@@ -106,6 +106,13 @@ let tools = ToolRegistry::new()
 | `GeminiProvider` | `gemini` (`agent-gemini`) | Нативный Google Gemini (`:generateContent` / `:streamGenerateContent?alt=sse`), `functionCall`, передача ключа в заголовке `x-goog-api-key` |
 | `RigCompletionProvider` | `rig` (`agent-rig`) | Любая модель из `rig-core` (20+ провайдеров) |
 
+## Мультиагентные Handoffs, Structured Output и Guardrails
+
+- **Внутрисессионные handoffs (`HandoffTarget`):** регистрируйте агентов-специалистов через `.with_handoff(HandoffTarget::new("billing", ...).with_model(...).with_tools(...))`. Relega синтезирует инструмент `transfer_to_<specialist>`, журналирует передачу (`handoff:<iter>:<id>`), переключает системный промпт, модель и набор инструментов с сохранением истории и ограничивает петли через `max_handoffs`.
+- **Надёжное делегирование саб-агентам (`SubAgentTool`):** оборачивайте отдельный `DurableAgentRunner` как `AgentTool`, работающий под собственным детерминированным ключом дочернего актора (`<parent_run_id>:sub:<step_id>`) и собственным `StepJournal`.
+- **Типизированный Structured Output (`run_structured<T>`):** схема JSON Schema выводится из Rust-типа через `schemars::JsonSchema` (`StructuredOutputSpec::for_type::<T>(...)`). Ошибки синтаксиса или схемы запускают журналируемые корректирующие повторы до `max_retries` с возвратом типизированного `AgentOutput<T>`.
+- **Трёхэтапные guardrails (`GuardrailPipeline`):** проверяйте `InputGuardrail`, `ToolGuardrail` и `OutputGuardrail` с встроенными `PiiRedactionGuardrail` (email, JWT, API-ключи, телефоны, карты по алгоритму Луна), `PromptInjectionGuardrail` и `ToolPolicyGuardrail` (белый/чёрный список, лимит байтов аргументов). Блокировки останавливают запуск fail-closed с `AgentTurnOutcome::GuardrailBlocked` и записью в `StepJournal`.
+
 ## Оффлайн-тесты и TUI-операции
 
 - **Детерминированные оффлайн-тесты (`relega-testing`):** `ScriptedLlm` и `agent_conversation()` (`crates/testing/src/agent.rs`) позволяют прогонять цепочки инструментов, сценарии HITL (одобрение, правка аргументов, отказ), лимиты бюджета и перезапуски без API-ключей и сети.

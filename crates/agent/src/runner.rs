@@ -29,6 +29,8 @@ use relega_storage::{
     ExecutionError, ExecutionStatus, ScheduleOp, ScheduleSpec, StepReconcileAction, StepStatus,
     TurnCommit, TurnCommitKind,
 };
+use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -36,15 +38,20 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::budget::{AgentBudget, BudgetUsage, BudgetViolation};
+use crate::guardrail::{GuardrailContext, GuardrailPipeline, GuardrailStage, StageOutcome};
 use crate::hitl::{
     ApprovalAudit, ApprovalStatus, PendingApproval, ToolApprovalPolicy, ToolApproved,
     compute_args_diff, validate_json_schema,
 };
 use crate::memory::{AgentMemory, MemoryPolicy, MemoryStore};
+use crate::multi::{HANDOFF_TOOL_PREFIX, HandoffRecord, HandoffTarget};
 use crate::provider::{
-    AgentStreamSink, ChatMessage, LlmProvider, LlmRequest, LlmResponse, ProviderError,
+    AgentStreamSink, ChatMessage, LlmProvider, LlmRequest, LlmResponse, ProviderError, ToolSchema,
 };
-use crate::tool::{ToolContext, ToolOutput, ToolRegistry};
+use crate::structured::{
+    AgentOutput, StructuredOutputSpec, StructuredTurnOutcome, parse_and_validate_structured,
+};
+use crate::tool::{AgentTool, ToolContext, ToolOutput, ToolRegistry};
 
 /// Durable codec tag used for agent turn admissions on `DurableHost`.
 pub const AGENT_TURN_CODEC: &str = "relega.agent.turn.v1";
@@ -83,6 +90,8 @@ pub struct AgentConfig {
     /// Coalescing policy applied when forwarding live token deltas to [`AgentStreamSink`] or
     /// building [`OmniReply::Stream`].
     pub stream_config: OmniStreamConfig,
+    /// Maximum multi-agent handoffs permitted within one run (loop guard; default: `8`).
+    pub max_handoffs: usize,
 }
 
 impl AgentConfig {
@@ -103,7 +112,15 @@ impl AgentConfig {
             inbox_capacity: 64,
             stream_responses: true,
             stream_config: OmniStreamConfig::default(),
+            max_handoffs: 8,
         }
+    }
+
+    /// Cap the number of in-session multi-agent handoffs permitted in one run.
+    #[must_use]
+    pub const fn with_max_handoffs(mut self, max_handoffs: usize) -> Self {
+        self.max_handoffs = max_handoffs;
+        self
     }
 
     /// Enable or disable incremental SSE streaming on LLM steps.
@@ -164,6 +181,8 @@ pub enum AgentRunStatus {
     Completed,
     /// Halted due to budget or loop guard violation.
     BudgetExceeded,
+    /// Halted fail-closed by an input, tool, or output guardrail.
+    GuardrailBlocked,
     /// Failed with a terminal error.
     Failed,
 }
@@ -225,6 +244,9 @@ pub struct AgentRunState {
     /// Ordered `ReAct` step trace for `relega-inspect` / `relega-observer` `7:Agents`.
     #[serde(default)]
     pub trace: Vec<AgentStepTrace>,
+    /// Multi-agent handoffs executed during this run.
+    #[serde(default)]
+    pub handoffs: Vec<HandoffRecord>,
     /// Next step nonce for `DurableHost` receipts.
     #[serde(default)]
     pub receipt_seq: u64,
@@ -270,6 +292,19 @@ pub enum AgentTurnOutcome {
         /// Usage recorded up to termination.
         usage: BudgetUsage,
     },
+    /// Agent halted fail-closed by an input, tool, or output guardrail.
+    GuardrailBlocked {
+        /// Run identifier.
+        run_id: String,
+        /// Pipeline stage where the block occurred.
+        stage: GuardrailStage,
+        /// Machine-readable policy category.
+        category: String,
+        /// Safe diagnostic explanation.
+        reason: String,
+        /// Usage recorded up to termination.
+        usage: BudgetUsage,
+    },
 }
 
 impl AgentTurnOutcome {
@@ -308,7 +343,9 @@ impl AgentTurnOutcome {
                 .to_omni_stream(format!("agent-stream:{run_id}"), config, options)
                 .map(OmniReply::Stream),
             Self::AwaitingApproval { card, .. } => Some(OmniReply::Screen(card.clone())),
-            Self::BlockedByUnknown { .. } | Self::BudgetExceeded { .. } => None,
+            Self::BlockedByUnknown { .. }
+            | Self::BudgetExceeded { .. }
+            | Self::GuardrailBlocked { .. } => None,
         }
     }
 }
@@ -351,6 +388,18 @@ pub enum AgentError {
     /// Edited tool arguments failed JSON schema revalidation.
     #[error("edited tool arguments failed schema validation: {0}")]
     InvalidEditedArgs(String),
+    /// Structured output failed JSON Schema validation across all allowed retry attempts.
+    #[error(
+        "structured output `{schema_name}` failed validation after {attempts} attempt(s): {last_error}"
+    )]
+    StructuredOutputFailed {
+        /// Target schema name.
+        schema_name: String,
+        /// Number of attempts executed.
+        attempts: usize,
+        /// Latest validation/deserialization diagnostic.
+        last_error: String,
+    },
     /// JSON serialization failure.
     #[error("agent JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
@@ -496,6 +545,8 @@ pub struct DurableAgentRunner<P, H> {
     host: H,
     memory_store: Option<Arc<dyn MemoryStore>>,
     stream_sink: Option<Arc<dyn AgentStreamSink>>,
+    guardrails: GuardrailPipeline,
+    handoffs: BTreeMap<String, HandoffTarget>,
     telemetry: AgentTelemetryRegistry,
 }
 
@@ -514,6 +565,8 @@ where
             host,
             memory_store: None,
             stream_sink: None,
+            guardrails: GuardrailPipeline::new(),
+            handoffs: BTreeMap::new(),
             telemetry: AgentTelemetryRegistry::new(),
         }
     }
@@ -530,6 +583,20 @@ where
     #[must_use]
     pub fn with_stream_sink(mut self, sink: Arc<dyn AgentStreamSink>) -> Self {
         self.stream_sink = Some(sink);
+        self
+    }
+
+    /// Attach a three-stage (`Input` / `Tool` / `Output`) [`GuardrailPipeline`].
+    #[must_use]
+    pub fn with_guardrails(mut self, guardrails: GuardrailPipeline) -> Self {
+        self.guardrails = guardrails;
+        self
+    }
+
+    /// Register a specialist [`HandoffTarget`] reachable via `transfer_to_<target_agent_id>`.
+    #[must_use]
+    pub fn with_handoff(mut self, target: HandoffTarget) -> Self {
+        let _ = self.handoffs.insert(target.target_agent_id.clone(), target);
         self
     }
 
@@ -564,6 +631,10 @@ where
 
     /// Start a new durable `ReAct` run for `user_prompt` (or resume an existing `run_id` after
     /// crash/restart without re-burning tokens for completed steps or re-running non-idempotent tools).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles crash fail-closed promotion, input guardrails, initial envelope creation, and durable loop entry"
+    )]
     pub async fn start_or_resume(
         &self,
         run_id: impl Into<String>,
@@ -612,8 +683,99 @@ where
             }
             existing
         } else {
+            let raw_prompt = user_prompt.into();
+            let gctx = GuardrailContext {
+                run_id: run_id.clone(),
+                agent_id: self.config.agent_id.clone(),
+                actor_key: actor_key.storage_key(),
+                traceparent: traceparent.clone(),
+            };
+            let mut init_trace = Vec::new();
+            let sanitized_prompt = match self.guardrails.run_input(&gctx, &raw_prompt).await {
+                StageOutcome::Proceed {
+                    content,
+                    modifications,
+                } => {
+                    if !modifications.is_empty() {
+                        init_trace.push(AgentStepTrace {
+                            step_id: String::from("guardrail:input"),
+                            kind: String::from("guardrail"),
+                            summary: format!("input sanitized: {}", modifications.join(", ")),
+                            status: String::from("modified"),
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cost_microdollars: 0,
+                            latency_ms: 0,
+                        });
+                    }
+                    content
+                }
+                StageOutcome::Blocked {
+                    guardrail,
+                    category,
+                    reason,
+                } => {
+                    warn!(
+                        run_id = %run_id,
+                        guardrail = %guardrail,
+                        category = %category,
+                        "input guardrail blocked agent run"
+                    );
+                    let mut blocked_state = AgentRunState {
+                        run_id: run_id.clone(),
+                        agent_id: self.config.agent_id.clone(),
+                        model: self.config.model.clone(),
+                        actor_key: actor_key.storage_key(),
+                        peer,
+                        status: AgentRunStatus::GuardrailBlocked,
+                        iteration: 0,
+                        memory: AgentMemory::default(),
+                        usage: BudgetUsage::start(now_epoch_ms()),
+                        pending_approval: None,
+                        final_answer: None,
+                        last_error: Some(format!("input guardrail ({category}): {reason}")),
+                        traceparent,
+                        trace: vec![AgentStepTrace {
+                            step_id: String::from("guardrail:input"),
+                            kind: String::from("guardrail"),
+                            summary: format!("{guardrail} blocked ({category}): {reason}"),
+                            status: String::from("blocked"),
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cost_microdollars: 0,
+                            latency_ms: 0,
+                        }],
+                        handoffs: Vec::new(),
+                        receipt_seq: 0,
+                    };
+                    let mut blocked_env = DurableExecutionEnvelope::new(
+                        run_id.clone(),
+                        self.config.agent_id.clone(),
+                        AGENT_RUN_SCHEMA_VERSION,
+                        &blocked_state,
+                    )?;
+                    blocked_env.journal.record_completed(
+                        String::from("guardrail:input"),
+                        true,
+                        &json!({ "stage": "input", "category": category, "reason": reason }),
+                        now_epoch_ms(),
+                    )?;
+                    blocked_env.status = ExecutionStatus::Failed(reason.clone());
+                    blocked_env.save_state(&blocked_state)?;
+                    self.persist_envelope(&address, &mut blocked_state, &blocked_env, Vec::new())
+                        .await?;
+                    return Ok(AgentTurnOutcome::GuardrailBlocked {
+                        run_id,
+                        stage: GuardrailStage::Input,
+                        category,
+                        reason,
+                        usage: blocked_state.usage,
+                    });
+                }
+            };
+
             let mut memory = AgentMemory::default();
-            memory.push(ChatMessage::user(user_prompt));
+            memory.push(ChatMessage::user(sanitized_prompt));
             let init = AgentRunState {
                 run_id: run_id.clone(),
                 agent_id: self.config.agent_id.clone(),
@@ -628,7 +790,8 @@ where
                 final_answer: None,
                 last_error: None,
                 traceparent,
-                trace: Vec::new(),
+                trace: init_trace,
+                handoffs: Vec::new(),
                 receipt_seq: 0,
             };
             DurableExecutionEnvelope::new(
@@ -640,6 +803,152 @@ where
         };
 
         self.drive_loop(&address, &mut env, None).await
+    }
+
+    /// Run the durable `ReAct` loop and parse/validate the final answer against a
+    /// `schemars::JsonSchema`-derived [`StructuredOutputSpec`], automatically issuing
+    /// journaled corrective retry turns when JSON parsing or schema validation fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "orchestrates structured schema prompt injection, durable validation retries, and typed outcome mapping"
+    )]
+    pub async fn run_structured<T: DeserializeOwned + JsonSchema>(
+        &self,
+        run_id: impl Into<String>,
+        actor_key: &OmniKey,
+        peer: ChannelPeer,
+        user_prompt: impl Into<String>,
+        spec: StructuredOutputSpec,
+        traceparent: Option<String>,
+    ) -> Result<StructuredTurnOutcome<T>, AgentError> {
+        let run_id = run_id.into();
+        let address = Self::durable_address(&run_id);
+        let prompt_with_schema = format!("{}\n\n{}", user_prompt.into(), spec.system_instruction());
+        let mut outcome = self
+            .start_or_resume(
+                run_id.clone(),
+                actor_key,
+                peer,
+                prompt_with_schema,
+                traceparent,
+            )
+            .await?;
+
+        let mut attempts = 0_usize;
+        loop {
+            match outcome {
+                AgentTurnOutcome::Completed {
+                    run_id: rid,
+                    answer,
+                    usage,
+                    ..
+                } => {
+                    attempts = attempts.saturating_add(1);
+                    match parse_and_validate_structured::<T>(&answer, &spec.schema) {
+                        Ok((value, raw_json)) => {
+                            return Ok(StructuredTurnOutcome::Completed(AgentOutput {
+                                run_id: rid,
+                                value,
+                                raw_json,
+                                attempts,
+                                usage,
+                            }));
+                        }
+                        Err(err) => {
+                            if attempts > spec.max_retries {
+                                return Err(AgentError::StructuredOutputFailed {
+                                    schema_name: spec.name,
+                                    attempts,
+                                    last_error: err,
+                                });
+                            }
+                            let mut env = self
+                                .load_envelope(&address)
+                                .await?
+                                .ok_or_else(|| AgentError::RunNotFound(rid.clone()))?;
+                            let mut state: AgentRunState =
+                                serde_json::from_value(env.state_json.clone())?;
+                            let retry_step_id = format!("structured_retry:{attempts}");
+                            env.journal.record_completed(
+                                retry_step_id.clone(),
+                                true,
+                                &json!({ "error": err }),
+                                now_epoch_ms(),
+                            )?;
+                            state.status = AgentRunStatus::Running;
+                            state.final_answer = None;
+                            state.iteration = state.iteration.saturating_add(1);
+                            state.memory.push(ChatMessage::user(format!(
+                                "Your previous output failed validation for `{}` ({err}). Return ONLY a valid JSON document matching the schema.",
+                                spec.name
+                            )));
+                            state.trace.push(AgentStepTrace {
+                                step_id: retry_step_id,
+                                kind: String::from("structured_retry"),
+                                summary: format!("schema `{}` retry {attempts}: {err}", spec.name),
+                                status: String::from("retrying"),
+                                input_tokens: 0,
+                                output_tokens: 0,
+                                cost_microdollars: 0,
+                                latency_ms: 0,
+                            });
+                            env.status = ExecutionStatus::Running;
+                            env.output_json = None;
+                            env.save_state(&state)?;
+                            self.persist_envelope(&address, &mut state, &env, Vec::new())
+                                .await?;
+                            outcome = self.drive_loop(&address, &mut env, None).await?;
+                        }
+                    }
+                }
+                AgentTurnOutcome::AwaitingApproval {
+                    run_id: rid,
+                    approval,
+                    card,
+                } => {
+                    return Ok(StructuredTurnOutcome::AwaitingApproval {
+                        run_id: rid,
+                        approval,
+                        card,
+                    });
+                }
+                AgentTurnOutcome::BlockedByUnknown {
+                    run_id: rid,
+                    step_id,
+                } => {
+                    return Ok(StructuredTurnOutcome::BlockedByUnknown {
+                        run_id: rid,
+                        step_id,
+                    });
+                }
+                AgentTurnOutcome::BudgetExceeded {
+                    run_id: rid,
+                    violation,
+                    usage,
+                } => {
+                    return Ok(StructuredTurnOutcome::BudgetExceeded {
+                        run_id: rid,
+                        violation,
+                        usage,
+                    });
+                }
+                AgentTurnOutcome::GuardrailBlocked {
+                    run_id: rid,
+                    stage,
+                    category,
+                    reason,
+                    usage,
+                } => {
+                    return Ok(StructuredTurnOutcome::GuardrailBlocked {
+                        run_id: rid,
+                        stage,
+                        category,
+                        reason,
+                        usage,
+                    });
+                }
+            }
+        }
     }
 
     /// Resume an existing run directly by `run_id` (e.g. after process restart or reconciliation).
@@ -1000,6 +1309,18 @@ where
                 step_id: rec.step_id.clone(),
             });
         }
+        if state.status == AgentRunStatus::GuardrailBlocked {
+            return Ok(AgentTurnOutcome::GuardrailBlocked {
+                run_id: state.run_id.clone(),
+                stage: GuardrailStage::Input,
+                category: String::from("guardrail_blocked"),
+                reason: state
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| String::from("blocked by guardrail")),
+                usage: state.usage.clone(),
+            });
+        }
         if state.status == AgentRunStatus::AwaitingApproval
             && let Some(pending) = state.pending_approval.clone()
             && pending.status == ApprovalStatus::Pending
@@ -1106,14 +1427,16 @@ where
                     Vec::new()
                 };
 
+                let active_prompt = self.active_system_prompt(&state);
+                let active_model = self.active_model(&state);
                 let prompt_messages = state
                     .memory
-                    .build_prompt_messages(self.config.system_prompt.as_deref(), &rag_entries);
+                    .build_prompt_messages(active_prompt, &rag_entries);
                 let started = now_epoch_ms();
                 let llm_req = LlmRequest {
-                    model: self.config.model.clone(),
+                    model: active_model.to_owned(),
                     messages: prompt_messages,
-                    tools: self.tools.schemas(),
+                    tools: self.active_tool_schemas(&state),
                     temperature: self.config.temperature,
                     max_tokens: self.config.max_tokens,
                     traceparent: state.traceparent.clone(),
@@ -1200,13 +1523,53 @@ where
 
             let _ = replayed;
 
-            // 3. No tool calls -> final answer!
+            // 3. No tool calls -> evaluate output guardrails -> final answer!
             if llm_resp.tool_calls.is_empty() {
-                let answer = llm_resp.content.unwrap_or_default();
-                let chunks = if streamed_chunks.is_empty() && !answer.is_empty() {
-                    vec![answer.clone()]
-                } else {
-                    streamed_chunks
+                let raw_answer = llm_resp.content.unwrap_or_default();
+                let gctx = Self::guardrail_context(&state);
+                let (answer, chunks) = match self.guardrails.run_output(&gctx, &raw_answer).await {
+                    StageOutcome::Proceed {
+                        content,
+                        modifications,
+                    } => {
+                        let out_chunks = if !modifications.is_empty() {
+                            state.trace.push(AgentStepTrace {
+                                step_id: format!("guardrail:output:{iter}"),
+                                kind: String::from("guardrail"),
+                                summary: format!("output sanitized: {}", modifications.join(", ")),
+                                status: String::from("modified"),
+                                input_tokens: 0,
+                                output_tokens: 0,
+                                cost_microdollars: 0,
+                                latency_ms: 0,
+                            });
+                            vec![content.clone()]
+                        } else if streamed_chunks.is_empty() && !content.is_empty() {
+                            vec![content.clone()]
+                        } else {
+                            streamed_chunks
+                        };
+                        (content, out_chunks)
+                    }
+                    StageOutcome::Blocked {
+                        guardrail,
+                        category,
+                        reason,
+                    } => {
+                        let step_id = format!("guardrail:output:{iter}");
+                        return self
+                            .halt_guardrail_blocked(
+                                address,
+                                &mut state,
+                                env,
+                                GuardrailStage::Output,
+                                &step_id,
+                                &guardrail,
+                                category,
+                                reason,
+                            )
+                            .await;
+                    }
                 };
                 state.status = AgentRunStatus::Completed;
                 state.final_answer = Some(answer.clone());
@@ -1231,8 +1594,80 @@ where
                 });
             }
 
-            // 4. Execute each requested tool call deterministically with StepJournal + HITL
+            // 4. Execute each requested tool call deterministically with Handoffs + Guardrails + StepJournal + HITL
             for (idx, call) in llm_resp.tool_calls.iter().enumerate() {
+                // 4.0 Multi-agent handoff (`transfer_to_<specialist>`)
+                if let Some(target_id) = call.name.strip_prefix(HANDOFF_TOOL_PREFIX)
+                    && let Some(target) = self.handoffs.get(target_id)
+                {
+                    let handoff_step_id = format!("handoff:{iter}:{target_id}");
+                    if env.journal.get(&handoff_step_id).is_some() {
+                        continue;
+                    }
+                    if state.handoffs.len() >= self.config.max_handoffs {
+                        let msg = format!(
+                            "handoff limit reached ({} max handoffs)",
+                            self.config.max_handoffs
+                        );
+                        env.journal.record_completed(
+                            handoff_step_id,
+                            true,
+                            &ToolOutput::text(&msg),
+                            now_epoch_ms(),
+                        )?;
+                        state
+                            .memory
+                            .push(ChatMessage::tool_result(&call.id, &call.name, msg, true));
+                        continue;
+                    }
+                    let reason = call
+                        .arguments
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("specialist escalation")
+                        .to_owned();
+                    let record = HandoffRecord {
+                        from_agent: state.agent_id.clone(),
+                        to_agent: target.target_agent_id.clone(),
+                        reason: reason.clone(),
+                        at_iteration: iter,
+                    };
+                    env.journal.record_completed(
+                        handoff_step_id.clone(),
+                        true,
+                        &record,
+                        now_epoch_ms(),
+                    )?;
+                    state.agent_id.clone_from(&target.target_agent_id);
+                    if let Some(model) = &target.model {
+                        state.model.clone_from(model);
+                    }
+                    state.handoffs.push(record);
+                    state.memory.push(ChatMessage::tool_result(
+                        &call.id,
+                        &call.name,
+                        format!(
+                            "Transferred control to specialist `{}` ({reason}).",
+                            target.target_agent_id
+                        ),
+                        false,
+                    ));
+                    state.trace.push(AgentStepTrace {
+                        step_id: handoff_step_id,
+                        kind: String::from("handoff"),
+                        summary: format!("-> {} ({reason})", target.target_agent_id),
+                        status: String::from("completed"),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cost_microdollars: 0,
+                        latency_ms: 0,
+                    });
+                    env.save_state(&state)?;
+                    self.persist_envelope(address, &mut state, env, Vec::new())
+                        .await?;
+                    break;
+                }
+
                 let tool_step_id = format!("tool:{iter}:{idx}:{}", call.name);
 
                 // Already finished before a restart? Skip cleanly without re-executing!
@@ -1257,7 +1692,33 @@ where
                     }
                 }
 
-                let Some(tool) = self.tools.get(&call.name) else {
+                // 4.1 Evaluate ToolGuardrail pipeline before HITL or tool execution
+                let gctx = Self::guardrail_context(&state);
+                if let StageOutcome::Blocked {
+                    guardrail,
+                    category,
+                    reason,
+                } = self
+                    .guardrails
+                    .run_tool(&gctx, &call.name, &call.arguments)
+                    .await
+                {
+                    let step_id = format!("guardrail:tool:{iter}:{idx}");
+                    return self
+                        .halt_guardrail_blocked(
+                            address,
+                            &mut state,
+                            env,
+                            GuardrailStage::Tool,
+                            &step_id,
+                            &guardrail,
+                            category,
+                            reason,
+                        )
+                        .await;
+                }
+
+                let Some(tool) = self.resolve_active_tool(&state, &call.name) else {
                     let err_msg = format!("unknown tool `{}`", call.name);
                     env.journal.record_completed(
                         tool_step_id.clone(),
@@ -1539,6 +2000,106 @@ where
             self.persist_envelope(address, &mut state, env, Vec::new())
                 .await?;
         }
+    }
+
+    fn active_system_prompt<'a>(&'a self, state: &AgentRunState) -> Option<&'a str> {
+        if let Some(target) = self.handoffs.get(&state.agent_id) {
+            return Some(target.system_prompt.as_str());
+        }
+        self.config.system_prompt.as_deref()
+    }
+
+    fn active_model<'a>(&'a self, state: &'a AgentRunState) -> &'a str {
+        if !state.model.is_empty() {
+            return state.model.as_str();
+        }
+        self.config.model.as_str()
+    }
+
+    fn active_tool_schemas(&self, state: &AgentRunState) -> Vec<ToolSchema> {
+        let mut schemas = self
+            .handoffs
+            .get(&state.agent_id)
+            .map_or_else(|| self.tools.schemas(), |t| t.tools.schemas());
+        for target in self.handoffs.values() {
+            if target.target_agent_id != state.agent_id {
+                schemas.push(target.tool_schema());
+            }
+        }
+        schemas
+    }
+
+    fn resolve_active_tool(
+        &self,
+        state: &AgentRunState,
+        name: &str,
+    ) -> Option<&Arc<dyn AgentTool>> {
+        if let Some(target) = self.handoffs.get(&state.agent_id) {
+            return target.tools.get(name);
+        }
+        self.tools.get(name)
+    }
+
+    fn guardrail_context(state: &AgentRunState) -> GuardrailContext {
+        GuardrailContext {
+            run_id: state.run_id.clone(),
+            agent_id: state.agent_id.clone(),
+            actor_key: state.actor_key.clone(),
+            traceparent: state.traceparent.clone(),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "commits terminal guardrail block to StepJournal, trace, and DurableHost atomically"
+    )]
+    async fn halt_guardrail_blocked(
+        &self,
+        address: &str,
+        state: &mut AgentRunState,
+        env: &mut DurableExecutionEnvelope,
+        guardrail_stage: GuardrailStage,
+        step_id: &str,
+        guardrail: &str,
+        category: String,
+        reason: String,
+    ) -> Result<AgentTurnOutcome, AgentError> {
+        warn!(
+            run_id = %state.run_id,
+            stage = %guardrail_stage,
+            guardrail = %guardrail,
+            category = %category,
+            "guardrail blocked agent run"
+        );
+        env.journal.record_completed(
+            step_id.to_owned(),
+            true,
+            &json!({ "stage": guardrail_stage, "guardrail": guardrail, "category": category, "reason": reason }),
+            now_epoch_ms(),
+        )?;
+        state.status = AgentRunStatus::GuardrailBlocked;
+        state.last_error = Some(format!("{guardrail_stage} guardrail ({category}): {reason}"));
+        state.trace.push(AgentStepTrace {
+            step_id: step_id.to_owned(),
+            kind: String::from("guardrail"),
+            summary: format!("{guardrail} blocked {guardrail_stage} ({category}): {reason}"),
+            status: String::from("blocked"),
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_microdollars: 0,
+            latency_ms: 0,
+        });
+        env.status = ExecutionStatus::Failed(reason.clone());
+        env.save_state(state)?;
+        self.persist_envelope(address, state, env, Vec::new())
+            .await?;
+        Ok(AgentTurnOutcome::GuardrailBlocked {
+            run_id: state.run_id.clone(),
+            stage: guardrail_stage,
+            category,
+            reason,
+            usage: state.usage.clone(),
+        })
     }
 
     async fn halt_budget_exceeded(

@@ -712,10 +712,12 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                 (kind, to),
                 (
                     "normal",
-                    "relega-core"
+                    "regex"
+                        | "relega-core"
                         | "relega-flow"
                         | "relega-omni"
                         | "relega-storage"
+                        | "schemars"
                         | "serde"
                         | "serde_json"
                         | "thiserror"
