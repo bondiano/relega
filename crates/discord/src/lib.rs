@@ -9,6 +9,7 @@ pub mod command;
 pub mod ctx;
 pub mod custom_id;
 pub mod entitlements;
+pub mod hybrid;
 pub mod interaction;
 pub mod markdown;
 pub mod modal;
@@ -49,6 +50,10 @@ pub use ctx::{Ctx, CtxError, ReplyOptions};
 pub use custom_id::{CustomId, CustomIdError, FencedCustomId};
 pub use entitlements::{
     Entitled, EntitlementCache, EntitlementInfo, MissingEntitlement, Sku, SkuId, check_entitlement,
+};
+pub use hybrid::{
+    HybridConfig, HybridCtx, HybridOrigin, PrefixContext, PrefixInvocation, PrefixToken,
+    format_command_usage, parse_prefix_command, tokenize_prefix_args,
 };
 pub use interaction::{AckState, Grant, InteractionEnvelope, InteractionKind, MissingPermission};
 pub use markdown::{TimestampStyle, escape_markdown, split_message};

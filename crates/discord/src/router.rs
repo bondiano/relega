@@ -20,6 +20,10 @@ use crate::command::{ContextCommands, SlashCommandSpec, SlashCommands};
 use crate::ctx::{Ctx, CtxError, DEFAULT_AUTO_DEFER_AFTER};
 use crate::custom_id::CustomId;
 use crate::entitlements::{Entitled, EntitlementCache, EntitlementInfo, MissingEntitlement, Sku};
+use crate::hybrid::{
+    HybridConfig, HybridCtx, PrefixInvocation, format_command_usage, parse_prefix_command,
+    tokenize_prefix_args,
+};
 use crate::interaction::{Grant, InteractionEnvelope, InteractionKind};
 use crate::modal::DiscordModal;
 
@@ -248,6 +252,110 @@ impl<T: Transport + 'static> DiscordRouter<T> {
                 })
             }),
         });
+        self
+    }
+
+    /// Register a `#[derive(SlashCommands)]` handler as a **hybrid** command answering
+    /// both native Discord Slash Commands (`/cmd`) and classic text prefix commands
+    /// (`<prefix>cmd ...`, for example `!cmd ...`).
+    ///
+    /// Automatically infers `GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT` so
+    /// [`Self::validated_intents`] requires explicit opt-in via
+    /// [`Self::allow_privileged_intents`].
+    #[must_use]
+    pub fn hybrid<C, H, Fut>(self, prefix: impl Into<String>, handler: H) -> Self
+    where
+        C: SlashCommands + Send + 'static,
+        H: Fn(Arc<HybridCtx<T>>, C) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), CtxError<T::Error>>> + Send + 'static,
+    {
+        self.hybrid_with_config(HybridConfig::new(prefix), handler)
+    }
+
+    /// Register a hybrid prefix + slash command handler using an explicit [`HybridConfig`]
+    /// (multiple prefixes, optional `@Bot` mention prefix, and reply reference control).
+    #[must_use]
+    pub fn hybrid_with_config<C, H, Fut>(mut self, config: HybridConfig, handler: H) -> Self
+    where
+        C: SlashCommands + Send + 'static,
+        H: Fn(Arc<HybridCtx<T>>, C) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), CtxError<T::Error>>> + Send + 'static,
+    {
+        let specs = C::command_specs();
+        let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
+        self.command_specs.extend(specs.clone());
+        let handler = Arc::new(handler);
+
+        // 1. Slash command dispatch path.
+        let slash_handler = Arc::clone(&handler);
+        self.slash_handlers.push(SlashEntry {
+            names,
+            handler: Arc::new(move |ctx| {
+                let h = Arc::clone(&slash_handler);
+                Box::pin(async move {
+                    let name = ctx.interaction().command_name().unwrap_or("");
+                    let resolved = ctx.interaction().data.get("resolved");
+                    match C::parse_interaction(name, ctx.interaction().options(), resolved) {
+                        Ok(cmd) => h(Arc::new(HybridCtx::from_slash(ctx)), cmd).await,
+                        Err(err) => {
+                            let _ = ctx.reply_ephemeral(format!("Invalid command: {err}")).await;
+                            Ok(())
+                        }
+                    }
+                })
+            }),
+        });
+
+        // 2. Text prefix command dispatch path (`MESSAGE_CREATE`).
+        self.inferred_intents |= GatewayIntents::GUILD_MESSAGES
+            | GatewayIntents::DIRECT_MESSAGES
+            | GatewayIntents::MESSAGE_CONTENT;
+        let entitlements = Arc::clone(&self.entitlements);
+        let prefix_handler = Arc::clone(&handler);
+        let specs = Arc::new(specs);
+        self.dispatch_handlers.push((
+            GatewayDispatchKind::MessageCreate,
+            Arc::new(move |client, cache, data| {
+                let config = config.clone();
+                let entitlements = Arc::clone(&entitlements);
+                let h = Arc::clone(&prefix_handler);
+                let specs = Arc::clone(&specs);
+                Box::pin(async move {
+                    let content = data.get("content").and_then(Value::as_str).unwrap_or("");
+                    let Some((matched_prefix, after_prefix)) = config.strip_prefix(content) else {
+                        return;
+                    };
+                    let Some(invocation) =
+                        PrefixInvocation::from_message_json(&data, matched_prefix, Some(&cache))
+                    else {
+                        return;
+                    };
+                    if invocation.user_is_bot {
+                        return;
+                    }
+                    let ctx = Arc::new(HybridCtx::from_prefix(
+                        client,
+                        cache,
+                        entitlements,
+                        invocation,
+                        config.reply_reference,
+                    ));
+                    match parse_prefix_command::<C>(after_prefix) {
+                        Ok(Some(cmd)) => {
+                            let _ = h(ctx, cmd).await;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let toks = tokenize_prefix_args(after_prefix);
+                            let cmd_name = toks.first().map_or("", |t| t.text.as_str());
+                            let usage =
+                                format_command_usage(ctx.prefix().unwrap_or("!"), &specs, cmd_name);
+                            let _ = ctx.reply(format!("Invalid command: {err}\n{usage}")).await;
+                        }
+                    }
+                })
+            }),
+        ));
         self
     }
 

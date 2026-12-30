@@ -62,6 +62,10 @@ pub use crate::custom_id::{CustomId, CustomIdError, FencedCustomId};
 pub use crate::entitlements::{
     Entitled, EntitlementCache, EntitlementInfo, MissingEntitlement, Sku, SkuId, check_entitlement,
 };
+pub use crate::hybrid::{
+    HybridConfig, HybridCtx, HybridOrigin, PrefixContext, PrefixInvocation, PrefixToken,
+    format_command_usage, parse_prefix_command, tokenize_prefix_args,
+};
 pub use crate::interaction::{
     AckState, Grant, InteractionEnvelope, InteractionKind, MissingPermission,
 };

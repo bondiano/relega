@@ -135,6 +135,27 @@ let router = DiscordRouter::new()
     });
 ```
 
+## Гибридные prefix и slash команды (`HybridCtx`)
+
+Один и тот же enum `#[derive(SlashCommands)]` может обслуживать и нативные слэш-команды `/deploy prod v2.0`, и текстовые команды `!deploy prod v2.0` (а также упоминание `@Bot deploy prod v2.0`) через `.hybrid(...)` и `.hybrid_with_config(...)`:
+
+```rust
+use std::sync::Arc;
+use relega::discord::prelude::*;
+
+let router = DiscordRouter::new()
+    .hybrid_with_config(
+        HybridConfig::new("!").with_prefix(".").with_mention_prefix(UserId::new(999)),
+        |ctx: Arc<HybridCtx<_>>, cmd: OpsCmd| async move {
+            ctx.defer().await?; // Defer интеракции на slash или индикатор набора на prefix
+            ctx.reply(format!("Handled {cmd:?} (slash={})", ctx.is_slash())).await
+        },
+    )
+    .allow_privileged_intents(GatewayIntents::MESSAGE_CONTENT);
+```
+
+Разбор префиксных аргументов автоматически опирается на `SlashCommandSpec`: поддерживаются строки в кавычках (`"несколько слов"`), упоминания пользователей, каналов и ролей (`<@id>`, `<#id>`, `<@&id>`), варианты `#[derive(SlashChoice)]` по имени или значению, вложенные `#[derive(SlashSubCommands)]` и захват остатка строки для последнего текстового аргумента.
+
 ## Оффлайн-тесты через `discord_conversation()`
 
 `relega-testing` (`features = ["discord"]`) прогоняет слэш-команды, автодополнение, клики Components V2, отправку Modals V2, лимит ACK 3 секунды, флаг `EPHEMERAL` и REST-запросы полностью без сети:

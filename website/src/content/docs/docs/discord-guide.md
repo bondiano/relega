@@ -55,4 +55,4 @@ Enable `relega-axum` with `--no-default-features --features discord` (zero Teleg
 - **`relega-discord-activities`** (`features = ["discord-activities"]`): RFC 7636 PKCE `S256` OAuth2 authorize/token exchange builders, `PRIMARY_ENTRY_POINT` (`type: 4`) registration helper, `LAUNCH_ACTIVITY` (`type: 12`) callback response, and `https://<app_id>.discordsays.com` origin verification.
 - **`relega-cluster-discord`**: mirrors `relega-cluster-telegram` over `relega-cluster-net` with canonical Discord `ChatKey` partitioning, Snowflake `Command::Admit` deduplication, epoch-fenced `ClusterDiscordWorker`, and non-idempotent `DiscordRestReceiver<T>` outbox delivery with explicit `Unknown` reconciliation.
 
-See [Discord Compile-Time DSLs](/relega/docs/discord-dsl/) and [Omni-Channel Shared Actors](/relega/docs/omni-channel/).
+See [Discord Compile-Time DSLs](/relega/docs/discord-dsl/), [Omni-Channel Shared Actors](/relega/docs/omni-channel/), [Migrating from serenity / poise](/relega/docs/migration-from-serenity/), and [Migrating from discord.js](/relega/docs/migration-from-discordjs/).

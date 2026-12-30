@@ -139,6 +139,27 @@ let router = DiscordRouter::new()
     });
 ```
 
+## Hybrid Prefix + Slash Commands (`HybridCtx`)
+
+Serve both native `/deploy prod v2.0` Slash Commands and classic `!deploy prod v2.0` (or `@Bot deploy prod v2.0`) prefix messages from the same `#[derive(SlashCommands)]` enum via `.hybrid(...)` / `.hybrid_with_config(...)`:
+
+```rust
+use std::sync::Arc;
+use relega::discord::prelude::*;
+
+let router = DiscordRouter::new()
+    .hybrid_with_config(
+        HybridConfig::new("!").with_prefix(".").with_mention_prefix(UserId::new(999)),
+        |ctx: Arc<HybridCtx<_>>, cmd: OpsCmd| async move {
+            ctx.defer().await?; // Slash defer OR channel typing indicator on prefix
+            ctx.reply(format!("Handled {cmd:?} (slash={})", ctx.is_slash())).await
+        },
+    )
+    .allow_privileged_intents(GatewayIntents::MESSAGE_CONTENT);
+```
+
+Prefix parsing reuses `SlashCommandSpec` automatically: quoted strings (`"multi word"`), user/channel/role mentions (`<@id>`, `<#id>`, `<@&id>`), static `#[derive(SlashChoice)]` names or wire values, nested `#[derive(SlashSubCommands)]`, and trailing multi-word string arguments work identically across both entry points.
+
 ## Offline Testing with `discord_conversation()`
 
 Test slash commands, autocomplete, Components V2 clicks, Modals V2 submissions, 3-second ACK deadlines, ephemeral flags, and REST calls completely offline using `relega-testing` (`features = ["discord"]`):

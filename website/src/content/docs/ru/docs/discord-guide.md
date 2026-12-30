@@ -55,4 +55,4 @@ description: "В Relega встроен собственный стек Discord A
 - **`relega-discord-activities`** (`features = ["discord-activities"]`): OAuth2 с PKCE `S256` (RFC 7636), регистрация `PRIMARY_ENTRY_POINT` (`type: 4`), ответ `LAUNCH_ACTIVITY` (`type: 12`) и проверка источника `https://<app_id>.discordsays.com`.
 - **`relega-cluster-discord`**: кластерный мост поверх `relega-cluster-net` по аналогии с `relega-cluster-telegram`: канонический `ChatKey`, дедупликация по Snowflake через `Command::Admit`, воркер `ClusterDiscordWorker` с эпохами владения и неидемпотентный outbox `DiscordRestReceiver<T>` с явной сверкой `Unknown`.
 
-Дальше: [Compile-time DSL для Discord](/relega/ru/docs/discord-dsl/) и [Общие омниканальные акторы](/relega/ru/docs/omni-channel/).
+Дальше: [Compile-time DSL для Discord](/relega/ru/docs/discord-dsl/), [Общие омниканальные акторы](/relega/ru/docs/omni-channel/), [Миграция с serenity / poise](/relega/ru/docs/migration-from-serenity/) и [Миграция с discord.js](/relega/ru/docs/migration-from-discordjs/).

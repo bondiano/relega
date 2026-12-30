@@ -1,5 +1,7 @@
 import { defineConfig } from 'astro/config';
+import { satteri } from '@astrojs/markdown-satteri';
 import starlight from '@astrojs/starlight';
+import { satteriRelegaSymbolsPlugin } from './src/lib/rehype-relega-symbols.mjs';
 import { relegaDarkTheme, relegaLightTheme } from './src/lib/shiki-themes';
 
 export default defineConfig({
@@ -29,7 +31,12 @@ export default defineConfig({
       editLink: {
         baseUrl: 'https://github.com/bondiano/relega/edit/main/website/',
       },
-      customCss: ['./src/styles/tokens.css', './src/styles/header.css', './src/styles/starlight.css'],
+      customCss: [
+        './src/styles/tokens.css',
+        './src/styles/header.css',
+        './src/styles/starlight.css',
+        './src/styles/lsp-hover.css',
+      ],
       expressiveCode: {
         themes: [relegaLightTheme, relegaDarkTheme],
         themeCssSelector: (theme) =>
@@ -196,6 +203,8 @@ export default defineConfig({
             { slug: 'docs/migration-from-aiogram' },
             { slug: 'docs/migration-from-grammy' },
             { slug: 'docs/migration-from-telega' },
+            { slug: 'docs/migration-from-serenity' },
+            { slug: 'docs/migration-from-discordjs' },
             { slug: 'docs/rust-telegram-bots' },
           ],
         },
@@ -214,6 +223,9 @@ export default defineConfig({
     }),
   ],
   markdown: {
+    processor: satteri({
+      hastPlugins: [satteriRelegaSymbolsPlugin()],
+    }),
     shikiConfig: {
       themes: {
         light: relegaLightTheme,
