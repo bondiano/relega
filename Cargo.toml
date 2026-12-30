@@ -16,7 +16,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -51,43 +51,44 @@ module_name_repetitions = "allow"
 assert_is_empty = "allow"
 
 [workspace.dependencies]
-relega-room = { path = "examples/room", version = "0.1.0" }
-relega-discord-types = { path = "crates/discord-types", version = "0.1.0" }
-relega-discord-client = { path = "crates/discord-client", version = "0.1.0", default-features = false }
-relega-discord-ratelimit = { path = "crates/discord-ratelimit", version = "0.1.0", default-features = false }
-relega-discord-http = { path = "crates/discord-http", version = "0.1.0" }
-relega-discord-reqwest = { path = "crates/discord-reqwest", version = "0.1.0" }
-relega-discord-ureq = { path = "crates/discord-ureq", version = "0.1.0" }
-relega-discord-gateway = { path = "crates/discord-gateway", version = "0.1.0" }
-relega-discord-cache = { path = "crates/discord-cache", version = "0.1.0" }
-relega-discord-voice = { path = "crates/discord-voice", version = "0.1.0", default-features = false }
-relega-discord-activities = { path = "crates/discord-activities", version = "0.1.0" }
-relega-discord = { path = "crates/discord", version = "0.1.0", default-features = false }
-relega-omni = { path = "crates/omni", version = "0.1.0", default-features = false }
-relega-agent = { path = "crates/agent", version = "0.1.0", default-features = false }
-relega-a2a = { path = "crates/a2a", version = "0.1.0", default-features = false }
-relega-mcp = { path = "crates/mcp", version = "0.1.0", default-features = false }
-relega-otel = { path = "crates/otel", version = "0.1.0" }
-relega-voice = { path = "crates/voice", version = "0.1.0", default-features = false }
-relega-telegram-types = { path = "crates/telegram-types", version = "0.1.0" }
-relega-axum = { path = "crates/axum", version = "0.1.0", default-features = false }
-relega-telegram-client = { path = "crates/telegram-client", version = "0.1.0", default-features = false }
-relega-telegram-http = { path = "crates/telegram-http", version = "0.1.0" }
-relega-cluster = { path = "crates/cluster", version = "0.1.0" }
-relega-cluster-net = { path = "crates/cluster-net", version = "0.1.0" }
-relega-inspect-wire = { path = "crates/inspect-wire", version = "0.1.0", default-features = false }
-relega-inspect = { path = "crates/inspect", version = "0.1.0" }
-relega-telegram-reqwest = { path = "crates/telegram-reqwest", version = "0.1.0" }
-relega-telegram-ureq = { path = "crates/telegram-ureq", version = "0.1.0" }
-relega-tokio = { path = "crates/tokio", version = "0.1.0", default-features = false }
-relega-testing = { path = "crates/testing", version = "0.1.0" }
-relega-macros = { path = "crates/macros", version = "0.1.0" }
-relega-core = { path = "crates/core", version = "0.1.0", default-features = false }
-relega-flow = { path = "crates/flow", version = "0.1.0", default-features = false }
-relega-i18n = { path = "crates/i18n", version = "0.1.0", default-features = false }
-relega-telegram-webapp = { path = "crates/telegram-webapp", version = "0.1.0" }
-relega-storage = { path = "crates/storage", version = "0.1.0" }
-relega-sqlite = { path = "crates/sqlite", version = "0.1.0" }
+relega-room = { path = "examples/room", version = "0.2.0" }
+relega-discord-types = { path = "crates/discord-types", version = "0.2.0" }
+relega-discord-client = { path = "crates/discord-client", version = "0.2.0", default-features = false }
+relega-discord-ratelimit = { path = "crates/discord-ratelimit", version = "0.2.0", default-features = false }
+relega-discord-http = { path = "crates/discord-http", version = "0.2.0" }
+relega-discord-reqwest = { path = "crates/discord-reqwest", version = "0.2.0" }
+relega-discord-ureq = { path = "crates/discord-ureq", version = "0.2.0" }
+relega-discord-gateway = { path = "crates/discord-gateway", version = "0.2.0" }
+relega-discord-cache = { path = "crates/discord-cache", version = "0.2.0" }
+relega-discord-voice = { path = "crates/discord-voice", version = "0.2.0", default-features = false }
+relega-discord-activities = { path = "crates/discord-activities", version = "0.2.0" }
+relega-discord = { path = "crates/discord", version = "0.2.0", default-features = false }
+relega-omni = { path = "crates/omni", version = "0.2.0", default-features = false }
+relega-agent = { path = "crates/agent", version = "0.2.0", default-features = false }
+relega-a2a = { path = "crates/a2a", version = "0.2.0", default-features = false }
+relega-mcp = { path = "crates/mcp", version = "0.2.0", default-features = false }
+relega-otel = { path = "crates/otel", version = "0.2.0" }
+relega-voice = { path = "crates/voice", version = "0.2.0", default-features = false }
+relega-telegram-types = { path = "crates/telegram-types", version = "0.2.0" }
+relega-axum = { path = "crates/axum", version = "0.2.0", default-features = false }
+relega-telegram-client = { path = "crates/telegram-client", version = "0.2.0", default-features = false }
+relega-telegram-http = { path = "crates/telegram-http", version = "0.2.0" }
+relega-cluster = { path = "crates/cluster", version = "0.2.0" }
+relega-cluster-net = { path = "crates/cluster-net", version = "0.2.0" }
+relega-inspect-wire = { path = "crates/inspect-wire", version = "0.2.0", default-features = false }
+relega-inspect = { path = "crates/inspect", version = "0.2.0" }
+relega-observer = { path = "crates/observer", version = "0.2.0", default-features = false }
+relega-telegram-reqwest = { path = "crates/telegram-reqwest", version = "0.2.0" }
+relega-telegram-ureq = { path = "crates/telegram-ureq", version = "0.2.0" }
+relega-tokio = { path = "crates/tokio", version = "0.2.0", default-features = false }
+relega-testing = { path = "crates/testing", version = "0.2.0" }
+relega-macros = { path = "crates/macros", version = "0.2.0" }
+relega-core = { path = "crates/core", version = "0.2.0", default-features = false }
+relega-flow = { path = "crates/flow", version = "0.2.0", default-features = false }
+relega-i18n = { path = "crates/i18n", version = "0.2.0", default-features = false }
+relega-telegram-webapp = { path = "crates/telegram-webapp", version = "0.2.0" }
+relega-storage = { path = "crates/storage", version = "0.2.0" }
+relega-sqlite = { path = "crates/sqlite", version = "0.2.0" }
 bytes = "1"
 cbor4ii = { version = "1.2.5", default-features = false, features = ["use_alloc"] }
 clap = { version = "4", features = ["derive"] }
