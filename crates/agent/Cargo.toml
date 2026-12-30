@@ -20,6 +20,9 @@ workspace = true
 [features]
 default = []
 openai-compat = ["dep:reqwest"]
+anthropic = ["dep:reqwest"]
+gemini = ["dep:reqwest"]
+providers = ["openai-compat", "anthropic", "gemini"]
 rig = ["dep:rig-core"]
 inspect = ["dep:relega-inspect"]
 

@@ -1,19 +1,27 @@
 //! Provider-agnostic [`LlmProvider`] trait, canonical chat/tool message types, built-in
-//! `openai-compat` HTTP client (`feature = "openai-compat"`, compatible with `OpenAI`, Ollama,
-//! vLLM, and llama.cpp), and optional `rig-core` completion adapter (`feature = "rig"`).
+//! `openai-compat`, native `Anthropic`, and native `Gemini` HTTP+SSE clients, and optional
+//! `rig-core` completion adapter (`feature = "rig"`).
 
-#[cfg(feature = "openai-compat")]
+#[cfg(any(feature = "openai-compat", feature = "anthropic", feature = "gemini"))]
+use std::collections::BTreeMap;
+#[cfg(any(feature = "openai-compat", feature = "anthropic", feature = "gemini"))]
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
+use relega_omni::OmniStreamFrame;
+#[cfg(any(feature = "openai-compat", feature = "anthropic", feature = "gemini"))]
+use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-#[cfg(feature = "openai-compat")]
-use serde_json::json;
+#[cfg(any(feature = "openai-compat", feature = "anthropic", feature = "gemini"))]
+use serde_json::{Map, json};
 use thiserror::Error;
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::hitl::ToolApprovalPolicy;
+#[cfg(any(feature = "openai-compat", feature = "anthropic", feature = "gemini"))]
+use crate::sse::{SseEvent, SseParser};
 
 /// Boxed `Send` future returned by [`LlmProvider`] implementations.
 pub type LlmFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -242,10 +250,42 @@ pub struct LlmStreamResponse {
     pub response: LlmResponse,
 }
 
-/// Minimal provider-agnostic LLM trait implemented by OpenAI-compatible HTTP clients,
-/// local Ollama / vLLM / llama.cpp endpoints, `rig-core` models, and offline mock scripts.
+/// Live async sink receiving coalesced [`OmniStreamFrame`] deltas while an LLM turn streams.
+///
+/// Channel runners (Telegram `sendMessageDraft`, Discord edit-stream, WebSocket) implement
+/// this trait to surface real-time tokens while [`crate::DurableAgentRunner`] buffers the full
+/// response for atomic [`relega_storage::StepJournal`] commit.
+pub trait AgentStreamSink: Send + Sync {
+    /// Deliver one coalesced streaming frame to the live channel.
+    fn on_frame(&self, frame: OmniStreamFrame) -> LlmFuture<'_, ()>;
+}
+
+/// Ready-to-use [`AgentStreamSink`] forwarding live frames into a Tokio unbounded channel.
+#[derive(Clone, Debug)]
+pub struct ChannelStreamSink {
+    tx: UnboundedSender<OmniStreamFrame>,
+}
+
+impl ChannelStreamSink {
+    /// Wrap an unbounded sender as a live [`AgentStreamSink`].
+    #[must_use]
+    pub const fn new(tx: UnboundedSender<OmniStreamFrame>) -> Self {
+        Self { tx }
+    }
+}
+
+impl AgentStreamSink for ChannelStreamSink {
+    fn on_frame(&self, frame: OmniStreamFrame) -> LlmFuture<'_, ()> {
+        let _ = self.tx.send(frame);
+        Box::pin(async {})
+    }
+}
+
+/// Minimal provider-agnostic LLM trait implemented by OpenAI-compatible HTTP+SSE clients,
+/// native Anthropic and Gemini clients, local Ollama / vLLM / llama.cpp endpoints, `rig-core`
+/// models, and offline mock scripts.
 pub trait LlmProvider: Send + Sync {
-    /// Provider identifier used in `gen_ai.provider.name` telemetry (e.g. `"openai"`, `"ollama"`, `"rig"`).
+    /// Provider identifier used in `gen_ai.provider.name` telemetry (e.g. `"openai"`, `"anthropic"`, `"gemini"`, `"rig"`).
     fn provider_name(&self) -> &'static str {
         "custom"
     }
@@ -253,7 +293,7 @@ pub trait LlmProvider: Send + Sync {
     /// Execute one chat completion with optional tool calling.
     fn complete(&self, request: LlmRequest) -> LlmFuture<'_, Result<LlmResponse, ProviderError>>;
 
-    /// Execute a streaming chat completion returning token chunks + final response.
+    /// Execute a streaming chat completion returning ordered token chunks + final response.
     /// Defaults to calling [`Self::complete`] and emitting the content as a single chunk.
     fn stream_complete(
         &self,
@@ -270,14 +310,54 @@ pub trait LlmProvider: Send + Sync {
             Ok(LlmStreamResponse { chunks, response })
         })
     }
+
+    /// Execute a streaming chat completion while forwarding each incremental text delta to
+    /// `delta_tx` in real time as it arrives from the provider.
+    fn stream_complete_to(
+        &self,
+        request: LlmRequest,
+        delta_tx: Option<UnboundedSender<String>>,
+    ) -> LlmFuture<'_, Result<LlmStreamResponse, ProviderError>> {
+        Box::pin(async move {
+            let streamed = self.stream_complete(request).await?;
+            if let Some(tx) = delta_tx {
+                for chunk in &streamed.chunks {
+                    let _ = tx.send(chunk.clone());
+                }
+            }
+            Ok(streamed)
+        })
+    }
 }
 
-/// Built-in pure-Rust OpenAI-compatible Chat Completions HTTP client working with `OpenAI`,
+#[cfg(any(feature = "openai-compat", feature = "anthropic", feature = "gemini"))]
+fn estimate_cost_microdollars(
+    input_tokens: u64,
+    output_tokens: u64,
+    input_per_1k: u64,
+    output_per_1k: u64,
+) -> u64 {
+    let in_cost = input_tokens.saturating_mul(input_per_1k).div_ceil(1_000);
+    let out_cost = output_tokens.saturating_mul(output_per_1k).div_ceil(1_000);
+    in_cost.saturating_add(out_cost)
+}
+
+#[cfg(any(feature = "openai-compat", feature = "anthropic", feature = "gemini"))]
+async fn read_http_error(resp: Response, status: u16) -> ProviderError {
+    let raw = resp.bytes().await.unwrap_or_default();
+    let snippet = String::from_utf8_lossy(&raw);
+    ProviderError::Api {
+        status,
+        message: snippet.chars().take(512).collect(),
+    }
+}
+
+/// Built-in pure-Rust OpenAI-compatible Chat Completions HTTP+SSE client working with `OpenAI`,
 /// Ollama (`/v1`), vLLM, llama.cpp server, `OpenRouter`, and Groq (`feature = "openai-compat"`).
 #[cfg(feature = "openai-compat")]
 #[derive(Clone)]
 pub struct OpenAiCompatProvider {
-    client: reqwest::Client,
+    client: Client,
     base_url: String,
     api_key: Option<String>,
     input_microdollars_per_1k: u64,
@@ -301,7 +381,7 @@ impl OpenAiCompatProvider {
     #[must_use]
     pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: Client::new(),
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             api_key,
             input_microdollars_per_1k: 0,
@@ -328,18 +408,17 @@ impl OpenAiCompatProvider {
     }
 
     fn estimate_cost(&self, input_tokens: u64, output_tokens: u64) -> u64 {
-        let in_cost = input_tokens
-            .saturating_mul(self.input_microdollars_per_1k)
-            .div_ceil(1_000);
-        let out_cost = output_tokens
-            .saturating_mul(self.output_microdollars_per_1k)
-            .div_ceil(1_000);
-        in_cost.saturating_add(out_cost)
+        estimate_cost_microdollars(
+            input_tokens,
+            output_tokens,
+            self.input_microdollars_per_1k,
+            self.output_microdollars_per_1k,
+        )
     }
 }
 
 #[cfg(feature = "openai-compat")]
-fn encode_openai_body(request: &LlmRequest) -> Value {
+fn encode_openai_body(request: &LlmRequest, stream: bool) -> Value {
     let messages: Vec<Value> = request
         .messages
         .iter()
@@ -350,7 +429,7 @@ fn encode_openai_body(request: &LlmRequest) -> Value {
                 content,
                 tool_calls,
             } => {
-                let mut obj = serde_json::Map::new();
+                let mut obj = Map::new();
                 let _ = obj.insert(String::from("role"), json!("assistant"));
                 if let Some(text) = content {
                     let _ = obj.insert(String::from("content"), json!(text));
@@ -387,7 +466,7 @@ fn encode_openai_body(request: &LlmRequest) -> Value {
         })
         .collect();
 
-    let mut body = serde_json::Map::new();
+    let mut body = Map::new();
     let _ = body.insert(String::from("model"), json!(request.model));
     let _ = body.insert(String::from("messages"), Value::Array(messages));
     if !request.tools.is_empty() {
@@ -413,7 +492,138 @@ fn encode_openai_body(request: &LlmRequest) -> Value {
     if let Some(max) = request.max_tokens {
         let _ = body.insert(String::from("max_tokens"), json!(max));
     }
+    if stream {
+        let _ = body.insert(String::from("stream"), Value::Bool(true));
+        let _ = body.insert(
+            String::from("stream_options"),
+            json!({ "include_usage": true }),
+        );
+    }
     Value::Object(body)
+}
+
+#[cfg(feature = "openai-compat")]
+#[derive(Default)]
+struct OpenAiStreamAccumulator {
+    chunks: Vec<String>,
+    content: String,
+    tool_calls: BTreeMap<usize, (String, String, String)>,
+    finish_reason: Option<String>,
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+#[cfg(feature = "openai-compat")]
+impl OpenAiStreamAccumulator {
+    fn apply_event(
+        &mut self,
+        event: &SseEvent,
+        delta_tx: Option<&UnboundedSender<String>>,
+    ) -> Result<bool, ProviderError> {
+        let trimmed = event.data.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        if trimmed == "[DONE]" {
+            return Ok(true);
+        }
+        let json: Value =
+            serde_json::from_str(trimmed).map_err(|err| ProviderError::Decode(err.to_string()))?;
+        if let Some(usage) = json.get("usage")
+            && !usage.is_null()
+        {
+            if let Some(inp) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+                self.input_tokens = inp;
+            }
+            if let Some(out) = usage.get("completion_tokens").and_then(Value::as_u64) {
+                self.output_tokens = out;
+            }
+        }
+        let Some(choice) = json
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        else {
+            return Ok(false);
+        };
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.finish_reason = Some(reason.to_owned());
+        }
+        if let Some(delta) = choice.get("delta") {
+            if let Some(text) = delta.get("content").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                self.content.push_str(text);
+                self.chunks.push(text.to_owned());
+                if let Some(tx) = delta_tx {
+                    let _ = tx.send(text.to_owned());
+                }
+            }
+            if let Some(arr) = delta.get("tool_calls").and_then(Value::as_array) {
+                for tc in arr {
+                    let idx = tc
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(self.tool_calls.len());
+                    let entry = self
+                        .tool_calls
+                        .entry(idx)
+                        .or_insert_with(|| (format!("call_{idx}"), String::new(), String::new()));
+                    if let Some(id) = tc.get("id").and_then(Value::as_str)
+                        && !id.is_empty()
+                    {
+                        id.clone_into(&mut entry.0);
+                    }
+                    if let Some(func) = tc.get("function") {
+                        if let Some(name) = func.get("name").and_then(Value::as_str) {
+                            entry.1.push_str(name);
+                        }
+                        if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                            entry.2.push_str(args);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn finish(self, provider: &OpenAiCompatProvider) -> LlmStreamResponse {
+        let tool_calls = self
+            .tool_calls
+            .into_values()
+            .filter(|(_, name, _)| !name.is_empty())
+            .map(|(id, name, raw_args)| {
+                let arguments = if raw_args.is_empty() {
+                    Value::Object(Map::new())
+                } else {
+                    serde_json::from_str(&raw_args).unwrap_or(Value::String(raw_args))
+                };
+                ToolCall {
+                    id,
+                    name,
+                    arguments,
+                }
+            })
+            .collect();
+        let content = (!self.content.is_empty()).then_some(self.content);
+        let usage = TokenUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            estimated_cost_microdollars: provider
+                .estimate_cost(self.input_tokens, self.output_tokens),
+        };
+        LlmStreamResponse {
+            chunks: self.chunks,
+            response: LlmResponse {
+                content,
+                tool_calls,
+                usage,
+                finish_reason: self.finish_reason,
+            },
+        }
+    }
 }
 
 #[cfg(feature = "openai-compat")]
@@ -425,7 +635,7 @@ impl LlmProvider for OpenAiCompatProvider {
     fn complete(&self, request: LlmRequest) -> LlmFuture<'_, Result<LlmResponse, ProviderError>> {
         Box::pin(async move {
             let url = format!("{}/chat/completions", self.base_url);
-            let payload = serde_json::to_vec(&encode_openai_body(&request))
+            let payload = serde_json::to_vec(&encode_openai_body(&request, false))
                 .map_err(|err| ProviderError::Decode(err.to_string()))?;
 
             let mut builder = self
@@ -445,17 +655,13 @@ impl LlmProvider for OpenAiCompatProvider {
                 .await
                 .map_err(|err| ProviderError::Transport(err.to_string()))?;
             let status = resp.status().as_u16();
+            if !(200..300).contains(&status) {
+                return Err(read_http_error(resp, status).await);
+            }
             let raw = resp
                 .bytes()
                 .await
                 .map_err(|err| ProviderError::Transport(err.to_string()))?;
-            if !(200..300).contains(&status) {
-                let snippet = String::from_utf8_lossy(&raw);
-                return Err(ProviderError::Api {
-                    status,
-                    message: snippet.chars().take(512).collect(),
-                });
-            }
 
             let json: Value = serde_json::from_slice(&raw)
                 .map_err(|err| ProviderError::Decode(err.to_string()))?;
@@ -491,7 +697,7 @@ impl LlmProvider for OpenAiCompatProvider {
                             serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.clone()))
                         }
                         Some(other) => other.clone(),
-                        None => Value::Object(serde_json::Map::new()),
+                        None => Value::Object(Map::new()),
                     };
                     tool_calls.push(ToolCall {
                         id,
@@ -523,6 +729,964 @@ impl LlmProvider for OpenAiCompatProvider {
                 usage,
                 finish_reason,
             })
+        })
+    }
+
+    fn stream_complete(
+        &self,
+        request: LlmRequest,
+    ) -> LlmFuture<'_, Result<LlmStreamResponse, ProviderError>> {
+        self.stream_complete_to(request, None)
+    }
+
+    fn stream_complete_to(
+        &self,
+        request: LlmRequest,
+        delta_tx: Option<UnboundedSender<String>>,
+    ) -> LlmFuture<'_, Result<LlmStreamResponse, ProviderError>> {
+        Box::pin(async move {
+            let url = format!("{}/chat/completions", self.base_url);
+            let payload = serde_json::to_vec(&encode_openai_body(&request, true))
+                .map_err(|err| ProviderError::Decode(err.to_string()))?;
+
+            let mut builder = self
+                .client
+                .post(url)
+                .header("content-type", "application/json")
+                .header("accept", "text/event-stream")
+                .body(payload);
+            if let Some(key) = &self.api_key {
+                builder = builder.bearer_auth(key);
+            }
+            if let Some(tp) = &request.traceparent {
+                builder = builder.header("traceparent", tp);
+            }
+
+            let mut resp = builder
+                .send()
+                .await
+                .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            let status = resp.status().as_u16();
+            if !(200..300).contains(&status) {
+                return Err(read_http_error(resp, status).await);
+            }
+
+            let mut parser = SseParser::new();
+            let mut acc = OpenAiStreamAccumulator::default();
+            let mut done = false;
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|err| ProviderError::Transport(err.to_string()))?
+            {
+                for ev in parser.push(&chunk) {
+                    if acc.apply_event(&ev, delta_tx.as_ref())? {
+                        done = true;
+                        break;
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            if !done && let Some(ev) = parser.finish() {
+                let _ = acc.apply_event(&ev, delta_tx.as_ref())?;
+            }
+            Ok(acc.finish(self))
+        })
+    }
+}
+
+/// Native pure-Rust Anthropic Messages API (`/v1/messages`) HTTP+SSE provider supporting tool
+/// use, incremental SSE streaming (`content_block_delta`), and ephemeral prompt caching
+/// (`feature = "anthropic"`).
+#[cfg(feature = "anthropic")]
+#[derive(Clone)]
+pub struct AnthropicProvider {
+    client: Client,
+    base_url: String,
+    api_key: String,
+    anthropic_version: String,
+    prompt_caching: bool,
+    input_microdollars_per_1k: u64,
+    output_microdollars_per_1k: u64,
+}
+
+#[cfg(feature = "anthropic")]
+impl fmt::Debug for AnthropicProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnthropicProvider")
+            .field("base_url", &self.base_url)
+            .field("anthropic_version", &self.anthropic_version)
+            .field("prompt_caching", &self.prompt_caching)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "anthropic")]
+impl AnthropicProvider {
+    /// Construct a native Anthropic Messages API client targeting `https://api.anthropic.com`.
+    #[must_use]
+    pub fn new(api_key: impl Into<String>) -> Self {
+        Self {
+            client: Client::new(),
+            base_url: String::from("https://api.anthropic.com"),
+            api_key: api_key.into(),
+            anthropic_version: String::from("2023-06-01"),
+            prompt_caching: false,
+            input_microdollars_per_1k: 0,
+            output_microdollars_per_1k: 0,
+        }
+    }
+
+    /// Override the base URL (e.g. for proxies or deterministic local mock servers).
+    #[must_use]
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        base_url
+            .into()
+            .trim_end_matches('/')
+            .clone_into(&mut self.base_url);
+        self
+    }
+
+    /// Override the `anthropic-version` header (default: `"2023-06-01"`).
+    #[must_use]
+    pub fn with_anthropic_version(mut self, version: impl Into<String>) -> Self {
+        self.anthropic_version = version.into();
+        self
+    }
+
+    /// Enable Anthropic ephemeral `cache_control` markers on system prompt blocks.
+    #[must_use]
+    pub const fn with_prompt_caching(mut self, enabled: bool) -> Self {
+        self.prompt_caching = enabled;
+        self
+    }
+
+    /// Configure cost estimation rates in microdollars per 1,000 input/output tokens.
+    #[must_use]
+    pub const fn with_pricing_microdollars_per_1k(
+        mut self,
+        input_per_1k: u64,
+        output_per_1k: u64,
+    ) -> Self {
+        self.input_microdollars_per_1k = input_per_1k;
+        self.output_microdollars_per_1k = output_per_1k;
+        self
+    }
+
+    fn estimate_cost(&self, input_tokens: u64, output_tokens: u64) -> u64 {
+        estimate_cost_microdollars(
+            input_tokens,
+            output_tokens,
+            self.input_microdollars_per_1k,
+            self.output_microdollars_per_1k,
+        )
+    }
+}
+
+#[cfg(feature = "anthropic")]
+fn encode_anthropic_body(request: &LlmRequest, prompt_caching: bool, stream: bool) -> Value {
+    let mut system_blocks: Vec<Value> = Vec::new();
+    let mut messages: Vec<Value> = Vec::new();
+
+    for msg in &request.messages {
+        match msg {
+            ChatMessage::System { content } => {
+                let mut block = Map::new();
+                let _ = block.insert(String::from("type"), json!("text"));
+                let _ = block.insert(String::from("text"), json!(content));
+                if prompt_caching {
+                    let _ = block.insert(
+                        String::from("cache_control"),
+                        json!({ "type": "ephemeral" }),
+                    );
+                }
+                system_blocks.push(Value::Object(block));
+            }
+            ChatMessage::User { content } => {
+                messages.push(json!({ "role": "user", "content": content }));
+            }
+            ChatMessage::Assistant {
+                content,
+                tool_calls,
+            } => {
+                let mut blocks = Vec::new();
+                if let Some(text) = content
+                    && !text.is_empty()
+                {
+                    blocks.push(json!({ "type": "text", "text": text }));
+                }
+                for tc in tool_calls {
+                    blocks.push(json!({
+                        "type": "tool_use",
+                        "id": tc.id,
+                        "name": tc.name,
+                        "input": tc.arguments,
+                    }));
+                }
+                if !blocks.is_empty() {
+                    messages.push(json!({ "role": "assistant", "content": blocks }));
+                }
+            }
+            ChatMessage::Tool {
+                call_id,
+                content,
+                is_error,
+                ..
+            } => {
+                let block = json!({
+                    "type": "tool_result",
+                    "tool_use_id": call_id,
+                    "content": content,
+                    "is_error": is_error,
+                });
+                let merged = messages.last_mut().is_some_and(|last| {
+                    if last.get("role").and_then(Value::as_str) == Some("user")
+                        && let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut)
+                    {
+                        arr.push(block.clone());
+                        return true;
+                    }
+                    false
+                });
+                if !merged {
+                    messages.push(json!({ "role": "user", "content": [block] }));
+                }
+            }
+        }
+    }
+
+    let mut body = Map::new();
+    let _ = body.insert(String::from("model"), json!(request.model));
+    let _ = body.insert(
+        String::from("max_tokens"),
+        json!(request.max_tokens.unwrap_or(1024)),
+    );
+    if !system_blocks.is_empty() {
+        let _ = body.insert(String::from("system"), Value::Array(system_blocks));
+    }
+    let _ = body.insert(String::from("messages"), Value::Array(messages));
+    if !request.tools.is_empty() {
+        let tools: Vec<Value> = request
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.parameters,
+                })
+            })
+            .collect();
+        let _ = body.insert(String::from("tools"), Value::Array(tools));
+    }
+    if let Some(temp) = request.temperature {
+        let _ = body.insert(String::from("temperature"), json!(temp));
+    }
+    if stream {
+        let _ = body.insert(String::from("stream"), Value::Bool(true));
+    }
+    Value::Object(body)
+}
+
+#[cfg(feature = "anthropic")]
+#[derive(Default)]
+struct AnthropicStreamAccumulator {
+    chunks: Vec<String>,
+    content: String,
+    tool_blocks: BTreeMap<usize, (String, String, String, Option<Value>)>,
+    finish_reason: Option<String>,
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+#[cfg(feature = "anthropic")]
+impl AnthropicStreamAccumulator {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches all Anthropic SSE event types in one flat state machine"
+    )]
+    fn apply_event(
+        &mut self,
+        event: &SseEvent,
+        delta_tx: Option<&UnboundedSender<String>>,
+    ) -> Result<bool, ProviderError> {
+        let trimmed = event.data.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let json: Value =
+            serde_json::from_str(trimmed).map_err(|err| ProviderError::Decode(err.to_string()))?;
+        let kind = event
+            .event
+            .as_deref()
+            .or_else(|| json.get("type").and_then(Value::as_str))
+            .unwrap_or("");
+        match kind {
+            "message_start" => {
+                if let Some(usage) = json.get("message").and_then(|m| m.get("usage")) {
+                    if let Some(inp) = usage.get("input_tokens").and_then(Value::as_u64) {
+                        self.input_tokens = inp;
+                    }
+                    if let Some(out) = usage.get("output_tokens").and_then(Value::as_u64) {
+                        self.output_tokens = out;
+                    }
+                }
+            }
+            "content_block_start" => {
+                let idx = json
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(self.tool_blocks.len());
+                if let Some(block) = json.get("content_block") {
+                    let block_type = block.get("type").and_then(Value::as_str);
+                    if block_type == Some("text") {
+                        if let Some(text) = block.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            self.content.push_str(text);
+                            self.chunks.push(text.to_owned());
+                            if let Some(tx) = delta_tx {
+                                let _ = tx.send(text.to_owned());
+                            }
+                        }
+                    } else if block_type == Some("tool_use") {
+                        let id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map_or_else(|| format!("toolu_{idx}"), str::to_owned);
+                        let name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let initial_input = block
+                            .get("input")
+                            .filter(|v| {
+                                !v.is_null() && v.as_object().is_some_and(|m| !m.is_empty())
+                            })
+                            .cloned();
+                        let _ = self
+                            .tool_blocks
+                            .insert(idx, (id, name, String::new(), initial_input));
+                    }
+                }
+            }
+            "content_block_delta" => {
+                let idx = json
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(0);
+                if let Some(delta) = json.get("delta") {
+                    let delta_type = delta.get("type").and_then(Value::as_str);
+                    if delta_type == Some("text_delta") {
+                        if let Some(text) = delta.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            self.content.push_str(text);
+                            self.chunks.push(text.to_owned());
+                            if let Some(tx) = delta_tx {
+                                let _ = tx.send(text.to_owned());
+                            }
+                        }
+                    } else if delta_type == Some("input_json_delta")
+                        && let Some(partial) = delta.get("partial_json").and_then(Value::as_str)
+                        && let Some(entry) = self.tool_blocks.get_mut(&idx)
+                    {
+                        entry.2.push_str(partial);
+                    }
+                }
+            }
+            "message_delta" => {
+                if let Some(reason) = json
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .and_then(Value::as_str)
+                {
+                    self.finish_reason = Some(reason.to_owned());
+                }
+                if let Some(out) = json
+                    .get("usage")
+                    .and_then(|u| u.get("output_tokens"))
+                    .and_then(Value::as_u64)
+                {
+                    self.output_tokens = out;
+                }
+            }
+            "message_stop" => return Ok(true),
+            "error" => {
+                let message = json
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("anthropic stream error")
+                    .to_owned();
+                return Err(ProviderError::Api { status: 0, message });
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    fn finish(self, provider: &AnthropicProvider) -> LlmStreamResponse {
+        let tool_calls = self
+            .tool_blocks
+            .into_values()
+            .filter(|(_, name, _, _)| !name.is_empty())
+            .map(|(id, name, raw_json, initial)| {
+                let arguments = if !raw_json.is_empty() {
+                    serde_json::from_str(&raw_json).unwrap_or(Value::String(raw_json))
+                } else if let Some(val) = initial {
+                    val
+                } else {
+                    Value::Object(Map::new())
+                };
+                ToolCall {
+                    id,
+                    name,
+                    arguments,
+                }
+            })
+            .collect();
+        let content = (!self.content.is_empty()).then_some(self.content);
+        let usage = TokenUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            estimated_cost_microdollars: provider
+                .estimate_cost(self.input_tokens, self.output_tokens),
+        };
+        LlmStreamResponse {
+            chunks: self.chunks,
+            response: LlmResponse {
+                content,
+                tool_calls,
+                usage,
+                finish_reason: self.finish_reason,
+            },
+        }
+    }
+}
+
+#[cfg(feature = "anthropic")]
+impl LlmProvider for AnthropicProvider {
+    fn provider_name(&self) -> &'static str {
+        "anthropic"
+    }
+
+    fn complete(&self, request: LlmRequest) -> LlmFuture<'_, Result<LlmResponse, ProviderError>> {
+        Box::pin(async move {
+            let url = format!("{}/v1/messages", self.base_url);
+            let payload =
+                serde_json::to_vec(&encode_anthropic_body(&request, self.prompt_caching, false))
+                    .map_err(|err| ProviderError::Decode(err.to_string()))?;
+
+            let mut builder = self
+                .client
+                .post(url)
+                .header("content-type", "application/json")
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", &self.anthropic_version)
+                .body(payload);
+            if let Some(tp) = &request.traceparent {
+                builder = builder.header("traceparent", tp);
+            }
+
+            let resp = builder
+                .send()
+                .await
+                .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            let status = resp.status().as_u16();
+            if !(200..300).contains(&status) {
+                return Err(read_http_error(resp, status).await);
+            }
+            let raw = resp
+                .bytes()
+                .await
+                .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            let json: Value = serde_json::from_slice(&raw)
+                .map_err(|err| ProviderError::Decode(err.to_string()))?;
+
+            let mut text_parts = Vec::new();
+            let mut tool_calls = Vec::new();
+            if let Some(blocks) = json.get("content").and_then(Value::as_array) {
+                for (idx, block) in blocks.iter().enumerate() {
+                    let block_type = block.get("type").and_then(Value::as_str);
+                    if block_type == Some("text") {
+                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                            text_parts.push(t.to_owned());
+                        }
+                    } else if block_type == Some("tool_use") {
+                        let id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map_or_else(|| format!("toolu_{idx}"), str::to_owned);
+                        let Some(name) = block.get("name").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let arguments = block
+                            .get("input")
+                            .cloned()
+                            .unwrap_or_else(|| Value::Object(Map::new()));
+                        tool_calls.push(ToolCall {
+                            id,
+                            name: name.to_owned(),
+                            arguments,
+                        });
+                    }
+                }
+            }
+            let content = (!text_parts.is_empty()).then(|| text_parts.join(""));
+            let finish_reason = json
+                .get("stop_reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let input_tokens = json
+                .get("usage")
+                .and_then(|u| u.get("input_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output_tokens = json
+                .get("usage")
+                .and_then(|u| u.get("output_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let usage = TokenUsage {
+                input_tokens,
+                output_tokens,
+                estimated_cost_microdollars: self.estimate_cost(input_tokens, output_tokens),
+            };
+            Ok(LlmResponse {
+                content,
+                tool_calls,
+                usage,
+                finish_reason,
+            })
+        })
+    }
+
+    fn stream_complete(
+        &self,
+        request: LlmRequest,
+    ) -> LlmFuture<'_, Result<LlmStreamResponse, ProviderError>> {
+        self.stream_complete_to(request, None)
+    }
+
+    fn stream_complete_to(
+        &self,
+        request: LlmRequest,
+        delta_tx: Option<UnboundedSender<String>>,
+    ) -> LlmFuture<'_, Result<LlmStreamResponse, ProviderError>> {
+        Box::pin(async move {
+            let url = format!("{}/v1/messages", self.base_url);
+            let payload =
+                serde_json::to_vec(&encode_anthropic_body(&request, self.prompt_caching, true))
+                    .map_err(|err| ProviderError::Decode(err.to_string()))?;
+
+            let mut builder = self
+                .client
+                .post(url)
+                .header("content-type", "application/json")
+                .header("accept", "text/event-stream")
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", &self.anthropic_version)
+                .body(payload);
+            if let Some(tp) = &request.traceparent {
+                builder = builder.header("traceparent", tp);
+            }
+
+            let mut resp = builder
+                .send()
+                .await
+                .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            let status = resp.status().as_u16();
+            if !(200..300).contains(&status) {
+                return Err(read_http_error(resp, status).await);
+            }
+
+            let mut parser = SseParser::new();
+            let mut acc = AnthropicStreamAccumulator::default();
+            let mut done = false;
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|err| ProviderError::Transport(err.to_string()))?
+            {
+                for ev in parser.push(&chunk) {
+                    if acc.apply_event(&ev, delta_tx.as_ref())? {
+                        done = true;
+                        break;
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            if !done && let Some(ev) = parser.finish() {
+                let _ = acc.apply_event(&ev, delta_tx.as_ref())?;
+            }
+            Ok(acc.finish(self))
+        })
+    }
+}
+
+/// Native pure-Rust Google Gemini REST + SSE (`:generateContent` / `:streamGenerateContent?alt=sse`)
+/// provider (`feature = "gemini"`). Sends credentials via `x-goog-api-key` header rather than URL
+/// query parameters so keys never leak into proxy logs.
+#[cfg(feature = "gemini")]
+#[derive(Clone)]
+pub struct GeminiProvider {
+    client: Client,
+    base_url: String,
+    api_key: String,
+    input_microdollars_per_1k: u64,
+    output_microdollars_per_1k: u64,
+}
+
+#[cfg(feature = "gemini")]
+impl fmt::Debug for GeminiProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeminiProvider")
+            .field("base_url", &self.base_url)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "gemini")]
+impl GeminiProvider {
+    /// Construct a native Gemini provider targeting `https://generativelanguage.googleapis.com/v1beta`.
+    #[must_use]
+    pub fn new(api_key: impl Into<String>) -> Self {
+        Self {
+            client: Client::new(),
+            base_url: String::from("https://generativelanguage.googleapis.com/v1beta"),
+            api_key: api_key.into(),
+            input_microdollars_per_1k: 0,
+            output_microdollars_per_1k: 0,
+        }
+    }
+
+    /// Override the base URL (e.g. for Vertex/proxy gateways or local mock servers).
+    #[must_use]
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        base_url
+            .into()
+            .trim_end_matches('/')
+            .clone_into(&mut self.base_url);
+        self
+    }
+
+    /// Configure cost estimation rates in microdollars per 1,000 input/output tokens.
+    #[must_use]
+    pub const fn with_pricing_microdollars_per_1k(
+        mut self,
+        input_per_1k: u64,
+        output_per_1k: u64,
+    ) -> Self {
+        self.input_microdollars_per_1k = input_per_1k;
+        self.output_microdollars_per_1k = output_per_1k;
+        self
+    }
+
+    fn estimate_cost(&self, input_tokens: u64, output_tokens: u64) -> u64 {
+        estimate_cost_microdollars(
+            input_tokens,
+            output_tokens,
+            self.input_microdollars_per_1k,
+            self.output_microdollars_per_1k,
+        )
+    }
+}
+
+#[cfg(feature = "gemini")]
+fn encode_gemini_body(request: &LlmRequest) -> Value {
+    let mut system_parts = Vec::new();
+    let mut contents = Vec::new();
+
+    for msg in &request.messages {
+        match msg {
+            ChatMessage::System { content } => {
+                system_parts.push(json!({ "text": content }));
+            }
+            ChatMessage::User { content } => {
+                contents.push(json!({ "role": "user", "parts": [{ "text": content }] }));
+            }
+            ChatMessage::Assistant {
+                content,
+                tool_calls,
+            } => {
+                let mut parts = Vec::new();
+                if let Some(text) = content
+                    && !text.is_empty()
+                {
+                    parts.push(json!({ "text": text }));
+                }
+                for tc in tool_calls {
+                    parts.push(json!({
+                        "functionCall": {
+                            "name": tc.name,
+                            "args": tc.arguments,
+                        }
+                    }));
+                }
+                if !parts.is_empty() {
+                    contents.push(json!({ "role": "model", "parts": parts }));
+                }
+            }
+            ChatMessage::Tool { name, content, .. } => {
+                let parsed = serde_json::from_str::<Value>(content)
+                    .unwrap_or_else(|_| json!({ "output": content }));
+                let response_obj = if parsed.is_object() {
+                    parsed
+                } else {
+                    json!({ "result": parsed })
+                };
+                contents.push(json!({
+                    "role": "user",
+                    "parts": [{
+                        "functionResponse": {
+                            "name": name,
+                            "response": response_obj,
+                        }
+                    }]
+                }));
+            }
+        }
+    }
+
+    let mut body = Map::new();
+    if !system_parts.is_empty() {
+        let _ = body.insert(
+            String::from("systemInstruction"),
+            json!({ "parts": system_parts }),
+        );
+    }
+    let _ = body.insert(String::from("contents"), Value::Array(contents));
+    if !request.tools.is_empty() {
+        let decls: Vec<Value> = request
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                })
+            })
+            .collect();
+        let _ = body.insert(
+            String::from("tools"),
+            json!([{ "functionDeclarations": decls }]),
+        );
+    }
+    let mut gen_cfg = Map::new();
+    if let Some(temp) = request.temperature {
+        let _ = gen_cfg.insert(String::from("temperature"), json!(temp));
+    }
+    if let Some(max) = request.max_tokens {
+        let _ = gen_cfg.insert(String::from("maxOutputTokens"), json!(max));
+    }
+    if !gen_cfg.is_empty() {
+        let _ = body.insert(String::from("generationConfig"), Value::Object(gen_cfg));
+    }
+    Value::Object(body)
+}
+
+#[cfg(feature = "gemini")]
+#[derive(Default)]
+struct GeminiStreamAccumulator {
+    chunks: Vec<String>,
+    content: String,
+    tool_calls: Vec<ToolCall>,
+    finish_reason: Option<String>,
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+#[cfg(feature = "gemini")]
+impl GeminiStreamAccumulator {
+    fn apply_json(&mut self, json: &Value, delta_tx: Option<&UnboundedSender<String>>) {
+        if let Some(usage) = json.get("usageMetadata") {
+            if let Some(inp) = usage.get("promptTokenCount").and_then(Value::as_u64) {
+                self.input_tokens = inp;
+            }
+            if let Some(out) = usage.get("candidatesTokenCount").and_then(Value::as_u64) {
+                self.output_tokens = out;
+            }
+        }
+        let Some(candidate) = json
+            .get("candidates")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        else {
+            return;
+        };
+        if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+            self.finish_reason = Some(reason.to_owned());
+        }
+        if let Some(parts) = candidate
+            .get("content")
+            .and_then(|c| c.get("parts"))
+            .and_then(Value::as_array)
+        {
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    self.content.push_str(text);
+                    self.chunks.push(text.to_owned());
+                    if let Some(tx) = delta_tx {
+                        let _ = tx.send(text.to_owned());
+                    }
+                }
+                if let Some(fc) = part.get("functionCall")
+                    && let Some(name) = fc.get("name").and_then(Value::as_str)
+                {
+                    let idx = self.tool_calls.len();
+                    let arguments = fc
+                        .get("args")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Object(Map::new()));
+                    self.tool_calls.push(ToolCall {
+                        id: format!("gemini_call_{idx}"),
+                        name: name.to_owned(),
+                        arguments,
+                    });
+                }
+            }
+        }
+    }
+
+    fn finish(self, provider: &GeminiProvider) -> LlmStreamResponse {
+        let content = (!self.content.is_empty()).then_some(self.content);
+        let usage = TokenUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            estimated_cost_microdollars: provider
+                .estimate_cost(self.input_tokens, self.output_tokens),
+        };
+        LlmStreamResponse {
+            chunks: self.chunks,
+            response: LlmResponse {
+                content,
+                tool_calls: self.tool_calls,
+                usage,
+                finish_reason: self.finish_reason,
+            },
+        }
+    }
+}
+
+#[cfg(feature = "gemini")]
+impl LlmProvider for GeminiProvider {
+    fn provider_name(&self) -> &'static str {
+        "gemini"
+    }
+
+    fn complete(&self, request: LlmRequest) -> LlmFuture<'_, Result<LlmResponse, ProviderError>> {
+        Box::pin(async move {
+            let url = format!("{}/models/{}:generateContent", self.base_url, request.model);
+            let payload = serde_json::to_vec(&encode_gemini_body(&request))
+                .map_err(|err| ProviderError::Decode(err.to_string()))?;
+
+            let mut builder = self
+                .client
+                .post(url)
+                .header("content-type", "application/json")
+                .header("x-goog-api-key", &self.api_key)
+                .body(payload);
+            if let Some(tp) = &request.traceparent {
+                builder = builder.header("traceparent", tp);
+            }
+
+            let resp = builder
+                .send()
+                .await
+                .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            let status = resp.status().as_u16();
+            if !(200..300).contains(&status) {
+                return Err(read_http_error(resp, status).await);
+            }
+            let raw = resp
+                .bytes()
+                .await
+                .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            let json: Value = serde_json::from_slice(&raw)
+                .map_err(|err| ProviderError::Decode(err.to_string()))?;
+            let mut acc = GeminiStreamAccumulator::default();
+            acc.apply_json(&json, None);
+            Ok(acc.finish(self).response)
+        })
+    }
+
+    fn stream_complete(
+        &self,
+        request: LlmRequest,
+    ) -> LlmFuture<'_, Result<LlmStreamResponse, ProviderError>> {
+        self.stream_complete_to(request, None)
+    }
+
+    fn stream_complete_to(
+        &self,
+        request: LlmRequest,
+        delta_tx: Option<UnboundedSender<String>>,
+    ) -> LlmFuture<'_, Result<LlmStreamResponse, ProviderError>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/models/{}:streamGenerateContent?alt=sse",
+                self.base_url, request.model
+            );
+            let payload = serde_json::to_vec(&encode_gemini_body(&request))
+                .map_err(|err| ProviderError::Decode(err.to_string()))?;
+
+            let mut builder = self
+                .client
+                .post(url)
+                .header("content-type", "application/json")
+                .header("accept", "text/event-stream")
+                .header("x-goog-api-key", &self.api_key)
+                .body(payload);
+            if let Some(tp) = &request.traceparent {
+                builder = builder.header("traceparent", tp);
+            }
+
+            let mut resp = builder
+                .send()
+                .await
+                .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            let status = resp.status().as_u16();
+            if !(200..300).contains(&status) {
+                return Err(read_http_error(resp, status).await);
+            }
+
+            let mut parser = SseParser::new();
+            let mut acc = GeminiStreamAccumulator::default();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|err| ProviderError::Transport(err.to_string()))?
+            {
+                for ev in parser.push(&chunk) {
+                    let trimmed = ev.data.trim();
+                    if trimmed.is_empty() || trimmed == "[DONE]" {
+                        continue;
+                    }
+                    let json: Value = serde_json::from_str(trimmed)
+                        .map_err(|err| ProviderError::Decode(err.to_string()))?;
+                    acc.apply_json(&json, delta_tx.as_ref());
+                }
+            }
+            if let Some(ev) = parser.finish() {
+                let trimmed = ev.data.trim();
+                if !trimmed.is_empty() && trimmed != "[DONE]" {
+                    let json: Value = serde_json::from_str(trimmed)
+                        .map_err(|err| ProviderError::Decode(err.to_string()))?;
+                    acc.apply_json(&json, delta_tx.as_ref());
+                }
+            }
+            Ok(acc.finish(self))
         })
     }
 }

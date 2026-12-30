@@ -9,9 +9,12 @@ Enable the agent stack on the umbrella crate:
 
 ```toml
 [dependencies]
-relega = { version = "0.1", features = ["agent-openai"] }
-# Optional rig-core adapter (20+ LLM providers):
-# relega = { version = "0.1", features = ["agent-rig"] }
+relega = { version = "0.1", features = ["agent-providers"] }
+# Or enable individual native HTTP+SSE providers:
+# features = ["agent-openai"]    # OpenAI, Ollama, vLLM, llama.cpp
+# features = ["agent-anthropic"] # Native Anthropic Messages API + prompt caching
+# features = ["agent-gemini"]    # Native Google Gemini REST + SSE
+# features = ["agent-rig"]       # rig-core adapter (20+ LLM providers)
 ```
 
 ## Architecture at a glance
@@ -94,13 +97,15 @@ let tools = ToolRegistry::new()
   - `Clarify`: render disambiguation buttons when intent is ambiguous.
   - `RunAgentLoop`: escalate to `DurableAgentRunner` when multi-step tool reasoning is needed.
 
-## LLM providers
+## LLM providers & live SSE streaming
 
-`LlmProvider` is a minimal async trait with two built-in adapters:
+`LlmProvider` supports both buffered `complete()` and incremental SSE streaming (`stream_complete_to`). `DurableAgentRunner` streams coalesced [`OmniStreamFrame`](https://github.com/bondiano/relega/blob/main/crates/omni/src/stream.rs) deltas live to any attached `AgentStreamSink` (`ChannelStreamSink`) while committing the full `LlmResponse` (text + `tool_calls` + token usage) atomically into `StepJournal` at stream completion before invoking tools. Convert completed turns directly into `OmniReply::Stream` via `outcome.to_omni_reply(...)` for Telegram `sendMessageDraft`, Discord edit-streams, and WebSockets.
 
 | Adapter | Feature flag | Covers |
 | --- | --- | --- |
-| `OpenAiCompatProvider` | `openai-compat` (`agent-openai`) | OpenAI, Ollama (`OpenAiCompatProvider::ollama_local()`), vLLM, llama.cpp, LiteLLM, OpenRouter |
+| `OpenAiCompatProvider` | `openai-compat` (`agent-openai`) | OpenAI, Ollama (`OpenAiCompatProvider::ollama_local()`), vLLM, llama.cpp, LiteLLM, OpenRouter (JSON + real SSE streaming) |
+| `AnthropicProvider` | `anthropic` (`agent-anthropic`) | Native Anthropic Messages API (`/v1/messages`), `tool_use`, incremental SSE (`content_block_delta`), optional ephemeral prompt caching |
+| `GeminiProvider` | `gemini` (`agent-gemini`) | Native Google Gemini (`:generateContent` / `:streamGenerateContent?alt=sse`), `functionCall`, header-based `x-goog-api-key` auth |
 | `RigCompletionProvider` | `rig` (`agent-rig`) | Any `rig-core` completion model (20+ providers) |
 
 ## Offline testing & live TUI operations

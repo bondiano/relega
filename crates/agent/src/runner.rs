@@ -20,7 +20,10 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use relega_core::messaging::DeliveryPolicy;
-use relega_omni::{ChannelPeer, OmniKey, OmniScreen};
+use relega_omni::{
+    ChannelOptions, ChannelPeer, OmniKey, OmniReply, OmniScreen, OmniStreamCollector,
+    OmniStreamConfig, OmniStreamSpec,
+};
 use relega_storage::{
     AdmitOutcome, AdmitRequest, AwakeableId, DurableError, DurableExecutionEnvelope, DurableHost,
     ExecutionError, ExecutionStatus, ScheduleOp, ScheduleSpec, StepReconcileAction, StepStatus,
@@ -29,6 +32,7 @@ use relega_storage::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::budget::{AgentBudget, BudgetUsage, BudgetViolation};
@@ -37,7 +41,9 @@ use crate::hitl::{
     compute_args_diff, validate_json_schema,
 };
 use crate::memory::{AgentMemory, MemoryPolicy, MemoryStore};
-use crate::provider::{ChatMessage, LlmProvider, LlmRequest, LlmResponse, ProviderError};
+use crate::provider::{
+    AgentStreamSink, ChatMessage, LlmProvider, LlmRequest, LlmResponse, ProviderError,
+};
 use crate::tool::{ToolContext, ToolOutput, ToolRegistry};
 
 /// Durable codec tag used for agent turn admissions on `DurableHost`.
@@ -72,6 +78,11 @@ pub struct AgentConfig {
     pub owner_epoch: u64,
     /// Bounded inbox capacity used on `DurableHost::admit`.
     pub inbox_capacity: usize,
+    /// Enable live SSE streaming via [`LlmProvider::stream_complete_to`] during `ReAct` steps.
+    pub stream_responses: bool,
+    /// Coalescing policy applied when forwarding live token deltas to [`AgentStreamSink`] or
+    /// building [`OmniReply::Stream`].
+    pub stream_config: OmniStreamConfig,
 }
 
 impl AgentConfig {
@@ -90,7 +101,23 @@ impl AgentConfig {
             owner_id: String::from("agent-worker-1"),
             owner_epoch: 1,
             inbox_capacity: 64,
+            stream_responses: true,
+            stream_config: OmniStreamConfig::default(),
         }
+    }
+
+    /// Enable or disable incremental SSE streaming on LLM steps.
+    #[must_use]
+    pub const fn with_streaming(mut self, enabled: bool) -> Self {
+        self.stream_responses = enabled;
+        self
+    }
+
+    /// Override coalescing parameters for live [`relega_omni::OmniStreamFrame`] delivery.
+    #[must_use]
+    pub const fn with_stream_config(mut self, config: OmniStreamConfig) -> Self {
+        self.stream_config = config;
+        self
     }
 
     /// Attach a system prompt.
@@ -243,6 +270,47 @@ pub enum AgentTurnOutcome {
         /// Usage recorded up to termination.
         usage: BudgetUsage,
     },
+}
+
+impl AgentTurnOutcome {
+    /// Build a coalesced durable [`OmniStreamSpec`] when this turn completed with an answer.
+    #[must_use]
+    pub fn to_omni_stream(
+        &self,
+        stream_id: impl Into<String>,
+        config: OmniStreamConfig,
+        options: ChannelOptions,
+    ) -> Option<OmniStreamSpec> {
+        let Self::Completed { chunks, answer, .. } = self else {
+            return None;
+        };
+        let source = if chunks.is_empty() && !answer.is_empty() {
+            vec![answer.clone()]
+        } else {
+            chunks.clone()
+        };
+        Some(OmniStreamSpec::from_chunks(
+            stream_id, source, config, options,
+        ))
+    }
+
+    /// Convert this outcome into an [`OmniReply`] ready for Telegram (`sendMessageDraft`),
+    /// Discord edit-stream, or WebSocket delivery (`OmniReply::Stream` on completion,
+    /// `OmniReply::Screen` on HITL pause).
+    #[must_use]
+    pub fn to_omni_reply(
+        &self,
+        config: OmniStreamConfig,
+        options: ChannelOptions,
+    ) -> Option<OmniReply> {
+        match self {
+            Self::Completed { run_id, .. } => self
+                .to_omni_stream(format!("agent-stream:{run_id}"), config, options)
+                .map(OmniReply::Stream),
+            Self::AwaitingApproval { card, .. } => Some(OmniReply::Screen(card.clone())),
+            Self::BlockedByUnknown { .. } | Self::BudgetExceeded { .. } => None,
+        }
+    }
 }
 
 /// Errors produced by [`DurableAgentRunner`].
@@ -427,6 +495,7 @@ pub struct DurableAgentRunner<P, H> {
     tools: ToolRegistry,
     host: H,
     memory_store: Option<Arc<dyn MemoryStore>>,
+    stream_sink: Option<Arc<dyn AgentStreamSink>>,
     telemetry: AgentTelemetryRegistry,
 }
 
@@ -444,6 +513,7 @@ where
             tools,
             host,
             memory_store: None,
+            stream_sink: None,
             telemetry: AgentTelemetryRegistry::new(),
         }
     }
@@ -452,6 +522,14 @@ where
     #[must_use]
     pub fn with_memory_store(mut self, store: Arc<dyn MemoryStore>) -> Self {
         self.memory_store = Some(store);
+        self
+    }
+
+    /// Attach a live [`AgentStreamSink`] to receive coalesced [`relega_omni::OmniStreamFrame`]
+    /// deltas while SSE responses stream from the LLM provider.
+    #[must_use]
+    pub fn with_stream_sink(mut self, sink: Arc<dyn AgentStreamSink>) -> Self {
+        self.stream_sink = Some(sink);
         self
     }
 
@@ -994,11 +1072,17 @@ where
             // 2. Durable LLM step (`llm:<iteration>`) — replay from StepJournal if already done!
             let iter = state.iteration;
             let llm_step_id = format!("llm:{iter}");
-            let (llm_resp, replayed) = if let Some(cached) =
+            let (llm_resp, streamed_chunks, replayed) = if let Some(cached) =
                 env.journal.get_completed::<LlmResponse>(&llm_step_id)?
             {
                 debug!(run_id = %state.run_id, step_id = %llm_step_id, "replaying journaled LLM step");
-                (cached, true)
+                let chunks = cached
+                    .content
+                    .as_ref()
+                    .filter(|c| !c.is_empty())
+                    .map(|c| vec![c.clone()])
+                    .unwrap_or_default();
+                (cached, chunks, true)
             } else {
                 if let Err(violation) = state
                     .usage
@@ -1026,17 +1110,55 @@ where
                     .memory
                     .build_prompt_messages(self.config.system_prompt.as_deref(), &rag_entries);
                 let started = now_epoch_ms();
-                let resp = self
-                    .provider
-                    .complete(LlmRequest {
-                        model: self.config.model.clone(),
-                        messages: prompt_messages,
-                        tools: self.tools.schemas(),
-                        temperature: self.config.temperature,
-                        max_tokens: self.config.max_tokens,
-                        traceparent: state.traceparent.clone(),
-                    })
-                    .await?;
+                let llm_req = LlmRequest {
+                    model: self.config.model.clone(),
+                    messages: prompt_messages,
+                    tools: self.tools.schemas(),
+                    temperature: self.config.temperature,
+                    max_tokens: self.config.max_tokens,
+                    traceparent: state.traceparent.clone(),
+                };
+                let (resp, chunks) = if self.config.stream_responses {
+                    let stream_id = format!("{}:llm:{iter}", state.run_id);
+                    let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<String>();
+                    let sink = self.stream_sink.clone();
+                    let stream_cfg = self.config.stream_config.clone();
+
+                    let forward_fut = async move {
+                        let mut collector = OmniStreamCollector::new(stream_id, stream_cfg);
+                        let mut emitted_any = false;
+                        while let Some(delta) = delta_rx.recv().await {
+                            if delta.is_empty() {
+                                continue;
+                            }
+                            emitted_any = true;
+                            if let Some(frame) = collector.push_delta(&delta, now_epoch_ms())
+                                && let Some(active_sink) = &sink
+                            {
+                                active_sink.on_frame(frame.clone()).await;
+                            }
+                        }
+                        if emitted_any && let Some(active_sink) = &sink {
+                            let spec = collector.finish(false, ChannelOptions::default());
+                            if let Some(final_frame) = spec.frames.last() {
+                                active_sink.on_frame(final_frame.clone()).await;
+                            }
+                        }
+                    };
+                    let provider_fut = self.provider.stream_complete_to(llm_req, Some(delta_tx));
+                    let (stream_res, ()) = tokio::join!(provider_fut, forward_fut);
+                    let streamed = stream_res?;
+                    (streamed.response, streamed.chunks)
+                } else {
+                    let resp = self.provider.complete(llm_req).await?;
+                    let chunks = resp
+                        .content
+                        .as_ref()
+                        .filter(|c| !c.is_empty())
+                        .map(|c| vec![c.clone()])
+                        .unwrap_or_default();
+                    (resp, chunks)
+                };
                 let latency_ms = now_epoch_ms().saturating_sub(started);
 
                 if let Err(violation) = state.usage.record_llm_call(
@@ -1073,7 +1195,7 @@ where
                 env.save_state(&state)?;
                 self.persist_envelope(address, &mut state, env, Vec::new())
                     .await?;
-                (resp, false)
+                (resp, chunks, false)
             };
 
             let _ = replayed;
@@ -1081,6 +1203,11 @@ where
             // 3. No tool calls -> final answer!
             if llm_resp.tool_calls.is_empty() {
                 let answer = llm_resp.content.unwrap_or_default();
+                let chunks = if streamed_chunks.is_empty() && !answer.is_empty() {
+                    vec![answer.clone()]
+                } else {
+                    streamed_chunks
+                };
                 state.status = AgentRunStatus::Completed;
                 state.final_answer = Some(answer.clone());
                 state.pending_approval = None;
@@ -1098,7 +1225,7 @@ where
                 );
                 return Ok(AgentTurnOutcome::Completed {
                     run_id: state.run_id.clone(),
-                    chunks: vec![answer.clone()],
+                    chunks,
                     answer,
                     usage: state.usage.clone(),
                 });

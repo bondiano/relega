@@ -10,6 +10,7 @@ pub mod inspect_bridge;
 pub mod memory;
 pub mod provider;
 pub mod runner;
+pub mod sse;
 pub mod tool;
 
 pub use budget::{AgentBudget, BudgetUsage, BudgetViolation};
@@ -21,17 +22,22 @@ pub use hitl::{
 #[cfg(feature = "inspect")]
 pub use inspect_bridge::AgentInspectAdapter;
 pub use memory::{AgentMemory, InMemoryMemoryStore, MemoryEntry, MemoryPolicy, MemoryStore};
+#[cfg(feature = "anthropic")]
+pub use provider::AnthropicProvider;
+#[cfg(feature = "gemini")]
+pub use provider::GeminiProvider;
 #[cfg(feature = "openai-compat")]
 pub use provider::OpenAiCompatProvider;
 #[cfg(feature = "rig")]
 pub use provider::RigCompletionProvider;
 pub use provider::{
-    ChatMessage, LlmFuture, LlmProvider, LlmRequest, LlmResponse, LlmStreamResponse, ProviderError,
-    TokenUsage, ToolCall, ToolSchema,
+    AgentStreamSink, ChannelStreamSink, ChatMessage, LlmFuture, LlmProvider, LlmRequest,
+    LlmResponse, LlmStreamResponse, ProviderError, TokenUsage, ToolCall, ToolSchema,
 };
 pub use runner::{
     AGENT_HITL_TIMEOUT_HANDLER, AGENT_RUN_SCHEMA_VERSION, AGENT_TURN_CODEC, AgentConfig,
     AgentError, AgentRunSnapshot, AgentRunState, AgentRunStatus, AgentStepTrace,
     AgentTelemetryRegistry, AgentTurnOutcome, DurableAgentRunner, McpServerTelemetry,
 };
+pub use sse::{SseEvent, SseParser};
 pub use tool::{AgentTool, FnTool, ToolContext, ToolError, ToolFuture, ToolOutput, ToolRegistry};

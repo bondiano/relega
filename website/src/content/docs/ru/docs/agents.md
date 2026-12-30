@@ -9,9 +9,12 @@ description: "Журналируемый цикл ReAct поверх DurableHost
 
 ```toml
 [dependencies]
-relega = { version = "0.1", features = ["agent-openai"] }
-# Опциональный адаптер rig-core (20+ LLM-провайдеров):
-# relega = { version = "0.1", features = ["agent-rig"] }
+relega = { version = "0.1", features = ["agent-providers"] }
+# Или по отдельности:
+# features = ["agent-openai"]    # OpenAI, Ollama, vLLM, llama.cpp
+# features = ["agent-anthropic"] # Нативный Anthropic Messages API + prompt caching
+# features = ["agent-gemini"]    # Нативный Google Gemini REST + SSE
+# features = ["agent-rig"]       # Адаптер rig-core (20+ LLM-провайдеров)
 ```
 
 ## Как устроен конвейер
@@ -92,13 +95,15 @@ let tools = ToolRegistry::new()
   - `Clarify`: уточняющий вопрос с кнопками при неоднозначном намерении.
   - `RunAgentLoop`: переход в `DurableAgentRunner`, когда нужен многошаговый вызов инструментов.
 
-## Провайдеры LLM
+## Провайдеры LLM и живой SSE-стриминг
 
-Трейт `LlmProvider` поставляется с двумя встроенными адаптерами:
+Трейт `LlmProvider` поддерживает как буферизованный `complete()`, так и инкрементальный SSE-стриминг (`stream_complete_to`). `DurableAgentRunner` отдаёт коалесцированные дельты [`OmniStreamFrame`](https://github.com/bondiano/relega/blob/main/crates/omni/src/stream.rs) в подключённый `AgentStreamSink` (`ChannelStreamSink`) по мере прихода SSE, а финальный `LlmResponse` (текст, `tool_calls` и токены) коммитит атомарно в `StepJournal` до запуска инструментов. Готовый ответ переводится в `OmniReply::Stream` через `outcome.to_omni_reply(...)` для Telegram `sendMessageDraft`, Discord edit-stream и WebSocket.
 
 | Адаптер | Фича | Поддержка |
 | --- | --- | --- |
-| `OpenAiCompatProvider` | `openai-compat` (`agent-openai`) | OpenAI, Ollama (`OpenAiCompatProvider::ollama_local()`), vLLM, llama.cpp, LiteLLM, OpenRouter |
+| `OpenAiCompatProvider` | `openai-compat` (`agent-openai`) | OpenAI, Ollama (`OpenAiCompatProvider::ollama_local()`), vLLM, llama.cpp, LiteLLM, OpenRouter (JSON + живой SSE) |
+| `AnthropicProvider` | `anthropic` (`agent-anthropic`) | Нативный Anthropic Messages API (`/v1/messages`), `tool_use`, SSE (`content_block_delta`), опциональный prompt caching |
+| `GeminiProvider` | `gemini` (`agent-gemini`) | Нативный Google Gemini (`:generateContent` / `:streamGenerateContent?alt=sse`), `functionCall`, передача ключа в заголовке `x-goog-api-key` |
 | `RigCompletionProvider` | `rig` (`agent-rig`) | Любая модель из `rig-core` (20+ провайдеров) |
 
 ## Оффлайн-тесты и TUI-операции
