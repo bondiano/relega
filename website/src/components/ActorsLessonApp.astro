@@ -41,6 +41,8 @@ const ui = isRu
   ? {
       sidebarTitle: 'Уроки курса',
       courseIndex: '← Программа курса',
+      syllabusCrumb: 'Программа курса',
+      breadcrumbLabel: 'Навигация по курсу',
       allCourses: 'Все курсы',
       relatedDoc: 'Связанная глава документации',
       quizTitle: 'Мини-квиз для зачёта урока',
@@ -52,6 +54,8 @@ const ui = isRu
   : {
       sidebarTitle: 'Course Lessons',
       courseIndex: '← Course syllabus',
+      syllabusCrumb: 'Course syllabus',
+      breadcrumbLabel: 'Course breadcrumb',
       allCourses: 'All courses',
       relatedDoc: 'Related documentation chapter',
       quizTitle: 'Mini-Quiz to Complete This Lesson',
@@ -127,10 +131,14 @@ const ui = isRu
 
         <article class="ac-article">
           <div class="ac-article-top">
-            <span>
-              <a href={hubUrl}>{ui.allCourses}</a> / <a href={courseIndexUrl}>{ui.courseIndex}</a>
-            </span>
-            <span>{ui.lessonOf} · {copy.duration}</span>
+            <nav class="ac-breadcrumb" aria-label={ui.breadcrumbLabel}>
+              <a class="ac-crumb-link" href={hubUrl}>{ui.allCourses}</a>
+              <span class="ac-crumb-sep" aria-hidden="true">/</span>
+              <a class="ac-crumb-link" href={courseIndexUrl}>{ui.syllabusCrumb}</a>
+              <span class="ac-crumb-sep" aria-hidden="true">/</span>
+              <span class="ac-crumb-current" aria-current="page">{lesson.num}</span>
+            </nav>
+            <span class="ac-article-meta">{ui.lessonOf} · {copy.duration}</span>
           </div>
 
           <h1>{copy.title}</h1>
@@ -182,8 +190,11 @@ const ui = isRu
 
           {
             docUrl && (
-              <p>
-                <a href={docUrl}>{ui.relatedDoc} →</a>
+              <p class="ac-related-doc">
+                <a class="ac-doc-link" href={docUrl}>
+                  <span>{ui.relatedDoc}</span>
+                  <span aria-hidden="true">→</span>
+                </a>
               </p>
             )
           }

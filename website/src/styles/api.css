@@ -373,10 +373,15 @@ body.relega-api {
 .api-rail-nav {
   --bus-x: 0.65rem;
   --bus-indent: 1.6rem;
+  --sidebar-paper: #f1efe7;
   position: relative;
   display: flex;
   flex-direction: column;
   gap: 0.08rem;
+}
+
+:root[data-theme='dark'] .api-rail-nav {
+  --sidebar-paper: #171a21;
 }
 
 /* Continuous unbroken architectural bus connecting every layer group & crate */
@@ -394,6 +399,7 @@ body.relega-api {
 
 .api-rail-group {
   --bus-soft: color-mix(in srgb, var(--track) 52%, var(--relega-line-strong));
+  --bus-active: color-mix(in srgb, var(--track) 72%, var(--sidebar-paper));
   position: relative;
 }
 
@@ -413,6 +419,19 @@ body.relega-api {
   list-style: none;
   user-select: none;
   transition: background-color 130ms var(--relega-ease);
+}
+
+/* Colored vertical bus begins directly at the center of the top-level dot when open */
+.api-rail-group[open] > summary::after {
+  content: '';
+  position: absolute;
+  left: calc(var(--bus-x) - 1px);
+  top: 50%;
+  bottom: 0;
+  width: 2px;
+  background: var(--bus-active);
+  pointer-events: none;
+  z-index: 1;
 }
 
 .api-rail-group > summary::-webkit-details-marker {
@@ -436,19 +455,15 @@ body.relega-api {
   margin: -4.5px 0 0 -4.5px;
   border-radius: 50%;
   border: 2px solid var(--track);
-  background: #f1efe7;
-  box-shadow: 0 0 0 2px #f1efe7;
-  z-index: 2;
-  transition: background-color 150ms var(--relega-ease);
-}
-
-:root[data-theme='dark'] .api-rail-pad {
-  background: #171a21;
-  box-shadow: 0 0 0 2px #171a21;
+  background: var(--sidebar-paper);
+  box-shadow: 0 0 0 2px var(--sidebar-paper);
+  z-index: 3;
+  transition: background-color 150ms var(--relega-ease), box-shadow 150ms var(--relega-ease);
 }
 
 .api-rail-group[open] > summary .api-rail-pad {
   background: var(--track);
+  box-shadow: none;
 }
 
 .api-rail-group-label {
@@ -483,19 +498,19 @@ body.relega-api {
 .api-rail-list {
   position: relative;
   list-style: none;
-  margin: 0.04rem 0 0.35rem;
-  padding: 0.05rem 0 0.15rem var(--bus-indent);
+  margin: 0 0 0.32rem;
+  padding: 0.08rem 0 0.12rem var(--bus-indent);
 }
 
-/* Layer-colored active segment overlaying the continuous vertical bus */
+/* Layer-colored active segment running continuously from top-level dot to bottom of block */
 .api-rail-list::before {
   content: '';
   position: absolute;
   left: calc(var(--bus-x) - 1px);
-  top: -2px;
-  bottom: 8px;
+  top: 0;
+  bottom: 0;
   width: 2px;
-  background: color-mix(in srgb, var(--track) 56%, transparent);
+  background: var(--bus-active);
   z-index: 1;
 }
 
@@ -621,6 +636,10 @@ body.relega-api {
   color: var(--relega-text);
   background: rgba(24, 26, 32, 0.045);
   text-decoration: none;
+}
+
+:root[data-theme='dark'] .api-rail-mod-link:hover {
+  background: rgba(255, 255, 255, 0.055);
 }
 
 .api-rail-mod-link.is-current {
@@ -976,7 +995,83 @@ details[open] > summary > .api-drawer-chevron {
   word-break: break-word;
 }
 
-/* ── Filter Toolbar ──────────────────────────────────────────────────────── */
+/* ── Filter Toolbar & Contextual Module Header ───────────────────────────── */
+
+.api-items-section {
+  scroll-margin-top: calc(var(--relega-header-h) + 68px);
+}
+
+.api-mod-context {
+  margin: 0 0 1.05rem;
+  border: 1px solid color-mix(in srgb, var(--track, var(--relega-accent)) 42%, var(--relega-line-strong));
+  border-radius: 8px;
+  background: var(--relega-chrome);
+  overflow: hidden;
+}
+
+.api-mod-context-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.85rem;
+  padding: 0.6rem 0.95rem;
+  background: var(--relega-paper);
+  border-bottom: 1px solid var(--relega-line);
+}
+
+.api-mod-context-head:last-child {
+  border-bottom: 0;
+}
+
+.api-mod-context-ident {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.api-mod-context-name {
+  font-family: var(--relega-font-mono);
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--track, var(--relega-accent));
+}
+
+.api-mod-context-count {
+  font-family: var(--relega-font-mono);
+  font-size: 0.72rem;
+  color: var(--relega-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.api-mod-context-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.api-mod-context-clear {
+  padding: 0.18rem 0.52rem;
+  border: 1px solid var(--relega-line-strong);
+  border-radius: 5px;
+  background: var(--relega-chrome);
+  color: var(--relega-muted);
+  font-family: var(--relega-font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color 130ms var(--relega-ease), color 130ms var(--relega-ease);
+}
+
+.api-mod-context-clear:hover {
+  border-color: var(--relega-accent);
+  color: var(--relega-accent);
+}
+
+.api-mod-context-doc {
+  padding: 0.78rem 0.95rem;
+}
 
 .api-toolbar {
   display: flex;
@@ -984,7 +1079,7 @@ details[open] > summary > .api-drawer-chevron {
   align-items: center;
   justify-content: space-between;
   gap: 0.7rem;
-  margin: 1.45rem 0 1.1rem;
+  margin: 1.25rem 0 1.1rem;
   padding-bottom: 0.85rem;
   border-bottom: 1px solid var(--relega-line);
 }
@@ -1157,6 +1252,7 @@ details[open] > summary > .api-drawer-chevron {
   border-radius: 9px;
   background: var(--relega-chrome);
   overflow: hidden;
+  scroll-margin-top: calc(var(--relega-header-h) + 68px);
   transition: border-color 150ms var(--relega-ease), box-shadow 150ms var(--relega-ease);
 }
 

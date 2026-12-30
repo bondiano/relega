@@ -486,6 +486,7 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
     visibleLimit: PAGE_BATCH,
     mobileRailOpen: false,
     searchFocusIdx: 0,
+    crateDocUserOverride: null as boolean | null,
   };
 
   async function fetchCrate(name: string): Promise<CrateDetail> {
@@ -502,6 +503,8 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
     const parsed = parseHash(window.location.hash);
     const targetCrate = crateSet.has(parsed.crateName) ? parsed.crateName : index.crates[0]?.name || 'relega';
     const crateChanged = targetCrate !== state.crateName;
+    const scopeChanged =
+      crateChanged || parsed.modFilter !== state.modFilter || parsed.itemTarget !== state.itemTarget;
     state.crateName = targetCrate;
     state.modFilter = parsed.modFilter;
     state.itemTarget = parsed.itemTarget;
@@ -509,6 +512,9 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
       state.kindFilter = 'all';
       state.localQuery = '';
       state.visibleLimit = PAGE_BATCH;
+    }
+    if (scopeChanged) {
+      state.crateDocUserOverride = null;
     }
   }
 
@@ -917,7 +923,7 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
   }
 
   /* ── Render Crate Specification & Item Cards ─────────────────────────────── */
-  function renderCrateMain(crate: CrateDetail) {
+  function renderCrateMain(crate: CrateDetail, shouldScroll = false) {
     const group = index.groups.find((g) => g.id === crate.groupId);
     const groupLabel = group ? (locale === 'ru' ? group.labelRu : group.labelEn) : crate.groupId;
     const ghCrateUrl =
@@ -1007,14 +1013,50 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
           </div>`
       : '';
 
+    const autoOpenCrateDoc =
+      !state.modFilter && !state.itemTarget && state.kindFilter === 'all' && !q;
+    const isCrateDocOpen = state.crateDocUserOverride ?? autoOpenCrateDoc;
+
     const crateDocHtml = crate.crateDoc
-      ? `<details class="api-overview-drawer" open>
+      ? `<details id="api-crate-doc-drawer" class="api-overview-drawer"${isCrateDocOpen ? ' open' : ''}>
           <summary>
             <span>${t.overview}</span>
             <span class="api-drawer-chevron" aria-hidden="true"></span>
           </summary>
           <div class="api-doc-prose">${renderRustdocMarkdown(crate.crateDoc)}</div>
         </details>`
+      : '';
+
+    const activeMod = state.modFilter
+      ? crate.modules.find((m) => m.name === state.modFilter) ?? null
+      : null;
+
+    const modContextHtml = state.modFilter
+      ? `<div class="api-mod-context" data-layer="${crate.layer}">
+          <div class="api-mod-context-head">
+            <div class="api-mod-context-ident">
+              <span class="api-mod-context-name">mod ${escapeHtml(
+                state.modFilter === 'root' ? t.rootMod : state.modFilter
+              )}</span>
+              <span class="api-mod-context-count">${modScoped.length} ${t.items}</span>
+            </div>
+            <div class="api-mod-context-actions">
+              ${
+                activeMod?.file
+                  ? `<a href="${GITHUB_REPO}/blob/main/${activeMod.file}" target="_blank" rel="noopener noreferrer" class="api-line-link">${escapeHtml(
+                      activeMod.file.split('/').pop() || activeMod.file
+                    )} ↗</a>`
+                  : ''
+              }
+              <button type="button" class="api-mod-context-clear" id="api-mod-context-clear">${t.allModules}</button>
+            </div>
+          </div>
+          ${
+            activeMod?.doc
+              ? `<div class="api-mod-context-doc api-doc-prose">${renderRustdocMarkdown(activeMod.doc)}</div>`
+              : ''
+          }
+        </div>`
       : '';
 
     const reexportsHtml = crate.reexports.length
@@ -1113,7 +1155,8 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
       ${crateDocHtml}
       ${reexportsHtml}
 
-      <section class="api-items-section" aria-label="Public API items">
+      <section id="api-items-section" class="api-items-section" aria-label="Public API items">
+        ${modContextHtml}
         <div class="api-toolbar">
           <div class="api-kind-tabs" role="tablist">${kindTabsHtml}</div>
           <div class="api-toolbar-right">
@@ -1189,7 +1232,16 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
       }
     });
 
+    const crateDocDrawer = document.getElementById('api-crate-doc-drawer') as HTMLDetailsElement | null;
+    crateDocDrawer?.addEventListener('toggle', () => {
+      state.crateDocUserOverride = crateDocDrawer.open;
+    });
+
     document.getElementById('api-clear-mod')?.addEventListener('click', () => {
+      navigate(crate.name, null, null);
+    });
+
+    document.getElementById('api-mod-context-clear')?.addEventListener('click', () => {
       navigate(crate.name, null, null);
     });
 
@@ -1272,15 +1324,22 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
       });
     });
 
-    // Scroll deep-linked target item into view and highlight momentarily
-    if (state.itemTarget) {
+    // Scroll deep-linked target item or selected module into view on navigation
+    if (shouldScroll && state.itemTarget) {
       const targetEl = mainEl.querySelector<HTMLElement>(
         `[data-item-name="${CSS.escape(state.itemTarget)}"]`
       );
       if (targetEl) {
         targetEl.classList.add('is-target');
         requestAnimationFrame(() => {
-          targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+      }
+    } else if (shouldScroll && state.modFilter) {
+      const itemsSection = document.getElementById('api-items-section');
+      if (itemsSection) {
+        requestAnimationFrame(() => {
+          itemsSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
         });
       }
     }
@@ -1389,8 +1448,8 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
     try {
       const detail = await fetchCrate(state.crateName);
       renderSidebar(detail);
-      renderCrateMain(detail);
-      if (!state.itemTarget) {
+      renderCrateMain(detail, true);
+      if (!state.itemTarget && !state.modFilter) {
         window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
       }
     } catch {

@@ -131,6 +131,21 @@ export default defineConfig({
           ],
         },
         {
+          label: 'Advanced Guides',
+          translations: { ru: 'Продвинутые руководства' },
+          collapsed: true,
+          items: [
+            { slug: 'docs/structuring' },
+            { slug: 'docs/scaling' },
+            { slug: 'docs/reliability' },
+            { slug: 'docs/flood-limits' },
+            { slug: 'docs/transformers' },
+            { slug: 'docs/telegram-business' },
+            { slug: 'docs/proxy' },
+            { slug: 'docs/deployment-checklist' },
+          ],
+        },
+        {
           label: 'Discord & Omni-Channel',
           translations: { ru: 'Discord и омниканальность' },
           collapsed: true,
@@ -168,6 +183,7 @@ export default defineConfig({
           items: [
             { slug: 'docs/migration-from-teloxide' },
             { slug: 'docs/migration-from-aiogram' },
+            { slug: 'docs/migration-from-grammy' },
             { slug: 'docs/migration-from-telega' },
             { slug: 'docs/rust-telegram-bots' },
           ],

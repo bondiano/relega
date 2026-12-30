@@ -57,6 +57,19 @@ Relega is a typed Rust framework for **stateful actors and distributed systems**
 | [Storage, Sessions & Schedules](/relega/docs/storage/) | `KeyValueStore`, `VersionedSessionStore`, `SharedStore`, SQLite WAL, PostgreSQL, Redis/Valkey, two-transaction `DurableHost`, schedules, and event-sourced compaction |
 | [Telegram Ecosystem & Intake](/relega/docs/telegram-guide/) | Deep links, inline mode, Telegram Stars & fiat payments, paid media, `relega-i18n`, `relega-telegram-webapp`, Business connections, metrics, and polling/webhook `AckBoundary` |
 
+## Advanced guides (scaling & production)
+
+| Guide | Covers |
+| --- | --- |
+| [Scaling Up I: Large Codebase](/relega/docs/structuring/) | Feature-module layout, workspace crates, `Provides<T>` decoupling, `.scope()` / `.mount()`, and disjoint `CallbackData` prefixes |
+| [Scaling Up II: High Load](/relega/docs/scaling/) | Keyed FIFO actors, tuning `Registry` bounds, `early_filter`, polling vs. webhooks under load, multi-bot hosting, and horizontal scaling |
+| [Scaling Up III: Reliability](/relega/docs/reliability/) | Layered error/panic boundaries, `RestartBudget` quarantine, `AckBoundary` durability, `EffectStatus::Unknown` recovery, and graceful shutdown |
+| [Scaling Up IV: Flood Limits](/relega/docs/flood-limits/) | `RequestQueue` priority lanes, per-chat pacing, 1000/s `paid_broadcast`, idempotent `RetryPolicy`, checkpointed `Broadcast`, and `RateLimitLayer` |
+| [Bot API Transformers](/relega/docs/transformers/) | `Client<T>` transformer pipeline (`A -> B -> transport -> B -> A`), built-in transformers, custom `transformer_fn` / `impl Transformer`, and `OpaqueError` |
+| [Telegram Business](/relega/docs/telegram-business/) | `BusinessConnectionsPlugin`, lazy `resolve`, `BusinessBotRights` checks, automatic `business_connection_id` propagation, and session isolation |
+| [Proxy Support](/relega/docs/proxy/) | HTTP/HTTPS/SOCKS5 proxies via `ReqwestTransport::builder().build_with(...)`, private CA roots, Local Bot API Server, and poll timeout margins |
+| [Deployment Checklist](/relega/docs/deployment-checklist/) | Pre-launch checklist across intake security, flood limits, durability, graceful drain, secrets, command sync, and observability |
+
 ## Discord & Omni-Channel
 
 | Guide | Covers |
@@ -81,7 +94,7 @@ Relega is a typed Rust framework for **stateful actors and distributed systems**
 
 | Document | Covers |
 | --- | --- |
-| [Migrating from `teloxide`](/relega/docs/migration-from-teloxide/) · [from `aiogram`](/relega/docs/migration-from-aiogram/) · [from Telega](/relega/docs/migration-from-telega/) | Side-by-side concept mappings and idiomatic Rust translations |
+| [Migrating from `teloxide`](/relega/docs/migration-from-teloxide/) · [from `aiogram`](/relega/docs/migration-from-aiogram/) · [from `grammY`](/relega/docs/migration-from-grammy/) · [from Telega](/relega/docs/migration-from-telega/) | Side-by-side concept mappings and idiomatic Rust translations |
 | [Rust Telegram Bot Libraries](/relega/docs/rust-telegram-bots/) | Survey of 38 Rust bot crates across Bot API cadence, load/failure behavior, and trade-offs |
 | [Development & Workspace Layout](/relega/docs/dx/) | `cargo relega` command reference, full workspace crate table, crate dependency boundaries, and quality gates |
 | [Process Diagrams (D2 & TLA+)](/relega/docs/diagrams/) · [Interactive Architecture](/relega/atlas/) · [Interactive Courses](/relega/course/) | Visual architecture diagrams, transactional actor workbench, actor basics, network labs, and browser TUI operations |

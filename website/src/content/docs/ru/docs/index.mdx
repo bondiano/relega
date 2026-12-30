@@ -57,6 +57,19 @@ Relega — типизированный Rust-фреймворк для **statefu
 | [Хранение состояния, сессии и расписание](/relega/ru/docs/storage/) | `KeyValueStore`, `VersionedSessionStore`, `SharedStore`, SQLite WAL, PostgreSQL, Redis/Valkey, двутранзакционный `DurableHost`, расписание и компакция event sourcing |
 | [Экосистема Telegram и границы приёма](/relega/ru/docs/telegram-guide/) | Deep links, inline-режим, Telegram Stars и фиатные платежи, платные медиа, `relega-i18n`, `relega-telegram-webapp`, Telegram Business, метрики и границы подтверждения (`AckBoundary`) |
 
+## Продвинутые руководства (масштабирование и продакшен)
+
+| Глава | Что внутри |
+| --- | --- |
+| [Масштабирование I: большая кодовая база](/relega/ru/docs/structuring/) | Разбиение по фича-модулям и крейтам workspace, развязывание через `Provides<T>`, `.scope()` / `.mount()` и раздельные префиксы `CallbackData` |
+| [Масштабирование II: высокие нагрузки](/relega/ru/docs/scaling/) | FIFO-акторы по ключам, настройка лимитов `Registry`, `early_filter`, polling против вебхуков под нагрузкой, мультибот и горизонтальное масштабирование |
+| [Масштабирование III: надёжность](/relega/ru/docs/reliability/) | Изоляция ошибок и паник, карантин `RestartBudget`, границы подтверждения `AckBoundary`, разбор `EffectStatus::Unknown` и корректная остановка |
+| [Масштабирование IV: лимиты Telegram](/relega/ru/docs/flood-limits/) | `RequestQueue` с приоритетными полосами, початное дозирование, полоса `paid_broadcast` 1000/с, идемпотентный `RetryPolicy`, рассылки `Broadcast` и `RateLimitLayer` |
+| [Трансформеры Bot API](/relega/ru/docs/transformers/) | Конвейер `Client<T>` (`A -> B -> transport -> B -> A`), встроенные трансформеры, кастомные `transformer_fn` / `impl Transformer` и `OpaqueError` |
+| [Telegram Business](/relega/ru/docs/telegram-business/) | `BusinessConnectionsPlugin`, ленивый `resolve`, проверки прав `BusinessBotRights`, автоматическая передача `business_connection_id` и изоляция сессий |
+| [Поддержка прокси](/relega/ru/docs/proxy/) | HTTP/HTTPS/SOCKS5-прокси через `ReqwestTransport::builder().build_with(...)`, частные корневые CA, локальный Bot API Server и запас таймаутов |
+| [Чеклист перед деплоем](/relega/ru/docs/deployment-checklist/) | Предрелизная проверка: безопасность приёма, лимиты, надёжность хранения, корректная остановка, секреты, синхронизация команд и наблюдаемость |
+
 ## Discord и омниканальные боты
 
 | Глава | Что внутри |
@@ -81,7 +94,7 @@ Relega — типизированный Rust-фреймворк для **statefu
 
 | Раздел | Что внутри |
 | --- | --- |
-| [С `teloxide`](/relega/ru/docs/migration-from-teloxide/) · [с `aiogram`](/relega/ru/docs/migration-from-aiogram/) · [с Telega](/relega/ru/docs/migration-from-telega/) | Таблицы соответствий и идиоматичные переводы на Relega |
+| [С `teloxide`](/relega/ru/docs/migration-from-teloxide/) · [с `aiogram`](/relega/ru/docs/migration-from-aiogram/) · [с `grammY`](/relega/ru/docs/migration-from-grammy/) · [с Telega](/relega/ru/docs/migration-from-telega/) | Таблицы соответствий и идиоматичные переводы на Relega |
 | [Обзор библиотек Telegram-ботов на Rust](/relega/ru/docs/rust-telegram-bots/) | Сравнение 38 Rust-крейтов по скорости поддержки Bot API, поведению под нагрузкой и компромиссам |
 | [Разработка и структура workspace](/relega/ru/docs/dx/) | Справочник команд `cargo relega`, полная таблица крейтов, границы зависимостей и проверки качества |
 | [Диаграммы процессов (D2 и TLA+)](/relega/ru/docs/diagrams/) · [Интерактивная архитектура](/relega/ru/atlas/) · [Интерактивные курсы](/relega/ru/course/) | Визуальные схемы, стенд транзакционных акторов, база по акторам, сетевые стенды и TUI-администрирование |

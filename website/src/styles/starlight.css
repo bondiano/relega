@@ -189,6 +189,7 @@ body {
 /* Unified collapsible archival track group — joined continuously along the left bus */
 .relega-nav-group {
   --bus-soft: color-mix(in srgb, var(--track) 52%, var(--relega-line-strong));
+  --bus-active: color-mix(in srgb, var(--track) 72%, var(--sidebar-paper));
   position: relative;
   margin: 0;
   padding: 0;
@@ -211,6 +212,19 @@ body {
   list-style: none;
   user-select: none;
   transition: background-color 140ms var(--relega-ease), color 140ms var(--relega-ease);
+}
+
+/* Colored vertical bus begins directly at the center of the top-level dot when open */
+.relega-nav-group[open] > summary::after {
+  content: '';
+  position: absolute;
+  left: calc(var(--bus-x) - 1px);
+  top: 50%;
+  bottom: 0;
+  width: 2px;
+  background: var(--bus-active);
+  pointer-events: none;
+  z-index: 1;
 }
 
 .relega-nav-group > summary::-webkit-details-marker {
@@ -236,8 +250,8 @@ body {
   border: 2px solid var(--track);
   background: var(--sidebar-paper);
   box-shadow: 0 0 0 2.5px var(--sidebar-paper);
-  z-index: 2;
-  transition: background-color 150ms var(--relega-ease);
+  z-index: 3;
+  transition: background-color 150ms var(--relega-ease), box-shadow 150ms var(--relega-ease);
 }
 
 .relega-nav-pad::after {
@@ -246,6 +260,7 @@ body {
 
 .relega-nav-group[open] > summary .relega-nav-pad {
   background: var(--track);
+  box-shadow: none;
 }
 
 .relega-nav-label {
@@ -282,19 +297,19 @@ body {
 .relega-nav-list {
   position: relative;
   list-style: none;
-  margin: 0.06rem 0 0.32rem;
-  padding: 0.04rem 0 0.16rem var(--bus-indent);
+  margin: 0 0 0.3rem;
+  padding: 0.1rem 0 0.12rem var(--bus-indent);
 }
 
-/* Colored active track segment overlaying the unified vertical bus */
+/* Colored active track segment running continuously from top-level dot to bottom of block */
 .relega-nav-list::before {
   content: '';
   position: absolute;
   left: calc(var(--bus-x) - 1px);
-  top: -3px;
-  bottom: 0.35rem;
+  top: 0;
+  bottom: 0;
   width: 2px;
-  background: color-mix(in srgb, var(--track) 58%, transparent);
+  background: var(--bus-active);
   z-index: 1;
 }
 
@@ -423,6 +438,12 @@ body {
 .content-panel {
   border-top: 0 !important;
   padding: 1.85rem clamp(1.2rem, 2.8vw, 2.4rem) !important;
+  min-width: 0;
+}
+
+.content-panel > .sl-container {
+  min-width: 0;
+  max-width: min(var(--sl-content-width), 100%);
 }
 
 .content-panel + .content-panel {
@@ -434,6 +455,7 @@ body {
   font-size: 1rem;
   line-height: 1.7;
   color: var(--relega-prose);
+  min-width: 0;
 }
 
 .sl-markdown-content :is(p, li) {
@@ -545,9 +567,22 @@ body {
 
 /* ── Ruled Ledger Tables ────────────────────────────────────────────────── */
 
+.sl-markdown-content .relega-table-wrap {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border: 1px solid var(--relega-line-strong);
+  border-radius: 8px;
+  background: var(--relega-chrome);
+  margin-block: 1.25rem;
+}
+
 .sl-markdown-content table {
   display: table;
   width: 100%;
+  max-width: 100%;
   border-collapse: separate;
   border-spacing: 0;
   border: 1px solid var(--relega-line-strong);
@@ -556,6 +591,14 @@ body {
   font-size: 0.91rem;
   font-variant-numeric: tabular-nums;
   background: var(--relega-chrome);
+}
+
+.sl-markdown-content .relega-table-wrap > table {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  overflow: visible;
+  background: transparent;
 }
 
 .sl-markdown-content th {
@@ -572,10 +615,44 @@ body {
 }
 
 .sl-markdown-content td {
-  padding: 0.65rem 0.85rem;
+  padding: 0.62rem 0.8rem;
   border-bottom: 1px solid var(--relega-line);
   color: var(--relega-prose);
   vertical-align: top;
+  overflow-wrap: break-word;
+}
+
+.sl-markdown-content :is(td, th) code {
+  font-size: 0.79em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+.sl-markdown-content .relega-table-wrap > table {
+  width: 100%;
+  max-width: 100%;
+  table-layout: auto;
+}
+
+/* Give 3-column mapping tables balanced code + prose proportions without clipping */
+.sl-markdown-content .relega-table-wrap > table:has(thead th:nth-child(3):last-child) :is(th, td):nth-child(1) {
+  width: 27%;
+}
+
+.sl-markdown-content .relega-table-wrap > table:has(thead th:nth-child(3):last-child) :is(th, td):nth-child(2) {
+  width: 33%;
+}
+
+.sl-markdown-content .relega-table-wrap > table:has(thead th:nth-child(3):last-child) :is(th, td):nth-child(3) {
+  width: 40%;
+}
+
+@media (max-width: 48rem) {
+  .sl-markdown-content .relega-table-wrap > table:has(thead th:nth-child(3)) {
+    min-width: 38rem;
+    max-width: none;
+  }
 }
 
 .sl-markdown-content tr:last-child td {

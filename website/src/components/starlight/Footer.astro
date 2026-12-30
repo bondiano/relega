@@ -18,6 +18,14 @@ const t = UI_COPY[locale];
 
 <script is:inline>
   (() => {
+    document.querySelectorAll('.sl-markdown-content table').forEach((table) => {
+      if (table.parentElement?.classList.contains('relega-table-wrap')) return;
+      const wrap = document.createElement('div');
+      wrap.className = 'relega-table-wrap';
+      table.parentNode?.insertBefore(wrap, table);
+      wrap.appendChild(table);
+    });
+
     const imgs = document.querySelectorAll('.sl-markdown-content img[src*="diagrams/"]');
     if (!imgs.length || typeof HTMLDialogElement === 'undefined') return;
     if (document.getElementById('relega-diagram-lightbox')) return;
