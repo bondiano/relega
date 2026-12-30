@@ -32,20 +32,24 @@ server = [
     "rmcp/transport-streamable-http-server",
     "dep:axum",
     "dep:http",
+    "dep:reqwest",
     "dep:tower",
 ]
 
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"], optional = true }
+ed25519-dalek.workspace = true
+hmac.workspace = true
 http = { version = "1", optional = true }
 relega-agent.workspace = true
 relega-omni = { workspace = true, default-features = false }
 relega-storage.workspace = true
 reqwest = { workspace = true, optional = true }
-rmcp = { version = "3.17", default-features = false, features = ["base64"] }
+rmcp = { version = "3.17", default-features = false, features = ["base64", "elicitation"] }
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }

@@ -2,8 +2,10 @@
 import '../styles/tokens.css';
 import '../styles/header.css';
 import '../styles/course-hub.css';
+import '../styles/lsp-hover.css';
 import SiteHeader from './SiteHeader.astro';
 import SiteFooter from './SiteFooter.astro';
+import { formatCourseText } from '../lib/course-rich-text';
 import { alternateLocaleUrl, withBase, type Locale } from '../lib/site';
 
 interface Props {
@@ -51,11 +53,11 @@ const copy = isRu
           total: 10,
           unit: 'уроков',
           summary:
-            'От гонок и дедлоков на мьютексах к виртуальному реестру акторов, ограниченному mailbox, чистому ядру decide -> evolve, карантину, outbox и детерминированным тестам без sleep.',
+            'От гонок и дедлоков на мьютексах к виртуальному `Registry`, ограниченному mailbox, чистому ядру `decide -> evolve`, карантину, outbox и детерминированным тестам без `sleep`.',
           highlights: [
-            'Ограниченные очереди, приоритеты и backpressure',
-            'Изоляция отказов в Relega: PanicPolicy, RestartBudget, Quarantine',
-            'Двухтранзакционный durable-ход, Unknown-эффекты и Consistent Hash Ring',
+            'Ограниченные очереди, приоритеты, `OverflowPolicy` и `InFlightBudget`',
+            'Изоляция отказов в Relega: `PanicPolicy`, `RestartBudget`, Quarantine',
+            'Двухтранзакционный durable-ход, `EffectStatus::Unknown` и Consistent Hash Ring',
           ],
         },
         {
@@ -73,7 +75,7 @@ const copy = isRu
           highlights: [
             'Интерактивный рубильник сетевой партиции, падения и перезапуск узлов',
             'Проверка инвариантов линеаризуемости и конвергенции в реальном времени',
-            'Связь каждого протокола с крейтами relega-core и relega-cluster',
+            'Связь каждого протокола с крейтами `relega-core` и `relega-cluster`',
           ],
         },
         {
@@ -87,9 +89,9 @@ const copy = isRu
           total: 10,
           unit: 'кейсов',
           summary:
-            'Настоящий Rust-интерфейс relega-observer в браузере (WebAssembly поверх relega-cluster::sim и MemoryDurableHost). Разбор аварийных ситуаций с живой автопроверкой состояния.',
+            'Настоящий Rust-интерфейс `relega-observer` в браузере (WebAssembly поверх `relega-cluster::sim` и `MemoryDurableHost`). Разбор аварийных ситуаций с живой автопроверкой состояния.',
           highlights: [
-            'Снятие карантина, правка JSON с ревизией, Reconcile для Unknown-эффектов',
+            'Снятие карантина, правка JSON с `expected_revision`, Reconcile для `Unknown`-эффектов',
             'Компакция WAL, Drain/Undrain узла, Joint Consensus Reconfigure Voters',
             'Свободная песочница Chaos Lab с сетевыми разрывами, сбоями диска, паниками и всплесками нагрузки',
           ],
@@ -123,11 +125,11 @@ const copy = isRu
           total: 10,
           unit: 'lessons',
           summary:
-            'Move from lock races and deadlocks to virtual actor registries, bounded priority mailboxes, pure decide -> evolve cores, quarantine budgets, fenced outboxes, and sleep-free deterministic tests.',
+            'Move from lock races and deadlocks to virtual `Registry` actors, bounded priority mailboxes, pure `decide -> evolve` cores, quarantine budgets, fenced outboxes, and `sleep`-free deterministic tests.',
           highlights: [
-            'Bounded mailboxes, priority lanes, OverflowPolicy, and InFlightBudget',
-            'Relega fault isolation: PanicPolicy, sliding RestartBudget, Quarantine',
-            'Two-Tx durable turns, Unknown outbox effects, and Consistent Hash Rings',
+            'Bounded mailboxes, priority lanes, `OverflowPolicy`, and `InFlightBudget`',
+            'Relega fault isolation: `PanicPolicy`, sliding `RestartBudget`, Quarantine',
+            'Two-Tx durable turns, `EffectStatus::Unknown` outbox effects, and Consistent Hash Rings',
           ],
         },
         {
@@ -145,7 +147,7 @@ const copy = isRu
           highlights: [
             'Mechanical network-partition breaker and per-node crash/reboot',
             'Live linearizability and convergence invariant checks on every turn',
-            'Direct mapping from each protocol to relega-core and relega-cluster',
+            'Direct mapping from each protocol to `relega-core` and `relega-cluster`',
           ],
         },
         {
@@ -159,9 +161,9 @@ const copy = isRu
           total: 10,
           unit: 'cases',
           summary:
-            'Run the real Rust relega-observer TUI in your browser over WebAssembly backed by relega-cluster::sim and MemoryDurableHost. Resolve live production incidents verified by automated invariants.',
+            'Run the real Rust `relega-observer` TUI in your browser over WebAssembly backed by `relega-cluster::sim` and `MemoryDurableHost`. Resolve live production incidents verified by automated invariants.',
           highlights: [
-            'Unquarantine actors, patch JSON with expected_revision, reconcile Unknown outbox',
+            'Unquarantine actors, patch JSON with `expected_revision`, reconcile `Unknown` outbox',
             'Compact WAL shards, Drain/Undrain nodes, Joint Consensus voter reconfiguration',
             'Open Chaos Lab sandbox to inject partitions, disk faults, panics, and bursts',
           ],
@@ -286,10 +288,10 @@ const copy = isRu
                       <h3>
                         <a href={course.href}>{course.title}</a>
                       </h3>
-                      <p class="hub-course-summary">{course.summary}</p>
+                      <p class="hub-course-summary" set:html={formatCourseText(course.summary, locale)} />
                       <ul class="hub-course-highlights">
                         {course.highlights.map((item) => (
-                          <li>{item}</li>
+                          <li set:html={formatCourseText(item, locale)} />
                         ))}
                       </ul>
                     </div>
@@ -347,8 +349,10 @@ const copy = isRu
         readCourseProgress,
         resetAllCourseProgress,
       } from '../lib/course-progress';
+      import { mountLspHover } from '../lib/lsp-hover';
 
       const isRu = document.body.dataset.locale === 'ru';
+      mountLspHover(isRu ? 'ru' : 'en');
       const units = isRu
         ? { actors: 'уроков', distributed: 'уроков', observer: 'кейсов' }
         : { actors: 'lessons', distributed: 'lessons', observer: 'cases' };

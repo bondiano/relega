@@ -3,16 +3,21 @@
 //!
 //! - **Client (`feature = "client"`)**: [`McpClientPool`] connects to remote Streamable HTTP or
 //!   local stdio MCP servers, bridges discovered tools into `relega_agent::ToolRegistry` with
-//!   fail-closed HITL policies ([`McpToolPolicy::FailClosed`]), and resolves per-user
+//!   fail-closed HITL policies ([`McpToolPolicy::FailClosed`]), reads MCP Resources and Prompts
+//!   (converting prompts directly into `relega_agent::ChatMessage`), handles strictly opt-in
+//!   budget-capped Sampling ([`McpSamplingConfig`]), routes Elicitation through HITL
+//!   ([`McpElicitationHandler`], [`HumanBridgeElicitationAdapter`]), and resolves per-user
 //!   `OAuth2`/Bearer [`McpCredentials`] strictly at execution time via [`CredentialProvider`].
 //! - **Server (`feature = "server"`)**: [`RelegaMcpServer`] exposes Relega capabilities over
-//!   Axum Streamable HTTP (with constant-time Bearer/OAuth auth) and stdio, read-only by default,
-//!   including built-in `relega_inspect_actor` (secret-redacted), `relega_ask_human` (HITL card +
-//!   timeout), `relega_notify` (`OmniRuntime::push`), and custom user actor tools.
+//!   Axum Streamable HTTP (with constant-time Bearer or OAuth 2.1 JWKS auth + RFC 9728
+//!   `/.well-known/oauth-protected-resource`) and stdio, read-only by default, including
+//!   `relega_inspect_actor`, `relega_ask_human`, `relega_notify`, `relega://actors/{key}`
+//!   resources, registered prompts, and peer-aware elicitation/sampling tools.
 
 pub mod auth;
 #[cfg(feature = "client")]
 pub mod client;
+pub mod oauth;
 #[cfg(feature = "server")]
 pub mod server;
 
@@ -24,13 +29,22 @@ pub use auth::{
 };
 #[cfg(feature = "client")]
 pub use client::{
-    McpBridgedTool, McpClientPool, McpClientServerConfig, McpToolPolicy, McpTransportConfig,
+    ElicitationRequest, ElicitationResponse, McpBridgedTool, McpClientPool, McpClientServerConfig,
+    McpElicitationHandler, McpSamplingConfig, McpSamplingUsage, McpToolPolicy, McpTransportConfig,
+};
+#[cfg(all(feature = "client", feature = "server"))]
+pub use client::HumanBridgeElicitationAdapter;
+pub use oauth::{
+    Jwk, JwkSet, JwtClaims, OAuth2JwksConfig, OAuth2JwksValidator, OAuthProtectedResourceMetadata,
+    PkceChallenge, WELL_KNOWN_OAUTH_PROTECTED_RESOURCE, base64url_decode, base64url_encode,
+    sign_eddsa_jwt, sign_hs256_jwt,
 };
 #[cfg(feature = "server")]
 pub use server::{
     ActorInspectBridge, HumanBridge, HumanQuestionRequest, HumanQuestionResponse, McpActorTool,
-    McpActorToolSpec, McpServerConfig, NotifyBridge, NotifyRequest, NotifyResult,
-    OmniRuntimeNotifyBridge, RelegaMcpServer,
+    McpActorToolSpec, McpPromptArgument, McpPromptMessage, McpPromptSpec, McpResourceSpec,
+    McpResourceTemplateSpec, McpServerConfig, NotifyBridge, NotifyRequest, NotifyResult,
+    OmniRuntimeNotifyBridge, PeerToolContext, RelegaMcpServer,
 };
 
 /// Errors produced by `relega-mcp` client connections, auth checks, and server bridges.

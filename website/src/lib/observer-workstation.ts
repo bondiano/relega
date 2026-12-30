@@ -3,6 +3,7 @@ import {
   markObserverRootCauseDiagnosed,
   readCourseProgress,
 } from './course-progress';
+import { formatCourseText, stripCodeTicks } from './course-rich-text';
 import { OBSERVER_CASES, pickCaseCopy, type ObserverCaseSpec } from './observer-cases';
 import { escapeHtml } from './rich-text';
 import { withBase, type Locale } from './site';
@@ -133,7 +134,7 @@ export async function mountObserverWorkstation(locale: Locale): Promise<void> {
       const done = !spec.isSandbox && completed.has(spec.id) ? 'is-done' : '';
       const sandbox = spec.isSandbox ? 'is-sandbox' : '';
       const badge = done ? '✓' : spec.num;
-      return `<button type="button" class="obs-case-btn ${active} ${done} ${sandbox}" data-case-id="${spec.id}" title="${escapeHtml(c.title)}">${escapeHtml(badge)} · ${escapeHtml(c.shortTitle)}</button>`;
+      return `<button type="button" class="obs-case-btn ${active} ${done} ${sandbox}" data-case-id="${spec.id}" title="${escapeHtml(stripCodeTicks(c.title))}">${escapeHtml(badge)} · ${escapeHtml(c.shortTitle)}</button>`;
     }).join('');
   }
 
@@ -155,7 +156,7 @@ export async function mountObserverWorkstation(locale: Locale): Promise<void> {
                 const ok = goalStateMap.get(g.id) ?? false;
                 return `<li class="obs-goal ${ok ? 'is-done' : ''}">
                   <span class="obs-goal-mark">${ok ? '✓' : '·'}</span>
-                  <span>${escapeHtml(g.label)}</span>
+                  <span>${formatCourseText(g.label, locale)}</span>
                 </li>`;
               })
               .join('')}
@@ -175,7 +176,7 @@ export async function mountObserverWorkstation(locale: Locale): Promise<void> {
 
     const rcHtml = c.rootCause
       ? `<div class="obs-rc-card">
-          <strong>${isRu ? 'Диагностика первопричины (опционально):' : 'Root-cause check (optional):'} ${escapeHtml(c.rootCause.prompt)}</strong>
+          <strong>${isRu ? 'Диагностика первопричины (опционально):' : 'Root-cause check (optional):'} ${formatCourseText(c.rootCause.prompt, locale)}</strong>
           ${c.rootCause.options
             .map((opt, idx) => {
               const cls =
@@ -186,12 +187,12 @@ export async function mountObserverWorkstation(locale: Locale): Promise<void> {
                     : idx === rootCauseChosen
                       ? 'is-wrong'
                       : '';
-              return `<button type="button" class="obs-rc-opt ${cls}" data-rc-idx="${idx}">${escapeHtml(opt)}</button>`;
+              return `<button type="button" class="obs-rc-opt ${cls}" data-rc-idx="${idx}">${formatCourseText(opt, locale, { linkify: false, hover: true })}</button>`;
             })
             .join('')}
           ${
             rootCauseChosen !== null
-              ? `<p class="obs-rc-explain">${escapeHtml(c.rootCause.explanation)}</p>`
+              ? `<p class="obs-rc-explain">${formatCourseText(c.rootCause.explanation, locale)}</p>`
               : ''
           }
         </div>`
@@ -202,15 +203,15 @@ export async function mountObserverWorkstation(locale: Locale): Promise<void> {
         <span class="obs-family-tag">${escapeHtml(currentCase.num)} · ${escapeHtml(c.family)}</span>
         <span>${isRu ? 'Живая автопроверка WASM' : 'Live WASM Invariant Check'}</span>
       </div>
-      <h2>${escapeHtml(c.title)}</h2>
-      <p class="obs-brief">${escapeHtml(c.brief)}</p>
+      <h2>${formatCourseText(c.title, locale)}</h2>
+      <p class="obs-brief">${formatCourseText(c.brief, locale)}</p>
       ${goalsHtml}
       ${solvedHtml}
       ${rcHtml}
       <details class="obs-details">
         <summary>${isRu ? 'Подсказки по шагам' : 'Step-by-step hints'}</summary>
         <ol class="obs-hints-list">
-          ${c.hints.map((h) => `<li>${escapeHtml(h)}</li>`).join('')}
+          ${c.hints.map((h) => `<li>${formatCourseText(h, locale)}</li>`).join('')}
         </ol>
       </details>
       <details class="obs-details" open>

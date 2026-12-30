@@ -10,14 +10,14 @@ export const ACTORS_LESSONS_PART2: ActorLesson[] = [
       title: 'Lifecycle, Passivation, Four Time Tiers & Graceful Drain',
       shortTitle: 'Lifecycle & Timers',
       summary:
-        'Memory hygiene via idle_timeout passivation, WriteThrough vs WriteBehind commit hooks, Relega’s four time tiers, and ordered ActorSystem shutdown.',
+        'Memory hygiene via `idle_timeout` passivation, `WriteThrough` vs `WriteBehind` commit hooks, Relega’s four time tiers, and ordered `ActorSystem` shutdown.',
       duration: '15 min',
       sections: [
         {
           heading: 'Keeping Memory Bounded with Lifecycle Hooks & Passivation',
           paragraphs: [
-            'Virtual actors activate on first message and stay hot while active. Without passivation, RAM grows with every historical user. Relega’s background sweeper evicts idle actors with empty mailboxes after idle_timeout (default 30 min), guarded by a per-key passivation gate so a late incoming message never races with on_evict.',
-            'ActorLifecycle hooks let you persist state cleanly: CommitMode::WriteThrough (default) calls on_commit before committing RAM and rolls back on failure, while WriteBehind commits RAM immediately and logs telemetry.',
+            'Virtual actors activate on first message and stay hot while active. Without passivation, RAM grows with every historical user. Relega’s background sweeper evicts idle actors with empty mailboxes after `idle_timeout` (default 30 min), guarded by a per-key passivation gate so a late incoming message never races with `on_evict`.',
+            '`ActorLifecycle` hooks let you persist state cleanly: `CommitMode::WriteThrough` (default) calls `on_commit` before committing RAM and rolls back on failure, while `WriteBehind` commits RAM immediately and logs telemetry.',
           ],
         },
         {
@@ -26,14 +26,14 @@ export const ACTORS_LESSONS_PART2: ActorLesson[] = [
             'Not every delay deserves database persistence, and not every wait can survive only in RAM. Relega offers four explicit tiers so you pay only for the durability you need:',
           ],
           bullets: [
-            'Short in-memory WaitSlot (ctx.wait().arm(...)): non-blocking continuation fenced by monotonic WaitAttemptId; cancellable via Actors::cancel_wait. Lost on restart.',
-            'Keyed in-memory ActorTimers (send_after(timer_key, delay, event)): re-arming the same key debounces cleanly and auto-cancels on eviction or shutdown.',
-            'Durable ScheduleSpec (relega-storage): OneShot or Every schedules atomically upserted in Tx 2 with LatePolicy and MissedRunPolicy; survives crashes.',
-            'DurableMachineRunner (durable_flow! / #[durable_dialog]): durable StepJournal memoization, sleep!, wait_text!, and AwakeableRegistry with fail-closed StepBarrier.',
+            'Short in-memory `WaitSlot` (`ctx.wait().arm(...)`): non-blocking continuation fenced by monotonic `WaitAttemptId`; cancellable via `Actors::cancel_wait`. Lost on restart.',
+            'Keyed in-memory `ActorTimers` (`send_after(timer_key, delay, event)`): re-arming the same key debounces cleanly and auto-cancels on eviction or shutdown.',
+            'Durable `ScheduleSpec` (`relega-storage`): `OneShot` or `Every` schedules atomically upserted in Tx 2 with `LatePolicy` and `MissedRunPolicy`; survives crashes.',
+            '`DurableMachineRunner` (`durable_flow!` / `#[durable_dialog]`): durable `StepJournal` memoization, `sleep!`, `wait_text!`, and `AwakeableRegistry` with fail-closed `StepBarrier`.',
           ],
           callout: {
             label: 'Graceful Shutdown',
-            text: 'ActorSystem::shutdown(grace) stops accepting new admissions, drains active turns within the grace window, invokes on_stop hooks, and reports any unfinished keys via on_unfinished.',
+            text: '`ActorSystem::shutdown(grace)` stops accepting new admissions, drains active turns within the grace window, invokes `on_stop` hooks, and reports any unfinished keys via `on_unfinished`.',
           },
         },
       ],
@@ -59,19 +59,19 @@ let report = system.shutdown(Duration::from_secs(10)).await;`,
       quiz: [
         {
           id: 'q6-1',
-          prompt: 'What happens if CommitMode::WriteThrough fails inside ActorLifecycle::on_commit?',
+          prompt: 'What happens if `CommitMode::WriteThrough` fails inside `ActorLifecycle::on_commit`?',
           options: [
             'RAM keeps the new state and silently diverges from storage',
-            'Relega rolls back the RAM transition and returns TurnError::CommitHook',
+            'Relega rolls back the RAM transition and returns `TurnError::CommitHook`',
             'The actor is immediately evicted without error',
           ],
           correctIndex: 1,
           explanation:
-            'WriteThrough preserves consistency between RAM and the persistence hook by rolling back in-memory state when on_commit fails.',
+            '`WriteThrough` preserves consistency between RAM and the persistence hook by rolling back in-memory state when `on_commit` fails.',
         },
         {
           id: 'q6-2',
-          prompt: 'Why is a short in-memory WaitSlot fenced by a monotonic WaitAttemptId?',
+          prompt: 'Why is a short in-memory `WaitSlot` fenced by a monotonic `WaitAttemptId`?',
           options: [
             'So a late timeout from an older wait cannot cancel a newer wait armed on the same actor',
             'To persist waits into PostgreSQL automatically',
@@ -79,19 +79,19 @@ let report = system.shutdown(Duration::from_secs(10)).await;`,
           ],
           correctIndex: 0,
           explanation:
-            'Monotonic WaitAttemptId fencing prevents stale timer expirations from cancelling a newly armed continuation.',
+            'Monotonic `WaitAttemptId` fencing prevents stale timer expirations from cancelling a newly armed continuation.',
         },
         {
           id: 'q6-3',
           prompt: 'Which Relega time primitive survives a full process crash and restart?',
           options: [
-            'WaitSlot (ctx.wait().arm)',
-            'ActorTimers::send_after',
-            'Durable ScheduleSpec / DurableMachineRunner sleep!',
+            '`WaitSlot` (`ctx.wait().arm(...)`)',
+            '`ActorTimers::send_after`',
+            'Durable `ScheduleSpec` / `DurableMachineRunner` `sleep!`',
           ],
           correctIndex: 2,
           explanation:
-            'WaitSlot and ActorTimers are fast in-memory primitives cleared on eviction or crash; durable schedules and durable flows persist on disk.',
+            '`WaitSlot` and `ActorTimers` are fast in-memory primitives cleared on eviction or crash; durable schedules and durable flows persist on disk.',
         },
       ],
     },
@@ -99,14 +99,14 @@ let report = system.shutdown(Duration::from_secs(10)).await;`,
       title: 'Жизненный цикл, пассивация, четыре уровня времени и drain',
       shortTitle: 'Жизненный цикл и время',
       summary:
-        'Очистка памяти через idle_timeout, хуки WriteThrough и WriteBehind, четыре уровня таймеров Relega и упорядоченная остановка ActorSystem.',
+        'Очистка памяти через `idle_timeout`, хуки `WriteThrough` и `WriteBehind`, четыре уровня таймеров Relega и упорядоченная остановка `ActorSystem`.',
       duration: '15 мин',
       sections: [
         {
           heading: 'Гигиена памяти: пассивация и хуки жизненного цикла',
           paragraphs: [
-            'Виртуальный актор активируется при первом сообщении и живёт в памяти, пока есть трафик. Чтобы оперативная память не росла бесконечно, фоновый сборщик выселяет неактивных акторов с пустым mailbox по idle_timeout (по умолчанию 30 минут). Барьер пассивации по ключу не даёт новому сообщению столкнуться с выполняющимся on_evict.',
-            'Хуки ActorLifecycle управляют сохранением: в режиме CommitMode::WriteThrough (по умолчанию) ошибка в on_commit откатывает изменение в памяти (TurnError::CommitHook), а в WriteBehind память обновляется сразу с записью телеметрии.',
+            'Виртуальный актор активируется при первом сообщении и живёт в памяти, пока есть трафик. Чтобы оперативная память не росла бесконечно, фоновый сборщик выселяет неактивных акторов с пустым mailbox по `idle_timeout` (по умолчанию 30 минут). Барьер пассивации по ключу не даёт новому сообщению столкнуться с выполняющимся `on_evict`.',
+            'Хуки `ActorLifecycle` управляют сохранением: в режиме `CommitMode::WriteThrough` (по умолчанию) ошибка в `on_commit` откатывает изменение в памяти (`TurnError::CommitHook`), а в `WriteBehind` память обновляется сразу с записью телеметрии.',
           ],
         },
         {
@@ -115,14 +115,14 @@ let report = system.shutdown(Duration::from_secs(10)).await;`,
             'Не каждое ожидание нужно писать в базу, и не каждый таймер допустимо терять при перезапуске. Relega разделяет четыре явных уровня:',
           ],
           bullets: [
-            'Короткий WaitSlot в памяти (ctx.wait().arm(...)): неблокирующее ожидание с монотонным идентификатором WaitAttemptId, снимается через Actors::cancel_wait. Не переживает рестарт.',
-            'Таймеры по ключу ActorTimers (send_after(timer_key, delay, event)): повторная установка по тому же ключу заменяет старый таймер (debounce), а при выселении или остановке таймеры автоматически отменяются.',
-            'Персистентные ScheduleSpec (relega-storage): разовые и периодические расписания, атомарно сохраняемые в Tx 2 с политиками LatePolicy и MissedRunPolicy.',
-            'DurableMachineRunner (durable_flow! / #[durable_dialog]): журнал шагов StepJournal, устойчивые sleep!, wait_text! и AwakeableRegistry с барьером StepBarrier.',
+            'Короткий `WaitSlot` в памяти (`ctx.wait().arm(...)`): неблокирующее ожидание с монотонным идентификатором `WaitAttemptId`, снимается через `Actors::cancel_wait`. Не переживает рестарт.',
+            'Таймеры по ключу `ActorTimers` (`send_after(timer_key, delay, event)`): повторная установка по тому же ключу заменяет старый таймер (debounce), а при выселении или остановке таймеры автоматически отменяются.',
+            'Персистентные `ScheduleSpec` (`relega-storage`): разовые (`OneShot`) и периодические (`Every`) расписания, атомарно сохраняемые в Tx 2 с политиками `LatePolicy` и `MissedRunPolicy`.',
+            '`DurableMachineRunner` (`durable_flow!` / `#[durable_dialog]`): журнал шагов `StepJournal`, устойчивые `sleep!`, `wait_text!` и `AwakeableRegistry` с барьером `StepBarrier`.',
           ],
           callout: {
             label: 'Graceful Drain',
-            text: 'ActorSystem::shutdown(grace) закрывает приём новых событий, дожидается активных ходов в пределах таймаута, вызывает on_stop и сообщает о незавершённых ключах через on_unfinished.',
+            text: '`ActorSystem::shutdown(grace)` закрывает приём новых событий, дожидается активных ходов в пределах таймаута, вызывает `on_stop` и сообщает о незавершённых ключах через `on_unfinished`.',
           },
         },
       ],
@@ -148,19 +148,19 @@ let report = system.shutdown(Duration::from_secs(10)).await;`,
       quiz: [
         {
           id: 'q6-1',
-          prompt: 'Что произойдёт при ошибке внутри ActorLifecycle::on_commit в режиме CommitMode::WriteThrough?',
+          prompt: 'Что произойдёт при ошибке внутри `ActorLifecycle::on_commit` в режиме `CommitMode::WriteThrough`?',
           options: [
             'Новое состояние останется в памяти и разойдётся с хранилищем',
-            'Relega откатит изменение в памяти и вернёт TurnError::CommitHook',
+            'Relega откатит изменение в памяти и вернёт `TurnError::CommitHook`',
             'Актор тихо удалится без ошибки',
           ],
           correctIndex: 1,
           explanation:
-            'Режим WriteThrough сохраняет согласованность памяти и хранилища, откатывая RAM при сбое on_commit.',
+            'Режим `WriteThrough` сохраняет согласованность памяти и хранилища, откатывая RAM при сбое `on_commit`.',
         },
         {
           id: 'q6-2',
-          prompt: 'Зачем короткий WaitSlot защищён монотонным WaitAttemptId?',
+          prompt: 'Зачем короткий `WaitSlot` защищён монотонным `WaitAttemptId`?',
           options: [
             'Чтобы запоздавший таймаут прошлого ожидания не отменил новое ожидание того же актора',
             'Чтобы автоматически сохранять ожидания в PostgreSQL',
@@ -168,19 +168,19 @@ let report = system.shutdown(Duration::from_secs(10)).await;`,
           ],
           correctIndex: 0,
           explanation:
-            'Монотонный идентификатор попытки отсекает устаревшие срабатывания таймеров предыдущих ожиданий.',
+            'Монотонный идентификатор попытки (`WaitAttemptId`) отсекает устаревшие срабатывания таймеров предыдущих ожиданий.',
         },
         {
           id: 'q6-3',
           prompt: 'Какой примитив времени в Relega переживает падение и перезапуск процесса?',
           options: [
-            'WaitSlot (ctx.wait().arm)',
-            'ActorTimers::send_after',
-            'Персистентный ScheduleSpec и sleep! в DurableMachineRunner',
+            '`WaitSlot` (`ctx.wait().arm(...)`)',
+            '`ActorTimers::send_after`',
+            'Персистентный `ScheduleSpec` и `sleep!` в `DurableMachineRunner`',
           ],
           correctIndex: 2,
           explanation:
-            'WaitSlot и ActorTimers живут только в памяти процесса; расписания и шаги durable_flow сохраняются на диске.',
+            '`WaitSlot` и `ActorTimers` живут только в памяти процесса; расписания и шаги `durable_flow!` сохраняются на диске.',
         },
       ],
     },
@@ -192,10 +192,10 @@ let report = system.shutdown(Duration::from_secs(10)).await;`,
     lab: 'outbox',
     docSlug: 'storage',
     en: {
-      title: 'Durability, Two-Tx Turn, Outbox & Unknown Effects',
+      title: 'Durability, Two-Tx Turn, Outbox & `Unknown` Effects',
       shortTitle: 'Durability & Outbox',
       summary:
-        'Why direct dual-writes always lose or invent jobs, how Relega’s Two-Tx Durable Turn fixes it, and why ambiguous external calls fail closed as Unknown.',
+        'Why direct dual-writes always lose or invent jobs, how Relega’s Two-Tx Durable Turn fixes it, and why ambiguous external calls fail closed as `EffectStatus::Unknown`.',
       duration: '18 min',
       sections: [
         {
@@ -207,13 +207,13 @@ let report = system.shutdown(Duration::from_secs(10)).await;`,
         {
           heading: 'Relega’s Two-Tx Durable Turn & Fenced Outbox',
           paragraphs: [
-            'relega-storage (SQLite WAL, PostgreSQL 17, Redis Lua CAS, and MemoryDurableHost) solves dual-write and duplicate delivery with two explicit atomic transactions:',
+            '`relega-storage` (SQLite WAL, PostgreSQL 17, Redis Lua CAS, and `MemoryDurableHost`) solves dual-write and duplicate delivery with two explicit atomic transactions:',
           ],
           bullets: [
-            'Tx 1 (DurableHost::admit): deduplicates by receipt_key (even when inbox is full; payload conflict returns DurableError::Conflict) and atomically inserts durable_inbox + durable_receipts.',
-            'Pure turn execution: runs Aggregate::decide/evolve or async Program, recording external intents in OutboxCollector instead of firing unlogged HTTP calls.',
-            'Tx 2 (complete_turn_guarded): verifies fenced (owner_id, owner_epoch), expected_seq, and expected_revision; atomically commits the new state snapshot, cached reply, stream facts, ordered OutboxSpecs, and schedules.',
-            'Fenced outbox & fail-closed Unknown: before external I/O, claim_next_effect persists EffectStatus::Claimed. If TCP resets before a response, mark_effect_unknown blocks dependent effects (DurableError::BlockedByUnknown) until an operator verifies the external system and calls reconcile_unknown (ConfirmDelivered, RequeuePending, or MarkFailed).',
+            'Tx 1 (`DurableHost::admit`): deduplicates by `receipt_key` (even when inbox is full; payload conflict returns `DurableError::Conflict`) and atomically inserts `durable_inbox` + `durable_receipts`.',
+            'Pure turn execution: runs `Aggregate::decide/evolve` or async `Program`, recording external intents in `OutboxCollector` instead of firing unlogged HTTP calls.',
+            'Tx 2 (`complete_turn_guarded`): verifies fenced `(owner_id, owner_epoch)`, `expected_seq`, and `expected_revision`; atomically commits the new state snapshot, cached reply, stream facts, ordered `OutboxSpecs`, and schedules.',
+            'Fenced outbox & fail-closed `Unknown`: before external I/O, `claim_next_effect` persists `EffectStatus::Claimed`. If TCP resets before a response, `mark_effect_unknown` blocks dependent effects (`DurableError::BlockedByUnknown`) until an operator verifies the external system and calls `reconcile_unknown` (`ReconcileAction::{ConfirmDelivered, RequeuePending, MarkFailed}`).',
           ],
         },
       ],
@@ -243,7 +243,7 @@ durable.reconcile_unknown(
       ],
       labTitle: 'Interactive Lab: Dual-Write Crash Matrix & Fenced Outbox',
       labIntro:
-        'First move the SIGKILL slider across DB-first, Queue-first, and Relega Tx 2 Outbox. Then step through a fenced outbox TCP reset, hit BlockedByUnknown on Effect #2, and resolve it with Reconcile.',
+        'First move the `SIGKILL` slider across DB-first, Queue-first, and Relega Tx 2 Outbox. Then step through a fenced outbox TCP reset, hit `BlockedByUnknown` on Effect #2, and resolve it with `reconcile_unknown`.',
       quiz: [
         {
           id: 'q7-1',
@@ -259,7 +259,7 @@ durable.reconcile_unknown(
         },
         {
           id: 'q7-2',
-          prompt: 'Why does Relega block dependent outbox effects when Effect #1 enters EffectStatus::Unknown?',
+          prompt: 'Why does Relega block dependent outbox effects when Effect #1 enters `EffectStatus::Unknown`?',
           options: [
             'To prevent sending downstream actions (like an email receipt or duplicate charge) before an operator confirms whether Effect #1 succeeded',
             'Because SQLite locks the entire database permanently',
@@ -271,23 +271,23 @@ durable.reconcile_unknown(
         },
         {
           id: 'q7-3',
-          prompt: 'What happens if Tx 1 (DurableHost::admit) sees the same receipt_key with a different payload?',
+          prompt: 'What happens if Tx 1 (`DurableHost::admit`) sees the same `receipt_key` with a different payload?',
           options: [
             'It overwrites the old payload silently',
-            'It returns DurableError::Conflict to flag a buggy or forged duplicate',
+            'It returns `DurableError::Conflict` to flag a buggy or forged duplicate',
             'It enqueues a second copy',
           ],
           correctIndex: 1,
           explanation:
-            'Relega validates receipt payload and address integrity, returning Conflict instead of silently accepting mismatched replays.',
+            'Relega validates receipt payload and address integrity, returning `DurableError::Conflict` instead of silently accepting mismatched replays.',
         },
       ],
     },
     ru: {
-      title: 'Персистентность, Two-Tx ход, Outbox и Unknown-эффекты',
+      title: 'Персистентность, Two-Tx ход, Outbox и `Unknown`-эффекты',
       shortTitle: 'Durable и Outbox',
       summary:
-        'Почему прямая двойная запись всегда теряет или плодит задачи, как это закрывает Two-Tx Durable Turn в Relega и зачем Unknown блокирует очередь fail-closed.',
+        'Почему прямая двойная запись всегда теряет или плодит задачи, как это закрывает Two-Tx Durable Turn в Relega и зачем `EffectStatus::Unknown` блокирует очередь fail-closed.',
       duration: '18 мин',
       sections: [
         {
@@ -299,13 +299,13 @@ durable.reconcile_unknown(
         {
           heading: 'Двухтранзакционный ход Relega и Fenced Outbox',
           paragraphs: [
-            'Крейт relega-storage (SQLite WAL, PostgreSQL 17, Redis Lua CAS и MemoryDurableHost) закрывает проблему двумя атомарными транзакциями:',
+            'Крейт `relega-storage` (SQLite WAL, PostgreSQL 17, Redis Lua CAS и `MemoryDurableHost`) закрывает проблему двумя атомарными транзакциями:',
           ],
           bullets: [
-            'Tx 1 (DurableHost::admit): дедупликация по receipt_key (работает даже при полном inbox; расхождение payload даёт DurableError::Conflict) и атомарная запись в durable_inbox + durable_receipts.',
-            'Выполнение хода: чистый Aggregate::decide/evolve или async Program складывают намерения в OutboxCollector вместо немедленных сетевых вызовов.',
-            'Tx 2 (complete_turn_guarded): проверка эпохи (owner_id, owner_epoch), expected_seq и expected_revision; атомарный коммит снимка состояния, кэша ответа, фактов стрима, записей outbox и расписаний.',
-            'Fenced outbox и fail-closed Unknown: перед сетевым вызовом claim_next_effect фиксирует EffectStatus::Claimed. При обрыве TCP эффект получает статус Unknown и блокирует зависимые эффекты (DurableError::BlockedByUnknown), пока оператор не сверит внешний сервис и не вызовет reconcile_unknown (ConfirmDelivered, RequeuePending или MarkFailed).',
+            'Tx 1 (`DurableHost::admit`): дедупликация по `receipt_key` (работает даже при полном inbox; расхождение payload даёт `DurableError::Conflict`) и атомарная запись в `durable_inbox` + `durable_receipts`.',
+            'Выполнение хода: чистый `Aggregate::decide/evolve` или async `Program` складывают намерения в `OutboxCollector` вместо немедленных сетевых вызовов.',
+            'Tx 2 (`complete_turn_guarded`): проверка эпохи `(owner_id, owner_epoch)`, `expected_seq` и `expected_revision`; атомарный коммит снимка состояния, кэша ответа, фактов стрима, записей `OutboxSpecs` и расписаний.',
+            'Fenced outbox и fail-closed `Unknown`: перед сетевым вызовом `claim_next_effect` фиксирует `EffectStatus::Claimed`. При обрыве TCP `mark_effect_unknown` переводит эффект в `EffectStatus::Unknown` и блокирует зависимые эффекты (`DurableError::BlockedByUnknown`), пока оператор не сверит внешний сервис и не вызовет `reconcile_unknown` (`ReconcileAction::{ConfirmDelivered, RequeuePending, MarkFailed}`).',
           ],
         },
       ],
@@ -335,7 +335,7 @@ durable.reconcile_unknown(
       ],
       labTitle: 'Интерактивная лаборатория: сбой двойной записи и Fenced Outbox',
       labIntro:
-        'Сначала сдвиньте ползунок SIGKILL в режимах «Сначала БД», «Сначала очередь» и Relega Tx 2 Outbox. Затем проведите эффект #1 через обрыв TCP в статус Unknown, проверьте блокировку BlockedByUnknown на #2 и снимите её через Reconcile.',
+        'Сначала сдвиньте ползунок `SIGKILL` в режимах «Сначала БД», «Сначала очередь» и Relega Tx 2 Outbox. Затем проведите эффект #1 через обрыв TCP в статус `Unknown`, проверьте блокировку `BlockedByUnknown` на #2 и снимите её через `reconcile_unknown`.',
       quiz: [
         {
           id: 'q7-1',
@@ -351,7 +351,7 @@ durable.reconcile_unknown(
         },
         {
           id: 'q7-2',
-          prompt: 'Зачем Relega блокирует последующие эффекты адреса при переходе эффекта #1 в EffectStatus::Unknown?',
+          prompt: 'Зачем Relega блокирует последующие эффекты адреса при переходе эффекта #1 в `EffectStatus::Unknown`?',
           options: [
             'Чтобы не отправить зависимое действие (например, чек или повторное списание), пока статус #1 не подтверждён вручную',
             'Потому что SQLite блокирует базу навсегда',
@@ -363,15 +363,15 @@ durable.reconcile_unknown(
         },
         {
           id: 'q7-3',
-          prompt: 'Что вернёт Tx 1 (DurableHost::admit), если пришёл тот же receipt_key, но с другим payload?',
+          prompt: 'Что вернёт Tx 1 (`DurableHost::admit`), если пришёл тот же `receipt_key`, но с другим payload?',
           options: [
             'Тихо перезапишет старый payload',
-            'Вернёт DurableError::Conflict, сигнализируя о несовпадении повтора',
+            'Вернёт `DurableError::Conflict`, сигнализируя о несовпадении повтора',
             'Поставит второе сообщение в очередь',
           ],
           correctIndex: 1,
           explanation:
-            'Relega проверяет совпадение адреса и тела сообщения для повторного receipt_key и отбрасывает конфликтные дубликаты.',
+            'Relega проверяет совпадение адреса и тела сообщения для повторного `receipt_key` и отбрасывает конфликтные дубликаты через `DurableError::Conflict`.',
         },
       ],
     },
@@ -392,14 +392,14 @@ durable.reconcile_unknown(
         {
           heading: 'Why Modulo Routing Collapses When Nodes Join',
           paragraphs: [
-            'A single actor processes one turn at a time, and a single host has finite CPU and RAM. Scaling horizontally means mapping each actor key to a shard and a live cluster node. If you route directly with hash(key) % node_count, adding a 5th node to a 4-node cluster remaps roughly 80% of all keys — triggering massive cache misses and handoff storms between healthy nodes.',
+            'A single actor processes one turn at a time, and a single host has finite CPU and RAM. Scaling horizontally means mapping each actor key to a shard and a live cluster node. If you route directly with `hash(key) % node_count`, adding a 5th node to a 4-node cluster remaps roughly 80% of all keys — triggering massive cache misses and handoff storms between healthy nodes.',
           ],
         },
         {
           heading: 'Two-Level Placement: Fixed Shards + Consistent Ring / HRW',
           paragraphs: [
-            'Distributed actor systems separate logical sharding from physical host placement. At layer 1, keys map to a fixed number of logical shards (for example, Relega computes SHA256("shard\\0" + key)[0] into 256 logical shards — the divisor never changes). At layer 2, a Consistent Hash Ring with virtual nodes or Highest Random Weight (HRW) rendezvous hashing assigns each shard or key to a live node so adding a node moves only ~1/N keys directly to the newcomer.',
-            'In relega-cluster-net, SWIM membership tracks Alive / Suspect / Draining / Dead peers while shard ownership and fencing epochs live inside a Multi-Paxos replicated log (relega-cluster) — the exact topic of Course 02 (Distributed Systems).',
+            'Distributed actor systems separate logical sharding from physical host placement. At layer 1, keys map to a fixed number of logical shards (for example, Relega computes `SHA256("shard\\0" + key)[0]` via `shard_for_key` into 256 logical shards — the divisor never changes). At layer 2, a Consistent Hash Ring with virtual nodes or Highest Random Weight (HRW) rendezvous hashing (`rank_candidates`) assigns each shard or key to a live node so adding a node moves only ~1/N keys directly to the newcomer.',
+            'In `relega-cluster-net`, SWIM membership tracks `Alive` / `Suspect` / `Draining` / `Dead` peers while shard ownership and fencing epochs live inside a Multi-Paxos replicated log (`relega-cluster`) — the exact topic of Course 02 (Distributed Systems).',
           ],
           callout: {
             label: 'Bridge to Course 02',
@@ -456,11 +456,11 @@ let primary_owner = candidates.first();`,
           options: [
             'Yes, hash functions prevent split-brain',
             'No: partitioned sides see different peer lists; you still need consensus and fencing epochs to prevent dual execution',
-            'Yes, if vnodes >= 100',
+            'Yes, if `vnodes >= 100`',
           ],
           correctIndex: 1,
           explanation:
-            'Placement is a routing hint. Single-owner safety under partitions requires majority quorum and monotonic fencing epochs (relega-cluster).',
+            'Placement is a routing hint. Single-owner safety under partitions requires majority quorum and monotonic fencing epochs (`relega-cluster`).',
         },
       ],
     },
@@ -468,20 +468,20 @@ let primary_owner = candidates.first();`,
       title: 'Виртуальные акторы, шардирование и согласованное размещение',
       shortTitle: 'Шардирование и Hash Ring',
       summary:
-        'Масштабирование за пределы одной машины: почему hash % N ломается при росте кластера, как Consistent Hash Ring и SHA-256 HRW в Relega удерживают переезд ключей в пределах ~1/N.',
+        'Масштабирование за пределы одной машины: почему `hash % N` ломается при росте кластера, как Consistent Hash Ring и SHA-256 HRW в Relega удерживают переезд ключей в пределах ~1/N.',
       duration: '15 мин',
       sections: [
         {
           heading: 'Почему деление по модулю ломает кластер при ресайзе',
           paragraphs: [
-            'Один актор выполняет ходы последовательно, а один сервер ограничен CPU и памятью. Для горизонтального роста ключи раскладываются по шардам и живым узлам. Если маршрутизировать напрямую через hash(key) % N, добавление пятой машины к четырём заставит переехать около 80% всех ключей, вызывая лавину миграций между здоровыми серверами.',
+            'Один актор выполняет ходы последовательно, а один сервер ограничен CPU и памятью. Для горизонтального роста ключи раскладываются по шардам и живым узлам. Если маршрутизировать напрямую через `hash(key) % N`, добавление пятой машины к четырём заставит переехать около 80% всех ключей, вызывая лавину миграций между здоровыми серверами.',
           ],
         },
         {
           heading: 'Двухуровневое размещение: фиксированные шарды + кольцо / HRW',
           paragraphs: [
-            'Распределённые акторные системы разделяют логические шарды и физические хосты. На первом уровне ключ попадает в фиксированное число шардов (в Relega функция SHA256("shard\\0" + key)[0] даёт 256 стабильных шардов, делитель не меняется). На втором уровне Consistent Hash Ring с виртуальными точками или алгоритм HRW (Highest Random Weight) распределяет шарды по живым узлам так, чтобы при добавлении машины переезжала только доля ~1/N прямо на новый узел.',
-            'В relega-cluster-net протокол SWIM отслеживает состояние пиров (Alive / Suspect / Draining / Dead), а строгое владение ключами и эпохи (fencing) фиксируются в Multi-Paxos журнале (relega-cluster). Подробно консенсус разбирается во втором курсе («Распределённые системы»).',
+            'Распределённые акторные системы разделяют логические шарды и физические хосты. На первом уровне ключ попадает в фиксированное число шардов (в Relega функция `shard_for_key` вычисляет `SHA256("shard\\0" + key)[0]` и даёт 256 стабильных шардов, делитель не меняется). На втором уровне Consistent Hash Ring с виртуальными точками или алгоритм HRW (`rank_candidates`) распределяет шарды по живым узлам так, чтобы при добавлении машины переезжала только доля ~1/N прямо на новый узел.',
+            'В `relega-cluster-net` протокол SWIM отслеживает состояние пиров (`Alive` / `Suspect` / `Draining` / `Dead`), а строгое владение ключами и эпохи (fencing) фиксируются в Multi-Paxos журнале (`relega-cluster`). Подробно консенсус разбирается во втором курсе («Распределённые системы»).',
           ],
           callout: {
             label: 'Мостик к курсу 02',
@@ -538,11 +538,11 @@ let primary_owner = candidates.first();`,
           options: [
             'Да, хеш-функция исключает split-brain',
             'Нет: по разные стороны разрыва списки пиров различаются, поэтому нужны кворум консенсуса и монотонные эпохи владения',
-            'Да, если vnodes >= 100',
+            'Да, если `vnodes >= 100`',
           ],
           correctIndex: 1,
           explanation:
-            'Хеш-кольцо и HRW подсказывают размещение, но безопасность единственного владельца при партиции даёт только кворум и fencing (relega-cluster).',
+            'Хеш-кольцо и HRW подсказывают размещение, но безопасность единственного владельца при партиции даёт только кворум и fencing (`relega-cluster`).',
         },
       ],
     },
@@ -553,10 +553,10 @@ let primary_owner = candidates.first();`,
     layer: 'runtime',
     docSlug: 'testing',
     en: {
-      title: 'Actor Pitfalls & Deterministic Testing Without sleep',
+      title: 'Actor Pitfalls & Deterministic Testing Without `sleep`',
       shortTitle: 'Pitfalls & Testing',
       summary:
-        'Five production actor footguns (blocking workers, self-ask deadlocks, timeout != cancel, non-Send guards, HopLimit) and sleep-free testing with relega-testing.',
+        'Five production actor footguns (blocking workers, self-ask deadlocks, timeout != cancel, `!Send` guards, `HopLimit`) and `sleep`-free testing with `relega-testing`.',
       duration: '15 min',
       sections: [
         {
@@ -565,17 +565,17 @@ let primary_owner = candidates.first();`,
             'Most actor bugs come not from syntax, but from violating the mailbox execution contract:',
           ],
           bullets: [
-            'Blocking a Tokio worker thread: running std::thread::sleep or heavy sync crypto inside a handler starves every other actor sharing that worker pool. Offload to spawn_blocking and tell the result back.',
-            'Self-ask and cyclic A -> B -> A deadlocks: waiting synchronously on your own mailbox freezes the actor. Relega catches direct self-calls with AskError::SelfDeadlock and bounds transitive chains with HopLimit (default 16).',
-            'Timeout does NOT cancel queued work: if a caller’s ask times out after 50ms, the queued message still executes later when its turn arrives. Make side effects idempotent.',
-            'Holding !Send values across .await: keeping a std::sync::MutexGuard across .await breaks Future: Send. Either drop the guard first or keep state inside the actor where no lock is needed.',
-            'Flaky tests built on tokio::time::sleep: sleeps make CI slow and nondeterministic across loaded runners.',
+            'Blocking a Tokio worker thread: running `std::thread::sleep` or heavy sync crypto inside a handler starves every other actor sharing that worker pool. Offload to `spawn_blocking` and `try_tell` the result back.',
+            'Self-ask and cyclic A -> B -> A deadlocks: waiting synchronously on your own mailbox freezes the actor. Relega catches direct self-calls with `AskError::SelfDeadlock` and bounds transitive chains with `RejectReason::HopLimit` (default 16).',
+            'Timeout does NOT cancel queued work: if a caller’s `ask` times out after 50ms, the queued message still executes later when its turn arrives. Make side effects idempotent.',
+            'Holding `!Send` values across `.await`: keeping a `std::sync::MutexGuard` across `.await` breaks `Future: Send`. Either drop the guard first or keep state inside the actor where no lock is needed.',
+            'Flaky tests built on `tokio::time::sleep`: sleeps make CI slow and nondeterministic across loaded runners.',
           ],
         },
         {
-          heading: 'Zero-Sleep Deterministic Testing in relega-testing',
+          heading: 'Zero-`sleep` Deterministic Testing in `relega-testing`',
           paragraphs: [
-            'Relega ships dedicated offline harnesses so every concurrency edge case is reproducible in milliseconds: conversation() drives your real Program against a MockClient; rig() spins up a real Registry with Gate barriers to pin exact async interleavings; MemoryDurableHost + ManualClock tests timeouts, leases, and Unknown effects deterministically; and relega_cluster::sim::Network tests Multi-Paxos partitions on a virtual clock.',
+            'Relega ships dedicated offline harnesses so every concurrency edge case is reproducible in milliseconds: `conversation()` drives your real `Program` against a `MockClient`; `rig()` spins up a real `Registry` with `Gate` barriers to pin exact async interleavings; `MemoryDurableHost` + `ManualClock` tests timeouts, leases, and `Unknown` effects deterministically; and `relega_cluster::sim::Network` tests Multi-Paxos partitions on a virtual clock.',
           ],
         },
       ],
@@ -605,7 +605,7 @@ async fn queued_turn_waits_for_in_flight_without_sleep() {
       quiz: [
         {
           id: 'q9-1',
-          prompt: 'Caller A sends ask(timeout = 50ms) to a busy actor B, and the timeout fires. What happens to the message sitting in B’s mailbox?',
+          prompt: 'Caller A sends `ask(timeout = 50ms)` to a busy actor B, and the timeout fires. What happens to the message sitting in B’s mailbox?',
           options: [
             'The runtime removes it from B’s mailbox automatically',
             'It remains queued and still runs when B reaches it, dropping the reply on the closed channel',
@@ -617,35 +617,35 @@ async fn queued_turn_waits_for_in_flight_without_sleep() {
         },
         {
           id: 'q9-2',
-          prompt: 'How does Relega protect against an actor calling ask on itself or looping A -> B -> C -> ... indefinitely?',
+          prompt: 'How does Relega protect against an actor calling `ask` on itself or looping A -> B -> C -> ... indefinitely?',
           options: [
-            'AskError::SelfDeadlock catches direct self-ask, and RejectReason::HopLimit (default 16) caps nested forwarding chains',
+            '`AskError::SelfDeadlock` catches direct self-ask, and `RejectReason::HopLimit` (default 16) caps nested forwarding chains',
             'It spawns a second copy of the actor',
-            'It converts ask into DropOldest',
+            'It converts `ask` into `DropOldest`',
           ],
           correctIndex: 0,
           explanation:
-            'SelfHandle tracks current actor execution and hop depth to fail fast with SelfDeadlock or HopLimit.',
+            '`SelfHandle` tracks current actor execution and hop depth to fail fast with `AskError::SelfDeadlock` or `RejectReason::HopLimit`.',
         },
         {
           id: 'q9-3',
-          prompt: 'What should replace tokio::time::sleep(Duration::from_millis(50)) in actor concurrency tests?',
+          prompt: 'What should replace `tokio::time::sleep(Duration::from_millis(50))` in actor concurrency tests?',
           options: [
-            'Longer sleeps (500ms)',
-            'Explicit synchronization barriers (relega_testing::Gate / oneshot) and virtual time (ManualClock)',
+            'Longer sleeps (`500ms`)',
+            'Explicit synchronization barriers (`relega_testing::Gate` / `oneshot`) and virtual time (`ManualClock`)',
             'Global static counters in a busy loop',
           ],
           correctIndex: 1,
           explanation:
-            'Explicit gates and ManualClock make interleavings 100% deterministic and orders of magnitude faster.',
+            'Explicit `Gate` barriers and `ManualClock` make interleavings 100% deterministic and orders of magnitude faster.',
         },
       ],
     },
     ru: {
-      title: 'Грабли акторов и детерминированные тесты без sleep',
+      title: 'Грабли акторов и детерминированные тесты без `sleep`',
       shortTitle: 'Грабли и тестирование',
       summary:
-        'Пять частых ошибок в продакшене (блокировка воркера, self-ask дедлок, таймаут без отмены, !Send через .await, HopLimit) и тесты на Gate и ManualClock без sleep.',
+        'Пять частых ошибок в продакшене (блокировка воркера, self-ask дедлок, таймаут без отмены, `!Send` через `.await`, `HopLimit`) и тесты на `Gate` и `ManualClock` без `sleep`.',
       duration: '15 мин',
       sections: [
         {
@@ -654,17 +654,17 @@ async fn queued_turn_waits_for_in_flight_without_sleep() {
             'Большинство аварий с акторами связаны не с синтаксисом, а с нарушением контракта очереди и планировщика:',
           ],
           bullets: [
-            'Блокировка потока Tokio: std::thread::sleep или тяжёлый синхронный расчёт внутри обработчика замораживает всех акторов на этом пуле воркеров. Выносите тяжёлую работу в spawn_blocking и возвращайте результат через tell.',
-            'Дедлоки self-ask и циклы A -> B -> A: синхронное ожидание ответа от самого себя вешает очередь. Relega ловит прямой вызов через AskError::SelfDeadlock и обрубает длинные цепочки пересылок через RejectReason::HopLimit (по умолчанию 16).',
-            'Таймаут не отменяет ход в очереди: если ask у клиента оборвался через 50 мс, сообщение уже лежит в mailbox и всё равно выполнится позже. Делайте побочные эффекты идемпотентными.',
-            'Удержание !Send через .await: перенос std::sync::MutexGuard через точку ожидания нарушает Future: Send. Освобождайте блокировку заранее или храните данные прямо в состоянии актора без мьютекса.',
-            'Хрупкие тесты на sleep: искусственные паузы замедляют CI и заставляют тесты случайно падать под нагрузкой.',
+            'Блокировка потока Tokio: `std::thread::sleep` или тяжёлый синхронный расчёт внутри обработчика замораживает всех акторов на этом пуле воркеров. Выносите тяжёлую работу в `spawn_blocking` и возвращайте результат через `try_tell`.',
+            'Дедлоки self-ask и циклы A -> B -> A: синхронное ожидание ответа от самого себя вешает очередь. Relega ловит прямой вызов через `AskError::SelfDeadlock` и обрубает длинные цепочки пересылок через `RejectReason::HopLimit` (по умолчанию 16).',
+            'Таймаут не отменяет ход в очереди: если `ask` у клиента оборвался через 50 мс, сообщение уже лежит в mailbox и всё равно выполнится позже. Делайте побочные эффекты идемпотентными.',
+            'Удержание `!Send` через `.await`: перенос `std::sync::MutexGuard` через точку ожидания нарушает `Future: Send`. Освобождайте блокировку заранее или храните данные прямо в состоянии актора без мьютекса.',
+            'Хрупкие тесты на `tokio::time::sleep`: искусственные паузы замедляют CI и заставляют тесты случайно падать под нагрузкой.',
           ],
         },
         {
-          heading: 'Детерминированные тесты без sleep в relega-testing',
+          heading: 'Детерминированные тесты без `sleep` в `relega-testing`',
           paragraphs: [
-            'В Relega встроены офлайн-стенды для быстрой воспроизводимой проверки: conversation() прогоняет реальный Program с MockClient; rig() поднимает настоящий Registry с барьерами Gate для точного воспроизведения чередования задач (interleavings); MemoryDurableHost + ManualClock проверяет таймауты, аренды (leases) и Unknown-эффекты по виртуальным часам; relega_cluster::sim::Network тестирует партиции Multi-Paxos.',
+            'В Relega встроены офлайн-стенды для быстрой воспроизводимой проверки: `conversation()` прогоняет реальный `Program` с `MockClient`; `rig()` поднимает настоящий `Registry` с барьерами `Gate` для точного воспроизведения чередования задач (interleavings); `MemoryDurableHost` + `ManualClock` проверяет таймауты, аренды (leases) и `Unknown`-эффекты по виртуальным часам; `relega_cluster::sim::Network` тестирует партиции Multi-Paxos.',
           ],
         },
       ],
@@ -694,7 +694,7 @@ async fn queued_turn_waits_for_in_flight_without_sleep() {
       quiz: [
         {
           id: 'q9-1',
-          prompt: 'Клиент A вызвал ask с таймаутом 50 мс к занятому актору B, и таймаут сработал. Что случится с сообщением в очереди B?',
+          prompt: 'Клиент A вызвал `ask` с таймаутом 50 мс к занятому актору B, и таймаут сработал. Что случится с сообщением в очереди B?',
           options: [
             'Рантайм автоматически удалит его из очереди B',
             'Сообщение останется в mailbox и выполнится, когда дойдёт очередь, а ответ уйдёт в закрытый канал',
@@ -706,27 +706,27 @@ async fn queued_turn_waits_for_in_flight_without_sleep() {
         },
         {
           id: 'q9-2',
-          prompt: 'Как Relega защищает от вызова ask на самого себя и бесконечных цепочек A -> B -> C?',
+          prompt: 'Как Relega защищает от вызова `ask` на самого себя и бесконечных цепочек A -> B -> C?',
           options: [
-            'AskError::SelfDeadlock ловит прямой self-ask, а RejectReason::HopLimit (по умолчанию 16) ограничивает глубину пересылок',
+            '`AskError::SelfDeadlock` ловит прямой self-ask, а `RejectReason::HopLimit` (по умолчанию 16) ограничивает глубину пересылок',
             'Создаёт вторую копию актора на лету',
-            'Переключает политику на DropOldest',
+            'Переключает политику на `DropOldest`',
           ],
           correctIndex: 0,
           explanation:
-            'SelfHandle отслеживает активный ключ и счётчик переходов, возвращая ошибку сразу вместо вечного зависания.',
+            '`SelfHandle` отслеживает активный ключ и счётчик переходов, возвращая `AskError::SelfDeadlock` или `RejectReason::HopLimit` сразу вместо вечного зависания.',
         },
         {
           id: 'q9-3',
-          prompt: 'Чем заменить tokio::time::sleep(Duration::from_millis(50)) в тестах конкурентных акторов?',
+          prompt: 'Чем заменить `tokio::time::sleep(Duration::from_millis(50))` в тестах конкурентных акторов?',
           options: [
-            'Более длинным sleep (500 мс)',
-            'Явными барьерами синхронизации (relega_testing::Gate / oneshot) и виртуальным временем ManualClock',
+            'Более длинным `sleep` (`500ms`)',
+            'Явными барьерами синхронизации (`relega_testing::Gate` / `oneshot`) и виртуальным временем `ManualClock`',
             'Глобальным циклом ожидания в отдельном потоке',
           ],
           correctIndex: 1,
           explanation:
-            'Барьеры Gate и ManualClock делают чередование задач на 100% воспроизводимым, а сами тесты проходят за миллисекунды.',
+            'Барьеры `Gate` и `ManualClock` делают чередование задач на 100% воспроизводимым, а сами тесты проходят за миллисекунды.',
         },
       ],
     },
@@ -741,24 +741,24 @@ async fn queued_turn_waits_for_in_flight_without_sleep() {
       title: 'When NOT to Use Actors: Trade-Offs & Ecosystem',
       shortTitle: 'When NOT to Use Actors',
       summary:
-        'Honest trade-offs across Actors, STM, Go-CSP channels, and Arc<RwLock>, BEAM vs Rust async scheduling, and where Relega fits alongside raw mpsc, ractor, kameo, and actix.',
+        'Honest trade-offs across Actors, STM, Go-CSP channels, and `Arc<RwLock>`, BEAM vs Rust async scheduling, and where Relega fits alongside raw `mpsc`, `ractor`, `kameo`, and `actix`.',
       duration: '14 min',
       sections: [
         {
           heading: 'Actors Are Not a Silver Bullet',
           paragraphs: [
-            'Every concurrency model optimizes one axis at the expense of another. Actors excel at keyed stateful entities, fault isolation, durable workflows, and cross-node distribution — and perform poorly on read-heavy shared caches (a mailbox serializes pure reads), stateless data pipelines (channels/Streams fit cleaner), CPU fan-out (use Rayon), and multi-entity in-memory atomic swaps (STM or a single database transaction wins).',
+            'Every concurrency model optimizes one axis at the expense of another. Actors excel at keyed stateful entities, fault isolation, durable workflows, and cross-node distribution — and perform poorly on read-heavy shared caches (a mailbox serializes pure reads), stateless data pipelines (channels/`Stream` fit cleaner), CPU fan-out (use Rayon), and multi-entity in-memory atomic swaps (STM or a single database transaction wins).',
           ],
         },
         {
           heading: 'BEAM Preemption vs Rust Cooperative Async',
           paragraphs: [
-            'On the Erlang BEAM VM, processes are preempted every ~4,000 reductions with per-process heaps and GC, so a tight CPU loop cannot starve other processes. Rust’s Tokio runtime uses cooperative scheduling at .await points: lower memory overhead, static type safety, and native SIMD speed, at the cost of disciplining CPU work via spawn_blocking.',
+            'On the Erlang BEAM VM, processes are preempted every ~4,000 reductions with per-process heaps and GC, so a tight CPU loop cannot starve other processes. Rust’s Tokio runtime uses cooperative scheduling at `.await` points: lower memory overhead, static type safety, and native SIMD speed, at the cost of disciplining CPU work via `spawn_blocking`.',
           ],
           bullets: [
-            'Raw mpsc + tokio::spawn: fine for 1–2 internal background workers where you own the shutdown token.',
-            'ractor / kameo / actix: general in-process Rust actor libraries (with OTP-inspired links or Tokio tasks per actor).',
-            'Relega: #![no_std] pure Aggregate core (decide -> evolve) + virtual-actor Registry (0 idle tasks) + Two-Tx DurableHost + Multi-Paxos Cluster + live relega-observer TUI.',
+            'Raw `mpsc` + `tokio::spawn`: fine for 1–2 internal background workers where you own the shutdown token.',
+            '`ractor` / `kameo` / `actix`: general in-process Rust actor libraries (with OTP-inspired links or Tokio tasks per actor).',
+            'Relega: `#![no_std]` pure `Aggregate` core (`decide -> evolve`) + virtual-actor `Registry` (0 idle tasks) + Two-Tx `DurableHost` + Multi-Paxos `relega-cluster` + live `relega-observer` TUI.',
           ],
         },
       ],
@@ -786,19 +786,19 @@ async fn queued_turn_waits_for_in_flight_without_sleep() {
           ],
           correctIndex: 1,
           explanation:
-            'Routing concurrent pure reads through one actor mailbox unnecessarily serializes them; Arc<RwLock> or ArcSwap allows full read parallelism.',
+            'Routing concurrent pure reads through one actor mailbox unnecessarily serializes them; `Arc<RwLock>` or `ArcSwap` allows full read parallelism.',
         },
         {
           id: 'q10-2',
-          prompt: 'How does Tokio scheduling differ from Erlang BEAM scheduling when a handler runs a tight CPU loop without .await?',
+          prompt: 'How does Tokio scheduling differ from Erlang BEAM scheduling when a handler runs a tight CPU loop without `.await`?',
           options: [
             'Tokio preempts the task after 4,000 instructions just like BEAM',
-            'Tokio is cooperative (yields at .await), so a tight CPU loop starves its worker thread until offloaded to spawn_blocking',
+            'Tokio is cooperative (yields at `.await`), so a tight CPU loop starves its worker thread until offloaded to `spawn_blocking`',
             'BEAM blocks all OS threads on a CPU loop',
           ],
           correctIndex: 1,
           explanation:
-            'BEAM preempts processes by reduction count; Tokio relies on cooperative .await yield points, so CPU-heavy work belongs in spawn_blocking.',
+            'BEAM preempts processes by reduction count; Tokio relies on cooperative `.await` yield points, so CPU-heavy work belongs in `spawn_blocking`.',
         },
       ],
     },
@@ -806,24 +806,24 @@ async fn queued_turn_waits_for_in_flight_without_sleep() {
       title: 'Когда акторы НЕ нужны: компромиссы и экосистема',
       shortTitle: 'Когда акторы НЕ нужны',
       summary:
-        'Сравнение Actors, STM, Go-CSP и Arc<RwLock>, разница планировщиков BEAM и Tokio и место Relega рядом с mpsc, ractor, kameo и actix.',
+        'Сравнение Actors, STM, Go-CSP и `Arc<RwLock>`, разница планировщиков BEAM и Tokio и место Relega рядом с `mpsc`, `ractor`, `kameo` и `actix`.',
       duration: '14 мин',
       sections: [
         {
           heading: 'Акторы не подходят под любую задачу',
           paragraphs: [
-            'Каждая модель конкурентности выигрывает по одному параметру ценой другого. Акторы сильны в задачах со stateful-сущностями по ключу, изоляцией сбоев, durable-эффектами и кластерной миграцией. Но они проигрывают на справочниках с 99% чтений (очередь сериализует даже чтения), линейных ETL-конвейерах (там чище каналы и Stream), CPU-расчётах (нужен Rayon) и многообъектных атомарных обменах в памяти одного процесса (STM или транзакция БД).',
+            'Каждая модель конкурентности выигрывает по одному параметру ценой другого. Акторы сильны в задачах со stateful-сущностями по ключу, изоляцией сбоев, durable-эффектами и кластерной миграцией. Но они проигрывают на справочниках с 99% чтений (очередь сериализует даже чтения), линейных ETL-конвейерах (там чище каналы и `Stream`), CPU-расчётах (нужен Rayon) и многообъектных атомарных обменах в памяти одного процесса (STM или транзакция БД).',
           ],
         },
         {
           heading: 'Вытеснение в BEAM против кооперативного async в Rust',
           paragraphs: [
-            'Виртуальная машина BEAM вытесняет процесс примерно каждые 4000 редукций и держит отдельную кучу и GC на процесс, поэтому бесконечный цикл не подвешивает соседей. В Tokio планирование кооперативное и переключается на .await: меньше накладных расходов и строгая статическая типизация, но тяжёлый CPU-код обязан уходить в spawn_blocking.',
+            'Виртуальная машина BEAM вытесняет процесс примерно каждые 4000 редукций и держит отдельную кучу и GC на процесс, поэтому бесконечный цикл не подвешивает соседей. В Tokio планирование кооперативное и переключается на `.await`: меньше накладных расходов и строгая статическая типизация, но тяжёлый CPU-код обязан уходить в `spawn_blocking`.',
           ],
           bullets: [
-            'Голый mpsc + tokio::spawn: годится для пары внутренних фоновых воркеров с ручной отменой.',
-            'ractor / kameo / actix: общие in-process библиотеки акторов в Rust (OTP-ссылки или выделенные задачи Tokio).',
-            'Relega: чистое #![no_std] ядро Aggregate (decide -> evolve) + виртуальный Registry (0 задач в простое) + Two-Tx DurableHost + Multi-Paxos кластер + живой TUI relega-observer.',
+            'Голый `mpsc` + `tokio::spawn`: годится для пары внутренних фоновых воркеров с ручной отменой.',
+            '`ractor` / `kameo` / `actix`: общие in-process библиотеки акторов в Rust (OTP-ссылки или выделенные задачи Tokio).',
+            'Relega: чистое `#![no_std]` ядро `Aggregate` (`decide -> evolve`) + виртуальный `Registry` (0 задач в простое) + Two-Tx `DurableHost` + Multi-Paxos `relega-cluster` + живой TUI `relega-observer`.',
           ],
         },
       ],
@@ -851,19 +851,19 @@ async fn queued_turn_waits_for_in_flight_without_sleep() {
           ],
           correctIndex: 1,
           explanation:
-            'Актор поставит параллельные чтения в одну последовательную очередь. Для read-heavy кэша быстрее и проще Arc<RwLock> или ArcSwap.',
+            'Актор поставит параллельные чтения в одну последовательную очередь. Для read-heavy кэша быстрее и проще `Arc<RwLock>` или `ArcSwap`.',
         },
         {
           id: 'q10-2',
-          prompt: 'Чем планировщик Tokio отличается от BEAM при долгом CPU-цикле без .await?',
+          prompt: 'Чем планировщик Tokio отличается от BEAM при долгом CPU-цикле без `.await`?',
           options: [
             'Tokio вытесняет задачу через 4000 инструкций так же, как BEAM',
-            'Tokio кооперативный и переключается на .await, поэтому CPU-цикл блокирует воркер без spawn_blocking',
+            'Tokio кооперативный и переключается на `.await`, поэтому CPU-цикл блокирует воркер без `spawn_blocking`',
             'BEAM замораживает все потоки ОС при CPU-цикле',
           ],
           correctIndex: 1,
           explanation:
-            'BEAM вытесняет процессы по счётчику редукций, а Tokio требует кооперативных точек .await или выноса вычислений в spawn_blocking.',
+            'BEAM вытесняет процессы по счётчику редукций, а Tokio требует кооперативных точек `.await` или выноса вычислений в `spawn_blocking`.',
         },
       ],
     },

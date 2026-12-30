@@ -1,3 +1,4 @@
+import { formatCourseText } from '../course-rich-text';
 import { escapeHtml } from '../rich-text';
 import type { Locale } from '../site';
 
@@ -40,10 +41,10 @@ export function mountConcurrencyMatrixLab(container: HTMLElement, locale: Locale
         {
           axis: 'Изоляция сбоев и карантин',
           cells: {
-            actors: { grade: 'good', text: 'CatchUnwind, RestartBudget, Quarantine' },
+            actors: { grade: 'good', text: '`CatchUnwind`, `RestartBudget`, Quarantine' },
             stm: { grade: 'mixed', text: 'Откат памяти, но нет жизненного цикла' },
             csp: { grade: 'bad', text: 'Паника рвёт канал без политики перезапуска' },
-            locks: { grade: 'bad', text: 'PoisonError заражает общий мьютекс' },
+            locks: { grade: 'bad', text: '`PoisonError` заражает общий мьютекс' },
           },
         },
         {
@@ -61,7 +62,7 @@ export function mountConcurrencyMatrixLab(container: HTMLElement, locale: Locale
             actors: { grade: 'bad', text: 'Очередь сериализует даже чтения' },
             stm: { grade: 'good', text: 'Свободное чтение без блокировок' },
             csp: { grade: 'mixed', text: 'Зависит от архитектуры конвейера' },
-            locks: { grade: 'good', text: 'RwLock / ArcSwap без сериализации' },
+            locks: { grade: 'good', text: '`RwLock` / `ArcSwap` без сериализации' },
           },
         },
         {
@@ -69,8 +70,8 @@ export function mountConcurrencyMatrixLab(container: HTMLElement, locale: Locale
           cells: {
             actors: { grade: 'mixed', text: 'Нужны bounded mailbox и бюджеты' },
             stm: { grade: 'mixed', text: 'Через ограниченные STM-очереди' },
-            csp: { grade: 'good', text: 'Нативные bounded каналы и Stream' },
-            locks: { grade: 'bad', text: 'Нужны Condvar и ручные очереди' },
+            csp: { grade: 'good', text: 'Нативные bounded каналы и `Stream`' },
+            locks: { grade: 'bad', text: 'Нужны `Condvar` и ручные очереди' },
           },
         },
         {
@@ -85,7 +86,7 @@ export function mountConcurrencyMatrixLab(container: HTMLElement, locale: Locale
         {
           axis: 'Риск взаимных блокировок (deadlock)',
           cells: {
-            actors: { grade: 'mixed', text: 'Возможен при цикле ask A <-> B' },
+            actors: { grade: 'mixed', text: 'Возможен при цикле `ask` A <-> B' },
             stm: { grade: 'good', text: 'Нет блокировок, автоматический retry' },
             csp: { grade: 'mixed', text: 'Возможен при цикле каналов без буфера' },
             locks: { grade: 'bad', text: 'Классический lock-order inversion' },
@@ -94,9 +95,9 @@ export function mountConcurrencyMatrixLab(container: HTMLElement, locale: Locale
         {
           axis: 'Простота локального анализа кода',
           cells: {
-            actors: { grade: 'good', text: 'Чистый последовательный decide -> evolve' },
+            actors: { grade: 'good', text: 'Чистый последовательный `decide -> evolve`' },
             stm: { grade: 'good', text: 'Декларативные транзакции без побочных эффектов' },
-            csp: { grade: 'mixed', text: 'Ветки select! быстро усложняются' },
+            csp: { grade: 'mixed', text: 'Ветки `select!` быстро усложняются' },
             locks: { grade: 'bad', text: 'Критические секции размазаны по коду' },
           },
         },
@@ -114,10 +115,10 @@ export function mountConcurrencyMatrixLab(container: HTMLElement, locale: Locale
         {
           axis: 'Fault isolation & quarantine',
           cells: {
-            actors: { grade: 'good', text: 'CatchUnwind, RestartBudget, Quarantine' },
+            actors: { grade: 'good', text: '`CatchUnwind`, `RestartBudget`, Quarantine' },
             stm: { grade: 'mixed', text: 'Rolls back memory, no lifecycle control' },
             csp: { grade: 'bad', text: 'Panic drops channel without restart policy' },
-            locks: { grade: 'bad', text: 'PoisonError taints shared mutex' },
+            locks: { grade: 'bad', text: '`PoisonError` taints shared mutex' },
           },
         },
         {
@@ -135,7 +136,7 @@ export function mountConcurrencyMatrixLab(container: HTMLElement, locale: Locale
             actors: { grade: 'bad', text: 'Mailbox serializes even pure reads' },
             stm: { grade: 'good', text: 'Lock-free optimistic reads' },
             csp: { grade: 'mixed', text: 'Depends on fan-out topology' },
-            locks: { grade: 'good', text: 'RwLock / ArcSwap with concurrent readers' },
+            locks: { grade: 'good', text: '`RwLock` / `ArcSwap` with concurrent readers' },
           },
         },
         {
@@ -143,8 +144,8 @@ export function mountConcurrencyMatrixLab(container: HTMLElement, locale: Locale
           cells: {
             actors: { grade: 'mixed', text: 'Requires bounded queues & budgets' },
             stm: { grade: 'mixed', text: 'Via bounded STM queues' },
-            csp: { grade: 'good', text: 'Native bounded channels & Streams' },
-            locks: { grade: 'bad', text: 'Manual Condvar & queue plumbing' },
+            csp: { grade: 'good', text: 'Native bounded channels & `Stream`' },
+            locks: { grade: 'bad', text: 'Manual `Condvar` & queue plumbing' },
           },
         },
         {
@@ -159,7 +160,7 @@ export function mountConcurrencyMatrixLab(container: HTMLElement, locale: Locale
         {
           axis: 'Deadlock proneness',
           cells: {
-            actors: { grade: 'mixed', text: 'Possible via cyclic ask A <-> B' },
+            actors: { grade: 'mixed', text: 'Possible via cyclic `ask` A <-> B' },
             stm: { grade: 'good', text: 'Lock-free optimistic retry' },
             csp: { grade: 'mixed', text: 'Possible on unbuffered channel cycles' },
             locks: { grade: 'bad', text: 'Classic lock-order inversion' },
@@ -168,9 +169,9 @@ export function mountConcurrencyMatrixLab(container: HTMLElement, locale: Locale
         {
           axis: 'Reasoning simplicity',
           cells: {
-            actors: { grade: 'good', text: 'Sequential pure decide -> evolve' },
+            actors: { grade: 'good', text: 'Sequential pure `decide -> evolve`' },
             stm: { grade: 'good', text: 'Pure atomic blocks' },
-            csp: { grade: 'mixed', text: 'Complex select! branches grow fast' },
+            csp: { grade: 'mixed', text: 'Complex `select!` branches grow fast' },
             locks: { grade: 'bad', text: 'Critical sections scattered across callers' },
           },
         },
@@ -188,13 +189,13 @@ export function mountConcurrencyMatrixLab(container: HTMLElement, locale: Locale
           id: 'cache',
           label: 'Справочник с 99% чтений',
           recommended: 'locks',
-          why: 'Актор превратит параллельные чтения в узкую последовательную очередь. Здесь быстрее и проще Arc<RwLock> или ArcSwap.',
+          why: 'Актор превратит параллельные чтения в узкую последовательную очередь. Здесь быстрее и проще `Arc<RwLock>` или `ArcSwap`.',
         },
         {
           id: 'pipeline',
           label: 'ETL-конвейер с этапами обработки',
           recommended: 'csp',
-          why: 'Потоковые преобразования без долгоживущего состояния по ключу чище выражаются через bounded каналы и tokio_stream / Rayon.',
+          why: 'Потоковые преобразования без долгоживущего состояния по ключу чище выражаются через bounded каналы и `tokio_stream` / Rayon.',
         },
         {
           id: 'atomic',
@@ -206,13 +207,13 @@ export function mountConcurrencyMatrixLab(container: HTMLElement, locale: Locale
           id: 'cluster',
           label: 'Кластерные сущности на нескольких машинах',
           recommended: 'actors',
-          why: 'Почтовый ящик по ключу естественно ложится на репликацию лога (relega-cluster), эпохи владения (fencing) и handoff.',
+          why: 'Почтовый ящик по ключу естественно ложится на репликацию лога (`relega-cluster`), эпохи владения (fencing) и handoff.',
         },
         {
           id: 'faults',
           label: 'Изоляция паник проблемных клиентов',
           recommended: 'actors',
-          why: 'CatchUnwind + RestartBudget + Quarantine изолируют сбойный ключ, не затрагивая остальные тысячи активных сущностей.',
+          why: '`CatchUnwind` + `RestartBudget` + Quarantine изолируют сбойный ключ, не затрагивая остальные тысячи активных сущностей.',
         },
       ]
     : [
@@ -226,13 +227,13 @@ export function mountConcurrencyMatrixLab(container: HTMLElement, locale: Locale
           id: 'cache',
           label: '99% read-heavy lookup cache',
           recommended: 'locks',
-          why: 'An actor serializes concurrent reads behind one mailbox. Arc<RwLock> or ArcSwap is simpler and dramatically faster.',
+          why: 'An actor serializes concurrent reads behind one mailbox. `Arc<RwLock>` or `ArcSwap` is simpler and dramatically faster.',
         },
         {
           id: 'pipeline',
           label: 'Stateless ETL stage pipeline',
           recommended: 'csp',
-          why: 'Streaming transforms with backpressure and no per-key state fit bounded channels, Streams, or Rayon better than actors.',
+          why: 'Streaming transforms with backpressure and no per-key state fit bounded channels, `Stream`, or Rayon better than actors.',
         },
         {
           id: 'atomic',
@@ -244,13 +245,13 @@ export function mountConcurrencyMatrixLab(container: HTMLElement, locale: Locale
           id: 'cluster',
           label: 'Stateful entities across machines',
           recommended: 'actors',
-          why: 'Keyed mailboxes map directly to replicated logs (relega-cluster), fencing epochs, and safe cross-node handoff.',
+          why: 'Keyed mailboxes map directly to replicated logs (`relega-cluster`), fencing epochs, and safe cross-node handoff.',
         },
         {
           id: 'faults',
           label: 'Isolating crashing tenant keys',
           recommended: 'actors',
-          why: 'CatchUnwind, RestartBudget, and Quarantine isolate one failing key without taking down thousands of healthy siblings.',
+          why: '`CatchUnwind`, `RestartBudget`, and Quarantine isolate one failing key without taking down thousands of healthy siblings.',
         },
       ];
 
@@ -274,7 +275,7 @@ export function mountConcurrencyMatrixLab(container: HTMLElement, locale: Locale
 
         <div class="lab-verdict">
           <strong>${isRu ? `Рекомендация: ${recLabel}` : `Recommended: ${recLabel}`}</strong>
-          <p>${escapeHtml(active.why)}</p>
+          <p>${formatCourseText(active.why, locale)}</p>
         </div>
 
         <div class="lab-table-wrap">
@@ -299,7 +300,7 @@ export function mountConcurrencyMatrixLab(container: HTMLElement, locale: Locale
                     ${models
                       .map((m) => {
                         const c = r.cells[m.key];
-                        return `<td class="lab-grade--${c.grade} ${m.key === active.recommended ? 'is-rec' : ''}">${escapeHtml(c.text)}</td>`;
+                        return `<td class="lab-grade--${c.grade} ${m.key === active.recommended ? 'is-rec' : ''}">${formatCourseText(c.text, locale)}</td>`;
                       })
                       .join('')}
                   </tr>

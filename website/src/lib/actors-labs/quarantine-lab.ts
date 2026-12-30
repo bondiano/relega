@@ -1,3 +1,4 @@
+import { formatCourseText } from '../course-rich-text';
 import { escapeHtml } from '../rich-text';
 import type { Locale } from '../site';
 
@@ -39,8 +40,8 @@ export function mountQuarantineLab(container: HTMLElement, locale: Locale): void
       {
         tone: 'info',
         text: isRu
-          ? 'Виртуальный актор order-042 активен. Сравните доменную ошибку Result::Err и панику CatchUnwind.'
-          : 'Virtual actor order-042 is active. Compare expected domain Result::Err against unexpected CatchUnwind panics.',
+          ? 'Виртуальный актор `order-042` активен. Сравните доменную ошибку `Result::Err` и панику `CatchUnwind`.'
+          : 'Virtual actor `order-042` is active. Compare expected domain `Result::Err` against unexpected `CatchUnwind` panics.',
       },
     ],
   });
@@ -78,8 +79,8 @@ export function mountQuarantineLab(container: HTMLElement, locale: Locale): void
       pushLog(
         'err',
         isRu
-          ? `RejectReason::RestartLimit: ключ в карантине ещё ${state.quarantinedUntilSec! - state.nowSec} с.`
-          : `RejectReason::RestartLimit: key quarantined for ${(state.quarantinedUntilSec! - state.nowSec)}s more.`,
+          ? `\`RejectReason::RestartLimit\`: ключ в карантине ещё ${state.quarantinedUntilSec! - state.nowSec} с.`
+          : `\`RejectReason::RestartLimit\`: key quarantined for ${(state.quarantinedUntilSec! - state.nowSec)}s more.`,
       );
       render();
       return;
@@ -89,8 +90,8 @@ export function mountQuarantineLab(container: HTMLElement, locale: Locale): void
     pushLog(
       'ok',
       isRu
-        ? `t=${state.nowSec}s: Change::Set зафиксирован (rev ${state.committedRevision}).`
-        : `t=${state.nowSec}s: Change::Set committed (rev ${state.committedRevision}).`,
+        ? `t=${state.nowSec}s: \`Change::Set\` зафиксирован (rev ${state.committedRevision}).`
+        : `t=${state.nowSec}s: \`Change::Set\` committed (rev ${state.committedRevision}).`,
     );
     render();
   }
@@ -102,8 +103,8 @@ export function mountQuarantineLab(container: HTMLElement, locale: Locale): void
       pushLog(
         'err',
         isRu
-          ? 'RejectReason::RestartLimit: сначала снимите карантин или дождитесь окончания окна.'
-          : 'RejectReason::RestartLimit: unquarantine or wait for the window to expire first.',
+          ? '`RejectReason::RestartLimit`: сначала снимите карантин или дождитесь окончания окна.'
+          : '`RejectReason::RestartLimit`: unquarantine or wait for the window to expire first.',
       );
       render();
       return;
@@ -112,8 +113,8 @@ export function mountQuarantineLab(container: HTMLElement, locale: Locale): void
     pushLog(
       'warn',
       isRu
-        ? `t=${state.nowSec}s: доменная ошибка Err(InsufficientFunds). Состояние не изменилось, RestartBudget НЕ расходуется.`
-        : `t=${state.nowSec}s: domain Err(InsufficientFunds). State unchanged; RestartBudget NOT consumed.`,
+        ? `t=${state.nowSec}s: доменная ошибка \`Err(InsufficientFunds)\`. Состояние не изменилось, \`RestartBudget\` НЕ расходуется.`
+        : `t=${state.nowSec}s: domain \`Err(InsufficientFunds)\`. State unchanged; \`RestartBudget\` NOT consumed.`,
     );
     render();
   }
@@ -125,8 +126,8 @@ export function mountQuarantineLab(container: HTMLElement, locale: Locale): void
       pushLog(
         'err',
         isRu
-          ? 'RejectReason::RestartLimit: паникующий ключ уже изолирован в карантине.'
-          : 'RejectReason::RestartLimit: crashing key is already isolated in quarantine.',
+          ? '`RejectReason::RestartLimit`: паникующий ключ уже изолирован в карантине.'
+          : '`RejectReason::RestartLimit`: crashing key is already isolated in quarantine.',
       );
       render();
       return;
@@ -139,8 +140,8 @@ export function mountQuarantineLab(container: HTMLElement, locale: Locale): void
       pushLog(
         'err',
         isRu
-          ? `t=${state.nowSec}s: CatchUnwind поймал панику. PanicPolicy::QuarantineImmediately мгновенно перевёл ключ в карантин на ${state.windowSec} с.`
-          : `t=${state.nowSec}s: CatchUnwind caught panic. PanicPolicy::QuarantineImmediately isolated the key for ${state.windowSec}s.`,
+          ? `t=${state.nowSec}s: \`CatchUnwind\` поймал панику. \`PanicPolicy::QuarantineImmediately\` мгновенно перевёл ключ в карантин на ${state.windowSec} с.`
+          : `t=${state.nowSec}s: \`CatchUnwind\` caught panic. \`PanicPolicy::QuarantineImmediately\` isolated the key for ${state.windowSec}s.`,
       );
       render();
       return;
@@ -151,8 +152,8 @@ export function mountQuarantineLab(container: HTMLElement, locale: Locale): void
       pushLog(
         'err',
         isRu
-          ? `t=${state.nowSec}s: RestartBudget исчерпан (${state.crashTimestamps.length}/${state.maxRestarts} за ${state.windowSec} с). Почтовый ящик закрыт, ключ в карантине!`
-          : `t=${state.nowSec}s: RestartBudget exhausted (${state.crashTimestamps.length}/${state.maxRestarts} in ${state.windowSec}s). Mailbox closed, key quarantined!`,
+          ? `t=${state.nowSec}s: \`RestartBudget\` исчерпан (${state.crashTimestamps.length}/${state.maxRestarts} за ${state.windowSec} с). Почтовый ящик закрыт, ключ в карантине!`
+          : `t=${state.nowSec}s: \`RestartBudget\` exhausted (${state.crashTimestamps.length}/${state.maxRestarts} in ${state.windowSec}s). Mailbox closed, key quarantined!`,
       );
       render();
       return;
@@ -163,15 +164,15 @@ export function mountQuarantineLab(container: HTMLElement, locale: Locale): void
       pushLog(
         'warn',
         isRu
-          ? `t=${state.nowSec}s: паника (${state.crashTimestamps.length}/${state.maxRestarts}). ReloadFromLoader перечитает состояние из Initialize перед следующим ходом.`
-          : `t=${state.nowSec}s: panic (${state.crashTimestamps.length}/${state.maxRestarts}). ReloadFromLoader re-runs Initialize before next turn.`,
+          ? `t=${state.nowSec}s: паника (${state.crashTimestamps.length}/${state.maxRestarts}). \`ReloadFromLoader\` перечитает состояние из \`Initialize\` перед следующим ходом.`
+          : `t=${state.nowSec}s: panic (${state.crashTimestamps.length}/${state.maxRestarts}). \`ReloadFromLoader\` re-runs \`Initialize\` before next turn.`,
       );
     } else {
       pushLog(
         'warn',
         isRu
-          ? `t=${state.nowSec}s: паника (${state.crashTimestamps.length}/${state.maxRestarts}). KeepState сохранил последний зафиксированный Arc<S> (rev ${state.committedRevision}).`
-          : `t=${state.nowSec}s: panic (${state.crashTimestamps.length}/${state.maxRestarts}). KeepState preserved last committed Arc<S> (rev ${state.committedRevision}).`,
+          ? `t=${state.nowSec}s: паника (${state.crashTimestamps.length}/${state.maxRestarts}). \`KeepState\` сохранил последний зафиксированный \`Arc<S>\` (rev ${state.committedRevision}).`
+          : `t=${state.nowSec}s: panic (${state.crashTimestamps.length}/${state.maxRestarts}). \`KeepState\` preserved last committed \`Arc<S>\` (rev ${state.committedRevision}).`,
       );
     }
     render();
@@ -201,8 +202,8 @@ export function mountQuarantineLab(container: HTMLElement, locale: Locale): void
       pushLog(
         'ok',
         isRu
-          ? 'Оператор вызвал Actors::admin_unquarantine("order-042"): карантин и счётчик падений сброшены.'
-          : 'Operator called Actors::admin_unquarantine("order-042"): quarantine and crash window cleared.',
+          ? 'Оператор вызвал `Actors::admin_unquarantine("order-042")`: карантин и счётчик падений сброшены.'
+          : 'Operator called `Actors::admin_unquarantine("order-042")`: quarantine and crash window cleared.',
       );
     }
     render();
@@ -251,10 +252,10 @@ export function mountQuarantineLab(container: HTMLElement, locale: Locale): void
             </div>
 
             <div class="lab-kv-list">
-              <div><span>t (ManualClock)</span><strong>${state.nowSec}s</strong></div>
+              <div><span>${formatCourseText('t (`ManualClock`)', locale)}</span><strong>${state.nowSec}s</strong></div>
               <div><span>Revision</span><strong>rev ${state.committedRevision}</strong></div>
               <div><span>Arc&lt;State&gt;</span><code>${escapeHtml(state.stateValue)}</code></div>
-              <div><span>RestartBudget</span><strong>${state.crashTimestamps.length} / ${state.maxRestarts} (${state.windowSec}s)</strong></div>
+              <div><span>${formatCourseText('`RestartBudget`', locale)}</span><strong>${state.crashTimestamps.length} / ${state.maxRestarts} (${state.windowSec}s)</strong></div>
             </div>
 
             <div class="lab-budget-slots" aria-label="RestartBudget slots">
@@ -271,16 +272,17 @@ export function mountQuarantineLab(container: HTMLElement, locale: Locale): void
               <span class="lab-status-badge is-ok">UNAFFECTED</span>
             </div>
             <p class="lab-note">
-              ${
+              ${formatCourseText(
                 isRu
-                  ? 'Соседний актор order-043 живёт в том же 32-шардовом Registry и продолжает обрабатывать заказы даже при карантине order-042. Никакого каскадного падения дерева нет.'
-                  : 'Sibling actor order-043 lives in the same 32-shard Registry and keeps serving turns while order-042 is quarantined. No cascading supervisor tree kill occurs.'
-              }
+                  ? 'Соседний актор `order-043` живёт в том же 32-шардовом `Registry` и продолжает обрабатывать заказы даже при карантине `order-042`. Никакого каскадного падения дерева нет.'
+                  : 'Sibling actor `order-043` lives in the same 32-shard `Registry` and keeps serving turns while `order-042` is quarantined. No cascading supervisor tree kill occurs.',
+                locale,
+              )}
             </p>
             <div class="lab-metrics">
-              <div><span>${isRu ? 'Доменные Err' : 'Domain Err'}</span><strong>${state.domainErrors}</strong></div>
-              <div><span>CatchUnwind</span><strong>${state.panics}</strong></div>
-              <div><span>RestartLimit</span><strong>${state.rejectedLimit}</strong></div>
+              <div><span>${formatCourseText(isRu ? 'Доменные `Err`' : 'Domain `Err`', locale)}</span><strong>${state.domainErrors}</strong></div>
+              <div><span>${formatCourseText('`CatchUnwind`', locale)}</span><strong>${state.panics}</strong></div>
+              <div><span>${formatCourseText('`RestartLimit`', locale)}</span><strong>${state.rejectedLimit}</strong></div>
             </div>
           </div>
         </div>
@@ -289,7 +291,7 @@ export function mountQuarantineLab(container: HTMLElement, locale: Locale): void
           ${state.log
             .map(
               (entry) =>
-                `<div class="lab-log-row lab-log-row--${entry.tone}">${escapeHtml(entry.text)}</div>`,
+                `<div class="lab-log-row lab-log-row--${entry.tone}">${formatCourseText(entry.text, locale)}</div>`,
             )
             .join('')}
         </div>

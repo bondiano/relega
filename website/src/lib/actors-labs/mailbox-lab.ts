@@ -1,3 +1,4 @@
+import { formatCourseText } from '../course-rich-text';
 import { escapeHtml } from '../rich-text';
 import type { Locale } from '../site';
 
@@ -88,8 +89,8 @@ export function mountMailboxLab(container: HTMLElement, locale: Locale): void {
       pushLog(
         'err',
         isRu
-          ? `RejectReason::Capacity (${label}): глобальный InFlightBudget ${inFlightTotal()}/${state.budgetLimit} исчерпан.`
-          : `RejectReason::Capacity (${label}): global InFlightBudget ${inFlightTotal()}/${state.budgetLimit} exhausted.`,
+          ? `\`RejectReason::Capacity\` (\`${label}\`): глобальный \`InFlightBudget\` ${inFlightTotal()}/${state.budgetLimit} исчерпан.`
+          : `\`RejectReason::Capacity\` (\`${label}\`): global \`InFlightBudget\` ${inFlightTotal()}/${state.budgetLimit} exhausted.`,
       );
       render();
       return;
@@ -101,8 +102,8 @@ export function mountMailboxLab(container: HTMLElement, locale: Locale): void {
         pushLog(
           'err',
           isRu
-            ? `RejectReason::Full (${label}): почтовый ящик ${turnQueueLen()}/${state.capacity} заполнен.`
-            : `RejectReason::Full (${label}): mailbox ${turnQueueLen()}/${state.capacity} is full.`,
+            ? `\`RejectReason::Full\` (\`${label}\`): почтовый ящик ${turnQueueLen()}/${state.capacity} заполнен.`
+            : `\`RejectReason::Full\` (\`${label}\`): mailbox ${turnQueueLen()}/${state.capacity} is full.`,
         );
         render();
         return;
@@ -115,8 +116,8 @@ export function mountMailboxLab(container: HTMLElement, locale: Locale): void {
           pushLog(
             'warn',
             isRu
-              ? `DropOldest: вытеснен ${victim.label} (из полосы ${victim.lane.toUpperCase()}) ради ${label}.`
-              : `DropOldest: evicted ${victim.label} (from ${victim.lane.toUpperCase()} lane) to admit ${label}.`,
+              ? `\`DropOldest\`: вытеснен \`${victim.label}\` (из полосы ${victim.lane.toUpperCase()}) ради \`${label}\`.`
+              : `\`DropOldest\`: evicted \`${victim.label}\` (from ${victim.lane.toUpperCase()} lane) to admit \`${label}\`.`,
           );
         }
       } else if (state.policy === 'coalesce') {
@@ -129,8 +130,8 @@ export function mountMailboxLab(container: HTMLElement, locale: Locale): void {
           pushLog(
             'warn',
             isRu
-              ? `Coalesce: ${label} объединён с хвостом полосы ${lane.toUpperCase()} (${tail.label}).`
-              : `Coalesce: merged ${label} into ${lane.toUpperCase()} tail (${tail.label}).`,
+              ? `\`Coalesce\`: \`${label}\` объединён с хвостом полосы ${lane.toUpperCase()} (\`${tail.label}\`).`
+              : `\`Coalesce\`: merged \`${label}\` into ${lane.toUpperCase()} tail (\`${tail.label}\`).`,
           );
           render();
           return;
@@ -139,8 +140,8 @@ export function mountMailboxLab(container: HTMLElement, locale: Locale): void {
         pushLog(
           'err',
           isRu
-            ? `RejectReason::Full (${label}): в полосе ${lane.toUpperCase()} нет хвоста для слияния.`
-            : `RejectReason::Full (${label}): no tail item in ${lane.toUpperCase()} lane to coalesce.`,
+            ? `\`RejectReason::Full\` (\`${label}\`): в полосе ${lane.toUpperCase()} нет хвоста для слияния.`
+            : `\`RejectReason::Full\` (\`${label}\`): no tail item in ${lane.toUpperCase()} lane to coalesce.`,
         );
         render();
         return;
@@ -301,11 +302,11 @@ export function mountMailboxLab(container: HTMLElement, locale: Locale): void {
           <div class="lab-panel">
             <div class="lab-panel-head">
               <strong>Actor A · Mailbox (${turnQueueLen()}/${state.capacity})</strong>
-              <span>${isRu ? `InFlightBudget: ${inFlightTotal()}/${state.budgetLimit}` : `InFlightBudget: ${inFlightTotal()}/${state.budgetLimit}`}</span>
+              <span>${formatCourseText(`\`InFlightBudget\`: ${inFlightTotal()}/${state.budgetLimit}`, locale)}</span>
             </div>
             ${renderLane('control', '1. Control Lane', state.control, isRu ? 'админ/evict/таймеры (не блокируется)' : 'admin/evict/timers (out-of-band)')}
-            ${renderLane('high', '2. Priority::High', state.high, isRu ? 'обгоняет Normal' : 'preempts Normal')}
-            ${renderLane('normal', '3. Priority::Normal', state.normal, isRu ? 'основная FIFO-очередь' : 'standard FIFO queue')}
+            ${renderLane('high', formatCourseText('2. `Priority::High`', locale), state.high, isRu ? 'обгоняет Normal' : 'preempts Normal')}
+            ${renderLane('normal', formatCourseText('3. `Priority::Normal`', locale), state.normal, isRu ? 'основная FIFO-очередь' : 'standard FIFO queue')}
           </div>
 
           <div class="lab-panel">
@@ -340,8 +341,8 @@ export function mountMailboxLab(container: HTMLElement, locale: Locale): void {
 
             <div class="lab-metrics">
               <div><span>${isRu ? 'Обработано' : 'Handled'}</span><strong>${state.handled}</strong></div>
-              <div><span>Reject::Full</span><strong>${state.rejectedFull}</strong></div>
-              <div><span>Reject::Capacity</span><strong>${state.rejectedCap}</strong></div>
+              <div><span>${formatCourseText('`RejectReason::Full`', locale)}</span><strong>${state.rejectedFull}</strong></div>
+              <div><span>${formatCourseText('`RejectReason::Capacity`', locale)}</span><strong>${state.rejectedCap}</strong></div>
               <div><span>Drop / Merge</span><strong>${state.dropped} / ${state.coalesced}</strong></div>
             </div>
           </div>
@@ -351,7 +352,7 @@ export function mountMailboxLab(container: HTMLElement, locale: Locale): void {
           ${state.log
             .map(
               (entry) =>
-                `<div class="lab-log-row lab-log-row--${entry.tone}">${escapeHtml(entry.text)}</div>`,
+                `<div class="lab-log-row lab-log-row--${entry.tone}">${formatCourseText(entry.text, locale)}</div>`,
             )
             .join('')}
         </div>

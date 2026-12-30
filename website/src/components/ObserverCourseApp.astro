@@ -2,8 +2,10 @@
 import '../styles/tokens.css';
 import '../styles/header.css';
 import '../styles/observer-course.css';
+import '../styles/lsp-hover.css';
 import SiteHeader from './SiteHeader.astro';
 import SiteFooter from './SiteFooter.astro';
+import { formatCourseText } from '../lib/course-rich-text';
 import { alternateLocaleUrl, withBase, type Locale } from '../lib/site';
 
 interface Props {
@@ -23,7 +25,7 @@ const ui = isRu
       metaTitle: 'Мини-курс по администрированию через TUI (relega-observer в браузере)',
       metaDescription:
         '10 практических инцидентов и Chaos Lab прямо в браузере в настоящем Rust TUI relega-observer (WebAssembly + ratzilla поверх relega-cluster::sim и MemoryDurableHost).',
-      heading: 'TUI-администрирование: relega-observer',
+      heading: 'TUI-администрирование: `relega-observer`',
       backHub: '← Все курсы',
       loading: 'Загрузка WebAssembly relega-observer (ratatui + relega-cluster::sim)…',
       focusHint: 'Кликните по терминалу для управления с клавиатуры или мыши',
@@ -47,7 +49,7 @@ const ui = isRu
       metaTitle: 'TUI Cluster & Actor Operations Mini-Course (relega-observer in Browser)',
       metaDescription:
         '10 hands-on production incidents plus an open Chaos Lab running the real Rust relega-observer TUI in WebAssembly over relega-cluster::sim and MemoryDurableHost.',
-      heading: 'TUI Operations: relega-observer',
+      heading: 'TUI Operations: `relega-observer`',
       backHub: '← All courses',
       loading: 'Loading relega-observer WebAssembly (ratatui + relega-cluster::sim)…',
       focusHint: 'Click terminal to drive with keyboard or mouse',
@@ -104,7 +106,7 @@ const ui = isRu
       <section class="obs-topbar">
         <div class="obs-topbar-left">
           <a class="btn-limestone" href={hubUrl} style="padding:0.32rem 0.68rem;font-size:0.82rem">{ui.backHub}</a>
-          <h1>{ui.heading}</h1>
+          <h1 set:html={formatCourseText(ui.heading, locale)} />
         </div>
         <div class="obs-case-pills" id="obs-case-pills" role="navigation" aria-label="Incident cases" />
       </section>
@@ -184,9 +186,11 @@ const ui = isRu
     </footer>
 
     <script>
+      import { mountLspHover } from '../lib/lsp-hover';
       import { mountObserverWorkstation } from '../lib/observer-workstation';
 
       const locale = document.body.dataset.locale === 'ru' ? 'ru' : 'en';
+      mountLspHover(locale);
       void mountObserverWorkstation(locale);
     </script>
   </body>

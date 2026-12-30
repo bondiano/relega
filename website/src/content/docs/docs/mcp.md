@@ -78,6 +78,13 @@ let app = axum::Router::new().merge(mcp_server.axum_router("/mcp"));
 | Custom actor tools | Registered via `register_tool(McpActorToolSpec, handler)` | Mutation flag checked per tool |
 
 - **Read-only by default (`allow_mutations = false`):** mutating tools are denied unless the operator explicitly opts in.
-- **Constant-time authentication:** `McpServerAuth::bearer(...)` verifies tokens with `subtle::ConstantTimeEq` and returns `401 Unauthorized` on invalid or missing credentials. Custom `BearerTokenValidator` implementations support OAuth2/JWT verification.
+- **Constant-time authentication & OAuth 2.1:** `McpServerAuth::bearer(...)` verifies static tokens with `subtle::ConstantTimeEq`; `McpServerAuth::oauth2_jwks(OAuth2JwksValidator)` verifies `EdDSA` (`Ed25519`) and `HS256` JWTs against static or refreshable remote JWKS (`exp`, `nbf`, `iss`, `aud`, `scope`). Configure `McpServerConfig::with_oauth_metadata(OAuthProtectedResourceMetadata)` to serve `GET /.well-known/oauth-protected-resource` (RFC 9728) and emit `WWW-Authenticate: Bearer resource_metadata="..."` on `401 Unauthorized`. Clients build OAuth 2.1 PKCE `S256` authorization URLs with `PkceChallenge`.
 
-See [`crates/mcp/tests/mcp_client_server.rs`](https://github.com/bondiano/relega/blob/main/crates/mcp/tests/mcp_client_server.rs) and [`examples/agent`](https://github.com/bondiano/relega/blob/main/examples/agent/README.md) for working end-to-end client and server setups.
+## Full MCP capabilities: Resources, Prompts, Sampling & Elicitation
+
+- **Resources & Resource Templates:** attaching `ActorInspectBridge` automatically exposes `relega://actors/{key}` read-only, secret-redacted actor snapshots alongside custom resources (`register_resource` / `register_resource_template`) and subscriptions. On the client, call `pool.list_resources`, `pool.list_resource_templates`, `pool.read_resource`, or `pool.read_resource_text`.
+- **Prompts:** register reusable prompt templates on the server (`register_prompt`) and bridge them straight into `relega-agent` conversations via `pool.get_prompt_messages(...) -> Vec<ChatMessage>`.
+- **Strictly opt-in budget-capped Sampling:** disabled by default (`McpClientPool::new()`). Enable selectively per server with `McpSamplingConfig::new(provider, model).allow_server("ops").with_max_requests(4).with_max_tokens(4096)` so untrusted MCP servers can never spend LLM tokens.
+- **HITL-routed Elicitation:** attach `HumanBridgeElicitationAdapter` via `McpClientPool::with_elicitation_handler(...)` so server-initiated MCP Elicitation requests (`PeerToolContext::elicit_form`) flow directly through Relega's HITL cards with explicit timeout and fail-closed `Decline` on rejection.
+
+See [`crates/mcp/tests/mcp_client_server.rs`](https://github.com/bondiano/relega/blob/main/crates/mcp/tests/mcp_client_server.rs), [`crates/mcp/tests/mcp_full_spec_oauth.rs`](https://github.com/bondiano/relega/blob/main/crates/mcp/tests/mcp_full_spec_oauth.rs), and [`examples/agent`](https://github.com/bondiano/relega/blob/main/examples/agent/README.md) for working end-to-end setups.

@@ -733,13 +733,16 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                 (kind, to),
                 (
                     "normal",
-                    "relega-agent"
+                    "ed25519-dalek"
+                        | "hmac"
+                        | "relega-agent"
                         | "relega-omni"
                         | "relega-storage"
                         | "rmcp"
                         | "secrecy"
                         | "serde"
                         | "serde_json"
+                        | "sha2"
                         | "subtle"
                         | "thiserror"
                         | "tokio"

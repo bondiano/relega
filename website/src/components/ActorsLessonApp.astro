@@ -2,9 +2,11 @@
 import '../styles/tokens.css';
 import '../styles/header.css';
 import '../styles/actors-course.css';
+import '../styles/lsp-hover.css';
 import SiteHeader from './SiteHeader.astro';
 import SiteFooter from './SiteFooter.astro';
 import { ACTORS_LESSONS, pickLessonCopy, type ActorLesson } from '../lib/actors-course';
+import { formatCourseText, stripCodeTicks } from '../lib/course-rich-text';
 import { highlightCode } from '../lib/highlight';
 import { alternateLocaleUrl, withBase, type Locale } from '../lib/site';
 
@@ -72,8 +74,8 @@ const ui = isRu
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <title>{lesson.num} · {copy.title} · Relega</title>
-    <meta name="description" content={copy.summary} />
+    <title>{lesson.num} · {stripCodeTicks(copy.title)} · Relega</title>
+    <meta name="description" content={stripCodeTicks(copy.summary)} />
     <link rel="icon" href={withBase('/favicon.svg')} type="image/svg+xml" />
     <link rel="alternate" hreflang="en" href={enAlt} />
     <link rel="alternate" hreflang="ru" href={ruAlt} />
@@ -141,23 +143,27 @@ const ui = isRu
             <span class="ac-article-meta">{ui.lessonOf} · {copy.duration}</span>
           </div>
 
-          <h1>{copy.title}</h1>
-          <p class="ac-article-lead">{copy.summary}</p>
+          <h1 set:html={formatCourseText(copy.title, locale)} />
+          <p class="ac-article-lead" set:html={formatCourseText(copy.summary, locale)} />
 
           {
             copy.sections.map((section) => (
               <section class="ac-section">
-                <h2>{section.heading}</h2>
-                {section.paragraphs.map((p) => <p>{p}</p>)}
+                <h2 set:html={formatCourseText(section.heading, locale)} />
+                {section.paragraphs.map((p) => (
+                  <p set:html={formatCourseText(p, locale)} />
+                ))}
                 {section.bullets && (
                   <ul>
-                    {section.bullets.map((b) => <li>{b}</li>)}
+                    {section.bullets.map((b) => (
+                      <li set:html={formatCourseText(b, locale)} />
+                    ))}
                   </ul>
                 )}
                 {section.callout && (
                   <div class="ac-callout">
                     <span class="ac-callout-label">{section.callout.label}</span>
-                    <p>{section.callout.text}</p>
+                    <p set:html={formatCourseText(section.callout.text, locale)} />
                   </div>
                 )}
               </section>
@@ -168,8 +174,8 @@ const ui = isRu
             lesson.lab && copy.labTitle && (
               <section class="ac-lab-block" aria-labelledby="ac-lab-heading">
                 <div class="ac-lab-head">
-                  <h2 id="ac-lab-heading">{copy.labTitle}</h2>
-                  {copy.labIntro && <p>{copy.labIntro}</p>}
+                  <h2 id="ac-lab-heading" set:html={formatCourseText(copy.labTitle, locale)} />
+                  {copy.labIntro && <p set:html={formatCourseText(copy.labIntro, locale)} />}
                 </div>
                 <div id="ac-lab-mount" class="ac-lab-mount" />
               </section>
@@ -205,15 +211,21 @@ const ui = isRu
               {
                 copy.quiz.map((q, qIdx) => (
                   <div class="ac-quiz-item" data-quiz-idx={qIdx} data-correct={q.correctIndex}>
-                    <p class="ac-quiz-prompt">{qIdx + 1}. {q.prompt}</p>
+                    <p
+                      class="ac-quiz-prompt"
+                      set:html={`${qIdx + 1}. ${formatCourseText(q.prompt, locale)}`}
+                    />
                     <div class="ac-quiz-options">
                       {q.options.map((opt, oIdx) => (
-                        <button type="button" class="ac-quiz-opt" data-opt-idx={oIdx}>
-                          {opt}
-                        </button>
+                        <button
+                          type="button"
+                          class="ac-quiz-opt"
+                          data-opt-idx={oIdx}
+                          set:html={formatCourseText(opt, locale, { linkify: false, hover: true })}
+                        />
                       ))}
                     </div>
-                    <p class="ac-quiz-explain" hidden>{q.explanation}</p>
+                    <p class="ac-quiz-explain" hidden set:html={formatCourseText(q.explanation, locale)} />
                   </div>
                 ))
               }
@@ -270,11 +282,14 @@ const ui = isRu
     <script>
       import { mountActorsLab, type ActorsLabId } from '../lib/actors-labs';
       import { markActorLessonComplete, readCourseProgress } from '../lib/course-progress';
+      import { mountLspHover } from '../lib/lsp-hover';
 
       const body = document.body;
       const locale = body.dataset.locale === 'ru' ? 'ru' : 'en';
       const slug = body.dataset.lessonSlug || '';
       const labId = body.dataset.labId as ActorsLabId | '';
+
+      mountLspHover(locale);
 
       if (labId) {
         const mountEl = document.getElementById('ac-lab-mount');

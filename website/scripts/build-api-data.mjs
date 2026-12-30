@@ -245,9 +245,9 @@ function collectBlock(lines, startIdx, maxLines = 120) {
   return out;
 }
 
-function collectSignature(lines, startIdx, stopAtBrace = true) {
+function collectSignature(lines, startIdx, stopAtBrace = true, maxLines = 28) {
   const parts = [];
-  for (let i = startIdx; i < Math.min(lines.length, startIdx + 18); i++) {
+  for (let i = startIdx; i < Math.min(lines.length, startIdx + maxLines); i++) {
     const line = lines[i].replace(/\/\/.*$/, '').trim();
     if (!line) continue;
     if (stopAtBrace) {
@@ -261,7 +261,61 @@ function collectSignature(lines, startIdx, stopAtBrace = true) {
     parts.push(line);
     if (line.endsWith(';')) break;
   }
-  return parts.join(' ').replace(/\s+/g, ' ').replace(/\s*,\s*/g, ', ').trim();
+  return parts
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .replace(/\s*,\s*/g, ', ')
+    .replace(/\(\s+/g, '(')
+    .replace(/,\s*\)/g, ')')
+    .replace(/\s+\)/g, ')')
+    .replace(/,\s*$/, '')
+    .trim();
+}
+
+/**
+ * Extract the target type name of an inherent `impl<...> TypeName<...>` block.
+ * Returns null for trait impls (`impl<...> Trait for Type`).
+ */
+function extractInherentImplTarget(sig) {
+  const s = sig.trim();
+  if (!/^impl\b/.test(s)) return null;
+  let pos = 4;
+  while (pos < s.length && /\s/.test(s[pos])) pos++;
+  // Skip optional `unsafe` or generic params `<...>` with balanced nesting
+  if (s[pos] === '<') {
+    let depth = 0;
+    while (pos < s.length) {
+      if (s[pos] === '<') depth++;
+      else if (s[pos] === '>') {
+        depth--;
+        if (depth === 0) {
+          pos++;
+          break;
+        }
+      }
+      pos++;
+    }
+  }
+  while (pos < s.length && /\s/.test(s[pos])) pos++;
+
+  // Scan top-level (depth 0) up to `where` to reject trait impls (` ... for ...`)
+  const rest = s.slice(pos);
+  let angle = 0;
+  let paren = 0;
+  for (let j = 0; j < rest.length; j++) {
+    const ch = rest[j];
+    if (ch === '<') angle++;
+    else if (ch === '>') angle = Math.max(0, angle - 1);
+    else if (ch === '(') paren++;
+    else if (ch === ')') paren = Math.max(0, paren - 1);
+    else if (angle === 0 && paren === 0) {
+      if (/^where\b/.test(rest.slice(j))) break;
+      if (/^\s+for\s+/.test(rest.slice(j))) return null;
+    }
+  }
+
+  const m = rest.match(/^(?:[a-zA-Z0-9_]+::)*([A-Z][a-zA-Z0-9_]*)/);
+  return m ? m[1] : null;
 }
 
 function parseStructMembers(blockLines) {
@@ -464,63 +518,86 @@ function parseRustFile(absPath, relPath, moduleName) {
         procMacroKind = null;
       }
       // Inherent impl block (`impl<...> TypeName<...> { ... }`, excluding `impl Trait for Type`)
-      else if (/^impl(?:\s*<[^>]*>)?\s+/.test(t)) {
-        const sig = collectSignature(lines, i, true);
-        if (!/\s+for\s+/.test(sig)) {
-          const mTarget = sig.match(/impl(?:\s*<.*>)?\s+(?:[a-zA-Z0-9_]+::)*([A-Z][a-zA-Z0-9_]*)/);
-          if (mTarget) {
-            const typeName = mTarget[1];
-            const block = collectBlock(lines, i, 350);
-            const methods = [];
-            let mDoc = [];
-            let mDepth = 0;
-            for (let k = 1; k < block.length - 1; k++) {
-              const mt = block[k].trim();
-              if (mDepth > 0) {
-                const cl = mt.replace(/"(?:\\.|[^"\\])*"/g, '""').replace(/\/\/.*$/, '');
+      else if (/^impl(?:\s*<|\s+)/.test(t)) {
+        const sig = collectSignature(lines, i, true, 40);
+        const typeName = extractInherentImplTarget(sig);
+        if (typeName) {
+          const block = collectBlock(lines, i, 2400);
+          // Find the opening `{` line of the impl block (handles multi-line where clauses)
+          let bodyStart = 0;
+          while (bodyStart < block.length) {
+            const stripped = block[bodyStart].replace(/"(?:\\.|[^"\\])*"/g, '""').replace(/\/\/.*$/, '');
+            if (stripped.includes('{')) {
+              bodyStart++;
+              break;
+            }
+            bodyStart++;
+          }
+          const methods = [];
+          let mDoc = [];
+          let mDepth = 0;
+          for (let k = bodyStart; k < block.length - 1; k++) {
+            const mt = block[k].trim();
+            if (mDepth > 0) {
+              const cl = mt.replace(/"(?:\\.|[^"\\])*"/g, '""').replace(/\/\/.*$/, '');
+              for (const ch of cl) {
+                if (ch === '{') mDepth++;
+                else if (ch === '}') mDepth--;
+              }
+              continue;
+            }
+            if (mt.startsWith('///')) {
+              mDoc.push(mt);
+              continue;
+            }
+            if (mt.startsWith('#[') || mt.startsWith('//') || !mt) {
+              if (!mt) mDoc = [];
+              continue;
+            }
+            const mFn = mt.match(/^pub\s+(?:(?:async|const|unsafe)\s+)*fn\s+([a-zA-Z0-9_]+)/);
+            if (mFn) {
+              const fnSig = collectSignature(block, k, true);
+              methods.push({
+                name: mFn[1],
+                sig: fnSig,
+                doc: firstSummaryLine(cleanDocLines(mDoc)),
+                line: i + k + 1,
+              });
+              mDoc = [];
+              let j = k;
+              while (j < block.length - 1) {
+                const cl = block[j].replace(/"(?:\\.|[^"\\])*"/g, '""').replace(/\/\/.*$/, '');
                 for (const ch of cl) {
                   if (ch === '{') mDepth++;
                   else if (ch === '}') mDepth--;
                 }
-                continue;
+                if (mDepth > 0) break;
+                j++;
               }
-              if (mt.startsWith('///')) {
-                mDoc.push(mt);
-                continue;
-              }
-              if (mt.startsWith('#[') || mt.startsWith('//') || !mt) {
-                if (!mt) mDoc = [];
-                continue;
-              }
-              const mFn = mt.match(/^pub\s+(?:(?:async|const|unsafe)\s+)*fn\s+([a-zA-Z0-9_]+)/);
-              if (mFn) {
-                const fnSig = collectSignature(block, k, true);
-                methods.push({
-                  name: mFn[1],
-                  sig: fnSig,
-                  doc: firstSummaryLine(cleanDocLines(mDoc)),
-                  line: i + k + 1,
-                });
-                mDoc = [];
-                let j = k;
-                while (j < block.length - 1) {
-                  const cl = block[j].replace(/"(?:\\.|[^"\\])*"/g, '""').replace(/\/\/.*$/, '');
-                  for (const ch of cl) {
-                    if (ch === '{') mDepth++;
-                    else if (ch === '}') mDepth--;
-                  }
-                  if (mDepth > 0) break;
-                  j++;
-                }
-                k = j;
-                continue;
-              }
+              k = j;
+              continue;
+            }
+            // Skip non-pub fn bodies inside impl so inner braces don't confuse scanner
+            if (/^(?:pub\([^)]*\)\s+)?(?:(?:async|const|unsafe)\s+)*fn\s+/.test(mt)) {
               mDoc = [];
+              let j = k;
+              while (j < block.length - 1) {
+                const cl = block[j].replace(/"(?:\\.|[^"\\])*"/g, '""').replace(/\/\/.*$/, '');
+                for (const ch of cl) {
+                  if (ch === '{') mDepth++;
+                  else if (ch === '}') mDepth--;
+                }
+                if (mDepth > 0) break;
+                j++;
+              }
+              k = j;
+              continue;
             }
-            if (methods.length) {
-              const existing = implMethods.get(typeName) ?? [];
-              implMethods.set(typeName, existing.concat(methods));
-            }
+            mDoc = [];
+          }
+          if (methods.length) {
+            const existing = implMethods.get(typeName) ?? [];
+            implMethods.set(typeName, existing.concat(methods));
           }
         }
         docBuf = [];
@@ -754,7 +831,7 @@ function main() {
             if (seen.has(m.name)) return false;
             seen.add(m.name);
             return true;
-          }).slice(0, 48);
+          }).slice(0, 96);
         }
       }
     }
@@ -868,8 +945,326 @@ function main() {
   };
 
   writeFileSync(path.join(outDir, 'index.json'), JSON.stringify(masterIndex), 'utf8');
+
+  buildLspHoverIndex(parsedCrates);
+
   console.log(
     `Extracted API reference for ${crateSummaries.length} workspace crates (${totalItemsAll} public items) into website/public/api-data/`
+  );
+}
+
+/**
+ * Trim rustdoc to a crisp LSP hover excerpt (up to ~520 chars, stopping cleanly
+ * before `# Examples` / fenced code blocks unless no intro precedes them).
+ */
+function trimHoverDoc(doc) {
+  if (!doc) return '';
+  const lines = doc.split('\n');
+  const out = [];
+  let len = 0;
+  let inCode = false;
+  for (const raw of lines) {
+    const t = raw.trim();
+    if (t.startsWith('```')) {
+      if (out.length > 0) break;
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode) continue;
+    if (/^#{1,3}\s+/.test(t) && out.length > 0) break;
+    if (!t) {
+      if (out.length > 0 && out[out.length - 1] !== '') out.push('');
+      if (len > 260) break;
+      continue;
+    }
+    out.push(t);
+    len += t.length;
+    if (len > 540) break;
+  }
+  while (out.length && out[out.length - 1] === '') out.pop();
+  return out.join('\n').trim();
+}
+
+function parseCrateInternalStruct(relFile, name) {
+  const abs = path.join(repoRoot, relFile);
+  if (!existsSync(abs)) return null;
+  const lines = readFileSync(abs, 'utf8').split('\n');
+  const re = new RegExp(`^pub\\([^)]*\\)\\s+(struct|enum|trait)\\s+${name}\\b`);
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (!re.test(t)) continue;
+    // Collect preceding /// doc comments
+    const docLines = [];
+    let j = i - 1;
+    while (j >= 0) {
+      const prev = lines[j].trim();
+      if (prev.startsWith('///')) {
+        docLines.unshift(prev);
+        j--;
+      } else if (prev.startsWith('#[')) {
+        j--;
+      } else {
+        break;
+      }
+    }
+    const sig = collectSignature(lines, i, true);
+    const doc = cleanDocLines(docLines);
+    return { sig, doc: trimHoverDoc(doc), line: i + 1 };
+  }
+  return null;
+}
+
+/**
+ * Emit compact LSP hover payloads (`website/public/api-data/lsp-hover.json`)
+ * keyed by canonical symbol id for instant IDE-style popovers in courses.
+ */
+function buildLspHoverIndex(parsedCrates) {
+  const manifestPath = path.join(websiteDir, 'src', 'lib', 'course-symbol-manifest.json');
+  if (!existsSync(manifestPath)) return;
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const crateMap = new Map(parsedCrates.map((c) => [c.name, c]));
+  const entries = {};
+  const missing = [];
+
+  // 1. All workspace crates
+  for (const crate of parsedCrates) {
+    const crateKey = `crate:${crate.name}`;
+    const docSlug = manifest.crateGuides?.[crate.name];
+    entries[crateKey] = {
+      kind: 'crate',
+      name: crate.name,
+      path: crate.name,
+      crate: crate.name,
+      sig: `crate ${crate.name.replace(/-/g, '_')} // v${crate.version}${crate.noStd ? ' · #![no_std]' : ''}`,
+      doc: trimHoverDoc(crate.description || crate.crateDoc),
+      file: crate.relDir === '.' ? 'Cargo.toml' : `${crate.relDir}/Cargo.toml`,
+      line: 1,
+      apiCrate: crate.name,
+      docSlug: docSlug || undefined,
+      noStd: crate.noStd || undefined,
+      stats: {
+        items: crate.totalItems,
+        modules: crate.modules.length,
+      },
+    };
+  }
+
+  function addItemEntry(key, crate, item, docSlug) {
+    const modPath = item.module === 'root' ? '' : `::${item.module}`;
+    const rustCrate = crate.name.replace(/-/g, '_');
+    const fullPath = `${rustCrate}${modPath}::${item.name}`;
+    const membersPreview = (item.members || []).slice(0, 6).map((m) => ({
+      name: m.name,
+      sig: m.sig,
+      doc: m.doc,
+    }));
+    const methodsPreview = !membersPreview.length
+      ? (item.methods || []).slice(0, 5).map((m) => ({
+          name: m.name,
+          sig: m.sig,
+          doc: m.doc,
+        }))
+      : [];
+
+    entries[key] = {
+      kind: item.kind,
+      name: item.name,
+      path: fullPath,
+      crate: crate.name,
+      module: item.module === 'root' ? '' : item.module,
+      sig: item.sig,
+      cfg: item.cfg,
+      doc: trimHoverDoc(item.doc || item.summary),
+      members: membersPreview.length ? membersPreview : undefined,
+      membersTotal: item.members ? item.members.length : undefined,
+      methods: methodsPreview.length ? methodsPreview : undefined,
+      methodsTotal: item.methods ? item.methods.length : undefined,
+      file: item.file,
+      line: item.line,
+      apiCrate: crate.name,
+      apiItem: item.name,
+      docSlug: docSlug || manifest.crateGuides?.[crate.name] || undefined,
+    };
+
+    // Index all members (enum variants / struct fields / trait methods)
+    for (const m of item.members || []) {
+      const mKind = item.kind === 'enum' ? 'variant' : item.kind === 'trait' ? 'method' : 'field';
+      const memberKey = `${item.name}::${m.name}`;
+      entries[memberKey] = {
+        kind: mKind,
+        name: m.name,
+        parent: item.name,
+        path: `${fullPath}::${m.name}`,
+        crate: crate.name,
+        module: item.module === 'root' ? '' : item.module,
+        sig:
+          mKind === 'variant'
+            ? `${item.name}::${m.sig}`
+            : mKind === 'method'
+              ? m.sig
+              : `pub ${m.sig}`,
+        parentSig: item.sig,
+        doc: m.doc || trimHoverDoc(item.summary),
+        file: item.file,
+        line: m.line || item.line,
+        apiCrate: crate.name,
+        apiItem: item.name,
+        docSlug: docSlug || manifest.crateGuides?.[crate.name] || undefined,
+      };
+    }
+
+    // Index all inherent impl methods
+    for (const m of item.methods || []) {
+      const memberKey = `${item.name}::${m.name}`;
+      if (entries[memberKey]) continue;
+      entries[memberKey] = {
+        kind: 'method',
+        name: m.name,
+        parent: item.name,
+        path: `${fullPath}::${m.name}`,
+        crate: crate.name,
+        module: item.module === 'root' ? '' : item.module,
+        sig: m.sig,
+        parentSig: item.sig,
+        doc: m.doc || trimHoverDoc(item.summary),
+        file: item.file,
+        line: m.line || item.line,
+        apiCrate: crate.name,
+        apiItem: item.name,
+        docSlug: docSlug || manifest.crateGuides?.[crate.name] || undefined,
+      };
+    }
+  }
+
+  // 2. Manifest items
+  for (const [name, spec] of Object.entries(manifest.items || {})) {
+    const crate = crateMap.get(spec.crate);
+    const item = crate?.items.find((it) => it.name === name);
+    if (!crate || !item) {
+      missing.push(`${spec.crate}::${name}`);
+      continue;
+    }
+    addItemEntry(name, crate, item, spec.docSlug);
+  }
+
+  // 3. Qualified-only symbols & modules
+  for (const [qKey, spec] of Object.entries(manifest.qualifiedOnly || {})) {
+    const crate = crateMap.get(spec.crate);
+    if (!crate) {
+      missing.push(qKey);
+      continue;
+    }
+    if (spec.mod && !spec.item) {
+      const modInfo = crate.modules.find((m) => m.name === spec.mod);
+      entries[qKey] = {
+        kind: 'mod',
+        name: spec.mod,
+        path: `${crate.name.replace(/-/g, '_')}::${spec.mod}`,
+        crate: crate.name,
+        module: spec.mod,
+        sig: `pub mod ${spec.mod}`,
+        doc: modInfo?.doc || crate.description,
+        file: modInfo?.file || `${crate.relDir}/src/lib.rs`,
+        line: 1,
+        apiCrate: crate.name,
+        apiMod: spec.mod,
+        docSlug: spec.docSlug || manifest.crateGuides?.[crate.name] || undefined,
+      };
+      continue;
+    }
+    const item = crate.items.find((it) => it.name === spec.item);
+    if (!item) {
+      missing.push(qKey);
+      continue;
+    }
+    if (spec.member) {
+      const m =
+        (item.members || []).find((x) => x.name === spec.member) ||
+        (item.methods || []).find((x) => x.name === spec.member);
+      const mKind = item.kind === 'enum' ? 'variant' : 'method';
+      const modPath = item.module === 'root' ? '' : `::${item.module}`;
+      const fullPath = `${crate.name.replace(/-/g, '_')}${modPath}::${item.name}`;
+      entries[qKey] = {
+        kind: mKind,
+        name: spec.member,
+        parent: item.name,
+        path: `${fullPath}::${spec.member}`,
+        crate: crate.name,
+        module: item.module === 'root' ? '' : item.module,
+        sig: m ? (mKind === 'variant' ? `${item.name}::${m.sig}` : m.sig) : `${item.name}::${spec.member}`,
+        parentSig: item.sig,
+        doc: m?.doc || trimHoverDoc(item.summary),
+        file: item.file,
+        line: m?.line || item.line,
+        apiCrate: crate.name,
+        apiItem: item.name,
+        docSlug: spec.docSlug || manifest.crateGuides?.[crate.name] || undefined,
+      };
+    } else {
+      addItemEntry(qKey, crate, item, spec.docSlug);
+    }
+  }
+
+  // 4. Crate-internal structs extracted live from Rust source
+  for (const [name, spec] of Object.entries(manifest.internals || {})) {
+    const parsed = parseCrateInternalStruct(spec.file, name);
+    if (!parsed) {
+      missing.push(`internal:${name}`);
+      continue;
+    }
+    const rustCrate = spec.crate.replace(/-/g, '_');
+    entries[name] = {
+      kind: 'internal',
+      name,
+      path: `${rustCrate}::${spec.module}::${name}`,
+      crate: spec.crate,
+      module: spec.module,
+      sig: parsed.sig,
+      doc: parsed.doc,
+      file: spec.file,
+      line: parsed.line,
+      apiCrate: spec.crate,
+      docSlug: spec.docSlug || manifest.crateGuides?.[spec.crate] || undefined,
+    };
+  }
+
+  // 5. DSL suspension markers inside durable_flow!
+  for (const [name, spec] of Object.entries(manifest.dslMarkers || {})) {
+    const rustCrate = spec.crate.replace(/-/g, '_');
+    entries[name] = {
+      kind: 'macro',
+      name,
+      path: `${rustCrate}::${spec.module}::${name}`,
+      crate: spec.crate,
+      module: spec.module,
+      sig: spec.sig,
+      doc: spec.doc,
+      file: spec.file,
+      line: spec.line,
+      apiCrate: spec.crate,
+      apiItem: spec.apiItem,
+      docSlug: spec.docSlug,
+    };
+  }
+
+  // Verify aliases point to resolved entries
+  for (const [alias, target] of Object.entries(manifest.aliases || {})) {
+    if (!entries[target]) {
+      missing.push(`alias:${alias} -> ${target}`);
+    }
+  }
+
+  if (missing.length) {
+    console.warn(`[build-api-data] Unresolved course manifest symbols: ${missing.join(', ')}`);
+  }
+
+  writeFileSync(
+    path.join(outDir, 'lsp-hover.json'),
+    JSON.stringify({ entries, aliases: manifest.aliases || {} }),
+    'utf8'
+  );
+  console.log(
+    `Emitted LSP hover index (${Object.keys(entries).length} symbols, ${Object.keys(manifest.aliases || {}).length} aliases) into website/public/api-data/lsp-hover.json`
   );
 }
 

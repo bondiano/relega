@@ -2,9 +2,11 @@
 import '../styles/tokens.css';
 import '../styles/header.css';
 import '../styles/actors-course.css';
+import '../styles/lsp-hover.css';
 import SiteHeader from './SiteHeader.astro';
 import SiteFooter from './SiteFooter.astro';
 import { ACTORS_LESSONS, pickLessonCopy } from '../lib/actors-course';
+import { formatCourseText } from '../lib/course-rich-text';
 import { alternateLocaleUrl, withBase, type Locale } from '../lib/site';
 
 interface Props {
@@ -27,7 +29,7 @@ const ui = isRu
       metaDescription:
         '10 последовательных уроков и 5 интерактивных лабораторий по акторной модели в Rust и Relega: mailbox, backpressure, decide -> evolve, карантин, outbox и Consistent Hash Ring.',
       heading: 'Базовый курс по акторам',
-      lead: '10 уроков, 5 интерактивных лабораторий в браузере и квизы. Разбираем акторную модель с нуля на реальных типах relega-core, relega-tokio, relega-storage и relega-cluster-net.',
+      lead: '10 уроков, 5 интерактивных лабораторий в браузере и квизы. Разбираем акторную модель с нуля на реальных типах `relega-core`, `relega-tokio`, `relega-storage` и `relega-cluster-net`.',
       startBtn: 'Начать с урока 01',
       hubBtn: '← Все курсы',
       nextCourseBtn: 'Далее: Распределённые системы →',
@@ -38,7 +40,7 @@ const ui = isRu
       metaDescription:
         '10 lessons and 5 browser-native interactive labs teaching the Actor Model with real Relega crates: bounded mailboxes, decide -> evolve, quarantine budgets, fenced outboxes, and consistent hashing.',
       heading: 'Actor Model Fundamentals',
-      lead: '10 structured lessons, 5 interactive labs, and comprehension quizzes grounded in real relega-core, relega-tokio, relega-storage, and relega-cluster-net primitives.',
+      lead: '10 structured lessons, 5 interactive labs, and comprehension quizzes grounded in real `relega-core`, `relega-tokio`, `relega-storage`, and `relega-cluster-net` primitives.',
       startBtn: 'Start Lesson 01',
       hubBtn: '← All courses',
       nextCourseBtn: 'Next: Distributed Systems →',
@@ -82,7 +84,7 @@ const ui = isRu
         <div class="ac-hero-inner">
           <div>
             <h1>{ui.heading}</h1>
-            <p>{ui.lead}</p>
+            <p set:html={formatCourseText(ui.lead, locale)} />
           </div>
           <div class="ac-hero-actions">
             <a class="btn-limestone" href={hubUrl}>{ui.hubBtn}</a>
@@ -102,8 +104,8 @@ const ui = isRu
                   <a href={href}>
                     <span class="ac-syllabus-num" data-lesson-num={lesson.num}>{lesson.num}</span>
                     <span class="ac-syllabus-copy">
-                      <strong>{c.title}</strong>
-                      <span>{c.summary}</span>
+                      <strong set:html={formatCourseText(c.title, locale, { linkify: false, hover: false })} />
+                      <span set:html={formatCourseText(c.summary, locale, { linkify: false, hover: false })} />
                     </span>
                     <span class="ac-syllabus-tags">
                       {lesson.lab && <span class="ac-pill ac-pill--lab">{ui.labBadge}</span>}
@@ -131,9 +133,11 @@ const ui = isRu
 
     <script>
       import { readCourseProgress } from '../lib/course-progress';
+      import { mountLspHover } from '../lib/lsp-hover';
 
       const done = new Set(readCourseProgress().actors.completed);
       const isRu = document.body.dataset.locale === 'ru';
+      mountLspHover(isRu ? 'ru' : 'en');
       let nextUnfinishedHref: string | null = null;
       document.querySelectorAll<HTMLElement>('[data-lesson-slug]').forEach((item) => {
         const slug = item.dataset.lessonSlug;

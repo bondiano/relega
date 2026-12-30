@@ -2,6 +2,7 @@
 import '../styles/tokens.css';
 import '../styles/header.css';
 import '../styles/course.css';
+import '../styles/lsp-hover.css';
 import SiteHeader from './SiteHeader.astro';
 import SiteFooter from './SiteFooter.astro';
 import { COURSE_DATA } from '../lib/course-data';
@@ -80,9 +81,11 @@ for (const lesson of bundle.lessons) {
 
     <script>
       import { mountCourse } from '../lib/course-sim';
+      import { mountLspHover } from '../lib/lsp-hover';
 
       const locale = document.body.dataset.courseLocale === 'ru' ? 'ru' : 'en';
       mountCourse(locale);
+      mountLspHover(locale);
     </script>
   </body>
 </html>

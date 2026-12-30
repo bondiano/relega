@@ -13,6 +13,7 @@ use serde_json::Value;
 use subtle::ConstantTimeEq as _;
 
 use crate::McpError;
+use crate::oauth::OAuth2JwksValidator;
 
 /// Boxed `Send` future used across async MCP traits.
 pub type McpFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -186,6 +187,12 @@ impl McpServerAuth {
     #[must_use]
     pub fn bearer(token: impl Into<String>) -> Self {
         Self::BearerTokens(vec![SecretString::from(token.into())])
+    }
+
+    /// Construct OAuth 2.1 JWKS/JWT Bearer authentication.
+    #[must_use]
+    pub fn oauth2_jwks(validator: OAuth2JwksValidator) -> Self {
+        Self::Custom(Arc::new(validator))
     }
 
     /// Authenticate an `Authorization` header value (`"Bearer <token>"`).

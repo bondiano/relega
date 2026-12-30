@@ -1,4 +1,4 @@
-import { escapeHtml } from '../rich-text';
+import { formatCourseText } from '../course-rich-text';
 import type { Locale } from '../site';
 
 type WriteMode = 'db_first' | 'queue_first' | 'relega_outbox';
@@ -97,8 +97,8 @@ export function mountOutboxLab(container: HTMLElement, locale: Locale): void {
       },
       {
         label: isRu
-          ? '2. Outbox Relay: зафиксировать Claimed с эпохой -> вызвать внешнее API -> Delivered'
-          : '2. Outbox Relay: fence Claimed -> call external API -> mark Delivered',
+          ? '2. Outbox Relay: зафиксировать `EffectStatus::Claimed` с эпохой -> вызвать внешнее API -> Delivered'
+          : '2. Outbox Relay: fence `EffectStatus::Claimed` -> call external API -> mark Delivered',
         done: crashAt >= 2,
       },
     ];
@@ -113,8 +113,8 @@ export function mountOutboxLab(container: HTMLElement, locale: Locale): void {
             : 'SAFE: process crashed after Tx 2, but outbox persisted atomically. Relay delivers it after restart.'
           : crashAt === 0
             ? isRu
-              ? 'БЕЗОПАСНО: транзакция не зафиксирована; повтор по receipt_key выполнится чисто.'
-              : 'SAFE: transaction rolled back; retry with receipt_key executes cleanly.'
+              ? 'БЕЗОПАСНО: транзакция не зафиксирована; повтор по `receipt_key` выполнится чисто.'
+              : 'SAFE: transaction rolled back; retry with `receipt_key` executes cleanly.'
             : isRu
               ? 'БЕЗОПАСНО: состояние и внешний эффект согласованы при любой точке сбоя.'
               : 'SAFE: state and external effects stay consistent across every crash point.',
@@ -167,12 +167,12 @@ export function mountOutboxLab(container: HTMLElement, locale: Locale): void {
           ${dw.steps
             .map(
               (s) =>
-                `<li class="${s.done ? 'is-done' : 'is-missed'}">${s.done ? '✓' : '✕'} ${escapeHtml(s.label)}</li>`,
+                `<li class="${s.done ? 'is-done' : 'is-missed'}">${s.done ? '✓' : '✕'} ${formatCourseText(s.label, locale)}</li>`,
             )
             .join('')}
         </ol>
 
-        <div class="lab-log-row lab-log-row--${dw.tone}">${escapeHtml(dw.verdict)}</div>
+        <div class="lab-log-row lab-log-row--${dw.tone}">${formatCourseText(dw.verdict, locale)}</div>
 
         <div class="lab-subhead" style="margin-top:1.15rem">
           ${isRu ? 'Часть 2. Fenced Outbox и fail-closed Unknown в Relega' : 'Part 2. Fenced Outbox & Fail-Closed Unknown in Relega'}
@@ -182,8 +182,8 @@ export function mountOutboxLab(container: HTMLElement, locale: Locale): void {
           <button type="button" class="btn-primary lab-btn" data-ob="claim" ${effect1 === 'pending' ? '' : 'disabled'}>1. claim_next_effect</button>
           <button type="button" class="btn-limestone lab-btn lab-btn--danger" data-ob="crash_unknown" ${effect1 === 'claimed' ? '' : 'disabled'}>2. TCP Reset -> Unknown</button>
           <button type="button" class="btn-limestone lab-btn" data-ob="try_next">${isRu ? 'Попытаться отправить #2' : 'Try claiming #2'}</button>
-          <button type="button" class="btn-limestone lab-btn" data-ob="reconcile_ok" ${effect1 === 'unknown' ? '' : 'disabled'}>Reconcile::ConfirmDelivered</button>
-          <button type="button" class="btn-limestone lab-btn" data-ob="reconcile_requeue" ${effect1 === 'unknown' ? '' : 'disabled'}>Reconcile::RequeuePending</button>
+          <button type="button" class="btn-limestone lab-btn" data-ob="reconcile_ok" ${effect1 === 'unknown' ? '' : 'disabled'}>ReconcileAction::ConfirmDelivered</button>
+          <button type="button" class="btn-limestone lab-btn" data-ob="reconcile_requeue" ${effect1 === 'unknown' ? '' : 'disabled'}>ReconcileAction::RequeuePending</button>
           <button type="button" class="btn-secondary lab-btn" data-ob="reset_ob">${isRu ? 'Сброс' : 'Reset'}</button>
         </div>
 
@@ -194,11 +194,12 @@ export function mountOutboxLab(container: HTMLElement, locale: Locale): void {
               <span class="lab-status-badge ${effect1 === 'unknown' ? 'is-err' : effect1 === 'delivered' ? 'is-ok' : 'is-warn'}">${effect1.toUpperCase()}</span>
             </div>
             <p class="lab-note">
-              ${
+              ${formatCourseText(
                 isRu
-                  ? 'Перед сетевым вызовом Relega записывает Claimed с (owner_id, owner_epoch). При обрыве связи результат неизвестен, поэтому эффект переходит в Unknown и не повторяется вслепую.'
-                  : 'Before calling Stripe, Relega writes Claimed fenced by (owner_id, owner_epoch). On TCP reset the outcome is ambiguous, so it transitions to Unknown rather than blindly double-charging.'
-              }
+                  ? 'Перед сетевым вызовом Relega записывает `EffectStatus::Claimed` с `(owner_id, owner_epoch)`. При обрыве связи результат неизвестен, поэтому эффект переходит в `EffectStatus::Unknown` и не повторяется вслепую.'
+                  : 'Before calling Stripe, Relega writes `EffectStatus::Claimed` fenced by `(owner_id, owner_epoch)`. On TCP reset the outcome is ambiguous, so it transitions to `EffectStatus::Unknown` rather than blindly double-charging.',
+                locale,
+              )}
             </p>
           </div>
 
@@ -210,17 +211,18 @@ export function mountOutboxLab(container: HTMLElement, locale: Locale): void {
               </span>
             </div>
             <p class="lab-note">
-              ${
+              ${formatCourseText(
                 isRu
-                  ? 'Зависимые эффекты того же адреса блокируются fail-closed (DurableError::BlockedByUnknown), пока оператор не сверит платёж и не выполнит Reconcile.'
-                  : 'Dependent effects for the same address fail closed (DurableError::BlockedByUnknown) until an operator verifies the payment and reconciles Effect #1.'
-              }
+                  ? 'Зависимые эффекты того же адреса блокируются fail-closed (`DurableError::BlockedByUnknown`), пока оператор не сверит платёж и не выполнит `reconcile_unknown`.'
+                  : 'Dependent effects for the same address fail closed (`DurableError::BlockedByUnknown`) until an operator verifies the payment and calls `reconcile_unknown` for Effect #1.',
+                locale,
+              )}
             </p>
           </div>
         </div>
 
         <div class="lab-log-row lab-log-row--${effect1 === 'unknown' || effect2Blocked ? 'err' : effect2Delivered ? 'ok' : 'info'}">
-          ${escapeHtml(outboxLog)}
+          ${formatCourseText(outboxLog, locale)}
         </div>
       </div>
     `;
@@ -239,19 +241,19 @@ export function mountOutboxLab(container: HTMLElement, locale: Locale): void {
     if (ob === 'claim' && effect1 === 'pending') {
       effect1 = 'claimed';
       outboxLog = isRu
-        ? 'Effect #1 переведён в Claimed с проверкой эпохи. Теперь вызовите TCP Reset, чтобы имитировать потерю ответа от Stripe.'
-        : 'Effect #1 fenced as Claimed. Trigger TCP Reset to simulate losing the Stripe HTTP response.';
+        ? 'Effect #1 переведён в `EffectStatus::Claimed` с проверкой эпохи. Теперь вызовите TCP Reset, чтобы имитировать потерю ответа от Stripe.'
+        : 'Effect #1 fenced as `EffectStatus::Claimed`. Trigger TCP Reset to simulate losing the Stripe HTTP response.';
     } else if (ob === 'crash_unknown' && effect1 === 'claimed') {
       effect1 = 'unknown';
       outboxLog = isRu
-        ? 'mark_effect_unknown: статус Unknown. Повторная отправка вслепую запрещена (риск двойного списания).'
-        : 'mark_effect_unknown: status is now Unknown. Automatic blind retry is blocked to prevent double-charge.';
+        ? '`mark_effect_unknown`: статус `EffectStatus::Unknown`. Повторная отправка вслепую запрещена (риск двойного списания).'
+        : '`mark_effect_unknown`: status is now `EffectStatus::Unknown`. Automatic blind retry is blocked to prevent double-charge.';
     } else if (ob === 'try_next') {
       if (effect1 === 'unknown') {
         effect2Blocked = true;
         outboxLog = isRu
-          ? 'DurableError::BlockedByUnknown: нельзя отправить чек (#2), пока статус платежа (#1) неизвестен.'
-          : 'DurableError::BlockedByUnknown: cannot send receipt (#2) while payment (#1) is Unknown.';
+          ? '`DurableError::BlockedByUnknown`: нельзя отправить чек (#2), пока статус платежа (#1) в `Unknown`.'
+          : '`DurableError::BlockedByUnknown`: cannot send receipt (#2) while payment (#1) is `Unknown`.';
       } else if (effect1 === 'delivered') {
         effect2Blocked = false;
         effect2Delivered = true;
@@ -260,21 +262,21 @@ export function mountOutboxLab(container: HTMLElement, locale: Locale): void {
           : 'Effect #2 (email_receipt) delivered cleanly after #1 was confirmed.';
       } else {
         outboxLog = isRu
-          ? 'Сначала завершите или переведите в Unknown эффект #1 (строгий FIFO-порядок).'
+          ? 'Сначала завершите или переведите в `Unknown` эффект #1 (строгий FIFO-порядок).'
           : 'Complete or resolve Effect #1 first (strict per-address FIFO order).';
       }
     } else if (ob === 'reconcile_ok' && effect1 === 'unknown') {
       effect1 = 'delivered';
       effect2Blocked = false;
       outboxLog = isRu
-        ? 'reconcile_unknown(ConfirmDelivered): платёж подтверждён в Stripe, блокировка снята. Теперь можно отправить #2.'
-        : 'reconcile_unknown(ConfirmDelivered): charge verified at Stripe, blocker cleared. Effect #2 can now proceed.';
+        ? '`reconcile_unknown(ConfirmDelivered)`: платёж подтверждён в Stripe, блокировка снята. Теперь можно отправить #2.'
+        : '`reconcile_unknown(ConfirmDelivered)`: charge verified at Stripe, blocker cleared. Effect #2 can now proceed.';
     } else if (ob === 'reconcile_requeue' && effect1 === 'unknown') {
       effect1 = 'pending';
       effect2Blocked = false;
       outboxLog = isRu
-        ? 'reconcile_unknown(RequeuePending): убедились, что Stripe не принял запрос, эффект возвращён в Pending.'
-        : 'reconcile_unknown(RequeuePending): confirmed absent at Stripe, effect returned to Pending.';
+        ? '`reconcile_unknown(RequeuePending)`: убедились, что Stripe не принял запрос, эффект возвращён в Pending.'
+        : '`reconcile_unknown(RequeuePending)`: confirmed absent at Stripe, effect returned to Pending.';
     } else if (ob === 'reset_ob') {
       resetOutboxFlow();
     }

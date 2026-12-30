@@ -1,6 +1,7 @@
 import { COURSE_DATA, type CourseLesson, type LessonId } from './course-data';
 import { readCourseProgress, toggleDistributedLessonComplete } from './course-progress';
-import { escapeHtml, formatRichText } from './rich-text';
+import { formatCourseText } from './course-rich-text';
+import { escapeHtml } from './rich-text';
 import { withBase, type Locale } from './site';
 
 interface SimNode {
@@ -669,7 +670,7 @@ export function mountCourse(locale: Locale) {
         <div class="course-hero-inner">
           <div>
             <h1>${bundle.heroTitle}</h1>
-            <p class="course-lead">${formatRichText(bundle.heroLead)}</p>
+            <p class="course-lead">${formatCourseText(bundle.heroLead, locale)}</p>
             <div class="course-hero-links">
               <a class="btn-limestone" href="${hubUrl}">${backToHubLabel}</a>
               <a class="btn-limestone" href="${archBase}">${ui.openArch}</a>
@@ -702,7 +703,7 @@ export function mountCourse(locale: Locale) {
           <div class="lesson-header">
             <h2>${lesson.num} · ${lesson.title}</h2>
             <p class="lesson-tagline">
-              ${formatRichText(lesson.tagline)}
+              ${formatCourseText(lesson.tagline, locale)}
               <span class="lesson-cap-pill" style="margin-inline-start:0.45rem;vertical-align:middle">${lesson.capBadge}</span>
             </p>
           </div>
@@ -753,12 +754,12 @@ export function mountCourse(locale: Locale) {
           <!-- Guided "Try to Break It" Lab Callout -->
           <div class="lab-callout">
             <span class="lab-callout-label">${ui.experimentLabel}</span>
-            <p>${formatRichText(lesson.experiment)}</p>
+            <p>${formatCourseText(lesson.experiment, locale)}</p>
           </div>
 
           <!-- Theory + Protocol + Relega Rust Implementation -->
           <div class="lesson-theory">
-            ${lesson.theory.map((p) => `<p>${formatRichText(p)}</p>`).join('')}
+            ${lesson.theory.map((p) => `<p>${formatCourseText(p, locale)}</p>`).join('')}
           </div>
 
           <div class="lesson-code-grid">
