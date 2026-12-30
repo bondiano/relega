@@ -104,3 +104,44 @@ let flow = Arc::new(
 3. `DurableFlowDriver` атомарно сериализует гонки между подтверждением и таймаутом через durable-хост, исключая и повторные записи, и рассогласованные завершения.
 
 Проверку на реальной матрице крашей через системный `abort()` смотрите в главе [Хранение состояния, сессии и расписание](/relega/ru/docs/storage/) и в [`examples/restaurant`](https://github.com/bondiano/relega/blob/main/examples/restaurant/README.md).
+
+## Императивные надёжные воркфлоу (`durable_flow!` / `#[durable_dialog]`)
+
+Когда сценарий удобнее читать как линейный код Rust (`let`, `if`/`else`, `match`, `loop`/`while`), а не как ручную таблицу шагов, используйте макросы `#[durable_dialog]` или `durable_flow!` (`relega_flow::durable_dialog`). На этапе компиляции макрос переводит функцию в версионированный сериализуемый автомат `DurableMachine` поверх `StepJournal` и `AwakeableRegistry` (`relega_storage::execution`), без сохранения замыканий и подвешенных `Future` в хранилище:
+
+```rust
+use relega_flow::{DurableMachineCtx, durable_dialog};
+
+#[durable_dialog(name = "checkout", version = 1)]
+async fn checkout_flow(
+    ctx: &mut DurableMachineCtx<'_, CheckoutDeps>,
+) -> Result<OrderReceipt, AppError> {
+    let name: String = wait_text!("Введите ваше имя:");
+    let choice: String = wait_action!("Подтвердить?", ["pay", "cancel"]);
+    if choice != "pay" {
+        return Err(AppError::Cancelled);
+    }
+
+    // Мемоизация между рестартами под детерминированным step_id:
+    let amount: u64 = step!("quote", idempotent = true, {
+        ctx.deps().quote(&name).await
+    });
+    // Неидемпотентный шаг пишет Pending до I/O и при падении переходит в Unknown:
+    let tx_id: String = step!("charge", idempotent = false, {
+        ctx.deps().charge(&name, amount).await
+    });
+
+    // Надёжное ожидание внешнего коллбека с атомарным таймаутом:
+    let approved: bool = awakeable!("manager_approval", timeout_ms = 5_000);
+    if !approved {
+        return Err(AppError::Rejected);
+    }
+
+    sleep!(1_000);
+    Ok(OrderReceipt { name, amount, tx_id })
+}
+```
+
+- **Точки приостановки:** `wait_text!`, `wait_action!`, `awakeable!`, `try_awakeable!`, `step!` и `sleep!`.
+- **Безопасное восстановление после сбоя:** шаг `step!(..., idempotent = false, ...)` фиксирует `StepStatus::Pending` до внешнего вызова; после аварийного падения выполнение останавливается в `StepStatus::Unknown` до сверки через `StepReconcileAction`.
+- **Версионированные миграции:** параметры `version = N` и `migrate = ...` позволяют безопасно обновлять схему сохранённого `DurableExecutionEnvelope` между релизами. Примеры тестов смотрите в [`crates/flow/tests/durable_flow_macro.rs`](https://github.com/bondiano/relega/blob/main/crates/flow/tests/durable_flow_macro.rs).

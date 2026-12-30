@@ -31,6 +31,10 @@ Relega — типизированный Rust-фреймворк для **statefu
     <span class="relega-hub-card-head"><span class="relega-hub-pad"></span>Интерактивные курсы (3 трека)</span>
     <p>Основы акторов (10 уроков и 5 лабораторий), практикум сетей (6 стендов CRDT и Paxos) и реальный WASM TUI relega-observer (10 инцидентов и Chaos Lab).</p>
   </a>
+  <a class="relega-hub-card" data-layer="runtime" href="/relega/ru/docs/agents/">
+    <span class="relega-hub-card-head"><span class="relega-hub-pad"></span>Надёжные AI-агенты, MCP и OTel</span>
+    <p>Журналируемый ReAct, HITL-подтверждения с <code>@rev</code>, маршрутизация Rasa CALM, двунаправленный MCP и спаны <code>gen_ai.*</code>.</p>
+  </a>
   <a class="relega-hub-card" data-layer="storage" href="/relega/ru/docs/dialogs/">
     <span class="relega-hub-card-head"><span class="relega-hub-pad"></span>Многошаговые UI и DSL</span>
     <p>Короткие ожидания, сцены, персистентные флоу и односообщенческие диалоги с защитой <code>@rev</code> и compile-time i18n.</p>
@@ -51,10 +55,10 @@ Relega — типизированный Rust-фреймворк для **statefu
 | [Клиент и транспорты](/relega/ru/docs/client/) | Автономный `Execute<R>`, асинхронный `reqwest`, синхронный `ureq`, `!Send` local, кастомные транспорты, `TelegramEnvironment::Test`, `ClientDefaults`, трансформеры, ретраи, файлы/альбомы/загрузки, `RequestQueue`, рассылки и мультибот |
 | [Ответы, форматирование и стриминг](/relega/ru/docs/replies/) | Ленивые методы `Ctx`, `text![]` / `StyledText`, парсинг и обратный экспорт HTML/MarkdownV2, `RichMessage`, `stream_draft` и `stream_text`, клавиатуры, `CallbackData`, автоответ на callback, альбомы и индикаторы набора |
 | [Короткие ожидания и сцены](/relega/ru/docs/scenes/) | Неблокирующие продолжения `WaitHandle`, `telegram_wait_bypass`, чистый `scene!` и асинхронный `#[derive(Scene)]` + `impl_scene!` |
-| [Персистентные флоу](/relega/ru/docs/flows/) | `#[derive(FlowStep)]`, `Flow::builder`, `FlowEngine`, `FlowRegistry`, версионированное хранение, двойные дедлайны, сабфлоу, fork/join и `DurableFlowDriver` |
-| [Живые диалоги](/relega/ru/docs/dialogs/) | Односообщенческие экраны (`dialog!`, `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`), `ShowMode`, 9 встроенных виджетов, защита `@<rev>`, вложенные субдиалоги и экспорт графов |
+| [Персистентные флоу](/relega/ru/docs/flows/) | `#[derive(FlowStep)]`, `Flow::builder`, `durable_flow!` / `#[durable_dialog]`, `StepJournal`, `AwakeableRegistry`, сабфлоу, fork/join и `DurableFlowDriver` |
+| [Живые диалоги](/relega/ru/docs/dialogs/) | Односообщенческие экраны (`dialog!`, `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`), `ShowMode`, 9 встроенных виджетов, защита `@<rev>`, `BgManager`, вложенные субдиалоги и экспорт графов |
 | [Внедрение зависимостей и права доступа](/relega/ru/docs/dependency-injection/) | `Provides<T>` + `Res<T>`, `State<S>`, `TurnScope`, `!Sync`-доказательства `Grant<T>` и `.authorize(check, on_deny)` |
-| [Хранение состояния, сессии и расписание](/relega/ru/docs/storage/) | `KeyValueStore`, `VersionedSessionStore`, `SharedStore`, SQLite WAL, PostgreSQL, Redis/Valkey, двутранзакционный `DurableHost`, расписание и компакция event sourcing |
+| [Хранение состояния, сессии и расписание](/relega/ru/docs/storage/) | `KeyValueStore`, `VersionedSessionStore`, `SharedStore`, SQLite WAL, PostgreSQL, Redis/Valkey, двутранзакционный `DurableHost`, расписание, `FileIdCache` и компакция event sourcing |
 | [Экосистема Telegram и границы приёма](/relega/ru/docs/telegram-guide/) | Deep links, inline-режим, Telegram Stars и фиатные платежи, платные медиа, `relega-i18n`, `relega-telegram-webapp`, Telegram Business, метрики и границы подтверждения (`AckBoundary`) |
 
 ## Продвинутые руководства (масштабирование и продакшен)
@@ -77,6 +81,14 @@ Relega — типизированный Rust-фреймворк для **statefu
 | [Нативный стек Discord](/relega/ru/docs/discord-guide/) | 552 модели OpenAPI и 250 REST-операций, Sans-I/O лимитер, Gateway с шардингом (`zlib`/`zstd`), кеш с расчётом прав, Axum Ed25519 Interactions, Voice DAVE E2EE + Lavalink, Activities OAuth2/PKCE и кластер Discord |
 | [Compile-time DSL для Discord](/relega/ru/docs/discord-dsl/) | `SlashCommands`, `SlashChoice`, `ContextCommands`, `CustomId`, `DiscordModal`, `ui!`, `embed!`, `md!`, `discord_dialog!`, авто-defer до 3 секунд, статический вывод интентов и `discord_conversation()` |
 | [Омниканальные акторы](/relega/ru/docs/omni-channel/) | `relega-omni`, `#[derive(OmniCommands)]`, `omni_dialog!`, `OmniScreen`/`OmniForm`/`OmniRichText`, настройки каналов `ChannelOptions`, одноразовая привязка `/link <code>` и `omni_conversation()` |
+
+## AI-агенты, MCP и наблюдаемость
+
+| Глава | Что внутри |
+| --- | --- |
+| [Надёжные AI-агенты](/relega/ru/docs/agents/) | `relega-agent`: журналируемый `DurableAgentRunner` ReAct, HITL-карточки с `Edit Args` и `!Sync Grant<ToolApproved>`, `CalmBridge`, `AgentBudget`, `AgentMemory`, `openai-compat` и `rig` |
+| [Двунаправленный MCP](/relega/ru/docs/mcp/) | `relega-mcp` (`rmcp`): клиент `McpClientPool` (Streamable HTTP и stdio) с fail-closed HITL и несериализуемыми секретами, плюс read-only по умолчанию `RelegaMcpServer` |
+| [OpenTelemetry и `gen_ai.*`](/relega/ru/docs/otel/) | Изолированный `relega-otel`: экспорт OTLP HTTP/protobuf, сквозной W3C `traceparent` через акторы/outbox/кластер/MCP, спаны `gen_ai.*` и `capture_prompt_content = false` по умолчанию |
 
 ## Архитектура, кластеры и работа без Telegram
 

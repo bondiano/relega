@@ -91,3 +91,11 @@ Passing key-value tests alone does not provide durable turn admission. Choose `S
   3. Prune stream facts strictly below the promoted checkpoint in bounded batches while preserving active retention bounds and receipts.
 
 Crash boundaries between every phase (before staging commit, after staging commit, after promotion, and mid-prune) are verified via real OS child-process `abort()` tests in [`crates/sqlite/tests/event_sourcing.rs`](https://github.com/bondiano/relega/blob/main/crates/sqlite/tests/event_sourcing.rs) and [`crates/postgres/tests/postgres_integration.rs`](https://github.com/bondiano/relega/blob/main/crates/postgres/tests/postgres_integration.rs).
+
+## 9. Cross-channel media caching (`FileIdCache`)
+
+Re-uploading identical images, PDFs, or audio files on every broadcast or dialog redraw wastes bandwidth and hits channel rate limits. [`FileIdCache`](https://github.com/bondiano/relega/blob/main/crates/storage/src/file_cache.rs) caches opaque platform file identifiers keyed by `(channel, bot_id, logical_key | sha256)`:
+
+- **RAM + persistent `KeyValueStore` tiers:** pairs a bounded LRU in-memory layer with durable TTL-backed entries over SQLite, PostgreSQL, or Redis/Valkey.
+- **Content-addressed or logical keys:** look up media by logical asset name (`MediaCacheKey::Logical("menu-banner")`) or raw byte SHA-256 (`FileIdCacheKey::from_bytes("telegram", bot_id, bytes)`).
+- **Transparent stale-`file_id` recovery:** when a platform rejects an expired or invalid `file_id`, `FileIdCache` invalidates the stale entry, re-uploads once, and persists the refreshed handle automatically.

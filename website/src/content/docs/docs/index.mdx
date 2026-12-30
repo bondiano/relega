@@ -31,6 +31,10 @@ Relega is a typed Rust framework for **stateful actors and distributed systems**
     <span class="relega-hub-card-head"><span class="relega-hub-pad"></span>Interactive Courses (3 Tracks)</span>
     <p>Actor Model basics (10 lessons + 5 labs), Distributed Systems (6 network sims), and live WASM TUI Operations (10 incidents + Chaos Lab).</p>
   </a>
+  <a class="relega-hub-card" data-layer="runtime" href="/relega/docs/agents/">
+    <span class="relega-hub-card-head"><span class="relega-hub-pad"></span>Durable AI Agents, MCP &amp; OTel</span>
+    <p>Journaled ReAct loops, <code>@rev</code>-fenced HITL approvals, Rasa CALM routing, bidirectional MCP, and <code>gen_ai.*</code> traces.</p>
+  </a>
   <a class="relega-hub-card" data-layer="storage" href="/relega/docs/dialogs/">
     <span class="relega-hub-card-head"><span class="relega-hub-pad"></span>Multi-Step UIs &amp; DSLs</span>
     <p>Compare short waits, scenes, persistent flows, and single-message dialogs with <code>@rev</code> fencing and compile-time i18n.</p>
@@ -51,10 +55,10 @@ Relega is a typed Rust framework for **stateful actors and distributed systems**
 | [Client & Transports](/relega/docs/client/) | Standalone `Execute<R>`, `reqwest` async, `ureq` sync, `!Send` local, custom transports, `TelegramEnvironment::Test`, `ClientDefaults`, transformers, retries, files/albums/downloads, `RequestQueue`, broadcasts, and multi-bot |
 | [Replies, Formatting & Streaming](/relega/docs/replies/) | `Ctx` lazy helpers, `text![]` / `StyledText`, HTML/MarkdownV2 round-tripping, `RichMessage`, `stream_draft` & `stream_text`, keyboards, `CallbackData`, auto callback answering, albums, and typing indicators |
 | [Short Waits & Scenes](/relega/docs/scenes/) | Nonblocking `WaitHandle` continuations, `telegram_wait_bypass`, pure `scene!`, and async `#[derive(Scene)]` + `impl_scene!` |
-| [Persistent Flows](/relega/docs/flows/) | `#[derive(FlowStep)]`, `Flow::builder`, `FlowEngine`, `FlowRegistry`, versioned persistence, dual deadlines, subflows, fork/join, and `DurableFlowDriver` |
-| [Live-Message Dialogs](/relega/docs/dialogs/) | Single-message UIs (`dialog!`, `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`), `ShowMode`, 9 managed widgets, `@<rev>` fencing, nested subdialogs, and graph export |
+| [Persistent Flows](/relega/docs/flows/) | `#[derive(FlowStep)]`, `Flow::builder`, `durable_flow!` / `#[durable_dialog]`, `StepJournal`, `AwakeableRegistry`, subflows, fork/join, and `DurableFlowDriver` |
+| [Live-Message Dialogs](/relega/docs/dialogs/) | Single-message UIs (`dialog!`, `#[derive(DialogForm)]`, `#[derive(RadioChoice)]`), `ShowMode`, 9 managed widgets, `@<rev>` fencing, `BgManager`, nested subdialogs, and graph export |
 | [Dependency Injection & Permissions](/relega/docs/dependency-injection/) | `Provides<T>` + `Res<T>`, `State<S>`, `TurnScope`, `!Sync` `Grant<T>` capability proofs, and `.authorize(check, on_deny)` |
-| [Storage, Sessions & Schedules](/relega/docs/storage/) | `KeyValueStore`, `VersionedSessionStore`, `SharedStore`, SQLite WAL, PostgreSQL, Redis/Valkey, two-transaction `DurableHost`, schedules, and event-sourced compaction |
+| [Storage, Sessions & Schedules](/relega/docs/storage/) | `KeyValueStore`, `VersionedSessionStore`, `SharedStore`, SQLite WAL, PostgreSQL, Redis/Valkey, two-transaction `DurableHost`, schedules, `FileIdCache`, and event-sourced compaction |
 | [Telegram Ecosystem & Intake](/relega/docs/telegram-guide/) | Deep links, inline mode, Telegram Stars & fiat payments, paid media, `relega-i18n`, `relega-telegram-webapp`, Business connections, metrics, and polling/webhook `AckBoundary` |
 
 ## Advanced guides (scaling & production)
@@ -77,6 +81,14 @@ Relega is a typed Rust framework for **stateful actors and distributed systems**
 | [Native Discord Stack](/relega/docs/discord-guide/) | 552 OpenAPI models & 250 REST requests, Sans-I/O rate limiter, Gateway sharding (`zlib`/`zstd`), bounded cache, Axum Ed25519 Interactions, Voice DAVE E2EE + Lavalink, Activities OAuth2/PKCE, and Cluster Discord |
 | [Discord Compile-Time DSLs](/relega/docs/discord-dsl/) | `SlashCommands`, `SlashChoice`, `ContextCommands`, `CustomId`, `DiscordModal`, `ui!`, `embed!`, `md!`, `discord_dialog!`, auto-defer 3s watchdog, static intent inference, and `discord_conversation()` |
 | [Omni-Channel Shared Actors](/relega/docs/omni-channel/) | `relega-omni`, `#[derive(OmniCommands)]`, `omni_dialog!`, `OmniScreen`/`OmniForm`/`OmniRichText`, per-channel `ChannelOptions`, atomic `/link <code>` account linking, and `omni_conversation()` |
+
+## AI Agents, MCP & Observability
+
+| Guide | Covers |
+| --- | --- |
+| [Durable AI Agents](/relega/docs/agents/) | `relega-agent`: journaled `DurableAgentRunner` ReAct loop, HITL approval cards with `Edit Args` & `!Sync Grant<ToolApproved>`, Rasa `CalmBridge`, `AgentBudget`, `AgentMemory`, `openai-compat` & `rig` |
+| [Bidirectional MCP](/relega/docs/mcp/) | `relega-mcp` (`rmcp`): Streamable HTTP & stdio `McpClientPool` with fail-closed HITL policies & non-persisted credentials, plus read-only-by-default `RelegaMcpServer` |
+| [OpenTelemetry & `gen_ai.*`](/relega/docs/otel/) | Isolated `relega-otel`: OTLP HTTP/protobuf export, W3C `traceparent` across turns/outboxes/clusters/MCP, `gen_ai.*` spans, and `capture_prompt_content = false` privacy default |
 
 ## Architecture, clusters & beyond Telegram
 

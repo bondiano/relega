@@ -167,6 +167,18 @@ Dialogs ship 9 widget kinds with isolated persisted `WidgetStore` state:
 - **Nested subdialogs:** attach any `Dialog` (including a reusable `#[derive(DialogForm)]` like `Address`) in `subs = { ... }`. The subdialog shares the parent's single live message, inherits `assert_sub_fits::<Sub>(ID)` 64-byte compile-time budget verification, and returns its typed output directly to `on_sub`.
 - **In-place locale refresh:** call `relega_flow::dialog::refresh_all(&registry, &ctx)` after `/lang` to re-translate active screens, validation banners, and widget labels without losing user selections.
 
+## Background live updates (`BgManager`)
+
+External events (payment webhooks, background jobs, scheduled timers, or operator actions) often need to refresh or close a user's active live dialog message. Calling HTTP APIs or mutating storage out of band would race with user button taps and break `@<rev>` monotonicity.
+
+[`BgManager`](https://github.com/bondiano/relega/blob/main/crates/flow/src/bg.rs) solves this by routing every proactive dialog operation (`BgDialogCommand`) strictly through the target actor's FIFO mailbox (`BgMailboxTarget`):
+
+- **`BgDialogOp::Refresh`:** re-run the active window's `load:` and renderer and update the live message.
+- **`BgDialogOp::PatchState { patch }`:** merge an RFC 7396 JSON patch into the active dialog state and re-render.
+- **`BgDialogOp::SwitchWindow { window_wire, patch }`:** jump directly to another declared window and render it.
+- **`BgDialogOp::Close { final_text }`:** close the active dialog cleanly with an optional final notification.
+- **`BgUpdateMode::EditInPlace` vs `BgUpdateMode::Resend`:** choose whether background updates edit the tracked message silently in place or post a fresh message at the bottom of the chat and clean up the old one—always advancing `@<rev>` atomically.
+
 ## Graph export and offline snapshot testing
 
 Every dialog exposes declarative metadata exportable to Graphviz DOT (`to_dot`) and Mermaid (`to_mermaid`), and can be driven offline with [`DialogDriver`](/relega/docs/testing/#3-dialog-testing-and-snapshot-verification) + `insta` snapshots. See [`examples/restaurant`](https://github.com/bondiano/relega/blob/main/examples/restaurant/README.md) for a full bilingual booking & menu bot with frame snapshots, Mermaid graph snapshots, and OS crash recovery.

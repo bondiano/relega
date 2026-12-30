@@ -1,0 +1,118 @@
+---
+title: "Надёжные AI-агенты (ReAct, HITL и CALM)"
+description: "Журналируемый цикл ReAct поверх DurableHost, кросс-канальные карточки подтверждения HITL с !Sync Grant<ToolApproved>, маршрутизация Rasa CALM, бюджеты и память."
+---
+
+[`relega-agent`](https://github.com/bondiano/relega/blob/main/crates/agent/README.md) превращает акторное ядро Relega в отказоустойчивый рантайм для AI-агентов в Telegram, Discord и Web. Каждый вызов LLM, сжатие истории и вызов инструмента записывается в [`StepJournal`](https://github.com/bondiano/relega/blob/main/crates/storage/src/execution.rs) под детерминированным `step_id`. При перезапуске процесса завершённые шаги воспроизводятся из хранилища, не сжигая токены повторно и не дублируя неидемпотентные действия.
+
+Подключение через корневой крейт:
+
+```toml
+[dependencies]
+relega = { version = "0.1", features = ["agent-openai"] }
+# Опциональный адаптер rig-core (20+ LLM-провайдеров):
+# relega = { version = "0.1", features = ["agent-rig"] }
+```
+
+## Как устроен конвейер
+
+1. **Детерминированный слой первым (`CalmBridge`):** слэш-команды, кнопки и активные диалоги выполняются за **0 токенов LLM**. Свободный текст идёт в `CalmPlanner`, который выбирает действие: `DispatchCommand`, `StartDialog`, `AnswerStream`, `Clarify` или `RunAgentLoop`.
+2. **Отказоустойчивый цикл ReAct (`DurableAgentRunner`):** работает поверх любого [`DurableHost`](/relega/ru/docs/storage/) (`SqliteDurableHost`, `PostgresDurableHost`, `MemoryDurableHost`). Шаги `llm:<iter>`, `summary:<epoch>` и `tool:<iter>:<idx>:<name>` после рестарта читаются из журнала.
+3. **Подтверждение человеком (`HITL`):** опасные инструменты объявляют `ToolApprovalPolicy::RequireApproval` и получают `!Sync`-доказательство [`Grant<ToolApproved>`](/relega/ru/docs/dependency-injection/) только после авторизованного подтверждения.
+4. **Бюджеты и память:** [`AgentBudget`](https://github.com/bondiano/relega/blob/main/crates/agent/src/budget.rs) ограничивает число шагов, входные/выходные токены, стоимость в микродолларах, время работы и зацикленные повторы одного инструмента. [`AgentMemory`](https://github.com/bondiano/relega/blob/main/crates/agent/src/memory.rs) поддерживает `SlidingWindow`, журналируемое сжатие `WindowWithSummary` и подключаемое хранилище `MemoryStore`.
+
+## Регистрация инструментов и HITL в одну строку
+
+Инструменты регистрируются в `ToolRegistry` через `register`, `register_fn` или `register_hitl`:
+
+```rust
+use relega::agent::{
+    ApprovalTarget, ToolApprovalPolicy, ToolOutput, ToolRegistry, ToolSchema,
+};
+use serde_json::json;
+
+let tools = ToolRegistry::new()
+    .register_fn(
+        ToolSchema::read_only(
+            "lookup_order",
+            "Проверить статус заказа по ID",
+            json!({
+                "type": "object",
+                "properties": { "order_id": { "type": "string" } },
+                "required": ["order_id"]
+            }),
+        ),
+        |_ctx, args| async move {
+            let id = args["order_id"].as_str().unwrap_or("unknown");
+            Ok(ToolOutput::json(json!({ "order_id": id, "status": "shipped" })))
+        },
+    )
+    .register_hitl(
+        ToolSchema::read_only(
+            "refund_order",
+            "Оформить возврат клиенту",
+            json!({
+                "type": "object",
+                "properties": {
+                    "order_id": { "type": "string" },
+                    "amount_cents": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["order_id", "amount_cents"]
+            }),
+        ),
+        ToolApprovalPolicy::RequireApproval {
+            target: ApprovalTarget::SelfUser,
+            timeout_ms: 300_000,
+            allow_edit_args: true,
+        },
+        |_ctx, args, _grant| async move {
+            // `_grant: Grant<ToolApproved>` доказывает, что человек одобрил именно эти аргументы.
+            Ok(ToolOutput::json(json!({ "refunded": args })))
+        },
+    );
+```
+
+### Сквозная работа HITL-подтверждения
+
+- **Проверка прав в момент клика:** `ApprovalTarget` поддерживает режимы `SelfUser`, `ChannelPeer`, `LinkedAccount` и `RoleGroup`. Чужие нажатия отклоняются до изменения состояния.
+- **Карточка `OmniScreen` с защитой `@rev`:** приостановленный запуск показывает кнопки `[Approve]`, `[Edit Args]` и `[Reject]` в Telegram, Discord Components V2 и Web.
+- **Редактирование аргументов с проверкой JSON Schema:** кнопка **Edit Args** открывает нативную форму `OmniForm` (Discord Modal V2 или пошаговую форму Telegram), повторно валидирует изменённый JSON по схеме инструмента, сохраняет аудит-дифф `compute_args_diff` и продолжает запуск с проверенными данными.
+- **Отказоустойчивые таймауты:** атомарный `ScheduleOp` автоматически отклоняет просроченное ожидание и обновляет карточку даже после перезапуска сервера.
+- **Безопасная остановка при сбое (`Unknown`):** если процесс упал во время вызова инструмента с `idempotent = false`, шаг переходит в `StepStatus::Unknown` до ручной сверки через `relega-inspect` / `relega-observer`, без тихого повторного запуска.
+
+## Детерминированная маршрутизация `CalmBridge` (Rasa CALM)
+
+`CalmBridge` держит структурированный интерфейс быстрым и предсказуемым:
+
+- Слэш-команды (`/status`, `/help`) и кнопки диалогов работают полностью без LLM (**0 токенов**).
+- Свободный текст разбирает `CalmPlanner`, возвращая типизированный `CalmDecision`:
+  - `DispatchCommand`: вызов зарегистрированной команды.
+  - `StartDialog`: запуск объявленного живого диалога (`CalmDialogSpec`).
+  - `AnswerStream`: потоковый ответ на read-only вопрос (`OmniReply::Stream`).
+  - `Clarify`: уточняющий вопрос с кнопками при неоднозначном намерении.
+  - `RunAgentLoop`: переход в `DurableAgentRunner`, когда нужен многошаговый вызов инструментов.
+
+## Провайдеры LLM
+
+Трейт `LlmProvider` поставляется с двумя встроенными адаптерами:
+
+| Адаптер | Фича | Поддержка |
+| --- | --- | --- |
+| `OpenAiCompatProvider` | `openai-compat` (`agent-openai`) | OpenAI, Ollama (`OpenAiCompatProvider::ollama_local()`), vLLM, llama.cpp, LiteLLM, OpenRouter |
+| `RigCompletionProvider` | `rig` (`agent-rig`) | Любая модель из `rig-core` (20+ провайдеров) |
+
+## Оффлайн-тесты и TUI-операции
+
+- **Детерминированные оффлайн-тесты (`relega-testing`):** `ScriptedLlm` и `agent_conversation()` (`crates/testing/src/agent.rs`) позволяют прогонять цепочки инструментов, сценарии HITL (одобрение, правка аргументов, отказ), лимиты бюджета и перезапуски без API-ключей и сети.
+- **Проверка реальных падений процесса ОС:** в [`examples/agent/tests/sqlite_os_crash_recovery.rs`](https://github.com/bondiano/relega/blob/main/examples/agent/tests/sqlite_os_crash_recovery.rs) дочерний процесс падает по `abort()`, подтверждая отсутствие повторного списания токенов.
+- **Живой экран `7:Agents` в `relega-observer`:** подключите `AgentInspectAdapter` (фича `inspect`) через `InspectHost::with_agent(...)`, чтобы видеть активные запуски, пошаговые трассы ReAct, счётчики бюджета, статус MCP-серверов и одобрять или отклонять HITL прямо из терминала.
+
+Локальный запуск полного примера без внешних ключей:
+
+```sh
+cargo run -p relega-agent-example
+# Во втором терминале:
+cargo run -p relega-observer -- --url http://127.0.0.1:9091 --screen agents
+```
+
+Смотрите также [Двунаправленный MCP](/relega/ru/docs/mcp/), [OpenTelemetry и `gen_ai.*`](/relega/ru/docs/otel/) и [`examples/agent`](https://github.com/bondiano/relega/blob/main/examples/agent/README.md).

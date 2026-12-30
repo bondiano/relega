@@ -5,8 +5,8 @@
 <h1 align="center">Relega</h1>
 
 <p align="center">
-  <strong>Stateful bots &amp; multi-channel agents in Rust.</strong><br />
-  Telegram Bot API 10.5 · Native Discord API v10 · Shared Omni-Channel actors (Telegram + Discord + Web).
+  <strong>Stateful actors, bots &amp; durable AI agents in Rust.</strong><br />
+  Telegram Bot API 10.5 · Native Discord API v10 · Omni-Channel (Telegram + Discord + Web) · Durable ReAct / HITL / MCP / OpenTelemetry.
 </p>
 
 <p align="center">
@@ -22,6 +22,7 @@
   <a href="#telegram">Telegram</a> ·
   <a href="#native-discord-v10">Discord</a> ·
   <a href="#omni-channel">Omni-Channel</a> ·
+  <a href="#durable-ai-agents-mcp--otel">AI Agents &amp; MCP</a> ·
   <a href="#live-uis">Live UIs</a> ·
   <a href="#offline-testing">Testing</a> ·
   <a href="https://bondiano.github.io/relega/docs/">Docs</a> ·
@@ -141,6 +142,33 @@ if let Some(Ok(DeskCmd::Open { subject })) = ev.parse_command::<DeskCmd>() {
 
 → [Omni-Channel Guide](https://bondiano.github.io/relega/docs/omni-channel/) · [`examples/omnichannel`](https://github.com/bondiano/relega/blob/main/examples/omnichannel/README.md)
 
+## Durable AI Agents, MCP & OTel
+
+Run crash-safe AI agents across Telegram, Discord & Web (`features = ["agent-openai", "mcp-client", "mcp-server", "otel"]`) backed by `StepJournal`, `!Sync Grant<ToolApproved>`, Rasa CALM deterministic-first routing, bidirectional `rmcp`, and `gen_ai.*` OpenTelemetry spans:
+
+```rust
+use relega::agent::{
+    ApprovalTarget, ToolApprovalPolicy, ToolOutput, ToolRegistry, ToolSchema,
+};
+use relega::mcp::{McpClientPool, McpClientServerConfig};
+
+let mcp = McpClientPool::new();
+mcp.connect(McpClientServerConfig::streamable_http("ops", "https://mcp.internal/mcp")).await?;
+
+// Non-readOnly MCP tools automatically require HITL approval (fail-closed):
+let tools = mcp.register_into(ToolRegistry::new()).register_hitl(
+    ToolSchema::read_only("refund_order", "Issue customer refund", refund_schema),
+    ToolApprovalPolicy::RequireApproval {
+        target: ApprovalTarget::SelfUser,
+        timeout_ms: 300_000,
+        allow_edit_args: true,
+    },
+    |_ctx, args, _grant| async move { Ok(ToolOutput::json(args)) },
+);
+```
+
+→ [Durable AI Agents](https://bondiano.github.io/relega/docs/agents/) · [Bidirectional MCP](https://bondiano.github.io/relega/docs/mcp/) · [OpenTelemetry](https://bondiano.github.io/relega/docs/otel/) · [`examples/agent`](https://github.com/bondiano/relega/blob/main/examples/agent/README.md)
+
 ## Live UIs
 
 ![Interactive live-message dialogs and state graph routing](https://raw.githubusercontent.com/bondiano/relega/main/docs/assets/section-dialogs.jpg)
@@ -158,7 +186,7 @@ pub struct Registration {
 }
 ```
 
-Plus `dialog!` (9 managed widgets + nested subdialogs), `Scene`, `CallbackData`, `DiscordModal`, `text![]`, and compile-time `t!` i18n → [Dialogs](https://bondiano.github.io/relega/docs/dialogs/) · [All DSLs](https://bondiano.github.io/relega/docs/dsl/)
+Plus `dialog!` (9 managed widgets + nested subdialogs + `BgManager` FIFO background updates), imperative `durable_flow!` / `#[durable_dialog]`, `FileIdCache`, `Scene`, `CallbackData`, `DiscordModal`, `text![]`, and compile-time `t!` i18n → [Dialogs](https://bondiano.github.io/relega/docs/dialogs/) · [Persistent Flows](https://bondiano.github.io/relega/docs/flows/) · [All DSLs](https://bondiano.github.io/relega/docs/dsl/)
 
 ## Offline testing
 
@@ -203,12 +231,14 @@ Every example runs locally with zero external tokens or databases ([all 13 examp
 | [`examples/store`](https://github.com/bondiano/relega/blob/main/examples/store/README.md) | Telegram Stars & fiat payments, inline catalog & paid media |
 | [`examples/discord`](https://github.com/bondiano/relega/blob/main/examples/discord/README.md) | Standalone native Discord v10 bot (zero Telegram, zero `twilight`) |
 | [`examples/omnichannel`](https://github.com/bondiano/relega/blob/main/examples/omnichannel/README.md) | One actor on Telegram, Discord & Web over SQLite with `/link <code>` |
+| [`examples/agent`](https://github.com/bondiano/relega/blob/main/examples/agent/README.md) | Durable ReAct + HITL approval, CALM, bidirectional MCP, OTel & `relega-observer` `7:Agents` |
 | [`examples/webrooms`](https://github.com/bondiano/relega/blob/main/examples/webrooms/README.md) | Realtime WebSocket rooms with SQLite WAL & 3-voter cluster handoff |
 
 ## Documentation
 
 - **Book:** [English](https://bondiano.github.io/relega/) · [Русский](https://bondiano.github.io/relega/ru/) · [Docs Hub](https://bondiano.github.io/relega/docs/) · [Interactive Atlas](https://bondiano.github.io/relega/atlas/)
-- **Migrate from:** [teloxide](https://bondiano.github.io/relega/docs/migration-from-teloxide/) · [aiogram v3](https://bondiano.github.io/relega/docs/migration-from-aiogram/) · [Telega](https://bondiano.github.io/relega/docs/migration-from-telega/)
+- **Migrate from:** [teloxide](https://bondiano.github.io/relega/docs/migration-from-teloxide/) · [aiogram v3](https://bondiano.github.io/relega/docs/migration-from-aiogram/) · [grammY](https://bondiano.github.io/relega/docs/migration-from-grammy/) · [Telega](https://bondiano.github.io/relega/docs/migration-from-telega/)
+- **AI & Observability:** [Durable AI Agents](https://bondiano.github.io/relega/docs/agents/) · [Bidirectional MCP](https://bondiano.github.io/relega/docs/mcp/) · [OpenTelemetry (`gen_ai.*`)](https://bondiano.github.io/relega/docs/otel/)
 - **Reference:** [Architecture](https://bondiano.github.io/relega/docs/architecture/) · [Messaging & Recovery](https://bondiano.github.io/relega/docs/messaging/) · [Development](https://bondiano.github.io/relega/docs/dx/) · [LLM Guide](https://bondiano.github.io/relega/docs/llm-guide/) ([`llms.txt`](https://github.com/bondiano/relega/blob/main/llms.txt))
 
 ---

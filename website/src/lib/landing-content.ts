@@ -231,6 +231,28 @@ if let Some(Ok(DeskCmd::Open { subject })) = ev.parse_command::<DeskCmd>() {
     );
 }`;
 
+const AGENT_MCP_SNIPPET = `use relega::agent::{
+    ApprovalTarget, DurableAgentRunner, ToolApprovalPolicy, ToolOutput, ToolRegistry, ToolSchema,
+};
+use relega::mcp::{McpClientPool, McpClientServerConfig};
+
+// Remote MCP tools without readOnlyHint=true automatically require HITL approval:
+let mcp = McpClientPool::new();
+mcp.connect(McpClientServerConfig::streamable_http("ops", "https://mcp.internal/mcp")).await?;
+
+let tools = mcp.register_into(ToolRegistry::new()).register_hitl(
+    ToolSchema::read_only("refund_order", "Issue refund", refund_schema),
+    ToolApprovalPolicy::RequireApproval {
+        target: ApprovalTarget::SelfUser,
+        timeout_ms: 300_000,
+        allow_edit_args: true,
+    },
+    |_ctx, args, _grant| async move {
+        // !Sync Grant<ToolApproved> proves human authorization before side effects
+        Ok(ToolOutput::json(args))
+    },
+);`;
+
 const TIGERBEETLE_LEDGER_SNIPPET = `use relega_core::domain::Aggregate;
 
 #[derive(Clone, Default)]
@@ -416,6 +438,18 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
             focusLines: [11, 14, 15, 16],
             docSlug: 'omni-channel',
             docLabel: 'Руководство по омниканальности',
+          },
+          {
+            id: 'agent-mcp',
+            label: 'AI Agent & MCP',
+            file: 'examples/agent/src/lib.rs',
+            badge: 'ReAct · HITL · MCP · OTel',
+            summary:
+              'Журналируемый цикл ReAct поверх `DurableHost`, карточки HITL с `!Sync Grant<ToolApproved>` и правкой аргументов, fail-closed MCP (`rmcp`), `CalmBridge` и трассы OpenTelemetry `gen_ai.*`.',
+            code: AGENT_MCP_SNIPPET,
+            focusLines: [8, 10, 12, 18],
+            docSlug: 'agents',
+            docLabel: 'Руководство по AI-агентам и MCP',
           },
         ],
       },
@@ -668,6 +702,18 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
             focusLines: [11, 14, 15, 16],
             docSlug: 'omni-channel',
             docLabel: 'Omni-Channel Guide',
+          },
+          {
+            id: 'agent-mcp',
+            label: 'AI Agent & MCP',
+            file: 'examples/agent/src/lib.rs',
+            badge: 'ReAct · HITL · MCP · OTel',
+            summary:
+              'Journaled ReAct loop over `DurableHost`, `@rev`-fenced HITL cards with `!Sync Grant<ToolApproved>` & Edit Args, fail-closed bidirectional MCP (`rmcp`), `CalmBridge`, and `gen_ai.*` OpenTelemetry spans.',
+            code: AGENT_MCP_SNIPPET,
+            focusLines: [8, 10, 12, 18],
+            docSlug: 'agents',
+            docLabel: 'Durable AI Agents & MCP Guide',
           },
         ],
       },

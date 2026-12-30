@@ -95,3 +95,11 @@ Relega отделяет **переносимые контракты хранен
   3. Удалить факты потока строго ниже активной контрольной точки ограниченными пакетами, сохраняя действующие границы ретеншена и квитанции.
 
 Границы сбоев между всеми фазами (до коммита промежуточной точки, после него, после перевода в активную точку и в середине очистки) проверяются тестами с реальным `abort()` дочернего процесса ОС в [`crates/sqlite/tests/event_sourcing.rs`](https://github.com/bondiano/relega/blob/main/crates/sqlite/tests/event_sourcing.rs) и [`crates/postgres/tests/postgres_integration.rs`](https://github.com/bondiano/relega/blob/main/crates/postgres/tests/postgres_integration.rs).
+
+## 9. Кросс-канальное кеширование медиа (`FileIdCache`)
+
+Повторная загрузка одних и тех же изображений, PDF или аудиофайлов при рассылках и перерисовке диалогов тратит трафик и упирается в лимиты каналов. [`FileIdCache`](https://github.com/bondiano/relega/blob/main/crates/storage/src/file_cache.rs) кеширует платформенные идентификаторы файлов по ключу `(channel, bot_id, logical_key | sha256)`:
+
+- **RAM + персистентный `KeyValueStore`:** объединяет ограниченный LRU-кеш в памяти с TTL-записями поверх SQLite, PostgreSQL или Redis/Valkey.
+- **Логические ключи и хеширование байтов:** адресация по имени ресурса (`MediaCacheKey::Logical("menu-banner")`) или по SHA-256 содержимого (`FileIdCacheKey::from_bytes("telegram", bot_id, bytes)`).
+- **Прозрачная перезагрузка устаревшего `file_id`:** если канал отклонил просроченный или невалидный `file_id`, кеш автоматически инвалидирует запись, однократно загружает файл заново и сохраняет новый идентификатор.

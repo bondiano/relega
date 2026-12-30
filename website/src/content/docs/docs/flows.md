@@ -104,3 +104,44 @@ When a user clicks **Confirm** at the same instant a flow's timeout fires — or
 3. `DurableFlowDriver` serializes confirm-vs-timeout races atomically through the durable host so neither duplicate commits nor split-brain completions can occur.
 
 See [Storage & Persistence](/relega/docs/storage/) and [`examples/restaurant`](https://github.com/bondiano/relega/blob/main/examples/restaurant/README.md) for real OS `abort()` crash-matrix verification.
+
+## Imperative durable workflows (`durable_flow!` / `#[durable_dialog]`)
+
+When a workflow reads better as linear Rust (`let`, `if`/`else`, `match`, `loop`/`while`) than as a hand-written step table, annotate an `async fn` with `#[durable_dialog]` or `durable_flow!` (`relega_flow::durable_dialog`). Relega compiles the function at macro-expansion time into a versioned, JSON-serializable `DurableMachine` backed by `StepJournal` and `AwakeableRegistry` (`relega_storage::execution`)—with zero suspended futures or closures persisted to storage:
+
+```rust
+use relega_flow::{DurableMachineCtx, durable_dialog};
+
+#[durable_dialog(name = "checkout", version = 1)]
+async fn checkout_flow(
+    ctx: &mut DurableMachineCtx<'_, CheckoutDeps>,
+) -> Result<OrderReceipt, AppError> {
+    let name: String = wait_text!("Enter your name:");
+    let choice: String = wait_action!("Confirm?", ["pay", "cancel"]);
+    if choice != "pay" {
+        return Err(AppError::Cancelled);
+    }
+
+    // Memoized across restarts under deterministic step IDs:
+    let amount: u64 = step!("quote", idempotent = true, {
+        ctx.deps().quote(&name).await
+    });
+    // Non-idempotent steps flush Pending before I/O and fail closed to Unknown on crash:
+    let tx_id: String = step!("charge", idempotent = false, {
+        ctx.deps().charge(&name, amount).await
+    });
+
+    // Durable external callback with atomic schedule timeout:
+    let approved: bool = awakeable!("manager_approval", timeout_ms = 5_000);
+    if !approved {
+        return Err(AppError::Rejected);
+    }
+
+    sleep!(1_000);
+    Ok(OrderReceipt { name, amount, tx_id })
+}
+```
+
+- **Suspension markers:** `wait_text!`, `wait_action!`, `awakeable!`, `try_awakeable!`, `step!`, and `sleep!`.
+- **Fail-closed crash recovery:** non-idempotent `step!(..., idempotent = false, ...)` flushes `StepStatus::Pending` before invoking side effects; if the process crashes mid-flight, recovery blocks in `StepStatus::Unknown` until an operator reconciles it via `StepReconcileAction`.
+- **Versioned migrations:** specify `version = N` and an optional `migrate = ...` function to evolve persisted `DurableExecutionEnvelope` state cleanly across deployments. See [`crates/flow/tests/durable_flow_macro.rs`](https://github.com/bondiano/relega/blob/main/crates/flow/tests/durable_flow_macro.rs).

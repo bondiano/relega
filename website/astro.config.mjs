@@ -156,6 +156,16 @@ export default defineConfig({
           ],
         },
         {
+          label: 'AI Agents, MCP & Observability',
+          translations: { ru: 'AI-агенты, MCP и наблюдаемость' },
+          collapsed: true,
+          items: [
+            { slug: 'docs/agents' },
+            { slug: 'docs/mcp' },
+            { slug: 'docs/otel' },
+          ],
+        },
+        {
           label: 'Testing & Production',
           translations: { ru: 'Тестирование и продакшен' },
           collapsed: true,
