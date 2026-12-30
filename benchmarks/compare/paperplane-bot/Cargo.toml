@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "paperplane-compare-bot"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+paperplane-tg = { version = "1.1", features = ["webhook"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

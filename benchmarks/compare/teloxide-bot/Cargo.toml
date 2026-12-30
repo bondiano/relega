@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "teloxide-compare-bot"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+teloxide = { version = "0.17", default-features = false, features = ["rustls"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+url = "2"

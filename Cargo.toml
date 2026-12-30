@@ -2,6 +2,11 @@
 resolver = "3"
 members = ["benchmarks", "crates/*", "examples/agent", "examples/discord", "examples/group", "examples/omnichannel", "examples/restaurant", "examples/room", "examples/store", "examples/webchat", "examples/webrooms", "examples/webhook", "xtask"]
 exclude = [
+    "benchmarks/compare",
+    "benchmarks/compare/relega-bot",
+    "benchmarks/compare/teloxide-bot",
+    "benchmarks/compare/telers-bot",
+    "benchmarks/compare/paperplane-bot",
     "templates/bot",
     "tests/standalone/adapters-bot",
     "tests/standalone/client",

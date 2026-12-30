@@ -1,0 +1,8 @@
+target/
+node_modules/
+.venv/
+results/
+Cargo.lock
+bun.lock
+uv.lock
+__pycache__/

@@ -1,0 +1,32 @@
+//! Project generator (`relega new`) and environment diagnostics (`relega doctor`) library
+//! powering the standalone `relega` binary.
+
+pub mod doctor;
+pub mod templates;
+
+use std::io;
+
+use thiserror::Error;
+
+/// Errors returned by `relega` CLI scaffolding and diagnostic operations.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum CliError {
+    /// Invalid project or crate name supplied to `relega new`.
+    #[error(
+        "invalid project name `{0}`: use ASCII letters, digits, `-`, or `_` starting with a letter"
+    )]
+    InvalidProjectName(String),
+    /// Target directory already exists and `--force` was not passed.
+    #[error("target directory `{0}` already exists (pass `--force` to overwrite)")]
+    TargetExists(String),
+    /// Underlying filesystem I/O failure.
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+pub use doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
+pub use templates::{
+    GeneratedProject, OverwritePolicy, ProjectOptions, StorageBackend, TemplateKind,
+    generate_project, validate_project_name,
+};

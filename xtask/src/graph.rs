@@ -645,6 +645,7 @@ fn check_binary_targets(from: &str, targets: &[Target], errors: &mut Vec<String>
         "relega-store" => &["relega-store"],
         "relega-webhook-example" => &["relega-webhook"],
         "relega-bench" => &["relega-bench"],
+        "relega-cli" => &["relega"],
         "relega-observer" => &["relega-observer"],
         _ => &[],
     };
@@ -761,6 +762,11 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                         | "subtle"
                 )),
         ),
+        "relega-cli" => Some(matches!(
+            (kind, to),
+            ("normal", "clap" | "serde" | "serde_json" | "thiserror")
+                | ("dev", "pretty_assertions" | "tempfile")
+        )),
         "relega-voice" => Some(
             matches!(
                 (kind, to),
@@ -1593,7 +1599,8 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-restaurant"
             | "relega-store"
             | "relega-webhook-example"
-            | "relega-bench" => &[],
+            | "relega-bench"
+            | "relega-cli" => &[],
             "relega-core" | "relega-telegram-client" => &["relega-telegram-types"],
             "relega-discord-client"
             | "relega-discord-gateway"
