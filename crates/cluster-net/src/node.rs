@@ -203,7 +203,7 @@ pub struct NodeConfig {
     pub swim_suspicion_timeout: Duration,
     /// Number of random peers selected per SWIM gossip cycle (`O(1)` fan-out).
     pub swim_gossip_fanout: usize,
-    /// Multi-Paxos pipeline window, retry ticks, and optional leader lease configuration.
+    /// Multi-Paxos pipeline window and retry ticks. Reads always require a quorum.
     pub replica_config: ReplicaConfig,
     /// Bounded OS thread count for the shared group-commit WAL writer pool (`0` uses default).
     pub disk_writer_threads: usize,
@@ -355,7 +355,7 @@ impl NodeConfig {
         self
     }
 
-    /// Override the [`ReplicaConfig`] (pipeline window, leader lease, probe/retry ticks).
+    /// Override the [`ReplicaConfig`] (pipeline window and probe/retry ticks).
     #[must_use]
     pub const fn with_replica_config(mut self, replica_config: ReplicaConfig) -> Self {
         self.replica_config = replica_config;
@@ -754,7 +754,6 @@ struct NodeInner {
     blocked_peers: Mutex<BTreeSet<NodeId>>,
     drop_learn: AtomicBool,
     disk_crash: Mutex<Option<DiskCrashPoint>>,
-    started_at: Instant,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -926,7 +925,6 @@ impl ClusterNode {
             blocked_peers: Mutex::new(BTreeSet::new()),
             drop_learn: AtomicBool::new(false),
             disk_crash: Mutex::new(None),
-            started_at: Instant::now(),
             shutdown_tx,
         });
 
@@ -3599,32 +3597,24 @@ fn handle_shard_input(
                 let _ = reply.send(Err(ClusterError::NotVoter(shard)));
                 return None;
             }
-            let now_ticks =
-                u64::try_from(node.started_at.elapsed().as_millis()).unwrap_or(u64::MAX) / TICK_MS;
-            let mut actions = replica.step(Event::Tick(now_ticks));
             driver.next_read_seq = driver.next_read_seq.saturating_add(1);
             let read_id = ReadId::new(replica.worker(), driver.next_read_seq);
             driver
                 .read_waiters
                 .insert(read_id, PendingReadWaiter::Chat { key, reply });
-            actions.extend(replica.step(Event::ReadIndex(read_id)));
-            Some(actions)
+            Some(replica.step(Event::ReadIndex(read_id)))
         }
         ShardInput::QueryOpaque { request, reply } => {
             if !replica.can_vote() {
                 let _ = reply.send(Err(ClusterError::NotVoter(shard)));
                 return None;
             }
-            let now_ticks =
-                u64::try_from(node.started_at.elapsed().as_millis()).unwrap_or(u64::MAX) / TICK_MS;
-            let mut actions = replica.step(Event::Tick(now_ticks));
             driver.next_read_seq = driver.next_read_seq.saturating_add(1);
             let read_id = ReadId::new(replica.worker(), driver.next_read_seq);
             driver
                 .read_waiters
                 .insert(read_id, PendingReadWaiter::Opaque { request, reply });
-            actions.extend(replica.step(Event::ReadIndex(read_id)));
-            Some(actions)
+            Some(replica.step(Event::ReadIndex(read_id)))
         }
         ShardInput::TransferLeadership { target } => {
             Some(replica.step(Event::TransferLeadership(target)))

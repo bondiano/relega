@@ -410,18 +410,18 @@ async fn bench_2_multi_voter_write_contention() {
 }
 
 // ============================================================================
-// Scenario 3: Read-Heavy 90% Read / 10% Write (ReadIndex vs LeaderLease vs Barrier)
+// Scenario 3: Read-Heavy 90% Read / 10% Write (ReadIndex vs legacy lease setting vs Barrier)
 // ============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "Level 5 honest production benchmark invoked in --release mode"]
 #[expect(
     clippy::too_many_lines,
-    reason = "compares ReadIndex, LeaderLease, and legacy Barrier across pure reads and 90/10 mixed traffic"
+    reason = "compares ReadIndex, legacy lease setting, and legacy Barrier across pure reads and 90/10 mixed traffic"
 )]
 async fn bench_3_read_heavy_90_10_read_index_vs_leader_lease_vs_barrier() {
     println!(
-        "=== Level 5 Scenario 3: Read-Heavy 90/10 (ReadIndex vs LeaderLease vs v0.3 Barrier) ==="
+        "=== Level 5 Scenario 3: Read-Heavy 90/10 (ReadIndex vs legacy lease setting vs v0.3 Barrier) ==="
     );
     let v3 = [1_u64, 2, 3];
     let key = ChatKey::entity(3, 1);
@@ -516,7 +516,7 @@ async fn bench_3_read_heavy_90_10_read_index_vs_leader_lease_vs_barrier() {
         }
     }
 
-    // 3B: Opt-in LeaderLease (200 pure reads + 90/10 500-op mix).
+    // 3B: Quorum reads with the legacy lease setting (200 pure reads).
     {
         let temp = TempDir::new().expect("tempdir");
         let lease_cfg = ReplicaConfig {
@@ -532,11 +532,11 @@ async fn bench_3_read_heavy_90_10_read_index_vs_leader_lease_vs_barrier() {
             )
             .await
             .expect("seed");
-        // Establish lease window with one quorum ReadIndex.
+        // Warm up the steady leader with one quorum ReadIndex.
         let _ = nodes[0]
             .read_chat_quorum(0, key.clone(), DEADLINE)
             .await
-            .expect("warm lease");
+            .expect("warm quorum read");
 
         let (_, app_before, sync_before) = nodes[0].shard_disk_stats(0).expect("stats");
         let t0 = Instant::now();
@@ -546,7 +546,7 @@ async fn bench_3_read_heavy_90_10_read_index_vs_leader_lease_vs_barrier() {
             let v = nodes[0]
                 .read_chat_quorum(0, key.clone(), DEADLINE)
                 .await
-                .expect("lease read");
+                .expect("quorum read");
             assert!(v.is_some());
             lats.push(s.elapsed());
         }
@@ -554,7 +554,7 @@ async fn bench_3_read_heavy_90_10_read_index_vs_leader_lease_vs_barrier() {
         let (_, app_after, sync_after) = nodes[0].shard_disk_stats(0).expect("stats");
         lats.sort();
         println!(
-            "S3b LeaderLease pure_200 | throughput={:>8.1} ops/s | p50={} p95={} p99={} p99.9={} | wal_writes={} fsyncs={}",
+            "S3b ReadIndex (legacy lease setting) pure_200 | throughput={:>8.1} ops/s | p50={} p95={} p99={} p99.9={} | wal_writes={} fsyncs={}",
             200.0 / elapsed.as_secs_f64(),
             fmt_ms(pct(&lats, 0.50)),
             fmt_ms(pct(&lats, 0.95)),

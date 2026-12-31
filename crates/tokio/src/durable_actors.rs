@@ -227,7 +227,9 @@ enum DurableReply<A: Aggregate> {
     Unit,
 }
 
+#[derive(Clone)]
 struct DurableDeps<A: Aggregate> {
+    init_state: InitStateFn<A>,
     host: DynDurableHost,
     config: DurableActorsConfig,
     seq_gen: Arc<AtomicU64>,
@@ -241,7 +243,10 @@ impl<A: Aggregate> DurableDeps<A> {
     }
 
     fn stream_id(&self, key: &str) -> String {
-        format!("{}{key}", self.config.stream_prefix)
+        self.host.actor_stream_id(
+            &self.address(key),
+            format!("{}{key}", self.config.stream_prefix),
+        )
     }
 
     fn receipt_key(&self, key: &str, command_id: &str) -> String {
@@ -254,33 +259,28 @@ impl<A: Aggregate> DurableDeps<A> {
     }
 }
 
-struct DurableLoader<A> {
-    host: DynDurableHost,
-    config: DurableActorsConfig,
-    init_state: InitStateFn<A>,
-}
-
-impl<A> Initialize<String, DurableSession<A>, DurableError> for DurableLoader<A>
+impl<A> Initialize<String, DurableSession<A>, DurableError> for DurableDeps<A>
 where
     A: Aggregate + DeserializeOwned + Send + Sync + 'static,
 {
     async fn initialize(&self, key: String) -> Result<DurableSession<A>, DurableError> {
-        let addr = format!("{}{key}", self.config.address_prefix);
-        let stream_id = format!("{}{key}", self.config.stream_prefix);
-
+        let addr = self.address(&key);
+        let stream_id = self.stream_id(&key);
         let existing = self.host.actor(&addr).await?;
-        let state = match &existing {
-            Some(row) if !row.snapshot.is_empty() => {
-                serde_json::from_slice(&row.snapshot).map_err(codec_err)?
-            }
-            _ => (self.init_state)(&key)?,
-        };
-
-        let next_epoch = existing.as_ref().map_or(1, |row| row.owner_epoch + 1);
+        let next_epoch = existing
+            .as_ref()
+            .map_or(1, |row| row.owner_epoch.saturating_add(1));
         let claimed = self
             .host
             .claim_owner(&addr, &self.config.worker_id, next_epoch)
             .await?;
+        // The previous owner may commit between actor() and claim_owner(). Always
+        // take the snapshot and its revision from the same atomic claim.
+        let state = if claimed.snapshot.is_empty() {
+            (self.init_state)(&key)?
+        } else {
+            serde_json::from_slice(&claimed.snapshot).map_err(codec_err)?
+        };
         let stream_cursor = self.host.stream_revision(&stream_id).await?;
 
         Ok(DurableSession {
@@ -366,46 +366,6 @@ where
         })
     }
 
-    async fn complete_with_refresh(
-        ctx: &Context<'_, DurableSession<A>, DurableDeps<A>, DurableMsg<A>>,
-        session: &mut DurableSession<A>,
-        addr: &str,
-        seq: u64,
-        kind: TurnCommitKind,
-    ) -> Result<(), DurableError> {
-        let mut attempt = 0_u8;
-        let mut commit_kind = Some(kind);
-        loop {
-            let k = commit_kind.take().ok_or(DurableError::StaleOwner)?;
-            let commit = TurnCommit {
-                address: addr.to_owned(),
-                expected_seq: seq,
-                expected_revision: session.revision,
-                owner_id: ctx.deps.config.worker_id.clone(),
-                owner_epoch: session.owner_epoch,
-                kind: k.clone(),
-                receipt_ttl: ctx.deps.config.receipt_ttl,
-            };
-            match ctx.deps.host.complete_turn(commit).await {
-                Ok(_) => return Ok(()),
-                Err(DurableError::StaleOwner | DurableError::SequenceMismatch) if attempt == 0 => {
-                    attempt += 1;
-                    let current = ctx.deps.host.actor(addr).await?;
-                    let next_ep = current.as_ref().map_or(1, |r| r.owner_epoch + 1);
-                    let claimed = ctx
-                        .deps
-                        .host
-                        .claim_owner(addr, &ctx.deps.config.worker_id, next_ep)
-                        .await?;
-                    session.owner_epoch = claimed.owner_epoch;
-                    session.revision = claimed.revision;
-                    commit_kind = Some(k);
-                }
-                Err(err) => return Err(err),
-            }
-        }
-    }
-
     async fn commit_one(
         ctx: &Context<'_, DurableSession<A>, DurableDeps<A>, DurableMsg<A>>,
         session: &mut DurableSession<A>,
@@ -416,67 +376,73 @@ where
         let addr = ctx.deps.address(key);
         let stream_id = ctx.deps.stream_id(key);
 
-        match session.state.decide(command) {
-            Ok(fact) => {
-                let next_state = session.state.evolve(&fact);
-                let next_snapshot = serde_json::to_vec(&next_state).map_err(codec_err)?;
-                let fact_bytes = serde_json::to_vec(&fact).map_err(codec_err)?;
-                let cached_reply = ctx
-                    .deps
-                    .reply_extractor
-                    .as_ref()
-                    .and_then(|extract| extract(&fact));
-
-                Self::complete_with_refresh(
-                    ctx,
-                    session,
-                    &addr,
-                    seq,
-                    TurnCommitKind::Commit {
+        let mut refreshed = false;
+        let decision = loop {
+            let (kind, decision) = match session.state.decide(command) {
+                Ok(fact) => {
+                    let next_state = session.state.evolve(&fact);
+                    let cached_reply = ctx
+                        .deps
+                        .reply_extractor
+                        .as_ref()
+                        .and_then(|extract| extract(&fact));
+                    let kind = TurnCommitKind::Commit {
                         schema_version: ctx.deps.config.schema_version,
-                        next_snapshot,
+                        next_snapshot: serde_json::to_vec(&next_state).map_err(codec_err)?,
                         cached_reply: cached_reply.clone(),
                         operation_key: None,
                         facts: vec![FactSpec {
                             stream_id: stream_id.clone(),
                             schema_version: ctx.deps.config.schema_version,
-                            payload: fact_bytes,
+                            payload: serde_json::to_vec(&fact).map_err(codec_err)?,
                         }],
                         effects: Vec::new(),
-                    },
-                )
-                .await?;
-
-                let next_cursor = ctx.deps.host.stream_revision(&stream_id).await?;
-                session.state = next_state;
-                session.revision = session.revision.saturating_add(1);
-                session.stream_cursor = next_cursor;
-
-                Self::fire_on_committed(ctx, &session.state, &fact, seq, next_cursor);
-
-                Ok(SubmitOutcome::Committed {
-                    seq,
-                    cursor: Some(next_cursor),
-                    event: Some(fact),
-                    reply: cached_reply,
-                    duplicate: false,
-                })
-            }
-            Err(rejection) => {
-                let rej_bytes = serde_json::to_vec(&rejection).map_err(codec_err)?;
-                Self::complete_with_refresh(
-                    ctx,
-                    session,
-                    &addr,
-                    seq,
+                    };
+                    (kind, Ok((next_state, fact, cached_reply)))
+                }
+                Err(rejection) => (
                     TurnCommitKind::Reject {
-                        cached_rejection: rej_bytes,
+                        cached_rejection: serde_json::to_vec(&rejection).map_err(codec_err)?,
                     },
-                )
-                .await?;
-                Ok(SubmitOutcome::Rejected { rejection })
+                    Err(rejection),
+                ),
+            };
+            let commit = TurnCommit {
+                address: addr.clone(),
+                expected_seq: seq,
+                expected_revision: session.revision,
+                owner_id: ctx.deps.config.worker_id.clone(),
+                owner_epoch: session.owner_epoch,
+                kind,
+                receipt_ttl: ctx.deps.config.receipt_ttl,
+            };
+            match ctx.deps.host.complete_turn(commit).await {
+                Ok(_) => break decision,
+                Err(DurableError::StaleOwner | DurableError::SequenceMismatch) if !refreshed => {
+                    // Both a fact and a refusal depend on the snapshot. Discard
+                    // the old decision and try once against the newly claimed state.
+                    *session = ctx.deps.initialize(key.clone()).await?;
+                    refreshed = true;
+                }
+                Err(err) => return Err(err),
             }
-        }
+        };
+        let (next_state, fact, cached_reply) = match decision {
+            Ok(accepted) => accepted,
+            Err(rejection) => return Ok(SubmitOutcome::Rejected { rejection }),
+        };
+        let next_cursor = ctx.deps.host.stream_revision(&stream_id).await?;
+        session.state = next_state;
+        session.revision = session.revision.saturating_add(1);
+        session.stream_cursor = next_cursor;
+        Self::fire_on_committed(ctx, &session.state, &fact, seq, next_cursor);
+        Ok(SubmitOutcome::Committed {
+            seq,
+            cursor: Some(next_cursor),
+            event: Some(fact),
+            reply: cached_reply,
+            duplicate: false,
+        })
     }
 
     fn fire_on_committed(
@@ -721,20 +687,16 @@ where
     pub fn start(self) -> Result<DurableActors<A>, ConfigError> {
         let seq_gen = Arc::new(AtomicU64::new(1));
         let deps = DurableDeps {
+            init_state: Arc::clone(&self.init_state),
             host: self.host.clone(),
             config: self.config.clone(),
             seq_gen: Arc::clone(&seq_gen),
             reply_extractor: self.reply_extractor,
             on_committed: self.on_committed,
         };
-        let program = Bot::new(deps).plugin(DurablePlugin::<A>(PhantomData));
-        let loader = DurableLoader {
-            host: self.host.clone(),
-            config: self.config.clone(),
-            init_state: Arc::clone(&self.init_state),
-        };
+        let program = Bot::new(deps.clone()).plugin(DurablePlugin::<A>(PhantomData));
         let mut reg =
-            Registry::keyed_with_init(program, loader, |msg: &DurableMsg<A>| Some(msg.key.clone()))
+            Registry::keyed_with_init(program, deps, |msg: &DurableMsg<A>| Some(msg.key.clone()))
                 .mailbox_capacity(self.config.mailbox_capacity)
                 .max_in_flight(self.config.max_in_flight)
                 .max_actors(self.config.max_actors)
@@ -1078,7 +1040,10 @@ where
     }
 
     fn stream_id(&self, key: &str) -> String {
-        format!("{}{key}", self.config.stream_prefix)
+        self.host.actor_stream_id(
+            &self.address(key),
+            format!("{}{key}", self.config.stream_prefix),
+        )
     }
 
     fn receipt_key(&self, key: &str, command_id: &str) -> String {

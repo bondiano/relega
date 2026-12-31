@@ -13,7 +13,7 @@ use relega_cluster_net::{
 use relega_storage::{Clock, SystemClock};
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{DurableQuery, DurableQueryReply, duration_ms};
+use crate::protocol::{DurableQuery, DurableQueryReply, duration_ms, stream_routing_key};
 
 /// Logical shard identifier (`u32`, removing the legacy `u8` 256-shard static limit).
 pub type ShardId = u32;
@@ -148,10 +148,23 @@ impl RoutingTable {
         self.route_key(address.as_bytes())
     }
 
+    // A data fence may redirect a key before metadata commits its range move.
+    // Wait for the new route or an abort instead of sending another request
+    // to the retiring shard while it is being unmounted.
+    pub(crate) fn route_after_redirect(
+        &self,
+        key: &str,
+        redirected_from: Option<ShardId>,
+    ) -> Option<&ShardDescriptor> {
+        self.route_address(key).filter(|desc| {
+            redirected_from != Some(desc.shard_id) || matches!(desc.state, ShardState::Active)
+        })
+    }
+
     /// Locate the shard owning fact `stream_id` (`es:<address>` co-locates with `<address>`).
     #[must_use]
     pub fn route_stream(&self, stream_id: &str) -> Option<&ShardDescriptor> {
-        let routing_key = stream_id.strip_prefix("es:").unwrap_or(stream_id);
+        let routing_key = stream_routing_key(stream_id);
         self.route_key(routing_key.as_bytes())
     }
 
@@ -928,5 +941,43 @@ impl<C: Clock + Clone + Send + Sync + 'static> MigrationLeaseCoordinator
                 .await?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RoutingTable, ShardDescriptor, ShardState};
+
+    #[test]
+    fn redirected_key_waits_for_merge_commit_or_abort() {
+        let mut table = RoutingTable::default();
+        let mut right = ShardDescriptor::full_range(2, vec![1]);
+        right.range_lo = b"m".to_vec();
+        right.state = ShardState::Merging { sibling_id: 1 };
+        table.shards.insert(2, right);
+
+        assert!(table.route_after_redirect("z", None).is_some());
+        assert!(table.route_after_redirect("z", Some(2)).is_none());
+
+        // Abort resumes the same shard. A successful merge moves the key left.
+        table.shards.get_mut(&2).expect("right").state = ShardState::Active;
+        assert_eq!(
+            table
+                .route_after_redirect("z", Some(2))
+                .expect("abort")
+                .shard_id,
+            2
+        );
+        table.shards.remove(&2);
+        table
+            .shards
+            .insert(1, ShardDescriptor::full_range(1, vec![1]));
+        assert_eq!(
+            table
+                .route_after_redirect("z", Some(2))
+                .expect("commit")
+                .shard_id,
+            1
+        );
     }
 }

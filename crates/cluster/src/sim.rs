@@ -2,7 +2,7 @@
 //!
 //! Supports directional asymmetric link cuts (`block_link`), per-link latency, per-node
 //! storage latency & write failures, VM/GC pauses (`freeze` / `unfreeze`), independent
-//! per-node clock offsets, linearizable `ReadIndex` / `LeaderLease` driving, and crashes.
+//! per-node clock offsets, quorum `ReadIndex` driving, and crashes.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -75,7 +75,7 @@ impl Network {
         )
     }
 
-    /// Start an entity partition with explicit [`ReplicaConfig`] (pipeline window, leases, probes).
+    /// Start an entity partition with explicit [`ReplicaConfig`] (pipeline window, retries, probes).
     pub fn for_entities_with_config(
         voters: impl Into<Vec<NodeId>>,
         capacity: usize,
@@ -278,7 +278,7 @@ impl Network {
         }
     }
 
-    /// Configure per-host signed clock offset in ticks for `LeaderLease` clock-skew testing.
+    /// Configure per-host signed clock offset in ticks for driver clock-skew testing.
     pub fn set_clock_offset(&mut self, node: NodeId, offset: i64) {
         if let Some(host) = self.hosts.get_mut(&node) {
             host.clock_offset = offset;

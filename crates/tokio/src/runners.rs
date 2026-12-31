@@ -602,7 +602,10 @@ where
                         .as_ref()
                         .map_or_else(Vec::new, |map| map(address, head.seq, &event));
                     let fact = FactSpec {
-                        stream_id: format!("{}{address}", self.config.stream_prefix),
+                        stream_id: self.host.actor_stream_id(
+                            address,
+                            format!("{}{address}", self.config.stream_prefix),
+                        ),
                         schema_version: self.config.event_schema_version,
                         payload: event_bytes,
                     };

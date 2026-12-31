@@ -25,7 +25,7 @@ use crate::metadata::{
 };
 use crate::protocol::{
     DURABLE_LOG_NAMESPACE, DurableLogOp, DurableQuery, DurableReply, WireDurableError,
-    WireDurableReceipt,
+    WireDurableReceipt, stream_routing_key,
 };
 use crate::redb_apply::{apply_op, run_query};
 use relega_storage::ScheduleRecord;
@@ -1082,10 +1082,6 @@ fn apply_metadata_entry(wtx: &redb::WriteTransaction, payload: &[u8]) -> Metadat
         }
     }
     reply
-}
-
-fn stream_routing_key(stream_id: &str) -> &str {
-    stream_id.strip_prefix("es:").unwrap_or(stream_id)
 }
 
 fn write_u32_vec(out: &mut Vec<u8>, v: u32) {

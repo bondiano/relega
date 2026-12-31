@@ -31,8 +31,9 @@ use relega_cluster_net::{ClusterNode, NodeConfig, NodeTlsMaterial, OpaqueStateEn
 use relega_cluster_store::protocol::{DurableLogOp, WireDeliveryPolicy};
 use relega_cluster_store::{
     ClusterDurableHost, ClusterWorkerPool, CrossShardTransfer, DIRTY_FLAG_INBOX,
-    DURABLE_LOG_NAMESPACE, DurableSagaCoordinator, LedgerAccountClient, LedgerOp, RedbShardStore,
-    SagaOutcome, ShardRouter,
+    DURABLE_LOG_NAMESPACE, DurableSagaCoordinator, LedgerAccountClient, LedgerOp,
+    ManagedVoterHandle, MetadataClient, OnlineShardManager, RedbShardStore, SagaOutcome,
+    ShardDescriptor, ShardRouter,
 };
 use relega_core::messaging::{AckStatus, AdmissionLevel, DeliveryPolicy};
 use relega_omni::{ChannelPeer, OmniActor, OmniCtx, OmniEvent, OmniKey, OmniRuntime};
@@ -125,6 +126,261 @@ async fn start_redb_cluster(
         stores.try_into().expect("3 stores"),
         pki,
     )
+}
+
+#[tokio::test]
+async fn metadata_routes_actor_streams_by_address_across_split_boundaries() {
+    let temp = TempDir::new().expect("tempdir");
+    let (nodes, stores, _pki) = start_redb_cluster(&temp, "split-facts", vec![0, 1]).await;
+    let meta = MetadataClient::new(nodes[0].clone());
+    meta.bootstrap(vec![ShardDescriptor::full_range(1, VOTERS.to_vec())])
+        .await
+        .expect("bootstrap");
+    let writer = DynDurableHost::new(ClusterDurableHost::with_metadata(
+        nodes[0].clone(),
+        meta.clone(),
+    ));
+    let reader =
+        ClusterDurableHost::with_metadata(nodes[1].clone(), MetadataClient::new(nodes[1].clone()));
+    let mut manager = OnlineShardManager::new(meta);
+    for ((node, store), id) in nodes.iter().zip(&stores).zip(VOTERS) {
+        manager.register_voter(
+            id,
+            ManagedVoterHandle {
+                node: node.clone(),
+                store: store.clone(),
+                store_dir: temp.path().join(format!("n{id}/redb")),
+            },
+        );
+    }
+    // Both stream names sort to the right of "m", while actor:z stays on the left.
+    let pairs = [("stream:z", "actor:z"), ("stream:orders:z", "orders:z")];
+    for (stream, address) in pairs {
+        append_actor_fact(&writer, address, stream).await;
+        reader
+            .register_subscription("audit", stream, 1)
+            .await
+            .expect("subscribe before split");
+    }
+    let table = manager
+        .split_shard(
+            1,
+            2,
+            b"m".to_vec(),
+            VOTERS.to_vec(),
+            Duration::from_secs(15),
+        )
+        .await
+        .expect("split");
+    for (stream, address) in pairs
+        .into_iter()
+        .chain([("es:actor:ns:z", "actor:ns:z"), ("unrelated", "unrelated")])
+    {
+        assert_eq!(
+            table.route_stream(stream),
+            table.route_address(address),
+            "{stream}"
+        );
+    }
+    for (stream, address) in pairs {
+        let SubscriptionPoll::Events(events) = reader
+            .poll_subscription("audit", stream, 1)
+            .await
+            .expect("read after split")
+        else {
+            panic!("unexpected gap");
+        };
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].address, address);
+        reader
+            .ack_subscription("audit", stream, 1)
+            .await
+            .expect("ack after split");
+    }
+    manager
+        .merge_shards(1, 2, Duration::from_secs(15))
+        .await
+        .expect("merge");
+    for (stream, _) in pairs {
+        assert_eq!(
+            reader
+                .stream_revision(stream)
+                .await
+                .expect("revision after merge"),
+            1
+        );
+        assert_eq!(
+            reader
+                .poll_subscription("audit", stream, 1)
+                .await
+                .expect("cursor after merge"),
+            SubscriptionPoll::Events(vec![])
+        );
+    }
+    for node in nodes {
+        node.shutdown().await;
+    }
+}
+
+async fn append_actor_fact(writer: &DynDurableHost, address: &str, stream: &str) {
+    let owner = writer
+        .claim_owner(address, "worker", 1)
+        .await
+        .expect("claim");
+    writer
+        .admit(&AdmitRequest {
+            address: address.to_owned(),
+            receipt_key: format!("cmd:{address}"),
+            codec: "json/v1".into(),
+            payload: vec![1],
+            policy: DeliveryPolicy::EffectivelyOnce,
+            source_id: None,
+            source_stream: None,
+            inbox_capacity: 1,
+        })
+        .await
+        .expect("admit");
+    let commit = TurnCommit {
+        address: address.to_owned(),
+        expected_seq: 1,
+        expected_revision: owner.revision,
+        owner_id: owner.owner_id,
+        owner_epoch: owner.owner_epoch,
+        kind: TurnCommitKind::Commit {
+            schema_version: 1,
+            next_snapshot: vec![1],
+            cached_reply: None,
+            operation_key: None,
+            facts: vec![FactSpec {
+                stream_id: stream.to_owned(),
+                schema_version: 1,
+                payload: vec![42],
+            }],
+            effects: vec![],
+        },
+        receipt_ttl: None,
+    };
+    writer.complete_turn(commit).await.expect("commit fact");
+}
+
+#[tokio::test]
+async fn single_shard_keeps_legacy_actor_stream_history() {
+    let temp = TempDir::new().expect("tempdir");
+    let (nodes, _stores, _pki) = start_redb_cluster(&temp, "legacy-cl", vec![0]).await;
+    let host = DynDurableHost::new(ClusterDurableHost::new(
+        nodes[0].clone(),
+        ShardRouter::single(0),
+    ));
+    for (address, stream) in [
+        ("actor:ledger:k", "stream:ledger:k"),
+        ("bare", "stream:bare"),
+    ] {
+        append_actor_fact(&host, address, stream).await;
+        let resolved = host.actor_stream_id(address, stream.to_owned());
+        assert_eq!(host.stream_revision(&resolved).await.expect("history"), 1);
+    }
+    for node in nodes {
+        node.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn durable_actor_stream_replays_on_the_actor_shard() {
+    let temp = TempDir::new().expect("tempdir");
+    let (nodes, _stores, _pki) = start_redb_cluster(&temp, "fact-cl", vec![0, 1]).await;
+    let router = ShardRouter::new([0, 1]);
+    let writer = DynDurableHost::new(ClusterDurableHost::new(nodes[0].clone(), router.clone()));
+    let reader = ClusterDurableHost::new(nodes[1].clone(), router.clone());
+
+    // Exercise both DurableActorsConfig::default() and .namespace("ledger").
+    // Pick keys whose stream ID would hash to a different shard if routed verbatim.
+    for (actor_prefix, stream_prefix) in [("actor:", "stream:"), ("ledger:", "stream:ledger:")] {
+        let (address, stream) = (0..100)
+            .map(|i| {
+                (
+                    format!("{actor_prefix}k{i}"),
+                    format!("{stream_prefix}k{i}"),
+                )
+            })
+            .find(|(a, s)| router.shard_for_address(a) != router.shard_for_address(s))
+            .expect("different hash buckets");
+        let stream = writer.actor_stream_id(&address, stream);
+        append_actor_fact(&writer, &address, &stream).await;
+        assert_eq!(
+            reader.stream_revision(&stream).await.expect("revision"),
+            1,
+            "{address} / {stream}"
+        );
+        assert_eq!(
+            router.shard_for_stream(&stream),
+            router.shard_for_address(&address)
+        );
+        reader
+            .register_subscription("subscriber", &stream, 1)
+            .await
+            .expect("subscribe");
+        let SubscriptionPoll::Events(events) = reader
+            .poll_subscription("subscriber", &stream, 1)
+            .await
+            .expect("poll")
+        else {
+            panic!("unexpected gap");
+        };
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].address, address);
+        assert_eq!(events[0].payload, vec![42]);
+    }
+
+    // These actors would otherwise share a stream despite different addresses.
+    let id = String::from("stream:ledger:k");
+    let namespaced = writer.actor_stream_id("ledger:k", id.clone());
+    assert_eq!(
+        writer.actor_stream_id("bare", "stream:bare".into()),
+        "es:bare"
+    );
+    assert_eq!(
+        writer.actor_stream_id("ledger:k", "stream:audit:k".into()),
+        "stream:audit:k"
+    );
+    let compound = writer.actor_stream_id("actor:ledger:k", id.clone());
+    assert_eq!(namespaced, id);
+    assert_eq!(compound, address_stream_id("actor:ledger:k"));
+    append_actor_fact(&writer, "actor:ledger:k", &compound).await;
+    assert_eq!(
+        reader.stream_revision(&compound).await.expect("compound"),
+        1
+    );
+    assert_eq!(
+        reader.stream_revision(&namespaced).await.expect("ledger"),
+        0
+    );
+
+    // Low-level callers may supply custom stream names. Refuse an impossible
+    // cross-shard guard even on a turn that appends no facts.
+    let other = (0..100)
+        .map(|n| format!("other-{n}"))
+        .find(|id| router.shard_for_stream(id) != router.shard_for_address("actor:ledger:k"))
+        .expect("another shard");
+    let reject = TurnCommit {
+        address: "actor:ledger:k".into(),
+        expected_seq: 2,
+        expected_revision: 1,
+        owner_id: "worker".into(),
+        owner_epoch: 1,
+        kind: TurnCommitKind::Reject {
+            cached_rejection: vec![],
+        },
+        receipt_ttl: None,
+    };
+    assert!(matches!(
+        writer
+            .complete_turn_guarded(reject, &[], Some(&StreamRevisionGuard::new(other, 0)))
+            .await,
+        Err(DurableError::InvalidArgument(_))
+    ));
+    for node in nodes {
+        node.shutdown().await;
+    }
 }
 
 #[tokio::test]

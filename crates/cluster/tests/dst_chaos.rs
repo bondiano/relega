@@ -10,7 +10,7 @@
 //! - Complete workload mix (`Admit` duplicates/conflicts, `Claim`/`Begin`/`Finish`/`Fail`/`Ack`,
 //!   replicated delivery `ClaimIntent`/`ReleaseIntentClaim`/`MarkIntentUnknown`/`ReconcileIntent`,
 //!   `DeadLetterHead`/`ResetAttempts`/`ReplayDeadLetter`, `AtomicBatch`, `Drain`/`Activate`/`Abort`/`Recover`,
-//!   `PruneReceipts`/`PruneCommitted`, `Compact`, `ReadIndex`, `LeaderLease`),
+//!   `PruneReceipts`/`PruneCommitted`, `Compact`, quorum `ReadIndex`),
 //! - Chained live reconfigurations `3 -> 5 -> 3 -> 3` with 2-of-5 simultaneous crashes & disk replacement,
 //! - Incremental Porcupine linearizability oracle on EVERY `Action::Applied { local: true }` and
 //!   `Action::ReadReady`, bounded-memory invariants, post-heal finite-tick liveness/convergence,
@@ -607,10 +607,10 @@ fn run_vopr_seed(seed: u64, steps: usize, mask: FaultMask, use_lease: bool) -> (
     let mut net = Network::for_entities_with_config(VOTERS, 8, 2, cfg);
     let mut oracle = VoprOracle::new(VOTERS.to_vec(), 8, 2);
 
-    // Independent per-node clock drift (±15% when testing clock-free ReadIndex, modest ±2% for leases).
+    // Independent per-node clock drift (±15%) for both configurations.
     if mask.clock_and_freeze {
         for &n in &VOTERS {
-            let max_ppm = if use_lease { 20_000 } else { 150_000 };
+            let max_ppm = 150_000_i64;
             let raw = i64::try_from(rng.range(usize::try_from(max_ppm * 2 + 1).expect("fit")))
                 .expect("i64")
                 - max_ppm;
@@ -735,10 +735,10 @@ fn run_vopr_seed(seed: u64, steps: usize, mask: FaultMask, use_lease: bool) -> (
             let idx = rng.range(3);
             let node = VOTERS[idx];
             if !crashed[idx] {
-                if rng.chance(1, 2) && !use_lease {
+                if rng.chance(1, 2) {
                     let freeze_ticks = u64::try_from(50 + rng.range(150)).expect("small");
                     net.freeze(node, freeze_ticks);
-                } else if !use_lease {
+                } else {
                     let jump = i64::try_from(rng.range(40)).expect("i64") - 20;
                     net.jump_clock(node, jump);
                 }
@@ -890,8 +890,7 @@ fn dst_vopr_256_seeds_full_fault_matrix_and_porcupine_linearizability() {
     let mut total_slots = 0_u64;
     for i in 1..=seeds {
         let seed = i.wrapping_mul(0x517C_C1B7_2722_0A95) ^ 0xA5A5_5A5A;
-        // Exercise both clock-free ReadIndex (with extreme ±15% drift + 200-tick freezes)
-        // and opt-in LeaderLease (every 8th seed) across all seeds!
+        // Exercise the legacy lease setting every eighth seed with the same faults.
         let use_lease = i % 8 == 0;
         let (reads, locals, slots) = run_with_shrinker(seed, 200, use_lease);
         total_reads += reads;

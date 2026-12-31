@@ -13,8 +13,8 @@ use relega_storage::{
     DynDurableHost, DynEntityExecutor, EntityExecutor, MemoryDurableHost, SubmitOutcome,
 };
 use relega_tokio::{
-    ActorSystem, CloseReason, DurableActors, HealthStatus, Registry, StreamReplayPlan, TopicHub,
-    TopicSubscriber,
+    ActorSystem, CloseReason, DurableActors, DurableActorsConfig, HealthStatus, Registry,
+    StreamReplayPlan, TopicHub, TopicSubscriber,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
@@ -146,26 +146,113 @@ struct Deposited {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct ZeroDeposit;
+enum InvalidDeposit {
+    Zero,
+    Overflow,
+}
 
 impl Aggregate for Ledger {
     type Command = Deposit;
     type Event = Deposited;
-    type Rejection = ZeroDeposit;
+    type Rejection = InvalidDeposit;
 
     fn decide(&self, command: &Self::Command) -> Result<Self::Event, Self::Rejection> {
         if command.0 == 0 {
-            return Err(ZeroDeposit);
+            return Err(InvalidDeposit::Zero);
         }
         Ok(Deposited {
             amount: command.0,
-            total: self.total + command.0,
+            total: self
+                .total
+                .checked_add(command.0)
+                .ok_or(InvalidDeposit::Overflow)?,
         })
     }
 
     fn evolve(&self, event: &Self::Event) -> Self {
         Self { total: event.total }
     }
+}
+
+#[tokio::test]
+async fn durable_actors_recompute_after_ownership_returns_to_cached_worker() {
+    let host = DynDurableHost::new(MemoryDurableHost::default());
+    let (commits, mut observed) = mpsc::unbounded_channel();
+    let start = |id: &str| {
+        let commits = commits.clone();
+        DurableActors::<Ledger>::builder_default(host.clone())
+            .config(DurableActorsConfig {
+                worker_id: id.into(),
+                ..Default::default()
+            })
+            .reply_extractor(|ev| Some(ev.total.to_string().into_bytes()))
+            .on_committed(move |ctx| {
+                commits
+                    .send((ctx.seq(), ctx.state().total))
+                    .expect("observe commit");
+            })
+            .start()
+            .expect("start worker")
+    };
+    let a = start("worker-a");
+    let b = start("worker-b");
+
+    // A retains its original session while B takes ownership and commits a deposit.
+    for (worker, cmd) in [(&a, "one"), (&b, "two"), (&a, "three")] {
+        let result = worker
+            .submit("acct", cmd, Deposit(1))
+            .await
+            .expect("submit");
+        assert!(matches!(
+            result,
+            SubmitOutcome::Committed {
+                duplicate: false,
+                ..
+            }
+        ));
+    }
+
+    assert_eq!(a.read_state("acct").await.expect("snapshot").total, 3);
+    let duplicate = b.submit("acct", "three", Deposit(1)).await.expect("retry");
+    assert!(matches!(
+        duplicate,
+        SubmitOutcome::Committed {
+            seq: 3,
+            reply: Some(ref reply),
+            duplicate: true,
+            ..
+        } if reply == b"3"
+    ));
+    // B still has 2 cached. This deposit only overflows on the current state (3).
+    let refused = b
+        .submit("acct", "overflow", Deposit(u64::MAX - 2))
+        .await
+        .expect("refusal");
+    assert_eq!(
+        refused,
+        SubmitOutcome::Rejected {
+            rejection: InvalidDeposit::Overflow
+        }
+    );
+    assert_eq!(b.read_state("acct").await.expect("after refusal").total, 3);
+
+    for seq in 1..=3 {
+        assert_eq!(observed.try_recv().expect("commit hook"), (seq, seq));
+    }
+    assert!(observed.is_empty());
+    let replay = a.plan_replay("sub", "acct", Some(0)).await.expect("replay");
+    assert_eq!(
+        replay,
+        StreamReplayPlan::Replay {
+            current_cursor: 3,
+            events: (1..=3)
+                .map(|total| (total, Deposited { amount: 1, total }))
+                .collect(),
+        }
+    );
+    let system = ActorSystem::new();
+    system.register("a", a).register("b", b);
+    assert!(system.shutdown(Duration::from_secs(2)).await);
 }
 
 #[tokio::test]
@@ -223,7 +310,7 @@ async fn durable_actors_dyn_host_entity_executor_replay_and_compaction() {
     assert_eq!(
         rej,
         SubmitOutcome::Rejected {
-            rejection: ZeroDeposit
+            rejection: InvalidDeposit::Zero
         }
     );
 

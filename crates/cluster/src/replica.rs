@@ -110,8 +110,8 @@ struct PendingWrite {
 }
 
 /// Protocol state of one process for one partition with pipelined Multi-Paxos steady-state
-/// leadership (1-RTT commits across a sliding window), clock-free quorum `ReadIndex` +
-/// optional `LeaderLease`, unique [`ProposalId`] tracking, non-blocking liveness probes,
+/// leadership (1-RTT commits across a sliding window), clock-free quorum `ReadIndex`,
+/// unique [`ProposalId`] tracking, non-blocking liveness probes,
 /// dynamic Joint Consensus membership, incremental WAL persistence, and safe compaction.
 ///
 /// A driver serializes calls to [`Self::step`]. While a write is in flight,
@@ -139,9 +139,6 @@ pub struct Replica {
     probes: probes::Checks,
     sequence: u64,
     proposal_seq: u64,
-    now_tick: u64,
-    lease_until_tick: u64,
-    lease_commit_slot: u64,
     halted: bool,
     /// Volatile Multi-Paxos steady-state ballot established by a Phase 1 `Promise` quorum
     /// in the current voter configuration (reset on restart, conflict, Learn, or reconfig).
@@ -184,9 +181,6 @@ impl Replica {
             probes: probes::Checks::default(),
             sequence: 0,
             proposal_seq: 0,
-            now_tick: 0,
-            lease_until_tick: 0,
-            lease_commit_slot: 0,
             halted: false,
             steady_ballot: None,
             last_steady_slot: 0,
@@ -242,7 +236,7 @@ impl Replica {
     }
 
     /// Volatile Multi-Paxos steady-state leader ballot, if this voter currently holds
-    /// a Phase-1 quorum lease for 1-RTT pipelined commits.
+    /// a ballot established by a Phase-1 quorum for 1-RTT pipelined commits.
     #[must_use]
     pub const fn steady_leader(&self) -> Option<Ballot> {
         self.steady_ballot
@@ -449,7 +443,6 @@ impl Replica {
                     self.ready_reads.clear();
                     self.probes.clear();
                     self.steady_ballot = None;
-                    self.lease_until_tick = 0;
                     out.push(Action::Halted);
                     return out;
                 }
@@ -466,11 +459,7 @@ impl Replica {
                 }
                 self.try_flush_commits(&mut out);
             }
-            Event::Tick(now) => {
-                if now > self.now_tick {
-                    self.now_tick = now;
-                }
-            }
+            Event::Tick(_) => return out,
             Event::Propose(command) => {
                 if !self.enqueue_proposal(None, command, &mut out) {
                     return out;
@@ -551,11 +540,6 @@ impl Replica {
                 self.handle_propose_with_id(proposal_id, command, out);
             }
             Event::ReadIndex(read_id) => self.handle_read_index(read_id, out),
-            Event::Tick(now) => {
-                if now > self.now_tick {
-                    self.now_tick = now;
-                }
-            }
             Event::Timeout(id) => {
                 self.probe_timeout(id, out);
                 self.timeout(id, out);
@@ -602,7 +586,6 @@ impl Replica {
                     && self.machine.config().is_member(target)
                 {
                     self.steady_ballot = None;
-                    self.lease_until_tick = 0;
                     self.known_leader_hint = Some(target);
                     out.push(Action::Send {
                         to: target,
@@ -613,7 +596,7 @@ impl Replica {
                     });
                 }
             }
-            Event::Persisted(_) | Event::StorageFailed(_) => {}
+            Event::Tick(_) | Event::Persisted(_) | Event::StorageFailed(_) => {}
         }
     }
 
@@ -662,19 +645,11 @@ impl Replica {
             // `at_slot = max(last_slot, last_steady_slot)` guarantees `ReadReady` never
             // returns a stale slot behind a pipelined in-flight commit.
             let at_slot = self.last_slot().max(self.last_steady_slot);
-            if self.config.leader_lease_ticks.is_some()
-                && self.now_tick < self.lease_until_tick
-                && self.last_slot() >= at_slot
-                && at_slot >= self.lease_commit_slot
-            {
-                self.ready_reads.push((read_id, at_slot));
-                self.flush_ready_reads(out);
-                return;
-            }
+            // A previous quorum cannot rule out a higher ballot on other voters.
+            // Every read needs fresh evidence, even if a legacy lease is configured.
             let mut acks = BTreeSet::new();
             acks.insert(self.worker.node);
             if self.machine.config().is_quorum(&acks) {
-                self.refresh_lease(at_slot);
                 self.ready_reads.push((read_id, at_slot));
                 self.flush_ready_reads(out);
                 return;
@@ -709,7 +684,6 @@ impl Replica {
 
     fn clear_steady_leadership(&mut self) {
         self.steady_ballot = None;
-        self.lease_until_tick = 0;
         if !self.pending_reads.is_empty() {
             let displaced = mem::take(&mut self.pending_reads);
             for read_id in displaced.into_keys() {
@@ -735,13 +709,6 @@ impl Replica {
         if self.rounds.is_empty() {
             let prop_id = self.next_proposal_id();
             self.submit_verified_proposal(prop_id, Command::Barrier, false, 0, out);
-        }
-    }
-
-    fn refresh_lease(&mut self, commit_slot: u64) {
-        if let Some(lease) = self.config.leader_lease_ticks {
-            self.lease_until_tick = self.now_tick.saturating_add(lease);
-            self.lease_commit_slot = self.lease_commit_slot.max(commit_slot);
         }
     }
 
@@ -1005,7 +972,6 @@ impl Replica {
                     completed = self.pending_reads.remove(read_id);
                 }
                 if let Some(done) = completed {
-                    self.refresh_lease(done.at_slot);
                     self.ready_reads.push((*read_id, done.at_slot));
                     self.flush_ready_reads(out);
                 }
@@ -1132,7 +1098,6 @@ impl Replica {
                     }
                 }
                 if let Some((prop_id, cmd)) = chosen {
-                    self.refresh_lease(slot);
                     self.decided_buffer
                         .entry(slot)
                         .or_insert((prop_id, cmd, None));

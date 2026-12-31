@@ -1,6 +1,7 @@
 //! Serializable replicated-log command and linearizable `ReadIndex` query protocol
 //! for `relega-cluster-store`.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -27,6 +28,23 @@ pub const DIRTY_FLAG_INBOX: u8 = 1 << 0;
 pub const DIRTY_FLAG_OUTBOX: u8 = 1 << 1;
 /// Dirty-key bitmask flag: address has an active durable schedule due or scheduled.
 pub const DIRTY_FLAG_TIMER: u8 = 1 << 2;
+
+/// Tx2 appends facts on the actor shard. Use that same key for queries, subscription
+/// updates and range migration, without changing the persistent stream identifier.
+pub(crate) fn stream_routing_key(stream_id: &str) -> Cow<'_, str> {
+    if let Some(address) = stream_id.strip_prefix("es:") {
+        return Cow::Borrowed(address);
+    }
+    if let Some(key) = stream_id.strip_prefix("stream:") {
+        // DurableActors omits the default "actor:" prefix. Namespaced IDs
+        // and DurableRunner normally include the entire address.
+        if key.contains(':') {
+            return Cow::Borrowed(key);
+        }
+        return Cow::Owned(format!("actor:{key}"));
+    }
+    Cow::Borrowed(stream_id)
+}
 
 /// Deterministic mapping from actor/stream keys to active cluster shard IDs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,15 +96,11 @@ impl ShardRouter {
 
     /// Deterministic shard owning `stream_id`.
     ///
-    /// Per-address event streams (`es:<address>`) automatically co-locate with `<address>`
+    /// Per-address event streams and `DurableActors` streams co-locate with their actor
     /// so `complete_turn_guarded` + `StreamRevisionGuard` execute inside one shard slot.
     #[must_use]
     pub fn shard_for_stream(&self, stream_id: &str) -> usize {
-        if let Some(addr) = stream_id.strip_prefix("es:") {
-            self.shard_for_address(addr)
-        } else {
-            self.shard_for_address(stream_id)
-        }
+        self.shard_for_address(&stream_routing_key(stream_id))
     }
 }
 

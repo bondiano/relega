@@ -16,7 +16,8 @@ use relega_storage::{
     DurableReceipt, EffectStatus, InboxEntry, OutboxRecord, ReconcileAction, ReplaySnapshot,
     RetentionPolicy, ScheduleOp, ScheduleRecord, ScheduleSpec, StorageError, StreamEvent,
     StreamRevisionGuard, SubscriberRetentionMode, SubscriptionPoll, SystemClock, TurnCommit,
-    TurnFailure, VerifiedCheckpoint, validate_stream_guard_facts,
+    TurnCommitKind, TurnFailure, VerifiedCheckpoint, address_stream_id,
+    validate_stream_guard_facts,
 };
 
 use tokio::time::sleep;
@@ -24,7 +25,7 @@ use tokio::time::sleep;
 use crate::metadata::{MetadataClient, RoutingTable};
 use crate::protocol::{
     DURABLE_LOG_NAMESPACE, DurableLogOp, DurableQuery, DurableQueryReply, DurableReply,
-    RetentionPruneReport, ShardRouter, WireDurableError, duration_ms,
+    RetentionPruneReport, ShardRouter, WireDurableError, duration_ms, stream_routing_key,
 };
 
 const DEFAULT_OP_DEADLINE: Duration = Duration::from_secs(5);
@@ -201,10 +202,6 @@ impl<C: Clock> ClusterDurableHost<C> {
         })
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "fenced epoch retry loop refreshes Metadata Shard 0 on ShardMoved across online split/merge"
-    )]
     async fn propose_for_key(
         &self,
         routing_key: &str,
@@ -216,6 +213,7 @@ impl<C: Clock> ClusterDurableHost<C> {
         }
         let started = Instant::now();
         let mut need_refresh = false;
+        let mut redirected_from = None;
         loop {
             let remaining = self.deadline.saturating_sub(started.elapsed());
             if remaining.is_zero() {
@@ -235,7 +233,7 @@ impl<C: Clock> ClusterDurableHost<C> {
                 let shard = self.router.shard_for_address(routing_key);
                 return self.propose_op(shard, op).await;
             };
-            let Some(desc) = table.route_address(routing_key) else {
+            let Some(desc) = table.route_after_redirect(routing_key, redirected_from) else {
                 need_refresh = true;
                 sleep(Duration::from_millis(15).min(remaining)).await;
                 continue;
@@ -278,18 +276,14 @@ impl<C: Clock> ClusterDurableHost<C> {
                             epoch,
                             hint_voters,
                         }) => {
+                            redirected_from =
+                                (hint_shard != desc.shard_id).then_some(desc.shard_id);
                             if !hint_voters.is_empty() {
                                 self.node.register_shard_voters_hint(
                                     hint_shard,
                                     epoch,
                                     hint_voters,
                                 );
-                            }
-                            need_refresh = true;
-                            let pause = Duration::from_millis(15)
-                                .min(self.deadline.saturating_sub(started.elapsed()));
-                            if !pause.is_zero() {
-                                sleep(pause).await;
                             }
                         }
                         DurableReply::Err(err) => return Err(err.into()),
@@ -300,15 +294,14 @@ impl<C: Clock> ClusterDurableHost<C> {
                     ClusterError::UnknownShard(_)
                     | ClusterError::NotVoter(_)
                     | ClusterError::ShardMoved { .. },
-                ) => {
-                    need_refresh = true;
-                    let pause = Duration::from_millis(15)
-                        .min(self.deadline.saturating_sub(started.elapsed()));
-                    if !pause.is_zero() {
-                        sleep(pause).await;
-                    }
-                }
+                ) => {}
                 Err(err) => return Err(map_cluster_err(&err)),
+            }
+            need_refresh = true;
+            let pause =
+                Duration::from_millis(15).min(self.deadline.saturating_sub(started.elapsed()));
+            if !pause.is_zero() {
+                sleep(pause).await;
             }
         }
     }
@@ -318,8 +311,8 @@ impl<C: Clock> ClusterDurableHost<C> {
         stream_id: &str,
         op: DurableLogOp,
     ) -> Result<DurableReply, DurableError> {
-        let routing_key = stream_id.strip_prefix("es:").unwrap_or(stream_id);
-        self.propose_for_key(routing_key, op).await
+        let routing_key = stream_routing_key(stream_id);
+        self.propose_for_key(&routing_key, op).await
     }
 
     async fn query_op(
@@ -358,6 +351,7 @@ impl<C: Clock> ClusterDurableHost<C> {
         }
         let started = Instant::now();
         let mut need_refresh = false;
+        let mut redirected_from = None;
         loop {
             let remaining = self.deadline.saturating_sub(started.elapsed());
             if remaining.is_zero() {
@@ -377,7 +371,7 @@ impl<C: Clock> ClusterDurableHost<C> {
                 let shard = self.router.shard_for_address(routing_key);
                 return self.query_op(shard, query).await;
             };
-            let Some(desc) = table.route_address(routing_key) else {
+            let Some(desc) = table.route_after_redirect(routing_key, redirected_from) else {
                 need_refresh = true;
                 sleep(Duration::from_millis(15).min(remaining)).await;
                 continue;
@@ -416,18 +410,14 @@ impl<C: Clock> ClusterDurableHost<C> {
                             epoch,
                             hint_voters,
                         }) => {
+                            redirected_from =
+                                (hint_shard != desc.shard_id).then_some(desc.shard_id);
                             if !hint_voters.is_empty() {
                                 self.node.register_shard_voters_hint(
                                     hint_shard,
                                     epoch,
                                     hint_voters,
                                 );
-                            }
-                            need_refresh = true;
-                            let pause = Duration::from_millis(15)
-                                .min(self.deadline.saturating_sub(started.elapsed()));
-                            if !pause.is_zero() {
-                                sleep(pause).await;
                             }
                         }
                         DurableQueryReply::Err(err) => return Err(err.into()),
@@ -438,15 +428,14 @@ impl<C: Clock> ClusterDurableHost<C> {
                     ClusterError::UnknownShard(_)
                     | ClusterError::NotVoter(_)
                     | ClusterError::ShardMoved { .. },
-                ) => {
-                    need_refresh = true;
-                    let pause = Duration::from_millis(15)
-                        .min(self.deadline.saturating_sub(started.elapsed()));
-                    if !pause.is_zero() {
-                        sleep(pause).await;
-                    }
-                }
+                ) => {}
                 Err(err) => return Err(map_cluster_err(&err)),
+            }
+            need_refresh = true;
+            let pause =
+                Duration::from_millis(15).min(self.deadline.saturating_sub(started.elapsed()));
+            if !pause.is_zero() {
+                sleep(pause).await;
             }
         }
     }
@@ -456,8 +445,8 @@ impl<C: Clock> ClusterDurableHost<C> {
         stream_id: &str,
         query: DurableQuery,
     ) -> Result<DurableQueryReply, DurableError> {
-        let routing_key = stream_id.strip_prefix("es:").unwrap_or(stream_id);
-        self.query_for_key(routing_key, query).await
+        let routing_key = stream_routing_key(stream_id);
+        self.query_for_key(&routing_key, query).await
     }
 
     /// Query up to `limit` dirty `(address, flags)` keys on `shard` via linearizable `ReadIndex`
@@ -558,6 +547,21 @@ impl<C: Clock> ClusterDurableHost<C> {
 }
 
 impl<C: Clock> DurableHost for ClusterDurableHost<C> {
+    fn actor_stream_id(&self, address: &str, configured: String) -> String {
+        // "stream:ledger:k" can mean namespace "ledger", key "k", or the
+        // default namespace with key "ledger:k". Only the caller knows which.
+        // Preserve historical IDs when no routing is needed. Only disambiguate
+        // the two automatic formats, leaving custom stream prefixes intact.
+        if (self.metadata.is_some() || self.router.shards().len() > 1)
+            && let Some(key) = configured.strip_prefix("stream:")
+            && ((key.contains(':') && address.strip_prefix("actor:") == Some(key))
+                || (!key.contains(':') && key == address))
+        {
+            return address_stream_id(address);
+        }
+        configured
+    }
+
     async fn claim_owner(
         &self,
         address: &str,
@@ -688,6 +692,30 @@ impl<C: Clock> DurableHost for ClusterDurableHost<C> {
         stream_guard: Option<&StreamRevisionGuard>,
     ) -> Result<AckStatus, DurableError> {
         validate_stream_guard_facts(stream_guard, &commit.kind)?;
+        // A single Tx2 cannot touch another shard. Range routing also requires
+        // equal keys so that a later split cannot separate a fact from its actor.
+        let check_stream = |stream: &str| {
+            let colocated = if self.metadata.is_some() {
+                stream_routing_key(stream) == commit.address
+            } else {
+                self.router.shard_for_stream(stream)
+                    == self.router.shard_for_address(&commit.address)
+            };
+            if !colocated {
+                return Err(DurableError::InvalidArgument(format!(
+                    "stream {stream:?} does not route with actor {:?}",
+                    commit.address
+                )));
+            }
+            Ok(())
+        };
+        if let Some(guard) = stream_guard {
+            check_stream(&guard.stream_id)?;
+        } else if let TurnCommitKind::Commit { facts, .. } = &commit.kind {
+            for fact in facts {
+                check_stream(&fact.stream_id)?;
+            }
+        }
         let addr = commit.address.clone();
         match self
             .propose_for_key(

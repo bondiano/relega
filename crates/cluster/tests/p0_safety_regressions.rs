@@ -762,83 +762,114 @@ fn pipelined_multi_paxos_commits_32_slots_concurrently_without_retry() {
 }
 
 #[test]
-fn read_index_and_leader_lease_linearize_with_zero_wal_writes() {
-    let cfg = ReplicaConfig {
-        leader_lease_ticks: Some(20),
-        ..ReplicaConfig::default()
-    };
-    let mut net = Network::for_entities_with_config(VOTERS, 8, 2, cfg);
-    let key = ChatKey::entity(40, 1);
+fn read_index_requires_fresh_quorum_without_appending_log_slots() {
+    for leader_lease_ticks in [None, Some(20)] {
+        let cfg = ReplicaConfig {
+            leader_lease_ticks,
+            ..ReplicaConfig::default()
+        };
+        let mut net = Network::for_entities_with_config(VOTERS, 8, 2, cfg);
+        let key = ChatKey::entity(40, 1);
+        assert_eq!(
+            decide_on(&mut net, 1, Command::enqueue(key, 1, vec![1])),
+            Outcome::Admitted(1)
+        );
+        let leader = Worker { node: 1, boot: 1 };
+        let base_slot = net.replica(0, 1).expect("leader").last_slot();
+        for seq in 1..=2 {
+            let read = ReadId::new(leader, seq);
+            net.read_index(0, 1, read);
+            assert!(net.take_observations().is_empty(), "must wait for quorum");
+            assert!(net.run(128));
+            assert!(net.take_observations().into_iter().any(|(_, w, a)| {
+                w == leader && matches!(a, Action::ReadReady { read_id, at_slot } if read_id == read && at_slot == base_slot)
+            }));
+            assert_eq!(net.replica(0, 1).expect("leader").last_slot(), base_slot);
+        }
 
-    assert_eq!(
-        decide_on(
-            &mut net,
-            1,
-            Command::enqueue(key.clone(), 1, b"v1".to_vec())
-        ),
-        Outcome::Admitted(1)
-    );
-    let slot_before = net.replica(0, 1).expect("v1").last_slot();
+        // Even after the configured legacy interval, an isolated voter cannot read.
+        net.advance(25);
+        net.isolate(1);
+        let read = ReadId::new(leader, 3);
+        net.read_index(0, 1, read);
+        net.advance(20);
+        assert!(!net.take_observations().into_iter().any(|(_, w, a)| {
+            w == leader && matches!(a, Action::ReadReady { read_id, .. } if read_id == read)
+        }));
+    }
+}
 
-    // 1. Quorum ReadIndex (via ReadHeartbeat/ReadHeartbeatAck) writes ZERO WAL slots.
-    let w1 = Worker { node: 1, boot: 1 };
-    let r1 = ReadId::new(w1, 1);
-    let mut no_lease_net = Network::for_entities(VOTERS, 8, 2);
-    assert_eq!(
-        decide_on(
-            &mut no_lease_net,
-            1,
-            Command::enqueue(key.clone(), 1, b"v1".to_vec())
-        ),
-        Outcome::Admitted(1)
-    );
-    let base_slot = no_lease_net.replica(0, 1).expect("v1").last_slot();
-    no_lease_net.read_index(0, 1, r1);
-    assert!(no_lease_net.run(128));
-    let ready: Vec<(ReadId, u64)> = no_lease_net
-        .take_observations()
-        .into_iter()
-        .filter_map(|(_, w, a)| match a {
-            Action::ReadReady { read_id, at_slot } if w.node == 1 => Some((read_id, at_slot)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(ready, vec![(r1, base_slot)]);
-    assert_eq!(
-        no_lease_net.replica(0, 1).expect("v1").last_slot(),
-        base_slot,
-        "ReadIndex MUST NOT write any WAL slot"
-    );
+#[test]
+fn single_voter_is_its_own_fresh_read_quorum() {
+    let mut net = Network::for_entities([1], 8, 2);
+    assert_eq!(decide_on(&mut net, 1, Command::Barrier), Outcome::Barrier);
+    let read = ReadId::new(Worker { node: 1, boot: 1 }, 1);
+    net.read_index(0, 1, read);
+    assert!(matches!(
+        net.take_observations().as_slice(),
+        [(_, _, Action::ReadReady { read_id, at_slot: 1 })] if *read_id == read
+    ));
+}
 
-    // 2. LeaderLease serves ReadIndex locally in 0 RTT while within lease window,
-    //    and falls back to quorum heartbeat after lease expires.
-    let r10 = ReadId::new(w1, 10);
-    net.read_index(0, 1, r10);
-    let _ = net.step();
-    let lease_ready: Vec<(ReadId, u64)> = net
-        .take_observations()
-        .into_iter()
-        .filter_map(|(_, w, a)| match a {
-            Action::ReadReady { read_id, at_slot } if w.node == 1 => Some((read_id, at_slot)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(lease_ready, vec![(r10, slot_before)]);
-    assert_eq!(net.replica(0, 1).expect("v1").last_slot(), slot_before);
+#[test]
+fn isolated_leader_must_not_serve_stale_read_after_new_leader_commits() {
+    for leader_lease_ticks in [None, Some(8)] {
+        let cfg = ReplicaConfig {
+            leader_lease_ticks,
+            ..ReplicaConfig::default()
+        };
+        let mut net = Network::for_entities_with_config(VOTERS, 8, 2, cfg);
+        let key = ChatKey::entity(40, 2);
+        let old_leader = Worker { node: 1, boot: 1 };
+        net.propose(0, 1, Command::enqueue(key.clone(), 1, vec![1]));
+        net.advance(50);
+        let _ = net.take_observations();
 
-    // Advance past lease expiry (25 ticks > 20 ticks), isolate node 1 -> ReadIndex must block!
-    let r11 = ReadId::new(w1, 11);
-    net.advance(25);
-    net.isolate(1);
-    net.read_index(0, 1, r11);
-    net.advance(20);
-    let stale_ready = net.take_observations().into_iter().any(|(_, w, a)| {
-        w.node == 1 && matches!(a, Action::ReadReady { read_id, .. } if read_id == r11)
-    });
-    assert!(
-        !stale_ready,
-        "expired lease on isolated leader MUST NOT serve stale linearizable read"
-    );
+        // Overlap the last heartbeat with the next ballot, then isolate the old leader.
+        let warm = ReadId::new(old_leader, 1);
+        net.read_index(0, 1, warm);
+        net.advance(1);
+        net.propose(0, 2, Command::enqueue(key, 2, vec![2]));
+        net.advance(1);
+        assert!(net.take_observations().into_iter().any(|(_, w, a)| {
+            w == old_leader
+                && matches!(a, Action::ReadReady { read_id, at_slot: 1 } if read_id == warm)
+        }));
+        net.isolate(1);
+        net.advance(7);
+        assert!(net.take_observations().into_iter().any(|(_, w, a)| {
+            w.node == 2
+                && matches!(
+                    a,
+                    Action::Applied {
+                        local: true,
+                        slot: 2,
+                        outcome: Outcome::Admitted(2),
+                        ..
+                    }
+                )
+        }));
+
+        // The second read starts strictly after the new write completed.
+        let read = ReadId::new(old_leader, 2);
+        net.read_index(0, 1, read);
+        net.advance(5);
+        assert!(
+            !net.take_observations().into_iter().any(|(_, w, a)| {
+                w == old_leader && matches!(a, Action::ReadReady { read_id, .. } if read_id == read)
+            }),
+            "isolated leader served stale data with leader_lease_ticks={leader_lease_ticks:?}"
+        );
+
+        net.heal();
+        net.sync(0, 1);
+        let fresh = ReadId::new(Worker { node: 2, boot: 1 }, 3);
+        net.read_index(0, 2, fresh);
+        net.advance(50);
+        assert!(net.take_observations().into_iter().any(|(_, w, a)| {
+            w.node == 2 && matches!(a, Action::ReadReady { read_id, at_slot } if read_id == fresh && at_slot >= 2)
+        }));
+    }
 }
 
 #[test]

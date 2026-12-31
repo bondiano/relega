@@ -610,7 +610,7 @@ async fn read_index_performs_zero_wal_appends_and_zero_fsyncs_on_steady_leader()
 }
 
 #[tokio::test]
-async fn leader_lease_serves_linearizable_reads_with_zero_wal_and_fsync() {
+async fn legacy_lease_setting_keeps_quorum_reads_free_of_wal_and_fsync() {
     let temp = TempDir::new().expect("tempdir");
     let pki = generate_cluster_pki("p2-lease", &VOTERS);
     let mut nodes = Vec::with_capacity(3);
@@ -657,12 +657,12 @@ async fn leader_lease_serves_linearizable_reads_with_zero_wal_and_fsync() {
         let view = n1
             .read_chat_quorum(0, key.clone(), DEADLINE)
             .await
-            .expect("lease read")
+            .expect("quorum read")
             .expect("chat exists");
         assert_eq!(view.inbox.len(), 1);
     }
     let after = n1.shard_disk_stats(0).expect("stats");
-    assert_eq!(before, after, "LeaderLease reads must do 0 WAL/fsync");
+    assert_eq!(before, after, "ReadIndex must do 0 WAL/fsync");
 
     for n in [n1, n2, n3] {
         n.shutdown().await;

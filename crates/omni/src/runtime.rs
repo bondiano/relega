@@ -792,8 +792,66 @@ struct OmniDurableBinding {
     host: DynDurableHost,
     owner_id: String,
     owner_epoch: u64,
-    inbox_capacity: usize,
     receipt_ttl: Option<Duration>,
+}
+
+const OMNI_TURN_CODEC: &str = "relega.omni.turn.v2";
+
+impl OmniDurableBinding {
+    // Older versions appended a local nonce. An empty turn is only an inbox
+    // reservation, so it can also be reused if its receipt predates the
+    // loaded revision (e.g. a delayed admission after receipt pruning).
+    async fn pending_slot(&self, addr: &str, revision: u64) -> Result<Option<u64>, DurableError> {
+        let Some(head) = self.host.peek_head(addr).await? else {
+            return Ok(None);
+        };
+        let suffix = head
+            .receipt_key
+            .strip_prefix(&format!("omni:{addr}:"))
+            .ok_or(DurableError::Conflict)?;
+        let mut parts = suffix.split(':');
+        let slot_revision = parts.next().and_then(|part| part.parse::<u64>().ok());
+        if head.address != addr
+            || head.codec != OMNI_TURN_CODEC
+            || !head.payload.is_empty()
+            || head.exhausted
+            || slot_revision.is_none_or(|slot| slot > revision)
+            || parts
+                .next()
+                .is_some_and(|nonce| nonce.parse::<u64>().is_err())
+            || parts.next().is_some()
+        {
+            return Err(DurableError::Conflict);
+        }
+        Ok(Some(head.seq))
+    }
+
+    async fn admit_slot(&self, addr: &str, revision: u64) -> Result<u64, DurableError> {
+        let admit = self
+            .host
+            .admit(&AdmitRequest {
+                address: addr.to_owned(),
+                receipt_key: format!("omni:{addr}:{revision}"),
+                codec: String::from(OMNI_TURN_CODEC),
+                payload: Vec::new(),
+                policy: DeliveryPolicy::AtLeastOnce,
+                source_id: None,
+                source_stream: None,
+                // Never queue a second placeholder behind a racing admission.
+                inbox_capacity: 1,
+            })
+            .await?;
+        match admit {
+            AdmitOutcome::Accepted { seq, .. } => Ok(seq),
+            AdmitOutcome::Duplicate { seq, .. } => {
+                if self.pending_slot(addr, revision).await? == Some(seq) {
+                    Ok(seq)
+                } else {
+                    Err(DurableError::SequenceMismatch)
+                }
+            }
+        }
+    }
 }
 
 type TurnSubscriber = Arc<dyn Fn(&OmniTurnUpdate) + Send + Sync>;
@@ -888,6 +946,9 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
     /// Attach a transactional [`DynDurableHost`] (`MemoryDurableHost`, `SqliteDurableHost`,
     /// `PostgresDurableHost`) so every turn commits state snapshots and outbox effects
     /// (including coalesced `OmniReply::Stream` frames) atomically under owner fencing.
+    /// The durable snapshot is authoritative. The KV copy is updated best-effort after commit.
+    /// Concurrent turns based on a superseded snapshot fail with a durable conflict.
+    /// Handlers can perform I/O, so the runtime never retries them automatically.
     #[must_use]
     pub fn with_durable_host(
         mut self,
@@ -899,7 +960,6 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
             host,
             owner_id: owner_id.into(),
             owner_epoch,
-            inbox_capacity: 512,
             receipt_ttl: Some(Duration::from_secs(3_600)),
         });
         self
@@ -939,7 +999,6 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
                 host: DynDurableHost::new(host),
                 owner_id,
                 owner_epoch,
-                inbox_capacity: 512,
                 receipt_ttl: Some(Duration::from_secs(3_600)),
             });
         }
@@ -1039,16 +1098,29 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
 
     /// Read the current persisted state for `key`, or `A::State::default()` if absent.
     pub async fn load_state(&self, key: &OmniKey) -> Result<A::State, OmniError> {
+        Ok(self.load_turn_state(key).await?.0.unwrap_or_default())
+    }
+
+    // Keep the snapshot and the revision used to compute a decision together.
+    // A KV-only snapshot is a bootstrap value until the first durable commit.
+    async fn load_turn_state(&self, key: &OmniKey) -> Result<(Option<A::State>, u64), OmniError> {
+        let addr = key.storage_key();
+        let mut revision = 0;
         if let Some(durable) = &self.durable
-            && let Some(actor) = durable.host.actor(&key.storage_key()).await?
-            && !actor.snapshot.is_empty()
+            && let Some(actor) = durable.host.actor(&addr).await?
         {
-            return Ok(serde_json::from_slice(&actor.snapshot)?);
+            revision = actor.revision;
+            if !actor.snapshot.is_empty() {
+                return Ok((Some(serde_json::from_slice(&actor.snapshot)?), revision));
+            }
         }
-        let Some(raw) = self.store.get(&key.storage_key()).await? else {
-            return Ok(A::State::default());
-        };
-        Ok(serde_json::from_slice(&raw)?)
+        let state = self
+            .store
+            .get(&addr)
+            .await?
+            .map(|raw| serde_json::from_slice(&raw))
+            .transpose()?;
+        Ok((state, revision))
     }
 
     /// Collect a live omni-channel telemetry snapshot (channel stats, active streams, `/link` bindings).
@@ -1128,7 +1200,8 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
         let _lane = self.locks.lock(key.storage_key()).await;
         let _ = self.linker.record_peer(&key, &peer).await;
 
-        let mut state = self.load_state(&key).await?;
+        let (state, revision) = self.load_turn_state(&key).await?;
+        let mut state = state.unwrap_or_default();
         let resolved_locale = self
             .i18n
             .resolve_locale(A::saved_locale(&state), peer.locale.as_deref());
@@ -1145,7 +1218,7 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
         let replies = ctx.take_replies();
         let encoded = serde_json::to_vec(&state)?;
 
-        self.persist_turn_state(&key, &peer, &encoded, &replies)
+        self.persist_turn_state(&key, revision, &peer, &encoded, &replies)
             .await?;
 
         let turn_id = self.next_turn_id.fetch_add(1, Ordering::Relaxed);
@@ -1177,12 +1250,14 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
             return Ok(Vec::new());
         }
 
-        let state = self.load_state(&key).await?;
+        let (state, mut revision) = self.load_turn_state(&key).await?;
+        let state = state.unwrap_or_default();
         let encoded = serde_json::to_vec(&state)?;
 
         for peer in &targets {
-            self.persist_turn_state(&key, peer, &encoded, &replies)
+            self.persist_turn_state(&key, revision, peer, &encoded, &replies)
                 .await?;
+            revision = revision.saturating_add(1);
             let sink = self
                 .push_sinks
                 .read()
@@ -1217,17 +1292,18 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
     async fn persist_turn_state(
         &self,
         key: &OmniKey,
+        expected_revision: u64,
         peer: &ChannelPeer,
         encoded_state: &[u8],
         replies: &[OmniReply],
     ) -> Result<(), OmniError> {
-        self.store
-            .set(&key.storage_key(), encoded_state, None)
-            .await?;
-
+        let addr = key.storage_key();
         if let Some(durable) = &self.durable {
-            let addr = key.storage_key();
+            let pending = durable.pending_slot(&addr, expected_revision).await?;
             let actor = match durable.host.actor(&addr).await? {
+                Some(existing) if existing.revision != expected_revision => {
+                    return Err(DurableError::SequenceMismatch.into());
+                }
                 Some(existing) if existing.owner_id == durable.owner_id => existing,
                 Some(existing) => {
                     let next_epoch = existing
@@ -1246,23 +1322,13 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
                         .await?
                 }
             };
-            let turn_nonce = self.next_turn_id.load(Ordering::Relaxed);
-            let receipt_key = format!("omni:{addr}:{}:{turn_nonce}", actor.revision);
-            let admit = durable
-                .host
-                .admit(&AdmitRequest {
-                    address: addr.clone(),
-                    receipt_key,
-                    codec: String::from("relega.omni.turn.v2"),
-                    payload: Vec::new(),
-                    policy: DeliveryPolicy::AtLeastOnce,
-                    source_id: None,
-                    source_stream: None,
-                    inbox_capacity: durable.inbox_capacity,
-                })
-                .await?;
-            let seq = match admit {
-                AdmitOutcome::Accepted { seq, .. } | AdmitOutcome::Duplicate { seq, .. } => seq,
+            // The previous owner could commit between our read and claim.
+            if actor.revision != expected_revision {
+                return Err(DurableError::SequenceMismatch.into());
+            }
+            let seq = match pending {
+                Some(seq) => seq,
+                None => durable.admit_slot(&addr, expected_revision).await?,
             };
             let caps = self.capabilities_for(peer.channel_ref());
             let mut effects = Vec::new();
@@ -1276,9 +1342,9 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
             let _ = durable
                 .host
                 .complete_turn(TurnCommit {
-                    address: addr,
+                    address: addr.clone(),
                     expected_seq: seq,
-                    expected_revision: actor.revision,
+                    expected_revision,
                     owner_id: actor.owner_id,
                     owner_epoch: actor.owner_epoch,
                     kind: TurnCommitKind::Commit {
@@ -1292,6 +1358,11 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
                     receipt_ttl: durable.receipt_ttl,
                 })
                 .await?;
+            // The durable host is authoritative. A failed mirror write cannot
+            // undo a committed turn or justify re-running the handler.
+            let _ = self.store.set(&addr, encoded_state, None).await;
+        } else {
+            self.store.set(&addr, encoded_state, None).await?;
         }
         Ok(())
     }
@@ -1418,9 +1489,11 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
         };
         let _ = self.linker.migrate_peers(&prior_key, &linked_key).await;
         let _ = self.linker.record_peer(&linked_key, &peer).await;
-        if prior_key != linked_key && self.store.get(&linked_key.storage_key()).await?.is_none() {
+        if prior_key != linked_key
+            && let (None, revision) = self.load_turn_state(&linked_key).await?
+        {
             let encoded = serde_json::to_vec(&prior_state)?;
-            self.persist_turn_state(&linked_key, &peer, &encoded, &[])
+            self.persist_turn_state(&linked_key, revision, &peer, &encoded, &[])
                 .await?;
         }
         let state = self.load_state(&linked_key).await?;
@@ -1477,10 +1550,11 @@ where
                 .clone()
                 .unwrap_or_else(|| ChannelPeer::web("bg", cmd.session_key.clone()));
 
-            let mut state = self
-                .load_state(&key)
+            let (state, revision) = self
+                .load_turn_state(&key)
                 .await
                 .map_err(|e| BgError::Codec(e.to_string()))?;
+            let mut state = state.unwrap_or_default();
             let resolved_locale = self
                 .i18n
                 .resolve_locale(A::saved_locale(&state), peer.locale.as_deref());
@@ -1499,7 +1573,7 @@ where
                 .await;
             let replies = ctx.take_replies();
             let encoded = serde_json::to_vec(&state).map_err(|e| BgError::Codec(e.to_string()))?;
-            self.persist_turn_state(&key, &peer, &encoded, &replies)
+            self.persist_turn_state(&key, revision, &peer, &encoded, &replies)
                 .await
                 .map_err(|e| BgError::Dispatch(e.to_string()))?;
 

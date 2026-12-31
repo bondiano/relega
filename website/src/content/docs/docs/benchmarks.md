@@ -108,9 +108,10 @@ Measured on Apple M4 Max (`rustc 1.100.1`, `--release`, real TCP + mutual TLS 1.
 | 3-voter multi-shard (64 shards `redb` / 256 shards WAL) | 188.8 ops/s (8 shards) | **1,163.4 / 1,238.4 ops/s** | 26.63 / 25.74 ms p50 | Shared `NodeGroupWal` coalescing |
 | Multi-voter concurrent writes (all 3 voters) | 45.3 ops/s | **2,889.9 ops/s** (`63.8×`) | 10.65 ms / 16.68 ms | **11.8%** degradation vs single leader (`3,276.8 ops/s`) |
 | Quorum `ReadIndex` (pure linearizable reads) | 28.0 ops/s (`Barrier`) | **6,036.8 ops/s** (`215×`) | **0.13 ms / 0.48 ms** | **`0` WAL writes, `0` `fsync`** |
-| Opt-in `LeaderLease` (local linearizable reads) | — | **44,360.2 ops/s** | **0.02 ms / 0.05 ms** | **`0` WAL writes, `0` `fsync`** |
 | 50,000-key (`544 MiB` `redb`) streaming snapshot | >16 MiB OOM/halted | **36.6 MiB/s** (`14.85 s`) | Write p99 `14.37 -> 21.43 ms` | Priority wire lanes prevent consensus head-of-line stall |
 | 10-minute continuous soak (`RELEGA_SOAK_SECS=600`) | — | **22,009 ops** | Flat under rotating partitions | **26** constant FDs, **19.3 MiB** final RSS, **11.77 MiB** disk |
+
+The v0.4.0 `LeaderLease` fast path could return stale data during a partition. Reads now require a fresh quorum even when `leader_lease_ticks` is set.
 
 ## Reproduce Locally
 

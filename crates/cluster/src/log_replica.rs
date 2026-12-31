@@ -2,7 +2,7 @@
 //!
 //! Provides a clean `#![no_std]` zero-dependency consensus log interface for external
 //! materialized state engines (such as `relega-cluster-store` backed by `redb`) while
-//! sharing the exact same pipelined Multi-Paxos, `ReadIndex`, `LeaderLease`, Joint
+//! sharing the exact same pipelined Multi-Paxos, quorum `ReadIndex`, Joint
 //! Consensus reconfiguration, and snapshot compaction core as [`Replica`].
 
 use alloc::vec::Vec;

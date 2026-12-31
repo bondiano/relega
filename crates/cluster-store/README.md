@@ -16,6 +16,16 @@ Bifrost-style ACID `redb` materialized shard storage engine, replicated [`relega
 - **`DurableSagaCoordinator` & `LedgerAccountClient`** ([`src/saga.rs`](https://github.com/bondiano/relega/blob/main/crates/cluster-store/src/saga.rs)): Orchestrated cross-shard Two-Phase-Hold (`Reserve -> Confirm / Compensate`) Sagas built on `ClusterDurableHost`, `StepJournal`, and `AwakeableRegistry`.
 - **Metadata Shard 0 & online split/merge** ([`src/metadata.rs`](https://github.com/bondiano/relega/blob/main/crates/cluster-store/src/metadata.rs), [`src/split.rs`](https://github.com/bondiano/relega/blob/main/crates/cluster-store/src/split.rs)): Replicated routing control plane (`ShardId = u32`, `ShardEpoch`), two-phase linearizable `OnlineShardManager::{split_shard, merge_shards}` with `SetShardFence` / `ClusterError::ShardMoved`, and cluster-coordinated `ClusterMigrationCoordinator`.
 
+## Actor stream routing
+
+A turn appends facts on the actor shard. Reads, subscriptions and range migrations use the same routing key. `es:<address>` names an address explicitly. The default `stream:k` belongs to `actor:k` and `stream:ledger:k` belongs to `ledger:k`.
+
+Use `DurableHost::actor_stream_id` for generated IDs. With hash or range partitioning, the default key `ledger:k` belongs to `actor:ledger:k` and resolves to `es:actor:ledger:k` to avoid colliding with the `ledger` namespace. A static single shard keeps existing IDs. Before upgrading a partitioned cluster or enabling sharding, check ambiguous IDs, checkpoints and subscription cursors for migration. There is no automatic data migration.
+
+Receipt keys are independent of stream routing. When mixing compound default keys and namespaces, use distinct `DurableActorsConfig::receipt_prefix` values from the start. For example, `rcpt:actor:` for the default pool separates `ledger:k` from key `k` in the `ledger` namespace. Changing a live prefix without migrating retained receipts breaks deduplication.
+
+Custom fact streams and revision guards must route to the actor shard. With range partitioning, their routing key must equal the actor address so a split keeps them together.
+
 ## Verification
 
 ```sh

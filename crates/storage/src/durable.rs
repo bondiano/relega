@@ -523,6 +523,13 @@ pub struct DurableDiagnostics {
 ///
 /// Implemented by [`MemoryDurableHost`], `SqliteDurableHost`, and `PostgresDurableHost`.
 pub trait DurableHost: Send + Sync {
+    /// Resolve a configured per-actor fact stream ID for both writes and replay.
+    /// A sharded host can disambiguate IDs that would route to another actor.
+    #[must_use]
+    fn actor_stream_id(&self, _address: &str, configured: String) -> String {
+        configured
+    }
+
     /// Claim or advance fenced write authority for `address`.
     fn claim_owner(
         &self,
@@ -2485,6 +2492,8 @@ type SnapshotVerifier<'a> = &'a (dyn Fn(u32, &[u8]) -> Result<(), String> + Send
 type StreamRange = (u64, u64, Vec<StreamEvent>);
 
 trait ErasedDurableHost: Send + Sync {
+    fn actor_stream_id(&self, address: &str, configured: String) -> String;
+
     fn claim_owner<'a>(
         &'a self,
         address: &'a str,
@@ -2669,6 +2678,10 @@ trait ErasedDurableHost: Send + Sync {
 }
 
 impl<H: DurableHost> ErasedDurableHost for H {
+    fn actor_stream_id(&self, address: &str, configured: String) -> String {
+        DurableHost::actor_stream_id(self, address, configured)
+    }
+
     fn claim_owner<'a>(
         &'a self,
         address: &'a str,
@@ -3071,6 +3084,10 @@ impl fmt::Debug for DynDurableHost {
 }
 
 impl DurableHost for DynDurableHost {
+    fn actor_stream_id(&self, address: &str, configured: String) -> String {
+        self.inner.actor_stream_id(address, configured)
+    }
+
     async fn claim_owner(
         &self,
         address: &str,

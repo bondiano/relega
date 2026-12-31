@@ -67,7 +67,7 @@ impl ReadId {
     }
 }
 
-/// Tuning parameters for [`crate::Replica`] consensus pipelining, retries, probes, and leases.
+/// Tuning parameters for [`crate::Replica`] consensus pipelining, retries, and probes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReplicaConfig {
     /// Maximum concurrent undecided consensus slots pipelined by a steady-state leader (`>= 1`).
@@ -80,11 +80,8 @@ pub struct ReplicaConfig {
     pub probe_ping_ticks: u64,
     /// Overall owner-recovery probe timeout in driver ticks.
     pub probe_attempt_ticks: u64,
-    /// Optional time-based leader lease duration in driver ticks for 0-RTT linearizable reads.
-    ///
-    /// Disabled (`None`) by default so linearizable reads use strictly clock-free quorum
-    /// `ReadIndex`. When enabled, callers must ensure monotonic clock drift + VM pauses stay
-    /// strictly below the safety margin.
+    /// Legacy configuration retained for compatibility. All values use clock-free quorum
+    /// `ReadIndex` because voters can promise a higher ballot during a local lease.
     pub leader_lease_ticks: Option<u64>,
 }
 
@@ -800,7 +797,7 @@ pub enum Event {
     },
     /// Request a linearizable read barrier at the current committed slot (zero WAL/fsync).
     ReadIndex(ReadId),
-    /// Advance the replica's monotonic tick counter (used only when `leader_lease_ticks` is set).
+    /// Legacy driver clock notification. Ignored by the clock-free protocol.
     Tick(u64),
     /// Authenticated delivery, including local loopback.
     Received {
@@ -866,7 +863,7 @@ pub enum Action {
     ReadReady {
         /// Correlation token from [`Event::ReadIndex`].
         read_id: ReadId,
-        /// Committed slot confirmed by a quorum (or active leader lease).
+        /// Committed slot confirmed by a quorum.
         at_slot: u64,
     },
     /// Busy proposer, non-voting observer, or insufficient recovery evidence.
