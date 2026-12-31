@@ -1490,11 +1490,10 @@ async fn bench_i8_async_sqlite_group_commit(dir: &Path, quick: bool) -> Internal
     let host = Arc::new(
         AsyncSqliteDurableHost::open_with_config(
             dir.join("async_group_commit.db"),
-            GroupCommitConfig {
-                max_batch: 64,
-                linger: Duration::from_micros(200),
-                read_pool_size: 4,
-            },
+            GroupCommitConfig::new()
+                .with_max_batch(64)
+                .with_linger(Duration::from_micros(200))
+                .with_read_pool_size(4),
         )
         .expect("open async sqlite"),
     );

@@ -22,6 +22,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::{String, ToString as _};
 use core::cmp::Ordering;
@@ -48,7 +49,7 @@ pub struct RouteKey {
     /// HTTP verb.
     pub method: HttpMethod,
     /// `OpenAPI` path template (e.g. `"/channels/{channel_id}/messages"`).
-    pub route_template: &'static str,
+    pub route_template: Cow<'static, str>,
     /// Concrete major parameter value (`channel_id`, `guild_id`, `webhook_id`, `interaction_token`, or `None`).
     pub major: MajorParam,
 }
@@ -59,7 +60,7 @@ impl RouteKey {
     pub fn from_prepared(request: &PreparedRequest) -> Self {
         Self {
             method: request.method,
-            route_template: request.route_template,
+            route_template: request.route_template.clone(),
             major: request.major_param.clone(),
         }
     }
@@ -71,7 +72,7 @@ impl RouteKey {
         matches!(self.major, MajorParam::Interaction(_))
     }
 
-    fn canonical_sort_key(&self) -> (u8, &'static str, MajorSortKey) {
+    fn canonical_sort_key(&self) -> (u8, &str, MajorSortKey) {
         let method_ord = match self.method {
             HttpMethod::Get => 0,
             HttpMethod::Post => 1,
@@ -86,7 +87,7 @@ impl RouteKey {
             MajorParam::Webhook { id, token } => MajorSortKey::Webhook(id.get(), token.clone()),
             MajorParam::Interaction(tok) => MajorSortKey::Interaction(tok.clone()),
         };
-        (method_ord, self.route_template, major_ord)
+        (method_ord, self.route_template.as_ref(), major_ord)
     }
 }
 

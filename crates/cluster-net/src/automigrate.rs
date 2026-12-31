@@ -8,14 +8,59 @@
 //! graceful drain (`ClusterNode::begin_drain`).
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use relega_cluster::{ChatKey, Command, NodeId, Outcome, Owner, Worker};
+use tokio::runtime::Handle;
 use tokio::time::Instant;
 
 use crate::node::{ClusterError, ClusterNode, HandoffReservationGrant};
 use crate::placement::{PeerRecord, PeerState, rank_candidates};
+
+/// Boxed `Send` future returned by [`MigrationLeaseCoordinator`].
+pub type MigrationCoordinatorFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Outcome of requesting a cluster-wide migration lease from [`MigrationLeaseCoordinator`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationLeaseOutcome {
+    /// Exclusive migration lease granted across the cluster.
+    Granted,
+    /// Another node currently holds an active migration lease for this key.
+    InFlight,
+    /// Cluster-wide cooldown window after the previous migration has not elapsed yet.
+    Cooldown {
+        /// Remaining cooldown duration.
+        remaining: Duration,
+    },
+}
+
+/// Cluster-wide migration lease and cooldown coordinator preventing multi-node ping-pong.
+///
+/// Implemented over replicated Metadata Shard 0 in `relega-cluster-store` (or custom store).
+pub trait MigrationLeaseCoordinator: Send + Sync {
+    /// Atomically check cluster-wide active lease & cooldown for `chat_key` and acquire lease.
+    fn acquire_lease<'a>(
+        &'a self,
+        chat_key: &'a str,
+        source_node: NodeId,
+        target_node: NodeId,
+        home_node: NodeId,
+        lease_ttl: Duration,
+        cooldown: Duration,
+    ) -> MigrationCoordinatorFuture<'a, Result<MigrationLeaseOutcome, ClusterError>>;
+
+    /// Release the active migration lease and record cluster-wide cooldown completion timestamp.
+    fn finish_lease<'a>(
+        &'a self,
+        chat_key: &'a str,
+        source_node: NodeId,
+        cooldown: Duration,
+    ) -> MigrationCoordinatorFuture<'a, Result<(), ClusterError>>;
+}
 
 /// Configuration governing opt-in automatic live migration of overloaded actors.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,10 +99,10 @@ impl Default for AutoMigrationConfig {
             queue_wait_overload_threshold: Some(Duration::from_millis(50)),
             max_snapshot_bytes: 16 * 1024 * 1024,
             max_tracked_chats: 4096,
-            sustained_window: Duration::from_millis(200),
+            sustained_window: Duration::from_secs(5),
             min_overloaded_samples: 3,
-            cooldown: Duration::from_secs(2),
-            move_back_calm_window: Duration::from_millis(200),
+            cooldown: Duration::from_secs(30),
+            move_back_calm_window: Duration::from_secs(15),
             reservation_ttl: Duration::from_secs(5),
             handoff_deadline: Duration::from_secs(3),
             required_capability: None,
@@ -180,10 +225,23 @@ struct ControllerState {
 }
 
 /// Stateful controller managing opt-in automatic actor migration and HRW move-back.
-#[derive(Clone, Debug)]
+///
+/// Attach a replicated [`MigrationLeaseCoordinator`] via [`Self::with_coordinator`] so
+/// multi-node clusters share migration leases and cooldowns across nodes (eliminating ping-pong).
+#[derive(Clone)]
 pub struct AutoMigrationController {
     config: AutoMigrationConfig,
     state: Arc<Mutex<ControllerState>>,
+    coordinator: Option<Arc<dyn MigrationLeaseCoordinator>>,
+}
+
+impl fmt::Debug for AutoMigrationController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AutoMigrationController")
+            .field("config", &self.config)
+            .field("has_coordinator", &self.coordinator.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 struct InFlightGuard {
@@ -281,7 +339,16 @@ impl AutoMigrationController {
         Self {
             config,
             state: Arc::new(Mutex::new(ControllerState::default())),
+            coordinator: None,
         }
+    }
+
+    /// Attach a cluster-wide replicated [`MigrationLeaseCoordinator`] preventing multi-node
+    /// migration ping-pong across independent controllers.
+    #[must_use]
+    pub fn with_coordinator(mut self, coordinator: Arc<dyn MigrationLeaseCoordinator>) -> Self {
+        self.coordinator = Some(coordinator);
+        self
     }
 
     /// Borrow the active configuration.
@@ -524,7 +591,8 @@ impl AutoMigrationController {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "shared handoff transaction for both overload migration and HRW move-back"
+        clippy::too_many_lines,
+        reason = "shared handoff transaction coordinates reservation, cluster lease, cancel guard, and cleanup"
     )]
     async fn execute_reserved_handoff(
         &self,
@@ -565,9 +633,73 @@ impl AutoMigrationController {
             });
         };
 
-        // Once a reservation is held, every exit path (success, rollback, error, or cancellation)
-        // records cooldown via `InFlightGuard::drop` and releases the remote reservation.
+        // Once a reservation is held, every exit path (success, rollback, error, OR future
+        // cancellation/drop) records cooldown, aborts any committed `Drain`, releases the
+        // remote `HandoffReservation`, and settles any cluster-wide migration lease!
+        let chat_key_str = format!("{}:{}:{}", key.bot, key.chat, key.scope);
+        let home_node = {
+            let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.chats
+                .get(&key)
+                .and_then(|c| c.home_node)
+                .unwrap_or(current_owner.worker.node)
+        };
+        if let Some(ref coord) = self.coordinator {
+            match coord
+                .acquire_lease(
+                    &chat_key_str,
+                    current_owner.worker.node,
+                    target_peer.node_id,
+                    home_node,
+                    self.config.handoff_deadline.saturating_mul(2),
+                    self.config.cooldown,
+                )
+                .await?
+            {
+                MigrationLeaseOutcome::Granted => {}
+                MigrationLeaseOutcome::InFlight => {
+                    let _ = node
+                        .release_handoff_on_peer(
+                            target_peer.node_id,
+                            &key,
+                            grant.reservation_id,
+                            Duration::from_secs(1).min(deadline),
+                        )
+                        .await;
+                    return Ok(MigrationDecision::NotTriggered(TriggerStatus::InFlight));
+                }
+                MigrationLeaseOutcome::Cooldown { remaining } => {
+                    let _ = node
+                        .release_handoff_on_peer(
+                            target_peer.node_id,
+                            &key,
+                            grant.reservation_id,
+                            Duration::from_secs(1).min(deadline),
+                        )
+                        .await;
+                    return Ok(MigrationDecision::NotTriggered(TriggerStatus::Cooldown {
+                        remaining,
+                    }));
+                }
+            }
+        }
+
         guard.record_cooldown = true;
+        let mut cancel_guard = MigrationCancelGuard {
+            node: node.clone(),
+            shard,
+            key: key.clone(),
+            chat_key_str: chat_key_str.clone(),
+            current_owner,
+            target_node: target_peer.node_id,
+            reservation_id: grant.reservation_id,
+            drained: false,
+            completed: false,
+            reservation_released: false,
+            coordinator: self.coordinator.clone(),
+            cooldown: self.config.cooldown,
+        };
+
         let result = self
             .run_reserved_transaction(
                 node,
@@ -579,8 +711,11 @@ impl AutoMigrationController {
                 schema_compatible,
                 is_move_back,
                 guard,
+                &mut cancel_guard,
             )
             .await;
+
+        cancel_guard.completed = true;
         let release_deadline = Duration::from_secs(1).min(deadline);
         let _ = node
             .release_handoff_on_peer(
@@ -590,12 +725,24 @@ impl AutoMigrationController {
                 release_deadline,
             )
             .await;
+        cancel_guard.reservation_released = true;
+        if let Some(ref coord) = self.coordinator {
+            let _ = coord
+                .finish_lease(
+                    &chat_key_str,
+                    current_owner.worker.node,
+                    self.config.cooldown,
+                )
+                .await;
+        }
+        cancel_guard.coordinator = None;
         result
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "linear Drain -> Quiesce -> Verify -> Activate/Abort phase with guaranteed caller release"
+        clippy::too_many_lines,
+        reason = "linear Drain -> Quiesce -> Verify -> Activate/Abort phase with cancellation-safe cleanup guard"
     )]
     async fn run_reserved_transaction(
         &self,
@@ -608,6 +755,7 @@ impl AutoMigrationController {
         schema_compatible: impl Fn(&[u8]) -> bool,
         is_move_back: bool,
         guard: &mut InFlightGuard,
+        cancel_guard: &mut MigrationCancelGuard,
     ) -> Result<MigrationDecision, ClusterError> {
         let deadline = self.config.handoff_deadline;
         let target_worker = Worker {
@@ -634,6 +782,7 @@ impl AutoMigrationController {
         if drain_out != Outcome::Draining {
             return Err(ClusterError::HandoffAborted);
         }
+        cancel_guard.drained = true;
 
         let rem = deadline.saturating_sub(drain_started.elapsed());
         let view = match node.wait_chat_quiescent(shard, key, rem).await {
@@ -642,6 +791,7 @@ impl AutoMigrationController {
                 let _ = node
                     .try_abort_draining(shard, key, current_owner, Duration::from_secs(1))
                     .await;
+                cancel_guard.drained = false;
                 return Err(err);
             }
         };
@@ -667,6 +817,7 @@ impl AutoMigrationController {
             } else {
                 String::from("snapshot schema incompatible with candidate")
             };
+            cancel_guard.drained = false;
             return abort_handoff(
                 node,
                 shard,
@@ -680,7 +831,7 @@ impl AutoMigrationController {
             .await;
         }
 
-        let activate_out = node
+        let activate_res = node
             .propose(
                 shard,
                 Command::Activate {
@@ -691,11 +842,28 @@ impl AutoMigrationController {
                 },
                 deadline,
             )
-            .await?;
+            .await;
         let drain_to_activate = drain_started.elapsed();
 
-        let Outcome::Owned(new_owner) = activate_out else {
-            return Err(ClusterError::HandoffAborted);
+        let activate_out = match activate_res {
+            Ok(Outcome::Owned(new_owner)) => {
+                cancel_guard.drained = false;
+                new_owner
+            }
+            Ok(_) => {
+                let _ = node
+                    .try_abort_draining(shard, key, current_owner, Duration::from_secs(1))
+                    .await;
+                cancel_guard.drained = false;
+                return Err(ClusterError::HandoffAborted);
+            }
+            Err(err) => {
+                let _ = node
+                    .try_abort_draining(shard, key, current_owner, Duration::from_secs(1))
+                    .await;
+                cancel_guard.drained = false;
+                return Err(err);
+            }
         };
         let after_total = view.done.saturating_add(view.inbox.len() as u64);
         let events_admitted_during_handoff =
@@ -704,11 +872,73 @@ impl AutoMigrationController {
         Ok(build_completed_decision(
             is_move_back,
             current_owner,
-            new_owner,
+            activate_out,
             drain_to_activate,
             view.snapshot.len(),
             events_admitted_during_handoff,
         ))
+    }
+}
+
+/// Drop-based cancellation safety guard: if a migration future is cancelled after
+/// `ReserveHandoff` or `Command::Drain`, spawns bounded cleanup proposing `Command::Abort`,
+/// releasing the remote reservation, and settling the cluster migration lease.
+struct MigrationCancelGuard {
+    node: ClusterNode,
+    shard: usize,
+    key: ChatKey,
+    chat_key_str: String,
+    current_owner: Owner,
+    target_node: NodeId,
+    reservation_id: u64,
+    drained: bool,
+    completed: bool,
+    reservation_released: bool,
+    coordinator: Option<Arc<dyn MigrationLeaseCoordinator>>,
+    cooldown: Duration,
+}
+
+impl Drop for MigrationCancelGuard {
+    fn drop(&mut self) {
+        if self.completed && self.reservation_released && self.coordinator.is_none() {
+            return;
+        }
+        let Ok(handle) = Handle::try_current() else {
+            return;
+        };
+        let node = self.node.clone();
+        let shard = self.shard;
+        let key = self.key.clone();
+        let chat_key_str = self.chat_key_str.clone();
+        let current_owner = self.current_owner;
+        let target_node = self.target_node;
+        let reservation_id = self.reservation_id;
+        let needs_abort = self.drained;
+        let needs_release = !self.reservation_released;
+        let coord = self.coordinator.take();
+        let cooldown = self.cooldown;
+        handle.spawn(async move {
+            if needs_abort {
+                let _ = node
+                    .try_abort_draining(shard, &key, current_owner, Duration::from_secs(2))
+                    .await;
+            }
+            if needs_release {
+                let _ = node
+                    .release_handoff_on_peer(
+                        target_node,
+                        &key,
+                        reservation_id,
+                        Duration::from_secs(1),
+                    )
+                    .await;
+            }
+            if let Some(c) = coord {
+                let _ = c
+                    .finish_lease(&chat_key_str, current_owner.worker.node, cooldown)
+                    .await;
+            }
+        });
     }
 }
 

@@ -82,9 +82,7 @@ where
     U: Routable,
 {
     fn from_context(ctx: &Context<'_, S, D, U>, _: &U::Message) -> Self {
-        ctx.scope_ref()
-            .get::<Self>()
-            .expect("ClusterOutboxCollector was not seeded in TurnScope; run via ClusterWorkerHost")
+        ctx.scope_ref().get::<Self>().unwrap_or_default()
     }
 }
 
@@ -97,6 +95,9 @@ pub enum ClusterWorkerError {
     /// State or event JSON serialization/deserialization failed.
     #[error("worker codec error: {0}")]
     Codec(String),
+    /// Turn commit or revocation was rejected because ownership moved to a newer epoch.
+    #[error("stale owner rejected when committing or revoking turn")]
+    StaleOwner,
 }
 
 /// Outcome of executing one cluster inbox turn via [`ClusterWorkerHost`].
@@ -216,7 +217,7 @@ impl ClusterWorkerHost {
         reason: &'static str,
     ) -> Result<ClusterStep, ClusterWorkerError> {
         let seq = ticket.seq();
-        let _ = self
+        match self
             .node
             .propose(
                 shard,
@@ -226,20 +227,52 @@ impl ClusterWorkerHost {
                 },
                 self.deadline,
             )
-            .await?;
-        Ok(ClusterStep::Failed {
-            seq,
-            reason: String::from(reason),
-        })
+            .await?
+        {
+            Outcome::Owned(_) => Ok(ClusterStep::Failed {
+                seq,
+                reason: String::from(reason),
+            }),
+            Outcome::Rejected(_) => Err(ClusterWorkerError::StaleOwner),
+            _ => Err(ClusterWorkerError::Cluster(ClusterError::Unknown)),
+        }
+    }
+
+    async fn finish_turn(
+        &self,
+        shard: usize,
+        ticket: Ticket,
+        snapshot: Vec<u8>,
+        intents: Vec<Vec<u8>>,
+    ) -> Result<ClusterStep, ClusterWorkerError> {
+        let seq = ticket.seq();
+        let count = intents.len();
+        match self
+            .node
+            .propose(
+                shard,
+                Command::Finish {
+                    ticket,
+                    snapshot,
+                    intents,
+                },
+                self.deadline,
+            )
+            .await?
+        {
+            Outcome::Finished => Ok(ClusterStep::Finished {
+                seq,
+                intents: count,
+            }),
+            Outcome::Rejected(_) => Err(ClusterWorkerError::StaleOwner),
+            _ => Err(ClusterWorkerError::Cluster(ClusterError::Unknown)),
+        }
     }
 
     /// Execute one head turn for `(shard, key)` using a pure JSON-encoded [`Aggregate`].
     ///
     /// Pure `decide` / `evolve` performs zero I/O; domain rejections commit unchanged state
-    /// with a serialized rejection intent, while codec errors invoke `Command::Fail`.
-    ///
-    /// # Errors
-    /// Propagates [`ClusterWorkerError`] on quorum or serialization failure.
+    /// with a serialized rejection intent, while codec errors revoke the turn via `Command::Fail`.
     pub async fn step_aggregate<A, F>(
         &self,
         shard: usize,
@@ -258,7 +291,6 @@ impl ClusterWorkerHost {
         else {
             return Ok(ClusterStep::Idle);
         };
-        let seq = ticket.seq();
 
         let state: A = if snapshot_bytes.is_empty() {
             init_state()
@@ -275,40 +307,36 @@ impl ClusterWorkerHost {
         let (next_snapshot, intents) = match state.decide(&command) {
             Ok(event) => {
                 let next = state.evolve(&event);
-                let snap = serde_json::to_vec(&next)
-                    .map_err(|err| ClusterWorkerError::Codec(err.to_string()))?;
+                let Ok(snap) = serde_json::to_vec(&next) else {
+                    let _ = self.fail_turn(shard, ticket, "state_encode_error").await;
+                    return Err(ClusterWorkerError::Codec(String::from(
+                        "failed to encode next aggregate state",
+                    )));
+                };
                 (snap, event_intents(&event))
             }
             Err(rejection) => {
-                let rej_bytes = serde_json::to_vec(&rejection)
-                    .map_err(|err| ClusterWorkerError::Codec(err.to_string()))?;
+                let Ok(rej_bytes) = serde_json::to_vec(&rejection) else {
+                    let _ = self
+                        .fail_turn(shard, ticket, "rejection_encode_error")
+                        .await;
+                    return Err(ClusterWorkerError::Codec(String::from(
+                        "failed to encode aggregate rejection",
+                    )));
+                };
                 (snapshot_bytes, vec![rej_bytes])
             }
         };
-        let count = intents.len();
-        let _ = self
-            .node
-            .propose(
-                shard,
-                Command::Finish {
-                    ticket,
-                    snapshot: next_snapshot,
-                    intents,
-                },
-                self.deadline,
-            )
-            .await?;
-        Ok(ClusterStep::Finished {
-            seq,
-            intents: count,
-        })
+        self.finish_turn(shard, ticket, next_snapshot, intents)
+            .await
     }
 
     /// Execute one head turn for `(shard, key)` using an async [`Program`] with a
     /// [`ClusterOutboxCollector`] seeded into [`TurnScope`] and panic isolation via [`CatchUnwind`].
     ///
-    /// # Errors
-    /// Propagates [`ClusterWorkerError`] on quorum or serialization failure.
+    /// Preserves both explicit [`ClusterOutboxCollector`] intents and direct [`Change::Reply`] /
+    /// [`Change::SetAndReply`] return values, revokes any post-`Begin` codec error via
+    /// `Command::Fail`, and verifies `Command::Finish` fencing.
     pub async fn step_program<P, S, E, D, M, Out>(
         &self,
         shard: usize,
@@ -328,7 +356,6 @@ impl ClusterWorkerHost {
         else {
             return Ok(ClusterStep::Idle);
         };
-        let seq = ticket.seq();
 
         let state: S = if snapshot_bytes.is_empty() {
             init_state()
@@ -351,69 +378,43 @@ impl ClusterWorkerHost {
         let pinned = pin!(fut);
         match CatchUnwind::new(pinned).await {
             Ok(Ok(change)) => {
-                let next_state_opt = match change {
-                    Change::Pass | Change::Handled | Change::Reply(_) => None,
-                    Change::Set(next) | Change::SetAndReply(next, _) => Some(next),
+                let (next_state_opt, reply_opt) = match change {
+                    Change::Pass | Change::Handled => (None, None),
+                    Change::Reply(reply) => (None, Some(reply)),
+                    Change::Set(next) => (Some(next), None),
+                    Change::SetAndReply(next, reply) => (Some(next), Some(reply)),
                 };
                 let next_snapshot = match next_state_opt {
-                    Some(next) => serde_json::to_vec(&next)
-                        .map_err(|err| ClusterWorkerError::Codec(err.to_string()))?,
-                    None => serde_json::to_vec(&state)
-                        .map_err(|err| ClusterWorkerError::Codec(err.to_string()))?,
+                    Some(next) => match serde_json::to_vec(&next) {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            let _ = self.fail_turn(shard, ticket, "state_encode_error").await;
+                            return Err(ClusterWorkerError::Codec(err.to_string()));
+                        }
+                    },
+                    None => match serde_json::to_vec(&state) {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            let _ = self.fail_turn(shard, ticket, "state_encode_error").await;
+                            return Err(ClusterWorkerError::Codec(err.to_string()));
+                        }
+                    },
                 };
-                let intents = collector.take_all();
-                let count = intents.len();
-                let _ = self
-                    .node
-                    .propose(
-                        shard,
-                        Command::Finish {
-                            ticket,
-                            snapshot: next_snapshot,
-                            intents,
-                        },
-                        self.deadline,
-                    )
-                    .await?;
-                Ok(ClusterStep::Finished {
-                    seq,
-                    intents: count,
-                })
+                let mut intents = collector.take_all();
+                if let Some(reply) = reply_opt {
+                    match serde_json::to_vec(&reply) {
+                        Ok(bytes) => intents.push(bytes),
+                        Err(err) => {
+                            let _ = self.fail_turn(shard, ticket, "reply_encode_error").await;
+                            return Err(ClusterWorkerError::Codec(err.to_string()));
+                        }
+                    }
+                }
+                self.finish_turn(shard, ticket, next_snapshot, intents)
+                    .await
             }
-            Ok(Err(_)) => {
-                let _ = self
-                    .node
-                    .propose(
-                        shard,
-                        Command::Fail {
-                            ticket,
-                            reason: b"handler_error".to_vec(),
-                        },
-                        self.deadline,
-                    )
-                    .await?;
-                Ok(ClusterStep::Failed {
-                    seq,
-                    reason: String::from("handler_error"),
-                })
-            }
-            Err(_) => {
-                let _ = self
-                    .node
-                    .propose(
-                        shard,
-                        Command::Fail {
-                            ticket,
-                            reason: b"handler_panic".to_vec(),
-                        },
-                        self.deadline,
-                    )
-                    .await?;
-                Ok(ClusterStep::Failed {
-                    seq,
-                    reason: String::from("handler_panic"),
-                })
-            }
+            Ok(Err(_)) => self.fail_turn(shard, ticket, "handler_error").await,
+            Err(_) => self.fail_turn(shard, ticket, "handler_panic").await,
         }
     }
 }

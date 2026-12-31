@@ -46,6 +46,9 @@ pub enum StorageError {
     /// Scan page limit must be at least 1.
     #[error("scan limit must be positive")]
     InvalidLimit,
+    /// Write queue or admission pipeline is temporarily full; caller should apply backpressure.
+    #[error("storage backend is overloaded; retry with backoff")]
+    Overloaded,
     /// Underlying backend error with preserved category.
     #[error("storage backend error ({kind:?}): {detail}")]
     Backend {
@@ -69,7 +72,9 @@ impl StorageError {
     pub const fn backend_kind(&self) -> Option<BackendErrorKind> {
         match self {
             Self::Backend { kind, .. } => Some(*kind),
-            Self::InvalidKey | Self::InvalidTableName | Self::InvalidLimit => None,
+            Self::InvalidKey | Self::InvalidTableName | Self::InvalidLimit | Self::Overloaded => {
+                None
+            }
         }
     }
 }

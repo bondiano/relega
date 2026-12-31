@@ -10,7 +10,7 @@
 //! `BEGIN ... COMMIT` transactions so concurrent connections and independent workers
 //! observe strict linearizability with zero lock-order deadlocks.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::future::Future;
 use std::process::abort;
@@ -25,19 +25,24 @@ use relega_storage::{
     LatePolicy, OutboxRecord, PruneBoundaryPlan, ReconcileAction, Recurrence, ReplaySnapshot,
     RetentionPolicy, SCHEDULE_INBOX_CODEC, ScheduleOp, ScheduleRecord, ScheduleSpec,
     ScheduledCommandEnvelope, StorageError, StreamCheckpoint, StreamEvent, StreamRevisionGuard,
-    SubInFlightTracker, SubscriberRetentionMode, SubscriptionLagInfo, SubscriptionPoll,
-    SystemClock, TurnCommit, TurnCommitKind, TurnFailure, UnknownEffectInfo, VerifiedCheckpoint,
-    compute_advance_plan, compute_prune_boundary, decode_missed_policy, encode_missed_policy,
+    SubscriberRetentionMode, SubscriptionLagInfo, SubscriptionPoll, SystemClock, TurnCommit,
+    TurnCommitKind, TurnFailure, UnknownEffectInfo, VerifiedCheckpoint, compute_advance_plan,
+    compute_prune_boundary, decode_missed_policy, encode_missed_policy,
     validate_checkpoint_promotion, validate_stream_guard_facts,
 };
-use tokio::sync::Mutex as AsyncMutex;
-use tokio_postgres::{Client, IsolationLevel, Row, Transaction};
+use tokio_postgres::{IsolationLevel, Row, Transaction};
 
 use crate::kv::{PG_MAX_IDENT_LEN, validate_pg_ident};
 use crate::pool::{PgPool, StatementCache, map_pg_err};
 
 /// Default table name prefix for [`PostgresDurableHost`] tables (`durable_*`).
 pub const DEFAULT_DURABLE_PREFIX: &str = "durable";
+
+/// Default PostgreSQL connection pool size for [`PostgresDurableHost`].
+pub const DEFAULT_PG_POOL_SIZE: usize = 12;
+
+/// Default lease duration for in-flight stream subscription deliveries shared across workers.
+pub const DEFAULT_SUB_INFLIGHT_LEASE: Duration = Duration::from_secs(300);
 
 /// Longest suffix appended to `prefix` in [`build_durable_ddl`] (`_stream_checkpoints` = 19 bytes),
 /// leaving at most 44 bytes for `prefix` under PostgreSQL's 63-byte `NAMEDATALEN` limit.
@@ -68,7 +73,6 @@ pub enum PgCrashPoint {
 }
 
 type SubKey = (String, String);
-type SubTrackerMap = BTreeMap<SubKey, Arc<AsyncMutex<SubInFlightTracker>>>;
 
 /// Precomputed prefixed SQL statements for hot-path [`PostgresDurableHost`] queries
 /// and mutations, eliminating per-call string formatting and enabling per-connection
@@ -81,7 +85,9 @@ struct DurableSql {
     select_actor_full: String,
     select_actor_owner: String,
     select_actor_turn_precond: String,
-    list_actor_addresses: String,
+    list_actor_addresses_all: String,
+    list_actor_addresses_ge: String,
+    list_actor_addresses_range: String,
     select_receipt_admit: String,
     select_receipt_full: String,
     insert_receipt: String,
@@ -144,8 +150,14 @@ impl DurableSql {
             select_actor_turn_precond: format!(
                 "SELECT revision, owner_id, owner_epoch FROM \"{p}_actors\" WHERE address = $1"
             ),
-            list_actor_addresses: format!(
-                "SELECT address FROM \"{p}_actors\" WHERE left(address, char_length($1)) = $1 ORDER BY address ASC"
+            list_actor_addresses_all: format!(
+                "SELECT address FROM \"{p}_actors\" ORDER BY address COLLATE \"C\" ASC"
+            ),
+            list_actor_addresses_ge: format!(
+                "SELECT address FROM \"{p}_actors\" WHERE address COLLATE \"C\" >= $1 ORDER BY address COLLATE \"C\" ASC"
+            ),
+            list_actor_addresses_range: format!(
+                "SELECT address FROM \"{p}_actors\" WHERE address COLLATE \"C\" >= $1 AND address COLLATE \"C\" < $2 ORDER BY address COLLATE \"C\" ASC"
             ),
             select_receipt_admit: format!(
                 "SELECT address, payload_bytes, seq, status, cached_outcome FROM \"{p}_receipts\" WHERE receipt_key = $1"
@@ -256,7 +268,8 @@ pub struct PostgresDurableHost<C = SystemClock> {
     sql: Arc<DurableSql>,
     clock: C,
     crash_point: Arc<Mutex<Option<PgCrashPoint>>>,
-    in_flight_subs: Arc<Mutex<SubTrackerMap>>,
+    pending_sub_resets: Arc<Mutex<BTreeSet<SubKey>>>,
+    sub_in_flight_lease: Duration,
 }
 
 impl<C> fmt::Debug for PostgresDurableHost<C> {
@@ -276,24 +289,26 @@ impl PostgresDurableHost<SystemClock> {
 
 impl<C: Clock> PostgresDurableHost<C> {
     /// Connect to PostgreSQL at `url` with a validated custom table prefix (`<= 44` bytes)
-    /// and clock, running idempotent schema migration.
+    /// and clock, running idempotent schema migration with [`DEFAULT_PG_POOL_SIZE`] connections.
     pub async fn connect_with_prefix_and_clock(
         url: impl Into<String>,
         prefix: &str,
         clock: C,
     ) -> Result<Self, StorageError> {
+        Self::connect_with_pool_size(url, prefix, clock, DEFAULT_PG_POOL_SIZE).await
+    }
+
+    /// Connect to PostgreSQL at `url` with explicit pool size (`max_connections >= 1`),
+    /// validated custom table prefix (`<= 44` bytes), and clock.
+    pub async fn connect_with_pool_size(
+        url: impl Into<String>,
+        prefix: &str,
+        clock: C,
+        max_connections: usize,
+    ) -> Result<Self, StorageError> {
         validate_pg_ident(prefix, MAX_DURABLE_PREFIX_LEN)?;
-        let pool = PgPool::connect(url, 12).await?;
-        let host = Self {
-            pool,
-            prefix: Arc::from(prefix),
-            sql: Arc::new(DurableSql::new(prefix)),
-            clock,
-            crash_point: Arc::new(Mutex::new(None)),
-            in_flight_subs: Arc::new(Mutex::new(BTreeMap::new())),
-        };
-        host.migrate().await?;
-        Ok(host)
+        let pool = PgPool::connect(url, max_connections.max(1)).await?;
+        Self::from_pool(pool, prefix, clock).await
     }
 
     /// Wrap an existing [`PgPool`] with a validated custom table prefix (`<= 44` bytes)
@@ -306,10 +321,18 @@ impl<C: Clock> PostgresDurableHost<C> {
             sql: Arc::new(DurableSql::new(prefix)),
             clock,
             crash_point: Arc::new(Mutex::new(None)),
-            in_flight_subs: Arc::new(Mutex::new(BTreeMap::new())),
+            pending_sub_resets: Arc::new(Mutex::new(BTreeSet::new())),
+            sub_in_flight_lease: DEFAULT_SUB_INFLIGHT_LEASE,
         };
         host.migrate().await?;
         Ok(host)
+    }
+
+    /// Override the lease duration for durable multi-worker in-flight subscription deliveries.
+    #[must_use]
+    pub const fn with_subscription_lease(mut self, lease: Duration) -> Self {
+        self.sub_in_flight_lease = lease;
+        self
     }
 
     /// Borrow the underlying [`PgPool`].
@@ -368,28 +391,48 @@ impl<C: Clock> PostgresDurableHost<C> {
         Ok(i64_to_u64(acked))
     }
 
-    /// Clear transient in-flight subscription state on subscriber reconnect.
+    /// Schedule clearing durable in-flight subscription rows on the next subscription
+    /// operation for `(sub_id, stream_id)` (preserves sync ergonomics for reconnect paths).
     pub fn reset_subscription_in_flight(&self, sub_id: &str, stream_id: &str) {
-        let mut map = self
-            .in_flight_subs
+        self.pending_sub_resets
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        map.remove(&(sub_id.to_owned(), stream_id.to_owned()));
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((sub_id.to_owned(), stream_id.to_owned()));
     }
 
-    fn sub_tracker(&self, sub_id: &str, stream_id: &str) -> Arc<AsyncMutex<SubInFlightTracker>> {
-        let mut map = self
-            .in_flight_subs
+    /// Immediately clear durable in-flight delivery leases for `(sub_id, stream_id)` in PostgreSQL.
+    pub async fn clear_subscription_in_flight(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+    ) -> Result<(), DurableError> {
+        let mut client = self.pool.checkout().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        advisory_lock(&tx, &self.lock_key("sub", &format!("{sub_id}:{stream_id}"))).await?;
+        let del = format!(
+            "DELETE FROM \"{}_sub_inflight\" WHERE subscription_id = $1 AND stream_id = $2",
+            self.prefix
+        );
+        tx.execute(&del, &[&sub_id, &stream_id])
+            .await
+            .map_err(map_pg_err)?;
+        tx.commit().await.map_err(map_pg_err)?;
+        self.pending_sub_resets
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(
-            map.entry((sub_id.to_owned(), stream_id.to_owned()))
-                .or_insert_with(|| Arc::new(AsyncMutex::new(SubInFlightTracker::new()))),
-        )
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(sub_id.to_owned(), stream_id.to_owned()));
+        Ok(())
     }
 
-    fn now_i64(&self) -> i64 {
-        u64_to_i64(self.clock.now_ms())
+    fn take_pending_sub_reset(&self, sub_id: &str, stream_id: &str) -> bool {
+        self.pending_sub_resets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(sub_id.to_owned(), stream_id.to_owned()))
+    }
+
+    fn now_i64(&self) -> Result<i64, DurableError> {
+        try_u64_to_i64(self.clock.now_ms(), "clock.now_ms")
     }
 
     fn lock_key(&self, kind: &str, id: &str) -> String {
@@ -407,8 +450,8 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
         let address = address.to_owned();
         let owner_id = owner_id.to_owned();
         async move {
-            let now = self.now_i64();
-            let epoch_i64 = u64_to_i64(epoch);
+            let now = self.now_i64()?;
+            let epoch_i64 = try_u64_to_i64(epoch, "owner_epoch")?;
             let mut client = self.pool.checkout().await?;
             let (tx, mut cache) = client.transaction_with_cache().await.map_err(map_pg_err)?;
             advisory_lock_cached(&tx, &mut cache, &self.lock_key("addr", &address)).await?;
@@ -554,11 +597,28 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
         let prefix = prefix.to_owned();
         async move {
             let mut client = self.pool.checkout().await?;
-            let stmt = client
-                .prepare_cached(&self.sql.list_actor_addresses)
-                .await
-                .map_err(map_pg_err)?;
-            let rows = client.query(&stmt, &[&prefix]).await.map_err(map_pg_err)?;
+            let rows = if prefix.is_empty() {
+                let stmt = client
+                    .prepare_cached(&self.sql.list_actor_addresses_all)
+                    .await
+                    .map_err(map_pg_err)?;
+                client.query(&stmt, &[]).await.map_err(map_pg_err)?
+            } else if let Some(upper) = prefix_upper_bound_utf8(&prefix) {
+                let stmt = client
+                    .prepare_cached(&self.sql.list_actor_addresses_range)
+                    .await
+                    .map_err(map_pg_err)?;
+                client
+                    .query(&stmt, &[&prefix, &upper])
+                    .await
+                    .map_err(map_pg_err)?
+            } else {
+                let stmt = client
+                    .prepare_cached(&self.sql.list_actor_addresses_ge)
+                    .await
+                    .map_err(map_pg_err)?;
+                client.query(&stmt, &[&prefix]).await.map_err(map_pg_err)?
+            };
             Ok(rows.into_iter().map(|r| r.get(0)).collect())
         }
     }
@@ -606,11 +666,21 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
 
             let (stream_ids, sched_ids) =
                 collect_turn_lock_ids(stream_guard.as_ref(), &commit.kind, &schedule_ops);
-            let now = self.now_i64();
-            let expires_at = commit.receipt_ttl.map(|ttl| {
-                let add = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
-                u64_to_i64(self.clock.now_ms().saturating_add(add))
-            });
+            let now = self.now_i64()?;
+            let expires_at = commit
+                .receipt_ttl
+                .map(|ttl| {
+                    let add = u64::try_from(ttl.as_millis()).map_err(|_| {
+                        DurableError::InvalidArgument(String::from("receipt_ttl overflows u64 ms"))
+                    })?;
+                    let sum = self.clock.now_ms().checked_add(add).ok_or_else(|| {
+                        DurableError::InvalidArgument(String::from(
+                            "receipt expiry timestamp overflows u64",
+                        ))
+                    })?;
+                    try_u64_to_i64(sum, "expires_at_ms")
+                })
+                .transpose()?;
             let mut client = self.pool.checkout().await?;
             let (tx, mut cache) = client.transaction_with_cache().await.map_err(map_pg_err)?;
 
@@ -727,9 +797,9 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                     .prepare(&tx, &self.sql.update_inbox_failure)
                     .await
                     .map_err(map_pg_err)?;
-                let seq_i64 = u64_to_i64(expected_seq);
+                let seq_i64 = try_u64_to_i64(expected_seq, "expected_seq")?;
                 let att_i32 = u32_to_i32(next_attempts);
-                let nr_i64 = u64_to_i64(next_retry);
+                let nr_i64 = try_u64_to_i64(next_retry, "next_retry_ms")?;
                 tx.execute(
                     &upd_stmt,
                     &[
@@ -784,7 +854,7 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                     .prepare(&tx, &self.sql.reset_inbox_head)
                     .await
                     .map_err(map_pg_err)?;
-                let seq_i64 = u64_to_i64(head.seq);
+                let seq_i64 = try_u64_to_i64(head.seq, "head.seq")?;
                 tx.execute(&upd_stmt, &[&address, &seq_i64])
                     .await
                     .map_err(map_pg_err)?;
@@ -842,7 +912,7 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                     .prepare(&tx, &self.sql.update_outbox_unknown_prior)
                     .await
                     .map_err(map_pg_err)?;
-                let seq_i64 = u64_to_i64(rec.id.seq);
+                let seq_i64 = try_u64_to_i64(rec.id.seq, "effect.seq")?;
                 let idx_i32 = usize_to_i32(rec.id.index);
                 let cause = "unresolved prior claim on non-idempotent effect";
                 tx.execute(&upd_stmt, &[&rec.id.address, &seq_i64, &idx_i32, &cause])
@@ -860,9 +930,9 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                 .prepare(&tx, &self.sql.update_outbox_claimed)
                 .await
                 .map_err(map_pg_err)?;
-            let seq_i64 = u64_to_i64(rec.id.seq);
+            let seq_i64 = try_u64_to_i64(rec.id.seq, "effect.seq")?;
             let idx_i32 = usize_to_i32(rec.id.index);
-            let ep_i64 = u64_to_i64(owner_epoch);
+            let ep_i64 = try_u64_to_i64(owner_epoch, "owner_epoch")?;
             let att_i32 = u32_to_i32(next_attempts);
             tx.execute(
                 &upd_stmt,
@@ -913,9 +983,9 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                     .prepare(&tx, &self.sql.update_outbox_delivered)
                     .await
                     .map_err(map_pg_err)?;
-                let seq_i64 = u64_to_i64(id.seq);
+                let seq_i64 = try_u64_to_i64(id.seq, "effect.seq")?;
                 let idx_i32 = usize_to_i32(id.index);
-                let ep_i64 = u64_to_i64(owner_epoch);
+                let ep_i64 = try_u64_to_i64(owner_epoch, "owner_epoch")?;
                 let updated = tx
                     .execute(&upd_stmt, &[&id.address, &seq_i64, &idx_i32, &ep_i64])
                     .await
@@ -958,9 +1028,9 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                     .prepare(&tx, &self.sql.update_outbox_unknown)
                     .await
                     .map_err(map_pg_err)?;
-                let seq_i64 = u64_to_i64(id.seq);
+                let seq_i64 = try_u64_to_i64(id.seq, "effect.seq")?;
                 let idx_i32 = usize_to_i32(id.index);
-                let ep_i64 = u64_to_i64(owner_epoch);
+                let ep_i64 = try_u64_to_i64(owner_epoch, "owner_epoch")?;
                 let updated = tx
                     .execute(
                         &upd_stmt,
@@ -1008,9 +1078,9 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                     .prepare(&tx, &self.sql.select_outbox_attempts)
                     .await
                     .map_err(map_pg_err)?;
-                let seq_i64 = u64_to_i64(id.seq);
+                let seq_i64 = try_u64_to_i64(id.seq, "effect.seq")?;
                 let idx_i32 = usize_to_i32(id.index);
-                let ep_i64 = u64_to_i64(owner_epoch);
+                let ep_i64 = try_u64_to_i64(owner_epoch, "owner_epoch")?;
                 let attempts = i32_to_u32(
                     tx.query_opt(&sel_stmt, &[&id.address, &seq_i64, &idx_i32, &ep_i64])
                         .await
@@ -1033,7 +1103,7 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                     .prepare(&tx, &self.sql.update_outbox_retry)
                     .await
                     .map_err(map_pg_err)?;
-                let nr_i64 = u64_to_i64(next_retry);
+                let nr_i64 = try_u64_to_i64(next_retry, "next_retry_ms")?;
                 tx.execute(
                     &upd_stmt,
                     &[
@@ -1078,7 +1148,7 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                  WHERE address = $1 AND seq = $2 AND idx = $3 AND status = 'unknown'",
                 self.prefix
             );
-            let seq_i64 = u64_to_i64(id.seq);
+            let seq_i64 = try_u64_to_i64(id.seq, "effect.seq")?;
             let idx_i32 = usize_to_i32(id.index);
             let updated = match tx
                 .execute(&upd, &[&id.address, &seq_i64, &idx_i32, &status_str])
@@ -1155,7 +1225,7 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
     }
 
     async fn prune_completed_receipts(&self) -> Result<usize, DurableError> {
-        let now = self.now_i64();
+        let now = self.now_i64()?;
         let client = self.pool.checkout().await?;
         let p = &self.prefix;
         let sql = format!(
@@ -1174,6 +1244,65 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                )"
         );
         let removed = client.execute(&sql, &[&now]).await.map_err(map_pg_err)?;
+        Ok(usize::try_from(removed).unwrap_or(0))
+    }
+
+    async fn prune_delivered_outbox(&self, limit: usize) -> Result<usize, DurableError> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+        let client = self.pool.checkout().await?;
+        let p = &self.prefix;
+        let sql = format!(
+            "DELETE FROM \"{p}_outbox\"
+             WHERE ctid IN (
+                 SELECT ctid FROM \"{p}_outbox\"
+                 WHERE status = 'delivered'
+                 ORDER BY address ASC, seq ASC, idx ASC
+                 LIMIT $1
+             )"
+        );
+        let removed = client.execute(&sql, &[&lim]).await.map_err(map_pg_err)?;
+        Ok(usize::try_from(removed).unwrap_or(0))
+    }
+
+    async fn prune_domain_operations(&self, limit: usize) -> Result<usize, DurableError> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+        let client = self.pool.checkout().await?;
+        let p = &self.prefix;
+        let sql = format!(
+            "DELETE FROM \"{p}_domain_ops\"
+             WHERE op_key IN (
+                 SELECT op_key FROM \"{p}_domain_ops\"
+                 ORDER BY op_key ASC
+                 LIMIT $1
+             )"
+        );
+        let removed = client.execute(&sql, &[&lim]).await.map_err(map_pg_err)?;
+        Ok(usize::try_from(removed).unwrap_or(0))
+    }
+
+    async fn prune_inactive_schedules(&self, limit: usize) -> Result<usize, DurableError> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+        let client = self.pool.checkout().await?;
+        let p = &self.prefix;
+        let sql = format!(
+            "DELETE FROM \"{p}_timers\"
+             WHERE schedule_id IN (
+                 SELECT schedule_id FROM \"{p}_timers\"
+                 WHERE active = FALSE
+                 ORDER BY schedule_id ASC
+                 LIMIT $1
+             )"
+        );
+        let removed = client.execute(&sql, &[&lim]).await.map_err(map_pg_err)?;
         Ok(usize::try_from(removed).unwrap_or(0))
     }
 
@@ -1212,6 +1341,10 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "transactional multi-worker shared in-flight lease cleanup, gap verification, and bounded event claim"
+    )]
     fn poll_subscription(
         &self,
         sub_id: &str,
@@ -1221,16 +1354,36 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
         let sub_id = sub_id.to_owned();
         let stream_id = stream_id.to_owned();
         async move {
-            // Serialize per-subscription polls/acks so concurrent callers never exceed max_in_flight.
-            let tracker = self.sub_tracker(&sub_id, &stream_id);
-            let mut st = tracker.lock().await;
+            let now_ms = self.clock.now_ms();
+            let now_i64 = try_u64_to_i64(now_ms, "clock.now_ms")?;
+            let lease_ms = u64::try_from(self.sub_in_flight_lease.as_millis()).unwrap_or(u64::MAX);
+            let lease_until_i64 = try_u64_to_i64(
+                now_ms.saturating_add(lease_ms).min(i64::MAX as u64),
+                "leased_until_ms",
+            )?;
+            let pending_reset = self.take_pending_sub_reset(&sub_id, &stream_id);
 
             let mut client = self.pool.checkout().await?;
-            let tx = client
-                .build_transaction()
-                .isolation_level(IsolationLevel::RepeatableRead)
-                .read_only(true)
-                .start()
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            advisory_lock(&tx, &self.lock_key("sub", &format!("{sub_id}:{stream_id}"))).await?;
+
+            if pending_reset {
+                let clr = format!(
+                    "DELETE FROM \"{}_sub_inflight\" WHERE subscription_id = $1 AND stream_id = $2",
+                    self.prefix
+                );
+                tx.execute(&clr, &[&sub_id, &stream_id])
+                    .await
+                    .map_err(map_pg_err)?;
+            }
+
+            let expire_sql = format!(
+                "DELETE FROM \"{}_sub_inflight\"
+                 WHERE subscription_id = $1 AND stream_id = $2
+                   AND state = 'delivered' AND leased_until_ms <= $3",
+                self.prefix
+            );
+            tx.execute(&expire_sql, &[&sub_id, &stream_id, &now_i64])
                 .await
                 .map_err(map_pg_err)?;
 
@@ -1239,17 +1392,21 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                  WHERE subscription_id = $1 AND stream_id = $2",
                 self.prefix
             );
-            let sub_row = tx
+            let Some(sub_row) = tx
                 .query_opt(&sel_sub, &[&sub_id, &stream_id])
                 .await
                 .map_err(map_pg_err)?
-                .ok_or(DurableError::NotFound)?;
+            else {
+                return rollback_and_return(tx, DurableError::NotFound).await;
+            };
             let acked_pos: i64 = sub_row.get(0);
             let max_in_flight: i32 = sub_row.get(1);
             let expected_next = i64_to_u64(acked_pos).saturating_add(1);
             let inflight_cap = usize::try_from(max_in_flight).unwrap_or(1).max(1);
 
-            let available = st.available_slots(inflight_cap);
+            let (delivered_set, acked_set) =
+                load_pg_sub_inflight_tx(&tx, &self.prefix, &sub_id, &stream_id).await?;
+            let available = inflight_cap.saturating_sub(delivered_set.len());
             if available == 0 {
                 tx.commit().await.map_err(map_pg_err)?;
                 return Err(DurableError::InFlightLimit);
@@ -1285,6 +1442,8 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
             }
 
             let cap = limit.max(1).min(available);
+            let mut occupied = delivered_set;
+            occupied.extend(acked_set);
             let events = match fetch_deliverable_events_tx(
                 &tx,
                 &self.prefix,
@@ -1292,13 +1451,31 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                 expected_next,
                 cap,
                 inflight_cap,
-                &mut st,
+                &mut occupied,
             )
             .await
             {
                 Ok(evs) => evs,
                 Err(err) => return rollback_and_return(tx, err).await,
             };
+
+            let ins_sql = format!(
+                "INSERT INTO \"{}_sub_inflight\" (subscription_id, stream_id, pos, state, leased_until_ms)
+                 VALUES ($1, $2, $3, 'delivered', $4)
+                 ON CONFLICT (subscription_id, stream_id, pos) DO UPDATE
+                 SET state = 'delivered', leased_until_ms = EXCLUDED.leased_until_ms",
+                self.prefix
+            );
+            for ev in &events {
+                let pos_i64 = try_u64_to_i64(ev.position, "stream.position")?;
+                if let Err(err) = tx
+                    .execute(&ins_sql, &[&sub_id, &stream_id, &pos_i64, &lease_until_i64])
+                    .await
+                    .map_err(map_pg_err)
+                {
+                    return rollback_and_return(tx, err.into()).await;
+                }
+            }
             tx.commit().await.map_err(map_pg_err)?;
             Ok(SubscriptionPoll::Events(events))
         }
@@ -1313,13 +1490,22 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
         let sub_id = sub_id.to_owned();
         let stream_id = stream_id.to_owned();
         async move {
-            let tracker = self.sub_tracker(&sub_id, &stream_id);
-            let mut st = tracker.lock().await;
+            let pending_reset = self.take_pending_sub_reset(&sub_id, &stream_id);
+            let pos_i64 = try_u64_to_i64(position, "ack.position")?;
 
             let mut client = self.pool.checkout().await?;
             let tx = client.transaction().await.map_err(map_pg_err)?;
             advisory_lock(&tx, &self.lock_key("sub", &format!("{sub_id}:{stream_id}"))).await?;
-            let res: Result<(u64, Option<SubInFlightTracker>), DurableError> = async {
+            let res: Result<u64, DurableError> = async {
+                if pending_reset {
+                    let clr = format!(
+                        "DELETE FROM \"{}_sub_inflight\" WHERE subscription_id = $1 AND stream_id = $2",
+                        self.prefix
+                    );
+                    tx.execute(&clr, &[&sub_id, &stream_id])
+                        .await
+                        .map_err(map_pg_err)?;
+                }
                 let sel = format!(
                     "SELECT acked_pos FROM \"{}_subscriptions\"
                      WHERE subscription_id = $1 AND stream_id = $2",
@@ -1333,30 +1519,53 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                     .get(0);
                 let acked = i64_to_u64(cur);
                 if position <= acked {
-                    return Ok((acked, None));
+                    return Ok(acked);
                 }
 
-                // Compute contiguous ack update on a staging clone; commit DB BEFORE mutating `st`.
-                let mut next_tracker = st.clone();
-                let next_acked = next_tracker.ack(acked, position);
+                let (_, mut acked_set) =
+                    load_pg_sub_inflight_tx(&tx, &self.prefix, &sub_id, &stream_id).await?;
+                acked_set.insert(position);
 
+                let mut next_acked = acked;
+                while acked_set.remove(&next_acked.saturating_add(1)) {
+                    next_acked = next_acked.saturating_add(1);
+                }
+
+                let acked_i64 = try_u64_to_i64(next_acked, "acked_pos")?;
                 let upd = format!(
                     "UPDATE \"{}_subscriptions\" SET acked_pos = $3
                      WHERE subscription_id = $1 AND stream_id = $2",
                     self.prefix
                 );
-                let acked_i64 = u64_to_i64(next_acked);
                 tx.execute(&upd, &[&sub_id, &stream_id, &acked_i64])
                     .await
                     .map_err(map_pg_err)?;
-                Ok((next_acked, Some(next_tracker)))
+
+                let prune_inflight = format!(
+                    "DELETE FROM \"{}_sub_inflight\"
+                     WHERE subscription_id = $1 AND stream_id = $2 AND pos <= $3",
+                    self.prefix
+                );
+                tx.execute(&prune_inflight, &[&sub_id, &stream_id, &acked_i64])
+                    .await
+                    .map_err(map_pg_err)?;
+
+                if position > next_acked {
+                    let upsert_ack = format!(
+                        "INSERT INTO \"{}_sub_inflight\" (subscription_id, stream_id, pos, state, leased_until_ms)
+                         VALUES ($1, $2, $3, 'acked', 0)
+                         ON CONFLICT (subscription_id, stream_id, pos) DO UPDATE
+                         SET state = 'acked', leased_until_ms = 0",
+                        self.prefix
+                    );
+                    tx.execute(&upsert_ack, &[&sub_id, &stream_id, &pos_i64])
+                        .await
+                        .map_err(map_pg_err)?;
+                }
+                Ok(next_acked)
             }
             .await;
-            let (next_acked, updated_tracker) = finish_or_rollback(tx, res).await?;
-            if let Some(next_tracker) = updated_tracker {
-                *st = next_tracker;
-            }
-            Ok(next_acked)
+            finish_or_rollback(tx, res).await
         }
     }
 
@@ -1369,24 +1578,32 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
         let sub_id = sub_id.to_owned();
         let stream_id = stream_id.to_owned();
         async move {
-            let tracker = self.sub_tracker(&sub_id, &stream_id);
-            let mut st = tracker.lock().await;
+            let pos_i64 = try_u64_to_i64(checkpoint_pos, "checkpoint_pos")?;
+            let _ = self.take_pending_sub_reset(&sub_id, &stream_id);
 
-            let client = self.pool.checkout().await?;
+            let mut client = self.pool.checkout().await?;
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            advisory_lock(&tx, &self.lock_key("sub", &format!("{sub_id}:{stream_id}"))).await?;
             let upd = format!(
                 "UPDATE \"{}_subscriptions\" SET acked_pos = $3
                  WHERE subscription_id = $1 AND stream_id = $2",
                 self.prefix
             );
-            let pos_i64 = u64_to_i64(checkpoint_pos);
-            let updated = client
+            let updated = tx
                 .execute(&upd, &[&sub_id, &stream_id, &pos_i64])
                 .await
                 .map_err(map_pg_err)?;
             if updated == 0 {
-                return Err(DurableError::NotFound);
+                return rollback_and_return(tx, DurableError::NotFound).await;
             }
-            st.clear();
+            let clr = format!(
+                "DELETE FROM \"{}_sub_inflight\" WHERE subscription_id = $1 AND stream_id = $2",
+                self.prefix
+            );
+            tx.execute(&clr, &[&sub_id, &stream_id])
+                .await
+                .map_err(map_pg_err)?;
+            tx.commit().await.map_err(map_pg_err)?;
             Ok(())
         }
     }
@@ -1441,7 +1658,7 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                  FROM \"{}_stream\" WHERE stream_id = $1 AND pos >= $2 ORDER BY pos ASC LIMIT $3",
                 self.prefix
             );
-            let exp_i64 = u64_to_i64(expected_next);
+            let exp_i64 = try_u64_to_i64(expected_next, "expected_next")?;
             let lim_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
             let rows = tx
                 .query(&sql, &[&stream_id, &exp_i64, &lim_i64])
@@ -1509,8 +1726,8 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                  VALUES ($1, $2, $3, $4, $5, $6, 'staging')",
                 self.prefix
             );
-            let gen_i64 = u64_to_i64(cp.generation);
-            let pos_i64 = u64_to_i64(cp.position);
+            let gen_i64 = try_u64_to_i64(cp.generation, "checkpoint.generation")?;
+            let pos_i64 = try_u64_to_i64(cp.position, "checkpoint.position")?;
             let sch_i32 = u32_to_i32(cp.schema_version);
             let crc_i64 = i64::from(cp.crc32);
             tx.execute(
@@ -1814,10 +2031,10 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                      WHERE schedule_id = $1 AND generation = $2 AND next_run_ms = $3 AND active = TRUE",
                     self.prefix
                 );
-                let exp_gen = u64_to_i64(expected_generation);
-                let exp_nr = u64_to_i64(expected_next_run_ms);
-                let next_occ = u64_to_i64(plan.next_occurrence_seq);
-                let next_nr = u64_to_i64(plan.next_run_ms);
+                let exp_gen = try_u64_to_i64(expected_generation, "expected_generation")?;
+                let exp_nr = try_u64_to_i64(expected_next_run_ms, "expected_next_run_ms")?;
+                let next_occ = try_u64_to_i64(plan.next_occurrence_seq, "next_occurrence_seq")?;
+                let next_nr = try_u64_to_i64(plan.next_run_ms, "next_run_ms")?;
                 let updated = tx
                     .execute(
                         &upd,
@@ -1849,7 +2066,7 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
         let known = known_handlers.cloned();
         async move {
             let now = self.clock.now_ms();
-            let now_i64 = u64_to_i64(now);
+            let now_i64 = try_u64_to_i64(now, "clock.now_ms")?;
             let due_targets: Vec<(String, String)> = {
                 let client = self.pool.checkout().await?;
                 let sql = format!(
@@ -1930,29 +2147,37 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "single-connection PostgreSQL diagnostics query collects counts, unknown effects, exhausted heads, and lag together"
+        reason = "single REPEATABLE READ PostgreSQL diagnostics transaction collects counts, unknown effects, exhausted heads, and lag atomically"
     )]
     async fn durable_diagnostics(&self) -> Result<DurableDiagnostics, DurableError> {
         let p = &self.prefix;
-        let client = self.pool.checkout().await?;
+        let mut client = self.pool.checkout().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(map_pg_err)?;
+
         let actors_count =
-            pg_count(&client, &format!("SELECT COUNT(*) FROM \"{p}_actors\"")).await?;
+            pg_count_tx(&tx, &format!("SELECT COUNT(*) FROM \"{p}_actors\"")).await?;
         let pending_inbox_total =
-            pg_count(&client, &format!("SELECT COUNT(*) FROM \"{p}_inbox\"")).await?;
-        let pending_outbox_total = pg_count(
-            &client,
+            pg_count_tx(&tx, &format!("SELECT COUNT(*) FROM \"{p}_inbox\"")).await?;
+        let pending_outbox_total = pg_count_tx(
+            &tx,
             &format!("SELECT COUNT(*) FROM \"{p}_outbox\" WHERE status IN ('pending', 'claimed')"),
         )
         .await?;
-        let failed_outbox_total = pg_count(
-            &client,
+        let failed_outbox_total = pg_count_tx(
+            &tx,
             &format!("SELECT COUNT(*) FROM \"{p}_outbox\" WHERE status = 'failed'"),
         )
         .await?;
         let unpruned_receipts =
-            pg_count(&client, &format!("SELECT COUNT(*) FROM \"{p}_receipts\"")).await?;
-        let active_schedules = pg_count(
-            &client,
+            pg_count_tx(&tx, &format!("SELECT COUNT(*) FROM \"{p}_receipts\"")).await?;
+        let active_schedules = pg_count_tx(
+            &tx,
             &format!("SELECT COUNT(*) FROM \"{p}_timers\" WHERE active = TRUE"),
         )
         .await?;
@@ -1967,7 +2192,7 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
              WHERE u.status = 'unknown'
              ORDER BY u.address ASC, u.seq ASC, u.idx ASC"
         );
-        let unknown_effects = client
+        let unknown_effects = tx
             .query(&unk_sql, &[])
             .await
             .map_err(map_pg_err)?
@@ -1993,7 +2218,7 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
                AND i.seq = (SELECT MIN(m.seq) FROM \"{p}_inbox\" m WHERE m.address = i.address)
              ORDER BY i.address ASC"
         );
-        let exhausted_inboxes = client
+        let exhausted_inboxes = tx
             .query(&exh_sql, &[])
             .await
             .map_err(map_pg_err)?
@@ -2015,7 +2240,7 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
              LEFT JOIN \"{p}_stream_meta\" m ON m.stream_id = s.stream_id
              ORDER BY s.subscription_id ASC, s.stream_id ASC"
         );
-        let subscriptions = client
+        let subscriptions = tx
             .query(&sub_sql, &[])
             .await
             .map_err(map_pg_err)?
@@ -2036,6 +2261,8 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
             })
             .collect();
 
+        tx.commit().await.map_err(map_pg_err)?;
+
         Ok(DurableDiagnostics {
             actors_count,
             pending_inbox_total,
@@ -2050,9 +2277,37 @@ impl<C: Clock> DurableHost for PostgresDurableHost<C> {
     }
 }
 
-async fn pg_count(client: &Client, sql: &str) -> Result<usize, DurableError> {
-    let raw: i64 = client.query_one(sql, &[]).await.map_err(map_pg_err)?.get(0);
+async fn pg_count_tx(tx: &Transaction<'_>, sql: &str) -> Result<usize, DurableError> {
+    let raw: i64 = tx.query_one(sql, &[]).await.map_err(map_pg_err)?.get(0);
     Ok(usize::try_from(raw).unwrap_or(0))
+}
+
+async fn load_pg_sub_inflight_tx(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    sub_id: &str,
+    stream_id: &str,
+) -> Result<(BTreeSet<u64>, BTreeSet<u64>), DurableError> {
+    let sql = format!(
+        "SELECT pos, state FROM \"{prefix}_sub_inflight\"
+         WHERE subscription_id = $1 AND stream_id = $2"
+    );
+    let rows = tx
+        .query(&sql, &[&sub_id, &stream_id])
+        .await
+        .map_err(map_pg_err)?;
+    let mut delivered = BTreeSet::new();
+    let mut acked = BTreeSet::new();
+    for r in rows {
+        let pos = i64_to_u64(r.get(0));
+        let st: String = r.get(1);
+        if st == "acked" {
+            acked.insert(pos);
+        } else {
+            delivered.insert(pos);
+        }
+    }
+    Ok((delivered, acked))
 }
 
 fn build_durable_ddl(p: &str) -> String {
@@ -2112,6 +2367,13 @@ fn build_durable_ddl(p: &str) -> String {
             acked_pos BIGINT NOT NULL, max_in_flight INT NOT NULL,
             PRIMARY KEY (subscription_id, stream_id)
         );
+        CREATE TABLE IF NOT EXISTS \"{p}_sub_inflight\" (
+            subscription_id TEXT NOT NULL, stream_id TEXT NOT NULL,
+            pos BIGINT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('delivered', 'acked')),
+            leased_until_ms BIGINT NOT NULL,
+            PRIMARY KEY (subscription_id, stream_id, pos)
+        );
         CREATE TABLE IF NOT EXISTS \"{p}_ingress_cursor\" (
             source_stream TEXT PRIMARY KEY NOT NULL, confirmed_offset BIGINT NOT NULL
         );
@@ -2122,7 +2384,17 @@ fn build_durable_ddl(p: &str) -> String {
             next_run_ms BIGINT NOT NULL, interval_ms BIGINT, late_max_ms BIGINT,
             missed_policy TEXT NOT NULL, inbox_capacity INT NOT NULL,
             active BOOLEAN NOT NULL DEFAULT TRUE, unknown_preserved BOOLEAN NOT NULL DEFAULT FALSE
-        );"
+        );
+        CREATE INDEX IF NOT EXISTS \"{p}_actors_addr_c\"
+            ON \"{p}_actors\" (address COLLATE \"C\");
+        CREATE INDEX IF NOT EXISTS \"{p}_inbox_exh_ord\"
+            ON \"{p}_inbox\" (exhausted, address, seq);
+        CREATE INDEX IF NOT EXISTS \"{p}_rcpt_status_exp\"
+            ON \"{p}_receipts\" (status, expires_at_ms);
+        CREATE INDEX IF NOT EXISTS \"{p}_outbox_st_ord\"
+            ON \"{p}_outbox\" (status, address, seq, idx);
+        CREATE INDEX IF NOT EXISTS \"{p}_timers_act_next\"
+            ON \"{p}_timers\" (active, next_run_ms, schedule_id COLLATE \"C\");"
     );
     ddl
 }
@@ -2372,7 +2644,7 @@ where
         "SELECT stream_id, generation, position, schema_version, snapshot, crc32, state
          FROM \"{prefix}_stream_checkpoints\" WHERE stream_id = $1 AND generation = $2"
     );
-    let gen_i64 = u64_to_i64(generation);
+    let gen_i64 = try_u64_to_i64(generation, "checkpoint.generation")?;
     let staged_row = tx
         .query_opt(&sel, &[&stream_id, &gen_i64])
         .await
@@ -2446,8 +2718,8 @@ where
            checkpoint_schema = EXCLUDED.checkpoint_schema,
            checkpoint_snapshot = EXCLUDED.checkpoint_snapshot"
     );
-    let latest_i64 = u64_to_i64(latest);
-    let pos_i64 = u64_to_i64(staged.position);
+    let latest_i64 = try_u64_to_i64(latest, "stream.latest_pos")?;
+    let pos_i64 = try_u64_to_i64(staged.position, "checkpoint.position")?;
     let sch_i32 = u32_to_i32(staged.schema_version);
     tx.execute(
         &upsert_meta,
@@ -2485,7 +2757,7 @@ async fn prune_one_pg_batch_tx(
 ) -> Result<PruneBatchStep, DurableError> {
     let (active_cp, plan) =
         compute_pg_prune_boundary_tx(tx, prefix, stream_id, retain_from_pos, policy).await?;
-    let eff_i64 = u64_to_i64(plan.effective_retain_from);
+    let eff_i64 = try_u64_to_i64(plan.effective_retain_from, "effective_retain_from")?;
     let sel = format!(
         "SELECT pos FROM \"{prefix}_stream\"
          WHERE stream_id = $1 AND pos < $2
@@ -2559,7 +2831,7 @@ async fn fetch_deliverable_events_tx(
     expected_next: u64,
     cap: usize,
     inflight_cap: usize,
-    st: &mut SubInFlightTracker,
+    occupied: &mut BTreeSet<u64>,
 ) -> Result<Vec<StreamEvent>, DurableError> {
     let fetch_limit = cap.saturating_add(inflight_cap).max(1);
     let fetch_limit_i64 = i64::try_from(fetch_limit).unwrap_or(i64::MAX);
@@ -2573,7 +2845,7 @@ async fn fetch_deliverable_events_tx(
     let mut events = Vec::with_capacity(cap);
     let mut scan_from = expected_next;
     loop {
-        let scan_i64 = u64_to_i64(scan_from);
+        let scan_i64 = try_u64_to_i64(scan_from, "scan_from")?;
         let rows = tx
             .query(&sel_ev, &[&stream_id, &scan_i64, &fetch_limit_i64])
             .await
@@ -2585,10 +2857,9 @@ async fn fetch_deliverable_events_tx(
         for row in &rows {
             let ev = row_to_stream_event(row);
             last_pos = ev.position;
-            if !st.is_deliverable(ev.position) {
+            if !occupied.insert(ev.position) {
                 continue;
             }
-            st.mark_delivered(ev.position);
             events.push(ev);
             if events.len() >= cap {
                 break;
@@ -2841,7 +3112,7 @@ async fn verify_pg_suffix_contiguous_tx(
     let sql = format!(
         "SELECT pos FROM \"{prefix}_stream\" WHERE stream_id = $1 AND pos > $2 ORDER BY pos ASC"
     );
-    let pos_i64 = u64_to_i64(checkpoint_pos);
+    let pos_i64 = try_u64_to_i64(checkpoint_pos, "checkpoint_pos")?;
     let rows = tx
         .query(&sql, &[&stream_id, &pos_i64])
         .await
@@ -3036,14 +3307,18 @@ async fn apply_pg_schedule_op_tx(
             let next_gen = prev.map_or(1, |g| g.saturating_add(1));
             let interval_ms = match spec.recurrence {
                 Recurrence::OneShot => None,
-                Recurrence::Every { interval_ms } => Some(u64_to_i64(interval_ms.max(1))),
+                Recurrence::Every { interval_ms } => {
+                    Some(try_u64_to_i64(interval_ms.max(1), "interval_ms")?)
+                }
             };
             let late_max_ms = match spec.late_policy {
                 LatePolicy::FireImmediately => None,
-                LatePolicy::ExpireAfter { max_lateness_ms } => Some(u64_to_i64(max_lateness_ms)),
+                LatePolicy::ExpireAfter { max_lateness_ms } => {
+                    Some(try_u64_to_i64(max_lateness_ms, "max_lateness_ms")?)
+                }
             };
             let missed = encode_missed_policy(spec.missed_policy);
-            let due_i64 = u64_to_i64(spec.due_at_ms);
+            let due_i64 = try_u64_to_i64(spec.due_at_ms, "due_at_ms")?;
             let cap_i32 = usize_to_i32(spec.inbox_capacity.max(1));
             let upsert = cache
                 .prepare(tx, &sql.upsert_timer)
@@ -3126,6 +3401,8 @@ async fn admit_one_pg_schedule_tx(
     };
     let mut admitted = Vec::with_capacity(plan.occurrences.len());
     for mut occ in plan.occurrences {
+        // Lock the occurrence's receipt_key so concurrent `admit` calls serialize cleanly.
+        advisory_lock_cached(tx, cache, &format!("{prefix}:rcpt:{}", occ.occurrence_id)).await?;
         let sel_rcpt = format!("SELECT seq FROM \"{prefix}_receipts\" WHERE receipt_key = $1");
         if let Some(row) = tx
             .query_opt(&sel_rcpt, &[&occ.occurrence_id])
@@ -3160,9 +3437,9 @@ async fn admit_one_pg_schedule_tx(
          SET occurrence_seq = $2, next_run_ms = $3, active = $4, unknown_preserved = FALSE
          WHERE schedule_id = $1 AND generation = $5 AND active = TRUE"
     );
-    let next_occ = u64_to_i64(plan.next_occurrence_seq);
-    let next_nr = u64_to_i64(plan.next_run_ms);
-    let gen_i64 = u64_to_i64(rec.generation);
+    let next_occ = try_u64_to_i64(plan.next_occurrence_seq, "next_occurrence_seq")?;
+    let next_nr = try_u64_to_i64(plan.next_run_ms, "next_run_ms")?;
+    let gen_i64 = try_u64_to_i64(rec.generation, "schedule.generation")?;
     let updated = tx
         .execute(
             &upd_timer,
@@ -3332,8 +3609,28 @@ fn decode_receipt_status(status: &str, seq: u64) -> AckStatus {
     }
 }
 
-fn u64_to_i64(val: u64) -> i64 {
-    i64::try_from(val).unwrap_or(i64::MAX)
+fn prefix_upper_bound_utf8(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(ch) = chars.pop() {
+        let mut code = u32::from(ch);
+        while code < u32::from(char::MAX) {
+            code += 1;
+            if let Some(next_ch) = char::from_u32(code) {
+                chars.push(next_ch);
+                return Some(chars.into_iter().collect());
+            }
+        }
+    }
+    None
+}
+
+fn try_u64_to_i64(val: u64, field: &str) -> Result<i64, DurableError> {
+    i64::try_from(val).map_err(|_| {
+        DurableError::InvalidArgument(format!(
+            "{field} value {val} exceeds PostgreSQL BIGINT maximum ({})",
+            i64::MAX
+        ))
+    })
 }
 
 fn i64_to_u64(val: i64) -> u64 {
@@ -3384,8 +3681,14 @@ mod tests {
             "_stream_checkpoints",
             "_cp_one_active",
             "_subscriptions",
+            "_sub_inflight",
             "_ingress_cursor",
             "_timers",
+            "_actors_addr_c",
+            "_inbox_exh_ord",
+            "_rcpt_status_exp",
+            "_outbox_st_ord",
+            "_timers_act_next",
         ] {
             let ident = format!("{max_prefix}{suffix}");
             assert!(

@@ -63,7 +63,9 @@ services:
   redis:
     image: valkey/valkey:8-alpine
     restart: unless-stopped
-    command: ["valkey-server", "--appendonly", "yes"]
+    # Default `everysec` matches RedisDurableHost's default AdmissionLevel::Memory/ReplicatedMemory.
+    # Set VALKEY_APPENDFSYNC=always when requiring strict per-command AdmissionLevel::LocalDisk durability.
+    command: ["valkey-server", "--appendonly", "yes", "--appendfsync", "${VALKEY_APPENDFSYNC:-everysec}"]
     ports:
       - "${REDIS_PORT:-6379}:6379"
     volumes:

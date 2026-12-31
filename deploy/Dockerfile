@@ -2,6 +2,7 @@
 
 ARG RUST_VERSION=1.94
 ARG BIN_NAME=relega-agent-example
+# Pass `--build-arg CARGO_FEATURES=cluster` (or target a cluster binary) to enable Bifrost cluster mode.
 ARG CARGO_FEATURES=""
 
 FROM rust:${RUST_VERSION}-bookworm AS builder

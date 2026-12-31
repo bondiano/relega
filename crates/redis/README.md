@@ -5,7 +5,7 @@
 [![Backends](https://img.shields.io/badge/Redis%207.4%20%7C%20Valkey%208-dc382d)](https://github.com/bondiano/relega/blob/main/crates/redis/Cargo.toml)
 [![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
 
-Redis 7.4 and Valkey 8 [`KeyValueStore`](https://github.com/bondiano/relega/blob/main/crates/storage/src/kv.rs) backend for [Relega](https://github.com/bondiano/relega/blob/main/README.md) — featuring inline 64-bit version headers, atomic Lua 5.1 compare-and-set with native `PX` TTLs, glob-escaped opaque `SCAN`, and generation-fenced connection recovery.
+Redis 7.4 and Valkey 8 [`KeyValueStore`](https://github.com/bondiano/relega/blob/main/crates/storage/src/kv.rs) and [`DurableHost`](https://github.com/bondiano/relega/blob/main/crates/storage/src/durable.rs) backend for [Relega](https://github.com/bondiano/relega/blob/main/README.md) — featuring inline 64-bit version headers, atomic Lua 5.1 compare-and-set with native `PX` TTLs, glob-escaped opaque `SCAN`, cluster-safe hash-tagged durable turns, shared `SubInFlightTracker`, and generation-fenced connection recovery.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/bondiano/relega/main/docs/assets/crates/redis.png" alt="relega-redis — cosmic electrical relay firing a neon magenta-cyan arc into a floating three-layer ruby-magenta crystalline cube" width="220" />
@@ -84,7 +84,7 @@ Sessions / SharedStore / Flows / Schedules (KeyValueStore)
 ## Guarantees & scope
 
 - **TTL precision & bounds:** clamps large `Duration` values safely within Lua 5.1 / Redis `PX` bounds (`MAX_TTL_MS = 2^52 - 1`), passes `PX` as a decimal string without `tonumber`, clears TTL on `None`, deletes atomically on `Duration::ZERO` (used by `ReservationStore::release`), and preserves TTL untouched on CAS conflict.
-- **Scope boundary:** `relega-redis` provides `KeyValueStore` parity only — not `DurableHost`. Pair with [`relega-sqlite`](https://github.com/bondiano/relega/blob/main/crates/sqlite/README.md), [`relega-postgres`](https://github.com/bondiano/relega/blob/main/crates/postgres/README.md), or [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md) when you need two-transaction durable turns and outbox reconciliation.
+- **Full `DurableHost` parity (`RedisDurableHost`)**: Atomic Lua 5.1 two-transaction durable turns (`admit` / `complete_turn`), fenced outbox delivery with `Unknown` gating, resumable fact streams, shared cross-worker `SubInFlightTracker`, CRC32 compaction, sorted-set due schedules, `prune_retention`, and Redis Cluster hash-tagged key layout — verified against both live Redis 7.4 and Valkey 8 (`cargo relega test backends`).
 
 ## Features & boundaries
 

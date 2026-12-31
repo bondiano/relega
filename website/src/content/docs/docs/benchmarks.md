@@ -97,6 +97,21 @@ Raw stateless RPS only measures empty echo handlers. Production bots break under
 2. **Payment Deadline Protection (S5):** Telegram expires `pre_checkout_query` after 10 seconds. Reserving a priority lane in `RequestQueue` cuts checkout p99 from **990.23 ms** to **4.13 ms** under active bulk broadcast traffic.
 3. **Price of Durability (S6):** Switching from `AckBoundary::InMemory` to crash-safe `AckBoundary::Logged` (SQLite `WAL` + `synchronous=FULL` admission, durable outbox, and zero-duplicate replay) adds only **+0.64 ms** to webhook HTTP `200` ACK p50 (`0.96 ms` to `1.60 ms`) while sustaining **2,763 durable updates/sec** on a single embedded database file.
 
+## v0.4.0 Live Multi-Node Cluster Benchmarks (mTLS 1.3 + `F_FULLFSYNC` + `redb`)
+
+Measured on Apple M4 Max (`rustc 1.100.1`, `--release`, real TCP + mutual TLS 1.3, strict `F_FULLFSYNC` WAL disks, and ACID `redb` shard stores via [`crates/cluster-store/tests/cluster_store_bench.rs`](https://github.com/bondiano/relega/blob/main/crates/cluster-store/tests/cluster_store_bench.rs)):
+
+| Scenario | v0.3.0 Baseline | v0.4.0 Result | Latency (p50 / p99) | Notes |
+| --- | ---: | ---: | --- | --- |
+| 3-voter steady commit (1 shard, WAL) | 741.5 ops/s | **2,825.0 ops/s** (`3.81×`) | 13.88 ms / 16.70 ms | Pipelined Multi-Paxos + binary Wire v3 + `NodeGroupWal` |
+| 3-voter steady commit (1 shard, `redb`) | — | **2,696.1 ops/s** (`3.64×`) | 12.74 ms / 17.31 ms | Full ACID `redb` materialization |
+| 3-voter multi-shard (64 shards `redb` / 256 shards WAL) | 188.8 ops/s (8 shards) | **1,163.4 / 1,238.4 ops/s** | 26.63 / 25.74 ms p50 | Shared `NodeGroupWal` coalescing |
+| Multi-voter concurrent writes (all 3 voters) | 45.3 ops/s | **2,889.9 ops/s** (`63.8×`) | 10.65 ms / 16.68 ms | **11.8%** degradation vs single leader (`3,276.8 ops/s`) |
+| Quorum `ReadIndex` (pure linearizable reads) | 28.0 ops/s (`Barrier`) | **6,036.8 ops/s** (`215×`) | **0.13 ms / 0.48 ms** | **`0` WAL writes, `0` `fsync`** |
+| Opt-in `LeaderLease` (local linearizable reads) | — | **44,360.2 ops/s** | **0.02 ms / 0.05 ms** | **`0` WAL writes, `0` `fsync`** |
+| 50,000-key (`544 MiB` `redb`) streaming snapshot | >16 MiB OOM/halted | **36.6 MiB/s** (`14.85 s`) | Write p99 `14.37 -> 21.43 ms` | Priority wire lanes prevent consensus head-of-line stall |
+| 10-minute continuous soak (`RELEGA_SOAK_SECS=600`) | — | **22,009 ops** | Flat under rotating partitions | **26** constant FDs, **19.3 MiB** final RSS, **11.77 MiB** disk |
+
 ## Reproduce Locally
 
 ```sh
@@ -108,6 +123,9 @@ cargo run --release -p relega-bench -- scenarios --scenario all --profile zero
 
 # 3. Internal microbenchmarks (I1..I10: codec, registry, sqlite, crc32)
 cargo run --release -p relega-bench -- internal
+
+# 4. Honest live mTLS + F_FULLFSYNC + redb cluster benchmarks & soak
+cargo test --locked --release -p relega-cluster-store --test cluster_store_bench -- --ignored --nocapture
 ```
 
 Every comparison bot lives in [`benchmarks/compare/`](https://github.com/bondiano/relega/tree/main/benchmarks/compare) and can be inspected, modified, or extended with additional frameworks against `relega-bench mock`.

@@ -1,6 +1,7 @@
 //! Replicated [`EntityExecutor`] implementation ([`ClusterAggregate`]) executing any
-//! pure [`Aggregate`] over a live [`ClusterNode`] with deterministic entity addressing,
-//! quorum reads, idempotent receipts, and planned `Drain -> Activate` handoff support.
+//! pure [`Aggregate`] over a live [`ClusterNode`] with lossless deterministic entity
+//! addressing, multi-shard routing, quorum reads, idempotent receipts, and planned
+//! `Drain -> Activate` handoff support.
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -15,12 +16,18 @@ use relega_storage::{
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::node::{ClusterError, ClusterNode};
+use crate::placement::shard_for_key;
 
 const DEFAULT_DEADLINE: Duration = Duration::from_secs(3);
 
 type InitFn<A> = Arc<dyn Fn(&str) -> A + Send + Sync>;
 type IntentsFn<A> = Arc<dyn Fn(&<A as Aggregate>::Event) -> Vec<Vec<u8>> + Send + Sync>;
 type OnCommittedFn<A> = Arc<dyn Fn(&str, u64, &A, &<A as Aggregate>::Event) + Send + Sync>;
+
+enum ExecutedTurnOutcome<A: Aggregate> {
+    Accepted(u64, A, A::Event),
+    Rejected(u64, A::Rejection),
+}
 
 /// Replicated [`EntityExecutor`] driving a pure JSON-encoded [`Aggregate`] over a live
 /// [`ClusterNode`].
@@ -31,6 +38,7 @@ type OnCommittedFn<A> = Arc<dyn Fn(&str, u64, &A, &<A as Aggregate>::Event) + Se
 pub struct ClusterAggregate<A: Aggregate> {
     node: ClusterNode,
     shard: usize,
+    shard_count: usize,
     namespace: u64,
     deadline: Duration,
     init_state: InitFn<A>,
@@ -44,6 +52,7 @@ impl<A: Aggregate> Clone for ClusterAggregate<A> {
         Self {
             node: self.node.clone(),
             shard: self.shard,
+            shard_count: self.shard_count,
             namespace: self.namespace,
             deadline: self.deadline,
             init_state: Arc::clone(&self.init_state),
@@ -58,6 +67,7 @@ impl<A: Aggregate> fmt::Debug for ClusterAggregate<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClusterAggregate")
             .field("shard", &self.shard)
+            .field("shard_count", &self.shard_count)
             .field("namespace", &self.namespace)
             .field("deadline", &self.deadline)
             .finish_non_exhaustive()
@@ -71,7 +81,7 @@ where
     A::Event: Serialize + DeserializeOwned + Send + Sync + 'static,
     A::Rejection: Serialize + DeserializeOwned + Send + Sync + 'static,
 {
-    /// Create a [`ClusterAggregate`] backed by `node` in `namespace` (`shard = 0`).
+    /// Create a [`ClusterAggregate`] backed by `node` in `namespace` (`shard = 0`, `shard_count = 1`).
     #[must_use]
     pub fn new<Init, Intents>(
         node: ClusterNode,
@@ -86,6 +96,7 @@ where
         Self {
             node,
             shard: 0,
+            shard_count: 1,
             namespace,
             deadline: DEFAULT_DEADLINE,
             init_state: Arc::new(init_state),
@@ -105,10 +116,18 @@ where
         Self::new(node, namespace, |_| A::default(), event_intents)
     }
 
-    /// Select a non-zero cluster shard index.
+    /// Select a fixed non-zero cluster shard index (sets `shard_count = 1`).
     #[must_use]
     pub const fn shard(mut self, shard: usize) -> Self {
         self.shard = shard;
+        self.shard_count = 1;
+        self
+    }
+
+    /// Route entities deterministically across `0..shard_count` using [`shard_for_key`].
+    #[must_use]
+    pub const fn with_shard_count(mut self, shard_count: usize) -> Self {
+        self.shard_count = if shard_count == 0 { 1 } else { shard_count };
         self
     }
 
@@ -135,7 +154,21 @@ where
         &self.node
     }
 
-    /// Compute the deterministic replicated [`ChatKey`] for `(namespace, entity_key)`.
+    /// Compute the target shard for `entity_key`.
+    #[must_use]
+    pub fn shard_for(&self, entity_key: &str) -> usize {
+        if self.shard_count <= 1 {
+            self.shard
+        } else {
+            let routing = format!("{}/{entity_key}", self.namespace);
+            usize::from(shard_for_key(&routing)) % self.shard_count
+        }
+    }
+
+    /// Compute the collision-free canonical replicated [`ChatKey`] for `(namespace, entity_key)`.
+    ///
+    /// Preserves the exact `entity_key` in [`ChatKey::scope`] so distinct entity strings
+    /// never collide even if their numeric hash buckets match.
     #[must_use]
     pub fn entity_chat_key(namespace: u64, entity_key: &str) -> ChatKey {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -146,7 +179,7 @@ where
         let id = i64::try_from(hash & 0x7FFF_FFFF_FFFF_FFFF)
             .unwrap_or(1)
             .max(1);
-        ChatKey::entity(namespace, id)
+        ChatKey::canonical(namespace, id, entity_key)
     }
 
     /// Compute the replicated [`ChatKey`] for `entity_key` in this executor's namespace.
@@ -171,6 +204,7 @@ where
 
     async fn resolve_local_owner(
         &self,
+        shard: usize,
         key: &ChatKey,
         owner_view: Option<(u64, u64, u64)>,
     ) -> Result<Option<Owner>, DurableError> {
@@ -187,7 +221,7 @@ where
             None => match self
                 .node
                 .propose(
-                    self.shard,
+                    shard,
                     Command::Claim {
                         key: key.clone(),
                         worker: self.node.worker(),
@@ -203,21 +237,21 @@ where
         }
     }
 
-    /// Claim ownership if unowned and execute all pending queued turns for `entity_key`
-    /// owned by this node.
-    ///
-    /// Returns without executing when another worker owns the entity or when the entity is
-    /// currently draining for planned handoff.
-    pub async fn execute_pending(
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fenced Claim -> Begin -> decide -> Finish/Fail loop keeps ticket revocation atomic"
+    )]
+    async fn execute_pending_detailed(
         &self,
         entity_key: &str,
-    ) -> Result<Vec<(u64, A, A::Event)>, DurableError> {
+    ) -> Result<Vec<ExecutedTurnOutcome<A>>, DurableError> {
+        let shard = self.shard_for(entity_key);
         let key = self.chat_key(entity_key);
         let mut executed = Vec::new();
         loop {
             let Some(view) = self
                 .node
-                .read_chat_quorum(self.shard, key.clone(), self.deadline)
+                .read_chat_quorum(shard, key.clone(), self.deadline)
                 .await
                 .map_err(map_cluster_err)?
             else {
@@ -226,23 +260,15 @@ where
             if view.inbox.is_empty() || view.running || view.draining_to.is_some() {
                 break;
             }
-            let Some(owner) = self.resolve_local_owner(&key, view.owner).await? else {
+            let Some(owner) = self.resolve_local_owner(shard, &key, view.owner).await? else {
                 break;
             };
 
             let seq = view.done.saturating_add(1);
-            let current_state: A = if view.snapshot.is_empty() {
-                (self.init_state)(entity_key)
-            } else {
-                serde_json::from_slice(&view.snapshot).map_err(codec_err)?
-            };
-            let command: A::Command =
-                serde_json::from_slice(&view.inbox[0].1).map_err(codec_err)?;
-
             let Outcome::Begun(ticket) = self
                 .node
                 .propose(
-                    self.shard,
+                    shard,
                     Command::Begin {
                         key: key.clone(),
                         owner,
@@ -256,15 +282,70 @@ where
                 break;
             };
 
+            let current_state: A = if view.snapshot.is_empty() {
+                (self.init_state)(entity_key)
+            } else {
+                match serde_json::from_slice(&view.snapshot) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = self
+                            .node
+                            .propose(
+                                shard,
+                                Command::Fail {
+                                    ticket,
+                                    reason: b"state_decode_error".to_vec(),
+                                },
+                                self.deadline,
+                            )
+                            .await;
+                        return Err(codec_err(err));
+                    }
+                }
+            };
+            let command: A::Command = match serde_json::from_slice(&view.inbox[0].1) {
+                Ok(cmd) => cmd,
+                Err(err) => {
+                    let _ = self
+                        .node
+                        .propose(
+                            shard,
+                            Command::Fail {
+                                ticket,
+                                reason: b"command_decode_error".to_vec(),
+                            },
+                            self.deadline,
+                        )
+                        .await;
+                    return Err(codec_err(err));
+                }
+            };
+
             match current_state.decide(&command) {
                 Ok(fact) => {
                     let next_state = current_state.evolve(&fact);
-                    let next_snap = serde_json::to_vec(&next_state).map_err(codec_err)?;
+                    let next_snap = match serde_json::to_vec(&next_state) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            let _ = self
+                                .node
+                                .propose(
+                                    shard,
+                                    Command::Fail {
+                                        ticket,
+                                        reason: b"state_encode_error".to_vec(),
+                                    },
+                                    self.deadline,
+                                )
+                                .await;
+                            return Err(codec_err(err));
+                        }
+                    };
                     let intents = (self.event_intents)(&fact);
                     let fin = self
                         .node
                         .propose(
-                            self.shard,
+                            shard,
                             Command::Finish {
                                 ticket,
                                 snapshot: next_snap,
@@ -278,17 +359,33 @@ where
                         if let Some(hook) = &self.on_committed {
                             hook(entity_key, seq, &next_state, &fact);
                         }
-                        executed.push((seq, next_state, fact));
+                        executed.push(ExecutedTurnOutcome::Accepted(seq, next_state, fact));
                     } else {
                         break;
                     }
                 }
                 Err(rejection) => {
-                    let rej_bytes = serde_json::to_vec(&rejection).map_err(codec_err)?;
-                    let _ = self
+                    let rej_bytes = match serde_json::to_vec(&rejection) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            let _ = self
+                                .node
+                                .propose(
+                                    shard,
+                                    Command::Fail {
+                                        ticket,
+                                        reason: b"rejection_encode_error".to_vec(),
+                                    },
+                                    self.deadline,
+                                )
+                                .await;
+                            return Err(codec_err(err));
+                        }
+                    };
+                    let fin = self
                         .node
                         .propose(
-                            self.shard,
+                            shard,
                             Command::Finish {
                                 ticket,
                                 snapshot: view.snapshot,
@@ -298,10 +395,34 @@ where
                         )
                         .await
                         .map_err(map_cluster_err)?;
+                    if fin == Outcome::Finished {
+                        executed.push(ExecutedTurnOutcome::Rejected(seq, rejection));
+                    } else {
+                        break;
+                    }
                 }
             }
         }
         Ok(executed)
+    }
+
+    /// Claim ownership if unowned and execute all pending queued turns for `entity_key`
+    /// owned by this node.
+    ///
+    /// Returns without executing when another worker owns the entity or when the entity is
+    /// currently draining for planned handoff.
+    pub async fn execute_pending(
+        &self,
+        entity_key: &str,
+    ) -> Result<Vec<(u64, A, A::Event)>, DurableError> {
+        let items = self.execute_pending_detailed(entity_key).await?;
+        Ok(items
+            .into_iter()
+            .filter_map(|item| match item {
+                ExecutedTurnOutcome::Accepted(seq, state, fact) => Some((seq, state, fact)),
+                ExecutedTurnOutcome::Rejected(_, _) => None,
+            })
+            .collect())
     }
 }
 
@@ -318,17 +439,14 @@ where
         command_id: &str,
         command: A::Command,
     ) -> Result<SubmitOutcome<A::Event, A::Rejection>, DurableError> {
+        let shard = self.shard_for(entity_key);
         let key = self.chat_key(entity_key);
         let cmd_id = Self::command_id_i64(command_id);
         let payload = serde_json::to_vec(&command).map_err(codec_err)?;
 
         let (seq, duplicate) = match self
             .node
-            .propose(
-                self.shard,
-                Command::enqueue(key, cmd_id, payload),
-                self.deadline,
-            )
+            .propose(shard, Command::enqueue(key, cmd_id, payload), self.deadline)
             .await
             .map_err(map_cluster_err)?
         {
@@ -345,16 +463,27 @@ where
             _ => return Err(map_cluster_err(ClusterError::Unknown)),
         };
 
-        let executed = self.execute_pending(entity_key).await?;
-        if let Some((_, _, fact)) = executed.into_iter().find(|(s, _, _)| *s == seq) {
-            let reply = (self.event_intents)(&fact).into_iter().next();
-            return Ok(SubmitOutcome::Committed {
-                seq,
-                cursor: None,
-                event: Some(fact),
-                reply,
-                duplicate,
-            });
+        let executed = self.execute_pending_detailed(entity_key).await?;
+        for item in executed {
+            match item {
+                ExecutedTurnOutcome::Accepted(s, _, fact) => {
+                    if s == seq {
+                        let reply = (self.event_intents)(&fact).into_iter().next();
+                        return Ok(SubmitOutcome::Committed {
+                            seq,
+                            cursor: None,
+                            event: Some(fact),
+                            reply,
+                            duplicate,
+                        });
+                    }
+                }
+                ExecutedTurnOutcome::Rejected(s, rejection) => {
+                    if s == seq {
+                        return Ok(SubmitOutcome::Rejected { rejection });
+                    }
+                }
+            }
         }
 
         let committed = self.committed_from(entity_key, seq).await?;
@@ -373,10 +502,11 @@ where
     }
 
     async fn read_state(&self, entity_key: &str) -> Result<A, DurableError> {
+        let shard = self.shard_for(entity_key);
         let key = self.chat_key(entity_key);
         let Some(view) = self
             .node
-            .read_chat_quorum(self.shard, key, self.deadline)
+            .read_chat_quorum(shard, key, self.deadline)
             .await
             .map_err(map_cluster_err)?
         else {
@@ -393,10 +523,11 @@ where
         entity_key: &str,
         from_seq: u64,
     ) -> Result<Vec<CommittedEntry>, DurableError> {
+        let shard = self.shard_for(entity_key);
         let key = self.chat_key(entity_key);
         let Some(view) = self
             .node
-            .read_chat_quorum(self.shard, key, self.deadline)
+            .read_chat_quorum(shard, key, self.deadline)
             .await
             .map_err(map_cluster_err)?
         else {

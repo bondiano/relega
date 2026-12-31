@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use relega_cluster::sim::Network;
 use relega_cluster::{
     Action, Ballot, ChatKey, Command, Durable, Event, Machine, Message, NodeId, Outcome, Owner,
-    PartitionSnapshot, Rejection, Replica, VoterConfig, Worker,
+    PartitionSnapshot, ProposalId, Rejection, Replica, VoterConfig, Worker,
 };
 
 fn decide(net: &mut Network, via: NodeId, command: Command) -> Outcome {
@@ -472,6 +472,7 @@ fn untrusted_and_malformed_install_snapshot_forgeries_are_rejected() {
         from: 2,
         message: Message::Learn {
             slot: 1,
+            proposal_id: ProposalId::new(Worker { node: 2, boot: 1 }, 1),
             command: Command::enqueue(key.clone(), 1, b"legit".to_vec()),
         },
     });
@@ -664,17 +665,22 @@ fn voting_metadata_preserved_across_compact_and_reopen() {
             &mut disk,
             Event::Received {
                 from: 2,
-                message: Message::Learn { slot, command: cmd },
+                message: Message::Learn {
+                    slot,
+                    proposal_id: ProposalId::new(Worker { node: 2, boot: 1 }, slot),
+                    command: cmd,
+                },
             },
         );
     }
 
-    // Accept a vote for undecided slot 3 so promised = Some(b) AND accepted = Some((b, cmd)).
+    // Accept a vote for undecided slot 3 so promised = Some(b) AND accepted = Some((b, prop, cmd)).
     let vote_ballot = Ballot {
         counter: 5,
         node: 2,
     };
     let slot3_cmd = Command::enqueue(key, 3, b"slot3".to_vec());
+    let slot3_prop = ProposalId::new(Worker { node: 2, boot: 1 }, 3);
     let _ = step_and_persist(
         &mut replica,
         &mut disk,
@@ -683,12 +689,15 @@ fn voting_metadata_preserved_across_compact_and_reopen() {
             message: Message::Accept {
                 slot: 3,
                 ballot: vote_ballot,
+                proposal_id: slot3_prop,
                 command: slot3_cmd.clone(),
             },
         },
     );
 
     // Compact committed slots 1..=2 -> MUST preserve counter, promised, AND accepted!
+    let saved_counter = disk.counter();
+    assert!(saved_counter > 0, "local proposal reserves counter > 0");
     let _ = step_and_persist(&mut replica, &mut disk, Event::Compact(2));
     assert_eq!(disk.base_slot(), 2);
     assert!(disk.log().is_empty());
@@ -739,9 +748,10 @@ fn voting_metadata_preserved_across_compact_and_reopen() {
             message: Message::Promise {
                 slot: 3,
                 ballot,
-                accepted: Some((acc_b, acc_cmd)),
+                accepted,
             }
-        } if *ballot == high_ballot && *acc_b == vote_ballot && *acc_cmd == slot3_cmd
+        } if *ballot == high_ballot
+            && accepted.as_slice() == [(3, vote_ballot, slot3_prop, slot3_cmd.clone())]
     )));
 }
 

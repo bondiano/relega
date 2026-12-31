@@ -86,8 +86,8 @@ Application / Flow / Scheduler / Runtime
 │   ├── SharedStore (Chat / User / Global / Custom atomic CAS)
 │   ├── ReservationStore + FailureLog + OperationLedger + KvScheduleStore
 │   └── Backends: MemoryStore | SqliteStore | PostgresKvStore | RedisKvStore
-└── DurableHost (Tx1 admit -> Tx2 complete_turn -> outbox -> fact streams -> checkpoints)
-    └── Backends: MemoryDurableHost | SqliteDurableHost | PostgresDurableHost
+└── DurableHost (Tx1 admit -> Tx2 complete_turn -> outbox -> fact streams -> checkpoints -> prune_retention)
+    └── Backends: MemoryDurableHost | SqliteDurableHost | PostgresDurableHost | RedisDurableHost | ClusterDurableHost (`relega-cluster-store`)
 ```
 
 ## Module map

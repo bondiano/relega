@@ -2832,6 +2832,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+ "libm",
 ]
 
 [[package]]
@@ -3602,6 +3603,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
+name = "rand_distr"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a8615d50dcf34fa31f7ab52692afec947c4dd0ab803cc87cb3b0b4570ff7463"
+dependencies = [
+ "num-traits",
+ "rand 0.9.5",
+]
+
+[[package]]
 name = "rapidhash"
 version = "4.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3729,6 +3740,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redb"
+version = "5.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "redis"
 version = "1.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3827,7 +3847,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "relega"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "relega-a2a",
@@ -3860,7 +3880,7 @@ dependencies = [
 
 [[package]]
 name = "relega-a2a"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "bytes",
@@ -3881,7 +3901,7 @@ dependencies = [
 
 [[package]]
 name = "relega-agent"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "bytes",
@@ -3910,7 +3930,7 @@ dependencies = [
 
 [[package]]
 name = "relega-agent-example"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "http",
@@ -3937,7 +3957,7 @@ dependencies = [
 
 [[package]]
 name = "relega-axum"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "bytes",
@@ -3961,7 +3981,7 @@ dependencies = [
 
 [[package]]
 name = "relega-bench"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "clap",
@@ -3996,7 +4016,7 @@ dependencies = [
 
 [[package]]
 name = "relega-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "pretty_assertions",
@@ -4008,11 +4028,11 @@ dependencies = [
 
 [[package]]
 name = "relega-cluster"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "relega-cluster-discord"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "rcgen",
@@ -4029,7 +4049,7 @@ dependencies = [
 
 [[package]]
 name = "relega-cluster-net"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "rcgen",
@@ -4043,16 +4063,39 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "socket2",
  "tempfile",
  "thiserror 2.0.27",
  "tokio",
  "tokio-rustls",
  "tracing",
+ "turmoil",
+]
+
+[[package]]
+name = "relega-cluster-store"
+version = "0.4.0"
+dependencies = [
+ "pretty_assertions",
+ "rcgen",
+ "redb",
+ "relega-agent",
+ "relega-cluster",
+ "relega-cluster-net",
+ "relega-core",
+ "relega-omni",
+ "relega-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+ "turmoil",
 ]
 
 [[package]]
 name = "relega-cluster-telegram"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "rcgen",
@@ -4071,7 +4114,7 @@ dependencies = [
 
 [[package]]
 name = "relega-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cbor4ii",
  "pretty_assertions",
@@ -4084,7 +4127,7 @@ dependencies = [
 
 [[package]]
 name = "relega-device"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "relega-cluster-net",
@@ -4097,7 +4140,7 @@ dependencies = [
 
 [[package]]
 name = "relega-discord"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "parking_lot",
  "pretty_assertions",
@@ -4121,7 +4164,7 @@ dependencies = [
 
 [[package]]
 name = "relega-discord-activities"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "relega-discord-types",
@@ -4133,7 +4176,7 @@ dependencies = [
 
 [[package]]
 name = "relega-discord-cache"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "parking_lot",
  "pretty_assertions",
@@ -4148,7 +4191,7 @@ dependencies = [
 
 [[package]]
 name = "relega-discord-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "relega-discord-types",
@@ -4159,7 +4202,7 @@ dependencies = [
 
 [[package]]
 name = "relega-discord-example"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "relega-core",
@@ -4181,7 +4224,7 @@ dependencies = [
 
 [[package]]
 name = "relega-discord-gateway"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "futures-util",
@@ -4197,7 +4240,7 @@ dependencies = [
 
 [[package]]
 name = "relega-discord-http"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "relega-discord-client",
@@ -4210,7 +4253,7 @@ dependencies = [
 
 [[package]]
 name = "relega-discord-ratelimit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "relega-discord-client",
@@ -4219,7 +4262,7 @@ dependencies = [
 
 [[package]]
 name = "relega-discord-reqwest"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "parking_lot",
  "pretty_assertions",
@@ -4233,7 +4276,7 @@ dependencies = [
 
 [[package]]
 name = "relega-discord-types"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "serde",
@@ -4242,7 +4285,7 @@ dependencies = [
 
 [[package]]
 name = "relega-discord-ureq"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "parking_lot",
  "pretty_assertions",
@@ -4255,7 +4298,7 @@ dependencies = [
 
 [[package]]
 name = "relega-discord-voice"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "chacha20poly1305",
@@ -4285,7 +4328,7 @@ dependencies = [
 
 [[package]]
 name = "relega-flow"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "relega-core",
@@ -4302,7 +4345,7 @@ dependencies = [
 
 [[package]]
 name = "relega-group"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "relega-core",
@@ -4321,7 +4364,7 @@ dependencies = [
 
 [[package]]
 name = "relega-i18n"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fluent-bundle",
  "pretty_assertions",
@@ -4340,7 +4383,7 @@ dependencies = [
 
 [[package]]
 name = "relega-inspect"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "futures-core",
@@ -4364,7 +4407,7 @@ dependencies = [
 
 [[package]]
 name = "relega-inspect-wire"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "relega-storage",
  "serde",
@@ -4373,11 +4416,11 @@ dependencies = [
 
 [[package]]
 name = "relega-macros"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "relega-mcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "ed25519-dalek",
@@ -4402,7 +4445,7 @@ dependencies = [
 
 [[package]]
 name = "relega-observer"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "http",
@@ -4426,7 +4469,7 @@ dependencies = [
 
 [[package]]
 name = "relega-observer-wasm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ratatui",
  "ratzilla",
@@ -4443,7 +4486,7 @@ dependencies = [
 
 [[package]]
 name = "relega-omni"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "http",
@@ -4451,6 +4494,7 @@ dependencies = [
  "pretty_assertions",
  "relega-axum",
  "relega-cluster-net",
+ "relega-cluster-store",
  "relega-core",
  "relega-discord",
  "relega-discord-client",
@@ -4477,7 +4521,7 @@ dependencies = [
 
 [[package]]
 name = "relega-omnichannel-example"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "pretty_assertions",
@@ -4499,7 +4543,7 @@ dependencies = [
 
 [[package]]
 name = "relega-otel"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
@@ -4518,7 +4562,7 @@ dependencies = [
 
 [[package]]
 name = "relega-postgres"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "relega-core",
@@ -4533,7 +4577,7 @@ dependencies = [
 
 [[package]]
 name = "relega-redis"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "redis",
@@ -4548,7 +4592,7 @@ dependencies = [
 
 [[package]]
 name = "relega-restaurant"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "insta",
  "pretty_assertions",
@@ -4572,7 +4616,7 @@ dependencies = [
 
 [[package]]
 name = "relega-room"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "relega-cluster",
  "relega-core",
@@ -4582,7 +4626,7 @@ dependencies = [
 
 [[package]]
 name = "relega-sandbox"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "relega-agent",
@@ -4599,7 +4643,7 @@ dependencies = [
 
 [[package]]
 name = "relega-slack"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -4623,7 +4667,7 @@ dependencies = [
 
 [[package]]
 name = "relega-sqlite"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "relega-core",
@@ -4639,7 +4683,7 @@ dependencies = [
 
 [[package]]
 name = "relega-storage"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "relega-core",
@@ -4651,7 +4695,7 @@ dependencies = [
 
 [[package]]
 name = "relega-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "relega-core",
@@ -4670,7 +4714,7 @@ dependencies = [
 
 [[package]]
 name = "relega-telegram-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "metrics",
  "relega-telegram-types",
@@ -4681,7 +4725,7 @@ dependencies = [
 
 [[package]]
 name = "relega-telegram-http"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "relega-telegram-client",
  "serde_json",
@@ -4691,7 +4735,7 @@ dependencies = [
 
 [[package]]
 name = "relega-telegram-reqwest"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "http-body",
@@ -4704,7 +4748,7 @@ dependencies = [
 
 [[package]]
 name = "relega-telegram-types"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pretty_assertions",
  "serde",
@@ -4713,7 +4757,7 @@ dependencies = [
 
 [[package]]
 name = "relega-telegram-ureq"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "relega-telegram-client",
  "relega-telegram-http",
@@ -4723,7 +4767,7 @@ dependencies = [
 
 [[package]]
 name = "relega-telegram-webapp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ed25519-dalek",
  "hmac",
@@ -4743,7 +4787,7 @@ dependencies = [
 
 [[package]]
 name = "relega-testing"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "insta",
  "pretty_assertions",
@@ -4766,7 +4810,7 @@ dependencies = [
 
 [[package]]
 name = "relega-tokio"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cbor4ii",
  "getrandom 0.4.4",
@@ -4788,7 +4832,7 @@ dependencies = [
 
 [[package]]
 name = "relega-voice"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "opus-pure",
@@ -4809,7 +4853,7 @@ dependencies = [
 
 [[package]]
 name = "relega-webchat"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -4822,7 +4866,7 @@ dependencies = [
 
 [[package]]
 name = "relega-webhook-example"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "http",
@@ -4837,7 +4881,7 @@ dependencies = [
 
 [[package]]
 name = "relega-webrooms"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -5199,6 +5243,12 @@ dependencies = [
  "serde_derive_internals",
  "syn 3.0.12",
 ]
+
+[[package]]
+name = "scoped-tls"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
 
 [[package]]
 name = "scopeguard"
@@ -6281,6 +6331,21 @@ dependencies = [
  "rand 0.10.5",
  "sha1 0.11.0",
  "thiserror 2.0.27",
+]
+
+[[package]]
+name = "turmoil"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0061c28f1469e94771bb8aa626ce6b29265c2fb5034115046a170b0cba2e33d2"
+dependencies = [
+ "bytes",
+ "indexmap",
+ "rand 0.9.5",
+ "rand_distr",
+ "scoped-tls",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -7451,13 +7516,14 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "miette",
  "pretty_assertions",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
 ]
 

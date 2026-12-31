@@ -127,6 +127,7 @@ pub(super) fn check() -> Result<()> {
         ("relega-postgres", &[], Build::PostgresBackend),
         ("relega-redis", &[], Build::RedisBackend),
         ("relega-cluster-net", &[], Build::ClusterNet),
+        ("relega-cluster-store", &[], Build::ClusterStore),
         ("relega-cluster-telegram", &[], Build::ClusterTelegram),
         ("relega-room", minimal, Build::Actors),
         ("relega-tokio", minimal, Build::ActorRuntime),
@@ -184,6 +185,7 @@ enum Build {
     PostgresBackend,
     RedisBackend,
     ClusterNet,
+    ClusterStore,
     ClusterTelegram,
     ActorRuntime,
     InspectWire,
@@ -228,6 +230,7 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             | Build::PostgresBackend
             | Build::RedisBackend
             | Build::ClusterNet
+            | Build::ClusterStore
             | Build::ActorRuntime
             | Build::InspectWire
             | Build::Inspect
@@ -358,6 +361,13 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             "cluster Telegram bridge leaked into {build:?} build: {package} -> relega-cluster-telegram"
         );
     }
+    if !matches!(build, Build::ClusterStore) {
+        for name in ["relega-cluster-store", "redb"] {
+            if names.contains(name) {
+                bail!("cluster store / redb leaked into {build:?} build: {package} -> {name}");
+            }
+        }
+    }
     if !matches!(build, Build::WebApp) && names.contains("relega-telegram-webapp") {
         bail!(
             "Mini App verification crate leaked into {build:?} build: {package} -> relega-telegram-webapp"
@@ -483,7 +493,7 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
             "relega-tokio",
             "rusqlite",
         ],
-        Build::ClusterNet => &[
+        Build::ClusterNet | Build::ClusterStore => &[
             "relega-telegram-http",
             "relega-telegram-ureq",
             "ureq",
@@ -726,6 +736,7 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                         | "serde"
                         | "serde_json"
                         | "sha2"
+                        | "socket2"
                         | "thiserror"
                         | "tokio"
                         | "tokio-rustls"
@@ -739,11 +750,36 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                         | "relega-sqlite"
                         | "relega-storage"
                         | "tempfile"
+                        | "turmoil"
                 )
             ) || (kind == "normal"
                 && optional
                 && matches!(to, "rcgen" | "relega-core" | "relega-storage")),
         ),
+        "relega-cluster-store" => Some(matches!(
+            (kind, to),
+            (
+                "normal",
+                "redb"
+                    | "relega-cluster"
+                    | "relega-cluster-net"
+                    | "relega-core"
+                    | "relega-storage"
+                    | "serde"
+                    | "serde_json"
+                    | "thiserror"
+                    | "tokio"
+                    | "tracing"
+            ) | (
+                "dev",
+                "pretty_assertions"
+                    | "rcgen"
+                    | "relega-agent"
+                    | "relega-omni"
+                    | "tempfile"
+                    | "turmoil"
+            )
+        )),
         "relega-cluster-telegram" => Some(matches!(
             (kind, to),
             (
@@ -1655,6 +1691,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-axum"
             | "relega-cluster"
             | "relega-cluster-net"
+            | "relega-cluster-store"
             | "relega-cluster-telegram"
             | "relega-device"
             | "relega-storage"
@@ -1725,6 +1762,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             "relega-omni" => &[
                 "relega-axum",
                 "relega-cluster-net",
+                "relega-cluster-store",
                 "relega-core",
                 "relega-discord",
                 "relega-discord-client",

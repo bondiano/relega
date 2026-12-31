@@ -98,7 +98,7 @@ pub struct ProjectOptions {
     pub sandbox: bool,
     /// Production deployment artifacts to scaffold (`--deploy docker|compose|k8s|all`).
     pub deploy: DeployKit,
-    /// Relega crate version string written into `Cargo.toml` (for example `"0.3"`).
+    /// Relega crate version string written into `Cargo.toml` (for example `"0.4"`).
     pub relega_version: String,
     /// Overwrite behavior when the target directory already exists.
     pub overwrite: OverwritePolicy,

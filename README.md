@@ -218,7 +218,7 @@ Also includes `discord_conversation()`, cross-channel `omni_conversation()`, and
 | **Prototype** | In-memory per-key actors, zero external services | [Architecture](https://bondiano.github.io/relega/docs/architecture/) |
 | **Production** | SQLite WAL, PostgreSQL 17, or Redis/Valkey + durable turns | [Storage](https://bondiano.github.io/relega/docs/storage/) · [Operations](https://bondiano.github.io/relega/docs/operations/) |
 | **Edge & Web** | Axum WebSockets or `#![no_std]` ESP32 (`FlashStore` + MQTT 5) | [Portable Agents](https://bondiano.github.io/relega/docs/portable-agents/) · [ESP32](https://bondiano.github.io/relega/docs/esp32/) |
-| **Multi-node** | Live TCP+mTLS Paxos cluster with Kubernetes DNS seeds (`SeedEndpoint::HostPort`), Helm StatefulSet &amp; automatic actor handoff | [Clusters](https://bondiano.github.io/relega/docs/cluster/) · [`deploy/`](https://github.com/bondiano/relega/tree/main/deploy) |
+| **Multi-node** | Bifrost `ClusterDurableHost` (`redb` + pipelined Multi-Paxos + `ReadIndex`), binary Wire v3 + mTLS 1.3 hot rotation, online shard split/merge, Durable Sagas &amp; Kubernetes Helm StatefulSet | [Clusters](https://bondiano.github.io/relega/docs/cluster/) · [`relega-cluster-store`](https://github.com/bondiano/relega/blob/main/crates/cluster-store/README.md) · [`deploy/`](https://github.com/bondiano/relega/tree/main/deploy) |
 
 ## Examples
 

@@ -1,5 +1,5 @@
-//! Deterministic replication for stateful actors with Joint Consensus reconfiguration
-//! and snapshot-based consensus-log compaction.
+//! Deterministic replication for stateful actors with pipelined Multi-Paxos,
+//! quorum `ReadIndex`, Joint Consensus reconfiguration, and snapshot-based compaction.
 //!
 //! Feed a local replica one [`Event`] at a time. Its [`Action`]s describe work for
 //! an external driver. The [`sim`] driver executes the same protocol in virtual time.
@@ -35,14 +35,16 @@ extern crate alloc;
 
 mod chat;
 pub mod codec;
+mod log_replica;
 mod protocol;
 mod replica;
 pub mod sim;
 
 pub use chat::*;
+pub use log_replica::LogReplica;
 pub use protocol::{
-    Action, Ballot, Durable, Event, Message, PartitionSnapshot, Probe, TimerId, VoterConfig,
-    WalDelta, WriteId,
+    Action, Ballot, Durable, Event, Message, PartitionSnapshot, Probe, ProposalId, ReadId,
+    ReplicaConfig, SnapshotChunk, TimerId, VoterConfig, WalDelta, WriteId,
 };
 pub use replica::Replica;
 
@@ -50,7 +52,7 @@ pub use replica::Replica;
 pub type NodeId = u64;
 
 /// A process incarnation. The driver must use a fresh boot number on every restart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Worker {
     /// Persistent node identity.
     pub node: NodeId,

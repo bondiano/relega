@@ -1,21 +1,27 @@
 //! Deterministic driver for overlapping groups of voters. All clocks, disks and links live in memory.
 //!
-//! Packets and writes take one tick. Equal deadlines run in insertion order.
-//! A disk write and its completion notification are distinct steps at the same tick.
-//! Use [`Network::step`] to crash a voter between them, or [`Network::run`] with
-//! a finite budget when a proposer may keep retrying.
+//! Supports directional asymmetric link cuts (`block_link`), per-link latency, per-node
+//! storage latency & write failures, VM/GC pauses (`freeze` / `unfreeze`), independent
+//! per-node clock offsets, linearizable `ReadIndex` / `LeaderLease` driving, and crashes.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::mem;
 
-use crate::{Action, Command, Durable, Event, Message, NodeId, Replica, WalDelta, Worker, WriteId};
+use crate::{
+    Action, Command, Durable, Event, Message, NodeId, ReadId, Replica, ReplicaConfig, WalDelta,
+    Worker, WriteId,
+};
 
 /// Zero-based position of a group in [`Network::partitioned`].
 pub type ShardId = usize;
 
 struct Host {
     boot: u64,
+    frozen_until: u64,
+    clock_offset: i64,
+    clock_drift_ppm: i64,
+    write_delay: u64,
     disks: BTreeMap<ShardId, Durable>,
     replicas: BTreeMap<ShardId, Replica>,
 }
@@ -29,14 +35,14 @@ enum Job {
     Local(Worker, Event),
 }
 
-/// All shards share a virtual clock, a packet scheduler and a process per node.
-///
-/// Methods taking a node ID require a configured voter. Local requests require
-/// a running process. Restart a crashed voter explicitly before submitting more.
+/// All shards share a deterministic discrete-event scheduler with optional directional
+/// partitions, per-link latency, per-host disk latency, VM freezes, and clock skew.
 pub struct Network {
     hosts: BTreeMap<NodeId, Host>,
     isolated: BTreeSet<NodeId>,
     cut: BTreeSet<NodeId>,
+    blocked_links: BTreeSet<(NodeId, NodeId)>,
+    link_delays: BTreeMap<(NodeId, NodeId), u64>,
     now: u64,
     order: u64,
     queue: BTreeMap<Deadline, (ShardId, Job)>,
@@ -44,6 +50,7 @@ pub struct Network {
     capacity: usize,
     max_attempts: u32,
     entity_scope: bool,
+    replica_config: ReplicaConfig,
 }
 
 impl Network {
@@ -63,6 +70,24 @@ impl Network {
             capacity,
             max_attempts,
             true,
+            ReplicaConfig::default(),
+            |node, members| Durable::for_entities(node, members, capacity, max_attempts),
+        )
+    }
+
+    /// Start an entity partition with explicit [`ReplicaConfig`] (pipeline window, leases, probes).
+    pub fn for_entities_with_config(
+        voters: impl Into<Vec<NodeId>>,
+        capacity: usize,
+        max_attempts: u32,
+        replica_config: ReplicaConfig,
+    ) -> Self {
+        Self::bootstrap(
+            [voters.into()],
+            capacity,
+            max_attempts,
+            true,
+            replica_config,
             |node, members| Durable::for_entities(node, members, capacity, max_attempts),
         )
     }
@@ -78,9 +103,14 @@ impl Network {
         G: Into<Vec<NodeId>>,
     {
         let groups: Vec<Vec<NodeId>> = groups.into_iter().map(Into::into).collect();
-        Self::bootstrap(groups, capacity, max_attempts, false, |node, members| {
-            Durable::new(node, members, capacity, max_attempts)
-        })
+        Self::bootstrap(
+            groups,
+            capacity,
+            max_attempts,
+            false,
+            ReplicaConfig::default(),
+            |node, members| Durable::new(node, members, capacity, max_attempts),
+        )
     }
 
     fn bootstrap(
@@ -88,6 +118,7 @@ impl Network {
         capacity: usize,
         max_attempts: u32,
         entity_scope: bool,
+        replica_config: ReplicaConfig,
         create_disk: impl Fn(NodeId, Vec<NodeId>) -> Durable,
     ) -> Self {
         let mut hosts = BTreeMap::new();
@@ -95,16 +126,21 @@ impl Network {
             for &node in &voters {
                 let host = hosts.entry(node).or_insert_with(|| Host {
                     boot: 1,
+                    frozen_until: 0,
+                    clock_offset: 0,
+                    clock_drift_ppm: 0,
+                    write_delay: 1,
                     disks: BTreeMap::new(),
                     replicas: BTreeMap::new(),
                 });
                 let disk = create_disk(node, voters.clone());
-                let replica = Replica::open(
+                let replica = Replica::open_with_config(
                     Worker {
                         node,
                         boot: host.boot,
                     },
                     disk.clone(),
+                    replica_config,
                 );
                 host.disks.insert(shard, disk);
                 host.replicas.insert(shard, replica);
@@ -114,6 +150,8 @@ impl Network {
             hosts,
             isolated: BTreeSet::new(),
             cut: BTreeSet::new(),
+            blocked_links: BTreeSet::new(),
+            link_delays: BTreeMap::new(),
             now: 0,
             order: 0,
             queue: BTreeMap::new(),
@@ -121,13 +159,11 @@ impl Network {
             capacity,
             max_attempts,
             entity_scope,
+            replica_config,
         }
     }
 
     /// Add a joining node to `shard` before proposing [`Command::ReconfigureJoint`].
-    ///
-    /// The joining node starts with an empty disk knowing `seed_voters` and catches up
-    /// via `Learn` / `InstallSnapshot` when [`Self::sync`] is triggered.
     pub fn add_joining_node(
         &mut self,
         shard: ShardId,
@@ -142,6 +178,10 @@ impl Network {
         };
         let host = self.hosts.entry(node).or_insert_with(|| Host {
             boot: 1,
+            frozen_until: 0,
+            clock_offset: 0,
+            clock_drift_ppm: 0,
+            write_delay: 1,
             disks: BTreeMap::new(),
             replicas: BTreeMap::new(),
         });
@@ -149,7 +189,7 @@ impl Network {
             node,
             boot: host.boot,
         };
-        let replica = Replica::open(worker, disk.clone());
+        let replica = Replica::open_with_config(worker, disk.clone(), self.replica_config);
         host.disks.insert(shard, disk);
         host.replicas.insert(shard, replica);
         worker
@@ -158,6 +198,16 @@ impl Network {
     /// Trigger local consensus-log compaction on `(shard, node)` up to `up_to_slot` inclusive.
     pub fn compact(&mut self, shard: ShardId, node: NodeId, up_to_slot: u64) {
         self.dispatch(shard, node, Event::Compact(up_to_slot));
+    }
+
+    /// Request a linearizable `ReadIndex` barrier on `(shard, node)`.
+    pub fn read_index(&mut self, shard: ShardId, node: NodeId, read_id: ReadId) {
+        self.dispatch(shard, node, Event::ReadIndex(read_id));
+    }
+
+    /// Initiate advisory leadership transfer from `node` to `target` on `shard`.
+    pub fn transfer_leadership(&mut self, shard: ShardId, node: NodeId, target: NodeId) {
+        self.dispatch(shard, node, Event::TransferLeadership(target));
     }
 
     /// Current virtual tick.
@@ -178,13 +228,12 @@ impl Network {
         &self.hosts[&node].disks[&shard]
     }
 
-    /// Drain application-visible actions (`Applied`, `Retry` and `Halted`) in execution order.
+    /// Drain application-visible actions (`Applied`, `ReadReady`, `Retry` and `Halted`).
     pub fn take_observations(&mut self) -> Vec<(ShardId, Worker, Action)> {
         mem::take(&mut self.observations)
     }
 
-    /// Submit a local proposal. The proposer must persist its ballot counter
-    /// before the first prepare packets enter the queue.
+    /// Submit a local proposal.
     pub fn propose(&mut self, shard: ShardId, node: NodeId, command: Command) {
         self.dispatch(shard, node, Event::Propose(command));
     }
@@ -195,27 +244,133 @@ impl Network {
     }
 
     /// Drop packets crossing this node's boundary at delivery time, in both directions.
-    /// Local loopback, timers and writes continue to work.
     pub fn isolate(&mut self, node: NodeId) {
         assert!(self.hosts.contains_key(&node));
         self.isolated.insert(node);
     }
 
+    /// Block directional link `from -> to` (asymmetric gray failure!).
+    pub fn block_link(&mut self, from: NodeId, to: NodeId) {
+        self.blocked_links.insert((from, to));
+    }
+
+    /// Restore directional link `from -> to`.
+    pub fn unblock_link(&mut self, from: NodeId, to: NodeId) {
+        self.blocked_links.remove(&(from, to));
+    }
+
+    /// Configure sustained latency (in ticks, `>= 1`) on directional link `from -> to`.
+    pub fn set_link_delay(&mut self, from: NodeId, to: NodeId, ticks: u64) {
+        self.link_delays.insert((from, to), ticks.max(1));
+    }
+
+    /// Configure per-host disk write latency in ticks (`>= 1`) to simulate slow `fsync`.
+    pub fn set_write_delay(&mut self, node: NodeId, ticks: u64) {
+        if let Some(host) = self.hosts.get_mut(&node) {
+            host.write_delay = ticks.max(1);
+        }
+    }
+
+    /// Freeze a host until `self.now + ticks` (simulating a stop-the-world GC / VM pause).
+    pub fn freeze(&mut self, node: NodeId, ticks: u64) {
+        if let Some(host) = self.hosts.get_mut(&node) {
+            host.frozen_until = self.now.saturating_add(ticks);
+        }
+    }
+
+    /// Configure per-host signed clock offset in ticks for `LeaderLease` clock-skew testing.
+    pub fn set_clock_offset(&mut self, node: NodeId, offset: i64) {
+        if let Some(host) = self.hosts.get_mut(&node) {
+            host.clock_offset = offset;
+        }
+    }
+
+    /// Configure per-host continuous clock drift in parts-per-million (e.g. `150_000` = `+15%`,
+    /// `-150_000` = `-15%`) relative to simulation ticks.
+    pub fn set_clock_drift_ppm(&mut self, node: NodeId, drift_ppm: i64) {
+        if let Some(host) = self.hosts.get_mut(&node) {
+            host.clock_drift_ppm = drift_ppm.clamp(-500_000, 500_000);
+        }
+    }
+
+    /// Apply a sudden signed clock jump (`delta` ticks) on `node`.
+    pub fn jump_clock(&mut self, node: NodeId, delta: i64) {
+        if let Some(host) = self.hosts.get_mut(&node) {
+            host.clock_offset = host.clock_offset.saturating_add(delta);
+        }
+    }
+
+    /// Simulate a crash strictly between atomic `.snap` replacement and `.wal` truncation
+    /// on `(shard, node)`: applies any pending `ReplaceImage` snapshot write to the virtual
+    /// disk while dropping volatile process state immediately before `Event::Persisted`.
+    pub fn crash_between_snap_and_wal(&mut self, shard: ShardId, node: NodeId) -> bool {
+        let pending_snap = self
+            .queue
+            .iter()
+            .find_map(|(&key, (target, job))| match job {
+                Job::Write(worker, _, delta @ WalDelta::ReplaceImage(_))
+                    if *target == shard && worker.node == node =>
+                {
+                    Some((key, delta.clone()))
+                }
+                _ => None,
+            });
+        if let Some((_, delta)) = pending_snap {
+            if let Some(disk) = self
+                .hosts
+                .get_mut(&node)
+                .and_then(|h| h.disks.get_mut(&shard))
+            {
+                disk.apply_delta(delta);
+            }
+            self.crash(node);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Simulate a zero-filled torn WAL tail by dropping the earliest uncommitted `Job::Write`
+    /// on `(shard, node)` and crashing the node before the write becomes durable.
+    pub fn crash_with_torn_wal_tail(&mut self, shard: ShardId, node: NodeId) -> bool {
+        let has_write = self.queue.values().any(|(target, job)| {
+            matches!(job, Job::Write(worker, ..) if *target == shard && worker.node == node)
+        });
+        if has_write {
+            self.crash(node);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Replace a crashed voter's disk image (simulating fresh-disk replacement before restart).
+    pub fn replace_disk(&mut self, shard: ShardId, node: NodeId, disk: Durable) {
+        let host = self.hosts.get_mut(&node).expect("configured voter");
+        assert!(
+            !host.replicas.contains_key(&shard),
+            "crash voter before replacing disk"
+        );
+        host.disks.insert(shard, disk);
+    }
+
     /// Replace the current cut. Only packets within the same side can pass.
-    /// Individual [`Self::isolate`] restrictions still apply on both sides.
     pub fn split(&mut self, side: &[NodeId]) {
         assert!(side.iter().all(|node| self.hosts.contains_key(node)));
         self.cut = side.iter().copied().collect();
     }
 
-    /// Restore all links. Previously discarded packets stay lost.
+    /// Restore all links, cuts, directional blocks, and freezes.
     pub fn heal(&mut self) {
         self.isolated.clear();
         self.cut.clear();
+        self.blocked_links.clear();
+        for host in self.hosts.values_mut() {
+            host.frozen_until = 0;
+        }
     }
 
     /// Lose the process, its pending writes, completion callbacks and timers.
-    /// Packets in transit can still arrive after restart.
     pub fn crash(&mut self, node: NodeId) {
         self.hosts
             .get_mut(&node)
@@ -229,18 +384,20 @@ impl Network {
     }
 
     /// Reopen a crashed voter with a new boot ID and its own durable state.
-    /// Call [`Self::sync`] separately to request missing entries.
     pub fn restart(&mut self, node: NodeId) -> Worker {
         let host = self.hosts.get_mut(&node).expect("configured voter");
         assert!(host.replicas.is_empty(), "crash before restart");
         host.boot = host.boot.checked_add(1).expect("boot ID exhausted");
+        host.frozen_until = 0;
         let worker = Worker {
             node,
             boot: host.boot,
         };
         for (&shard, disk) in &host.disks {
-            host.replicas
-                .insert(shard, Replica::open(worker, disk.clone()));
+            host.replicas.insert(
+                shard,
+                Replica::open_with_config(worker, disk.clone(), self.replica_config),
+            );
         }
         worker
     }
@@ -314,6 +471,23 @@ impl Network {
         false
     }
 
+    /// Delay the next queued write on `(shard, node)` by `ticks`.
+    pub fn delay_next_write(&mut self, shard: ShardId, node: NodeId, ticks: u64) -> bool {
+        let found = self
+            .queue
+            .iter()
+            .find_map(|(&key, (target, job))| match job {
+                Job::Write(worker, ..) if *target == shard && worker.node == node => Some(key),
+                _ => None,
+            });
+        let Some(key) = found else {
+            return false;
+        };
+        let entry = self.queue.remove(&key).expect("selected write");
+        self.enqueue(key.0.checked_add(ticks).expect("clock exhausted"), entry);
+        true
+    }
+
     /// Run at most `limit` events and report whether the queue is empty.
     pub fn run(&mut self, limit: usize) -> bool {
         for _ in 0..limit {
@@ -337,6 +511,21 @@ impl Network {
         self.now = end;
     }
 
+    fn host_clock(&self, node: NodeId) -> u64 {
+        let (offset, drift_ppm) = self
+            .hosts
+            .get(&node)
+            .map_or((0, 0), |h| (h.clock_offset, h.clock_drift_ppm));
+        let now_i128 = i128::from(self.now);
+        let drifted = now_i128 + (now_i128 * i128::from(drift_ppm)) / 1_000_000;
+        let adjusted = drifted.saturating_add(i128::from(offset));
+        if adjusted <= 0 {
+            0
+        } else {
+            u64::try_from(adjusted).unwrap_or(u64::MAX)
+        }
+    }
+
     /// Advance to the next event and process it. Return false on an empty queue.
     pub fn step(&mut self) -> bool {
         let Some(((at, _), (shard, job))) = self.queue.pop_first() else {
@@ -345,15 +534,30 @@ impl Network {
         self.now = at;
         match job {
             Job::Packet(from, to, message) => {
+                if let Some(host) = self.hosts.get(&to)
+                    && host.frozen_until > self.now
+                {
+                    let wake = host.frozen_until;
+                    self.enqueue(wake, (shard, Job::Packet(from, to, message)));
+                    return true;
+                }
                 let connected = from == to
                     || (!self.isolated.contains(&from)
                         && !self.isolated.contains(&to)
+                        && !self.blocked_links.contains(&(from, to))
                         && self.cut.contains(&from) == self.cut.contains(&to));
                 if connected && self.replica(shard, to).is_some() {
                     self.dispatch(shard, to, Event::Received { from, message });
                 }
             }
             Job::Write(worker, id, delta) => {
+                if let Some(host) = self.hosts.get(&worker.node)
+                    && host.frozen_until > self.now
+                {
+                    let wake = host.frozen_until;
+                    self.enqueue(wake, (shard, Job::Write(worker, id, delta)));
+                    return true;
+                }
                 self.hosts
                     .get_mut(&worker.node)
                     .expect("configured voter")
@@ -363,24 +567,50 @@ impl Network {
                     .apply_delta(delta);
                 self.enqueue(at, (shard, Job::Local(worker, Event::Persisted(id))));
             }
-            Job::Local(worker, event) => self.dispatch(shard, worker.node, event),
+            Job::Local(worker, event) => {
+                if let Some(host) = self.hosts.get(&worker.node)
+                    && host.frozen_until > self.now
+                {
+                    let wake = host.frozen_until;
+                    self.enqueue(wake, (shard, Job::Local(worker, event)));
+                    return true;
+                }
+                if self.replica(shard, worker.node).is_some() {
+                    self.dispatch(shard, worker.node, event);
+                }
+            }
         }
         true
     }
 
     fn dispatch(&mut self, shard: ShardId, node: NodeId, event: Event) {
+        let local_tick = self.host_clock(node);
+        let write_delay = self.hosts.get(&node).map_or(1, |h| h.write_delay);
         let replica = self
             .hosts
             .get_mut(&node)
             .and_then(|host| host.replicas.get_mut(&shard))
             .expect("running voter");
         let worker = replica.worker();
+        if self.replica_config.leader_lease_ticks.is_some() {
+            let _ = replica.step(Event::Tick(local_tick));
+        }
         for action in replica.step(event) {
             let (after, job) = match action {
-                Action::Send { to, message } => (1, Job::Packet(node, to, message)),
-                Action::Persist { id, delta } => (1, Job::Write(worker, id, delta)),
+                Action::Send { to, message } => {
+                    let delay = if to == node {
+                        1
+                    } else {
+                        self.link_delays.get(&(node, to)).copied().unwrap_or(1)
+                    };
+                    (delay, Job::Packet(node, to, message))
+                }
+                Action::Persist { id, delta } => (write_delay, Job::Write(worker, id, delta)),
                 Action::Schedule { id, after } => (after, Job::Local(worker, Event::Timeout(id))),
-                Action::Applied { .. } | Action::Retry(_) | Action::Halted => {
+                Action::Applied { .. }
+                | Action::ReadReady { .. }
+                | Action::Retry(_)
+                | Action::Halted => {
                     self.observations.push((shard, worker, action));
                     continue;
                 }

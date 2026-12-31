@@ -1442,7 +1442,7 @@ async fn redis_or_valkey_durable_host_full_parity() {
     assert_eq!(
         host_a.admit(&req1).await.expect("admit 1"),
         AdmitOutcome::Accepted {
-            level: AdmissionLevel::LocalDisk,
+            level: AdmissionLevel::Memory,
             seq: 1,
         }
     );
@@ -1463,7 +1463,7 @@ async fn redis_or_valkey_durable_host_full_parity() {
     assert_eq!(
         host_a.admit(&req2).await.expect("admit 2"),
         AdmitOutcome::Accepted {
-            level: AdmissionLevel::LocalDisk,
+            level: AdmissionLevel::Memory,
             seq: 2,
         }
     );
@@ -1484,7 +1484,7 @@ async fn redis_or_valkey_durable_host_full_parity() {
         AdmitOutcome::Duplicate {
             seq: 1,
             status: AckStatus::Accepted {
-                level: AdmissionLevel::LocalDisk,
+                level: AdmissionLevel::Memory,
                 seq: 1,
             },
             cached_outcome: None,
@@ -1995,4 +1995,264 @@ async fn redis_or_valkey_durable_host_full_parity() {
     assert_eq!(diag.pending_inbox_total, 2);
     assert_eq!(diag.active_schedules, 2); // full:02 + unknown:1
     assert_eq!(diag.subscriptions.len(), 2);
+}
+
+#[tokio::test]
+#[ignore = "requires live Redis/Valkey (RELEGA_REDIS_URL); run via `cargo relega test backends`"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Phase 4.2 Redis/Valkey hardening across shared multi-worker subs, ZSET receipt pruning, and outbox/domain/schedule pruning"
+)]
+async fn redis_v040_hardening_multi_worker_sub_zset_pruning_and_honest_admission() {
+    let url = redis_url();
+    let prefix = unique_prefix("rd_h42");
+    let clock = ManualClock::new(20_000);
+
+    let worker_a = RedisDurableHost::connect_with_clock(
+        RedisConfig::new(&url).with_key_prefix(&prefix),
+        clock.clone(),
+    )
+    .await
+    .expect("worker_a")
+    .with_subscription_lease(Duration::from_secs(30));
+    let worker_b = RedisDurableHost::connect_with_clock(
+        RedisConfig::new(&url).with_key_prefix(&prefix),
+        clock.clone(),
+    )
+    .await
+    .expect("worker_b")
+    .with_subscription_lease(Duration::from_secs(30));
+
+    // Honest configurable AdmissionLevel: default is Memory; LocalDisk is opt-in.
+    let _ = worker_a.is_appendfsync_always().await.expect("config get");
+    let worker_disk = worker_b
+        .clone()
+        .with_admission_level(AdmissionLevel::LocalDisk);
+    let _ = worker_a.claim_owner("r:acct", "w", 1).await.expect("claim");
+    let stream = String::from("stream:rd-multi");
+
+    // Populate 600 completed receipts (> 512 batch size!) to verify ZRANGEBYLEX cursor pagination!
+    for i in 1_u64..=600 {
+        let out = worker_disk
+            .admit(&AdmitRequest {
+                address: String::from("r:acct"),
+                receipt_key: format!("rz:{i:04}"),
+                codec: String::from("bin"),
+                payload: vec![(i & 0xFF) as u8],
+                policy: DeliveryPolicy::EffectivelyOnce,
+                source_id: None,
+                source_stream: None,
+                inbox_capacity: 4,
+            })
+            .await
+            .expect("admit");
+        assert_eq!(
+            out,
+            AdmitOutcome::Accepted {
+                level: AdmissionLevel::LocalDisk,
+                seq: i,
+            }
+        );
+        let byte = u8::try_from(i & 0xFF).expect("byte");
+        let facts = if i <= 3 {
+            vec![FactSpec {
+                stream_id: stream.clone(),
+                schema_version: 1,
+                payload: vec![byte],
+            }]
+        } else {
+            Vec::new()
+        };
+        let effects = if i <= 3 {
+            vec![OutboxSpec {
+                target: String::from("sink"),
+                payload: vec![byte],
+                idempotent: true,
+            }]
+        } else {
+            Vec::new()
+        };
+        let op_key = (i <= 3).then(|| (format!("rop:{i}"), vec![byte]));
+        let _ = worker_a
+            .complete_turn_guarded(
+                TurnCommit {
+                    address: String::from("r:acct"),
+                    expected_seq: i,
+                    expected_revision: i - 1,
+                    owner_id: String::from("w"),
+                    owner_epoch: 1,
+                    kind: TurnCommitKind::Commit {
+                        schema_version: 1,
+                        next_snapshot: vec![byte],
+                        cached_reply: None,
+                        operation_key: op_key,
+                        facts,
+                        effects,
+                    },
+                    receipt_ttl: Some(Duration::from_secs(60)),
+                },
+                &[],
+                None,
+            )
+            .await
+            .expect("commit");
+        if i <= 3 {
+            let eff = worker_a
+                .claim_next_effect("r:acct", "w", 1)
+                .await
+                .expect("claim eff")
+                .expect("eff");
+            worker_a
+                .mark_effect_delivered(&eff.id, "w", 1)
+                .await
+                .expect("delivered");
+        }
+    }
+
+    // Advance past 60s TTL -> ZSET-indexed prune removes all 600 receipts across 2 cursor batches!
+    clock.advance(Duration::from_secs(61));
+    assert_eq!(
+        worker_a
+            .prune_completed_receipts()
+            .await
+            .expect("prune 600"),
+        600
+    );
+    assert_eq!(
+        worker_a.prune_completed_receipts().await.expect("prune 0"),
+        0
+    );
+
+    // Outbox, domain ops, and inactive schedule pruning.
+    assert_eq!(worker_a.prune_delivered_outbox(2).await.expect("ob 1"), 2);
+    assert_eq!(worker_a.prune_delivered_outbox(10).await.expect("ob 2"), 1);
+    assert_eq!(worker_a.prune_domain_operations(2).await.expect("op 1"), 2);
+    assert_eq!(worker_a.prune_domain_operations(10).await.expect("op 2"), 1);
+
+    let _ = worker_a
+        .upsert_schedule(&ScheduleSpec::one_shot(
+            "rs:1",
+            "r:acct",
+            "h",
+            Vec::new(),
+            500_000,
+        ))
+        .await
+        .expect("s1");
+    let _ = worker_a
+        .upsert_schedule(&ScheduleSpec::one_shot(
+            "rs:2",
+            "r:acct",
+            "h",
+            Vec::new(),
+            500_000,
+        ))
+        .await
+        .expect("s2");
+    assert!(worker_a.cancel_schedule("rs:1").await.expect("cancel"));
+    assert_eq!(
+        worker_a
+            .list_pending_schedules()
+            .await
+            .expect("pending")
+            .len(),
+        1
+    );
+    assert_eq!(
+        worker_a
+            .prune_inactive_schedules(10)
+            .await
+            .expect("prune sched"),
+        1
+    );
+    assert!(
+        worker_a
+            .schedule("rs:1")
+            .await
+            .expect("rs:1 gone")
+            .is_none()
+    );
+    assert!(
+        worker_a
+            .schedule("rs:2")
+            .await
+            .expect("rs:2 kept")
+            .is_some()
+    );
+
+    // Redis-shared multi-worker SubInFlightTracker (max_in_flight = 2 across worker_a & worker_b)!
+    assert_eq!(
+        worker_a
+            .register_subscription("rd-shared", &stream, 2)
+            .await
+            .expect("reg"),
+        0
+    );
+    let SubscriptionPoll::Events(e1) = worker_a
+        .poll_subscription("rd-shared", &stream, 1)
+        .await
+        .expect("poll a")
+    else {
+        panic!("expected events");
+    };
+    assert_eq!(e1[0].position, 1);
+
+    let SubscriptionPoll::Events(e2) = worker_b
+        .poll_subscription("rd-shared", &stream, 1)
+        .await
+        .expect("poll b")
+    else {
+        panic!("expected events");
+    };
+    assert_eq!(e2[0].position, 2);
+
+    assert_eq!(
+        worker_b.poll_subscription("rd-shared", &stream, 1).await,
+        Err(DurableError::InFlightLimit)
+    );
+    // Out-of-order ack from worker_b (pos 2) + worker_a (pos 1) advances acked_pos to 2!
+    assert_eq!(
+        worker_b
+            .ack_subscription("rd-shared", &stream, 2)
+            .await
+            .expect("ack 2"),
+        0
+    );
+    assert_eq!(
+        worker_a
+            .ack_subscription("rd-shared", &stream, 1)
+            .await
+            .expect("ack 1"),
+        2
+    );
+    let SubscriptionPoll::Events(e3) = worker_b
+        .poll_subscription("rd-shared", &stream, 1)
+        .await
+        .expect("poll 3")
+    else {
+        panic!("expected events");
+    };
+    assert_eq!(e3[0].position, 3);
+    // Lease expiry re-releases unacked pos 3 to worker_a!
+    clock.advance(Duration::from_secs(31));
+    let SubscriptionPoll::Events(e3_again) = worker_a
+        .poll_subscription("rd-shared", &stream, 1)
+        .await
+        .expect("poll 3 retry")
+    else {
+        panic!("expected events");
+    };
+    assert_eq!(e3_again[0].position, 3);
+
+    // Lightweight load_checkpoints succeeds without reading stream events.
+    let cp = worker_a
+        .install_staging_checkpoint(&stream, 2, 1, b"cp".to_vec())
+        .await
+        .expect("stage cp");
+    let cps = worker_a
+        .load_checkpoints(&stream)
+        .await
+        .expect("load_checkpoints");
+    assert_eq!(cps.len(), 1);
+    assert_eq!(cps[0].generation, cp.generation);
 }

@@ -81,7 +81,7 @@ pub struct PreparedRequest {
     /// HTTP verb.
     pub method: HttpMethod,
     /// `OpenAPI` path template (used as the per-route rate-limit key).
-    pub route_template: &'static str,
+    pub route_template: Cow<'static, str>,
     /// Concrete API v10 path relative to `https://discord.com/api/v10` (starts with `/`).
     pub path: String,
     /// Query string parameters.

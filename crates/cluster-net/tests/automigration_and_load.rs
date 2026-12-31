@@ -1211,17 +1211,6 @@ async fn isolation_thread_vs_separate_os_process_reduces_sibling_queue_wait() {
         );
     }
 
-    let stop_proc = Arc::new(AtomicBool::new(false));
-    let (proc_tx, mut proc_rx) = mpsc::unbounded_channel::<StdInstant>();
-    let proc_producer = spawn_sibling_producer(Arc::clone(&stop_proc), proc_tx);
-    let proc_sibling = tokio::spawn(async move {
-        let mut waits = Vec::new();
-        while let Some(sent_at) = proc_rx.recv().await {
-            waits.push(sent_at.elapsed());
-        }
-        waits
-    });
-
     let exe = env::current_exe().expect("exe");
     let mut cmd = OsCommand::new(exe);
     cmd.env_clear();
@@ -1240,6 +1229,33 @@ async fn isolation_thread_vs_separate_os_process_reduces_sibling_queue_wait() {
         .spawn()
         .expect("spawn child process worker");
 
+    let stop_proc = Arc::new(AtomicBool::new(false));
+    let stop_proc_rt = Arc::clone(&stop_proc);
+    let proc_measure = thread::spawn(move || {
+        let rt = RuntimeBuilder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let (proc_tx, mut proc_rx) = mpsc::unbounded_channel::<StdInstant>();
+            let proc_producer = spawn_sibling_producer(Arc::clone(&stop_proc_rt), proc_tx);
+            let proc_sibling = tokio::spawn(async move {
+                let mut waits = Vec::new();
+                while let Some(sent_at) = proc_rx.recv().await {
+                    waits.push(sent_at.elapsed());
+                }
+                waits
+            });
+            while !stop_proc_rt.load(Ordering::SeqCst) {
+                sleep(Duration::from_millis(2)).await;
+            }
+            proc_producer.join().expect("proc producer");
+            let mut waits = proc_sibling.await.expect("proc sibling");
+            waits.sort();
+            percentile(&waits, 0.99)
+        })
+    });
+
     while child.try_wait().expect("poll child").is_none() {
         sleep(Duration::from_millis(5)).await;
     }
@@ -1249,10 +1265,7 @@ async fn isolation_thread_vs_separate_os_process_reduces_sibling_queue_wait() {
         "isolated child worker process must succeed"
     );
     stop_proc.store(true, Ordering::SeqCst);
-    proc_producer.join().expect("proc producer");
-    let mut sibling_waits = proc_sibling.await.expect("proc sibling");
-    sibling_waits.sort();
-    let proc_p99 = percentile(&sibling_waits, 0.99);
+    let proc_p99 = proc_measure.join().expect("proc measure");
 
     let view = voters[0]
         .read_chat_quorum(0, heavy_key, DEADLINE)

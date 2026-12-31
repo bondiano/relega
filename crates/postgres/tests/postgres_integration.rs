@@ -3407,3 +3407,263 @@ async fn postgres_hybrid_memory_store_tsvector_and_cosine_rrf() {
     assert_eq!(store.clear_namespace("acc:pg-1").await.expect("clear"), 2);
     assert_eq!(store.count("acc:pg-2").await.expect("isolated"), 1);
 }
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL (RELEGA_PG_URL); run via `cargo relega test backends`"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Phase 4.2 PostgreSQL hardening verification across multi-worker subs, pruning, overflow, and EXPLAIN plans"
+)]
+async fn pg_v040_hardening_multi_worker_sub_pruning_overflow_and_index_plans() {
+    let url = pg_url();
+    let prefix = unique_ident("pg_h42");
+    let clock = ManualClock::new(10_000);
+
+    // 1. Configurable pool size + two independent hosts simulating two separate worker processes!
+    let worker_a = PostgresDurableHost::connect_with_pool_size(&url, &prefix, clock.clone(), 4)
+        .await
+        .expect("connect worker_a")
+        .with_subscription_lease(Duration::from_secs(30));
+    let worker_b = PostgresDurableHost::connect_with_pool_size(&url, &prefix, clock.clone(), 4)
+        .await
+        .expect("connect worker_b")
+        .with_subscription_lease(Duration::from_secs(30));
+
+    // 2. Checked u64 -> i64 overflow returns explicit InvalidArgument instead of silent clamping.
+    let overflow_err = worker_a
+        .claim_owner("ovf:1", "w", u64::MAX)
+        .await
+        .expect_err("u64::MAX epoch must fail explicitly");
+    assert!(matches!(overflow_err, DurableError::InvalidArgument(_)));
+
+    // 3. Seed 3 stream facts + 3 delivered outbox rows + 3 domain_ops + 2 inactive schedules.
+    let _ = worker_a
+        .claim_owner("acct:01", "w", 1)
+        .await
+        .expect("claim");
+    let _ = worker_a
+        .claim_owner("acct:02", "w", 1)
+        .await
+        .expect("claim");
+    let _ = worker_a
+        .claim_owner("other:01", "w", 1)
+        .await
+        .expect("claim");
+    assert_eq!(
+        worker_a
+            .list_actor_addresses("acct:")
+            .await
+            .expect("list prefix"),
+        vec![String::from("acct:01"), String::from("acct:02")]
+    );
+
+    let stream = String::from("stream:multi-worker");
+    for i in 1_u8..=3 {
+        let seq = u64::from(i);
+        let _ = worker_a
+            .admit(&AdmitRequest {
+                address: String::from("acct:01"),
+                receipt_key: format!("r:{seq}"),
+                codec: String::from("bin"),
+                payload: vec![i],
+                policy: DeliveryPolicy::EffectivelyOnce,
+                source_id: None,
+                source_stream: None,
+                inbox_capacity: 8,
+            })
+            .await
+            .expect("admit");
+        let _ = worker_a
+            .complete_turn_guarded(
+                TurnCommit {
+                    address: String::from("acct:01"),
+                    expected_seq: seq,
+                    expected_revision: seq - 1,
+                    owner_id: String::from("w"),
+                    owner_epoch: 1,
+                    kind: TurnCommitKind::Commit {
+                        schema_version: 1,
+                        next_snapshot: vec![i],
+                        cached_reply: None,
+                        operation_key: Some((format!("op:{seq}"), vec![i])),
+                        facts: vec![FactSpec {
+                            stream_id: stream.clone(),
+                            schema_version: 1,
+                            payload: vec![i],
+                        }],
+                        effects: vec![OutboxSpec {
+                            target: String::from("sink"),
+                            payload: vec![i],
+                            idempotent: true,
+                        }],
+                    },
+                    receipt_ttl: None,
+                },
+                &[],
+                None,
+            )
+            .await
+            .expect("commit");
+        let eff = worker_a
+            .claim_next_effect("acct:01", "w", 1)
+            .await
+            .expect("claim eff")
+            .expect("some eff");
+        worker_a
+            .mark_effect_delivered(&eff.id, "w", 1)
+            .await
+            .expect("delivered");
+    }
+
+    // 4. Shared durable multi-worker SubInFlightTracker with max_in_flight = 2!
+    assert_eq!(
+        worker_a
+            .register_subscription("shared-sub", &stream, 2)
+            .await
+            .expect("reg sub"),
+        0
+    );
+    let SubscriptionPoll::Events(e1) = worker_a
+        .poll_subscription("shared-sub", &stream, 1)
+        .await
+        .expect("poll a")
+    else {
+        panic!("expected events");
+    };
+    assert_eq!(e1.len(), 1);
+    assert_eq!(e1[0].position, 1);
+
+    // Independent worker_b polls next event -> gets pos 2 (never duplicates pos 1!).
+    let SubscriptionPoll::Events(e2) = worker_b
+        .poll_subscription("shared-sub", &stream, 1)
+        .await
+        .expect("poll b")
+    else {
+        panic!("expected events");
+    };
+    assert_eq!(e2.len(), 1);
+    assert_eq!(e2[0].position, 2);
+
+    // Shared max_in_flight = 2 is now saturated across worker_a + worker_b!
+    assert_eq!(
+        worker_b.poll_subscription("shared-sub", &stream, 1).await,
+        Err(DurableError::InFlightLimit)
+    );
+
+    // Worker B acks pos 2 out-of-order -> buffered in PG; acked_pos stays 0.
+    assert_eq!(
+        worker_b
+            .ack_subscription("shared-sub", &stream, 2)
+            .await
+            .expect("ack 2"),
+        0
+    );
+    // Worker A acks pos 1 -> advances contiguous acked_pos to 2 atomically!
+    assert_eq!(
+        worker_a
+            .ack_subscription("shared-sub", &stream, 1)
+            .await
+            .expect("ack 1"),
+        2
+    );
+    // Pos 3 is now deliverable on worker_b!
+    let SubscriptionPoll::Events(e3) = worker_b
+        .poll_subscription("shared-sub", &stream, 1)
+        .await
+        .expect("poll 3")
+    else {
+        panic!("expected events");
+    };
+    assert_eq!(e3[0].position, 3);
+    // If worker_b crashes without acking pos 3, lease expiry re-releases pos 3 after 30s!
+    clock.advance(Duration::from_secs(31));
+    let SubscriptionPoll::Events(e3_retry) = worker_a
+        .poll_subscription("shared-sub", &stream, 1)
+        .await
+        .expect("poll 3 after lease expiry")
+    else {
+        panic!("expected events");
+    };
+    assert_eq!(e3_retry[0].position, 3);
+
+    // 5. Pruning methods (delivered outbox, domain_ops, inactive schedules).
+    for i in 1..=2 {
+        let _ = worker_a
+            .upsert_schedule(&ScheduleSpec::one_shot(
+                format!("sc:{i}"),
+                "acct:01",
+                "h",
+                Vec::new(),
+                99_000,
+            ))
+            .await
+            .expect("upsert");
+        assert!(
+            worker_a
+                .cancel_schedule(&format!("sc:{i}"))
+                .await
+                .expect("cancel")
+        );
+    }
+    assert_eq!(worker_a.prune_delivered_outbox(2).await.expect("ob 1"), 2);
+    assert_eq!(worker_a.prune_delivered_outbox(10).await.expect("ob 2"), 1);
+    assert_eq!(worker_a.prune_domain_operations(2).await.expect("ops 1"), 2);
+    assert_eq!(
+        worker_a.prune_domain_operations(10).await.expect("ops 2"),
+        1
+    );
+    assert_eq!(worker_a.prune_inactive_schedules(1).await.expect("sc 1"), 1);
+    assert_eq!(
+        worker_a.prune_inactive_schedules(10).await.expect("sc 2"),
+        1
+    );
+
+    // 6. Verify PostgreSQL EXPLAIN chooses our new secondary indexes!
+    let mut client = worker_a.pool().checkout().await.expect("raw client");
+    let tx = client.transaction().await.expect("tx");
+    tx.batch_execute("SET LOCAL enable_seqscan = off")
+        .await
+        .expect("disable seqscan");
+    for (idx_name, query) in [
+        (
+            format!("{prefix}_actors_addr_c"),
+            format!(
+                "EXPLAIN SELECT address FROM \"{prefix}_actors\" WHERE address COLLATE \"C\" >= 'acct:' AND address COLLATE \"C\" < 'acct;'"
+            ),
+        ),
+        (
+            format!("{prefix}_rcpt_status_exp"),
+            format!(
+                "EXPLAIN SELECT receipt_key FROM \"{prefix}_receipts\" WHERE status = 'committed' AND expires_at_ms <= 50000"
+            ),
+        ),
+        (
+            format!("{prefix}_outbox_st_ord"),
+            format!(
+                "EXPLAIN SELECT address, seq, idx FROM \"{prefix}_outbox\" WHERE status = 'delivered' ORDER BY address, seq, idx LIMIT 10"
+            ),
+        ),
+        (
+            format!("{prefix}_timers_act_next"),
+            format!(
+                "EXPLAIN SELECT schedule_id FROM \"{prefix}_timers\" WHERE active = TRUE AND next_run_ms <= 50000"
+            ),
+        ),
+        (
+            format!("{prefix}_inbox_exh_ord"),
+            format!("EXPLAIN SELECT address, seq FROM \"{prefix}_inbox\" WHERE exhausted = TRUE"),
+        ),
+    ] {
+        let rows = tx.query(&query, &[]).await.expect("explain");
+        let plan: String = rows
+            .into_iter()
+            .map(|r| r.get::<_, String>(0))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains(&idx_name),
+            "expected EXPLAIN plan to use index {idx_name}, got:\n{plan}"
+        );
+    }
+    tx.commit().await.expect("commit explain tx");
+}

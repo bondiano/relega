@@ -1,10 +1,12 @@
 //! Exercise the public I/O boundary without a network or an executor.
 
 use relega_cluster::{
-    Action, Ballot, ChatKey, Command, Durable, Event, Message, Replica, WalDelta, Worker, WriteId,
+    Action, Ballot, ChatKey, Command, Durable, Event, Message, ProposalId, Replica, WalDelta,
+    Worker, WriteId,
 };
 
 const ME: Worker = Worker { node: 1, boot: 1 };
+const PEER_PROP: ProposalId = ProposalId::new(Worker { node: 2, boot: 1 }, 1);
 const FIRST: Ballot = Ballot {
     counter: 1,
     node: 2,
@@ -34,6 +36,7 @@ fn accept(ballot: Ballot, command: Command) -> Event {
         message: Message::Accept {
             slot: 1,
             ballot,
+            proposal_id: PEER_PROP,
             command,
         },
     }
@@ -65,7 +68,7 @@ fn no_promise_or_vote_escapes_before_its_own_durable_confirmation() {
         &WalDelta::Vote {
             slot: 1,
             promised: FIRST,
-            accepted: Some((FIRST, Command::Barrier)),
+            accepted: Some((FIRST, PEER_PROP, Command::Barrier)),
         }
     );
     assert!(replica.step(Event::Persisted(promise)).is_empty());
@@ -145,7 +148,8 @@ fn durable_promises_fence_delayed_accepts_and_voters_reject_a_second_value() {
                 from: 4,
                 message: Message::Learn {
                     slot: 1,
-                    command: Command::Barrier
+                    proposal_id: PEER_PROP,
+                    command: Command::Barrier,
                 },
             })
             .is_empty()

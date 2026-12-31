@@ -164,3 +164,34 @@ jobs:
           RELEGA_REDIS_URL: redis://127.0.0.1:6379/
           RELEGA_VALKEY_URL: redis://127.0.0.1:6380/
         run: cargo relega test backends
+
+  distributed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: azure/setup-helm@v4
+      - name: Lint Kubernetes StatefulSet Helm chart
+        run: helm lint deploy/helm/relega
+      - name: Run TLA+ / TLC PR specs and NDJSON TraceSpec refinement
+        run: |
+          cargo relega tla
+          cargo relega tla --trace
+      - name: Run 256-seed VOPR DST and upgraded BFS model checker
+        env:
+          RELEGA_DST_SEEDS: "256"
+        run: cargo test --locked --release -p relega-cluster --test dst_chaos -- --nocapture
+      - name: Run deterministic turmoil + CrashModelingClusterFs + redb suites
+        run: |
+          cargo test --locked -p relega-cluster-net --test turmoil_chaos -- --nocapture
+          cargo test --locked -p relega-cluster-store --test turmoil_crash_sim -- --nocapture
+      - name: Run relega-cluster-store integration, split/merge, and multi-process Jepsen suites
+        run: cargo test --locked -p relega-cluster-store -- --nocapture

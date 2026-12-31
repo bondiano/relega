@@ -97,6 +97,21 @@ COUNT=5000 CHATS=200 CONNS=40 ./benchmarks/compare/run.sh
 2. **Защита дедлайнов оплаты (S5):** Telegram отменяет `pre_checkout_query` через 10 секунд. Приоритетная полоса в `RequestQueue` снижает p99 подтверждения оплаты с **990.23 ms** до **4.13 ms** во время массовой рассылки.
 3. **Цена долговечности (S6):** переход с `AckBoundary::InMemory` на краш-устойчивый `AckBoundary::Logged` (SQLite `WAL` + `synchronous=FULL`, надёжный outbox и защита от дублей) добавляет всего **+0.64 ms** к медиане HTTP `200` ACK (`0.96 ms` против `1.60 ms`) и удерживает **2 763 долговечных обновления в секунду** на одном файле базы данных.
 
+## Живые кластерные бенчмарки v0.4.0 (mTLS 1.3 + `F_FULLFSYNC` + `redb`)
+
+Измерено на Apple M4 Max (`rustc 1.100.1`, `--release`, реальный TCP + mutual TLS 1.3, строгий `F_FULLFSYNC` для WAL и ACID-таблицы `redb` в [`crates/cluster-store/tests/cluster_store_bench.rs`](https://github.com/bondiano/relega/blob/main/crates/cluster-store/tests/cluster_store_bench.rs)):
+
+| Сценарий | База v0.3.0 | Результат v0.4.0 | Задержка (p50 / p99) | Примечания |
+| --- | ---: | ---: | --- | --- |
+| 3 воутера, 1 шард (WAL) | 741.5 ops/s | **2 825.0 ops/s** (`3.81x`) | 13.88 ms / 16.70 ms | Конвейерный Multi-Paxos + бинарный Wire v3 + `NodeGroupWal` |
+| 3 воутера, 1 шард (`redb`) | н/д | **2 696.1 ops/s** (`3.64x`) | 12.74 ms / 17.31 ms | Полная материализация в ACID `redb` |
+| 3 воутера, 64 шарда (`redb`) / 256 шардов (WAL) | 188.8 ops/s (8 шардов) | **1 163.4 / 1 238.4 ops/s** | 26.63 / 25.74 ms p50 | Групповой коммит `NodeGroupWal` |
+| Конкурентная запись во все 3 воутера | 45.3 ops/s | **2 889.9 ops/s** (`63.8x`) | 10.65 ms / 16.68 ms | Деградация **11.8%** от одного лидера (`3 276.8 ops/s`) |
+| Кворумный `ReadIndex` (линеаризуемые чтения) | 28.0 ops/s (`Barrier`) | **6 036.8 ops/s** (`215x`) | **0.13 ms / 0.48 ms** | **`0` записей в WAL, `0` `fsync`** |
+| Опциональный `LeaderLease` (локальные чтения) | н/д | **44 360.2 ops/s** | **0.02 ms / 0.05 ms** | **`0` записей в WAL, `0` `fsync`** |
+| Потоковый снимок 50 000 ключей (`544 MiB` `redb`) | >16 MiB остановка | **36.6 MiB/s** (`14.85 с`) | Write p99 `14.37 -> 21.43 ms` | Приоритетные очереди не тормозят консенсус |
+| 10-минутный soak (`RELEGA_SOAK_SECS=600`) | н/д | **22 009 оп** | Стабильно под разделами | **26** FDs без роста, **19.3 MiB** RSS, **11.77 MiB** диска |
+
 ## Как воспроизвести локально
 
 ```sh
@@ -108,6 +123,9 @@ cargo run --release -p relega-bench -- scenarios --scenario all --profile zero
 
 # 3. Внутренние микробенчмарки (I1..I10: кодек, реестр, sqlite, crc32)
 cargo run --release -p relega-bench -- internal
+
+# 4. Живые кластерные бенчмарки (mTLS + F_FULLFSYNC + redb) и soak-тест
+cargo test --locked --release -p relega-cluster-store --test cluster_store_bench -- --ignored --nocapture
 ```
 
 Исходники всех шести ботов лежат в [`benchmarks/compare/`](https://github.com/bondiano/relega/tree/main/benchmarks/compare): можно проверить любой параметр, поменять нагрузку или подключить дополнительный фреймворк к `relega-bench mock`.

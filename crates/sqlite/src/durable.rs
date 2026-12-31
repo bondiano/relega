@@ -89,8 +89,14 @@ pub enum CrashPoint {
     DuringPrune,
 }
 
-/// File-backed SQLite WAL [`DurableHost`] supporting two-transaction durable turns,
+/// File-backed synchronous SQLite WAL [`DurableHost`] supporting two-transaction durable turns,
 /// fenced outbox delivery, stream subscriptions, schedules, and two-phase compaction.
+///
+/// # Runtime Warning
+/// All operations on [`SqliteDurableHost`] acquire a blocking `std::sync::Mutex` and execute
+/// synchronous `fsync` SQLite I/O on the calling thread. Inside a multi-threaded Tokio runtime,
+/// prefer [`crate::AsyncSqliteDurableHost`] (dedicated group-commit writer thread + concurrent
+/// read-only WAL connection pool with bounded queue backpressure).
 #[derive(Clone)]
 pub struct SqliteDurableHost<C = SystemClock> {
     conn: Arc<Mutex<Connection>>,
@@ -453,6 +459,24 @@ impl<C: Clock> SqliteDurableHost<C> {
         let now = self.now_i64();
         let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         prune_completed_receipts_in_tx(&conn, now)
+    }
+
+    /// Prune up to `limit` already-delivered outbox rows.
+    pub fn prune_delivered_outbox(&self, limit: usize) -> Result<usize, DurableError> {
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        prune_delivered_outbox_in_tx(&conn, limit)
+    }
+
+    /// Prune up to `limit` persisted domain operation keys in deterministic key order.
+    pub fn prune_domain_operations(&self, limit: usize) -> Result<usize, DurableError> {
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        prune_domain_operations_in_tx(&conn, limit)
+    }
+
+    /// Prune up to `limit` inactive (`active == 0`) schedule records.
+    pub fn prune_inactive_schedules(&self, limit: usize) -> Result<usize, DurableError> {
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        prune_inactive_schedules_in_tx(&conn, limit)
     }
 
     /// Register or fetch a durable stream subscription.
@@ -1562,6 +1586,74 @@ pub(crate) fn prune_completed_receipts_in_tx(
         .map_err(map_sqlite_err)?;
     let removed = stmt.execute(params![now]).map_err(map_sqlite_err)?;
     Ok(removed)
+}
+
+pub(crate) fn prune_delivered_outbox_in_tx(
+    conn: &Connection,
+    limit: usize,
+) -> Result<usize, DurableError> {
+    if limit == 0 {
+        return Ok(0);
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "DELETE FROM durable_outbox
+             WHERE rowid IN (
+                 SELECT rowid FROM durable_outbox
+                 WHERE status = 'delivered'
+                 ORDER BY address ASC, seq ASC, idx ASC
+                 LIMIT ?1
+             )",
+        )
+        .map_err(map_sqlite_err)?;
+    stmt.execute(params![usize_to_i64(limit)])
+        .map_err(map_sqlite_err)
+        .map_err(Into::into)
+}
+
+pub(crate) fn prune_domain_operations_in_tx(
+    conn: &Connection,
+    limit: usize,
+) -> Result<usize, DurableError> {
+    if limit == 0 {
+        return Ok(0);
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "DELETE FROM durable_domain_ops
+             WHERE op_key IN (
+                 SELECT op_key FROM durable_domain_ops
+                 ORDER BY op_key ASC
+                 LIMIT ?1
+             )",
+        )
+        .map_err(map_sqlite_err)?;
+    stmt.execute(params![usize_to_i64(limit)])
+        .map_err(map_sqlite_err)
+        .map_err(Into::into)
+}
+
+pub(crate) fn prune_inactive_schedules_in_tx(
+    conn: &Connection,
+    limit: usize,
+) -> Result<usize, DurableError> {
+    if limit == 0 {
+        return Ok(0);
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "DELETE FROM durable_timers
+             WHERE schedule_id IN (
+                 SELECT schedule_id FROM durable_timers
+                 WHERE active = 0
+                 ORDER BY schedule_id ASC
+                 LIMIT ?1
+             )",
+        )
+        .map_err(map_sqlite_err)?;
+    stmt.execute(params![usize_to_i64(limit)])
+        .map_err(map_sqlite_err)
+        .map_err(Into::into)
 }
 
 pub(crate) fn register_subscription_in_tx(
@@ -2708,7 +2800,15 @@ CREATE TABLE IF NOT EXISTS durable_timers (
     inbox_capacity INTEGER NOT NULL,
     active INTEGER NOT NULL DEFAULT 1,
     unknown_preserved INTEGER NOT NULL DEFAULT 0
-);";
+);
+CREATE INDEX IF NOT EXISTS idx_durable_receipts_status_exp
+    ON durable_receipts(status, expires_at_ms);
+CREATE INDEX IF NOT EXISTS idx_durable_outbox_status_order
+    ON durable_outbox(status, address, seq, idx);
+CREATE INDEX IF NOT EXISTS idx_durable_timers_active_next
+    ON durable_timers(active, next_run_ms, schedule_id);
+CREATE INDEX IF NOT EXISTS idx_durable_inbox_exhausted
+    ON durable_inbox(exhausted, address, seq);";
 
 pub(crate) fn migrate_durable_schema(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(DURABLE_SCHEMA_SQL)
@@ -3376,6 +3476,18 @@ impl<C: Clock> DurableHost for SqliteDurableHost<C> {
 
     async fn prune_completed_receipts(&self) -> Result<usize, DurableError> {
         self.prune_completed_receipts()
+    }
+
+    async fn prune_delivered_outbox(&self, limit: usize) -> Result<usize, DurableError> {
+        self.prune_delivered_outbox(limit)
+    }
+
+    async fn prune_domain_operations(&self, limit: usize) -> Result<usize, DurableError> {
+        self.prune_domain_operations(limit)
+    }
+
+    async fn prune_inactive_schedules(&self, limit: usize) -> Result<usize, DurableError> {
+        self.prune_inactive_schedules(limit)
     }
 
     async fn register_subscription(

@@ -21,10 +21,9 @@ Relega запускает одну и ту же типизированную д�
 
 Крейт [`relega-cluster`](https://github.com/bondiano/relega/blob/main/crates/cluster/README.md) собирается в режиме `#![no_std]` с `alloc` и имеет **ноль внешних зависимостей** (это контролирует `cargo relega graph`, включая тесты).
 
-- **`Replica::step(&mut self, event: Event) -> Vec<Action>`** синхронно обрабатывает одно событие протокола, не касаясь часов, сокетов, файлов и Tokio.
-- **Многослотовый консенсус Paxos:** подготавливает раунды голосования, собирает кворумы `Promise` и `Accepted`, буферизует зависимые сетевые ответы до подтверждения `Persisted(id)` от драйвера и останавливается при ошибках записи.
-- **Реплицируемый конечный автомат акторов (`Machine`):** упорядочивает команды внутри партиции, ведёт очереди входов по ключам, эпохи владельцев, зафиксированные снимки, тикеты выполнения и упорядоченные исходящие намерения.
-- **Детерминированная симуляция (`sim::Network`):** управляет доставкой сообщений, потерями, перестановками, сетевыми разделами, крашами, виртуальными дисками и виртуальным временем в одном процессе. В [`crates/cluster/tests/dst_chaos.rs`](https://github.com/bondiano/relega/blob/main/crates/cluster/tests/dst_chaos.rs) она объединена с 64-seed Deterministic Simulation Testing (DST) и встроенным в Rust исчерпывающим BFS-проверщиком моделей.
+- **`Replica::step(&mut self, event: Event) -> Vec<Action>`** и **`LogReplica`** реализуют конвейерный Multi-Paxos (`pipeline_window = 32`), уникальные `ProposalId(Worker, u64)` для локальных завершений, кворумное чтение **`ReadIndex`** без часов (0 записей в WAL и 0 `fsync`), опциональный **`LeaderLease`**, `TransferLeadership` и неблокирующие пробы живости без привязки к часам, сокетам, файлам и Tokio.
+- **Реплицируемый конечный автомат акторов (`Machine`):** упорядочивает команды внутри партиции, проверяет `Command::is_batchable()` в `Replica`, `Machine` и `codec`, поддерживает атомарный внутришардовый `Command::AtomicBatch`, политики `ExhaustedPolicy::{Pause, AutoDeadLetter}` (`DeadLetterHead`/`ResetAttempts`/`ReplayDeadLetter`) и реплицированные в консенсусе заявки доставки (`ClaimIntent`/`ReleaseIntentClaim`/`MarkIntentUnknown`/`ReconcileIntent`).
+- **Детерминированная симуляция уровня VOPR (`sim::Network`):** управляет направленной матрицей линков, задержками записи диска, падениями между заменой `.snap` и сбросом `.wal`, нулевыми оборванными хвостами WAL, дрейфом часов ±15% и паузами на 200 тиков. Проверена на **10 000 сидов VOPR** (`54 986` слотов, `79 149` линеаризуемых чтений) и в BFS на **6 001 состояние** поверх реального `Replica` ([`crates/cluster/tests/dst_chaos.rs`](https://github.com/bondiano/relega/blob/main/crates/cluster/tests/dst_chaos.rs)).
 
 Граница между протоколом и драйвером описана в [ADR ядра кластера](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/cluster-core.md).
 
@@ -38,9 +37,10 @@ Relega запускает одну и ту же типизированную д�
 
 [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md) запускает `relega-cluster` в реальных процессах ОС поверх Tokio:
 
-- **Атомарное сохранение с `fsync` (`DiskReplicaStore`):** сохраняет версионированное состояние реплики с CRC32 через запись во временный файл, `fsync` и атомарное переименование в каталоге до возврата `Persisted` реплике. Пустые или повреждённые диски отклоняются, чтобы узел не вернулся в кластер с чистыми обещаниями голосования.
-- **Аутентифицированный межузловой транспорт (`tls`, `wire`):** ограниченные по длине RPC-фреймы поверх mutual TLS 1.3 с проверкой лимитов фрейминга по принципу fail-closed и валидацией рукопожатия.
-- **Обнаружение узлов, DNS-сиды и размещение (`discovery`, `placement`):** сиды узлов поддерживают как фиксированные адреса (`SeedEndpoint::Addr`), так и динамические DNS-записи `host:port` (`SeedEndpoint::HostPort`, например FQDN подов headless Service в Kubernetes `StatefulSet`). `DnsDiscoveryConfig` и `HostResolver` (`TokioHostResolver`) повторяют резолв на старте при загрузке соседей, периодически обновляют IP в фоне и закрывают устаревшие соединения при смене IP пода. Протокол членства SWIM отслеживает достижимость узлов, а SHA-256 Highest Random Weight (HRW) детерминированно ранжирует кандидатов на владение. Право на выполнение даёт только зафиксированный кворумом `Claim`: сама по себе сетевая достижимость никогда не разрешает запись.
+- **Групповой WAL и атомарный `fsync` (`DiskReplicaStore` / `NodeGroupWal`):** объединяет записи нескольких шардов в один барьер `F_FULLFSYNC` (macOS) / `fdatasync` (Linux), атомарно пересоздаёт `.wal` через `.wal.tmp + fsync + rename + sync_dir`, падает с явной ошибкой при битом `.boot`, корректно обрезает нулевые хвосты WAL и запрещает повторный вход с пустым диском под старым ID узла.
+- **Строгий mTLS 1.3, горячая ротация сертификатов и бинарный Wire v3 (`tls`, `wire`):** разрешает только TLS 1.3, проверяет `NodeId` чистым Rust ASN.1 DER-парсером по `Subject CN` и `SAN`, обновляет сертификаты и CA-бандлы на лету без перезапуска (`ReloadableTlsMaterial`), согласует версии `N`/`N-1` в `Hello`/`JoinAck` и разделяет управляющие пакеты консенсуса/SWIM и крупные чанки `InstallSnapshot` по приоритетным очередям.
+- **Активный SWIM, форвардинг на лидера, DNS-сиды и операции в Kubernetes (`discovery`, `placement`, `config`):** выполняет прямые и непрямые пробы `SwimPing`/`SwimPingReq`/`SwimAck` с переводом в `Dead`, случайный O(1) fan-out gossip, инкремент incarnation при смене IP по DNS, пересылку записей текущему лидеру, загрузку `RELEGA_CLUSTER_*`/`RELEGA_TLS_*` и рабочий `ClusterNode::graceful_drain` для `preStop`-хука.
+- **Точки инъекции (`PeerTransport`, `ClusterFs`):** без ветвлений `cfg(test)`, чтобы продакшен-код и однопоточные детерминированные симуляции `turmoil` исполняли один и тот же драйвер.
 - **Голосующие узлы и неголосующие воркеры:** кворумы из трёх или пяти голосующих узлов фиксируют слоты консенсуса, а неголосующие воркеры выполняют прикладные обработчики вне цикла консенсуса.
 - **Живая передача владения и изоляция эпох:**
   - Плановая передача: `Drain` останавливает запуск новых ходов на старом владельце при продолжающемся приёме входов, затем `Activate` переводит владение на преемника под более высокой эпохой (либо `Abort` отменяет переход, если целевой узел отклоняет версию схемы).
@@ -56,21 +56,34 @@ Relega запускает одну и ту же типизированную д�
 - **Компакция журнала консенсуса:** `Event::Compact(up_to_slot)` / `ClusterNode::compact_shard` атомарно сжимает зафиксированные слоты консенсуса, сохраняя активные обещания раундов, тикеты, эпохи владельцев и квитанции.
 - **Аутентифицированный чанковый `InstallSnapshot`:** отставшие или новые голосующие узлы догоняют кластер по компактному снимку соседа через аутентифицированные чанки. Поддельные фреймы `InstallSnapshot` от неголосующих воркеров или выведенных голосующих узлов отклоняются.
 
-## 5. Внешняя доставка за пределы кластера
+## 5. Материализованное хранилище Bifrost, `ClusterDurableHost`, онлайн-сплит и саги (`relega-cluster-store`)
 
-Побочные эффекты, выходящие за границы кластера, ведут [`ExternalDeliveryWorker`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/src/delivery.rs) и [`DiskClaimLog`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/src/disk.rs):
+[`relega-cluster-store`](https://github.com/bondiano/relega/blob/main/crates/cluster-store/README.md) добавляет ACID-движок `redb` поверх `relega-cluster-net`, снимая ограничение в 16 MiB на снимок в RAM и подключая `OmniRuntime`, `relega-agent` и `GraphRunner` напрямую к реплицируемому кластеру:
 
-- Каждое исходящее намерение получает стабильный `DeliveryId(key, seq, effect_index)`, который переживает передачу владения и переподключения шлюза.
-- Перед обращением к удалённой системе воркер записывает на диск предварительную заявку на отправку.
-- Если дедуплицирующий получатель подтверждает доставку, воркер фиксирует `Ack` и продвигает голову очереди намерений.
-- Если неидемпотентный получатель теряет ответ, заявка остаётся на диске в статусе `Unknown`, блокируя зависимые отправки по этому ключу до явной сверки оператором.
+- **`RedbShardStore` и потоковые MVCC-снимки:** детерминированно материализует зафиксированные записи `Command::OpaqueLog` в таблицы `redb` по шардам и передаёт снимки объёмом свыше 500 MiB (50 000 ключей) ограниченными чанками без клонирования состояния в памяти.
+- **`ClusterDurableHost` и `ClusterWorkerPool`:** полный паритет контракта [`DurableHost`](https://github.com/bondiano/relega/blob/main/crates/storage/src/durable.rs) (двутранзакционные ходы, реплицированные заявки доставки с 0-RTT путём для `supports_dedup`, возобновляемые потоки фактов, общие подписки, реплицированные расписания, автоочистка и HRW-поиск грязных ключей).
+- **Мета-шард 0 и онлайн-сплит/мердж шардов:** хранит таблицу маршрутизации (`ShardId: u32`, `ShardEpoch`), выполняет двухфазный линеаризуемый `OnlineShardManager::{split_shard, merge_shards}` с фенсингом `SetShardFence` / `ClusterError::ShardMoved` и кластерную координацию автомиграции (`ClusterMigrationCoordinator` + `MigrationCancelGuard`).
+- **Межшардовые саги:** `DurableSagaCoordinator` и `LedgerAccountClient` реализуют двухфазное резервирование (`Reserve -> Confirm / Compensate`) поверх `StepJournal` и `AwakeableRegistry`.
 
-## 6. Мост кластера с Telegram (`relega-cluster-telegram`)
+## 6. Внешняя доставка за пределы кластера
+
+Побочные эффекты, выходящие за границы кластера, ведёт [`ExternalDeliveryWorker`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/src/delivery.rs):
+
+- Каждое исходящее намерение получает стабильный `DeliveryId(key, seq, effect_index)`, который переживает передачу владения и переподключения воркеров.
+- Для неидемпотентных получателей (`supports_dedup() == false`) воркер фиксирует в консенсусе `ClaimIntent` до вызова внешнего API; дедуплицирующие получатели идут по быстрому 0-RTT пути.
+- Явный отказ `DeliveryOutcome::Rejected` (например, HTTP 429) чисто снимает заявку, поэтому повторная отправка проходит без блокировки в `Unknown`.
+- Если неидемпотентный получатель теряет ответ после отправки, намерение переходит в консенсусный статус `Unknown` и блокирует повторную отправку даже после failover на другой узел до явной авторизованной сверки `reconcile_unknown`.
+
+## 7. Мост кластера с Telegram (`relega-cluster-telegram`)
 
 [`relega-cluster-telegram`](https://github.com/bondiano/relega/blob/main/crates/cluster-telegram/README.md) соединяет вебхуки Telegram, однопоточный long polling и исходящую доставку Bot API с `ClusterNode`, сохраняя строгую изоляцию типов Telegram от `relega-cluster-net` (проверяется через `cargo relega graph`).
 
-## 7. Формальная верификация и бенчмарки
+## 8. Пятиуровневая верификация и бенчмарки
 
-- **TLA+ / TLC (`specs/tla/`):** спецификации [`RelegaConsensus.tla`](https://github.com/bondiano/relega/blob/main/specs/tla/RelegaConsensus.tla), [`RelegaOwnershipHandoff.tla`](https://github.com/bondiano/relega/blob/main/specs/tla/RelegaOwnershipHandoff.tla) и [`RelegaReconfigCompaction.tla`](https://github.com/bondiano/relega/blob/main/specs/tla/RelegaReconfigCompaction.tla) проверены в TLC (0 нарушений безопасности на более чем 105M состояний; запуск: `cargo relega tla`).
-- **Исполняемая верификация:** 64-seed DST и исчерпывающий BFS ([`crates/cluster/tests/dst_chaos.rs`](https://github.com/bondiano/relega/blob/main/crates/cluster/tests/dst_chaos.rs)), проверка линеаризуемости Wing-Gong (Jepsen), валидация трасс TLA+, асимметричные сетевые разделы и фаззинг сетевого протокола и диска ([`crates/cluster-net/tests/distributed_verification.rs`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/tests/distributed_verification.rs)).
-- **Бенчмарки:** нагрузка на акторов в release-режиме, масштаб в 100k ключей, изоляция и автомиграция запускаются через `cargo relega bench` ([`crates/cluster-net/tests/cluster_bench.rs`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/tests/cluster_bench.rs)).
+Подробности приведены в [принятом ADR v0.4.0](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/v040-bifrost-distributed-production.md) и [отчёте по верификации и SLO](https://github.com/bondiano/relega/blob/main/docs/plans/v040-verification-report.md):
+
+1. **Уровень 1 (TLA+ / TLC и NDJSON `TraceSpec`):** свыше `1.77B` состояний в 9 исчерпывающих прогонах (`0` нарушений), строгая проверка живости `WF_vars` без `-deadlock`, 5-узловой Joint Consensus с `MaxCrashes = 2` и автоматическая сверка трасс Rust в TLC (`cargo relega tla && cargo relega tla --trace`).
+2. **Уровень 2 (VOPR DST и BFS):** `10 000` сидов VOPR (`54 986` слотов, `79 149` чтений, `1 250` цепочек `3->5->3->3` с двойными падениями) и BFS на `6 001` состояние поверх `Replica` (`crates/cluster/tests/dst_chaos.rs`).
+3. **Уровень 3 (`turmoil` и Crash-FS):** однопоточные детерминированные симуляции `turmoil` с моделью page-cache/`fsync` для `ClusterFs` и `redb::StorageBackend` (`turmoil_chaos.rs`, `turmoil_crash_sim.rs`).
+4. **Уровень 4 (многопроцессный Jepsen/Vörtex и Linux Docker):** 5 реальных процессов ОС, направленный TCP fault-proxy, `SIGKILL`, `SIGSTOP`/`SIGCONT`, горячая ротация mTLS, Porcupine, проверка циклов DSG Elle и аудит нулевых дублей внешнего приёмника (`jepsen_vortex.rs`), плюс Linux `tc netem`, `iptables` и 4 MiB `tmpfs ENOSPC` (`scripts/jepsen-linux.sh`).
+5. **Уровень 5 (честные бенчмарки и soak):** живой кластер с mTLS + `F_FULLFSYNC` + `redb` (`2 825–3 277 ops/s`, ускорение `3.8x–4.4x` к v0.3), `ReadIndex` `p99 = 0.48 ms` (`0` WAL/fsync), деградация multi-voter `11.8%`, потоковый снимок `544 MiB` на `36.6 MiB/s` и 10-минутный soak (`26` FDs без роста, `19.3 MiB` RSS, `11.8 MiB` диска).

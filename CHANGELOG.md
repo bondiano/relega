@@ -2,7 +2,42 @@
 
 All notable changes to the Relega workspace are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and all publishable workspace crates follow a lockstep version (`0.3.0`).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and all publishable workspace crates follow a lockstep version (`0.4.0`).
+
+## [0.4.0] - 2026-12-31
+
+### Added
+
+#### 1. Pipelined Multi-Paxos Core, `ReadIndex`, `AtomicBatch`, DLQ & Consensus Delivery Claims (`relega-cluster`)
+- **Pipelined Multi-Paxos (`LogReplica` & `Replica`):** Sliding pipeline window (`ReplicaConfig::pipeline_window`, default `32`), unique `ProposalId(Worker, u64)` matching (eliminating historical-`Learn` false completions), steady-state leader tracking, `TransferLeadership`, and non-blocking per-target liveness probes.
+- **Clock-free quorum `ReadIndex` & opt-in `LeaderLease`:** Linearizable quorum reads (`p99 = 0.48 ms` on loopback, `0` WAL writes, `0` `fsync`) plus opt-in `LeaderLease` (`p99 = 0.05 ms`, `44,360 ops/s`) anchored at `last_slot().max(last_steady_slot)`.
+- **Safety, DLQ & replicated delivery claims:** Enforced `Command::is_batchable()` across `Replica`, `Machine`, and `codec`; added all-or-nothing intra-shard `Command::AtomicBatch`, `ExhaustedPolicy::{Pause, AutoDeadLetter}` with `DeadLetterHead`/`ResetAttempts`/`ReplayDeadLetter`, consensus-replicated non-idempotent delivery commands (`ClaimIntent`, `ReleaseIntentClaim`, `MarkIntentUnknown`, `ReconcileIntent`), and monotonic `WalDelta::ReplaceImage` guards — while keeping `#![no_std]` + `alloc`, **0 dependencies**, and ESP32 cross-compilation intact.
+
+#### 2. Hardened Binary Wire v3, mTLS 1.3 Hot Rotation, Active SWIM & Group-Commit WAL (`relega-cluster-net`)
+- **Compact binary Wire v3 (`RLNW` v3) & rolling upgrades:** Replaced JSON payload framing with fixed-layout binary v3 encoding, `N`/`N-1` wire version negotiation + capability bitmask in `Hello`/`JoinAck`, coalesced writes, and priority queues isolating consensus/SWIM from bulk `InstallSnapshot` chunks.
+- **Strict mTLS 1.3 & zero-downtime certificate rotation:** Pure-Rust zero-dependency ASN.1 DER parser over X.509 `Subject CN` & `SAN`, TLS 1.3 only, `ReloadableTlsMaterial` hot certificate & CA rotation via `rustls` resolvers, handshake/read/write timeouts, `TCP_NODELAY`, `SO_KEEPALIVE`, `(peer_id, conn_id, req_id)` RPC waiter binding, and writer-task abort on eviction.
+- **Active SWIM & leader forwarding:** Real `SwimPing`/`SwimPingReq`/`SwimAck` probing, `Suspect -> Dead` transitions excluding `Dead` from HRW `rank_candidates`, refutation on higher `boot_id`/incarnation, O(1) randomized fan-out gossip with backoff, incarnation bump on DNS IP refresh, steady-leader proposal forwarding (`11.8%` multi-voter degradation vs `16.4×` collapse in v0.3), and removal of idle `BackgroundBarrier` writes.
+- **Durable disk group-commit & K8s production ops:** Shared `DiskWriterPool` + multiplexed `NodeGroupWal` (`F_FULLFSYNC` on macOS / `fdatasync` on Linux), atomic `.wal.tmp + fsync + rename + sync_dir` resets, fail-loud `DiskError::CorruptBootFile`, zero-filled torn WAL tail recovery, DI-injected `PeerTransport` + `ClusterFs` + `DiskWriterPool::inline`, `ClusterEnvConfig` (`RELEGA_CLUSTER_*`/`RELEGA_TLS_*` + `POD_NAME -> NodeId`), working `ClusterNode::graceful_drain` for Kubernetes `preStop`, and per-pod mTLS Helm StatefulSet charts (`deploy/helm/relega/`).
+
+#### 3. Bifrost Materialized Shard Storage, `ClusterDurableHost`, Durable Sagas & Elastic Sharding (`relega-cluster-store`)
+- **New crate `relega-cluster-store` (46th publishable crate):** Pure-Rust ACID `redb` materialized shard engine (`RedbShardStore`) removing the 16 MiB RAM snapshot ceiling and supporting >544 MiB / 50,000-key streaming MVCC snapshots over live mTLS bulk lanes.
+- **Full `ClusterDurableHost: DurableHost` & platform wiring:** Tx1/Tx2 durable turns, replicated non-idempotent delivery claims with 0-RTT fast path for `supports_dedup`, resumable fact streams, shared subscriptions, replicated durable schedules, retention pruning, `ClusterWorkerPool` HRW dirty-key discovery, `OmniRuntime::with_cluster`, `relega-agent` integration, and cross-shard Two-Phase-Hold `DurableSagaCoordinator` (`LedgerAccountClient`).
+- **Metadata Shard 0 & two-phase online split/merge:** Replicated control plane (`ShardId = u32`, `ShardEpoch`, `RoutingTable`), runtime `ClusterNode::{add_shard_runtime, remove_shard_runtime}`, linearizable `OnlineShardManager::{split_shard, merge_shards}` with `SetShardFence` / `ClusterError::ShardMoved`, and cluster-coordinated `AutoMigrationController` (`ClusterMigrationCoordinator` + drop-safe `MigrationCancelGuard`).
+
+#### 4. Database Backend Hardening (`relega-storage`, `relega-postgres`, `relega-redis`, `relega-sqlite`)
+- Added `DurableHost::prune_retention` (pruning completed receipts, delivered outbox, expired `domain_ops`, and inactive schedules), shared cross-worker `SubInFlightTracker` state, secondary indexes and index-friendly prefix scans across SQLite/PostgreSQL/Redis, bounded `AsyncSqliteDurableHost::WriterQueue` (`max_queue_depth`), and Redis Cluster hash-tagged Lua execution.
+
+#### 5. Five-Level Distributed Verification & Honest SLO Benchmarks (`specs/tla/`, `scripts/jepsen-linux.sh`)
+- **Level 1 (TLA+ & NDJSON `TraceSpec`):** Auto-cached SHA-256-verified `tla2tools-v1.8.0.jar`, 1.77B+ TLC states across 9 exhaustive runs (`0` violations; caught & fixed a pipelined `ReadIndex` bug in `replica.rs`), strict `WF_vars` liveness, 5-voter `MaxCrashes=2` Joint Consensus, and automated `cargo relega tla --trace`.
+- **Level 2 (VOPR DST & BFS):** 10,000-seed VOPR DST (`54,986` slots, `79,149` verified reads, `29,740` local applies, `1,250` `3->5->3->3` 2-of-5 crash seeds, `0` failures), deterministic seed shrinker, and 6,001-state real-`Replica` BFS.
+- **Level 3 (`turmoil` + Crash-FS):** Single-threaded deterministic `turmoil` suites with page-cache/`fsync` barrier `CrashModelingClusterFs` & `redb::StorageBackend`.
+- **Level 4 (Multi-Process Jepsen/Vörtex + Linux Docker):** 5 real OS voter processes with directional TCP fault proxy, `SIGKILL`, `SIGSTOP`/`SIGCONT`, hot mTLS rotation, component-partitioned Porcupine, Elle DSG cycle detector, 0-duplicate Mock HTTP Receiver audit, plus `scripts/jepsen-linux.sh` (`tc netem`, `iptables`, 4 MiB `tmpfs ENOSPC`).
+- **Level 5 (Honest Benchmarks & Soak):** Live mTLS + `F_FULLFSYNC` + `redb` benchmarks (`2,825–3,277 ops/s` = `3.8×–4.4×` vs v0.3, `ReadIndex` `p99 = 0.48 ms`, `11.8%` multi-voter degradation, 544 MiB snapshot stream at `36.6 MiB/s`, and 10-minute continuous soak with flat `26` FDs / `19.3 MiB` RSS / `11.8 MiB` disk).
+
+### Changed (Breaking in v0.4.0)
+- Synchronized all **46 publishable workspace crates** to `0.4.0` (including new `relega-cluster-store`).
+- Switched `relega-cluster-net` wire framing and `relega-cluster` durable snapshot/WAL format cleanly to **v3** (pre-v0.4.0 v2 JSON wire peers and disk images are not backward-compatible; `v3 -> v4` onward uses built-in `N`/`N-1` handshake negotiation).
+- `ExternalDeliveryWorker` now enforces consensus-replicated claims on non-idempotent receivers (`supports_dedup() == false`) and releases claims cleanly on `DeliveryOutcome::Rejected`.
 
 ## [0.3.0] - 2026-12-31
 

@@ -23,7 +23,13 @@
 //!   helpers ([`TelegramTurnEffects`], [`collect_turn_intents`]).
 
 use std::fmt::{self, Write as _};
+use std::fs::{self, File, OpenOptions};
 use std::future::Future;
+use std::io::{self, Write as _};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::process;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
@@ -34,6 +40,7 @@ use relega_cluster_net::{
     ExternalDeliveryWorker, PeerState, ReconcileRequest, Reconciliation, ReconciliationAuth,
     shard_for_key,
 };
+use relega_core::middleware::CatchUnwind;
 use relega_core::scene::Transition;
 use relega_core::session::{Sender, SessionKey, by_chat, by_chat_and_sender, by_user};
 use relega_core::update::UpdateView;
@@ -330,12 +337,15 @@ impl WebhookIngress for ClusterWebhookIngress {
             ) {
                 return false;
             }
-            matches!(
-                self.node
-                    .propose(self.shard, Command::Barrier, self.deadline)
-                    .await,
-                Ok(Outcome::Barrier)
-            )
+            if self.shard_count <= 1 {
+                return self.node.is_shard_healthy(self.shard, self.deadline).await;
+            }
+            for shard in 0..self.shard_count {
+                if !self.node.is_shard_healthy(shard, self.deadline).await {
+                    return false;
+                }
+            }
+            true
         })
     }
 }
@@ -362,6 +372,7 @@ pub struct ClusterPollingIngress {
     deadline: Duration,
     key_mode: KeyMode,
     topic_keying: bool,
+    offset_path: Option<PathBuf>,
     confirmed_offset: Arc<AtomicI64>,
     admitted_count: Arc<AtomicU64>,
     duplicate_count: Arc<AtomicU64>,
@@ -383,10 +394,25 @@ impl ClusterPollingIngress {
             deadline,
             key_mode: KeyMode::ChatAndSender,
             topic_keying: false,
+            offset_path: None,
             confirmed_offset: Arc::new(AtomicI64::new(0)),
             admitted_count: Arc::new(AtomicU64::new(0)),
             duplicate_count: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Persist confirmed polling offsets atomically to `path` and load any previously saved
+    /// offset immediately so restarts resume without re-fetching older updates.
+    #[must_use]
+    pub fn with_offset_path(mut self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(saved) = raw.trim().parse::<i64>()
+        {
+            self.confirmed_offset.store(saved, Ordering::SeqCst);
+        }
+        self.offset_path = Some(path);
+        self
     }
 
     /// Select a built-in or custom [`KeyMode`] for deriving canonical cluster [`ChatKey`]s.
@@ -487,12 +513,39 @@ impl DurableIngress for ClusterPollingIngress {
 
     fn confirm_offset(&self, next_offset: i64) -> IngressFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            // Only observe the contiguous cursor locally; never prune cluster receipts here
-            // because Telegram acknowledges `next_offset` only on the next `getUpdates` call.
+            // Only observe/persist the contiguous cursor locally; never prune cluster receipts
+            // here because Telegram acknowledges `next_offset` only on the next `getUpdates` call.
             self.confirmed_offset.store(next_offset, Ordering::SeqCst);
+            if let Some(path) = &self.offset_path {
+                persist_offset_atomic(path, next_offset).map_err(|e| e.to_string())?;
+            }
             Ok(())
         })
     }
+}
+
+fn persist_offset_atomic(path: &Path, offset: i64) -> io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("offset"),
+        process::id()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)?;
+    file.write_all(format!("{offset}\n").as_bytes())?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
+    if let Ok(dir_handle) = File::open(dir) {
+        let _ = dir_handle.sync_all();
+    }
+    Ok(())
 }
 
 async fn admit_keyed_update_to_cluster(
@@ -1007,11 +1060,18 @@ impl ClusterTelegramWorker {
             _ => return Ok(None),
         };
 
-        let (next_snapshot, outbound) = match handler(&view.snapshot, &update) {
-            Ok(result) => result,
-            Err(reason) => {
+        let outcome = catch_unwind(AssertUnwindSafe(|| handler(&view.snapshot, &update)));
+        let (next_snapshot, outbound) = match outcome {
+            Ok(Ok(result)) => result,
+            Ok(Err(reason)) => {
                 self.revoke_turn(ticket, reason.as_bytes().to_vec()).await?;
                 return Err(ClusterTelegramError::HandlerFailed(reason));
+            }
+            Err(_) => {
+                self.revoke_turn(ticket, b"handler_panic".to_vec()).await?;
+                return Err(ClusterTelegramError::HandlerFailed(String::from(
+                    "handler panicked",
+                )));
             }
         };
 
@@ -1030,6 +1090,114 @@ impl ClusterTelegramWorker {
             }
         }
 
+        let finished = self
+            .node
+            .propose(
+                self.shard,
+                Command::Finish {
+                    ticket,
+                    snapshot: next_snapshot,
+                    intents: encoded_intents,
+                },
+                self.deadline,
+            )
+            .await?;
+        if finished != Outcome::Finished {
+            return Ok(None);
+        }
+        Ok(Some(ExecutedTurn {
+            owner,
+            seq,
+            update_id,
+            committed_intents: outbound.len(),
+        }))
+    }
+
+    /// Async fallible turn runner with [`CatchUnwind`] panic isolation and automatic
+    /// `Command::Fail` revocation on error or panic.
+    pub async fn run_next_turn_async<F, Fut>(
+        &self,
+        key: &ChatKey,
+        handler: F,
+    ) -> Result<Option<ExecutedTurn>, ClusterTelegramError>
+    where
+        F: FnOnce(Vec<u8>, Update) -> Fut,
+        Fut: Future<Output = Result<(Vec<u8>, Vec<TelegramOutboundIntent>), String>>,
+    {
+        let Some(view) = self
+            .node
+            .read_chat_quorum(self.shard, key.clone(), self.deadline)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some((update_id, raw_update)) = view.inbox.first() else {
+            return Ok(None);
+        };
+        let update_id = *update_id;
+        if let Some((node_id, boot, _)) = view.owner
+            && (node_id != self.node.worker().node || boot != self.node.worker().boot)
+        {
+            return Ok(None);
+        }
+        let update: Update = serde_json::from_slice(raw_update)?;
+        let Some(owner) = self.resolve_owner(key, view.owner).await? else {
+            return Ok(None);
+        };
+        let seq = view.done + 1;
+        let ticket = match self
+            .node
+            .propose(
+                self.shard,
+                Command::Begin {
+                    key: key.clone(),
+                    owner,
+                    seq,
+                },
+                self.deadline,
+            )
+            .await?
+        {
+            Outcome::Begun(ticket) => ticket,
+            Outcome::Rejected(Rejection::Exhausted) => {
+                return Err(ClusterTelegramError::TurnExhausted {
+                    key: key.clone(),
+                    seq,
+                });
+            }
+            _ => return Ok(None),
+        };
+
+        let fut = handler(view.snapshot, update);
+        let pinned = pin!(fut);
+        let (next_snapshot, outbound) = match CatchUnwind::new(pinned).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(reason)) => {
+                self.revoke_turn(ticket, reason.as_bytes().to_vec()).await?;
+                return Err(ClusterTelegramError::HandlerFailed(reason));
+            }
+            Err(_) => {
+                self.revoke_turn(ticket, b"handler_panic".to_vec()).await?;
+                return Err(ClusterTelegramError::HandlerFailed(String::from(
+                    "async handler panicked",
+                )));
+            }
+        };
+
+        let mut encoded_intents = Vec::with_capacity(outbound.len());
+        for intent in &outbound {
+            match serde_json::to_vec(intent) {
+                Ok(bytes) => encoded_intents.push(bytes),
+                Err(err) => {
+                    self.revoke_turn(
+                        ticket,
+                        format!("outbound intent serialization failed: {err}").into_bytes(),
+                    )
+                    .await?;
+                    return Err(ClusterTelegramError::Json(err));
+                }
+            }
+        }
         let finished = self
             .node
             .propose(

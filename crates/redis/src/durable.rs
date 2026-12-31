@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use redis::{Script, Value as RedisValue, cmd};
@@ -35,16 +35,17 @@ use relega_storage::{
     LatePolicy, MissedRunPolicy, OutboxRecord, ReconcileAction, Recurrence, ReplaySnapshot,
     RetentionPolicy, SCHEDULE_INBOX_CODEC, ScheduleOp, ScheduleRecord, ScheduleSpec,
     ScheduledCommandEnvelope, StorageError, StreamCheckpoint, StreamEvent, StreamRevisionGuard,
-    SubInFlightTracker, SubscriberRetentionMode, SubscriptionLagInfo, SubscriptionPoll,
-    SystemClock, TurnCommit, TurnCommitKind, TurnFailure, UnknownEffectInfo, VerifiedCheckpoint,
-    compute_advance_plan, validate_checkpoint_promotion, validate_stream_guard_facts,
+    SubscriberRetentionMode, SubscriptionLagInfo, SubscriptionPoll, SystemClock, TurnCommit,
+    TurnCommitKind, TurnFailure, UnknownEffectInfo, VerifiedCheckpoint, compute_advance_plan,
+    validate_checkpoint_promotion, validate_stream_guard_facts,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex as AsyncMutex;
 
 use crate::kv::{RedisConfig, RedisKvStore};
 
 const ZERO20: &str = "00000000000000000000";
+const DEFAULT_SUB_INFLIGHT_LEASE: Duration = Duration::from_secs(300);
+const RECEIPT_PRUNE_BATCH: usize = 512;
 
 const LUA_CLAIM_OWNER: &str = r"
 local ZERO20 = '00000000000000000000'
@@ -262,7 +263,8 @@ local sched_gen = KEYS[25]
 local sched_occ = KEYS[26]
 local sched_nrm = KEYS[27]
 local sched_unk = KEYS[28]
--- KEYS[29..] hold pairs (stream_pos_i, stream_ev_i) for unique target streams.
+local rcpt_exp_z = KEYS[29]
+-- KEYS[30..] hold pairs (stream_pos_i, stream_ev_i) for unique target streams.
 
 local address = ARGV[1]
 local expected_seq = ARGV[2]
@@ -346,8 +348,8 @@ if kind == 'commit' then
     local sid = ARGV[idx + 1]
     local static_json = ARGV[idx + 2]
     idx = idx + 3
-    local pos_key = KEYS[28 + (stream_slot - 1) * 2 + 1]
-    local ev_key = KEYS[28 + (stream_slot - 1) * 2 + 2]
+    local pos_key = KEYS[29 + (stream_slot - 1) * 2 + 1]
+    local ev_key = KEYS[29 + (stream_slot - 1) * 2 + 2]
     local latest = norm20(redis.call('HGET', streams_latest, sid))
     local pos = u64_inc(latest)
     local earliest = redis.call('HGET', streams_earliest, sid)
@@ -423,8 +425,13 @@ if receipt_key and redis.call('HEXISTS', rcpt_status, receipt_key) == 1 then
   else
     redis.call('HDEL', rcpt_outcome, receipt_key)
   end
+  local old_exp = redis.call('HGET', rcpt_exp, receipt_key)
+  if old_exp and #old_exp == 20 then
+    redis.call('ZREM', rcpt_exp_z, old_exp .. ':' .. receipt_key)
+  end
   if has_expires == '1' then
     redis.call('HSET', rcpt_exp, receipt_key, expires20)
+    redis.call('ZADD', rcpt_exp_z, 0, expires20 .. ':' .. receipt_key)
   else
     redis.call('HDEL', rcpt_exp, receipt_key)
   end
@@ -591,10 +598,14 @@ local outbox_active = KEYS[2]
 local outbox_status = KEYS[3]
 local outbox_epoch = KEYS[4]
 local outbox_err = KEYS[5]
+local outbox_addrs = KEYS[6]
+local outbox_failed_cnt = KEYS[7]
+local outbox_delivered_addrs = KEYS[8]
 
 local member = ARGV[1]
 local owner_id = ARGV[2]
 local owner_epoch = ARGV[3]
+local address = ARGV[4]
 
 if redis.call('EXISTS', actor_hash) == 0 then
   return 0
@@ -612,6 +623,11 @@ end
 redis.call('HSET', outbox_status, member, 'delivered')
 redis.call('HDEL', outbox_err, member)
 redis.call('ZREM', outbox_active, member)
+redis.call('SADD', outbox_delivered_addrs, address)
+local failed_n = tonumber(redis.call('HGET', outbox_failed_cnt, address)) or 0
+if redis.call('ZCARD', outbox_active) == 0 and failed_n == 0 then
+  redis.call('SREM', outbox_addrs, address)
+end
 return 1
 ";
 
@@ -664,6 +680,7 @@ local outbox_epoch = KEYS[4]
 local outbox_att = KEYS[5]
 local outbox_nrm = KEYS[6]
 local outbox_err = KEYS[7]
+local outbox_failed_cnt = KEYS[8]
 
 local member = ARGV[1]
 local owner_id = ARGV[2]
@@ -672,6 +689,7 @@ local safe_cause = ARGV[4]
 local has_retry = ARGV[5]
 local retry_at20 = ARGV[6]
 local max_attempts = tonumber(ARGV[7]) or 1
+local address = ARGV[8]
 if max_attempts < 1 then max_attempts = 1 end
 
 if redis.call('EXISTS', actor_hash) == 0 then
@@ -699,6 +717,7 @@ end
 redis.call('HSET', outbox_status, member, 'failed')
 redis.call('HSET', outbox_nrm, member, ZERO20)
 redis.call('ZREM', outbox_active, member)
+redis.call('HINCRBY', outbox_failed_cnt, address, 1)
 return 'failed'
 ";
 
@@ -707,9 +726,13 @@ local ZERO20 = '00000000000000000000'
 local outbox_active = KEYS[1]
 local outbox_status = KEYS[2]
 local outbox_nrm = KEYS[3]
+local outbox_addrs = KEYS[4]
+local outbox_failed_cnt = KEYS[5]
+local outbox_delivered_addrs = KEYS[6]
 
 local member = ARGV[1]
 local next_status = ARGV[2] -- 'delivered' | 'pending' | 'failed'
+local address = ARGV[3]
 
 local st = redis.call('HGET', outbox_status, member)
 if st ~= 'unknown' then
@@ -719,6 +742,15 @@ redis.call('HSET', outbox_status, member, next_status)
 redis.call('HSET', outbox_nrm, member, ZERO20)
 if next_status ~= 'pending' then
   redis.call('ZREM', outbox_active, member)
+end
+if next_status == 'failed' then
+  redis.call('HINCRBY', outbox_failed_cnt, address, 1)
+elseif next_status == 'delivered' then
+  redis.call('SADD', outbox_delivered_addrs, address)
+  local failed_n = tonumber(redis.call('HGET', outbox_failed_cnt, address)) or 0
+  if redis.call('ZCARD', outbox_active) == 0 and failed_n == 0 then
+    redis.call('SREM', outbox_addrs, address)
+  end
 end
 return 1
 ";
@@ -750,38 +782,153 @@ local rcpt_src_id = KEYS[7]
 local rcpt_src_id_ord = KEYS[8]
 local rcpt_exp = KEYS[9]
 local source_offsets_ord = KEYS[10]
+local rcpt_exp_z = KEYS[11]
 
 local now20 = ARGV[1]
-local keys = redis.call('HKEYS', rcpt_exp)
+local cursor = ARGV[2]
+local batch_limit = tonumber(ARGV[3]) or 512
+if batch_limit < 1 then batch_limit = 1 end
+
+local max_lex = '[' .. now20 .. ':\255'
+local entries = redis.call('ZRANGEBYLEX', rcpt_exp_z, cursor, max_lex, 'LIMIT', 0, batch_limit)
 local removed = 0
-for i = 1, #keys do
-  local k = keys[i]
+for i = 1, #entries do
+  local entry = entries[i]
+  local k = string.sub(entry, 22)
   local st = redis.call('HGET', rcpt_status, k)
-  if st and st ~= 'accepted' then
-    local exp = redis.call('HGET', rcpt_exp, k)
-    if exp and #exp == 20 and now20 >= exp then
-      local pinned = false
-      local s_stream = redis.call('HGET', rcpt_src_stream, k)
-      local s_id_ord = redis.call('HGET', rcpt_src_id_ord, k)
-      if s_stream and s_id_ord then
-        local conf_ord = redis.call('HGET', source_offsets_ord, s_stream) or ZERO_I64_ORD20
-        if s_id_ord >= conf_ord then
-          pinned = true
-        end
-      end
-      if not pinned then
-        redis.call('HDEL', rcpt_addr, k)
-        redis.call('HDEL', rcpt_seq, k)
-        redis.call('HDEL', rcpt_payload, k)
-        redis.call('HDEL', rcpt_status, k)
-        redis.call('HDEL', rcpt_outcome, k)
-        redis.call('HDEL', rcpt_src_stream, k)
-        redis.call('HDEL', rcpt_src_id, k)
-        redis.call('HDEL', rcpt_src_id_ord, k)
-        redis.call('HDEL', rcpt_exp, k)
-        removed = removed + 1
+  if not st then
+    redis.call('ZREM', rcpt_exp_z, entry)
+  elseif st ~= 'accepted' then
+    local pinned = false
+    local s_stream = redis.call('HGET', rcpt_src_stream, k)
+    local s_id_ord = redis.call('HGET', rcpt_src_id_ord, k)
+    if s_stream and s_id_ord then
+      local conf_ord = redis.call('HGET', source_offsets_ord, s_stream) or ZERO_I64_ORD20
+      if s_id_ord >= conf_ord then
+        pinned = true
       end
     end
+    if not pinned then
+      redis.call('HDEL', rcpt_addr, k)
+      redis.call('HDEL', rcpt_seq, k)
+      redis.call('HDEL', rcpt_payload, k)
+      redis.call('HDEL', rcpt_status, k)
+      redis.call('HDEL', rcpt_outcome, k)
+      redis.call('HDEL', rcpt_src_stream, k)
+      redis.call('HDEL', rcpt_src_id, k)
+      redis.call('HDEL', rcpt_src_id_ord, k)
+      redis.call('HDEL', rcpt_exp, k)
+      redis.call('ZREM', rcpt_exp_z, entry)
+      removed = removed + 1
+    end
+  end
+end
+local next_cursor = ''
+if #entries == batch_limit then
+  next_cursor = '(' .. entries[#entries]
+end
+return {tostring(removed), next_cursor}
+";
+
+const LUA_PRUNE_DELIVERED_OUTBOX_ADDR: &str = r"
+local outbox_order = KEYS[1]
+local outbox_active = KEYS[2]
+local outbox_static = KEYS[3]
+local outbox_idem = KEYS[4]
+local outbox_status = KEYS[5]
+local outbox_owner = KEYS[6]
+local outbox_epoch = KEYS[7]
+local outbox_att = KEYS[8]
+local outbox_nrm = KEYS[9]
+local outbox_err = KEYS[10]
+local outbox_addrs = KEYS[11]
+local outbox_delivered_addrs = KEYS[12]
+
+local address = ARGV[1]
+local limit = tonumber(ARGV[2]) or 0
+if limit <= 0 then
+  return 0
+end
+
+local members = redis.call('ZRANGE', outbox_order, 0, -1)
+local removed = 0
+local remaining_delivered = 0
+for i = 1, #members do
+  local m = members[i]
+  local st = redis.call('HGET', outbox_status, m)
+  if st == 'delivered' then
+    if removed < limit then
+      redis.call('ZREM', outbox_order, m)
+      redis.call('ZREM', outbox_active, m)
+      redis.call('HDEL', outbox_static, m)
+      redis.call('HDEL', outbox_idem, m)
+      redis.call('HDEL', outbox_status, m)
+      redis.call('HDEL', outbox_owner, m)
+      redis.call('HDEL', outbox_epoch, m)
+      redis.call('HDEL', outbox_att, m)
+      redis.call('HDEL', outbox_nrm, m)
+      redis.call('HDEL', outbox_err, m)
+      removed = removed + 1
+    else
+      remaining_delivered = remaining_delivered + 1
+    end
+  end
+end
+if remaining_delivered == 0 then
+  redis.call('SREM', outbox_delivered_addrs, address)
+end
+if redis.call('ZCARD', outbox_order) == 0 then
+  redis.call('SREM', outbox_addrs, address)
+end
+return removed
+";
+
+const LUA_PRUNE_DOMAIN_OPS: &str = r"
+local domain_ops = KEYS[1]
+local limit = tonumber(ARGV[1]) or 0
+if limit <= 0 then
+  return 0
+end
+local keys = redis.call('HKEYS', domain_ops)
+table.sort(keys)
+local removed = 0
+for i = 1, #keys do
+  if removed >= limit then
+    break
+  end
+  redis.call('HDEL', domain_ops, keys[i])
+  removed = removed + 1
+end
+return removed
+";
+
+const LUA_PRUNE_INACTIVE_SCHEDULES: &str = r"
+local sched_data = KEYS[1]
+local sched_active = KEYS[2]
+local sched_gen = KEYS[3]
+local sched_occ = KEYS[4]
+local sched_nrm = KEYS[5]
+local sched_unk = KEYS[6]
+
+local limit = tonumber(ARGV[1]) or 0
+if limit <= 0 then
+  return 0
+end
+local ids = redis.call('HKEYS', sched_data)
+table.sort(ids)
+local removed = 0
+for i = 1, #ids do
+  if removed >= limit then
+    break
+  end
+  local id = ids[i]
+  if redis.call('SISMEMBER', sched_active, id) == 0 then
+    redis.call('HDEL', sched_data, id)
+    redis.call('HDEL', sched_gen, id)
+    redis.call('HDEL', sched_occ, id)
+    redis.call('HDEL', sched_nrm, id)
+    redis.call('HDEL', sched_unk, id)
+    removed = removed + 1
   end
 end
 return removed
@@ -839,22 +986,48 @@ local stream_pos = KEYS[5]
 local stream_ev = KEYS[6]
 local stream_ckpt = KEYS[7]
 local stream_ckpt_state = KEYS[8]
+local sub_deliv = KEYS[9]
+local sub_ackbuf = KEYS[10]
 
 local mode = ARGV[1] -- 'sub' or 'raw'
 local sub_key = ARGV[2]
 local stream_id = ARGV[3]
 local after_pos20 = ARGV[4]
 local fetch_limit = tonumber(ARGV[5]) or 1
+local now20 = norm20(ARGV[6])
+local lease_until20 = norm20(ARGV[7])
 if fetch_limit < 1 then fetch_limit = 1 end
 
 local acked20 = after_pos20
-local max_in_flight = '0'
+local max_in_flight = 0
+local avail = fetch_limit
 if mode == 'sub' then
   if redis.call('HEXISTS', sub_acked, sub_key) == 0 then
     return {'ERR_NOT_FOUND'}
   end
   acked20 = norm20(redis.call('HGET', sub_acked, sub_key))
-  max_in_flight = redis.call('HGET', sub_max, sub_key) or '1'
+  max_in_flight = tonumber(redis.call('HGET', sub_max, sub_key)) or 1
+  if max_in_flight < 1 then max_in_flight = 1 end
+
+  -- Expire stale delivered leases atomically across workers.
+  local deliv_entries = redis.call('HGETALL', sub_deliv)
+  local active_deliv = 0
+  for i = 1, #deliv_entries, 2 do
+    local p = deliv_entries[i]
+    local exp = norm20(deliv_entries[i + 1])
+    if exp <= now20 or p <= acked20 then
+      redis.call('HDEL', sub_deliv, p)
+    else
+      active_deliv = active_deliv + 1
+    end
+  end
+  avail = max_in_flight - active_deliv
+  if avail <= 0 then
+    return {'ERR_INFLIGHT'}
+  end
+  if fetch_limit < avail then
+    avail = fetch_limit
+  end
 end
 
 local expected_next = u64_inc(acked20)
@@ -862,7 +1035,7 @@ local earliest = norm20(redis.call('HGET', streams_earliest, stream_id))
 local latest = norm20(redis.call('HGET', streams_latest, stream_id))
 
 if latest == ZERO20 and earliest == ZERO20 then
-  return {'EVENTS', max_in_flight, {}}
+  return {'EVENTS', tostring(max_in_flight), {}}
 end
 
 if earliest > ZERO20 and expected_next < earliest then
@@ -877,20 +1050,51 @@ if earliest > ZERO20 and expected_next < earliest then
   end
   if best_gen ~= '' then
     local cp_json = redis.call('HGET', stream_ckpt, best_gen) or ''
-    return {'GAP', max_in_flight, expected_next, earliest, latest, '1', best_gen, cp_json}
+    return {'GAP', tostring(max_in_flight), expected_next, earliest, latest, '1', best_gen, cp_json}
   end
-  return {'GAP', max_in_flight, expected_next, earliest, latest, '0', '', ''}
+  return {'GAP', tostring(max_in_flight), expected_next, earliest, latest, '0', '', ''}
 end
 
-local positions = redis.call('ZRANGEBYLEX', stream_pos, '[' .. expected_next, '+', 'LIMIT', 0, fetch_limit)
 local out = {}
-for i = 1, #positions do
-  local p = positions[i]
-  local body = redis.call('HGET', stream_ev, p) or ''
-  out[#out + 1] = p
-  out[#out + 1] = body
+if mode == 'raw' then
+  local positions = redis.call('ZRANGEBYLEX', stream_pos, '[' .. expected_next, '+', 'LIMIT', 0, fetch_limit)
+  for i = 1, #positions do
+    local p = positions[i]
+    local body = redis.call('HGET', stream_ev, p) or ''
+    out[#out + 1] = p
+    out[#out + 1] = body
+  end
+  return {'EVENTS', '0', out}
 end
-return {'EVENTS', max_in_flight, out}
+
+local scan_cursor = '[' .. expected_next
+local batch = avail + max_in_flight
+if batch < 16 then batch = 16 end
+local picked = 0
+while picked < avail do
+  local positions = redis.call('ZRANGEBYLEX', stream_pos, scan_cursor, '+', 'LIMIT', 0, batch)
+  if #positions == 0 then
+    break
+  end
+  for i = 1, #positions do
+    local p = positions[i]
+    if redis.call('HEXISTS', sub_deliv, p) == 0 and redis.call('ZSCORE', sub_ackbuf, p) == false then
+      redis.call('HSET', sub_deliv, p, lease_until20)
+      local body = redis.call('HGET', stream_ev, p) or ''
+      out[#out + 1] = p
+      out[#out + 1] = body
+      picked = picked + 1
+      if picked >= avail then
+        break
+      end
+    end
+  end
+  if #positions < batch then
+    break
+  end
+  scan_cursor = '(' .. positions[#positions]
+end
+return {'EVENTS', tostring(max_in_flight), out}
 ";
 
 const LUA_UPDATE_SUB_ACK: &str = r"
@@ -899,24 +1103,131 @@ local function norm20(s)
   if s and #s == 20 then return s end
   return ZERO20
 end
+local function u64_inc(s)
+  s = norm20(s)
+  local t = {}
+  local carry = 1
+  for i = 20, 1, -1 do
+    local d = string.byte(s, i) - 48 + carry
+    if d >= 10 then
+      t[i] = string.char(d - 10 + 48)
+      carry = 1
+    else
+      t[i] = string.char(d + 48)
+      carry = 0
+    end
+  end
+  return table.concat(t)
+end
+
 local sub_acked = KEYS[1]
+local sub_deliv = KEYS[2]
+local sub_ackbuf = KEYS[3]
 local sub_key = ARGV[1]
-local next_acked = ARGV[2]
-local force = ARGV[3] -- '1' for resync, '0' for monotonic ack
+local pos20 = norm20(ARGV[2])
+local force = ARGV[3] -- '1' for resync, '0' for contiguous multi-worker ack
 
 if redis.call('HEXISTS', sub_acked, sub_key) == 0 then
   return {'ERR_NOT_FOUND'}
 end
 if force == '1' then
-  redis.call('HSET', sub_acked, sub_key, next_acked)
-  return {'OK', next_acked}
+  redis.call('HSET', sub_acked, sub_key, pos20)
+  redis.call('DEL', sub_deliv)
+  redis.call('DEL', sub_ackbuf)
+  return {'OK', pos20}
 end
+
 local cur = norm20(redis.call('HGET', sub_acked, sub_key))
+if pos20 <= cur then
+  return {'OK', cur}
+end
+redis.call('HDEL', sub_deliv, pos20)
+redis.call('ZADD', sub_ackbuf, 0, pos20)
+
+local next_acked = cur
+while true do
+  local cand = u64_inc(next_acked)
+  if redis.call('ZSCORE', sub_ackbuf, cand) ~= false then
+    redis.call('ZREM', sub_ackbuf, cand)
+    redis.call('HDEL', sub_deliv, cand)
+    next_acked = cand
+  else
+    break
+  end
+end
+
 if next_acked > cur then
   redis.call('HSET', sub_acked, sub_key, next_acked)
-  return {'OK', next_acked}
+  local stale_ack = redis.call('ZRANGEBYLEX', sub_ackbuf, '-', '[' .. next_acked)
+  for i = 1, #stale_ack do
+    redis.call('ZREM', sub_ackbuf, stale_ack[i])
+  end
 end
-return {'OK', cur}
+return {'OK', next_acked}
+";
+
+const LUA_LOAD_CHECKPOINTS: &str = r"
+local stream_ckpt = KEYS[1]
+local stream_ckpt_state = KEYS[2]
+local ckpts_out = {}
+local states = redis.call('HGETALL', stream_ckpt_state)
+for i = 1, #states, 2 do
+  local g = states[i]
+  local st = states[i + 1]
+  local body = redis.call('HGET', stream_ckpt, g) or ''
+  ckpts_out[#ckpts_out + 1] = g
+  ckpts_out[#ckpts_out + 1] = st
+  ckpts_out[#ckpts_out + 1] = body
+end
+return ckpts_out
+";
+
+const LUA_LOAD_SCHEDULE: &str = r"
+local ZERO20 = '00000000000000000000'
+local sched_data = KEYS[1]
+local sched_active = KEYS[2]
+local sched_gen = KEYS[3]
+local sched_occ = KEYS[4]
+local sched_nrm = KEYS[5]
+local sched_unk = KEYS[6]
+
+local id = ARGV[1]
+local data = redis.call('HGET', sched_data, id)
+if not data then
+  return {}
+end
+local g = redis.call('HGET', sched_gen, id) or ZERO20
+local occ = redis.call('HGET', sched_occ, id) or ZERO20
+local nrm = redis.call('HGET', sched_nrm, id) or ZERO20
+local unk = redis.call('HGET', sched_unk, id) or '0'
+local act = tostring(redis.call('SISMEMBER', sched_active, id))
+return {data, g, occ, nrm, unk, act}
+";
+
+const LUA_LIST_PENDING_SCHEDULES: &str = r"
+local ZERO20 = '00000000000000000000'
+local sched_data = KEYS[1]
+local sched_active = KEYS[2]
+local sched_gen = KEYS[3]
+local sched_occ = KEYS[4]
+local sched_nrm = KEYS[5]
+local sched_unk = KEYS[6]
+
+local ids = redis.call('SMEMBERS', sched_active)
+local out = {}
+for i = 1, #ids do
+  local id = ids[i]
+  local data = redis.call('HGET', sched_data, id)
+  if data then
+    out[#out + 1] = data
+    out[#out + 1] = redis.call('HGET', sched_gen, id) or ZERO20
+    out[#out + 1] = redis.call('HGET', sched_occ, id) or ZERO20
+    out[#out + 1] = redis.call('HGET', sched_nrm, id) or ZERO20
+    out[#out + 1] = redis.call('HGET', sched_unk, id) or '0'
+    out[#out + 1] = '1'
+  end
+end
+return out
 ";
 
 const LUA_STAGE_CHECKPOINT: &str = r"
@@ -1440,9 +1751,6 @@ end
 return seqs
 ";
 
-type SubKey = (String, String);
-type SubTrackerMap = BTreeMap<SubKey, Arc<AsyncMutex<SubInFlightTracker>>>;
-
 #[derive(Serialize, Deserialize)]
 struct OutboxStatic {
     address: String,
@@ -1505,13 +1813,19 @@ struct DurableScripts {
     reconcile_unknown: Script,
     confirm_source_offset: Script,
     prune_receipts: Script,
+    prune_delivered_outbox_addr: Script,
+    prune_domain_ops: Script,
+    prune_inactive_schedules: Script,
     register_sub: Script,
     poll_sub_or_read: Script,
     update_sub_ack: Script,
     stage_checkpoint: Script,
     promote_checkpoint: Script,
     prune_batch: Script,
+    load_checkpoints: Script,
     load_replay_snapshot: Script,
+    load_schedule: Script,
+    list_pending_schedules: Script,
     upsert_schedule: Script,
     claim_due_s4: Script,
     mark_sched_unknown: Script,
@@ -1534,13 +1848,19 @@ impl DurableScripts {
             reconcile_unknown: Script::new(LUA_RECONCILE_UNKNOWN),
             confirm_source_offset: Script::new(LUA_CONFIRM_SOURCE_OFFSET),
             prune_receipts: Script::new(LUA_PRUNE_RECEIPTS),
+            prune_delivered_outbox_addr: Script::new(LUA_PRUNE_DELIVERED_OUTBOX_ADDR),
+            prune_domain_ops: Script::new(LUA_PRUNE_DOMAIN_OPS),
+            prune_inactive_schedules: Script::new(LUA_PRUNE_INACTIVE_SCHEDULES),
             register_sub: Script::new(LUA_REGISTER_SUB),
             poll_sub_or_read: Script::new(LUA_POLL_SUB_OR_READ),
             update_sub_ack: Script::new(LUA_UPDATE_SUB_ACK),
             stage_checkpoint: Script::new(LUA_STAGE_CHECKPOINT),
             promote_checkpoint: Script::new(LUA_PROMOTE_CHECKPOINT),
             prune_batch: Script::new(LUA_PRUNE_BATCH),
+            load_checkpoints: Script::new(LUA_LOAD_CHECKPOINTS),
             load_replay_snapshot: Script::new(LUA_LOAD_REPLAY_SNAPSHOT),
+            load_schedule: Script::new(LUA_LOAD_SCHEDULE),
+            list_pending_schedules: Script::new(LUA_LIST_PENDING_SCHEDULES),
             upsert_schedule: Script::new(LUA_UPSERT_SCHEDULE),
             claim_due_s4: Script::new(LUA_CLAIM_DUE_S4),
             mark_sched_unknown: Script::new(LUA_MARK_SCHED_UNKNOWN_HANDLER),
@@ -1550,16 +1870,16 @@ impl DurableScripts {
 }
 
 /// Async Redis / Valkey [`DurableHost`] supporting two-transaction durable turns,
-/// fenced outbox delivery, resumable stream subscriptions, CRC32-verified two-phase
-/// compaction, and atomic durable schedules.
+/// fenced outbox delivery, shared multi-worker resumable stream subscriptions, CRC32-verified
+/// two-phase compaction, and atomic durable schedules.
 #[derive(Clone)]
 pub struct RedisDurableHost<C = SystemClock> {
     kv: RedisKvStore,
     prefix: String,
     clock: C,
     admission_level: AdmissionLevel,
+    sub_in_flight_lease: Duration,
     scripts: Arc<DurableScripts>,
-    sub_trackers: Arc<Mutex<SubTrackerMap>>,
 }
 
 impl<C> fmt::Debug for RedisDurableHost<C> {
@@ -1601,6 +1921,12 @@ impl<C: Clock> RedisDurableHost<C> {
 
     /// Build a [`RedisDurableHost`] sharing the underlying multiplexed connection and key
     /// prefix of an existing [`RedisKvStore`].
+    ///
+    /// Defaults to [`AdmissionLevel::Memory`] because standard Redis/Valkey defaults
+    /// (`appendfsync everysec` or no AOF) do not `fsync` per command. Call
+    /// [`Self::with_admission_level`] with [`AdmissionLevel::LocalDisk`] ONLY when
+    /// `appendonly yes` and `appendfsync always` are enforced (verifiable via
+    /// [`Self::is_appendfsync_always`]).
     #[must_use]
     pub fn from_kv(kv: RedisKvStore, clock: C) -> Self {
         let prefix = format!("{}d:", kv.key_prefix());
@@ -1608,18 +1934,80 @@ impl<C: Clock> RedisDurableHost<C> {
             kv,
             prefix,
             clock,
-            admission_level: AdmissionLevel::LocalDisk,
+            admission_level: AdmissionLevel::Memory,
+            sub_in_flight_lease: DEFAULT_SUB_INFLIGHT_LEASE,
             scripts: Arc::new(DurableScripts::new()),
-            sub_trackers: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
-    /// Override the [`AdmissionLevel`] advertised in [`AdmitOutcome::Accepted`] receipts
-    /// (defaults to [`AdmissionLevel::LocalDisk`], matching AOF-backed single-primary Redis/Valkey).
+    /// Override the [`AdmissionLevel`] advertised in [`AdmitOutcome::Accepted`] receipts.
+    ///
+    /// Only set [`AdmissionLevel::LocalDisk`] when the Redis/Valkey server is configured with
+    /// `appendonly yes` and `appendfsync always` (checked via [`Self::is_appendfsync_always`]).
     #[must_use]
     pub const fn with_admission_level(mut self, level: AdmissionLevel) -> Self {
         self.admission_level = level;
         self
+    }
+
+    /// Override the lease duration for Redis-shared multi-worker in-flight subscription deliveries.
+    #[must_use]
+    pub const fn with_subscription_lease(mut self, lease: Duration) -> Self {
+        self.sub_in_flight_lease = lease;
+        self
+    }
+
+    /// Inspect the live Redis/Valkey server configuration (`CONFIG GET appendonly` / `appendfsync`)
+    /// and return `true` only when per-command durable AOF fsync (`appendonly=yes` AND
+    /// `appendfsync=always`) is active.
+    pub async fn is_appendfsync_always(&self) -> Result<bool, StorageError> {
+        let (cg, mut conn) = self.kv.get_connection().await?;
+        let aof: Vec<String> = self
+            .kv
+            .run_cmd(
+                cg,
+                cmd("CONFIG")
+                    .arg("GET")
+                    .arg("appendonly")
+                    .query_async(&mut conn),
+            )
+            .await?;
+        let fsync: Vec<String> = self
+            .kv
+            .run_cmd(
+                cg,
+                cmd("CONFIG")
+                    .arg("GET")
+                    .arg("appendfsync")
+                    .query_async(&mut conn),
+            )
+            .await?;
+        let aof_yes = aof.get(1).is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+        let fsync_always = fsync
+            .get(1)
+            .is_some_and(|v| v.eq_ignore_ascii_case("always"));
+        Ok(aof_yes && fsync_always)
+    }
+
+    /// Clear shared Redis in-flight delivery leases for `(sub_id, stream_id)`.
+    pub async fn clear_subscription_in_flight(
+        &self,
+        sub_id: &str,
+        stream_id: &str,
+    ) -> Result<(), DurableError> {
+        let sub_key = encode_sub_key(sub_id, stream_id)?;
+        let (cg, mut conn) = self.kv.get_connection().await?;
+        let _: i64 = self
+            .kv
+            .run_cmd(
+                cg,
+                cmd("DEL")
+                    .arg(self.k_pair("sub_deliv", &sub_key))
+                    .arg(self.k_pair("sub_ackbuf", &sub_key))
+                    .query_async(&mut conn),
+            )
+            .await?;
+        Ok(())
     }
 
     /// Borrow the underlying [`RedisKvStore`] sharing this connection and prefix.
@@ -1644,104 +2032,28 @@ impl<C: Clock> RedisDurableHost<C> {
         format!("{}{kind}:{id}", self.prefix)
     }
 
-    fn sub_tracker(&self, sub_id: &str, stream_id: &str) -> Arc<AsyncMutex<SubInFlightTracker>> {
-        let mut guard = self
-            .sub_trackers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(
-            guard
-                .entry((sub_id.to_owned(), stream_id.to_owned()))
-                .or_insert_with(|| Arc::new(AsyncMutex::new(SubInFlightTracker::new()))),
-        )
-    }
-
     async fn load_schedule_inner(
         &self,
         schedule_id: &str,
     ) -> Result<Option<ScheduleRecord>, DurableError> {
         let (cg, mut conn) = self.kv.get_connection().await?;
-        let raw_data: Option<Vec<u8>> = self
+        let mut inv = self.scripts.load_schedule.prepare_invoke();
+        inv.key(self.k("sched_data"))
+            .key(self.k("sched_active"))
+            .key(self.k("sched_gen"))
+            .key(self.k("sched_occ"))
+            .key(self.k("sched_nrm"))
+            .key(self.k("sched_unk"))
+            .arg(schedule_id);
+        let raw: RedisValue = self
             .kv
-            .run_cmd(
-                cg,
-                cmd("HGET")
-                    .arg(self.k("sched_data"))
-                    .arg(schedule_id)
-                    .query_async(&mut conn),
-            )
+            .run_cmd(cg, inv.invoke_async::<RedisValue>(&mut conn))
             .await?;
-        let Some(bytes) = raw_data else {
+        let items = expect_array(raw, "load_schedule")?;
+        if items.is_empty() {
             return Ok(None);
-        };
-        let stat: ScheduleStatic = decode_json(&bytes, "schedule")?;
-        let (cg, mut conn) = self.kv.get_connection().await?;
-        let gen_s: Option<String> = self
-            .kv
-            .run_cmd(
-                cg,
-                cmd("HGET")
-                    .arg(self.k("sched_gen"))
-                    .arg(schedule_id)
-                    .query_async(&mut conn),
-            )
-            .await?;
-        let occ_s: Option<String> = self
-            .kv
-            .run_cmd(
-                cg,
-                cmd("HGET")
-                    .arg(self.k("sched_occ"))
-                    .arg(schedule_id)
-                    .query_async(&mut conn),
-            )
-            .await?;
-        let nrm_s: Option<String> = self
-            .kv
-            .run_cmd(
-                cg,
-                cmd("HGET")
-                    .arg(self.k("sched_nrm"))
-                    .arg(schedule_id)
-                    .query_async(&mut conn),
-            )
-            .await?;
-        let unk_s: Option<String> = self
-            .kv
-            .run_cmd(
-                cg,
-                cmd("HGET")
-                    .arg(self.k("sched_unk"))
-                    .arg(schedule_id)
-                    .query_async(&mut conn),
-            )
-            .await?;
-        let is_active: i64 = self
-            .kv
-            .run_cmd(
-                cg,
-                cmd("SISMEMBER")
-                    .arg(self.k("sched_active"))
-                    .arg(schedule_id)
-                    .query_async(&mut conn),
-            )
-            .await?;
-        Ok(Some(ScheduleRecord {
-            schedule_id: stat.schedule_id,
-            generation: parse_u64_opt(gen_s.as_deref())?,
-            occurrence_seq: parse_u64_opt(occ_s.as_deref())?,
-            target_address: stat.target_address,
-            handler_name: stat.handler_name,
-            codec: stat.codec,
-            payload: stat.payload,
-            next_run_ms: parse_u64_opt(nrm_s.as_deref())?,
-            recurrence: stat.recurrence,
-            late_policy: stat.late_policy,
-            missed_policy: stat.missed_policy,
-            inbox_capacity: stat.inbox_capacity.max(1),
-            active: is_active == 1,
-            unknown_handler_preserved: unk_s.as_deref() == Some("1"),
-        }))
+        }
+        decode_schedule_tuple(&items).map(Some)
     }
 
     async fn load_replay_snapshot_inner(
@@ -1772,6 +2084,9 @@ impl<C: Clock> RedisDurableHost<C> {
         after_pos: u64,
         fetch_limit: usize,
     ) -> Result<RawStreamRead, DurableError> {
+        let now_ms = self.clock.now_ms();
+        let lease_ms = u64::try_from(self.sub_in_flight_lease.as_millis()).unwrap_or(u64::MAX);
+        let lease_until = now_ms.saturating_add(lease_ms);
         let (cg, mut conn) = self.kv.get_connection().await?;
         let mut inv = self.scripts.poll_sub_or_read.prepare_invoke();
         inv.key(self.k("sub_acked"))
@@ -1782,11 +2097,15 @@ impl<C: Clock> RedisDurableHost<C> {
             .key(self.k_pair("stream_ev", stream_id))
             .key(self.k_pair("stream_ckpt", stream_id))
             .key(self.k_pair("stream_ckpt_state", stream_id))
+            .key(self.k_pair("sub_deliv", sub_key))
+            .key(self.k_pair("sub_ackbuf", sub_key))
             .arg(mode)
             .arg(sub_key)
             .arg(stream_id)
             .arg(fmt_u64(after_pos))
-            .arg(fetch_limit.max(1));
+            .arg(fetch_limit.max(1))
+            .arg(fmt_u64(now_ms))
+            .arg(fmt_u64(lease_until));
         let raw: RedisValue = self
             .kv
             .run_cmd(cg, inv.invoke_async::<RedisValue>(&mut conn))
@@ -1797,11 +2116,9 @@ impl<C: Clock> RedisDurableHost<C> {
 
 enum RawStreamRead {
     Events {
-        max_in_flight: usize,
         events: Vec<StreamEvent>,
     },
     Gap {
-        max_in_flight: usize,
         report: GapReport,
         checkpoint: Option<StreamCheckpoint>,
     },
@@ -2192,7 +2509,8 @@ impl<C: Clock> DurableHost for RedisDurableHost<C> {
                 .key(self.k("sched_gen"))
                 .key(self.k("sched_occ"))
                 .key(self.k("sched_nrm"))
-                .key(self.k("sched_unk"));
+                .key(self.k("sched_unk"))
+                .key(self.k("rcpt_exp_z"));
 
             for sid in &ordered_streams {
                 inv.key(self.k_pair("stream_pos", sid))
@@ -2575,9 +2893,13 @@ impl<C: Clock> DurableHost for RedisDurableHost<C> {
                 .key(self.k_pair("outbox_status", &id.address))
                 .key(self.k_pair("outbox_epoch", &id.address))
                 .key(self.k_pair("outbox_err", &id.address))
+                .key(self.k("outbox_addrs"))
+                .key(self.k("outbox_failed_cnt"))
+                .key(self.k("outbox_delivered_addrs"))
                 .arg(&member)
                 .arg(&owner_id)
-                .arg(fmt_u64(owner_epoch));
+                .arg(fmt_u64(owner_epoch))
+                .arg(&id.address);
             let ok: i64 = self
                 .kv
                 .run_cmd(cg, inv.invoke_async::<i64>(&mut conn))
@@ -2656,13 +2978,15 @@ impl<C: Clock> DurableHost for RedisDurableHost<C> {
                 .key(self.k_pair("outbox_att", &id.address))
                 .key(self.k_pair("outbox_nrm", &id.address))
                 .key(self.k_pair("outbox_err", &id.address))
+                .key(self.k("outbox_failed_cnt"))
                 .arg(&member)
                 .arg(&owner_id)
                 .arg(fmt_u64(owner_epoch))
                 .arg(&safe_cause)
                 .arg(has_retry)
                 .arg(&retry_at20)
-                .arg(max_attempts);
+                .arg(max_attempts)
+                .arg(&id.address);
             let reply: String = self
                 .kv
                 .run_cmd(cg, inv.invoke_async::<String>(&mut conn))
@@ -2700,8 +3024,12 @@ impl<C: Clock> DurableHost for RedisDurableHost<C> {
             inv.key(self.k_pair("outbox_active", &id.address))
                 .key(self.k_pair("outbox_status", &id.address))
                 .key(self.k_pair("outbox_nrm", &id.address))
+                .key(self.k("outbox_addrs"))
+                .key(self.k("outbox_failed_cnt"))
+                .key(self.k("outbox_delivered_addrs"))
                 .arg(&member)
-                .arg(status_str);
+                .arg(status_str)
+                .arg(&id.address);
             let ok: i64 = self
                 .kv
                 .run_cmd(cg, inv.invoke_async::<i64>(&mut conn))
@@ -2881,20 +3209,121 @@ impl<C: Clock> DurableHost for RedisDurableHost<C> {
     }
 
     async fn prune_completed_receipts(&self) -> Result<usize, DurableError> {
-        let now = self.clock.now_ms();
+        let now20 = fmt_u64(self.clock.now_ms());
+        let mut total_removed = 0_usize;
+        let mut cursor = String::from("-");
+        loop {
+            let (cg, mut conn) = self.kv.get_connection().await?;
+            let mut inv = self.scripts.prune_receipts.prepare_invoke();
+            inv.key(self.k("rcpt_addr"))
+                .key(self.k("rcpt_seq"))
+                .key(self.k("rcpt_payload"))
+                .key(self.k("rcpt_status"))
+                .key(self.k("rcpt_outcome"))
+                .key(self.k("rcpt_src_stream"))
+                .key(self.k("rcpt_src_id"))
+                .key(self.k("rcpt_src_id_ord"))
+                .key(self.k("rcpt_exp"))
+                .key(self.k("source_offsets_ord"))
+                .key(self.k("rcpt_exp_z"))
+                .arg(&now20)
+                .arg(&cursor)
+                .arg(RECEIPT_PRUNE_BATCH);
+            let raw: RedisValue = self
+                .kv
+                .run_cmd(cg, inv.invoke_async::<RedisValue>(&mut conn))
+                .await?;
+            let items = expect_array(raw, "prune_receipts")?;
+            if items.len() != 2 {
+                return Err(corrupt("unexpected prune_receipts reply length"));
+            }
+            let removed =
+                usize::try_from(parse_u64_str(&expect_string(&items[0], "removed")?)?).unwrap_or(0);
+            total_removed = total_removed.saturating_add(removed);
+            let next_cursor = expect_string(&items[1], "next_cursor")?;
+            if next_cursor.is_empty() {
+                break;
+            }
+            cursor = next_cursor;
+        }
+        Ok(total_removed)
+    }
+
+    async fn prune_delivered_outbox(&self, limit: usize) -> Result<usize, DurableError> {
+        if limit == 0 {
+            return Ok(0);
+        }
         let (cg, mut conn) = self.kv.get_connection().await?;
-        let mut inv = self.scripts.prune_receipts.prepare_invoke();
-        inv.key(self.k("rcpt_addr"))
-            .key(self.k("rcpt_seq"))
-            .key(self.k("rcpt_payload"))
-            .key(self.k("rcpt_status"))
-            .key(self.k("rcpt_outcome"))
-            .key(self.k("rcpt_src_stream"))
-            .key(self.k("rcpt_src_id"))
-            .key(self.k("rcpt_src_id_ord"))
-            .key(self.k("rcpt_exp"))
-            .key(self.k("source_offsets_ord"))
-            .arg(fmt_u64(now));
+        let mut addrs: Vec<String> = self
+            .kv
+            .run_cmd(
+                cg,
+                cmd("SMEMBERS")
+                    .arg(self.k("outbox_delivered_addrs"))
+                    .query_async(&mut conn),
+            )
+            .await?;
+        addrs.sort();
+        let mut remaining = limit;
+        let mut total = 0_usize;
+        for addr in addrs {
+            if remaining == 0 {
+                break;
+            }
+            let (cg, mut conn) = self.kv.get_connection().await?;
+            let mut inv = self.scripts.prune_delivered_outbox_addr.prepare_invoke();
+            inv.key(self.k_pair("outbox_order", &addr))
+                .key(self.k_pair("outbox_active", &addr))
+                .key(self.k_pair("outbox_static", &addr))
+                .key(self.k_pair("outbox_idem", &addr))
+                .key(self.k_pair("outbox_status", &addr))
+                .key(self.k_pair("outbox_owner", &addr))
+                .key(self.k_pair("outbox_epoch", &addr))
+                .key(self.k_pair("outbox_att", &addr))
+                .key(self.k_pair("outbox_nrm", &addr))
+                .key(self.k_pair("outbox_err", &addr))
+                .key(self.k("outbox_addrs"))
+                .key(self.k("outbox_delivered_addrs"))
+                .arg(&addr)
+                .arg(remaining);
+            let removed_i64: i64 = self
+                .kv
+                .run_cmd(cg, inv.invoke_async::<i64>(&mut conn))
+                .await?;
+            let removed = usize::try_from(removed_i64).unwrap_or(0);
+            total = total.saturating_add(removed);
+            remaining = remaining.saturating_sub(removed);
+        }
+        Ok(total)
+    }
+
+    async fn prune_domain_operations(&self, limit: usize) -> Result<usize, DurableError> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let (cg, mut conn) = self.kv.get_connection().await?;
+        let mut inv = self.scripts.prune_domain_ops.prepare_invoke();
+        inv.key(self.k("domain_ops")).arg(limit);
+        let removed: i64 = self
+            .kv
+            .run_cmd(cg, inv.invoke_async::<i64>(&mut conn))
+            .await?;
+        Ok(usize::try_from(removed).unwrap_or(0))
+    }
+
+    async fn prune_inactive_schedules(&self, limit: usize) -> Result<usize, DurableError> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let (cg, mut conn) = self.kv.get_connection().await?;
+        let mut inv = self.scripts.prune_inactive_schedules.prepare_invoke();
+        inv.key(self.k("sched_data"))
+            .key(self.k("sched_active"))
+            .key(self.k("sched_gen"))
+            .key(self.k("sched_occ"))
+            .key(self.k("sched_nrm"))
+            .key(self.k("sched_unk"))
+            .arg(limit);
         let removed: i64 = self
             .kv
             .run_cmd(cg, inv.invoke_async::<i64>(&mut conn))
@@ -2947,67 +3376,15 @@ impl<C: Clock> DurableHost for RedisDurableHost<C> {
         let sub_id = sub_id.to_owned();
         let stream_id = stream_id.to_owned();
         async move {
-            let tracker = self.sub_tracker(&sub_id, &stream_id);
-            let mut st = tracker.lock().await;
             let sub_key = encode_sub_key(&sub_id, &stream_id)?;
-
-            // Fetch enough events to account for any already in-flight positions.
-            let max_probe = limit.max(1).saturating_add(128);
-            let res = self
-                .poll_or_read_inner("sub", &sub_key, &stream_id, 0, max_probe)
-                .await?;
-            match res {
-                RawStreamRead::Gap {
-                    max_in_flight,
-                    report,
-                    checkpoint,
-                } => {
-                    if st.available_slots(max_in_flight) == 0 {
-                        return Err(DurableError::InFlightLimit);
-                    }
+            match self
+                .poll_or_read_inner("sub", &sub_key, &stream_id, 0, limit.max(1))
+                .await?
+            {
+                RawStreamRead::Gap { report, checkpoint } => {
                     Ok(SubscriptionPoll::Gap { report, checkpoint })
                 }
-                RawStreamRead::Events {
-                    max_in_flight,
-                    events,
-                } => {
-                    let avail = st.available_slots(max_in_flight);
-                    if avail == 0 {
-                        return Err(DurableError::InFlightLimit);
-                    }
-                    let cap = limit.max(1).min(avail);
-                    // If in-flight set is larger than our initial probe, re-fetch with exact bound.
-                    let all_events = if events.len() == max_probe && max_in_flight > 128 {
-                        match self
-                            .poll_or_read_inner(
-                                "sub",
-                                &sub_key,
-                                &stream_id,
-                                0,
-                                limit.max(1).saturating_add(max_in_flight),
-                            )
-                            .await?
-                        {
-                            RawStreamRead::Events { events, .. } => events,
-                            RawStreamRead::Gap {
-                                report, checkpoint, ..
-                            } => return Ok(SubscriptionPoll::Gap { report, checkpoint }),
-                        }
-                    } else {
-                        events
-                    };
-                    let mut deliverable = Vec::with_capacity(cap);
-                    for ev in all_events {
-                        if deliverable.len() >= cap {
-                            break;
-                        }
-                        if st.is_deliverable(ev.position) {
-                            st.mark_delivered(ev.position);
-                            deliverable.push(ev);
-                        }
-                    }
-                    Ok(SubscriptionPoll::Events(deliverable))
-                }
+                RawStreamRead::Events { events } => Ok(SubscriptionPoll::Events(events)),
             }
         }
     }
@@ -3021,35 +3398,14 @@ impl<C: Clock> DurableHost for RedisDurableHost<C> {
         let sub_id = sub_id.to_owned();
         let stream_id = stream_id.to_owned();
         async move {
-            let tracker = self.sub_tracker(&sub_id, &stream_id);
-            let mut st = tracker.lock().await;
             let sub_key = encode_sub_key(&sub_id, &stream_id)?;
-
             let (cg, mut conn) = self.kv.get_connection().await?;
-            let cur_s: Option<String> = self
-                .kv
-                .run_cmd(
-                    cg,
-                    cmd("HGET")
-                        .arg(self.k("sub_acked"))
-                        .arg(&sub_key)
-                        .query_async(&mut conn),
-                )
-                .await?;
-            let Some(cur_s) = cur_s else {
-                return Err(DurableError::NotFound);
-            };
-            let acked = parse_u64_str(&cur_s)?;
-            if position <= acked {
-                return Ok(acked);
-            }
-            let mut next_tracker = st.clone();
-            let next_acked = next_tracker.ack(acked, position);
-
             let mut inv = self.scripts.update_sub_ack.prepare_invoke();
             inv.key(self.k("sub_acked"))
+                .key(self.k_pair("sub_deliv", &sub_key))
+                .key(self.k_pair("sub_ackbuf", &sub_key))
                 .arg(&sub_key)
-                .arg(fmt_u64(next_acked))
+                .arg(fmt_u64(position))
                 .arg("0");
             let raw: RedisValue = self
                 .kv
@@ -3065,12 +3421,10 @@ impl<C: Clock> DurableHost for RedisDurableHost<C> {
             if tag == "ERR_NOT_FOUND" {
                 return Err(DurableError::NotFound);
             }
-            let persisted = parse_u64_str(&expect_string(
+            parse_u64_str(&expect_string(
                 items.get(1).ok_or_else(|| corrupt("missing acked"))?,
                 "acked",
-            )?)?;
-            *st = next_tracker;
-            Ok(persisted)
+            )?)
         }
     }
 
@@ -3083,13 +3437,12 @@ impl<C: Clock> DurableHost for RedisDurableHost<C> {
         let sub_id = sub_id.to_owned();
         let stream_id = stream_id.to_owned();
         async move {
-            let tracker = self.sub_tracker(&sub_id, &stream_id);
-            let mut st = tracker.lock().await;
             let sub_key = encode_sub_key(&sub_id, &stream_id)?;
-
             let (cg, mut conn) = self.kv.get_connection().await?;
             let mut inv = self.scripts.update_sub_ack.prepare_invoke();
             inv.key(self.k("sub_acked"))
+                .key(self.k_pair("sub_deliv", &sub_key))
+                .key(self.k_pair("sub_ackbuf", &sub_key))
                 .arg(&sub_key)
                 .arg(fmt_u64(checkpoint_pos))
                 .arg("1");
@@ -3107,7 +3460,6 @@ impl<C: Clock> DurableHost for RedisDurableHost<C> {
             if tag == "ERR_NOT_FOUND" {
                 return Err(DurableError::NotFound);
             }
-            st.clear();
             Ok(())
         }
     }
@@ -3124,10 +3476,10 @@ impl<C: Clock> DurableHost for RedisDurableHost<C> {
                 .poll_or_read_inner("raw", "", &stream_id, after_pos, limit.max(1))
                 .await?
             {
-                RawStreamRead::Events { events, .. } => Ok(SubscriptionPoll::Events(events)),
-                RawStreamRead::Gap {
-                    report, checkpoint, ..
-                } => Ok(SubscriptionPoll::Gap { report, checkpoint }),
+                RawStreamRead::Events { events } => Ok(SubscriptionPoll::Events(events)),
+                RawStreamRead::Gap { report, checkpoint } => {
+                    Ok(SubscriptionPoll::Gap { report, checkpoint })
+                }
             }
         }
     }
@@ -3375,10 +3727,16 @@ impl<C: Clock> DurableHost for RedisDurableHost<C> {
     ) -> impl Future<Output = Result<Vec<VerifiedCheckpoint>, DurableError>> + Send {
         let stream_id = stream_id.to_owned();
         async move {
-            Ok(self
-                .load_replay_snapshot_inner(&stream_id)
-                .await?
-                .checkpoints)
+            let (cg, mut conn) = self.kv.get_connection().await?;
+            let mut inv = self.scripts.load_checkpoints.prepare_invoke();
+            inv.key(self.k_pair("stream_ckpt", &stream_id))
+                .key(self.k_pair("stream_ckpt_state", &stream_id));
+            let raw: RedisValue = self
+                .kv
+                .run_cmd(cg, inv.invoke_async::<RedisValue>(&mut conn))
+                .await?;
+            let ckpts_arr = expect_array(raw, "load_checkpoints")?;
+            decode_checkpoints_triples(&ckpts_arr)
         }
     }
 
@@ -3475,20 +3833,26 @@ impl<C: Clock> DurableHost for RedisDurableHost<C> {
 
     async fn list_pending_schedules(&self) -> Result<Vec<ScheduleRecord>, DurableError> {
         let (cg, mut conn) = self.kv.get_connection().await?;
-        let ids: Vec<String> = self
+        let mut inv = self.scripts.list_pending_schedules.prepare_invoke();
+        inv.key(self.k("sched_data"))
+            .key(self.k("sched_active"))
+            .key(self.k("sched_gen"))
+            .key(self.k("sched_occ"))
+            .key(self.k("sched_nrm"))
+            .key(self.k("sched_unk"));
+        let raw: RedisValue = self
             .kv
-            .run_cmd(
-                cg,
-                cmd("SMEMBERS")
-                    .arg(self.k("sched_active"))
-                    .query_async(&mut conn),
-            )
+            .run_cmd(cg, inv.invoke_async::<RedisValue>(&mut conn))
             .await?;
-        let mut records = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(rec) = self.load_schedule_inner(&id).await?
-                && rec.active
-            {
+        let items = expect_array(raw, "list_pending_schedules")?;
+        let (chunks, rem) = items.as_chunks::<6>();
+        if !rem.is_empty() {
+            return Err(corrupt("invalid schedule tuple length"));
+        }
+        let mut records = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let rec = decode_schedule_tuple(chunk)?;
+            if rec.active {
                 records.push(rec);
             }
         }
@@ -4083,29 +4447,19 @@ fn decode_raw_stream_read(raw: RedisValue, stream_id: &str) -> Result<RawStreamR
     )?;
     match tag.as_str() {
         "ERR_NOT_FOUND" => Err(DurableError::NotFound),
+        "ERR_INFLIGHT" => Err(DurableError::InFlightLimit),
         "EVENTS" => {
             if items.len() != 3 {
                 return Err(corrupt("unexpected EVENTS reply length"));
             }
-            let max_in_flight =
-                usize::try_from(parse_u64_str(&expect_string(&items[1], "max_in_flight")?)?)
-                    .unwrap_or(1)
-                    .max(1);
             let ev_arr = expect_array(items[2].clone(), "events list")?;
             let events = decode_stream_events_pairs(&ev_arr)?;
-            Ok(RawStreamRead::Events {
-                max_in_flight,
-                events,
-            })
+            Ok(RawStreamRead::Events { events })
         }
         "GAP" => {
             if items.len() != 8 {
                 return Err(corrupt("unexpected GAP reply length"));
             }
-            let max_in_flight =
-                usize::try_from(parse_u64_str(&expect_string(&items[1], "max_in_flight")?)?)
-                    .unwrap_or(1)
-                    .max(1);
             let expected_next = parse_u64_str(&expect_string(&items[2], "expected_next")?)?;
             let earliest_available =
                 parse_u64_str(&expect_string(&items[3], "earliest_available")?)?;
@@ -4134,7 +4488,6 @@ fn decode_raw_stream_read(raw: RedisValue, stream_id: &str) -> Result<RawStreamR
                 None
             };
             Ok(RawStreamRead::Gap {
-                max_in_flight,
                 report: GapReport {
                     expected_next,
                     earliest_available,
@@ -4147,15 +4500,10 @@ fn decode_raw_stream_read(raw: RedisValue, stream_id: &str) -> Result<RawStreamR
     }
 }
 
-fn decode_replay_snapshot(raw: RedisValue) -> Result<ReplaySnapshot, DurableError> {
-    let items = expect_array(raw, "load_replay_snapshot")?;
-    if items.len() != 4 {
-        return Err(corrupt("unexpected load_replay_snapshot length"));
-    }
-    let earliest_pos = parse_u64_str(&expect_string(&items[0], "earliest_pos")?)?;
-    let latest_pos = parse_u64_str(&expect_string(&items[1], "latest_pos")?)?;
-    let ckpts_arr = expect_array(items[2].clone(), "checkpoints")?;
-    let (triples, rem) = ckpts_arr.as_chunks::<3>();
+fn decode_checkpoints_triples(
+    items: &[RedisValue],
+) -> Result<Vec<VerifiedCheckpoint>, DurableError> {
+    let (triples, rem) = items.as_chunks::<3>();
     if !rem.is_empty() {
         return Err(corrupt("invalid checkpoint triple length"));
     }
@@ -4175,6 +4523,47 @@ fn decode_replay_snapshot(raw: RedisValue) -> Result<ReplaySnapshot, DurableErro
         });
     }
     checkpoints.sort_by_key(|cp| cp.generation);
+    Ok(checkpoints)
+}
+
+fn decode_schedule_tuple(items: &[RedisValue]) -> Result<ScheduleRecord, DurableError> {
+    if items.len() != 6 {
+        return Err(corrupt("unexpected schedule tuple length"));
+    }
+    let bytes = expect_bytes(&items[0], "sched_data")?;
+    let stat: ScheduleStatic = decode_json(&bytes, "schedule")?;
+    let generation = parse_u64_str(&expect_string(&items[1], "sched_gen")?)?;
+    let occurrence_seq = parse_u64_str(&expect_string(&items[2], "sched_occ")?)?;
+    let next_run_ms = parse_u64_str(&expect_string(&items[3], "sched_nrm")?)?;
+    let unknown_handler_preserved = expect_string(&items[4], "sched_unk")? == "1";
+    let active = expect_string(&items[5], "sched_active")? == "1";
+    Ok(ScheduleRecord {
+        schedule_id: stat.schedule_id,
+        generation,
+        occurrence_seq,
+        target_address: stat.target_address,
+        handler_name: stat.handler_name,
+        codec: stat.codec,
+        payload: stat.payload,
+        next_run_ms,
+        recurrence: stat.recurrence,
+        late_policy: stat.late_policy,
+        missed_policy: stat.missed_policy,
+        inbox_capacity: stat.inbox_capacity.max(1),
+        active,
+        unknown_handler_preserved,
+    })
+}
+
+fn decode_replay_snapshot(raw: RedisValue) -> Result<ReplaySnapshot, DurableError> {
+    let items = expect_array(raw, "load_replay_snapshot")?;
+    if items.len() != 4 {
+        return Err(corrupt("unexpected load_replay_snapshot length"));
+    }
+    let earliest_pos = parse_u64_str(&expect_string(&items[0], "earliest_pos")?)?;
+    let latest_pos = parse_u64_str(&expect_string(&items[1], "latest_pos")?)?;
+    let ckpts_arr = expect_array(items[2].clone(), "checkpoints")?;
+    let checkpoints = decode_checkpoints_triples(&ckpts_arr)?;
     let evs_arr = expect_array(items[3].clone(), "events")?;
     let events = decode_stream_events_pairs(&evs_arr)?;
     Ok(ReplaySnapshot {

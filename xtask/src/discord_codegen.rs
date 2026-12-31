@@ -2357,7 +2357,7 @@ fn render_client_generated(openapi: &Value, ops: &[OperationSpec]) -> String {
             "            Ok(PreparedRequest {{\n\
                  operation_id: Self::OPERATION_ID,\n\
                  method: Self::HTTP_METHOD,\n\
-                 route_template: Self::ROUTE_TEMPLATE,\n\
+                 route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),\n\
                  path,\n\
                  query,\n\
                  major_param,\n\

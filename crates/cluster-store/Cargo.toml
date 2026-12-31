@@ -1,0 +1,37 @@
+[package]
+name = "relega-cluster-store"
+description = "Bifrost redb materialized shard storage, ClusterDurableHost, streaming MVCC snapshots, HRW dirty-key worker discovery, and cross-shard Durable Sagas for Relega clusters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords = ["distributed", "paxos", "redb", "durable", "actors"]
+categories = ["asynchronous", "database-implementations", "network-programming"]
+readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[dependencies]
+redb.workspace = true
+relega-cluster.workspace = true
+relega-cluster-net.workspace = true
+relega-core = { workspace = true, default-features = false, features = ["std"] }
+relega-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+rcgen = "0.14"
+relega-agent.workspace = true
+relega-omni = { workspace = true, features = ["web"] }
+tempfile.workspace = true
+turmoil.workspace = true

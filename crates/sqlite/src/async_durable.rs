@@ -39,7 +39,8 @@ use crate::durable::{
     load_stream_range_conn, manual_retry_head_in_tx, mark_effect_delivered_in_tx,
     mark_effect_retry_or_fail_in_tx, mark_effect_unknown_in_tx, migrate_durable_schema,
     outbox_for_conn, peek_head_conn, pending_for_conn, poll_subscription_on_conn,
-    prune_completed_receipts_in_tx, prune_stream_with_policy_on_conn, read_stream_after_conn,
+    prune_completed_receipts_in_tx, prune_delivered_outbox_in_tx, prune_domain_operations_in_tx,
+    prune_inactive_schedules_in_tx, prune_stream_with_policy_on_conn, read_stream_after_conn,
     receipt_conn, reconcile_unknown_in_tx, record_turn_failure_in_tx, register_subscription_in_tx,
     resync_subscription_on_conn, schedule_conn, stream_revision_conn, subscription_cursor_conn,
     upsert_schedule_in_tx, verify_and_promote_checkpoint_on_conn,
@@ -50,8 +51,10 @@ use crate::kv::{configure_connection, map_sqlite_err};
 pub const DEFAULT_GROUP_COMMIT_MAX_BATCH: usize = 64;
 /// Default number of read-only WAL connections in the concurrent read pool.
 pub const DEFAULT_READ_POOL_SIZE: usize = 4;
+/// Default bounded write queue capacity before returning [`StorageError::Overloaded`].
+pub const DEFAULT_MAX_PENDING_WRITES: usize = 4_096;
 
-/// Configuration for [`AsyncSqliteDurableHost`] write group-commit and read pooling.
+/// Configuration for [`AsyncSqliteDurableHost`] write group-commit, backpressure, and read pooling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupCommitConfig {
     /// Maximum write operations coalesced into a single `BEGIN IMMEDIATE ... COMMIT` transaction.
@@ -64,6 +67,9 @@ pub struct GroupCommitConfig {
     /// Number of read-only WAL connections used to execute concurrent reads (clamped `1..=64`
     /// for file-backed databases; ignored for `:memory:` databases).
     pub read_pool_size: usize,
+    /// Maximum queued write commands allowed before rejecting new writes with
+    /// [`StorageError::Overloaded`] (clamped to `>= 1`).
+    pub max_pending_writes: usize,
 }
 
 impl Default for GroupCommitConfig {
@@ -72,12 +78,14 @@ impl Default for GroupCommitConfig {
             max_batch: DEFAULT_GROUP_COMMIT_MAX_BATCH,
             linger: Duration::ZERO,
             read_pool_size: DEFAULT_READ_POOL_SIZE,
+            max_pending_writes: DEFAULT_MAX_PENDING_WRITES,
         }
     }
 }
 
 impl GroupCommitConfig {
-    /// Create a default configuration (`max_batch = 64`, `linger = 0`, `read_pool_size = 4`).
+    /// Create a default configuration (`max_batch = 64`, `linger = 0`, `read_pool_size = 4`,
+    /// `max_pending_writes = 4096`).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -101,6 +109,14 @@ impl GroupCommitConfig {
     #[must_use]
     pub fn with_read_pool_size(mut self, size: usize) -> Self {
         self.read_pool_size = size.clamp(1, 64);
+        self
+    }
+
+    /// Override bounded write queue capacity before returning [`StorageError::Overloaded`]
+    /// (clamped to `>= 1`).
+    #[must_use]
+    pub fn with_max_pending_writes(mut self, max_pending_writes: usize) -> Self {
+        self.max_pending_writes = max_pending_writes.max(1);
         self
     }
 }
@@ -208,16 +224,18 @@ struct WriterQueueState {
 struct WriterQueue {
     state: Mutex<WriterQueueState>,
     cvar: Condvar,
+    max_pending_writes: usize,
 }
 
 impl WriterQueue {
-    fn new() -> Self {
+    fn new(max_pending_writes: usize) -> Self {
         Self {
             state: Mutex::new(WriterQueueState {
                 queue: VecDeque::new(),
                 closed: false,
             }),
             cvar: Condvar::new(),
+            max_pending_writes: max_pending_writes.max(1),
         }
     }
 
@@ -225,6 +243,9 @@ impl WriterQueue {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.closed {
             return Err(closed_host_error());
+        }
+        if guard.queue.len() >= self.max_pending_writes {
+            return Err(DurableError::Storage(StorageError::Overloaded));
         }
         let was_empty = guard.queue.is_empty();
         guard.queue.push_back(cmd);
@@ -378,7 +399,7 @@ impl<C: Clock> AsyncSqliteDurableHost<C> {
         clock: C,
         config: GroupCommitConfig,
     ) -> Result<Self, StorageError> {
-        let queue = Arc::new(WriterQueue::new());
+        let queue = Arc::new(WriterQueue::new(config.max_pending_writes));
         let crash_point = Arc::new(Mutex::new(None));
         let in_flight_subs = Arc::new(Mutex::new(BTreeMap::new()));
         let committed_batches = Arc::new(AtomicU64::new(0));
@@ -1120,6 +1141,27 @@ impl<C: Clock> DurableHost for AsyncSqliteDurableHost<C> {
         let now = self.now_i64();
         self.submit_batch(move |conn, _flags| {
             result_to_outcome(prune_completed_receipts_in_tx(conn, now))
+        })
+        .await
+    }
+
+    async fn prune_delivered_outbox(&self, limit: usize) -> Result<usize, DurableError> {
+        self.submit_batch(move |conn, _flags| {
+            result_to_outcome(prune_delivered_outbox_in_tx(conn, limit))
+        })
+        .await
+    }
+
+    async fn prune_domain_operations(&self, limit: usize) -> Result<usize, DurableError> {
+        self.submit_batch(move |conn, _flags| {
+            result_to_outcome(prune_domain_operations_in_tx(conn, limit))
+        })
+        .await
+    }
+
+    async fn prune_inactive_schedules(&self, limit: usize) -> Result<usize, DurableError> {
+        self.submit_batch(move |conn, _flags| {
+            result_to_outcome(prune_inactive_schedules_in_tx(conn, limit))
         })
         .await
     }

@@ -24,7 +24,7 @@ discord = ["dep:relega-discord-types", "dep:relega-discord", "relega-i18n?/disco
 web = []
 i18n = ["dep:relega-i18n"]
 inspect = ["dep:relega-inspect"]
-cluster = ["dep:relega-cluster-net", "dep:tokio"]
+cluster = ["dep:relega-cluster-net", "dep:relega-cluster-store", "dep:tokio"]
 all-channels = ["telegram", "discord", "web"]
 telegram-runner = [
     "telegram",
@@ -78,6 +78,7 @@ http = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
 relega-axum = { workspace = true, default-features = false, features = ["discord"], optional = true }
 relega-cluster-net = { workspace = true, optional = true }
+relega-cluster-store = { workspace = true, optional = true }
 relega-core = { workspace = true, default-features = false, features = ["std"] }
 relega-discord = { workspace = true, optional = true }
 relega-discord-client = { workspace = true, optional = true }

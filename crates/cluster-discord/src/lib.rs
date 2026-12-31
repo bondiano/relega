@@ -4,6 +4,9 @@
 use std::borrow::Cow;
 use std::fmt::{Display, Write as _};
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use relega_cluster::{ChatKey, Command, Outcome, Owner, Rejection, Ticket};
@@ -127,7 +130,7 @@ pub fn shard_for_chat_key(key: &ChatKey, default_shard: usize, shard_count: usiz
     }
 }
 
-/// Outcome of admitting a Discord event into a Relega Raft cluster partition.
+/// Outcome of admitting a Discord event into a Relega Multi-Paxos cluster partition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiscordIngressOutcome {
     /// New event committed to the replicated inbox.
@@ -174,7 +177,7 @@ impl ClusterDiscordIngress {
         }
     }
 
-    /// Configure multi-shard deterministic partitioning across `shard_count` Raft groups.
+    /// Configure multi-shard deterministic partitioning across `shard_count` Multi-Paxos groups.
     #[must_use]
     pub const fn with_shard_count(mut self, shard_count: usize) -> Self {
         self.shard_count = shard_count;
@@ -269,7 +272,7 @@ impl DiscordOutboundIntent {
         Ok(Self {
             operation_id: prep.operation_id.to_owned(),
             method: prep.method.as_str().to_owned(),
-            route_template: prep.route_template.to_owned(),
+            route_template: prep.route_template.into_owned(),
             path: prep.path,
             query: prep
                 .query
@@ -301,7 +304,7 @@ impl DiscordOutboundIntent {
         Ok(PreparedRequest {
             operation_id: "cluster_discord_intent",
             method,
-            route_template: "/cluster-intent",
+            route_template: Cow::Owned(self.route_template.clone()),
             path: self.path.clone(),
             query: self
                 .query
@@ -362,6 +365,11 @@ where
 {
     fn supports_dedup(&self) -> bool {
         false
+    }
+
+    fn supports_dedup_for_payload(&self, payload: &[u8]) -> bool {
+        serde_json::from_slice::<DiscordOutboundIntent>(payload)
+            .is_ok_and(|intent| intent.is_idempotent)
     }
 
     fn deliver(
@@ -589,11 +597,18 @@ impl ClusterDiscordWorker {
             _ => return Ok(None),
         };
 
-        let (next_snapshot, outbound) = match handler(&view.snapshot, &event) {
-            Ok(res) => res,
-            Err(reason) => {
+        let outcome = catch_unwind(AssertUnwindSafe(|| handler(&view.snapshot, &event)));
+        let (next_snapshot, outbound) = match outcome {
+            Ok(Ok(res)) => res,
+            Ok(Err(reason)) => {
                 self.revoke_turn(ticket, reason.as_bytes().to_vec()).await?;
                 return Err(ClusterDiscordError::HandlerFailed(reason));
+            }
+            Err(_) => {
+                self.revoke_turn(ticket, b"handler_panic".to_vec()).await?;
+                return Err(ClusterDiscordError::HandlerFailed(String::from(
+                    "handler panicked",
+                )));
             }
         };
 
@@ -612,6 +627,113 @@ impl ClusterDiscordWorker {
             }
         }
 
+        let finished = self
+            .node
+            .propose(
+                self.shard,
+                Command::Finish {
+                    ticket,
+                    snapshot: next_snapshot,
+                    intents: encoded_intents,
+                },
+                self.deadline,
+            )
+            .await?;
+        if finished != Outcome::Finished {
+            return Ok(None);
+        }
+        Ok(Some(ExecutedDiscordTurn {
+            owner,
+            seq,
+            event_id: event.event_id,
+            committed_intents: outbound.len(),
+        }))
+    }
+
+    /// Async fallible turn runner with panic isolation (`catch_unwind`) and automatic
+    /// `Command::Fail` revocation on error or panic.
+    pub async fn run_next_turn_async<F, Fut>(
+        &self,
+        key: &ChatKey,
+        handler: F,
+    ) -> Result<Option<ExecutedDiscordTurn>, ClusterDiscordError>
+    where
+        F: FnOnce(Vec<u8>, DiscordClusterEvent) -> Fut,
+        Fut: Future<Output = Result<(Vec<u8>, Vec<DiscordOutboundIntent>), String>>,
+    {
+        let Some(view) = self
+            .node
+            .read_chat_quorum(self.shard, key.clone(), self.deadline)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some((_, raw_event)) = view.inbox.first() else {
+            return Ok(None);
+        };
+        if let Some((node_id, boot, _)) = view.owner
+            && (node_id != self.node.worker().node || boot != self.node.worker().boot)
+        {
+            return Ok(None);
+        }
+        let event: DiscordClusterEvent = serde_json::from_slice(raw_event)?;
+        let Some(owner) = self.resolve_owner(key, view.owner).await? else {
+            return Ok(None);
+        };
+        let seq = view.done + 1;
+        let ticket = match self
+            .node
+            .propose(
+                self.shard,
+                Command::Begin {
+                    key: key.clone(),
+                    owner,
+                    seq,
+                },
+                self.deadline,
+            )
+            .await?
+        {
+            Outcome::Begun(ticket) => ticket,
+            Outcome::Rejected(Rejection::Exhausted) => {
+                return Err(ClusterDiscordError::TurnExhausted {
+                    key: key.clone(),
+                    seq,
+                });
+            }
+            _ => return Ok(None),
+        };
+
+        let fut = handler(view.snapshot, event.clone());
+        let outcome = CatchUnwindFuture::new(Box::pin(fut)).await;
+        let (next_snapshot, outbound) = match outcome {
+            Ok(Ok(res)) => res,
+            Ok(Err(reason)) => {
+                self.revoke_turn(ticket, reason.as_bytes().to_vec()).await?;
+                return Err(ClusterDiscordError::HandlerFailed(reason));
+            }
+            Err(()) => {
+                self.revoke_turn(ticket, b"handler_panic".to_vec()).await?;
+                return Err(ClusterDiscordError::HandlerFailed(String::from(
+                    "async handler panicked",
+                )));
+            }
+        };
+
+        let mut encoded_intents = Vec::with_capacity(outbound.len());
+        for intent in &outbound {
+            match serde_json::to_vec(intent) {
+                Ok(bytes) => encoded_intents.push(bytes),
+                Err(err) => {
+                    self.revoke_turn(
+                        ticket,
+                        format!("Discord intent serialization failed: {err}").into_bytes(),
+                    )
+                    .await?;
+                    return Err(ClusterDiscordError::Json(err));
+                }
+            }
+        }
         let finished = self
             .node
             .propose(
@@ -696,5 +818,27 @@ impl ClusterDiscordWorker {
             )
             .await?;
         Ok(())
+    }
+}
+
+struct CatchUnwindFuture<F> {
+    inner: Pin<Box<F>>,
+}
+
+impl<F> CatchUnwindFuture<F> {
+    const fn new(inner: Pin<Box<F>>) -> Self {
+        Self { inner }
+    }
+}
+
+impl<F: Future> Future for CatchUnwindFuture<F> {
+    type Output = Result<F::Output, ()>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match catch_unwind(AssertUnwindSafe(|| self.inner.as_mut().poll(cx))) {
+            Ok(Poll::Ready(v)) => Poll::Ready(Ok(v)),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(_) => Poll::Ready(Err(())),
+        }
     }
 }

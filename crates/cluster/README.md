@@ -3,7 +3,7 @@
 [![MSRV](https://img.shields.io/badge/MSRV-1.94-blue)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/bondiano/relega/blob/main/LICENSE-MIT)
 [![no_std](https://img.shields.io/badge/no__std-alloc%20%7C%200%20deps-0f766e)](https://github.com/bondiano/relega/blob/main/crates/cluster/Cargo.toml)
-[![Formal](https://img.shields.io/badge/TLA%2B-105M%2B%20states%20%7C%200%20errors-blueviolet)](https://github.com/bondiano/relega/blob/main/specs/tla/README.md)
+[![Formal](https://img.shields.io/badge/TLA%2B-1.77B%2B%20states%20%7C%200%20errors-blueviolet)](https://github.com/bondiano/relega/blob/main/specs/tla/README.md)
 [![Unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](https://github.com/bondiano/relega/blob/main/Cargo.toml)
 
 Zero-dependency, `#![no_std]` + `alloc` Sans-I/O Paxos consensus, single-owner chat/entity state machine, Joint Consensus reconfiguration, log compaction, and deterministic fault simulator for [Relega](https://github.com/bondiano/relega/blob/main/README.md).
@@ -30,10 +30,10 @@ Consensus bugs almost never reproduce on a developer laptop — they strike duri
 
 `relega-cluster` decouples protocol correctness from every I/O detail:
 
-- **Pure synchronous Sans-I/O (`Replica::step`).** Takes an `Event` and returns ordered `Vec<Action>` (`Send`, `Persist`, `Schedule`, `Applied`, `Retry`, `Halted`) with zero Tokio, sockets, files, wall clocks, or external crate dependencies (`core` + `alloc` only).
-- **Single-owner fencing & persist-before-reply.** Any voting member can propose commands; each key has one owner authorized to commit `Finish` (snapshot + cursor + ordered outbound intents). Probing requires two distinct members to report a timeout on the exact process boot before `Recover` advances the owner epoch and fences stale owners.
-- **Two-commit Joint Consensus & verified compaction.** Reconfigures voter groups safely (`Single(old) -> Joint { old, new } -> Single(new)` for `3->3`, `3->5`, `5->3`) and compacts logs via `PartitionSnapshot` / `InstallSnapshot` while preserving voting metadata (`counter`, `promised`, `accepted`), tickets, epochs, and outboxes.
-- **Deterministic simulation + TLA+ model checking.** [`sim::Network`](https://github.com/bondiano/relega/blob/main/crates/cluster/src/sim.rs) drops, duplicates, delays, partitions, fails disk writes, and crashes nodes deterministically in microseconds — backed by >105M-state TLC verification in [`specs/tla/`](https://github.com/bondiano/relega/blob/main/specs/tla/README.md).
+- **Pure synchronous Sans-I/O pipelined Multi-Paxos (`LogReplica` / `Replica::step`).** Supports a sliding pipeline window (`pipeline_window = 32`), unique `ProposalId(Worker, u64)` tracking, clock-free quorum `ReadIndex` (zero WAL writes, zero `fsync`), opt-in `LeaderLease`, `TransferLeadership`, and non-blocking per-target liveness probes with zero Tokio, sockets, files, wall clocks, or external crate dependencies (`core` + `alloc` only, ESP32-clean).
+- **Single-owner fencing, `AtomicBatch`, DLQ & consensus delivery claims.** Enforces `Command::is_batchable()` across `Replica`, `Machine`, and `codec`; supports all-or-nothing intra-shard `Command::AtomicBatch`, `ExhaustedPolicy::{Pause, AutoDeadLetter}` (`DeadLetterHead`/`ResetAttempts`/`ReplayDeadLetter`), and consensus-replicated non-idempotent delivery commands (`ClaimIntent`/`ReleaseIntentClaim`/`MarkIntentUnknown`/`ReconcileIntent`).
+- **Two-commit Joint Consensus & verified compaction.** Reconfigures voter groups safely (`Single(old) -> Joint { old, new } -> Single(new)` for `3->3`, `3->5`, `5->3`) and compacts logs via `PartitionSnapshot` / `InstallSnapshot` while preserving monotonic voting metadata (`base_slot`, `max(counter)`, `max(promised)`), tickets, epochs, and outboxes.
+- **VOPR-grade deterministic simulation + 1.77B-state TLA+ & NDJSON `TraceSpec` refinement.** [`sim::Network`](https://github.com/bondiano/relega/blob/main/crates/cluster/src/sim.rs) simulates directional links, disk delays, crash-between-snap-and-wal, zero-filled torn WAL tails, ±15% clock drift, and 200-tick pauses across 10,000 VOPR seeds and a 6,001-state real-`Replica` BFS — paired with exhaustive TLC verification (`>1.77B` states, `WF_vars` liveness, `cargo relega tla --trace`) in [`specs/tla/`](https://github.com/bondiano/relega/blob/main/specs/tla/README.md).
 
 Use `relega-cluster` for protocol integration, deterministic simulation, and `#![no_std]` replication; for live Tokio TCP+mTLS voters and `fsync` disks, use [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md).
 

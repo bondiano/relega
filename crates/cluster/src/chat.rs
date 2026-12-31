@@ -4,7 +4,20 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::codec::{MAX_BATCH_COMMANDS, MAX_INTENTS_PER_TURN};
 use crate::{NodeId, VoterConfig, Worker};
+
+/// Policy applied when an inbox head exhausts its retry budget (`attempts >= max_attempts`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExhaustedPolicy {
+    /// Pause the chat head (`Rejection::Exhausted`) until an operator invokes
+    /// [`Command::DeadLetterHead`] or [`Command::ResetAttempts`].
+    #[default]
+    Pause,
+    /// Automatically move the exhausted head into [`Chat::dead_letters`] when a turn fails
+    /// at `attempts >= max_attempts`, advancing `done` so subsequent messages proceed.
+    AutoDeadLetter,
+}
 
 /// Stable identity of a dialogue within a bot, or an entity within a namespace.
 ///
@@ -93,6 +106,43 @@ impl Ticket {
     pub const fn seq(&self) -> u64 {
         self.seq
     }
+}
+
+/// Replicated delivery lifecycle state of one pending outbox [`Intent`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum IntentState {
+    /// Committed at turn completion and ready to be claimed or dispatched.
+    #[default]
+    Pending,
+    /// Durably claimed in consensus prior to invoking a non-idempotent external sink.
+    Claimed {
+        /// Owner epoch that recorded the pre-send claim.
+        owner_epoch: u64,
+        /// Number of delivery attempts recorded.
+        attempts: u32,
+    },
+    /// Ambiguous outcome on a non-idempotent sink; blocks tail until [`Command::ReconcileIntent`].
+    Unknown {
+        /// Redacted diagnostic cause.
+        cause: String,
+    },
+}
+
+/// One dead-lettered inbox entry removed from the active head with audit metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeadLetterEntry {
+    /// Monotonic per-chat dead-letter identifier.
+    pub id: u64,
+    /// Original admitted update or command ID.
+    pub update_id: i64,
+    /// Original per-chat inbox sequence number.
+    pub seq: u64,
+    /// Original serialized input payload.
+    pub payload: Vec<u8>,
+    /// Safe diagnostic reason recorded when dead-lettered.
+    pub reason: Vec<u8>,
+    /// Operator or policy identifier that authorized dead-lettering.
+    pub operator: String,
 }
 
 /// One proposed operation. Drivers validate peer identity and readiness.
@@ -212,7 +262,7 @@ pub enum Command {
         /// Exclusive update/command ID threshold below which completed receipts may be pruned.
         up_to_update_id_exclusive: i64,
     },
-    /// Group-committed ordered batch of commands executed atomically in a single consensus slot.
+    /// Group-committed ordered batch of batchable commands executed in a single consensus slot.
     Batch(Vec<Self>),
     /// Deterministically prune acknowledged `committed` reply entries for `key` strictly below
     /// `up_to_seq_exclusive`, preserving any `seq` still referenced in `outbox`.
@@ -221,6 +271,108 @@ pub enum Command {
         key: ChatKey,
         /// Exclusive turn sequence threshold below which acknowledged committed entries are pruned.
         up_to_seq_exclusive: u64,
+    },
+    /// Durably claim the head outbox intent in consensus prior to invoking a non-idempotent sink.
+    ///
+    /// If the head intent was already claimed (for example before a crash/failover), transitions
+    /// fail-closed into [`IntentState::Unknown`] and returns [`Outcome::IntentUnknown`].
+    ClaimIntent {
+        /// Destination chat/entity key.
+        key: ChatKey,
+        /// Current owner authority.
+        owner: Owner,
+        /// Completed turn sequence of the head intent.
+        seq: u64,
+        /// Zero-based intent index within the turn.
+        index: usize,
+    },
+    /// Release a live pre-send claim back to [`IntentState::Pending`] after an explicit
+    /// pre-application receiver rejection (such as HTTP 429 or 4xx).
+    ReleaseIntentClaim {
+        /// Destination chat/entity key.
+        key: ChatKey,
+        /// Current owner authority matching the active claim epoch.
+        owner: Owner,
+        /// Completed turn sequence of the head intent.
+        seq: u64,
+        /// Zero-based intent index within the turn.
+        index: usize,
+        /// Diagnostic rejection reason.
+        reason: String,
+    },
+    /// Record an ambiguous non-idempotent delivery outcome in consensus, blocking dependent
+    /// deliveries across all nodes until [`Self::ReconcileIntent`].
+    MarkIntentUnknown {
+        /// Destination chat/entity key.
+        key: ChatKey,
+        /// Current owner authority.
+        owner: Owner,
+        /// Completed turn sequence of the head intent.
+        seq: u64,
+        /// Zero-based intent index within the turn.
+        index: usize,
+        /// Diagnostic cause.
+        cause: String,
+    },
+    /// Reconcile an `Unknown` or unresolved `Claimed` head intent after operator verification.
+    ReconcileIntent {
+        /// Destination chat/entity key.
+        key: ChatKey,
+        /// Current owner authority.
+        owner: Owner,
+        /// Completed turn sequence of the head intent.
+        seq: u64,
+        /// Zero-based intent index within the turn.
+        index: usize,
+        /// True if external receiver applied the effect (pops head); false resets to `Pending`.
+        confirmed_delivered: bool,
+        /// Operator identity for audit logging.
+        operator: String,
+    },
+    /// Move the head inbox entry into [`Chat::dead_letters`] and advance `done` so the chat
+    /// can resume after a poison-pill or exhausted retry budget.
+    DeadLetterHead {
+        /// Destination chat/entity key.
+        key: ChatKey,
+        /// Current owner authority.
+        owner: Owner,
+        /// Expected head sequence (`done + 1`).
+        seq: u64,
+        /// Diagnostic reason for dead-lettering.
+        reason: Vec<u8>,
+        /// Operator identity authorizing the action.
+        operator: String,
+    },
+    /// Reset retry `attempts` on an idle head inbox entry so execution can retry.
+    ResetAttempts {
+        /// Destination chat/entity key.
+        key: ChatKey,
+        /// Current owner authority.
+        owner: Owner,
+        /// Expected head sequence (`done + 1`).
+        seq: u64,
+        /// Operator identity authorizing the reset.
+        operator: String,
+    },
+    /// Re-enqueue a previously dead-lettered entry at the tail of the chat's inbox.
+    ReplayDeadLetter {
+        /// Destination chat/entity key.
+        key: ChatKey,
+        /// Current owner authority.
+        owner: Owner,
+        /// Dead-letter entry identifier from [`DeadLetterEntry::id`].
+        dead_letter_id: u64,
+    },
+    /// All-or-nothing transactional batch of batchable commands within a single shard:
+    /// if any inner command returns [`Outcome::Rejected`], all mutations are rolled back.
+    AtomicBatch(Vec<Self>),
+    /// Opaque replicated log entry consumed by an external Bifrost materialized state engine
+    /// (such as `relega-cluster-store` on `redb`) without modifying the built-in `Chat` map.
+    OpaqueLog {
+        /// Application or store namespace discriminator.
+        namespace: u64,
+        /// Opaque deterministic command bytes.
+        payload: Vec<u8>,
     },
 }
 
@@ -236,7 +388,8 @@ impl Command {
         }
     }
 
-    /// Whether this command may be safely coalesced into a [`Self::Batch`] group commit.
+    /// Whether this command may be safely coalesced into a [`Self::Batch`] or
+    /// [`Self::AtomicBatch`] group commit.
     #[must_use]
     pub const fn is_batchable(&self) -> bool {
         matches!(
@@ -252,7 +405,30 @@ impl Command {
                 | Self::Abort { .. }
                 | Self::PruneReceipts { .. }
                 | Self::PruneCommitted { .. }
+                | Self::ClaimIntent { .. }
+                | Self::ReleaseIntentClaim { .. }
+                | Self::MarkIntentUnknown { .. }
+                | Self::ReconcileIntent { .. }
+                | Self::DeadLetterHead { .. }
+                | Self::ResetAttempts { .. }
+                | Self::ReplayDeadLetter { .. }
+                | Self::OpaqueLog { .. }
         )
+    }
+
+    /// Validate structural invariants required before proposing or applying a command.
+    #[must_use]
+    pub fn is_valid_proposal(&self) -> bool {
+        match self {
+            Self::Batch(items) | Self::AtomicBatch(items) => {
+                !items.is_empty()
+                    && items.len() <= MAX_BATCH_COMMANDS
+                    && items.iter().all(Self::is_batchable)
+                    && items.iter().all(Self::is_valid_proposal)
+            }
+            Self::Finish { intents, .. } => intents.len() <= MAX_INTENTS_PER_TURN,
+            _ => true,
+        }
     }
 
     /// True if this command alters shard voter membership.
@@ -276,6 +452,8 @@ pub enum Rejection {
     Stale,
     /// The retry budget for the head of the inbox is exhausted.
     Exhausted,
+    /// Command violated structural safety rules (such as non-batchable items inside `Batch`).
+    InvalidCommand,
 }
 
 /// Result at the point where a chosen command was applied.
@@ -304,10 +482,37 @@ pub enum Outcome {
     },
     /// Number of completed receipts deterministically pruned.
     ReceiptsPruned(u64),
-    /// Per-command outcomes matching a [`Command::Batch`] in exact submission order.
+    /// Per-command outcomes matching a [`Command::Batch`] or [`Command::AtomicBatch`] in order.
     Batch(Vec<Self>),
     /// Number of acknowledged committed-reply entries pruned by [`Command::PruneCommitted`].
     CommittedPruned(u64),
+    /// Pre-send delivery claim recorded durably in consensus.
+    IntentClaimed,
+    /// Pre-send delivery claim released back to `Pending` (safe to retry).
+    IntentReleased,
+    /// Head intent is in `Unknown` state and blocks dependent deliveries until reconciled.
+    IntentUnknown {
+        /// Diagnostic cause.
+        cause: String,
+    },
+    /// Head inbox entry was moved into [`Chat::dead_letters`] under `id`.
+    DeadLettered {
+        /// Assigned per-chat dead-letter entry ID.
+        id: u64,
+    },
+    /// Head inbox entry retry attempts were reset to zero.
+    AttemptsReset,
+    /// Dead-letter entry was re-enqueued into the inbox at the returned sequence.
+    DeadLetterReplayed(u64),
+    /// [`Command::AtomicBatch`] rolled back completely because item `failed_index` rejected.
+    AtomicAborted {
+        /// Zero-based index of the first rejecting command inside the atomic batch.
+        failed_index: usize,
+        /// Rejection returned by that command.
+        rejection: Rejection,
+    },
+    /// [`Command::OpaqueLog`] committed at this consensus slot.
+    OpaqueApplied,
     /// No state change.
     Rejected(Rejection),
 }
@@ -338,6 +543,8 @@ pub struct Intent {
     pub index: usize,
     /// Serialized effect.
     pub payload: Vec<u8>,
+    /// Replicated delivery claim / `Unknown` state across retries and cross-node failovers.
+    pub state: IntentState,
 }
 
 /// Replicated state of one chat, including work in progress.
@@ -364,17 +571,32 @@ pub struct Chat {
     /// Committed effects indexed by completed `seq`, retained even after `Ack` until pruned
     /// by [`Command::PruneCommitted`] so authorized clients can fetch committed replies by sequence.
     pub committed: BTreeMap<u64, Vec<Vec<u8>>>,
+    /// Dead-lettered inbox entries moved out of the head after exhaustion or operator action.
+    pub dead_letters: VecDeque<DeadLetterEntry>,
+    /// Next monotonic dead-letter identifier for this chat.
+    pub next_dead_letter_id: u64,
 }
 
 impl Chat {
-    fn apply_owned(&mut self, command: &Command, owner: Owner, max_attempts: u32) -> Outcome {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive owner-fenced transition table for one chat"
+    )]
+    fn apply_owned(
+        &mut self,
+        command: &Command,
+        owner: Owner,
+        capacity: usize,
+        max_attempts: u32,
+        exhausted_policy: ExhaustedPolicy,
+    ) -> Outcome {
         let ready = self.running.is_none();
         match command {
             Command::Begin { key, seq, .. }
                 if ready
                     && self.draining_to.is_none()
                     && !self.inbox.is_empty()
-                    && *seq == self.done + 1 =>
+                    && *seq == self.done.saturating_add(1) =>
             {
                 if self.attempts >= max_attempts {
                     return Outcome::Rejected(Rejection::Exhausted);
@@ -384,7 +606,7 @@ impl Chat {
                     owner,
                     seq: *seq,
                 };
-                self.attempts += 1;
+                self.attempts = self.attempts.saturating_add(1);
                 self.running = Some(ticket.clone());
                 Outcome::Begun(ticket)
             }
@@ -399,8 +621,11 @@ impl Chat {
                         seq: ticket.seq,
                         index,
                         payload: payload.clone(),
+                        state: IntentState::Pending,
                     }));
-                self.committed.insert(ticket.seq, intents.clone());
+                if !intents.is_empty() {
+                    self.committed.insert(ticket.seq, intents.clone());
+                }
                 self.inbox.pop_front();
                 self.done = ticket.seq;
                 self.attempts = 0;
@@ -409,17 +634,174 @@ impl Chat {
                 Outcome::Finished
             }
             Command::Ack { seq, index, .. }
-                if self
-                    .outbox
-                    .front()
-                    .is_some_and(|intent| intent.seq == *seq && intent.index == *index) =>
+                if self.outbox.front().is_some_and(|intent| {
+                    intent.seq == *seq
+                        && intent.index == *index
+                        && !matches!(intent.state, IntentState::Unknown { .. })
+                }) =>
             {
                 let _ = self.outbox.pop_front();
                 Outcome::Acknowledged
             }
+            Command::ClaimIntent { seq, index, .. } => {
+                let Some(head) = self.outbox.front_mut() else {
+                    return Outcome::Rejected(Rejection::Stale);
+                };
+                if head.seq != *seq || head.index != *index {
+                    return Outcome::Rejected(Rejection::Stale);
+                }
+                match &head.state {
+                    IntentState::Pending => {
+                        head.state = IntentState::Claimed {
+                            owner_epoch: owner.epoch,
+                            attempts: 1,
+                        };
+                        Outcome::IntentClaimed
+                    }
+                    IntentState::Claimed { .. } => {
+                        let cause = String::from(
+                            "unresolved pre-send delivery claim on non-idempotent sink",
+                        );
+                        head.state = IntentState::Unknown {
+                            cause: cause.clone(),
+                        };
+                        Outcome::IntentUnknown { cause }
+                    }
+                    IntentState::Unknown { cause } => Outcome::IntentUnknown {
+                        cause: cause.clone(),
+                    },
+                }
+            }
+            Command::ReleaseIntentClaim { seq, index, .. } => {
+                let Some(head) = self.outbox.front_mut() else {
+                    return Outcome::Rejected(Rejection::Stale);
+                };
+                if head.seq != *seq || head.index != *index {
+                    return Outcome::Rejected(Rejection::Stale);
+                }
+                if let IntentState::Claimed { owner_epoch, .. } = head.state
+                    && owner_epoch == owner.epoch
+                {
+                    head.state = IntentState::Pending;
+                    Outcome::IntentReleased
+                } else {
+                    Outcome::Rejected(Rejection::Stale)
+                }
+            }
+            Command::MarkIntentUnknown {
+                seq, index, cause, ..
+            } => {
+                let Some(head) = self.outbox.front_mut() else {
+                    return Outcome::Rejected(Rejection::Stale);
+                };
+                if head.seq != *seq || head.index != *index {
+                    return Outcome::Rejected(Rejection::Stale);
+                }
+                head.state = IntentState::Unknown {
+                    cause: cause.clone(),
+                };
+                Outcome::IntentUnknown {
+                    cause: cause.clone(),
+                }
+            }
+            Command::ReconcileIntent {
+                seq,
+                index,
+                confirmed_delivered,
+                ..
+            } => {
+                let Some(head) = self.outbox.front_mut() else {
+                    return Outcome::Rejected(Rejection::Stale);
+                };
+                if head.seq != *seq || head.index != *index {
+                    return Outcome::Rejected(Rejection::Stale);
+                }
+                if !matches!(
+                    head.state,
+                    IntentState::Unknown { .. } | IntentState::Claimed { .. }
+                ) {
+                    return Outcome::Rejected(Rejection::Stale);
+                }
+                if *confirmed_delivered {
+                    let _ = self.outbox.pop_front();
+                    Outcome::Acknowledged
+                } else {
+                    head.state = IntentState::Pending;
+                    Outcome::IntentReleased
+                }
+            }
             Command::Fail { ticket, reason } if self.running.as_ref() == Some(ticket) => {
                 self.last_failure = Some(reason.clone());
-                self.transfer(owner, owner.worker)
+                let outcome = self.transfer(owner, owner.worker);
+                if exhausted_policy == ExhaustedPolicy::AutoDeadLetter
+                    && self.attempts >= max_attempts
+                    && let Some((update_id, payload)) = self.inbox.pop_front()
+                {
+                    let dl_id = self.next_dead_letter_id.saturating_add(1);
+                    self.next_dead_letter_id = dl_id;
+                    self.dead_letters.push_back(DeadLetterEntry {
+                        id: dl_id,
+                        update_id,
+                        seq: ticket.seq,
+                        payload,
+                        reason: reason.clone(),
+                        operator: String::from("auto_dead_letter"),
+                    });
+                    self.done = ticket.seq;
+                    self.attempts = 0;
+                    self.last_failure = None;
+                }
+                outcome
+            }
+            Command::DeadLetterHead {
+                seq,
+                reason,
+                operator,
+                ..
+            } if ready && !self.inbox.is_empty() && *seq == self.done.saturating_add(1) => {
+                let Some((update_id, payload)) = self.inbox.pop_front() else {
+                    return Outcome::Rejected(Rejection::Stale);
+                };
+                let dl_id = self.next_dead_letter_id.saturating_add(1);
+                self.next_dead_letter_id = dl_id;
+                self.dead_letters.push_back(DeadLetterEntry {
+                    id: dl_id,
+                    update_id,
+                    seq: *seq,
+                    payload,
+                    reason: reason.clone(),
+                    operator: operator.clone(),
+                });
+                self.done = *seq;
+                self.attempts = 0;
+                self.last_failure = None;
+                Outcome::DeadLettered { id: dl_id }
+            }
+            Command::ResetAttempts { seq, .. }
+                if ready && !self.inbox.is_empty() && *seq == self.done.saturating_add(1) =>
+            {
+                self.attempts = 0;
+                self.last_failure = None;
+                Outcome::AttemptsReset
+            }
+            Command::ReplayDeadLetter { dead_letter_id, .. } => {
+                if self.inbox.len() >= capacity {
+                    return Outcome::Rejected(Rejection::Full);
+                }
+                let Some(pos) = self
+                    .dead_letters
+                    .iter()
+                    .position(|entry| entry.id == *dead_letter_id)
+                else {
+                    return Outcome::Rejected(Rejection::Stale);
+                };
+                let entry = self
+                    .dead_letters
+                    .remove(pos)
+                    .expect("position validated above");
+                self.inbox.push_back((entry.update_id, entry.payload));
+                let seq = self.done.saturating_add(self.inbox.len() as u64);
+                Outcome::DeadLetterReplayed(seq)
             }
             Command::Drain { to, .. } if self.draining_to.is_none() && owner.worker != *to => {
                 self.draining_to = Some(*to);
@@ -445,7 +827,7 @@ impl Chat {
     fn transfer(&mut self, owner: Owner, worker: Worker) -> Outcome {
         let next = Owner {
             worker,
-            epoch: owner.epoch + 1,
+            epoch: owner.epoch.saturating_add(1),
         };
         self.owner = Some(next);
         self.running = None;
@@ -476,6 +858,7 @@ pub(crate) enum ReceiptScope {
 pub struct Machine {
     capacity: usize,
     max_attempts: u32,
+    exhausted_policy: ExhaustedPolicy,
     scope: ReceiptScope,
     config_version: u64,
     config: VoterConfig,
@@ -490,6 +873,7 @@ impl Machine {
         Self::with_config(
             capacity,
             max_attempts,
+            ExhaustedPolicy::Pause,
             ReceiptScope::Bot,
             1,
             VoterConfig::Single(Vec::new()),
@@ -502,6 +886,7 @@ impl Machine {
         Self::with_config(
             capacity,
             max_attempts,
+            ExhaustedPolicy::Pause,
             ReceiptScope::Bot,
             1,
             VoterConfig::single(voters),
@@ -514,6 +899,7 @@ impl Machine {
         Self::with_config(
             capacity,
             max_attempts,
+            ExhaustedPolicy::Pause,
             ReceiptScope::Entity,
             1,
             VoterConfig::Single(Vec::new()),
@@ -530,6 +916,7 @@ impl Machine {
         Self::with_config(
             capacity,
             max_attempts,
+            ExhaustedPolicy::Pause,
             ReceiptScope::Entity,
             1,
             VoterConfig::single(voters),
@@ -539,6 +926,7 @@ impl Machine {
     pub(crate) fn with_config(
         capacity: usize,
         max_attempts: u32,
+        exhausted_policy: ExhaustedPolicy,
         scope: ReceiptScope,
         config_version: u64,
         config: VoterConfig,
@@ -546,6 +934,7 @@ impl Machine {
         Self {
             capacity,
             max_attempts,
+            exhausted_policy,
             scope,
             config_version,
             config,
@@ -554,9 +943,14 @@ impl Machine {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal snapshot constructor restoring all validated partition fields"
+    )]
     pub(crate) const fn from_snapshot_parts(
         capacity: usize,
         max_attempts: u32,
+        exhausted_policy: ExhaustedPolicy,
         scope: ReceiptScope,
         config_version: u64,
         config: VoterConfig,
@@ -566,6 +960,7 @@ impl Machine {
         Self {
             capacity,
             max_attempts,
+            exhausted_policy,
             scope,
             config_version,
             config,
@@ -584,6 +979,19 @@ impl Machine {
     #[must_use]
     pub const fn max_attempts(&self) -> u32 {
         self.max_attempts
+    }
+
+    /// Configured policy when an inbox head hits `max_attempts`.
+    #[must_use]
+    pub const fn exhausted_policy(&self) -> ExhaustedPolicy {
+        self.exhausted_policy
+    }
+
+    /// Override the [`ExhaustedPolicy`] used when an inbox head hits `max_attempts`.
+    #[must_use]
+    pub const fn with_exhausted_policy(mut self, policy: ExhaustedPolicy) -> Self {
+        self.exhausted_policy = policy;
+        self
     }
 
     pub(crate) const fn scope(&self) -> ReceiptScope {
@@ -631,6 +1039,7 @@ impl Machine {
     pub fn apply(&mut self, command: &Command) -> Outcome {
         let (key, owner) = match command {
             Command::Barrier => return Outcome::Barrier,
+            Command::OpaqueLog { .. } => return Outcome::OpaqueApplied,
             Command::Admit {
                 key,
                 update_id,
@@ -658,10 +1067,32 @@ impl Machine {
                 up_to_update_id_exclusive,
             } => return self.prune_receipts(*bot, entity.as_ref(), *up_to_update_id_exclusive),
             Command::Batch(commands) => {
+                if !command.is_valid_proposal() {
+                    return Outcome::Rejected(Rejection::InvalidCommand);
+                }
                 let mut outcomes = Vec::with_capacity(commands.len());
                 for inner in commands {
                     outcomes.push(self.apply(inner));
                 }
+                return Outcome::Batch(outcomes);
+            }
+            Command::AtomicBatch(commands) => {
+                if !command.is_valid_proposal() {
+                    return Outcome::Rejected(Rejection::InvalidCommand);
+                }
+                let mut shadow = self.clone();
+                let mut outcomes = Vec::with_capacity(commands.len());
+                for (failed_index, inner) in commands.iter().enumerate() {
+                    let out = shadow.apply(inner);
+                    if let Outcome::Rejected(rejection) = out {
+                        return Outcome::AtomicAborted {
+                            failed_index,
+                            rejection,
+                        };
+                    }
+                    outcomes.push(out);
+                }
+                *self = shadow;
                 return Outcome::Batch(outcomes);
             }
             Command::PruneCommitted {
@@ -670,6 +1101,13 @@ impl Machine {
             } => return self.prune_committed(key, *up_to_seq_exclusive),
             Command::Begin { key, owner, .. }
             | Command::Ack { key, owner, .. }
+            | Command::ClaimIntent { key, owner, .. }
+            | Command::ReleaseIntentClaim { key, owner, .. }
+            | Command::MarkIntentUnknown { key, owner, .. }
+            | Command::ReconcileIntent { key, owner, .. }
+            | Command::DeadLetterHead { key, owner, .. }
+            | Command::ResetAttempts { key, owner, .. }
+            | Command::ReplayDeadLetter { key, owner, .. }
             | Command::Drain { key, owner, .. }
             | Command::Activate { key, owner, .. }
             | Command::Abort { key, owner, .. }
@@ -678,10 +1116,19 @@ impl Machine {
                 (&ticket.key, ticket.owner)
             }
         };
+        if let Command::Finish { intents, .. } = command
+            && intents.len() > MAX_INTENTS_PER_TURN
+        {
+            return Outcome::Rejected(Rejection::InvalidCommand);
+        }
         match self.chats.get_mut(key) {
-            Some(chat) if chat.owner == Some(owner) => {
-                chat.apply_owned(command, owner, self.max_attempts)
-            }
+            Some(chat) if chat.owner == Some(owner) => chat.apply_owned(
+                command,
+                owner,
+                self.capacity,
+                self.max_attempts,
+                self.exhausted_policy,
+            ),
             _ => Outcome::Rejected(Rejection::Stale),
         }
     }
@@ -693,10 +1140,7 @@ impl Machine {
         let VoterConfig::Single(old) = &self.config else {
             return Outcome::Rejected(Rejection::Stale);
         };
-        self.config = VoterConfig::Joint {
-            old: old.clone(),
-            new: new_voters.to_vec(),
-        };
+        self.config = VoterConfig::joint(old.clone(), new_voters.to_vec());
         self.config_version = self.config_version.saturating_add(1);
         Outcome::Reconfigured {
             config_version: self.config_version,
@@ -707,7 +1151,7 @@ impl Machine {
         let VoterConfig::Joint { new, .. } = &self.config else {
             return Outcome::Rejected(Rejection::Stale);
         };
-        self.config = VoterConfig::Single(new.clone());
+        self.config = VoterConfig::single(new.clone());
         self.config_version = self.config_version.saturating_add(1);
         Outcome::Reconfigured {
             config_version: self.config_version,
@@ -720,33 +1164,70 @@ impl Machine {
         entity: Option<&(i64, String)>,
         up_to_update_id_exclusive: i64,
     ) -> Outcome {
-        // Protect every receipt still present in any chat's unfinished inbox.
+        // Protect every receipt still present in any targeted chat's unfinished inbox.
         let mut active_ids: BTreeSet<ReceiptId> = BTreeSet::new();
-        for (chat_key, chat) in &self.chats {
-            if chat_key.bot != bot {
-                continue;
+        match (self.scope, entity) {
+            (ReceiptScope::Entity, Some((chat_id, scope_str))) => {
+                let target_key = ChatKey::canonical(bot, *chat_id, scope_str.clone());
+                if let Some(chat) = self.chats.get(&target_key) {
+                    let scope_entity = Some((*chat_id, scope_str.clone()));
+                    for &(update_id, _) in &chat.inbox {
+                        active_ids.insert((bot, scope_entity.clone(), update_id));
+                    }
+                }
             }
-            let scope_entity = match self.scope {
-                ReceiptScope::Bot => None,
-                ReceiptScope::Entity => Some((chat_key.chat, chat_key.scope.clone())),
-            };
-            for &(update_id, _) in &chat.inbox {
-                active_ids.insert((bot, scope_entity.clone(), update_id));
+            (ReceiptScope::Entity, None) => {
+                // Prune across all entities in `bot` when `entity` is `None`.
+                for (chat_key, chat) in &self.chats {
+                    if chat_key.bot != bot {
+                        continue;
+                    }
+                    let scope_entity = Some((chat_key.chat, chat_key.scope.clone()));
+                    for &(update_id, _) in &chat.inbox {
+                        active_ids.insert((bot, scope_entity.clone(), update_id));
+                    }
+                }
+            }
+            (ReceiptScope::Bot, _) => {
+                for (chat_key, chat) in &self.chats {
+                    if chat_key.bot != bot {
+                        continue;
+                    }
+                    for &(update_id, _) in &chat.inbox {
+                        active_ids.insert((bot, None, update_id));
+                    }
+                }
             }
         }
 
-        let target_entity = match self.scope {
-            ReceiptScope::Bot => None,
-            ReceiptScope::Entity => entity.cloned(),
-        };
-
         let before = self.receipts.len();
-        self.receipts.retain(|id, _| {
-            if id.0 != bot || id.1 != target_entity || id.2 >= up_to_update_id_exclusive {
-                return true;
+        match (self.scope, entity) {
+            (ReceiptScope::Entity, Some(target_entity)) => {
+                let target = Some(target_entity.clone());
+                self.receipts.retain(|id, _| {
+                    if id.0 != bot || id.1 != target || id.2 >= up_to_update_id_exclusive {
+                        return true;
+                    }
+                    active_ids.contains(id)
+                });
             }
-            active_ids.contains(id)
-        });
+            (ReceiptScope::Entity, None) => {
+                self.receipts.retain(|id, _| {
+                    if id.0 != bot || id.2 >= up_to_update_id_exclusive {
+                        return true;
+                    }
+                    active_ids.contains(id)
+                });
+            }
+            (ReceiptScope::Bot, _) => {
+                self.receipts.retain(|id, _| {
+                    if id.0 != bot || id.1.is_some() || id.2 >= up_to_update_id_exclusive {
+                        return true;
+                    }
+                    active_ids.contains(id)
+                });
+            }
+        }
         let removed = before.saturating_sub(self.receipts.len()) as u64;
         Outcome::ReceiptsPruned(removed)
     }
@@ -781,7 +1262,7 @@ impl Machine {
         }
         let chat = self.chats.entry(key.clone()).or_default();
         chat.inbox.push_back((update_id, payload.to_vec()));
-        let seq = chat.done + chat.inbox.len() as u64;
+        let seq = chat.done.saturating_add(chat.inbox.len() as u64);
         self.receipts.insert(
             id,
             Receipt {
@@ -796,9 +1277,14 @@ impl Machine {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
     use alloc::vec;
 
-    use super::{ChatKey, Command, Machine, Outcome, Owner, Rejection, Ticket, Worker};
+    use super::{
+        ChatKey, Command, ExhaustedPolicy, IntentState, Machine, Outcome, Owner, Rejection, Ticket,
+        Worker,
+    };
+    use crate::VoterConfig;
 
     const KEY: ChatKey = ChatKey::new(1, 2);
 
@@ -820,7 +1306,6 @@ mod tests {
             machine.apply(&admit(other_chat)),
             Outcome::Rejected(Rejection::ConflictingUpdate)
         );
-        // Confirmed duplicate returns Outcome::Duplicate even when inbox is full (capacity == 1).
         assert_eq!(machine.apply(&admit(KEY)), Outcome::Duplicate(1));
         assert_eq!(machine, before);
         let other_bot = ChatKey::new(2, 2);
@@ -943,7 +1428,133 @@ mod tests {
             assert_eq!(effect.seq, 1);
             assert_eq!(effect.index, index);
             assert_eq!(effect.payload, [payload]);
+            assert_eq!(effect.state, IntentState::Pending);
         }
+    }
+
+    #[test]
+    fn exhausted_head_recovers_via_dead_letter_reset_replay_and_auto_policy() {
+        let mut machine = Machine::for_entities(4, 1);
+        let key = ChatKey::entity(5, 1);
+        let w = Worker { node: 1, boot: 1 };
+        let Outcome::Owned(owner) = machine.apply(&Command::Claim {
+            key: key.clone(),
+            worker: w,
+        }) else {
+            panic!("claim");
+        };
+        assert_eq!(
+            machine.apply(&Command::enqueue(key.clone(), 1, b"poison".to_vec())),
+            Outcome::Admitted(1)
+        );
+        assert_eq!(
+            machine.apply(&Command::enqueue(key.clone(), 2, b"good".to_vec())),
+            Outcome::Admitted(2)
+        );
+        let Outcome::Begun(t1) = machine.apply(&Command::Begin {
+            key: key.clone(),
+            owner,
+            seq: 1,
+        }) else {
+            panic!("begin");
+        };
+        let Outcome::Owned(owner2) = machine.apply(&Command::Fail {
+            ticket: t1,
+            reason: b"boom".to_vec(),
+        }) else {
+            panic!("fail");
+        };
+        assert_eq!(
+            machine.apply(&Command::Begin {
+                key: key.clone(),
+                owner: owner2,
+                seq: 1,
+            }),
+            Outcome::Rejected(Rejection::Exhausted)
+        );
+        // ResetAttempts unblocks retry, or DeadLetterHead advances to seq 2!
+        assert_eq!(
+            machine.apply(&Command::DeadLetterHead {
+                key: key.clone(),
+                owner: owner2,
+                seq: 1,
+                reason: b"poison-pill".to_vec(),
+                operator: String::from("ops"),
+            }),
+            Outcome::DeadLettered { id: 1 }
+        );
+        let chat = machine.chat(&key).expect("chat");
+        assert_eq!(chat.done, 1);
+        assert_eq!(chat.dead_letters.len(), 1);
+        assert_eq!(chat.inbox.len(), 1);
+        assert_eq!(
+            machine.apply(&Command::ReplayDeadLetter {
+                key: key.clone(),
+                owner: owner2,
+                dead_letter_id: 1,
+            }),
+            Outcome::DeadLetterReplayed(3)
+        );
+
+        // AutoDeadLetter policy moves exhausted item automatically on Fail.
+        let mut auto = Machine::with_config(
+            4,
+            1,
+            ExhaustedPolicy::AutoDeadLetter,
+            super::ReceiptScope::Entity,
+            1,
+            VoterConfig::single([1, 2, 3]),
+        );
+        let Outcome::Owned(ao) = auto.apply(&Command::Claim {
+            key: key.clone(),
+            worker: w,
+        }) else {
+            panic!("claim auto");
+        };
+        let _ = auto.apply(&Command::enqueue(key.clone(), 1, b"bad".to_vec()));
+        let Outcome::Begun(at) = auto.apply(&Command::Begin {
+            key: key.clone(),
+            owner: ao,
+            seq: 1,
+        }) else {
+            panic!("begin auto");
+        };
+        let _ = auto.apply(&Command::Fail {
+            ticket: at,
+            reason: b"crash".to_vec(),
+        });
+        let achat = auto.chat(&key).expect("auto chat");
+        assert_eq!(achat.done, 1);
+        assert!(achat.inbox.is_empty());
+        assert_eq!(achat.dead_letters.len(), 1);
+    }
+
+    #[test]
+    fn atomic_batch_rolls_back_all_mutations_when_any_subcommand_rejects() {
+        let mut machine = Machine::for_entities(1, 2);
+        let k1 = ChatKey::entity(1, 1);
+        let k2 = ChatKey::entity(1, 2);
+        assert_eq!(
+            machine.apply(&Command::enqueue(k2.clone(), 1, b"fill".to_vec())),
+            Outcome::Admitted(1)
+        );
+        let snapshot_before = machine.clone();
+        let res = machine.apply(&Command::AtomicBatch(vec![
+            Command::enqueue(k1.clone(), 1, b"debit".to_vec()),
+            Command::enqueue(k2, 2, b"credit-fails-full".to_vec()),
+        ]));
+        assert_eq!(
+            res,
+            Outcome::AtomicAborted {
+                failed_index: 1,
+                rejection: Rejection::Full,
+            }
+        );
+        assert_eq!(
+            machine, snapshot_before,
+            "AtomicBatch must leave state untouched on abort"
+        );
+        assert!(machine.chat(&k1).is_none());
     }
 
     #[test]
@@ -984,7 +1595,6 @@ mod tests {
             }),
             Outcome::Finished
         );
-        // Pruning < 12 removes finished receipt 10, but MUST keep unfinished inbox receipt 11.
         assert_eq!(
             machine.apply(&Command::PruneReceipts {
                 bot: 1,

@@ -822,12 +822,19 @@ impl ClusterBackend for ClusterNodeBackend {
 
     fn drain_node(&self) -> BoxFuture<'_, Result<ActionResultResponse, BackendError>> {
         Box::pin(async move {
-            self.node.begin_drain();
-            let node_id = self.node.self_record().node_id;
-            Ok(ActionResultResponse {
-                ok: true,
-                detail: format!("node {node_id} marked Draining in SWIM"),
-            })
+            let report = self.node.graceful_drain(Duration::from_secs(15)).await;
+            let detail = format!(
+                "node {} Draining (leaders_transferred={}, chats_handed_off={}, remaining_owned={}, elapsed_ms={})",
+                report.node_id,
+                report.leaders_transferred,
+                report.chats_handed_off,
+                report.remaining_owned_chats,
+                report.elapsed_ms,
+            );
+            if report.remaining_owned_chats > 0 {
+                return Err(BackendError::Conflict(detail));
+            }
+            Ok(ActionResultResponse { ok: true, detail })
         })
     }
 

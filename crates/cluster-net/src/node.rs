@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use relega_cluster::codec::{
@@ -24,15 +24,15 @@ use relega_cluster::codec::{
     encode_message, encode_outcome, respond_worker_probe,
 };
 use relega_cluster::{
-    Action, ChatKey, Command, Event, Message, NodeId, Outcome, Owner, Probe, Replica, TimerId,
-    VoterConfig, WalDelta, Worker, WriteId,
+    Action, ChatKey, Command, Event, Message, NodeId, Outcome, Owner, Probe, ProposalId, ReadId,
+    Replica, ReplicaConfig, TimerId, VoterConfig, Worker,
 };
 pub use relega_inspect_wire::{ClusterTopology, PeerTopologyView, ShardTopology};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncWrite, split};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
-use tokio::task::{JoinSet, spawn_blocking};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, split};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch};
+use tokio::task::{JoinSet, yield_now};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::debug;
@@ -41,24 +41,46 @@ use crate::discovery::{
     DnsDiscoveryConfig, HostResolver, ResolvedSeeds, SeedEndpoint, TokioHostResolver,
     resolve_host_port, resolve_seed_endpoints,
 };
-use crate::disk::{DiskCrashPoint, DiskError, DiskReplicaStore};
-use crate::placement::{Membership, NodeRole, PeerAddrChange, PeerRecord, PeerState};
-use crate::tls::{
-    NodeTlsMaterial, TlsError, build_client_config, build_server_config, extract_verified_node_id,
-    peer_server_name,
+use crate::disk::{
+    ClusterFs, DiskCrashPoint, DiskError, DiskPoolJob, DiskReplicaStore, DiskWriterPool,
+    NodeGroupWal,
 };
+use crate::opaque::{OpaqueSnapshotChunk, OpaqueStateEngine};
+use crate::placement::{
+    Membership, NodeRole, PeerAddrChange, PeerRecord, PeerState, rank_candidates,
+};
+use crate::tls::{
+    NodeTlsMaterial, ReloadableTlsMaterial, TlsError, extract_verified_node_id,
+    peer_server_name_for_node,
+};
+use crate::transport::{BoxedPeerStream, PeerListener, PeerTransport, TokioTcpTransport};
 use crate::wire::{
-    DEFAULT_MAX_FRAME_BYTES, RpcBody, RpcResult, WIRE_VERSION, WireChatView, WireError, WireFrame,
-    encode_frame, read_frame, write_frame,
+    DEFAULT_MAX_FRAME_BYTES, DEFAULT_WIRE_CAPABILITIES, MAX_SUPPORTED_WIRE_VERSION,
+    MIN_SUPPORTED_WIRE_VERSION, RpcBody, RpcResult, WIRE_VERSION, WireChatView, WireError,
+    WireFrame, encode_frame_into, negotiate_wire_version, read_frame, write_frame,
 };
 
 const TICK_MS: u64 = 25;
-const MAX_GROUP_COMMIT_BATCH: usize = 64;
+const MAX_GROUP_COMMIT_BATCH: usize = 128;
+const BATCH_IMMEDIATE_THRESHOLD: usize = 32;
+const BATCH_COALESCE_DELAY: Duration = Duration::from_micros(1_500);
 const MAX_CHUNK_TRANSFERS: usize = 64;
 const MAX_CHUNK_TRANSFERS_PER_PEER: usize = 8;
 const MAX_TOTAL_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 const CHUNK_TRANSFER_TTL: Duration = Duration::from_secs(30);
 const MAX_REASSEMBLED_PACKET_BYTES: usize = DEFAULT_MAX_BYTES * 4;
+const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_INBOUND_HANDSHAKES: usize = 64;
+const MAX_CONCURRENT_INBOUND_RPCS: usize = 256;
+const DEFAULT_SWIM_PROBE_INTERVAL: Duration = Duration::from_millis(200);
+const DEFAULT_SWIM_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+const DEFAULT_SWIM_SUSPICION_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_SWIM_GOSSIP_FANOUT: usize = 3;
+const CONTROL_LANE_CAPACITY: usize = 1024;
+const BULK_LANE_CAPACITY: usize = 256;
+const MAX_COALESCED_WRITE_FRAMES: usize = 64;
+const MAX_COALESCED_WRITE_BYTES: usize = 256 * 1024;
 
 /// Authoritative reservation grant returned by a candidate worker for [`ClusterNode::reserve_handoff_on_peer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +133,16 @@ pub enum ClusterError {
     /// Schema mismatch, in-flight timeout, or candidate refusal aborted handoff.
     #[error("handoff aborted")]
     HandoffAborted,
+    /// Client targeted a stale shard epoch or split/merged key range; refresh metadata and retry.
+    #[error("shard {shard} moved (current epoch {epoch})")]
+    ShardMoved {
+        /// Shard ID that rejected the stale routing request.
+        shard: u32,
+        /// Latest known routing epoch on the shard.
+        epoch: u64,
+        /// Voter hint list to refresh routing metadata from.
+        hint_voters: Vec<NodeId>,
+    },
 }
 
 /// Startup configuration for one [`ClusterNode`].
@@ -161,6 +193,31 @@ pub struct NodeConfig {
     pub initial_free_capacity: u32,
     /// Capabilities advertised in `Hello` / SWIM gossip.
     pub capabilities: Vec<String>,
+    /// Timeout enforced on inbound and outbound TCP+mTLS+`Hello`/`JoinAck` handshakes.
+    pub handshake_timeout: Duration,
+    /// Interval between SWIM probe + O(1) fan-out gossip cycles.
+    pub swim_probe_interval: Duration,
+    /// Timeout awaiting direct `SwimPing` or indirect `SwimPingReq` `SwimAck`.
+    pub swim_probe_timeout: Duration,
+    /// Duration a `Suspect` peer remains suspected before promotion to `PeerState::Dead`.
+    pub swim_suspicion_timeout: Duration,
+    /// Number of random peers selected per SWIM gossip cycle (`O(1)` fan-out).
+    pub swim_gossip_fanout: usize,
+    /// Multi-Paxos pipeline window, retry ticks, and optional leader lease configuration.
+    pub replica_config: ReplicaConfig,
+    /// Bounded OS thread count for the shared group-commit WAL writer pool (`0` uses default).
+    pub disk_writer_threads: usize,
+    /// Optional custom dependency-injected [`PeerTransport`] (defaults to [`TokioTcpTransport`]).
+    pub transport: Option<Arc<dyn PeerTransport>>,
+    /// Optional custom dependency-injected [`ClusterFs`] (for deterministic crash-FS simulation).
+    pub fs: Option<Arc<dyn ClusterFs>>,
+    /// Optional external [`OpaqueStateEngine`] materialized deterministically from committed
+    /// `Command::OpaqueLog` entries (used by `relega-cluster-store` / `redb`).
+    pub opaque_engine: Option<Arc<dyn OpaqueStateEngine>>,
+    /// Optional hot-reloadable mutual TLS identity & CA trust store (overrides static `tls`).
+    pub tls_reloader: Option<Arc<ReloadableTlsMaterial>>,
+    /// Interval for polling file-backed [`ReloadableTlsMaterial`] for rotated PEM certificates.
+    pub tls_reload_interval: Duration,
     /// Mutual TLS certificates and private key for this node.
     pub tls: NodeTlsMaterial,
 }
@@ -193,6 +250,18 @@ impl fmt::Debug for NodeConfig {
             .field("auto_compact_wal_bytes", &self.auto_compact_wal_bytes)
             .field("initial_free_capacity", &self.initial_free_capacity)
             .field("capabilities", &self.capabilities)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("swim_probe_interval", &self.swim_probe_interval)
+            .field("swim_probe_timeout", &self.swim_probe_timeout)
+            .field("swim_suspicion_timeout", &self.swim_suspicion_timeout)
+            .field("swim_gossip_fanout", &self.swim_gossip_fanout)
+            .field("replica_config", &self.replica_config)
+            .field("disk_writer_threads", &self.disk_writer_threads)
+            .field("transport", &self.transport)
+            .field("fs", &self.fs)
+            .field("opaque_engine", &self.opaque_engine)
+            .field("tls_reloader", &self.tls_reloader)
+            .field("tls_reload_interval", &self.tls_reload_interval)
             .field("tls", &self.tls)
             .finish()
     }
@@ -230,6 +299,18 @@ impl NodeConfig {
             auto_compact_wal_bytes: 2 * 1024 * 1024,
             initial_free_capacity: 100,
             capabilities: vec!["profile/v1".into()],
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            swim_probe_interval: DEFAULT_SWIM_PROBE_INTERVAL,
+            swim_probe_timeout: DEFAULT_SWIM_PROBE_TIMEOUT,
+            swim_suspicion_timeout: DEFAULT_SWIM_SUSPICION_TIMEOUT,
+            swim_gossip_fanout: DEFAULT_SWIM_GOSSIP_FANOUT,
+            replica_config: ReplicaConfig::default(),
+            disk_writer_threads: DiskWriterPool::default_threads(),
+            transport: None,
+            fs: None,
+            opaque_engine: None,
+            tls_reloader: None,
+            tls_reload_interval: Duration::from_secs(5),
             tls,
         }
     }
@@ -273,6 +354,70 @@ impl NodeConfig {
         self.host_resolver = Some(resolver);
         self
     }
+
+    /// Override the [`ReplicaConfig`] (pipeline window, leader lease, probe/retry ticks).
+    #[must_use]
+    pub const fn with_replica_config(mut self, replica_config: ReplicaConfig) -> Self {
+        self.replica_config = replica_config;
+        self
+    }
+
+    /// Override the shared [`DiskWriterPool`] thread count.
+    #[must_use]
+    pub const fn with_disk_writer_threads(mut self, threads: usize) -> Self {
+        self.disk_writer_threads = threads;
+        self
+    }
+
+    /// Inject a custom [`PeerTransport`] (for example a deterministic `turmoil` simulator).
+    #[must_use]
+    pub fn with_transport(mut self, transport: Arc<dyn PeerTransport>) -> Self {
+        self.transport = Some(transport);
+        self
+    }
+
+    /// Inject a custom [`ClusterFs`] (for deterministic page-cache + `fsync` crash simulation).
+    #[must_use]
+    pub fn with_fs(mut self, fs: Arc<dyn ClusterFs>) -> Self {
+        self.fs = Some(fs);
+        self
+    }
+
+    /// Attach an external [`OpaqueStateEngine`] materialized from committed `Command::OpaqueLog` entries.
+    #[must_use]
+    pub fn with_opaque_engine(mut self, engine: Arc<dyn OpaqueStateEngine>) -> Self {
+        self.opaque_engine = Some(engine);
+        self
+    }
+
+    /// Attach a hot-reloadable [`ReloadableTlsMaterial`] for zero-downtime cert & CA rotation.
+    #[must_use]
+    pub fn with_tls_reloader(
+        mut self,
+        reloader: Arc<ReloadableTlsMaterial>,
+        poll_interval: Duration,
+    ) -> Self {
+        self.tls_reloader = Some(reloader);
+        self.tls_reload_interval = poll_interval;
+        self
+    }
+}
+
+/// Structured result returned by [`ClusterNode::graceful_drain`] for Kubernetes `preStop` hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainReport {
+    /// Local node ID that was drained.
+    pub node_id: NodeId,
+    /// Number of hosted shards where steady-state leadership was transferred to a peer.
+    pub leaders_transferred: usize,
+    /// Number of chats handed off cleanly to healthy `Alive` peers.
+    pub chats_handed_off: usize,
+    /// Number of chats still owned by this node when drain finished or timed out.
+    pub remaining_owned_chats: usize,
+    /// Total elapsed wall-clock milliseconds spent draining.
+    pub elapsed_ms: u64,
+    /// True if `deadline` elapsed before all owned chats were handed off.
+    pub timed_out: bool,
 }
 
 /// Active handoff capacity reservation held on a candidate node, bound to requester and chat key.
@@ -434,26 +579,78 @@ enum ShardInput {
     Event(Event),
     Propose {
         command: Command,
-        reply: oneshot::Sender<Result<Outcome, ClusterError>>,
+        reply: ProposalReply,
+    },
+    ReadChatQuorum {
+        key: Option<ChatKey>,
+        reply: oneshot::Sender<Result<Option<WireChatView>, ClusterError>>,
+    },
+    QueryOpaque {
+        request: Vec<u8>,
+        reply: oneshot::Sender<Result<Vec<u8>, ClusterError>>,
+    },
+    TransferLeadership {
+        target: NodeId,
     },
     Compact {
         up_to_slot: u64,
         reply: oneshot::Sender<Result<u64, ClusterError>>,
     },
-    BackgroundBarrier,
     RetryActive,
+    FlushBatch,
     ReadChat {
         key: ChatKey,
         reply: oneshot::Sender<Option<WireChatView>>,
     },
+    ListOwnedChats {
+        node_id: NodeId,
+        reply: oneshot::Sender<Vec<(ChatKey, Owner)>>,
+    },
     LogLen(oneshot::Sender<usize>),
     LocalMeta(oneshot::Sender<(u64, u64, u64, VoterConfig)>),
     Topology(oneshot::Sender<ShardTopology>),
+    Shutdown,
+}
+
+enum ProposalReply {
+    Outcome(oneshot::Sender<Result<Outcome, ClusterError>>),
+    Opaque(oneshot::Sender<Result<(u64, Vec<u8>), ClusterError>>),
+}
+
+impl ProposalReply {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Outcome(tx) => tx.is_closed(),
+            Self::Opaque(tx) => tx.is_closed(),
+        }
+    }
+
+    fn send_err(self, err: ClusterError) {
+        match self {
+            Self::Outcome(tx) => {
+                let _ = tx.send(Err(err));
+            }
+            Self::Opaque(tx) => {
+                let _ = tx.send(Err(err));
+            }
+        }
+    }
+
+    fn resolve(self, slot: u64, outcome: Outcome, opaque: Option<Vec<u8>>) {
+        match self {
+            Self::Outcome(tx) => {
+                let _ = tx.send(Ok(outcome));
+            }
+            Self::Opaque(tx) => {
+                let _ = tx.send(Ok((slot, opaque.unwrap_or_default())));
+            }
+        }
+    }
 }
 
 struct PendingProposal {
     command: Command,
-    reply: Option<oneshot::Sender<Result<Outcome, ClusterError>>>,
+    reply: Option<ProposalReply>,
 }
 
 struct PendingCompact {
@@ -461,11 +658,50 @@ struct PendingCompact {
     reply: oneshot::Sender<Result<u64, ClusterError>>,
 }
 
+enum PendingReadWaiter {
+    Chat {
+        key: Option<ChatKey>,
+        reply: oneshot::Sender<Result<Option<WireChatView>, ClusterError>>,
+    },
+    Opaque {
+        request: Vec<u8>,
+        reply: oneshot::Sender<Result<Vec<u8>, ClusterError>>,
+    },
+}
+
+impl PendingReadWaiter {
+    fn send_err(self, err: ClusterError) {
+        match self {
+            Self::Chat { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            Self::Opaque { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
+}
+
 struct PeerTx {
     conn_id: u64,
     addr: SocketAddr,
-    tx: mpsc::Sender<WireFrame>,
+    control_tx: mpsc::Sender<WireFrame>,
+    bulk_tx: mpsc::Sender<WireFrame>,
     evict_tx: watch::Sender<bool>,
+}
+
+impl PeerTx {
+    fn is_closed(&self) -> bool {
+        self.control_tx.is_closed() || self.bulk_tx.is_closed()
+    }
+
+    fn lane_for(&self, frame: &WireFrame) -> &mpsc::Sender<WireFrame> {
+        if frame.is_control_priority() {
+            &self.control_tx
+        } else {
+            &self.bulk_tx
+        }
+    }
 }
 
 struct NodeInner {
@@ -479,25 +715,90 @@ struct NodeInner {
     auto_compact_wal_bytes: u64,
     listen_addr: SocketAddr,
     membership: Membership,
+    transport: Arc<dyn PeerTransport>,
+    fs: Option<Arc<dyn ClusterFs>>,
     tls_acceptor: TlsAcceptor,
     tls_connector: TlsConnector,
-    server_dns_name: String,
-    shards: BTreeMap<usize, mpsc::Sender<ShardInput>>,
+    tls_reloader: Arc<ReloadableTlsMaterial>,
+    disk_pool: Arc<DiskWriterPool>,
+    opaque_engine: RwLock<Option<Arc<dyn OpaqueStateEngine>>>,
+    data_dir: PathBuf,
+    entity_scope: bool,
+    capacity: usize,
+    max_attempts: u32,
+    replica_config: ReplicaConfig,
+    shard_disks: RwLock<BTreeMap<usize, Arc<DiskReplicaStore>>>,
+    shards: RwLock<BTreeMap<usize, mpsc::Sender<ShardInput>>>,
+    known_leaders: Mutex<BTreeMap<usize, NodeId>>,
     peers: Mutex<BTreeMap<NodeId, PeerTx>>,
     dial_locks: Mutex<BTreeMap<NodeId, Arc<AsyncMutex<()>>>>,
     next_conn_id: AtomicU64,
     next_transfer_id: AtomicU64,
     chunk_reassembly: Mutex<ChunkReassemblyTable>,
-    rpc_waiters: Mutex<BTreeMap<u64, oneshot::Sender<RpcResult>>>,
+    rpc_waiters: Mutex<BTreeMap<(NodeId, u64, u64), oneshot::Sender<RpcResult>>>,
     next_rpc_id: AtomicU64,
+    swim_waiters: Mutex<BTreeMap<(NodeId, u64), oneshot::Sender<()>>>,
+    next_swim_seq: AtomicU64,
+    swim_suspect_since: Mutex<BTreeMap<NodeId, Instant>>,
+    peer_backoff: Mutex<BTreeMap<NodeId, (Instant, u32)>>,
+    inbound_handshake_sem: Arc<Semaphore>,
+    inbound_rpc_sem: Arc<Semaphore>,
+    handshake_timeout: Duration,
+    swim_probe_interval: Duration,
+    swim_probe_timeout: Duration,
+    swim_suspicion_timeout: Duration,
+    swim_gossip_fanout: usize,
     accept_reservations: AtomicBool,
     reservations: Mutex<BTreeMap<u64, HandoffReservation>>,
     next_reservation_id: AtomicU64,
     blocked_peers: Mutex<BTreeSet<NodeId>>,
     drop_learn: AtomicBool,
     disk_crash: Mutex<Option<DiskCrashPoint>>,
-    last_activity_ms: AtomicU64,
+    started_at: Instant,
     shutdown_tx: watch::Sender<bool>,
+}
+
+impl NodeInner {
+    fn has_shard(&self, shard: usize) -> bool {
+        self.shards
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&shard)
+    }
+
+    fn shard_tx(&self, shard: usize) -> Option<mpsc::Sender<ShardInput>> {
+        self.shards
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&shard)
+            .cloned()
+    }
+
+    fn shard_txs(&self) -> Vec<mpsc::Sender<ShardInput>> {
+        self.shards
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    fn shard_ids(&self) -> Vec<usize> {
+        self.shards
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    fn shard_disk(&self, shard: usize) -> Option<Arc<DiskReplicaStore>> {
+        self.shard_disks
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&shard)
+            .cloned()
+    }
 }
 
 /// Live Tokio TCP + mTLS cluster node handle.
@@ -521,20 +822,36 @@ impl ClusterNode {
     /// Start a live TCP + mTLS cluster node, opening real voter disk images (for voters),
     /// binding its listener, resolving configured static and DNS seeds, and starting background
     /// gossip and DNS refresh loops.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single bootstrap entrypoint initializes TLS, disk shards, membership, and background tasks"
+    )]
     pub async fn start(config: NodeConfig) -> Result<Self, ClusterError> {
-        let boot = DiskReplicaStore::next_boot_id(&config.data_dir, config.node_id)?;
+        let boot = DiskReplicaStore::next_boot_id_with_fs(
+            &config.data_dir,
+            config.node_id,
+            config.fs.as_ref(),
+        )?;
         let worker = Worker {
             node: config.node_id,
             boot,
         };
-        let server_cfg = build_server_config(&config.tls)?;
-        let client_cfg = build_client_config(&config.tls)?;
-        let listener = TcpListener::bind(config.listen_addr).await?;
+        let tls_reloader = match config.tls_reloader {
+            Some(ref r) => Arc::clone(r),
+            None => Arc::new(ReloadableTlsMaterial::new(&config.tls)?),
+        };
+        let server_cfg = tls_reloader.build_server_config()?;
+        let client_cfg = tls_reloader.build_client_config()?;
+        let transport: Arc<dyn PeerTransport> = config
+            .transport
+            .clone()
+            .unwrap_or_else(|| Arc::new(TokioTcpTransport));
+        let listener = transport.bind(config.listen_addr).await?;
         let listen_addr = listener.local_addr()?;
 
         let (resolver, initial_seeds, dynamic_seeds) = resolve_initial_seeds(&config).await;
 
-        let (shard_handles, shard_runners, initial_shard_voters) =
+        let (shard_handles, shard_runners, initial_shard_voters, shard_disks, group_wal) =
             bootstrap_shards(&config, worker)?;
         let membership = build_initial_membership(
             &config,
@@ -543,6 +860,20 @@ impl ClusterNode {
             boot,
             listen_addr,
         );
+
+        let disk_pool = if config.fs.is_some() {
+            Arc::new(DiskWriterPool::inline(group_wal.as_ref()))
+        } else {
+            let disk_threads = if config.disk_writer_threads == 0 {
+                DiskWriterPool::default_threads()
+            } else {
+                config.disk_writer_threads
+            };
+            Arc::new(DiskWriterPool::new_with_group_wal(
+                disk_threads,
+                group_wal.as_ref(),
+            ))
+        };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let inner = Arc::new(NodeInner {
@@ -556,10 +887,21 @@ impl ClusterNode {
             auto_compact_wal_bytes: config.auto_compact_wal_bytes,
             listen_addr,
             membership,
+            transport,
+            fs: config.fs,
             tls_acceptor: TlsAcceptor::from(server_cfg),
             tls_connector: TlsConnector::from(client_cfg),
-            server_dns_name: config.tls.server_dns_name,
-            shards: shard_handles,
+            tls_reloader: Arc::clone(&tls_reloader),
+            disk_pool,
+            opaque_engine: RwLock::new(config.opaque_engine),
+            data_dir: config.data_dir,
+            entity_scope: config.entity_scope,
+            capacity: config.capacity,
+            max_attempts: config.max_attempts,
+            replica_config: config.replica_config,
+            shard_disks: RwLock::new(shard_disks),
+            shards: RwLock::new(shard_handles),
+            known_leaders: Mutex::new(BTreeMap::new()),
             peers: Mutex::new(BTreeMap::new()),
             dial_locks: Mutex::new(BTreeMap::new()),
             next_conn_id: AtomicU64::new(1),
@@ -567,13 +909,24 @@ impl ClusterNode {
             chunk_reassembly: Mutex::new(ChunkReassemblyTable::default()),
             rpc_waiters: Mutex::new(BTreeMap::new()),
             next_rpc_id: AtomicU64::new(1),
+            swim_waiters: Mutex::new(BTreeMap::new()),
+            next_swim_seq: AtomicU64::new(1),
+            swim_suspect_since: Mutex::new(BTreeMap::new()),
+            peer_backoff: Mutex::new(BTreeMap::new()),
+            inbound_handshake_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_HANDSHAKES)),
+            inbound_rpc_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_RPCS)),
+            handshake_timeout: config.handshake_timeout,
+            swim_probe_interval: config.swim_probe_interval.max(Duration::from_millis(20)),
+            swim_probe_timeout: config.swim_probe_timeout.max(Duration::from_millis(20)),
+            swim_suspicion_timeout: config.swim_suspicion_timeout.max(Duration::from_millis(50)),
+            swim_gossip_fanout: config.swim_gossip_fanout.max(1),
             accept_reservations: AtomicBool::new(true),
             reservations: Mutex::new(BTreeMap::new()),
             next_reservation_id: AtomicU64::new(1),
             blocked_peers: Mutex::new(BTreeSet::new()),
             drop_learn: AtomicBool::new(false),
             disk_crash: Mutex::new(None),
-            last_activity_ms: AtomicU64::new(0),
+            started_at: Instant::now(),
             shutdown_tx,
         });
 
@@ -595,7 +948,7 @@ impl ClusterNode {
         }
         if !dynamic_seeds.is_empty() && !config.dns_discovery.refresh_interval.is_zero() {
             let node = Arc::clone(&inner);
-            let sd = shutdown_rx;
+            let sd = shutdown_rx.clone();
             tasks.spawn(run_dns_refresh_loop(
                 node,
                 dynamic_seeds,
@@ -603,6 +956,12 @@ impl ClusterNode {
                 config.dns_discovery.refresh_interval,
                 sd,
             ));
+        }
+        if tls_reloader.has_file_backing() && !config.tls_reload_interval.is_zero() {
+            let reloader = Arc::clone(&tls_reloader);
+            let interval = config.tls_reload_interval;
+            let sd = shutdown_rx;
+            tasks.spawn(run_tls_reload_loop(reloader, interval, sd));
         }
 
         let handle = Self {
@@ -661,6 +1020,175 @@ impl ClusterNode {
         self.inner.membership.voters_for_shard(shard)
     }
 
+    /// Advisory steady-state leader currently known for `shard`, if any.
+    #[must_use]
+    pub fn known_leader(&self, shard: usize) -> Option<NodeId> {
+        self.inner
+            .known_leaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&shard)
+            .copied()
+    }
+
+    /// Snapshot of local voter shard IDs hosted on this node.
+    #[must_use]
+    pub fn hosted_shards(&self) -> Vec<usize> {
+        self.inner.shard_ids()
+    }
+
+    /// Update this node's routing directory with authoritative `(config_version, voters)`
+    /// for `shard_id` obtained from the Metadata Control Plane (Shard 0), enabling immediate
+    /// client routing to newly split or rebalanced shards without waiting for SWIM gossip.
+    pub fn register_shard_voters_hint(
+        &self,
+        shard_id: u32,
+        config_version: u64,
+        voters: Vec<NodeId>,
+    ) {
+        if let Ok(shard) = usize::try_from(shard_id) {
+            self.inner
+                .membership
+                .set_shard_voters(shard, config_version.max(1), voters);
+        }
+    }
+
+    /// Dynamically boot and attach a new consensus shard (`shard_id: u32`) at runtime
+    /// with `voters` (no node restart required — used by online shard split and rebalancing).
+    pub async fn add_shard_runtime(
+        &self,
+        shard_id: u32,
+        voters: Vec<NodeId>,
+    ) -> Result<(), ClusterError> {
+        let shard =
+            usize::try_from(shard_id).map_err(|_| ClusterError::UnknownShard(usize::MAX))?;
+        if self.inner.role != NodeRole::Voter {
+            return Err(ClusterError::NotVoter(shard));
+        }
+        if self.inner.has_shard(shard) {
+            return Ok(());
+        }
+        let (disk, durable) = DiskReplicaStore::open_with_fs(
+            &self.inner.data_dir,
+            shard,
+            self.inner.worker.node,
+            voters.clone(),
+            self.inner.entity_scope,
+            self.inner.capacity,
+            self.inner.max_attempts,
+            false,
+            self.inner.fs.clone(),
+        )?;
+        let replica =
+            Replica::open_with_config(self.inner.worker, durable, self.inner.replica_config);
+        if let Some(engine) = self.opaque_engine() {
+            let already_applied = engine.applied_slot(shard);
+            let base_slot = replica.base_slot();
+            for (idx, cmd) in replica.log().iter().enumerate() {
+                let slot = base_slot.saturating_add(idx as u64).saturating_add(1);
+                if slot > already_applied {
+                    let _ = apply_opaque_command(engine.as_ref(), shard, slot, cmd);
+                }
+            }
+        }
+        let cfg_ver = replica.config_version();
+        let all_voters = replica.config().all_voters();
+        let disk = Arc::new(disk);
+        let (tx, rx) = mpsc::channel(1024);
+
+        self.inner
+            .shard_disks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(shard, Arc::clone(&disk));
+        self.inner
+            .shards
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(shard, tx);
+        self.inner
+            .membership
+            .set_shard_voters(shard, cfg_ver, all_voters);
+
+        let node_ref = Arc::clone(&self.inner);
+        let sd = self.inner.shutdown_tx.subscribe();
+        self.tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spawn(run_voter_shard(node_ref, shard, replica, disk, rx, sd));
+        broadcast_gossip_now(&self.inner).await;
+        Ok(())
+    }
+
+    /// Dynamically stop and detach `shard_id` from this voter node at runtime (used after
+    /// online shard merge or voter migration completes).
+    pub fn remove_shard_runtime(&self, shard_id: u32) -> bool {
+        let Ok(shard) = usize::try_from(shard_id) else {
+            return false;
+        };
+        let removed_tx = self
+            .inner
+            .shards
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&shard);
+        let _ = self
+            .inner
+            .shard_disks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&shard);
+        self.inner
+            .known_leaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&shard);
+        if let Some(tx) = removed_tx {
+            let _ = tx.try_send(ShardInput::Shutdown);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return a clone of the attached external [`OpaqueStateEngine`], if configured and active.
+    #[must_use]
+    pub fn opaque_engine(&self) -> Option<Arc<dyn OpaqueStateEngine>> {
+        self.inner
+            .opaque_engine
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Inspect local disk counters `(wal_bytes, wal_append_count, wal_sync_count)` for `shard`.
+    #[must_use]
+    pub fn shard_disk_stats(&self, shard: usize) -> Option<(u64, u64, u64)> {
+        self.inner
+            .shard_disk(shard)
+            .map(|d| (d.wal_bytes(), d.wal_append_count(), d.wal_sync_count()))
+    }
+
+    /// Step down steady-state leadership on `shard` and invite `target` to assume leadership.
+    pub async fn transfer_leadership(
+        &self,
+        shard: usize,
+        target: NodeId,
+    ) -> Result<(), ClusterError> {
+        let tx = self
+            .inner
+            .shard_tx(shard)
+            .ok_or(ClusterError::UnknownShard(shard))?;
+        tx.send(ShardInput::TransferLeadership { target })
+            .await
+            .map_err(|_| ClusterError::Halted)
+    }
+
+    /// Verify linearizable quorum health of `shard` via `ReadIndex` (zero WAL writes, zero `fsync`).
+    pub async fn is_shard_healthy(&self, shard: usize, deadline: Duration) -> bool {
+        self.read_quorum_inner(shard, None, deadline).await.is_ok()
+    }
+
     /// Update this node's advertised free capacity and propagate via SWIM gossip.
     pub fn update_free_capacity(&self, free_capacity: u32) {
         self.inner.membership.update_self_capacity(free_capacity);
@@ -669,6 +1197,171 @@ impl ClusterNode {
     /// Mark this node as `Draining` in SWIM so no new chats are placed here.
     pub fn begin_drain(&self) {
         self.inner.membership.mark_self_draining();
+    }
+
+    /// Execute a full production graceful drain for Kubernetes `preStop` hooks:
+    /// 1. Mark `self` as [`PeerState::Draining`] and flush SWIM gossip to connected peers.
+    /// 2. Await in-flight turns and execute live [`Self::handoff`] for every chat owned by
+    ///    this node onto the best healthy `Alive` HRW peer.
+    /// 3. Transfer steady-state leadership off this node for every hosted shard.
+    pub async fn graceful_drain(&self, deadline: Duration) -> DrainReport {
+        let started = Instant::now();
+        self.begin_drain();
+        broadcast_gossip_now(&self.inner).await;
+
+        let my_id = self.node_id();
+        let shards = self.hosted_shards();
+        let mut chats_handed_off = 0_usize;
+        let mut leaders_transferred = 0_usize;
+        let mut timed_out = false;
+
+        for &shard in &shards {
+            let rem = deadline.saturating_sub(started.elapsed());
+            if rem.is_zero() {
+                timed_out = true;
+                break;
+            }
+            let Ok(owned) = self.owned_chats_on_shard(shard, my_id).await else {
+                continue;
+            };
+            let peers = self.peers();
+            for (key, owner) in owned {
+                let rem_chat = deadline.saturating_sub(started.elapsed());
+                if rem_chat.is_zero() {
+                    timed_out = true;
+                    break;
+                }
+                let routing_key = format!("{}:{}:{}", key.bot, key.chat, key.scope);
+                let target = rank_candidates(&routing_key, &peers, None)
+                    .into_iter()
+                    .find(|p| {
+                        p.node_id != my_id
+                            && p.state == PeerState::Alive
+                            && p.boot_id > 0
+                            && !is_blocked(&self.inner, p.node_id)
+                    })
+                    .or_else(|| {
+                        peers
+                            .iter()
+                            .find(|p| {
+                                p.node_id != my_id
+                                    && p.state == PeerState::Alive
+                                    && p.boot_id > 0
+                                    && !is_blocked(&self.inner, p.node_id)
+                            })
+                            .cloned()
+                    });
+                let Some(target) = target else {
+                    continue;
+                };
+                let target_worker = Worker {
+                    node: target.node_id,
+                    boot: target.boot_id,
+                };
+                if self
+                    .handoff(shard, key, owner, target_worker, |_| true, rem_chat)
+                    .await
+                    .is_ok()
+                {
+                    chats_handed_off += 1;
+                }
+            }
+        }
+
+        let mut remaining_owned_chats = 0_usize;
+        for &shard in &shards {
+            if let Ok(owned) = self.owned_chats_on_shard(shard, my_id).await {
+                remaining_owned_chats += owned.len();
+            }
+        }
+
+        let peers = self.peers();
+        for &shard in &shards {
+            let voters = self.voters_for_shard(shard);
+            let target_voter = voters.into_iter().find(|&v| {
+                v != my_id
+                    && !is_blocked(&self.inner, v)
+                    && peers
+                        .iter()
+                        .any(|p| p.node_id == v && p.state == PeerState::Alive)
+            });
+            if let Some(target) = target_voter
+                && self.transfer_leadership(shard, target).await.is_ok()
+            {
+                leaders_transferred += 1;
+            }
+        }
+
+        broadcast_gossip_now(&self.inner).await;
+
+        DrainReport {
+            node_id: my_id,
+            leaders_transferred,
+            chats_handed_off,
+            remaining_owned_chats,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            timed_out,
+        }
+    }
+
+    /// List all `(ChatKey, Owner)` pairs currently owned by `node_id` on local `shard`.
+    pub async fn owned_chats_on_shard(
+        &self,
+        shard: usize,
+        node_id: NodeId,
+    ) -> Result<Vec<(ChatKey, Owner)>, ClusterError> {
+        let tx = self
+            .inner
+            .shard_tx(shard)
+            .ok_or(ClusterError::UnknownShard(shard))?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(ShardInput::ListOwnedChats {
+            node_id,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| ClusterError::Halted)?;
+        reply_rx.await.map_err(|_| ClusterError::Halted)
+    }
+
+    /// Atomically hot-reload mutual TLS leaf certificate, key, and/or CA trust store without
+    /// restarting this node. Returns the new monotonic TLS generation.
+    pub fn reload_tls(&self, material: &NodeTlsMaterial) -> Result<u64, ClusterError> {
+        Ok(self.inner.tls_reloader.reload(material)?)
+    }
+
+    /// Re-check file-backed PEM files and hot-reload if changed (returns `Ok(Some(gen))` on reload).
+    pub fn reload_tls_from_files(&self) -> Result<Option<u64>, ClusterError> {
+        Ok(self.inner.tls_reloader.reload_from_files()?)
+    }
+
+    /// Current monotonic TLS reload generation (`>= 1`).
+    #[must_use]
+    pub fn tls_generation(&self) -> u64 {
+        self.inner.tls_reloader.generation()
+    }
+
+    /// Gracefully evict current peer TCP connections so subsequent traffic re-handshakes
+    /// immediately under the latest hot-reloaded mTLS certificates and CA trust store.
+    pub fn rotate_peer_connections(&self) {
+        let evicted: Vec<PeerTx> = {
+            let mut guard = self
+                .inner
+                .peers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut out = Vec::with_capacity(guard.len());
+            let keys: Vec<NodeId> = guard.keys().copied().collect();
+            for peer_id in keys {
+                if let Some(tx) = guard.remove(&peer_id) {
+                    out.push(tx);
+                }
+            }
+            out
+        };
+        for tx in evicted {
+            let _ = tx.evict_tx.send(true);
+        }
     }
 
     /// Resume this node from `Draining` back to `Alive` in SWIM, restoring nominal
@@ -715,7 +1408,9 @@ impl ClusterNode {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for id in blocked {
-            peers.remove(id);
+            if let Some(old) = peers.remove(id) {
+                let _ = old.evict_tx.send(true);
+            }
         }
     }
 
@@ -743,24 +1438,111 @@ impl ClusterNode {
         ensure_peer_connection(&self.inner, peer_id, addr).await
     }
 
-    /// Propose `command` to `shard`, returning the quorum-committed [`Outcome`] or
+    /// Propose `command` to `shard`, forwarding to the current `known_leader` when known to
+    /// avoid multi-voter proposer duels, returning the quorum-committed [`Outcome`] or
     /// [`ClusterError::Unknown`] if quorum cannot confirm within `deadline`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles leader forwarding fast path, local voter admission, and fallback RPC routing in one linear flow"
+    )]
     pub async fn propose(
         &self,
         shard: usize,
         command: Command,
         deadline: Duration,
     ) -> Result<Outcome, ClusterError> {
+        if *self.inner.shutdown_tx.borrow() {
+            return Err(ClusterError::Halted);
+        }
         let started = Instant::now();
-        if let Some(tx) = self.inner.shards.get(&shard) {
+        let bytes_for_fwd = || encode_command(&command);
+        let deadline_ms = u64::try_from(deadline.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+
+        // Leader forwarding fast path: when this node is a follower and knows a live steady leader
+        // for `shard`, forward normal commands directly to that leader (following up to 2
+        // `NotLeader` redirects) to keep commits 1-RTT without proposer duels. Keep
+        // reconfiguration proposals local when this node is a voter so we never forward an
+        // eviction to the outgoing leader and the caller observes the new config_version locally.
+        if !command.is_reconfiguration() && self.inner.has_shard(shard) {
+            let mut hops = 0_u8;
+            while hops < 2 {
+                let Some(leader) = self.known_leader(shard) else {
+                    break;
+                };
+                if leader == self.node_id()
+                    || is_blocked(&self.inner, leader)
+                    || !is_peer_connected(&self.inner, leader)
+                    || !self.voters_for_shard(shard).contains(&leader)
+                {
+                    break;
+                }
+                let rem = deadline.saturating_sub(started.elapsed());
+                if rem.is_zero() {
+                    return Err(ClusterError::Unknown);
+                }
+                let fwd_deadline = rem.min(Duration::from_secs(2));
+                let fwd_ms = u64::try_from(fwd_deadline.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                match self
+                    .send_peer_rpc(
+                        leader,
+                        shard,
+                        RpcBody::Propose {
+                            command: bytes_for_fwd(),
+                            deadline_ms: fwd_ms,
+                        },
+                        fwd_deadline,
+                    )
+                    .await
+                {
+                    Ok(RpcResult::Outcome(raw)) => {
+                        return decode_outcome(&raw)
+                            .map_err(|e| ClusterError::Wire(WireError::Decode(format!("{e:?}"))));
+                    }
+                    Ok(RpcResult::NotLeader { leader_hint }) => {
+                        set_known_leader(&self.inner, shard, leader_hint);
+                        hops += 1;
+                    }
+                    Ok(RpcResult::Error { code, .. }) if code == "backpressure" => {
+                        return Err(ClusterError::AdmissionBackpressure);
+                    }
+                    Ok(RpcResult::Error { code, message })
+                        if code != "unknown" && code != "not_voter" =>
+                    {
+                        return Err(ClusterError::Rejected { code, message });
+                    }
+                    _ => {
+                        clear_known_leader_if(&self.inner, shard, leader);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let rem_local = deadline.saturating_sub(started.elapsed());
+        if rem_local.is_zero() {
+            return Err(ClusterError::Unknown);
+        }
+        if let Some(tx) = self.inner.shard_tx(shard) {
             let (reply_tx, reply_rx) = oneshot::channel();
-            tx.send(ShardInput::Propose {
-                command: command.clone(),
-                reply: reply_tx,
-            })
+            if timeout(
+                rem_local,
+                tx.send(ShardInput::Propose {
+                    command: command.clone(),
+                    reply: ProposalReply::Outcome(reply_tx),
+                }),
+            )
             .await
-            .map_err(|_| ClusterError::Halted)?;
-            match timeout(deadline, reply_rx).await {
+            .map_err(|_| ClusterError::Unknown)?
+            .is_err()
+            {
+                return Err(ClusterError::Halted);
+            }
+            let rem_wait = deadline.saturating_sub(started.elapsed());
+            match timeout(rem_wait, reply_rx).await {
                 Ok(Ok(Err(ClusterError::NotVoter(_)))) => {
                     // Local replica is evicted or still joining: forward to active voters.
                 }
@@ -773,53 +1555,453 @@ impl ClusterNode {
         if rem.is_zero() {
             return Err(ClusterError::Unknown);
         }
-        let bytes = encode_command(&command);
         let result = self
-            .call_voter_rpc(shard, RpcBody::Propose { command: bytes }, rem)
+            .call_voter_rpc(
+                shard,
+                RpcBody::Propose {
+                    command: bytes_for_fwd(),
+                    deadline_ms: u64::try_from(rem.as_millis()).unwrap_or(deadline_ms).max(1),
+                },
+                rem,
+            )
             .await?;
         match result {
             RpcResult::Outcome(raw) => decode_outcome(&raw)
                 .map_err(|e| ClusterError::Wire(WireError::Decode(format!("{e:?}")))),
             RpcResult::Error { code, .. } if code == "unknown" => Err(ClusterError::Unknown),
+            RpcResult::Error { code, .. } if code == "not_voter" => {
+                Err(ClusterError::NotVoter(shard))
+            }
             RpcResult::Error { code, .. } if code == "backpressure" => {
                 Err(ClusterError::AdmissionBackpressure)
             }
             RpcResult::Error { code, message } => Err(ClusterError::Rejected { code, message }),
-            RpcResult::Chat(_) | RpcResult::Reservation { .. } => Err(ClusterError::Unknown),
+            RpcResult::Chat(_)
+            | RpcResult::Reservation { .. }
+            | RpcResult::NotLeader { .. }
+            | RpcResult::Opaque { .. }
+            | RpcResult::SnapshotChunk { .. } => Err(ClusterError::Unknown),
         }
     }
 
-    /// Execute a quorum `Barrier` on `shard` and return the committed state of `key`.
+    /// Propose an opaque log entry (`Command::OpaqueLog`) to `shard`, returning the
+    /// committed consensus slot and the deterministic materialized reply bytes from the
+    /// shard's [`OpaqueStateEngine`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "mirrors leader-forwarded propose flow for opaque materialized state engines"
+    )]
+    pub async fn propose_opaque(
+        &self,
+        shard: usize,
+        namespace: u64,
+        payload: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<(u64, Vec<u8>), ClusterError> {
+        if *self.inner.shutdown_tx.borrow() {
+            return Err(ClusterError::Halted);
+        }
+        let started = Instant::now();
+        let deadline_ms = u64::try_from(deadline.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+
+        if self.inner.has_shard(shard) {
+            let mut hops = 0_u8;
+            while hops < 2 {
+                let Some(leader) = self.known_leader(shard) else {
+                    break;
+                };
+                if leader == self.node_id()
+                    || is_blocked(&self.inner, leader)
+                    || !is_peer_connected(&self.inner, leader)
+                    || !self.voters_for_shard(shard).contains(&leader)
+                {
+                    break;
+                }
+                let rem = deadline.saturating_sub(started.elapsed());
+                if rem.is_zero() {
+                    return Err(ClusterError::Unknown);
+                }
+                let fwd_deadline = rem.min(Duration::from_secs(2));
+                let fwd_ms = u64::try_from(fwd_deadline.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                match self
+                    .send_peer_rpc(
+                        leader,
+                        shard,
+                        RpcBody::ProposeOpaque {
+                            namespace,
+                            payload: payload.clone(),
+                            deadline_ms: fwd_ms,
+                        },
+                        fwd_deadline,
+                    )
+                    .await
+                {
+                    Ok(RpcResult::Opaque { slot, payload }) => return Ok((slot, payload)),
+                    Ok(RpcResult::NotLeader { leader_hint }) => {
+                        set_known_leader(&self.inner, shard, leader_hint);
+                        hops += 1;
+                    }
+                    Ok(RpcResult::Error { code, .. }) if code == "backpressure" => {
+                        return Err(ClusterError::AdmissionBackpressure);
+                    }
+                    Ok(RpcResult::Error { code, message })
+                        if code != "unknown" && code != "not_voter" =>
+                    {
+                        return Err(ClusterError::Rejected { code, message });
+                    }
+                    _ => {
+                        clear_known_leader_if(&self.inner, shard, leader);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let rem_local = deadline.saturating_sub(started.elapsed());
+        if rem_local.is_zero() {
+            return Err(ClusterError::Unknown);
+        }
+        if let Some(tx) = self.inner.shard_tx(shard) {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if timeout(
+                rem_local,
+                tx.send(ShardInput::Propose {
+                    command: Command::OpaqueLog {
+                        namespace,
+                        payload: payload.clone(),
+                    },
+                    reply: ProposalReply::Opaque(reply_tx),
+                }),
+            )
+            .await
+            .map_err(|_| ClusterError::Unknown)?
+            .is_err()
+            {
+                return Err(ClusterError::Halted);
+            }
+            let rem_wait = deadline.saturating_sub(started.elapsed());
+            match timeout(rem_wait, reply_rx).await {
+                Ok(Ok(Err(ClusterError::NotVoter(_)))) => {}
+                Ok(Ok(res)) => return res,
+                Ok(Err(_)) => return Err(ClusterError::Halted),
+                Err(_) => return Err(ClusterError::Unknown),
+            }
+        }
+
+        let rem = deadline.saturating_sub(started.elapsed());
+        if rem.is_zero() {
+            return Err(ClusterError::Unknown);
+        }
+        let result = self
+            .call_voter_rpc(
+                shard,
+                RpcBody::ProposeOpaque {
+                    namespace,
+                    payload,
+                    deadline_ms: u64::try_from(rem.as_millis()).unwrap_or(deadline_ms).max(1),
+                },
+                rem,
+            )
+            .await?;
+        match result {
+            RpcResult::Opaque { slot, payload } => Ok((slot, payload)),
+            RpcResult::Error { code, .. } if code == "unknown" => Err(ClusterError::Unknown),
+            RpcResult::Error { code, .. } if code == "not_voter" => {
+                Err(ClusterError::NotVoter(shard))
+            }
+            RpcResult::Error { code, .. } if code == "backpressure" => {
+                Err(ClusterError::AdmissionBackpressure)
+            }
+            RpcResult::Error { code, message } => Err(ClusterError::Rejected { code, message }),
+            RpcResult::Outcome(_)
+            | RpcResult::Chat(_)
+            | RpcResult::Reservation { .. }
+            | RpcResult::NotLeader { .. }
+            | RpcResult::SnapshotChunk { .. } => Err(ClusterError::Unknown),
+        }
+    }
+
+    /// Execute a linearizable quorum `ReadIndex` query against the external
+    /// [`OpaqueStateEngine`] for `shard` (zero WAL writes, zero `fsync` on steady leader).
+    pub async fn query_opaque(
+        &self,
+        shard: usize,
+        request: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, ClusterError> {
+        if *self.inner.shutdown_tx.borrow() {
+            return Err(ClusterError::Halted);
+        }
+        let started = Instant::now();
+        if let Some(leader) = self.known_leader(shard)
+            && leader != self.node_id()
+            && !is_blocked(&self.inner, leader)
+            && is_peer_connected(&self.inner, leader)
+            && self.voters_for_shard(shard).contains(&leader)
+            && self.inner.has_shard(shard)
+        {
+            let fwd_deadline = deadline.min(Duration::from_secs(2));
+            let fwd_ms = u64::try_from(fwd_deadline.as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1);
+            match self
+                .send_peer_rpc(
+                    leader,
+                    shard,
+                    RpcBody::QueryOpaque {
+                        request: request.clone(),
+                        deadline_ms: fwd_ms,
+                    },
+                    fwd_deadline,
+                )
+                .await
+            {
+                Ok(RpcResult::Opaque { payload, .. }) => return Ok(payload),
+                Ok(RpcResult::NotLeader { leader_hint }) => {
+                    set_known_leader(&self.inner, shard, leader_hint);
+                }
+                Ok(RpcResult::Error { code, message })
+                    if code != "unknown" && code != "not_voter" =>
+                {
+                    return Err(ClusterError::Rejected { code, message });
+                }
+                _ => {
+                    clear_known_leader_if(&self.inner, shard, leader);
+                }
+            }
+        }
+
+        let rem_local = deadline.saturating_sub(started.elapsed());
+        if rem_local.is_zero() {
+            return Err(ClusterError::Unknown);
+        }
+        if let Some(tx) = self.inner.shard_tx(shard) {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if timeout(
+                rem_local,
+                tx.send(ShardInput::QueryOpaque {
+                    request: request.clone(),
+                    reply: reply_tx,
+                }),
+            )
+            .await
+            .map_err(|_| ClusterError::Unknown)?
+            .is_err()
+            {
+                return Err(ClusterError::Halted);
+            }
+            let rem_wait = deadline.saturating_sub(started.elapsed());
+            match timeout(rem_wait, reply_rx).await {
+                Ok(Ok(Err(ClusterError::NotVoter(_)))) => {}
+                Ok(Ok(res)) => return res,
+                Ok(Err(_)) => return Err(ClusterError::Halted),
+                Err(_) => return Err(ClusterError::Unknown),
+            }
+        }
+
+        let rem = deadline.saturating_sub(started.elapsed());
+        if rem.is_zero() {
+            return Err(ClusterError::Unknown);
+        }
+        let result = self
+            .call_voter_rpc(
+                shard,
+                RpcBody::QueryOpaque {
+                    request,
+                    deadline_ms: u64::try_from(rem.as_millis()).unwrap_or(u64::MAX).max(1),
+                },
+                rem,
+            )
+            .await?;
+        match result {
+            RpcResult::Opaque { payload, .. } => Ok(payload),
+            RpcResult::Error { code, .. } if code == "unknown" => Err(ClusterError::Unknown),
+            RpcResult::Error { code, .. } if code == "not_voter" => {
+                Err(ClusterError::NotVoter(shard))
+            }
+            RpcResult::Error { code, message } => Err(ClusterError::Rejected { code, message }),
+            RpcResult::Outcome(_)
+            | RpcResult::Chat(_)
+            | RpcResult::Reservation { .. }
+            | RpcResult::NotLeader { .. }
+            | RpcResult::SnapshotChunk { .. } => Err(ClusterError::Unknown),
+        }
+    }
+
+    /// Fetch one streamed MVCC snapshot chunk for `shard` from `peer`.
+    pub async fn fetch_opaque_snapshot_chunk(
+        &self,
+        peer: NodeId,
+        shard: usize,
+        snapshot_id: u64,
+        offset: u64,
+        max_bytes: u32,
+        deadline: Duration,
+    ) -> Result<OpaqueSnapshotChunk, ClusterError> {
+        let res = self
+            .send_peer_rpc(
+                peer,
+                shard,
+                RpcBody::FetchSnapshotChunk {
+                    snapshot_id,
+                    offset,
+                    max_bytes,
+                },
+                deadline,
+            )
+            .await?;
+        match res {
+            RpcResult::SnapshotChunk {
+                snapshot_id,
+                base_slot,
+                offset,
+                total_bytes,
+                data,
+                is_last,
+            } => Ok(OpaqueSnapshotChunk {
+                snapshot_id,
+                base_slot,
+                offset,
+                total_bytes,
+                data,
+                is_last,
+            }),
+            RpcResult::Error { code, message } => Err(ClusterError::Rejected { code, message }),
+            _ => Err(ClusterError::Unknown),
+        }
+    }
+
+    /// Stream an entire MVCC snapshot for `shard` from `peer` in bounded chunks (`chunk_bytes`)
+    /// and install it atomically into this node's attached [`OpaqueStateEngine`], returning
+    /// the installed `base_slot`.
+    pub async fn install_opaque_snapshot_from_peer(
+        &self,
+        peer: NodeId,
+        shard: usize,
+        chunk_bytes: u32,
+        deadline: Duration,
+    ) -> Result<u64, ClusterError> {
+        let Some(engine) = self.opaque_engine() else {
+            return Err(ClusterError::Rejected {
+                code: "no_opaque_engine".into(),
+                message: "node has no OpaqueStateEngine attached".into(),
+            });
+        };
+        let started = Instant::now();
+        let max_bytes = chunk_bytes.clamp(4 * 1024, 512 * 1024);
+        let mut snapshot_id = 0_u64;
+        let mut offset = 0_u64;
+        loop {
+            let rem = deadline.saturating_sub(started.elapsed());
+            if rem.is_zero() {
+                return Err(ClusterError::Unknown);
+            }
+            let chunk = self
+                .fetch_opaque_snapshot_chunk(peer, shard, snapshot_id, offset, max_bytes, rem)
+                .await?;
+            snapshot_id = chunk.snapshot_id;
+            offset = chunk.offset.saturating_add(chunk.data.len() as u64);
+            let is_last = chunk.is_last;
+            let base_slot = chunk.base_slot;
+            engine
+                .install_snapshot_chunk(shard, &chunk)
+                .map_err(|message| ClusterError::Rejected {
+                    code: "snapshot_install_failed".into(),
+                    message,
+                })?;
+            if is_last {
+                return Ok(base_slot);
+            }
+        }
+    }
+
+    /// Execute a linearizable quorum `ReadIndex` on `shard` (zero WAL writes, zero `fsync` on
+    /// steady leader) and return the committed state of `key`.
     pub async fn read_chat_quorum(
         &self,
         shard: usize,
         key: ChatKey,
         deadline: Duration,
     ) -> Result<Option<WireChatView>, ClusterError> {
+        self.read_quorum_inner(shard, Some(key), deadline).await
+    }
+
+    async fn read_quorum_inner(
+        &self,
+        shard: usize,
+        key: Option<ChatKey>,
+        deadline: Duration,
+    ) -> Result<Option<WireChatView>, ClusterError> {
+        if *self.inner.shutdown_tx.borrow() {
+            return Err(ClusterError::Halted);
+        }
         let started = Instant::now();
-        if let Some(tx) = self.inner.shards.get(&shard) {
-            let (bar_tx, bar_rx) = oneshot::channel();
-            tx.send(ShardInput::Propose {
-                command: Command::Barrier,
-                reply: bar_tx,
-            })
-            .await
-            .map_err(|_| ClusterError::Halted)?;
-            match timeout(deadline, bar_rx).await {
-                Ok(Ok(Ok(_))) => {
-                    let (reply_tx, reply_rx) = oneshot::channel();
-                    tx.send(ShardInput::ReadChat {
-                        key,
-                        reply: reply_tx,
-                    })
-                    .await
-                    .map_err(|_| ClusterError::Halted)?;
-                    return reply_rx.await.map_err(|_| ClusterError::Halted);
+        // Forward read directly to steady leader when local node is a follower so the read
+        // completes via 0-WAL `ReadIndex` instead of triggering a cold leadership barrier.
+        if let Some(leader) = self.known_leader(shard)
+            && leader != self.node_id()
+            && !is_blocked(&self.inner, leader)
+            && self.voters_for_shard(shard).contains(&leader)
+            && self.inner.has_shard(shard)
+        {
+            let fwd_deadline = deadline.min(Duration::from_millis(500));
+            let fwd_ms = u64::try_from(fwd_deadline.as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1);
+            let k = key.clone().unwrap_or_else(|| ChatKey::entity(0, 0));
+            match self
+                .send_peer_rpc(
+                    leader,
+                    shard,
+                    RpcBody::ReadChat {
+                        bot: k.bot,
+                        chat: k.chat,
+                        scope: k.scope,
+                        deadline_ms: fwd_ms,
+                    },
+                    fwd_deadline,
+                )
+                .await
+            {
+                Ok(RpcResult::Chat(view)) => return Ok(if key.is_some() { view } else { None }),
+                Ok(RpcResult::NotLeader { leader_hint }) => {
+                    set_known_leader(&self.inner, shard, leader_hint);
                 }
+                _ => {
+                    clear_known_leader_if(&self.inner, shard, leader);
+                }
+            }
+        }
+
+        let rem_local = deadline.saturating_sub(started.elapsed());
+        if rem_local.is_zero() {
+            return Err(ClusterError::Unknown);
+        }
+        if let Some(tx) = self.inner.shard_tx(shard) {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if timeout(
+                rem_local,
+                tx.send(ShardInput::ReadChatQuorum {
+                    key: key.clone(),
+                    reply: reply_tx,
+                }),
+            )
+            .await
+            .map_err(|_| ClusterError::Unknown)?
+            .is_err()
+            {
+                return Err(ClusterError::Halted);
+            }
+            let rem_wait = deadline.saturating_sub(started.elapsed());
+            match timeout(rem_wait, reply_rx).await {
                 Ok(Ok(Err(ClusterError::NotVoter(_)))) => {
                     // Forward linearizable read to active voters.
                 }
-                Ok(Ok(Err(err))) => return Err(err),
+                Ok(Ok(res)) => return res,
                 Ok(Err(_)) => return Err(ClusterError::Halted),
                 Err(_) => return Err(ClusterError::Unknown),
             }
@@ -828,22 +2010,31 @@ impl ClusterNode {
         if rem.is_zero() {
             return Err(ClusterError::Unknown);
         }
+        let k = key.clone().unwrap_or_else(|| ChatKey::entity(0, 0));
         let result = self
             .call_voter_rpc(
                 shard,
                 RpcBody::ReadChat {
-                    bot: key.bot,
-                    chat: key.chat,
-                    scope: key.scope,
+                    bot: k.bot,
+                    chat: k.chat,
+                    scope: k.scope,
+                    deadline_ms: u64::try_from(rem.as_millis()).unwrap_or(u64::MAX).max(1),
                 },
                 rem,
             )
             .await?;
         match result {
-            RpcResult::Chat(view) => Ok(view),
+            RpcResult::Chat(view) => Ok(if key.is_some() { view } else { None }),
             RpcResult::Error { code, .. } if code == "unknown" => Err(ClusterError::Unknown),
+            RpcResult::Error { code, .. } if code == "not_voter" => {
+                Err(ClusterError::NotVoter(shard))
+            }
             RpcResult::Error { code, message } => Err(ClusterError::Rejected { code, message }),
-            RpcResult::Outcome(_) | RpcResult::Reservation { .. } => Err(ClusterError::Unknown),
+            RpcResult::Outcome(_)
+            | RpcResult::Reservation { .. }
+            | RpcResult::NotLeader { .. }
+            | RpcResult::Opaque { .. }
+            | RpcResult::SnapshotChunk { .. } => Err(ClusterError::Unknown),
         }
     }
 
@@ -855,8 +2046,7 @@ impl ClusterNode {
     ) -> Result<Option<WireChatView>, ClusterError> {
         let tx = self
             .inner
-            .shards
-            .get(&shard)
+            .shard_tx(shard)
             .ok_or(ClusterError::UnknownShard(shard))?;
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(ShardInput::ReadChat {
@@ -877,7 +2067,7 @@ impl ClusterNode {
         deadline: Duration,
     ) -> Result<WireChatView, ClusterError> {
         let started = Instant::now();
-        let is_voter = self.inner.shards.contains_key(&shard);
+        let is_voter = self.inner.has_shard(shard);
         let mut last_quorum_probe = Instant::now();
         loop {
             let rem = deadline.saturating_sub(started.elapsed());
@@ -924,8 +2114,7 @@ impl ClusterNode {
     pub async fn local_log_len(&self, shard: usize) -> Result<usize, ClusterError> {
         let tx = self
             .inner
-            .shards
-            .get(&shard)
+            .shard_tx(shard)
             .ok_or(ClusterError::UnknownShard(shard))?;
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(ShardInput::LogLen(reply_tx))
@@ -941,8 +2130,7 @@ impl ClusterNode {
     ) -> Result<(u64, u64, u64, VoterConfig), ClusterError> {
         let tx = self
             .inner
-            .shards
-            .get(&shard)
+            .shard_tx(shard)
             .ok_or(ClusterError::UnknownShard(shard))?;
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(ShardInput::LocalMeta(reply_tx))
@@ -961,8 +2149,7 @@ impl ClusterNode {
     ) -> Result<u64, ClusterError> {
         let tx = self
             .inner
-            .shards
-            .get(&shard)
+            .shard_tx(shard)
             .ok_or(ClusterError::UnknownShard(shard))?;
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(ShardInput::Compact {
@@ -1011,8 +2198,7 @@ impl ClusterNode {
     pub async fn trigger_sync(&self, shard: usize) -> Result<(), ClusterError> {
         let tx = self
             .inner
-            .shards
-            .get(&shard)
+            .shard_tx(shard)
             .ok_or(ClusterError::UnknownShard(shard))?;
         tx.send(ShardInput::Event(Event::Sync))
             .await
@@ -1052,7 +2238,11 @@ impl ClusterNode {
                 ..
             } => Ok(Err(reason.unwrap_or_else(|| "candidate refused".into()))),
             RpcResult::Error { code, message } => Err(ClusterError::Rejected { code, message }),
-            RpcResult::Outcome(_) | RpcResult::Chat(_) => Err(ClusterError::Unknown),
+            RpcResult::Outcome(_)
+            | RpcResult::Chat(_)
+            | RpcResult::NotLeader { .. }
+            | RpcResult::Opaque { .. }
+            | RpcResult::SnapshotChunk { .. } => Err(ClusterError::Unknown),
         }
     }
 
@@ -1232,24 +2422,39 @@ impl ClusterNode {
             .addr_of(peer)
             .ok_or(ClusterError::Unknown)?;
         ensure_peer_connection(&self.inner, peer, addr).await?;
+        let (conn_id, peer_tx) = {
+            let guard = self
+                .inner
+                .peers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(p) = guard.get(&peer) else {
+                return Err(ClusterError::Unknown);
+            };
+            (p.conn_id, p.control_tx.clone())
+        };
         let req_id = self.inner.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        let waiter_key = (peer, conn_id, req_id);
         let (tx, rx) = oneshot::channel();
         self.inner
             .rpc_waiters
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(req_id, tx);
+            .insert(waiter_key, tx);
         let frame = WireFrame::RpcRequest {
             req_id,
             shard,
             body,
         };
-        if send_frame_to_peer(&self.inner, peer, frame).await.is_err() {
+        if !timeout(deadline, peer_tx.send(frame))
+            .await
+            .is_ok_and(|res| res.is_ok())
+        {
             self.inner
                 .rpc_waiters
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .remove(&req_id);
+                .remove(&waiter_key);
             return Err(ClusterError::Unknown);
         }
         match timeout(deadline, rx).await {
@@ -1260,7 +2465,7 @@ impl ClusterNode {
                     .rpc_waiters
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&req_id);
+                    .remove(&waiter_key);
                 Err(ClusterError::Unknown)
             }
         }
@@ -1272,6 +2477,9 @@ impl ClusterNode {
         body: RpcBody,
         deadline: Duration,
     ) -> Result<RpcResult, ClusterError> {
+        if *self.inner.shutdown_tx.borrow() {
+            return Err(ClusterError::Halted);
+        }
         let started = Instant::now();
         let mut tried = BTreeSet::new();
         let mut last_result: Option<RpcResult> = None;
@@ -1280,7 +2488,7 @@ impl ClusterNode {
             if rem.is_zero() {
                 break;
             }
-            let candidates: Vec<NodeId> = self
+            let mut candidates: Vec<NodeId> = self
                 .inner
                 .membership
                 .voters_for_shard(shard)
@@ -1291,6 +2499,11 @@ impl ClusterNode {
                         && !is_blocked(&self.inner, v)
                 })
                 .collect();
+            if let Some(leader) = self.known_leader(shard)
+                && let Some(pos) = candidates.iter().position(|&v| v == leader)
+            {
+                candidates.swap(0, pos);
+            }
             let Some(&voter) = candidates.first() else {
                 break;
             };
@@ -1303,13 +2516,19 @@ impl ClusterNode {
                 .send_peer_rpc(voter, shard, body.clone(), per_try)
                 .await
             {
+                Ok(RpcResult::NotLeader { leader_hint }) => {
+                    set_known_leader(&self.inner, shard, leader_hint);
+                }
                 Ok(RpcResult::Error { code, message })
                     if code == "not_voter" || code == "unknown" =>
                 {
+                    clear_known_leader_if(&self.inner, shard, voter);
                     last_result = Some(RpcResult::Error { code, message });
                 }
                 Ok(res) => return Ok(res),
-                Err(_) => {}
+                Err(_) => {
+                    clear_known_leader_if(&self.inner, shard, voter);
+                }
             }
         }
         last_result.ok_or(ClusterError::Unknown)
@@ -1334,8 +2553,9 @@ impl ClusterNode {
                 free_capacity: p.free_capacity,
             })
             .collect();
-        let mut shards = Vec::with_capacity(self.inner.shards.len());
-        for tx in self.inner.shards.values() {
+        let shard_txs = self.inner.shard_txs();
+        let mut shards = Vec::with_capacity(shard_txs.len());
+        for tx in shard_txs {
             let (reply_tx, reply_rx) = oneshot::channel();
             if tx.send(ShardInput::Topology(reply_tx)).await.is_ok()
                 && let Ok(Ok(view)) = timeout(Duration::from_secs(1), reply_rx).await
@@ -1358,13 +2578,24 @@ impl ClusterNode {
     pub async fn shutdown(self) {
         self.inner.membership.mark_self_draining();
         let _ = self.inner.shutdown_tx.send(true);
+        let evicted: Vec<PeerTx> = {
+            let mut guard = self
+                .inner
+                .peers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            mem::take(&mut *guard).into_values().collect()
+        };
+        for peer in evicted {
+            let _ = peer.evict_tx.send(true);
+        }
         self.inner
-            .peers
+            .rpc_waiters
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
         self.inner
-            .rpc_waiters
+            .swim_waiters
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
@@ -1374,6 +2605,61 @@ impl ClusterNode {
         };
         taken.abort_all();
         while taken.join_next().await.is_some() {}
+        self.inner.disk_pool.shutdown();
+        self.inner
+            .shard_disks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let _ = self
+            .inner
+            .opaque_engine
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+}
+
+fn set_known_leader(inner: &NodeInner, shard: usize, leader: Option<NodeId>) {
+    let mut guard = inner
+        .known_leaders
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    match leader {
+        Some(id) => {
+            guard.insert(shard, id);
+        }
+        None => {
+            guard.remove(&shard);
+        }
+    }
+}
+
+fn clear_known_leader_if(inner: &NodeInner, shard: usize, stale_leader: NodeId) {
+    let mut guard = inner
+        .known_leaders
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if guard.get(&shard) == Some(&stale_leader) {
+        guard.remove(&shard);
+    }
+}
+
+fn known_leaders_snapshot(inner: &NodeInner) -> BTreeMap<usize, NodeId> {
+    inner
+        .known_leaders
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+fn merge_leader_hints(inner: &NodeInner, hints: BTreeMap<usize, NodeId>) {
+    let mut guard = inner
+        .known_leaders
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    for (shard, leader) in hints {
+        guard.entry(shard).or_insert(leader);
     }
 }
 
@@ -1491,16 +2777,43 @@ type ShardHandles = BTreeMap<usize, mpsc::Sender<ShardInput>>;
 
 type InitialShardVoters = Vec<(usize, u64, Vec<NodeId>)>;
 
+type ShardDisks = BTreeMap<usize, Arc<DiskReplicaStore>>;
+
+type BootstrapShardsResult = (
+    ShardHandles,
+    Vec<ShardRunner>,
+    InitialShardVoters,
+    ShardDisks,
+    Option<Arc<NodeGroupWal>>,
+);
+
 fn bootstrap_shards(
     config: &NodeConfig,
     worker: Worker,
-) -> Result<(ShardHandles, Vec<ShardRunner>, InitialShardVoters), ClusterError> {
+) -> Result<BootstrapShardsResult, ClusterError> {
     let mut shard_handles = BTreeMap::new();
     let mut shard_runners = Vec::new();
     let mut initial_shard_voters = Vec::new();
+    let mut shard_disks = BTreeMap::new();
+    let mut group_wal: Option<Arc<NodeGroupWal>> = None;
     if config.role == NodeRole::Voter {
+        let gwal_path = config
+            .data_dir
+            .join(format!("node_{}_group.wal", config.node_id));
+        let gwal_exists = config
+            .fs
+            .as_ref()
+            .map_or_else(|| gwal_path.exists(), |cfs| cfs.exists(&gwal_path));
+        let mut replayed_group = if config.shards.len() > 1 || gwal_exists {
+            let (gwal, deltas) =
+                NodeGroupWal::open_with_fs(&config.data_dir, config.node_id, config.fs.clone())?;
+            group_wal = Some(Arc::new(gwal));
+            deltas
+        } else {
+            BTreeMap::new()
+        };
         for &shard in &config.shards {
-            let (disk, durable) = DiskReplicaStore::open(
+            let (disk, mut durable) = DiskReplicaStore::open_with_fs(
                 &config.data_dir,
                 shard,
                 config.node_id,
@@ -1509,19 +2822,43 @@ fn bootstrap_shards(
                 config.capacity,
                 config.max_attempts,
                 config.require_existing_disk,
+                config.fs.clone(),
             )?;
-            let replica = Replica::open(worker, durable);
+            if let Some(deltas) = replayed_group.remove(&shard) {
+                for delta in deltas {
+                    durable.apply_delta(delta);
+                }
+            }
+            let replica = Replica::open_with_config(worker, durable, config.replica_config);
+            if let Some(ref engine) = config.opaque_engine {
+                let already_applied = engine.applied_slot(shard);
+                let base_slot = replica.base_slot();
+                for (idx, cmd) in replica.log().iter().enumerate() {
+                    let slot = base_slot.saturating_add(idx as u64).saturating_add(1);
+                    if slot > already_applied {
+                        let _ = apply_opaque_command(engine.as_ref(), shard, slot, cmd);
+                    }
+                }
+            }
             initial_shard_voters.push((
                 shard,
                 replica.config_version(),
                 replica.config().all_voters(),
             ));
-            let (tx, rx) = mpsc::channel(256);
+            let disk = Arc::new(disk);
+            shard_disks.insert(shard, Arc::clone(&disk));
+            let (tx, rx) = mpsc::channel(1024);
             shard_handles.insert(shard, tx);
-            shard_runners.push((shard, replica, Arc::new(disk), rx));
+            shard_runners.push((shard, replica, disk, rx));
         }
     }
-    Ok((shard_handles, shard_runners, initial_shard_voters))
+    Ok((
+        shard_handles,
+        shard_runners,
+        initial_shard_voters,
+        shard_disks,
+        group_wal,
+    ))
 }
 
 fn build_chat_view(replica: &Replica, key: &ChatKey) -> Option<WireChatView> {
@@ -1545,6 +2882,42 @@ fn build_chat_view(replica: &Replica, key: &ChatKey) -> Option<WireChatView> {
     })
 }
 
+fn apply_opaque_command(
+    engine: &dyn OpaqueStateEngine,
+    shard: usize,
+    slot: u64,
+    command: &Command,
+) -> Vec<Option<Vec<u8>>> {
+    match command {
+        Command::OpaqueLog { namespace, payload } => {
+            let mut replies = engine.apply_batch(shard, slot, &[(*namespace, payload.as_slice())]);
+            vec![replies.pop()]
+        }
+        Command::Batch(cmds) => {
+            let mut opaque_indices = Vec::new();
+            let mut batch_entries: Vec<(u64, &[u8])> = Vec::new();
+            for (idx, sub) in cmds.iter().enumerate() {
+                if let Command::OpaqueLog { namespace, payload } = sub {
+                    opaque_indices.push(idx);
+                    batch_entries.push((*namespace, payload.as_slice()));
+                }
+            }
+            if batch_entries.is_empty() {
+                return Vec::new();
+            }
+            let replies = engine.apply_batch(shard, slot, &batch_entries);
+            let mut out = vec![None; cmds.len()];
+            for (idx, reply) in opaque_indices.into_iter().zip(replies) {
+                if idx < out.len() {
+                    out[idx] = Some(reply);
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
 enum ActiveProposal {
     Single(PendingProposal),
     Batch(Vec<PendingProposal>),
@@ -1553,39 +2926,44 @@ enum ActiveProposal {
 impl ActiveProposal {
     fn is_cancelled(&self) -> bool {
         match self {
-            Self::Single(p) => p.reply.as_ref().is_none_or(oneshot::Sender::is_closed),
+            Self::Single(p) => p.reply.as_ref().is_some_and(ProposalReply::is_closed),
             Self::Batch(items) => items
                 .iter()
-                .all(|p| p.reply.as_ref().is_none_or(oneshot::Sender::is_closed)),
+                .all(|p| p.reply.as_ref().is_some_and(ProposalReply::is_closed)),
         }
     }
 
-    fn command(&self) -> Command {
+    fn into_pending(self) -> Vec<PendingProposal> {
         match self {
-            Self::Single(p) => p.command.clone(),
-            Self::Batch(items) => Command::Batch(items.iter().map(|p| p.command.clone()).collect()),
+            Self::Single(p) => vec![p],
+            Self::Batch(items) => items,
         }
     }
 
-    fn resolve(self, outcome: Outcome) {
+    fn resolve(self, slot: u64, outcome: Outcome, mut opaque_replies: Vec<Option<Vec<u8>>>) {
         match self {
             Self::Single(p) => {
                 if let Some(reply) = p.reply {
-                    let _ = reply.send(Ok(outcome));
+                    let opaque = opaque_replies.pop().flatten();
+                    reply.resolve(slot, outcome, opaque);
                 }
             }
             Self::Batch(items) => match outcome {
                 Outcome::Batch(outcomes) => {
+                    let mut op_iter = opaque_replies.into_iter();
                     for (pending, out) in items.into_iter().zip(outcomes) {
+                        let opaque = op_iter.next().flatten();
                         if let Some(reply) = pending.reply {
-                            let _ = reply.send(Ok(out));
+                            reply.resolve(slot, out, opaque);
                         }
                     }
                 }
                 other => {
+                    let mut op_iter = opaque_replies.into_iter();
                     for pending in items {
+                        let opaque = op_iter.next().flatten();
                         if let Some(reply) = pending.reply {
-                            let _ = reply.send(Ok(other.clone()));
+                            reply.resolve(slot, other.clone(), opaque);
                         }
                     }
                 }
@@ -1597,13 +2975,13 @@ impl ActiveProposal {
         match self {
             Self::Single(p) => {
                 if let Some(reply) = p.reply {
-                    let _ = reply.send(Err(make_err()));
+                    reply.send_err(make_err());
                 }
             }
             Self::Batch(items) => {
                 for pending in items {
                     if let Some(reply) = pending.reply {
-                        let _ = reply.send(Err(make_err()));
+                        reply.send_err(make_err());
                     }
                 }
             }
@@ -1619,7 +2997,7 @@ fn pop_next_live_proposal(
         .pop_front()
         .or_else(|| admit_queue.pop_front())
     {
-        if !next.reply.as_ref().is_some_and(oneshot::Sender::is_closed) {
+        if !next.reply.as_ref().is_some_and(ProposalReply::is_closed) {
             return Some(next);
         }
     }
@@ -1628,7 +3006,7 @@ fn pop_next_live_proposal(
 
 fn pop_next_batchable(queue: &mut VecDeque<PendingProposal>) -> Option<PendingProposal> {
     while let Some(front) = queue.front() {
-        if front.reply.as_ref().is_some_and(oneshot::Sender::is_closed) {
+        if front.reply.as_ref().is_some_and(ProposalReply::is_closed) {
             let _ = queue.pop_front();
             continue;
         }
@@ -1672,16 +3050,11 @@ fn pop_next_active_proposal(
     }
 }
 
-struct PersistJob {
-    id: WriteId,
-    delta: WalDelta,
-    crash_point: Option<DiskCrashPoint>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ShardTimerKind {
     Replica(TimerId),
     RetryActive,
+    FlushBatch,
 }
 
 #[derive(Default)]
@@ -1689,6 +3062,7 @@ struct ShardTimerQueue {
     heap: BinaryHeap<Reverse<(Instant, u64, ShardTimerKind)>>,
     next_seq: u64,
     retry_scheduled: bool,
+    batch_flush_scheduled: bool,
 }
 
 impl ShardTimerQueue {
@@ -1710,6 +3084,17 @@ impl ShardTimerQueue {
             .push(Reverse((due, self.next_seq, ShardTimerKind::RetryActive)));
     }
 
+    fn schedule_batch_flush(&mut self, delay: Duration) {
+        if self.batch_flush_scheduled {
+            return;
+        }
+        self.batch_flush_scheduled = true;
+        let due = Instant::now() + delay;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.heap
+            .push(Reverse((due, self.next_seq, ShardTimerKind::FlushBatch)));
+    }
+
     fn next_deadline(&self) -> Option<Instant> {
         self.heap.peek().map(|Reverse((at, _, _))| *at)
     }
@@ -1718,8 +3103,10 @@ impl ShardTimerQueue {
         let Reverse((due, _, _)) = *self.heap.peek()?;
         if due <= now {
             let Reverse((_, _, kind)) = self.heap.pop()?;
-            if kind == ShardTimerKind::RetryActive {
-                self.retry_scheduled = false;
+            match kind {
+                ShardTimerKind::RetryActive => self.retry_scheduled = false,
+                ShardTimerKind::FlushBatch => self.batch_flush_scheduled = false,
+                ShardTimerKind::Replica(_) => {}
             }
             Some(kind)
         } else {
@@ -1731,7 +3118,9 @@ impl ShardTimerQueue {
 struct ShardDriverState {
     control_queue: VecDeque<PendingProposal>,
     admit_queue: VecDeque<PendingProposal>,
-    active_proposal: Option<ActiveProposal>,
+    in_flight: BTreeMap<ProposalId, ActiveProposal>,
+    read_waiters: BTreeMap<ReadId, PendingReadWaiter>,
+    next_read_seq: u64,
     compact_waiters: Vec<PendingCompact>,
     timers: ShardTimerQueue,
     auto_compact_target: u64,
@@ -1742,10 +3131,36 @@ impl ShardDriverState {
         Self {
             control_queue: VecDeque::new(),
             admit_queue: VecDeque::new(),
-            active_proposal: None,
+            in_flight: BTreeMap::new(),
+            read_waiters: BTreeMap::new(),
+            next_read_seq: 0,
             compact_waiters: Vec::new(),
             timers: ShardTimerQueue::default(),
             auto_compact_target: 0,
+        }
+    }
+
+    fn next_is_reconfig(&self) -> bool {
+        self.control_queue
+            .front()
+            .or_else(|| self.admit_queue.front())
+            .is_some_and(|p| p.command.is_reconfiguration())
+    }
+
+    fn has_queued_proposals(&self) -> bool {
+        !self.control_queue.is_empty() || !self.admit_queue.is_empty()
+    }
+
+    fn requeue_front(&mut self, active: ActiveProposal) {
+        for item in active.into_pending().into_iter().rev() {
+            if item.reply.as_ref().is_some_and(ProposalReply::is_closed) {
+                continue;
+            }
+            if matches!(item.command, Command::Admit { .. }) {
+                self.admit_queue.push_front(item);
+            } else {
+                self.control_queue.push_front(item);
+            }
         }
     }
 
@@ -1765,8 +3180,11 @@ impl ShardDriverState {
     }
 
     fn fail_proposals_not_voter(&mut self, shard: usize) {
-        if let Some(active) = self.active_proposal.take() {
+        for (_, active) in mem::take(&mut self.in_flight) {
             active.fail(|| ClusterError::NotVoter(shard));
+        }
+        for (_, waiter) in mem::take(&mut self.read_waiters) {
+            waiter.send_err(ClusterError::NotVoter(shard));
         }
         for pending in self
             .control_queue
@@ -1774,14 +3192,17 @@ impl ShardDriverState {
             .chain(self.admit_queue.drain(..))
         {
             if let Some(reply) = pending.reply {
-                let _ = reply.send(Err(ClusterError::NotVoter(shard)));
+                reply.send_err(ClusterError::NotVoter(shard));
             }
         }
     }
 
     fn halt_all(&mut self) {
-        if let Some(active) = self.active_proposal.take() {
+        for (_, active) in mem::take(&mut self.in_flight) {
             active.fail(|| ClusterError::Halted);
+        }
+        for (_, waiter) in mem::take(&mut self.read_waiters) {
+            waiter.send_err(ClusterError::Halted);
         }
         for pending in self
             .control_queue
@@ -1789,7 +3210,7 @@ impl ShardDriverState {
             .chain(self.admit_queue.drain(..))
         {
             if let Some(reply) = pending.reply {
-                let _ = reply.send(Err(ClusterError::Halted));
+                reply.send_err(ClusterError::Halted);
             }
         }
         for waiter in self.compact_waiters.drain(..) {
@@ -1802,33 +3223,32 @@ fn enqueue_shard_proposal(
     node: &NodeInner,
     shard: usize,
     command: Command,
-    reply: oneshot::Sender<Result<Outcome, ClusterError>>,
+    reply: ProposalReply,
     replica: &Replica,
     driver: &mut ShardDriverState,
 ) {
     if !replica.can_vote() {
-        let _ = reply.send(Err(ClusterError::NotVoter(shard)));
+        reply.send_err(ClusterError::NotVoter(shard));
         return;
     }
-    node.last_activity_ms.fetch_add(1, Ordering::Relaxed);
     let is_admit = matches!(command, Command::Admit { .. });
     if is_admit && driver.admit_queue.len() >= node.max_pending_admits {
-        let _ = reply.send(Err(ClusterError::AdmissionBackpressure));
+        reply.send_err(ClusterError::AdmissionBackpressure);
         return;
     }
     let pending = PendingProposal {
         command,
         reply: Some(reply),
     };
-    if is_admit {
+    if is_admit || matches!(pending.command, Command::OpaqueLog { .. }) {
         driver.admit_queue.push_back(pending);
     } else {
         driver.control_queue.push_back(pending);
     }
 }
 
-/// Greedily drain ready `Propose` inputs from `rx` into the shard queues so idle
-/// bursts immediately launch as one `Command::Batch` instead of single-slot rounds.
+/// Greedily drain ready `Propose` inputs from `rx` into the shard queues so bursts
+/// coalesce into `Command::Batch` and fill the Multi-Paxos pipeline window.
 fn drain_ready_proposals(
     rx: &mut mpsc::Receiver<ShardInput>,
     deferred: &mut VecDeque<ShardInput>,
@@ -1853,10 +3273,75 @@ fn drain_ready_proposals(
     }
 }
 
+/// Launch queued proposals into available Multi-Paxos pipeline slots (up to `pipeline_window`).
+///
+/// While a disk write is already in flight (`replica.has_pending_write()`), incoming proposals
+/// intentionally stay in `driver.admit_queue` / `control_queue` so concurrent arrivals coalesce
+/// into a single `Command::Batch` slot as soon as the disk write finishes instead of fragmenting
+/// into single-operation slots.
 #[expect(
-    clippy::too_many_lines,
-    reason = "single-task voter shard loop coordinates dedicated WAL writer, timer wheel, and biased select"
+    clippy::too_many_arguments,
+    reason = "pipelined launch helper coordinates rx draining, batch coalescing, and replica submission"
 )]
+fn launch_pipelined_proposals(
+    rx: &mut mpsc::Receiver<ShardInput>,
+    deferred: &mut VecDeque<ShardInput>,
+    node: &NodeInner,
+    shard: usize,
+    replica: &mut Replica,
+    driver: &mut ShardDriverState,
+    force_flush: bool,
+    out: &mut Vec<Action>,
+) {
+    while replica.can_vote() && !replica.has_pending_write() && driver.has_queued_proposals() {
+        let is_reconfig = driver.next_is_reconfig();
+        let next_is_recover = driver
+            .control_queue
+            .front()
+            .is_some_and(|p| matches!(p.command, Command::Recover { .. }));
+        if !next_is_recover && !replica.can_accept_pipeline(is_reconfig) {
+            break;
+        }
+        drain_ready_proposals(rx, deferred, node, shard, replica, driver);
+        // Micro-linger (~1.5 ms) for small admit-only batches on a steady leader so concurrent
+        // local + leader-forwarded TCP arrivals coalesce into one full Command::Batch slot
+        // instead of fragmenting into tiny slots. Control commands and batches >= 32 launch
+        // immediately with zero wait.
+        if !force_flush
+            && driver.control_queue.is_empty()
+            && replica.is_steady_leader()
+            && driver.admit_queue.len() < BATCH_IMMEDIATE_THRESHOLD
+        {
+            driver.timers.schedule_batch_flush(BATCH_COALESCE_DELAY);
+            break;
+        }
+        let Some((active, cmd)) =
+            pop_next_active_proposal(&mut driver.control_queue, &mut driver.admit_queue)
+        else {
+            break;
+        };
+        let proposal_id = replica.allocate_proposal_id();
+        driver.in_flight.insert(proposal_id, active);
+        out.extend(replica.step(Event::ProposeWithId {
+            proposal_id,
+            command: cmd,
+        }));
+        // Non-steady or reconfig rounds accept only 1 slot until steady_ballot is established,
+        // and any emitted disk persist stops launching so arrivals coalesce during the fsync.
+        if !replica.is_steady_leader() || replica.has_pending_write() {
+            break;
+        }
+    }
+}
+
+fn timer_kind_to_input(kind: ShardTimerKind) -> ShardInput {
+    match kind {
+        ShardTimerKind::Replica(id) => ShardInput::Event(Event::Timeout(id)),
+        ShardTimerKind::RetryActive => ShardInput::RetryActive,
+        ShardTimerKind::FlushBatch => ShardInput::FlushBatch,
+    }
+}
+
 async fn run_voter_shard(
     node: Arc<NodeInner>,
     shard: usize,
@@ -1865,26 +3350,9 @@ async fn run_voter_shard(
     mut rx: mpsc::Receiver<ShardInput>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let self_tx = node.shards[&shard].clone();
     let mut driver = ShardDriverState::new();
     let mut deferred_inputs: VecDeque<ShardInput> = VecDeque::new();
-
-    // Dedicated per-shard blocking disk writer thread: preserves strict FIFO WAL order
-    // and eliminates per-Action::Persist `tokio::spawn` + `spawn_blocking` churn.
-    let (persist_tx, mut persist_rx) = mpsc::unbounded_channel::<PersistJob>();
     let (persist_done_tx, mut persist_done_rx) = mpsc::unbounded_channel::<Event>();
-    let writer_disk = Arc::clone(&disk);
-    let writer_handle = spawn_blocking(move || {
-        while let Some(job) = persist_rx.blocking_recv() {
-            let ev = match writer_disk.persist(&job.delta, job.crash_point) {
-                Ok(_) => Event::Persisted(job.id),
-                Err(_) => Event::StorageFailed(job.id),
-            };
-            if persist_done_tx.send(ev).is_err() {
-                break;
-            }
-        }
-    });
 
     loop {
         if *shutdown.borrow() {
@@ -1895,10 +3363,7 @@ async fn run_voter_shard(
         } else if let Some(queued) = deferred_inputs.pop_front() {
             queued
         } else if let Some(timer_kind) = driver.timers.pop_due(Instant::now()) {
-            match timer_kind {
-                ShardTimerKind::Replica(id) => ShardInput::Event(Event::Timeout(id)),
-                ShardTimerKind::RetryActive => ShardInput::RetryActive,
-            }
+            timer_kind_to_input(timer_kind)
         } else if let Some(next_due) = driver.timers.next_deadline() {
             tokio::select! {
                 biased;
@@ -1916,10 +3381,7 @@ async fn run_voter_shard(
                     let Some(kind) = driver.timers.pop_due(Instant::now()) else {
                         continue;
                     };
-                    match kind {
-                        ShardTimerKind::Replica(id) => ShardInput::Event(Event::Timeout(id)),
-                        ShardTimerKind::RetryActive => ShardInput::RetryActive,
-                    }
+                    timer_kind_to_input(kind)
                 }
                 item = rx.recv() => match item {
                     Some(item) => item,
@@ -1946,6 +3408,19 @@ async fn run_voter_shard(
             }
         };
 
+        if matches!(input, ShardInput::Propose { .. })
+            && driver.in_flight.is_empty()
+            && !replica.has_pending_write()
+            && rx.is_empty()
+        {
+            // Yield once (~10 us) when waking from idle so concurrent local + forwarded tasks
+            // already scheduled in this poll cycle coalesce into one Command::Batch.
+            yield_now().await;
+        }
+
+        if matches!(input, ShardInput::Shutdown) {
+            break;
+        }
         let Some(actions) = handle_shard_input(
             input,
             &mut rx,
@@ -1962,8 +3437,8 @@ async fn run_voter_shard(
         if process_replica_actions(
             &node,
             shard,
-            &persist_tx,
-            &self_tx,
+            &disk,
+            &persist_done_tx,
             &mut rx,
             &mut deferred_inputs,
             actions,
@@ -1972,35 +3447,40 @@ async fn run_voter_shard(
         ) {
             break;
         }
+        set_known_leader(&node, shard, replica.leader_hint());
     }
-
-    drop(persist_tx);
-    let _ = writer_handle.await;
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "shard proposal helper coordinates batch draining, deferred queue, and replica state"
+    reason = "shard proposal helper coordinates batch draining, deferred queue, and pipelined replica state"
 )]
 fn handle_shard_propose(
     node: &NodeInner,
     shard: usize,
     command: Command,
-    reply: oneshot::Sender<Result<Outcome, ClusterError>>,
+    reply: ProposalReply,
     rx: &mut mpsc::Receiver<ShardInput>,
     deferred: &mut VecDeque<ShardInput>,
     replica: &mut Replica,
     driver: &mut ShardDriverState,
 ) -> Option<Vec<Action>> {
     enqueue_shard_proposal(node, shard, command, reply, replica, driver);
-    if driver.active_proposal.is_none() {
-        drain_ready_proposals(rx, deferred, node, shard, replica, driver);
-        let (next, cmd) =
-            pop_next_active_proposal(&mut driver.control_queue, &mut driver.admit_queue)?;
-        driver.active_proposal = Some(next);
-        Some(replica.step(Event::Propose(cmd)))
-    } else {
+    let mut actions = Vec::new();
+    launch_pipelined_proposals(
+        rx,
+        deferred,
+        node,
+        shard,
+        replica,
+        driver,
+        false,
+        &mut actions,
+    );
+    if actions.is_empty() {
         None
+    } else {
+        Some(actions)
     }
 }
 
@@ -2037,7 +3517,7 @@ fn build_shard_topology(
         steady_leader: replica.steady_leader().map(|b| (b.counter, b.node)),
         control_queue_len: driver.control_queue.len(),
         admit_queue_len: driver.admit_queue.len(),
-        has_active_proposal: driver.active_proposal.is_some(),
+        has_active_proposal: !driver.in_flight.is_empty(),
         chats_count,
         ownership_by_node,
         draining_chats,
@@ -2068,6 +3548,19 @@ fn handle_shard_input(
             let _ = reply.send(build_chat_view(replica, &key));
             None
         }
+        ShardInput::ListOwnedChats { node_id, reply } => {
+            let owned = replica
+                .machine()
+                .chats()
+                .filter_map(|(key, chat)| {
+                    chat.owner.and_then(|owner| {
+                        (owner.worker.node == node_id).then(|| (key.clone(), owner))
+                    })
+                })
+                .collect();
+            let _ = reply.send(owned);
+            None
+        }
         ShardInput::LogLen(reply) => {
             let _ = reply.send(replica.log().len());
             None
@@ -2085,6 +3578,7 @@ fn handle_shard_input(
             let _ = reply.send(build_shard_topology(shard, disk, replica, driver));
             None
         }
+        ShardInput::Shutdown => None,
         ShardInput::Compact { up_to_slot, reply } => {
             let target = up_to_slot.min(replica.last_slot());
             if target <= replica.base_slot() {
@@ -2100,37 +3594,62 @@ fn handle_shard_input(
         ShardInput::Propose { command, reply } => {
             handle_shard_propose(node, shard, command, reply, rx, deferred, replica, driver)
         }
-        ShardInput::BackgroundBarrier => {
-            if replica.can_vote()
-                && driver.active_proposal.is_none()
-                && driver.control_queue.is_empty()
-                && driver.admit_queue.is_empty()
-            {
-                driver.active_proposal = Some(ActiveProposal::Single(PendingProposal {
-                    command: Command::Barrier,
-                    reply: None,
-                }));
-                Some(replica.step(Event::Propose(Command::Barrier)))
-            } else {
-                None
+        ShardInput::ReadChatQuorum { key, reply } => {
+            if !replica.can_vote() {
+                let _ = reply.send(Err(ClusterError::NotVoter(shard)));
+                return None;
             }
+            let now_ticks =
+                u64::try_from(node.started_at.elapsed().as_millis()).unwrap_or(u64::MAX) / TICK_MS;
+            let mut actions = replica.step(Event::Tick(now_ticks));
+            driver.next_read_seq = driver.next_read_seq.saturating_add(1);
+            let read_id = ReadId::new(replica.worker(), driver.next_read_seq);
+            driver
+                .read_waiters
+                .insert(read_id, PendingReadWaiter::Chat { key, reply });
+            actions.extend(replica.step(Event::ReadIndex(read_id)));
+            Some(actions)
         }
-        ShardInput::RetryActive => {
+        ShardInput::QueryOpaque { request, reply } => {
+            if !replica.can_vote() {
+                let _ = reply.send(Err(ClusterError::NotVoter(shard)));
+                return None;
+            }
+            let now_ticks =
+                u64::try_from(node.started_at.elapsed().as_millis()).unwrap_or(u64::MAX) / TICK_MS;
+            let mut actions = replica.step(Event::Tick(now_ticks));
+            driver.next_read_seq = driver.next_read_seq.saturating_add(1);
+            let read_id = ReadId::new(replica.worker(), driver.next_read_seq);
+            driver
+                .read_waiters
+                .insert(read_id, PendingReadWaiter::Opaque { request, reply });
+            actions.extend(replica.step(Event::ReadIndex(read_id)));
+            Some(actions)
+        }
+        ShardInput::TransferLeadership { target } => {
+            Some(replica.step(Event::TransferLeadership(target)))
+        }
+        ShardInput::RetryActive | ShardInput::FlushBatch => {
             if !replica.can_vote() {
                 driver.fail_proposals_not_voter(shard);
                 return None;
             }
-            let active = driver.active_proposal.as_ref()?;
-            if active.is_cancelled() {
-                driver.active_proposal = None;
-                drain_ready_proposals(rx, deferred, node, shard, replica, driver);
-                let (next, cmd) =
-                    pop_next_active_proposal(&mut driver.control_queue, &mut driver.admit_queue)?;
-                driver.active_proposal = Some(next);
-                Some(replica.step(Event::Propose(cmd)))
+            let force_flush = matches!(input, ShardInput::FlushBatch);
+            let mut actions = Vec::new();
+            launch_pipelined_proposals(
+                rx,
+                deferred,
+                node,
+                shard,
+                replica,
+                driver,
+                force_flush,
+                &mut actions,
+            );
+            if actions.is_empty() {
+                None
             } else {
-                let cmd = active.command();
-                Some(replica.step(Event::Propose(cmd)))
+                Some(actions)
             }
         }
         ShardInput::Event(ev) => {
@@ -2160,6 +3679,18 @@ fn handle_shard_input(
                     driver.auto_compact_target = target;
                     actions.extend(replica.step(Event::Compact(target)));
                 }
+                if !replica.has_pending_write() && driver.has_queued_proposals() {
+                    launch_pipelined_proposals(
+                        rx,
+                        deferred,
+                        node,
+                        shard,
+                        replica,
+                        driver,
+                        false,
+                        &mut actions,
+                    );
+                }
             }
             Some(actions)
         }
@@ -2168,30 +3699,59 @@ fn handle_shard_input(
 
 fn spawn_gossip_broadcast(node: Arc<NodeInner>) {
     tokio::spawn(async move {
-        let peers = node.membership.snapshot();
-        let shard_voters = node.membership.shard_voters_snapshot();
-        for peer in &peers {
-            if peer.node_id == node.worker.node || is_blocked(&node, peer.node_id) {
-                continue;
-            }
-            let _ = send_frame_to_peer(
-                &node,
-                peer.node_id,
-                WireFrame::SwimGossip {
-                    peers: peers.clone(),
-                    shard_voters: shard_voters.clone(),
-                },
-            )
-            .await;
-        }
+        broadcast_gossip_now(&node).await;
     });
+}
+
+async fn broadcast_gossip_now(node: &Arc<NodeInner>) {
+    let peers = node.membership.snapshot();
+    let shard_voters = node.membership.shard_voters_snapshot();
+    let leader_hints = known_leaders_snapshot(node);
+    for peer in &peers {
+        if peer.node_id == node.worker.node || is_blocked(node, peer.node_id) {
+            continue;
+        }
+        let _ = send_frame_to_peer(
+            node,
+            peer.node_id,
+            WireFrame::SwimGossip {
+                peers: peers.clone(),
+                shard_voters: shard_voters.clone(),
+                leader_hints: leader_hints.clone(),
+            },
+        )
+        .await;
+    }
+}
+
+async fn run_tls_reload_loop(
+    reloader: Arc<ReloadableTlsMaterial>,
+    interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            () = sleep(interval) => {
+                match reloader.reload_from_files() {
+                    Ok(Some(tls_gen)) => {
+                        debug!(tls_generation = tls_gen, "hot-reloaded mTLS certificates from disk");
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        debug!(error = %err, "mTLS hot-reload failed; retaining active valid certificates");
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn dispatch_send_action(
     node: &Arc<NodeInner>,
     shard: usize,
     config_version: u64,
-    self_tx: &mpsc::Sender<ShardInput>,
+    deferred: &mut VecDeque<ShardInput>,
     to: NodeId,
     message: Message,
 ) {
@@ -2201,24 +3761,24 @@ fn dispatch_send_action(
     {
         return;
     }
+    // Loopback directly onto the local shard queue (0 tokio::spawn, 0 channel hops).
     if to == node.worker.node {
-        let tx = self_tx.clone();
-        let from = node.worker.node;
-        tokio::spawn(async move {
-            let _ = tx
-                .send(ShardInput::Event(Event::Received { from, message }))
-                .await;
-        });
+        deferred.push_back(ShardInput::Event(Event::Received {
+            from: node.worker.node,
+            message,
+        }));
+        return;
+    }
+    if is_blocked(node, to) {
         return;
     }
     let payload = encode_message(&message);
-    let single = WireFrame::ReplicaPacket {
-        shard,
-        config_version,
-        payload: payload.clone(),
-    };
-    let frames = if encode_frame(&single, node.max_frame_bytes).is_ok() {
-        vec![single]
+    let frames = if payload.len().saturating_add(24) <= node.max_frame_bytes {
+        vec![WireFrame::ReplicaPacket {
+            shard,
+            config_version,
+            payload,
+        }]
     } else {
         let transfer_id = node.next_transfer_id.fetch_add(1, Ordering::Relaxed);
         build_chunk_frames(
@@ -2229,6 +3789,27 @@ fn dispatch_send_action(
             &payload,
         )
     };
+    // Zero-spawn fast path: enqueue directly onto the peer's priority lane if connected and ready.
+    if frames.len() == 1 {
+        let existing_lane = node
+            .peers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&to)
+            .map(|p| p.lane_for(&frames[0]).clone());
+        if let Some(lane) = existing_lane {
+            match lane.try_send(frames[0].clone()) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Full(frame)) => {
+                    tokio::spawn(async move {
+                        let _ = lane.send(frame).await;
+                    });
+                    return;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        }
+    }
     let node_ref = Arc::clone(node);
     tokio::spawn(async move {
         for frame in frames {
@@ -2246,8 +3827,8 @@ fn build_chunk_frames(
     config_version: u64,
     payload: &[u8],
 ) -> Vec<WireFrame> {
-    // JSON encodes each byte in Vec<u8> as up to 4 bytes ("255,"), with <= 256 bytes of envelope.
-    let chunk_size = (max_frame_bytes.saturating_sub(256) / 4).clamp(1, 128 * 1024);
+    // Binary Wire v3 stores raw chunk bytes directly with <= 64 bytes of envelope.
+    let chunk_size = max_frame_bytes.saturating_sub(128).clamp(1, 512 * 1024);
     let total_chunks = u32::try_from(payload.len().div_ceil(chunk_size).max(1)).unwrap_or(u32::MAX);
     payload
         .chunks(chunk_size)
@@ -2265,13 +3846,14 @@ fn build_chunk_frames(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "replica action dispatcher owns writer channel, timer queue, rx batch draining, and replica state"
+    clippy::too_many_lines,
+    reason = "replica action dispatcher owns shared disk pool submission, pipelined in-flight map, ReadIndex waiters, and timer queue"
 )]
 fn process_replica_actions(
     node: &Arc<NodeInner>,
     shard: usize,
-    persist_tx: &mpsc::UnboundedSender<PersistJob>,
-    self_tx: &mpsc::Sender<ShardInput>,
+    disk: &Arc<DiskReplicaStore>,
+    persist_done_tx: &mpsc::UnboundedSender<Event>,
     rx: &mut mpsc::Receiver<ShardInput>,
     deferred: &mut VecDeque<ShardInput>,
     mut actions: Vec<Action>,
@@ -2287,25 +3869,37 @@ fn process_replica_actions(
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .take();
-                let _ = persist_tx.send(PersistJob {
+                let _ = node.disk_pool.submit(DiskPoolJob {
+                    shard,
+                    store: Arc::clone(disk),
                     id,
                     delta,
                     crash_point,
+                    done_tx: persist_done_tx.clone(),
                 });
             }
             Action::Send { to, message } => {
-                dispatch_send_action(node, shard, replica.config_version(), self_tx, to, message);
+                dispatch_send_action(node, shard, replica.config_version(), deferred, to, message);
             }
             Action::Schedule { id, after } => {
                 let delay = Duration::from_millis(after.saturating_mul(TICK_MS));
                 driver.timers.schedule_replica(id, delay);
             }
             Action::Applied {
+                slot,
+                proposal_id,
                 command,
                 outcome,
                 local,
-                ..
             } => {
+                let opaque_replies = node
+                    .opaque_engine
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .map_or_else(Vec::new, |engine| {
+                        apply_opaque_command(engine.as_ref(), shard, slot, &command)
+                    });
                 if command.is_reconfiguration() {
                     node.membership.set_shard_voters(
                         shard,
@@ -2315,18 +3909,22 @@ fn process_replica_actions(
                     spawn_gossip_broadcast(Arc::clone(node));
                 }
                 if local {
-                    if let Some(active) = driver.active_proposal.take() {
-                        active.resolve(outcome);
+                    if let Some(active) = driver.in_flight.remove(&proposal_id) {
+                        active.resolve(slot, outcome, opaque_replies);
                     }
                     if replica.can_vote() {
-                        drain_ready_proposals(rx, deferred, node, shard, replica, driver);
-                        if let Some((next, cmd)) = pop_next_active_proposal(
-                            &mut driver.control_queue,
-                            &mut driver.admit_queue,
-                        ) {
-                            driver.active_proposal = Some(next);
-                            queue.extend(replica.step(Event::Propose(cmd)));
-                        }
+                        let mut launched = Vec::new();
+                        launch_pipelined_proposals(
+                            rx,
+                            deferred,
+                            node,
+                            shard,
+                            replica,
+                            driver,
+                            false,
+                            &mut launched,
+                        );
+                        queue.extend(launched);
                     } else {
                         driver.fail_proposals_not_voter(shard);
                     }
@@ -2337,23 +3935,72 @@ fn process_replica_actions(
                     driver.fail_proposals_not_voter(shard);
                     continue;
                 }
-                let cancelled = driver
-                    .active_proposal
-                    .as_ref()
-                    .is_none_or(ActiveProposal::is_cancelled);
-                if cancelled {
-                    driver.active_proposal = None;
-                    drain_ready_proposals(rx, deferred, node, shard, replica, driver);
-                    if let Some((next, cmd)) =
-                        pop_next_active_proposal(&mut driver.control_queue, &mut driver.admit_queue)
+                // Identify exact dropped in-flight proposals via `replica.has_proposal(pid)` and
+                // requeue any still-live callers cleanly.
+                let dropped_ids: Vec<ProposalId> = driver
+                    .in_flight
+                    .keys()
+                    .copied()
+                    .filter(|&pid| !replica.has_proposal(pid))
+                    .collect();
+                let mut requeued = false;
+                for pid in dropped_ids {
+                    if let Some(active) = driver.in_flight.remove(&pid)
+                        && !active.is_cancelled()
                     {
-                        driver.active_proposal = Some(next);
-                        queue.extend(replica.step(Event::Propose(cmd)));
+                        driver.requeue_front(active);
+                        requeued = true;
                     }
-                } else {
+                }
+                if requeued {
                     driver
                         .timers
                         .schedule_retry(Duration::from_millis(TICK_MS * 2));
+                } else {
+                    let mut launched = Vec::new();
+                    launch_pipelined_proposals(
+                        rx,
+                        deferred,
+                        node,
+                        shard,
+                        replica,
+                        driver,
+                        false,
+                        &mut launched,
+                    );
+                    queue.extend(launched);
+                }
+            }
+            Action::ReadReady { read_id, at_slot } => {
+                if let Some(waiter) = driver.read_waiters.remove(&read_id) {
+                    match waiter {
+                        PendingReadWaiter::Chat { key, reply } => {
+                            let view = key.as_ref().and_then(|k| build_chat_view(replica, k));
+                            let _ = reply.send(Ok(view));
+                        }
+                        PendingReadWaiter::Opaque { request, reply } => {
+                            let res = match node
+                                .opaque_engine
+                                .read()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .as_ref()
+                            {
+                                Some(engine) => {
+                                    engine.query(shard, at_slot, &request).map_err(|message| {
+                                        ClusterError::Rejected {
+                                            code: "opaque_query_error".into(),
+                                            message,
+                                        }
+                                    })
+                                }
+                                None => Err(ClusterError::Rejected {
+                                    code: "no_opaque_engine".into(),
+                                    message: "node has no OpaqueStateEngine attached".into(),
+                                }),
+                            };
+                            let _ = reply.send(res);
+                        }
+                    }
                 }
             }
             Action::Halted => {
@@ -2367,7 +4014,7 @@ fn process_replica_actions(
 
 async fn run_accept_loop(
     node: Arc<NodeInner>,
-    listener: TcpListener,
+    listener: Box<dyn PeerListener>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     loop {
@@ -2396,17 +4043,20 @@ fn validate_inbound_hello(
     node: &NodeInner,
     verified_node_id: NodeId,
     hello: WireFrame,
-) -> Result<PeerRecord, (&'static str, &'static str)> {
+) -> Result<(PeerRecord, u16, u64), (&'static str, &'static str)> {
     let WireFrame::Hello {
         cluster_id,
         node_id,
         boot_id,
         listen_addr,
-        protocol_version,
+        min_supported_version,
+        max_supported_version,
+        capabilities_bits,
         config_version,
         role,
         free_capacity,
         capabilities,
+        ..
     } = hello
     else {
         return Err(("expected_hello", "first frame must be Hello"));
@@ -2420,52 +4070,90 @@ fn validate_inbound_hello(
     if cluster_id != node.cluster_id {
         return Err(("foreign_cluster", "cluster_id mismatch"));
     }
-    if protocol_version != WIRE_VERSION || config_version != node.config_version {
+    let Some(negotiated_version) = negotiate_wire_version(
+        MIN_SUPPORTED_WIRE_VERSION,
+        MAX_SUPPORTED_WIRE_VERSION,
+        min_supported_version,
+        max_supported_version,
+    ) else {
         return Err((
             "incompatible_version",
-            "protocol or config version mismatch",
+            "no mutually supported wire protocol version",
+        ));
+    };
+    let live_cfg_ver = node
+        .membership
+        .config_version_for_shard(0)
+        .max(node.config_version);
+    if config_version == 0 || config_version > live_cfg_ver {
+        return Err((
+            "incompatible_version",
+            "cluster config version incompatible with live cluster state",
         ));
     }
-    Ok(PeerRecord {
-        node_id,
-        boot_id,
-        addr: listen_addr,
-        role,
-        state: PeerState::Alive,
-        incarnation: 1,
-        free_capacity,
-        capabilities,
-    })
+    let negotiated_caps = capabilities_bits & DEFAULT_WIRE_CAPABILITIES;
+    Ok((
+        PeerRecord {
+            node_id,
+            boot_id,
+            addr: listen_addr,
+            role,
+            state: PeerState::Alive,
+            incarnation: 1,
+            free_capacity,
+            capabilities,
+        },
+        negotiated_version,
+        negotiated_caps,
+    ))
 }
 
 async fn handle_inbound_connection(
     node: Arc<NodeInner>,
-    stream: TcpStream,
+    stream: BoxedPeerStream,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), ClusterError> {
-    let mut tls_stream = node.tls_acceptor.accept(stream).await?;
+    let Ok(handshake_permit) = Arc::clone(&node.inbound_handshake_sem).try_acquire_owned() else {
+        return Err(ClusterError::Rejected {
+            code: "too_many_handshakes".into(),
+            message: "inbound handshake concurrency limit reached".into(),
+        });
+    };
+    let hs_timeout = node.handshake_timeout;
+    let mut tls_stream = timeout(hs_timeout, node.tls_acceptor.accept(stream))
+        .await
+        .map_err(|_| ClusterError::Unknown)??;
     let (_, server_conn) = tls_stream.get_ref();
     let verified_node_id = extract_verified_node_id(server_conn.peer_certificates())?;
 
-    let hello = read_frame(&mut tls_stream, node.max_frame_bytes).await?;
-    let peer = match validate_inbound_hello(&node, verified_node_id, hello) {
-        Ok(peer) => peer,
-        Err((code, message)) => {
-            let _ = write_frame(
-                &mut tls_stream,
-                &WireFrame::Reject {
+    let hello = timeout(
+        hs_timeout,
+        read_frame(&mut tls_stream, node.max_frame_bytes),
+    )
+    .await
+    .map_err(|_| ClusterError::Unknown)??;
+    let (peer, negotiated_version, negotiated_caps) =
+        match validate_inbound_hello(&node, verified_node_id, hello) {
+            Ok(ok) => ok,
+            Err((code, message)) => {
+                let _ = timeout(
+                    hs_timeout,
+                    write_frame(
+                        &mut tls_stream,
+                        &WireFrame::Reject {
+                            code: code.into(),
+                            message: message.into(),
+                        },
+                        node.max_frame_bytes,
+                    ),
+                )
+                .await;
+                return Err(ClusterError::Rejected {
                     code: code.into(),
                     message: message.into(),
-                },
-                node.max_frame_bytes,
-            )
-            .await;
-            return Err(ClusterError::Rejected {
-                code: code.into(),
-                message: message.into(),
-            });
-        }
-    };
+                });
+            }
+        };
     if is_blocked(&node, peer.node_id) {
         return Err(ClusterError::Unknown);
     }
@@ -2474,28 +4162,38 @@ async fn handle_inbound_connection(
     let peer_role = peer.role;
     let peer_addr = peer.addr;
     node.membership.merge_peer(peer);
+    let _ = node.membership.mark_alive(peer_id);
+    clear_peer_suspicion_and_backoff(&node, peer_id);
     let live_cfg_ver = node
         .membership
         .config_version_for_shard(0)
         .max(node.config_version);
-    write_frame(
-        &mut tls_stream,
-        &WireFrame::JoinAck {
-            cluster_id: node.cluster_id.clone(),
-            config_version: live_cfg_ver,
-            role: node.role,
-            voters: node.membership.voters_for_shard(0),
-            shard_voters: node.membership.shard_voters_snapshot(),
-            peers: node.membership.snapshot(),
-        },
-        node.max_frame_bytes,
+    timeout(
+        hs_timeout,
+        write_frame(
+            &mut tls_stream,
+            &WireFrame::JoinAck {
+                cluster_id: node.cluster_id.clone(),
+                negotiated_version,
+                capabilities_bits: negotiated_caps,
+                config_version: live_cfg_ver,
+                role: node.role,
+                voters: node.membership.voters_for_shard(0),
+                shard_voters: node.membership.shard_voters_snapshot(),
+                leader_hints: known_leaders_snapshot(&node),
+                peers: node.membership.snapshot(),
+            },
+            node.max_frame_bytes,
+        ),
     )
-    .await?;
+    .await
+    .map_err(|_| ClusterError::Unknown)??;
+    drop(handshake_permit);
 
     let (reader, writer) = split(tls_stream);
-    let (conn_id, rx, evict_rx) = register_peer_channel(&node, peer_id, peer_addr);
+    let (conn_id, control_rx, bulk_rx, evict_rx) = register_peer_channel(&node, peer_id, peer_addr);
     drive_peer_io(
-        node, peer_id, peer_role, conn_id, rx, evict_rx, reader, writer, shutdown,
+        node, peer_id, peer_role, conn_id, control_rx, bulk_rx, evict_rx, reader, writer, shutdown,
     )
     .await;
     Ok(())
@@ -2526,7 +4224,7 @@ async fn ensure_peer_connection(
     let stale = {
         let mut peers = node.peers.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(existing) = peers.get(&peer_id) {
-            if !existing.tx.is_closed() && existing.addr == addr {
+            if !existing.is_closed() && existing.addr == addr {
                 return Ok(());
             }
             if existing.addr == addr {
@@ -2541,11 +4239,16 @@ async fn ensure_peer_connection(
     if let Some(stale) = stale {
         let _ = stale.evict_tx.send(true);
     }
-    let tcp = timeout(Duration::from_millis(500), TcpStream::connect(addr))
+    let hs_timeout = node.handshake_timeout;
+    let connect_timeout = Duration::from_millis(500).min(hs_timeout);
+    let tcp = timeout(connect_timeout, node.transport.connect(addr))
         .await
         .map_err(|_| ClusterError::Unknown)??;
-    let sni = peer_server_name(&node.server_dns_name)?;
-    let mut tls_stream = node.tls_connector.connect(sni, tcp).await?;
+    let dns_template = node.tls_reloader.server_dns_name();
+    let sni = peer_server_name_for_node(&dns_template, peer_id)?;
+    let mut tls_stream = timeout(hs_timeout, node.tls_connector.connect(sni, tcp))
+        .await
+        .map_err(|_| ClusterError::Unknown)??;
     let (_, client_conn) = tls_stream.get_ref();
     let verified = extract_verified_node_id(client_conn.peer_certificates())?;
     if verified != peer_id {
@@ -2555,49 +4258,67 @@ async fn ensure_peer_connection(
         });
     }
     let me = node.membership.self_record();
-    write_frame(
-        &mut tls_stream,
-        &WireFrame::Hello {
-            cluster_id: node.cluster_id.clone(),
-            node_id: node.worker.node,
-            boot_id: node.worker.boot,
-            listen_addr: node.listen_addr,
-            protocol_version: WIRE_VERSION,
-            config_version: node.config_version,
-            role: node.role,
-            free_capacity: me.free_capacity,
-            capabilities: me.capabilities,
-        },
-        node.max_frame_bytes,
+    timeout(
+        hs_timeout,
+        write_frame(
+            &mut tls_stream,
+            &WireFrame::Hello {
+                cluster_id: node.cluster_id.clone(),
+                node_id: node.worker.node,
+                boot_id: node.worker.boot,
+                listen_addr: node.listen_addr,
+                protocol_version: WIRE_VERSION,
+                min_supported_version: MIN_SUPPORTED_WIRE_VERSION,
+                max_supported_version: MAX_SUPPORTED_WIRE_VERSION,
+                capabilities_bits: DEFAULT_WIRE_CAPABILITIES,
+                config_version: node.config_version,
+                role: node.role,
+                free_capacity: me.free_capacity,
+                capabilities: me.capabilities,
+            },
+            node.max_frame_bytes,
+        ),
     )
-    .await?;
-    let peer_role = process_join_ack(
-        node,
-        read_frame(&mut tls_stream, node.max_frame_bytes).await?,
-    )?;
+    .await
+    .map_err(|_| ClusterError::Unknown)??;
+    let join_ack = timeout(
+        hs_timeout,
+        read_frame(&mut tls_stream, node.max_frame_bytes),
+    )
+    .await
+    .map_err(|_| ClusterError::Unknown)??;
+    let peer_role = process_join_ack(node, join_ack)?;
+    let _ = node.membership.mark_alive(peer_id);
+    clear_peer_suspicion_and_backoff(node, peer_id);
 
     let (reader, writer) = split(tls_stream);
-    let (conn_id, rx, evict_rx) = register_peer_channel(node, peer_id, addr);
+    let (conn_id, control_rx, bulk_rx, evict_rx) = register_peer_channel(node, peer_id, addr);
     let node_ref = Arc::clone(node);
     let sd = node.shutdown_tx.subscribe();
     tokio::spawn(async move {
         drive_peer_io(
-            node_ref, peer_id, peer_role, conn_id, rx, evict_rx, reader, writer, sd,
+            node_ref, peer_id, peer_role, conn_id, control_rx, bulk_rx, evict_rx, reader, writer,
+            sd,
         )
         .await;
     });
     Ok(())
 }
 
-fn register_peer_channel(
-    node: &NodeInner,
-    peer_id: NodeId,
-    addr: SocketAddr,
-) -> (u64, mpsc::Receiver<WireFrame>, watch::Receiver<bool>) {
+type PeerChannelParts = (
+    u64,
+    mpsc::Receiver<WireFrame>,
+    mpsc::Receiver<WireFrame>,
+    watch::Receiver<bool>,
+);
+
+fn register_peer_channel(node: &NodeInner, peer_id: NodeId, addr: SocketAddr) -> PeerChannelParts {
     let conn_id = node.next_conn_id.fetch_add(1, Ordering::Relaxed);
-    let (tx, rx) = mpsc::channel::<WireFrame>(256);
+    let (control_tx, control_rx) = mpsc::channel::<WireFrame>(CONTROL_LANE_CAPACITY);
+    let (bulk_tx, bulk_rx) = mpsc::channel::<WireFrame>(BULK_LANE_CAPACITY);
     let (evict_tx, evict_rx) = watch::channel(false);
-    node.peers
+    let displaced = node
+        .peers
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(
@@ -2605,11 +4326,15 @@ fn register_peer_channel(
             PeerTx {
                 conn_id,
                 addr,
-                tx,
+                control_tx,
+                bulk_tx,
                 evict_tx,
             },
         );
-    (conn_id, rx, evict_rx)
+    if let Some(old) = displaced {
+        let _ = old.evict_tx.send(true);
+    }
+    (conn_id, control_rx, bulk_rx, evict_rx)
 }
 
 async fn drop_stale_peer_connection(node: &Arc<NodeInner>, peer_id: NodeId, new_addr: SocketAddr) {
@@ -2644,13 +4369,18 @@ fn process_join_ack(node: &NodeInner, reply: WireFrame) -> Result<NodeRole, Clus
     match reply {
         WireFrame::JoinAck {
             cluster_id,
+            negotiated_version,
             config_version,
             role,
             voters,
             shard_voters,
+            leader_hints,
             peers,
+            ..
         } => {
             if cluster_id != node.cluster_id
+                || negotiated_version < MIN_SUPPORTED_WIRE_VERSION
+                || negotiated_version > MAX_SUPPORTED_WIRE_VERSION
                 || config_version == 0
                 || config_version < node.config_version
                 || !VoterConfig::is_valid_group(&voters)
@@ -2673,7 +4403,7 @@ fn process_join_ack(node: &NodeInner, reply: WireFrame) -> Result<NodeRole, Clus
             for (&shard, (ver, s_voters)) in &shard_voters {
                 if *ver == 1
                     && node.membership.config_version_for_shard(shard) == 1
-                    && node.shards.contains_key(&shard)
+                    && node.has_shard(shard)
                     && *s_voters != node.membership.voters_for_shard(shard)
                 {
                     return Err(ClusterError::Rejected {
@@ -2683,16 +4413,17 @@ fn process_join_ack(node: &NodeInner, reply: WireFrame) -> Result<NodeRole, Clus
                 }
             }
             if role == NodeRole::Voter {
-                if !node.shards.contains_key(&0) {
+                if !node.has_shard(0) {
                     let _ = node
                         .membership
                         .merge_shard_voters(0, config_version, voters);
                 }
                 for (shard, (ver, s_voters)) in shard_voters {
-                    if !node.shards.contains_key(&shard) && VoterConfig::is_valid_group(&s_voters) {
+                    if !node.has_shard(shard) && VoterConfig::is_valid_group(&s_voters) {
                         let _ = node.membership.merge_shard_voters(shard, ver, s_voters);
                     }
                 }
+                merge_leader_hints(node, leader_hints);
             }
             for peer in peers {
                 node.membership.merge_peer(peer);
@@ -2707,23 +4438,50 @@ fn process_join_ack(node: &NodeInner, reply: WireFrame) -> Result<NodeRole, Clus
     }
 }
 
+fn is_peer_connected(node: &NodeInner, peer_id: NodeId) -> bool {
+    node.peers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&peer_id)
+}
+
 fn remove_peer_if_same(node: &NodeInner, peer_id: NodeId, conn_id: u64) {
-    let mut guard = node.peers.lock().unwrap_or_else(PoisonError::into_inner);
-    if guard.get(&peer_id).is_some_and(|p| p.conn_id == conn_id) {
-        guard.remove(&peer_id);
+    let removed = {
+        let mut guard = node.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.get(&peer_id).is_some_and(|p| p.conn_id == conn_id) {
+            guard.remove(&peer_id);
+            true
+        } else {
+            false
+        }
+    };
+    if removed {
+        node.known_leaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, leader| *leader != peer_id);
     }
+}
+
+fn fail_rpc_waiters_for_conn(node: &NodeInner, peer_id: NodeId, conn_id: u64) {
+    let mut waiters = node
+        .rpc_waiters
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    waiters.retain(|&(p, c, _), _| !(p == peer_id && c == conn_id));
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "peer connection driver owns authenticated peer identity, role, split stream halves, eviction, and shutdown signals"
+    reason = "peer connection driver owns authenticated peer identity, priority lanes, split stream halves, eviction, and shutdown signals"
 )]
 async fn drive_peer_io<R, W>(
     node: Arc<NodeInner>,
     peer_id: NodeId,
     peer_role: NodeRole,
     conn_id: u64,
-    mut rx: mpsc::Receiver<WireFrame>,
+    mut control_rx: mpsc::Receiver<WireFrame>,
+    mut bulk_rx: mpsc::Receiver<WireFrame>,
     evict_rx: watch::Receiver<bool>,
     reader: R,
     mut writer: W,
@@ -2734,12 +4492,50 @@ async fn drive_peer_io<R, W>(
 {
     let max_bytes = node.max_frame_bytes;
     let writer_node = Arc::clone(&node);
-    let writer_task = tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
+    let mut writer_task = tokio::spawn(async move {
+        let mut write_buf = Vec::with_capacity(8192);
+        loop {
+            let first = tokio::select! {
+                biased;
+                msg = control_rx.recv() => match msg {
+                    Some(f) => f,
+                    None => break,
+                },
+                msg = bulk_rx.recv() => match msg {
+                    Some(f) => f,
+                    None => break,
+                },
+            };
             if is_blocked(&writer_node, peer_id) {
                 break;
             }
-            if write_frame(&mut writer, &frame, max_bytes).await.is_err() {
+            write_buf.clear();
+            if encode_frame_into(&first, max_bytes, &mut write_buf).is_err() {
+                continue;
+            }
+            // Coalesce additional ready frames (strictly prioritizing control_rx over bulk_rx)
+            // into a single TLS record write + flush syscall.
+            let mut frames = 1_usize;
+            while frames < MAX_COALESCED_WRITE_FRAMES && write_buf.len() < MAX_COALESCED_WRITE_BYTES
+            {
+                let next = match control_rx.try_recv() {
+                    Ok(f) => f,
+                    Err(_) => match bulk_rx.try_recv() {
+                        Ok(f) => f,
+                        Err(_) => break,
+                    },
+                };
+                if encode_frame_into(&next, max_bytes, &mut write_buf).is_ok() {
+                    frames += 1;
+                }
+            }
+            if !timeout(WRITE_FRAME_TIMEOUT, async {
+                writer.write_all(&write_buf).await?;
+                writer.flush().await
+            })
+            .await
+            .is_ok_and(|res| res.is_ok())
+            {
                 break;
             }
         }
@@ -2748,19 +4544,27 @@ async fn drive_peer_io<R, W>(
         Arc::clone(&node),
         peer_id,
         peer_role,
+        conn_id,
         reader,
         evict_rx,
         shutdown,
     )
     .await;
     remove_peer_if_same(&node, peer_id, conn_id);
-    let _ = timeout(Duration::from_millis(100), writer_task).await;
+    fail_rpc_waiters_for_conn(&node, peer_id, conn_id);
+    if timeout(Duration::from_millis(100), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
 }
 
 async fn run_peer_reader<R>(
     node: Arc<NodeInner>,
     peer_id: NodeId,
     peer_role: NodeRole,
+    conn_id: u64,
     mut reader: R,
     mut evict_rx: watch::Receiver<bool>,
     mut shutdown: watch::Receiver<bool>,
@@ -2783,7 +4587,7 @@ async fn run_peer_reader<R>(
         if is_blocked(&node, peer_id) {
             return;
         }
-        handle_peer_frame(&node, peer_id, peer_role, frame).await;
+        handle_peer_frame(&node, peer_id, peer_role, conn_id, frame).await;
     }
 }
 
@@ -2805,7 +4609,7 @@ async fn deliver_replica_payload(
     {
         return;
     }
-    if let Some(tx) = node.shards.get(&shard) {
+    if let Some(tx) = node.shard_tx(shard) {
         let _ = tx
             .send(ShardInput::Event(Event::Received { from, message }))
             .await;
@@ -2837,7 +4641,7 @@ fn ingest_packet_chunk(
     total_chunks: u32,
     data: Vec<u8>,
 ) -> Option<(usize, Vec<u8>)> {
-    if !node.shards.contains_key(&shard) || is_worker_sender(node, from, peer_role) {
+    if !node.has_shard(shard) || is_worker_sender(node, from, peer_role) {
         return None;
     }
     let mut table = node
@@ -2855,6 +4659,10 @@ fn ingest_packet_chunk(
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "inline Propose fast path avoids per-request spawn jitter before falling back to general RPC dispatch"
+)]
 fn spawn_rpc_handler(
     node: &Arc<NodeInner>,
     from: NodeId,
@@ -2862,8 +4670,103 @@ fn spawn_rpc_handler(
     shard: usize,
     body: RpcBody,
 ) {
+    let Ok(permit) = Arc::clone(&node.inbound_rpc_sem).try_acquire_owned() else {
+        let node_ref = Arc::clone(node);
+        tokio::spawn(async move {
+            let _ = send_frame_to_peer(
+                &node_ref,
+                from,
+                WireFrame::RpcResponse {
+                    req_id,
+                    result: RpcResult::Error {
+                        code: "backpressure".into(),
+                        message: "inbound RPC concurrency limit reached".into(),
+                    },
+                },
+            )
+            .await;
+        });
+        return;
+    };
+    // Synchronous fast path for forwarded `RpcBody::Propose`: push directly onto the shard
+    // queue before returning to the peer reader loop so all coalesced RPC frames in one TLS
+    // read enter the same `Command::Batch` without per-request spawn delay.
+    if let RpcBody::Propose {
+        ref command,
+        deadline_ms,
+    } = body
+        && let Some(tx) = node.shard_tx(shard)
+        && let Ok(cmd) = decode_command(command, DEFAULT_MAX_BYTES)
+    {
+        let active_voters = node.membership.voters_for_shard(shard);
+        let should_redirect = !cmd.is_reconfiguration()
+            && active_voters.contains(&node.worker.node)
+            && node
+                .known_leaders
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&shard)
+                .copied()
+                .is_some_and(|leader| {
+                    leader != node.worker.node
+                        && leader != from
+                        && !is_blocked(node, leader)
+                        && is_peer_connected(node, leader)
+                        && active_voters.contains(&leader)
+                });
+        if !should_redirect {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .try_send(ShardInput::Propose {
+                    command: cmd,
+                    reply: ProposalReply::Outcome(reply_tx),
+                })
+                .is_ok()
+            {
+                let node_ref = Arc::clone(node);
+                let deadline = rpc_deadline(deadline_ms);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let result = match timeout(deadline, reply_rx).await {
+                        Ok(Ok(Ok(outcome))) => RpcResult::Outcome(encode_outcome(&outcome)),
+                        Ok(Ok(Err(ClusterError::NotVoter(_)))) => {
+                            not_voter_rpc_error(&node_ref, shard)
+                        }
+                        Ok(Ok(Err(ClusterError::AdmissionBackpressure))) => RpcResult::Error {
+                            code: "backpressure".into(),
+                            message: "admission queue saturated".into(),
+                        },
+                        _ => RpcResult::Error {
+                            code: "unknown".into(),
+                            message: "quorum timeout".into(),
+                        },
+                    };
+                    if matches!(&result, RpcResult::Error { code, .. } if code == "not_voter") {
+                        let _ = send_frame_to_peer(
+                            &node_ref,
+                            from,
+                            WireFrame::SwimGossip {
+                                peers: node_ref.membership.snapshot(),
+                                shard_voters: node_ref.membership.shard_voters_snapshot(),
+                                leader_hints: known_leaders_snapshot(&node_ref),
+                            },
+                        )
+                        .await;
+                    }
+                    let _ = send_frame_to_peer(
+                        &node_ref,
+                        from,
+                        WireFrame::RpcResponse { req_id, result },
+                    )
+                    .await;
+                });
+                return;
+            }
+        }
+    }
     let node_ref = Arc::clone(node);
     tokio::spawn(async move {
+        let _permit = permit;
         let result = handle_rpc_request(&node_ref, from, shard, body).await;
         if matches!(&result, RpcResult::Error { code, .. } if code == "not_voter") {
             // Push updated voter membership BEFORE the RpcResponse on the ordered TCP
@@ -2874,6 +4777,7 @@ fn spawn_rpc_handler(
                 WireFrame::SwimGossip {
                     peers: node_ref.membership.snapshot(),
                     shard_voters: node_ref.membership.shard_voters_snapshot(),
+                    leader_hints: known_leaders_snapshot(&node_ref),
                 },
             )
             .await;
@@ -2883,10 +4787,89 @@ fn spawn_rpc_handler(
     });
 }
 
+fn clear_peer_suspicion_and_backoff(node: &NodeInner, peer_id: NodeId) {
+    node.swim_suspect_since
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&peer_id);
+    node.peer_backoff
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&peer_id);
+}
+
+fn record_peer_failure_backoff(node: &NodeInner, peer_id: NodeId) {
+    let mut map = node
+        .peer_backoff
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let failures = map.get(&peer_id).map_or(0, |(_, f)| *f).saturating_add(1);
+    let shift = failures.saturating_sub(1).min(5);
+    let delay_ms = 200_u64.saturating_mul(1_u64 << shift).min(5_000);
+    map.insert(
+        peer_id,
+        (Instant::now() + Duration::from_millis(delay_ms), failures),
+    );
+}
+
+fn is_peer_backed_off(node: &NodeInner, peer_id: NodeId, now: Instant) -> bool {
+    node.peer_backoff
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&peer_id)
+        .is_some_and(|(until, _)| *until > now)
+}
+
+async fn probe_peer_direct(node: &Arc<NodeInner>, target: NodeId, probe_timeout: Duration) -> bool {
+    if is_blocked(node, target) {
+        return false;
+    }
+    let seq = node.next_swim_seq.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = oneshot::channel();
+    node.swim_waiters
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert((target, seq), tx);
+    let send_ok = timeout(
+        probe_timeout,
+        send_frame_to_peer(
+            node,
+            target,
+            WireFrame::SwimPing {
+                from: node.worker.node,
+                seq,
+            },
+        ),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok());
+    if !send_ok {
+        node.swim_waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(target, seq));
+        return false;
+    }
+    if let Ok(Ok(())) = timeout(probe_timeout, rx).await {
+        true
+    } else {
+        node.swim_waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(target, seq));
+        false
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "central authenticated peer frame dispatcher for SWIM, consensus packets, and RPCs"
+)]
 async fn handle_peer_frame(
     node: &Arc<NodeInner>,
     from: NodeId,
     peer_role: NodeRole,
+    conn_id: u64,
     frame: WireFrame,
 ) {
     match frame {
@@ -2901,35 +4884,56 @@ async fn handle_peer_frame(
             )
             .await;
         }
-        WireFrame::SwimPingReq { target, seq, .. } => {
-            let target_ok = send_frame_to_peer(
-                node,
-                target,
-                WireFrame::SwimPing {
-                    from: node.worker.node,
-                    seq,
-                },
-            )
-            .await
-            .is_ok();
-            if target_ok {
-                let _ =
-                    send_frame_to_peer(node, from, WireFrame::SwimAck { from: target, seq }).await;
+        WireFrame::SwimAck {
+            from: ack_from,
+            seq,
+        } => {
+            // Complete direct or indirect probe waiter matching `(ack_from, seq)`.
+            let waiter = node
+                .swim_waiters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&(ack_from, seq));
+            if let Some(tx) = waiter {
+                let _ = tx.send(());
             }
+            if ack_from == from {
+                let _ = node.membership.mark_alive(from);
+                clear_peer_suspicion_and_backoff(node, from);
+            }
+        }
+        WireFrame::SwimPingReq { target, seq, .. } => {
+            if target == node.worker.node || is_blocked(node, target) {
+                return;
+            }
+            let node_ref = Arc::clone(node);
+            tokio::spawn(async move {
+                // Genuinely ping `target` and wait for its `SwimAck` before forwarding `SwimAck` back!
+                if probe_peer_direct(&node_ref, target, node_ref.swim_probe_timeout).await {
+                    let _ = send_frame_to_peer(
+                        &node_ref,
+                        from,
+                        WireFrame::SwimAck { from: target, seq },
+                    )
+                    .await;
+                }
+            });
         }
         WireFrame::SwimGossip {
             peers,
             shard_voters,
+            leader_hints,
         } => {
             for peer in peers {
                 node.membership.merge_peer(peer);
             }
             if !is_worker_sender(node, from, peer_role) {
                 for (shard, (ver, voters)) in shard_voters {
-                    if !node.shards.contains_key(&shard) && VoterConfig::is_valid_group(&voters) {
+                    if !node.has_shard(shard) && VoterConfig::is_valid_group(&voters) {
                         let _ = node.membership.merge_shard_voters(shard, ver, voters);
                     }
                 }
+                merge_leader_hints(node, leader_hints);
             }
         }
         WireFrame::ReplicaPacket {
@@ -2966,18 +4970,18 @@ async fn handle_peer_frame(
             body,
         } => spawn_rpc_handler(node, from, req_id, shard, body),
         WireFrame::RpcResponse { req_id, result } => {
+            // Strictly match `(authenticated_peer_id, conn_id, req_id)` to prevent cross-peer spoofing.
             let waiter = node
                 .rpc_waiters
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .remove(&req_id);
+                .remove(&(from, conn_id, req_id));
             if let Some(tx) = waiter {
                 let _ = tx.send(result);
             }
         }
         WireFrame::ReplicaPacket { .. }
         | WireFrame::ReplicaPacketChunk { .. }
-        | WireFrame::SwimAck { .. }
         | WireFrame::Hello { .. }
         | WireFrame::JoinAck { .. }
         | WireFrame::Reject { .. } => {}
@@ -3133,8 +5137,22 @@ fn not_voter_rpc_error(node: &NodeInner, shard: usize) -> RpcResult {
     }
 }
 
-async fn handle_propose_rpc(node: &NodeInner, shard: usize, command: &[u8]) -> RpcResult {
-    let Some(tx) = node.shards.get(&shard) else {
+fn rpc_deadline(deadline_ms: u64) -> Duration {
+    if deadline_ms == 0 {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_millis(deadline_ms.clamp(50, 30_000))
+    }
+}
+
+async fn handle_propose_rpc(
+    node: &NodeInner,
+    from: NodeId,
+    shard: usize,
+    command: &[u8],
+    deadline_ms: u64,
+) -> RpcResult {
+    let Some(tx) = node.shard_tx(shard) else {
         return not_voter_rpc_error(node, shard);
     };
     let Ok(cmd) = decode_command(command, DEFAULT_MAX_BYTES) else {
@@ -3143,21 +5161,45 @@ async fn handle_propose_rpc(node: &NodeInner, shard: usize, command: &[u8]) -> R
             message: "failed to decode Command".into(),
         };
     };
+    // Redirect forwarded non-reconfig writes to our known steady leader to prevent multi-voter duels,
+    // but only when this node is itself an active voter (evicted voters must return `not_voter`).
+    let active_voters = node.membership.voters_for_shard(shard);
+    if !cmd.is_reconfiguration()
+        && active_voters.contains(&node.worker.node)
+        && let Some(leader) = node
+            .known_leaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&shard)
+            .copied()
+        && leader != node.worker.node
+        && leader != from
+        && !is_blocked(node, leader)
+        && is_peer_connected(node, leader)
+        && active_voters.contains(&leader)
+    {
+        return RpcResult::NotLeader {
+            leader_hint: Some(leader),
+        };
+    }
+    let deadline = rpc_deadline(deadline_ms);
     let (reply_tx, reply_rx) = oneshot::channel();
-    if tx
-        .send(ShardInput::Propose {
+    if !timeout(
+        deadline,
+        tx.send(ShardInput::Propose {
             command: cmd,
-            reply: reply_tx,
-        })
-        .await
-        .is_err()
+            reply: ProposalReply::Outcome(reply_tx),
+        }),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
     {
         return RpcResult::Error {
             code: "unknown".into(),
-            message: "shard stopped".into(),
+            message: "shard stopped or saturated".into(),
         };
     }
-    match timeout(Duration::from_secs(3), reply_rx).await {
+    match timeout(deadline, reply_rx).await {
         Ok(Ok(Ok(outcome))) => RpcResult::Outcome(encode_outcome(&outcome)),
         Ok(Ok(Err(ClusterError::NotVoter(_)))) => not_voter_rpc_error(node, shard),
         Ok(Ok(Err(ClusterError::AdmissionBackpressure))) => RpcResult::Error {
@@ -3171,43 +5213,35 @@ async fn handle_propose_rpc(node: &NodeInner, shard: usize, command: &[u8]) -> R
     }
 }
 
-async fn handle_read_chat_rpc(node: &NodeInner, shard: usize, key: ChatKey) -> RpcResult {
-    let Some(tx) = node.shards.get(&shard) else {
+async fn handle_read_chat_rpc(
+    node: &NodeInner,
+    shard: usize,
+    key: ChatKey,
+    deadline_ms: u64,
+) -> RpcResult {
+    let Some(tx) = node.shard_tx(shard) else {
         return not_voter_rpc_error(node, shard);
     };
-    let (bar_tx, bar_rx) = oneshot::channel();
-    if tx
-        .send(ShardInput::Propose {
-            command: Command::Barrier,
-            reply: bar_tx,
-        })
-        .await
-        .is_err()
+    let deadline = rpc_deadline(deadline_ms);
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if !timeout(
+        deadline,
+        tx.send(ShardInput::ReadChatQuorum {
+            key: Some(key),
+            reply: reply_tx,
+        }),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
     {
         return RpcResult::Error {
             code: "unknown".into(),
-            message: "shard stopped".into(),
+            message: "shard stopped or saturated".into(),
         };
     }
-    match timeout(Duration::from_secs(3), bar_rx).await {
-        Ok(Ok(Ok(Outcome::Barrier))) => {}
-        Ok(Ok(Err(ClusterError::NotVoter(_)))) => return not_voter_rpc_error(node, shard),
-        _ => {
-            return RpcResult::Error {
-                code: "unknown".into(),
-                message: "barrier failed".into(),
-            };
-        }
-    }
-    let (read_tx, read_rx) = oneshot::channel();
-    let _ = tx
-        .send(ShardInput::ReadChat {
-            key,
-            reply: read_tx,
-        })
-        .await;
-    match timeout(Duration::from_secs(1), read_rx).await {
-        Ok(Ok(view)) => RpcResult::Chat(view),
+    match timeout(deadline, reply_rx).await {
+        Ok(Ok(Ok(view))) => RpcResult::Chat(view),
+        Ok(Ok(Err(ClusterError::NotVoter(_)))) => not_voter_rpc_error(node, shard),
         _ => RpcResult::Error {
             code: "unknown".into(),
             message: "read timed out".into(),
@@ -3254,10 +5288,160 @@ async fn handle_rpc_request(
             chat,
             scope,
         } => handle_release_handoff(node, from, &ChatKey { bot, chat, scope }, reservation_id),
-        RpcBody::Propose { command } => handle_propose_rpc(node, shard, &command).await,
-        RpcBody::ReadChat { bot, chat, scope } => {
-            handle_read_chat_rpc(node, shard, ChatKey { bot, chat, scope }).await
-        }
+        RpcBody::Propose {
+            command,
+            deadline_ms,
+        } => handle_propose_rpc(node, from, shard, &command, deadline_ms).await,
+        RpcBody::ReadChat {
+            bot,
+            chat,
+            scope,
+            deadline_ms,
+        } => handle_read_chat_rpc(node, shard, ChatKey { bot, chat, scope }, deadline_ms).await,
+        RpcBody::ProposeOpaque {
+            namespace,
+            payload,
+            deadline_ms,
+        } => handle_propose_opaque_rpc(node, from, shard, namespace, payload, deadline_ms).await,
+        RpcBody::QueryOpaque {
+            request,
+            deadline_ms,
+        } => handle_query_opaque_rpc(node, shard, request, deadline_ms).await,
+        RpcBody::FetchSnapshotChunk {
+            snapshot_id,
+            offset,
+            max_bytes,
+        } => handle_fetch_snapshot_chunk_rpc(node, shard, snapshot_id, offset, max_bytes),
+    }
+}
+
+async fn handle_propose_opaque_rpc(
+    node: &NodeInner,
+    from: NodeId,
+    shard: usize,
+    namespace: u64,
+    payload: Vec<u8>,
+    deadline_ms: u64,
+) -> RpcResult {
+    let Some(tx) = node.shard_tx(shard) else {
+        return not_voter_rpc_error(node, shard);
+    };
+    let active_voters = node.membership.voters_for_shard(shard);
+    if active_voters.contains(&node.worker.node)
+        && let Some(leader) = node
+            .known_leaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&shard)
+            .copied()
+        && leader != node.worker.node
+        && leader != from
+        && !is_blocked(node, leader)
+        && is_peer_connected(node, leader)
+        && active_voters.contains(&leader)
+    {
+        return RpcResult::NotLeader {
+            leader_hint: Some(leader),
+        };
+    }
+    let deadline = rpc_deadline(deadline_ms);
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if !timeout(
+        deadline,
+        tx.send(ShardInput::Propose {
+            command: Command::OpaqueLog { namespace, payload },
+            reply: ProposalReply::Opaque(reply_tx),
+        }),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
+    {
+        return RpcResult::Error {
+            code: "unknown".into(),
+            message: "shard stopped or saturated".into(),
+        };
+    }
+    match timeout(deadline, reply_rx).await {
+        Ok(Ok(Ok((slot, payload)))) => RpcResult::Opaque { slot, payload },
+        Ok(Ok(Err(ClusterError::NotVoter(_)))) => not_voter_rpc_error(node, shard),
+        Ok(Ok(Err(ClusterError::AdmissionBackpressure))) => RpcResult::Error {
+            code: "backpressure".into(),
+            message: "admission queue saturated".into(),
+        },
+        _ => RpcResult::Error {
+            code: "unknown".into(),
+            message: "quorum timeout".into(),
+        },
+    }
+}
+
+async fn handle_query_opaque_rpc(
+    node: &NodeInner,
+    shard: usize,
+    request: Vec<u8>,
+    deadline_ms: u64,
+) -> RpcResult {
+    let Some(tx) = node.shard_tx(shard) else {
+        return not_voter_rpc_error(node, shard);
+    };
+    let deadline = rpc_deadline(deadline_ms);
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if !timeout(
+        deadline,
+        tx.send(ShardInput::QueryOpaque {
+            request,
+            reply: reply_tx,
+        }),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
+    {
+        return RpcResult::Error {
+            code: "unknown".into(),
+            message: "shard stopped or saturated".into(),
+        };
+    }
+    match timeout(deadline, reply_rx).await {
+        Ok(Ok(Ok(payload))) => RpcResult::Opaque { slot: 0, payload },
+        Ok(Ok(Err(ClusterError::NotVoter(_)))) => not_voter_rpc_error(node, shard),
+        Ok(Ok(Err(ClusterError::Rejected { code, message }))) => RpcResult::Error { code, message },
+        _ => RpcResult::Error {
+            code: "unknown".into(),
+            message: "opaque read timed out".into(),
+        },
+    }
+}
+
+fn handle_fetch_snapshot_chunk_rpc(
+    node: &NodeInner,
+    shard: usize,
+    snapshot_id: u64,
+    offset: u64,
+    max_bytes: u32,
+) -> RpcResult {
+    let guard = node
+        .opaque_engine
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(engine) = guard.as_ref() else {
+        return RpcResult::Error {
+            code: "no_opaque_engine".into(),
+            message: "node has no OpaqueStateEngine attached".into(),
+        };
+    };
+    match engine.export_snapshot_chunk(shard, snapshot_id, offset, max_bytes as usize) {
+        Ok(chunk) => RpcResult::SnapshotChunk {
+            snapshot_id: chunk.snapshot_id,
+            base_slot: chunk.base_slot,
+            offset: chunk.offset,
+            total_bytes: chunk.total_bytes,
+            data: chunk.data,
+            is_last: chunk.is_last,
+        },
+        Err(message) => RpcResult::Error {
+            code: "snapshot_export_failed".into(),
+            message,
+        },
     }
 }
 
@@ -3275,7 +5459,7 @@ fn send_frame_to_peer<'a>(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&to)
-            .map(|p| p.tx.clone());
+            .map(|p| p.lane_for(&frame).clone());
         if let Some(tx) = existing
             && tx.send(frame.clone()).await.is_ok()
         {
@@ -3290,7 +5474,7 @@ fn send_frame_to_peer<'a>(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&to)
-            .map(|p| p.tx.clone())
+            .map(|p| p.lane_for(&frame).clone())
             .ok_or(ClusterError::Unknown)?;
         tx.send(frame).await.map_err(|_| ClusterError::Unknown)
     })
@@ -3387,52 +5571,202 @@ async fn run_dns_refresh_loop(
     }
 }
 
+fn xorshift64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    if x == 0 {
+        x = 0x9E37_79B9_7F4A_7C15;
+    }
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+async fn run_swim_probe_target(node: &Arc<NodeInner>, target: NodeId, peers: &[PeerRecord]) {
+    if probe_peer_direct(node, target, node.swim_probe_timeout).await {
+        let _ = node.membership.mark_alive(target);
+        clear_peer_suspicion_and_backoff(node, target);
+        return;
+    }
+
+    // Indirect SWIM probe: ask up to 3 other Alive peers to probe `target`.
+    let helpers: Vec<NodeId> = peers
+        .iter()
+        .filter(|p| {
+            p.node_id != node.worker.node
+                && p.node_id != target
+                && p.state == PeerState::Alive
+                && !is_blocked(node, p.node_id)
+        })
+        .take(3)
+        .map(|p| p.node_id)
+        .collect();
+    if !helpers.is_empty() {
+        let seq = node.next_swim_seq.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        node.swim_waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((target, seq), tx);
+        for helper in helpers {
+            let node_ref = Arc::clone(node);
+            tokio::spawn(async move {
+                let _ = timeout(
+                    node_ref.swim_probe_timeout,
+                    send_frame_to_peer(
+                        &node_ref,
+                        helper,
+                        WireFrame::SwimPingReq {
+                            from: node_ref.worker.node,
+                            target,
+                            seq,
+                        },
+                    ),
+                )
+                .await;
+            });
+        }
+        if timeout(node.swim_probe_timeout, rx)
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            let _ = node.membership.mark_alive(target);
+            clear_peer_suspicion_and_backoff(node, target);
+            return;
+        }
+        node.swim_waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(target, seq));
+    }
+
+    // Direct and indirect probes failed -> mark Suspect and start suspicion timer.
+    let _ = node.membership.mark_suspect(target);
+    node.swim_suspect_since
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(target)
+        .or_insert_with(Instant::now);
+    record_peer_failure_backoff(node, target);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "SWIM suspicion promotion, direct/indirect probing, O(1) fan-out gossip, and read-only shard sync loop"
+)]
 async fn run_gossip_and_sync_loop(node: Arc<NodeInner>, mut shutdown: watch::Receiver<bool>) {
-    let mut last_barrier = Instant::now();
-    let mut last_seen_activity = node.last_activity_ms.load(Ordering::Relaxed);
-    let stagger_ms = 1_200_u64.saturating_add((node.worker.node % 3).saturating_mul(400));
-    let barrier_interval = Duration::from_millis(stagger_ms);
+    let mut rng_state = node.worker.node.wrapping_mul(0x517C_C1B7_2722_0A95)
+        ^ node.worker.boot.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut probe_cursor: usize = 0;
+
     loop {
         tokio::select! {
             biased;
             _ = shutdown.changed() => return,
-            () = sleep(Duration::from_millis(100)) => {}
+            () = sleep(node.swim_probe_interval) => {}
         }
         if *shutdown.borrow() {
             return;
         }
+
+        let now = Instant::now();
+        // 1. Promote expired Suspect peers to Dead.
+        let expired_suspects: Vec<NodeId> = {
+            let mut suspect_map = node
+                .swim_suspect_since
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let expired: Vec<NodeId> = suspect_map
+                .iter()
+                .filter(|(_, since)| {
+                    now.saturating_duration_since(**since) >= node.swim_suspicion_timeout
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for id in &expired {
+                suspect_map.remove(id);
+            }
+            expired
+        };
+        for dead_id in expired_suspects {
+            let _ = node.membership.mark_dead(dead_id);
+        }
+
         let peers = node.membership.snapshot();
         let shard_voters = node.membership.shard_voters_snapshot();
-        for peer in &peers {
-            if peer.node_id == node.worker.node || is_blocked(&node, peer.node_id) {
-                continue;
-            }
-            if send_frame_to_peer(
-                &node,
-                peer.node_id,
-                WireFrame::SwimGossip {
-                    peers: peers.clone(),
-                    shard_voters: shard_voters.clone(),
-                },
-            )
-            .await
-            .is_err()
+        let leader_hints = known_leaders_snapshot(&node);
+        let remote_peers: Vec<PeerRecord> = peers
+            .iter()
+            .filter(|p| p.node_id != node.worker.node)
+            .cloned()
+            .collect();
+
+        // 2. Run one SWIM direct/indirect probe on a rotating eligible target (non-blocking).
+        if !remote_peers.is_empty() {
+            let idx = probe_cursor % remote_peers.len();
+            probe_cursor = probe_cursor.wrapping_add(1);
+            let target = &remote_peers[idx];
+            if !is_blocked(&node, target.node_id)
+                && (target.state != PeerState::Dead
+                    || !is_peer_backed_off(&node, target.node_id, now))
             {
-                let _ = node.membership.mark_suspect(peer.node_id);
+                let node_ref = Arc::clone(&node);
+                let target_id = target.node_id;
+                let peers_copy = peers.clone();
+                tokio::spawn(async move {
+                    run_swim_probe_target(&node_ref, target_id, &peers_copy).await;
+                });
             }
         }
-        for tx in node.shards.values() {
+
+        // 3. O(1) randomized fan-out gossip (`swim_gossip_fanout` random peers per cycle) with
+        //    non-blocking sends and exponential backoff on unreachable peers.
+        let mut gossip_pool: Vec<NodeId> = remote_peers
+            .iter()
+            .filter(|p| {
+                !is_blocked(&node, p.node_id)
+                    && (p.state != PeerState::Dead || !is_peer_backed_off(&node, p.node_id, now))
+            })
+            .map(|p| p.node_id)
+            .collect();
+        let fanout = node.swim_gossip_fanout.min(gossip_pool.len());
+        for i in 0..fanout {
+            let rem = gossip_pool.len() - i;
+            let pick = i + usize::try_from(xorshift64(&mut rng_state) % (rem as u64)).unwrap_or(0);
+            gossip_pool.swap(i, pick);
+            let peer_id = gossip_pool[i];
+            let node_ref = Arc::clone(&node);
+            let frame = WireFrame::SwimGossip {
+                peers: peers.clone(),
+                shard_voters: shard_voters.clone(),
+                leader_hints: leader_hints.clone(),
+            };
+            tokio::spawn(async move {
+                if timeout(
+                    node_ref.swim_probe_timeout,
+                    send_frame_to_peer(&node_ref, peer_id, frame),
+                )
+                .await
+                .is_ok_and(|res| res.is_ok())
+                {
+                    clear_peer_suspicion_and_backoff(&node_ref, peer_id);
+                } else {
+                    record_peer_failure_backoff(&node_ref, peer_id);
+                    let _ = node_ref.membership.mark_suspect(peer_id);
+                    node_ref
+                        .swim_suspect_since
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .entry(peer_id)
+                        .or_insert_with(Instant::now);
+                }
+            });
+        }
+
+        // Read-only catch-up sync (zero WAL writes on idle clusters!).
+        for tx in node.shard_txs() {
             let _ = tx.try_send(ShardInput::Event(Event::Sync));
-        }
-        let now_activity = node.last_activity_ms.load(Ordering::Relaxed);
-        if now_activity != last_seen_activity {
-            last_seen_activity = now_activity;
-            last_barrier = Instant::now();
-        } else if last_barrier.elapsed() >= barrier_interval {
-            last_barrier = Instant::now();
-            for tx in node.shards.values() {
-                let _ = tx.try_send(ShardInput::BackgroundBarrier);
-            }
         }
     }
 }
@@ -3440,6 +5774,7 @@ async fn run_gossip_and_sync_loop(node: Arc<NodeInner>, mut shutdown: watch::Rec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::encode_frame;
 
     #[test]
     fn chunking_at_small_max_frame_bytes_never_exceeds_limit_and_reassembles() {

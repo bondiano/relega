@@ -63,16 +63,31 @@ spec:
               value: "0.0.0.0:{{ .Values.service.clusterPort }}"
             - name: RELEGA_CLUSTER_SEEDS
               value: {{ include "relega.clusterSeeds" . | quote }}
+            - name: RELEGA_CLUSTER_SHARDS
+              value: {{ .Values.cluster.shards | default "0" | quote }}
             - name: RELEGA_CLUSTER_DNS_REFRESH_SECS
               value: {{ .Values.cluster.dnsRefreshSecs | quote }}
             - name: RELEGA_CLUSTER_STARTUP_RETRIES
               value: {{ .Values.cluster.startupRetries | quote }}
+            - name: RELEGA_TLS_SERVER_DNS_NAME
+              value: {{ .Values.cluster.mtls.serverDnsTemplate | quote }}
+            - name: RELEGA_TLS_RELOAD_SECS
+              value: {{ .Values.cluster.mtls.reloadSecs | default 5 | quote }}
+            {{- if eq .Values.cluster.mtls.mode "csi" }}
+            - name: RELEGA_TLS_CA_CERT
+              value: "/etc/relega/tls/ca.crt"
+            - name: RELEGA_TLS_NODE_CERT
+              value: "/etc/relega/tls/tls.crt"
+            - name: RELEGA_TLS_NODE_KEY
+              value: "/etc/relega/tls/tls.key"
+            {{- else }}
             - name: RELEGA_TLS_CA_CERT
               value: "/etc/relega/tls/ca.pem"
             - name: RELEGA_TLS_NODE_CERT
-              value: "/etc/relega/tls/node.pem"
+              value: "/etc/relega/tls/{pod_name}-tls.crt"
             - name: RELEGA_TLS_NODE_KEY
-              value: "/etc/relega/tls/node.key"
+              value: "/etc/relega/tls/{pod_name}-tls.key"
+            {{- end }}
             {{- end }}
             {{- if .Values.cluster.inspectSecretName }}
             - name: RELEGA_INSPECT_TOKEN
@@ -134,7 +149,7 @@ spec:
               mountPath: /var/lib/relega
             - name: tmp
               mountPath: /tmp
-            {{- if and .Values.cluster.enabled .Values.cluster.mtlsSecretName }}
+            {{- if .Values.cluster.enabled }}
             - name: cluster-mtls
               mountPath: /etc/relega/tls
               readOnly: true
@@ -142,11 +157,25 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
-        {{- if and .Values.cluster.enabled .Values.cluster.mtlsSecretName }}
+        {{- if .Values.cluster.enabled }}
+        {{- if eq .Values.cluster.mtls.mode "csi" }}
+        - name: cluster-mtls
+          csi:
+            driver: {{ .Values.cluster.mtls.csi.driver | quote }}
+            readOnly: true
+            volumeAttributes:
+              csi.cert-manager.io/issuer-name: {{ .Values.cluster.mtls.csi.issuerName | quote }}
+              csi.cert-manager.io/issuer-kind: {{ .Values.cluster.mtls.csi.issuerKind | quote }}
+              csi.cert-manager.io/duration: {{ .Values.cluster.mtls.csi.duration | quote }}
+              csi.cert-manager.io/renew-before: {{ .Values.cluster.mtls.csi.renewBefore | quote }}
+              csi.cert-manager.io/common-name: "${POD_NAME}.{{ .Values.cluster.clusterId }}.relega"
+              csi.cert-manager.io/dns-names: "${POD_NAME}.{{ include "relega.headlessServiceName" . }}.${POD_NAMESPACE}.svc.cluster.local"
+        {{- else if .Values.cluster.mtls.secretName }}
         - name: cluster-mtls
           secret:
-            secretName: {{ .Values.cluster.mtlsSecretName | quote }}
+            secretName: {{ .Values.cluster.mtls.secretName | quote }}
             defaultMode: 0400
+        {{- end }}
         {{- end }}
         {{- if not .Values.persistence.enabled }}
         - name: data

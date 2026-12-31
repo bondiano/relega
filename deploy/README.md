@@ -1,4 +1,4 @@
-# Relega Production Deploy Kits (`v0.3.0`)
+# Relega Production Deploy Kits (`v0.4.0`)
 
 Reference container, Docker Compose, and Kubernetes Helm deployment kits for Relega bots, durable AI agents, and replicated `relega-cluster-net` StatefulSets.
 
@@ -12,7 +12,7 @@ Reference container, Docker Compose, and Kubernetes Helm deployment kits for Rel
 
 ```sh
 # 1. Build a minimal distroless container for any workspace binary
-docker build -f deploy/Dockerfile --build-arg BIN_NAME=relega-agent-example -t relega-agent:0.3.0 .
+docker build -f deploy/Dockerfile --build-arg BIN_NAME=relega-agent-example -t relega-agent:0.4.0 .
 
 # 2. Launch the full observability + database stack
 docker compose -f deploy/docker-compose.yml up -d

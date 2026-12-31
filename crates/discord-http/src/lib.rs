@@ -444,7 +444,7 @@ mod tests {
         let req = PreparedRequest {
             operation_id: "create_message",
             method: HttpMethod::Post,
-            route_template: "/channels/{channel_id}/messages",
+            route_template: Cow::Borrowed("/channels/{channel_id}/messages"),
             path: "/channels/42/messages".to_owned(),
             query: vec![(Cow::Borrowed("limit"), "10".to_owned())],
             major_param: MajorParam::None,

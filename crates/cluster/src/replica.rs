@@ -1,39 +1,57 @@
-//! One voter, proposer and learner. Only the current slot can be in flight.
+//! Pipelined Multi-Paxos voter, proposer, learner, and quorum `ReadIndex` engine.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
+use core::mem;
 
-use crate::codec::is_worker_pong;
+use crate::codec::{is_worker_ping, is_worker_pong};
 use crate::{
-    Action, Ballot, Command, Durable, Event, Machine, Message, NodeId, PartitionSnapshot, TimerId,
-    VoterConfig, WalDelta, Worker, WriteId,
+    Action, Ballot, Command, Durable, Event, Machine, Message, NodeId, Outcome, PartitionSnapshot,
+    ProposalId, ReadId, Rejection, ReplicaConfig, TimerId, VoterConfig, WalDelta, Worker, WriteId,
 };
 
 mod probes;
 
-enum Phase {
-    Preparing { highest: Option<(Ballot, Command)> },
-    Voting(Command),
+const MAX_ACCEPT_AHEAD: u64 = 256;
+
+enum RoundPhase {
+    Preparing {
+        highest_by_slot: BTreeMap<u64, (Ballot, ProposalId, Command)>,
+    },
+    Voting {
+        proposal_id: ProposalId,
+        command: Command,
+    },
 }
 
-struct Round {
+struct SlotRound {
+    slot: u64,
+    original_id: ProposalId,
     original: Command,
+    local_client: bool,
     ballot: Ballot,
-    phase: Phase,
+    phase: RoundPhase,
     replies: BTreeSet<NodeId>,
     timer: TimerId,
     rejected_by: Option<Ballot>,
 }
 
-impl Round {
-    fn request(&self, slot: u64) -> Message {
+impl SlotRound {
+    fn request(&self) -> Message {
         let ballot = self.ballot;
         match &self.phase {
-            Phase::Preparing { .. } => Message::Prepare { slot, ballot },
-            Phase::Voting(command) => Message::Accept {
-                slot,
+            RoundPhase::Preparing { .. } => Message::Prepare {
+                slot: self.slot,
                 ballot,
+            },
+            RoundPhase::Voting {
+                proposal_id,
+                command,
+            } => Message::Accept {
+                slot: self.slot,
+                ballot,
+                proposal_id: *proposal_id,
                 command: command.clone(),
             },
         }
@@ -42,101 +60,201 @@ impl Round {
     fn promise(
         &mut self,
         from: NodeId,
-        accepted: Option<(Ballot, Command)>,
+        accepted: Vec<(u64, Ballot, ProposalId, Command)>,
         config: &VoterConfig,
-    ) -> bool {
-        let Phase::Preparing { highest } = &mut self.phase else {
-            return false;
+    ) -> Option<BTreeMap<u64, (Ballot, ProposalId, Command)>> {
+        let RoundPhase::Preparing { highest_by_slot } = &mut self.phase else {
+            return None;
         };
         if !self.replies.insert(from) {
-            return false;
+            return None;
         }
-        if let Some((ballot, command)) = accepted
-            && highest.as_ref().is_none_or(|(prior, _)| ballot > *prior)
-        {
-            *highest = Some((ballot, command));
+        for (slot, ballot, prop_id, cmd) in accepted {
+            if slot < self.slot {
+                continue;
+            }
+            if highest_by_slot
+                .get(&slot)
+                .is_none_or(|(prior, _, _)| ballot > *prior)
+            {
+                highest_by_slot.insert(slot, (ballot, prop_id, cmd));
+            }
         }
         if !config.is_quorum(&self.replies) {
-            return false;
+            return None;
         }
-        // Freeze this value for the entire ballot, including timer retries.
-        let value = highest
-            .take()
-            .map_or_else(|| self.original.clone(), |(_, value)| value);
-        self.phase = Phase::Voting(value);
-        self.replies.clear();
-        true
+        let adopted = mem::take(highest_by_slot);
+        Some(adopted)
     }
+}
+
+struct PendingRead {
+    ballot: Ballot,
+    at_slot: u64,
+    acks: BTreeSet<NodeId>,
 }
 
 /// No dependent action escapes until the write has completed.
 enum AfterWrite {
-    Start,
+    Start { slot: u64 },
     Reply(NodeId, Message),
     Chosen { learned_from: Option<NodeId> },
     Compacted,
     SnapshotInstalled { from: NodeId },
 }
 
-struct Pending {
+struct PendingWrite {
     id: WriteId,
     delta: WalDelta,
     after: AfterWrite,
 }
 
-/// Protocol state of one process for one partition with Multi-Paxos steady-state
-/// leader optimization (1-RTT commits), dynamic Joint Consensus membership,
-/// incremental WAL persistence, and safe snapshot-based log compaction.
+/// Protocol state of one process for one partition with pipelined Multi-Paxos steady-state
+/// leadership (1-RTT commits across a sliding window), clock-free quorum `ReadIndex` +
+/// optional `LeaderLease`, unique [`ProposalId`] tracking, non-blocking liveness probes,
+/// dynamic Joint Consensus membership, incremental WAL persistence, and safe compaction.
 ///
 /// A driver serializes calls to [`Self::step`]. While a write is in flight,
 /// network events wait in FIFO order. Drivers should bound pending traffic.
 pub struct Replica {
     worker: Worker,
+    config: ReplicaConfig,
     disk: Durable,
     machine: Machine,
-    pending: Option<Pending>,
+    pending: Option<PendingWrite>,
     waiting: VecDeque<Event>,
-    round: Option<Round>,
+    /// Active consensus rounds keyed by log slot (size 1 during Phase 1 or reconfig;
+    /// up to `config.pipeline_window` during steady-state Multi-Paxos).
+    rounds: BTreeMap<u64, SlotRound>,
+    /// Chosen slots awaiting contiguous `Commit` persistence (`slot == last_slot + 1`).
+    decided_buffer: BTreeMap<u64, (ProposalId, Command, Option<NodeId>)>,
+    /// Proposals displaced by adopted values during Phase 1 recovery, re-submitted automatically.
+    displaced_local: VecDeque<(ProposalId, Command)>,
+    /// Pending quorum `ReadIndex` heartbeats awaiting acks.
+    pending_reads: BTreeMap<ReadId, PendingRead>,
+    /// Reads queued before a `steady_ballot` exists (released after initial leadership barrier).
+    cold_reads: Vec<ReadId>,
+    /// Confirmed reads waiting for local state machine to apply `at_slot`.
+    ready_reads: Vec<(ReadId, u64)>,
     probes: probes::Checks,
     sequence: u64,
+    proposal_seq: u64,
+    now_tick: u64,
+    lease_until_tick: u64,
+    lease_commit_slot: u64,
     halted: bool,
     /// Volatile Multi-Paxos steady-state ballot established by a Phase 1 `Promise` quorum
-    /// in the current voter configuration (always reset on restart, conflict, Learn, or reconfig).
+    /// in the current voter configuration (reset on restart, conflict, Learn, or reconfig).
     steady_ballot: Option<Ballot>,
     /// Highest slot at which this incarnation already transmitted `Accept` under `steady_ballot`.
     last_steady_slot: u64,
+    /// Last known leader hint from peer `Accept`/`Learn` traffic (advisory for forwarding).
+    known_leader_hint: Option<NodeId>,
 }
 
 impl Replica {
-    /// Replay the durable snapshot plus suffix silently. Running turns remain fenced
-    /// by the previous incarnation until a new owner is agreed. Never reuse a boot ID.
+    /// Replay the durable snapshot plus suffix silently using default [`ReplicaConfig`].
     #[must_use]
     pub fn open(worker: Worker, disk: Durable) -> Self {
+        Self::open_with_config(worker, disk, ReplicaConfig::default())
+    }
+
+    /// Replay the durable snapshot plus suffix silently with explicit [`ReplicaConfig`].
+    #[must_use]
+    pub fn open_with_config(worker: Worker, disk: Durable, mut config: ReplicaConfig) -> Self {
         assert_eq!(worker.node, disk.node, "wrong voter's disk");
+        config.pipeline_window = config.pipeline_window.max(1);
         let mut machine = disk.base_machine();
         for command in disk.log() {
             machine.apply(command);
         }
         Self {
             worker,
+            config,
             disk,
             machine,
             pending: None,
             waiting: VecDeque::new(),
-            round: None,
+            rounds: BTreeMap::new(),
+            decided_buffer: BTreeMap::new(),
+            displaced_local: VecDeque::new(),
+            pending_reads: BTreeMap::new(),
+            cold_reads: Vec::new(),
+            ready_reads: Vec::new(),
             probes: probes::Checks::default(),
             sequence: 0,
+            proposal_seq: 0,
+            now_tick: 0,
+            lease_until_tick: 0,
+            lease_commit_slot: 0,
             halted: false,
             steady_ballot: None,
             last_steady_slot: 0,
+            known_leader_hint: None,
         }
     }
 
+    /// Whether this local replica currently holds steady-state Multi-Paxos leadership.
+    #[must_use]
+    pub fn is_steady_leader(&self) -> bool {
+        self.steady_ballot
+            .is_some_and(|b| b.node == self.worker.node && self.disk.promised == Some(b))
+    }
+
+    /// Allocate the next unique local [`ProposalId`] for use with [`Event::ProposeWithId`].
+    pub fn allocate_proposal_id(&mut self) -> ProposalId {
+        self.next_proposal_id()
+    }
+
+    /// True if `proposal_id` is currently tracked inside an active round, displaced queue, or
+    /// pending recovery probe on this replica.
+    #[must_use]
+    pub fn has_proposal(&self, proposal_id: ProposalId) -> bool {
+        self.rounds
+            .values()
+            .any(|r| r.local_client && r.original_id == proposal_id)
+            || self
+                .displaced_local
+                .iter()
+                .any(|(pid, _)| *pid == proposal_id)
+            || self.probes.has_proposal(proposal_id)
+            || self.waiting.iter().any(|ev| {
+                matches!(
+                    ev,
+                    Event::ProposeWithId {
+                        proposal_id: pid,
+                        ..
+                    } if *pid == proposal_id
+                )
+            })
+    }
+
+    /// True if this replica can accept another pipelined proposal right now without returning `Retry`.
+    #[must_use]
+    pub fn can_accept_pipeline(&self, is_reconfig: bool) -> bool {
+        self.can_accept_proposal(is_reconfig)
+    }
+
+    /// Active tuning configuration for this replica.
+    #[must_use]
+    pub const fn replica_config(&self) -> ReplicaConfig {
+        self.config
+    }
+
     /// Volatile Multi-Paxos steady-state leader ballot, if this voter currently holds
-    /// a Phase-1 quorum lease for 1-RTT commits.
+    /// a Phase-1 quorum lease for 1-RTT pipelined commits.
     #[must_use]
     pub const fn steady_leader(&self) -> Option<Ballot> {
         self.steady_ballot
+    }
+
+    /// Advisory hint of the most recently observed steady-state leader node ID.
+    #[must_use]
+    pub const fn leader_hint(&self) -> Option<NodeId> {
+        if let Some(b) = self.steady_ballot {
+            return Some(b.node);
+        }
+        self.known_leader_hint
     }
 
     /// The current process incarnation.
@@ -145,7 +263,7 @@ impl Replica {
         self.worker
     }
 
-    /// Local applied state. It may lag the quorum until a barrier succeeds.
+    /// Local applied state. It may lag the quorum until a `ReadIndex` or barrier succeeds.
     #[must_use]
     pub const fn machine(&self) -> &Machine {
         &self.machine
@@ -181,8 +299,130 @@ impl Replica {
         self.disk.last_slot()
     }
 
+    /// Number of buffered events waiting behind an in-flight WAL write.
+    #[must_use]
+    pub fn waiting_len(&self) -> usize {
+        self.waiting.len()
+    }
+
+    /// True if a durable WAL write is currently in flight.
+    #[must_use]
+    pub const fn has_pending_write(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// True if this replica has halted after a storage failure.
+    #[must_use]
+    pub const fn is_halted(&self) -> bool {
+        self.halted
+    }
+
+    /// Number of active consensus rounds currently in flight in the pipeline window.
+    #[must_use]
+    pub fn in_flight_rounds(&self) -> usize {
+        self.rounds.len()
+    }
+
+    /// Number of pending outbound liveness ping timers.
+    #[must_use]
+    pub fn pending_probe_pings(&self) -> usize {
+        self.probes.pending_pings_len()
+    }
+
+    /// Number of active recovery probe attempts.
+    #[must_use]
+    pub fn pending_probe_candidates(&self) -> usize {
+        self.probes.pending_candidates_len()
+    }
+
+    /// True if the proposal pipeline cannot accept an additional command right now.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        !self.can_accept_proposal(false)
+    }
+
     fn slot(&self) -> u64 {
         self.last_slot().saturating_add(1)
+    }
+
+    fn next_proposal_id(&mut self) -> ProposalId {
+        self.proposal_seq = self.proposal_seq.saturating_add(1);
+        ProposalId::new(self.worker, self.proposal_seq)
+    }
+
+    fn has_reconfig_in_flight(&self) -> bool {
+        self.rounds.values().any(|r| {
+            r.original.is_reconfiguration()
+                || matches!(
+                    &r.phase,
+                    RoundPhase::Voting { command, .. } if command.is_reconfiguration()
+                )
+        })
+    }
+
+    fn has_preparing_round(&self) -> bool {
+        self.rounds
+            .values()
+            .any(|r| matches!(r.phase, RoundPhase::Preparing { .. }))
+    }
+
+    fn can_accept_proposal(&self, is_reconfig: bool) -> bool {
+        if self.halted || !self.can_vote() || self.has_reconfig_in_flight() {
+            return false;
+        }
+        if is_reconfig {
+            return self.rounds.is_empty() && self.decided_buffer.is_empty();
+        }
+        if self.has_preparing_round() {
+            return false;
+        }
+        if let Some(ballot) = self.steady_ballot
+            && ballot.node == self.worker.node
+            && self.disk.promised == Some(ballot)
+        {
+            return self.rounds.len() < self.config.pipeline_window;
+        }
+        self.rounds.is_empty()
+    }
+
+    fn is_missing_next_slot(&self) -> bool {
+        let next = self.slot();
+        if self.decided_buffer.contains_key(&next) {
+            return false;
+        }
+        if let Some(pending) = &self.pending {
+            match &pending.delta {
+                WalDelta::Commit { slot, .. } | WalDelta::Vote { slot, .. } if *slot == next => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        !self.disk.accepted_window.contains_key(&next)
+    }
+
+    fn needs_learn_for_next_slot(&self) -> bool {
+        let next = self.slot();
+        if self.decided_buffer.contains_key(&next) {
+            return false;
+        }
+        if let Some(pending) = &self.pending
+            && matches!(pending.delta, WalDelta::Commit { slot, .. } if slot == next)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn next_pipeline_slot(&self) -> u64 {
+        let floor = self.slot().max(self.last_steady_slot.saturating_add(1));
+        let max_round = self
+            .rounds
+            .keys()
+            .next_back()
+            .copied()
+            .map_or(0, |s| s.saturating_add(1));
+        floor.max(max_round)
     }
 
     /// Advance the protocol without blocking. Delayed or duplicate completions
@@ -201,14 +441,22 @@ impl Replica {
                     self.halted = true;
                     self.waiting.clear();
                     self.pending = None;
-                    self.round = None;
+                    self.rounds.clear();
+                    self.decided_buffer.clear();
+                    self.displaced_local.clear();
+                    self.pending_reads.clear();
+                    self.cold_reads.clear();
+                    self.ready_reads.clear();
+                    self.probes.clear();
+                    self.steady_ballot = None;
+                    self.lease_until_tick = 0;
                     out.push(Action::Halted);
                     return out;
                 }
                 let pending = self.pending.take().expect("checked write");
                 self.disk.apply_delta(pending.delta);
                 match pending.after {
-                    AfterWrite::Start => self.transmit(&mut out),
+                    AfterWrite::Start { slot } => self.transmit_slot(slot, &mut out),
                     AfterWrite::Reply(to, message) => out.push(Action::Send { to, message }),
                     AfterWrite::Chosen { learned_from } => self.apply(learned_from, &mut out),
                     AfterWrite::Compacted => {}
@@ -216,9 +464,25 @@ impl Replica {
                         self.finish_install_snapshot(from, &mut out);
                     }
                 }
+                self.try_flush_commits(&mut out);
             }
-            Event::Propose(command) if self.busy() || !self.can_vote() => {
-                out.push(Action::Retry(command));
+            Event::Tick(now) => {
+                if now > self.now_tick {
+                    self.now_tick = now;
+                }
+            }
+            Event::Propose(command) => {
+                if !self.enqueue_proposal(None, command, &mut out) {
+                    return out;
+                }
+            }
+            Event::ProposeWithId {
+                proposal_id,
+                command,
+            } => {
+                if !self.enqueue_proposal(Some(proposal_id), command, &mut out) {
+                    return out;
+                }
             }
             other => self.waiting.push_back(other),
         }
@@ -226,7 +490,11 @@ impl Replica {
             && let Some(next) = self.waiting.pop_front()
         {
             self.handle(next, &mut out);
+            if self.pending.is_none() {
+                self.try_flush_commits(&mut out);
+            }
         }
+        self.flush_ready_reads(&mut out);
         out
     }
 
@@ -236,15 +504,58 @@ impl Replica {
         self.machine.config().is_member(self.worker.node)
     }
 
+    fn enqueue_proposal(
+        &mut self,
+        proposal_id: Option<ProposalId>,
+        command: Command,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        if !command.is_valid_proposal() {
+            out.push(Action::Applied {
+                slot: self.last_slot(),
+                proposal_id: proposal_id.unwrap_or(ProposalId::ZERO),
+                command,
+                outcome: Outcome::Rejected(Rejection::InvalidCommand),
+                local: true,
+            });
+            return false;
+        }
+        if !self.can_vote()
+            || (!matches!(command, Command::Recover { .. })
+                && !self.can_accept_proposal(command.is_reconfiguration()))
+        {
+            out.push(Action::Retry(command));
+            return false;
+        }
+        let queued = match proposal_id {
+            Some(proposal_id) => Event::ProposeWithId {
+                proposal_id,
+                command,
+            },
+            None => Event::Propose(command),
+        };
+        self.waiting.push_back(queued);
+        true
+    }
+
     fn handle(&mut self, event: Event, out: &mut Vec<Action>) {
         match event {
-            Event::Propose(command) if self.busy() || !self.can_vote() => {
-                out.push(Action::Retry(command));
+            Event::Propose(command) => {
+                let prop_id = self.next_proposal_id();
+                self.handle_propose_with_id(prop_id, command, out);
             }
-            Event::Propose(command @ Command::Recover { owner, .. }) => {
-                self.check_owner(command, owner.worker, out);
+            Event::ProposeWithId {
+                proposal_id,
+                command,
+            } => {
+                self.handle_propose_with_id(proposal_id, command, out);
             }
-            Event::Propose(command) => self.start(command, 0, out),
+            Event::ReadIndex(read_id) => self.handle_read_index(read_id, out),
+            Event::Tick(now) => {
+                if now > self.now_tick {
+                    self.now_tick = now;
+                }
+            }
             Event::Timeout(id) => {
                 self.probe_timeout(id, out);
                 self.timeout(id, out);
@@ -252,22 +563,209 @@ impl Replica {
             Event::Received { from, message } => {
                 let allowed = self.machine.config().is_member(from)
                     || is_worker_pong(&message)
+                    || is_worker_ping(&message)
                     || matches!(message, Message::Sync { .. });
                 if allowed {
                     self.receive(from, message, out);
                 }
             }
-            Event::Sync => self.broadcast(&Message::Sync { slot: self.slot() }, false, out),
+            Event::Sync => {
+                self.broadcast(&Message::Sync { slot: self.slot() }, false, out);
+                // Re-broadcast any pending ReadIndex heartbeats in case a packet was dropped.
+                if let Some(ballot) = self.steady_ballot
+                    && !self.pending_reads.is_empty()
+                {
+                    let heartbeats: Vec<(ReadId, u64)> = self
+                        .pending_reads
+                        .iter()
+                        .filter(|(_, pr)| pr.ballot == ballot)
+                        .map(|(&rid, pr)| (rid, pr.at_slot))
+                        .collect();
+                    for (read_id, commit_slot) in heartbeats {
+                        self.broadcast(
+                            &Message::ReadHeartbeat {
+                                ballot,
+                                read_id,
+                                commit_slot,
+                            },
+                            false,
+                            out,
+                        );
+                    }
+                }
+                self.pump_cold_reads(out);
+            }
             Event::Compact(up_to_slot) => self.compact(up_to_slot, out),
+            Event::TransferLeadership(target) => {
+                if self.steady_ballot.is_some()
+                    && target != self.worker.node
+                    && self.machine.config().is_member(target)
+                {
+                    self.steady_ballot = None;
+                    self.lease_until_tick = 0;
+                    self.known_leader_hint = Some(target);
+                    out.push(Action::Send {
+                        to: target,
+                        message: Message::TransferLeadership {
+                            from: self.worker.node,
+                            target,
+                        },
+                    });
+                }
+            }
             Event::Persisted(_) | Event::StorageFailed(_) => {}
         }
     }
 
+    fn handle_propose_with_id(
+        &mut self,
+        prop_id: ProposalId,
+        command: Command,
+        out: &mut Vec<Action>,
+    ) {
+        if !command.is_valid_proposal() {
+            out.push(Action::Applied {
+                slot: self.last_slot(),
+                proposal_id: prop_id,
+                command,
+                outcome: Outcome::Rejected(Rejection::InvalidCommand),
+                local: true,
+            });
+            return;
+        }
+        if !self.can_vote() {
+            out.push(Action::Retry(command));
+            return;
+        }
+        if let Command::Recover { owner, .. } = command {
+            self.check_owner(prop_id, command, owner.worker, out);
+            return;
+        }
+        if !self.can_accept_proposal(command.is_reconfiguration()) {
+            out.push(Action::Retry(command));
+            return;
+        }
+        self.submit_verified_proposal(prop_id, command, true, 0, out);
+    }
+
+    fn handle_read_index(&mut self, read_id: ReadId, out: &mut Vec<Action>) {
+        if !self.can_vote() {
+            return;
+        }
+        if let Some(ballot) = self.steady_ballot
+            && ballot.node == self.worker.node
+            && self.disk.promised == Some(ballot)
+        {
+            // Linearizability invariant (proven in RelegaConsensus.tla): any slot already
+            // broadcast under `steady_ballot` (`<= last_steady_slot`) could already have
+            // formed a quorum on followers before our local log applies it. Pinning
+            // `at_slot = max(last_slot, last_steady_slot)` guarantees `ReadReady` never
+            // returns a stale slot behind a pipelined in-flight commit.
+            let at_slot = self.last_slot().max(self.last_steady_slot);
+            if self.config.leader_lease_ticks.is_some()
+                && self.now_tick < self.lease_until_tick
+                && self.last_slot() >= at_slot
+                && at_slot >= self.lease_commit_slot
+            {
+                self.ready_reads.push((read_id, at_slot));
+                self.flush_ready_reads(out);
+                return;
+            }
+            let mut acks = BTreeSet::new();
+            acks.insert(self.worker.node);
+            if self.machine.config().is_quorum(&acks) {
+                self.refresh_lease(at_slot);
+                self.ready_reads.push((read_id, at_slot));
+                self.flush_ready_reads(out);
+                return;
+            }
+            self.pending_reads.insert(
+                read_id,
+                PendingRead {
+                    ballot,
+                    at_slot,
+                    acks,
+                },
+            );
+            self.broadcast(
+                &Message::ReadHeartbeat {
+                    ballot,
+                    read_id,
+                    commit_slot: at_slot,
+                },
+                false,
+                out,
+            );
+            return;
+        }
+        // Cold voter without steady_ballot yet: trigger an internal leadership barrier and release
+        // all queued cold reads once committed (never emitting a spurious `local: true` completion).
+        self.cold_reads.push(read_id);
+        if self.rounds.is_empty() {
+            let prop_id = self.next_proposal_id();
+            self.submit_verified_proposal(prop_id, Command::Barrier, false, 0, out);
+        }
+    }
+
+    fn clear_steady_leadership(&mut self) {
+        self.steady_ballot = None;
+        self.lease_until_tick = 0;
+        if !self.pending_reads.is_empty() {
+            let displaced = mem::take(&mut self.pending_reads);
+            for read_id in displaced.into_keys() {
+                self.cold_reads.push(read_id);
+            }
+        }
+    }
+
+    fn pump_cold_reads(&mut self, out: &mut Vec<Action>) {
+        if self.cold_reads.is_empty() || !self.can_vote() || self.pending.is_some() {
+            return;
+        }
+        if let Some(ballot) = self.steady_ballot
+            && ballot.node == self.worker.node
+            && self.disk.promised == Some(ballot)
+        {
+            let pending = mem::take(&mut self.cold_reads);
+            for read_id in pending {
+                self.handle_read_index(read_id, out);
+            }
+            return;
+        }
+        if self.rounds.is_empty() {
+            let prop_id = self.next_proposal_id();
+            self.submit_verified_proposal(prop_id, Command::Barrier, false, 0, out);
+        }
+    }
+
+    fn refresh_lease(&mut self, commit_slot: u64) {
+        if let Some(lease) = self.config.leader_lease_ticks {
+            self.lease_until_tick = self.now_tick.saturating_add(lease);
+            self.lease_commit_slot = self.lease_commit_slot.max(commit_slot);
+        }
+    }
+
+    fn flush_ready_reads(&mut self, out: &mut Vec<Action>) {
+        if self.ready_reads.is_empty() {
+            return;
+        }
+        let applied = self.last_slot();
+        let mut remaining = Vec::new();
+        for (read_id, at_slot) in self.ready_reads.drain(..) {
+            if applied >= at_slot {
+                out.push(Action::ReadReady { read_id, at_slot });
+            } else {
+                remaining.push((read_id, at_slot));
+            }
+        }
+        self.ready_reads = remaining;
+    }
+
     fn persist(&mut self, delta: WalDelta, after: AfterWrite, out: &mut Vec<Action>) {
         debug_assert!(self.pending.is_none());
-        self.sequence += 1;
+        self.sequence = self.sequence.saturating_add(1);
         let id = WriteId(self.worker, self.sequence);
-        self.pending = Some(Pending {
+        self.pending = Some(PendingWrite {
             id,
             delta: delta.clone(),
             after,
@@ -286,40 +784,64 @@ impl Replica {
         }
     }
 
-    fn start(&mut self, original: Command, floor: u64, out: &mut Vec<Action>) {
-        if !self.can_vote() {
-            out.push(Action::Retry(original));
+    pub(super) fn submit_verified_proposal(
+        &mut self,
+        proposal_id: ProposalId,
+        original: Command,
+        local_client: bool,
+        floor: u64,
+        out: &mut Vec<Action>,
+    ) {
+        if !self.can_vote() || !self.can_accept_proposal(original.is_reconfiguration()) {
+            if local_client {
+                out.push(Action::Retry(original));
+            }
             return;
         }
-        let slot = self.slot();
-        // Multi-Paxos steady-state fast path (1 RTT, zero Prepare, zero ReserveBallot fsync):
-        // Safe when this live incarnation already holds a Phase 1 Promise quorum at `ballot`
-        // under the current unchanged VoterConfig, `disk.promised == Some(ballot)` is intact,
-        // and we have never sent an Accept for `slot` under `ballot`.
+        // Multi-Paxos pipelined steady-state fast path (1 RTT, zero Prepare, zero ReserveBallot):
+        // Safe when this live incarnation holds a Phase-1 Promise quorum at `ballot` under
+        // the current VoterConfig, `disk.promised == Some(ballot)`, and `slot` has never been
+        // proposed or accepted under `ballot`.
         if floor == 0
             && !original.is_reconfiguration()
             && let Some(ballot) = self.steady_ballot
             && ballot.node == self.worker.node
             && self.disk.promised == Some(ballot)
-            && self.disk.accepted.is_none()
-            && slot > self.last_steady_slot
         {
-            self.last_steady_slot = slot;
-            let value = original.clone();
-            self.round = Some(Round {
-                original,
-                ballot,
-                phase: Phase::Voting(value),
-                replies: BTreeSet::new(),
-                timer: TimerId(self.worker, 0),
-                rejected_by: None,
-            });
-            self.transmit(out);
-            return;
+            let slot = self.next_pipeline_slot();
+            if !self.disk.accepted_window.contains_key(&slot) && slot > self.last_steady_slot {
+                self.last_steady_slot = slot;
+                self.rounds.insert(
+                    slot,
+                    SlotRound {
+                        slot,
+                        original_id: proposal_id,
+                        original: original.clone(),
+                        local_client,
+                        ballot,
+                        phase: RoundPhase::Voting {
+                            proposal_id,
+                            command: original,
+                        },
+                        replies: BTreeSet::new(),
+                        timer: TimerId(self.worker, 0),
+                        rejected_by: None,
+                    },
+                );
+                self.transmit_slot(slot, out);
+                return;
+            }
         }
 
-        // Standard Phase 1 Prepare: reserve a strictly higher ballot on disk before sending.
-        self.steady_ballot = None;
+        // Standard Phase 1 Prepare: only starts when no other slots are active in `rounds`.
+        if !self.rounds.is_empty() {
+            if local_client {
+                out.push(Action::Retry(original));
+            }
+            return;
+        }
+        let slot = self.slot();
+        self.clear_steady_leadership();
         let seen = self.disk.promised.map_or(0, |b| b.counter);
         let counter = self
             .disk
@@ -332,143 +854,440 @@ impl Replica {
             counter,
             node: self.worker.node,
         };
-        self.round = Some(Round {
-            original,
-            ballot,
-            phase: Phase::Preparing { highest: None },
-            replies: BTreeSet::new(),
-            timer: TimerId(self.worker, 0),
-            rejected_by: None,
-        });
+        self.rounds.insert(
+            slot,
+            SlotRound {
+                slot,
+                original_id: proposal_id,
+                original,
+                local_client,
+                ballot,
+                phase: RoundPhase::Preparing {
+                    highest_by_slot: BTreeMap::new(),
+                },
+                replies: BTreeSet::new(),
+                timer: TimerId(self.worker, 0),
+                rejected_by: None,
+            },
+        );
         self.persist(
             WalDelta::ReserveBallot {
                 slot,
                 counter,
                 promised: ballot,
             },
-            AfterWrite::Start,
+            AfterWrite::Start { slot },
             out,
         );
     }
 
-    fn transmit(&mut self, out: &mut Vec<Action>) {
-        let slot = self.slot();
-        let round = self.round.as_mut().expect("active proposal");
-        self.sequence += 1;
+    fn transmit_slot(&mut self, slot: u64, out: &mut Vec<Action>) {
+        let Some(round) = self.rounds.get_mut(&slot) else {
+            return;
+        };
+        self.sequence = self.sequence.saturating_add(1);
         let id = TimerId(self.worker, self.sequence);
         round.timer = id;
-        let request = round.request(slot);
+        let request = round.request();
         self.broadcast(&request, true, out);
-        // Stagger retries by voter rank so contending proposers do not run in lockstep.
-        let rank = self.machine.config().rank(self.worker.node).unwrap_or(0);
+        let rank = self.machine.config().rank(self.worker.node).unwrap_or(0) as u64;
+        // Deterministic pseudo-jitter mixed with rank breaks LCM lockstep between proposers.
+        let jitter = (self
+            .sequence
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(self.worker.node))
+            & 0x7;
+        let delay = self
+            .config
+            .retry_base_ticks
+            .saturating_add(self.config.retry_step_ticks.saturating_mul(rank))
+            .saturating_add(jitter);
         out.push(Action::Schedule {
             id,
-            after: 16 + 8 * rank as u64,
+            after: delay.max(1),
         });
     }
 
     fn timeout(&mut self, id: TimerId, out: &mut Vec<Action>) {
-        let Some(round) = self.round.as_ref().filter(|r| r.timer == id) else {
+        let Some(&slot) = self
+            .rounds
+            .iter()
+            .find(|(_, r)| r.timer == id)
+            .map(|(s, _)| s)
+        else {
             return;
         };
         if !self.can_vote() {
-            let displaced = self.round.take().expect("active round");
-            out.push(Action::Retry(displaced.original));
+            if let Some(displaced) = self.rounds.remove(&slot)
+                && displaced.local_client
+            {
+                out.push(Action::Retry(displaced.original));
+            }
             return;
         }
-        if let Some(higher) = round.rejected_by {
-            self.start(round.original.clone(), higher.counter, out);
+        let rejected = self.rounds.get(&slot).and_then(|r| r.rejected_by);
+        if let Some(higher) = rejected {
+            // Drop the invalidated steady pipeline and re-run Phase 1 Prepare for the lowest slot.
+            let Some(round) = self.rounds.remove(&slot) else {
+                return;
+            };
+            let rest: Vec<SlotRound> = mem::take(&mut self.rounds).into_values().collect();
+            for extra in rest {
+                if extra.local_client {
+                    out.push(Action::Retry(extra.original));
+                }
+            }
+            self.submit_verified_proposal(
+                round.original_id,
+                round.original,
+                round.local_client,
+                higher.counter,
+                out,
+            );
         } else {
-            self.transmit(out);
+            self.transmit_slot(slot, out);
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "protocol message router handling consensus, ReadIndex, snapshots, and leadership transfer"
+    )]
     fn receive(&mut self, from: NodeId, message: Message, out: &mut Vec<Action>) {
-        if let Some(slot) = message.slot()
-            && slot != self.slot()
-        {
-            self.reconcile(from, slot, &message, out);
+        match &message {
+            Message::Probe(probe) => {
+                self.on_probe(from, *probe, out);
+                return;
+            }
+            Message::InstallSnapshot(snapshot) => {
+                self.install_snapshot(from, snapshot.clone(), out);
+                return;
+            }
+            Message::InstallSnapshotChunk(_) => {
+                // External chunk reassembly is orchestrated by the storage driver.
+                return;
+            }
+            Message::ReadHeartbeat {
+                ballot,
+                read_id,
+                commit_slot,
+            } => {
+                if self.can_vote()
+                    && self.machine.config().is_member(from)
+                    && ballot.node == from
+                    && self.disk.promised.is_none_or(|p| p <= *ballot)
+                {
+                    self.known_leader_hint = Some(from);
+                    out.push(Action::Send {
+                        to: from,
+                        message: Message::ReadHeartbeatAck {
+                            ballot: *ballot,
+                            read_id: *read_id,
+                        },
+                    });
+                    if *commit_slot > self.last_slot() {
+                        out.push(Action::Send {
+                            to: from,
+                            message: Message::Sync { slot: self.slot() },
+                        });
+                    }
+                }
+                return;
+            }
+            Message::ReadHeartbeatAck { ballot, read_id } => {
+                let mut completed = None;
+                if let Some(pending) = self.pending_reads.get_mut(read_id)
+                    && pending.ballot == *ballot
+                    && self.steady_ballot == Some(*ballot)
+                    && pending.acks.insert(from)
+                    && self.machine.config().is_quorum(&pending.acks)
+                {
+                    completed = self.pending_reads.remove(read_id);
+                }
+                if let Some(done) = completed {
+                    self.refresh_lease(done.at_slot);
+                    self.ready_reads.push((*read_id, done.at_slot));
+                    self.flush_ready_reads(out);
+                }
+                return;
+            }
+            Message::TransferLeadership { target, .. } => {
+                if *target == self.worker.node && self.can_vote() && self.rounds.is_empty() {
+                    let prop_id = self.next_proposal_id();
+                    self.submit_verified_proposal(prop_id, Command::Barrier, false, 0, out);
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let Some(slot) = message.slot() else {
+            return;
+        };
+        if slot == 0 {
             return;
         }
+        // Historical slot handling (reconcile lagging peers).
+        if slot <= self.last_slot() {
+            self.reconcile_past(from, slot, &message, out);
+            return;
+        }
+        // Handle future-slot messages cleanly for pipelining and catch-up.
         match message {
-            Message::Probe(probe) => self.on_probe(from, probe, out),
-            Message::InstallSnapshot(snapshot) => self.install_snapshot(from, snapshot, out),
-            Message::Prepare { ballot, .. } => self.vote(from, ballot, None, out),
+            Message::Prepare { slot, ballot } => {
+                if slot > self.slot() {
+                    out.push(Action::Send {
+                        to: from,
+                        message: Message::Sync { slot: self.slot() },
+                    });
+                    return;
+                }
+                self.vote_prepare(from, slot, ballot, out);
+            }
             Message::Accept {
-                ballot, command, ..
-            } => self.vote(from, ballot, Some(command), out),
-            Message::Learn { command, .. } => self.record(command, Some(from), out),
-            Message::Sync { .. } => {}
-            Message::Promise {
-                ballot, accepted, ..
+                slot,
+                ballot,
+                proposal_id,
+                command,
             } => {
-                if let Some(round) = &mut self.round
-                    && round.ballot == ballot
-                    && round.promise(from, accepted, self.machine.config())
-                {
-                    let slot = self.slot();
-                    self.steady_ballot = Some(ballot);
-                    self.last_steady_slot = slot;
-                    self.transmit(out);
+                if slot > self.last_slot().saturating_add(MAX_ACCEPT_AHEAD) {
+                    out.push(Action::Send {
+                        to: from,
+                        message: Message::Sync { slot: self.slot() },
+                    });
+                    return;
+                }
+                if from != self.worker.node {
+                    self.known_leader_hint = Some(from);
+                }
+                self.vote_accept(from, slot, ballot, proposal_id, command, out);
+                if slot > self.slot() && from != self.worker.node && self.is_missing_next_slot() {
+                    out.push(Action::Send {
+                        to: from,
+                        message: Message::Sync { slot: self.slot() },
+                    });
                 }
             }
-            Message::Accepted { ballot, .. } => {
-                if let Some(round) = &mut self.round
+            Message::Learn {
+                slot,
+                proposal_id,
+                command,
+            } => {
+                if from != self.worker.node {
+                    self.clear_steady_leadership();
+                    self.known_leader_hint = Some(from);
+                }
+                if slot <= self.last_slot().saturating_add(MAX_ACCEPT_AHEAD) {
+                    self.decided_buffer
+                        .entry(slot)
+                        .or_insert((proposal_id, command, Some(from)));
+                    self.try_flush_commits(out);
+                }
+                if slot > self.slot() && self.needs_learn_for_next_slot() {
+                    out.push(Action::Send {
+                        to: from,
+                        message: Message::Sync { slot: self.slot() },
+                    });
+                }
+            }
+            Message::Sync { slot } => {
+                if slot > self.slot() {
+                    out.push(Action::Send {
+                        to: from,
+                        message: Message::Sync { slot: self.slot() },
+                    });
+                }
+            }
+            Message::Promise {
+                slot,
+                ballot,
+                accepted,
+            } => {
+                let maybe_adopted = self.rounds.get_mut(&slot).and_then(|round| {
+                    if round.ballot == ballot {
+                        round.promise(from, accepted, self.machine.config())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(adopted) = maybe_adopted {
+                    self.finish_prepare_quorum(slot, ballot, &adopted, out);
+                }
+            }
+            Message::Accepted { slot, ballot } => {
+                let mut chosen = None;
+                if let Some(round) = self.rounds.get_mut(&slot)
                     && round.ballot == ballot
-                    && let Phase::Voting(command) = &round.phase
+                    && let RoundPhase::Voting {
+                        proposal_id,
+                        command,
+                    } = &round.phase
                 {
                     let was_quorum = self.machine.config().is_quorum(&round.replies);
                     if round.replies.insert(from)
                         && !was_quorum
                         && self.machine.config().is_quorum(&round.replies)
                     {
-                        let chosen = command.clone();
-                        self.record(chosen, None, out);
+                        chosen = Some((*proposal_id, command.clone()));
                     }
+                }
+                if let Some((prop_id, cmd)) = chosen {
+                    self.refresh_lease(slot);
+                    self.decided_buffer
+                        .entry(slot)
+                        .or_insert((prop_id, cmd, None));
+                    self.try_flush_commits(out);
                 }
             }
             Message::Reject {
-                ballot, promised, ..
+                slot,
+                ballot,
+                promised,
             } => {
-                if let Some(round) = &mut self.round
+                let mut invalidated = false;
+                if let Some(round) = self.rounds.get_mut(&slot)
                     && round.ballot == ballot
                     && promised > ballot
                 {
-                    self.steady_ballot = None;
                     round.rejected_by = round.rejected_by.max(Some(promised));
+                    invalidated = true;
+                }
+                if invalidated {
+                    self.clear_steady_leadership();
+                    self.known_leader_hint = Some(promised.node);
                 }
             }
+            Message::Probe(_)
+            | Message::InstallSnapshot(_)
+            | Message::InstallSnapshotChunk(_)
+            | Message::ReadHeartbeat { .. }
+            | Message::ReadHeartbeatAck { .. }
+            | Message::TransferLeadership { .. } => {}
         }
     }
 
-    fn reconcile(&self, from: NodeId, slot: u64, message: &Message, out: &mut Vec<Action>) {
-        if slot == 0 {
+    fn finish_prepare_quorum(
+        &mut self,
+        first_slot: u64,
+        ballot: Ballot,
+        adopted: &BTreeMap<u64, (Ballot, ProposalId, Command)>,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(mut first_round) = self.rounds.remove(&first_slot) else {
+            return;
+        };
+        if adopted.is_empty() {
+            let prop_id = first_round.original_id;
+            let cmd = first_round.original.clone();
+            first_round.phase = RoundPhase::Voting {
+                proposal_id: prop_id,
+                command: cmd,
+            };
+            first_round.replies.clear();
+            self.rounds.insert(first_slot, first_round);
+            self.steady_ballot = Some(ballot);
+            self.last_steady_slot = first_slot;
+            self.transmit_slot(first_slot, out);
             return;
         }
-        let reply = if slot < self.slot() {
-            if !matches!(
-                message,
-                Message::Prepare { .. } | Message::Accept { .. } | Message::Sync { .. }
-            ) {
-                return;
-            }
-            if slot <= self.disk.base_slot {
-                Message::InstallSnapshot(PartitionSnapshot {
-                    base_slot: self.disk.base_slot,
-                    config_version: self.disk.base_config_version,
-                    config: self.disk.base_config.clone(),
-                    machine: self.disk.base_machine(),
-                })
-            } else {
-                let offset = slot - self.disk.base_slot - 1;
-                let index = usize::try_from(offset).expect("inside suffix log");
-                Message::Learn {
-                    slot,
-                    command: self.log()[index].clone(),
+
+        // Adopt every previously accepted slot `>= first_slot`, filling any intermediate
+        // holes with `Command::Barrier` so the steady-state prefix has zero gaps.
+        let max_slot = adopted.keys().next_back().copied().unwrap_or(first_slot);
+        let original_id = first_round.original_id;
+        let original_cmd = first_round.original;
+        let original_is_local = first_round.local_client;
+        let mut original_matched = false;
+        let mut slots_to_send = Vec::new();
+        for s in first_slot..=max_slot {
+            let (prop_id, cmd, slot_is_local) = if let Some((_, p_id, c)) = adopted.get(&s) {
+                let matched = original_is_local && *p_id == original_id;
+                if matched {
+                    original_matched = true;
                 }
-            }
+                (*p_id, c.clone(), matched)
+            } else {
+                (self.next_proposal_id(), Command::Barrier, false)
+            };
+            self.rounds.insert(
+                s,
+                SlotRound {
+                    slot: s,
+                    original_id: prop_id,
+                    original: cmd.clone(),
+                    local_client: slot_is_local,
+                    ballot,
+                    phase: RoundPhase::Voting {
+                        proposal_id: prop_id,
+                        command: cmd,
+                    },
+                    replies: BTreeSet::new(),
+                    timer: TimerId(self.worker, 0),
+                    rejected_by: None,
+                },
+            );
+            slots_to_send.push(s);
+        }
+        if original_is_local && !original_matched {
+            self.displaced_local.push_back((original_id, original_cmd));
+        }
+        self.steady_ballot = Some(ballot);
+        self.last_steady_slot = max_slot;
+        for s in slots_to_send {
+            self.transmit_slot(s, out);
+        }
+    }
+
+    fn try_flush_commits(&mut self, out: &mut Vec<Action>) {
+        if self.pending.is_some() {
+            return;
+        }
+        let next_slot = self.slot();
+        if let Some((proposal_id, command, learned_from)) = self.decided_buffer.remove(&next_slot) {
+            self.persist(
+                WalDelta::Commit {
+                    slot: next_slot,
+                    proposal_id,
+                    command,
+                },
+                AfterWrite::Chosen { learned_from },
+                out,
+            );
+        }
+    }
+
+    fn reconcile_past(&self, from: NodeId, slot: u64, message: &Message, out: &mut Vec<Action>) {
+        if !matches!(
+            message,
+            Message::Prepare { .. } | Message::Accept { .. } | Message::Sync { .. }
+        ) {
+            return;
+        }
+        // Avoid pointless self-reconciliation when our own loopback Accept arrives late.
+        if from == self.worker.node {
+            return;
+        }
+        let reply = if slot <= self.disk.base_slot {
+            Message::InstallSnapshot(PartitionSnapshot {
+                base_slot: self.disk.base_slot,
+                config_version: self.disk.base_config_version,
+                config: self.disk.base_config.clone(),
+                machine: self.disk.base_machine(),
+            })
         } else {
-            Message::Sync { slot: self.slot() }
+            let offset = slot - self.disk.base_slot - 1;
+            let index = usize::try_from(offset).expect("inside suffix log");
+            let proposal_id = self
+                .disk
+                .log_proposals
+                .get(index)
+                .copied()
+                .unwrap_or(ProposalId::ZERO);
+            Message::Learn {
+                slot,
+                proposal_id,
+                command: self.log()[index].clone(),
+            }
         };
         out.push(Action::Send {
             to: from,
@@ -476,14 +1295,7 @@ impl Replica {
         });
     }
 
-    fn vote(
-        &mut self,
-        from: NodeId,
-        ballot: Ballot,
-        value: Option<Command>,
-        out: &mut Vec<Action>,
-    ) {
-        let slot = self.slot();
+    fn vote_prepare(&mut self, from: NodeId, slot: u64, ballot: Ballot, out: &mut Vec<Action>) {
         if !self.can_vote() || !self.machine.config().is_member(from) || ballot.node != from {
             return;
         }
@@ -501,62 +1313,98 @@ impl Replica {
             return;
         }
         if self.steady_ballot.is_some_and(|sb| ballot > sb) {
-            self.steady_ballot = None;
+            self.clear_steady_leadership();
         }
-        let mut next_accepted = self.disk.accepted.clone();
-        let mut changed = self.disk.promised != Some(ballot);
-        let reply = if let Some(command) = value {
-            if let Some((prior, previous)) = &self.disk.accepted
-                && *prior == ballot
-                && *previous != command
-            {
-                return;
-            }
-            if self
-                .disk
-                .accepted
-                .as_ref()
-                .is_none_or(|(prior, previous)| *prior != ballot || *previous != command)
-            {
-                next_accepted = Some((ballot, command));
-                changed = true;
-            }
-            Message::Accepted { slot, ballot }
-        } else {
-            Message::Promise {
-                slot,
-                ballot,
-                accepted: self.disk.accepted.clone(),
-            }
+        if from != self.worker.node {
+            self.known_leader_hint = Some(from);
+        }
+        let accepted: Vec<(u64, Ballot, ProposalId, Command)> = self
+            .disk
+            .accepted_window
+            .range(slot..)
+            .map(|(&s, (b, p, c))| (s, *b, *p, c.clone()))
+            .collect();
+        let reply = Message::Promise {
+            slot,
+            ballot,
+            accepted,
         };
-        if changed {
-            self.persist(
-                WalDelta::Vote {
-                    slot,
-                    promised: ballot,
-                    accepted: next_accepted,
-                },
-                AfterWrite::Reply(from, reply),
-                out,
-            );
-        } else {
+        if self.disk.promised == Some(ballot) {
             out.push(Action::Send {
                 to: from,
                 message: reply,
             });
+        } else {
+            self.persist(
+                WalDelta::Vote {
+                    slot,
+                    promised: ballot,
+                    accepted: None,
+                },
+                AfterWrite::Reply(from, reply),
+                out,
+            );
         }
     }
 
-    fn record(&mut self, command: Command, learned_from: Option<NodeId>, out: &mut Vec<Action>) {
-        if learned_from.is_some() {
-            self.steady_ballot = None;
+    fn vote_accept(
+        &mut self,
+        from: NodeId,
+        slot: u64,
+        ballot: Ballot,
+        proposal_id: ProposalId,
+        command: Command,
+        out: &mut Vec<Action>,
+    ) {
+        if !self.can_vote() || !self.machine.config().is_member(from) || ballot.node != from {
+            return;
         }
-        let slot = self.slot();
-        self.persist(
-            WalDelta::Commit { slot, command },
-            AfterWrite::Chosen { learned_from },
-            out,
-        );
+        if let Some(promised) = self.disk.promised
+            && promised > ballot
+        {
+            out.push(Action::Send {
+                to: from,
+                message: Message::Reject {
+                    slot,
+                    ballot,
+                    promised,
+                },
+            });
+            return;
+        }
+        if self.steady_ballot.is_some_and(|sb| ballot > sb) {
+            self.clear_steady_leadership();
+        }
+        if let Some((prior, prior_pid, previous)) = self.disk.accepted_window.get(&slot)
+            && *prior == ballot
+            && (*prior_pid != proposal_id || *previous != command)
+        {
+            return;
+        }
+        let already_persisted =
+            self.disk.promised == Some(ballot)
+                && self.disk.accepted_window.get(&slot).is_some_and(
+                    |(prior, prior_pid, previous)| {
+                        *prior == ballot && *prior_pid == proposal_id && *previous == command
+                    },
+                );
+        let reply = Message::Accepted { slot, ballot };
+        if already_persisted {
+            out.push(Action::Send {
+                to: from,
+                message: reply,
+            });
+        } else {
+            self.persist(
+                WalDelta::Vote {
+                    slot,
+                    promised: ballot,
+                    accepted: Some((ballot, proposal_id, command)),
+                },
+                AfterWrite::Reply(from, reply),
+                out,
+            );
+        }
     }
 
     fn compact(&mut self, up_to_slot: u64, out: &mut Vec<Action>) {
@@ -565,11 +1413,22 @@ impl Replica {
             return;
         }
         let drop_len = usize::try_from(target - self.disk.base_slot).expect("within suffix log");
-        let mut snap_machine = self.disk.base_machine();
-        for cmd in &self.disk.log[..drop_len] {
-            snap_machine.apply(cmd);
-        }
+        let snap_machine = if target == self.last_slot() {
+            // Fast path: `self.machine` is already at `self.last_slot()` — zero log replay!
+            self.machine.clone()
+        } else {
+            let mut rebuilt = self.disk.base_machine();
+            for cmd in &self.disk.log[..drop_len] {
+                rebuilt.apply(cmd);
+            }
+            rebuilt
+        };
         let remaining = self.disk.log[drop_len..].to_vec();
+        let remaining_proposals = if self.disk.log_proposals.len() >= drop_len {
+            self.disk.log_proposals[drop_len..].to_vec()
+        } else {
+            Vec::new()
+        };
         let state = Durable {
             node: self.disk.node,
             base_slot: target,
@@ -579,11 +1438,12 @@ impl Replica {
             scope: self.disk.scope,
             capacity: self.disk.capacity,
             max_attempts: self.disk.max_attempts,
+            exhausted_policy: self.disk.exhausted_policy,
             log: remaining,
-            // Preserve ballot counter, promised, and accepted for the active next slot.
+            log_proposals: remaining_proposals,
             counter: self.disk.counter,
             promised: self.disk.promised,
-            accepted: self.disk.accepted.clone(),
+            accepted_window: self.disk.accepted_window.clone(),
         };
         self.persist(WalDelta::ReplaceImage(state), AfterWrite::Compacted, out);
     }
@@ -603,13 +1463,14 @@ impl Replica {
             || !snapshot.config.is_member(from)
             || snapshot.machine.capacity() != self.disk.capacity
             || snapshot.machine.max_attempts() != self.disk.max_attempts
+            || snapshot.machine.exhausted_policy() != self.disk.exhausted_policy
             || snapshot.machine.scope() != self.disk.scope
             || snapshot.machine.config() != &snapshot.config
             || snapshot.machine.config_version() != snapshot.config_version
         {
             return;
         }
-        self.steady_ballot = None;
+        self.clear_steady_leadership();
         let state = Durable {
             node: self.disk.node,
             base_slot: snapshot.base_slot,
@@ -619,11 +1480,12 @@ impl Replica {
             scope: self.disk.scope,
             capacity: self.disk.capacity,
             max_attempts: self.disk.max_attempts,
+            exhausted_policy: self.disk.exhausted_policy,
             log: Vec::new(),
-            // Preserve both monotonic ballot counter AND monotonic promised ballot across snapshots!
+            log_proposals: Vec::new(),
             counter: self.disk.counter,
             promised: self.disk.promised,
-            accepted: None,
+            accepted_window: BTreeMap::new(),
         };
         self.persist(
             WalDelta::ReplaceImage(state),
@@ -634,52 +1496,76 @@ impl Replica {
 
     fn finish_install_snapshot(&mut self, from: NodeId, out: &mut Vec<Action>) {
         self.machine = self.disk.base_machine();
-        let displaced = self.round.take().map(|r| r.original);
+        let cutoff = self.last_slot();
+        self.decided_buffer.retain(|&s, _| s > cutoff);
+        let displaced: Vec<SlotRound> = mem::take(&mut self.rounds).into_values().collect();
         out.push(Action::Send {
             to: from,
             message: Message::Sync { slot: self.slot() },
         });
-        if let Some(original) = displaced {
+        for round in displaced {
+            if !round.local_client {
+                continue;
+            }
             if self.can_vote() {
-                self.start(original, 0, out);
+                self.displaced_local
+                    .push_back((round.original_id, round.original));
             } else {
-                out.push(Action::Retry(original));
+                out.push(Action::Retry(round.original));
             }
         }
+        self.reevaluate_probes_after_reconfig(out);
+        self.pump_displaced(out);
+        self.pump_cold_reads(out);
     }
 
     fn apply(&mut self, learned_from: Option<NodeId>, out: &mut Vec<Action>) {
-        let slot = self.slot() - 1;
+        let slot = self.last_slot();
         let command = self.disk.log.last().expect("newly persisted slot").clone();
+        let entry_prop_id = self
+            .disk
+            .log_proposals
+            .last()
+            .copied()
+            .unwrap_or(ProposalId::ZERO);
         let prev_cfg_ver = self.machine.config_version();
         let prev_voters = self.machine.config().all_voters();
         let outcome = self.machine.apply(&command);
-        if self.machine.config_version() != prev_cfg_ver {
-            // Voter configuration changed: require fresh Phase 1 Prepare under the new quorum.
-            self.steady_ballot = None;
+        let cfg_changed = self.machine.config_version() != prev_cfg_ver;
+        if cfg_changed {
+            self.clear_steady_leadership();
         }
-        let request = self.round.take().map(|r| r.original);
-        // A non-Barrier command adopted and learned from a peer has already committed
-        // with its exact outcome; re-proposing it would create a duplicate slot (and a
-        // spurious Stale rejection for non-idempotent transitions like Claim/Begin/Finish).
-        // Barrier still requires a local round so a lagging replica never finishes on a
-        // historical Barrier slot before catching up to newer committed entries.
-        let local = request.as_ref() == Some(&command)
-            && (learned_from.is_none() || !matches!(command, Command::Barrier));
+
+        let completed_round = self.rounds.remove(&slot);
+        let local = completed_round.as_ref().is_some_and(|r| {
+            r.local_client && r.original_id == entry_prop_id && entry_prop_id != ProposalId::ZERO
+        }) || (entry_prop_id.worker == self.worker
+            && self.take_displaced_by_id(entry_prop_id));
+
         out.push(Action::Applied {
             slot,
+            proposal_id: entry_prop_id,
             command: command.clone(),
             outcome,
             local,
         });
+
+        // Release cold reads once a leadership slot commits on this voter.
+        if !self.cold_reads.is_empty() && learned_from.is_none() {
+            for read_id in self.cold_reads.drain(..) {
+                self.ready_reads.push((read_id, slot));
+            }
+        }
+        self.flush_ready_reads(out);
+
         if let Some(to) = learned_from {
-            out.push(Action::Send {
-                to,
-                message: Message::Sync { slot: self.slot() },
-            });
+            if !self.decided_buffer.contains_key(&self.slot()) {
+                out.push(Action::Send {
+                    to,
+                    message: Message::Sync { slot: self.slot() },
+                });
+            }
         } else {
-            // Broadcast Learn to union of previous and new voters so newly added or
-            // outgoing voters observe ReconfigureJoint / ReconfigureFinalize promptly.
             let mut targets = prev_voters;
             for node in self.machine.config().all_voters() {
                 if !targets.contains(&node) {
@@ -692,21 +1578,68 @@ impl Replica {
                         to,
                         message: Message::Learn {
                             slot,
+                            proposal_id: entry_prop_id,
                             command: command.clone(),
                         },
                     });
                 }
             }
         }
-        // Preserve a displaced request across recovery and lagging-prefix replay.
-        if let Some(original) = request
+
+        if let Some(round) = completed_round
             && !local
+            && round.local_client
         {
             if self.can_vote() {
-                self.start(original, 0, out);
+                self.displaced_local
+                    .push_back((round.original_id, round.original));
             } else {
-                out.push(Action::Retry(original));
+                out.push(Action::Retry(round.original));
             }
+        }
+
+        if cfg_changed {
+            self.reevaluate_probes_after_reconfig(out);
+            if !self.can_vote() {
+                let evicted: Vec<SlotRound> = mem::take(&mut self.rounds).into_values().collect();
+                for r in evicted {
+                    if r.local_client {
+                        out.push(Action::Retry(r.original));
+                    }
+                }
+                while let Some((_, cmd)) = self.displaced_local.pop_front() {
+                    out.push(Action::Retry(cmd));
+                }
+            }
+        }
+
+        self.pump_displaced(out);
+        self.pump_cold_reads(out);
+    }
+
+    fn take_displaced_by_id(&mut self, id: ProposalId) -> bool {
+        if let Some(pos) = self.displaced_local.iter().position(|(pid, _)| *pid == id) {
+            let _ = self.displaced_local.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pump_displaced(&mut self, out: &mut Vec<Action>) {
+        while self.pending.is_none()
+            && let Some((prop_id, cmd)) = self.displaced_local.front().cloned()
+        {
+            if !self.can_vote() {
+                let _ = self.displaced_local.pop_front();
+                out.push(Action::Retry(cmd));
+                continue;
+            }
+            if !self.can_accept_proposal(cmd.is_reconfiguration()) {
+                break;
+            }
+            let _ = self.displaced_local.pop_front();
+            self.submit_verified_proposal(prop_id, cmd, true, 0, out);
         }
     }
 }

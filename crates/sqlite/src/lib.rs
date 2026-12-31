@@ -11,8 +11,8 @@ pub mod memory;
 
 #[cfg(feature = "tokio")]
 pub use async_durable::{
-    AsyncSqliteDurableHost, DEFAULT_GROUP_COMMIT_MAX_BATCH, DEFAULT_READ_POOL_SIZE,
-    GroupCommitConfig,
+    AsyncSqliteDurableHost, DEFAULT_GROUP_COMMIT_MAX_BATCH, DEFAULT_MAX_PENDING_WRITES,
+    DEFAULT_READ_POOL_SIZE, GroupCommitConfig,
 };
 pub use durable::{CrashPoint, SqliteDurableHost, TurnFailure};
 pub use kv::SqliteStore;

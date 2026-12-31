@@ -103,8 +103,15 @@ enum CliCommand {
         #[arg(long, value_enum)]
         lang: Option<BookLangArg>,
     },
-    /// Run TLA+ / TLC formal model checking on `specs/tla/`
-    Tla,
+    /// Run TLA+ / TLC formal model checking on `specs/tla/` (with optional `--trace` and `--deep`)
+    Tla {
+        /// Also export real Rust NDJSON traces and verify TLA+ `TraceSpec` refinement via TLC
+        #[arg(long)]
+        trace: bool,
+        /// Run deep exhaustive multi-hour 5-voter `3to5`/`5to3` (`MaxCrashes=2`, `Ops={op1,op2}`) configs
+        #[arg(long)]
+        deep: bool,
+    },
     /// Run release-mode benchmarks (internal, scenarios, cluster, dispatch, or all)
     Bench {
         #[command(subcommand)]
@@ -242,7 +249,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 },
             )?;
         }
-        CliCommand::Tla => tla::run(root())?,
+        CliCommand::Tla { trace, deep } => tla::run(root(), trace, deep)?,
         CliCommand::Bench { suite } => bench::run(suite)?,
         CliCommand::Inspect { args } => {
             let mut cmd_args = vec![
@@ -504,6 +511,7 @@ fn run_test_suite(suite: Option<TestSuite>) -> Result<()> {
         Some(TestSuite::Cluster) => {
             cargo(&["test", "--locked", "-p", "relega-cluster"])?;
             cargo(&["test", "--locked", "-p", "relega-cluster-net"])?;
+            cargo(&["test", "--locked", "-p", "relega-cluster-store"])?;
             cargo(&["test", "--locked", "-p", "relega-cluster-telegram"])?;
             cargo(&[
                 "test",
@@ -938,7 +946,6 @@ mod tests {
                 lang: Some(BookLangArg::Ru),
             })
         );
-        assert_eq!(parse(&["tla"]).expect("tla").command, Some(CliCommand::Tla));
         assert_eq!(
             parse(&["bench"]).expect("bench").command,
             Some(CliCommand::Bench { suite: None })
@@ -962,6 +969,26 @@ mod tests {
         assert_eq!(
             parse(&["check"]).expect("check").command,
             Some(CliCommand::Check)
+        );
+    }
+
+    #[test]
+    fn parses_tla_subcommand_flags() {
+        assert_eq!(
+            parse(&["tla"]).expect("tla").command,
+            Some(CliCommand::Tla {
+                trace: false,
+                deep: false,
+            })
+        );
+        assert_eq!(
+            parse(&["tla", "--trace", "--deep"])
+                .expect("tla flags")
+                .command,
+            Some(CliCommand::Tla {
+                trace: true,
+                deep: true,
+            })
         );
     }
 

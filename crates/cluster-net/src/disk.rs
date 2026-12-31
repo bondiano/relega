@@ -6,21 +6,26 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::process::{self, abort};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use relega_cluster::codec::{
     CodecError, DEFAULT_MAX_BYTES, WAL_MAGIC, WAL_VERSION, crc32, decode_durable, decode_wal_frame,
     encode_durable, encode_wal_frame,
 };
-use relega_cluster::{ChatKey, Command, Durable, NodeId, VoterConfig, WalDelta};
+use relega_cluster::{ChatKey, Command, Durable, Event, NodeId, VoterConfig, WalDelta, WriteId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::mpsc as tokio_mpsc;
 
 const MAX_IMAGE_BYTES: usize = DEFAULT_MAX_BYTES * 4;
 const WAL_HEADER_LEN: usize = 6;
+const GROUP_WAL_MAGIC: [u8; 4] = *b"RLGW";
 const CLAIM_SNAP_MAGIC: [u8; 4] = *b"RLCS";
 const CLAIM_WAL_MAGIC: [u8; 4] = *b"RLCW";
 const CLAIM_FORMAT_VERSION: u16 = 1;
@@ -61,42 +66,190 @@ pub enum DiskError {
     /// Stored image's node, voter set, or receipt scope disagreed with startup config.
     #[error("replica disk image does not match configured membership or scope")]
     ConfigMismatch,
+    /// Monotonic boot counter file was corrupt or contained an invalid boot number.
+    #[error("corrupt boot counter file: {}", .0.display())]
+    CorruptBootFile(PathBuf),
     /// Claim ledger JSON decoding failed.
     #[error("claim ledger JSON error: {0}")]
     Json(#[from] serde_json::Error),
 }
 
+/// Dependency-injected filesystem abstraction for durable cluster state and deterministic
+/// crash-FS simulation (zero `cfg(test)` branching).
+pub trait ClusterFs: Send + Sync + fmt::Debug {
+    /// Ensure `dir` and all parent directories exist.
+    fn create_dir_all(&self, dir: &Path) -> io::Result<()>;
+    /// Read the full contents of `path`.
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
+    /// Atomically write `data` to `path` inside `dir` (temp + fsync + rename + dir fsync).
+    fn atomic_write(&self, dir: &Path, path: &Path, data: &[u8], seq: u64) -> io::Result<()>;
+    /// Append `bytes` to `path` into the OS page cache without issuing an `fsync` barrier yet.
+    fn append_nosync(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    /// Flush pending page-cache writes for `path` (`fdatasync` / drive controller write).
+    fn sync_data(&self, path: &Path) -> io::Result<()>;
+    /// Flush pending page-cache writes durably (`F_FULLFSYNC` on macOS, `fdatasync` on Linux).
+    fn sync_durable(&self, path: &Path) -> io::Result<()>;
+    /// Append `bytes` to `path` and flush durably (`F_FULLFSYNC` on macOS, `fdatasync` on Linux).
+    fn append_and_sync(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    /// Truncate `path` to `len` bytes and flush durably.
+    fn truncate_and_sync(&self, path: &Path, len: u64) -> io::Result<()>;
+    /// Return the current byte length of `path`.
+    fn file_len(&self, path: &Path) -> io::Result<u64>;
+    /// True if `path` exists.
+    fn exists(&self, path: &Path) -> bool;
+}
+
+/// Default production [`ClusterFs`] backed directly by `std::fs` with atomic renames and
+/// platform-appropriate durable flushes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StdClusterFs;
+
+impl ClusterFs for StdClusterFs {
+    fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir)
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        fs::read(path)
+    }
+
+    fn atomic_write(&self, dir: &Path, path: &Path, data: &[u8], seq: u64) -> io::Result<()> {
+        atomic_write_file(dir, path, data, seq).map_err(disk_err_to_io)
+    }
+
+    fn append_nosync(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let mut file = open_wal_rw(path).map_err(disk_err_to_io)?;
+        let prev_pos = file.seek(SeekFrom::End(0))?;
+        if let Err(err) = file.write_all(bytes) {
+            let _ = file.set_len(prev_pos);
+            let _ = file.seek(SeekFrom::Start(prev_pos));
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn sync_data(&self, path: &Path) -> io::Result<()> {
+        let file = open_wal_rw(path).map_err(disk_err_to_io)?;
+        file.sync_data()
+    }
+
+    fn sync_durable(&self, path: &Path) -> io::Result<()> {
+        let file = open_wal_rw(path).map_err(disk_err_to_io)?;
+        sync_file_durable(&file)
+    }
+
+    fn append_and_sync(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let mut file = open_wal_rw(path).map_err(disk_err_to_io)?;
+        let _ = file.seek(SeekFrom::End(0))?;
+        append_frame_or_rewind(&mut file, bytes).map_err(disk_err_to_io)
+    }
+
+    fn truncate_and_sync(&self, path: &Path, len: u64) -> io::Result<()> {
+        let file = open_wal_rw(path).map_err(disk_err_to_io)?;
+        file.set_len(len)?;
+        sync_file_durable(&file)
+    }
+
+    fn file_len(&self, path: &Path) -> io::Result<u64> {
+        Ok(fs::metadata(path)?.len())
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+}
+
+fn disk_err_to_io(err: DiskError) -> io::Error {
+    match err {
+        DiskError::Io(io_err) => io_err,
+        other => io::Error::other(other.to_string()),
+    }
+}
+
+#[derive(Debug)]
+enum WalBacking {
+    Std(Mutex<File>),
+    Fs(Arc<dyn ClusterFs>),
+}
+
 /// Durable single-partition voter storage backed by an atomic base snapshot (`.snap`)
 /// and an append-only CRC32-framed write-ahead log (`.wal`).
 ///
-/// Steady-state Paxos writes (`ReserveBallot`, `Vote`, `Commit`) append a single
-/// O(1) CRC32-framed record with `sync_data()`, avoiding O(N) full-image rewrites
-/// and directory fsyncs. Compaction and `InstallSnapshot` (`WalDelta::ReplaceImage`)
-/// atomically replace `.snap` via temp-file `fsync` + `rename` + dir `fsync`, then
-/// truncate `.wal`.
+/// Steady-state Paxos writes (`ReserveBallot`, `Vote`, `Commit`) append CRC32-framed
+/// records and coalesce batches into a single `write_all` + durable sync (`persist_batch`).
+/// Compaction and `InstallSnapshot` (`WalDelta::ReplaceImage`) atomically replace `.snap`
+/// via temp-file `fsync` + `rename` + dir `fsync`, then atomically replace `.wal`.
 #[derive(Debug)]
 pub struct DiskReplicaStore {
     dir: PathBuf,
     snap_path: PathBuf,
     wal_path: PathBuf,
     tmp_seq: AtomicU64,
-    wal_file: Mutex<File>,
+    backing: WalBacking,
     wal_bytes: AtomicU64,
+    wal_append_count: AtomicU64,
+    wal_sync_count: AtomicU64,
 }
 
 impl DiskReplicaStore {
     /// Allocate and durably persist the next monotonic `boot_id` for `node` in `dir`.
+    ///
+    /// Fails loud with [`DiskError::CorruptBootFile`] if an existing `.boot` file cannot
+    /// be parsed as a positive `u64` (never silently resets `boot_id` to `1`).
     pub fn next_boot_id(dir: &Path, node: NodeId) -> Result<u64, DiskError> {
-        fs::create_dir_all(dir)?;
+        Self::next_boot_id_with_fs(dir, node, None)
+    }
+
+    /// Allocate and durably persist the next monotonic `boot_id` using an optional custom [`ClusterFs`].
+    pub fn next_boot_id_with_fs(
+        dir: &Path,
+        node: NodeId,
+        fs_override: Option<&Arc<dyn ClusterFs>>,
+    ) -> Result<u64, DiskError> {
         let boot_path = dir.join(format!("node_{node}.boot"));
-        let prior = if boot_path.exists() {
-            let raw = fs::read_to_string(&boot_path)?;
-            raw.trim().parse::<u64>().unwrap_or(0)
+        let prior = if let Some(cfs) = fs_override {
+            cfs.create_dir_all(dir)?;
+            if cfs.exists(&boot_path) {
+                let raw_bytes = cfs.read(&boot_path)?;
+                let raw = String::from_utf8(raw_bytes)
+                    .map_err(|_| DiskError::CorruptBootFile(boot_path.clone()))?;
+                let parsed = raw
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| DiskError::CorruptBootFile(boot_path.clone()))?;
+                if parsed == 0 {
+                    return Err(DiskError::CorruptBootFile(boot_path));
+                }
+                parsed
+            } else {
+                0
+            }
         } else {
-            0
+            fs::create_dir_all(dir)?;
+            cleanup_orphan_temps(dir);
+            if boot_path.exists() {
+                let raw = fs::read_to_string(&boot_path)?;
+                let parsed = raw
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| DiskError::CorruptBootFile(boot_path.clone()))?;
+                if parsed == 0 {
+                    return Err(DiskError::CorruptBootFile(boot_path));
+                }
+                parsed
+            } else {
+                0
+            }
         };
-        let next = prior.saturating_add(1);
-        atomic_write_file(dir, &boot_path, format!("{next}\n").as_bytes(), 0)?;
+        let next = prior
+            .checked_add(1)
+            .ok_or_else(|| DiskError::CorruptBootFile(boot_path.clone()))?;
+        let data = format!("{next}\n");
+        if let Some(cfs) = fs_override {
+            cfs.atomic_write(dir, &boot_path, data.as_bytes(), 0)?;
+        } else {
+            atomic_write_file(dir, &boot_path, data.as_bytes(), 0)?;
+        }
         Ok(next)
     }
 
@@ -119,30 +272,75 @@ impl DiskReplicaStore {
         max_attempts: u32,
         require_existing: bool,
     ) -> Result<(Self, Durable), DiskError> {
+        Self::open_with_fs(
+            dir,
+            shard,
+            node,
+            voters,
+            entity_scope,
+            capacity,
+            max_attempts,
+            require_existing,
+            None,
+        )
+    }
+
+    /// Open an existing partition snapshot + WAL using an optional custom [`ClusterFs`] backend.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit partition bootstrap parameters with optional DI ClusterFs backend"
+    )]
+    pub fn open_with_fs(
+        dir: impl AsRef<Path>,
+        shard: usize,
+        node: NodeId,
+        voters: impl Into<Vec<NodeId>>,
+        entity_scope: bool,
+        capacity: usize,
+        max_attempts: u32,
+        require_existing: bool,
+        fs_override: Option<Arc<dyn ClusterFs>>,
+    ) -> Result<(Self, Durable), DiskError> {
         let dir = dir.as_ref().to_path_buf();
         let voters = voters.into();
         if !VoterConfig::is_valid_group(&voters) {
             return Err(DiskError::ConfigMismatch);
         }
-        fs::create_dir_all(&dir)?;
+        if let Some(ref cfs) = fs_override {
+            cfs.create_dir_all(&dir)?;
+        } else {
+            fs::create_dir_all(&dir)?;
+            cleanup_orphan_temps(&dir);
+        }
         let snap_path = dir.join(format!("shard_{shard}_node_{node}.snap"));
         let wal_path = dir.join(format!("shard_{shard}_node_{node}.wal"));
 
-        let (durable, wal_len) = if snap_path.exists() {
-            let snap_bytes = fs::read(&snap_path)?;
+        let snap_exists = fs_override
+            .as_ref()
+            .map_or_else(|| snap_path.exists(), |cfs| cfs.exists(&snap_path));
+        let (durable, wal_len) = if snap_exists {
+            let snap_bytes = match fs_override {
+                Some(ref cfs) => cfs.read(&snap_path)?,
+                None => fs::read(&snap_path)?,
+            };
             let mut loaded =
                 decode_durable(&snap_bytes, MAX_IMAGE_BYTES).map_err(DiskError::Codec)?;
-            let wal_len = if wal_path.exists() {
-                replay_wal(&wal_path, &mut loaded)?
+            let wal_exists = fs_override
+                .as_ref()
+                .map_or_else(|| wal_path.exists(), |cfs| cfs.exists(&wal_path));
+            let wal_len = if wal_exists {
+                replay_wal_with_fs(&wal_path, &mut loaded, fs_override.as_deref())?
             } else {
-                init_empty_wal(&wal_path)?;
+                init_empty_wal_with_fs(&dir, &wal_path, 0, fs_override.as_deref())?;
                 WAL_HEADER_LEN as u64
             };
             let reconfigured = loaded.base_config_version() > 1
                 || loaded.log().iter().any(Command::is_reconfiguration);
+            let mut sorted_expected = voters.clone();
+            sorted_expected.sort_unstable();
             if loaded.node() != node
                 || !loaded.base_config().is_valid()
-                || (!reconfigured && loaded.voters() != voters.as_slice())
+                || (!reconfigured && loaded.voters() != sorted_expected.as_slice())
                 || loaded.is_entity_scope() != entity_scope
                 || loaded.capacity() != capacity
                 || loaded.max_attempts() != max_attempts
@@ -167,13 +365,23 @@ impl DiskReplicaStore {
             if encoded.len() > MAX_IMAGE_BYTES {
                 return Err(DiskError::Codec(CodecError::Oversized));
             }
-            atomic_write_file(&dir, &snap_path, &encoded, 0)?;
-            init_empty_wal(&wal_path)?;
+            if let Some(ref cfs) = fs_override {
+                cfs.atomic_write(&dir, &snap_path, &encoded, 0)?;
+                cfs.atomic_write(&dir, &wal_path, &wal_header_bytes(), 1)?;
+            } else {
+                atomic_write_file(&dir, &snap_path, &encoded, 0)?;
+                init_empty_wal(&dir, &wal_path, 1)?;
+            }
             (fresh, WAL_HEADER_LEN as u64)
         };
 
-        let mut wal_file = open_wal_rw(&wal_path)?;
-        let _ = wal_file.seek(SeekFrom::End(0))?;
+        let backing = if let Some(cfs) = fs_override {
+            WalBacking::Fs(cfs)
+        } else {
+            let mut wal_file = open_wal_rw(&wal_path)?;
+            let _ = wal_file.seek(SeekFrom::End(0))?;
+            WalBacking::Std(Mutex::new(wal_file))
+        };
 
         Ok((
             Self {
@@ -181,8 +389,10 @@ impl DiskReplicaStore {
                 snap_path,
                 wal_path,
                 tmp_seq: AtomicU64::new(1),
-                wal_file: Mutex::new(wal_file),
+                backing,
                 wal_bytes: AtomicU64::new(wal_len),
+                wal_append_count: AtomicU64::new(0),
+                wal_sync_count: AtomicU64::new(0),
             },
             durable,
         ))
@@ -191,10 +401,10 @@ impl DiskReplicaStore {
     /// Durably persist one [`WalDelta`].
     ///
     /// - Incremental deltas (`ReserveBallot`, `Vote`, `Commit`) append a single
-    ///   CRC32-framed record to `.wal` and call `sync_data()`.
+    ///   CRC32-framed record to `.wal` and call durable sync.
     /// - Full image replacements (`ReplaceImage`, from compaction or `InstallSnapshot`)
     ///   atomically write and rename `.snap` (`fsync` + `rename` + dir `fsync`), then
-    ///   truncate `.wal` back to its 6-byte header.
+    ///   atomically replace `.wal` with a fresh header.
     ///
     /// Returns `Ok(written_bytes)` ONLY after durable flush completes.
     pub fn persist(
@@ -213,6 +423,88 @@ impl DiskReplicaStore {
         }
     }
 
+    /// Group-commit a contiguous slice of incremental WAL deltas into a single `write_all`
+    /// and a single durable `fsync` (`F_FULLFSYNC` on macOS, `fdatasync` on Linux).
+    ///
+    /// All items in `deltas` must be incremental deltas (`ReserveBallot`, `Vote`, or `Commit`).
+    pub fn persist_wal_group(&self, deltas: &[&WalDelta]) -> Result<usize, DiskError> {
+        let (written, _) = self.write_wal_group_nosync(deltas)?;
+        if written > 0 {
+            self.sync_wal_full()?;
+        }
+        Ok(written)
+    }
+
+    /// Append a contiguous slice of incremental WAL deltas via a single `write_all` (rewinding
+    /// on partial write) without issuing an `fsync` yet. Returns `(written_bytes, needs_sync)`.
+    pub(crate) fn write_wal_group_nosync(
+        &self,
+        deltas: &[&WalDelta],
+    ) -> Result<(usize, bool), DiskError> {
+        if deltas.is_empty() {
+            return Ok((0, false));
+        }
+        let mut combined = Vec::with_capacity(deltas.len().saturating_mul(96));
+        let mut needs_sync = false;
+        for delta in deltas {
+            if delta_needs_durable_sync(delta) {
+                needs_sync = true;
+            }
+            let frame = encode_wal_frame(delta);
+            if frame.len() > MAX_IMAGE_BYTES {
+                return Err(DiskError::Codec(CodecError::Oversized));
+            }
+            combined.extend_from_slice(&frame);
+        }
+        match &self.backing {
+            WalBacking::Std(mutex) => {
+                let mut file = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+                let prev_pos = file.stream_position()?;
+                if let Err(err) = file.write_all(&combined) {
+                    let _ = file.set_len(prev_pos);
+                    let _ = file.seek(SeekFrom::Start(prev_pos));
+                    return Err(DiskError::Io(err));
+                }
+            }
+            WalBacking::Fs(cfs) => {
+                cfs.append_nosync(&self.wal_path, &combined)?;
+            }
+        }
+        self.wal_bytes
+            .fetch_add(combined.len() as u64, Ordering::Relaxed);
+        self.wal_append_count
+            .fetch_add(deltas.len() as u64, Ordering::Relaxed);
+        Ok((combined.len(), needs_sync))
+    }
+
+    pub(crate) fn sync_wal_data(&self) -> Result<(), DiskError> {
+        match &self.backing {
+            WalBacking::Std(mutex) => {
+                let file = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+                file.sync_data()?;
+            }
+            WalBacking::Fs(cfs) => {
+                cfs.sync_data(&self.wal_path)?;
+            }
+        }
+        self.wal_sync_count.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(crate) fn sync_wal_full(&self) -> Result<(), DiskError> {
+        match &self.backing {
+            WalBacking::Std(mutex) => {
+                let file = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+                sync_file_durable(&file)?;
+            }
+            WalBacking::Fs(cfs) => {
+                cfs.sync_durable(&self.wal_path)?;
+            }
+        }
+        self.wal_sync_count.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn append_wal(
         &self,
         delta: &WalDelta,
@@ -226,13 +518,19 @@ impl DiskReplicaStore {
             // Simulate a crash before the WAL append becomes visible on disk.
             abort();
         }
-        {
-            let mut file = self.wal_file.lock().unwrap_or_else(PoisonError::into_inner);
-            file.write_all(&frame)?;
-            file.sync_data()?;
+        match &self.backing {
+            WalBacking::Std(mutex) => {
+                let mut file = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+                append_frame_or_rewind(&mut file, &frame)?;
+            }
+            WalBacking::Fs(cfs) => {
+                cfs.append_and_sync(&self.wal_path, &frame)?;
+            }
         }
         self.wal_bytes
             .fetch_add(frame.len() as u64, Ordering::Relaxed);
+        self.wal_append_count.fetch_add(1, Ordering::Relaxed);
+        self.wal_sync_count.fetch_add(1, Ordering::Relaxed);
         if crash_point == Some(DiskCrashPoint::AfterRenameBeforeNotify) {
             abort();
         }
@@ -249,30 +547,41 @@ impl DiskReplicaStore {
             return Err(DiskError::Codec(CodecError::Oversized));
         }
         let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = self.dir.join(format!(
-            ".{}.tmp.{}.{seq}",
-            self.snap_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("replica"),
-            process::id()
-        ));
-        write_and_sync_temp(&tmp_path, &encoded)?;
-        if crash_point == Some(DiskCrashPoint::AfterTempSyncBeforeRename) {
-            abort();
-        }
-        fs::rename(&tmp_path, &self.snap_path)?;
-        sync_dir(&self.dir)?;
-        if crash_point == Some(DiskCrashPoint::AfterRenameBeforeNotify) {
-            abort();
-        }
-        // Snapshot now durably covers all prior WAL entries: reset WAL cleanly.
-        {
-            let mut file = self.wal_file.lock().unwrap_or_else(PoisonError::into_inner);
-            file.set_len(0)?;
-            let _ = file.seek(SeekFrom::Start(0))?;
-            file.write_all(&wal_header_bytes())?;
-            file.sync_data()?;
+        match &self.backing {
+            WalBacking::Std(mutex) => {
+                let tmp_path = self.dir.join(format!(
+                    ".{}.tmp.{}.{seq}",
+                    self.snap_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("replica"),
+                    process::id()
+                ));
+                write_and_sync_temp(&tmp_path, &encoded)?;
+                if crash_point == Some(DiskCrashPoint::AfterTempSyncBeforeRename) {
+                    abort();
+                }
+                fs::rename(&tmp_path, &self.snap_path)?;
+                sync_dir(&self.dir)?;
+                if crash_point == Some(DiskCrashPoint::AfterRenameBeforeNotify) {
+                    abort();
+                }
+                // Snapshot now durably covers all prior WAL entries: atomically replace `.wal`
+                // via temp-file + fsync + rename + dir fsync so no 0-byte `.wal` window can exist.
+                {
+                    let mut file = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+                    let wal_seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+                    init_empty_wal(&self.dir, &self.wal_path, wal_seq)?;
+                    let mut reopened = open_wal_rw(&self.wal_path)?;
+                    let _ = reopened.seek(SeekFrom::End(0))?;
+                    *file = reopened;
+                }
+            }
+            WalBacking::Fs(cfs) => {
+                cfs.atomic_write(&self.dir, &self.snap_path, &encoded, seq)?;
+                let wal_seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+                cfs.atomic_write(&self.dir, &self.wal_path, &wal_header_bytes(), wal_seq)?;
+            }
         }
         self.wal_bytes
             .store(WAL_HEADER_LEN as u64, Ordering::Relaxed);
@@ -297,12 +606,538 @@ impl DiskReplicaStore {
         self.wal_bytes.load(Ordering::Relaxed)
     }
 
+    /// Total incremental WAL deltas appended since this store was opened.
+    #[must_use]
+    pub fn wal_append_count(&self) -> u64 {
+        self.wal_append_count.load(Ordering::Relaxed)
+    }
+
+    /// Total durable WAL `fsync`/`fdatasync` calls performed since this store was opened.
+    #[must_use]
+    pub fn wal_sync_count(&self) -> u64 {
+        self.wal_sync_count.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_external_wal_write(&self, bytes: u64, count: u64, synced: bool) {
+        self.wal_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.wal_append_count.fetch_add(count, Ordering::Relaxed);
+        if synced {
+            self.wal_sync_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Combined `.snap` + `.wal` bytes currently on disk.
     #[must_use]
     pub fn total_disk_bytes(&self) -> u64 {
-        let snap = fs::metadata(&self.snap_path).map_or(0, |m| m.len());
-        let wal = fs::metadata(&self.wal_path).map_or(0, |m| m.len());
-        snap.saturating_add(wal)
+        match &self.backing {
+            WalBacking::Std(_) => {
+                let snap = fs::metadata(&self.snap_path).map_or(0, |m| m.len());
+                let wal = fs::metadata(&self.wal_path).map_or(0, |m| m.len());
+                snap.saturating_add(wal)
+            }
+            WalBacking::Fs(cfs) => {
+                let snap = cfs.file_len(&self.snap_path).unwrap_or(0);
+                let wal = cfs.file_len(&self.wal_path).unwrap_or(0);
+                snap.saturating_add(wal)
+            }
+        }
+    }
+}
+
+/// Shared per-node multiplexed group-commit WAL (`node_{id}_group.wal`) used by
+/// multi-shard nodes so concurrent writes across all hosted shards coalesce into a single
+/// `write_all` + single hardware `F_FULLFSYNC` / `fdatasync` barrier.
+#[derive(Debug)]
+pub struct NodeGroupWal {
+    path: PathBuf,
+    backing: WalBacking,
+}
+
+impl NodeGroupWal {
+    /// Open or create `node_{node}_group.wal` in `dir`, replaying and returning all
+    /// valid committed/voted deltas grouped by shard ID (truncating torn zero-filled tails
+    /// cleanly and failing loud on mid-log CRC corruption).
+    pub fn open(
+        dir: impl AsRef<Path>,
+        node: NodeId,
+    ) -> Result<(Self, BTreeMap<usize, Vec<WalDelta>>), DiskError> {
+        Self::open_with_fs(dir, node, None)
+    }
+
+    /// Open or create `node_{node}_group.wal` using an optional custom [`ClusterFs`] backend.
+    pub fn open_with_fs(
+        dir: impl AsRef<Path>,
+        node: NodeId,
+        fs_override: Option<Arc<dyn ClusterFs>>,
+    ) -> Result<(Self, BTreeMap<usize, Vec<WalDelta>>), DiskError> {
+        let dir = dir.as_ref();
+        if let Some(ref cfs) = fs_override {
+            cfs.create_dir_all(dir)?;
+        } else {
+            fs::create_dir_all(dir)?;
+        }
+        let path = dir.join(format!("node_{node}_group.wal"));
+        let mut by_shard: BTreeMap<usize, Vec<WalDelta>> = BTreeMap::new();
+        let exists = fs_override
+            .as_ref()
+            .map_or_else(|| path.exists(), |cfs| cfs.exists(&path));
+        if exists {
+            let bytes = match fs_override {
+                Some(ref cfs) => cfs.read(&path)?,
+                None => fs::read(&path)?,
+            };
+            if bytes.len() < WAL_HEADER_LEN {
+                return Err(DiskError::Codec(CodecError::Truncated));
+            }
+            if bytes[..4] != GROUP_WAL_MAGIC {
+                return Err(DiskError::Codec(CodecError::InvalidMagic));
+            }
+            let version = u16::from_be_bytes([bytes[4], bytes[5]]);
+            if version != WAL_VERSION {
+                return Err(DiskError::Codec(CodecError::UnsupportedVersion(version)));
+            }
+            let mut offset = WAL_HEADER_LEN;
+            let mut needs_truncate = false;
+            while offset < bytes.len() {
+                if bytes[offset..].iter().all(|&b| b == 0) {
+                    needs_truncate = true;
+                    break;
+                }
+                if offset + 4 > bytes.len() {
+                    needs_truncate = true;
+                    break;
+                }
+                let shard = u32::from_be_bytes([
+                    bytes[offset],
+                    bytes[offset + 1],
+                    bytes[offset + 2],
+                    bytes[offset + 3],
+                ]) as usize;
+                match decode_wal_frame(&bytes[offset + 4..], MAX_IMAGE_BYTES) {
+                    Ok((delta, consumed)) => {
+                        by_shard.entry(shard).or_default().push(delta);
+                        offset += 4 + consumed;
+                    }
+                    Err(CodecError::Truncated) => {
+                        needs_truncate = true;
+                        break;
+                    }
+                    Err(other) => return Err(DiskError::Codec(other)),
+                }
+            }
+            if needs_truncate {
+                if let Some(ref cfs) = fs_override {
+                    cfs.truncate_and_sync(&path, offset as u64)?;
+                } else {
+                    let f = open_wal_rw(&path)?;
+                    f.set_len(offset as u64)?;
+                    sync_file_durable(&f)?;
+                }
+            }
+        } else {
+            let ver = WAL_VERSION.to_be_bytes();
+            let header = [
+                GROUP_WAL_MAGIC[0],
+                GROUP_WAL_MAGIC[1],
+                GROUP_WAL_MAGIC[2],
+                GROUP_WAL_MAGIC[3],
+                ver[0],
+                ver[1],
+            ];
+            if let Some(ref cfs) = fs_override {
+                cfs.atomic_write(dir, &path, &header, 900_000)?;
+            } else {
+                atomic_write_file(dir, &path, &header, 900_000)?;
+            }
+        }
+        let backing = if let Some(cfs) = fs_override {
+            WalBacking::Fs(cfs)
+        } else {
+            let mut file = open_wal_rw(&path)?;
+            let _ = file.seek(SeekFrom::End(0))?;
+            WalBacking::Std(Mutex::new(file))
+        };
+        Ok((Self { path, backing }, by_shard))
+    }
+
+    /// Path to the shared group-commit WAL file on disk.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Append a multi-shard batch of `(shard, delta)` pairs in a single `write_all` and at
+    /// most one durable `fsync`/`F_FULLFSYNC` barrier when `needs_sync` is true.
+    pub(crate) fn append_batch(
+        &self,
+        entries: &[(usize, &WalDelta)],
+        needs_sync: bool,
+    ) -> Result<Vec<(usize, u64)>, DiskError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut combined = Vec::with_capacity(entries.len().saturating_mul(112));
+        let mut per_shard_bytes: BTreeMap<usize, u64> = BTreeMap::new();
+        for &(shard, delta) in entries {
+            let shard_u32 = u32::try_from(shard).map_err(|_| DiskError::ConfigMismatch)?;
+            let frame = encode_wal_frame(delta);
+            if frame.len() > MAX_IMAGE_BYTES {
+                return Err(DiskError::Codec(CodecError::Oversized));
+            }
+            combined.extend_from_slice(&shard_u32.to_be_bytes());
+            combined.extend_from_slice(&frame);
+            *per_shard_bytes.entry(shard).or_default() += (4 + frame.len()) as u64;
+        }
+        match &self.backing {
+            WalBacking::Std(mutex) => {
+                let mut file = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+                let prev_pos = file.stream_position()?;
+                let write_res = file.write_all(&combined).and_then(|()| {
+                    if needs_sync {
+                        sync_file_durable(&file)
+                    } else {
+                        Ok(())
+                    }
+                });
+                if let Err(err) = write_res {
+                    let _ = file.set_len(prev_pos);
+                    let _ = file.seek(SeekFrom::Start(prev_pos));
+                    return Err(DiskError::Io(err));
+                }
+            }
+            WalBacking::Fs(cfs) => {
+                if needs_sync {
+                    cfs.append_and_sync(&self.path, &combined)?;
+                } else {
+                    cfs.append_nosync(&self.path, &combined)?;
+                }
+            }
+        }
+        Ok(per_shard_bytes.into_iter().collect())
+    }
+}
+
+/// Job submitted by a shard runner to the shared [`DiskWriterPool`].
+pub(crate) struct DiskPoolJob {
+    pub(crate) shard: usize,
+    pub(crate) store: Arc<DiskReplicaStore>,
+    pub(crate) id: WriteId,
+    pub(crate) delta: WalDelta,
+    pub(crate) crash_point: Option<DiskCrashPoint>,
+    pub(crate) done_tx: tokio_mpsc::UnboundedSender<Event>,
+}
+
+/// Shared bounded OS writer pool for multi-shard WAL group commits.
+///
+/// Maps each shard deterministically to worker `shard % threads` so strict per-shard FIFO
+/// persistence order is preserved without spawning an OS blocking thread per shard, and
+/// coalesces back-to-back incremental WAL jobs for the same shard into one `write_all` + one
+/// durable sync (`persist_wal_group`).
+pub struct DiskWriterPool {
+    senders: Vec<std_mpsc::Sender<DiskPoolJob>>,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+    inline_group_wal: Option<Arc<NodeGroupWal>>,
+}
+
+impl fmt::Debug for DiskWriterPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiskWriterPool")
+            .field("threads", &self.senders.len())
+            .field("inline", &self.senders.is_empty())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DiskWriterPool {
+    /// Start a shared disk writer pool with `threads` bounded OS workers (clamped `>= 1`).
+    #[must_use]
+    pub fn new(threads: usize) -> Self {
+        Self::new_with_group_wal(threads, None)
+    }
+
+    /// Create an inline, zero-thread disk writer pool for deterministic single-threaded
+    /// simulations (such as `turmoil` + custom [`ClusterFs`]).
+    #[must_use]
+    pub fn inline(group_wal: Option<&Arc<NodeGroupWal>>) -> Self {
+        Self {
+            senders: Vec::new(),
+            handles: Mutex::new(Vec::new()),
+            inline_group_wal: group_wal.cloned(),
+        }
+    }
+
+    /// Start a shared disk writer pool optionally backed by a multiplexed [`NodeGroupWal`]
+    /// so all hosted shards coalesce into one `write_all` + one hardware `fsync` barrier.
+    #[must_use]
+    pub fn new_with_group_wal(threads: usize, group_wal: Option<&Arc<NodeGroupWal>>) -> Self {
+        let count = if group_wal.is_some() {
+            1
+        } else {
+            threads.max(1)
+        };
+        let mut senders = Vec::with_capacity(count);
+        let mut handles = Vec::with_capacity(count);
+        for idx in 0..count {
+            let (tx, rx) = std_mpsc::channel::<DiskPoolJob>();
+            let gwal = group_wal.cloned();
+            let handle = thread::Builder::new()
+                .name(format!("relega-disk-{idx}"))
+                .spawn(move || run_disk_pool_worker(&rx, gwal.as_deref()))
+                .expect("spawn disk writer thread");
+            senders.push(tx);
+            handles.push(handle);
+        }
+        Self {
+            senders,
+            handles: Mutex::new(handles),
+            inline_group_wal: None,
+        }
+    }
+
+    /// Default pool size (`1` on macOS so multi-shard `F_FULLFSYNC` drive barriers coalesce
+    /// into a single hardware cache flush; `min(available_parallelism, 4)` on Linux/others).
+    #[must_use]
+    pub fn default_threads() -> usize {
+        #[cfg(target_os = "macos")]
+        {
+            1
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            thread::available_parallelism()
+                .map_or(2, usize::from)
+                .clamp(1, 4)
+        }
+    }
+
+    pub(crate) fn submit(&self, job: DiskPoolJob) -> bool {
+        if self.senders.is_empty() {
+            let is_groupable =
+                job.crash_point.is_none() && !matches!(job.delta, WalDelta::ReplaceImage(_));
+            if is_groupable {
+                if let Some(ref gwal) = self.inline_group_wal {
+                    let mut one = vec![job];
+                    flush_group_wal_batch(gwal, &mut one);
+                    return true;
+                }
+                let mut groups = BTreeMap::new();
+                groups.insert(job.shard, vec![job]);
+                flush_shard_groups(&mut groups);
+                return true;
+            }
+            let ev = match job.store.persist(&job.delta, job.crash_point) {
+                Ok(_) => Event::Persisted(job.id),
+                Err(_) => Event::StorageFailed(job.id),
+            };
+            let _ = job.done_tx.send(ev);
+            return true;
+        }
+        let worker_idx = job.shard % self.senders.len();
+        self.senders[worker_idx].send(job).is_ok()
+    }
+
+    /// Close worker channels and join all OS threads cleanly on node shutdown.
+    pub fn shutdown(&self) {
+        // Channels are dropped when `DiskWriterPool` drops; workers exit automatically.
+        let handles = mem::take(&mut *self.handles.lock().unwrap_or_else(PoisonError::into_inner));
+        drop(handles);
+    }
+}
+
+/// Paxos safety durability rule:
+/// - `ReserveBallot`, `Vote` (`Prepare` promise / `Accept` vote), `ReplaceImage`, and
+///   reconfiguration `Commit`s MUST hit non-volatile storage (`fsync` / `F_FULLFSYNC`) before
+///   any dependent network packet or client completion escapes.
+/// - Normal (non-reconfiguration) `Commit` records are emitted ONLY AFTER a majority of voters
+///   have already durably synced `Vote` (`Accept`) for that exact `(slot, ballot, command)`.
+///   Writing `Commit` with `write_all()` preserves it across process `SIGKILL` immediately and
+///   coalesces its disk barrier into the next `Vote`/`ReserveBallot`/`ReplaceImage` sync.
+fn delta_needs_durable_sync(delta: &WalDelta) -> bool {
+    match delta {
+        WalDelta::Commit { command, .. } => command.is_reconfiguration(),
+        WalDelta::ReserveBallot { .. } | WalDelta::Vote { .. } | WalDelta::ReplaceImage(_) => true,
+    }
+}
+
+fn flush_shard_groups(groups: &mut BTreeMap<usize, Vec<DiskPoolJob>>) {
+    if groups.is_empty() {
+        return;
+    }
+    let mut results: Vec<(Arc<DiskReplicaStore>, Vec<DiskPoolJob>, bool, bool)> =
+        Vec::with_capacity(groups.len());
+    for (_, jobs) in mem::take(groups) {
+        if jobs.is_empty() {
+            continue;
+        }
+        let store = Arc::clone(&jobs[0].store);
+        let deltas: Vec<&WalDelta> = jobs.iter().map(|j| &j.delta).collect();
+        match store.write_wal_group_nosync(&deltas) {
+            Ok((_, needs_sync)) => results.push((store, jobs, true, needs_sync)),
+            Err(_) => results.push((store, jobs, false, false)),
+        }
+    }
+
+    // Collect indices of shards whose written deltas require a durable storage barrier.
+    let dirty_indices: Vec<usize> = results
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, _, write_ok, needs_sync))| (*write_ok && *needs_sync).then_some(i))
+        .collect();
+
+    if !dirty_indices.is_empty() {
+        #[cfg(target_os = "macos")]
+        {
+            // Push every dirty shard's pages to the drive controller via `fsync` (`sync_data`),
+            // then issue ONE hardware `F_FULLFSYNC` (`sync_all`) barrier on the final dirty shard
+            // to drain the physical NVMe volatile write cache for the entire coalesced batch.
+            let last_pos = dirty_indices.len() - 1;
+            let mut batch_barrier_ok = true;
+            for (pos, &idx) in dirty_indices.iter().enumerate() {
+                let res = if pos < last_pos {
+                    results[idx].0.sync_wal_data()
+                } else {
+                    results[idx].0.sync_wal_full()
+                };
+                if res.is_err() {
+                    if pos == last_pos {
+                        batch_barrier_ok = false;
+                    } else {
+                        results[idx].2 = false;
+                    }
+                }
+            }
+            if !batch_barrier_ok {
+                for &idx in &dirty_indices {
+                    results[idx].2 = false;
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            for &idx in &dirty_indices {
+                if results[idx].0.sync_wal_data().is_err() {
+                    results[idx].2 = false;
+                }
+            }
+        }
+    }
+
+    for (_, jobs, ok, _) in results {
+        for job in jobs {
+            let ev = if ok {
+                Event::Persisted(job.id)
+            } else {
+                Event::StorageFailed(job.id)
+            };
+            let _ = job.done_tx.send(ev);
+        }
+    }
+}
+
+fn flush_group_wal_batch(gwal: &NodeGroupWal, jobs: &mut Vec<DiskPoolJob>) {
+    if jobs.is_empty() {
+        return;
+    }
+    let needs_sync = jobs.iter().any(|j| delta_needs_durable_sync(&j.delta));
+    let entries: Vec<(usize, &WalDelta)> = jobs.iter().map(|j| (j.shard, &j.delta)).collect();
+    let res = gwal.append_batch(&entries, needs_sync);
+    let ok = match res {
+        Ok(per_shard_bytes) => {
+            let mut per_shard_counts: BTreeMap<usize, (Arc<DiskReplicaStore>, u64)> =
+                BTreeMap::new();
+            for job in jobs.iter() {
+                per_shard_counts
+                    .entry(job.shard)
+                    .and_modify(|(_, c)| *c += 1)
+                    .or_insert_with(|| (Arc::clone(&job.store), 1));
+            }
+            for (shard, bytes) in per_shard_bytes {
+                if let Some((store, count)) = per_shard_counts.get(&shard) {
+                    store.record_external_wal_write(bytes, *count, needs_sync);
+                }
+            }
+            true
+        }
+        Err(_) => false,
+    };
+    for job in jobs.drain(..) {
+        let ev = if ok {
+            Event::Persisted(job.id)
+        } else {
+            Event::StorageFailed(job.id)
+        };
+        let _ = job.done_tx.send(ev);
+    }
+}
+
+fn run_disk_pool_worker(rx: &std_mpsc::Receiver<DiskPoolJob>, group_wal: Option<&NodeGroupWal>) {
+    const MAX_DRAIN: usize = 256;
+    const GROUP_WAL_COALESCE_TARGET: usize = 8;
+    const GROUP_WAL_COALESCE_WINDOW: Duration = Duration::from_micros(1_200);
+    let mut batch: Vec<DiskPoolJob> = Vec::with_capacity(MAX_DRAIN);
+    let mut groups: BTreeMap<usize, Vec<DiskPoolJob>> = BTreeMap::new();
+    let mut gwal_jobs: Vec<DiskPoolJob> = Vec::with_capacity(MAX_DRAIN);
+
+    while let Ok(first) = rx.recv() {
+        let first_groupable =
+            first.crash_point.is_none() && !matches!(first.delta, WalDelta::ReplaceImage(_));
+        batch.push(first);
+        while batch.len() < MAX_DRAIN {
+            match rx.try_recv() {
+                Ok(more) => batch.push(more),
+                Err(_) => break,
+            }
+        }
+        // When multiplexing multiple shards onto one shared NodeGroupWal, wait up to ~1.2 ms
+        // for sibling shards in the same burst so all hosted shards share ONE F_FULLFSYNC.
+        if group_wal.is_some() && first_groupable && batch.len() < GROUP_WAL_COALESCE_TARGET {
+            let deadline = Instant::now() + GROUP_WAL_COALESCE_WINDOW;
+            while batch.len() < GROUP_WAL_COALESCE_TARGET {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(rem) {
+                    Ok(more) => {
+                        batch.push(more);
+                        while batch.len() < MAX_DRAIN {
+                            match rx.try_recv() {
+                                Ok(extra) => batch.push(extra),
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        for job in batch.drain(..) {
+            let groupable =
+                job.crash_point.is_none() && !matches!(job.delta, WalDelta::ReplaceImage(_));
+            if groupable {
+                if group_wal.is_some() {
+                    gwal_jobs.push(job);
+                } else {
+                    groups.entry(job.shard).or_default().push(job);
+                }
+            } else {
+                if let Some(gwal) = group_wal {
+                    flush_group_wal_batch(gwal, &mut gwal_jobs);
+                } else {
+                    flush_shard_groups(&mut groups);
+                }
+                let ev = match job.store.persist(&job.delta, job.crash_point) {
+                    Ok(_) => Event::Persisted(job.id),
+                    Err(_) => Event::StorageFailed(job.id),
+                };
+                let _ = job.done_tx.send(ev);
+            }
+        }
+        if let Some(gwal) = group_wal {
+            flush_group_wal_batch(gwal, &mut gwal_jobs);
+        } else {
+            flush_shard_groups(&mut groups);
+        }
     }
 }
 
@@ -318,18 +1153,22 @@ fn wal_header_bytes() -> [u8; WAL_HEADER_LEN] {
     ]
 }
 
-fn init_empty_wal(path: &Path) -> Result<(), DiskError> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
+fn init_empty_wal(dir: &Path, path: &Path, seq: u64) -> Result<(), DiskError> {
+    atomic_write_file(dir, path, &wal_header_bytes(), seq)
+}
+
+fn init_empty_wal_with_fs(
+    dir: &Path,
+    path: &Path,
+    seq: u64,
+    fs_override: Option<&dyn ClusterFs>,
+) -> Result<(), DiskError> {
+    if let Some(cfs) = fs_override {
+        cfs.atomic_write(dir, path, &wal_header_bytes(), seq)?;
+        Ok(())
+    } else {
+        init_empty_wal(dir, path, seq)
     }
-    let mut file = opts.open(path)?;
-    file.write_all(&wal_header_bytes())?;
-    file.sync_all()?;
-    Ok(())
 }
 
 fn open_wal_rw(path: &Path) -> Result<File, DiskError> {
@@ -338,8 +1177,36 @@ fn open_wal_rw(path: &Path) -> Result<File, DiskError> {
     Ok(opts.open(path)?)
 }
 
-fn replay_wal(wal_path: &Path, durable: &mut Durable) -> Result<u64, DiskError> {
-    let bytes = fs::read(wal_path)?;
+fn sync_file_durable(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        file.sync_all()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        file.sync_data()
+    }
+}
+
+fn append_frame_or_rewind(file: &mut File, frame: &[u8]) -> Result<(), DiskError> {
+    let prev_pos = file.stream_position()?;
+    if let Err(err) = file.write_all(frame).and_then(|()| sync_file_durable(file)) {
+        let _ = file.set_len(prev_pos);
+        let _ = file.seek(SeekFrom::Start(prev_pos));
+        return Err(DiskError::Io(err));
+    }
+    Ok(())
+}
+
+fn replay_wal_with_fs(
+    wal_path: &Path,
+    durable: &mut Durable,
+    fs_override: Option<&dyn ClusterFs>,
+) -> Result<u64, DiskError> {
+    let bytes = match fs_override {
+        Some(cfs) => cfs.read(wal_path)?,
+        None => fs::read(wal_path)?,
+    };
     if bytes.len() < WAL_HEADER_LEN {
         return Err(DiskError::Codec(CodecError::Truncated));
     }
@@ -354,6 +1221,12 @@ fn replay_wal(wal_path: &Path, durable: &mut Durable) -> Result<u64, DiskError> 
     let mut offset = WAL_HEADER_LEN;
     let mut needs_truncate = false;
     while offset < bytes.len() {
+        // Recover cleanly from preallocated / zero-filled torn extents left by power loss
+        // on ext4, XFS, or APFS while still failing loud on non-zero CRC corruption.
+        if bytes[offset..].iter().all(|&b| b == 0) {
+            needs_truncate = true;
+            break;
+        }
         match decode_wal_frame(&bytes[offset..], MAX_IMAGE_BYTES) {
             Ok((delta, consumed)) => {
                 durable.apply_delta(delta);
@@ -370,9 +1243,13 @@ fn replay_wal(wal_path: &Path, durable: &mut Durable) -> Result<u64, DiskError> 
         }
     }
     if needs_truncate {
-        let file = open_wal_rw(wal_path)?;
-        file.set_len(offset as u64)?;
-        file.sync_data()?;
+        if let Some(cfs) = fs_override {
+            cfs.truncate_and_sync(wal_path, offset as u64)?;
+        } else {
+            let file = open_wal_rw(wal_path)?;
+            file.set_len(offset as u64)?;
+            sync_file_durable(&file)?;
+        }
     }
     Ok(offset as u64)
 }
@@ -459,6 +1336,7 @@ impl DiskClaimLog {
     ) -> Result<Self, DiskError> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
+        cleanup_orphan_temps(&dir);
         let snap_path = dir.join("claims.snap");
         let wal_path = dir.join("claims.wal");
 
@@ -472,7 +1350,7 @@ impl DiskClaimLog {
         let (wal_records, wal_bytes) = if wal_path.exists() {
             replay_claim_wal(&wal_path, &mut map)?
         } else {
-            init_empty_claim_wal(&wal_path)?;
+            init_empty_claim_wal(&dir, &wal_path, 0)?;
             (0, WAL_HEADER_LEN as u64)
         };
 
@@ -529,16 +1407,14 @@ impl DiskClaimLog {
             ClaimMutation::None => return Ok(out),
             ClaimMutation::Upsert(key, claim_state) => {
                 let frame = encode_claim_wal_upsert(&key, &claim_state);
-                guard.wal_file.write_all(&frame)?;
-                guard.wal_file.sync_data()?;
+                append_frame_or_rewind(&mut guard.wal_file, &frame)?;
                 guard.wal_records = guard.wal_records.saturating_add(1);
                 guard.wal_bytes = guard.wal_bytes.saturating_add(frame.len() as u64);
                 guard.map.insert(key, claim_state);
             }
             ClaimMutation::Remove(key) => {
                 let frame = encode_claim_wal_remove(&key);
-                guard.wal_file.write_all(&frame)?;
-                guard.wal_file.sync_data()?;
+                append_frame_or_rewind(&mut guard.wal_file, &frame)?;
                 guard.wal_records = guard.wal_records.saturating_add(1);
                 guard.wal_bytes = guard.wal_bytes.saturating_add(frame.len() as u64);
                 guard.map.remove(&key);
@@ -571,10 +1447,11 @@ impl DiskClaimLog {
         let bytes = encode_claim_snapshot(&guard.map);
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         atomic_write_file(&self.dir, &self.snap_path, &bytes, seq)?;
-        guard.wal_file.set_len(0)?;
-        let _ = guard.wal_file.seek(SeekFrom::Start(0))?;
-        guard.wal_file.write_all(&claim_wal_header_bytes())?;
-        guard.wal_file.sync_data()?;
+        let wal_seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        init_empty_claim_wal(&self.dir, &self.wal_path, wal_seq)?;
+        let mut reopened = open_wal_rw(&self.wal_path)?;
+        let _ = reopened.seek(SeekFrom::End(0))?;
+        guard.wal_file = reopened;
         guard.wal_records = 0;
         guard.wal_bytes = WAL_HEADER_LEN as u64;
         Ok(bytes.len())
@@ -624,18 +1501,8 @@ fn claim_wal_header_bytes() -> [u8; WAL_HEADER_LEN] {
     ]
 }
 
-fn init_empty_claim_wal(path: &Path) -> Result<(), DiskError> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
-    file.write_all(&claim_wal_header_bytes())?;
-    file.sync_all()?;
-    Ok(())
+fn init_empty_claim_wal(dir: &Path, path: &Path, seq: u64) -> Result<(), DiskError> {
+    atomic_write_file(dir, path, &claim_wal_header_bytes(), seq)
 }
 
 fn put_u32_be(out: &mut Vec<u8>, v: u32) {
@@ -823,6 +1690,10 @@ fn replay_claim_wal(
     let mut records = 0_usize;
     let mut needs_truncate = false;
     while offset < bytes.len() {
+        if bytes[offset..].iter().all(|&b| b == 0) {
+            needs_truncate = true;
+            break;
+        }
         if bytes.len() - offset < 4 {
             needs_truncate = true;
             break;
@@ -881,9 +1752,24 @@ fn replay_claim_wal(
     if needs_truncate {
         let file = open_wal_rw(wal_path)?;
         file.set_len(offset as u64)?;
-        file.sync_data()?;
+        sync_file_durable(&file)?;
     }
     Ok((records, offset as u64))
+}
+
+fn cleanup_orphan_temps(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') && name_str.contains(".tmp.") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn atomic_write_file(dir: &Path, target: &Path, data: &[u8], seq: u64) -> Result<(), DiskError> {
@@ -896,7 +1782,10 @@ fn atomic_write_file(dir: &Path, target: &Path, data: &[u8], seq: u64) -> Result
         process::id()
     ));
     write_and_sync_temp(&tmp, data)?;
-    fs::rename(&tmp, target)?;
+    if let Err(err) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(DiskError::Io(err));
+    }
     sync_dir(dir)?;
     Ok(())
 }
@@ -910,8 +1799,11 @@ fn write_and_sync_temp(path: &Path, data: &[u8]) -> Result<(), DiskError> {
         opts.mode(0o600);
     }
     let mut file = opts.open(path)?;
-    file.write_all(data)?;
-    file.sync_all()?;
+    if let Err(err) = file.write_all(data).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(DiskError::Io(err));
+    }
     Ok(())
 }
 
@@ -923,10 +1815,12 @@ fn sync_dir(dir: &Path) -> Result<(), DiskError> {
 
 #[cfg(test)]
 mod tests {
-    use relega_cluster::{Action, Event, Message, Replica, Worker};
+    use relega_cluster::{Action, Event, Message, ProposalId, Replica, Worker};
     use tempfile::TempDir;
 
     use super::*;
+
+    const TEST_PROP: ProposalId = ProposalId::new(Worker { node: 2, boot: 1 }, 1);
 
     #[test]
     fn open_validates_voter_group_rejects_non_reconfigured_mismatch_and_bounds_persist() {
@@ -949,6 +1843,7 @@ mod tests {
             from: 2,
             message: Message::Learn {
                 slot: 1,
+                proposal_id: TEST_PROP,
                 command: Command::enqueue(ChatKey::entity(1, 1), 1, b"hello".to_vec()),
             },
         });
@@ -968,6 +1863,7 @@ mod tests {
             from: 2,
             message: Message::Learn {
                 slot: 2,
+                proposal_id: ProposalId::new(Worker { node: 2, boot: 1 }, 2),
                 command: Command::enqueue(
                     ChatKey::entity(1, 1),
                     2,
@@ -999,6 +1895,7 @@ mod tests {
             from: 2,
             message: Message::Learn {
                 slot: 1,
+                proposal_id: TEST_PROP,
                 command: Command::enqueue(ChatKey::entity(1, 1), 1, b"ok".to_vec()),
             },
         }) {

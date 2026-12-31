@@ -90,7 +90,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -159,7 +159,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -219,7 +219,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -282,7 +282,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -340,7 +340,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -411,7 +411,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -477,7 +477,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -534,7 +534,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -587,7 +587,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -647,7 +647,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -709,7 +709,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -767,7 +767,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -830,7 +830,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -884,7 +884,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -944,7 +944,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -1007,7 +1007,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -1064,7 +1064,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -1128,7 +1128,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -1182,7 +1182,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -1239,7 +1239,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -1296,7 +1296,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -1357,7 +1357,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -1426,7 +1426,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -1483,7 +1483,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -1544,7 +1544,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -1601,7 +1601,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -1676,7 +1676,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -1728,7 +1728,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -1785,7 +1785,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -1849,7 +1849,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -1906,7 +1906,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -1969,7 +1969,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -2023,7 +2023,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -2080,7 +2080,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -2144,7 +2144,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -2198,7 +2198,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -2280,7 +2280,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -2342,7 +2342,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -2434,7 +2434,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -2486,7 +2486,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -2543,7 +2543,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -2612,7 +2612,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -2684,7 +2684,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -2756,7 +2756,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -2824,7 +2824,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -2881,7 +2881,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -2946,7 +2946,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -3018,7 +3018,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -3081,7 +3081,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -3143,7 +3143,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -3201,7 +3201,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -3259,7 +3259,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -3325,7 +3325,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -3382,7 +3382,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -3439,7 +3439,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -3495,7 +3495,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -3552,7 +3552,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -3604,7 +3604,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -3661,7 +3661,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -3722,7 +3722,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -3776,7 +3776,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -3840,7 +3840,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -3894,7 +3894,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -3951,7 +3951,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -4005,7 +4005,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -4068,7 +4068,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -4122,7 +4122,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -4183,7 +4183,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -4246,7 +4246,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -4303,7 +4303,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -4357,7 +4357,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -4415,7 +4415,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -4467,7 +4467,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -4521,7 +4521,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -4575,7 +4575,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -4641,7 +4641,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -4712,7 +4712,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -4769,7 +4769,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -4821,7 +4821,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -4878,7 +4878,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -4948,7 +4948,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -5003,7 +5003,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -5064,7 +5064,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -5142,7 +5142,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -5196,7 +5196,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -5250,7 +5250,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -5296,7 +5296,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -5367,7 +5367,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -5428,7 +5428,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -5513,7 +5513,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -5616,7 +5616,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -5728,7 +5728,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -5788,7 +5788,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -5834,7 +5834,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -5910,7 +5910,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -5956,7 +5956,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -6007,7 +6007,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -6058,7 +6058,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -6109,7 +6109,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -6159,7 +6159,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -6210,7 +6210,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -6258,7 +6258,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -6304,7 +6304,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -6364,7 +6364,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -6424,7 +6424,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -6492,7 +6492,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -6547,7 +6547,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -6674,7 +6674,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -6722,7 +6722,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -6777,7 +6777,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -6835,7 +6835,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -6893,7 +6893,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -6941,7 +6941,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -6989,7 +6989,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7071,7 +7071,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7119,7 +7119,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7170,7 +7170,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7216,7 +7216,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7262,7 +7262,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7310,7 +7310,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7361,7 +7361,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7425,7 +7425,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7476,7 +7476,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7524,7 +7524,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7568,7 +7568,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7614,7 +7614,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7660,7 +7660,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7706,7 +7706,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7752,7 +7752,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7807,7 +7807,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7853,7 +7853,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7899,7 +7899,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7943,7 +7943,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -7990,7 +7990,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8036,7 +8036,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8091,7 +8091,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8139,7 +8139,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8187,7 +8187,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8233,7 +8233,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8281,7 +8281,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8329,7 +8329,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8377,7 +8377,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8425,7 +8425,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8490,7 +8490,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8538,7 +8538,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8584,7 +8584,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8644,7 +8644,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8726,7 +8726,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8774,7 +8774,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8820,7 +8820,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8866,7 +8866,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8912,7 +8912,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -8972,7 +8972,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -9018,7 +9018,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -9066,7 +9066,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -9115,7 +9115,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -9170,7 +9170,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -9242,7 +9242,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -9288,7 +9288,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -9588,7 +9588,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -9679,7 +9679,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -9731,7 +9731,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -9783,7 +9783,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -9835,7 +9835,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -9887,7 +9887,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -9939,7 +9939,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -9997,7 +9997,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -10043,7 +10043,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -10091,7 +10091,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -10137,7 +10137,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -10183,7 +10183,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -10235,7 +10235,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -10299,7 +10299,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -10399,7 +10399,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -10472,7 +10472,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -10518,7 +10518,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -10564,7 +10564,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -10610,7 +10610,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -10656,7 +10656,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -10720,7 +10720,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -10766,7 +10766,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -10861,7 +10861,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -10952,7 +10952,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -11008,7 +11008,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -11054,7 +11054,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -11100,7 +11100,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -11146,7 +11146,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -11192,7 +11192,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -11279,7 +11279,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -11361,7 +11361,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -11409,7 +11409,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -11504,7 +11504,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -11572,7 +11572,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -11636,7 +11636,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -11700,7 +11700,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -11764,7 +11764,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -11812,7 +11812,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -11885,7 +11885,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -11933,7 +11933,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -11995,7 +11995,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -12057,7 +12057,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -12114,7 +12114,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -12178,7 +12178,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -12232,7 +12232,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -12289,7 +12289,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -12347,7 +12347,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -12405,7 +12405,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -12462,7 +12462,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -12536,7 +12536,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -12610,7 +12610,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -12668,7 +12668,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -12813,7 +12813,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -12865,7 +12865,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -12925,7 +12925,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -12982,7 +12982,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -13045,7 +13045,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -13115,7 +13115,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -13177,7 +13177,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -13238,7 +13238,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -13301,7 +13301,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -13355,7 +13355,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -13409,7 +13409,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -13476,7 +13476,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -13545,7 +13545,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -13602,7 +13602,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -13681,7 +13681,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -13741,7 +13741,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -13805,7 +13805,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -13871,7 +13871,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -13934,7 +13934,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -14005,7 +14005,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -14078,7 +14078,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -14135,7 +14135,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -14198,7 +14198,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -14276,7 +14276,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -14363,7 +14363,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -14441,7 +14441,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -14493,7 +14493,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -14560,7 +14560,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -14612,7 +14612,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -14716,7 +14716,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -14773,7 +14773,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -14836,7 +14836,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -14929,7 +14929,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -14990,7 +14990,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -15050,7 +15050,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -15118,7 +15118,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -15194,7 +15194,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -15302,7 +15302,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,
@@ -15383,7 +15383,7 @@ pub mod requests {
             Ok(PreparedRequest {
                 operation_id: Self::OPERATION_ID,
                 method: Self::HTTP_METHOD,
-                route_template: Self::ROUTE_TEMPLATE,
+                route_template: Cow::Borrowed(Self::ROUTE_TEMPLATE),
                 path,
                 query,
                 major_param,

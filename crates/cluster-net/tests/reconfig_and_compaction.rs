@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::net::SocketAddr;
@@ -17,11 +18,13 @@ use common::generate_cluster_pki;
 use relega_cluster::codec::{DEFAULT_MAX_BYTES, decode_durable, encode_command, encode_message};
 use relega_cluster::{
     Action, Ballot, ChatKey, Command, Event, Machine, Message, NodeId, Outcome, Owner,
-    PartitionSnapshot, Rejection, Replica, VoterConfig, Worker,
+    PartitionSnapshot, ProposalId, Rejection, Replica, VoterConfig, Worker,
 };
 use relega_cluster_net::tls::{build_client_config, peer_server_name};
 use relega_cluster_net::wire::{
-    DEFAULT_MAX_FRAME_BYTES, RpcBody, RpcResult, WIRE_VERSION, WireFrame, read_frame, write_frame,
+    DEFAULT_MAX_FRAME_BYTES, DEFAULT_WIRE_CAPABILITIES, MAX_SUPPORTED_WIRE_VERSION,
+    MIN_SUPPORTED_WIRE_VERSION, RpcBody, RpcResult, WIRE_VERSION, WireFrame, read_frame,
+    write_frame,
 };
 use relega_cluster_net::{
     ClusterError, ClusterNode, DiskCrashPoint, DiskReplicaStore, NodeConfig, NodeRole,
@@ -98,6 +101,9 @@ async fn send_raw_mtls_frames(
         boot_id: 99,
         listen_addr: "127.0.0.1:0".parse().expect("addr"),
         protocol_version: WIRE_VERSION,
+        min_supported_version: MIN_SUPPORTED_WIRE_VERSION,
+        max_supported_version: MAX_SUPPORTED_WIRE_VERSION,
+        capabilities_bits: DEFAULT_WIRE_CAPABILITIES,
         config_version: 1,
         role,
         free_capacity: 10,
@@ -247,6 +253,7 @@ async fn live_joint_consensus_three_to_three_three_to_five_and_five_to_three_wit
             shard: 0,
             body: RpcBody::Propose {
                 command: encode_command(&Command::Barrier),
+                deadline_ms: 3000,
             },
         }],
         true,
@@ -385,6 +392,7 @@ async fn live_joint_consensus_three_to_three_three_to_five_and_five_to_three_wit
             shard: 0,
             body: RpcBody::Propose {
                 command: encode_command(&Command::Barrier),
+                deadline_ms: 3000,
             },
         }],
         true,
@@ -813,6 +821,7 @@ async fn security_worker_and_evicted_voter_forged_install_snapshot_rejected() {
     let worker_forged_bytes = encode_message(&worker_forged_msg);
     let forged_learn = encode_message(&Message::Learn {
         slot: slot_before + 1,
+        proposal_id: ProposalId::new(Worker { node: 5, boot: 1 }, 1),
         command: Command::ReconfigureJoint {
             new_voters: vec![5],
         },
@@ -1010,17 +1019,21 @@ fn real_process_crash_boundaries_during_consensus_compaction() {
             DiskReplicaStore::open(&dir, 0, 1, [1, 2, 3], true, 16, 3, false).expect("open");
         let mut replica = Replica::open(Worker { node: 1, boot: 1 }, initial);
 
-        // First reserve local counter > 0 via local proposal before Learn commits slots 1..=3.
-        for act in replica.step(Event::Propose(Command::enqueue(
-            key.clone(),
-            1,
-            b"job-1".to_vec(),
-        ))) {
-            if let Action::Persist { id, delta } = act {
-                store.persist(&delta, None).expect("persist counter");
-                let _ = replica.step(Event::Persisted(id));
+        let persist_all = |replica: &mut Replica, event: Event| {
+            let mut pending: VecDeque<Action> = replica.step(event).into();
+            while let Some(act) = pending.pop_front() {
+                if let Action::Persist { id, delta } = act {
+                    store.persist(&delta, None).expect("persist pre-crash");
+                    pending.extend(replica.step(Event::Persisted(id)));
+                }
             }
-        }
+        };
+
+        // First reserve local counter > 0 via local proposal before Learn commits slots 1..=3.
+        persist_all(
+            &mut replica,
+            Event::Propose(Command::enqueue(key.clone(), 1, b"job-1".to_vec())),
+        );
         let cmds = [
             Command::enqueue(key.clone(), 1, b"job-1".to_vec()),
             Command::Claim {
@@ -1035,30 +1048,31 @@ fn real_process_crash_boundaries_during_consensus_compaction() {
         ];
         for (idx, cmd) in cmds.into_iter().enumerate() {
             let slot = u64::try_from(idx + 1).expect("slot");
-            for act in replica.step(Event::Received {
-                from: 2,
-                message: Message::Learn { slot, command: cmd },
-            }) {
-                if let Action::Persist { id, delta } = act {
-                    store.persist(&delta, None).expect("persist pre-crash");
-                    let _ = replica.step(Event::Persisted(id));
-                }
-            }
+            persist_all(
+                &mut replica,
+                Event::Received {
+                    from: 2,
+                    message: Message::Learn {
+                        slot,
+                        proposal_id: ProposalId::new(Worker { node: 2, boot: 1 }, slot),
+                        command: cmd,
+                    },
+                },
+            );
         }
         // Record durable promise + accepted vote on undecided slot 4 BEFORE compaction crash!
-        for act in replica.step(Event::Received {
-            from: 2,
-            message: Message::Accept {
-                slot: 4,
-                ballot: vote_ballot,
-                command: slot4_cmd.clone(),
+        persist_all(
+            &mut replica,
+            Event::Received {
+                from: 2,
+                message: Message::Accept {
+                    slot: 4,
+                    ballot: vote_ballot,
+                    proposal_id: ProposalId::new(Worker { node: 2, boot: 1 }, 4),
+                    command: slot4_cmd.clone(),
+                },
             },
-        }) {
-            if let Action::Persist { id, delta } = act {
-                store.persist(&delta, None).expect("persist slot4 vote");
-                let _ = replica.step(Event::Persisted(id));
-            }
-        }
+        );
         assert_eq!(replica.base_slot(), 0);
         assert_eq!(replica.last_slot(), 3);
 

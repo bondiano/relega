@@ -79,8 +79,9 @@ pub fn owner_score(key: &str, node: &str) -> [u8; 32] {
     out
 }
 
-/// Rank eligible live candidates for `key` using HRW descending score, breaking ties by
-/// `node_id` ascending. Excludes `Draining`, `Dead`, zero-capacity, and incompatible nodes.
+/// Rank eligible live candidates for `key` using HRW descending score, prioritizing `Alive`
+/// peers strictly ahead of `Suspect` peers, and breaking ties by `node_id` ascending.
+/// Excludes `Draining`, `Dead`, zero-capacity, and incompatible nodes.
 #[must_use]
 pub fn rank_candidates(
     key: &str,
@@ -99,7 +100,12 @@ pub fn rank_candidates(
             (peer.clone(), score)
         })
         .collect();
-    eligible.sort_by(|(pa, sa), (pb, sb)| sb.cmp(sa).then_with(|| pa.node_id.cmp(&pb.node_id)));
+    eligible.sort_by(|(pa, sa), (pb, sb)| {
+        state_rank(pa.state)
+            .cmp(&state_rank(pb.state))
+            .then_with(|| sb.cmp(sa))
+            .then_with(|| pa.node_id.cmp(&pb.node_id))
+    });
     eligible.into_iter().map(|(peer, _)| peer).collect()
 }
 
@@ -242,12 +248,12 @@ impl Membership {
     /// Merge one peer announcement respecting `boot_id`, SWIM `incarnation`, and
     /// state precedence (`Dead` > `Draining` > `Suspect` > `Alive` at equal incarnation).
     ///
-    /// If another node reports `self` as `Suspect`, increments `self`'s incarnation
-    /// and refutes suspicion (`Alive`).
+    /// If another node reports `self` as `Suspect` or `Dead` while we are `Alive`,
+    /// increments `self`'s incarnation to refute false suspicion/death.
     pub fn merge_peer(&self, incoming: PeerRecord) -> bool {
         let mut map = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
         if incoming.node_id == self.self_node {
-            if incoming.state == PeerState::Suspect
+            if matches!(incoming.state, PeerState::Suspect | PeerState::Dead)
                 && let Some(me) = map.get_mut(&self.self_node)
                 && me.state == PeerState::Alive
             {
@@ -267,10 +273,7 @@ impl Membership {
                     && (incoming.incarnation > existing.incarnation
                         || (incoming.incarnation == existing.incarnation
                             && state_rank(incoming.state) > state_rank(existing.state)));
-                let addr_changed = incoming.boot_id == existing.boot_id
-                    && incoming.incarnation == existing.incarnation
-                    && incoming.addr != existing.addr;
-                if newer_boot || same_boot_newer_inc || addr_changed {
+                if newer_boot || same_boot_newer_inc {
                     map.insert(incoming.node_id, incoming);
                     true
                 } else {
@@ -335,6 +338,35 @@ impl Membership {
         let peer = map.get_mut(&node_id)?;
         if peer.state == PeerState::Alive {
             peer.state = PeerState::Suspect;
+            return Some(peer.clone());
+        }
+        None
+    }
+
+    /// Mark a `Suspect` (or `Alive`) peer `Dead` once the SWIM suspicion timeout expires.
+    pub fn mark_dead(&self, node_id: NodeId) -> Option<PeerRecord> {
+        if node_id == self.self_node {
+            return None;
+        }
+        let mut map = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        let peer = map.get_mut(&node_id)?;
+        if matches!(peer.state, PeerState::Alive | PeerState::Suspect) {
+            peer.state = PeerState::Dead;
+            return Some(peer.clone());
+        }
+        None
+    }
+
+    /// Mark a responsive peer `Alive` again (bumping incarnation if it was `Suspect`/`Dead`).
+    pub fn mark_alive(&self, node_id: NodeId) -> Option<PeerRecord> {
+        if node_id == self.self_node {
+            return None;
+        }
+        let mut map = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        let peer = map.get_mut(&node_id)?;
+        if matches!(peer.state, PeerState::Suspect | PeerState::Dead) {
+            peer.state = PeerState::Alive;
+            peer.incarnation = peer.incarnation.saturating_add(1);
             return Some(peer.clone());
         }
         None
@@ -405,7 +437,8 @@ impl Membership {
     }
 
     /// Update a remote peer's reachable socket address (for example after DNS re-resolution
-    /// observes a restarted pod IP), inserting a seed entry if the peer was not yet known.
+    /// observes a restarted pod IP), bumping `incarnation` so stale SWIM gossip carrying the
+    /// old IP cannot overwrite the fresh address.
     pub(crate) fn update_peer_addr(&self, node_id: NodeId, addr: SocketAddr) -> PeerAddrChange {
         if node_id == self.self_node {
             return PeerAddrChange::Unchanged;
@@ -417,6 +450,7 @@ impl Membership {
             Some(existing) => {
                 let previous = existing.addr;
                 existing.addr = addr;
+                existing.incarnation = existing.incarnation.saturating_add(1);
                 PeerAddrChange::Changed(previous)
             }
             None => {
@@ -635,8 +669,21 @@ mod tests {
             .find(|p| p.node_id == 2)
             .expect("peer 2");
         assert_eq!(rec.boot_id, 5);
-        assert_eq!(rec.incarnation, 3);
+        assert_eq!(rec.incarnation, 4);
         assert_eq!(rec.free_capacity, 42);
+
+        // Stale gossip with the old incarnation and old IP must NOT revert the DNS-updated IP.
+        assert!(!membership.merge_peer(PeerRecord {
+            node_id: 2,
+            boot_id: 5,
+            addr: v2_old,
+            role: NodeRole::Voter,
+            state: PeerState::Suspect,
+            incarnation: 3,
+            free_capacity: 42,
+            capabilities: vec!["profile/v1".into()],
+        }));
+        assert_eq!(membership.addr_of(2), Some(v2_new));
 
         // Unknown non-voter is inserted as NodeRole::Worker.
         let worker_addr: SocketAddr = "127.0.0.1:7009".parse().expect("worker addr");

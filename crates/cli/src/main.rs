@@ -152,7 +152,7 @@ fn main() -> ExitCode {
                 slack,
                 sandbox,
                 deploy: deploy.map_or(DeployKit::None, Into::into),
-                relega_version: String::from("0.3"),
+                relega_version: String::from("0.4"),
                 overwrite: if force {
                     OverwritePolicy::Force
                 } else {

@@ -3,7 +3,7 @@ replicaCount: 3
 image:
   repository: ghcr.io/bondiano/relega-app
   pullPolicy: IfNotPresent
-  tag: "0.3.0"
+  tag: "0.4.0"
 
 imagePullSecrets: []
 nameOverride: ""
@@ -18,10 +18,24 @@ service:
 cluster:
   enabled: true
   clusterId: "relega-prod"
+  shards: "0..4"
   dnsRefreshSecs: 15
   startupRetries: 20
-  # Kubernetes Secret containing `ca.pem`, `node.pem`, and `node.key` for mutual TLS 1.3.
-  mtlsSecretName: "relega-cluster-mtls"
+  # Per-pod mutual TLS 1.3 identity configuration (no shared leaf `node.pem`!).
+  mtls:
+    # Supported modes:
+    # - "perPodSecret": Secret containing `ca.pem` and per-pod keys `<podName>-tls.crt` / `<podName>-tls.key`
+    # - "csi": cert-manager CSI / SPIFFE driver issuing a unique leaf cert + key per pod
+    mode: "perPodSecret"
+    secretName: "relega-cluster-mtls"
+    serverDnsTemplate: "node-{node_id}.relega-prod.relega"
+    reloadSecs: 5
+    csi:
+      driver: "csi.cert-manager.io"
+      issuerName: "relega-cluster-ca"
+      issuerKind: "ClusterIssuer"
+      duration: "24h"
+      renewBefore: "8h"
   # Kubernetes Secret containing `token` key for authenticating POST /_relega/cluster/drain.
   inspectSecretName: ""
   drainGraceSecs: 20

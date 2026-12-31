@@ -1,5 +1,7 @@
 //! Deterministic tests for `relega-discord-ratelimit`.
 
+use std::borrow::Cow;
+
 use pretty_assertions::assert_eq;
 use relega_discord_client::MajorParam;
 use relega_discord_ratelimit::{
@@ -11,7 +13,7 @@ use relega_discord_types::{HttpMethod, Snowflake};
 fn msg_route(channel_id: u64) -> RouteKey {
     RouteKey {
         method: HttpMethod::Post,
-        route_template: "/channels/{channel_id}/messages",
+        route_template: Cow::Borrowed("/channels/{channel_id}/messages"),
         major: MajorParam::Channel(Snowflake::new(channel_id)),
     }
 }
@@ -110,7 +112,9 @@ fn global_window_caps_50_per_sec_but_exempts_interaction_tokens() {
     // Interaction-token routes bypass the global window.
     let interaction_route = RouteKey {
         method: HttpMethod::Post,
-        route_template: "/interactions/{interaction_id}/{interaction_token}/callback",
+        route_template: Cow::Borrowed(
+            "/interactions/{interaction_id}/{interaction_token}/callback",
+        ),
         major: MajorParam::Interaction(String::from("tok_xyz")),
     };
     assert!(matches!(

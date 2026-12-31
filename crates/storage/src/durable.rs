@@ -662,6 +662,33 @@ pub trait DurableHost: Send + Sync {
     /// Prune expired completed receipts not pinned behind an unconfirmed source gap.
     fn prune_completed_receipts(&self) -> impl Future<Output = Result<usize, DurableError>> + Send;
 
+    /// Prune up to `limit` already-delivered outbox rows to keep storage bounded.
+    fn prune_delivered_outbox(
+        &self,
+        limit: usize,
+    ) -> impl Future<Output = Result<usize, DurableError>> + Send {
+        let _ = limit;
+        async { Ok(0) }
+    }
+
+    /// Prune up to `limit` oldest persisted domain operation keys to bound deduplication tables.
+    fn prune_domain_operations(
+        &self,
+        limit: usize,
+    ) -> impl Future<Output = Result<usize, DurableError>> + Send {
+        let _ = limit;
+        async { Ok(0) }
+    }
+
+    /// Prune up to `limit` inactive (`active == false`) schedule records.
+    fn prune_inactive_schedules(
+        &self,
+        limit: usize,
+    ) -> impl Future<Output = Result<usize, DurableError>> + Send {
+        let _ = limit;
+        async { Ok(0) }
+    }
+
     /// Register or fetch a durable stream subscription.
     fn register_subscription(
         &self,
@@ -1735,6 +1762,65 @@ impl<C: Clock> MemoryDurableHost<C> {
         before.saturating_sub(guard.receipts.len())
     }
 
+    /// Prune up to `limit` already-delivered outbox records.
+    pub fn prune_delivered_outbox(&self, limit: usize) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut removed = 0_usize;
+        guard.outbox.retain(|_, list| {
+            list.retain(|rec| {
+                if removed < limit && rec.status == EffectStatus::Delivered {
+                    removed += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            !list.is_empty()
+        });
+        removed
+    }
+
+    /// Prune up to `limit` persisted domain operation keys in deterministic key order.
+    pub fn prune_domain_operations(&self, limit: usize) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let keys: Vec<String> = guard.domain_ops.keys().take(limit).cloned().collect();
+        let mut removed = 0_usize;
+        for k in keys {
+            if guard.domain_ops.remove(&k).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Prune up to `limit` inactive (`active == false`) schedules.
+    pub fn prune_inactive_schedules(&self, limit: usize) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let keys: Vec<String> = guard
+            .schedules
+            .iter()
+            .filter(|(_, s)| !s.active)
+            .map(|(k, _)| k.clone())
+            .take(limit)
+            .collect();
+        let mut removed = 0_usize;
+        for k in keys {
+            if guard.schedules.remove(&k).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     /// Register or fetch a stream subscription, returning its current `acked_pos` under one lock.
     pub fn register_subscription(
         &self,
@@ -2247,6 +2333,18 @@ impl<C: Clock> DurableHost for MemoryDurableHost<C> {
         Ok(self.prune_receipts())
     }
 
+    async fn prune_delivered_outbox(&self, limit: usize) -> Result<usize, DurableError> {
+        Ok(self.prune_delivered_outbox(limit))
+    }
+
+    async fn prune_domain_operations(&self, limit: usize) -> Result<usize, DurableError> {
+        Ok(self.prune_domain_operations(limit))
+    }
+
+    async fn prune_inactive_schedules(&self, limit: usize) -> Result<usize, DurableError> {
+        Ok(self.prune_inactive_schedules(limit))
+    }
+
     async fn register_subscription(
         &self,
         sub_id: &str,
@@ -2476,6 +2574,9 @@ trait ErasedDurableHost: Send + Sync {
         source_stream: &'a str,
     ) -> BoxFuture<'a, Result<i64, DurableError>>;
     fn prune_completed_receipts(&self) -> BoxFuture<'_, Result<usize, DurableError>>;
+    fn prune_delivered_outbox(&self, limit: usize) -> BoxFuture<'_, Result<usize, DurableError>>;
+    fn prune_domain_operations(&self, limit: usize) -> BoxFuture<'_, Result<usize, DurableError>>;
+    fn prune_inactive_schedules(&self, limit: usize) -> BoxFuture<'_, Result<usize, DurableError>>;
     fn register_subscription<'a>(
         &'a self,
         sub_id: &'a str,
@@ -2742,6 +2843,18 @@ impl<H: DurableHost> ErasedDurableHost for H {
 
     fn prune_completed_receipts(&self) -> BoxFuture<'_, Result<usize, DurableError>> {
         Box::pin(DurableHost::prune_completed_receipts(self))
+    }
+
+    fn prune_delivered_outbox(&self, limit: usize) -> BoxFuture<'_, Result<usize, DurableError>> {
+        Box::pin(DurableHost::prune_delivered_outbox(self, limit))
+    }
+
+    fn prune_domain_operations(&self, limit: usize) -> BoxFuture<'_, Result<usize, DurableError>> {
+        Box::pin(DurableHost::prune_domain_operations(self, limit))
+    }
+
+    fn prune_inactive_schedules(&self, limit: usize) -> BoxFuture<'_, Result<usize, DurableError>> {
+        Box::pin(DurableHost::prune_inactive_schedules(self, limit))
     }
 
     fn register_subscription<'a>(
@@ -3097,6 +3210,18 @@ impl DurableHost for DynDurableHost {
 
     async fn prune_completed_receipts(&self) -> Result<usize, DurableError> {
         self.inner.prune_completed_receipts().await
+    }
+
+    async fn prune_delivered_outbox(&self, limit: usize) -> Result<usize, DurableError> {
+        self.inner.prune_delivered_outbox(limit).await
+    }
+
+    async fn prune_domain_operations(&self, limit: usize) -> Result<usize, DurableError> {
+        self.inner.prune_domain_operations(limit).await
+    }
+
+    async fn prune_inactive_schedules(&self, limit: usize) -> Result<usize, DurableError> {
+        self.inner.prune_inactive_schedules(limit).await
     }
 
     async fn register_subscription(

@@ -14,6 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "cluster")]
 use relega_cluster_net::ClusterNode;
+#[cfg(feature = "cluster")]
+use relega_cluster_store::{ClusterDurableHost, ShardRouter};
 use relega_core::bot::Provides;
 use relega_core::messaging::DeliveryPolicy;
 use relega_core::router::{Grant, Res};
@@ -903,11 +905,44 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
         self
     }
 
-    /// Attach a live replicated [`ClusterNode`] for multi-node canonical `OmniKey` routing.
+    /// Attach a live replicated [`ClusterNode`] backed by [`ClusterDurableHost`] so every
+    /// `OmniRuntime` state load, turn commit, `/link` migration, and coalesced durable stream
+    /// replicates through quorum consensus and `redb` MVCC materialization.
     #[cfg(feature = "cluster")]
     #[must_use]
     pub fn with_cluster(mut self, cluster: Arc<ClusterNode>) -> Self {
+        let mut shards = cluster.hosted_shards();
+        if shards.is_empty() {
+            shards.push(0);
+        }
+        let host = ClusterDurableHost::new((*cluster).clone(), ShardRouter::new(shards));
         self.cluster = Some(cluster);
+        self.with_cluster_host(host)
+    }
+
+    /// Attach a pre-configured [`ClusterDurableHost`] (with explicit [`ShardRouter`], deadline,
+    /// or clock) for replicated multi-node `OmniRuntime` execution.
+    #[cfg(feature = "cluster")]
+    #[must_use]
+    pub fn with_cluster_host<C>(mut self, host: ClusterDurableHost<C>) -> Self
+    where
+        C: relega_storage::Clock + 'static,
+    {
+        let node = host.cluster_node().clone();
+        let owner_id = format!("node-{}", node.node_id());
+        let owner_epoch = node.worker().boot.max(1);
+        if self.cluster.is_none() {
+            self.cluster = Some(Arc::new(node));
+        }
+        if self.durable.is_none() {
+            self.durable = Some(OmniDurableBinding {
+                host: DynDurableHost::new(host),
+                owner_id,
+                owner_epoch,
+                inbox_capacity: 512,
+                receipt_ttl: Some(Duration::from_secs(3_600)),
+            });
+        }
         self
     }
 
@@ -1193,13 +1228,18 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
         if let Some(durable) = &self.durable {
             let addr = key.storage_key();
             let actor = match durable.host.actor(&addr).await? {
-                Some(existing)
-                    if existing.owner_id == durable.owner_id
-                        && existing.owner_epoch == durable.owner_epoch =>
-                {
-                    existing
+                Some(existing) if existing.owner_id == durable.owner_id => existing,
+                Some(existing) => {
+                    let next_epoch = existing
+                        .owner_epoch
+                        .max(durable.owner_epoch)
+                        .saturating_add(1);
+                    durable
+                        .host
+                        .claim_owner(&addr, &durable.owner_id, next_epoch)
+                        .await?
                 }
-                _ => {
+                None => {
                     durable
                         .host
                         .claim_owner(&addr, &durable.owner_id, durable.owner_epoch)
@@ -1239,8 +1279,8 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
                     address: addr,
                     expected_seq: seq,
                     expected_revision: actor.revision,
-                    owner_id: durable.owner_id.clone(),
-                    owner_epoch: durable.owner_epoch,
+                    owner_id: actor.owner_id,
+                    owner_epoch: actor.owner_epoch,
                     kind: TurnCommitKind::Commit {
                         schema_version: 2,
                         next_snapshot: encoded_state.to_vec(),
