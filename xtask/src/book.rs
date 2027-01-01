@@ -5,7 +5,7 @@
 //! - English landing & docs at `/relega/` and `/relega/docs/`.
 //! - Russian landing & docs at `/relega/ru/` and `/relega/ru/docs/`.
 //! - Bilingual Interactive Atlas at `/relega/atlas/` (EN) and `/relega/ru/atlas/` (RU).
-//! - Optional workspace rustdoc API reference under `target/book/api/`.
+//! - Optional workspace rustdoc API reference under `target/book/rustdoc/`.
 //! - Verifies every local `href`, `src`, and CSS `url(...)` across the entire generated
 //!   HTML/CSS tree (including `<head>` stylesheets, scripts, fonts, diagrams, and links).
 

@@ -4,7 +4,7 @@ The full bilingual Relega documentation site (built with Astro + Starlight) live
 
 - **English Site & Docs:** [bondiano.github.io/relega/](https://bondiano.github.io/relega/) · [Documentation Hub](https://bondiano.github.io/relega/docs/) · [Interactive Atlas](https://bondiano.github.io/relega/atlas/)
 - **Русский сайт и документация:** [bondiano.github.io/relega/ru/](https://bondiano.github.io/relega/ru/) · [Центр документации](https://bondiano.github.io/relega/ru/docs/) · [Интерактивный атлас](https://bondiano.github.io/relega/ru/atlas/)
-- **Rustdoc API Reference:** [bondiano.github.io/relega/api/relega/index.html](https://bondiano.github.io/relega/api/relega/index.html)
+- **API reference:** [API Explorer](https://bondiano.github.io/relega/api/) · [Справочник API](https://bondiano.github.io/relega/ru/api/) · [Rustdoc](https://bondiano.github.io/relega/rustdoc/relega/index.html)
 
 ## Repository Layout
 

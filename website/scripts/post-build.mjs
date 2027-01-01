@@ -38,6 +38,7 @@ const LEGACY_SLUGS = [
 
 function redirectHtml(targetPath, title) {
   const safeTarget = targetPath.replace(/"/g, '&quot;');
+  const hashSuffix = targetPath.includes('#') ? '' : ' + location.hash';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -46,7 +47,7 @@ function redirectHtml(targetPath, title) {
   <meta name="robots" content="noindex">
   <link rel="canonical" href="https://bondiano.github.io${safeTarget}">
   <meta http-equiv="refresh" content="0; url=${safeTarget}">
-  <script>location.replace(${JSON.stringify(targetPath)} + location.hash);</script>
+  <script>location.replace(${JSON.stringify(targetPath)}${hashSuffix});</script>
 </head>
 <body>
   <p>Redirecting to <a href="${safeTarget}">${safeTarget}</a>…</p>

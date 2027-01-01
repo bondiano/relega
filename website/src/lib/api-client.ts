@@ -113,6 +113,7 @@ const COPY = {
     globalPlaceholder: (n: number) => `Search all ${n} crates & symbols…`,
     filterCrates: 'Filter crates…',
     filterItems: 'Filter symbols in',
+    kindFilter: 'Filter by symbol kind',
     allKinds: 'All',
     allModules: 'All modules',
     kindLabels: {
@@ -162,6 +163,7 @@ const COPY = {
     globalPlaceholder: (n: number) => `Поиск по всем ${n} крейтам и символам…`,
     filterCrates: 'Фильтр крейтов…',
     filterItems: 'Фильтр символов в',
+    kindFilter: 'Фильтр по виду символа',
     allKinds: 'Все',
     allModules: 'Все модули',
     kindLabels: {
@@ -436,7 +438,14 @@ interface RouteState {
 function parseHash(hash: string): RouteState {
   const clean = hash.replace(/^#\/?/, '');
   if (!clean) return { crateName: 'relega', modFilter: null, itemTarget: null };
-  const parts = clean.split('/').map((p) => decodeURIComponent(p));
+  const parts = clean.split('/').map((part) => {
+    try {
+      return decodeURIComponent(part);
+    } catch {
+      // A truncated percent escape in a shared link must not break the whole explorer.
+      return part;
+    }
+  });
   if (parts[0] === 'crate' && parts[1]) {
     let modFilter: string | null = null;
     let itemTarget: string | null = null;
@@ -516,7 +525,8 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
     state.crateName = targetCrate;
     state.modFilter = parsed.modFilter;
     state.itemTarget = parsed.itemTarget;
-    if (crateChanged) {
+    // A symbol selected in global search can be hidden by filters in the same crate.
+    if (crateChanged || parsed.itemTarget) {
       state.kindFilter = 'all';
       state.localQuery = '';
       state.visibleLimit = PAGE_BATCH;
@@ -533,6 +543,15 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
     } else {
       void renderCurrentCrate();
     }
+  }
+
+  function setMobileRailOpen(open: boolean) {
+    state.mobileRailOpen = open;
+    sidebarEl.classList.toggle('is-open', open);
+    const toggle = document.getElementById('api-mobile-rail-toggle');
+    toggle?.setAttribute('aria-expanded', String(open));
+    const focusTarget = open ? document.getElementById('api-rail-close') : toggle;
+    focusTarget?.focus({ preventScroll: true });
   }
 
   /* ── Render Sticky Apparatus Subbar ──────────────────────────────────────── */
@@ -560,7 +579,7 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
     subbarEl.innerHTML = `
       <div class="api-subbar-inner">
         <div class="api-subbar-left">
-          <button type="button" class="api-mobile-rail-btn" id="api-mobile-rail-toggle" aria-expanded="${
+          <button type="button" class="api-mobile-rail-btn" id="api-mobile-rail-toggle" aria-controls="api-sidebar" aria-expanded="${
             state.mobileRailOpen ? 'true' : 'false'
           }">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
@@ -624,10 +643,7 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
     });
 
     document.getElementById('api-mobile-rail-toggle')?.addEventListener('click', () => {
-      state.mobileRailOpen = !state.mobileRailOpen;
-      sidebarEl.classList.toggle('is-open', state.mobileRailOpen);
-      const btn = document.getElementById('api-mobile-rail-toggle');
-      btn?.setAttribute('aria-expanded', state.mobileRailOpen ? 'true' : 'false');
+      setMobileRailOpen(!state.mobileRailOpen);
     });
 
     const input = subbarEl.querySelector<HTMLInputElement>('#api-global-input');
@@ -786,12 +802,6 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
         else navigate(hit.crateName, null, hit.name);
       }
     });
-
-    document.addEventListener('click', (ev) => {
-      if (!panel.hidden && !subbarEl.contains(ev.target as Node)) {
-        panel.hidden = true;
-      }
-    });
   }
 
   /* ── Render Unified Continuous-Bus Sidebar (All 40 Crates + Active Modules) ─ */
@@ -902,8 +912,7 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
     });
 
     document.getElementById('api-rail-close')?.addEventListener('click', () => {
-      state.mobileRailOpen = false;
-      sidebarEl.classList.remove('is-open');
+      setMobileRailOpen(false);
     });
 
     sidebarEl.querySelectorAll<HTMLAnchorElement>('[data-crate-link]').forEach((a) => {
@@ -911,8 +920,7 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
         ev.preventDefault();
         const target = a.dataset.crateLink;
         if (!target) return;
-        state.mobileRailOpen = false;
-        sidebarEl.classList.remove('is-open');
+        if (state.mobileRailOpen) setMobileRailOpen(false);
         navigate(target, null, null);
       });
     });
@@ -921,8 +929,7 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
       a.addEventListener('click', (ev) => {
         ev.preventDefault();
         const mod = a.dataset.modLink || null;
-        state.mobileRailOpen = false;
-        sidebarEl.classList.remove('is-open');
+        if (state.mobileRailOpen) setMobileRailOpen(false);
         navigate(state.crateName, mod, null);
       });
     });
@@ -1086,12 +1093,12 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
       : '';
 
     const kindTabsHtml = [
-      `<button type="button" class="api-kind-tab${state.kindFilter === 'all' ? ' is-active' : ''}" data-kind="all">${
+      `<button type="button" class="api-kind-tab${state.kindFilter === 'all' ? ' is-active' : ''}" data-kind="all" aria-pressed="${state.kindFilter === 'all'}">${
         t.allKinds
       } <span>${modScoped.length}</span></button>`,
       ...KIND_ORDER.filter((k) => kindCounts[k] > 0).map(
         (k) =>
-          `<button type="button" class="api-kind-tab${state.kindFilter === k ? ' is-active' : ''}" data-kind="${k}">
+          `<button type="button" class="api-kind-tab${state.kindFilter === k ? ' is-active' : ''}" data-kind="${k}" aria-pressed="${state.kindFilter === k}">
             <i class="api-kind-dot api-kind--${k}" aria-hidden="true"></i>
             ${t.kindLabels[k]}
             <span>${kindCounts[k]}</span>
@@ -1164,7 +1171,7 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
       <section id="api-items-section" class="api-items-section" aria-label="Public API items">
         ${modContextHtml}
         <div class="api-toolbar">
-          <div class="api-kind-tabs" role="tablist">${kindTabsHtml}</div>
+          <div class="api-kind-tabs" role="group" aria-label="${t.kindFilter}">${kindTabsHtml}</div>
           <div class="api-toolbar-right">
             ${
               state.modFilter
@@ -1217,11 +1224,13 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
       });
     });
 
-    mainEl.querySelectorAll<HTMLButtonElement>('[data-kind]').forEach((btn) => {
+    mainEl.querySelectorAll<HTMLButtonElement>('.api-kind-tab[data-kind]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (state.kindFilter === btn.dataset.kind) return;
         state.kindFilter = (btn.dataset.kind as 'all' | ItemKind) || 'all';
         state.visibleLimit = PAGE_BATCH;
         renderCrateMain(crate);
+        mainEl.querySelector<HTMLButtonElement>('.api-kind-tab.is-active')?.focus({ preventScroll: true });
       });
     });
 
@@ -1288,6 +1297,20 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
         const clean = raw.replace(/\(\)$/, '');
         const lastSeg = clean.split('::').pop() || clean;
 
+        if (clean === `Self::${lastSeg}`) {
+          const member = a.closest('.api-item-card')?.querySelector<HTMLElement>(
+            `[data-member-name="${CSS.escape(lastSeg)}"]`
+          );
+          const drawer = member?.closest('details');
+          if (member && drawer) {
+            drawer.open = true;
+            member.tabIndex = -1;
+            member.focus({ preventScroll: true });
+            member.scrollIntoView({ block: 'center' });
+            return;
+          }
+        }
+
         // 1. Exact module match in current crate
         const modHit = crate.modules.find((m) => m.name === clean || m.name.endsWith(`::${clean}`));
         if (modHit) {
@@ -1330,25 +1353,16 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
       });
     });
 
-    // Scroll deep-linked target item or selected module into view on navigation
-    if (shouldScroll && state.itemTarget) {
-      const targetEl = mainEl.querySelector<HTMLElement>(
-        `[data-item-name="${CSS.escape(state.itemTarget)}"]`
-      );
-      if (targetEl) {
-        targetEl.classList.add('is-target');
-        requestAnimationFrame(() => {
-          targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        });
-      }
-    } else if (shouldScroll && state.modFilter) {
-      const itemsSection = document.getElementById('api-items-section');
-      if (itemsSection) {
-        requestAnimationFrame(() => {
-          itemsSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        });
-      }
-    }
+    if (!shouldScroll || (!state.itemTarget && !state.modFilter)) return;
+    const target = state.itemTarget
+      ? mainEl.querySelector<HTMLElement>(`[data-item-name="${CSS.escape(state.itemTarget)}"]`)
+      : document.getElementById('api-items-section');
+    if (!target) return;
+    if (state.itemTarget) target.classList.add('is-target');
+    requestAnimationFrame(() => {
+      const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      target.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'start' });
+    });
   }
 
   function renderItemCard(crate: CrateDetail, item: ApiItem): string {
@@ -1379,7 +1393,7 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
               ${item.members
                 .map(
                   (m) => `
-                <div class="api-member-row">
+                <div class="api-member-row" data-member-name="${escapeHtml(m.name)}">
                   <code class="api-member-sig">${highlightRust(m.sig)}</code>
                   ${m.doc ? `<span class="api-member-doc">${formatRichText(m.doc)}</span>` : ''}
                 </div>`
@@ -1400,7 +1414,7 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
               ${item.methods
                 .map(
                   (m) => `
-                <div class="api-member-row">
+                <div class="api-member-row" data-member-name="${escapeHtml(m.name)}">
                   <div class="api-member-sig-line">
                     <code class="api-member-sig">${highlightRust(m.sig)}</code>
                     ${
@@ -1448,23 +1462,36 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
 
   async function renderCurrentCrate() {
     applyHashFromLocation();
+    const { crateName } = state;
     renderSubbar();
-    renderSidebar(crateCache.get(state.crateName) ?? null);
+    renderSidebar(crateCache.get(crateName) ?? null);
 
     try {
-      const detail = await fetchCrate(state.crateName);
+      const detail = await fetchCrate(crateName);
+      if (state.crateName !== crateName) return;
       renderSidebar(detail);
       renderCrateMain(detail, true);
       if (!state.itemTarget && !state.modFilter) {
         window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
       }
     } catch {
+      if (state.crateName !== crateName) return;
       mainEl.innerHTML = `<div class="api-error-panel"><p>${escapeHtml(t.crateLoadError)}</p></div>`;
     }
   }
 
-  // Global `/` shortcut to focus workspace API search
+  // Dismiss stale results before an intra-doc link can open a new search.
+  document.addEventListener('click', (ev) => {
+    const panel = document.getElementById('api-global-results');
+    if (panel && !subbarEl.contains(ev.target as Node)) panel.hidden = true;
+  }, { capture: true });
+
   window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && state.mobileRailOpen) {
+      setMobileRailOpen(false);
+      return;
+    }
+    // Global `/` shortcut to focus workspace API search
     if (
       ev.key === '/' &&
       !ev.metaKey &&
