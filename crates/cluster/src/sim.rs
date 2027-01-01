@@ -31,7 +31,8 @@ type Deadline = (u64, u64);
 #[derive(Clone)]
 enum Job {
     Packet(NodeId, NodeId, Message),
-    Write(Worker, WriteId, WalDelta),
+    // WriteId already identifies the worker. Keep the queue entry compact on Xtensa.
+    Write(WriteId, WalDelta),
     Local(Worker, Event),
 }
 
@@ -308,7 +309,7 @@ impl Network {
             .queue
             .iter()
             .find_map(|(&key, (target, job))| match job {
-                Job::Write(worker, _, delta @ WalDelta::ReplaceImage(_))
+                Job::Write(WriteId(worker, _), delta @ WalDelta::ReplaceImage(_))
                     if *target == shard && worker.node == node =>
                 {
                     Some((key, delta.clone()))
@@ -334,7 +335,7 @@ impl Network {
     /// on `(shard, node)` and crashing the node before the write becomes durable.
     pub fn crash_with_torn_wal_tail(&mut self, shard: ShardId, node: NodeId) -> bool {
         let has_write = self.queue.values().any(|(target, job)| {
-            matches!(job, Job::Write(worker, ..) if *target == shard && worker.node == node)
+            matches!(job, Job::Write(WriteId(worker, _), _) if *target == shard && worker.node == node)
         });
         if has_write {
             self.crash(node);
@@ -379,7 +380,7 @@ impl Network {
             .clear();
         self.queue.retain(|_, (_, job)| match job {
             Job::Packet(..) => true,
-            Job::Write(worker, ..) | Job::Local(worker, _) => worker.node != node,
+            Job::Write(WriteId(worker, _), _) | Job::Local(worker, _) => worker.node != node,
         });
     }
 
@@ -460,11 +461,11 @@ impl Network {
     /// Replace the next queued write on this voter with a storage failure.
     pub fn fail_next_write(&mut self, shard: ShardId, node: NodeId) -> bool {
         for (target, job) in self.queue.values_mut() {
-            if let Job::Write(worker, id, _) = job
+            if let Job::Write(id, _) = job
                 && *target == shard
-                && worker.node == node
+                && id.0.node == node
             {
-                *job = Job::Local(*worker, Event::StorageFailed(*id));
+                *job = Job::Local(id.0, Event::StorageFailed(*id));
                 return true;
             }
         }
@@ -477,7 +478,9 @@ impl Network {
             .queue
             .iter()
             .find_map(|(&key, (target, job))| match job {
-                Job::Write(worker, ..) if *target == shard && worker.node == node => Some(key),
+                Job::Write(WriteId(worker, _), _) if *target == shard && worker.node == node => {
+                    Some(key)
+                }
                 _ => None,
             });
         let Some(key) = found else {
@@ -550,12 +553,12 @@ impl Network {
                     self.dispatch(shard, to, Event::Received { from, message });
                 }
             }
-            Job::Write(worker, id, delta) => {
+            Job::Write(id @ WriteId(worker, _), delta) => {
                 if let Some(host) = self.hosts.get(&worker.node)
                     && host.frozen_until > self.now
                 {
                     let wake = host.frozen_until;
-                    self.enqueue(wake, (shard, Job::Write(worker, id, delta)));
+                    self.enqueue(wake, (shard, Job::Write(id, delta)));
                     return true;
                 }
                 self.hosts
@@ -605,7 +608,7 @@ impl Network {
                     };
                     (delay, Job::Packet(node, to, message))
                 }
-                Action::Persist { id, delta } => (write_delay, Job::Write(worker, id, delta)),
+                Action::Persist { id, delta } => (write_delay, Job::Write(id, delta)),
                 Action::Schedule { id, after } => (after, Job::Local(worker, Event::Timeout(id))),
                 Action::Applied { .. }
                 | Action::ReadReady { .. }
@@ -632,13 +635,13 @@ impl Network {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, Command, Job, Network};
+    use super::{Action, Command, Job, Network, WriteId};
 
     fn before_first_write() -> Network {
         let mut net = Network::new([1, 2, 3], 8, 2);
         net.propose(0, 1, Command::Barrier);
         for _ in 0..32 {
-            if let Some((_, (_, Job::Write(worker, ..)))) = net.queue.first_key_value()
+            if let Some((_, (_, Job::Write(WriteId(worker, _), _)))) = net.queue.first_key_value()
                 && worker.node == 2
             {
                 return net;
@@ -660,10 +663,24 @@ mod tests {
             assert_eq!(net.restart(2).boot, 2);
             assert_eq!(net.disk(0, 2) != &original, complete);
             assert!(!net.queue.values().any(|(_, job)| matches!(job,
-                Job::Local(worker, _) | Job::Write(worker, ..) if worker.node == 2
+                Job::Local(worker, _) | Job::Write(WriteId(worker, _), _) if worker.node == 2
             )));
             assert!(!net.messages().any(|(_, from, _, _)| from == 2));
         }
+    }
+
+    #[test]
+    fn frozen_write_retains_its_destination_when_delayed() {
+        let mut net = before_first_write();
+        let original = net.disk(0, 2).clone();
+        let wake = net.now + 5;
+        net.freeze(2, 5);
+        assert!(net.step());
+        assert!(net.delay_next_write(0, 2, 1));
+        net.advance(wake - net.now);
+        assert_eq!(net.disk(0, 2), &original);
+        net.advance(1);
+        assert_ne!(net.disk(0, 2), &original);
     }
 
     #[test]
