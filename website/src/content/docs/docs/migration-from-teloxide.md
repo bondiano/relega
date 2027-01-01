@@ -11,7 +11,7 @@ This guide maps common `teloxide` patterns to their Relega equivalents and highl
 
 | `teloxide` | Relega | Notes |
 | --- | --- | --- |
-| `Bot::from_env()` | `relega::telegram(env::var("BOT_TOKEN")?)?` | Returns `Telegram` (`Client<ReqwestTransport>`). Use `ClientDefaults` for global `parse_mode`, `protect_content`, etc. |
+| `Bot::from_env()` | `relega::telegram::client_from_token(env::var("BOT_TOKEN")?)?` | Returns `Telegram` (`Client<ReqwestTransport>`). Use `ClientDefaults` for global `parse_mode`, `protect_content`, etc. |
 | `dptree::entry().branch(...)` | `Router::new().on(...).on(...)` | Static type-checked dispatch in declaration order; zero runtime `TypeMap` panics for `Res<T>` and `State<S>` |
 | `#[derive(BotCommands)]` | `#[derive(BotCommands)]` | Pairs with `.on(bot_commands::<Cmd>(), ok)` + `default_command_usage_layer()`, `.on_result(...)`, and automatic `setMyCommands` sync |
 | `dptree::deps![...]` | `Bot::new(deps)` + `Provides<T>` + `Res<T>` / `Ctx` | Missing dependencies fail at **compile time**, not at runtime (`Provides<T> for T` is built in) |
@@ -42,9 +42,15 @@ async fn answer(bot: Bot, msg: Message, cmd: Command) -> ResponseResult<()> {
 ```rust
 use relega::telegram::prelude::*;
 
-async fn answer(cmd: Command, ctx: Ctx) -> BotResult<Session> {
+#[derive(BotCommands)]
+enum Cmd {
+    /// Show help
+    Help,
+}
+
+async fn answer(cmd: Cmd, ctx: Ctx) -> BotResult {
     match cmd {
-        Command::Help => {
+        Cmd::Help => {
             ctx.answer("Available commands...").await?;
         }
     }

@@ -5,7 +5,7 @@ sidebar:
   label: Introduction
 ---
 
-Relega is a typed Rust framework for **stateful actors and distributed systems** on a single `#![no_std]` core (`decide → evolve`). Applied channels (**Telegram** with native LLM draft streaming, **native Discord**, **Omni-Channel shared sessions**, and **ESP32**) and transactional domains run on the same FIFO mailboxes, compile-time DSLs, ACID durable stores, and Sans-I/O Paxos cluster.
+Relega is a Rust framework for **stateful actors**. A mailbox processes events in order for each key. The portable `#![no_std]` core also supports pure aggregates (`decide → evolve`). Choose channel adapters, durable storage and replication separately.
 
 <div class="relega-docs-hero-plate">
   <img src="/relega/assets/plates/section-channels-llm.png" alt="Relega multi-channel switchboard schematic: FIFO actor core, Telegram, Discord, and streaming LLM" />
@@ -45,7 +45,41 @@ Relega is a typed Rust framework for **stateful actors and distributed systems**
   </a>
 </div>
 
+<a id="quick-start"></a>
+
 ## Getting started & Telegram bots
+
+To try the routing and reply examples without a bot token, run the following command at the repository root. The tests use a mock Telegram client.
+
+```sh
+cargo test --locked -p relega --test parity_examples
+```
+
+For a standalone echo bot, create a binary crate with `cargo new echo-bot`. Add these entries to its `[dependencies]` section. The `tokio` feature enables the polling runner.
+
+```toml
+relega = { git = "https://github.com/bondiano/relega.git", features = ["tokio"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+Replace `src/main.rs` with the following code.
+
+```rust
+use relega::telegram::prelude::*;
+
+async fn echo(Text(body): Text, ctx: Ctx) -> BotResult {
+    ctx.answer(body).await?;
+    Ok(Change::Handled)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), BotError> {
+    let router = Router::new().on(text, echo);
+    polling_from_env(router)?.run().await
+}
+```
+
+Run `cargo check` in `echo-bot/`. To start polling, set `BOT_TOKEN` in your environment and run `cargo run`. Send the bot a text message in a private chat. It should echo the message.
 
 | Guide | Covers |
 | --- | --- |
@@ -88,6 +122,8 @@ Relega is a typed Rust framework for **stateful actors and distributed systems**
 | --- | --- |
 | [Durable AI Agents](/relega/docs/agents/) | `relega-agent` & `relega-sandbox`: journaled `DurableAgentRunner`, `relega_agent::graph` multi-agent DAGs, `FallbackProvider`/`ModelRouter`, multimodal `ContentPart`/`MediaResolver`, `#[relega_tool]` + parallel read-only tools, Container/WASI sandboxes, 2-phase `SKILL.md`, `MemoryProvenance`, HITL & `CalmBridge` |
 | [Bidirectional MCP](/relega/docs/mcp/) | `relega-mcp` (`rmcp`): Streamable HTTP & stdio `McpClientPool` with fail-closed HITL policies & non-persisted credentials, plus read-only-by-default `RelegaMcpServer` |
+| [AG-UI and A2A](/relega/docs/protocols/) | Stream agent events to a UI or connect remote agents as tools |
+| [Voice agents](/relega/docs/voice/) | Speech recognition, synthesis, interruption and realtime sessions |
 | [OpenTelemetry & `gen_ai.*`](/relega/docs/otel/) | Isolated `relega-otel`: OTLP HTTP/protobuf export, W3C `traceparent` across turns/outboxes/clusters/MCP, `gen_ai.*` spans, and `capture_prompt_content = false` privacy default |
 
 ## Architecture, clusters & beyond Telegram
@@ -107,6 +143,7 @@ Relega is a typed Rust framework for **stateful actors and distributed systems**
 | Document | Covers |
 | --- | --- |
 | [Migrating from `teloxide`](/relega/docs/migration-from-teloxide/) · [from `aiogram`](/relega/docs/migration-from-aiogram/) · [from `grammY`](/relega/docs/migration-from-grammy/) · [from Telega](/relega/docs/migration-from-telega/) | Side-by-side concept mappings and idiomatic Rust translations |
+| [From discord.js](/relega/docs/migration-from-discordjs/) · [From Serenity](/relega/docs/migration-from-serenity/) | Discord interactions, commands, permissions and Gateway intents |
 | [Rust Telegram Bot Libraries](/relega/docs/rust-telegram-bots/) | Survey of 38 Rust bot crates across Bot API cadence, load/failure behavior, and trade-offs |
 | [Development & Workspace Layout](/relega/docs/dx/) | `cargo relega` command reference, full workspace crate table, crate dependency boundaries, and quality gates |
 | [Process Diagrams (D2 & TLA+)](/relega/docs/diagrams/) · [Interactive Architecture](/relega/atlas/) · [Interactive Courses](/relega/course/) | Visual architecture diagrams, transactional actor workbench, actor basics, network labs, and browser TUI operations |

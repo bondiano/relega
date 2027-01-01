@@ -16,7 +16,7 @@ Relega ships a standalone, reproducible local mock Telegram Bot API and open-loo
 
 ## Hardware & Methodology
 
-All numbers below were measured locally with a single reproducible script:
+The cross-framework tables report the Relega 0.3 run. The [comparison bot](https://github.com/bondiano/relega/blob/main/benchmarks/compare/relega-bot/Cargo.toml) uses path dependencies, so rerunning the script measures the code in your checkout. The v0.4.0 cluster results come from a separate test, listed below. Run the following command at the repository root with Rust, Bun, `uv` and `nc` installed.
 
 ```sh
 COUNT=5000 CHATS=200 CONNS=40 ./benchmarks/compare/run.sh
@@ -111,7 +111,7 @@ Measured on Apple M4 Max (`rustc 1.100.1`, `--release`, real TCP + mutual TLS 1.
 | 50,000-key (`544 MiB` `redb`) streaming snapshot | >16 MiB OOM/halted | **36.6 MiB/s** (`14.85 s`) | Write p99 `14.37 -> 21.43 ms` | Priority wire lanes prevent consensus head-of-line stall |
 | 10-minute continuous soak (`RELEGA_SOAK_SECS=600`) | — | **22,009 ops** | Flat under rotating partitions | **26** constant FDs, **19.3 MiB** final RSS, **11.77 MiB** disk |
 
-The v0.4.0 `LeaderLease` fast path could return stale data during a partition. Reads now require a fresh quorum even when `leader_lease_ticks` is set.
+The table measures quorum `ReadIndex` on a steady leader. For these semantics leave `leader_lease_ticks = None`. A nonzero value enables `LeaderLease` reads subject to timing assumptions. See the [cluster guide](/relega/docs/cluster/).
 
 ## Reproduce Locally
 

@@ -1,11 +1,11 @@
 ---
 title: "Storage, Persistence, and Scheduling"
-description: "Relega separates portable storage contracts (relega-storage) from concrete drivers (relega-sqlite, relega-postgres, relega-redis, relega-device, and relega-cluster-net)…"
+description: "Storage backends, versioned sessions, durable turn admission, outbox recovery, scheduled commands, and media caching."
 sidebar:
   label: "Storage, Sessions & Schedules"
 ---
 
-Relega separates **portable storage contracts** ([`relega-storage`](https://github.com/bondiano/relega/blob/main/crates/storage/README.md)) from **concrete drivers** ([`relega-sqlite`](https://github.com/bondiano/relega/blob/main/crates/sqlite/README.md), [`relega-postgres`](https://github.com/bondiano/relega/blob/main/crates/postgres/README.md), [`relega-redis`](https://github.com/bondiano/relega/blob/main/crates/redis/README.md), [`relega-device`](https://github.com/bondiano/relega/blob/main/crates/device/README.md), and [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md)). Application code depends on traits and contracts; database drivers stay out of minimal and portable builds.
+Relega separates **portable storage contracts** ([`relega-storage`](https://github.com/bondiano/relega/blob/main/crates/storage/README.md)) from **concrete drivers** ([`relega-sqlite`](https://github.com/bondiano/relega/blob/main/crates/sqlite/README.md), [`relega-postgres`](https://github.com/bondiano/relega/blob/main/crates/postgres/README.md), [`relega-redis`](https://github.com/bondiano/relega/blob/main/crates/redis/README.md), [`relega-device`](https://github.com/bondiano/relega/blob/main/crates/device/README.md), and [`relega-cluster-store`](https://github.com/bondiano/relega/blob/main/crates/cluster-store/README.md)). Application code depends on traits and contracts; database drivers stay out of minimal and portable builds.
 
 ## 1. Data ownership and lifetimes
 
@@ -34,9 +34,9 @@ Before choosing a backend, decide who owns mutations for each piece of state. In
 | **PostgreSQL (multi-worker)** | `relega-postgres` (`PostgresKvStore`, `PostgresDurableHost`) | Multiple workers sharing PostgreSQL 17 with transactional CAS and `OwnerEpoch` fencing | Full parity for KV, sessions, schedules, flows, two-transaction durable turns, outbox, streams, and event sourcing. Verified in CI via `cargo relega test backends` |
 | **Redis / Valkey (KV + DurableHost)** | `relega-redis` (`RedisKvStore`, `RedisDurableHost`) | Shared Redis 7.4+ / Valkey 8+ store with native `PX` TTL, atomic Lua 5.1 CAS, and full `DurableHost` parity | Verified separately against live Redis 7.4 and Valkey 8 in CI (`cargo relega test backends`) across KV, sessions, shared counters, two-transaction durable turns, outbox `Unknown`, subscriptions, CRC32 compaction, schedules, and `relega-flow` recovery |
 | **Device flash** | `relega-device` (`FlashStore`) | Single `#![no_std]` device, alternating two-slot CRC32 records with write budgets | Host-verified with simulated power cuts and cross-built for ESP32-C3/C6/Xtensa; physical board power-cut runs remain separate (see [ESP32 guide](/relega/docs/esp32/)) |
-| **Replicated cluster (`ClusterDurableHost`)** | `relega-cluster-store` (`RedbShardStore`, `ClusterDurableHost`) + `relega-cluster-net` | Three- or five-voter pipelined Multi-Paxos shards with `F_FULLFSYNC`/`fdatasync` WAL + ACID `redb` MVCC materialization | Full `DurableHost` parity (`OmniRuntime`, `relega-agent`, `GraphRunner`), clock-free `ReadIndex`, >500 MiB streaming MVCC snapshots, online shard split/merge, and cross-shard Durable Sagas (see [Cluster guide](/relega/docs/cluster/)) |
+| **Replicated cluster (`ClusterDurableHost`)** | `relega-cluster-store` (`RedbShardStore`, `ClusterDurableHost`) + `relega-cluster-net` | Three- or five-voter pipelined Multi-Paxos shards with `F_FULLFSYNC`/`fdatasync` WAL + ACID `redb` MVCC materialization | Full `DurableHost` parity (`OmniRuntime`, `relega-agent`, `GraphRunner`), clock-free `ReadIndex` by default, >500 MiB streaming MVCC snapshots, online shard split/merge, and cross-shard Durable Sagas (see [Cluster guide](/relega/docs/cluster/)) |
 
-Passing key-value tests alone does not provide durable turn admission. Choose `SqliteDurableHost`, `PostgresDurableHost`, `RedisDurableHost` (backed by Redis/Valkey AOF persistence), or `ClusterNode` whenever an acknowledged input must survive a crash mid-turn.
+Passing key-value tests alone does not provide durable turn admission. Choose `SqliteDurableHost`, `PostgresDurableHost`, `RedisDurableHost` (backed by Redis/Valkey AOF persistence), or `ClusterDurableHost` whenever an acknowledged input must survive a crash mid-turn.
 
 ## 3. Key-value contract and conformance
 
@@ -63,7 +63,7 @@ Passing key-value tests alone does not provide durable turn admission. Choose `S
 
 - **`ReservationStore`:** acquires an atomic lease per scoped identity (`(bot_id, update_id)`, `(namespace, entity_id, command_id)`, or `(producer, conversation, command_id)`), rejects payload changes under an existing ID, renews leases during long turns, fences stale owners if a lease is taken over, and starts completed-ticket TTL at completion rather than intake.
 - **`OperationLedger`:** keys domain mutations by a stable business operation ID so replaying a turn that crashed after committing to the domain database does not create duplicate bookings or charges.
-- **`FailureLog` & `ManualReplayer`:** records timed-out or failed turns (such as unfinished turns handed off during graceful shutdown) with TTL, cause, timestamp, and attempt count. `ManualReplayer::replay_all` runs strictly outside user command routes, checks authorization before each replay (blocking actions whose role was revoked), deletes succeeded entries, and retains still-failing or corrupt entries with incremented attempt counts.
+- **`FailureLog` and `ManualReplayer`.** Record failed turns with a cause and optional TTL. Run `ManualReplayer::replay_all` outside user routes and authorize each entry. Success deletes the entry. `ReplayOutcome::Failed` updates the cause and attempt count. Unreadable and unauthorized entries stay unchanged.
 
 ## 6. Two-transaction durable turns and outbox
 
@@ -76,7 +76,7 @@ Passing key-value tests alone does not provide durable turn admission. Choose `S
 ## 7. Schedules and durable workflows
 
 - **Key-value scheduler (`KvScheduleStore` + `relega-tokio::Scheduler`):** persists one-shot (`run_after`) and recurring (`run_every`) jobs with handler name, target key, payload, and due time. Multiple scheduler instances contend safely via atomic CAS; unknown handler names are preserved intact for future deploys; recurring jobs follow explicit missed-run policies without burst-replaying missed intervals.
-- **Atomic schedule admission (`DurableHost::fire_due_schedules`):** atomically admits a due timer command into the target actor's inbox and advances the schedule in a single transaction, eliminating the crash window between advancing next-run time and executing the command and serializing due-timer races cleanly against user cancellation.
+- **Atomic schedule admission (`DurableHost::admit_due_msg5`):** atomically admits a due timer command into the target actor's inbox and advances the schedule in a single transaction, eliminating the crash window between advancing next-run time and executing the command and serializing due-timer races cleanly against user cancellation.
 - **Workflows (`WorkflowMachine` + `relega-flow::DurableFlowDriver`):** persist named steps and data so waits release worker threads completely and resume cleanly after crashes or cluster handoffs.
 
 ## 8. Event sourcing and safe two-phase compaction
@@ -97,5 +97,5 @@ Crash boundaries between every phase (before staging commit, after staging commi
 Re-uploading identical images, PDFs, or audio files on every broadcast or dialog redraw wastes bandwidth and hits channel rate limits. [`FileIdCache`](https://github.com/bondiano/relega/blob/main/crates/storage/src/file_cache.rs) caches opaque platform file identifiers keyed by `(channel, bot_id, logical_key | sha256)`:
 
 - **RAM + persistent `KeyValueStore` tiers:** pairs a bounded LRU in-memory layer with durable TTL-backed entries over SQLite, PostgreSQL, or Redis/Valkey.
-- **Content-addressed or logical keys:** look up media by logical asset name (`MediaCacheKey::Logical("menu-banner")`) or raw byte SHA-256 (`FileIdCacheKey::from_bytes("telegram", bot_id, bytes)`).
-- **Transparent stale-`file_id` recovery:** when a platform rejects an expired or invalid `file_id`, `FileIdCache` invalidates the stale entry, re-uploads once, and persists the refreshed handle automatically.
+- **Content-addressed or logical keys:** look up media by logical asset name (`MediaCacheKey::logical("menu-banner")`) or raw byte SHA-256 (`FileIdCacheKey::from_bytes("telegram", bot_id.to_string(), bytes)`).
+- **Stale `file_id` recovery.** `FileIdCache::send_or_upload` invalidates the entry and retries the upload once when the supplied `is_stale` predicate recognizes the error. It attempts to cache the new ID if the upload returns one.

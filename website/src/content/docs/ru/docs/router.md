@@ -17,16 +17,24 @@ description: "Router выбирает обработчик для каждого
 3. `Router` обходит маршруты в порядке объявления; `.authorize(...)` выдаёт `Grant<T>` при `Allow` или окончательно останавливает диспетчеризацию при `Deny`.
 4. Любое обновление, вернувшее `Change::Pass`, доходит до подключённых ниже по конвейеру плагинов `FlowRegistry` и `Dialog`.
 
+Каждый фрагмент со сборкой роутера поместите в отдельную функцию.
+
 ```rust
 use relega::telegram::prelude::*;
 
-let router = Router::new()
-    .on(bot_commands::<Cmd>(), on_command)
-    .on(exact("ping"), on_ping)
-    .on(callback_data::<Action>(), on_action)
-    .on(photo, on_photo)
-    .on(text, on_fallback_text)
-    .layer(default_command_usage_layer());
+async fn ping(_: Text, ctx: Ctx) -> BotResult {
+    ctx.answer("pong").await?;
+    Ok(Change::Handled)
+}
+
+async fn fallback(Text(body): Text, ctx: Ctx) -> BotResult {
+    ctx.answer(body).await?;
+    Ok(Change::Handled)
+}
+
+let router = Router::<(), BotError, Telegram>::new()
+    .on(exact("ping"), ping)
+    .on(text, fallback);
 ```
 
 :::note[Важно]
@@ -37,7 +45,7 @@ let router = Router::new()
 
 - `Ok(Change::Handled)`: остановить диспетчеризацию и оставить сессию актора без изменений.
 - `Ok(Change::Set(next_state))`: остановить диспетчеризацию и сохранить `next_state` как новую сессию актора.
-- `Ok(Change::Pass)`: отклонить обновление, чтобы его смог обработать следующий маршрут или плагин.
+- `Ok(Change::Pass)` передаёт обновление следующему **плагину**. Роутер уже выбрал один маршрут и не проверяет оставшиеся правила этого же роутера.
 
 ## Матчеры и булева композиция
 
@@ -45,15 +53,18 @@ let router = Router::new()
 
 ```rust
 use relega::telegram::prelude::*;
-use relega::telegram::router::{is_reply, prefix, private, group, chat_member_transition};
+use relega::telegram::model::ChatMemberUpdated;
+use relega::telegram::router::is_reply;
 
-let router = Router::new()
-    .on(text() & private(), handle_private_text)
-    .on((command("a") | command("b")) & !is_reply(), handle_ab)
-    .on(prefix("order:") & group(), handle_group_order)
+let router = Router::<(), BotError, Telegram>::new()
+    .on((command("a") | command("b")) & !is_reply(), |_: Command| async {
+        Ok(Change::Handled)
+    })
+    .on(text() & private(), |_: Text| async { Ok(Change::Handled) })
+    .on(prefix("order:") & group(), |_: Text| async { Ok(Change::Handled) })
     .on(
         chat_member_transition(ChatMemberTransitions::JOIN | ChatMemberTransitions::PROMOTED),
-        handle_member_event,
+        |_: ChatMemberUpdated| async { Ok(Change::Handled) },
     );
 ```
 
@@ -63,7 +74,7 @@ let router = Router::new()
 | --- | --- |
 | **Текст** | `text`, `exact("...")`, `prefix("...")`, `suffix("...")`, `substring("...")`, `regex("...")` (`feature = "regex"`), `caption` |
 | **Команды** | `bot_commands::<Cmd>()`, `bot_commands_for::<Cmd>("bot")`, `command("start")`, `commands(["help", "about"])`, `command_args::<T>("limit")`, `deep_link_start()` |
-| **Коллбеки** | `callback_data::<MyCb>()`, `callback_codec(codec)`, `callback("exact")`, `callback_prefix("ord:")`, `callback_query` |
+| **Коллбеки** | `callback_data::<MyCb>()`, `callback_codec(codec)`, `callback(\|data\| (data == "exact").then_some(()))`, `callback_prefix("ord:")`, `callback_query` |
 | **Медиа** | `photo`, `album` (собранные медиагруппы), `document`, `video`, `voice`, `audio`, `animation`, `sticker`, `has_media`, `has_entity`, `has_caption_entity`, `has_spoiler` |
 | **Чаты и фильтры** | `private`, `group`, `supergroup`, `channel`, `allow_chats([...])`, `allow_users([...])`, `is_reply`, `is_forward`, `is_topic`, `in_topic(id)`, `is_via_bot` |
 | **Специальные обновления** | `inline_query`, `chosen_inline_result`, `pre_checkout_query`, `shipping_query`, `successful_payment`, `purchased_paid_media`, `message_reaction`, `reaction_emoji`, `chat_member_transition`, `my_chat_member_transition`, `chat_join_request`, `business_connection`, `business_message`, `widget_query`, `shared_widget_query`, `stopped_message_generation`, `web_app_data` |
@@ -118,19 +129,24 @@ enum Cmd {
 Разбивайте крупные боты на модульные подроутеры и плагины:
 
 ```rust
-let billing = Router::new()
-    .on(command("pay"), start_payment)
-    .on(command("refund"), request_refund)
-    .layer(audit_layer)
+use relega::telegram::prelude::*;
+
+async fn help(_: Command, ctx: Ctx) -> BotResult {
+    ctx.answer("Visit the billing page for invoice status.").await?;
+    Ok(Change::Handled)
+}
+
+let billing = Router::<(), BotError, Telegram>::new()
+    .on(command("help"), help)
     .run_if(private);
 
 let app = Router::new()
-    .scope("billing", billing)
-    .on(text, fallback_handler)
+    .scope("billing", |_| billing)
+    .on(text, |_: Text| async { Ok(Change::Pass) })
     .layer(auto_callback_answer());
 ```
 
-- **Именованные скоупы:** `.scope("billing", child)` (или `child.named("billing")`) записывает `RouteMatch` (`group_path`, `leaf`, `handler`) в `TurnScope` и спаны `tracing`.
+- **Именованные скоупы:** `.scope("billing", |_| child)` (или `child.named("billing")`) записывает `RouteMatch` (`group_path`, `leaf`, `handler`) в `TurnScope` и спаны `tracing`.
 - **Middleware (`Router::layer`):** оборачивает только совпавшие маршруты; слои выполняются снаружи внутрь. Среди встроенных слоёв есть `auto_callback_answer()`, `default_command_usage_layer()`, `RateLimitLayer` (ограничение флуда по ключу), `RoleGuardLayer` (через [`RoleChecker`](https://github.com/bondiano/relega/blob/main/crates/tokio/src/roles.rs) с настраиваемым TTL-кешем `getChatMember`), `CatchPanicLayer` и `TimeoutLayer`.
 - **Авторизация (`.authorize(check, on_deny)`):** выдаёт доказательство [`Grant<T>`](/relega/ru/docs/dependency-injection/#доказательства-прав-через-grantt) (`!Sync`, `!Clone`) для нижестоящих обработчиков. Отказ **терминален** и никогда не проваливается в следующие маршруты.
 - **Ранние фильтры до актора (`Registry::early_filter`):** выполняются до создания актора, загрузки сессии и записи в durable-хранилище. Возврат `EarlyAction::Stop` отбрасывает лишний трафик на входе.

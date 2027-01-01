@@ -15,23 +15,23 @@ sidebar:
 
 | Переменная | Обязательна | Назначение |
 | --- | --- | --- |
-| `BOT_TOKEN` | Да | Токен Telegram Bot API (`123456:ABC...`). Не допускайте попадания в логи; Relega скрывает секреты через `secrecy`. |
-| `BOT_API_BASE_URL` | Нет | Переопределяет базовый URL Bot API (для локальных серверов Bot API или тестов). По умолчанию `https://api.telegram.org`. |
-| `DATABASE_PATH` / `RELEGA_PG_URL` | Опционально | Путь к файлу SQLite или URI подключения к PostgreSQL для восстановления сессий, расписаний и надёжных ходов. |
+| `BOT_TOKEN` | Да для `polling_from_env()` | Токен Telegram Bot API. Исключите его из вывода программы и журналов запросов. |
+| `BOT_API_BASE_URL` | Нет | Переменная приложения. Прочитайте её явно и вызовите `ReqwestTransport::builder(token).base_url(url).build()?`, чтобы заменить `https://api.telegram.org`. |
+| `DATABASE_PATH` / `RELEGA_PG_URL` | Нет | В приложении прочитайте путь к файлу SQLite или URI подключения к PostgreSQL и передайте его хранилищу. |
 
 ### Запуск и получение первого обновления
 
-1. Создайте HTTP-транспорт (`relega::telegram::Telegram::from_env()` или `Client::new(ReqwestTransport::new(token)?)`), при необходимости обернув его в `RetryPolicy::telega()` и `RequestQueue::new(QueueConfig::telegram())`.
+1. Включите `tokio` вдобавок к стандартным фичам и создайте клиент через `relega::telegram::client_from_token(std::env::var("BOT_TOKEN")?)?`. Повторы настраиваются через `.with_retry(RetryPolicy::telega(), TokioSleeper)`, лимиты — через `.with_transformer(RequestQueue::new(QueueConfig::telegram()))`.
 2. Запустите реестр акторов по ключам (`Registry::new(program, default_state)` или `Registry::keyed_with_loader(...)`).
 3. Настройте `Polling::new(api, actors)`:
    - Список `allowed_updates` выводится статически из зарегистрированных плагинов (`Program::metadata()`). Передавайте `.allowed_updates(...)`, только если переопределяете его вручную.
    - Для публикации меню команд при старте подключите `.sync_commands(CommandSyncConfig::new())`. Ошибка на этом шаге прерывает запуск до вызова `on_start`.
-   - Для надёжного приёма подключите `.durable_ingress(SqliteDurableHost::open(path)?)` (или `PostgresDurableHost`), чтобы смещение Telegram (`offset`) сдвигалось **только после** коммита `Tx1` с обновлением и квитанцией `(bot_id, update_id)`.
+   - Передайте в `.durable_ingress(...)` адаптер, реализующий `DurableIngress`. Он должен зафиксировать апдейт и квитанцию `(bot_id, update_id)` в `Tx1` до подтверждения приёма. См. [адаптер SQLite](https://github.com/bondiano/relega/blob/main/crates/sqlite/tests/durable_turns.rs) и [отдельный адаптер вебхуков](https://github.com/bondiano/relega/blob/main/crates/sqlite/tests/webhook_durable.rs).
    - Задайте режим подтверждения смещения [`PollingAckMode`](https://github.com/bondiano/relega/blob/main/crates/tokio/src/polling.rs) через `.ack_mode(...)`:
      - `PollingAckMode::OnCompleteBarrier` (по умолчанию): ждёт завершения текущего батча до сдвига `offset`.
-     - `PollingAckMode::DurablePipelined { max_in_flight }`: сдвигает `offset` сразу после коммита `DurableIngress::admit`, ограничивает окно активных ходов через `max_in_flight` и ведёт локальный чекпоинт завершённого префикса (`Progress::completed_offset`, `Running::completed_offset`). Требует подключённый `.durable_ingress(...)`.
+     - `PollingAckMode::DurablePipelined { max_in_flight }` сдвигает `offset` после надёжного сохранения и отслеживает границу непрерывной серии завершённых обновлений через `Running::completed_offset()`. Требует `.durable_ingress(...)` или `.cluster_ingress(...)`.
      - `PollingAckMode::InMemoryPipelined { max_in_flight }`: сдвигает `offset` после постановки обновлений в ограниченные почтовые ящики акторов (при `Full` применяет backpressure без пропусков и дренирует активные ходы на `Ctrl+C`; при `SIGKILL` незавершённые ходы в RAM теряются).
-4. `Polling::start()` вызывает `getMe` (`BotFullInfo`), `deleteWebhook`, опциональную синхронизацию команд, `on_start` и запускает long polling.
+4. `Polling::start()` возвращает дескриптор `Running`. В режиме `Polling::new` фоновая задача выполняет `getMe`, `deleteWebhook`, при необходимости синхронизирует команды и вызывает `on_start`. Ошибки запуска и поллинга возвращает `running.wait_until_shutdown().await?`.
 
 > **Примечание:** вызов `deleteWebhook` удаляет любой активный вебхук на этом токене бота. Никогда не запускайте одновременно воркеры polling и вебхука с одним и тем же токеном.
 
@@ -57,11 +57,11 @@ relega-axum (`webhook_router` merged with `/healthz` and app routes)
 
 ### Чеклист настройки
 
-- **Проверка секрета:** всегда задавайте `WebhookConfig::secret_token(...)` с высокой энтропией (проверяется за постоянное время через `subtle`) и передавайте тот же секрет в `setWebhook`.
+- **Проверка секрета.** Передайте секрет с высокой энтропией в `WebhookConfig::secret_token(...)`. При автоматической настройке он попадает в `setWebhook`. Адаптер вызывает `WebhookHandle::verify_secret` до чтения тела запроса.
 - **Ограничение размера тела:** держите `WebhookConfig::max_body_bytes(...)` ограниченным (значение по умолчанию защищает память ещё до парсинга JSON).
-- **Готовность и живость (`/healthz`):** подключите health-проверку на базе `Actors::health()`. Она возвращает `200 OK`, пока сервис принимает запросы, и сразу переходит в `503 Service Unavailable` в момент старта плавного завершения, позволяя балансировщику прекратить маршрутизацию новых доставок до закрытия сокета.
+- **Готовность (`/healthz`).** `WebhookHandle::health()` вызывает `Actors::health(timeout)` и возвращает `200 OK`, когда сервис готов, либо `503 Service Unavailable` при остановке, перегрузке или недоступности.
 - **Семантика приёма и HTTP-статусов:**
-  - `200 OK`: обновление надёжно принято (или уже присутствует как дублирующий тикет в режиме журналируемого приёма).
+  - `200 OK` — приём в память, сохранение на диск или известный дубликат в зависимости от `AckBoundary`. При локальной диспетчеризации подтверждаются и обновления без подходящего ключа сессии.
   - `401 Unauthorized`: отсутствует или не совпадает `X-Telegram-Bot-Api-Secret-Token` (тело запроса вообще не читается).
   - `413 Payload Too Large`: размер тела превышает `max_body_bytes` (запрос отклоняется прямо во время потокового чтения).
   - `503 Service Unavailable`: почтовый ящик актора заполнен, не удалась запись на диск или сервер завершает работу; Telegram повторит доставку позже.
@@ -73,8 +73,8 @@ relega-axum (`webhook_router` merged with `/healthz` and app routes)
 
 Свяжите `SIGINT` и `SIGTERM` с одной согласованной последовательностью дренирования:
 
-1. **Сначала остановите приём:** отмените `Polling` (`running.stop().await`) или прекратите принимать новые HTTP-подключения вебхука (переведя `/healthz` в `503`).
-2. **Доведите активных акторов до конца в пределах конечного окна:** `let drained = actors.shutdown(Duration::from_secs(20)).await;`
+1. **Остановите приём.** Для поллинга задайте `.shutdown_timeout(Duration::from_secs(20))` перед `.start()?`. На изменяемом дескрипторе вызовите `running.stop()`, затем `running.wait().await?`. Для вебхуков прекратите принимать новые запросы.
+2. **Дождитесь завершения ходов.** Поллинг сам останавливает свой реестр. Если вы управляете реестром напрямую, проверьте результат `actors.shutdown(Duration::from_secs(20)).await` типа `bool`.
    - Любой ход, не завершившийся к истечению дедлайна, передаётся в `Registry::on_unfinished(...)`. Сохраняйте эти полезные нагрузки в `FailureLog` для разбора и однократного повтора после перезапуска.
 3. **Завершите фоновые задачи и исходящие очереди:**
    - `let job_report = scheduler.shutdown(Duration::from_secs(10)).await;` (проверьте `unfinished_job_ids` и `timed_out`).
@@ -118,17 +118,17 @@ relega-axum (`webhook_router` merged with `/healthz` and app routes)
 Когда сетевой таймаут или сбой происходит **после** отправки неидемпотентного вызова API (например, `sendMessage` или `refundStarPayment`) и **до** записи его ответа:
 
 1. Доменный коммит остаётся сохранённым (`Committed`), а эффект в outbox получает статус `EffectStatus::Unknown`.
-2. Перезапуск или повторная доставка входа **никогда** не переотправляют эффект `Unknown` автоматически (`BlockedByUnknown`), защищая от дублирующих сообщений и двойных возвратов средств.
-3. Проверьте фактическое состояние у получателя или в Telegram (либо сверьтесь с журналом платежей и сообщений), затем явно проведите сверку записи outbox (`ReconcileAction::MarkDelivered` или `ReconcileAction::Retry`), чтобы снять блокировку.
+2. Пока сохраняется статус `Unknown`, зависимые отправки блокируются (`BlockedByUnknown`). Повторная доставка входа не позволяет установить результат внешней операции.
+3. До вызова `reconcile_unknown` сверьтесь с журналом получателя. При подтверждённой доставке выберите `ReconcileAction::ConfirmDelivered`, только при подтверждённом отсутствии операции — `ReconcileAction::RequeuePending`, при окончательном отказе — `ReconcileAction::MarkFailed`.
 
 ### Просмотр и повтор записей `FailureLog`
 
-1. Получите список упавших или прерванных по таймауту ходов через `FailureLog::list(...)` (держите этот вызов строго вне обычных пользовательских маршрутов команд).
+1. Вне пользовательских маршрутов запросите список упавших или прерванных по таймауту ходов через `failure_log.list_all(page_size).await?`.
 2. Устраните исходный сбой или проблему с правами доступа.
-3. Запустите `ManualReplayer::replay_all(&failure_log, page_size, authorize_fn, replay_fn)`:
+3. Вызовите `ManualReplayer::replay_all(&failure_log, page_size, authorize_fn, replay_fn).await?`.
    - Записи, для которых `authorize_fn` отказывает в доступе (например, после отзыва роли), остаются помеченными как `unauthorized` и не выполняются.
    - Успешные записи удаляются из `FailureLog`.
-   - Записи, которые по-прежнему падают или повреждены, остаются с увеличенным счётчиком `attempts` и обновлённой причиной.
+   - `ReplayOutcome::Failed` обновляет причину и увеличивает `attempts`. `ReplayOutcome::Unreadable` оставляет запись без изменений и добавляет её в отчёт.
 
 ---
 

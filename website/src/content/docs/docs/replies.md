@@ -12,7 +12,7 @@ Extract `ctx: Ctx` (`Ctx<A = Telegram>`) in any handler to get lazy `IntoFuture`
 ```rust
 use relega::telegram::prelude::*;
 
-async fn on_start(ctx: Ctx) -> BotResult {
+async fn on_start(_: Command, ctx: Ctx) -> BotResult {
     ctx.answer(text!["Welcome to ", bold("Relega"), "!"])
         .disable_notification(true)
         .await?;
@@ -45,16 +45,19 @@ Raw HTML or MarkdownV2 strings break the moment user input contains an unescaped
 ```rust
 use relega::telegram::prelude::*;
 
-let body = text![
-    "Order ",
-    code("#42"),
-    " for ",
-    bold(text!["Anya ", italic("(VIP)")]),
-    "\n",
-    blockquote("Deliver to the terrace table"),
-];
+async fn order(_: Command, ctx: Ctx) -> BotResult {
+    let body = text![
+        "Order ",
+        code("#42"),
+        " for ",
+        bold(text!["Anya ", italic("(VIP)")]),
+        "\n",
+        blockquote("Deliver to the terrace table"),
+    ];
 
-ctx.answer(body).await?;
+    ctx.answer(body).await?;
+    Ok(Change::Handled)
+}
 ```
 
 Available primitives: `bold`, `italic`, `underline`, `strikethrough`, `spoiler`, `code`, `pre`, `link`, `blockquote`, `expandable_blockquote`, plus `date_time` (`<tg-time>`), `mention_user` (`text_mention`), and `custom_emoji`.
@@ -69,18 +72,23 @@ For Bot API 10.x rich cards (`sendRichMessage` / `sendRichMessageDraft`), use [`
 
 ```rust
 use relega::telegram::prelude::*;
-use relega::telegram::client::requests::SendRichMessage;
 
-let card = RichMessage::new()
-    .heading("Release Checklist")
-    .subheading("Bot API 10.5")
-    .checklist([(true, "Typed models"), (true, "Draft streaming")])
-    .quote_by("One actor owns each active key.", "Relega Architecture")
-    .divider()
-    .footer("Generated offline")
-    .build();
+async fn send_card(ctx: Ctx) -> BotResult {
+    let Some(chat_id) = ctx.chat_id().cloned() else {
+        return Ok(Change::Pass);
+    };
+    let card = RichMessage::new()
+        .heading("Release Checklist")
+        .subheading("Bot API 10.5")
+        .checklist([(true, "Typed models"), (true, "Draft streaming")])
+        .quote_by("One actor owns each active key.", "Relega Architecture")
+        .divider()
+        .footer("Generated offline")
+        .build();
 
-ctx.execute(SendRichMessage::new(*chat_id, card)).await?;
+    ctx.execute(SendRichMessage::new(chat_id, card)).await?;
+    Ok(Change::Handled)
+}
 ```
 
 Attach binary files inside rich photo/document blocks using [`relega::telegram::client::rich::RichMessageUploads`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/src/rich.rs).
@@ -108,20 +116,23 @@ use relega::telegram::prelude::*;
 #[derive(CallbackData, Debug, Clone, PartialEq, Eq)]
 #[callback(prefix = "page")]
 struct PageCb {
-    page: u32,
+    page: usize,
 }
 
-let kb = InlineKeyboard::builder()
-    .callback_data("Prev", &PageCb { page: 1 })
-    .callback_data("Next", &PageCb { page: 3 })
-    .url("Docs", "https://github.com/bondiano/relega")
-    .adjust([2, 1])
-    .build()?;
+async fn page(_: Command, ctx: Ctx) -> BotResult {
+    let kb = InlineKeyboard::builder()
+        .callback_data("Prev", &PageCb { page: 1 })
+        .callback_data("Next", &PageCb { page: 3 })
+        .url("Docs", "https://github.com/bondiano/relega")
+        .adjust([2, 1])
+        .build()?;
 
-ctx.answer("Page 2").keyboard(kb).await?;
+    ctx.answer("Page 2").keyboard(kb).await?;
+    Ok(Change::Handled)
+}
 ```
 
-- **Pagination helper:** `.pagination(Pagination::new(current, total), |p| PageCb { page: p })` appends previous/current/next navigation rows automatically.
+- **Pagination.** `.pagination(Pagination::new(items, per_page).page(current), |p| PageCb { page: p })` adds previous and next buttons where available. Pages start at 1.
 - **Never hang button spinners:** attach `.layer(auto_callback_answer())` on your router (or `.auto_answer_callbacks()` on `PollingApp`). Any handled callback query that did not explicitly call `answer_toast`, `answer_alert`, or `AnswerCallbackQuery` is answered silently once at turn end — never twice.
 
 ## Typing indicators and inbound albums

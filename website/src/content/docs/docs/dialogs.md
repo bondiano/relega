@@ -29,35 +29,30 @@ Both are compiled by zero-dependency macros in [`relega-macros`](https://github.
 
 ## Linear forms with `#[derive(DialogForm)]`
 
+Both examples use `relega` with default features, `relega-flow` with the `dialog` feature, and `serde` with the `derive` feature. Put each in its own module. In production, persist the result inside `on_confirm` before the form finishes.
+
 ```rust
-use relega_flow::DialogForm;
+use relega::telegram::Telegram;
+use relega_flow::{DialogForm, dialog::{EmailInput, FormDialogOf, NonEmptyText, PhoneInput}};
 use serde::{Deserialize, Serialize};
 
 #[derive(DialogForm, Clone, Debug, Serialize, Deserialize)]
-#[form(
-    id = "register",
-    env = RestaurantDeps,
-    confirm(step = "confirm", btn = "reg.confirm_btn")
-)]
-pub struct Registration {
-    #[form(init = |ctx| format!("{}:{}", ctx.bot_key, ctx.session_key))]
-    pub reg_id: String,
-    #[step("name", ask = "reg.ask_name", err = "reg.invalid_name", parse = parse_guest_name)]
-    pub name: String,
-    #[step("phone", ask = "reg.ask_phone", err = "reg.invalid_phone", parse = parse_phone)]
-    pub phone: String,
-    #[step("email", ask = "reg.ask_email", err = "reg.invalid_email", parse = parse_email)]
-    pub email: String,
+#[form(id = "register", confirm(step = "confirm", btn = "Confirm"))]
+struct Registration {
+    #[step("name", ask = "Name?", err = "Enter your name")]
+    name: NonEmptyText,
+    #[step("phone", ask = "Phone?", err = "Invalid phone")]
+    phone: PhoneInput,
+    #[step("email", ask = "Email?", err = "Invalid email")]
+    email: EmailInput,
 }
 
-let dialog = Registration::dialog()
-    .summary(|r, t| format!("{}\n{} | {} | {}", t.t("reg.confirm_title"), r.name, r.phone, r.email))
-    .on_confirm(commit_registration)
-    .on_done(|r, ctx| async move {
-        ctx.send_text(ctx.t_args("reg.complete", &[("name", &r.name)])).await?;
-        Ok(())
-    })
-    .finish();
+fn registration() -> FormDialogOf<Registration, Telegram, (), String> {
+    Registration::dialog()
+        .summary(|r, _| format!("{} | {} | {}", r.name, r.phone, r.email))
+        .on_confirm(|_, _| async { Ok(()) })
+        .finish()
+}
 ```
 
 - When `confirm(...)` is declared, the generated typestate builder **requires** `.summary(...)` and `.on_confirm(...)` before `.finish()` compiles.
@@ -67,71 +62,40 @@ let dialog = Registration::dialog()
 ## Interactive screens with `dialog!`
 
 ```rust
-use relega_flow::dialog;
-use relega_flow::dialog::types::{DialogMedia, ShowMode};
-use relega_flow::dialog::Nav;
+use relega::telegram::Telegram;
+use relega_flow::{dialog, dialog::types::ShowMode};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct BookingState {
+    guests: i64,
+}
 
 dialog! {
-    pub fn booking_dialog(env: RestaurantDeps, api: DynClient, err: RestaurantError) -> BookingState (
+    fn booking_dialog(api: Telegram, err: String) -> BookingState (
         id = "booking",
         spec = Booking,
-        step = pub enum BookStep,
-        initial = Date,
+        step = enum BookStep,
+        initial = Guests,
+        init = |_| BookingState { guests: 2 },
         ttl = 600s,
         show_mode = ShowMode::EditLive,
-        subs = {
-            Address => address_subdialog(),
-        },
-        on_done = notify_booking_confirmed,
     ) {
-        prompt Date("date") {
-            ask: "booking.ask_date",
-            err: "booking.invalid_date",
-            parse: |raw| CalendarDate::parse_iso(raw.trim()).map(CalendarDate::to_iso),
-            bind: state.date,
-            next: Time,
-        }
-
-        window Time("time") {
-            back;
-            text: "booking.ask_time", args(date);
-            widget paged_select("slot", page = 6, cols = 2) {
-                items: |_| TIME_SLOTS.iter().map(|&s| SelectItem::new(s, s)).collect(),
-                bind: state.time_slot,
-                next: Guests,
-            };
-        }
-
         window Guests("guests") {
-            text: "booking.ask_guests";
-            buttons: [goto("booking.guests_continue" as "next" => Prefs), back];
+            text: "How many guests?";
+            buttons: [goto("Continue" as "next" => Summary)];
             widget counter("n", 1..=12, step = 1, bind = state.guests);
         }
 
-        window Prefs("prefs") {
+        window Summary("summary") {
+            text_fn: |state, _| format!("Guests: {}", state.guests);
             back;
-            text: "booking.ask_prefs";
-            widget radio("zone", bind = state.zone);
-            widget multiselect("extras", 0..=3, items = extra_select_items, bind = state.extras, next = Confirm);
-        }
-
-        window Photo("photo") {
-            back;
-            text: "booking.photo_caption";
-            media: DialogMedia::photo("bella_vista_hall_photo");
-        }
-
-        window Confirm("confirm") {
-            view: render_booking_confirm_ui;
-            on book => confirm_booking;
-            on_sub sync Address => |st, addr| {
-                st.delivery_address = Some(format!("{}, {}", addr.city, addr.street));
-                Nav::stay()
-            };
         }
     }
 }
 ```
+
+For a complete booking flow with dates, time slots, photos, an address subdialog and a database commit, see [`examples/restaurant/src/dialogs.rs`](https://github.com/bondiano/relega/blob/main/examples/restaurant/src/dialogs.rs).
 
 ### Anatomy of a `dialog!` window
 

@@ -19,6 +19,8 @@ Telegram Business позволяет пользователю подключит
 
 ## Кеширование подключений через `BusinessConnectionsPlugin`
 
+Оба фрагмента ниже образуют один модуль. Матчер `business_message` передаёт обработчику `Message`, а экстрактор `Incoming` предоставляет исходный `Update` для `resolve`.
+
 Положите [`BusinessConnections`](https://github.com/bondiano/relega/blob/main/crates/core/src/business.rs) в структуру зависимостей `Deps` (`Provides<BusinessConnections>`) и подключите `BusinessConnectionsPlugin::new(connections)` в начале цепочки плагинов `Bot`. Плагин обновляет потокобезопасный кеш при каждом апдейте `business_connection` и возвращает `Change::Pass`, пропуская событие дальше к вашим маршрутам:
 
 ```rust
@@ -43,15 +45,14 @@ impl Provides<BusinessConnections> for Deps {
     }
 }
 
-let businesses = BusinessConnections::new();
-let deps = Deps {
-    api,
-    businesses: businesses.clone(),
-};
+fn program(api: Telegram) -> impl Program<(), BotError, Deps> {
+    let businesses = BusinessConnections::new();
+    let deps = Deps { api, businesses: businesses.clone() };
 
-let program = Bot::new(deps)
-    .plugin(BusinessConnectionsPlugin::new(businesses))
-    .plugin(router);
+    Bot::new(deps)
+        .plugin(BusinessConnectionsPlugin::new(businesses))
+        .plugin(Router::new().on(business_message, on_business_msg))
+}
 ```
 
 ## Получение контекста подключения и проверка `BusinessBotRights`
@@ -60,47 +61,37 @@ let program = Bot::new(deps)
 
 ```rust
 use relega::telegram::business;
-use relega::telegram::prelude::*;
-use relega::telegram::router::{business_connection, business_message, deleted_business_messages};
+use relega::telegram::router::business_message;
+
+struct Incoming(Update);
+
+impl FromContext<(), Deps> for Incoming {
+    fn from_context(_: &Context<'_, (), Deps>, update: &Update) -> Self {
+        Self(update.clone())
+    }
+}
 
 async fn on_business_msg(
+    msg: Message,
+    Incoming(update): Incoming,
     Res(cache): Res<BusinessConnections>,
-    Res(api): Res<Telegram>,
     ctx: Ctx,
-) -> BotResult<Session> {
-    let Some(biz) = business::resolve(&cache, &api, ctx.update()).await? else {
+) -> BotResult {
+    let Some(biz) = business::resolve(&cache, ctx.api(), &update).await? else {
         return Ok(Change::Pass);
     };
 
-    // Не отвечать, если подключение отключено или отозвано право на ответы
-    if !biz.can_reply() {
+    if !biz.can_reply() || msg.from.as_ref().is_some_and(|user| biz.is_owner(user.id)) {
         return Ok(Change::Handled);
     }
 
-    // Не отвечать на собственные сообщения владельца бизнес-аккаунта
-    if let Some(sender) = ctx.user()
-        && biz.is_owner(sender.id)
-    {
-        return Ok(Change::Handled);
+    if biz.can_read_messages() {
+        business::read_message(ctx.api(), &biz, msg.chat.id, msg.message_id).await?;
     }
 
-    // Отметить входящее сообщение прочитанным, если выдано право
-    if biz.can_read_messages()
-        && let Some(msg) = ctx.update().business_message.as_deref()
-    {
-        business::read_message(&api, &biz, msg.chat.id, msg.message_id).await?;
-    }
-
-    // `ctx.answer(...)` автоматически передаст `business_connection_id` из `ChatTarget`
-    ctx.answer("Спасибо за обращение! Команда скоро ответит.")
-        .await?;
+    ctx.answer("Thanks for reaching out! Our team will reply shortly.").await?;
     Ok(Change::Handled)
 }
-
-let router = Router::new()
-    .on(business_connection, on_connection_changed)
-    .on(business_message, on_business_msg)
-    .on(deleted_business_messages, on_deleted_messages);
 ```
 
 ### Методы проверки прав на `Business`
@@ -127,4 +118,4 @@ let router = Router::new()
 
 ## Изоляция сессий в бизнес-чатах
 
-Встроенные селекторы ключей (`by_chat_and_sender`, `by_chat`) автоматически включают `business_connection_id` в `SessionKey`. Если клиент общается с вашим ботом одновременно в обычном личном чате и внутри подключённого бизнес-чата, эти две переписки обрабатываются **разными акторами** с независимым состоянием и не перезаписывают друг друга.
+Выбирайте `by_chat_and_sender`, если обычная переписка и бизнес-чаты должны хранить независимое состояние. Для бизнес-сообщений этот селектор включает `business_connection_id` в `SessionKey::Business`. Селектор `by_chat` возвращает только числовой ID чата и объединяет сессии с одинаковым ID, даже если подключения разные.

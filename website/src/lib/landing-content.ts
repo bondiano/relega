@@ -137,52 +137,56 @@ export interface LandingCopy {
   };
 }
 
-const HERO_LEDGER_SNIPPET = `impl Aggregate for Account {
-    fn decide(&self, cmd: Transfer) -> Result<Event> {
-        // Double-entry validation: debit == credit, no overdraft
-        ensure!(self.available() >= cmd.amount, Refusal::Insufficient);
-        Ok(Event::Transferred { id: cmd.id, amount: cmd.amount })
+const HERO_LEDGER_SNIPPET = `use relega::domain::Aggregate;
+
+struct Account(u64);
+impl Aggregate for Account {
+    type Command = u64;
+    type Event = u64;
+    type Rejection = &'static str;
+
+    fn decide(&self, debit: &u64) -> Result<u64, Self::Rejection> {
+        self.0.checked_sub(*debit).ok_or("Insufficient funds")
     }
-    fn evolve(&mut self, ev: Event) {
-        self.debits_posted += ev.amount; // pure, deterministic, no_std
-    }
+    fn evolve(&self, balance: &u64) -> Self { Self(*balance) }
 }`;
 
-const HERO_LLM_SNIPPET = `// Native Telegram draft streaming + per-user FIFO actor
-async fn ask_llm(Text(prompt): Text, llm: Res<LlmClient>, ctx: Ctx) -> BotResult {
-    let tokens = llm.stream_completion(&prompt).await?;
-    ctx.stream_draft(tokens).await?; // atomic edit/draft via DraftRegistry
-    Ok(Change::Handled)
-}`;
+const HERO_LLM_SNIPPET = `use relega::runtime::DraftRegistry;
+use relega::telegram::client::stream::DraftTarget;
+
+// Share this registry with the polling or webhook runtime.
+let drafts = DraftRegistry::new();
+let active = drafts.start(DraftTarget::new(42));
+let target = active.target();
+let cancel = active.signal();
+let config = active.config();`;
 
 const TELEGRAM_LLM_SNIPPET = `use relega::telegram::prelude::*;
+use relega::telegram::client::stream::{
+    DraftTarget, TextChunkStream, stream_draft,
+};
+use relega::runtime::{DraftRegistry, TokioStreamClock};
 
-#[derive(BotCommands, Debug)]
-enum Cmd {
-    /// Start an isolated per-user LLM agent session
-    Start,
-    /// Clear conversation context
-    Reset,
-}
-
-async fn ask(Text(prompt): Text, llm: Res<LlmClient>, mut s: State<ChatMem>, ctx: Ctx) -> BotResult {
-    s.push_user(&prompt);
-    let reply = ctx.stream_draft(llm.stream(&s.history)).await?;
-    s.push_assistant(reply.text());
-    Ok(Change::Set(s.into_inner()))
-}
-
-#[tokio::main]
-async fn main() -> Result<(), BotError> {
-    let router = Router::new()
-        .on(bot_commands::<Cmd>(), handle_cmd)
-        .on(text, ask);
-
-    polling_from_env(router)?.with_deps(deps).sync_commands().run().await
+async fn send_completion(
+    api: &Telegram,
+    drafts: &DraftRegistry,
+    private_chat_id: i64,
+    tokens: impl TextChunkStream,
+) -> Result<(), BotError> {
+    let active = drafts.start(DraftTarget::new(private_chat_id));
+    stream_draft(
+        api,
+        active.target(),
+        tokens,
+        &TokioStreamClock::new(),
+        &active.signal(),
+        &active.config(),
+    ).await?;
+    Ok(())
 }`;
 
 const DISCORD_SNIPPET = `use std::time::Duration;
-use relega::discord::prelude::*;
+use relega_discord::prelude::*;
 
 #[derive(SlashCommands)]
 enum OpsCmd {
@@ -193,7 +197,7 @@ enum OpsCmd {
     },
 }
 
-let router = DiscordRouter::new()
+let router = DiscordRouter::<ReqwestTransport>::new()
     .auto_defer(Some(Duration::from_millis(2_200)), true)
     .slash::<OpsCmd, _, _>(|ctx, OpsCmd::Deploy { tag }| async move {
         let _grant = ctx.require_perm(Permissions::MANAGE_GUILD)?;
@@ -213,81 +217,75 @@ const OMNI_SNIPPET = `use relega::omni::prelude::*;
 
 #[derive(OmniCommands)]
 enum DeskCmd {
-    /// Open a ticket shared across Telegram, Discord & Web
+    /// Open a support ticket
     Open { subject: String },
 }
 
-if let Some(Ok(DeskCmd::Open { subject })) = ev.parse_command::<DeskCmd>() {
-    state.subject = Some(subject.clone());
-    ctx.screen(
-        OmniScreen::new("Support Ticket", OmniRichText::plain(subject))
-            .row(vec![OmniButton::primary("esc", "Escalate P1")])
-            .with_options(
-                ChannelOptions::new()
-                    .with_telegram(|t| t.disable_notification = true)
-                    .with_discord(|d| d.ephemeral = true)
-                    .with_web(|w| w.event_tag = Some("ticket.opened".into())),
-            ),
-    );
+fn open_ticket(ctx: &OmniCtx, ev: OmniEvent) {
+    if let Some(Ok(DeskCmd::Open { subject })) = ev.parse_command::<DeskCmd>() {
+        ctx.screen(
+            OmniScreen::new("Support ticket", OmniRichText::plain(subject))
+                .row(vec![OmniButton::primary("esc", "Escalate")])
+                .with_options(
+                    ChannelOptions::new()
+                        .with_telegram(|t| t.disable_notification = true)
+                        .with_discord(|d| d.ephemeral = true)
+                        .with_web(|w| w.event_tag = Some("ticket.opened".into())),
+                ),
+        );
+    }
 }`;
 
-const AGENT_MCP_SNIPPET = `use relega::agent::{
-    ApprovalTarget, DurableAgentRunner, ToolApprovalPolicy, ToolOutput, ToolRegistry, ToolSchema,
-};
+const AGENT_MCP_SNIPPET = `use relega::agent::{ToolApprovalPolicy, ToolOutput, ToolRegistry};
 use relega::mcp::{McpClientPool, McpClientServerConfig};
+use serde_json::json;
 
-// Remote MCP tools without readOnlyHint=true automatically require HITL approval:
-let mcp = McpClientPool::new();
-mcp.connect(McpClientServerConfig::streamable_http("ops", "https://mcp.internal/mcp")).await?;
+async fn tools(endpoint: &str) -> Result<ToolRegistry, relega::mcp::McpError> {
+    let pool = McpClientPool::new();
+    pool.connect(McpClientServerConfig::streamable_http("ops", endpoint)).await?;
 
-let tools = mcp.register_into(ToolRegistry::new()).register_hitl(
-    ToolSchema::read_only("refund_order", "Issue refund", refund_schema),
-    ToolApprovalPolicy::RequireApproval {
-        target: ApprovalTarget::SelfUser,
-        timeout_ms: 300_000,
-        allow_edit_args: true,
-    },
-    |_ctx, args, _grant| async move {
-        // !Sync Grant<ToolApproved> proves human authorization before side effects
-        Ok(ToolOutput::json(args))
-    },
-);`;
+    Ok(pool.register_into(ToolRegistry::new()).register_hitl(
+        "approve_order",
+        "Confirm the order after human review",
+        json!({"type": "object", "properties": {"id": {"type": "string"}},
+               "required": ["id"]}),
+        ToolApprovalPolicy::require_self(),
+        |_ctx, args| async move {
+            Ok(ToolOutput::json(json!({"approved": args["id"]})))
+        },
+    ))
+}`;
 
-const LEDGER_ACTOR_SNIPPET = `use relega_core::domain::Aggregate;
+const LEDGER_ACTOR_SNIPPET = `use relega::domain::Aggregate;
 
-#[derive(Clone, Default)]
-pub struct LedgerAccount {
-    pub debits_posted: u64,
-    pub debits_pending: u64,
-    pub credits_posted: u64,
-}
+// One outstanding reservation per account.
+#[derive(Clone, Copy)]
+struct Account { available: u64, pending: Option<u64> }
+enum Command { Reserve(u64), Post, Void }
+enum Refusal { ExceedsCredits, AlreadyHeld, NoHold }
 
-impl Aggregate for LedgerAccount {
-    type Command = TransferCmd; // carries 128-bit idempotency key
-    type Event = LedgerFact;
-    type Error = LedgerRefusal;
+impl Aggregate for Account {
+    type Command = Command;
+    type Event = Account;
+    type Rejection = Refusal;
 
-    fn decide(&self, cmd: &Self::Command) -> Result<Self::Event, Self::Error> {
-        match *cmd {
-            TransferCmd::Reserve { transfer_id, amount } => {
-                let avail = self.credits_posted.saturating_sub(self.debits_posted + self.debits_pending);
-                if avail < amount { return Err(LedgerRefusal::ExceedsCredits); }
-                Ok(LedgerFact::PendingReserved { transfer_id, amount })
-            }
-            TransferCmd::PostPending { transfer_id, amount } =>
-                Ok(LedgerFact::PendingPosted { transfer_id, amount }),
+    fn decide(&self, cmd: &Command) -> Result<Account, Refusal> {
+        match (cmd, self.pending) {
+            (Command::Reserve(amount), None) => Ok(Account {
+                available: self.available.checked_sub(*amount)
+                    .ok_or(Refusal::ExceedsCredits)?,
+                pending: Some(*amount),
+            }),
+            (Command::Reserve(_), Some(_)) => Err(Refusal::AlreadyHeld),
+            (Command::Post, Some(_)) => Ok(Account { pending: None, ..*self }),
+            (Command::Void, Some(amount)) => Ok(Account {
+                available: self.available + amount, pending: None,
+            }),
+            (_, None) => Err(Refusal::NoHold),
         }
     }
 
-    fn evolve(&mut self, ev: &Self::Event) {
-        match *ev {
-            LedgerFact::PendingReserved { amount, .. } => self.debits_pending += amount,
-            LedgerFact::PendingPosted { amount, .. } => {
-                self.debits_pending -= amount;
-                self.debits_posted += amount;
-            }
-        }
-    }
+    fn evolve(&self, event: &Account) -> Self { *event }
 }`;
 
 const TELOXIDE_SNIPPET = `// teloxide — dynamic TypeMap DI & manual per-chat locking
@@ -320,37 +318,63 @@ bot.callbackQuery(/^ord:approve:(\\d+)$/, async (ctx) => {
   await ctx.answerCallbackQuery({ text: "Approved" });
 });`;
 
-const RELEGA_COMPARE_SNIPPET = `// Relega — per-key FIFO actors, static DI, const-checked callbacks & Grant<T>
-let router = Router::new()
-    .on(callback_data::<OrderAction>(), approve)
-    .authorize(check_admin, deny_with_toast);
+const RELEGA_COMPARE_SNIPPET = `use relega::telegram::prelude::*;
 
-polling_from_env(router)?
-    .with_deps(AppDeps { db })    // missing Res<T> fails at cargo build
-    .sync_commands()              // derives allowed_updates statically
-    .run()
-    .await?;`;
+#[derive(CallbackData, Debug, Clone)]
+#[callback(prefix = "ord")]
+enum Order { Approve(u64) }
 
-const DIALOG_SNIPPET = `#[derive(DialogForm, Clone, Serialize, Deserialize)]
-#[form(id = "register", env = AppDeps, confirm(step = "confirm", btn = "reg.ok"))]
-pub struct Registration {
-    #[step("name",  ask = "reg.ask_name",  err = "reg.bad_name",  parse = parse_name)]
-    pub name: String,
-    #[step("email", ask = "reg.ask_email", err = "reg.bad_email", parse = parse_email)]
-    pub email: String,
+struct IsAdmin;
+
+async fn approve(cb: Callback<Order>, _: Grant<IsAdmin>, ctx: Ctx) -> BotResult {
+    let Order::Approve(id) = cb.data;
+    ctx.answer_toast(format!("Approved #{id}")).await?;
+    Ok(Change::Handled)
+}
+
+fn routes(admin_id: i64) -> impl Plugin<(), BotError, Telegram> {
+    Router::new()
+        .on(callback_data::<Order>(), approve)
+        .authorize(
+            move |ctx: Ctx| async move {
+                Ok(if ctx.sender_id() == Some(admin_id) {
+                    Access::Allow(IsAdmin)
+                } else { Access::Deny(()) })
+            },
+            |_: (), ctx: Ctx| async move {
+                ctx.answer_alert("Forbidden").await?;
+                Ok(Change::Handled)
+            },
+        )
 }`;
 
-const TEST_SNIPPET = `use relega_testing::conversation;
+const DIALOG_SNIPPET = `use relega_flow::{DialogForm, dialog::{EmailInput, NonEmptyText}};
+use serde::{Deserialize, Serialize};
+
+#[derive(DialogForm, Clone, Serialize, Deserialize)]
+#[form(id = "register", confirm(step = "confirm", btn = "Confirm"))]
+struct Registration {
+    #[step("name", ask = "Name?", err = "Enter your name")]
+    name: NonEmptyText,
+    #[step("email", ask = "Email?", err = "Invalid email")]
+    email: EmailInput,
+}`;
+
+const TEST_SNIPPET = `use relega::telegram::prelude::*;
+use relega_testing::{conversation, mock::MockClient};
 
 #[test]
-fn counter_flow() {
+fn echo_flow() {
+    async fn echo(Text(body): Text, ctx: Ctx<MockClient>) -> BotResult {
+        ctx.answer(body).await?;
+        Ok(Change::Handled)
+    }
+
     conversation()
         .as_user(1)
-        .send("/start")
-        .click("+1")
-        .expect_reply_containing("Clicks: 1")
-        .expect_state(|s| s.clicks == 1)
-        .run(counter_bot, Session::default);
+        .send("Hello")
+        .expect_reply("Hello")
+        .run(|api| Bot::new(api).plugin(Router::new().on(text, echo)), || ());
 }`;
 
 export const LANDING_COPY: Record<Locale, LandingCopy> = {
@@ -365,11 +389,11 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
     heroPrimaryCta: 'Быстрый старт',
     heroArchCta: 'Архитектура',
     heroCourseCta: 'Курсы',
-    installCmd: 'cargo add relega',
+    installCmd: 'cargo add relega -F tokio --git https://github.com/bondiano/relega.git',
     copyLabel: 'Копировать',
     copiedLabel: 'Скопировано',
     heroCodeTabs: [
-      { id: 'ledger', label: 'Account · Double-Entry', code: HERO_LEDGER_SNIPPET },
+      { id: 'ledger', label: 'Account · Aggregate', code: HERO_LEDGER_SNIPPET },
       { id: 'llm', label: 'Telegram / LLM Draft Turn', code: HERO_LLM_SNIPPET },
     ],
     catalog: [
@@ -406,19 +430,19 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
           {
             id: 'telegram',
             label: 'Telegram & LLM',
-            file: 'src/main.rs',
+            file: 'draft.rs',
             badge: 'sendMessageDraft · FIFO',
             summary:
-              'Нативный стриминг черновиков LLM через `DraftRegistry`, статический вывод `allowed_updates`, публикация `/commands` и защита от гонок при быстрых сообщениях пользователя.',
+              'Передайте поток токенов в `stream_draft`. Общий `DraftRegistry` позволяет пользователю остановить генерацию до обработки следующего сообщения.',
             code: TELEGRAM_LLM_SNIPPET,
-            focusLines: [12, 13, 21],
+            focusLines: [13, 14, 19],
             docSlug: 'bot-api-10.5',
             docLabel: 'Руководство по Telegram и стримингу',
           },
           {
             id: 'discord',
             label: 'Discord',
-            file: 'examples/discord/src/main.rs',
+            file: 'deploy.rs',
             badge: 'Нативный Gateway · REST',
             summary:
               'Полностью нативный Discord-стек без внешних обёрток и зависимостей Telegram: `SlashCommands`, макрос `ui!`, авто-defer до 3 секунд и доказательство прав `require_perm`.',
@@ -430,24 +454,24 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
           {
             id: 'omni',
             label: 'Omni-Channel',
-            file: 'examples/omnichannel/src/main.rs',
+            file: 'ticket.rs',
             badge: 'Telegram + Discord + Web',
             summary:
               'Один `OmniActor` ведёт единую сессию сразу в Telegram, Discord и WebSockets. Пользователь связывает аккаунты одноразовым кодом `/link <code>` без потери состояния.',
             code: OMNI_SNIPPET,
-            focusLines: [11, 14, 15, 16],
+            focusLines: [10, 12, 16, 17],
             docSlug: 'omni-channel',
             docLabel: 'Руководство по омниканальности',
           },
           {
             id: 'agent-mcp',
             label: 'AI Agent & MCP',
-            file: 'examples/agent/src/lib.rs',
+            file: 'tools.rs',
             badge: 'ReAct · HITL · MCP · OTel',
             summary:
               'Журналируемый цикл ReAct поверх `DurableHost`, карточки HITL с `!Sync Grant<ToolApproved>` и правкой аргументов, fail-closed MCP (`rmcp`), `CalmBridge` и трассы OpenTelemetry `gen_ai.*`.',
             code: AGENT_MCP_SNIPPET,
-            focusLines: [8, 10, 12, 18],
+            focusLines: [7, 9, 14, 16],
             docSlug: 'agents',
             docLabel: 'Руководство по AI-агентам и MCP',
           },
@@ -456,15 +480,15 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
       ledger: {
         plateCode: 'PLATE 02 · ТРАНЗАКЦИОННЫЕ АКТОРЫ',
         title: 'Двойная запись, двухфазные холды и строгая сериализация',
-        lead: 'Чистый агрегат `Aggregate::decide → evolve` не знает о сети и БД. Каждый счёт или пользовательский ключ обрабатывается строго последовательно, а ошибки прав, зависимостей и лимитов отсекаются на `cargo build`.',
+        lead: 'В примере счёт поддерживает один активный холд. `decide` проверяет остаток и возвращает событие, а `evolve` применяет его без сетевых запросов и записи в БД.',
         plateCaption:
           'FIG. 06 — Механизм двойной записи: дебетовый и кредитовый цилиндры связаны атомарным поршнем decide → evolve со стопором коммита над последовательным WAL-журналом.',
         codeTitle: 'ledger_actor.rs',
         codeBadge: '#![no_std] · Aggregate',
         code: LEDGER_ACTOR_SNIPPET,
-        focusLines: [16, 18, 22, 29],
+        focusLines: [14, 17, 22, 30],
         plateTitle: 'Инварианты уровня компиляции и хранилища',
-        plateLead: 'Никаких скрытых паник в рантайме и двойных списаний при повторе сетевого пакета:',
+        plateLead: 'Какие проверки выполняют агрегат, типы и хранилище',
         guarantees: [
           {
             symbol: 'decide → evolve',
@@ -472,11 +496,11 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
           },
           {
             symbol: 'CommandId + Receipt',
-            check: 'Повтор с тем же 128-битным ключом возвращает `Duplicate`; изменённый payload — `Conflict`.',
+            check: '`Entity` хранит последнюю квитанцию. Повтор принятой команды с тем же ID возвращает `Duplicate`, изменение команды с этим ID — `Conflict`.',
           },
           {
             symbol: 'Grant<T> (!Sync + !Clone)',
-            check: 'Доказательство прав нельзя сохранить в сессию или подделать в другом потоке.',
+            check: '`Grant<T>` нельзя клонировать или сохранить в состоянии, которое должно реализовать `Sync`.',
           },
           {
             symbol: 'Res<T> + Provides<T>',
@@ -493,7 +517,7 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
       course: {
         plateCode: 'PLATE 03 · ПРАКТИКУМ ПО РАСПРЕДЕЛЁННЫМ СИСТЕМАМ',
         title: 'Поймите распределённые сети руками: 6 интерактивных стендов прямо в браузере',
-        lead: 'Вместо сухих схем — живой кластер из 5 узлов, который можно ломать. Пройдите путь от простого актора до отказоустойчивого консенсуса: переключите рубильник сетевого разрыва, уроните узел кликом, посмотрите на летящие и потерянные пакеты и сравните CRDT с Paxos-кворумом на реальном Rust-коде Relega.',
+        lead: 'В симуляторе из пяти узлов разорвите сеть, перезапустите узел и проследите за доставкой пакетов. Сравните сходимость CRDT с записью через кворум Paxos.',
         highlights: [
           'Живая сеть из 5 узлов с анимацией пакетов',
           'Рубильник network partition и SIGKILL любого узла',
@@ -547,8 +571,8 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
             lang: 'rust',
             file: 'relega_order.rs',
             code: RELEGA_COMPARE_SNIPPET,
-            focusLines: [3, 4, 7],
-            note: 'FIFO-актор на каждый ключ, `const`-проверка 64 байт callback, непередаваемый токен `Grant<IsAdmin>` и статическая проверка `Res<T>`.',
+            focusLines: [4, 9, 18],
+            note: 'Роутер проверяет отправителя при каждом клике. Обработчик получает `Grant<IsAdmin>` только после разрешения.',
           },
         ],
       },
@@ -559,14 +583,14 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
         dialogTitle: 'registration.rs',
         dialogBadge: 'DialogForm · @rev',
         dialogCode: DIALOG_SNIPPET,
-        dialogFocus: [1, 2, 4, 5],
+        dialogFocus: [4, 5, 7, 9],
         dialogNote:
-          'Переход «Назад», повторный ввод при ошибке парсинга, 9 управляемых виджетов и защита от двойных нажатий вшиты в макрос.',
+          'Типы `NonEmptyText` и `EmailInput` проверяют ввод. Для шага подтверждения определите `summary` и `on_confirm` перед вызовом `finish`.',
         dialogLinkLabel: 'Глава «Живые диалоги»',
-        testTitle: 'tests/counter.rs',
+        testTitle: 'tests/echo.rs',
         testBadge: 'без HTTP · без Tokio',
         testCode: TEST_SNIPPET,
-        testFocus: [5, 8, 9, 10],
+        testFocus: [6, 11, 13, 14],
         testNote:
           'Тот же самый `Bot` и `Router` прогоняются локально через `conversation()`, `discord_conversation()`, `omni_conversation()` и `insta`-снэпшоты.',
         testLinkLabel: 'Глава «Тестирование»',
@@ -614,7 +638,7 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
           'Изучите 4 слоя системы, инженерные подходы (FIFO vs замки, Sans-I/O, Outbox Unknown, Epoch Fencing) и живой стенд транзакционных акторов двойной записи.',
         dossierCta: 'Открыть раздел «Архитектура»',
         tlaNote:
-          'Протоколы консенсуса, передачи владения и реконфигурации проверены TLA+/TLC (0 нарушений безопасности на >105M состояний) и 64-seed DST.',
+          'Протоколы консенсуса, передачи владения и реконфигурации проверены TLA+/TLC (0 нарушений безопасности на >105M состояний) и 256-seed DST.',
       },
     },
   },
@@ -629,11 +653,11 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
     heroPrimaryCta: 'Quick Start',
     heroArchCta: 'Architecture',
     heroCourseCta: 'Courses',
-    installCmd: 'cargo add relega',
+    installCmd: 'cargo add relega -F tokio --git https://github.com/bondiano/relega.git',
     copyLabel: 'Copy',
     copiedLabel: 'Copied',
     heroCodeTabs: [
-      { id: 'ledger', label: 'Account · Double-Entry', code: HERO_LEDGER_SNIPPET },
+      { id: 'ledger', label: 'Account · Aggregate', code: HERO_LEDGER_SNIPPET },
       { id: 'llm', label: 'Telegram / LLM Draft Turn', code: HERO_LLM_SNIPPET },
     ],
     catalog: [
@@ -670,19 +694,19 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
           {
             id: 'telegram',
             label: 'Telegram & LLM',
-            file: 'src/main.rs',
+            file: 'draft.rs',
             badge: 'sendMessageDraft · FIFO',
             summary:
-              'Native LLM draft streaming via `DraftRegistry`, static `allowed_updates` derivation, `/commands` sync, and per-user FIFO mailboxes preventing race conditions.',
+              'Pass a token stream to `stream_draft`. Sharing a `DraftRegistry` with the runtime lets the user stop generation before the next message is processed.',
             code: TELEGRAM_LLM_SNIPPET,
-            focusLines: [12, 13, 21],
+            focusLines: [13, 14, 19],
             docSlug: 'bot-api-10.5',
             docLabel: 'Telegram & Streaming Guide',
           },
           {
             id: 'discord',
             label: 'Discord',
-            file: 'examples/discord/src/main.rs',
+            file: 'deploy.rs',
             badge: 'Native Gateway · REST',
             summary:
               '100% native Discord stack with no external wrapper crates and zero Telegram dependencies: `SlashCommands`, `ui!` macro, automatic <3s deferral, and `require_perm` capability proofs.',
@@ -694,24 +718,24 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
           {
             id: 'omni',
             label: 'Omni-Channel',
-            file: 'examples/omnichannel/src/main.rs',
+            file: 'ticket.rs',
             badge: 'Telegram + Discord + Web',
             summary:
               'One `OmniActor` maintains a single live session across Telegram, Discord, and WebSockets. Users link accounts once via `/link <code>` without losing state.',
             code: OMNI_SNIPPET,
-            focusLines: [11, 14, 15, 16],
+            focusLines: [10, 12, 16, 17],
             docSlug: 'omni-channel',
             docLabel: 'Omni-Channel Guide',
           },
           {
             id: 'agent-mcp',
             label: 'AI Agent & MCP',
-            file: 'examples/agent/src/lib.rs',
+            file: 'tools.rs',
             badge: 'ReAct · HITL · MCP · OTel',
             summary:
               'Journaled ReAct loop over `DurableHost`, `@rev`-fenced HITL cards with `!Sync Grant<ToolApproved>` & Edit Args, fail-closed bidirectional MCP (`rmcp`), `CalmBridge`, and `gen_ai.*` OpenTelemetry spans.',
             code: AGENT_MCP_SNIPPET,
-            focusLines: [8, 10, 12, 18],
+            focusLines: [7, 9, 14, 16],
             docSlug: 'agents',
             docLabel: 'Durable AI Agents & MCP Guide',
           },
@@ -720,15 +744,15 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
       ledger: {
         plateCode: 'PLATE 02 · TRANSACTIONAL ACTORS',
         title: 'Double-entry transfers, two-phase holds, and strict serialization',
-        lead: 'Pure `Aggregate::decide → evolve` touches neither network nor disk. Every account or session key executes strictly in sequence, while missing deps, permissions, and limits fail at `cargo build`.',
+        lead: 'This account supports one active hold. `decide` checks the balance and returns an event. `evolve` applies it without network or database access.',
         plateCaption:
           'FIG. 06 — Double-entry transfer cutaway: debit and credit brass vaults coupled through an atomic decide → evolve commit lock above an append-only WAL rail.',
         codeTitle: 'ledger_actor.rs',
         codeBadge: '#![no_std] · Aggregate',
         code: LEDGER_ACTOR_SNIPPET,
-        focusLines: [16, 18, 22, 29],
+        focusLines: [14, 17, 22, 30],
         plateTitle: 'Compile-time & durable storage invariants',
-        plateLead: 'Eliminate runtime DI panics and duplicate debits across network retries:',
+        plateLead: 'How the aggregate, type system and storage enforce different guarantees',
         guarantees: [
           {
             symbol: 'decide → evolve',
@@ -736,11 +760,11 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
           },
           {
             symbol: 'CommandId + Receipt',
-            check: 'Retries with the same 128-bit key return `Duplicate`; mutated payloads return `Conflict`.',
+            check: '`Entity` keeps the latest receipt. Repeating the committed command returns `Duplicate`. Reusing its ID for a different payload returns `Conflict`.',
           },
           {
             symbol: 'Grant<T> (!Sync + !Clone)',
-            check: 'Permission proofs cannot leak into persisted session state or cross actor boundaries.',
+            check: 'A `Grant<T>` cannot be cloned or stored in session state that must implement `Sync`.',
           },
           {
             symbol: 'Res<T> + Provides<T>',
@@ -757,7 +781,7 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
       course: {
         plateCode: 'PLATE 03 · INTERACTIVE DISTRIBUTED SYSTEMS LAB',
         title: 'Learn distributed networks by breaking them: 6 live cluster simulations in the browser',
-        lead: 'Skip static textbook diagrams and operate a real 5-node cluster right here. Start with a single message-passing actor, flip a physical network-partition breaker, kill and reboot nodes with a click, watch packets drop and retry, and compare CRDT convergence against strict Paxos quorums — every step backed by real Relega Rust code.',
+        lead: 'Partition a five-node simulation, reboot a node and watch packets drop and retry. Compare CRDT convergence with Paxos quorum writes.',
         highlights: [
           'Live 5-node mesh with animated wire packets',
           'Network partition knife switch & click-to-crash nodes',
@@ -811,8 +835,8 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
             lang: 'rust',
             file: 'relega_order.rs',
             code: RELEGA_COMPARE_SNIPPET,
-            focusLines: [3, 4, 7],
-            note: 'Per-key FIFO actors, `const`-checked 64-byte callbacks, non-storable `Grant<IsAdmin>`, and compile-time `Res<T>` checks.',
+            focusLines: [4, 9, 18],
+            note: 'The router checks the sender on every click. The handler receives `Grant<IsAdmin>` only after authorization succeeds.',
           },
         ],
       },
@@ -823,14 +847,14 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
         dialogTitle: 'registration.rs',
         dialogBadge: 'DialogForm · @rev',
         dialogCode: DIALOG_SNIPPET,
-        dialogFocus: [1, 2, 4, 5],
+        dialogFocus: [4, 5, 7, 9],
         dialogNote:
-          'Back navigation, validation retries, 9 managed widgets, and stale-click `@rev` fencing are generated at compile time.',
+          '`NonEmptyText` and `EmailInput` validate the fields. Define `summary` and `on_confirm` before calling `finish` for the confirmation step.',
         dialogLinkLabel: 'Live Dialogs Guide',
-        testTitle: 'tests/counter.rs',
+        testTitle: 'tests/echo.rs',
         testBadge: 'zero HTTP · zero Tokio',
         testCode: TEST_SNIPPET,
-        testFocus: [5, 8, 9, 10],
+        testFocus: [6, 11, 13, 14],
         testNote:
           'Drive your real `Bot` and `Router` offline with `conversation()`, `discord_conversation()`, `omni_conversation()`, and `insta` snapshots.',
         testLinkLabel: 'Testing Guide',
@@ -878,7 +902,7 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
           'Inspect all four strata, engineering approaches (FIFO vs locks, Sans-I/O, Outbox Unknown, Epoch Fencing), and the interactive transactional actor workbench.',
         dossierCta: 'Open Architecture Explorer',
         tlaNote:
-          'Consensus, ownership handoff, and reconfiguration protocols are model-checked with TLA+/TLC (0 safety violations across >105M states) and 64-seed DST.',
+          'Consensus, ownership handoff, and reconfiguration protocols are model-checked with TLA+/TLC (0 safety violations across >105M states) and 256-seed DST.',
       },
     },
   },

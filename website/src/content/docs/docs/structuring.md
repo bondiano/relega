@@ -29,48 +29,50 @@ For multi-team bots, promote `features/*` into workspace crates (`bot-billing`, 
 
 ## Decoupling Feature Modules with `Provides<T>`
 
-Instead of passing a monolithic concrete `AppState` struct into every feature module, bound feature routers on trait constraints (`D: Provides<Telegram> + Provides<BillingRepo> + Sync`):
+Instead of passing a monolithic concrete `AppDeps` struct into every feature module, bound feature routers on trait constraints (`D: Provides<Telegram> + Provides<Arc<BillingRepo>> + Sync`):
 
 ```rust
 use std::sync::Arc;
-use relega::bot::Provides;
 use relega::telegram::prelude::*;
 
-#[derive(Clone)]
+pub struct BillingRepo {
+    pub help: String,
+}
+
 pub struct AppDeps {
     pub api: Telegram,
     pub billing: Arc<BillingRepo>,
-    pub admins: Arc<AdminList>,
 }
 
 impl Provides<Telegram> for AppDeps {
-    fn provide(&self) -> &Telegram {
-        &self.api
-    }
+    fn provide(&self) -> &Telegram { &self.api }
 }
 
 impl Provides<Arc<BillingRepo>> for AppDeps {
-    fn provide(&self) -> &Arc<BillingRepo> {
-        &self.billing
-    }
+    fn provide(&self) -> &Arc<BillingRepo> { &self.billing }
 }
 ```
 
-Now `features/billing.rs` knows nothing about `AppDeps` or `AdminList`:
+Add this module next to `AppDeps`. Its billing handler depends only on the services it extracts.
 
 ```rust
-use std::sync::Arc;
-use relega::bot::Provides;
-use relega::telegram::prelude::*;
+mod billing {
+    use super::BillingRepo;
+    use std::sync::Arc;
+    use relega::telegram::prelude::*;
 
-pub fn router<D>() -> impl Plugin<Session, BotError, D, Update>
-where
-    D: Provides<Telegram> + Provides<Arc<BillingRepo>> + Sync,
-{
-    Router::new()
-        .on(command("pay"), start_payment)
-        .on(command("refund"), request_refund)
-        .run_if(private)
+    async fn help(_: Command, Res(repo): Res<Arc<BillingRepo>>, ctx: Ctx) -> BotResult {
+        ctx.answer(repo.help.clone()).await?;
+        Ok(Change::Handled)
+    }
+
+    pub fn register<D>(router: Router<(), BotError, D>)
+        -> Router<(), BotError, D, (), impl relega::router::plan::Select<(), BotError, D, ()>>
+    where
+        D: Provides<Telegram> + Provides<Arc<BillingRepo>> + Sync,
+    {
+        router.on(command("billing"), help).run_if(private)
+    }
 }
 ```
 
@@ -78,27 +80,13 @@ If you later add a new `Res<Metrics>` extractor inside `billing.rs` and forget t
 
 ## Composing Sub-Routers with `.scope()` and `.mount()`
 
-Assemble features in `features/mod.rs` using `.scope("name", child)` (or `.mount(child)`). Remember that Relega evaluates routes **strictly in declaration order**:
+Assemble features in `features/mod.rs` using `.scope("name", build_child)` (or `.mount(child)`). Remember that Relega evaluates routes **strictly in declaration order**:
 
 ```rust
-use relega::telegram::prelude::*;
-
-pub fn root_router<D>() -> impl Plugin<Session, BotError, D, Update>
-where
-    D: Provides<Telegram>
-        + Provides<Arc<BillingRepo>>
-        + Provides<Arc<AdminList>>
-        + Sync,
-{
+fn root_router() -> impl Plugin<(), BotError, AppDeps> {
     Router::new()
-        // 1. Specific commands, payments, and scoped feature modules first
-        .scope("admin", admin::router().authorize(check_admin, on_denied))
-        .scope("billing", billing::router())
-        .scope("catalog", catalog::router())
-        .scope("onboarding", onboarding::router())
-        // 2. Fallback / free-text handlers last
-        .on(text, fallback::on_text)
-        // 3. Shared cross-cutting layers wrap matched routes outside-in
+        .scope("billing", billing::register)
+        .on(text, |_: Text| async { Ok(Change::Pass) })
         .layer(default_command_usage_layer())
         .layer(auto_callback_answer())
 }
@@ -117,6 +105,8 @@ Why `.scope("billing", ...)` beats flat registration in large codebases:
 Give each feature its own `#[derive(CallbackData)]` enum with a distinct short `prefix`:
 
 ```rust
+use relega::telegram::CallbackData;
+
 #[derive(CallbackData, Debug, Clone)]
 #[callback(prefix = "cat")]
 pub enum CatalogCb {
@@ -132,7 +122,7 @@ pub enum BillingCb {
 }
 ```
 
-The derive macro enforces separator isolation and Telegram's 64-byte UTF-8 payload budget at compile time, and `callback_data::<CatalogCb>()` never accidentally swallows a `"bill:..."` button click.
+The derive checks the prefix and separator syntax at compile time. Packing with `pack()` checks field collisions with the separator and the 64-byte UTF-8 limit at runtime. The matcher `callback_data::<CatalogCb>()` skips the unrelated `"bill:"` prefix.
 
 ### Fast Dispatch Tables for Large Command or Prefix Sets
 
@@ -146,4 +136,4 @@ When a single router registers dozens of sibling commands or callback prefixes, 
 
 ## Testing Feature Modules in Isolation
 
-Because each feature router only demands the `Provides<T>` traits it actually uses, you can test `billing::router()` offline with `relega_testing::conversation()` and a tiny test dependency struct — without booting the whole bot, Postgres, or unrelated features. See [Testing](/relega/docs/testing/).
+The handler above uses `Ctx` with a `Telegram` client. To test it offline with `relega_testing::conversation()`, use `Ctx<MockClient>`, change the bound to `Provides<MockClient>`, and supply test dependencies with the mock client and an `Arc<BillingRepo>`. See [Testing](/relega/docs/testing/).

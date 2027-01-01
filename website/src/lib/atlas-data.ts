@@ -120,69 +120,94 @@ export const ARCH_DOC_ROUTES: Record<string, string> = {
   'docs/esp32.md': 'esp32/',
 };
 
-const CODE_TRANSFER = `// Double-entry actor in Relega (#![no_std] Aggregate)
-pub struct TransferCmd {
-    pub id: u128,        // end-to-end idempotency key
-    pub debit_acct: u64,
-    pub credit_acct: u64,
-    pub amount: u64,     // integer minor units, never floats
+const CODE_TRANSFER = `use relega::domain::Aggregate;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Transfer { id: u128, amount: u64 }
+
+#[derive(Clone, Default)]
+struct Ledger {
+    debit: u64,
+    credit: u64,
+    receipts: BTreeMap<u128, Transfer>,
 }
 
+enum Refusal { Duplicate, Conflict, ExceedsCredits, Overflow }
+
 impl Aggregate for Ledger {
-    fn decide(&self, cmd: &TransferCmd) -> Result<Event, Refusal> {
+    type Command = Transfer;
+    type Event = Transfer;
+    type Rejection = Refusal;
+
+    fn decide(&self, cmd: &Transfer) -> Result<Transfer, Refusal> {
         if let Some(prev) = self.receipts.get(&cmd.id) {
-            return if prev.amount == cmd.amount {
-                Err(Refusal::Duplicate(prev.seq))
-            } else {
-                Err(Refusal::Conflict) // mutated payload!
-            };
+            return Err(if prev == cmd { Refusal::Duplicate } else { Refusal::Conflict });
         }
-        ensure!(
-            self.available(cmd.debit_acct) >= cmd.amount,
-            Refusal::ExceedsCredits
-        );
-        Ok(Event::Posted {
-            id: cmd.id, debit: cmd.debit_acct,
-            credit: cmd.credit_acct, amount: cmd.amount,
-        })
+        self.debit.checked_sub(cmd.amount).ok_or(Refusal::ExceedsCredits)?;
+        self.credit.checked_add(cmd.amount).ok_or(Refusal::Overflow)?;
+        Ok(*cmd)
+    }
+
+    fn evolve(&self, event: &Transfer) -> Self {
+        let mut next = self.clone();
+        next.debit -= event.amount;
+        next.credit += event.amount;
+        next.receipts.insert(event.id, *event);
+        next
     }
 }`;
 
-const CODE_TWOPHASE = `// Two-phase pending transfer: Reserve -> PostPending or VoidPending
-impl Aggregate for Ledger {
-    fn decide(&self, cmd: &TwoPhaseCmd) -> Result<LedgerEvent, Refusal> {
-        match *cmd {
-            TwoPhaseCmd::CreatePending { id, debit, credit, amount } => {
-                // Immediately reduces sender's available balance via debits_pending
-                ensure!(self.available(debit) >= amount, Refusal::ExceedsCredits);
-                Ok(LedgerEvent::PendingCreated { id, debit, credit, amount })
-            }
-            TwoPhaseCmd::PostPending { pending_id } => {
-                let hold = self.pending.get(&pending_id).ok_or(Refusal::NotFound)?;
-                Ok(LedgerEvent::PendingPosted { id: pending_id, amount: hold.amount })
-            }
-            TwoPhaseCmd::VoidPending { pending_id } => {
-                let hold = self.pending.get(&pending_id).ok_or(Refusal::NotFound)?;
-                Ok(LedgerEvent::PendingVoided { id: pending_id, amount: hold.amount })
-            }
+const CODE_TWOPHASE = `use relega::domain::Aggregate;
+
+#[derive(Clone, Copy)]
+struct Balance { available: u64, pending: Option<(u128, u64)> }
+#[derive(Clone, Copy)]
+enum Cmd { Reserve(u128, u64), Post(u128), Void(u128) }
+enum Refusal { ExceedsCredits, AlreadyHeld, NotFound }
+
+impl Aggregate for Balance {
+    type Command = Cmd;
+    type Event = Balance;
+    type Rejection = Refusal;
+
+    fn decide(&self, cmd: &Cmd) -> Result<Balance, Refusal> {
+        match (*cmd, self.pending) {
+            (Cmd::Reserve(id, amount), None) => Ok(Balance {
+                available: self.available.checked_sub(amount)
+                    .ok_or(Refusal::ExceedsCredits)?,
+                pending: Some((id, amount)),
+            }),
+            (Cmd::Reserve(..), Some(_)) => Err(Refusal::AlreadyHeld),
+            (Cmd::Post(id), Some((key, _))) if id == key =>
+                Ok(Balance { pending: None, ..*self }),
+            (Cmd::Void(id), Some((key, amount))) if id == key =>
+                Ok(Balance { available: self.available + amount, pending: None }),
+            _ => Err(Refusal::NotFound),
         }
     }
+
+    fn evolve(&self, event: &Balance) -> Self { *event }
 }`;
 
-const CODE_LINKED = `// Linked atomic chain + DurableHost two-transaction outbox
-// Either ALL transfers in the linked batch satisfy invariants, or NONE mutate state.
-fn decide_linked_batch(ledger: &Ledger, batch: &[TransferCmd]) -> Result<Vec<LedgerEvent>, Refusal> {
+const CODE_LINKED = `use relega::domain::Aggregate;
+
+// Stage every step on a copy. A refusal discards the entire batch.
+fn decide_linked_batch<A: Aggregate + Clone>(
+    ledger: &A,
+    batch: &[A::Command],
+) -> Result<(A, Vec<A::Event>), A::Rejection> {
     let mut staged = ledger.clone();
     let mut events = Vec::with_capacity(batch.len());
     for cmd in batch {
-        let ev = staged.decide(cmd)?; // any refusal aborts entire linked chain
-        staged.evolve(&ev);
-        events.push(ev);
+        let event = staged.decide(cmd)?;
+        staged = staged.evolve(&event);
+        events.push(event);
     }
-    Ok(events)
+    Ok((staged, events))
 }
-// DurableHost commits (new_state + receipt + Outbox::Webhook) in ONE SQLite/Postgres TX.
-// If process crashes mid-HTTP send, outbox marks delivery as Unknown — never double-debits.`;
+// The host must commit state, receipt and outbox together.
+// Reconcile unknown delivery before retrying an external effect.`;
 
 export const ARCH_DATA: Record<Locale, ArchLocaleBundle> = {
   ru: {
@@ -382,7 +407,7 @@ export const ARCH_DATA: Record<Locale, ArchLocaleBundle> = {
           ],
           [
             'Формальная верификация TLA+ / TLC',
-            'Протоколы консенсуса, передачи владения и компакции специфицированы в `specs/tla/` (0 нарушений на >105M состояний) и проверены 64-seed DST.',
+            'Протоколы консенсуса, передачи владения и компакции специфицированы в `specs/tla/` (0 нарушений на >105M состояний) и проверены 256-seed DST.',
             'docs/diagrams/README.md',
           ],
         ],
@@ -404,7 +429,7 @@ export const ARCH_DATA: Record<Locale, ArchLocaleBundle> = {
         solution:
           '`Registry` назначает каждому ключу (счёт, чат, комната) единственного владельца с ограниченной FIFO-очередью. Второй запрос того же пользователя ждёт завершения первого хода, но соседние тысячи пользователей обрабатываются полностью параллельно без общих блокировок.',
         code: `// Ключ определяет границу сериализации: по счёту, по чату или по связке каналов
-let registry = Registry::keyed(program, |ev: &TransferEvent| ev.debit_account_id)
+let registry = Registry::keyed(program, Account::default, |ev: &TransferEvent| {\n    Some(ev.debit_account_id)\n})
     .mailbox_capacity(64);`,
       },
       {
@@ -420,8 +445,8 @@ let registry = Registry::keyed(program, |ev: &TransferEvent| ev.debit_account_id
         solution:
           'И бизнес-агрегат (`Aggregate::decide/evolve`), и весь кластерный консенсус (`Replica::step(&mut self, Event) -> Vec<Action>`) не знают о времени, сокетах и дисках. Один и тот же код работает на сервере, в ESP32 `#![no_std]` и в детерминированном симуляторе `sim::Network`.',
         code: `// Никаких async/Tokio/сокетов внутри ядра консенсуса:
-let actions: Vec<Action> = replica.step(Event::Receive { from: peer, msg });
-// Драйвер (Tokio TCP+mTLS или sim::Network) сам исполняет Persist / Send / Timer`,
+let actions: Vec<Action> = replica.step(Event::Received { from: peer, message: msg });
+// Драйвер (Tokio TCP+mTLS или sim::Network) сам исполняет Persist / Send / Schedule`,
       },
       {
         id: 'two-tx-outbox',
@@ -468,10 +493,10 @@ let actions: Vec<Action> = replica.step(Event::Receive { from: peer, msg });
         solution:
           '`CallbackData` считает максимальную длину в байтах на `const`-этапе, `Res<T>` проверяет `Provides<T>` на `AppDeps` во время `cargo build`, а `Grant<IsAdmin>` (`!Sync + !Clone`) физически не позволяет вызвать админ-хендлер без прохождения `authorize`-гейта.',
         code: `async fn refund(
-    OrderAction::Refund(id): OrderAction, // const assert: <= 64 bytes
+    order: Callback<OrderAction>,
     _admin: Grant<IsAdmin>,               // !Sync + !Clone proof token
     ledger: Res<LedgerStore>,             // checked against AppDeps at build time
-) -> BotResult`,
+) -> BotResult {\n    ledger.refund(order.data).await?;\n    Ok(Change::Handled)\n}`,
       },
     ],
     ledgerScenarios: [
@@ -838,7 +863,7 @@ let actions: Vec<Action> = replica.step(Event::Receive { from: peer, msg });
           ],
           [
             'Formal TLA+ / TLC Verification',
-            'Consensus, ownership handoff, and compaction specs in `specs/tla/` pass TLC (0 violations across >105M states) plus 64-seed DST.',
+            'Consensus, ownership handoff, and compaction specs in `specs/tla/` pass TLC (0 violations across >105M states) plus 256-seed DST.',
             'docs/diagrams/README.md',
           ],
         ],
@@ -859,7 +884,7 @@ let actions: Vec<Action> = replica.step(Event::Receive { from: peer, msg });
         solutionTitle: 'Relega mechanism (one owner & FIFO mailbox per key)',
         solution:
           '`Registry` assigns each key (account, chat, room) a single owner backed by a bounded FIFO queue. Concurrent inputs for one key serialize cleanly while thousands of other keys execute in full parallel.',
-        code: `let registry = Registry::keyed(program, |ev: &TransferEvent| ev.debit_account_id)
+        code: `let registry = Registry::keyed(program, Account::default, |ev: &TransferEvent| {\n    Some(ev.debit_account_id)\n})
     .mailbox_capacity(64);`,
       },
       {
@@ -874,8 +899,8 @@ let actions: Vec<Action> = replica.step(Event::Receive { from: peer, msg });
         solutionTitle: 'Relega mechanism (synchronous step -> emitted actions)',
         solution:
           'Both domain aggregates (`decide`/`evolve`) and consensus (`Replica::step(&mut self, Event) -> Vec<Action>`) never touch clocks, sockets, or disks. Identical code runs on servers, ESP32 `#![no_std]`, and the deterministic simulator `sim::Network`.',
-        code: `let actions: Vec<Action> = replica.step(Event::Receive { from: peer, msg });
-// External driver (Tokio TCP+mTLS or sim::Network) executes Persist / Send / Timer`,
+        code: `let actions: Vec<Action> = replica.step(Event::Received { from: peer, message: msg });
+// External driver (Tokio TCP+mTLS or sim::Network) executes Persist / Send / Schedule`,
       },
       {
         id: 'two-tx-outbox',
@@ -921,10 +946,10 @@ let actions: Vec<Action> = replica.step(Event::Receive { from: peer, msg });
         solution:
           '`CallbackData` const-checks the 64-byte budget, `Res<T>` verifies `Provides<T>` on `AppDeps` at `cargo build`, and `Grant<IsAdmin>` (`!Sync + !Clone`) makes unguarded admin handlers unrepresentable.',
         code: `async fn refund(
-    OrderAction::Refund(id): OrderAction, // const assert: <= 64 bytes
+    order: Callback<OrderAction>,
     _admin: Grant<IsAdmin>,               // !Sync + !Clone proof token
     ledger: Res<LedgerStore>,             // checked against AppDeps at build time
-) -> BotResult`,
+) -> BotResult {\n    ledger.refund(order.data).await?;\n    Ok(Change::Handled)\n}`,
       },
     ],
     ledgerScenarios: [

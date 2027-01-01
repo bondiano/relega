@@ -1,6 +1,6 @@
 ---
 title: "Discord API v10 Stack"
-description: "Relega ships a complete, 100% native Discord API v10 stack (#![forbid(unsafecode)], zero third-party Discord client dependencies) built on the same #![nostd]…"
+description: "Discord API v10 in Relega, from generated REST types and Gateway events to interactions, voice, activities and sharding."
 ---
 
 Relega ships a complete, 100% native **Discord API v10** stack (`#![forbid(unsafe_code)]`, zero third-party Discord client dependencies) built on the same `#![no_std]` codegen, Sans-I/O state machine, and strict crate-isolation architecture as the Telegram Bot API 10.5 stack.
@@ -20,7 +20,7 @@ Every Discord REST model, request, Gateway dispatch, Voice opcode, and Webhook E
 - **Typed Snowflakes (`Snowflake`, `GuildId`, `ChannelId`, `UserId`, `MessageId`, `RoleId`, `InteractionId`, `ApplicationId`, `WebhookId`, `EmojiId`)**: deserialize from Discord string/integer wire formats, extract millisecond timestamps and `(guild_id >> 22) % num_shards` shard indices.
 - **Three-state `Patch<T>`**: distinguishes `Unchanged` (omitted from JSON), `Clear` (`null`), and `Set(T)` so `PATCH` requests never accidentally wipe fields.
 - **Typed bitflags**: `Permissions`, `GatewayIntents` (including `PRIVILEGED` mask check), `MessageFlags` (including `EPHEMERAL`, `SUPPRESS_EMBEDS`, `IS_COMPONENTS_V2`).
-- **Components V2 & Modals V2 builders + validator**: `container`, `section`, `text_display`, `separator`, `media_gallery`, `action_row`, `button`, `link_button`, `modal_label`, `modal_text_input`, `validate_v2_tree` enforcing Discord's 40-component and 4000-character limits.
+- **Components V2 & Modals V2 builders + validator**: `container`, `section`, `text_display`, `separator`, `action_row`, `button`, `link_button`, `modal_label`, `modal_text_input`, `validate_v2_tree` enforcing Discord's 40-component and 4000-character limits.
 
 ## Transport-Independent REST & Sans-I/O Rate Limiter
 

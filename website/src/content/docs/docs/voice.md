@@ -5,7 +5,13 @@ sidebar:
   label: "Voice AI Pipeline"
 ---
 
-[`relega-voice`](https://github.com/bondiano/relega/blob/main/crates/voice/README.md) (enabled via `relega` feature `voice` / `voice-all`) brings full-duplex **Voice AI agents** to Relega in **100% pure safe Rust** (`#![forbid(unsafe_code)]`, zero C/FFI, zero `libopus-dev` or OpenSSL build dependencies) sharing the exact same actor state, `ToolRegistry`, and durable `StepJournal` as text channels.
+[`relega-voice`](https://github.com/bondiano/relega/blob/main/crates/voice/README.md) provides audio, voice activity detection and the session pipeline via `relega` feature `voice`. Use `voice-providers` and `voice-realtime` for the examples below, or `voice-all` to include Opus, Discord and WebRTC as well. The Opus codec needs no `libopus-dev`. The HTTP and WebSocket clients use `native-tls`, which can require platform libraries.
+
+```toml
+[dependencies]
+relega = { git = "https://github.com/bondiano/relega.git", features = ["voice-providers", "voice-realtime"] }
+relega-storage = { git = "https://github.com/bondiano/relega.git" }
+```
 
 ## 1. Architecture at a Glance
 
@@ -19,54 +25,72 @@ sidebar:
 
 ## 2. Turn-Based Voice Agent (`STT -> DurableAgentRunner -> TTS`)
 
-Use `VoiceAgentPipeline` when you want full `DurableAgentRunner` durability (ReAct loop, `StepJournal`, `GuardrailPipeline`, `AgentMemoryStore`, HITL approvals, and OTel traces) behind a voice interface:
+Use `VoiceAgentPipeline` when you want full `DurableAgentRunner` durability (ReAct loop, `StepJournal`, `GuardrailPipeline`, `MemoryStore`, HITL approvals, and OTel traces) behind a voice interface:
 
 ```rust
 use std::sync::Arc;
+use relega::agent::{DurableAgentRunner, LlmProvider};
+use relega::omni::OmniKey;
 use relega::voice::{
-    OpenAiTts, OpenAiWhisperStt, VoiceAgentPipeline, VoicePipelineConfig,
+    OpenAiTts, OpenAiWhisperStt, VoiceAgentPipeline, VoiceError, VoicePipelineConfig,
+    VoiceSessionStats, VoiceTransport,
 };
+use relega_storage::DurableHost;
 
-let pipeline = VoiceAgentPipeline::new(
-    VoicePipelineConfig::default(),
-    Arc::clone(&durable_runner),
-    Arc::new(OpenAiWhisperStt::new(api_key.clone())),
-    Arc::new(OpenAiTts::new(api_key)),
-);
-
-let stats = pipeline
-    .run_session("voice-room-42", &actor_key, &mut transport)
-    .await?;
+async fn voice_session<P: LlmProvider + 'static, H: DurableHost + 'static>(
+    runner: Arc<DurableAgentRunner<P, H>>,
+    api_key: String,
+    session_id: &str,
+    actor_key: &OmniKey,
+    transport: &mut impl VoiceTransport,
+) -> Result<VoiceSessionStats, VoiceError> {
+    let pipeline = VoiceAgentPipeline::new(
+        VoicePipelineConfig::default(),
+        runner,
+        Arc::new(OpenAiWhisperStt::new(api_key.clone())),
+        Arc::new(OpenAiTts::new(api_key)),
+    );
+    pipeline.run_session(session_id, actor_key, transport).await
+}
 ```
 
-When `VoiceActivityDetector` emits `VadEvent::SpeechStart` while TTS playback is streaming, `BargeInController::trigger_barge_in()` immediately halts outbound audio frames before the next 20ms packet is sent.
+`run_session` reads incoming frames and plays responses sequentially. For interruption during playback, detect `VadEvent::SpeechStart` in a concurrent input task and call `pipeline.barge_in().trigger_barge_in()`. The playback loop checks cancellation before sending each frame.
 
 ## 3. Low-Latency Realtime Voice (`OpenAiRealtimeClient` & `GeminiLiveClient`)
 
 For sub-second speech-to-speech latency, connect directly to OpenAI Realtime or Gemini Live while still executing your actor's registered `relega_agent::ToolRegistry` tools:
 
 ```rust
+use relega::agent::ToolRegistry;
+use relega::omni::OmniKey;
 use relega::voice::{
-    BargeInController, OpenAiRealtimeClient, OpenAiRealtimeConfig, RealtimeEvent,
+    AudioFrame, BargeInController, OpenAiRealtimeClient, OpenAiRealtimeConfig,
+    RealtimeEvent, VoiceError, VoiceTransport,
 };
 
-let cfg = OpenAiRealtimeConfig::new(api_key, "gpt-4o-realtime-preview", actor_key);
-let mut client = OpenAiRealtimeClient::connect(cfg, tools, BargeInController::new()).await?;
-
-while let Some(event) = client.next_event().await? {
-    match event {
-        RealtimeEvent::AudioDelta(frame) => {
-            let udp_pkt = discord_bridge.seal_audio_frame(&frame)?;
-            // Send udp_pkt over Discord UDP or WebRtcVoiceBridge::write_audio_frame(...)
-        }
-        RealtimeEvent::ToolCallExecuted { name, output, .. } => {
-            tracing::info!(tool = %name, %output, "realtime tool executed");
-        }
-        RealtimeEvent::Interrupted => {
-            // Barge-in already cancelled playback via BargeInController
-        }
-        _ => {}
+async fn realtime_turn(
+    api_key: String,
+    model: &str,
+    actor_key: OmniKey,
+    tools: ToolRegistry,
+    input: &[AudioFrame],
+    output: &mut impl VoiceTransport,
+) -> Result<(), VoiceError> {
+    let cfg = OpenAiRealtimeConfig::new(api_key, model, actor_key);
+    let mut client = OpenAiRealtimeClient::connect(cfg, tools, BargeInController::new()).await?;
+    for frame in input {
+        client.send_audio_frame(frame).await?;
     }
+    client.commit_audio_and_respond().await?;
+    while let Some(event) = client.next_event().await? {
+        match event {
+            RealtimeEvent::AudioDelta(frame) => output.send_frame(&frame).await?,
+            RealtimeEvent::Error(message) => return Err(VoiceError::Provider(message)),
+            RealtimeEvent::ResponseDone | RealtimeEvent::Interrupted => break,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 ```
 

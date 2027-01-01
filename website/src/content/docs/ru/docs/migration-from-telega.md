@@ -1,6 +1,6 @@
 ---
 title: "Миграция с Telega (Gleam) на Relega (Rust)"
-description: "В этом руководстве зафиксированы намеренные отличия в поведении между Telega (telega-gleam 4.0.1) и статическим плагинным роутером Relega, а также прямые аналоги комбинаторов…"
+description: "Перенос маршрутов, проверок доступа и аргументов команд из Telega в Relega с явным порядком правил."
 sidebar:
   label: "Миграция с Telega (Gleam)"
 ---
@@ -18,8 +18,20 @@ sidebar:
 Поскольку Relega проверяет правила сверху вниз, широкое правило `text`, объявленное до `exact("ping")`, **перекроет** `exact("ping")`:
 
 ```rust
+use relega::telegram::prelude::*;
+
+async fn fallback_handler(_: Text, ctx: Ctx) -> BotResult {
+    ctx.answer("Try ping").await?;
+    Ok(Change::Handled)
+}
+
+async fn ping_handler(_: Text, ctx: Ctx) -> BotResult {
+    ctx.answer("pong").await?;
+    Ok(Change::Handled)
+}
+
 // Broad rule wins for "ping" too because it is declared first:
-let shadowed = Router::new()
+let shadowed = Router::<(), BotError, Telegram>::new()
     .on(text, fallback_handler)
     .on(exact("ping"), ping_handler);
 ```
@@ -27,8 +39,20 @@ let shadowed = Router::new()
 При переходе с Telega перенесите широкие перехватывающие обработчики в **конец** как явный резервный маршрут:
 
 ```rust
+use relega::telegram::prelude::*;
+
+async fn fallback_handler(_: Text, ctx: Ctx) -> BotResult {
+    ctx.answer("Try ping").await?;
+    Ok(Change::Handled)
+}
+
+async fn ping_handler(_: Text, ctx: Ctx) -> BotResult {
+    ctx.answer("pong").await?;
+    Ok(Change::Handled)
+}
+
 // Exact rule runs first; unrelated text falls through to the explicit fallback:
-let explicit_fallback = Router::new()
+let explicit_fallback = Router::<(), BotError, Telegram>::new()
     .on(exact("ping"), ping_handler)
     .on(text, fallback_handler);
 ```

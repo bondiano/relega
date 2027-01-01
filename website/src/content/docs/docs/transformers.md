@@ -51,11 +51,13 @@ Relega ships five production transformers ready to attach on `Client<T>`:
 
 Use `transformer_fn` when you do not need a dedicated struct. Each invocation receives a [`RawRequest`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/src/middleware.rs) (`method`, `payload`, `target_chat_id`, `rule`, `paid_broadcast`) and `Next<'a>`:
 
+The logging example uses `tracing` 0.1, the JSON example uses `serde_json` 1, and the queue example needs the `tokio` feature on `relega`. Set `BOT_TOKEN`. Run each setup snippet inside a function returning `Result<(), Box<dyn std::error::Error + Send + Sync>>` and finish with `Ok(())`.
+
 ```rust
 use std::time::Instant;
 use relega::telegram::client::middleware::transformer_fn;
 
-let api = relega::telegram(std::env::var("BOT_TOKEN")?)?.with_transformer(transformer_fn(
+let api = relega::telegram::client_from_token(std::env::var("BOT_TOKEN")?)?.with_transformer(transformer_fn(
     |req, next| {
         Box::pin(async move {
             let method = req.method;
@@ -85,6 +87,7 @@ Call `req.modify_json(|val| ...)` to inspect or mutate the serialized JSON objec
 use relega::telegram::client::middleware::transformer_fn;
 use relega::telegram::client::ClientError;
 
+let api = relega::telegram::client_from_token(std::env::var("BOT_TOKEN")?)?;
 let api = api.with_transformer(transformer_fn(|mut req, next| {
     Box::pin(async move {
         if req.method == "sendMessage" {
@@ -113,6 +116,8 @@ A transformer does not have to call `next.run(req)`:
 ### Stateful Struct Implementing `Transformer`
 
 For reusable transformers carrying configuration or shared state, implement the `Transformer` trait directly:
+
+This example only blocks methods starting with `send`, `delete`, or `ban`. Other writes, such as `editMessageText`, still pass through.
 
 ```rust
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -152,12 +157,17 @@ Inside a transformer, transport failures arrive as `ClientError<OpaqueError>`. `
 Attach transformers in order from outermost to innermost:
 
 ```rust
-let api = relega::telegram(token)?
-    .with_defaults(ClientDefaults::new().parse_mode(ParseMode::Html))
-    .with_get_me_cache(GetMeCache::new())
-    .with_transformer(audit_logger)
-    .with_transformer(queue)
-    .with_retry(RetryPolicy::telega(), TokioSleeper);
+use relega::telegram::prelude::*;
+use relega::telegram::client::{middleware::Transformer, retry::RetryPolicy};
+use relega::runtime::{TokioSleeper, queue::RequestQueue};
+
+fn configure(api: Telegram, audit_logger: impl Transformer + 'static, queue: RequestQueue) -> Telegram {
+    api.with_defaults(ClientDefaults::new().parse_mode(ParseMode::Html))
+        .with_get_me_cache(GetMeCache::new())
+        .with_transformer(audit_logger)
+        .with_transformer(queue)
+        .with_retry(RetryPolicy::telega(), TokioSleeper)
+}
 ```
 
 Need transport-level customization (such as HTTP/SOCKS5 proxies or custom TLS roots)? Continue to [Proxy Support](/relega/docs/proxy/) or [Client & Transports](/relega/docs/client/).

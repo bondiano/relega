@@ -1,17 +1,17 @@
 ---
 title: "Messaging, Delivery, and Recovery"
-description: "What can I rely on? Direct in-memory actors serialize events per key in RAM, while opt-in durable hosts (SqliteDurableHost and PostgresDurableHost) and the live TCP+mTLS…"
+description: "Message identities, ordering, acknowledgments, retries, and recovery guarantees for local actors, durable hosts, and clusters."
 sidebar:
   label: "Messaging, Delivery & Recovery"
 ---
 
-**What can I rely on?** Direct in-memory actors serialize events per key in RAM, while opt-in durable hosts (`SqliteDurableHost` and `PostgresDurableHost`) and the live TCP+mTLS cluster (`relega-cluster-net`) persist admissions, completions, fact streams, schedules, and outbox `Unknown` records across real OS process crashes. Each row below states what a specific host proves and where its boundary ends.
+**What can I rely on?** In-memory actors process one turn per key at a time. `SqliteDurableHost`, `PostgresDurableHost` and `ClusterDurableHost` persist inboxes, receipts, committed state and outbox records across process restarts. The table shows what each acknowledgment proves.
 
 | Entry point | What success proves | What can still go wrong |
 | --- | --- | --- |
 | [Core actor](https://github.com/bondiano/relega/blob/main/crates/core/README.md) | The caller ran a turn against an in-memory session (`MessageHost` handles multi-producer identity in `no_std`) | A handler can perform I/O before returning a transition; a failure cannot undo that I/O |
 | [Tokio registry](https://github.com/bondiano/relega/blob/main/crates/tokio/README.md) | Admission puts work under a key's local owner; awaiting a ticket observes the turn outcome | Direct in-memory queues lose work on process exit; eviction removes idle RAM state |
-| [Telegram polling](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/polling.md) & [Axum webhook](https://github.com/bondiano/relega/blob/main/crates/axum/README.md) | In memory mode, offset / HTTP 200 confirms local enqueue. In logged mode (durable host or cluster), offset / HTTP 200 confirms durable or quorum commit | In-memory mode loses admitted work on crash. Logged mode prevents silent loss; lost outbound replies still require `Unknown` reconciliation |
+| [Telegram polling](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/polling.md) & [Axum webhook](https://github.com/bondiano/relega/blob/main/crates/axum/README.md) | `OnCompleteBarrier` waits for batch completion. `InMemoryPipelined` and in-memory webhooks can acknowledge queued work. Logged ingress commits routed updates before acknowledgment | A crash loses queued RAM work. Lost outbound replies can still require `Unknown` reconciliation |
 | [Web chat](https://github.com/bondiano/relega/blob/main/examples/webchat/README.md) & [WebRooms](https://github.com/bondiano/relega/blob/main/examples/webrooms/README.md) | `webchat` resumes a live actor across reconnects; `webrooms` v2 authenticates, persists via SQLite or live cluster, and replays resumable cursors (`Gap` on compaction) | `webchat` is anonymous RAM-only; `webrooms` requires `--features durable` (SQLite) or `ClusterNode` to survive process restarts |
 | [Discord adapter](https://github.com/bondiano/relega/blob/main/examples/discord/README.md) | Offline fixtures verify key isolation, Gateway reconnect, and durable SQLite `Unknown` outbox tracking with zero Telegram deps | Live Discord smoke check (`live_discord_smoke`) is opt-in and requires a real bot token |
 | [Local entity](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/domain.md) & [`relega-device`](https://github.com/bondiano/relega/blob/main/crates/device/README.md) | `Entity` applies a fact in RAM; `FlashStore` + MQTT 5 QoS 1 verify two-slot CRC32 recovery and `PUBACK` vs application-ack separation on host and cross-build for ESP32 | RAM-only `Entity` loses state on reset; physical ESP32 hardware power-cut runs remain separate from host tests |
@@ -34,7 +34,7 @@ The operation contracts in [`relega_core::messaging`](https://github.com/bondian
 | `Signal` | Show typing or transient presence | Allow loss, coalescing, and expiry. A stale signal must never create a durable business change |
 | `Schedule` | Cancel an unpaid reservation when it expires | Persist the target, command, and due time. Give each occurrence its own stable ID and route it through normal admission |
 
-[`MessageHost`](https://github.com/bondiano/relega/blob/main/crates/core/src/messaging.rs) implements `Tell`, `Ask`, `Query`, `Signal`, and multi-producer deduplication in `no_std`; [`relega-storage`](https://github.com/bondiano/relega/blob/main/crates/storage/src/durable.rs), [`relega-sqlite`](https://github.com/bondiano/relega/blob/main/crates/sqlite/src/durable.rs), [`relega-postgres`](https://github.com/bondiano/relega/blob/main/crates/postgres/src/durable.rs), and [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/src/lib.rs) implement durable outboxes, resumable fact subscriptions and cursors, atomic schedules and workflows, and event-sourced replay.
+[`MessageHost`](https://github.com/bondiano/relega/blob/main/crates/core/src/messaging.rs) supports `Tell`, `Ask`, `Query`, `Signal` and multi-producer deduplication in `no_std`. [`relega-storage`](https://github.com/bondiano/relega/blob/main/crates/storage/src/durable.rs) defines durable outboxes, cursor-based subscriptions and atomic schedules. Implementations include [`relega-sqlite`](https://github.com/bondiano/relega/blob/main/crates/sqlite/src/durable.rs), [`relega-postgres`](https://github.com/bondiano/relega/blob/main/crates/postgres/src/durable.rs) and [`relega-cluster-store`](https://github.com/bondiano/relega/blob/main/crates/cluster-store/src/host.rs) over [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/src/lib.rs).
 
 <a id="envelope"></a>
 

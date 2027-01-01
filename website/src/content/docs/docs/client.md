@@ -7,7 +7,7 @@ description: "relega-telegram-client is Relega's transport-independent Telegram 
 
 ![Client pipeline: ClientDefaults, Transformers, RequestQueue priority lanes, transport, and error classification](/relega/diagrams/d2/09-client-transport-retry.svg)
 
-Every call flows through the same typed pipeline: `ClientDefaults` fills omitted parameters without overriding explicit fields, `Transformer`s wrap the raw request, `RequestQueue` paces sends across priority lanes (`PreCheckout` ahead of normal traffic and automatic 1000/s `paid_broadcast`), and transport errors classify cleanly into `Transient`, `Permanent`, or `Unknown`.
+The async `Client<T>` supports optional transformers such as `ClientDefaults` for omitted parameters and `RequestQueue` for pacing. To prioritize checkout, configure a queue rule and select it with `execute_with_rule`. Paid broadcasts use the separate `paid_broadcast` lane when no explicit rule is set.
 
 ## Calling Bot API methods
 
@@ -34,18 +34,18 @@ Because `Execute<R>` is per-request, unit tests only need to stub `Execute<SendM
 
 | Mode | Crate / Feature | Call | When to use |
 | --- | --- | --- | --- |
-| **Async Tokio (`reqwest`)** | `relega` (default) or `relega-telegram-reqwest` | `relega::telegram(token)?` → `api.execute(req).await?` | Long-polling bots, Axum webhooks, async Tokio services |
-| **Blocking sync (`ureq`)** | `relega` (`default-features = false, features = ["ureq"]`) or `relega-telegram-ureq` | `relega::telegram_sync(token)?` → `api.execute_sync(req)?` | CLIs, cron scripts, synchronous workers with zero Tokio dependency |
+| **Async Tokio (`reqwest`)** | `relega` (default) or `relega-telegram-reqwest` | `relega::telegram::client_from_token(token)?` → `api.execute(req).await?` | Long-polling bots, Axum webhooks, async Tokio services |
+| **Blocking sync (`ureq`)** | `relega` (`default-features = false, features = ["ureq"]`) or `relega-telegram-ureq` | `relega::telegram::sync_client(token)?` → `api.execute_sync(req)?` | CLIs, cron scripts, synchronous workers with zero Tokio dependency |
 | **Local `!Send` async** | `relega-telegram-client` (`LocalTransport`) | `api.execute_local(req).await?` | Single-threaded executors, WASM, or transports holding `Rc` |
 | **Custom `#![no_std]`** | `relega-telegram-client` (`default-features = false`) | `Client::new(my_transport)` | ESP32 firmware or custom HTTP stacks (see [Embedded & ESP32](/relega/docs/esp32/)) |
 
 ### Blocking client without Tokio
 
 ```rust
-use relega::{client::requests::GetMe, telegram_sync};
+use relega::telegram::{client::requests::GetMe, sync_client};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let api = telegram_sync(std::env::var("BOT_TOKEN")?)?;
+    let api = sync_client(std::env::var("BOT_TOKEN")?)?;
     let me = api.execute_sync(GetMe::new())?;
     println!("Bot: {}", me.first_name);
     Ok(())
@@ -56,10 +56,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Both `ReqwestTransport` and `UreqTransport` share [`relega-telegram-http`](https://github.com/bondiano/relega/blob/main/crates/telegram-http/README.md) for URL/token validation, timeouts, and 16 MiB response caps:
 
-```rust
-use relega::{ReqwestTransport, Telegram, TelegramEnvironment};
+The logging example below also uses `tracing` 0.1. Set `BOT_TOKEN`. Run each setup snippet inside a function returning `Result<(), Box<dyn std::error::Error + Send + Sync>>` and finish with `Ok(())`.
 
-let transport = ReqwestTransport::builder(token)
+```rust
+use relega::telegram::{ReqwestTransport, Telegram, TelegramEnvironment};
+
+let transport = ReqwestTransport::builder(std::env::var("BOT_TOKEN")?)
     .environment(TelegramEnvironment::Test) // routes to /bot<token>/test/<method>
     .build()?;
 let api = Telegram::new(transport);
@@ -76,7 +78,7 @@ To point at a self-hosted Telegram Bot API server, call `.base_url("http://127.0
 ```rust
 use relega::telegram::prelude::*;
 
-let api = relega::telegram(token)?.with_defaults(
+let api = telegram(std::env::var("BOT_TOKEN")?)?.with_defaults(
     ClientDefaults::new()
         .parse_mode(ParseMode::Html)
         .disable_notification(true),
@@ -88,14 +90,18 @@ let api = relega::telegram(token)?.with_defaults(
 Wrap any `Client<T>` with middleware that inspects, logs, modifies, or short-circuits outgoing `RawRequest`s before they hit the transport (`A -> B -> transport -> B -> A`):
 
 ```rust
-use relega::telegram::client::middleware::transformer_fn;
+use relega::telegram::{Telegram, client::middleware::transformer_fn};
 
-let api = api.with_transformer(transformer_fn(|req, next| async move {
-    let method = req.method;
-    let res = next.run(req).await;
-    tracing::debug!(method, ok = res.is_ok(), "telegram api call");
-    res
-}));
+fn with_logging(api: Telegram) -> Telegram {
+    api.with_transformer(transformer_fn(|req, next| {
+        Box::pin(async move {
+            let method = req.method;
+            let res = next.run(req).await;
+            tracing::debug!(method, ok = res.is_ok(), "telegram api call");
+            res
+        })
+    }))
+}
 ```
 
 Call `req.modify_json(|val| { ... })` to rewrite outgoing JSON parameters.
@@ -106,13 +112,17 @@ Call `req.modify_json(|val| { ... })` to rewrite outgoing JSON parameters.
 - **Outbound albums (`Album`):** validates item count (`2..=10`) and media compatibility before reading any bytes:
 
 ```rust
-use relega::telegram::client::{Album, InputFile, requests::SendMediaGroup};
+use relega::telegram::prelude::*;
+use relega::telegram::client::requests::SendMediaGroup;
 
-let album = Album::new()
-    .photo(InputFile::id("cached-file-id"))
-    .photo(InputFile::path("cover.jpg"))
-    .build()?;
-api.execute(SendMediaGroup::new(chat_id, album)).await?;
+async fn send_album(api: &Telegram, chat_id: i64) -> Result<(), BotError> {
+    let album = Album::new()
+        .photo(InputFile::id("cached-file-id"))
+        .photo(InputFile::path("cover.jpg"))
+        .build()?;
+    api.execute(SendMediaGroup::new(chat_id, album)).await?;
+    Ok(())
+}
 ```
 
 - **Downloads (`DownloadOptions`):** bounded chunked downloads defaulting to 50 MiB max and 64 KiB chunks, with atomic temp-file rename and cleanup on error/cancel (`download_bytes`, `download_to_file`, `download_stream`, and `*_sync` on `relega-telegram-ureq`).
@@ -135,6 +145,6 @@ By default `Client::new(transport)` performs **one attempt**. Inspect every fail
 
 ## Outbound pacing, broadcasts, and multi-bot
 
-- **Priority `RequestQueue` (`relega-tokio`):** enforces Telegram's global and per-chat rate limits with priority lanes so time-critical calls like `answerPreCheckoutQuery` (10-second deadline) jump ahead of background broadcasts. Requests with `.allow_paid_broadcast(true)` automatically use Telegram's 1000/s `paid_broadcast` lane.
+- **Priority `RequestQueue` (`relega-tokio`):** limits calls globally and per chat. [Configure a rule](/relega/docs/flood-limits/) for `answerPreCheckoutQuery` so checkout requests take priority over background broadcasts.
 - **Checkpointed broadcasts (`Broadcast` / `broadcast_text` / `broadcast_copy`):** supports crash-resumable campaigns via `.checkpoint(store, "campaign-id").checkpoint_every(n).run_checked().await` (with recipient-list fingerprint validation and exclusive locking; enable `relega` feature `storage` for `KvBroadcastCheckpointStore`).
 - **Multi-bot & Managed Bots:** share one HTTP connection pool across sibling tokens via `api.with_transport(api.transport().with_token(other_token)?)`, resolve managed bot tokens with [`relega::telegram::client::managed_bot::resolve_managed_bot_token`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/src/managed_bot.rs), and host N bots inside one shared `(BotId, K)` registry with `multi_bot_registry`, `ActiveBot<Telegram>`, `MultiBotPolling`, and `MultiBotWebhook`.

@@ -15,23 +15,23 @@ Deployment, shutdown, upgrade, and recovery playbook covering polling, webhooks,
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `BOT_TOKEN` | Yes | Telegram Bot API token (`123456:ABC...`). Keep out of logs; Relega redacts secrets via `secrecy`. |
-| `BOT_API_BASE_URL` | No | Override Bot API root (for local Bot API servers or tests). Defaults to `https://api.telegram.org`. |
-| `DATABASE_PATH` / `RELEGA_PG_URL` | Optional | Persistent SQLite file path or PostgreSQL connection URI for session, schedule, and durable-turn recovery. |
+| `BOT_TOKEN` | Yes for `polling_from_env()` | Telegram Bot API token. Never print it or include it in request logs. |
+| `BOT_API_BASE_URL` | Optional | Application convention. Read it explicitly and call `ReqwestTransport::builder(token).base_url(url).build()?` to override `https://api.telegram.org`. |
+| `DATABASE_PATH` / `RELEGA_PG_URL` | Optional | Read the SQLite path or PostgreSQL URI in your application and pass it to the storage backend. |
 
 ### Startup to First Update
 
-1. Construct the HTTP transport (`relega::telegram::Telegram::from_env()` or `Client::new(ReqwestTransport::new(token)?)`), optionally wrapped with `RetryPolicy::telega()` and `RequestQueue::new(QueueConfig::telegram())`.
+1. With the default features plus `tokio`, create the client with `relega::telegram::client_from_token(std::env::var("BOT_TOKEN")?)?`. Use `.with_retry(RetryPolicy::telega(), TokioSleeper)` for retries and `.with_transformer(RequestQueue::new(QueueConfig::telegram()))` for rate limits.
 2. Start the keyed actor registry (`Registry::new(program, default_state)` or `Registry::keyed_with_loader(...)`).
 3. Configure `Polling::new(api, actors)`:
    - `allowed_updates` is derived statically from registered plugins (`Program::metadata()`). Pass `.allowed_updates(...)` only when overriding manually.
    - Opt into startup menu publication with `.sync_commands(CommandSyncConfig::new())`. Failures abort startup before `on_start` runs.
-   - For durable intake, attach `.durable_ingress(SqliteDurableHost::open(path)?)` (or `PostgresDurableHost`) so Telegram offsets advance **only after** `Tx1` commits the update and `(bot_id, update_id)` receipt.
+   - Pass an adapter that implements `DurableIngress` to `.durable_ingress(...)`. It must commit the update and the `(bot_id, update_id)` receipt in `Tx1` before reporting acceptance. See the [SQLite adapter](https://github.com/bondiano/relega/blob/main/crates/sqlite/tests/durable_turns.rs) and the [separate webhook adapter](https://github.com/bondiano/relega/blob/main/crates/sqlite/tests/webhook_durable.rs).
    - Choose an explicit [`PollingAckMode`](https://github.com/bondiano/relega/blob/main/crates/tokio/src/polling.rs) via `.ack_mode(...)`:
      - `PollingAckMode::OnCompleteBarrier` (default): safest single-batch offset barrier; waits for the batch to finish before advancing `offset`.
-     - `PollingAckMode::DurablePipelined { max_in_flight }`: advances Telegram `offset` immediately after `DurableIngress::admit` commits `Tx1`, caps concurrent turns via `max_in_flight`, and tracks a contiguous completed-prefix checkpoint (`Progress::completed_offset`, `Running::completed_offset`). Requires `.durable_ingress(...)`.
+     - `PollingAckMode::DurablePipelined { max_in_flight }` advances `offset` after durable admission and tracks the contiguous completion watermark in `Running::completed_offset()`. Requires `.durable_ingress(...)` or `.cluster_ingress(...)`.
      - `PollingAckMode::InMemoryPipelined { max_in_flight }`: advances `offset` once updates enter bounded actor mailboxes (applying backpressure without skipping on `Full` and draining in-flight turns on `Ctrl+C`; unfinished RAM turns are lost on `SIGKILL`).
-4. `Polling::start()` runs `getMe` (`BotFullInfo`), `deleteWebhook`, optional command sync, `on_start`, and begins long polling.
+4. `Polling::start()` returns a `Running` handle. Managed startup runs `getMe`, `deleteWebhook`, optional command sync and `on_start` in a background task. Await `running.wait_until_shutdown().await?` to observe startup and polling errors.
 
 > **Note:** Calling `deleteWebhook` clears any active webhook on the bot token. Never run polling and webhook workers against the same bot token concurrently.
 
@@ -57,11 +57,11 @@ relega-axum (`webhook_router` merged with `/healthz` and app routes)
 
 ### Configuration Checklist
 
-- **Secret verification:** always set a high-entropy `WebhookConfig::secret_token(...)` (verified with constant-time `subtle` comparison) and pass the same secret to `setWebhook`.
+- **Secret verification.** Pass a high-entropy secret to `WebhookConfig::secret_token(...)`. Managed setup includes it in `setWebhook`. The adapter calls `WebhookHandle::verify_secret` before reading the body.
 - **Body size limit:** keep `WebhookConfig::max_body_bytes(...)` bounded (default protects memory before JSON parsing).
-- **Readiness & liveness (`/healthz`):** mount the health probe backed by `Actors::health()`. It returns `200 OK` while accepting work and transitions to `503 Service Unavailable` immediately when graceful shutdown starts, allowing load balancers to stop routing new deliveries before the socket closes.
+- **Readiness (`/healthz`).** `WebhookHandle::health()` calls `Actors::health(timeout)` and returns `200 OK` when healthy or `503 Service Unavailable` during drain, overload or unavailability.
 - **Admission & HTTP status semantics:**
-  - `200 OK` — update durably admitted (or already present as a duplicate ticket in logged durable mode).
+  - `200 OK` — in-memory admission, durable acceptance or a known duplicate, depending on `AckBoundary`. Local dispatch also acknowledges updates with no matching session key.
   - `401 Unauthorized` — missing or mismatched `X-Telegram-Bot-Api-Secret-Token` (zero body bytes read).
   - `413 Payload Too Large` — body exceeds `max_body_bytes` (rejected while streaming).
   - `503 Service Unavailable` — actor mailbox full, disk write failed, or server draining; Telegram retries later.
@@ -73,8 +73,8 @@ relega-axum (`webhook_router` merged with `/healthz` and app routes)
 
 Wire `SIGINT` and `SIGTERM` into one coordinated drain sequence:
 
-1. **Stop intake first:** cancel `Polling` (`running.stop().await`) or stop accepting new webhook HTTP connections (switching `/healthz` to `503`).
-2. **Drain actors with a finite grace window:** `let drained = actors.shutdown(Duration::from_secs(20)).await;`
+1. **Stop intake first.** For polling, set `.shutdown_timeout(Duration::from_secs(20))` before `.start()?`. Call `running.stop()` and then `running.wait().await?` on a mutable handle. For webhooks, stop accepting new requests.
+2. **Drain actors.** The poller drains its own registry. When managing a registry directly, check the boolean result of `actors.shutdown(Duration::from_secs(20)).await`.
    - Any turn still unfinished when the grace deadline expires is handed to `Registry::on_unfinished(...)`. Persist those payloads into `FailureLog` for inspection and single replay after restart.
 3. **Drain background jobs & outbound queues:**
    - `let job_report = scheduler.shutdown(Duration::from_secs(10)).await;` (inspect `unfinished_job_ids` and `timed_out`).
@@ -118,17 +118,17 @@ When removing support for a legacy `SessionCodec` or `Flow` data version:
 When a network timeout or crash occurs **after** transmitting a non-idempotent API call (such as `sendMessage` or `refundStarPayment`) and **before** recording its response:
 
 1. The domain commit remains durable (`Committed`), while the outbox effect is marked `EffectStatus::Unknown`.
-2. Restarting or redelivering the input **never** auto-resends an `Unknown` effect (`BlockedByUnknown`), preventing duplicate messages or double refunds.
-3. Inspect the receiver/Telegram state (or check the payment/message ledger), then explicitly reconcile the outbox entry (`ReconcileAction::MarkDelivered` or `ReconcileAction::Retry`) before clearing the block.
+2. An unresolved `Unknown` blocks dependent sends (`BlockedByUnknown`). Retrying the incoming update does not establish whether the external operation succeeded.
+3. Check the receiver's records before calling `reconcile_unknown`. Use `ReconcileAction::ConfirmDelivered` for confirmed delivery, `ReconcileAction::RequeuePending` only for confirmed absence, or `ReconcileAction::MarkFailed` for a terminal failure.
 
 ### Inspecting & Replaying `FailureLog`
 
-1. List failed or timed-out turns via `FailureLog::list(...)` (kept strictly outside normal user command routes).
+1. List failed or timed-out turns with `failure_log.list_all(page_size).await?` outside user-facing command routes.
 2. Fix the underlying outage or permission issue.
-3. Run `ManualReplayer::replay_all(&failure_log, page_size, authorize_fn, replay_fn)`:
+3. Run `ManualReplayer::replay_all(&failure_log, page_size, authorize_fn, replay_fn).await?`.
    - Entries whose `authorize_fn` denies permission (for example after a role revocation) remain recorded as `unauthorized` and are not executed.
    - Succeeded entries are deleted from `FailureLog`.
-   - Still-failing or corrupt entries remain with incremented `attempts` and updated cause.
+   - `ReplayOutcome::Failed` updates the cause and increments `attempts`. `ReplayOutcome::Unreadable` leaves the entry unchanged and adds it to the report.
 
 ---
 

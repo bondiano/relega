@@ -21,7 +21,7 @@ This guide helps TypeScript and JavaScript teams move bots from `discord.js` v14
 | `ModalBuilder` + `interaction.fields.getTextInputValue(...)` | `#[derive(DiscordModal)]` + `ctx.show_modal(...)` | Typed struct decoding with length/type validation instead of string lookups |
 | `REST.put(Routes.applicationCommands(...))` | `sync_commands(&client, app_id, guild_id, router.command_specs())` | Built-in per-route rate limiter (`relega-discord-ratelimit`) handles `429` automatically |
 | `ShardingManager` (`spawn()`) | `ShardGroup` + `ShardPlan` (`relega-discord-gateway`) | Single multi-threaded binary respects Discord's `max_concurrency` 5s buckets with `zstd-stream` compression |
-| `@discordjs/voice` + `@snazzah/davey` | `relega-discord-voice` (`discord-voice-mls`) + `relega-voice` | Pure-Rust Voice Gateway v8, AEAD RTP, **DAVE E2EE MLS**, and AI STT/TTS/Realtime pipelines |
+| `@discordjs/voice` + `@snazzah/davey` | `relega` (`discord-voice-mls`) + `relega-voice` | Pure-Rust Voice Gateway v8, AEAD RTP, **DAVE E2EE MLS**, and AI STT/TTS/Realtime pipelines |
 
 ## Side-by-Side Example
 
@@ -45,9 +45,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
 ### After (Relega)
 
+The Relega example uses `relega-discord` with the `reqwest` feature and `serde_json`.
+
 ```rust
 use std::sync::Arc;
-use relega::discord::prelude::*;
+use std::time::Duration;
+use relega_discord::prelude::*;
 
 #[derive(SlashCommands)]
 enum BotCmd {
@@ -60,7 +63,7 @@ enum BotCmd {
     },
 }
 
-let router = DiscordRouter::new()
+let router = DiscordRouter::<ReqwestTransport>::new()
     .auto_defer(Some(Duration::from_secs(2)), true)
     .hybrid("!", |ctx: Arc<HybridCtx<_>>, cmd: BotCmd| async move {
         match cmd {
@@ -77,5 +80,5 @@ let router = DiscordRouter::new()
 
 1. **Predictable memory footprint:** Opt-in `CacheResources` bitmasks in `relega-discord-cache` avoid caching unused presences/members across large guilds, preventing Node.js heap spikes.
 2. **Crash-safe state & schedules out of the box:** Replace ad-hoc `setTimeout` reminders and Redis JSON blobs with `DurableHost` (`SqliteDurableHost`, `PostgresDurableHost`, or `RedisDurableHost`), where reminders survive restarts atomically.
-3. **Compile-time `CustomId` safety:** Instead of splitting `"ticket:close:42"` strings manually, `#[derive(CustomId)]` encodes and validates button/select payloads under Discord's 100-byte limit with optional HMAC fencing (`FencedCustomId`).
+3. **Compile-time `CustomId` safety:** Instead of splitting `"ticket:close:42"` strings manually, `#[derive(CustomId)]` encodes and validates button/select payloads under Discord's 100-byte limit with an optional `@<rev>` revision suffix (`FencedCustomId`).
 4. **Drop-in AI agents & MCP:** Wire the same Discord bot to `relega-agent` (`DurableAgentRunner` with streaming edits, HITL approvals, MCP tools, and OTel traces) without running a separate Python/Node microservice.

@@ -12,7 +12,7 @@ Relega включает эргономичный экстрактор хода [
 ```rust
 use relega::telegram::prelude::*;
 
-async fn on_start(ctx: Ctx) -> BotResult {
+async fn on_start(_: Command, ctx: Ctx) -> BotResult {
     ctx.answer(text!["Welcome to ", bold("Relega"), "!"])
         .disable_notification(true)
         .await?;
@@ -45,16 +45,19 @@ async fn on_start(ctx: Ctx) -> BotResult {
 ```rust
 use relega::telegram::prelude::*;
 
-let body = text![
-    "Order ",
-    code("#42"),
-    " for ",
-    bold(text!["Anya ", italic("(VIP)")]),
-    "\n",
-    blockquote("Deliver to the terrace table"),
-];
+async fn order(_: Command, ctx: Ctx) -> BotResult {
+    let body = text![
+        "Order ",
+        code("#42"),
+        " for ",
+        bold(text!["Anya ", italic("(VIP)")]),
+        "\n",
+        blockquote("Deliver to the terrace table"),
+    ];
 
-ctx.answer(body).await?;
+    ctx.answer(body).await?;
+    Ok(Change::Handled)
+}
 ```
 
 Доступные примитивы: `bold`, `italic`, `underline`, `strikethrough`, `spoiler`, `code`, `pre`, `link`, `blockquote`, `expandable_blockquote`, а также `date_time` (`<tg-time>`), `mention_user` (`text_mention`) и `custom_emoji`.
@@ -70,18 +73,23 @@ ctx.answer(body).await?;
 
 ```rust
 use relega::telegram::prelude::*;
-use relega::telegram::client::requests::SendRichMessage;
 
-let card = RichMessage::new()
-    .heading("Release Checklist")
-    .subheading("Bot API 10.5")
-    .checklist([(true, "Typed models"), (true, "Draft streaming")])
-    .quote_by("One actor owns each active key.", "Relega Architecture")
-    .divider()
-    .footer("Generated offline")
-    .build();
+async fn send_card(ctx: Ctx) -> BotResult {
+    let Some(chat_id) = ctx.chat_id().cloned() else {
+        return Ok(Change::Pass);
+    };
+    let card = RichMessage::new()
+        .heading("Release Checklist")
+        .subheading("Bot API 10.5")
+        .checklist([(true, "Typed models"), (true, "Draft streaming")])
+        .quote_by("One actor owns each active key.", "Relega Architecture")
+        .divider()
+        .footer("Generated offline")
+        .build();
 
-ctx.execute(SendRichMessage::new(*chat_id, card)).await?;
+    ctx.execute(SendRichMessage::new(chat_id, card)).await?;
+    Ok(Change::Handled)
+}
 ```
 
 Для прикрепления бинарных файлов внутри rich-блоков фото или документов используйте [`relega::telegram::client::rich::RichMessageUploads`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/src/rich.rs).
@@ -110,20 +118,23 @@ use relega::telegram::prelude::*;
 #[derive(CallbackData, Debug, Clone, PartialEq, Eq)]
 #[callback(prefix = "page")]
 struct PageCb {
-    page: u32,
+    page: usize,
 }
 
-let kb = InlineKeyboard::builder()
-    .callback_data("Prev", &PageCb { page: 1 })
-    .callback_data("Next", &PageCb { page: 3 })
-    .url("Docs", "https://github.com/bondiano/relega")
-    .adjust([2, 1])
-    .build()?;
+async fn page(_: Command, ctx: Ctx) -> BotResult {
+    let kb = InlineKeyboard::builder()
+        .callback_data("Prev", &PageCb { page: 1 })
+        .callback_data("Next", &PageCb { page: 3 })
+        .url("Docs", "https://github.com/bondiano/relega")
+        .adjust([2, 1])
+        .build()?;
 
-ctx.answer("Page 2").keyboard(kb).await?;
+    ctx.answer("Page 2").keyboard(kb).await?;
+    Ok(Change::Handled)
+}
 ```
 
-- **Помощник пагинации:** `.pagination(Pagination::new(current, total), |p| PageCb { page: p })` автоматически добавляет ряд кнопок навигации «назад / текущая / вперёд».
+- **Пагинация.** `.pagination(Pagination::new(items, per_page).page(current), |p| PageCb { page: p })` добавляет кнопки для перехода на предыдущую и следующую страницы, если они есть. Нумерация начинается с 1.
 - **Никаких зависших спиннеров на кнопках:** подключите `.layer(auto_callback_answer())` на роутере (или `.auto_answer_callbacks()` на `PollingApp`). Любой обработанный callback-запрос, не вызвавший явно `answer_toast`, `answer_alert` или `AnswerCallbackQuery`, получает тихий ответ ровно один раз в конце хода и никогда дважды.
 
 ## Индикаторы набора и входящие альбомы

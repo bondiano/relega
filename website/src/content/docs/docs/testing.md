@@ -19,7 +19,7 @@ Relega verifies behavior across layered test tiers — from fast in-memory conve
 | **Concurrent key-owner rig & runtime** | `cargo test -p relega-testing --features tokio`, `cargo relega test runtime`, `cargo relega test http` | Per-key FIFO queues, backpressure, supervision quarantine, virtual-clock timers, outbound queue/broadcast priority, and loopback HTTP polling/webhooks | Seconds, loopback only |
 | **OS child-process crash suites** | `cargo test -p relega-sqlite`, `cargo test -p relega-group`, `cargo test -p relega-restaurant`, `cargo test -p relega-webrooms --features durable` | Real `abort()` crashes at `Tx1`/`Tx2`, outbox dispatch, schedule firing, and event-sourcing compaction boundaries over SQLite WAL (`synchronous=FULL`) | Seconds, local temp files |
 | **Real external backends** | `cargo relega test backends` | PostgreSQL 17 (KV + durable host + crash matrix + flows), Redis 7.4, and separate Valkey 8 containers with zero skipped tests | Requires Docker or `RELEGA_*_URL` |
-| **Distributed verification & TLA+** | `cargo relega test cluster`, `cargo relega tla`, `cargo relega bench` | 64-seed DST chaos, exhaustive BFS, live 3/5-voter TCP+mTLS clusters, Wing–Gong linearizability, TLC (>105M states), and release-mode load benchmarks | Seconds to minutes |
+| **Distributed verification & TLA+** | `cargo relega test cluster`, `cargo relega tla`, `cargo relega bench` | 256-seed DST chaos, exhaustive BFS, live 3/5-voter TCP+mTLS clusters, Wing–Gong linearizability, TLC (>105M states), and release-mode load benchmarks | Seconds to minutes |
 | **Standalone external consumers** | `cargo relega test consumer` | Copies 5 independent crates (`echo`, `client`, `minimal-bot`, `adapters-bot`, `mixed-consumer`) outside the workspace to verify compilation and dependency isolation | Seconds, offline |
 | **Compile-fail diagnostics** | `cargo test --test compile_fail` | Verifies type-safety boundaries at registration sites (mismatched sessions, `!Sync` `Grant<T>` in sessions, unverified `InitData` where `VerifiedInitData` is required) | Seconds, offline |
 
@@ -28,19 +28,30 @@ Relega verifies behavior across layered test tiers — from fast in-memory conve
 [`conversation()`](https://github.com/bondiano/relega/blob/main/crates/testing/README.md) runs the exact same `Program` and `session_key` function as production `Registry`, recording outgoing Bot API JSON locally:
 
 ```rust
-conversation()
-    .as_user(1)
-    .send("/media Summer")
-    .expect_reply_containing("Summer")
-    .send_photo()
-    .expect_reply("Photo saved")
-    .expect_state(|s| matches!(s, Media::Idle))
-    .run(admin_bot, Media::default);
+use relega::telegram::prelude::*;
+use relega_testing::{conversation, mock::MockClient};
+
+async fn echo(Text(body): Text, ctx: Ctx<MockClient>) -> BotResult<String> {
+    ctx.answer(body.clone()).await?;
+    Ok(Change::Set(body))
+}
+
+fn main() {
+    conversation()
+        .as_user(1)
+        .send("Summer")
+        .expect_reply("Summer")
+        .expect_state(|state: &String| state == "Summer")
+        .run(
+            |api| Bot::new(api).plugin(Router::new().on(text, echo)),
+            String::new,
+        );
+}
 ```
 
 Key capabilities:
 - **Context controls:** `as_user(id)`, `in_chat(id, kind)`, and `at(unix_seconds)` configure subsequent turns. (`at` sets message dates without touching runtime timers.)
-- **Inline button testing:** `click("Yes")` locates a button by visible label on the last rendered keyboard; `capture_button("Yes")` captures a `ButtonHandle` so tests can replay stale buttons after edits, message replacements, or role revocations.
+- **Inline buttons.** `click("Yes")` looks up a visible label on the last keyboard. Create `let slot = relega_testing::ButtonSlot::new();`, save the button with `.capture_button("Yes", &slot)`, then call `.click_captured(&slot)` after editing the message or changing permissions.
 - **Failure-path honesty:** the mock records outbound attempts *before* choosing a response. Always assert both the returned outcome/error and the resulting session state separately; for crash recovery and external side effects, inspect the durable store and receiver directly.
 
 ## 3. Dialog testing and snapshot verification

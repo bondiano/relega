@@ -21,7 +21,7 @@ sidebar:
 | `ModalBuilder` + `interaction.fields.getTextInputValue(...)` | `#[derive(DiscordModal)]` + `ctx.show_modal(...)` | Декодирование в типизированную структуру с проверкой длины и типов |
 | `REST.put(Routes.applicationCommands(...))` | `sync_commands(&client, app_id, guild_id, router.command_specs())` | Встроенный помаршрутный лимитер (`relega-discord-ratelimit`) сам обрабатывает `429` |
 | `ShardingManager` (`spawn()`) | `ShardGroup` + `ShardPlan` (`relega-discord-gateway`) | Один многопоточный бинарник соблюдает 5-секундные окна `max_concurrency` и сжатие `zstd-stream` |
-| `@discordjs/voice` + `@snazzah/davey` | `relega-discord-voice` (`discord-voice-mls`) + `relega-voice` | Voice Gateway v8, AEAD RTP, **DAVE E2EE MLS** на чистом Rust и голосовые AI-пайплайны |
+| `@discordjs/voice` + `@snazzah/davey` | `relega` (`discord-voice-mls`) + `relega-voice` | Voice Gateway v8, AEAD RTP, **DAVE E2EE MLS** на чистом Rust и голосовые AI-пайплайны |
 
 ## Пример до и после
 
@@ -45,9 +45,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
 ### После (Relega)
 
+Для этого примера нужны `relega-discord` с фичей `reqwest` и `serde_json`.
+
 ```rust
 use std::sync::Arc;
-use relega::discord::prelude::*;
+use std::time::Duration;
+use relega_discord::prelude::*;
 
 #[derive(SlashCommands)]
 enum BotCmd {
@@ -60,7 +63,7 @@ enum BotCmd {
     },
 }
 
-let router = DiscordRouter::new()
+let router = DiscordRouter::<ReqwestTransport>::new()
     .auto_defer(Some(Duration::from_secs(2)), true)
     .hybrid("!", |ctx: Arc<HybridCtx<_>>, cmd: BotCmd| async move {
         match cmd {
@@ -77,5 +80,5 @@ let router = DiscordRouter::new()
 
 1. **Предсказуемая память:** битовая маска `CacheResources` в `relega-discord-cache` не хранит лишние статусы и участников крупных серверов, убирая скачки кучи, характерные для Node.js.
 2. **Устойчивые состояния и расписания:** вместо `setTimeout` и ручной сериализации в Redis подключается `DurableHost` (`SqliteDurableHost`, `PostgresDurableHost` или `RedisDurableHost`), в котором таймеры атомарно переживают рестарт.
-3. **Безопасные `CustomId`:** вместо ручного разбора строк вроде `"ticket:close:42"` макрос `#[derive(CustomId)]` кодирует и валидирует данные кнопок в пределах лимита 100 байт с опциональной HMAC-подписью (`FencedCustomId`).
+3. **Безопасные `CustomId`:** вместо ручного разбора строк вроде `"ticket:close:42"` макрос `#[derive(CustomId)]` кодирует и валидирует данные кнопок в пределах лимита 100 байт с необязательным суффиксом ревизии `@<rev>` (`FencedCustomId`).
 4. **Встроенные AI-агенты и MCP:** тот же Discord-бот подключается к `relega-agent` (`DurableAgentRunner` со стриминговым редактированием, подтверждениями HITL, инструментами MCP и трассировкой OTel) без отдельного микросервиса на Python или Node.js.

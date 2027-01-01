@@ -12,53 +12,71 @@ Processing Telegram updates one-by-one in a single loop breaks down as soon as o
 Every incoming update is mapped by a `session_key` function (`by_chat_and_sender` by default, or `by_chat` / `by_user` / a custom key):
 
 - **Across different keys:** updates run in parallel on a shared Tokio worker pool.
-- **Within the same key:** updates execute strictly one turn at a time in FIFO mailbox order.
+- **Within the same key:** one turn runs at a time. The default mailbox is FIFO. With `.priority(...)`, `Priority::High` runs ahead of queued `Priority::Normal` turns. Each lane preserves FIFO order.
 
 You never need external mutexes or a `sequentialize` middleware to protect session state, and idle actors hold **zero** Tokio tasks in memory.
 
 ## Tuning `Registry` for High Throughput
 
-Configure explicit bounds on `Registry` so load spikes trigger controlled backpressure instead of OOM crashes:
+Both examples run offline. Use the default `relega` features plus `tokio`, and add `tokio` with `rt` and `macros`. Each example starts an empty bot and checks that its registry drains cleanly.
 
 ```rust
 use std::time::Duration;
-use relega::runtime::{
-    EarlyAction, OverflowPolicy, Priority, Registry, by_chat_and_sender,
-};
+use relega::bot::Bot;
+use relega::runtime::{OverflowPolicy, Priority, Registry, by_chat_and_sender};
 
-let actors = Registry::new(program, Session::default)
-    .session_key(by_chat_and_sender)
-    .worker_pool_size(16)                         // shared worker tasks (default: (cpus*2).clamp(4, 64))
-    .max_in_flight(512)                           // global admitted unfinished turns (default: 100)
-    .max_actors(50_000)                           // max resident sessions in RAM (default: 10,000)
-    .mailbox_capacity(32)                         // pending turns per key (default: 32)
-    .idle_timeout(Some(Duration::from_secs(600))) // evict idle sessions after 10 min
-    .overflow_policy(OverflowPolicy::Reject)      // surface RejectReason::Full explicitly
-    .priority(|update| {
-        if update.pre_checkout_query.is_some() {
-            Priority::High
-        } else {
-            Priority::Normal
-        }
-    })
-    .start()?;
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let program = Bot::<(), (), _>::new(());
+    let actors = Registry::new(program, || ())
+        .session_key(by_chat_and_sender)
+        .worker_pool_size(16)
+        .max_in_flight(512)
+        .max_actors(50_000)
+        .mailbox_capacity(32)
+        .idle_timeout(Some(Duration::from_secs(600)))
+        .overflow_policy(OverflowPolicy::Reject)
+        .priority(|update| {
+            if update.pre_checkout_query.is_some() {
+                Priority::High
+            } else {
+                Priority::Normal
+            }
+        })
+        .start()?;
+    assert!(actors.shutdown(Duration::from_secs(5)).await);
+    Ok(())
+}
 ```
+
+Defaults are `(available_parallelism * 2).clamp(4, 64)` workers, 100 unfinished turns, 10,000 resident actors, 32 queued turns per key, and a 30-minute idle timeout. `OverflowPolicy::Reject` returns `RejectReason::Full` for a full mailbox.
 
 ### Drop Unwanted Traffic Before Actors Spawn (`early_filter`)
 
 For high-volume bots (such as public group bots or spam targets), attach `.early_filter(...)` to reject ignored chats, banned users, or irrelevant updates **before** spawning an actor, allocating a mailbox, or querying your session database:
 
 ```rust
-let actors = Registry::new(program, Session::default)
-    .early_filter(|update, deps, _scope| {
-        if let Some(msg) = update.message.as_deref()
-            && deps.blocklist.contains(msg.chat.id)
-        {
-            return EarlyAction::Stop;
-        }
-        EarlyAction::Continue
-    })
-    .start()?;
+use std::collections::HashSet;
+use std::time::Duration;
+use relega::bot::Bot;
+use relega::runtime::{EarlyAction, Registry};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let program = Bot::<(), (), _>::new(HashSet::from([123_i64]));
+    let actors = Registry::new(program, || ())
+        .early_filter(|update, blocked, _scope| {
+            if let Some(msg) = update.message.as_deref()
+                && blocked.contains(&msg.chat.id)
+            {
+                return EarlyAction::Stop;
+            }
+            EarlyAction::Continue
+        })
+        .start()?;
+    assert!(actors.shutdown(Duration::from_secs(5)).await);
+    Ok(())
+}
 ```
 
 For streaming LLM bots, attach `.with_draft_registry(drafts)` so `stopped_message_generation` updates cancel active generation at pre-actor ingress immediately instead of waiting behind an in-flight turn.
@@ -67,14 +85,14 @@ For streaming LLM bots, attach `.with_draft_registry(drafts)` so `stopped_messag
 
 | Aspect | Long Polling (`Polling`) | Webhooks (`relega-axum`) |
 | --- | --- | --- |
-| **Throughput** | Fetches batches of up to 100 updates per `getUpdates` call and fans them out across `Registry` | Telegram pushes concurrently (`max_connections` up to 100, or up to 100,000 on a Local Bot API Server) |
+| **Throughput** | Fetches up to 100 updates per `getUpdates` call, limited by available capacity | `WebhookConfig::max_connections` accepts `1..=100` even with a local Bot API server |
 | **Latency** | Extra RTT per poll cycle when idle; very fast under sustained load | Immediate push delivery with zero idle polling |
 | **Backpressure** | Pauses advancing `offset` / slows `getUpdates` when `max_in_flight` saturates | Returns `503 Service Unavailable` on mailbox/capacity rejection so Telegram retries |
 | **Horizontal scaling** | Single active poller per bot token | Multiple stateless workers behind a load balancer + shared DB or cluster routing |
 
 ### Narrow `allowed_updates` Automatically
 
-Telegram sends every enabled update type you subscribe to. Relega derives `allowed_updates` statically from your assembled `Bot` via `Program::metadata()`, so a bot that only handles commands and callbacks never wastes bandwidth parsing `chat_member` or `message_reaction` noise.
+Relega narrows `allowed_updates` when `Program::metadata()` identifies the update kinds a bot handles. Opaque plugins disable narrowing. Use `.extra_allowed_updates(...)` to include additional kinds or `.allowed_updates(...)` to override inference.
 
 ### Keep Outbound I/O From Blocking Intake
 
@@ -84,7 +102,7 @@ Telegram sends every enabled update type you subscribe to. Relega derives `allow
 
 ## Multi-Bot Hosting in One Process
 
-Running dozens or hundreds of bots on separate runtimes wastes pools and memory. [`relega_tokio::multibot`](https://github.com/bondiano/relega/blob/main/crates/tokio/src/multibot.rs) runs `N` bots inside one shared `(BotId, K)` registry with unified `max_in_flight` limits, dynamic `add_bot` / `remove_bot`, shared `ReqwestTransport` pools via `with_token`, and `relega_axum::multi_bot_webhook_router` (`POST /webhook/{bot_id}`).
+Running dozens or hundreds of bots on separate runtimes wastes pools and memory. [`relega_tokio::multibot`](https://github.com/bondiano/relega/blob/main/crates/tokio/src/multibot.rs) runs `N` bots inside one shared `(BotId, K)` registry with unified `max_in_flight` limits, dynamic `add_bot` / `remove_bot`, shared `ReqwestTransport` pools via `with_token`, and `relega_axum::multi_bot_webhook_router` (`POST /telegram/webhook/{bot_id}`).
 
 ## Scaling Horizontally Across Multiple Nodes
 
@@ -97,7 +115,7 @@ When a single machine is no longer enough, Relega provides two well-defined mult
 
 Inspect hot actors and bottlenecks in production using built-in `Actors` introspection or the live [`relega-observer`](https://github.com/bondiano/relega/blob/main/crates/observer/README.md) TUI:
 
-- `actors.summary()` — active actors, worker tasks, in-flight turns, available capacity.
+- `actors.summary()` reports active and busy actors, in-flight turns, queue depth, and configured limits.
 - `actors.top_by_queue(10)` — keys with the deepest mailbox backlog.
 - `actors.stuck_turns(Duration::from_secs(10))` — turns exceeding your latency SLO.
-- `actors.route_heatmap()` — per-route hit count, errors, and latency breakdown.
+- `actors.route_heatmap()` reports hits, errors, and latency per route when the registry enables `.route_heatmap(true)`.

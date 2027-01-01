@@ -30,7 +30,7 @@ For core bot building blocks, see the focused guides:
 Enable `relega` feature `i18n` (and `fluent` for `.ftl` CLDR pluralization):
 
 - **Transport-agnostic catalogs:** load translations from memory, JSON, TOML, or directories with BCP-47 fallback chains and per-user `UserLocales` overrides.
-- **Compile-time checked macros:** `t!(scope, "welcome.greeting", name = user)` and `t_plural!(scope, "items.count", count)` verify key existence and placeholder arguments against your locale files at build time and emit `include_bytes!` rebuild hooks.
+- **Compile-time checked macros:** `t!(crate = relega, scope, "greeting.welcome", name = user)` and `t_plural!(crate = relega, scope, "items", count, owner = user)` verify key existence and placeholder arguments against your locale files at build time and emit `include_bytes!` rebuild hooks.
 - **Fluent CLDR (`feature = "fluent"`):** `FluentCatalog` supports `.ftl` templates and full CLDR plural rules.
 - **Localized command menus:** integrate `Catalog` as a `CommandLocalizer` for `setMyCommands` and refresh live dialogs in place via `relega_flow::dialog::refresh_all`.
 
@@ -51,7 +51,7 @@ See [`crates/telegram-webapp/README.md`](https://github.com/bondiano/relega/blob
 
 ## Checkpointed broadcasts, multi-bot & metrics
 
-- **Checkpointed broadcasts:** `Broadcast::new(...).checkpoint(store, "id").checkpoint_every(n).run_checked().await` (plus `broadcast_text` / `broadcast_copy`) resumes across crashes with recipient-list fingerprint checks and exclusive locking (enable `relega` feature `storage` for `KvBroadcastCheckpointStore` and `KvScheduleBackend`). Requests with `.allow_paid_broadcast(true)` automatically use the 1000/s `paid_broadcast` lane.
+- **Checkpointed broadcasts:** `Broadcast::new(...).checkpoint(store, "id").checkpoint_every(n).run_checked().await` (plus `broadcast_text` / `broadcast_copy`) resumes across crashes with recipient-list fingerprint checks and exclusive locking (enable `relega` feature `storage` for `KvBroadcastCheckpointStore` and `KvScheduleBackend`). With `RequestQueue` installed, `.allow_paid_broadcast(true)` uses the 1000/s `paid_broadcast` lane unless a rule was selected explicitly.
 - **Multi-bot & Managed Bots:** [`relega_telegram_client::managed_bot`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/src/managed_bot.rs) validates sibling tokens reusing HTTP pools (`with_token`); [`relega_tokio::multibot`](https://github.com/bondiano/relega/blob/main/crates/tokio/src/multibot.rs) hosts N bots in one shared `(BotId, K)` registry (`multi_bot_registry`, `ActiveBot<A>`, `MultiBotPolling`, `MultiBotWebhook`); [`relega_axum::multi_bot_webhook_router`](https://github.com/bondiano/relega/blob/main/crates/axum/src/lib.rs) routes `POST {base}/{bot_id}` with per-bot constant-time secret validation and optional Telegram CIDR `WebhookIpFilter`.
 - **Prometheus metrics & Grafana (`feature = "metrics"`):** exports low-cardinality client RPC, Bot API error code, flood-wait, actor, job, and webhook metrics (`MetricsSink` + `relega-telegram-client/metrics`), matched to [`examples/grafana/relega.json`](https://github.com/bondiano/relega/blob/main/examples/grafana/relega.json).
 - **Reactions:** [`relega_core::reactions`](https://github.com/bondiano/relega/blob/main/crates/core/src/reactions.rs) and [`relega_telegram_client::reactions`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/src/reactions.rs) compute typed reaction diffs/deltas and match `reaction_emoji` / `reaction_custom_emoji`.

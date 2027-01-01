@@ -1,6 +1,6 @@
 ---
 title: "Migrating from Telega (Gleam) to Relega (Rust)"
-description: "This guide documents the deliberate behavioral differences between Telega (telega-gleam 4.0.1) and Relega's static plugin router, along with direct equivalents for Telega…"
+description: "Port Telega routes, guard checks and command arguments to Relega with explicit rule ordering."
 sidebar:
   label: "Migrating from Telega (Gleam)"
 ---
@@ -18,8 +18,20 @@ In **Telega**, `router.on_*` prepends to an internal list so later calls take pr
 Because Relega evaluates top-to-bottom, placing a broad `text` rule ahead of `exact("ping")` **shadows** `exact("ping")`:
 
 ```rust
+use relega::telegram::prelude::*;
+
+async fn fallback_handler(_: Text, ctx: Ctx) -> BotResult {
+    ctx.answer("Try ping").await?;
+    Ok(Change::Handled)
+}
+
+async fn ping_handler(_: Text, ctx: Ctx) -> BotResult {
+    ctx.answer("pong").await?;
+    Ok(Change::Handled)
+}
+
 // Broad rule wins for "ping" too because it is declared first:
-let shadowed = Router::new()
+let shadowed = Router::<(), BotError, Telegram>::new()
     .on(text, fallback_handler)
     .on(exact("ping"), ping_handler);
 ```
@@ -27,8 +39,20 @@ let shadowed = Router::new()
 When migrating from Telega, move broad catch-all handlers to the **bottom** as an explicit fallback:
 
 ```rust
+use relega::telegram::prelude::*;
+
+async fn fallback_handler(_: Text, ctx: Ctx) -> BotResult {
+    ctx.answer("Try ping").await?;
+    Ok(Change::Handled)
+}
+
+async fn ping_handler(_: Text, ctx: Ctx) -> BotResult {
+    ctx.answer("pong").await?;
+    Ok(Change::Handled)
+}
+
 // Exact rule runs first; unrelated text falls through to the explicit fallback:
-let explicit_fallback = Router::new()
+let explicit_fallback = Router::<(), BotError, Telegram>::new()
     .on(exact("ping"), ping_handler)
     .on(text, fallback_handler);
 ```

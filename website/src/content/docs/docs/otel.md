@@ -7,27 +7,33 @@ description: "Isolated OTLP HTTP/protobuf exporter, end-to-end W3C traceparent p
 
 ```toml
 [dependencies]
-relega = { version = "0.1", features = ["otel"] }
+relega = { git = "https://github.com/bondiano/relega.git", features = ["otel"] }
+tracing-subscriber = "0.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ## OTLP HTTP/Protobuf setup
 
-`init_otel_layer` configures `SdkTracerProvider` and `SdkMeterProvider` over `opentelemetry-otlp` (`http-proto` + workspace `reqwest` with `native-tls`, zero `tonic` or C/C++ FFI):
+`init_otel_layer` configures `SdkTracerProvider` and `SdkMeterProvider` over `opentelemetry-otlp` (`http-proto` + workspace `reqwest` with `native-tls`, without a `tonic` transport):
 
 ```rust
 use relega::otel::{OtelConfig, init_otel_layer};
 use tracing_subscriber::prelude::*;
 
-let cfg = OtelConfig::new("support-agent")
-    .with_endpoint("http://127.0.0.1:4318")
-    .with_sample_ratio(1.0);
+#[tokio::main]
+async fn main() -> Result<(), relega::otel::OtelError> {
+    let cfg = OtelConfig::new("support-agent")
+        .with_endpoint("http://127.0.0.1:4318")
+        .with_sample_ratio(1.0);
     // Privacy default: capture_prompt_content is `false`.
 
-let (otel_layer, otel_guard) = init_otel_layer(cfg)?;
-tracing_subscriber::registry().with(otel_layer).init();
+    let (otel_layer, otel_guard) = init_otel_layer(&cfg)?;
+    tracing_subscriber::registry().with(otel_layer).init();
 
-// On graceful shutdown, flush pending spans and metrics:
-otel_guard.shutdown();
+    // On graceful shutdown, flush pending spans and metrics:
+    otel_guard.shutdown();
+    Ok(())
+}
 ```
 
 ## End-to-end W3C `traceparent` propagation

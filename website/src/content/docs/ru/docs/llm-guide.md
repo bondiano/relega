@@ -1,6 +1,6 @@
 ---
 title: "Гайд по Relega для LLM"
-description: "Справочник для ИИ-ассистентов и разработчиков, пишущих идиоматичный Rust-код на Relega (MSRV 1.94, edition 2024, #![forbid(unsafecode)])."
+description: "Справочник для ИИ-ассистентов и разработчиков, пишущих идиоматичный Rust-код на Relega (MSRV 1.94, edition 2024, #![forbid(unsafe_code)])."
 sidebar:
   label: "Гайд для LLM и генерации кода"
 ---
@@ -17,12 +17,14 @@ use relega::telegram::prelude::*; // Telegram-боты (ядро + стек Tele
 // use relega::omni::prelude::*;    // Общие Omni-Channel боты (Telegram + Discord + Web)
 // use relega::web::prelude::*;     // Axum WebSocket + TopicHub акторы
 // use relega::core::prelude::*;    // Строго нейтральное `#![no_std]`-ядро
-// use relega::prelude::*;          // Общая безконфликтная прелюдия (ядро + общие слои + модули фасадов)
+// use relega::prelude::*;          // Общая бесконфликтная прелюдия (ядро + общие слои + модули фасадов)
 ```
+
+Для примеров с polling ниже включите фичу `tokio` в дополнение к стандартным фичам `relega`.
 
 ## 2. Роутинг, команды, callback-данные и `Ctx`
 
-- Маршруты проверяются **в порядке объявления** (побеждает первое совпадение). Комбинируйте матчеры и предикаты операторами `&`, `|`, `!` (например, `text() & private()`, `(command("a") | command("b")) & !is_reply()`).
+- Маршруты проверяются **в порядке объявления** (побеждает первое совпадение). Комбинируйте матчеры и предикаты операторами `&`, `|`, `!` (например, `text() & private()`, `(command("a") | command("b")) & !private()`).
 - Выводите `#[derive(BotCommands)]` (по умолчанию использует `::relega`, указывать `crate = relega` не нужно) и подключайте через `.on(bot_commands::<Cmd>(), ok_handler)` вместе с `.layer(default_command_usage_layer())` (или `.on_result(bot_commands::<Cmd>(), ok_handler, err_handler)` для собственной обработки ошибок).
 - `Polling` и `WebhookHandle` сами помещают `BotFullInfo` в `TurnScope`, поэтому `command("help")` и `bot_commands::<Cmd>()` в группах автоматически принимают `/help@this_bot` и отклоняют `/help@other_bot`.
 - Извлекайте `ctx: Ctx` (`Ctx<A = Telegram>`) в обработчиках ради ленивых вызовов `IntoFuture` (`ctx.answer(...)`, `ctx.reply(...)`, `ctx.edit_text(...)`, `ctx.answer_toast(...)`, `ctx.answer_alert(...)`, `ctx.delete()`, `ctx.copy_here()`), которые принимают обычные строки, `text![...]` (`StyledText`) или `RenderedText`, и возвращайте `BotResult<S>` (`Result<Change<S>, BotError>`), чтобы оператор `?` работал без `.map_err(...)`.
@@ -33,7 +35,7 @@ use relega::telegram::prelude::*; // Telegram-боты (ядро + стек Tele
 
 ## 3. Форматирование и Rich-сообщения
 
-- Собирайте вложенный форматированный текст через `relega::telegram::format::StyledText` или макрос `relega::telegram::text![]` (`bold`, `italic`, `underline`, `strike`, `spoiler`, `code`, `pre`, `link`, `mention`, `text_mention`, `custom_emoji`, `date_time`, `quote`, `expandable_quote`).
+- Собирайте вложенный форматированный текст через `relega::telegram::format::StyledText` или макрос `relega::telegram::text![]` (`bold`, `italic`, `underline`, `strikethrough`, `spoiler`, `code`, `pre`, `link`, `mention`, `text_mention`, `custom_emoji`, `date_time`, `blockquote`, `expandable_blockquote`).
 - Разбирайте входящую или внешнюю разметку через `relega::telegram::format::html::parse` и `relega::telegram::format::markdown_v2::parse`.
 - Экспортируйте входящие сообщения Telegram обратно в разметку через `MessageTextExt`: `msg.to_styled_text()`, `msg.to_html()`, `msg.to_markdown_v2()`.
 - Собирайте блоки `InputRichMessage` из Bot API 10.x через `relega::telegram::rich::RichMessage` (заголовки, абзацы, таблицы, списки и чек-листы, цитаты с указанием автора, формулы, раскрываемые блоки, кнопки) и прикрепляйте локальные или байтовые файлы через `relega::telegram::client::rich::RichMessageUploads`.
@@ -60,7 +62,7 @@ use relega::telegram::prelude::*; // Telegram-боты (ядро + стек Tele
 
 ## 7. Локализация и веб-проверки
 
-- Используйте `relega_i18n::t!(tr, "key", name = user)` для проверки ключей и плейсхолдеров на этапе компиляции (поддерживаются файлы TOML, JSON и FTL); для `FluentCatalog` с полной CLDR-плюрализацией включите фичу `fluent` у `relega-i18n`.
+- Используйте `relega_i18n::t!(scope, "key", name = user)` для проверки ключей и плейсхолдеров на этапе компиляции (по умолчанию файлы TOML, JSON и FTL в `locales/`); для `FluentCatalog` с полной CLDR-плюрализацией включите фичу `fluent` у `relega-i18n`.
 - Проверяйте `initData` для Mini Apps через `relega_telegram_webapp::BotSecretVerifier` / `ThirdPartyVerifier`, а callback-данные Telegram Login Widget через `relega_telegram_webapp::login_widget::LoginWidgetVerifier`.
 
 ## 8. Паттерны тестирования

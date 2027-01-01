@@ -16,26 +16,48 @@ Bot API 10.5 добавляет нативный стриминг чернови
 
 Как схема избегает дедлока: пока актор чата удерживает собственный ход в mailbox и отправляет дельты `sendMessageDraft` каждые 250 мс, `Registry` перехватывает `stopped_message_generation` на входе и сразу подаёт сигнал в `DraftRegistry`, не дожидаясь очереди mailbox.
 
+Включите фичу `tokio` у `relega` и запустите реестр в рантайме Tokio. Передайте полученный `actors` в polling или webhook.
+
+Задайте `BOT_TOKEN`. Каждый фрагмент настройки поместите в функцию, которая возвращает `Result<(), Box<dyn std::error::Error + Send + Sync>>`, и завершите её выражением `Ok(())`.
+
 ```rust
-use relega::telegram::client::stream::{DraftTarget, stream_draft};
+use relega::telegram::prelude::*;
+use relega::telegram::client::stream::{DraftTarget, chunks_from_vec, stream_draft};
 use relega::runtime::{DraftRegistry, Registry, TokioStreamClock};
 
-let drafts = DraftRegistry::new();
-let actors = Registry::new(program, Session::default)
-    .with_draft_registry(drafts.clone())
-    .start()?;
+async fn draft(_: Command, Res(drafts): Res<DraftRegistry>, ctx: Ctx) -> BotResult {
+    let Some(ChatId::Id(chat_id)) = ctx.chat_id() else {
+        return Ok(Change::Pass);
+    };
+    let active = drafts.start(DraftTarget::new(*chat_id));
+    let chunks = chunks_from_vec(vec!["Hello".into(), " world!".into()]);
+    stream_draft(
+        ctx.api(),
+        active.target(),
+        chunks,
+        &TokioStreamClock::new(),
+        &active.signal(),
+        &active.config(),
+    )
+    .await?;
+    Ok(Change::Handled)
+}
 
-// Внутри асинхронного обработчика:
-let active = drafts.start(DraftTarget::new(chat_id));
-stream_draft(
-    &api,
-    active.target(),
-    token_stream,
-    &TokioStreamClock::new(),
-    &active.signal(),
-    &active.config(),
-)
-.await?;
+struct Deps(Telegram, DraftRegistry);
+impl Provides<Telegram> for Deps {
+    fn provide(&self) -> &Telegram { &self.0 }
+}
+impl Provides<DraftRegistry> for Deps {
+    fn provide(&self) -> &DraftRegistry { &self.1 }
+}
+
+let drafts = DraftRegistry::new();
+let api = telegram(std::env::var("BOT_TOKEN")?)?;
+let program = Bot::new(Deps(api, drafts.clone()))
+    .plugin(Router::new().on(command("draft"), draft));
+let actors = Registry::new(program, || ())
+    .with_draft_registry(drafts)
+    .start()?;
 ```
 
 - Используйте `stream_rich_draft` для потоковой отправки структурированных блоков [`RichMessage`](/relega/ru/docs/replies/#structured-rich-messages).
@@ -48,17 +70,19 @@ stream_draft(
 
 ```rust
 use relega::telegram::prelude::*;
-use relega::telegram::client::requests::SendRichMessage;
 
-let doc = RichMessage::new()
-    .heading("Order #42")
-    .paragraph(text!["Status: ", bold("Confirmed")])
-    .table(["Item", "Qty"], [["Espresso", "2"], ["Croissant", "1"]])
-    .checklist([(true, "Paid"), (false, "Delivered")])
-    .buttons([callback_button("Track", "order:track:42")?])
-    .build();
+async fn order(api: &Telegram, chat_id: i64) -> Result<(), BotError> {
+    let doc = RichMessage::new()
+        .heading("Order #42")
+        .paragraph(text!["Status: ", bold("Confirmed")])
+        .table(["Item", "Qty"], [["Espresso", "2"], ["Croissant", "1"]])
+        .checklist([(true, "Paid"), (false, "Delivered")])
+        .buttons([callback_button("Track", "order:track:42")?])
+        .build();
 
-api.execute(SendRichMessage::new(chat_id, doc)).await?;
+    api.execute(SendRichMessage::new(chat_id, doc)).await?;
+    Ok(())
+}
 ```
 
 Для вложения локальных файлов или буферов байтов через `attach://` внутри rich-блоков фото или документов используйте [`relega::telegram::client::rich::RichMessageUploads`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/src/rich.rs).

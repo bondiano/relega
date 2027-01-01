@@ -3,11 +3,12 @@ title: "Bidirectional Model Context Protocol (MCP)"
 description: "Connect Relega agents to external MCP servers with fail-closed HITL policies and non-persisted credentials, or expose Relega actors as a read-only-by-default MCP server."
 ---
 
-[`relega-mcp`](https://github.com/bondiano/relega/blob/main/crates/mcp/README.md) provides both an **MCP Client** (`McpClientPool`) and an **MCP Server** (`RelegaMcpServer`) built on the official Rust SDK [`rmcp`](https://crates.io/crates/rmcp) (`Apache-2.0`, pure-Rust `native-tls` without `tonic` bloat).
+[`relega-mcp`](https://github.com/bondiano/relega/blob/main/crates/mcp/README.md) provides both an **MCP Client** (`McpClientPool`) and an **MCP Server** (`RelegaMcpServer`) built on the official Rust SDK [`rmcp`](https://crates.io/crates/rmcp) (`Apache-2.0`, `reqwest` + `native-tls` without `tonic`).
 
 ```toml
 [dependencies]
-relega = { version = "0.1", features = ["mcp-client", "mcp-server"] }
+relega = { git = "https://github.com/bondiano/relega.git", features = ["mcp-client", "mcp-server"] }
+axum = "0.8"
 ```
 
 ## MCP Client (`McpClientPool`)
@@ -17,25 +18,21 @@ Connect Relega durable agents to remote **Streamable HTTP** MCP servers, local *
 ```rust
 use std::sync::Arc;
 use relega::agent::ToolRegistry;
-use relega::mcp::{McpClientPool, McpClientServerConfig, PerUserCredentialStore};
+use relega::mcp::{McpClientPool, McpClientServerConfig, McpError, PerUserCredentialStore};
 
-let creds = Arc::new(PerUserCredentialStore::new());
-let pool = McpClientPool::new().with_credential_provider(creds);
-
-pool.connect(McpClientServerConfig::streamable_http(
-    "github",
-    "https://mcp.example.com/mcp",
-))
-.await?;
-
-pool.connect(McpClientServerConfig::stdio(
-    "local-fs",
-    "npx",
-    vec!["-y".into(), "@modelcontextprotocol/server-filesystem".into()],
-))
-.await?;
-
-let tools = pool.register_into(ToolRegistry::new());
+async fn connect_tools(
+    server_url: &str,
+    local_program: &str,
+    local_args: Vec<String>,
+    creds: Arc<PerUserCredentialStore>,
+) -> Result<ToolRegistry, McpError> {
+    let pool = McpClientPool::new().with_credential_provider(creds);
+    pool.connect(McpClientServerConfig::streamable_http("remote", server_url))
+        .await?;
+    pool.connect(McpClientServerConfig::stdio("local", local_program, local_args))
+        .await?;
+    Ok(pool.register_into(ToolRegistry::new()))
+}
 ```
 
 ### Security invariants on remote tools
@@ -51,30 +48,34 @@ Expose Relega's operational and human-escalation capabilities to external AI cli
 
 ```rust
 use std::sync::Arc;
-use relega::mcp::{McpServerConfig, OmniRuntimeNotifyBridge, RelegaMcpServer};
+use relega::mcp::{
+    ActorInspectBridge, HumanBridge, McpServerConfig, NotifyBridge, RelegaMcpServer,
+};
 
-let config = McpServerConfig::default()
-    .with_bearer_token(std::env::var("MCP_BEARER_TOKEN")?);
-
-let mcp_server = RelegaMcpServer::new(config)
-    .with_inspector(actor_inspect_bridge)
-    .with_human_bridge(human_hitl_bridge)
-    .with_notify_bridge(Arc::new(OmniRuntimeNotifyBridge::new(omni_runtime)));
-
-// Mount on an existing Axum router at POST /mcp:
-let app = axum::Router::new().merge(mcp_server.axum_router("/mcp"));
-
-// Or serve directly over stdin/stdout for local desktop clients:
-// mcp_server.serve_stdio().await?;
+fn mcp_routes(
+    inspector: Arc<dyn ActorInspectBridge>,
+    human: Arc<dyn HumanBridge>,
+    notifier: Arc<dyn NotifyBridge>,
+) -> Result<axum::Router, std::env::VarError> {
+    let config = McpServerConfig::default()
+        .with_bearer_token(std::env::var("MCP_BEARER_TOKEN")?);
+    let server = RelegaMcpServer::new(config)
+        .with_inspector(inspector)
+        .with_human_bridge(human)
+        .with_notify_bridge(notifier);
+    Ok(server.axum_router("/mcp"))
+}
 ```
+
+Pass `Arc::new(OmniRuntimeNotifyBridge::new(omni_runtime))` as the notifier for a shared `Arc<OmniRuntime<_, _>>`. For a local process, call `server.serve_stdio().await?` instead of mounting the HTTP router.
 
 ### Built-in server tools & safety defaults
 
 | Built-in tool | Purpose | Default policy |
 | --- | --- | --- |
-| `relega_inspect_actor` | Read live actor state snapshot with automatic `redact_sensitive_json` secret scrubbing | Read-only (enabled by default) |
-| `relega_ask_human` | Push a HITL question card to a Telegram/Discord/Web user and await their reply with timeout | Requires `HumanBridge` |
-| `relega_notify` | Proactively notify a user or linked account through `OmniRuntime::push` | Gated by `allow_mutations` |
+| `relega_inspect_actor` | Read live actor state snapshot with automatic `redact_sensitive_json` secret scrubbing | Read-only, requires `ActorInspectBridge` |
+| `relega_ask_human` | Push a HITL question card to a Telegram/Discord/Web user and await their reply with timeout | Requires `HumanBridge` and either `allow_ask_human` or `allow_mutations` |
+| `relega_notify` | Proactively notify a user or linked account through `OmniRuntime::push` | Requires `NotifyBridge` and `allow_mutations` |
 | Custom actor tools | Registered via `register_tool(McpActorToolSpec, handler)` | Mutation flag checked per tool |
 
 - **Read-only by default (`allow_mutations = false`):** mutating tools are denied unless the operator explicitly opts in.

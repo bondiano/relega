@@ -15,16 +15,19 @@ Relega предлагает два лёгких способа вести мно
 
 ```rust
 use std::time::Duration;
-use relega::bot::{Change, Context};
+use relega::telegram::prelude::*;
 use relega::wait::wait_text;
 
-async fn ask_name(ctx: Context<'_, Session, Deps>) -> Result<Change<Session>, BotError> {
-    ctx.deps.send_text("What is your name?").await?;
-    ctx.wait().arm::<BotError>(
+async fn ask_name(_: Command, wait: WaitHandle<String, Telegram>, ctx: Ctx) -> BotResult<String> {
+    ctx.answer("What is your name?").await?;
+    wait.arm::<BotError>(
         wait_text()
-            .then(|name: String, next_ctx: Context<'_, Session, Deps>| async move {
-                next_ctx.deps.send_text(format!("Hello, {name}!")).await?;
-                Ok(Change::Set(Session { name }))
+            .then(|name: String, next: Context<'_, String, Telegram>| {
+                let reply = Ctx::<Telegram>::from_context(&next, next.update);
+                async move {
+                    reply.answer(format!("Hello, {name}!")).await?;
+                    Ok(Change::Set(name))
+                }
             })
             .timeout(Duration::from_secs(60)),
     );
@@ -70,7 +73,7 @@ async fn ask_name(ctx: Context<'_, Session, Deps>) -> Result<Change<Session>, Bo
 
 ```rust
 use relega_core::scene;
-use relega_core::scene::Transition::{Go, Pass, Stay};
+use relega_core::scene::Transition::{Go, Stay};
 
 scene! {
     #[derive(Debug, PartialEq)]
@@ -92,7 +95,6 @@ scene! {
 Для Telegram-сцен (и сцен с собственными типами событий), чьим обработчикам требуются асинхронный I/O, middleware и проверки прав, выведите `#[derive(Scene)]` и привяжите маршруты каждой стадии через `impl_scene!`:
 
 ```rust
-use relega::{BotCommands, Scene, impl_scene};
 use relega::telegram::prelude::*;
 
 #[derive(Scene, Default, Clone)]
@@ -100,27 +102,27 @@ use relega::telegram::prelude::*;
 enum Media {
     #[default]
     Idle,
-    Upload { album: String, owner: i64 },
-    ConfirmClear { collection_id: i64, revision: i64 },
+    Upload,
 }
 
-let feature = impl_scene! {
-    Media {
-        Idle => {
-            bot_commands::<AdminCommand>() => start_upload else ignore_args,
-            exact("Remove all") => ask_clear,
-        },
-        Upload => {
-            album => save_album,
-            photo => save_photo,
-        },
-        ConfirmClear => {
-            callback_codec(clear_yes_codec()) => confirm_clear,
-        },
+async fn start_upload(_: Command, ctx: Ctx) -> BotResult<Media> {
+    ctx.answer("Send a photo").await?;
+    Ok(Change::Set(Media::Upload))
+}
+
+async fn received(_: Photo, ctx: Ctx) -> BotResult<Media> {
+    ctx.answer("Photo received").await?;
+    Ok(Change::Set(Media::Idle))
+}
+
+fn media_routes() -> impl Plugin<Media, BotError, Telegram> {
+    impl_scene! {
+        Media {
+            Idle => { command("media") => start_upload, },
+            Upload => { photo => received, },
+        }
     }
 }
-.authorize(media_access, no_rights)
-.layer(audit);
 ```
 
 - `#[derive(Scene)]` генерирует `enum` стадий `MediaStage` без полей: `session.stage()` выбирает активную стадию без клонирования полей вариантов.

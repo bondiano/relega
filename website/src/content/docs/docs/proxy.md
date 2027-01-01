@@ -11,9 +11,11 @@ When deploying behind corporate firewalls, egress gateways, or regions with rest
 
 `ReqwestTransport::builder(token).build_with(http)` accepts a configured `reqwest::ClientBuilder` while preserving Relega's security invariants (no redirects, no `Referer`, no verbose wire logging that could expose the bot token, and `retry::never()` so `RetryPolicy` owns retries):
 
+Use the dependencies shown in the SOCKS5 section below. The HTTP example also reads `PROXY_PASSWORD`. Set `BOT_TOKEN`. Run each setup snippet inside a function returning `Result<(), Box<dyn std::error::Error + Send + Sync>>` and finish with `Ok(())`.
+
 ```rust
 use std::time::Duration;
-use relega::{ReqwestTransport, Telegram};
+use relega::telegram::{ReqwestTransport, Telegram};
 
 let proxy = reqwest::Proxy::all("http://proxy.internal:8080")?
     .basic_auth("bot-egress", &std::env::var("PROXY_PASSWORD")?);
@@ -38,13 +40,16 @@ Cloning `api` (or creating sibling bot clients via `api.transport().with_token(o
 
 ```toml
 [dependencies]
-relega = "0.1"
+relega = { git = "https://github.com/bondiano/relega.git" }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "socks"] }
 ```
 
 Then pass `reqwest::Proxy::all("socks5h://127.0.0.1:1080")` into `build_with`:
 
 ```rust
+use relega::telegram::{ReqwestTransport, Telegram};
+
+let token = std::env::var("BOT_TOKEN")?;
 let proxy = reqwest::Proxy::all("socks5h://127.0.0.1:1080")?;
 let transport = ReqwestTransport::builder(token)
     .build_with(reqwest::Client::builder().tls_backend_native().proxy(proxy))?;
@@ -58,6 +63,9 @@ Use `socks5h://` rather than `socks5://` whenever local DNS is blocked or censor
 By default `reqwest::Client::builder()` respects `HTTPS_PROXY` / `ALL_PROXY` environment variables. To explicitly ignore ambient environment proxies (for example when connecting to a loopback mock server or sidecar), call `.no_proxy()`:
 
 ```rust
+use relega::telegram::ReqwestTransport;
+
+let token = std::env::var("BOT_TOKEN")?;
 let transport = ReqwestTransport::builder(token)
     .build_with(reqwest::Client::builder().tls_backend_native().no_proxy())?;
 ```
@@ -69,6 +77,9 @@ let transport = ReqwestTransport::builder(token)
 If your egress proxy terminates TLS with a private root CA, install the certificate on the `reqwest::ClientBuilder`:
 
 ```rust
+use relega::telegram::ReqwestTransport;
+
+let token = std::env::var("BOT_TOKEN")?;
 let pem = std::fs::read("/etc/ssl/certs/corp-root.pem")?;
 let cert = reqwest::Certificate::from_pem(&pem)?;
 
@@ -76,7 +87,7 @@ let transport = ReqwestTransport::builder(token)
     .build_with(
         reqwest::Client::builder()
             .tls_backend_native()
-            .add_root_certificate(cert)
+            .tls_certs_merge([cert])
             .proxy(reqwest::Proxy::all("http://proxy.internal:8080")?),
     )?;
 ```
@@ -86,6 +97,9 @@ let transport = ReqwestTransport::builder(token)
 Instead of tunneling through a proxy, you can also run Telegram's official Local Bot API Server (which removes the 20 MiB download / 50 MiB upload limit and supports local file paths) and point Relega at it:
 
 ```rust
+use relega::telegram::{ReqwestTransport, Telegram};
+
+let token = std::env::var("BOT_TOKEN")?;
 let transport = ReqwestTransport::builder(token)
     .base_url("http://127.0.0.1:8081")
     .build()?;

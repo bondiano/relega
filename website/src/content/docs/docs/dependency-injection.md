@@ -24,41 +24,43 @@ Define a dependency struct for your bot's shared resources (database pool, Teleg
 
 ```rust
 use relega::telegram::prelude::*;
+use std::sync::Arc;
+use std::collections::HashMap;
+
+type Bookings = Arc<HashMap<i64, Vec<String>>>;
 
 #[derive(Clone)]
 struct AppDeps {
     api: Telegram,
-    db: DbPool,
-    i18n: Catalog,
+    db: Bookings,
 }
 
 impl Provides<Telegram> for AppDeps {
     fn provide(&self) -> &Telegram { &self.api }
 }
-impl Provides<DbPool> for AppDeps {
-    fn provide(&self) -> &DbPool { &self.db }
-}
-impl Provides<Catalog> for AppDeps {
-    fn provide(&self) -> &Catalog { &self.i18n }
+impl Provides<Bookings> for AppDeps {
+    fn provide(&self) -> &Bookings { &self.db }
 }
 ```
 
 Any handler anywhere in your router, scene, or mounted plugin can extract just the services it needs via `Res<T>` (and `Ctx`, which extracts from `Provides<Telegram>` automatically):
 
+Put this handler in the same module as `AppDeps` and `Bookings`.
+
 ```rust
-async fn my_bookings(Res(db): Res<DbPool>, ctx: Ctx) -> BotResult {
+async fn my_bookings(_: Command, Res(db): Res<Bookings>, ctx: Ctx) -> BotResult {
     let Some(user_id) = ctx.sender_id() else {
         return Ok(Change::Pass);
     };
-    let bookings = db.list_bookings(user_id).await?;
-    ctx.answer(format_bookings(&bookings)).await?;
+    let bookings = db.get(&user_id).map(Vec::as_slice).unwrap_or_default();
+    ctx.answer(format!("Bookings: {}", bookings.len())).await?;
     Ok(Change::Handled)
 }
 ```
 
 - **Adding a new service never breaks unrelated handlers.** Only handlers that extract `Res<NewService>` care about `Provides<NewService>`.
 - **Zero-boilerplate single-service bots:** `impl<T> Provides<T> for T` is built in, so `Bot::new(api)` satisfies `Provides<Telegram>` with no wrapper struct.
-- **Compile-time diagnostics:** mounting a plugin that needs `Res<DbPool>` onto a `Bot` whose `Deps` does not implement `Provides<DbPool>` produces a targeted compiler error naming the missing service.
+- **Compile-time diagnostics:** mounting a plugin that needs `Res<Bookings>` onto a `Bot` whose `Deps` does not implement `Provides<Bookings>` produces a targeted compiler error naming the missing service.
 
 :::tip
 Need two distinct services of the same underlying type (for example a read-only replica pool and a primary write pool)? Wrap them in distinct newtypes (`struct ReadDb(Pool)` and `struct WriteDb(Pool)`) and implement `Provides` for each.
@@ -70,52 +72,51 @@ Instead of repeating `if !is_admin(user)` checks inside handlers — or forgetti
 
 ```rust
 use relega::telegram::prelude::*;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+type Permissions = Arc<BTreeMap<i64, i64>>;
 
 struct MediaAdmin {
     collection_id: i64,
 }
 
-enum Denial {
-    MissingRight,
-    Expired,
+async fn media_access(
+    (Res(perms), ctx): (Res<Permissions>, Ctx),
+) -> Result<Access<MediaAdmin, ()>, BotError> {
+    let collection = ctx.sender_id().and_then(|id| perms.get(&id));
+    Ok(match collection {
+        Some(&collection_id) => Access::Allow(MediaAdmin { collection_id }),
+        None => Access::Deny(()),
+    })
 }
 
-async fn media_access(Res(perms): Res<Permissions>, ctx: Ctx) -> Result<Access<MediaAdmin, Denial>, BotError> {
-    let Some(user_id) = ctx.sender_id() else {
-        return Ok(Access::Deny(Denial::MissingRight));
-    };
-    match perms.collection_for(user_id).await? {
-        Some(collection_id) => Ok(Access::Allow(MediaAdmin { collection_id })),
-        None => Ok(Access::Deny(Denial::MissingRight)),
-    }
-}
-
-async fn no_rights(reason: Denial, ctx: Ctx) -> BotResult {
-    let msg = match reason {
-        Denial::MissingRight => "No media permissions",
-        Denial::Expired => "Confirmation expired",
-    };
-    ctx.answer_alert(msg).await?;
+async fn no_rights(_: (), ctx: Ctx) -> BotResult {
+    ctx.answer("No media permissions").await?;
     Ok(Change::Handled)
 }
 
-async fn clear_collection(admin: Grant<MediaAdmin>, ctx: Ctx) -> BotResult {
-    // Unreachable unless `media_access` returned `Access::Allow` on THIS turn.
+async fn show_collection(_: Command, admin: Grant<MediaAdmin>, ctx: Ctx) -> BotResult {
     let collection_id = admin.collection_id;
-    ctx.answer(format!("Cleared collection #{collection_id}")).await?;
+    ctx.answer(format!("Collection #{collection_id}")).await?;
     Ok(Change::Handled)
 }
 
-let admin_routes = Router::new()
-    .on(command("clear"), clear_collection)
-    .authorize(media_access, no_rights);
+fn admin_routes<D>() -> impl Plugin<(), BotError, D>
+where
+    D: Provides<Telegram> + Provides<Permissions> + Sync,
+{
+    Router::new()
+        .on(command("collection"), show_collection)
+        .authorize(media_access, no_rights)
+}
 ```
 
 Key invariants enforced by the type system:
 
-1. **Handlers requiring `Grant<MediaAdmin>` cannot be mounted outside `.authorize(...)`.** Attempting to register `clear_collection` without a matching authorization guard fails to compile.
-2. **Grants cannot leak across turns.** `Grant<T>` is `!Sync` and `!Clone` with a private payload accessed via `Deref` or `.get()`, so attempting to store `Grant<MediaAdmin>` inside a `Session: Sync` struct fails to compile (verified in `tests/compile_fail`).
-3. **Denial is terminal.** When `media_access` returns `Access::Deny(reason)`, `on_deny` runs and dispatch stops — control never falls through to lower-priority routes.
+1. **Handlers requiring `Grant<MediaAdmin>` cannot be mounted outside `.authorize(...)`.** Attempting to register `show_collection` without a matching authorization guard fails to compile.
+2. **Grants cannot leak across turns.** `Grant<T>` is `!Sync` and `!Clone` with a private payload accessed via `Deref` or `.get()`, so attempting to store `Grant<MediaAdmin>` inside a `Session: Sync` struct fails to compile (verified in [`router.rs`](https://github.com/bondiano/relega/blob/main/crates/core/src/router.rs)).
+3. **Denial ends route selection.** On `Access::Deny(())`, `no_rights` runs and the protected handler is skipped. Returning `Change::Handled` here also stops the plugin chain.
 
 ## Custom per-turn extractors (`FromContext`)
 
@@ -137,4 +138,4 @@ impl<S, D: Sync> FromContext<S, D, Update> for UpdateId {
 
 ## Testing with stubbed dependencies
 
-Because plugins depend on traits (`Execute<SendMessage>`, `Provides<DbPool>`) rather than concrete network clients, tests assemble the exact same `Router` / `Bot` with fake services and a local recording client — see [Testing Guide](/relega/docs/testing/) and [`examples/admin_feature/admin.rs`](https://github.com/bondiano/relega/blob/main/examples/admin_feature/admin.rs).
+Because plugins depend on traits (`Execute<SendMessage>`, `Provides<Bookings>`) rather than concrete network clients, tests assemble the exact same `Router` / `Bot` with fake services and a local recording client — see [Testing Guide](/relega/docs/testing/) and [`examples/admin_feature/admin.rs`](https://github.com/bondiano/relega/blob/main/examples/admin_feature/admin.rs).

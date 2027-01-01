@@ -100,8 +100,10 @@ body.relega-landing {
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;
-  height: 44px;
-  padding: 0 0.45rem 0 0.78rem;
+  min-height: 44px;
+  max-width: 100%;
+  padding: 0.4rem 0.45rem 0.4rem 0.78rem;
+  overflow-wrap: anywhere;
   border-radius: 7px;
   border: 1px solid #3c424f;
   background: #13151a;
@@ -119,6 +121,7 @@ body.relega-landing {
 
 .hero-install-copy {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   justify-content: center;
   width: 28px;
@@ -1402,10 +1405,6 @@ body.relega-landing {
   }
   .hero-actions {
     gap: 0.5rem;
-  }
-  .hero-install-rail {
-    max-width: 100%;
-    overflow-x: auto;
   }
   .hero-blueprint-folio {
     padding: 2.4rem 1rem 1.6rem;

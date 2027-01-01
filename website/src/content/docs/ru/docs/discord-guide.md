@@ -1,6 +1,6 @@
 ---
 title: "Стек Discord API v10"
-description: "В Relega встроен собственный стек Discord API v10 (#![forbid(unsafecode)], без сторонних клиентов Discord). Он построен по той же схеме, что и стек Telegram Bot API…"
+description: "Discord API v10 в Relega. Сгенерированные типы REST и события Gateway, взаимодействия, голос, активности и шардинг."
 ---
 
 В Relega встроен собственный стек **Discord API v10** (`#![forbid(unsafe_code)]`, без сторонних клиентов Discord). Он построен по той же схеме, что и стек Telegram Bot API 10.5: кодогенерация `#![no_std]`, автоматы Sans-I/O и строгая изоляция зависимостей в workspace.
@@ -20,7 +20,7 @@ description: "В Relega встроен собственный стек Discord A
 - **Типизированные Snowflake (`Snowflake`, `GuildId`, `ChannelId`, `UserId`, `MessageId`, `RoleId`, `InteractionId`, `ApplicationId`, `WebhookId`, `EmojiId`)**: читаются из строкового и числового JSON, извлекают метку времени и номер шарда `(guild_id >> 22) % num_shards`.
 - **Трёхсостоянный `Patch<T>`**: различает `Unchanged` (поле не отправляется), `Clear` (`null`) и `Set(T)`, чтобы `PATCH`-запросы случайно не затирали данные.
 - **Битовые флаги**: `Permissions`, `GatewayIntents` (включая проверку `PRIVILEGED`), `MessageFlags` (`EPHEMERAL`, `SUPPRESS_EMBEDS`, `IS_COMPONENTS_V2`).
-- **Билдеры и валидатор Components V2 / Modals V2**: `container`, `section`, `text_display`, `separator`, `media_gallery`, `action_row`, `button`, `link_button`, `modal_label`, `modal_text_input` и `validate_v2_tree` с проверкой лимитов 40 компонентов и 4000 символов.
+- **Билдеры и валидатор Components V2 / Modals V2**: `container`, `section`, `text_display`, `separator`, `action_row`, `button`, `link_button`, `modal_label`, `modal_text_input` и `validate_v2_tree` с проверкой лимитов 40 компонентов и 4000 символов.
 
 ## Независимый от транспорта REST и Sans-I/O лимитер
 
@@ -51,7 +51,7 @@ description: "В Relega встроен собственный стек Discord A
   - Sans-I/O автомат Voice Gateway v8 (`Identify` с `max_dave_protocol_version: 1`, heartbeat v8 с `seq_ack`, `Ready`, `SelectProtocol`, `SessionDescription`, `Speaking`, `Resume`, опкоды DAVE MLS `21..=31`, код закрытия `4017 DaveRequired`).
   - 74-байтный кодек UDP IP Discovery, AEAD-шифрование RTP (`aead_xchacha20_poly1305_rtpsize` и `aead_aes256_gcm_rtpsize`, устаревший `xsalsa20_*` отклоняется) и пакетизатор Opus (кадры по 20 мс и серия из 5 кадров тишины).
   - Кодек медиакадров DAVE v1 (маркер `0xFAFA`, ULEB128 nonce, проверка 8-байтного тега AES-128-GCM за постоянное время) и трейт `DaveSession` для подключения MLS-движка.
-  - Клиент **Lavalink v4** на чистом Rust без C/FFI: REST (`/v4/loadtracks`, `/v4/sessions/{id}/players/{guild}`, `/v4/info`) и WebSocket-поток событий (`ready`, `playerUpdate`, `stats`, `event`).
+  - Клиент **Lavalink v4** на чистом Rust: REST (`/v4/loadtracks`, `/v4/sessions/{id}/players/{guild}`, `/v4/info`) и WebSocket-поток событий (`ready`, `playerUpdate`, `stats`, `event`).
 - **`relega-discord-activities`** (`features = ["discord-activities"]`): OAuth2 с PKCE `S256` (RFC 7636), регистрация `PRIMARY_ENTRY_POINT` (`type: 4`), ответ `LAUNCH_ACTIVITY` (`type: 12`) и проверка источника `https://<app_id>.discordsays.com`.
 - **`relega-cluster-discord`**: кластерный мост поверх `relega-cluster-net` по аналогии с `relega-cluster-telegram`: канонический `ChatKey`, дедупликация по Snowflake через `Command::Admit`, воркер `ClusterDiscordWorker` с эпохами владения и неидемпотентный outbox `DiscordRestReceiver<T>` с явной сверкой `Unknown`.
 

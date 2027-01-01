@@ -1,11 +1,11 @@
 ---
 title: "Embedded and ESP32 Guide"
-description: "Relega's portable core (relega-core), replicated protocol core (relega-cluster), device persistence/MQTT engine (relega-device), portable room example (relega-room), and…"
+description: "Build and test portable actors, Telegram bots, flash storage, and MQTT 5 on ESP32, ESP32-C3, and ESP32-C6."
 sidebar:
   label: "Embedded & ESP32"
 ---
 
-Relega's portable core (`relega-core`), replicated protocol core (`relega-cluster`), device persistence/MQTT engine (`relega-device`), portable room example (`relega-room`), and minimal Telegram facade (`relega` with `default-features = false`) all compile with `#![no_std]` and `alloc` — with zero Tokio or desktop HTTP dependencies.
+`relega-core`, `relega-cluster`, `relega-device`, `relega-room` and the minimal Telegram facade (`relega` with `default-features = false, features = ["telegram"]`) support `#![no_std]` and `alloc` without Tokio or desktop HTTP clients.
 
 <a id="roles"></a>
 
@@ -51,7 +51,7 @@ All targets below are built in release mode in [CI](https://github.com/bondiano/
 ```sh
 cargo test --locked -p relega-device
 cargo test --locked -p relega-room --features cbor-fixtures
-cargo test --locked -p relega --no-default-features --example esp32
+cargo test --locked -p relega --no-default-features --features telegram --example esp32
 cargo relega test agents
 ```
 
@@ -87,19 +87,20 @@ cargo +esp build --locked --release -p relega-device --target xtensa-esp32-none-
 
 ### Firmware dependency configuration
 
-For a Telegram bot on ESP32:
+The paths below assume a sibling checkout of Relega 0.4.0 at `../relega`. For a Telegram bot on ESP32, enable the `telegram` feature.
 
 ```toml
 [dependencies]
-relega = { path = "../relega", default-features = false }
+relega = { path = "../relega", default-features = false, features = ["telegram"] }
 ```
 
-For a Telegram-free device running `RoomBot`, CBOR, `FlashStore`, and MQTT 5:
+For a Telegram-free device with `RoomBot`, CBOR, `FlashStore`, and MQTT 5, use the room example and device crates.
 
 ```toml
 [dependencies]
 relega-core = { path = "../relega/crates/core", default-features = false, features = ["cbor"] }
 relega-device = { path = "../relega/crates/device" }
+relega-room = { path = "../relega/examples/room", features = ["cbor"] }
 ```
 
 ## 5. Evidence boundary: host vs. physical hardware

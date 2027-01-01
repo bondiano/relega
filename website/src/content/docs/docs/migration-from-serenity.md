@@ -20,7 +20,7 @@ This guide maps everyday `serenity` and `poise` patterns to their equivalents in
 | `#[derive(poise::Modal)]` | `#[derive(DiscordModal)]` | Typed Modals V2 (`label`, `text_input`, checkbox) validated at compile time |
 | `CreateComponents` / `CreateEmbed` | `ui! { ... }`, `embed! { ... }`, `md! { ... }` | Compile-time checked **Components V2** (`IS_COMPONENTS_V2`), validated against Discord's 40-component / 4000-char limits |
 | `ctx.author_member()` permission checks | `ctx.require_perm(Permissions::MANAGE_ROLES)?` -> `Grant` | Returns a turn-scoped `!Sync` capability proof token that cannot leak into shared state |
-| `songbird` (voice) | `relega-discord-voice` (`features = ["discord-voice-mls"]` or `["discord-lavalink"]`) | Pure-Rust Voice Gateway v8, AEAD RTP (`aead_xchacha20_poly1305_rtpsize`), pure-Rust **DAVE E2EE MLS**, and pure-Rust Lavalink v4 |
+| `songbird` (voice) | `relega` (`features = ["discord-voice-mls"]` or `["discord-lavalink"]`) | Voice Gateway v8, AEAD RTP (`aead_xchacha20_poly1305_rtpsize`), **DAVE E2EE MLS**, and Lavalink v4 |
 | `serenity::Client::builder(...).event_handler(...)` | `ShardGroup` / `ShardRunner` + `DiscordRouter` (or `relega-axum` HTTP Interactions) | Sans-I/O Gateway v10 (`zlib-stream` & `zstd-stream`) or zero-Gateway Ed25519 HTTP Interactions |
 
 ## Hybrid Command Comparison
@@ -42,9 +42,11 @@ async fn assign(
 
 ### After (Relega)
 
+The Relega example uses `relega-discord` with the `reqwest` feature and `serde_json`.
+
 ```rust
 use std::sync::Arc;
-use relega::discord::prelude::*;
+use relega_discord::prelude::*;
 
 #[derive(SlashCommands)]
 enum AdminCmd {
@@ -57,7 +59,7 @@ enum AdminCmd {
     },
 }
 
-let router = DiscordRouter::new()
+let router = DiscordRouter::<ReqwestTransport>::new()
     .hybrid("!", |ctx: Arc<HybridCtx<_>>, cmd: AdminCmd| async move {
         match cmd {
             AdminCmd::Assign { user, role } => {
@@ -75,7 +77,7 @@ let intents = router.validated_intents()?;
 
 ## Key Architectural Upgrades When Moving to Relega
 
-1. **Zero C/FFI and `#![forbid(unsafe_code)]`:** Transport, rate limiting, `zstd-stream` Gateway compression, AEAD RTP, and DAVE MLS run in pure safe Rust.
+1. **`#![forbid(unsafe_code)]`:** Relega implements the rate limiter, `zstd-stream` Gateway decompression, AEAD RTP and DAVE MLS in Rust. HTTP transports can use platform TLS.
 2. **Offline deterministic tests without a live Discord token:** Use `relega_testing::discord_conversation()` (or a mock `Transport`) to drive slash commands, prefix commands, component clicks, modals, and auto-defer timers in milliseconds.
 3. **Optional shared durability & multi-channel reuse:** Plug the exact same business logic into `SqliteDurableHost`, `PostgresDurableHost`, `RedisDurableHost`, or `relega::omni` to serve Telegram, Discord, and WebSocket users from one typed actor.
 4. **Native HTTP Interactions without Gateway:** Slash-only bots can deploy behind `relega_axum::discord_interactions_router` with built-in Ed25519 signature verification and zero Gateway shard memory overhead.

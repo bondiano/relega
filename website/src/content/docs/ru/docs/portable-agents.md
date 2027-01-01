@@ -1,6 +1,6 @@
 ---
 title: "Переносимые stateful-агенты (без Telegram)"
-description: "Ядро Relega (relega-core) и рантайм по ключам поверх Tokio (relega-tokio) при отключённых фичах по умолчанию не тянут зависимости Telegram, HTTP или баз данных. Вы определяете…"
+description: "Реестр акторов без Telegram, демо комнаты с WebSocket и проверка передачи владения переносимым агрегатом."
 sidebar:
   label: "Переносимые агенты без Telegram"
 ---
@@ -23,45 +23,63 @@ cargo run --locked -p relega-webchat
 2. Отправьте `/visit` дважды, переподключитесь и отправьте команду ещё раз. Счётчик достигнет `3`. Кнопка **New chat** создаёт отдельную комнату, где первое посещение считается как `1`.
 3. Перезапустите сервер и снова введите тот же ID разговора. Живого актора больше нет. В этом и состоит разница между переподключением к живому актору в памяти и [восстановлением состояния после сбоев](/relega/ru/docs/messaging/#recovery).
 
-[WebSocket-сервер на Axum](https://github.com/bondiano/relega/blob/main/examples/webchat/src/main.rs) сопоставляет ID разговора из каждого входящего сообщения с `Address`, а сам вход несёт собственный канал для ответа:
+[WebSocket-сервер на Axum](https://github.com/bondiano/relega/blob/main/examples/webchat/src/main.rs) сопоставляет каждому диалогу `Address` и передаёт канал ответа в `RoomBot`. Пример ниже показывает только выбор ключа и работает без сети. Создайте отдельный проект с зависимостями из следующего раздела.
 
 ```rust
-let program = Bot::new(()).plugin(RoomBot);
-let actors = Registry::keyed(program, Session::default, |input: &Input| {
-    Some(Address {
-        namespace: 1,
-        id: input.session.clone(),
+use std::time::Duration;
+use relega_core::bot::Bot;
+use relega_core::domain::Address;
+use relega_tokio::Registry;
+
+struct Input {
+    session: String,
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let program = Bot::<(), (), _, Input>::new(());
+    let actors = Registry::keyed(program, || (), |input: &Input| {
+        Some(Address {
+            namespace: 1,
+            id: input.session.clone(),
+        })
     })
-})
-.max_actors(256)
-.start()?;
+    .max_actors(256)
+    .start()?;
+
+    let input = Input { session: "room-1".into() };
+    assert!(actors.try_dispatch(input).is_ok());
+    assert!(actors.shutdown(Duration::from_secs(5)).await);
+    Ok(())
+}
 ```
 
 `relega-webchat` доверяет ID от клиента и работает на loopback с таймаутом простоя 30 минут. Многопользовательские комнаты с аутентификацией, подключаемыми ботами (`room-bot`, `timer-bot`), эфемерными сигналами набора (`SignalQueue`), личными таймерами неактивности (`ActorTimers`), живой инспекцией `/debug/actors`, двухфазным воспроизведением курсора (`last_cursor` / `Gap`), опциональным восстановлением через SQLite WAL и живой передачей владения в кластере из 3 голосующих узлов смотрите в [`examples/webrooms`](https://github.com/bondiano/relega/blob/main/examples/webrooms/README.md). Полезны также [тесты переподключения и изоляции WebChat](https://github.com/bondiano/relega/blob/main/examples/webchat/src/tests.rs).
 
 ## 2. Сборка с собственными событиями
 
-Подключите только нейтральные крейты с отключёнными фичами по умолчанию (для прямого внутрипроцессного `Actor<S, M>` достаточно одного `relega-core`):
+Пути предполагают, что рядом с проектом в `../relega` лежит копия Relega 0.4.0. Для примера выше достаточно `relega-core`, `relega-tokio` и `tokio`. Для работы напрямую с `Actor<S, M>` достаточно `relega-core`.
 
 ```toml
 [dependencies]
 relega-core = { path = "../relega/crates/core", default-features = false }
-relega-macros = { path = "../relega/crates/macros" }
+# Для #[actor] и #[derive(BotCommands)]
+# relega-macros = { path = "../relega/crates/macros" }
 relega-tokio = { path = "../relega/crates/tokio", default-features = false }
 # Опциональные помощники Axum WebSocket / health / inspector без зависимостей Telegram:
-relega-axum = { path = "../relega/crates/axum", default-features = false, features = ["ws"] }
+# relega-axum = { path = "../relega/crates/axum", default-features = false, features = ["ws"] }
 tokio = { version = "1", features = ["rt", "macros"] }
 ```
 
 Основные переносимые блоки (все без Telegram):
 
 - **Описание поведения (`relega-core`, `relega-macros`):** `Actor<S, M>` обрабатывает по одному событию за раз для состояния `S` и пользовательского события `M`. Слэш-команды из любого текстового канала разбираются через `#[derive(BotCommands)]` и `BotCommands::parse_text`. Для типизированных акторов с несколькими операциями в Tokio пометьте локальный `impl MyActor` атрибутом `#[actor(key = K, state = S, deps = D, error = E)]` (`#[ask]` / `#[tell]` + `ActorCtx`), чтобы сгенерировать enum сообщений, `Plugin` и клонируемый дескриптор `<Actor>Ref` поверх `DynActors`.
-- **Супервизия и рассылка (`relega-tokio`):** `Registry::keyed` и `Registry::keyed_with_init` держат по одной задаче и ограниченной FIFO-очереди на каждый активный ключ (с поддержкой `ActorTimers` и `SignalQueue`). Объединяйте разнородные реестры акторов, устойчивых акторов и pub/sub-топики `TopicHub` в `ActorSystem` ради единых проверок готовности, упорядоченного graceful shutdown и живых снимков инспектора.
-- **Единое сохранение и репликация (`relega-storage`, `relega-tokio`, `relega-cluster-net`):** запускайте любой `Aggregate` за `DurableActors<A>` (поверх `DynDurableHost`: память, SQLite WAL или PostgreSQL) или `ClusterAggregate<A>` (реплицируемый кластер из 3 узлов). Оба реализуют `EntityExecutor<A>` / `DynEntityExecutor<A>`, поэтому обработчики приложения не зависят от локального или кластерного режима.
+- **Супервизия и рассылка (`relega-tokio`).** `Registry::keyed` и `Registry::keyed_with_init` выделяют каждому активному ключу ограниченную очередь. Ходы обрабатывает общий пул воркеров, поэтому простаивающий актор не занимает задачу Tokio. Объединяйте реестры, устойчивые акторы и топики `TopicHub` в `ActorSystem` для проверки готовности, упорядоченной остановки и получения снимков состояния.
+- **Единое сохранение и репликация (`relega-storage`, `relega-tokio`, `relega-cluster-net`):** запускайте любой `Aggregate` за `DurableActors<A>` (фича `storage` в `relega-tokio`) (поверх `DynDurableHost`: память, SQLite WAL или PostgreSQL) или `ClusterAggregate<A>` (фича `worker` в `relega-cluster-net`) (реплицируемый кластер из 3 узлов). Оба реализуют `EntityExecutor<A>` / `DynEntityExecutor<A>`, поэтому обработчики приложения не зависят от локального или кластерного режима.
 - **Работа по WebSockets (`relega-axum`, фича `ws`):** `serve_topic_ws` выполняет двухфазный цикл «сначала история, потом эфир» поверх `TopicHub` (выгружая снимки и любые пропущенные всплески событий перед переключением на ограниченную живую очередь с дедупликацией по курсору), а `health_router` и `inspector_router` открывают `/healthz` и `/debug/actors`.
 - **Подключение любого канала:** файл [`examples/shared/profile.rs`](https://github.com/bondiano/relega/blob/main/examples/shared/profile.rs) один раз реализует `Profile::step` и без изменений работает в [WebChat](https://github.com/bondiano/relega/blob/main/examples/webchat/README.md), [WebRooms](https://github.com/bondiano/relega/blob/main/examples/webrooms/README.md), [Discord](https://github.com/bondiano/relega/blob/main/examples/discord/README.md), [Telegram](https://github.com/bondiano/relega/blob/main/tests/scenes.rs) и [примере для ESP32](https://github.com/bondiano/relega/blob/main/examples/room/examples/device.rs). Каждый адаптер сам выбирает, как читать входы и доставлять ответы (см. [адаптеры каналов](/relega/ru/docs/architecture/#channel-adapters)).
 
-Корневой фасад `relega` сохраняет привязки к Telegram даже при `default-features = false` (для `no_std` Telegram-ботов). Зависите напрямую от `relega-core` и `relega-tokio` (`default-features = false`), если хотите полностью исключить типы Telegram из графа зависимостей.
+Фасад `relega` с `default-features = false` также предоставляет независимое от каналов ядро `no_std`. Для минимального бота Telegram явно включите `features = ["telegram"]`, для рантайма без привязки к каналу — `features = ["tokio"]`.
 
 ## 3. Чистые агрегаты и тестирование смены владельца
 

@@ -856,6 +856,46 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     #[test]
+    fn guides_have_matching_examples_and_setup_commands() {
+        use std::collections::BTreeMap;
+        use std::ffi::OsString;
+
+        fn examples(dir: &Path) -> BTreeMap<OsString, Vec<String>> {
+            let mut guides = BTreeMap::new();
+            for entry in fs::read_dir(dir).expect("read guide directory") {
+                let entry = entry.expect("read guide entry");
+                let path = entry.path();
+                if !matches!(
+                    path.extension().and_then(|s| s.to_str()),
+                    Some("md" | "mdx")
+                ) {
+                    continue;
+                }
+                let source = fs::read_to_string(&path).expect("read guide");
+                let mut blocks = Vec::new();
+                let mut setup = false;
+                for line in source.lines().map(str::trim) {
+                    if let Some(fence) = line.strip_prefix("```") {
+                        // Code samples can contain localized strings, but setup must be identical.
+                        setup = matches!(fence, "sh" | "toml");
+                        blocks.push(line.to_owned());
+                    } else if setup && !line.is_empty() && !line.starts_with('#') {
+                        blocks.push(line.to_owned());
+                    }
+                }
+                guides.insert(entry.file_name(), blocks);
+            }
+            guides
+        }
+
+        let content = Path::new(env!("CARGO_MANIFEST_DIR")).join("../website/src/content/docs");
+        assert_eq!(
+            examples(&content.join("docs")),
+            examples(&content.join("ru/docs"))
+        );
+    }
+
+    #[test]
     fn decodes_percent_encoded_paths_and_rejects_malformed_hex() {
         assert_eq!(
             percent_decode_path("/relega/ru/index.html").as_deref(),

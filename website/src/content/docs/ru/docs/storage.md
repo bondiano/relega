@@ -1,11 +1,11 @@
 ---
 title: "Хранение, персистентность и расписание"
-description: "Relega отделяет переносимые контракты хранения (relega-storage) от конкретных драйверов (relega-sqlite, relega-postgres, relega-redis, relega-device и relega-cluster-net). Код…"
+description: "Хранилища, версионирование сессий, надёжный приём команд, восстановление исходящих операций, расписания и кеширование файлов."
 sidebar:
   label: "Хранение состояния, сессии и расписание"
 ---
 
-Relega отделяет **переносимые контракты хранения** ([`relega-storage`](https://github.com/bondiano/relega/blob/main/crates/storage/README.md)) от **конкретных драйверов** ([`relega-sqlite`](https://github.com/bondiano/relega/blob/main/crates/sqlite/README.md), [`relega-postgres`](https://github.com/bondiano/relega/blob/main/crates/postgres/README.md), [`relega-redis`](https://github.com/bondiano/relega/blob/main/crates/redis/README.md), [`relega-device`](https://github.com/bondiano/relega/blob/main/crates/device/README.md) и [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md)). Код приложения зависит от трейтов и контрактов; драйверы БД не попадают в минимальные и переносимые сборки.
+Relega отделяет **переносимые контракты хранения** ([`relega-storage`](https://github.com/bondiano/relega/blob/main/crates/storage/README.md)) от **конкретных драйверов** ([`relega-sqlite`](https://github.com/bondiano/relega/blob/main/crates/sqlite/README.md), [`relega-postgres`](https://github.com/bondiano/relega/blob/main/crates/postgres/README.md), [`relega-redis`](https://github.com/bondiano/relega/blob/main/crates/redis/README.md), [`relega-device`](https://github.com/bondiano/relega/blob/main/crates/device/README.md) и [`relega-cluster-store`](https://github.com/bondiano/relega/blob/main/crates/cluster-store/README.md)). Код приложения зависит от трейтов и контрактов; драйверы БД не попадают в минимальные и переносимые сборки.
 
 ## 1. Владение данными и сроки жизни
 
@@ -34,9 +34,9 @@ Relega отделяет **переносимые контракты хранен
 | **PostgreSQL (несколько воркеров)** | `relega-postgres` (`PostgresKvStore`, `PostgresDurableHost`) | Несколько воркеров с общим PostgreSQL 17, транзакционным CAS и фенсингом `OwnerEpoch` | Полный паритет по KV, сессиям, расписаниям, флоу, двутранзакционным надёжным ходам, outbox, потокам и event sourcing. Проверен в CI через `cargo relega test backends` |
 | **Redis / Valkey (KV + DurableHost)** | `relega-redis` (`RedisKvStore`, `RedisDurableHost`) | Общее хранилище Redis 7.4+ / Valkey 8+ с нативным `PX` TTL, атомарным Lua 5.1 CAS и полным паритетом `DurableHost` | Проверяется в CI отдельно на живых Redis 7.4 и Valkey 8 (`cargo relega test backends`) для KV, сессий, общих счётчиков, двутранзакционных ходов, outbox `Unknown`, подписок, CRC32-компакции, расписаний и персистентного восстановления `relega-flow` |
 | **Флеш-память устройства** | `relega-device` (`FlashStore`) | Одно `#![no_std]`-устройство, чередующиеся двухслотовые записи с CRC32 и бюджетом перезаписи | Проверен на хосте с имитацией пропадания питания и кросс-сборкой под ESP32-C3/C6/Xtensa; физические испытания с отключением питания на реальных платах вынесены отдельно (см. [руководство по ESP32](/relega/ru/docs/esp32/)) |
-| **Реплицируемый кластер (`ClusterDurableHost`)** | `relega-cluster-store` (`RedbShardStore`, `ClusterDurableHost`) + `relega-cluster-net` | Партиции конвейерного Multi-Paxos из трёх или пяти голосующих узлов с WAL (`F_FULLFSYNC`/`fdatasync`) и ACID-таблицами `redb` | Полный паритет `DurableHost` (`OmniRuntime`, `relega-agent`, `GraphRunner`), `ReadIndex` без часов, потоковые MVCC-снимки свыше 500 MiB, онлайн-сплит/мердж шардов и межшардовые саги (см. [руководство по кластеру](/relega/ru/docs/cluster/)) |
+| **Реплицируемый кластер (`ClusterDurableHost`)** | `relega-cluster-store` (`RedbShardStore`, `ClusterDurableHost`) + `relega-cluster-net` | Партиции конвейерного Multi-Paxos из трёх или пяти голосующих узлов с WAL (`F_FULLFSYNC`/`fdatasync`) и ACID-таблицами `redb` | Полный паритет `DurableHost` (`OmniRuntime`, `relega-agent`, `GraphRunner`), `ReadIndex` без часов по умолчанию, потоковые MVCC-снимки свыше 500 MiB, онлайн-сплит/мердж шардов и межшардовые саги (см. [руководство по кластеру](/relega/ru/docs/cluster/)) |
 
-Само по себе прохождение key-value тестов не даёт надёжного приёма ходов. Выбирайте `SqliteDurableHost`, `PostgresDurableHost`, `RedisDurableHost` (с включённой AOF-персистентностью в Redis/Valkey) или `ClusterNode`, когда подтверждённый вход должен пережить сбой в середине хода.
+Само по себе прохождение key-value тестов не даёт надёжного приёма ходов. Выбирайте `SqliteDurableHost`, `PostgresDurableHost`, `RedisDurableHost` (с включённой AOF-персистентностью в Redis/Valkey) или `ClusterDurableHost`, когда подтверждённый вход должен пережить сбой в середине хода.
 
 ## 3. Контракт key-value и проверка соответствия
 
@@ -65,7 +65,7 @@ Relega отделяет **переносимые контракты хранен
 
 - **`ReservationStore`:** захватывает атомарную аренду (lease) по составному идентификатору (`(bot_id, update_id)`, `(namespace, entity_id, command_id)` или `(producer, conversation, command_id)`), отклоняет изменение полезной нагрузки под уже существующим ID, продлевает аренду на длинных ходах, отсекает устаревших владельцев при перехвате аренды и отсчитывает TTL завершённого тикета с момента завершения, а не приёма.
 - **`OperationLedger`:** индексирует доменные изменения по стабильному бизнес-ID операции, чтобы повтор хода, упавшего после коммита в доменную БД, не создал дублирующие бронирования или списания.
-- **`FailureLog` и `ManualReplayer`:** записывают ходы, завершившиеся по таймауту или с ошибкой (например, незавершённые ходы, переданные при плавном завершении), с TTL, причиной, временной меткой и счётчиком попыток. `ManualReplayer::replay_all` запускается строго вне пользовательских маршрутов команд, проверяет права перед каждым повтором (блокируя действия, для которых роль отозвана), удаляет успешные записи и оставляет записи с сохраняющейся ошибкой или повреждением, увеличивая счётчик попыток.
+- **`FailureLog` и `ManualReplayer`.** Записывайте упавшие ходы с причиной сбоя и при необходимости с TTL. Запускайте `ManualReplayer::replay_all` вне пользовательских маршрутов и проверяйте права для каждой записи. После успешного повтора запись удаляется. `ReplayOutcome::Failed` обновляет причину и счётчик попыток. Нечитаемые записи и записи без разрешения на повтор остаются без изменений.
 
 ## 6. Двутранзакционные надёжные ходы и outbox
 
@@ -78,7 +78,7 @@ Relega отделяет **переносимые контракты хранен
 ## 7. Расписания и надёжные воркфлоу
 
 - **Планировщик поверх key-value (`KvScheduleStore` + `relega-tokio::Scheduler`):** сохраняет одноразовые (`run_after`) и повторяющиеся (`run_every`) задачи с именем обработчика, целевым ключом, полезной нагрузкой и временем запуска. Несколько экземпляров планировщика безопасно конкурируют через атомарный CAS; неизвестные имена обработчиков сохраняются нетронутыми для будущих выкладок; повторяющиеся задачи следуют явным политикам пропущенных запусков без лавинообразного проигрывания пропущенных интервалов.
-- **Атомарный приём по расписанию (`DurableHost::fire_due_schedules`):** атомарно принимает команду сработавшего таймера в inbox целевого актора и продвигает расписание в одной транзакции. Это закрывает окно сбоя между обновлением времени следующего запуска и выполнением команды, а также корректно сериализует гонку между срабатыванием таймера и отменой пользователем.
+- **Атомарный приём по расписанию (`DurableHost::admit_due_msg5`):** атомарно принимает команду сработавшего таймера в inbox целевого актора и продвигает расписание в одной транзакции. Это закрывает окно сбоя между обновлением времени следующего запуска и выполнением команды, а также корректно сериализует гонку между срабатыванием таймера и отменой пользователем.
 - **Воркфлоу (`WorkflowMachine` + `relega-flow::DurableFlowDriver`):** сохраняют именованные шаги и данные, поэтому ожидания полностью освобождают потоки воркеров и чисто возобновляются после сбоев или передачи владения в кластере.
 
 <a id="8-event-sourcing-and-safe-two-phase-compaction"></a>
@@ -101,5 +101,5 @@ Relega отделяет **переносимые контракты хранен
 Повторная загрузка одних и тех же изображений, PDF или аудиофайлов при рассылках и перерисовке диалогов тратит трафик и упирается в лимиты каналов. [`FileIdCache`](https://github.com/bondiano/relega/blob/main/crates/storage/src/file_cache.rs) кеширует платформенные идентификаторы файлов по ключу `(channel, bot_id, logical_key | sha256)`:
 
 - **RAM + персистентный `KeyValueStore`:** объединяет ограниченный LRU-кеш в памяти с TTL-записями поверх SQLite, PostgreSQL или Redis/Valkey.
-- **Логические ключи и хеширование байтов:** адресация по имени ресурса (`MediaCacheKey::Logical("menu-banner")`) или по SHA-256 содержимого (`FileIdCacheKey::from_bytes("telegram", bot_id, bytes)`).
-- **Прозрачная перезагрузка устаревшего `file_id`:** если канал отклонил просроченный или невалидный `file_id`, кеш автоматически инвалидирует запись, однократно загружает файл заново и сохраняет новый идентификатор.
+- **Логические ключи и хеширование байтов:** адресация по имени ресурса (`MediaCacheKey::logical("menu-banner")`) или по SHA-256 содержимого (`FileIdCacheKey::from_bytes("telegram", bot_id.to_string(), bytes)`).
+- **Замена устаревшего `file_id`.** Когда переданный предикат `is_stale` распознаёт ошибку, `FileIdCache::send_or_upload` сбрасывает запись и один раз загружает файл заново. Если загрузка возвращает новый ID, метод пытается сохранить его в кеше.

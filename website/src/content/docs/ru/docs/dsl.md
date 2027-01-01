@@ -17,7 +17,7 @@ Relega поставляет единый набор процедурных и д
 - Переименование варианта Rust-перечисления конечного автомата (FSM) тихо ломает сохранённые в базе сессии.
 - Обращение к i18n ссылается на несуществующий ключ или пропускает `{placeholder}` в одной из локалей.
 
-DSL в Relega проверяют все эти инварианты на этапе `cargo build`, оставляя поведение в рантайме явным и тестируемым.
+Макросы проверяют структуру при сборке. Значения полей callback проверяются при упаковке, а полноту перевода каждой локали нужно проверять отдельно.
 
 ## Обзор
 
@@ -69,6 +69,8 @@ enum Cmd {
 
 Заменяет ручное разбиение строк вроде `"ord:cancel:42"` на типизированную структуру или enum:
 
+Поместите этот пример в функцию, которая возвращает `Result<(), Box<dyn std::error::Error>>`, и завершите её выражением `Ok(())`.
+
 ```rust
 use relega::telegram::prelude::*;
 
@@ -87,7 +89,12 @@ let kb = InlineKeyboard::builder()
     .adjust([2, 1])
     .build()?;
 
-let router = Router::<Session, BotError, Telegram>::new()
+async fn on_action(cb: Callback<CounterAction>, ctx: Ctx) -> BotResult {
+    ctx.answer_toast(format!("{:?}", cb.data)).await?;
+    Ok(Change::Handled)
+}
+
+let router = Router::<(), BotError, Telegram>::new()
     .on(callback_data::<CounterAction>(), on_action)
     .layer(auto_callback_answer());
 ```
@@ -106,7 +113,7 @@ let router = Router::<Session, BotError, Telegram>::new()
 
 ```rust
 use relega_core::scene;
-use relega_core::scene::Transition::{Go, Pass, Stay};
+use relega_core::scene::Transition::{Go, Stay};
 
 scene! {
     #[derive(Debug, PartialEq)]
@@ -127,7 +134,6 @@ scene! {
 Когда каждой стадии нужны асинхронные обработчики, экстракторы, middleware или доказательства авторизации, выведите `Scene` и привяжите маршруты по стадиям с помощью `impl_scene!`:
 
 ```rust
-use relega::{BotCommands, Scene, impl_scene};
 use relega::telegram::prelude::*;
 
 #[derive(Scene, Default, Clone)]
@@ -135,27 +141,27 @@ use relega::telegram::prelude::*;
 enum Media {
     #[default]
     Idle,
-    Upload { album: String, owner: i64 },
-    ConfirmClear { collection_id: i64, revision: i64 },
+    Upload,
 }
 
-let protected = impl_scene! {
-    Media {
-        Idle => {
-            bot_commands::<AdminCommand>() => start_upload else ignore_args,
-            exact("Remove all") => ask_clear,
-        },
-        Upload => {
-            album => save_album,
-            photo => save_photo,
-        },
-        ConfirmClear => {
-            callback_codec(clear_yes_codec()) => confirm_clear,
-        },
+async fn start_upload(_: Command, ctx: Ctx) -> BotResult<Media> {
+    ctx.answer("Send a photo").await?;
+    Ok(Change::Set(Media::Upload))
+}
+
+async fn received(_: Photo, ctx: Ctx) -> BotResult<Media> {
+    ctx.answer("Photo received").await?;
+    Ok(Change::Set(Media::Idle))
+}
+
+fn media_routes() -> impl Plugin<Media, BotError, Telegram> {
+    impl_scene! {
+        Media {
+            Idle => { command("media") => start_upload, },
+            Upload => { photo => received, },
+        }
     }
 }
-.authorize(media_access, no_rights)
-.layer(audit);
 ```
 
 - `#[derive(Scene)]` генерирует enum `MediaStage` без полей и читает `session.stage()` без клонирования данных варианта.
@@ -170,35 +176,30 @@ let protected = impl_scene! {
 
 Когда бот собирает фиксированную последовательность валидируемых полей с кнопкой «Назад» и опциональным экраном подтверждения, объявите целевую структуру напрямую через `#[derive(DialogForm)]` (нужна фича `dialog` у крейта `relega` или `relega-flow`):
 
+Для обоих примеров добавьте `relega` со стандартными фичами, `relega-flow` с фичей `dialog` и `serde` с фичей `derive`. Разместите каждый пример в отдельном модуле. В рабочем приложении `on_confirm` должен сохранить результат до завершения формы.
+
 ```rust
-use relega_flow::DialogForm;
+use relega::telegram::Telegram;
+use relega_flow::{DialogForm, dialog::{EmailInput, FormDialogOf, NonEmptyText, PhoneInput}};
 use serde::{Deserialize, Serialize};
 
 #[derive(DialogForm, Clone, Debug, Serialize, Deserialize)]
-#[form(
-    id = "register",
-    env = RestaurantDeps,
-    confirm(step = "confirm", btn = "reg.confirm_btn")
-)]
-pub struct Registration {
-    #[form(init = |ctx| format!("{}:{}", ctx.bot_key, ctx.session_key))]
-    pub reg_id: String,
-    #[step("name", ask = "reg.ask_name", err = "reg.invalid_name", parse = parse_guest_name)]
-    pub name: String,
-    #[step("phone", ask = "reg.ask_phone", err = "reg.invalid_phone", parse = parse_phone)]
-    pub phone: String,
-    #[step("email", ask = "reg.ask_email", err = "reg.invalid_email", parse = parse_email)]
-    pub email: String,
+#[form(id = "register", confirm(step = "confirm", btn = "Confirm"))]
+struct Registration {
+    #[step("name", ask = "Name?", err = "Enter your name")]
+    name: NonEmptyText,
+    #[step("phone", ask = "Phone?", err = "Invalid phone")]
+    phone: PhoneInput,
+    #[step("email", ask = "Email?", err = "Invalid email")]
+    email: EmailInput,
 }
 
-let dialog = Registration::dialog()
-    .summary(|r, t| format!("{}\n{} | {} | {}", t.t("reg.confirm_title"), r.name, r.phone, r.email))
-    .on_confirm(commit_registration)
-    .on_done(|r, ctx| async move {
-        ctx.send_text(ctx.t_args("reg.complete", &[("name", &r.name)])).await?;
-        Ok(())
-    })
-    .finish();
+fn registration() -> FormDialogOf<Registration, Telegram, (), String> {
+    Registration::dialog()
+        .summary(|r, _| format!("{} | {} | {}", r.name, r.phone, r.email))
+        .on_confirm(|_, _| async { Ok(()) })
+        .finish()
+}
 ```
 
 Что генерирует и проверяет макрос:
@@ -247,70 +248,34 @@ pub enum Zone {
 ### `dialog!`
 
 ```rust
-use relega_flow::dialog;
-use relega_flow::dialog::types::{DialogMedia, ShowMode};
-use relega_flow::dialog::{Nav};
+use relega::telegram::Telegram;
+use relega_flow::{dialog, dialog::types::ShowMode};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct BookingState {
+    guests: i64,
+}
 
 dialog! {
-    pub fn booking_dialog(env: RestaurantDeps, api: DynClient, err: RestaurantError) -> BookingState (
+    fn booking_dialog(api: Telegram, err: String) -> BookingState (
         id = "booking",
         spec = Booking,
-        step = pub enum BookStep,
-        initial = Date,
+        step = enum BookStep,
+        initial = Guests,
+        init = |_| BookingState { guests: 2 },
         ttl = 600s,
         show_mode = ShowMode::EditLive,
-        subs = {
-            Address => address_subdialog(),
-        },
-        on_done = notify_booking_confirmed,
     ) {
-        prompt Date("date") {
-            ask: "booking.ask_date",
-            err: "booking.invalid_date",
-            parse: |raw| CalendarDate::parse_iso(raw.trim()).map(CalendarDate::to_iso),
-            bind: state.date,
-            next: Time,
-        }
-
-        window Time("time") {
-            back;
-            text: "booking.ask_time", args(date);
-            widget paged_select("slot", page = 6, cols = 2) {
-                items: |_| TIME_SLOTS.iter().map(|&s| SelectItem::new(s, s)).collect(),
-                bind: state.time_slot,
-                next: Guests,
-            };
-        }
-
         window Guests("guests") {
-            text: "booking.ask_guests";
-            buttons: [
-                goto("booking.guests_continue" as "next" => Prefs),
-                back,
-            ];
+            text: "How many guests?";
+            buttons: [goto("Continue" as "next" => Summary)];
             widget counter("n", 1..=12, step = 1, bind = state.guests);
         }
 
-        window Prefs("prefs") {
+        window Summary("summary") {
+            text_fn: |state, _| format!("Guests: {}", state.guests);
             back;
-            text: "booking.ask_prefs";
-            widget radio("zone", bind = state.zone);
-            widget multiselect("extras", 0..=3, items = extra_select_items, bind = state.extras, next = Confirm);
-        }
-
-        window Photo("photo") {
-            back;
-            text: "booking.photo_caption";
-            media: DialogMedia::photo("bella_vista_hall_photo");
-        }
-
-        window Confirm("confirm") {
-            view: render_booking_confirm_ui;
-            on book => confirm_booking;
-            on_sub sync Address => |st, addr| {
-                st.delivery_address = Some(format!("{}, {}", addr.city, addr.street));
-                Nav::stay()
-            };
         }
     }
 }
@@ -318,9 +283,9 @@ dialog! {
 
 Что `dialog!` проверяет на этапе компиляции:
 
-1. **Ограниченная навигация (`Nav<Step, Sub>`):** обработчики могут переходить только к шагам, объявленным в этом диалоге (`Nav::goto(BookStep::Items)`), или запускать субдиалоги из блока `subs = { ... }`. Переход на чужой шаг или неподключённый субдиалог не скомпилируется.
+1. **Ограниченная навигация (`Nav<Step, Sub>`):** обработчики могут переходить только к шагам, объявленным в этом диалоге (`Nav::goto(BookStep::Summary)`), или запускать субдиалоги из блока `subs = { ... }`. Переход на чужой шаг или неподключённый субдиалог не скомпилируется.
 2. **Типизированные действия для каждого окна:** каждое `on <action>` порождает вариант enum `<Win>Act` (с типизированным декодированием `ActionArg` для параметров вроде `on sync cat(id: CategoryId)`). Если объявить обработчик `on`, кнопка которого нигде не рендерится, сработает стандартное предупреждение Rust `dead_code`.
-3. **Исчерпывающее покрытие шагов:** макрос либо генерирует `step = pub enum BookStep` прямо на месте, либо создаёт исчерпывающий `match` с `#[deny(unreachable_patterns)]` по существующему enum с `#[derive(FlowStep)]`.
+3. **Исчерпывающее покрытие шагов:** макрос либо генерирует `step = enum BookStep` прямо на месте, либо создаёт исчерпывающий `match` с `#[deny(unreachable_patterns)]` по существующему enum с `#[derive(FlowStep)]`.
 4. **Const-проверка лимита 64 байт для callback и запаса субдиалогов:** на этапе компиляции валидируются каждый ID диалога, сетевое имя шага, ID виджета, ID действия и префикс вложенного субдиалога (`assert_sub_fits::<Sub>(ID)`), чтобы callback-данные никогда не превысили лимит Telegram в 64 байта в рантайме.
 5. **Декларативная привязка состояния (`bind = state.<field>`):** напрямую связывает `prompt`, `counter`, `radio`, `multiselect`, `paged_select` и `select` с типизированными полями структуры состояния.
 6. **Чёткое разделение загрузки и рендера:** `load:` загружает внешние данные асинхронно, а `view:` и `text_fn:` строго чисты. Благодаря этому каждый экран напрямую тестируется снэпшотами через `insta` и экспортируется методами `to_dot()` и `to_mermaid()`.
@@ -358,24 +323,38 @@ enum CheckoutStep {
 ```rust
 use relega::telegram::prelude::*;
 
-let msg = text![
-    "Hello, ",
-    bold(text!["Anya ", italic("(VIP)")]),
-    " — code: ",
-    code("42"),
-];
-ctx.answer(msg).await?;
+async fn greeting(_: Command, ctx: Ctx) -> BotResult {
+    let msg = text![
+        "Hello, ",
+        bold(text!["Anya ", italic("(VIP)")]),
+        " — code: ",
+        code("42"),
+    ];
+    ctx.answer(msg).await?;
+    Ok(Change::Handled)
+}
 ```
 
 ### `t!` и `t_plural!`
 
 Проверяют ключи переводов и аргументы `{placeholder}` / `{$var}` по файлам `.toml`, `.json` или Fluent `.ftl` на этапе компиляции, а также регистрируют зависимости через `include_bytes!`, чтобы Cargo пересобирал проект при изменении файлов локалей:
 
-```rust
-use relega::{t, t_plural};
+Включите фичу `i18n` у `relega`. Скопируйте [en.toml](https://github.com/bondiano/relega/blob/main/crates/i18n/tests/fixtures/toml/en.toml) и [ru.toml](https://github.com/bondiano/relega/blob/main/crates/i18n/tests/fixtures/toml/ru.toml) в каталог `locales/` рядом с `Cargo.toml`. Параметр `crate = relega` позволяет обойтись без прямой зависимости от `relega-core`.
 
-let greeting = t!(scope, "welcome.greeting", name = user_name);
-let summary = t_plural!(scope, "items.count", count);
+```rust
+use relega::{i18n::Catalog, t, t_plural};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut catalog = Catalog::new("en");
+    catalog.load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/locales"))?;
+
+    let greeting = t!(crate = relega, (&catalog, "en"), "greeting.welcome", name = "Ada");
+    let summary = t_plural!(crate = relega, (&catalog, "ru"), "items", 3, owner = "Ада");
+
+    assert_eq!(greeting, "Hello, Ada!");
+    assert_eq!(summary, "3 товара для Ада");
+    Ok(())
+}
 ```
 
 Загрузчики каталогов, цепочки фолбэков BCP-47, `UserLocales` и правила плюрализации Fluent CLDR описаны в [`crates/i18n/README.md`](https://github.com/bondiano/relega/blob/main/crates/i18n/README.md).
@@ -387,16 +366,25 @@ let summary = t_plural!(scope, "items.count", count);
 [`relega-testing`](https://github.com/bondiano/relega/blob/main/crates/testing/README.md) предлагает декларативный DSL `send -> click -> expect -> run`, который прогоняет реальную программу `Bot`/`Router`/`Scene` и функцию `session_key` без HTTP и Tokio:
 
 ```rust
-use relega_testing::conversation;
+use relega::telegram::prelude::*;
+use relega_testing::{conversation, mock::MockClient};
 
-conversation()
-    .as_user(1)
-    .send("/media Summer")
-    .expect_reply_containing("Summer")
-    .send_photo()
-    .expect_reply("Photo saved")
-    .expect_state(|s| matches!(s, Media::Idle))
-    .run(admin_bot, Media::default);
+async fn echo(Text(body): Text, ctx: Ctx<MockClient>) -> BotResult<String> {
+    ctx.answer(body.clone()).await?;
+    Ok(Change::Set(body))
+}
+
+fn main() {
+    conversation()
+        .as_user(1)
+        .send("Summer")
+        .expect_reply("Summer")
+        .expect_state(|state: &String| state == "Summer")
+        .run(
+            |api| Bot::new(api).plugin(Router::new().on(text, echo)),
+            String::new,
+        );
+}
 ```
 
 В середине теста можно переключать отправителя через `.as_user(2)`, нажимать inline-кнопки по видимому тексту через `.click("Yes")`, сохранять и повторно отправлять устаревшие кнопки через `.capture_button(...)`, проверять типизированные исходящие запросы через `.expect_call::<SendMessage>(|req| ...)` и тестировать живые диалоги через `DialogDriver`. Подробности в главе [Тестирование](/relega/ru/docs/testing/).

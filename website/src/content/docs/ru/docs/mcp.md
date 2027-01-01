@@ -7,7 +7,8 @@ description: "Подключение агентов Relega к внешним MCP
 
 ```toml
 [dependencies]
-relega = { version = "0.1", features = ["mcp-client", "mcp-server"] }
+relega = { git = "https://github.com/bondiano/relega.git", features = ["mcp-client", "mcp-server"] }
+axum = "0.8"
 ```
 
 ## MCP-клиент (`McpClientPool`)
@@ -17,25 +18,21 @@ relega = { version = "0.1", features = ["mcp-client", "mcp-server"] }
 ```rust
 use std::sync::Arc;
 use relega::agent::ToolRegistry;
-use relega::mcp::{McpClientPool, McpClientServerConfig, PerUserCredentialStore};
+use relega::mcp::{McpClientPool, McpClientServerConfig, McpError, PerUserCredentialStore};
 
-let creds = Arc::new(PerUserCredentialStore::new());
-let pool = McpClientPool::new().with_credential_provider(creds);
-
-pool.connect(McpClientServerConfig::streamable_http(
-    "github",
-    "https://mcp.example.com/mcp",
-))
-.await?;
-
-pool.connect(McpClientServerConfig::stdio(
-    "local-fs",
-    "npx",
-    vec!["-y".into(), "@modelcontextprotocol/server-filesystem".into()],
-))
-.await?;
-
-let tools = pool.register_into(ToolRegistry::new());
+async fn connect_tools(
+    server_url: &str,
+    local_program: &str,
+    local_args: Vec<String>,
+    creds: Arc<PerUserCredentialStore>,
+) -> Result<ToolRegistry, McpError> {
+    let pool = McpClientPool::new().with_credential_provider(creds);
+    pool.connect(McpClientServerConfig::streamable_http("remote", server_url))
+        .await?;
+    pool.connect(McpClientServerConfig::stdio("local", local_program, local_args))
+        .await?;
+    Ok(pool.register_into(ToolRegistry::new()))
+}
 ```
 
 ### Инварианты безопасности для внешних инструментов
@@ -51,30 +48,34 @@ let tools = pool.register_into(ToolRegistry::new());
 
 ```rust
 use std::sync::Arc;
-use relega::mcp::{McpServerConfig, OmniRuntimeNotifyBridge, RelegaMcpServer};
+use relega::mcp::{
+    ActorInspectBridge, HumanBridge, McpServerConfig, NotifyBridge, RelegaMcpServer,
+};
 
-let config = McpServerConfig::default()
-    .with_bearer_token(std::env::var("MCP_BEARER_TOKEN")?);
-
-let mcp_server = RelegaMcpServer::new(config)
-    .with_inspector(actor_inspect_bridge)
-    .with_human_bridge(human_hitl_bridge)
-    .with_notify_bridge(Arc::new(OmniRuntimeNotifyBridge::new(omni_runtime)));
-
-// Монтирование в существующий Axum-роутер по POST /mcp:
-let app = axum::Router::new().merge(mcp_server.axum_router("/mcp"));
-
-// Либо запуск по stdin/stdout для локальных клиентов:
-// mcp_server.serve_stdio().await?;
+fn mcp_routes(
+    inspector: Arc<dyn ActorInspectBridge>,
+    human: Arc<dyn HumanBridge>,
+    notifier: Arc<dyn NotifyBridge>,
+) -> Result<axum::Router, std::env::VarError> {
+    let config = McpServerConfig::default()
+        .with_bearer_token(std::env::var("MCP_BEARER_TOKEN")?);
+    let server = RelegaMcpServer::new(config)
+        .with_inspector(inspector)
+        .with_human_bridge(human)
+        .with_notify_bridge(notifier);
+    Ok(server.axum_router("/mcp"))
+}
 ```
+
+Для общего `Arc<OmniRuntime<_, _>>` передайте `Arc::new(OmniRuntimeNotifyBridge::new(omni_runtime))` в качестве `notifier`. В локальном процессе можно вызвать `server.serve_stdio().await?` вместо подключения HTTP-роутера.
 
 ### Встроенные инструменты сервера и защита по умолчанию
 
 | Встроенный инструмент | Назначение | Политика по умолчанию |
 | --- | --- | --- |
-| `relega_inspect_actor` | Чтение снэпшота актора с автоматической очисткой секретов (`redact_sensitive_json`) | Read-only (включён по умолчанию) |
-| `relega_ask_human` | Отправка HITL-вопроса пользователю в Telegram/Discord/Web с ожиданием ответа и таймаутом | Требует `HumanBridge` |
-| `relega_notify` | Проактивное уведомление пользователя или связанного аккаунта через `OmniRuntime::push` | Контролируется `allow_mutations` |
+| `relega_inspect_actor` | Чтение снэпшота актора с автоматической очисткой секретов (`redact_sensitive_json`) | Только чтение, требуется `ActorInspectBridge` |
+| `relega_ask_human` | Отправка HITL-вопроса пользователю в Telegram/Discord/Web с ожиданием ответа и таймаутом | Требует `HumanBridge` и один из флагов `allow_ask_human` или `allow_mutations` |
+| `relega_notify` | Проактивное уведомление пользователя или связанного аккаунта через `OmniRuntime::push` | Требует `NotifyBridge` и `allow_mutations` |
 | Кастомные инструменты акторов | Регистрируются через `register_tool(McpActorToolSpec, handler)` | Проверка флага мутаций на инструмент |
 
 - **Только чтение по умолчанию (`allow_mutations = false`):** мутирующие вызовы отклоняются до явного включения оператором.

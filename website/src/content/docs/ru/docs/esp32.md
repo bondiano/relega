@@ -1,11 +1,11 @@
 ---
 title: "Руководство по встраиваемым системам и ESP32"
-description: "Переносимое ядро Relega (relega-core), ядро протокола репликации (relega-cluster), движок хранения и MQTT для устройств (relega-device), переносимый пример комнаты…"
+description: "Сборка и тестирование переносимых акторов, Telegram-ботов, флеш-хранилища и MQTT 5 для ESP32, ESP32-C3 и ESP32-C6."
 sidebar:
   label: "Встраиваемые системы и ESP32"
 ---
 
-Переносимое ядро Relega (`relega-core`), ядро протокола репликации (`relega-cluster`), движок хранения и MQTT для устройств (`relega-device`), переносимый пример комнаты (`relega-room`) и минимальный фасад Telegram (`relega` с `default-features = false`) собираются с `#![no_std]` и `alloc`, без Tokio и десктопных HTTP-зависимостей.
+`relega-core`, `relega-cluster`, `relega-device`, `relega-room` и минимальный фасад Telegram (`relega` с `default-features = false, features = ["telegram"]`) поддерживают `#![no_std]` и `alloc` без Tokio и десктопных HTTP-клиентов.
 
 <a id="roles"></a>
 
@@ -51,7 +51,7 @@ sidebar:
 ```sh
 cargo test --locked -p relega-device
 cargo test --locked -p relega-room --features cbor-fixtures
-cargo test --locked -p relega --no-default-features --example esp32
+cargo test --locked -p relega --no-default-features --features telegram --example esp32
 cargo relega test agents
 ```
 
@@ -87,19 +87,20 @@ cargo +esp build --locked --release -p relega-device --target xtensa-esp32-none-
 
 ### Настройка зависимостей прошивки
 
-Для Telegram-бота на ESP32:
+В примерах ниже копия Relega 0.4.0 лежит рядом с проектом в `../relega`. Для Telegram-бота на ESP32 включите фичу `telegram`.
 
 ```toml
 [dependencies]
-relega = { path = "../relega", default-features = false }
+relega = { path = "../relega", default-features = false, features = ["telegram"] }
 ```
 
-Для устройства без Telegram с `RoomBot`, CBOR, `FlashStore` и MQTT 5:
+Для устройства без Telegram с `RoomBot`, CBOR, `FlashStore` и MQTT 5 подключите пример комнаты и библиотеку для устройств.
 
 ```toml
 [dependencies]
 relega-core = { path = "../relega/crates/core", default-features = false, features = ["cbor"] }
 relega-device = { path = "../relega/crates/device" }
+relega-room = { path = "../relega/examples/room", features = ["cbor"] }
 ```
 
 ## 5. Граница доказательности: хост против реального железа

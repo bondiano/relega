@@ -15,16 +15,19 @@ A short wait lets a handler arm a continuation for the actor's next matching upd
 
 ```rust
 use std::time::Duration;
-use relega::bot::{Change, Context};
+use relega::telegram::prelude::*;
 use relega::wait::wait_text;
 
-async fn ask_name(ctx: Context<'_, Session, Deps>) -> Result<Change<Session>, BotError> {
-    ctx.deps.send_text("What is your name?").await?;
-    ctx.wait().arm::<BotError>(
+async fn ask_name(_: Command, wait: WaitHandle<String, Telegram>, ctx: Ctx) -> BotResult<String> {
+    ctx.answer("What is your name?").await?;
+    wait.arm::<BotError>(
         wait_text()
-            .then(|name: String, next_ctx: Context<'_, Session, Deps>| async move {
-                next_ctx.deps.send_text(format!("Hello, {name}!")).await?;
-                Ok(Change::Set(Session { name }))
+            .then(|name: String, next: Context<'_, String, Telegram>| {
+                let reply = Ctx::<Telegram>::from_context(&next, next.update);
+                async move {
+                    reply.answer(format!("Hello, {name}!")).await?;
+                    Ok(Change::Set(name))
+                }
             })
             .timeout(Duration::from_secs(60)),
     );
@@ -70,7 +73,7 @@ A pure scene performs **zero I/O** and returns [`Transition<S, F>`](https://gith
 
 ```rust
 use relega_core::scene;
-use relega_core::scene::Transition::{Go, Pass, Stay};
+use relega_core::scene::Transition::{Go, Stay};
 
 scene! {
     #[derive(Debug, PartialEq)]
@@ -92,7 +95,6 @@ See [`examples/shared/profile.rs`](https://github.com/bondiano/relega/blob/main/
 For Telegram (or custom-event) scenes whose handlers run async I/O, middleware, and permission checks, derive `#[derive(Scene)]` and bind each stage to its own routes with `impl_scene!`:
 
 ```rust
-use relega::{BotCommands, Scene, impl_scene};
 use relega::telegram::prelude::*;
 
 #[derive(Scene, Default, Clone)]
@@ -100,27 +102,27 @@ use relega::telegram::prelude::*;
 enum Media {
     #[default]
     Idle,
-    Upload { album: String, owner: i64 },
-    ConfirmClear { collection_id: i64, revision: i64 },
+    Upload,
 }
 
-let feature = impl_scene! {
-    Media {
-        Idle => {
-            bot_commands::<AdminCommand>() => start_upload else ignore_args,
-            exact("Remove all") => ask_clear,
-        },
-        Upload => {
-            album => save_album,
-            photo => save_photo,
-        },
-        ConfirmClear => {
-            callback_codec(clear_yes_codec()) => confirm_clear,
-        },
+async fn start_upload(_: Command, ctx: Ctx) -> BotResult<Media> {
+    ctx.answer("Send a photo").await?;
+    Ok(Change::Set(Media::Upload))
+}
+
+async fn received(_: Photo, ctx: Ctx) -> BotResult<Media> {
+    ctx.answer("Photo received").await?;
+    Ok(Change::Set(Media::Idle))
+}
+
+fn media_routes() -> impl Plugin<Media, BotError, Telegram> {
+    impl_scene! {
+        Media {
+            Idle => { command("media") => start_upload, },
+            Upload => { photo => received, },
+        }
     }
 }
-.authorize(media_access, no_rights)
-.layer(audit);
 ```
 
 - `#[derive(Scene)]` generates a fieldless `MediaStage` enum; `session.stage()` selects the active stage without cloning variant fields.

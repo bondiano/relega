@@ -11,8 +11,8 @@ This guide maps common [`grammY`](https://grammy.dev/) TypeScript patterns (`Bot
 
 | `grammY` (TypeScript) | Relega (Rust) | Notes |
 | --- | --- | --- |
-| `new Bot(process.env.BOT_TOKEN!)` | `relega::telegram(env::var("BOT_TOKEN")?)?` | Returns `Telegram` (`Client<ReqwestTransport>`). Combine with `ClientDefaults` for global `parse_mode`, `protect_content`, etc. |
-| `bot.command("start", handler)` | `Router::new().on(command("start"), handler)` or `#[derive(BotCommands)]` | Declaration-order dispatch; `BotFullInfo` auto-filters `/start@other_bot` in groups and syncs `setMyCommands` |
+| `new Bot(process.env.BOT_TOKEN!)` | `relega::telegram::client_from_token(env::var("BOT_TOKEN")?)?` | Returns `Telegram` (`Client<ReqwestTransport>`). Combine with `ClientDefaults` for global `parse_mode`, `protect_content`, etc. |
+| `bot.command("start", handler)` | `Router::new().on(command("start"), handler)` or `#[derive(BotCommands)]` | Declaration-order dispatch; `BotFullInfo` auto-filters `/start@other_bot` in groups and `.sync_commands()` enables `setMyCommands` |
 | `bot.on("message:text", handler)` | `.on(text, handler)` or `.on(text() & private(), handler)` | Typed matchers cover all 29 Bot API update kinds and compose with `&`, `\|`, and `!` |
 | `new Composer()` + `bot.use(composer)` | `Router::new().scope("billing", billing_router)` / `.mount(...)` | Static composition with zero heap dispatch overhead and automatic `RouteMatch` tracing |
 | `Context` flavors (`MyContext`) | `Ctx` + `Res<T>` + `State<S>` + `Grant<T>` | Missing dependencies (`Provides<T>`) or missing `.authorize(...)` proofs fail at **compile time** |
@@ -20,7 +20,7 @@ This guide maps common [`grammY`](https://grammy.dev/) TypeScript patterns (`Bot
 | `@grammyjs/conversations` | `WaitHandle` / `#[derive(Scene)]` / `relega-flow` (`FlowEngine`) | Choose lightweight in-memory waits/scenes or crash-safe versioned `FlowEngine` backed by SQLite/Postgres/Redis |
 | `InlineKeyboard` / `@grammyjs/menu` | `InlineKeyboard` + `#[derive(CallbackData)]` / `dialog!` | Compile-time 64-byte UTF-8 callback check; single-message live `dialog!` UIs with `@<rev>` fencing |
 | `bot.api.config.use(transformer)` | `api.with_transformer(transformer_fn(...))` or `impl Transformer` | Runs `A -> B -> transport -> B -> A` over `RawRequest` (see [Bot API Transformers](/relega/docs/transformers/)) |
-| `@grammyjs/transformer-throttler` | `RequestQueue::new(QueueConfig::telegram())` | Built-in priority lanes (`PreCheckout` ahead of bulk), per-chat pacing, and automatic 1000/s `paid_broadcast` lane |
+| `@grammyjs/transformer-throttler` | `RequestQueue::new(QueueConfig::telegram())` | The default profile limits requests to 30/s overall, 1/s per private chat and 20/min per group. Configure priority lanes with `QueueConfig::rules`. |
 | `@grammyjs/auto-retry` | `api.with_retry(RetryPolicy::telega(), TokioSleeper)` | Respects `429 retry_after` and checks `method_info::is_idempotent` so non-idempotent POSTs never double-send blindly |
 | `@grammyjs/runner` + `sequentialize` | `Registry::new(program, default_state)` + `Polling` | Built-in concurrent worker pool, bounded per-key FIFO mailboxes, backpressure, and graceful shutdown |
 | `webhookCallback(bot, "express")` | `WebhookHandle::setup(...)` + `relega_axum::webhook_router` | Constant-time secret verification before reading body bytes, streaming `413` cap, `/healthz`, optional `WebhookIpFilter` |
@@ -59,6 +59,8 @@ bot.start();
 
 ### After (Relega)
 
+Enable `relega` with its defaults and the `tokio` feature. Add `tokio` with `macros` and `rt-multi-thread`, then set `BOT_TOKEN`.
+
 ```rust
 use relega::telegram::prelude::*;
 
@@ -73,12 +75,12 @@ enum Action {
     Add(u64),
 }
 
-async fn on_start(State(mut s): State<Session>, ctx: Ctx) -> BotResult<Session> {
+async fn on_start(_: Command, State(mut s): State<Session>, ctx: Ctx) -> BotResult<Session> {
     s.count += 1;
-    let kb = InlineKeyboard::new()
+    let kb = InlineKeyboard::builder()
         .button(inline_callback_data("Increment", &Action::Add(1))?)
-        .build();
-    ctx.answer(format!("Visits: {}", s.count)).reply_markup(kb).await?;
+        .build()?;
+    ctx.answer(format!("Visits: {}", s.count)).keyboard(kb).await?;
     Ok(Change::Set(s))
 }
 
@@ -94,14 +96,13 @@ async fn on_action(
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), BotError> {
     let router = Router::new()
         .on(command("start"), on_start)
         .on(callback_data::<Action>(), on_action)
         .layer(auto_callback_answer());
 
-    polling_from_env(router)?.run().await?;
-    Ok(())
+    polling_from_env_with_session(router, Session::default)?.run().await
 }
 ```
 

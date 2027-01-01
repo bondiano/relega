@@ -21,7 +21,7 @@ const copy = LANDING_COPY[locale];
 const docPrefix = locale === 'ru' ? '/ru/docs/' : '/docs/';
 const archBase = locale === 'ru' ? withBase('/ru/atlas/') : withBase('/atlas/');
 const courseBase = locale === 'ru' ? withBase('/ru/course/') : withBase('/course/');
-const quickStartHref = withBase(`${docPrefix}bot-api-10.5/`);
+const quickStartHref = withBase(`${docPrefix}#quick-start`);
 const heroLeadParts = copy.heroLead.split('#![no_std]');
 const pathname = Astro.url.pathname;
 const enAlt = `https://bondiano.github.io${alternateLocaleUrl(pathname, 'en')}`;

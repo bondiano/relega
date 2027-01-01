@@ -5,7 +5,7 @@ sidebar:
   label: Введение
 ---
 
-Relega — типизированный Rust-фреймворк для **stateful-акторов и распределённых систем** на едином `#![no_std]`-ядре (`decide → evolve`). Прикладные каналы (**Telegram** со стримингом LLM, **нативный Discord**, **омниканальные сессии** и **ESP32**) и транзакционные домены работают поверх одних и тех же FIFO-очередей, compile-time DSL, ACID-хранилищ и Sans-I/O кластера Paxos.
+Relega — Rust-фреймворк для **акторов с состоянием**. Очередь обрабатывает события по порядку для каждого ключа. Переносимое ядро `#![no_std]` также поддерживает чистые агрегаты (`decide → evolve`). Адаптеры каналов, хранилище и репликацию можно подключать независимо.
 
 <div class="relega-docs-hero-plate">
   <img src="/relega/assets/plates/section-channels-llm.png" alt="Схема коммутатора каналов Relega: FIFO-ядро, Telegram, Discord и стриминг LLM" />
@@ -45,7 +45,41 @@ Relega — типизированный Rust-фреймворк для **statefu
   </a>
 </div>
 
+<a id="quick-start"></a>
+
 ## Быстрый старт и Telegram-боты
+
+Чтобы проверить маршрутизацию и ответы без токена бота, выполните команду в корне репозитория. Тесты используют имитацию клиента Telegram.
+
+```sh
+cargo test --locked -p relega --test parity_examples
+```
+
+Для отдельного эхо-бота создайте проект командой `cargo new echo-bot`. Добавьте эти строки в секцию `[dependencies]`. Фича `tokio` включает polling.
+
+```toml
+relega = { git = "https://github.com/bondiano/relega.git", features = ["tokio"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+Замените содержимое `src/main.rs` этим кодом.
+
+```rust
+use relega::telegram::prelude::*;
+
+async fn echo(Text(body): Text, ctx: Ctx) -> BotResult {
+    ctx.answer(body).await?;
+    Ok(Change::Handled)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), BotError> {
+    let router = Router::new().on(text, echo);
+    polling_from_env(router)?.run().await
+}
+```
+
+Запустите `cargo check` в каталоге `echo-bot/`. Для запуска polling задайте `BOT_TOKEN` в окружении и выполните `cargo run`. Отправьте боту текст в личном чате. Бот должен повторить сообщение.
 
 | Глава | Что внутри |
 | --- | --- |
@@ -88,6 +122,8 @@ Relega — типизированный Rust-фреймворк для **statefu
 | --- | --- |
 | [Надёжные AI-агенты](/relega/ru/docs/agents/) | `relega-agent` и `relega-sandbox`: журналируемый `DurableAgentRunner`, графы `relega_agent::graph`, `FallbackProvider`/`ModelRouter`, мультимодальный `ContentPart`/`MediaResolver`, `#[relega_tool]` и параллельные read-only инструменты, песочницы Container/WASI, 2-фазные `SKILL.md`, `MemoryProvenance`, HITL и `CalmBridge` |
 | [Двунаправленный MCP](/relega/ru/docs/mcp/) | `relega-mcp` (`rmcp`): клиент `McpClientPool` (Streamable HTTP и stdio) с fail-closed HITL и несериализуемыми секретами, плюс read-only по умолчанию `RelegaMcpServer` |
+| [AG-UI и A2A](/relega/ru/docs/protocols/) | Поток событий для интерфейса и подключение удалённых агентов как инструментов |
+| [Голосовые агенты](/relega/ru/docs/voice/) | Распознавание и синтез речи, прерывание ответа и голосовые сессии |
 | [OpenTelemetry и `gen_ai.*`](/relega/ru/docs/otel/) | Изолированный `relega-otel`: экспорт OTLP HTTP/protobuf, сквозной W3C `traceparent` через акторы/outbox/кластер/MCP, спаны `gen_ai.*` и `capture_prompt_content = false` по умолчанию |
 
 ## Архитектура, кластеры и работа без Telegram
@@ -107,6 +143,7 @@ Relega — типизированный Rust-фреймворк для **statefu
 | Раздел | Что внутри |
 | --- | --- |
 | [С `teloxide`](/relega/ru/docs/migration-from-teloxide/) · [с `aiogram`](/relega/ru/docs/migration-from-aiogram/) · [с `grammY`](/relega/ru/docs/migration-from-grammy/) · [с Telega](/relega/ru/docs/migration-from-telega/) | Таблицы соответствий и идиоматичные переводы на Relega |
+| [С discord.js](/relega/ru/docs/migration-from-discordjs/) · [С Serenity](/relega/ru/docs/migration-from-serenity/) | Интеракции Discord, команды, права и интенты Gateway |
 | [Обзор библиотек Telegram-ботов на Rust](/relega/ru/docs/rust-telegram-bots/) | Сравнение 38 Rust-крейтов по скорости поддержки Bot API, поведению под нагрузкой и компромиссам |
 | [Разработка и структура workspace](/relega/ru/docs/dx/) | Справочник команд `cargo relega`, полная таблица крейтов, границы зависимостей и проверки качества |
 | [Диаграммы процессов (D2 и TLA+)](/relega/ru/docs/diagrams/) · [Интерактивная архитектура](/relega/ru/atlas/) · [Интерактивные курсы](/relega/ru/course/) | Визуальные схемы, стенд транзакционных акторов, база по акторам, сетевые стенды и TUI-администрирование |

@@ -26,8 +26,6 @@ use relega_flow::FlowStep;
 enum CheckoutStep {
     #[step("ask_address")]
     Address,
-    #[step("ask_payment")]
-    Payment,
     #[step("confirm")]
     Confirm,
 }
@@ -40,35 +38,42 @@ Duplicate, empty, or NUL-containing wire names fail at compile time.
 Define step handlers on [`Flow::builder`](https://github.com/bondiano/relega/blob/main/crates/flow/src/engine.rs) (or `Flow::with_codec` for versioned `SessionCodec` schema migrations). Each step receives the context and `FlowInstance<Data>` and returns a `StepDecision`:
 
 - `StepDecision::wait(inst, WaitKind)` — persist the step and park until a matching input (`WaitKind::Text`, `Callback`, `Photo`, `Any`, etc.) or timeout arrives.
-- `StepDecision::goto(inst, NextStep)` — transition immediately to another step.
+- `StepDecision::next(inst, next_step)` — transition immediately to another step.
 - `StepDecision::complete(inst, output)` — delete the active instance and run `on_complete`.
 - `StepDecision::cancel(inst)` — abort the flow and run `on_cancel`.
 
-```rust
-use std::sync::Arc;
-use relega_flow::{Flow, FlowEngine, FlowInstance, KvFlowStore, StepDecision, WaitInput, WaitKind};
+Define the following function in the same module as `CheckoutStep`.
 
-let flow = Arc::new(
-    Flow::builder("checkout", CheckoutStep::Address)
+```rust
+use relega_flow::{Flow, FlowBuildError, StepDecision, WaitInput, WaitKind};
+
+fn checkout() -> Result<Flow<CheckoutStep, String, (), (), String>, FlowBuildError> {
+    Flow::<CheckoutStep, String, (), (), String>::builder("checkout", CheckoutStep::Address)
         .ttl_ms(600_000)
-        .step(CheckoutStep::Address, |ctx: &AppCtx, mut inst: FlowInstance<CheckoutData>| {
+        .step(CheckoutStep::Address, |_, mut inst| {
             Box::pin(async move {
-                match inst.input().clone() {
-                    WaitInput::Pending => {
-                        ctx.send("Enter your shipping address:").await?;
-                        Ok(StepDecision::wait(inst, WaitKind::Text))
+                if let WaitInput::Text(address) = inst.input() {
+                    inst.data = address.clone();
+                    Ok(StepDecision::next(inst, CheckoutStep::Confirm))
+                } else {
+                    Ok(StepDecision::wait(inst, WaitKind::Text))
+                }
+            })
+        })
+        .step(CheckoutStep::Confirm, |_, inst| {
+            Box::pin(async move {
+                match inst.input() {
+                    WaitInput::Text(reply) if reply == "yes" => {
+                        let address = inst.data.clone();
+                        Ok(StepDecision::complete(inst, address))
                     }
-                    WaitInput::Text(addr) => {
-                        inst.data.address = addr;
-                        Ok(StepDecision::goto(inst, CheckoutStep::Confirm))
-                    }
+                    WaitInput::Text(_) => Ok(StepDecision::cancel(inst)),
                     _ => Ok(StepDecision::wait(inst, WaitKind::Text)),
                 }
             })
         })
-        .step(CheckoutStep::Confirm, confirm_step)
-        .build()?,
-);
+        .build()
+}
 ```
 
 ## Versioned persistence and dual deadlines
@@ -109,17 +114,39 @@ See [Storage & Persistence](/relega/docs/storage/) and [`examples/restaurant`](h
 
 When a workflow reads better as linear Rust (`let`, `if`/`else`, `match`, `loop`/`while`) than as a hand-written step table, annotate an `async fn` with `#[durable_dialog]` or `durable_flow!` (`relega_flow::durable_dialog`). Relega compiles the function at macro-expansion time into a versioned, JSON-serializable `DurableMachine` backed by `StepJournal` and `AwakeableRegistry` (`relega_storage::execution`)—with zero suspended futures or closures persisted to storage:
 
+Here `quote` and `charge` return test values. No payment is made. Use `relega-flow`, `relega-storage`, `serde` with the `derive` feature, and `serde_json`.
+
 ```rust
-use relega_flow::{DurableMachineCtx, durable_dialog};
+use relega_flow::{DurableMachineError, durable_dialog};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct OrderReceipt {
+    name: String,
+    amount: u64,
+    tx_id: String,
+}
+
+struct CheckoutDeps;
+
+impl CheckoutDeps {
+    async fn quote(&self, _name: &str) -> Result<u64, DurableMachineError> {
+        Ok(500)
+    }
+
+    async fn charge(&self, _name: &str, _amount: u64) -> Result<String, DurableMachineError> {
+        Ok("demo-transaction".to_owned())
+    }
+}
 
 #[durable_dialog(name = "checkout", version = 1)]
 async fn checkout_flow(
     ctx: &mut DurableMachineCtx<'_, CheckoutDeps>,
-) -> Result<OrderReceipt, AppError> {
+) -> Result<OrderReceipt, DurableMachineError> {
     let name: String = wait_text!("Enter your name:");
     let choice: String = wait_action!("Confirm?", ["pay", "cancel"]);
     if choice != "pay" {
-        return Err(AppError::Cancelled);
+        return Err(DurableMachineError::Machine("cancelled".into()));
     }
 
     // Memoized across restarts under deterministic step IDs:
@@ -134,7 +161,7 @@ async fn checkout_flow(
     // Durable external callback with atomic schedule timeout:
     let approved: bool = awakeable!("manager_approval", timeout_ms = 5_000);
     if !approved {
-        return Err(AppError::Rejected);
+        return Err(DurableMachineError::Machine("rejected".into()));
     }
 
     sleep!(1_000);

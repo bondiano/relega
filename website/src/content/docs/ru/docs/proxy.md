@@ -11,9 +11,11 @@ sidebar:
 
 Метод `ReqwestTransport::builder(token).build_with(http)` принимает настроенный `reqwest::ClientBuilder`, сохраняя все защитные инварианты Relega: отключённые редиректы, отключённый `Referer`, запрет подробного wire-логирования (чтобы токен не утёк в логи) и `retry::never()`, оставляя повторы за `RetryPolicy`:
 
+Зависимости перечислены ниже в разделе SOCKS5. В примере с HTTP также задайте `PROXY_PASSWORD`. Задайте `BOT_TOKEN`. Каждый фрагмент настройки поместите в функцию, которая возвращает `Result<(), Box<dyn std::error::Error + Send + Sync>>`, и завершите её выражением `Ok(())`.
+
 ```rust
 use std::time::Duration;
-use relega::{ReqwestTransport, Telegram};
+use relega::telegram::{ReqwestTransport, Telegram};
 
 let proxy = reqwest::Proxy::all("http://proxy.internal:8080")?
     .basic_auth("bot-egress", &std::env::var("PROXY_PASSWORD")?);
@@ -38,13 +40,16 @@ let api = Telegram::new(transport);
 
 ```toml
 [dependencies]
-relega = "0.1"
+relega = { git = "https://github.com/bondiano/relega.git" }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "socks"] }
 ```
 
 Затем передайте `reqwest::Proxy::all("socks5h://127.0.0.1:1080")` в `build_with`:
 
 ```rust
+use relega::telegram::{ReqwestTransport, Telegram};
+
+let token = std::env::var("BOT_TOKEN")?;
 let proxy = reqwest::Proxy::all("socks5h://127.0.0.1:1080")?;
 let transport = ReqwestTransport::builder(token)
     .build_with(reqwest::Client::builder().tls_backend_native().proxy(proxy))?;
@@ -58,6 +63,9 @@ let api = Telegram::new(transport);
 По умолчанию `reqwest::Client::builder()` учитывает переменные окружения `HTTPS_PROXY` и `ALL_PROXY`. Чтобы явно отключить прокси (например, при подключении к локальному сайдкару или тестовому стенду на loopback), вызовите `.no_proxy()`:
 
 ```rust
+use relega::telegram::ReqwestTransport;
+
+let token = std::env::var("BOT_TOKEN")?;
 let transport = ReqwestTransport::builder(token)
     .build_with(reqwest::Client::builder().tls_backend_native().no_proxy())?;
 ```
@@ -69,6 +77,9 @@ let transport = ReqwestTransport::builder(token)
 Если исходящий прокси переподписывает TLS частным корневым сертификатом, добавьте его в `reqwest::ClientBuilder`:
 
 ```rust
+use relega::telegram::ReqwestTransport;
+
+let token = std::env::var("BOT_TOKEN")?;
 let pem = std::fs::read("/etc/ssl/certs/corp-root.pem")?;
 let cert = reqwest::Certificate::from_pem(&pem)?;
 
@@ -76,7 +87,7 @@ let transport = ReqwestTransport::builder(token)
     .build_with(
         reqwest::Client::builder()
             .tls_backend_native()
-            .add_root_certificate(cert)
+            .tls_certs_merge([cert])
             .proxy(reqwest::Proxy::all("http://proxy.internal:8080")?),
     )?;
 ```
@@ -86,6 +97,9 @@ let transport = ReqwestTransport::builder(token)
 Вместо проксирования можно поднять официальный локальный Telegram Bot API Server (он снимает лимиты 20 МБ на скачивание и 50 МБ на загрузку и позволяет отдавать файлы по локальному пути) и указать его адрес:
 
 ```rust
+use relega::telegram::{ReqwestTransport, Telegram};
+
+let token = std::env::var("BOT_TOKEN")?;
 let transport = ReqwestTransport::builder(token)
     .base_url("http://127.0.0.1:8081")
     .build()?;

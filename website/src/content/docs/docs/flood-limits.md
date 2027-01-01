@@ -20,6 +20,10 @@ Telegram enforces strict outbound rate limits and responds with HTTP `429 Too Ma
 
 [`RequestQueue`](https://github.com/bondiano/relega/blob/main/crates/tokio/src/queue.rs) implements `Transformer`, so attaching it once protects every `ctx.answer(...)` and `api.execute(...)` call across your entire bot. `getUpdates` bypasses the queue automatically so intake never stalls behind outbound traffic.
 
+Enable the `tokio` feature on `relega` alongside its default features.
+
+Set `BOT_TOKEN`. Run each setup snippet inside a function returning `Result<(), Box<dyn std::error::Error + Send + Sync>>` and finish with `Ok(())`.
+
 ```rust
 use std::time::Duration;
 use relega::runtime::queue::{Pacing, PerChatLimits, QueueConfig, QueueRule, RequestQueue};
@@ -36,7 +40,7 @@ let queue = RequestQueue::new(
         .max_queue_size(Some(5_000)),
 );
 
-let api = relega::telegram(std::env::var("BOT_TOKEN")?)?
+let api = relega::telegram::client_from_token(std::env::var("BOT_TOKEN")?)?
     .with_transformer(queue.clone())
     .with_retry(RetryPolicy::telega(), TokioSleeper);
 ```
@@ -49,14 +53,18 @@ Tag specific calls with a rule using `Client::execute_with_rule` or `Request::wi
 
 ```rust
 use relega::telegram::client::requests::{AnswerPreCheckoutQuery, SendMessage};
+use relega::telegram::{Telegram, BotError};
 
-// Jumps straight to the front of the queue (Telegram enforces a 10s deadline!)
-api.execute_with_rule("checkout", AnswerPreCheckoutQuery::new(query_id, true))
-    .await?;
+async fn send(api: &Telegram, query_id: String, chat_id: i64) -> Result<(), BotError> {
+    // Jumps straight to the front of the queue (Telegram enforces a 10s deadline!)
+    api.execute_with_rule("checkout", AnswerPreCheckoutQuery::new(query_id, true))
+        .await?;
 
-// Background notification yields to interactive replies
-api.execute_with_rule("bulk", SendMessage::new(chat_id, "Weekly digest ready."))
-    .await?;
+    // Background notification yields to interactive replies
+    api.execute_with_rule("bulk", SendMessage::new(chat_id, "Weekly digest ready."))
+        .await?;
+    Ok(())
+}
 ```
 
 ### Burst vs. Smooth Pacing & Queue Backpressure
@@ -84,8 +92,8 @@ Even with proactive pacing, temporary Telegram spikes or multiple processes shar
 Do not write a raw `for chat_id in users { send_message().await }` loop for thousands of recipients — a process restart loses track of who already received the announcement. Use [`relega_tokio::broadcast::Broadcast`](https://github.com/bondiano/relega/blob/main/crates/tokio/src/broadcast.rs):
 
 - Feeds sends through your `RequestQueue`-backed `Telegram` client.
-- Checkpoints progress into `KvBroadcastCheckpointStore` (`.checkpoint(store, "spring-release").checkpoint_every(50).run_checked().await`) with recipient-list fingerprinting (`fingerprint_recipients`) and exclusive locking so crashes resume from the exact offset without duplicating messages.
-- Supports Telegram's paid broadcast tier (1,000 msg/s for bots with sufficient Stars balance): setting `.allow_paid_broadcast(true)` on `SendMessage` (or via `ClientDefaults`) automatically routes through `RequestQueue`'s `paid_broadcast` lane.
+- `.checkpoint(store, "spring-release").checkpoint_every(50).run_checked().await` saves progress in `KvBroadcastCheckpointStore`, checks the recipient fingerprint and locks the campaign. Recovery resumes from the last saved offset. Messages sent before the next checkpoint may be delivered again.
+- For paid broadcasts, set `.allow_paid_broadcast(true)` on the request or in `ClientDefaults` before the queue. With no explicit rule, `RequestQueue` selects the 1,000/s `paid_broadcast` lane. An explicit rule takes precedence.
 
 ## Inbound User Flood Control (`RateLimitLayer`)
 

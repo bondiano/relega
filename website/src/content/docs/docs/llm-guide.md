@@ -1,6 +1,6 @@
 ---
 title: "Relega LLM Coding Guide"
-description: "Reference for AI assistants and developers generating idiomatic Relega Rust code (MSRV 1.94, edition 2024, #![forbid(unsafecode)])."
+description: "Reference for AI assistants and developers generating idiomatic Relega Rust code (MSRV 1.94, edition 2024, #![forbid(unsafe_code)])."
 sidebar:
   label: "LLM Coding Guide"
 ---
@@ -20,9 +20,11 @@ use relega::telegram::prelude::*; // Telegram bots (core + Telegram stack)
 // use relega::prelude::*;          // Clash-free umbrella prelude (core + shared layers + facade modules)
 ```
 
+For the polling helpers below, enable `tokio` in addition to the default `relega` features.
+
 ## 2. Routing, Commands, Callbacks, and `Ctx`
 
-- Routes match in **declaration order** (first match wins). Combine matchers and predicates with `&`, `|`, `!` (for example `text() & private()`, `(command("a") | command("b")) & !is_reply()`).
+- Routes match in **declaration order** (first match wins). Combine matchers and predicates with `&`, `|`, `!` (for example `text() & private()`, `(command("a") | command("b")) & !private()`).
 - Derive `#[derive(BotCommands)]` (defaults to `::relega`, no `crate = relega` needed) and dispatch with `.on(bot_commands::<Cmd>(), ok_handler)` paired with `.layer(default_command_usage_layer())` (or `.on_result(bot_commands::<Cmd>(), ok_handler, err_handler)` for custom error handling).
 - `Polling` and `WebhookHandle` automatically seed `BotFullInfo` into `TurnScope`, so `command("help")` and `bot_commands::<Cmd>()` automatically accept `/help@this_bot` and reject `/help@other_bot` in groups.
 - Extract `ctx: Ctx` (`Ctx<A = Telegram>`) in handlers for lazy `IntoFuture` calls (`ctx.answer(...)`, `ctx.reply(...)`, `ctx.edit_text(...)`, `ctx.answer_toast(...)`, `ctx.answer_alert(...)`, `ctx.delete()`, `ctx.copy_here()`) accepting plain strings, `text![...]` (`StyledText`), or `RenderedText`, and return `BotResult<S>` (`Result<Change<S>, BotError>`) so `?` works without `.map_err(...)`.
@@ -33,7 +35,7 @@ use relega::telegram::prelude::*; // Telegram bots (core + Telegram stack)
 
 ## 3. Formatting and Rich Messages
 
-- Build nested formatted text with `relega::telegram::format::StyledText` or the `relega::telegram::text![]` macro (`bold`, `italic`, `underline`, `strike`, `spoiler`, `code`, `pre`, `link`, `mention`, `text_mention`, `custom_emoji`, `date_time`, `quote`, `expandable_quote`).
+- Build nested formatted text with `relega::telegram::format::StyledText` or the `relega::telegram::text![]` macro (`bold`, `italic`, `underline`, `strikethrough`, `spoiler`, `code`, `pre`, `link`, `mention`, `text_mention`, `custom_emoji`, `date_time`, `blockquote`, `expandable_blockquote`).
 - Parse incoming/external markup via `relega::telegram::format::html::parse` and `relega::telegram::format::markdown_v2::parse`.
 - Reverse-render incoming Telegram messages with `MessageTextExt`: `msg.to_styled_text()`, `msg.to_html()`, `msg.to_markdown_v2()`.
 - Build Bot API 10.x `InputRichMessage` blocks with `relega::telegram::rich::RichMessage` (headers, paragraphs, tables, lists/checklists, quotes with credit, math, details, buttons) and attach local/byte files with `relega::telegram::client::rich::RichMessageUploads`.
@@ -60,7 +62,7 @@ use relega::telegram::prelude::*; // Telegram bots (core + Telegram stack)
 
 ## 7. Localization and Web Verification
 
-- Use `relega_i18n::t!(tr, "key", name = user)` for compile-time key and placeholder checking (supports TOML, JSON, and FTL files); enable `relega-i18n` feature `fluent` for `FluentCatalog` with full CLDR plurals.
+- Use `relega_i18n::t!(scope, "key", name = user)` for compile-time key and placeholder checking (by default, TOML, JSON and FTL files under `locales/`); enable `relega-i18n` feature `fluent` for `FluentCatalog` with full CLDR plurals.
 - Verify Mini Apps `initData` with `relega_telegram_webapp::BotSecretVerifier` / `ThirdPartyVerifier` and Telegram Login Widget callbacks with `relega_telegram_webapp::login_widget::LoginWidgetVerifier`.
 
 ## 8. Testing Patterns

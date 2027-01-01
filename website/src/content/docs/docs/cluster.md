@@ -1,6 +1,6 @@
 ---
 title: "Distributed Execution and Replicated Clusters"
-description: "Relega runs the same typed domain logic in a single process, in a deterministic in-memory simulator, or across a live multi-process TCP+mTLS cluster. A local Registry does not…"
+description: "How quorum commits, ownership transfer, snapshots, and delivery claims work in replicated Relega clusters."
 sidebar:
   label: "Distributed Clusters"
 ---
@@ -13,7 +13,7 @@ Relega runs the same typed domain logic in a single process, in a deterministic 
 
 - **`Address { namespace, id }`** names an entity across process restarts and worker moves.
 - **`Aggregate::decide(&state, &command)`** validates a command and returns a past-tense fact or typed business refusal with zero I/O.
-- **`Aggregate::evolve(&mut state, &event)`** applies a fact deterministically.
+- **`let next = Aggregate::evolve(&state, &event);`** computes and returns the next state deterministically.
 - **Local `Entity`** keeps the latest receipt and at most one pending fact in RAM — identical retries return `Duplicate`, changed payloads return `Conflict`, older IDs return `Stale`, and a second command while a fact awaits acknowledgment returns `Pending` (see [`examples/room`](https://github.com/bondiano/relega/blob/main/examples/room/README.md)).
 - **Entity partitions** in [`relega-cluster`](https://github.com/bondiano/relega/blob/main/crates/cluster/README.md) scope receipts by `(namespace, entity_id, command_id)` (comparing destination and payload bytes) and prune retired receipts via `Command::PruneReceipts`.
 
@@ -21,7 +21,8 @@ Relega runs the same typed domain logic in a single process, in a deterministic 
 
 [`relega-cluster`](https://github.com/bondiano/relega/blob/main/crates/cluster/README.md) is `#![no_std]` with `alloc` and **zero external dependencies** (enforced by `cargo relega graph`, including in tests).
 
-- **`Replica::step(&mut self, event: Event) -> Vec<Action>`** & **`LogReplica`** handle pipelined Multi-Paxos (`pipeline_window = 32`), unique `ProposalId(Worker, u64)` local-completion tracking, clock-free quorum **`ReadIndex`** (zero WAL writes, zero `fsync`) even with the legacy `leader_lease_ticks` setting, `TransferLeadership`, and non-blocking per-target liveness probes without touching clocks, sockets, files, or Tokio.
+- **`Replica::step(&mut self, event: Event) -> Vec<Action>`** and **`LogReplica`** drive pipelined Multi-Paxos (`pipeline_window = 32`), track proposals with `ProposalId { worker, seq }` and handle `TransferLeadership` and liveness probes.
+- **Read consistency.** By default `leader_lease_ticks = None` and `ReadIndex` checks a quorum. A steady leader can do this without a WAL write. A cold read may first require a `Command::Barrier`. With a nonzero lease, a leader with a valid lease and an up-to-date log can answer locally. This mode assumes bounded clock drift (`max_clock_drift_ppm`) and a longer election holdoff on followers.
 - **Replicated actor state machine (`Machine`):** orders commands per partition, enforces `Command::is_batchable()` across `Replica`/`Machine`/`codec`, supports all-or-nothing intra-shard `Command::AtomicBatch`, `ExhaustedPolicy::{Pause, AutoDeadLetter}` (`DeadLetterHead`/`ResetAttempts`/`ReplayDeadLetter`), and consensus-replicated non-idempotent delivery claims (`ClaimIntent`/`ReleaseIntentClaim`/`MarkIntentUnknown`/`ReconcileIntent`).
 - **Deterministic simulation (`sim::Network`):** controls directional links, disk write delays, crash-between-snap-and-wal, zero-filled torn WAL tails, ±15% clock drift, and 200-tick VM pauses — verified across **10,000 DST seeds** (`54,986` committed slots, `79,149` linearizable reads) and a **6,001-state real-`Replica` BFS** in [`crates/cluster/tests/dst_chaos.rs`](https://github.com/bondiano/relega/blob/main/crates/cluster/tests/dst_chaos.rs).
 
@@ -35,8 +36,8 @@ See [the cluster core ADR](https://github.com/bondiano/relega/blob/main/docs/dec
 
 [`relega-cluster-net`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/README.md) drives `relega-cluster` across real OS processes over Tokio:
 
-- **Group-commit WAL & atomic `fsync` persistence (`DiskReplicaStore` / `NodeGroupWal`):** coalesces multi-shard writes into a single `F_FULLFSYNC` (macOS) / `fdatasync` (Linux) barrier, atomically replaces `.wal` via `.wal.tmp + fsync + rename + sync_dir`, fails loud on corrupt `.boot`, recovers zero-filled torn WAL tails cleanly, and rejects empty-disk rejoins under reused voter IDs.
-- **Authenticated mTLS 1.3 transport, hot cert rotation & binary Wire v3 (`tls`, `wire`):** enforces TLS 1.3 only, validates `NodeId` with a pure-Rust ASN.1 DER X.509 parser (`Subject CN` / `SAN`), rotates leaf certificates and CA bundles live without restart (`ReloadableTlsMaterial`), negotiates `N`/`N-1` wire versions in `Hello`/`JoinAck`, and separates consensus/SWIM frames from bulk `InstallSnapshot` chunks across priority lanes.
+- **WAL and snapshots (`DiskReplicaStore` / `NodeGroupWal`).** Group commit shares a `F_FULLFSYNC` (macOS) or `fdatasync` (Linux) barrier across shards. Compaction replaces `.snap` via a temporary file, `fsync`, rename and directory sync, then replaces `.wal`. Recovery handles zero-filled tails and rejects a corrupt `.boot` or an existing voter identity with an empty disk.
+- **Authenticated mTLS 1.3 transport, hot cert rotation & binary Wire v4 (`tls`, `wire`):** enforces TLS 1.3 only, validates `NodeId` with a pure-Rust ASN.1 DER X.509 parser (`Subject CN` / `SAN`), rotates leaf certificates and CA bundles live without restart (`ReloadableTlsMaterial`), negotiates `4`/`3` wire versions in `Hello`/`JoinAck`, and separates consensus/SWIM frames from bulk `InstallSnapshot` chunks across priority lanes.
 - **Active SWIM, leader forwarding, DNS seeds & Kubernetes ops (`discovery`, `placement`, `config`):** drives direct/indirect `SwimPing`/`SwimPingReq`/`SwimAck` probes with `Suspect -> Dead` eviction, randomized O(1) fan-out gossip, incarnation bumps on DNS IP refresh, steady-leader proposal forwarding, `RELEGA_CLUSTER_*`/`RELEGA_TLS_*` env bootstrap, and real `ClusterNode::graceful_drain` (`preStop` owned-actor handoff + leadership transfer).
 - **DI test seams (`PeerTransport`, `ClusterFs`):** zero `cfg(test)` hooks — production and single-threaded deterministic `turmoil` crash-FS simulations share the exact same driver code.
 - **Voters vs. non-voting workers:** three-voter and five-voter quorums commit consensus slots while non-voting worker nodes execute application handlers outside the consensus loop.
@@ -67,7 +68,7 @@ Defined in [the reconfiguration and compaction ADR](https://github.com/bondiano/
 
 [`ExternalDeliveryWorker`](https://github.com/bondiano/relega/blob/main/crates/cluster-net/src/delivery.rs) handles side effects leaving the cluster:
 
-- Every outbound intent carries a stable `DeliveryId(key, seq, effect_index)` that survives ownership handoffs and worker failover.
+- Every outbound intent carries a stable `DeliveryId { key, seq, index }` that survives ownership handoffs and worker failover.
 - For non-idempotent receivers (`supports_dedup() == false`), the worker commits consensus `ClaimIntent` before contacting the remote endpoint (deduplicating receivers take a 0-RTT fast path).
 - Explicit `DeliveryOutcome::Rejected` (such as HTTP 429) releases the claim cleanly so retries succeed without wedging into `Unknown`.
 - If a non-idempotent receiver loses its response after transmission, the intent moves to consensus `Unknown`, blocking dependent sends even after cross-node failover until explicit authorized `reconcile_unknown`.

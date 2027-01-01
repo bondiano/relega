@@ -33,44 +33,46 @@ src/
 
 ```rust
 use std::sync::Arc;
-use relega::bot::Provides;
 use relega::telegram::prelude::*;
 
-#[derive(Clone)]
+pub struct BillingRepo {
+    pub help: String,
+}
+
 pub struct AppDeps {
     pub api: Telegram,
     pub billing: Arc<BillingRepo>,
-    pub admins: Arc<AdminList>,
 }
 
 impl Provides<Telegram> for AppDeps {
-    fn provide(&self) -> &Telegram {
-        &self.api
-    }
+    fn provide(&self) -> &Telegram { &self.api }
 }
 
 impl Provides<Arc<BillingRepo>> for AppDeps {
-    fn provide(&self) -> &Arc<BillingRepo> {
-        &self.billing
-    }
+    fn provide(&self) -> &Arc<BillingRepo> { &self.billing }
 }
 ```
 
-Тогда модуль `features/billing.rs` ничего не знает про `AppDeps` и `AdminList`:
+Добавьте этот модуль рядом с `AppDeps`. Обработчик биллинга зависит только от предоставленных сервисов.
 
 ```rust
-use std::sync::Arc;
-use relega::bot::Provides;
-use relega::telegram::prelude::*;
+mod billing {
+    use super::BillingRepo;
+    use std::sync::Arc;
+    use relega::telegram::prelude::*;
 
-pub fn router<D>() -> impl Plugin<Session, BotError, D, Update>
-where
-    D: Provides<Telegram> + Provides<Arc<BillingRepo>> + Sync,
-{
-    Router::new()
-        .on(command("pay"), start_payment)
-        .on(command("refund"), request_refund)
-        .run_if(private)
+    async fn help(_: Command, Res(repo): Res<Arc<BillingRepo>>, ctx: Ctx) -> BotResult {
+        ctx.answer(repo.help.clone()).await?;
+        Ok(Change::Handled)
+    }
+
+    pub fn register<D>(router: Router<(), BotError, D>)
+        -> Router<(), BotError, D, (), impl relega::router::plan::Select<(), BotError, D, ()>>
+    where
+        D: Provides<Telegram> + Provides<Arc<BillingRepo>> + Sync,
+    {
+        router.on(command("billing"), help).run_if(private)
+    }
 }
 ```
 
@@ -78,27 +80,13 @@ where
 
 ## Композиция подроутеров через `.scope()` и `.mount()`
 
-Собирайте фичи в `features/mod.rs` методами `.scope("name", child)` или `.mount(child)`. Relega проверяет маршруты **строго в порядке объявления**:
+Собирайте фичи в `features/mod.rs` методами `.scope("name", build_child)` или `.mount(child)`. Relega проверяет маршруты **строго в порядке объявления**:
 
 ```rust
-use relega::telegram::prelude::*;
-
-pub fn root_router<D>() -> impl Plugin<Session, BotError, D, Update>
-where
-    D: Provides<Telegram>
-        + Provides<Arc<BillingRepo>>
-        + Provides<Arc<AdminList>>
-        + Sync,
-{
+fn root_router() -> impl Plugin<(), BotError, AppDeps> {
     Router::new()
-        // 1. Сначала конкретные команды, платежи и выделенные фича-модули
-        .scope("admin", admin::router().authorize(check_admin, on_denied))
-        .scope("billing", billing::router())
-        .scope("catalog", catalog::router())
-        .scope("onboarding", onboarding::router())
-        // 2. Общие fallback-обработчики в самом конце
-        .on(text, fallback::on_text)
-        // 3. Общие слои middleware оборачивают совпавшие маршруты снаружи внутрь
+        .scope("billing", billing::register)
+        .on(text, |_: Text| async { Ok(Change::Pass) })
         .layer(default_command_usage_layer())
         .layer(auto_callback_answer())
 }
@@ -117,6 +105,8 @@ where
 Выделяйте каждой фиче собственный enum с `#[derive(CallbackData)]` и коротким уникальным префиксом:
 
 ```rust
+use relega::telegram::CallbackData;
+
 #[derive(CallbackData, Debug, Clone)]
 #[callback(prefix = "cat")]
 pub enum CatalogCb {
@@ -132,7 +122,7 @@ pub enum BillingCb {
 }
 ```
 
-Макрос на этапе компиляции проверяет изоляцию разделителей и лимит Telegram в 64 байта UTF-8, а `callback_data::<CatalogCb>()` не перехватит кнопку с префиксом `"bill:"`.
+Макрос проверяет формат префикса и разделителя при компиляции. При упаковке `pack()` проверяются коллизии полей с разделителем и лимит 64 байт UTF-8. Матчер `callback_data::<CatalogCb>()` пропускает чужой префикс `"bill:"`.
 
 ### Быстрая диспетчеризация больших наборов команд и префиксов
 
@@ -146,4 +136,4 @@ pub enum BillingCb {
 
 ## Изолированное тестирование фича-модулей
 
-Поскольку фича-роутер зависит только от минимального набора `Provides<T>`, вы можете тестировать `billing::router()` в изоляции через `relega_testing::conversation()` с компактной тестовой структурой зависимостей, без запуска всего бота и PostgreSQL. Подробнее в главе [Тестирование](/relega/ru/docs/testing/).
+В примере обработчик принимает `Ctx` с клиентом `Telegram`. Для офлайн-теста через `relega_testing::conversation()` используйте `Ctx<MockClient>`, замените ограничение на `Provides<MockClient>` и передайте тестовые зависимости с клиентом и `Arc<BillingRepo>`. См. [Тестирование](/relega/ru/docs/testing/).

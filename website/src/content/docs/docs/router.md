@@ -17,16 +17,24 @@ Reading the graph top to bottom:
 3. `Router` walks routes in declaration order; `.authorize(...)` mints a `Grant<T>` on `Allow` or stops dispatch terminally on `Deny`.
 4. Any update returning `Change::Pass` reaches mounted `FlowRegistry` / `Dialog` plugins further down the pipeline.
 
+Each snippet that builds a router belongs inside a separate function.
+
 ```rust
 use relega::telegram::prelude::*;
 
-let router = Router::new()
-    .on(bot_commands::<Cmd>(), on_command)
-    .on(exact("ping"), on_ping)
-    .on(callback_data::<Action>(), on_action)
-    .on(photo, on_photo)
-    .on(text, on_fallback_text)
-    .layer(default_command_usage_layer());
+async fn ping(_: Text, ctx: Ctx) -> BotResult {
+    ctx.answer("pong").await?;
+    Ok(Change::Handled)
+}
+
+async fn fallback(Text(body): Text, ctx: Ctx) -> BotResult {
+    ctx.answer(body).await?;
+    Ok(Change::Handled)
+}
+
+let router = Router::<(), BotError, Telegram>::new()
+    .on(exact("ping"), ping)
+    .on(text, fallback);
 ```
 
 :::note[Important]
@@ -37,7 +45,7 @@ Every handler returns `Result<Change<S>, E>` (or `BotResult<S>` via `relega::tel
 
 - `Ok(Change::Handled)` — stop dispatch; leave the actor's session unchanged.
 - `Ok(Change::Set(next_state))` — stop dispatch and commit `next_state` as the actor's new session.
-- `Ok(Change::Pass)` — decline the update so the next route or plugin can handle it.
+- `Ok(Change::Pass)` passes the update to the next **plugin**. Once a router selects a route, it does not try the remaining rules in that router.
 
 ## Matchers and boolean composition
 
@@ -45,15 +53,18 @@ Built-in matchers operate uniformly over `&Update` and cover all 29 Bot API upda
 
 ```rust
 use relega::telegram::prelude::*;
-use relega::telegram::router::{is_reply, prefix, private, group, chat_member_transition};
+use relega::telegram::model::ChatMemberUpdated;
+use relega::telegram::router::is_reply;
 
-let router = Router::new()
-    .on(text() & private(), handle_private_text)
-    .on((command("a") | command("b")) & !is_reply(), handle_ab)
-    .on(prefix("order:") & group(), handle_group_order)
+let router = Router::<(), BotError, Telegram>::new()
+    .on((command("a") | command("b")) & !is_reply(), |_: Command| async {
+        Ok(Change::Handled)
+    })
+    .on(text() & private(), |_: Text| async { Ok(Change::Handled) })
+    .on(prefix("order:") & group(), |_: Text| async { Ok(Change::Handled) })
     .on(
         chat_member_transition(ChatMemberTransitions::JOIN | ChatMemberTransitions::PROMOTED),
-        handle_member_event,
+        |_: ChatMemberUpdated| async { Ok(Change::Handled) },
     );
 ```
 
@@ -63,7 +74,7 @@ let router = Router::new()
 | --- | --- |
 | **Text** | `text`, `exact("...")`, `prefix("...")`, `suffix("...")`, `substring("...")`, `regex("...")` (`feature = "regex"`), `caption` |
 | **Commands** | `bot_commands::<Cmd>()`, `bot_commands_for::<Cmd>("bot")`, `command("start")`, `commands(["help", "about"])`, `command_args::<T>("limit")`, `deep_link_start()` |
-| **Callbacks** | `callback_data::<MyCb>()`, `callback_codec(codec)`, `callback("exact")`, `callback_prefix("ord:")`, `callback_query` |
+| **Callbacks** | `callback_data::<MyCb>()`, `callback_codec(codec)`, `callback(\|data\| (data == "exact").then_some(()))`, `callback_prefix("ord:")`, `callback_query` |
 | **Media** | `photo`, `album` (assembled media groups), `document`, `video`, `voice`, `audio`, `animation`, `sticker`, `has_media`, `has_entity`, `has_caption_entity`, `has_spoiler` |
 | **Chats & filters** | `private`, `group`, `supergroup`, `channel`, `allow_chats([...])`, `allow_users([...])`, `is_reply`, `is_forward`, `is_topic`, `in_topic(id)`, `is_via_bot` |
 | **Specialized updates** | `inline_query`, `chosen_inline_result`, `pre_checkout_query`, `shipping_query`, `successful_payment`, `purchased_paid_media`, `message_reaction`, `reaction_emoji`, `chat_member_transition`, `my_chat_member_transition`, `chat_join_request`, `business_connection`, `business_message`, `widget_query`, `shared_widget_query`, `stopped_message_generation`, `web_app_data` |
@@ -118,19 +129,24 @@ Every built-in matcher and `Plugin` declares its handled update kinds and comman
 Organize large bots into modular sub-routers and plugins:
 
 ```rust
-let billing = Router::new()
-    .on(command("pay"), start_payment)
-    .on(command("refund"), request_refund)
-    .layer(audit_layer)
+use relega::telegram::prelude::*;
+
+async fn help(_: Command, ctx: Ctx) -> BotResult {
+    ctx.answer("Visit the billing page for invoice status.").await?;
+    Ok(Change::Handled)
+}
+
+let billing = Router::<(), BotError, Telegram>::new()
+    .on(command("help"), help)
     .run_if(private);
 
 let app = Router::new()
-    .scope("billing", billing)
-    .on(text, fallback_handler)
+    .scope("billing", |_| billing)
+    .on(text, |_: Text| async { Ok(Change::Pass) })
     .layer(auto_callback_answer());
 ```
 
-- **Named scopes:** `.scope("billing", child)` (or `child.named("billing")`) records `RouteMatch` (`group_path`, `leaf`, `handler`) inside `TurnScope` and `tracing` spans.
+- **Named scopes:** `.scope("billing", |_| child)` (or `child.named("billing")`) records `RouteMatch` (`group_path`, `leaf`, `handler`) inside `TurnScope` and `tracing` spans.
 - **Middleware (`Router::layer`):** wraps matched routes only; layers execute outside-in. Built-in layers include `auto_callback_answer()`, `default_command_usage_layer()`, `RateLimitLayer` (per-key flood control), `RoleGuardLayer` (via [`RoleChecker`](https://github.com/bondiano/relega/blob/main/crates/tokio/src/roles.rs) with configurable `getChatMember` TTL cache), `CatchPanicLayer`, and `TimeoutLayer`.
 - **Authorization (`.authorize(check, on_deny)`):** mints a `!Sync`, `!Clone` [`Grant<T>`](/relega/docs/dependency-injection/#capability-proofs-with-grantt) proof for downstream handlers; denial is **terminal** and never falls through to lower routes.
 - **Pre-actor early filters (`Registry::early_filter`):** run before spawning an actor, loading a session, or durable admission. Returning `EarlyAction::Stop` drops unwanted traffic at the edge.

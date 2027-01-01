@@ -19,7 +19,7 @@ Relega проверяет поведение на нескольких уров�
 | **Конкурентный стенд владельцев ключей и рантайм** | `cargo test -p relega-testing --features tokio`, `cargo relega test runtime`, `cargo relega test http` | FIFO-очереди на каждый ключ, backpressure, карантин супервизора, таймеры с виртуальными часами, приоритеты исходящей очереди и рассылок, а также локальный HTTP polling и вебхуки по loopback | Секунды, только loopback |
 | **Наборы сбоев дочерних процессов ОС** | `cargo test -p relega-sqlite`, `cargo test -p relega-group`, `cargo test -p relega-restaurant`, `cargo test -p relega-webrooms --features durable` | Реальные сбои `abort()` на границах `Tx1`/`Tx2`, отправки из outbox, срабатывания расписаний и компакции event sourcing поверх SQLite WAL (`synchronous=FULL`) | Секунды, локальные временные файлы |
 | **Реальные внешние бэкенды** | `cargo relega test backends` | PostgreSQL 17 (KV + durable host + матрица сбоев + флоу), Redis 7.4 и отдельные контейнеры Valkey 8 без пропущенных тестов | Нужен Docker или `RELEGA_*_URL` |
-| **Распределённая верификация и TLA+** | `cargo relega test cluster`, `cargo relega tla`, `cargo relega bench` | Хаос-тесты DST на 64 сидах, полный обход BFS, живые кластеры из 3 и 5 голосующих узлов по TCP+mTLS, линеаризуемость Wing-Gong, TLC (более 105 млн состояний) и нагрузочные бенчмарки в release-сборке | Секунды или минуты |
+| **Распределённая верификация и TLA+** | `cargo relega test cluster`, `cargo relega tla`, `cargo relega bench` | Хаос-тесты DST на 256 сидах, полный обход BFS, живые кластеры из 3 и 5 голосующих узлов по TCP+mTLS, линеаризуемость Wing-Gong, TLC (более 105 млн состояний) и нагрузочные бенчмарки в release-сборке | Секунды или минуты |
 | **Автономные внешние потребители** | `cargo relega test consumer` | Копирует 5 независимых крейтов (`echo`, `client`, `minimal-bot`, `adapters-bot`, `mixed-consumer`) за пределы workspace для проверки сборки и изоляции зависимостей | Секунды, офлайн |
 | **Compile-fail диагностика** | `cargo test --test compile_fail` | Проверяет границы типобезопасности в местах регистрации (несовпадающие типы сессий, `!Sync` `Grant<T>` внутри сессий, непроверенные `InitData` там, где требуется `VerifiedInitData`) | Секунды, офлайн |
 
@@ -28,19 +28,30 @@ Relega проверяет поведение на нескольких уров�
 [`conversation()`](https://github.com/bondiano/relega/blob/main/crates/testing/README.md) запускает точно ту же `Program` и функцию `session_key`, что и продакшен-`Registry`, локально записывая исходящий JSON для Bot API:
 
 ```rust
-conversation()
-    .as_user(1)
-    .send("/media Summer")
-    .expect_reply_containing("Summer")
-    .send_photo()
-    .expect_reply("Photo saved")
-    .expect_state(|s| matches!(s, Media::Idle))
-    .run(admin_bot, Media::default);
+use relega::telegram::prelude::*;
+use relega_testing::{conversation, mock::MockClient};
+
+async fn echo(Text(body): Text, ctx: Ctx<MockClient>) -> BotResult<String> {
+    ctx.answer(body.clone()).await?;
+    Ok(Change::Set(body))
+}
+
+fn main() {
+    conversation()
+        .as_user(1)
+        .send("Summer")
+        .expect_reply("Summer")
+        .expect_state(|state: &String| state == "Summer")
+        .run(
+            |api| Bot::new(api).plugin(Router::new().on(text, echo)),
+            String::new,
+        );
+}
 ```
 
 Основные возможности:
 - **Управление контекстом:** `as_user(id)`, `in_chat(id, kind)` и `at(unix_seconds)` задают параметры для последующих ходов (`at` выставляет дату сообщений, не затрагивая таймеры рантайма).
-- **Тестирование inline-кнопок:** `click("Yes")` находит кнопку по видимому тексту на последней отрендеренной клавиатуре; `capture_button("Yes")` сохраняет `ButtonHandle`, чтобы тесты могли повторно нажимать устаревшие кнопки после правок, замены сообщений или отзыва роли.
+- **Inline-кнопки.** `click("Yes")` ищет кнопку по подписи в последней клавиатуре. Создайте `let slot = relega_testing::ButtonSlot::new();`, сохраните кнопку вызовом `.capture_button("Yes", &slot)` и повторите нажатие через `.click_captured(&slot)` после редактирования сообщения или смены прав.
 - **Честная проверка путей с ошибками:** мок записывает исходящую попытку *до* выбора ответа. Всегда проверяйте отдельно и возвращённый результат или ошибку, и итоговое состояние сессии; для восстановления после сбоев и внешних побочных эффектов проверяйте напрямую персистентное хранилище и получателя.
 
 <a id="3-dialog-testing-and-snapshot-verification"></a>

@@ -19,6 +19,8 @@ Telegram Business lets users connect a bot to their business account so the bot 
 
 ## Caching Connections with `BusinessConnectionsPlugin`
 
+The next two snippets form one module. The `business_message` matcher supplies a `Message`, and the `Incoming` extractor provides the original `Update` for `resolve`.
+
 Store [`BusinessConnections`](https://github.com/bondiano/relega/blob/main/crates/core/src/business.rs) in your `Deps` struct (`Provides<BusinessConnections>`) and mount `BusinessConnectionsPlugin::new(connections)` early in your `Bot` plugin chain. It passively upserts every `business_connection` update into an in-memory `RwLock` cache and returns `Change::Pass` so your own routes still observe connection changes:
 
 ```rust
@@ -43,15 +45,14 @@ impl Provides<BusinessConnections> for Deps {
     }
 }
 
-let businesses = BusinessConnections::new();
-let deps = Deps {
-    api,
-    businesses: businesses.clone(),
-};
+fn program(api: Telegram) -> impl Program<(), BotError, Deps> {
+    let businesses = BusinessConnections::new();
+    let deps = Deps { api, businesses: businesses.clone() };
 
-let program = Bot::new(deps)
-    .plugin(BusinessConnectionsPlugin::new(businesses))
-    .plugin(router);
+    Bot::new(deps)
+        .plugin(BusinessConnectionsPlugin::new(businesses))
+        .plugin(Router::new().on(business_message, on_business_msg))
+}
 ```
 
 ## Resolving Connections & Checking `BusinessBotRights`
@@ -60,47 +61,37 @@ After a restart, a `business_message` may arrive before a fresh `business_connec
 
 ```rust
 use relega::telegram::business;
-use relega::telegram::prelude::*;
-use relega::telegram::router::{business_connection, business_message, deleted_business_messages};
+use relega::telegram::router::business_message;
+
+struct Incoming(Update);
+
+impl FromContext<(), Deps> for Incoming {
+    fn from_context(_: &Context<'_, (), Deps>, update: &Update) -> Self {
+        Self(update.clone())
+    }
+}
 
 async fn on_business_msg(
+    msg: Message,
+    Incoming(update): Incoming,
     Res(cache): Res<BusinessConnections>,
-    Res(api): Res<Telegram>,
     ctx: Ctx,
-) -> BotResult<Session> {
-    let Some(biz) = business::resolve(&cache, &api, ctx.update()).await? else {
+) -> BotResult {
+    let Some(biz) = business::resolve(&cache, ctx.api(), &update).await? else {
         return Ok(Change::Pass);
     };
 
-    // Never reply when the business owner disabled the connection or revoked reply permission
-    if !biz.can_reply() {
+    if !biz.can_reply() || msg.from.as_ref().is_some_and(|user| biz.is_owner(user.id)) {
         return Ok(Change::Handled);
     }
 
-    // Avoid echoing messages sent by the business owner themselves
-    if let Some(sender) = ctx.user()
-        && biz.is_owner(sender.id)
-    {
-        return Ok(Change::Handled);
+    if biz.can_read_messages() {
+        business::read_message(ctx.api(), &biz, msg.chat.id, msg.message_id).await?;
     }
 
-    // Mark the incoming message as read when permission is granted
-    if biz.can_read_messages()
-        && let Some(msg) = ctx.update().business_message.as_deref()
-    {
-        business::read_message(&api, &biz, msg.chat.id, msg.message_id).await?;
-    }
-
-    // `ctx.answer(...)` automatically carries `business_connection_id` from `ChatTarget`
-    ctx.answer("Thanks for reaching out! Our team will reply shortly.")
-        .await?;
+    ctx.answer("Thanks for reaching out! Our team will reply shortly.").await?;
     Ok(Change::Handled)
 }
-
-let router = Router::new()
-    .on(business_connection, on_connection_changed)
-    .on(business_message, on_business_msg)
-    .on(deleted_business_messages, on_deleted_messages);
 ```
 
 ### Available `Business` Permission Helpers
@@ -127,4 +118,4 @@ Every outgoing helper built on `ChatTarget` / `EditTarget` automatically carries
 
 ## Session Isolation for Business Chats
 
-Relega's built-in session selectors (`by_chat_and_sender`, `by_chat`) automatically include `business_connection_id` in the actor's `SessionKey`. If a customer talks to your bot both directly in a private chat and inside a connected business chat, the two conversations run in **separate actors** with independent session state and never overwrite each other.
+Use `by_chat_and_sender` to isolate direct conversations from business chats. For business messages it includes `business_connection_id` in `SessionKey::Business`. The `by_chat` selector returns only the numeric chat ID, so connections sharing that ID share a session.

@@ -26,8 +26,6 @@ use relega_flow::FlowStep;
 enum CheckoutStep {
     #[step("ask_address")]
     Address,
-    #[step("ask_payment")]
-    Payment,
     #[step("confirm")]
     Confirm,
 }
@@ -40,35 +38,42 @@ enum CheckoutStep {
 Обработчики шагов объявляются через [`Flow::builder`](https://github.com/bondiano/relega/blob/main/crates/flow/src/engine.rs) (или `Flow::with_codec` для версионированных миграций схем через `SessionCodec`). Каждый шаг получает контекст и `FlowInstance<Data>` и возвращает `StepDecision`:
 
 - `StepDecision::wait(inst, WaitKind)`: сохраняет шаг и паркует флоу до прихода подходящего ввода (`WaitKind::Text`, `Callback`, `Photo`, `Any` и т. д.) или срабатывания таймаута.
-- `StepDecision::goto(inst, NextStep)`: сразу переходит на другой шаг.
+- `StepDecision::next(inst, next_step)`: сразу переходит на другой шаг.
 - `StepDecision::complete(inst, output)`: удаляет активный экземпляр и запускает `on_complete`.
 - `StepDecision::cancel(inst)`: прерывает флоу и запускает `on_cancel`.
 
-```rust
-use std::sync::Arc;
-use relega_flow::{Flow, FlowEngine, FlowInstance, KvFlowStore, StepDecision, WaitInput, WaitKind};
+Объявите эту функцию в том же модуле, что и `CheckoutStep`.
 
-let flow = Arc::new(
-    Flow::builder("checkout", CheckoutStep::Address)
+```rust
+use relega_flow::{Flow, FlowBuildError, StepDecision, WaitInput, WaitKind};
+
+fn checkout() -> Result<Flow<CheckoutStep, String, (), (), String>, FlowBuildError> {
+    Flow::<CheckoutStep, String, (), (), String>::builder("checkout", CheckoutStep::Address)
         .ttl_ms(600_000)
-        .step(CheckoutStep::Address, |ctx: &AppCtx, mut inst: FlowInstance<CheckoutData>| {
+        .step(CheckoutStep::Address, |_, mut inst| {
             Box::pin(async move {
-                match inst.input().clone() {
-                    WaitInput::Pending => {
-                        ctx.send("Enter your shipping address:").await?;
-                        Ok(StepDecision::wait(inst, WaitKind::Text))
+                if let WaitInput::Text(address) = inst.input() {
+                    inst.data = address.clone();
+                    Ok(StepDecision::next(inst, CheckoutStep::Confirm))
+                } else {
+                    Ok(StepDecision::wait(inst, WaitKind::Text))
+                }
+            })
+        })
+        .step(CheckoutStep::Confirm, |_, inst| {
+            Box::pin(async move {
+                match inst.input() {
+                    WaitInput::Text(reply) if reply == "yes" => {
+                        let address = inst.data.clone();
+                        Ok(StepDecision::complete(inst, address))
                     }
-                    WaitInput::Text(addr) => {
-                        inst.data.address = addr;
-                        Ok(StepDecision::goto(inst, CheckoutStep::Confirm))
-                    }
+                    WaitInput::Text(_) => Ok(StepDecision::cancel(inst)),
                     _ => Ok(StepDecision::wait(inst, WaitKind::Text)),
                 }
             })
         })
-        .step(CheckoutStep::Confirm, confirm_step)
-        .build()?,
-);
+        .build()
+}
 ```
 
 ## Версионированное хранение и двойные дедлайны
@@ -109,17 +114,39 @@ let flow = Arc::new(
 
 Когда сценарий удобнее читать как линейный код Rust (`let`, `if`/`else`, `match`, `loop`/`while`), а не как ручную таблицу шагов, используйте макросы `#[durable_dialog]` или `durable_flow!` (`relega_flow::durable_dialog`). На этапе компиляции макрос переводит функцию в версионированный сериализуемый автомат `DurableMachine` поверх `StepJournal` и `AwakeableRegistry` (`relega_storage::execution`), без сохранения замыканий и подвешенных `Future` в хранилище:
 
+В этом примере `quote` и `charge` возвращают тестовые значения, списания денег нет. Используйте `relega-flow`, `relega-storage`, `serde` с фичей `derive` и `serde_json`.
+
 ```rust
-use relega_flow::{DurableMachineCtx, durable_dialog};
+use relega_flow::{DurableMachineError, durable_dialog};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct OrderReceipt {
+    name: String,
+    amount: u64,
+    tx_id: String,
+}
+
+struct CheckoutDeps;
+
+impl CheckoutDeps {
+    async fn quote(&self, _name: &str) -> Result<u64, DurableMachineError> {
+        Ok(500)
+    }
+
+    async fn charge(&self, _name: &str, _amount: u64) -> Result<String, DurableMachineError> {
+        Ok("demo-transaction".to_owned())
+    }
+}
 
 #[durable_dialog(name = "checkout", version = 1)]
 async fn checkout_flow(
     ctx: &mut DurableMachineCtx<'_, CheckoutDeps>,
-) -> Result<OrderReceipt, AppError> {
+) -> Result<OrderReceipt, DurableMachineError> {
     let name: String = wait_text!("Введите ваше имя:");
     let choice: String = wait_action!("Подтвердить?", ["pay", "cancel"]);
     if choice != "pay" {
-        return Err(AppError::Cancelled);
+        return Err(DurableMachineError::Machine("cancelled".into()));
     }
 
     // Мемоизация между рестартами под детерминированным step_id:
@@ -134,7 +161,7 @@ async fn checkout_flow(
     // Надёжное ожидание внешнего коллбека с атомарным таймаутом:
     let approved: bool = awakeable!("manager_approval", timeout_ms = 5_000);
     if !approved {
-        return Err(AppError::Rejected);
+        return Err(DurableMachineError::Machine("rejected".into()));
     }
 
     sleep!(1_000);

@@ -1,14 +1,28 @@
 ---
 title: "Compile-time DSL для Discord"
-description: "Макросы relega-macros без внешних зависимостей переносят статические проверки Relega на Discord API v10. Некорректные имена слэш-команд, превышение 100 байт в customid…"
+description: "Слэш-команды, модальные окна, компоненты и гибридные маршруты Discord с офлайн-тестами."
 ---
 
-Макросы `relega-macros` без внешних зависимостей переносят статические проверки Relega на Discord API v10. Некорректные имена слэш-команд, превышение 100 байт в `custom_id`, вложенные контейнеры Components V2, больше 5 кнопок в ряду и сломанные модальные окна отлавливаются на этапе `cargo build`.
+`relega-macros` проверяет имена команд, описания модальных окон и структуру компонентов при компиляции. Динамические значения `custom_id` проверяются ещё и при кодировании, включая лимит в 100 байт после добавления ревизии.
+
+Поместите примеры ниже по порядку в один файл `src/lib.rs`. Макросы ссылаются на крейты Discord напрямую. Последний тест запускается командой `cargo test`.
+
+```toml
+[dependencies]
+relega-discord = { git = "https://github.com/bondiano/relega.git", default-features = false, features = ["reqwest"] }
+relega-discord-types = { git = "https://github.com/bondiano/relega.git" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+relega-testing = { git = "https://github.com/bondiano/relega.git", features = ["discord"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
 
 ## Слэш-команды, выборы и контекстные меню
 
 ```rust
-use relega::discord::prelude::*;
+use relega_discord::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SlashChoice)]
 enum DeployEnv {
@@ -40,13 +54,11 @@ enum ModMenu {
 }
 ```
 
-Компилятор проверяет имена (`1..=32` строчных ASCII-символа), описания (`1..=100` символов), лимит опций (`<= 25`), выборов (`1..=25`) и порядок обязательных аргументов перед опциональными. Функция `sync_commands` синхронизирует список команд с Discord API.
+Компилятор проверяет имена команд и опций (от 1 до 32 символов из набора `a-z`, `0-9`, `-`, `_`), описания (`1..=100` символов), лимит опций (`<= 25`), выборов (`1..=25`) и порядок обязательных аргументов перед опциональными. Для регистрации выполните `sync_commands(&client, app_id, guild_id, &specs).await?`.
 
 ## Типизированные `CustomId` и Modals V2 (`DiscordModal`)
 
 ```rust
-use relega::discord::{CustomId, DiscordModal};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, CustomId)]
 #[custom_id(prefix = "ops")]
 enum OpsButton {
@@ -67,50 +79,55 @@ struct ApprovalModal {
 ```
 
 - `#[derive(CustomId)]` гарантирует, что сериализованный идентификатор (включая ревизию `@<rev>` в `FencedCustomId<T>`) укладывается в 100 байт.
-- `#[derive(DiscordModal)]` строит **Modals V2** (`Label` `type: 18` с `TextInput`, `Checkbox`, `RadioGroup`, `Select`, `FileUpload`) и разбирает ответ пользователя в поля структуры.
+- `#[derive(DiscordModal)]` строит **Modals V2** (`Label` `type: 18` с `TextInput`, `Checkbox`, `ColorPicker`) и разбирает ответ пользователя в поля структуры.
 
 ## Components V2 (`ui!`), `embed!`, `md!` и `discord_dialog!`
 
 ```rust
-use relega::discord::{discord_dialog, embed, md, ui};
-use relega::discord::types::UserId;
-
-let tree = ui! {
-    container(accent = 0x58_65F2) {
-        section(accessory = button(primary, "ops:approve:42", "Выкатить")) {
-            text("## Релиз v2.4.0"),
-        },
-        separator(divider = true, spacing = small),
-        row {
-            button(danger, "ops:cancel:42", "Отмена"),
-            link_button("https://example.com", "Список изменений"),
+#[test]
+fn build_message() {
+    let tree = ui! {
+        container(accent = 0x58_65F2) {
+            section(accessory = button(primary, "ops:approve:42", "Выкатить")) {
+                text("## Релиз v2.4.0"),
+            },
+            separator(divider = true, spacing = small),
+            row {
+                button(danger, "ops:cancel:42", "Отмена"),
+                link_button("https://example.com", "Список изменений"),
+            }
         }
-    }
-};
+    };
 
-let card = embed! {
-    title: "Release Notes",
-    description: "Все проверки прошли",
-    color: 0x00_FF88,
-    field("Среда", "Production", inline: true),
-};
+    let summary = embed! {
+        title: "Release Notes",
+        description: "Все проверки прошли",
+        color: 0x00_FF88,
+        field("Среда", "Production", inline: true),
+    };
 
-let line = md![
-    bold("Деплой"), " от ", user(UserId::new(42)), " ", ts(1_700_000_000, R), "\n",
-    subtext("автоматика relega")
-];
+    let line = md![
+        bold("Деплой"), " от ", user(UserId::new(42)), " ", ts(1_700_000_000, R), "\n",
+        subtext("автоматика relega")
+    ];
+    assert_eq!(tree.len(), 1);
+    assert_eq!(summary.title.as_deref(), Some("Release Notes"));
+    assert!(line.contains("<@42>"));
+}
 
 discord_dialog! {
-    ReleaseWizard {
+    dialog ReleaseWizard {
         id: "rel",
         ephemeral: true,
-        step Review {
-            title: "Проверка релиза",
-            action Approve("ok", "Подтвердить"),
-            action Abort("no", "Отменить"),
-        },
-        step Shipped {
-            title: "Опубликовано",
+        steps {
+            Review {
+                title: "Проверка релиза",
+                actions: [Approve("ok", "Подтвердить"), Abort("no", "Отменить")]
+            },
+            Shipped {
+                title: "Опубликовано",
+                actions: []
+            }
         }
     }
 }
@@ -122,17 +139,18 @@ discord_dialog! {
 
 ```rust
 use std::time::Duration;
-use relega::discord::{DiscordRouter, types::Permissions};
 
-let router = DiscordRouter::new()
-    .auto_defer(Some(Duration::from_millis(2_200)), true)
-    .slash::<OpsCmd, _, _>(|ctx, cmd| async move {
-        let _grant = ctx.require_perm(Permissions::MANAGE_GUILD)?;
-        // Если обработчик выполняется дольше 2,2 с, Ctx автоматически отправит DEFERRED ACK,
-        // чтобы уложиться в жёсткий лимит Discord 3 секунды, а ctx.reply() прозрачно
-        // обновит исходный ответ взаимодействия.
-        ctx.reply(format!("Executed {cmd:?}")).await
-    });
+fn slash_router() -> DiscordRouter<ReqwestTransport> {
+    DiscordRouter::new()
+        .auto_defer(Some(Duration::from_millis(2_200)), true)
+        .slash::<OpsCmd, _, _>(|ctx, cmd| async move {
+            let _grant = ctx.require_perm(Permissions::MANAGE_GUILD)?;
+            // Если обработчик выполняется дольше 2,2 с, Ctx автоматически отправит DEFERRED ACK,
+            // чтобы уложиться в жёсткий лимит Discord 3 секунды, а ctx.reply() прозрачно
+            // обновит исходный ответ взаимодействия.
+            ctx.reply(format!("Executed {cmd:?}")).await
+        })
+}
 ```
 
 ## Гибридные prefix и slash команды (`HybridCtx`)
@@ -141,17 +159,18 @@ let router = DiscordRouter::new()
 
 ```rust
 use std::sync::Arc;
-use relega::discord::prelude::*;
 
-let router = DiscordRouter::new()
-    .hybrid_with_config(
-        HybridConfig::new("!").with_prefix(".").with_mention_prefix(UserId::new(999)),
-        |ctx: Arc<HybridCtx<_>>, cmd: OpsCmd| async move {
-            ctx.defer().await?; // Defer интеракции на slash или индикатор набора на prefix
-            ctx.reply(format!("Handled {cmd:?} (slash={})", ctx.is_slash())).await
-        },
-    )
-    .allow_privileged_intents(GatewayIntents::MESSAGE_CONTENT);
+fn hybrid_router() -> DiscordRouter<ReqwestTransport> {
+    DiscordRouter::new()
+        .hybrid_with_config(
+            HybridConfig::new("!").with_prefix(".").with_mention_prefix(UserId::new(999)),
+            |ctx: Arc<HybridCtx<_>>, cmd: OpsCmd| async move {
+                ctx.defer().await?; // Defer интеракции на slash или индикатор набора на prefix
+                ctx.reply(format!("Handled {cmd:?} (slash={})", ctx.is_slash())).await
+            },
+        )
+        .allow_privileged_intents(GatewayIntents::MESSAGE_CONTENT)
+}
 ```
 
 Разбор префиксных аргументов автоматически опирается на `SlashCommandSpec`: поддерживаются строки в кавычках (`"несколько слов"`), упоминания пользователей, каналов и ролей (`<@id>`, `<#id>`, `<@&id>`), варианты `#[derive(SlashChoice)]` по имени или значению, вложенные `#[derive(SlashSubCommands)]` и захват остатка строки для последнего текстового аргумента.
@@ -161,14 +180,21 @@ let router = DiscordRouter::new()
 `relega-testing` (`features = ["discord"]`) прогоняет слэш-команды, автодополнение, клики Components V2, отправку Modals V2, лимит ACK 3 секунды, флаг `EPHEMERAL` и REST-запросы полностью без сети:
 
 ```rust
-use relega_testing::discord_conversation;
-use serde_json::json;
+#[tokio::test]
+async fn deploy_replies_with_a_private_screen() {
+    use relega_testing::discord_conversation;
+    use serde_json::json;
 
-let mut conv = discord_conversation(router).with_locale("ru");
-conv.slash("deploy", &[("env", json!("prod"))])
-    .await
-    .expect_ack_within_3s()
-    .expect_ephemeral()
-    .expect_v2_components()
-    .expect_reply_contains("Release");
+    let router = DiscordRouter::new().slash::<OpsCmd, _, _>(|ctx, _cmd| async move {
+        let components = ReleaseWizard::render_components(ReleaseWizardStep::Review, "Release", 1);
+        ctx.reply_v2(components, true).await
+    });
+    let mut conv = discord_conversation(router).with_locale("ru");
+    conv.slash("deploy", &[("env", json!("prod"))])
+        .await
+        .expect_ack_within_3s()
+        .expect_ephemeral()
+        .expect_v2_components()
+        .expect_reply_contains("Release");
+}
 ```

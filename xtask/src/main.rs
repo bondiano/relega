@@ -96,7 +96,7 @@ enum CliCommand {
         /// Open the built or served site in the default browser
         #[arg(long)]
         open: bool,
-        /// Also build workspace rustdoc and bundle it under `target/book/api`
+        /// Also build workspace rustdoc and bundle it under `target/book/rustdoc`
         #[arg(long)]
         with_api: bool,
         /// Optional language to open (`en` or `ru`)

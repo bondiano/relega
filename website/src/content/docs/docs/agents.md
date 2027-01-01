@@ -3,13 +3,16 @@ title: "Durable AI Agents (ReAct, Graphs, Multimodal, Sandbox & HITL)"
 description: "Journaled ReAct loops and multi-agent graphs over DurableHost, resilient provider fallback & model routing, multimodal ContentPart + reasoning signatures, #[relega_tool] typed parallel tools, isolated sandboxes, 2-phase SKILL.md, provenance-aware memory, and HITL approval cards."
 ---
 
-[`relega-agent`](https://github.com/bondiano/relega/blob/main/crates/agent/README.md) turns Relega's durable actor core into a crash-safe AI agent runtime across Telegram, Discord, Slack, and Web. Every LLM call, summarization compaction, tool invocation, handoff, and graph branch is recorded in [`StepJournal`](https://github.com/bondiano/relega/blob/main/crates/storage/src/execution.rs) under a deterministic `step_id`, so process restarts never burn duplicate LLM tokens or re-execute non-idempotent side effects.
+[`relega-agent`](https://github.com/bondiano/relega/blob/main/crates/agent/README.md) turns Relega's durable actor core into a crash-safe AI agent runtime across Telegram, Discord, Slack, and Web. Every LLM call, summarization compaction, tool invocation, handoff, and graph branch is recorded in [`StepJournal`](https://github.com/bondiano/relega/blob/main/crates/storage/src/execution.rs) under a deterministic `step_id`, so a restart can reuse completed steps. An interrupted provider call may still incur charges if its response was never committed.
 
 Enable the agent stack on the umbrella crate:
 
 ```toml
 [dependencies]
-relega = { version = "0.3", features = ["agent-providers"] }
+relega = { git = "https://github.com/bondiano/relega.git", features = ["agent-providers"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # Individual native HTTP+SSE providers & optional sandboxes:
 # features = ["agent-openai"]    # OpenAI, Ollama, and OpenAI-compatible endpoints
 # features = ["agent-anthropic"] # Native Anthropic Messages API + thinking + prompt caching
@@ -21,11 +24,11 @@ relega = { version = "0.3", features = ["agent-providers"] }
 
 ## Architecture at a glance
 
-1. **Deterministic-first (`CalmBridge`):** slash commands, buttons, active strict dialogs, and 0-token `SKILL.md` triggers execute deterministically at **0 LLM tokens**. Free-form user text routes through `CalmPlanner` (`DispatchCommand`, `StartDialog`, `ActivateSkill`, `AnswerStream`, `Clarify`, or `RunAgentLoop`).
+1. **Deterministic-first (`CalmBridge`):** slash commands, buttons, active strict dialogs, and 0-token `SKILL.md` triggers execute deterministically at **0 LLM tokens**. For free-form text, `CalmBridge` returns a `CalmDecision` (`DispatchCommand`, `StartDialog`, `ActivateSkill`, `AnswerStream`, `Clarify`, or `RunAgentLoop`).
 2. **Resilient providers & role routing:** `HttpResilienceConfig` applies connect/request/stream-idle timeouts, jittered exponential backoff, and `Retry-After` handling (`408/429/500/502/503/504/529`) across all LLM, embedding, and voice clients, composed with `ResilientProvider`, `FallbackProvider` (with circuit breaker), and `ModelRouter` (`Primary`, `Summarizer`, `Calm`, `StructuredRetry`).
 3. **Durable ReAct & parallel read-only tools (`DurableAgentRunner`):** runs over any [`DurableHost`](/relega/docs/storage/) (`SqliteDurableHost`, `PostgresDurableHost`, `RedisDurableHost`, `MemoryDurableHost`). Consecutive `idempotent && AutoApprove` tool calls execute concurrently via bounded `JoinSet` (`max_parallel_tools`), while mutating, HITL, and handoff calls act as strict ordering barriers and commits always replay in original index order.
 4. **Human-in-the-Loop (`HITL`) approval gates:** risky tools declare `ToolApprovalPolicy::RequireApproval` and receive a `!Sync` [`Grant<ToolApproved>`](/relega/docs/dependency-injection/) capability proof only after authorized human approval.
-5. **Multimodal, reasoning & prompt caching:** `ChatMessage` carries `Vec<ContentPart>` (`Text`, reference-first `Media(MediaRef)`, `Reasoning { text, signature }`). Raw attachments stay out of `StepJournal` via pluggable `BlobStore` + lazy `MediaResolver`. `AgentBudget` tracks `cached_input_tokens` and `reasoning_tokens` (`max_reasoning_tokens`).
+5. **Multimodal, reasoning & prompt caching:** `ChatMessage` carries `Vec<ContentPart>` (`Text`, reference-first `Media { media }`, `Reasoning { text, signature }`). Raw attachments stay out of `StepJournal` via pluggable `BlobStore` + lazy `MediaResolver`. `AgentBudget` tracks `cached_input_tokens` and `reasoning_tokens` (`max_reasoning_tokens`).
 6. **Sandboxes, 2-phase `SKILL.md` & provenance memory:** `relega-sandbox` isolates code execution in hardened containers or WASI; `SkillCatalog` injects only YAML frontmatter metadata into the system prompt and loads skill bodies lazily through `LoadSkillTool`; `MemoryProvenance` excludes `ExternalUntrusted` chunks from RAG by default and wraps opt-in untrusted recall in `<untrusted_memory>` filtered by `PromptInjectionGuardrail`.
 7. **Durable multi-agent graphs (`relega_agent::graph`):** compose `Agent`, `RustFn`, `HumanGate`, `Parallel`, and `MapReduce` nodes with `Sequential`, `Conditional`, and memoized `LlmRouter` edges, including full HITL suspend/resume across parallel and map-reduce branches.
 
@@ -34,10 +37,8 @@ relega = { version = "0.3", features = ["agent-providers"] }
 Define tools directly from Rust types using the zero-dependency `#[relega_tool]` macro or `ToolRegistry::register_typed` / `register_typed_hitl` (`Args: DeserializeOwned + JsonSchema`):
 
 ```rust
-use relega::agent::{
-    ApprovalTarget, Grant, ToolApprovalPolicy, ToolContext, ToolError, ToolOutput,
-    ToolRegistry, ToolApproved, relega_tool,
-};
+use relega::agent::{ToolApproved, ToolContext, ToolError, ToolOutput, ToolRegistry, relega_tool};
+use relega::core::router::Grant;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
@@ -48,6 +49,7 @@ struct LookupArgs {
 }
 
 #[relega_tool(
+    crate = relega::agent,
     name = "lookup_order",
     description = "Look up an order status by ID",
     idempotent = true,
@@ -64,6 +66,7 @@ struct RefundArgs {
 }
 
 #[relega_tool(
+    crate = relega::agent,
     name = "refund_order",
     description = "Issue a customer refund",
     idempotent = false,
@@ -78,9 +81,11 @@ async fn refund_order(
     Ok(ToolOutput::json(json!({ "refunded": args.order_id, "amount_cents": args.amount_cents })))
 }
 
-let tools = ToolRegistry::new()
-    .register(LookupOrderTool::new())
-    .register(RefundOrderTool::new());
+fn order_tools() -> ToolRegistry {
+    ToolRegistry::new()
+        .register(LookupOrderTool::new())
+        .register(RefundOrderTool::new())
+}
 ```
 
 Stateful tools bind shared dependencies with `#[relega_tool(state = MyDeps, ...)]` (passing `Arc<MyDeps>`), and the macro rejects `approval = "auto"` combined with `Grant<ToolApproved>` at compile time.
@@ -105,10 +110,10 @@ Every HTTP client in `relega-agent` and `relega-voice` configures explicit `conn
 
 ## Multimodal `ChatMessage`, Thinking/Reasoning & Prompt Caching
 
-`ChatMessage::User` and `ChatMessage::Assistant` carry typed `Vec<ContentPart>`:
+`ChatMessage::User` stores `parts: Vec<ContentPart>`. `ChatMessage::Assistant` keeps `content: Option<String>` and `reasoning: Vec<ContentPart>` separately.
 
-- `ContentPart::Text(String)`
-- `ContentPart::Media(MediaRef)` with reference-first variants: `Url`, `BlobRef { key, sha256, mime, size }`, `ChannelFile { channel, file_id, mime }`, and bounded `InlineBase64` (default cap `256 KiB`).
+- `ContentPart::Text { text }`
+- `ContentPart::Media { media }` with reference-first variants: `Url`, `BlobRef { kind, blob }`, `ChannelFile { kind, channel, file_id, mime_type }`, and bounded `InlineBase64` (default cap `256 KiB`).
 - `ContentPart::Reasoning { text, signature }` preserving opaque provider thinking signatures across multi-turn Anthropic and Gemini tool loops.
 
 To keep bot tokens and raw binary payloads out of `StepJournal`, incoming `OmniAttachment` items convert to `MediaRef::ChannelFile` / `BlobRef` via `start_or_resume_parts` or `start_or_resume_with_media`, and `MediaResolver` lazily fetches bytes (capped by `max_attachment_bytes`, default `20 MiB`) and caches them in a pluggable `BlobStore` (`MemoryBlobStore` or `KvBlobStore<S>` with SHA-256 verification) only when an actual LLM request runs.
@@ -127,7 +132,7 @@ Build typed, crash-safe multi-agent pipelines over `DurableHost`, `StepJournal`,
 
 - **Node types:** `Agent` (via `GraphAgentBridge`), `RustFn` (deterministic, 0 tokens), `HumanGate` (`Awakeable`), `Parallel` (true concurrent `JoinSet` fan-out with deterministic merge into `S`), and `MapReduce` (dynamic fan-out over a collection + deterministic reducer).
 - **Edge routing:** `Sequential`, `Conditional` (Rust predicate), and memoized `LlmRouter`, protected against infinite loops by `max_node_visits`.
-- **HITL inside `Parallel` & `MapReduce`:** completed branches persist immediately in `StepJournal` while blocked branches pause in `GraphOutcome::AwaitingApproval` with the exact list of per-branch `PendingApproval` items. Once all approvals resolve, the graph replays completed branches from the journal without re-running them and merges all outputs deterministically into `S`.
+- **HITL inside `Parallel` & `MapReduce`:** completed branches persist immediately in `StepJournal` while blocked branches pause in `GraphOutcome::AwaitingApproval` with the exact list of per-branch `GraphPendingApproval` items. Once all approvals resolve, the graph replays completed branches from the journal without re-running them and merges all outputs deterministically into `S`.
 
 ## LLM providers & live SSE streaming
 
@@ -143,7 +148,7 @@ Build typed, crash-safe multi-agent pipelines over `DurableHost`, `StepJournal`,
 ## Multi-agent handoffs, structured output & guardrails
 
 - **In-session handoffs (`HandoffTarget`):** register specialist agents with `.with_handoff(HandoffTarget::new("billing", ...).with_model(...).with_tools(...))`. Relega synthesizes a `transfer_to_<specialist>` tool, journals each transfer (`handoff:<iter>:<id>`), switches system prompt, model, and tools while preserving memory, and guards against ping-pong loops via `max_handoffs`.
-- **Durable sub-agent delegation (`SubAgentTool`):** wrap another `DurableAgentRunner` as an `AgentTool` running under its own deterministic child actor key (`<parent_run_id>:sub:<step_id>`) and `StepJournal` so crashes never duplicate child token spend.
+- **Durable sub-agent delegation (`SubAgentTool`):** wrap another `DurableAgentRunner` as an `AgentTool` running under its own deterministic child actor key (`<parent_run_id>:sub:<step_id>`) and `StepJournal` so completed child steps can be reused.
 - **Typed structured output (`run_structured<T>`):** derive JSON Schema automatically with `schemars::JsonSchema` (`StructuredOutputSpec::for_type::<T>(...)`). Malformed JSON or schema violations trigger journaled corrective retries (optionally routed to `ModelRole::StructuredRetry`) up to `max_retries` before returning typed `AgentOutput<T>`.
 - **Three-stage guardrails (`GuardrailPipeline`):** compose `InputGuardrail`, `ToolGuardrail`, and `OutputGuardrail` checks with built-in `PiiRedactionGuardrail`, `PromptInjectionGuardrail`, and `ToolPolicyGuardrail`. Blocked turns fail closed with `AgentTurnOutcome::GuardrailBlocked` and record audit traces in `StepJournal`.
 

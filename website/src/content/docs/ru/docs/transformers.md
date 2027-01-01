@@ -51,11 +51,13 @@ Transformer A (после вызова)
 
 Если собственное состояние не нужно, используйте `transformer_fn`. Функция получает [`RawRequest`](https://github.com/bondiano/relega/blob/main/crates/telegram-client/src/middleware.rs) (`method`, `payload`, `target_chat_id`, `rule`, `paid_broadcast`) и `Next<'a>`:
 
+Для примера с логированием нужен `tracing` 0.1, для модификации JSON нужен `serde_json` 1, а для очереди включите фичу `tokio` у `relega`. Задайте `BOT_TOKEN`. Каждый фрагмент настройки поместите в функцию, которая возвращает `Result<(), Box<dyn std::error::Error + Send + Sync>>`, и завершите её выражением `Ok(())`.
+
 ```rust
 use std::time::Instant;
 use relega::telegram::client::middleware::transformer_fn;
 
-let api = relega::telegram(std::env::var("BOT_TOKEN")?)?.with_transformer(transformer_fn(
+let api = relega::telegram::client_from_token(std::env::var("BOT_TOKEN")?)?.with_transformer(transformer_fn(
     |req, next| {
         Box::pin(async move {
             let method = req.method;
@@ -85,6 +87,7 @@ let api = relega::telegram(std::env::var("BOT_TOKEN")?)?.with_transformer(transf
 use relega::telegram::client::middleware::transformer_fn;
 use relega::telegram::client::ClientError;
 
+let api = relega::telegram::client_from_token(std::env::var("BOT_TOKEN")?)?;
 let api = api.with_transformer(transformer_fn(|mut req, next| {
     Box::pin(async move {
         if req.method == "sendMessage" {
@@ -113,6 +116,8 @@ let api = api.with_transformer(transformer_fn(|mut req, next| {
 ### Структура с реализацией `Transformer`
 
 Когда трансформер хранит настройки или разделяемое состояние, реализуйте трейт `Transformer`:
+
+Пример блокирует только методы с префиксами `send`, `delete` и `ban`. Другие операции записи, например `editMessageText`, пройдут через фильтр.
 
 ```rust
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -152,12 +157,17 @@ impl Transformer for ReadOnlyGuard {
 Подключайте слои от внешнего к внутреннему:
 
 ```rust
-let api = relega::telegram(token)?
-    .with_defaults(ClientDefaults::new().parse_mode(ParseMode::Html))
-    .with_get_me_cache(GetMeCache::new())
-    .with_transformer(audit_logger)
-    .with_transformer(queue)
-    .with_retry(RetryPolicy::telega(), TokioSleeper);
+use relega::telegram::prelude::*;
+use relega::telegram::client::{middleware::Transformer, retry::RetryPolicy};
+use relega::runtime::{TokioSleeper, queue::RequestQueue};
+
+fn configure(api: Telegram, audit_logger: impl Transformer + 'static, queue: RequestQueue) -> Telegram {
+    api.with_defaults(ClientDefaults::new().parse_mode(ParseMode::Html))
+        .with_get_me_cache(GetMeCache::new())
+        .with_transformer(audit_logger)
+        .with_transformer(queue)
+        .with_retry(RetryPolicy::telega(), TokioSleeper)
+}
 ```
 
 Для настройки сетевого уровня (HTTP/SOCKS5-прокси, корневых сертификатов TLS или локального Bot API Server) переходите в главы [Поддержка прокси](/relega/ru/docs/proxy/) и [Клиент и транспорты](/relega/ru/docs/client/).

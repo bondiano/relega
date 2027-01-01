@@ -20,6 +20,10 @@ Telegram жёстко ограничивает частоту исходящих
 
 [`RequestQueue`](https://github.com/bondiano/relega/blob/main/crates/tokio/src/queue.rs) реализует трейт `Transformer`: достаточно подключить его один раз на `Telegram`, чтобы защитить все вызовы `ctx.answer(...)` и `api.execute(...)`. Запросы `getUpdates` автоматически обходят очередь, поэтому приём новых апдейтов никогда не тормозит из-за рассылок.
 
+Включите фичу `tokio` у `relega` в дополнение к стандартным фичам.
+
+Задайте `BOT_TOKEN`. Каждый фрагмент настройки поместите в функцию, которая возвращает `Result<(), Box<dyn std::error::Error + Send + Sync>>`, и завершите её выражением `Ok(())`.
+
 ```rust
 use std::time::Duration;
 use relega::runtime::queue::{Pacing, PerChatLimits, QueueConfig, QueueRule, RequestQueue};
@@ -36,7 +40,7 @@ let queue = RequestQueue::new(
         .max_queue_size(Some(5_000)),
 );
 
-let api = relega::telegram(std::env::var("BOT_TOKEN")?)?
+let api = relega::telegram::client_from_token(std::env::var("BOT_TOKEN")?)?
     .with_transformer(queue.clone())
     .with_retry(RetryPolicy::telega(), TokioSleeper);
 ```
@@ -49,14 +53,18 @@ let api = relega::telegram(std::env::var("BOT_TOKEN")?)?
 
 ```rust
 use relega::telegram::client::requests::{AnswerPreCheckoutQuery, SendMessage};
+use relega::telegram::{Telegram, BotError};
 
-// Проходит в начало очереди (Telegram ждёт ответ максимум 10 секунд)
-api.execute_with_rule("checkout", AnswerPreCheckoutQuery::new(query_id, true))
-    .await?;
+async fn send(api: &Telegram, query_id: String, chat_id: i64) -> Result<(), BotError> {
+    // Проходит в начало очереди (Telegram ждёт ответ максимум 10 секунд)
+    api.execute_with_rule("checkout", AnswerPreCheckoutQuery::new(query_id, true))
+        .await?;
 
-// Фоновое уведомление уступает живым ответам пользователям
-api.execute_with_rule("bulk", SendMessage::new(chat_id, "Еженедельный дайджест готов."))
-    .await?;
+    // Фоновое уведомление уступает живым ответам пользователям
+    api.execute_with_rule("bulk", SendMessage::new(chat_id, "Еженедельный дайджест готов."))
+        .await?;
+    Ok(())
+}
 ```
 
 ### Режимы `Burst` и `Smooth` и ограничение очереди
@@ -84,8 +92,8 @@ api.execute_with_rule("bulk", SendMessage::new(chat_id, "Еженедельны�
 Не делайте рассылку тысячам пользователей простым циклом `for chat_id in users { send_message().await }`: при перезапуске вы потеряете границу уже отправленных сообщений. Используйте [`relega_tokio::broadcast::Broadcast`](https://github.com/bondiano/relega/blob/main/crates/tokio/src/broadcast.rs):
 
 - Отправляет сообщения через ваш клиент `Telegram` с `RequestQueue`.
-- Сохраняет контрольные точки в `KvBroadcastCheckpointStore` (`.checkpoint(store, "spring-release").checkpoint_every(50).run_checked().await`) с проверкой отпечатка списка получателей (`fingerprint_recipients`) и эксклюзивной блокировкой, чтобы после падения продолжить с точного места без дублей.
-- Поддерживает платные рассылки Telegram (до 1000 сообщений/с при наличии Stars на балансе бота): вызов `.allow_paid_broadcast(true)` на `SendMessage` (или в `ClientDefaults`) автоматически направляет запрос в полосу `paid_broadcast` внутри `RequestQueue`.
+- `.checkpoint(store, "spring-release").checkpoint_every(50).run_checked().await` сохраняет прогресс в `KvBroadcastCheckpointStore`, проверяет отпечаток списка получателей и блокирует параллельный запуск. После сбоя рассылка возобновляется с последней сохранённой позиции. Сообщения, отправленные до записи очередной контрольной точки, могут прийти повторно.
+- Для платных рассылок задайте `.allow_paid_broadcast(true)` на запросе или через `ClientDefaults` до очереди. Без явного правила `RequestQueue` выберет полосу `paid_broadcast` с лимитом 1000 запросов/с. Явное правило имеет приоритет.
 
 ## Защита от входящего флуда (`RateLimitLayer`)
 

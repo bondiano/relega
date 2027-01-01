@@ -11,7 +11,7 @@ sidebar:
 
 | `teloxide` | Relega | Примечания |
 | --- | --- | --- |
-| `Bot::from_env()` | `relega::telegram(env::var("BOT_TOKEN")?)?` | Возвращает `Telegram` (`Client<ReqwestTransport>`). Для глобальных `parse_mode`, `protect_content` и других опций используйте `ClientDefaults` |
+| `Bot::from_env()` | `relega::telegram::client_from_token(env::var("BOT_TOKEN")?)?` | Возвращает `Telegram` (`Client<ReqwestTransport>`). Для глобальных `parse_mode`, `protect_content` и других опций используйте `ClientDefaults` |
 | `dptree::entry().branch(...)` | `Router::new().on(...).on(...)` | Статическая маршрутизация с проверкой типов в порядке объявления; никаких паник `TypeMap` в рантайме для `Res<T>` и `State<S>` |
 | `#[derive(BotCommands)]` | `#[derive(BotCommands)]` | Работает в паре с `.on(bot_commands::<Cmd>(), ok)` + `default_command_usage_layer()`, `.on_result(...)` и автоматической синхронизацией `setMyCommands` |
 | `dptree::deps![...]` | `Bot::new(deps)` + `Provides<T>` + `Res<T>` / `Ctx` | Отсутствующие зависимости ловятся на **этапе компиляции**, а не в рантайме (`Provides<T> for T` встроен) |
@@ -42,9 +42,15 @@ async fn answer(bot: Bot, msg: Message, cmd: Command) -> ResponseResult<()> {
 ```rust
 use relega::telegram::prelude::*;
 
-async fn answer(cmd: Command, ctx: Ctx) -> BotResult<Session> {
+#[derive(BotCommands)]
+enum Cmd {
+    /// Show help
+    Help,
+}
+
+async fn answer(cmd: Cmd, ctx: Ctx) -> BotResult {
     match cmd {
-        Command::Help => {
+        Cmd::Help => {
             ctx.answer("Available commands...").await?;
         }
     }

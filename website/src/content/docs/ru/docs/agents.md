@@ -3,13 +3,16 @@ title: "Надёжные AI-агенты (ReAct, графы, мультимод�
 description: "Журналируемый цикл ReAct и мультиагентные графы поверх DurableHost, отказоустойчивые HTTP-клиенты и ModelRouter, мультимодальные ContentPart и thinking-подписи, типизированные параллельные инструменты #[relega_tool], песочницы relega-sandbox, 2-фазные SKILL.md и provenance памяти."
 ---
 
-[`relega-agent`](https://github.com/bondiano/relega/blob/main/crates/agent/README.md) превращает акторное ядро Relega в отказоустойчивый рантайм для AI-агентов в Telegram, Discord, Slack и Web. Каждый вызов LLM, сжатие истории, запуск инструмента, handoff и ветка графа записываются в [`StepJournal`](https://github.com/bondiano/relega/blob/main/crates/storage/src/execution.rs) под детерминированным `step_id`. При перезапуске процесса завершённые шаги воспроизводятся из хранилища, не сжигая токены повторно и не дублируя неидемпотентные действия.
+[`relega-agent`](https://github.com/bondiano/relega/blob/main/crates/agent/README.md) превращает акторное ядро Relega в отказоустойчивый рантайм для AI-агентов в Telegram, Discord, Slack и Web. Каждый вызов LLM, сжатие истории, запуск инструмента, handoff и ветка графа записываются в [`StepJournal`](https://github.com/bondiano/relega/blob/main/crates/storage/src/execution.rs) под детерминированным `step_id`. После перезапуска агент читает завершённые шаги из журнала. Если ответ провайдера не успел сохраниться, повторный запрос может потребовать дополнительной оплаты.
 
 Подключение через корневой крейт:
 
 ```toml
 [dependencies]
-relega = { version = "0.3", features = ["agent-providers"] }
+relega = { git = "https://github.com/bondiano/relega.git", features = ["agent-providers"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # Отдельные нативные провайдеры и опциональные песочницы:
 # features = ["agent-openai"]    # OpenAI, Ollama и OpenAI-совместимые эндпоинты
 # features = ["agent-anthropic"] # Нативный Anthropic Messages API, thinking и prompt caching
@@ -21,11 +24,11 @@ relega = { version = "0.3", features = ["agent-providers"] }
 
 ## Как устроен конвейер
 
-1. **Детерминированный слой первым (`CalmBridge`):** слэш-команды, кнопки, активные диалоги и триггеры `SKILL.md` выполняются за **0 токенов LLM**. Свободный текст идёт в `CalmPlanner`, который выбирает действие: `DispatchCommand`, `StartDialog`, `ActivateSkill`, `AnswerStream`, `Clarify` или `RunAgentLoop`.
+1. **Детерминированный слой первым (`CalmBridge`):** слэш-команды, кнопки, активные диалоги и триггеры `SKILL.md` выполняются за **0 токенов LLM**. Для свободного текста `CalmBridge` возвращает одно из решений `CalmDecision` — `DispatchCommand`, `StartDialog`, `ActivateSkill`, `AnswerStream`, `Clarify` или `RunAgentLoop`.
 2. **Устойчивые провайдеры и маршрутизация по ролям:** `HttpResilienceConfig` задаёт таймауты (`connect`, `request`, `stream_idle`), экспоненциальный backoff с jitter и разбор `Retry-After` на `408/429/500/502/503/504/529` во всех клиентах LLM, эмбеддингов и голоса. Поверх `LlmProvider` собираются декораторы `ResilientProvider`, `FallbackProvider` (с circuit breaker) и `ModelRouter` (`Primary`, `Summarizer`, `Calm`, `StructuredRetry`).
 3. **Отказоустойчивый цикл ReAct и параллельные read-only инструменты (`DurableAgentRunner`):** работает поверх любого [`DurableHost`](/relega/ru/docs/storage/) (`SqliteDurableHost`, `PostgresDurableHost`, `RedisDurableHost`, `MemoryDurableHost`). Подряд идущие `idempotent && AutoApprove` вызовы исполняются параллельно через ограниченный `JoinSet` (`max_parallel_tools`), а мутирующие, HITL и handoff вызовы служат барьерами порядка. Запись в журнал всегда идёт в исходном порядке индексов.
 4. **Подтверждение человеком (`HITL`):** опасные инструменты объявляют `ToolApprovalPolicy::RequireApproval` и получают `!Sync`-доказательство [`Grant<ToolApproved>`](/relega/ru/docs/dependency-injection/) только после авторизованного подтверждения.
-5. **Мультимодальность, рассуждения и кэш промптов:** `ChatMessage` хранит `Vec<ContentPart>` (`Text`, ссылочный `Media(MediaRef)`, `Reasoning { text, signature }`). Сырые вложения не попадают в `StepJournal` благодаря `BlobStore` и ленивому `MediaResolver`. `AgentBudget` учитывает `cached_input_tokens` и `reasoning_tokens` (`max_reasoning_tokens`).
+5. **Мультимодальность, рассуждения и кэш промптов:** `ChatMessage` хранит `Vec<ContentPart>` (`Text`, ссылочный `Media { media }`, `Reasoning { text, signature }`). Сырые вложения не попадают в `StepJournal` благодаря `BlobStore` и ленивому `MediaResolver`. `AgentBudget` учитывает `cached_input_tokens` и `reasoning_tokens` (`max_reasoning_tokens`).
 6. **Песочницы, 2-фазные `SKILL.md` и provenance памяти:** `relega-sandbox` изолирует запуск кода в контейнерах или WASI; `SkillCatalog` передаёт в системный промпт только метаданные из YAML frontmatter и подгружает тело скилла по требованию через `LoadSkillTool`; `MemoryProvenance` исключает `ExternalUntrusted` из RAG по умолчанию и оборачивает явно разрешённые ненадёжные фрагменты в `<untrusted_memory>` с проверкой `PromptInjectionGuardrail`.
 7. **Графовая композиция мультиагентов (`relega_agent::graph`):** узлы `Agent`, `RustFn`, `HumanGate`, `Parallel` и `MapReduce` с рёбрами `Sequential`, `Conditional` и кэшируемым `LlmRouter`, включая паузу и возобновление HITL внутри веток `Parallel` и `MapReduce`.
 
@@ -34,9 +37,8 @@ relega = { version = "0.3", features = ["agent-providers"] }
 Инструменты объявляются прямо из Rust-типов через zero-dep макрос `#[relega_tool]` либо через `ToolRegistry::register_typed` и `register_typed_hitl` (`Args: DeserializeOwned + JsonSchema`):
 
 ```rust
-use relega::agent::{
-    Grant, ToolApproved, ToolContext, ToolError, ToolOutput, ToolRegistry, relega_tool,
-};
+use relega::agent::{ToolApproved, ToolContext, ToolError, ToolOutput, ToolRegistry, relega_tool};
+use relega::core::router::Grant;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
@@ -47,6 +49,7 @@ struct LookupArgs {
 }
 
 #[relega_tool(
+    crate = relega::agent,
     name = "lookup_order",
     description = "Проверить статус заказа по ID",
     idempotent = true,
@@ -63,6 +66,7 @@ struct RefundArgs {
 }
 
 #[relega_tool(
+    crate = relega::agent,
     name = "refund_order",
     description = "Оформить возврат клиенту",
     idempotent = false,
@@ -77,9 +81,11 @@ async fn refund_order(
     Ok(ToolOutput::json(json!({ "refunded": args.order_id, "amount_cents": args.amount_cents })))
 }
 
-let tools = ToolRegistry::new()
-    .register(LookupOrderTool::new())
-    .register(RefundOrderTool::new());
+fn order_tools() -> ToolRegistry {
+    ToolRegistry::new()
+        .register(LookupOrderTool::new())
+        .register(RefundOrderTool::new())
+}
 ```
 
 Для инструментов с общими зависимостями используйте `#[relega_tool(state = MyDeps, ...)]` (передаётся `Arc<MyDeps>`). Сочетание `approval = "auto"` и параметра `Grant<ToolApproved>` отклоняется на этапе компиляции.
@@ -104,13 +110,13 @@ let tools = ToolRegistry::new()
 
 ## Мультимодальный `ChatMessage`, Thinking и Prompt Caching
 
-Сообщения `ChatMessage::User` и `ChatMessage::Assistant` содержат типизированный список `Vec<ContentPart>`:
+`ChatMessage::User` хранит `parts: Vec<ContentPart>`. В `ChatMessage::Assistant` текст `content: Option<String>` и рассуждения `reasoning: Vec<ContentPart>` хранятся отдельно.
 
-- `ContentPart::Text(String)`
-- `ContentPart::Media(MediaRef)` в ссылочной модели: `Url`, `BlobRef { key, sha256, mime, size }`, `ChannelFile { channel, file_id, mime }` и ограниченный `InlineBase64` (лимит по умолчанию `256 KiB`).
+- `ContentPart::Text { text }`
+- `ContentPart::Media { media }` в ссылочной модели: `Url`, `BlobRef { kind, blob }`, `ChannelFile { kind, channel, file_id, mime_type }` и ограниченный `InlineBase64` (лимит по умолчанию `256 KiB`).
 - `ContentPart::Reasoning { text, signature }` с сохранением непрозрачной подписи рассуждений в многоходовых циклах Anthropic и Gemini.
 
-Чтобы токены ботов и сырые бинарные файлы не попадали в `StepJournal`, вложения `OmniAttachment` передаются через `start_or_resume_parts` или `start_or_resume_with_media` как ссылки, а `MediaResolver` скачивает байты (с лимитом `max_attachment_bytes`, по умолчанию `20 MiB`) и кэширует их в `BlobStore` (`MemoryBlobStore` или `KvBlobStore<S>` с проверкой SHA-256) только при фактическом вызове LLM.
+Чтобы токены ботов и сырые бинарные файлы не попадали в `StepJournal`, вложения `OmniAttachment` передаются через `start_or_resume_parts` или `start_or_resume_with_media` как ссылки `MediaRef::ChannelFile` или `BlobRef`, а `MediaResolver` скачивает байты (с лимитом `max_attachment_bytes`, по умолчанию `20 MiB`) и кэширует их в `BlobStore` (`MemoryBlobStore` или `KvBlobStore<S>` с проверкой SHA-256) только при фактическом вызове LLM.
 
 Кэширование промптов настраивается единообразно через `PromptCachePolicy` для OpenAI, Anthropic и Gemini, а расход токенов учитывает `TokenUsage::{cached_input_tokens, reasoning_tokens}` и лимит `AgentBudget::max_reasoning_tokens`.
 
@@ -126,7 +132,7 @@ let tools = ToolRegistry::new()
 
 - **Узлы:** `Agent` (через `GraphAgentBridge`), `RustFn` (детерминированный шаг за 0 токенов), `HumanGate` (`Awakeable`), `Parallel` (параллельный fan-out в `JoinSet` с детерминированным слиянием в `S`) и `MapReduce` (динамический fan-out по коллекции и детерминированный редьюсер).
 - **Переходы:** `Sequential`, `Conditional` (Rust-предикат) и мемоизированный `LlmRouter`, защищённые от бесконечных циклов через `max_node_visits`.
-- **HITL внутри `Parallel` и `MapReduce`:** завершившиеся ветки сразу фиксируются в `StepJournal`, а граф переходит в `GraphOutcome::AwaitingApproval` со списком активных `PendingApproval` по веткам. После резолюции всех одобрений завершённые ветки читаются из журнала без повторного запуска, а результаты сливаются в `S` детерминированно.
+- **HITL внутри `Parallel` и `MapReduce`:** завершившиеся ветки сразу фиксируются в `StepJournal`, а граф переходит в `GraphOutcome::AwaitingApproval` со списком активных `GraphPendingApproval` по веткам. После резолюции всех одобрений завершённые ветки читаются из журнала без повторного запуска, а результаты сливаются в `S` детерминированно.
 
 ## Провайдеры LLM и живой SSE-стриминг
 

@@ -6,27 +6,33 @@ description: "Connect React, Next.js, or any AG-UI frontend via SSE streaming an
 Alongside [Bidirectional MCP](/relega/docs/mcp/), Relega supports two open 2026 agent interoperability standards:
 
 - **AG-UI (`relega-agent` feature `agui` / `relega` feature `agui`):** streams live assistant text deltas, tool-call lifecycles, state snapshots, and HITL approval cards over Server-Sent Events (`text/event-stream`) to any React, Next.js, or AG-UI-compatible frontend.
-- **A2A (`relega-a2a` / `relega` feature `a2a`):** publishes any `DurableAgentRunner` to the Agent2Agent network (`GET /.well-known/agent.json`, `POST /a2a` JSON-RPC 2.0 + SSE) and delegates to remote A2A agents as typed `AgentTool`s.
+- **A2A (`relega-a2a` / `relega` features `a2a-server` and `a2a-client`):** publishes any `DurableAgentRunner` to the Agent2Agent network (`GET /.well-known/agent.json`, `POST /a2a` JSON-RPC 2.0 + SSE) and delegates to remote A2A agents as typed `AgentTool`s.
 
 ## AG-UI SSE adapter (`relega::agui`)
 
 ```toml
 [dependencies]
-relega = { version = "0.1", features = ["agent-openai", "agui"] }
+relega = { git = "https://github.com/bondiano/relega.git", features = ["agent-openai", "agui"] }
+relega-storage = { git = "https://github.com/bondiano/relega.git" }
+axum = "0.8"
 ```
 
 Mount `agui_router` on any Axum server:
 
 ```rust
 use std::sync::Arc;
+use relega::agent::{DurableAgentRunner, LlmProvider};
 use relega::agui::{AgUiConfig, agui_router};
+use relega_storage::DurableHost;
 
-let app = agui_router(
-    Arc::new(durable_agent_runner),
-    AgUiConfig::default()
+fn agui_routes<P: LlmProvider + 'static, H: DurableHost + 'static>(
+    runner: Arc<DurableAgentRunner<P, H>>,
+) -> Result<axum::Router, std::env::VarError> {
+    let config = AgUiConfig::default()
         .with_base_path("/agui")
-        .with_bearer_token(std::env::var("AGUI_BEARER_TOKEN")?),
-);
+        .with_bearer_token(std::env::var("AGUI_BEARER_TOKEN")?);
+    Ok(agui_router(runner, config))
+}
 ```
 
 ### Wire contract
@@ -43,7 +49,9 @@ let app = agui_router(
 
 ```toml
 [dependencies]
-relega = { version = "0.1", features = ["a2a-server", "a2a-client"] }
+relega = { git = "https://github.com/bondiano/relega.git", features = ["a2a-server", "a2a-client"] }
+relega-storage = { git = "https://github.com/bondiano/relega.git" }
+axum = "0.8"
 ```
 
 ### Publishing a Relega actor as an A2A Server
@@ -51,49 +59,54 @@ relega = { version = "0.1", features = ["a2a-server", "a2a-client"] }
 ```rust
 use std::sync::Arc;
 use relega::a2a::{A2aServer, A2aServerConfig, AgentCard, AgentSkill};
+use relega::agent::{DurableAgentRunner, LlmProvider};
+use relega_storage::DurableHost;
 
-let card = AgentCard::new(
-    "Billing Specialist",
-    "Checks invoices and processes approved refunds",
-    "https://agents.example.com/a2a",
-    "1.0.0",
-)
-.with_skill(AgentSkill {
-    id: "check_invoice".into(),
-    name: "Check Invoice".into(),
-    description: "Look up invoice status by ID".into(),
-    tags: vec!["billing".into()],
-    examples: vec!["Check invoice #77".into()],
-});
-
-let a2a = A2aServer::new(
-    Arc::new(durable_agent_runner),
-    card,
-    A2aServerConfig::default().with_bearer_token(std::env::var("A2A_TOKEN")?),
-);
-let app = a2a.axum_router(); // GET /.well-known/agent.json + POST /a2a
+fn a2a_routes<P: LlmProvider + 'static, H: DurableHost + 'static>(
+    runner: Arc<DurableAgentRunner<P, H>>,
+    rpc_url: &str,
+) -> Result<axum::Router, std::env::VarError> {
+    let card = AgentCard::new(
+        "Billing Specialist",
+        "Checks invoices and processes approved refunds",
+        rpc_url,
+        "1.0.0",
+    )
+    .with_skill(AgentSkill {
+        id: "check_invoice".into(),
+        name: "Check Invoice".into(),
+        description: "Look up invoice status by ID".into(),
+        tags: vec!["billing".into()],
+        examples: vec!["Check invoice #77".into()],
+    });
+    let config = A2aServerConfig::default().with_bearer_token(std::env::var("A2A_TOKEN")?);
+    Ok(A2aServer::new(runner, card, config).axum_router())
+}
 ```
 
 - Every incoming A2A `task_id` maps deterministically to durable run ID `a2a:<task_id>` on Relega's `DurableHost`, so `tasks/get` survives crashes and restarts.
 - `tasks/sendSubscribe` streams live JSON-RPC SSE `TaskStatusUpdateEvent` (`working` -> `completed` / `input-required` / `failed`) and coalesced `TaskArtifactUpdateEvent` chunks.
 - HITL pauses map cleanly to `TaskState::InputRequired` with `approvalId`, `toolName`, and `@rev` metadata.
 
+Set `rpc_url` to the public endpoint including `/a2a`. For discovery, pass the server origin as `base_url` so the client can request `/.well-known/agent.json`.
+
 ### Calling remote A2A agents (`A2aClient` & `A2aRemoteAgentTool`)
 
 ```rust
-use relega::agent::{ToolApprovalPolicy, ToolRegistry};
-use relega::a2a::A2aClient;
+use relega::agent::{ApprovalTarget, ToolApprovalPolicy, ToolRegistry};
+use relega::a2a::{A2aClient, A2aError};
 
-let client = A2aClient::new().with_bearer_token(token);
-let billing_tool = client
-    .discover_tool(
-        "https://billing.example.com",
-        "ask_billing_agent",
-        ToolApprovalPolicy::AutoApprove,
-    )
-    .await?;
-
-let tools = ToolRegistry::new().register(billing_tool);
+async fn billing_tools(base_url: &str, token: String) -> Result<ToolRegistry, A2aError> {
+    let client = A2aClient::new().with_bearer_token(token);
+    let billing_tool = client
+        .discover_tool(
+            base_url,
+            "ask_billing_agent",
+            ToolApprovalPolicy::require(ApprovalTarget::SelfUser, 300),
+        )
+        .await?;
+    Ok(ToolRegistry::new().register(billing_tool))
+}
 ```
 
 `A2aRemoteAgentTool` derives a deterministic `task_id` (`<parent_run_id>:<step_id>`) per `StepJournal` step so restarts never duplicate remote A2A task execution.

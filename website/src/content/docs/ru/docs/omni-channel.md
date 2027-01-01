@@ -14,8 +14,8 @@ sidebar:
 - `features = ["omni"]`: нейтральное ядро (`OmniActor`, `OmniRuntime`, `ChannelId`, `ChannelUserId`, `OmniChannelAdapter`, `ChannelCapabilities`, `IdentityLinker`, `OmniScreen`, `OmniForm`, `OmniRichText` и Web JSON адаптер).
 - `features = ["omni-telegram"]`: адаптер Telegram `Update`, спецификации `BotCommand`, рендеринг HTML и `InlineKeyboardMarkup` (без крейтов Discord и Slack).
 - `features = ["omni-discord"]`: адаптер Discord `InteractionEnvelope`, `SlashCommandSpec`, Components V2 `Container` и Modals V2 (без крейтов Telegram и Slack).
-- `features = ["omni-slack"]` (или `features = ["slack"]`): нативный [`relega-slack`](https://github.com/bondiano/relega/blob/main/crates/slack/README.md) (`SlackChannelAdapter`, Block Kit, модалки `views.open`, Events API с HMAC-SHA256 `slack_webhook_router`, Socket Mode `run_socket_mode`, коалесцированный стриминг `chat.update` и `assistant.threads.setStatus`).
-- `features = ["omni-all"]`: Telegram, Discord и Web одновременно в одном рантайме; добавьте `"omni-slack"` для подключения Slack.
+- `features = ["omni-slack"]`: нативный [`relega-slack`](https://github.com/bondiano/relega/blob/main/crates/slack/README.md) (`SlackChannelAdapter`, Block Kit, модалки `views.open`, Events API с HMAC-SHA256 `slack_webhook_router`, Socket Mode `run_socket_mode`, коалесцированный стриминг `chat.update` и `assistant.threads.setStatus`).
+- `features = ["omni-all"]` — подключает адаптеры Telegram, Discord и Web. Для встроенных раннеров используйте `omni-runners`, для Slack добавьте `omni-slack`.
 
 ## Открытая модель каналов (`ChannelId` и `ChannelCapabilities`)
 
@@ -27,83 +27,90 @@ sidebar:
 
 ## Один актор на все каналы
 
+Чтобы исключить Telegram при сборке для другой платформы, задайте `default-features = false` для `relega`. Здесь `OmniBot` регистрирует диалог, обрабатывает обе команды и задаёт настройки Slack. Добавьте `relega-omni` как прямую зависимость, так как на него ссылаются макросы. Поместите оба блока Rust в `src/lib.rs` и запустите `cargo test`.
+
+```toml
+[dependencies]
+relega = { git = "https://github.com/bondiano/relega.git", default-features = false, features = ["omni-slack"] }
+relega-omni = { git = "https://github.com/bondiano/relega.git" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+relega-storage = { git = "https://github.com/bondiano/relega.git" }
+relega-testing = { git = "https://github.com/bondiano/relega.git", features = ["omni"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
 ```rust
-use std::future::{Future, ready};
 use relega::omni::prelude::*;
 use relega::slack::SlackOptions;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, OmniCommands)]
 enum DeskCommand {
-    /// Создать тикет, доступный во всех связанных каналах
+    /// Создать обращение
     Open {
         /// Тема обращения
         subject: String,
     },
-    /// Показать текущий статус
+    /// Показать текущее обращение
     Status,
-}
-
-omni_dialog! {
-    TicketWizard {
-        id: "tkt",
-        step Open {
-            title: "Активный тикет",
-            action Escalate("esc", "Повысить до P1"),
-            action Close("cls", "Закрыть"),
-        },
-        step Resolved {
-            title: "Тикет закрыт",
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct TicketState {
-    subject: Option<String>,
-    priority: String,
-    rev: u64,
+    subject: String,
+    urgent: bool,
 }
 
-struct SupportDesk;
-
-impl OmniActor for SupportDesk {
-    type State = TicketState;
-
-    fn handle(
-        &self,
-        state: &mut Self::State,
-        ctx: &OmniCtx,
-        event: OmniEvent,
-    ) -> impl Future<Output = ()> + Send {
-        if let Some(Ok(DeskCommand::Open { subject })) = event.parse_command::<DeskCommand>() {
-            state.subject = Some(subject.clone());
-            state.priority = String::from("normal");
-            state.rev += 1;
-            let screen = TicketWizard::render_screen(
-                TicketWizardStep::Open,
-                &format!("Тема: {subject}"),
-                state.rev,
-            )
-            // Дополнительные настройки под конкретные каналы без ветвления логики:
-            .with_options(
-                ChannelOptions::new()
-                    .with_telegram(|t| t.disable_notification = true)
-                    .with_discord(|d| {
-                        d.ephemeral = true;
-                        d.accent_color = Some(0x58_65F2);
+omni_dialog! {
+    TicketWizard for TicketState {
+        id: "tkt",
+        initial: Open,
+        window Open("open") {
+            view: |state, _ctx, ui| {
+                ui.title("Активное обращение")
+                    .text(format!("{} {}", state.subject, if state.urgent { "P1" } else { "" }))
+                    .buttons(|row| {
+                        row.primary(TicketWizardAction::OpenEscalate, "P1")
+                            .primary(TicketWizardAction::OpenClose, "Закрыть");
                     })
-                    .with_ext(SlackOptions {
-                        ephemeral: true,
-                        assistant_status: Some(String::from("Обрабатываю тикет...")),
-                        ..SlackOptions::default()
-                    })
-                    .with_web(|w| w.event_tag = Some(String::from("ticket.opened"))),
-            );
-            ctx.screen(screen);
+                    .options(
+                        ChannelOptions::new()
+                            .with_telegram(|t| t.disable_notification = true)
+                            .with_discord(|d| d.ephemeral = true)
+                            .with_ext::<SlackOptions>(|s| s.ephemeral = true)
+                            .with_web(|w| w.event_tag = Some("ticket.opened".into())),
+                    );
+            };
+            on action Escalate("esc") => |state, _ctx| {
+                state.urgent = true;
+                OmniNav::stay()
+            };
+            on action Close("cls") => |state, _ctx| {
+                state.subject.clear();
+                OmniNav::goto(TicketWizardStep::Resolved)
+            };
         }
-        ready(())
+        window Resolved("done") {
+            view: |_state, _ctx, ui| {
+                ui.title("Обращение закрыто");
+            };
+        }
     }
+}
+
+fn support_bot() -> OmniBot<TicketState, DeskCommand> {
+    OmniBot::new()
+        .dialog(TicketWizard)
+        .on_command_sync(|state, ctx, cmd| match cmd {
+            DeskCommand::Open { subject } => {
+                state.subject = subject;
+                state.urgent = false;
+                ctx.open_dialog::<TicketWizard>();
+            }
+            DeskCommand::Status => ctx.reply(state.subject.clone()),
+        })
 }
 ```
 
@@ -113,7 +120,7 @@ impl OmniActor for SupportDesk {
 
 - **Events API и интеракции (`events`):** роутер Axum (`slack_webhook_router`) с проверкой `X-Slack-Signature` (HMAC-SHA256 за постоянное время) и 5-минутным окном против replay, автоматическим ответом на `url_verification` и декодированием slash-команд, block actions и отправленных модалок.
 - **Socket Mode (`socket-mode`):** исходящее WebSocket-подключение (`run_socket_mode`) через `apps.connections.open` с мгновенным ACK конвертов и переподключением с backoff без публичного HTTPS-входа.
-- **Block Kit и стриминг (`block_kit`, `omni`):** проекция `OmniScreen` в блоки `header` / `section` (`mrkdwn`) / `actions`, `OmniForm` в модалки `views.open`, а живых потоков агента в `chat.postMessage` и коалесцированный `chat.update` (плюс опциональный `assistant.threads.setStatus`).
+- **Block Kit и стриминг (модуль `block_kit`, фича `omni`):** проекция `OmniScreen` в блоки `header` / `section` (`mrkdwn`) / `actions`, `OmniForm` в модалки `views.open`, а живых потоков агента в `chat.postMessage` и коалесцированный `chat.update` (плюс опциональный `assistant.threads.setStatus`).
 
 ## Связывание аккаунтов через `/link <code>`
 
@@ -139,18 +146,30 @@ impl OmniActor for SupportDesk {
 В `relega-testing` (`features = ["omni"]`) один тест переключается между каналами прямо по ходу сценария:
 
 ```rust
-use relega_testing::omni_conversation;
+#[tokio::test]
+async fn ticket_follows_linked_accounts() {
+    use relega_storage::MemoryStore;
+    use relega_testing::omni_conversation;
 
-let mut conv = omni_conversation(runtime);
-conv.as_telegram(10, 100).send("/open vpn-down").await.expect_screen_renders_all_channels();
-conv.send("/link").await;
-let code = conv.extract_link_code();
+    let runtime = OmniRuntime::new(support_bot(), MemoryStore::default());
+    let mut conv = omni_conversation(runtime);
+    conv.as_telegram(10, 100)
+        .send("/open vpn-down").await
+        .expect_screen_renders_all_channels();
 
-conv.as_discord(Some(5), 6, 200)
-    .send(format!("/link {code}"))
-    .await
-    .expect_linked();
-conv.as_web("desk", "alex").send("/status").await;
+    conv.send("/link").await;
+    let code = conv.extract_link_code();
+    conv.as_discord(Some(5), 6, 200)
+        .send(format!("/link {code}")).await
+        .expect_linked();
+
+    conv.send("/link").await;
+    let web_code = conv.extract_link_code();
+    conv.as_web("desk", "alex")
+        .send(format!("/link {web_code}")).await
+        .expect_linked();
+    conv.send("/status").await.expect_reply_contains("vpn-down");
+}
 ```
 
 Полный рабочий пример с SQLite, Telegram, Discord и Axum Web лежит в [`examples/omnichannel`](https://github.com/bondiano/relega/blob/main/examples/omnichannel/README.md), а интеграционные тесты Slack в [`crates/slack/tests/slack_e2e.rs`](https://github.com/bondiano/relega/blob/main/crates/slack/tests/slack_e2e.rs).
