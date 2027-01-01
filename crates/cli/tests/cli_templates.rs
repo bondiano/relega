@@ -1,6 +1,8 @@
 //! Tests for `relega new` project scaffolding and `relega doctor`.
 
 use std::fs;
+use std::path::Path;
+use std::process::Command;
 
 use pretty_assertions::assert_eq;
 use relega_cli::{
@@ -24,6 +26,48 @@ fn validates_project_names_and_blocks_traversal() {
         validate_project_name(""),
         Err(CliError::InvalidProjectName(_))
     ));
+}
+
+#[test]
+#[ignore = "compiles four standalone projects against the local workspace"]
+fn generated_starters_compile() {
+    let tmp = tempdir().expect("tempdir");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for template in ["telegram", "discord", "omni", "agent"] {
+        let project = format!("guide-{template}");
+        let status = Command::new(env!("CARGO_BIN_EXE_relega"))
+            .current_dir(tmp.path())
+            .args(["new", &project, "--template", template])
+            .status()
+            .expect("run generator");
+        assert!(status.success(), "generate {template}");
+
+        // Keep each starter's feature selection, but test the checkout without a network fetch.
+        let manifest = tmp.path().join(&project).join("Cargo.toml");
+        let cargo = fs::read_to_string(&manifest).expect("read generated manifest");
+        let source = r#"git = "https://github.com/bondiano/relega.git""#;
+        assert!(
+            cargo.contains(source),
+            "expected Git dependency for {template}"
+        );
+        let cargo = cargo
+            .replace(
+                &format!("relega-storage = {{ {source}"),
+                &format!(
+                    "relega-storage = {{ path = {:?}",
+                    root.join("crates/storage")
+                ),
+            )
+            .replace(source, &format!("path = {root:?}"));
+        fs::write(manifest, cargo).expect("use local Relega");
+        let status = Command::new(env!("CARGO"))
+            .current_dir(tmp.path().join(&project))
+            .args(["check", "--offline", "--quiet"])
+            .env("CARGO_TARGET_DIR", tmp.path().join("target"))
+            .status()
+            .expect("check generated project");
+        assert!(status.success(), "compile {template}");
+    }
 }
 
 #[test]
@@ -59,7 +103,7 @@ fn generates_all_four_templates_with_storage_and_addon_features() {
             false,
             false,
             "relega-postgres",
-            "OmniRouter",
+            "impl OmniActor",
         ),
         (
             "ai-agent",
@@ -84,7 +128,7 @@ fn generates_all_four_templates_with_storage_and_addon_features() {
             slack: false,
             sandbox: false,
             deploy: DeployKit::None,
-            relega_version: String::from("0.3"),
+            relega_version: String::from("0.4"),
             overwrite: OverwritePolicy::Refuse,
         };
         let created = generate_project(tmp.path(), &opts).expect("generate project");
@@ -94,6 +138,12 @@ fn generates_all_four_templates_with_storage_and_addon_features() {
             fs::read_to_string(created.root.join("Cargo.toml")).expect("read Cargo.toml");
         let main_rs =
             fs::read_to_string(created.root.join("src/main.rs")).expect("read src/main.rs");
+        for line in cargo_toml.lines().filter(|line| line.starts_with("relega")) {
+            assert!(
+                line.contains(r#"git = "https://github.com/bondiano/relega.git", version = "0.4""#),
+                "{name} uses a different source for {line}"
+            );
+        }
         assert!(
             cargo_toml.contains(cargo_needle),
             "{name} Cargo.toml missing {cargo_needle}:\n{cargo_toml}"
@@ -155,6 +205,11 @@ fn generates_deploy_kits_for_docker_compose_and_kubernetes_statefulset() {
         fs::read_to_string(created.root.join("docker-compose.yml")).expect("docker-compose.yml");
     assert!(compose.contains("pgvector/pgvector:pg17"));
     assert!(compose.contains("jaegertracing/jaeger"));
+    let readme = fs::read_to_string(created.root.join("README.md")).expect("README.md");
+    let (setup, _) = readme
+        .split_once("docker compose up")
+        .expect("Compose instructions");
+    assert!(setup.contains("test -f .env || cp .env.example .env"));
 
     let sts = fs::read_to_string(created.root.join("deploy/k8s/statefulset.yaml"))
         .expect("statefulset.yaml");

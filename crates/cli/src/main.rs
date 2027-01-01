@@ -167,7 +167,8 @@ fn main() -> ExitCode {
                     }
                     println!("\nNext steps:");
                     println!("  cd {}", created.root.display());
-                    println!("  cp .env.example .env");
+                    println!("  cargo check");
+                    println!("  # Export the variables needed by src/main.rs (see .env.example)");
                     println!("  cargo run");
                     ExitCode::SUCCESS
                 }
