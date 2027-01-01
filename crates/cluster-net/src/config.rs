@@ -60,6 +60,23 @@ pub struct ClusterEnvConfig {
     pub data_dir: PathBuf,
     /// Reject startup if an expected voter image is missing (`RELEGA_REQUIRE_EXISTING_DISK`).
     pub require_existing_disk: bool,
+    /// Number of independent WAL stripes (`RELEGA_WAL_STRIPES`, `0` = platform default).
+    pub wal_stripes: usize,
+    /// Hard byte budget for pending `Admit`/`OpaqueLog` payloads per shard (`RELEGA_MAX_PENDING_BYTES`).
+    pub max_pending_bytes: usize,
+    /// Materialized `redb` durability policy (`RELEGA_REDB_DURABILITY_MODE`:
+    /// `"wal_backed_checkpoint"` default or `"immediate_per_batch"`).
+    pub redb_durability_mode: String,
+    /// Enable read-only `PreVote` round before elections (`RELEGA_ENABLE_PRE_VOTE`, default `true`).
+    pub enable_pre_vote: bool,
+    /// Optional tiered S3 archive endpoint (`RELEGA_ARCHIVE_ENDPOINT`).
+    pub archive_endpoint: Option<String>,
+    /// Optional tiered S3 archive bucket (`RELEGA_ARCHIVE_BUCKET`).
+    pub archive_bucket: Option<String>,
+    /// Optional tiered S3 archive region (`RELEGA_ARCHIVE_REGION`).
+    pub archive_region: Option<String>,
+    /// Optional tiered S3 archive key prefix (`RELEGA_ARCHIVE_PREFIX`).
+    pub archive_prefix: Option<String>,
     /// Failure-domain / availability zone label (`RELEGA_CLUSTER_ZONE`).
     pub zone: String,
     /// Minimum accepted wire protocol version (`RELEGA_WIRE_MIN_VERSION`).
@@ -308,19 +325,56 @@ impl ClusterEnvConfig {
         let data_dir = PathBuf::from(
             get("RELEGA_DATA_DIR").unwrap_or_else(|| String::from("/var/lib/relega")),
         );
-        let require_existing_disk = match get("RELEGA_REQUIRE_EXISTING_DISK")
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref()
+        let require_existing_disk = parse_bool_env(
+            get("RELEGA_REQUIRE_EXISTING_DISK"),
+            "RELEGA_REQUIRE_EXISTING_DISK",
+            false,
+        )?;
+        let wal_stripes = usize::try_from(parse_u64_env(
+            get("RELEGA_WAL_STRIPES"),
+            "RELEGA_WAL_STRIPES",
+            0,
+        )?)
+        .map_err(|_| ClusterEnvError::InvalidEnv {
+            name: "RELEGA_WAL_STRIPES",
+            reason: String::from("wal stripes out of usize range"),
+        })?;
+        let max_pending_bytes = usize::try_from(parse_u64_env(
+            get("RELEGA_MAX_PENDING_BYTES"),
+            "RELEGA_MAX_PENDING_BYTES",
+            32 * 1024 * 1024,
+        )?)
+        .map_err(|_| ClusterEnvError::InvalidEnv {
+            name: "RELEGA_MAX_PENDING_BYTES",
+            reason: String::from("max pending bytes out of usize range"),
+        })?;
+        let redb_durability_mode = match get("RELEGA_REDB_DURABILITY_MODE")
+            .unwrap_or_else(|| String::from("wal_backed_checkpoint"))
+            .to_ascii_lowercase()
+            .as_str()
         {
-            Some("1" | "true" | "yes") => true,
-            Some("0" | "false" | "no") | None => false,
-            Some(other) => {
+            "wal_backed_checkpoint" | "wal-backed-checkpoint" => {
+                String::from("wal_backed_checkpoint")
+            }
+            "immediate_per_batch" | "immediate-per-batch" => String::from("immediate_per_batch"),
+            other => {
                 return Err(ClusterEnvError::InvalidEnv {
-                    name: "RELEGA_REQUIRE_EXISTING_DISK",
-                    reason: format!("expected boolean, got {other:?}"),
+                    name: "RELEGA_REDB_DURABILITY_MODE",
+                    reason: format!(
+                        "expected 'wal_backed_checkpoint' or 'immediate_per_batch', got {other:?}"
+                    ),
                 });
             }
         };
+        let enable_pre_vote = parse_bool_env(
+            get("RELEGA_ENABLE_PRE_VOTE"),
+            "RELEGA_ENABLE_PRE_VOTE",
+            true,
+        )?;
+        let archive_endpoint = get("RELEGA_ARCHIVE_ENDPOINT");
+        let archive_bucket = get("RELEGA_ARCHIVE_BUCKET");
+        let archive_region = get("RELEGA_ARCHIVE_REGION");
+        let archive_prefix = get("RELEGA_ARCHIVE_PREFIX");
         let zone = get("RELEGA_CLUSTER_ZONE").unwrap_or_default();
         let min_wire_version = u16::try_from(parse_u64_env(
             get("RELEGA_WIRE_MIN_VERSION"),
@@ -386,6 +440,14 @@ impl ClusterEnvConfig {
             dns_discovery,
             data_dir,
             require_existing_disk,
+            wal_stripes,
+            max_pending_bytes,
+            redb_durability_mode,
+            enable_pre_vote,
+            archive_endpoint,
+            archive_bucket,
+            archive_region,
+            archive_prefix,
             zone,
             min_wire_version,
             max_wire_version,
@@ -433,6 +495,9 @@ impl ClusterEnvConfig {
         cfg.seed_endpoints = self.seed_endpoints;
         cfg.dns_discovery = self.dns_discovery;
         cfg.require_existing_disk = self.require_existing_disk;
+        cfg.wal_stripes = self.wal_stripes;
+        cfg.max_pending_bytes = self.max_pending_bytes;
+        cfg.replica_config = cfg.replica_config.with_pre_vote(self.enable_pre_vote);
         cfg.zone = self.zone;
         cfg.min_wire_version = self.min_wire_version;
         cfg.max_wire_version = self.max_wire_version;
@@ -496,6 +561,22 @@ fn parse_shards_list(raw: &str) -> Result<Vec<usize>, ClusterEnvError> {
             reason: format!("invalid shard spec {raw:?}: {e}"),
         })?;
     Ok(vec![single])
+}
+
+fn parse_bool_env(
+    raw: Option<String>,
+    name: &'static str,
+    default: bool,
+) -> Result<bool, ClusterEnvError> {
+    match raw.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "yes") => Ok(true),
+        Some("0" | "false" | "no") => Ok(false),
+        None => Ok(default),
+        Some(other) => Err(ClusterEnvError::InvalidEnv {
+            name,
+            reason: format!("expected boolean, got {other:?}"),
+        }),
+    }
 }
 
 fn parse_u64_env(
@@ -582,6 +663,19 @@ mod tests {
                 "node-{node_id}.prod-eu.relega",
             ),
             ("RELEGA_TLS_RELOAD_SECS", "3"),
+            ("RELEGA_REQUIRE_EXISTING_DISK", "true"),
+            ("RELEGA_WAL_STRIPES", "4"),
+            ("RELEGA_MAX_PENDING_BYTES", "67108864"),
+            ("RELEGA_REDB_DURABILITY_MODE", "immediate_per_batch"),
+            ("RELEGA_ENABLE_PRE_VOTE", "true"),
+            ("RELEGA_CLUSTER_ZONE", "eu-central-1a"),
+            (
+                "RELEGA_ARCHIVE_ENDPOINT",
+                "https://s3.eu-central-1.amazonaws.com",
+            ),
+            ("RELEGA_ARCHIVE_BUCKET", "relega-backups"),
+            ("RELEGA_ARCHIVE_REGION", "eu-central-1"),
+            ("RELEGA_ARCHIVE_PREFIX", "prod-eu"),
         ]);
 
         let parsed =
@@ -604,5 +698,18 @@ mod tests {
             Duration::from_secs(10)
         );
         assert_eq!(parsed.tls_reload_interval, Duration::from_secs(3));
+        assert!(parsed.require_existing_disk);
+        assert_eq!(parsed.wal_stripes, 4);
+        assert_eq!(parsed.max_pending_bytes, 64 * 1024 * 1024);
+        assert_eq!(parsed.redb_durability_mode, "immediate_per_batch");
+        assert!(parsed.enable_pre_vote);
+        assert_eq!(parsed.zone, "eu-central-1a");
+        assert_eq!(
+            parsed.archive_endpoint.as_deref(),
+            Some("https://s3.eu-central-1.amazonaws.com")
+        );
+        assert_eq!(parsed.archive_bucket.as_deref(), Some("relega-backups"));
+        assert_eq!(parsed.archive_region.as_deref(), Some("eu-central-1"));
+        assert_eq!(parsed.archive_prefix.as_deref(), Some("prod-eu"));
     }
 }

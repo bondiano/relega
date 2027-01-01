@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "relega.inspectServiceName" . }}
+  labels:
+    {{- include "relega.labels" . | nindent 4 }}
+    app.kubernetes.io/component: inspect
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "relega.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: inspect
+      port: {{ .Values.service.inspectPort }}
+      targetPort: inspect
+      protocol: TCP

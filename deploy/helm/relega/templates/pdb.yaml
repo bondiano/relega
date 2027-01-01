@@ -6,7 +6,7 @@ metadata:
   labels:
     {{- include "relega.labels" . | nindent 4 }}
 spec:
-  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  minAvailable: {{ if .Values.podDisruptionBudget.minAvailable }}{{ .Values.podDisruptionBudget.minAvailable }}{{ else }}{{ add (div (int .Values.replicaCount) 2) 1 }}{{ end }}
   selector:
     matchLabels:
       {{- include "relega.selectorLabels" . | nindent 6 }}

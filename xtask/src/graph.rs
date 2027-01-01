@@ -128,6 +128,7 @@ pub(super) fn check() -> Result<()> {
         ("relega-redis", &[], Build::RedisBackend),
         ("relega-cluster-net", &[], Build::ClusterNet),
         ("relega-cluster-store", &[], Build::ClusterStore),
+        ("relega-cluster-archive-s3", &[], Build::ClusterArchiveS3),
         ("relega-cluster-telegram", &[], Build::ClusterTelegram),
         ("relega-room", minimal, Build::Actors),
         ("relega-tokio", minimal, Build::ActorRuntime),
@@ -186,6 +187,7 @@ enum Build {
     RedisBackend,
     ClusterNet,
     ClusterStore,
+    ClusterArchiveS3,
     ClusterTelegram,
     ActorRuntime,
     InspectWire,
@@ -231,6 +233,7 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             | Build::RedisBackend
             | Build::ClusterNet
             | Build::ClusterStore
+            | Build::ClusterArchiveS3
             | Build::ActorRuntime
             | Build::InspectWire
             | Build::Inspect
@@ -361,12 +364,17 @@ fn check_tree(package: &str, build: Build, tree: &str) -> Result<()> {
             "cluster Telegram bridge leaked into {build:?} build: {package} -> relega-cluster-telegram"
         );
     }
-    if !matches!(build, Build::ClusterStore) {
+    if !matches!(build, Build::ClusterStore | Build::ClusterArchiveS3) {
         for name in ["relega-cluster-store", "redb"] {
             if names.contains(name) {
                 bail!("cluster store / redb leaked into {build:?} build: {package} -> {name}");
             }
         }
+    }
+    if !matches!(build, Build::ClusterArchiveS3) && names.contains("relega-cluster-archive-s3") {
+        bail!(
+            "S3 archive crate leaked into {build:?} build: {package} -> relega-cluster-archive-s3"
+        );
     }
     if !matches!(build, Build::WebApp) && names.contains("relega-telegram-webapp") {
         bail!(
@@ -503,6 +511,18 @@ fn forbidden_transitive(build: Build) -> &'static [&'static str] {
             "axum",
             "tokio-tungstenite",
             "rusqlite",
+        ],
+        Build::ClusterArchiveS3 => &[
+            "relega-telegram-http",
+            "relega-telegram-ureq",
+            "ureq",
+            "relega-telegram-reqwest",
+            "axum",
+            "relega-axum",
+            "tokio-tungstenite",
+            "rusqlite",
+            "relega-sqlite",
+            "relega-inspect",
         ],
         Build::ClusterTelegram => &[
             "relega-telegram-http",
@@ -754,30 +774,56 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                 )
             ) || (kind == "normal"
                 && optional
-                && matches!(to, "rcgen" | "relega-core" | "relega-storage")),
+                && matches!(to, "metrics" | "rcgen" | "relega-core" | "relega-storage")),
         ),
-        "relega-cluster-store" => Some(matches!(
+        "relega-cluster-store" => Some(
+            matches!(
+                (kind, to),
+                (
+                    "normal",
+                    "redb"
+                        | "relega-cluster"
+                        | "relega-cluster-net"
+                        | "relega-core"
+                        | "relega-storage"
+                        | "serde"
+                        | "serde_json"
+                        | "thiserror"
+                        | "tokio"
+                        | "tracing"
+                ) | (
+                    "dev",
+                    "pretty_assertions"
+                        | "rcgen"
+                        | "relega-agent"
+                        | "relega-omni"
+                        | "tempfile"
+                        | "turmoil"
+                )
+            ) || (kind == "normal" && optional && to == "metrics"),
+        ),
+        "relega-cluster-archive-s3" => Some(matches!(
             (kind, to),
             (
                 "normal",
-                "redb"
-                    | "relega-cluster"
-                    | "relega-cluster-net"
-                    | "relega-core"
-                    | "relega-storage"
+                "hmac"
+                    | "relega-cluster-store"
+                    | "reqwest"
                     | "serde"
                     | "serde_json"
+                    | "sha2"
                     | "thiserror"
                     | "tokio"
                     | "tracing"
+                    | "url"
             ) | (
                 "dev",
                 "pretty_assertions"
-                    | "rcgen"
-                    | "relega-agent"
-                    | "relega-omni"
+                    | "relega-cluster-net"
+                    | "relega-core"
+                    | "relega-storage"
                     | "tempfile"
-                    | "turmoil"
+                    | "tokio"
             )
         )),
         "relega-cluster-telegram" => Some(matches!(
@@ -1189,7 +1235,13 @@ fn permitted_runtime_addon(from: &str, to: &str, kind: &str, optional: bool) -> 
                     | "tracing"
             ) | (
                 "dev",
-                "http" | "http-body-util" | "pretty_assertions" | "tempfile" | "tokio" | "tower"
+                "http"
+                    | "http-body-util"
+                    | "pretty_assertions"
+                    | "relega-cluster-net"
+                    | "tempfile"
+                    | "tokio"
+                    | "tower"
             )
         )),
         "relega-observer" => Some(matches!(
@@ -1692,6 +1744,7 @@ fn inspect(metadata: &Metadata) -> Result<BTreeSet<String>> {
             | "relega-cluster"
             | "relega-cluster-net"
             | "relega-cluster-store"
+            | "relega-cluster-archive-s3"
             | "relega-cluster-telegram"
             | "relega-device"
             | "relega-storage"

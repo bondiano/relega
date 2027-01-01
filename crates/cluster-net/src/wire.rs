@@ -241,6 +241,9 @@ pub enum RpcBody {
         #[serde(default)]
         deadline_ms: u64,
     },
+    /// Wire v4: inspect local shard consensus + opaque engine catch-up progress (used by
+    /// Learner catch-up promotion gate and readiness probes).
+    ShardProgress,
 }
 
 /// Serializable snapshot of one replicated `Chat` returned by [`RpcBody::ReadChat`].
@@ -328,6 +331,15 @@ pub enum RpcResult {
     ReadIndex {
         /// Quorum-confirmed linearizable commit slot on the shard leader.
         at_slot: u64,
+    },
+    /// Wire v4: response to [`RpcBody::ShardProgress`].
+    ShardProgress {
+        /// Compacted snapshot base slot on the responder.
+        base_slot: u64,
+        /// Highest committed consensus slot durable on the responder.
+        last_slot: u64,
+        /// Highest slot materialized into the responder's attached `OpaqueStateEngine` (or `last_slot` if none).
+        applied_slot: u64,
     },
     /// Explicit error (for example `Unknown` on quorum loss or `NotVoter`).
     Error {
@@ -808,6 +820,12 @@ fn put_rpc_body(out: &mut Vec<u8>, body: &RpcBody, wire_version: u16) -> Result<
             out.push(13);
             put_u64(out, *deadline_ms);
         }
+        RpcBody::ShardProgress => {
+            if wire_version < 4 {
+                return Err(WireError::UnsupportedVersion(wire_version));
+            }
+            out.push(14);
+        }
     }
     Ok(())
 }
@@ -971,6 +989,19 @@ fn put_rpc_result(
             }
             out.push(11);
             put_u64(out, *at_slot);
+        }
+        RpcResult::ShardProgress {
+            base_slot,
+            last_slot,
+            applied_slot,
+        } => {
+            if wire_version < 4 {
+                return Err(WireError::UnsupportedVersion(wire_version));
+            }
+            out.push(12);
+            put_u64(out, *base_slot);
+            put_u64(out, *last_slot);
+            put_u64(out, *applied_slot);
         }
     }
     Ok(())
@@ -1425,6 +1456,7 @@ impl<'a> Cursor<'a> {
             13 if wire_version >= 4 => Ok(RpcBody::FollowerReadIndex {
                 deadline_ms: self.u64()?,
             }),
+            14 if wire_version >= 4 => Ok(RpcBody::ShardProgress),
             other => Err(WireError::Decode(format!("unknown RpcBody tag {other}"))),
         }
     }
@@ -1568,6 +1600,11 @@ impl<'a> Cursor<'a> {
             }
             11 if wire_version >= 4 => Ok(RpcResult::ReadIndex {
                 at_slot: self.u64()?,
+            }),
+            12 if wire_version >= 4 => Ok(RpcResult::ShardProgress {
+                base_slot: self.u64()?,
+                last_slot: self.u64()?,
+                applied_slot: self.u64()?,
             }),
             other => Err(WireError::Decode(format!("unknown RpcResult tag {other}"))),
         }

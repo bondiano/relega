@@ -1,0 +1,174 @@
+{
+  "title": "Relega Distributed Cluster & Bifrost Store",
+  "uid": "relega-cluster-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "tags": ["relega", "cluster", "paxos", "redb", "rust"],
+  "templating": {
+    "list": [
+      {
+        "name": "DS_PROMETHEUS",
+        "type": "datasource",
+        "query": "prometheus",
+        "label": "Prometheus"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Multi-Paxos Commit & ReadIndex Latency p50 / p95 / p99 (s)",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(relega_paxos_commit_duration_seconds_bucket[1m])))",
+          "legendFormat": "paxos commit p50"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(relega_paxos_commit_duration_seconds_bucket[1m])))",
+          "legendFormat": "paxos commit p95"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(relega_paxos_commit_duration_seconds_bucket[1m])))",
+          "legendFormat": "paxos commit p99"
+        },
+        {
+          "refId": "D",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(relega_read_index_duration_seconds_bucket[1m])))",
+          "legendFormat": "read_index p99"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "WAL Fsync & redb Apply Latency p95 / p99 (s)",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(relega_wal_fsync_duration_seconds_bucket[1m])))",
+          "legendFormat": "wal fsync p95"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(relega_wal_fsync_duration_seconds_bucket[1m])))",
+          "legendFormat": "wal fsync p99"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(relega_redb_apply_duration_seconds_bucket[1m])))",
+          "legendFormat": "redb apply p95"
+        },
+        {
+          "refId": "D",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(relega_redb_apply_duration_seconds_bucket[1m])))",
+          "legendFormat": "redb apply p99"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Elections, PreVote, Leader Changes & Backpressure",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(relega_leader_changes_total[5m])",
+          "legendFormat": "leader changes / s"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(relega_pre_votes_total[5m])",
+          "legendFormat": "pre_votes / s"
+        },
+        {
+          "refId": "C",
+          "expr": "rate(relega_backpressure_rejected_total[5m])",
+          "legendFormat": "backpressure rejected / s"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "SWIM Membership Peers, Transitions & Learners",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "relega_swim_peers_by_state",
+          "legendFormat": "peers ({{state}})"
+        },
+        {
+          "refId": "B",
+          "expr": "relega_learners_count",
+          "legendFormat": "learners"
+        },
+        {
+          "refId": "C",
+          "expr": "rate(relega_swim_transitions_total[5m])",
+          "legendFormat": "swim transitions / s"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "redb Lag, Checkpoints & WAL Segment Bytes",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "relega_redb_lag_slots",
+          "legendFormat": "redb max lag (slots)"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(relega_redb_checkpoints_total[5m])",
+          "legendFormat": "redb checkpoints / s"
+        },
+        {
+          "refId": "C",
+          "expr": "relega_wal_segment_bytes",
+          "legendFormat": "wal bytes"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Online Splits, Tiered S3 Archive & mTLS Reloads",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(relega_split_phase_duration_seconds_bucket[15m])))",
+          "legendFormat": "split phase p95 (s)"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(relega_archive_upload_duration_seconds_bucket[15m])))",
+          "legendFormat": "archive upload p95 (s)"
+        },
+        {
+          "refId": "C",
+          "expr": "increase(relega_tls_reloads_total[1h])",
+          "legendFormat": "tls reloads ({{result}})"
+        }
+      ]
+    }
+  ]
+}

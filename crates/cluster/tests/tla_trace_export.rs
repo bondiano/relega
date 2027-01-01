@@ -1,9 +1,15 @@
-//! Concrete execution trace exporter for automated TLA+ `TraceSpec` refinement
-//! (`cargo relega tla --trace`).
+//! Strict full-state concrete execution trace exporter for automated TLA+ `TraceSpec`
+//! refinement (`cargo relega tla --trace`).
 //!
 //! Runs the REAL `relega_cluster::Replica` and `relega_cluster::Machine` without any
-//! `cfg(test)` hooks inside library code, emitting NDJSON transition traces verified by TLC
-//! against `RelegaConsensusTrace.tla` and `RelegaOwnershipTrace.tla`.
+//! `cfg(test)` hooks inside library code, emitting NDJSON transition traces with FULL
+//! post-state verification (exact log contents, `(counter, node)` promised ballot,
+//! multi-slot `accepted_window`, volatile `steadyBallot`, and `lastSteadySlot`) across:
+//! - multi-leader proposer duels + `Reject` preemption,
+//! - read-only `PreVote` (`PrePrepare`/`PrePromise`),
+//! - barrier `cold_reads` + async `ReadHeartbeat`/`ReadHeartbeatAck`,
+//! - pipelined 1-RTT `SendSteadyAccept` + out-of-order `decided_buffer`,
+//! - `TransferLeadership` + `Crash` + `Restart` + `HandleLearn` catch-up.
 
 use std::collections::VecDeque;
 use std::env;
@@ -13,10 +19,11 @@ use std::path::PathBuf;
 
 use relega_cluster::{
     Action, ChatKey, Command, Durable, Event, Machine, Message, NodeId, Outcome, ReadId, Rejection,
-    Replica, ReplicaConfig, Worker,
+    Replica, ReplicaConfig, TimerId, Worker,
 };
 
 const VOTERS: [NodeId; 3] = [1, 2, 3];
+const MAX_TRACE_SLOT: usize = 3;
 
 fn label_for_command(cmd: &Command) -> &'static str {
     match cmd {
@@ -26,37 +33,121 @@ fn label_for_command(cmd: &Command) -> &'static str {
     }
 }
 
+fn format_logs_json(disks: &[Durable; 3]) -> String {
+    let mut parts = Vec::with_capacity(3);
+    for d in disks {
+        let items: Vec<String> = d
+            .log()
+            .iter()
+            .map(|c| format!("\"{}\"", label_for_command(c)))
+            .collect();
+        parts.push(format!("[{}]", items.join(",")));
+    }
+    format!("[{}]", parts.join(","))
+}
+
+fn format_accepted_json(disks: &[Durable; 3]) -> String {
+    let mut per_node = Vec::with_capacity(3);
+    for d in disks {
+        let mut slots = Vec::with_capacity(MAX_TRACE_SLOT);
+        for s in 1..=MAX_TRACE_SLOT {
+            let c = d
+                .accepted_for_slot(s as u64)
+                .map_or(0, |(ballot, _, _)| ballot.counter);
+            slots.push(c.to_string());
+        }
+        per_node.push(format!("[{}]", slots.join(",")));
+    }
+    format!("[{}]", per_node.join(","))
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "formats one canonical NDJSON consensus transition record"
+    reason = "formats one canonical full-state NDJSON consensus transition record"
 )]
 fn push_consensus_line(
     out: &mut String,
     step: &mut usize,
     action: &str,
     node: NodeId,
+    target: NodeId,
     slot: u64,
     ballot_c: u64,
     ballot_n: NodeId,
     val: &str,
     disks: &[Durable; 3],
+    replicas: &[Option<Replica>; 3],
 ) {
     *step += 1;
-    let l1 = disks[0].log().len();
-    let l2 = disks[1].log().len();
-    let l3 = disks[2].log().len();
-    let p1 = disks[0].promised().map_or(0, |b| b.counter);
-    let p2 = disks[1].promised().map_or(0, |b| b.counter);
-    let p3 = disks[2].promised().map_or(0, |b| b.counter);
+    let logs = format_logs_json(disks);
+    let pc = [
+        disks[0].promised().map_or(0, |b| b.counter),
+        disks[1].promised().map_or(0, |b| b.counter),
+        disks[2].promised().map_or(0, |b| b.counter),
+    ];
+    let pn = [
+        disks[0].promised().map_or(0, |b| b.node),
+        disks[1].promised().map_or(0, |b| b.node),
+        disks[2].promised().map_or(0, |b| b.node),
+    ];
+    let acc = format_accepted_json(disks);
+    let sc = [
+        replicas[0]
+            .as_ref()
+            .and_then(Replica::steady_ballot)
+            .map_or(0, |b| b.counter),
+        replicas[1]
+            .as_ref()
+            .and_then(Replica::steady_ballot)
+            .map_or(0, |b| b.counter),
+        replicas[2]
+            .as_ref()
+            .and_then(Replica::steady_ballot)
+            .map_or(0, |b| b.counter),
+    ];
+    let sn = [
+        replicas[0]
+            .as_ref()
+            .and_then(Replica::steady_ballot)
+            .map_or(0, |b| b.node),
+        replicas[1]
+            .as_ref()
+            .and_then(Replica::steady_ballot)
+            .map_or(0, |b| b.node),
+        replicas[2]
+            .as_ref()
+            .and_then(Replica::steady_ballot)
+            .map_or(0, |b| b.node),
+    ];
+    let ls = [
+        replicas[0].as_ref().map_or(0, Replica::last_steady_slot),
+        replicas[1].as_ref().map_or(0, Replica::last_steady_slot),
+        replicas[2].as_ref().map_or(0, Replica::last_steady_slot),
+    ];
     let _ = writeln!(
         out,
-        "{{\"step\":{step},\"action\":\"{action}\",\"node\":{node},\"slot\":{slot},\"ballot_c\":{ballot_c},\"ballot_n\":{ballot_n},\"val\":\"{val}\",\"log_lens\":[{l1},{l2},{l3}],\"promised_c\":[{p1},{p2},{p3}]}}"
+        "{{\"step\":{step},\"action\":\"{action}\",\"node\":{node},\"target\":{target},\"slot\":{slot},\"ballot_c\":{ballot_c},\"ballot_n\":{ballot_n},\"val\":\"{val}\",\"logs\":{logs},\"promised_c\":[{},{},{}],\"promised_n\":[{},{},{}],\"accepted_c\":{acc},\"steady_c\":[{},{},{}],\"steady_n\":[{},{},{}],\"last_steady\":[{},{},{}]}}",
+        pc[0],
+        pc[1],
+        pc[2],
+        pn[0],
+        pn[1],
+        pn[2],
+        sc[0],
+        sc[1],
+        sc[2],
+        sn[0],
+        sn[1],
+        sn[2],
+        ls[0],
+        ls[1],
+        ls[2]
     );
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "drives real 3-voter pipelined Replica across Prepare/Accept/SteadyAccept/ReadIndex/Crash/Restart"
+    reason = "drives real 3-voter pipelined Replica across multi-leader duel, Reject, cold_reads, async ReadHeartbeat, TransferLeadership, and Crash/Restart"
 )]
 fn emit_consensus_trace() -> String {
     let cfg = ReplicaConfig {
@@ -89,8 +180,10 @@ fn emit_consensus_trace() -> String {
     let mut ndjson = String::new();
     let mut step = 0_usize;
     let mut net_q: VecDeque<(NodeId, NodeId, Message)> = VecDeque::new();
-    let mut steady_established = false;
     let mut decided_slots: [[bool; 4]; 3] = [[false; 4]; 3];
+    let mut steady_sent_once: [bool; 3] = [false; 3];
+    let mut cold_read_ids: [Option<ReadId>; 3] = [None; 3];
+    let mut timers: [VecDeque<TimerId>; 3] = [VecDeque::new(), VecDeque::new(), VecDeque::new()];
 
     let key = ChatKey::entity(1, 1);
     let cmd1 = Command::enqueue(key.clone(), 1, b"v1".to_vec());
@@ -104,25 +197,89 @@ fn emit_consensus_trace() -> String {
                  net_q: &mut VecDeque<(NodeId, NodeId, Message)>,
                  ndjson: &mut String,
                  step: &mut usize,
-                 steady_established: &mut bool,
-                 decided_slots: &mut [[bool; 4]; 3]| {
+                 decided_slots: &mut [[bool; 4]; 3],
+                 steady_sent_once: &mut [bool; 3],
+                 cold_read_ids: &mut [Option<ReadId>; 3],
+                 timers: &mut [VecDeque<TimerId>; 3]| {
         let node = VOTERS[idx];
+        let is_learn_ev = matches!(
+            ev,
+            Event::Received {
+                message: Message::Learn { .. },
+                ..
+            }
+        );
+        let is_reject_ev = matches!(
+            ev,
+            Event::Received {
+                message: Message::Reject { .. },
+                ..
+            }
+        );
+        let incoming_prepare = match &ev {
+            Event::Received {
+                message: Message::Prepare { slot, ballot },
+                ..
+            } => Some((*slot, ballot.counter, ballot.node)),
+            _ => None,
+        };
+        let incoming_accept = match &ev {
+            Event::Received {
+                message: Message::Accept { slot, ballot, .. },
+                ..
+            } => Some((*slot, ballot.counter, ballot.node)),
+            _ => None,
+        };
+        let incoming_rhb = matches!(
+            ev,
+            Event::Received {
+                message: Message::ReadHeartbeat { .. },
+                ..
+            }
+        );
+        let incoming_read_id = match &ev {
+            Event::ReadIndex(rid) => Some(*rid),
+            _ => None,
+        };
         let mut work = VecDeque::new();
         work.push_back(ev);
+        let mut handled_reject = false;
         while let Some(cur_ev) = work.pop_front() {
-            let is_learn_ev = matches!(
-                cur_ev,
-                Event::Received {
-                    message: Message::Learn { .. },
-                    ..
-                }
-            );
+            let had_steady_before = replicas[idx]
+                .as_ref()
+                .and_then(Replica::steady_ballot)
+                .is_some();
             let prev_log_len = disks[idx].log().len();
+
             let Some(rep) = replicas[idx].as_mut() else {
                 continue;
             };
             let actions = rep.step(cur_ev);
+
+            if let Some(rid) = incoming_read_id
+                && !had_steady_before
+                && cold_read_ids[idx] != Some(rid)
+                && rep.cold_reads_len() > 0
+            {
+                cold_read_ids[idx] = Some(rid);
+                push_consensus_line(
+                    ndjson,
+                    step,
+                    "StartColdRead",
+                    node,
+                    0,
+                    0,
+                    0,
+                    0,
+                    "NoVal",
+                    disks,
+                    replicas,
+                );
+            }
+
             let mut deferred_sends = Vec::new();
+            let mut read_ready_ids = Vec::new();
+            let mut transferred_to = None;
             for act in actions {
                 match act {
                     Action::Persist { id, delta } => {
@@ -132,27 +289,55 @@ fn emit_consensus_trace() -> String {
                     Action::Send { to, message } => {
                         deferred_sends.push((to, message));
                     }
-                    Action::ReadReady { .. } => {
-                        push_consensus_line(
-                            ndjson,
-                            step,
-                            "ReadIndex",
-                            node,
-                            0,
-                            0,
-                            0,
-                            "NoVal",
-                            disks,
-                        );
+                    Action::ReadReady { read_id, .. } => {
+                        read_ready_ids.push(read_id);
                     }
-                    Action::Schedule { .. }
-                    | Action::Applied { .. }
+                    Action::LeadershipTransferred { target } => {
+                        transferred_to = Some(target);
+                    }
+                    Action::Schedule { id, .. } => {
+                        timers[idx].push_back(id);
+                    }
+                    Action::Applied { .. }
                     | Action::SnapshotInstalled { .. }
-                    | Action::LeadershipTransferred { .. }
                     | Action::Retry(_)
                     | Action::Halted => {}
                 }
             }
+
+            if is_reject_ev && !handled_reject {
+                handled_reject = true;
+                push_consensus_line(
+                    ndjson,
+                    step,
+                    "HandleReject",
+                    node,
+                    0,
+                    0,
+                    0,
+                    0,
+                    "NoVal",
+                    disks,
+                    replicas,
+                );
+            }
+
+            if let Some(target) = transferred_to {
+                push_consensus_line(
+                    ndjson,
+                    step,
+                    "TransferLeadership",
+                    node,
+                    target,
+                    0,
+                    0,
+                    0,
+                    "NoVal",
+                    disks,
+                    replicas,
+                );
+            }
+
             let new_log_len = disks[idx].log().len();
             if new_log_len > prev_log_len {
                 for s_idx in prev_log_len..new_log_len {
@@ -164,36 +349,82 @@ fn emit_consensus_trace() -> String {
                         let (bc, bn) = disks[idx]
                             .promised()
                             .map_or((0, 0), |b| (b.counter, b.node));
-                        push_consensus_line(ndjson, step, action_name, node, s, bc, bn, val, disks);
+                        push_consensus_line(
+                            ndjson,
+                            step,
+                            action_name,
+                            node,
+                            0,
+                            s,
+                            bc,
+                            bn,
+                            val,
+                            disks,
+                            replicas,
+                        );
                     }
                 }
             }
 
+            for rid in read_ready_ids {
+                let action_name = if cold_read_ids[idx] == Some(rid) {
+                    cold_read_ids[idx] = None;
+                    "CompleteColdRead"
+                } else {
+                    "CompleteReadIndex"
+                };
+                push_consensus_line(
+                    ndjson,
+                    step,
+                    action_name,
+                    node,
+                    0,
+                    0,
+                    0,
+                    0,
+                    "NoVal",
+                    disks,
+                    replicas,
+                );
+            }
+
             let mut saw_prepare = false;
             let mut saw_accept: Option<(u64, u64, NodeId, &'static str)> = None;
-            let mut saw_promise: Option<(u64, u64, NodeId)> = None;
-            let mut saw_accepted: Option<(u64, u64, NodeId, &'static str)> = None;
+            let mut saw_promise_or_rej = false;
+            let mut saw_accepted_or_rej = false;
+            let mut saw_rhb_send = false;
+            let mut saw_rhb_ack = false;
             for (to, msg) in deferred_sends {
                 match &msg {
                     Message::Prepare { slot, ballot } => {
                         if !saw_prepare {
                             saw_prepare = true;
+                            steady_sent_once[idx] = false;
                             push_consensus_line(
                                 ndjson,
                                 step,
                                 "SendPrepare",
                                 node,
+                                0,
                                 *slot,
                                 ballot.counter,
                                 ballot.node,
                                 "NoVal",
                                 disks,
+                                replicas,
                             );
                         }
                     }
-                    Message::Promise { slot, ballot, .. } => {
-                        if saw_promise.is_none() {
-                            saw_promise = Some((*slot, ballot.counter, ballot.node));
+                    Message::Promise { .. } => {
+                        saw_promise_or_rej = true;
+                    }
+                    Message::Reject { .. } => {
+                        if incoming_prepare.is_some() {
+                            saw_promise_or_rej = true;
+                        } else if incoming_accept.is_some() {
+                            saw_accepted_or_rej = true;
+                        } else if incoming_rhb {
+                            saw_rhb_ack = true;
                         }
                     }
                     Message::Accept {
@@ -211,53 +442,149 @@ fn emit_consensus_trace() -> String {
                             ));
                         }
                     }
-                    Message::Accepted { slot, ballot, .. } if saw_accepted.is_none() => {
-                        saw_accepted = Some((*slot, ballot.counter, ballot.node, "v1"));
+                    Message::Accepted { .. } => {
+                        saw_accepted_or_rej = true;
+                    }
+                    Message::ReadHeartbeat { .. } => {
+                        saw_rhb_send = true;
+                    }
+                    Message::ReadHeartbeatAck { .. } => {
+                        saw_rhb_ack = true;
                     }
                     _ => {}
                 }
                 net_q.push_back((node, to, msg));
             }
-            if let Some((slot, bc, bn)) = saw_promise {
+            if saw_promise_or_rej && let Some((slot, bc, bn)) = incoming_prepare {
                 push_consensus_line(
                     ndjson,
                     step,
                     "HandlePrepare",
                     node,
+                    0,
                     slot,
                     bc,
                     bn,
                     "NoVal",
                     disks,
+                    replicas,
                 );
             }
             if let Some((slot, bc, bn, val)) = saw_accept {
-                let act_name = if *steady_established && slot > 1 {
+                let act_name = if steady_sent_once[idx] {
                     "SendSteadyAccept"
                 } else {
-                    *steady_established = true;
+                    steady_sent_once[idx] = true;
                     "SendAccept"
                 };
-                push_consensus_line(ndjson, step, act_name, node, slot, bc, bn, val, disks);
+                push_consensus_line(
+                    ndjson, step, act_name, node, 0, slot, bc, bn, val, disks, replicas,
+                );
             }
-            if let Some((slot, bc, bn, val)) = saw_accepted {
-                push_consensus_line(ndjson, step, "HandleAccept", node, slot, bc, bn, val, disks);
+            if saw_accepted_or_rej && let Some((slot, bc, bn)) = incoming_accept {
+                push_consensus_line(
+                    ndjson,
+                    step,
+                    "HandleAccept",
+                    node,
+                    0,
+                    slot,
+                    bc,
+                    bn,
+                    "NoVal",
+                    disks,
+                    replicas,
+                );
+            }
+            if saw_rhb_send {
+                push_consensus_line(
+                    ndjson,
+                    step,
+                    "SendReadHeartbeat",
+                    node,
+                    0,
+                    0,
+                    0,
+                    0,
+                    "NoVal",
+                    disks,
+                    replicas,
+                );
+            }
+            if saw_rhb_ack && incoming_rhb {
+                push_consensus_line(
+                    ndjson,
+                    step,
+                    "HandleReadHeartbeat",
+                    node,
+                    0,
+                    0,
+                    0,
+                    0,
+                    "NoVal",
+                    disks,
+                    replicas,
+                );
             }
         }
     };
 
-    // Phase 1: Leader 1 proposes slot 1 (Prepare -> Promise -> Accept -> Accepted -> Decide -> Learn).
+    // Phase 1: Multi-leader duel + Reject + Cold Read!
+    // Voter 2 starts Prepare(1, (1, 2)) and voter 3 promises (1, 2).
     drive(
-        0,
-        Event::Propose(cmd1),
+        1,
+        Event::Propose(cmd1.clone()),
         &mut replicas,
         &mut disks,
         &mut net_q,
         &mut ndjson,
         &mut step,
-        &mut steady_established,
         &mut decided_slots,
+        &mut steady_sent_once,
+        &mut cold_read_ids,
+        &mut timers,
     );
+    // Deliver voter 2's Prepare ONLY to voter 3 (drop/hold others) so voter 3 promises (1, 2).
+    let mut held = Vec::new();
+    while let Some((from, to, msg)) = net_q.pop_front() {
+        if from == 2 && to == 3 && matches!(msg, Message::Prepare { .. }) {
+            drive(
+                2,
+                Event::Received { from, message: msg },
+                &mut replicas,
+                &mut disks,
+                &mut net_q,
+                &mut ndjson,
+                &mut step,
+                &mut decided_slots,
+                &mut steady_sent_once,
+                &mut cold_read_ids,
+                &mut timers,
+            );
+        } else {
+            held.push((from, to, msg));
+        }
+    }
+    // Discard voter 2's pending Promise so voter 1 can duel and get a REAL Reject from voter 3!
+    net_q.clear();
+    let _ = held;
+
+    // Queue a Cold Read on voter 1 BEFORE voter 1 has steady leadership!
+    drive(
+        0,
+        Event::ReadIndex(ReadId::new(Worker { node: 1, boot: 1 }, 10)),
+        &mut replicas,
+        &mut disks,
+        &mut net_q,
+        &mut ndjson,
+        &mut step,
+        &mut decided_slots,
+        &mut steady_sent_once,
+        &mut cold_read_ids,
+        &mut timers,
+    );
+    // Drain the cold-read triggered Prepare(1, (1, 1)): voter 2 and voter 3 already
+    // promised (1, 2), so BOTH emit Reject((1, 2))!
     while let Some((from, to, msg)) = net_q.pop_front() {
         let to_idx = usize::try_from(to - 1).expect("idx");
         drive(
@@ -268,17 +595,82 @@ fn emit_consensus_trace() -> String {
             &mut net_q,
             &mut ndjson,
             &mut step,
-            &mut steady_established,
             &mut decided_slots,
+            &mut steady_sent_once,
+            &mut cold_read_ids,
+            &mut timers,
         );
     }
-    assert_eq!(disks[0].log().len(), 1);
-    assert_eq!(disks[1].log().len(), 1);
-    assert_eq!(disks[2].log().len(), 1);
+    // Fire voter 1's recorded round timeout so it bumps ballot to (2, 1), wins quorum {1, 3},
+    // and completes the Cold Read barrier (slot 1) while voter 2 is partitioned!
+    while let Some(tid) = timers[0].pop_front() {
+        if replicas[0]
+            .as_ref()
+            .is_some_and(|r| r.in_flight_rounds() > 0)
+            && disks[0].log().is_empty()
+        {
+            drive(
+                0,
+                Event::Timeout(tid),
+                &mut replicas,
+                &mut disks,
+                &mut net_q,
+                &mut ndjson,
+                &mut step,
+                &mut decided_slots,
+                &mut steady_sent_once,
+                &mut cold_read_ids,
+                &mut timers,
+            );
+            while let Some((from, to, msg)) = net_q.pop_front() {
+                if to == 2 {
+                    continue;
+                }
+                let to_idx = usize::try_from(to - 1).expect("idx");
+                drive(
+                    to_idx,
+                    Event::Received { from, message: msg },
+                    &mut replicas,
+                    &mut disks,
+                    &mut net_q,
+                    &mut ndjson,
+                    &mut step,
+                    &mut decided_slots,
+                    &mut steady_sent_once,
+                    &mut cold_read_ids,
+                    &mut timers,
+                );
+            }
+        }
+    }
+    assert_eq!(
+        disks[0].log().len(),
+        1,
+        "slot 1 must commit on voter 1 after Reject preemption"
+    );
+    assert_eq!(
+        disks[1].log().len(),
+        0,
+        "partitioned voter 2 still at slot 0"
+    );
+    assert_eq!(disks[2].log().len(), 1, "slot 1 must commit on voter 3");
 
-    // Phase 2: Crash voter 3, then pipeline slots 2 & 3 on steady leader 1 (window=2, 1-RTT SendSteadyAccept!).
-    replicas[2] = None;
-    push_consensus_line(&mut ndjson, &mut step, "Crash", 3, 0, 0, 0, "NoVal", &disks);
+    // Phase 2: Crash partitioned voter 2, pipeline slots 2 & 3 on steady leader 1
+    // (window=2, 1-RTT SendSteadyAccept!).
+    replicas[1] = None;
+    push_consensus_line(
+        &mut ndjson,
+        &mut step,
+        "Crash",
+        2,
+        0,
+        0,
+        0,
+        0,
+        "NoVal",
+        &disks,
+        &replicas,
+    );
 
     drive(
         0,
@@ -288,8 +680,10 @@ fn emit_consensus_trace() -> String {
         &mut net_q,
         &mut ndjson,
         &mut step,
-        &mut steady_established,
         &mut decided_slots,
+        &mut steady_sent_once,
+        &mut cold_read_ids,
+        &mut timers,
     );
     drive(
         0,
@@ -299,8 +693,10 @@ fn emit_consensus_trace() -> String {
         &mut net_q,
         &mut ndjson,
         &mut step,
-        &mut steady_established,
         &mut decided_slots,
+        &mut steady_sent_once,
+        &mut cold_read_ids,
+        &mut timers,
     );
     while let Some((from, to, msg)) = net_q.pop_front() {
         let to_idx = usize::try_from(to - 1).expect("idx");
@@ -313,26 +709,30 @@ fn emit_consensus_trace() -> String {
                 &mut net_q,
                 &mut ndjson,
                 &mut step,
-                &mut steady_established,
                 &mut decided_slots,
+                &mut steady_sent_once,
+                &mut cold_read_ids,
+                &mut timers,
             );
         }
     }
     assert_eq!(disks[0].log().len(), 3);
-    assert_eq!(disks[1].log().len(), 3);
-    assert_eq!(disks[2].log().len(), 1);
+    assert_eq!(disks[1].log().len(), 0);
+    assert_eq!(disks[2].log().len(), 3);
 
-    // Phase 3: Linearizable clock-free quorum ReadIndex on steady leader 1!
+    // Phase 3: Asynchronous quorum ReadIndex (SendReadHeartbeat -> HandleReadHeartbeat -> CompleteReadIndex)!
     drive(
         0,
-        Event::ReadIndex(ReadId::new(Worker { node: 1, boot: 1 }, 1)),
+        Event::ReadIndex(ReadId::new(Worker { node: 1, boot: 1 }, 11)),
         &mut replicas,
         &mut disks,
         &mut net_q,
         &mut ndjson,
         &mut step,
-        &mut steady_established,
         &mut decided_slots,
+        &mut steady_sent_once,
+        &mut cold_read_ids,
+        &mut timers,
     );
     while let Some((from, to, msg)) = net_q.pop_front() {
         let to_idx = usize::try_from(to - 1).expect("idx");
@@ -345,42 +745,82 @@ fn emit_consensus_trace() -> String {
                 &mut net_q,
                 &mut ndjson,
                 &mut step,
-                &mut steady_established,
                 &mut decided_slots,
+                &mut steady_sent_once,
+                &mut cold_read_ids,
+                &mut timers,
             );
         }
     }
 
-    // Phase 4: Restart voter 3 and catch up slots 2 & 3 via Learn!
-    replicas[2] = Some(Replica::open_with_config(
-        Worker { node: 3, boot: 2 },
-        disks[2].clone(),
+    // Phase 4: TransferLeadership (1 -> 3), then Restart voter 2 and catch up slots 1..=3 via Learn!
+    drive(
+        0,
+        Event::TransferLeadership(3),
+        &mut replicas,
+        &mut disks,
+        &mut net_q,
+        &mut ndjson,
+        &mut step,
+        &mut decided_slots,
+        &mut steady_sent_once,
+        &mut cold_read_ids,
+        &mut timers,
+    );
+    net_q.clear();
+
+    replicas[1] = Some(Replica::open_with_config(
+        Worker { node: 2, boot: 2 },
+        disks[1].clone(),
         cfg,
     ));
     push_consensus_line(
         &mut ndjson,
         &mut step,
         "Restart",
-        3,
+        2,
+        0,
         0,
         0,
         0,
         "NoVal",
         &disks,
+        &replicas,
     );
     drive(
-        2,
+        1,
         Event::Sync,
         &mut replicas,
         &mut disks,
         &mut net_q,
         &mut ndjson,
         &mut step,
-        &mut steady_established,
         &mut decided_slots,
+        &mut steady_sent_once,
+        &mut cold_read_ids,
+        &mut timers,
     );
     while let Some((from, to, msg)) = net_q.pop_front() {
         let to_idx = usize::try_from(to - 1).expect("idx");
+        // Split batched LearnRange into individual Learn messages for the trace!
+        if let Message::LearnRange {
+            start_slot,
+            entries,
+        } = msg
+        {
+            for (offset, (pid, command)) in entries.into_iter().enumerate().rev() {
+                net_q.push_front((
+                    from,
+                    to,
+                    Message::Learn {
+                        slot: start_slot + offset as u64,
+                        proposal_id: pid,
+                        command,
+                    },
+                ));
+            }
+            continue;
+        }
         drive(
             to_idx,
             Event::Received { from, message: msg },
@@ -389,11 +829,13 @@ fn emit_consensus_trace() -> String {
             &mut net_q,
             &mut ndjson,
             &mut step,
-            &mut steady_established,
             &mut decided_slots,
+            &mut steady_sent_once,
+            &mut cold_read_ids,
+            &mut timers,
         );
     }
-    assert_eq!(disks[2].log().len(), 3);
+    assert_eq!(disks[1].log().len(), 3);
     ndjson
 }
 
@@ -434,7 +876,7 @@ fn push_ownership_line(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "exercises complete ownership, handoff, replicated claim/Rejected/Unknown, and Exhausted/DeadLetterHead trace"
+    reason = "exercises complete ownership, handoff, replicated claim/Rejected/Unknown, PruneReceipts, and Exhausted/DeadLetterHead trace"
 )]
 fn emit_ownership_trace() -> String {
     let max_attempts = 2_u32;
@@ -544,7 +986,7 @@ fn emit_ownership_trace() -> String {
         Outcome::Rejected(Rejection::Exhausted)
     );
 
-    // 4. ResetAttempts -> Begin -> Finish (non-idempotent outbox effect).
+    // 4. ResetAttempts -> Begin -> Finish (non-idempotent outbox effect) -> PruneReceipts.
     assert_eq!(
         m.apply(&Command::ResetAttempts {
             key: key.clone(),
@@ -595,6 +1037,23 @@ fn emit_ownership_trace() -> String {
         &mut out,
         &mut step,
         "Finish",
+        "A",
+        1,
+        false,
+        &m,
+        &key,
+        max_attempts,
+    );
+
+    let _ = m.apply(&Command::PruneReceipts {
+        bot: key.bot,
+        entity: Some((key.chat, key.scope.clone())),
+        up_to_update_id_exclusive: 2,
+    });
+    push_ownership_line(
+        &mut out,
+        &mut step,
+        "PruneReceipts",
         "A",
         1,
         false,
@@ -840,17 +1299,32 @@ fn export_tla_refinement_traces() {
     let consensus_ndjson = emit_consensus_trace();
     let ownership_ndjson = emit_ownership_trace();
     assert!(
+        consensus_ndjson.contains("\"HandleReject\""),
+        "consensus trace must exercise multi-leader Reject preemption"
+    );
+    assert!(
+        consensus_ndjson.contains("\"StartColdRead\"")
+            && consensus_ndjson.contains("\"CompleteColdRead\""),
+        "consensus trace must exercise barrier cold_reads"
+    );
+    assert!(
         consensus_ndjson.contains("\"SendSteadyAccept\""),
         "consensus trace must exercise pipelined 1-RTT SendSteadyAccept"
     );
     assert!(
-        consensus_ndjson.contains("\"ReadIndex\""),
-        "consensus trace must exercise linearizable ReadIndex"
+        consensus_ndjson.contains("\"SendReadHeartbeat\"")
+            && consensus_ndjson.contains("\"CompleteReadIndex\""),
+        "consensus trace must exercise async ReadHeartbeat/ReadHeartbeatAck"
+    );
+    assert!(
+        consensus_ndjson.contains("\"TransferLeadership\""),
+        "consensus trace must exercise TransferLeadership"
     );
     assert!(
         ownership_ndjson.contains("\"ReleaseRejectedIntent\"")
-            && ownership_ndjson.contains("\"DeadLetterHead\""),
-        "ownership trace must exercise Rejected release and Exhausted DeadLetterHead"
+            && ownership_ndjson.contains("\"DeadLetterHead\"")
+            && ownership_ndjson.contains("\"PruneReceipts\""),
+        "ownership trace must exercise Rejected release, PruneReceipts, and Exhausted DeadLetterHead"
     );
 
     if let Ok(dir) = env::var("RELEGA_TLA_TRACE_DIR") {

@@ -1,0 +1,37 @@
+[package]
+name = "relega-cluster-archive-s3"
+description = "Pure-Rust AWS SigV4 S3-compatible tiered snapshot and WAL archive backend (AWS S3, MinIO, Cloudflare R2, Ceph RGW) for relega-cluster-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords = ["s3", "archive", "pitr", "paxos", "distributed"]
+categories = ["asynchronous", "database-implementations", "network-programming"]
+readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hmac.workspace = true
+relega-cluster-store.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+relega-cluster-net.workspace = true
+relega-core = { workspace = true, default-features = false, features = ["std"] }
+relega-storage.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

@@ -15,12 +15,14 @@ use relega_cluster::NodeId;
 use relega_cluster_net::{ClusterError, ClusterNode, DiskReplicaStore, OpaqueStateEngine};
 use relega_storage::{Clock, SystemClock};
 use tokio::time::sleep;
+use tracing::info;
 
 use crate::metadata::{MetadataClient, RoutingTable, ShardEpoch, ShardId, ShardState};
 use crate::protocol::{
     DURABLE_LOG_NAMESPACE, DurableLogOp, DurableQuery, DurableReply, ShardFence, ShardRedirectHint,
 };
 use crate::redb_engine::RedbShardStore;
+use crate::telemetry::record_split_phase;
 
 const DEFAULT_SPLIT_CHUNK_BYTES: usize = 128 * 1024;
 
@@ -219,6 +221,8 @@ impl<C: Clock> OnlineShardManager<C> {
 
         // Phase 2: Atomic cutover fence on parent at `parent_desc.epoch` (keeps `[lo, split_key)` live
         // with ZERO freeze while strictly rejecting & redirecting `[split_key, hi)` to `child_id`).
+        record_split_phase("pre_cutover", started.elapsed());
+        let cutover_started = Instant::now();
         let parent_source_id = self.pick_voter_id(&parent_desc.voters)?;
         let parent_proposer = self.pick_proposer(&parent_desc.voters);
         let child_proposer = self.pick_proposer(&child_voters);
@@ -261,6 +265,8 @@ impl<C: Clock> OnlineShardManager<C> {
 
         // Single exact post-cutover MVCC range copy into child shard via child Paxos quorum
         // (supports both local handles and remote Wire v4 `ExportKeyRange` RPC!).
+        record_split_phase("cutover_fence", cutover_started.elapsed());
+        let copy_started = Instant::now();
         self.replicate_range_copy(
             parent_source_id,
             parent_shard_usize,
@@ -274,6 +280,8 @@ impl<C: Clock> OnlineShardManager<C> {
             remaining_budget(started, deadline)?,
         )
         .await?;
+        record_split_phase("range_copy", copy_started.elapsed());
+        let commit_started = Instant::now();
 
         // Activate child shard fence on [split_key, hi) at monotonic `child_epoch`.
         let active_child_fence = ShardFence {
@@ -352,6 +360,13 @@ impl<C: Clock> OnlineShardManager<C> {
             remaining_budget(started, deadline)?,
         )
         .await?;
+        record_split_phase("commit_split", commit_started.elapsed());
+        info!(
+            parent_id,
+            child_id,
+            elapsed_ms = started.elapsed().as_millis(),
+            "completed online shard split"
+        );
 
         Ok(table)
     }

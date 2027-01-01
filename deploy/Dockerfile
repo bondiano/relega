@@ -28,12 +28,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     fi && \
     cp "/app/target/release/${BIN_NAME}" /usr/local/bin/relega-app
 
-# Hardened non-root runtime with `curl` available for Kubernetes `preStop` POST /_relega/cluster/drain hooks.
+# Hardened non-root cluster runtime. Uses native `--drain` CLI flag for Kubernetes `preStop`
+# hooks (zero `/bin/sh` or `curl` dependency, matching `runtime-distroless`).
 FROM debian:bookworm-slim AS runtime-cluster
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    curl \
     libssl3 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --create-home --shell /usr/sbin/nologin relega \

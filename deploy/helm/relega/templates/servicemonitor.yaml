@@ -9,8 +9,9 @@ spec:
   selector:
     matchLabels:
       {{- include "relega.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: inspect
   endpoints:
-    - port: http
+    - port: inspect
       path: {{ .Values.serviceMonitor.path }}
       interval: {{ .Values.serviceMonitor.interval }}
 {{- end }}

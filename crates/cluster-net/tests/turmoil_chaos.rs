@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use common::generate_cluster_pki;
-use relega_cluster::{ChatKey, Command, NodeId, Outcome, Owner};
+use relega_cluster::{ChatKey, Command, NodeId, Outcome, Owner, ReplicaConfig};
 use relega_cluster_net::{
     AutoMigrationConfig, AutoMigrationController, BoxedPeerStream, ClusterFs, ClusterNode,
     DeliveryId, DeliveryOutcome, DiskClaimLog, DnsDiscoveryConfig, EffectReceiver,
@@ -280,6 +280,10 @@ impl PeerTransport for TurmoilTransport {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "turmoil test helper configures node identity, seeds, TLS, crash-FS, and shard list"
+)]
 fn turmoil_voter_config(
     cluster_id: &str,
     node_id: NodeId,
@@ -288,6 +292,7 @@ fn turmoil_voter_config(
     tls: NodeTlsMaterial,
     fs: CrashModelingClusterFs,
     require_existing: bool,
+    shards: Vec<usize>,
 ) -> NodeConfig {
     let host_ip = lookup(format!("node{node_id}"));
     let mut cfg = NodeConfig::voter(
@@ -299,6 +304,7 @@ fn turmoil_voter_config(
     )
     .with_transport(Arc::new(TurmoilTransport { host_ip }))
     .with_fs(Arc::new(fs));
+    cfg.shards = shards;
     cfg.listen_addr = SocketAddr::new(host_ip, port);
     cfg.seeds = seeds;
     cfg.require_existing_disk = require_existing;
@@ -361,7 +367,16 @@ fn run_turmoil_core_chaos_seed(seed: u64) {
         let notify = Arc::clone(&done_notify);
         sim.client("node1", async move {
             let seeds = seed_list(1, &ports);
-            let cfg = turmoil_voter_config("turmoil-core", 1, 9101, seeds, tls, fs, false);
+            let cfg = turmoil_voter_config(
+                "turmoil-core",
+                1,
+                9101,
+                seeds,
+                tls,
+                fs,
+                false,
+                vec![0, 1, 2],
+            );
             let node = ClusterNode::start(cfg).await?;
             boots
                 .lock()
@@ -373,8 +388,10 @@ fn run_turmoil_core_chaos_seed(seed: u64) {
             // Wait for peers to finish initial mTLS handshakes.
             sleep(Duration::from_millis(250)).await;
             let key = ChatKey::entity(10, 42);
+            let key_s1 = ChatKey::entity(11, 1);
+            let key_s2 = ChatKey::entity(12, 1);
 
-            // Phase A: Normal pipelined writes + linearizable ReadIndex.
+            // Phase A: Multi-shard (`0, 1, 2` via NodeGroupWal) pipelined writes + linearizable ReadIndex.
             for uid in 1..=10_i64 {
                 let out = node
                     .propose(
@@ -384,6 +401,26 @@ fn run_turmoil_core_chaos_seed(seed: u64) {
                     )
                     .await?;
                 assert_eq!(out, Outcome::Admitted(u64::try_from(uid).expect("pos")));
+            }
+            for uid in 1..=4_i64 {
+                assert_eq!(
+                    node.propose(
+                        1,
+                        Command::enqueue(key_s1.clone(), uid, format!("s1-{uid}").into_bytes()),
+                        DEADLINE,
+                    )
+                    .await?,
+                    Outcome::Admitted(u64::try_from(uid).expect("pos"))
+                );
+                assert_eq!(
+                    node.propose(
+                        2,
+                        Command::enqueue(key_s2.clone(), uid, format!("s2-{uid}").into_bytes()),
+                        DEADLINE,
+                    )
+                    .await?,
+                    Outcome::Admitted(u64::try_from(uid).expect("pos"))
+                );
             }
             let view_a = node
                 .read_chat_quorum(0, key.clone(), DEADLINE)
@@ -405,8 +442,8 @@ fn run_turmoil_core_chaos_seed(seed: u64) {
             }
             turmoil::repair_oneway("node1", "node3");
 
-            // Phase C: Full partition isolating node3 -> SWIM must detect Suspect/Dead while
-            // majority [1, 2] compacts log past slot 12 (forcing chunked InstallSnapshot later!).
+            // Phase C: Full partition isolating node3 -> SWIM must strictly reach `PeerState::Dead`
+            // while majority [1, 2] compacts log past slot 12 (forcing chunked InstallSnapshot later!).
             turmoil::partition("node3", "node1");
             turmoil::partition("node3", "node2");
             for uid in 16..=20_i64 {
@@ -419,22 +456,22 @@ fn run_turmoil_core_chaos_seed(seed: u64) {
                     .await?;
                 assert!(matches!(out, Outcome::Admitted(_) | Outcome::Rejected(_)));
             }
-            // Wait for SWIM suspicion -> Dead transition on node3.
-            let mut saw_not_alive = false;
-            for _ in 0..40 {
+            // Strictly assert SWIM completes full `Alive -> Suspect -> Dead` transition (NO weak fallback!).
+            let mut saw_dead = false;
+            for _ in 0..80 {
                 if node
                     .peers()
                     .iter()
-                    .any(|p| p.node_id == 3 && p.state != PeerState::Alive)
+                    .any(|p| p.node_id == 3 && p.state == PeerState::Dead)
                 {
-                    saw_not_alive = true;
+                    saw_dead = true;
                     break;
                 }
                 sleep(Duration::from_millis(50)).await;
             }
             assert!(
-                saw_not_alive,
-                "seed={seed}: SWIM must suspect/mark Dead isolated node3"
+                saw_dead,
+                "seed={seed}: SWIM must strictly transition isolated node3 to PeerState::Dead"
             );
 
             // Compact shard 0 on node1 so rebooted node3 must catch up via chunked InstallSnapshot!
@@ -451,7 +488,7 @@ fn run_turmoil_core_chaos_seed(seed: u64) {
             turmoil::repair("node3", "node1");
             turmoil::repair("node3", "node2");
 
-            // Phase D: Post-power-cut commits + SWIM Dead -> Alive refutation!
+            // Phase D: Post-power-cut commits across ALL 3 shards + SWIM Dead -> Alive refutation!
             let key2 = ChatKey::entity(10, 43);
             for uid in 1..=4_i64 {
                 let out = node
@@ -463,6 +500,24 @@ fn run_turmoil_core_chaos_seed(seed: u64) {
                     .await?;
                 assert_eq!(out, Outcome::Admitted(u64::try_from(uid).expect("pos")));
             }
+            assert_eq!(
+                node.propose(
+                    1,
+                    Command::enqueue(key_s1.clone(), 5, b"s1-post".to_vec()),
+                    DEADLINE,
+                )
+                .await?,
+                Outcome::Admitted(5)
+            );
+            assert_eq!(
+                node.propose(
+                    2,
+                    Command::enqueue(key_s2.clone(), 5, b"s2-post".to_vec()),
+                    DEADLINE,
+                )
+                .await?,
+                Outcome::Admitted(5)
+            );
 
             let mut saw_alive_again = false;
             for _ in 0..60 {
@@ -511,7 +566,16 @@ fn run_turmoil_core_chaos_seed(seed: u64) {
             let notify = Arc::clone(&notify);
             async move {
                 let seeds = seed_list(2, &ports);
-                let cfg = turmoil_voter_config("turmoil-core", 2, 9102, seeds, tls, fs, false);
+                let cfg = turmoil_voter_config(
+                    "turmoil-core",
+                    2,
+                    9102,
+                    seeds,
+                    tls,
+                    fs,
+                    false,
+                    vec![0, 1, 2],
+                );
                 let node = ClusterNode::start(cfg).await?;
                 while !done.load(Ordering::SeqCst) {
                     notify.notified().await;
@@ -545,8 +609,16 @@ fn run_turmoil_core_chaos_seed(seed: u64) {
                 let attempt = boot_counter.fetch_add(1, Ordering::SeqCst);
                 let require_existing = attempt > 0;
                 let seeds = seed_list(3, &ports);
-                let cfg =
-                    turmoil_voter_config("turmoil-core", 3, 9103, seeds, tls, fs, require_existing);
+                let cfg = turmoil_voter_config(
+                    "turmoil-core",
+                    3,
+                    9103,
+                    seeds,
+                    tls,
+                    fs,
+                    require_existing,
+                    vec![0, 1, 2],
+                );
                 let node = ClusterNode::start(cfg).await?;
                 boots
                     .lock()
@@ -557,13 +629,31 @@ fn run_turmoil_core_chaos_seed(seed: u64) {
                 while !done.load(Ordering::SeqCst) {
                     notify.notified().await;
                 }
-                // Verify rebooted voter 3 caught up completely to key2 after power_cut + snapshot!
+                // Verify rebooted voter 3 caught up completely on ALL 3 NodeGroupWal shards after power_cut!
                 let key2 = ChatKey::entity(10, 43);
+                let key_s1 = ChatKey::entity(11, 1);
+                let key_s2 = ChatKey::entity(12, 1);
                 let mut caught_up = false;
-                for _ in 0..40 {
-                    if let Ok(Some(v)) = node.local_chat_view(0, key2.clone()).await
-                        && v.inbox.len() == 4
-                    {
+                for _ in 0..80 {
+                    let ok0 = node
+                        .local_chat_view(0, key2.clone())
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|v| v.inbox.len() == 4);
+                    let ok1 = node
+                        .local_chat_view(1, key_s1.clone())
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|v| v.inbox.len() == 5);
+                    let ok2 = node
+                        .local_chat_view(2, key_s2.clone())
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|v| v.inbox.len() == 5);
+                    if ok0 && ok1 && ok2 {
                         caught_up = true;
                         break;
                     }
@@ -571,7 +661,7 @@ fn run_turmoil_core_chaos_seed(seed: u64) {
                 }
                 assert!(
                     caught_up,
-                    "seed={seed}: rebooted node3 failed to converge on key2 after power_cut"
+                    "seed={seed}: rebooted node3 failed to converge across all 3 NodeGroupWal shards after power_cut"
                 );
                 n3_ok.store(true, Ordering::SeqCst);
                 node.shutdown().await;
@@ -712,6 +802,8 @@ fn turmoil_delivery_worker_automigration_and_dns_ip_churn() {
     let done_notify = Arc::new(Notify::new());
     let dns_churn_ready = Arc::new(AtomicBool::new(false));
     let dns_churn_done = Arc::new(AtomicBool::new(false));
+    let drain_worker4_ready = Arc::new(AtomicBool::new(false));
+    let drain_worker4_done = Arc::new(AtomicBool::new(false));
 
     let mut sim = TurmoilBuilder::new()
         .rng_seed(777)
@@ -732,6 +824,8 @@ fn turmoil_delivery_worker_automigration_and_dns_ip_churn() {
         let notify = Arc::clone(&done_notify);
         let churn_ready = Arc::clone(&dns_churn_ready);
         let churn_done = Arc::clone(&dns_churn_done);
+        let drain_ready = Arc::clone(&drain_worker4_ready);
+        let drain_done = Arc::clone(&drain_worker4_done);
         sim.client("node1", async move {
             let ip1 = lookup("node1");
             let ip2 = lookup("node2");
@@ -753,6 +847,7 @@ fn turmoil_delivery_worker_automigration_and_dns_ip_churn() {
                 tls,
                 CrashModelingClusterFs::new(),
                 false,
+                vec![0],
             )
             .with_host_resolver(Arc::new(DynamicDnsResolver {
                 table: Arc::clone(&dns),
@@ -901,6 +996,21 @@ fn turmoil_delivery_worker_automigration_and_dns_ip_churn() {
                 "expected AutoMigrationController handoff to gpu worker 4, got {decision:?}"
             );
 
+            // 2b. Verify NodeRole::Worker `graceful_drain` hands off ownership off worker 4!
+            drain_ready.store(true, Ordering::SeqCst);
+            while !drain_done.load(Ordering::SeqCst) {
+                sleep(Duration::from_millis(25)).await;
+            }
+            let after_drain = node
+                .read_chat_quorum(0, key.clone(), DEADLINE)
+                .await?
+                .expect("chat present after worker drain");
+            assert!(
+                after_drain.owner.is_some_and(|o| o.0 != 4),
+                "worker 4 graceful_drain must move ownership off node 4, got {:?}",
+                after_drain.owner
+            );
+
             // 3. Trigger DNS IP churn for voter 3 (`node3a -> node3b`) and verify reconnect!
             churn_ready.store(true, Ordering::SeqCst);
             while !churn_done.load(Ordering::SeqCst) {
@@ -963,6 +1073,7 @@ fn turmoil_delivery_worker_automigration_and_dns_ip_churn() {
                     tls,
                     CrashModelingClusterFs::new(),
                     false,
+                    vec![0],
                 );
                 let node = ClusterNode::start(cfg).await?;
                 while !done.load(Ordering::SeqCst) {
@@ -1046,15 +1157,20 @@ fn turmoil_delivery_worker_automigration_and_dns_ip_churn() {
         });
     }
 
-    // Node 4: non-voting worker advertising `gpu/v1` capability for AutoMigrationController handoff!
+    // Node 4: non-voting worker advertising `gpu/v1` capability for AutoMigrationController
+    // handoff AND executing `graceful_drain` for NodeRole::Worker verification!
     {
         let tls = pki[&4].clone();
         let done = Arc::clone(&done);
         let notify = Arc::clone(&done_notify);
+        let drain_ready = Arc::clone(&drain_worker4_ready);
+        let drain_done = Arc::clone(&drain_worker4_done);
         sim.host("node4", move || {
             let tls = tls.clone();
             let done = Arc::clone(&done);
             let notify = Arc::clone(&notify);
+            let drain_ready = Arc::clone(&drain_ready);
+            let drain_done = Arc::clone(&drain_done);
             async move {
                 let host_ip = lookup("node4");
                 let mut cfg =
@@ -1064,8 +1180,22 @@ fn turmoil_delivery_worker_automigration_and_dns_ip_churn() {
                 cfg.listen_addr = SocketAddr::new(host_ip, 9204);
                 cfg.capabilities = vec!["gpu/v1".into()];
                 cfg.initial_free_capacity = 500;
-                cfg.seeds = vec![(1, SocketAddr::new(lookup("node1"), 9201))];
+                cfg.seeds = vec![
+                    (1, SocketAddr::new(lookup("node1"), 9201)),
+                    (2, SocketAddr::new(lookup("node2"), 9202)),
+                ];
                 let node = ClusterNode::start(cfg).await?;
+                while !drain_ready.load(Ordering::SeqCst) {
+                    sleep(Duration::from_millis(25)).await;
+                }
+                let report = node.graceful_drain(DEADLINE).await;
+                assert!(
+                    !report.timed_out
+                        && report.remaining_owned_chats == 0
+                        && report.chats_handed_off >= 1,
+                    "worker graceful_drain must hand off owned entity cleanly, got {report:?}"
+                );
+                drain_done.store(true, Ordering::SeqCst);
                 while !done.load(Ordering::SeqCst) {
                     notify.notified().await;
                 }
@@ -1090,4 +1220,242 @@ fn turmoil_delivery_worker_automigration_and_dns_ip_churn() {
         "must deliver non-idempotent effect exactly once"
     );
     assert_eq!(unique.len(), 1, "0 duplicate non-idempotent deliveries");
+}
+
+// ============================================================================
+// Test 3: Deterministic `PreVote` Partition-Heal Protection & True Follower Reads
+// ============================================================================
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies PreVote prevents ballot disruption on partition heal and True Follower Reads serve linearizable state with 0 follower WAL writes"
+)]
+fn turmoil_pre_vote_and_true_follower_reads() {
+    let pki = generate_cluster_pki("turmoil-pv-fr", &VOTERS);
+    let ports: [(NodeId, u16); 3] = [(1, 9401), (2, 9402), (3, 9403)];
+    let done = Arc::new(AtomicBool::new(false));
+    let done_notify = Arc::new(Notify::new());
+    let follower_reads_ready = Arc::new(AtomicBool::new(false));
+    let follower_reads_ok = Arc::new(AtomicBool::new(false));
+    let n3_isolated = Arc::new(AtomicBool::new(false));
+
+    let mut sim = TurmoilBuilder::new()
+        .rng_seed(909)
+        .enable_random_order()
+        .simulation_duration(Duration::from_secs(90))
+        .min_message_latency(Duration::from_millis(1))
+        .max_message_latency(Duration::from_millis(5))
+        .build();
+
+    let pv_cfg = ReplicaConfig {
+        enable_pre_vote: true,
+        leader_lease_ticks: Some(8),
+        ..ReplicaConfig::default()
+    };
+
+    // Node 1: steady leader.
+    {
+        let tls = pki[&1].clone();
+        let done = Arc::clone(&done);
+        let notify = Arc::clone(&done_notify);
+        let fr_ready = Arc::clone(&follower_reads_ready);
+        let fr_ok = Arc::clone(&follower_reads_ok);
+        let n3_iso = Arc::clone(&n3_isolated);
+        sim.client("node1", async move {
+            let seeds = seed_list(1, &ports);
+            let mut cfg = turmoil_voter_config(
+                "turmoil-pv-fr",
+                1,
+                9401,
+                seeds,
+                tls,
+                CrashModelingClusterFs::new(),
+                false,
+                vec![0],
+            )
+            .with_replica_config(pv_cfg);
+            cfg.auto_compact_wal_entries = 0;
+            let node = ClusterNode::start(cfg).await?;
+            sleep(Duration::from_millis(250)).await;
+
+            let key = ChatKey::entity(70, 1);
+            for uid in 1..=6_i64 {
+                assert_eq!(
+                    node.propose(
+                        0,
+                        Command::enqueue(key.clone(), uid, format!("pv-{uid}").into_bytes()),
+                        DEADLINE,
+                    )
+                    .await?,
+                    Outcome::Admitted(u64::try_from(uid).expect("pos"))
+                );
+            }
+            let leader_changes_before = node.metrics_snapshot().leader_changes_total;
+
+            // Trigger True Follower Reads on follower node 2!
+            fr_ready.store(true, Ordering::SeqCst);
+            for _ in 0..80 {
+                if fr_ok.load(Ordering::SeqCst) {
+                    break;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                fr_ok.load(Ordering::SeqCst),
+                "follower node 2 must complete zero-WAL True Follower Reads"
+            );
+
+            // Partition voter 3, advance writes on [1, 2], let voter 3 attempt isolated PreVote,
+            // then heal and verify leader 1 was NEVER disrupted!
+            turmoil::partition("node3", "node1");
+            turmoil::partition("node3", "node2");
+            n3_iso.store(true, Ordering::SeqCst);
+            for uid in 7..=10_i64 {
+                assert_eq!(
+                    node.propose(
+                        0,
+                        Command::enqueue(key.clone(), uid, format!("pv-{uid}").into_bytes()),
+                        DEADLINE,
+                    )
+                    .await?,
+                    Outcome::Admitted(u64::try_from(uid).expect("pos"))
+                );
+            }
+            sleep(Duration::from_millis(400)).await;
+            turmoil::repair("node3", "node1");
+            turmoil::repair("node3", "node2");
+            sleep(Duration::from_millis(400)).await;
+
+            // Leader 1 must still serve writes cleanly without leader churn!
+            assert_eq!(
+                node.propose(
+                    0,
+                    Command::enqueue(key.clone(), 11, b"pv-post-heal".to_vec()),
+                    DEADLINE,
+                )
+                .await?,
+                Outcome::Admitted(11)
+            );
+            let leader_changes_after = node.metrics_snapshot().leader_changes_total;
+            assert_eq!(
+                leader_changes_after, leader_changes_before,
+                "PreVote + lease holdoff must prevent returning partitioned voter 3 from disrupting live leader 1"
+            );
+
+            done.store(true, Ordering::SeqCst);
+            notify.notify_waiters();
+            sleep(Duration::from_millis(100)).await;
+            node.shutdown().await;
+            Ok(())
+        });
+    }
+
+    // Node 2: follower verifying zero-WAL True Follower Reads!
+    {
+        let tls = pki[&2].clone();
+        let done = Arc::clone(&done);
+        let notify = Arc::clone(&done_notify);
+        let fr_ready = Arc::clone(&follower_reads_ready);
+        let fr_ok = Arc::clone(&follower_reads_ok);
+        sim.host("node2", move || {
+            let tls = tls.clone();
+            let done = Arc::clone(&done);
+            let notify = Arc::clone(&notify);
+            let fr_ready = Arc::clone(&fr_ready);
+            let fr_ok = Arc::clone(&fr_ok);
+            async move {
+                let seeds = seed_list(2, &ports);
+                let mut cfg = turmoil_voter_config(
+                    "turmoil-pv-fr",
+                    2,
+                    9402,
+                    seeds,
+                    tls,
+                    CrashModelingClusterFs::new(),
+                    false,
+                    vec![0],
+                )
+                .with_replica_config(pv_cfg);
+                cfg.auto_compact_wal_entries = 0;
+                let node = ClusterNode::start(cfg).await?;
+                while !fr_ready.load(Ordering::SeqCst) {
+                    sleep(Duration::from_millis(25)).await;
+                }
+                let (_, app_before, sync_before) = node.shard_disk_stats(0).expect("stats");
+                let key = ChatKey::entity(70, 1);
+                for _ in 0..5 {
+                    let view = node
+                        .read_chat_quorum(0, key.clone(), DEADLINE)
+                        .await?
+                        .expect("follower read view");
+                    assert_eq!(view.inbox.len(), 6);
+                }
+                let (_, app_after, sync_after) = node.shard_disk_stats(0).expect("stats");
+                assert_eq!(
+                    app_after.saturating_sub(app_before),
+                    0,
+                    "True Follower Read must perform 0 WAL appends on follower"
+                );
+                assert_eq!(
+                    sync_after.saturating_sub(sync_before),
+                    0,
+                    "True Follower Read must perform 0 WAL syncs on follower"
+                );
+                fr_ok.store(true, Ordering::SeqCst);
+                while !done.load(Ordering::SeqCst) {
+                    notify.notified().await;
+                }
+                sleep(Duration::from_millis(100)).await;
+                node.shutdown().await;
+                Ok(())
+            }
+        });
+    }
+
+    // Node 3: partitioned follower that attempts local proposals while isolated and then heals!
+    {
+        let tls = pki[&3].clone();
+        let done = Arc::clone(&done);
+        let notify = Arc::clone(&done_notify);
+        let n3_iso = Arc::clone(&n3_isolated);
+        sim.host("node3", move || {
+            let tls = tls.clone();
+            let done = Arc::clone(&done);
+            let notify = Arc::clone(&notify);
+            let n3_iso = Arc::clone(&n3_iso);
+            async move {
+                let seeds = seed_list(3, &ports);
+                let mut cfg = turmoil_voter_config(
+                    "turmoil-pv-fr",
+                    3,
+                    9403,
+                    seeds,
+                    tls,
+                    CrashModelingClusterFs::new(),
+                    false,
+                    vec![0],
+                )
+                .with_replica_config(pv_cfg);
+                cfg.auto_compact_wal_entries = 0;
+                let node = ClusterNode::start(cfg).await?;
+                while !n3_iso.load(Ordering::SeqCst) {
+                    sleep(Duration::from_millis(25)).await;
+                }
+                // Attempt a short-deadline local proposal while isolated -> triggers PreVote rounds!
+                let _ = node
+                    .propose(0, Command::Barrier, Duration::from_millis(300))
+                    .await;
+                while !done.load(Ordering::SeqCst) {
+                    notify.notified().await;
+                }
+                sleep(Duration::from_millis(100)).await;
+                node.shutdown().await;
+                Ok(())
+            }
+        });
+    }
+
+    sim.run().expect("turmoil pre_vote + follower reads");
+    assert!(done.load(Ordering::SeqCst));
 }

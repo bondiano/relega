@@ -99,6 +99,9 @@ pub struct ReplicaConfig {
     pub max_probe_candidates: usize,
     /// Maximum displaced local proposals retained for automatic re-submission.
     pub max_displaced_local: usize,
+    /// Enable read-only Phase 0 `PreVote` (`PrePrepare`/`PrePromise`, zero WAL writes) before
+    /// reserving a higher ballot, preventing returning partitioned nodes from disrupting a live leader.
+    pub enable_pre_vote: bool,
 }
 
 impl Default for ReplicaConfig {
@@ -116,11 +119,18 @@ impl Default for ReplicaConfig {
             max_pending_reads: 4096,
             max_probe_candidates: 256,
             max_displaced_local: 1024,
+            enable_pre_vote: false,
         }
     }
 }
 
 impl ReplicaConfig {
+    /// Enable or disable read-only `PreVote` before ballot reservation.
+    #[must_use]
+    pub const fn with_pre_vote(mut self, enabled: bool) -> Self {
+        self.enable_pre_vote = enabled;
+        self
+    }
     /// Effective follower election-holdoff window in monotonic ticks when [`Self::leader_lease_ticks`]
     /// is enabled, strictly exceeding the leader's lease duration under `max_clock_drift_ppm`.
     #[must_use]
@@ -129,10 +139,10 @@ impl ReplicaConfig {
         if lease == 0 {
             return None;
         }
-        let drift_num = 1_000_000_u128.saturating_add(u128::from(self.max_clock_drift_ppm) * 2);
-        let scaled = u128::from(lease)
-            .saturating_mul(drift_num)
-            .div_ceil(1_000_000);
+        let drift = u128::from(self.max_clock_drift_ppm.min(500_000));
+        let num = 1_000_000_u128.saturating_add(drift);
+        let den = 1_000_000_u128.saturating_sub(drift);
+        let scaled = u128::from(lease).saturating_mul(num).div_ceil(den);
         let min_safe = u64::try_from(scaled).unwrap_or(u64::MAX).saturating_add(2);
         Some(self.follower_holdoff_ticks.max(min_safe))
     }
@@ -778,6 +788,32 @@ pub enum Message {
         /// Target voter invited to assume leadership immediately.
         target: NodeId,
     },
+    /// Read-only Phase 0 `PreVote` probe (zero WAL writes on sender and receiver) verifying a
+    /// candidate would win a Phase 1 quorum before bumping ballots and disrupting an active leader.
+    PrePrepare {
+        /// First undecided log position proposed by the candidate.
+        slot: u64,
+        /// Candidate ballot to check against voters' `promised` and lease holdoff.
+        ballot: Ballot,
+        /// Highest committed log slot currently durable on the candidate.
+        last_slot: u64,
+    },
+    /// Read-only reply to [`Self::PrePrepare`] (zero WAL writes).
+    PrePromise {
+        /// Target log slot echoed from `PrePrepare`.
+        slot: u64,
+        /// Candidate ballot echoed from `PrePrepare`.
+        ballot: Ballot,
+        /// True iff the voter would currently promise `ballot` (not lease-held and log up to date).
+        granted: bool,
+    },
+    /// Batched contiguous catch-up range of chosen log entries starting at `start_slot` (1 RTT).
+    LearnRange {
+        /// One-based starting slot of the first entry in `entries`.
+        start_slot: u64,
+        /// Contiguous chosen `(proposal_id, command)` entries for `start_slot..start_slot+entries.len()`.
+        entries: Vec<(ProposalId, Command)>,
+    },
 }
 
 impl Message {
@@ -788,7 +824,10 @@ impl Message {
             | Self::InstallSnapshotChunk(_)
             | Self::ReadHeartbeat { .. }
             | Self::ReadHeartbeatAck { .. }
-            | Self::TransferLeadership { .. } => None,
+            | Self::TransferLeadership { .. }
+            | Self::PrePrepare { .. }
+            | Self::PrePromise { .. }
+            | Self::LearnRange { .. } => None,
             Self::Prepare { slot, .. }
             | Self::Promise { slot, .. }
             | Self::Accept { slot, .. }

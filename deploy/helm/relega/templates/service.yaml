@@ -4,6 +4,7 @@ metadata:
   name: {{ include "relega.fullname" . }}
   labels:
     {{- include "relega.labels" . | nindent 4 }}
+    app.kubernetes.io/component: public
 spec:
   type: {{ .Values.service.type }}
   selector:
@@ -12,8 +13,4 @@ spec:
     - name: http
       port: {{ .Values.service.httpPort }}
       targetPort: http
-      protocol: TCP
-    - name: inspect
-      port: {{ .Values.service.inspectPort }}
-      targetPort: inspect
       protocol: TCP

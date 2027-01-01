@@ -10,21 +10,24 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
+use redb::backends::FileBackend;
 use redb::{
     BackendError, Builder, Database, Durability, ReadableDatabase, ReadableTable, StorageBackend,
     TableDefinition,
 };
 use relega_cluster_net::{
-    OpaqueApplyError, OpaqueQueryError, OpaqueSnapshotChunk, OpaqueStateEngine,
+    OpaqueApplyError, OpaqueQueryError, OpaqueSlotBatch, OpaqueSnapshotChunk, OpaqueStateEngine,
 };
 use serde::{Deserialize, Serialize};
+use tracing::debug;
 
 use crate::metadata::{
     METADATA_LOG_NAMESPACE, MetadataOp, MetadataReply, MetadataState, apply_metadata_op,
@@ -34,7 +37,10 @@ use crate::protocol::{
     DURABLE_LOG_NAMESPACE, DurableLogOp, DurableQuery, DurableReply, WireDurableError,
     WireDurableReceipt, stream_routing_key,
 };
-use crate::redb_apply::{apply_op, run_query};
+use crate::redb_apply::{apply_admit_run, apply_op, run_query};
+use crate::telemetry::{
+    record_redb_apply, record_redb_checkpoint, render_store_prometheus_metrics,
+};
 use relega_storage::ScheduleRecord;
 
 /// Metadata table (`"applied_slot"`, etc.).
@@ -165,28 +171,179 @@ pub enum StoreError {
 
 type BackendFactory = Arc<dyn Fn(usize) -> Result<Box<dyn StorageBackend>, String> + Send + Sync>;
 
-#[derive(Debug)]
-struct BoxedStorageBackend(Box<dyn StorageBackend>);
+/// Per-shard synchronization controller allowing `WalBackedCheckpoint` `Durability::None`
+/// transactions to defer `redb::TransactionalMemory::grow()`'s file-extension `fsync` until the
+/// next `Durability::Immediate` checkpoint (before any on-disk header ever references the grown
+/// layout), preserving exact `redb` crash-safety while eliminating hidden hot-path `fsync`s.
+#[derive(Debug, Default)]
+struct DeferSyncHandle {
+    defer_sync: AtomicBool,
+    growth_sync_pending: AtomicBool,
+}
 
-impl StorageBackend for BoxedStorageBackend {
+struct DeferSyncGuard<'a> {
+    ctrl: &'a DeferSyncHandle,
+}
+
+impl Drop for DeferSyncGuard<'_> {
+    fn drop(&mut self) {
+        self.ctrl.defer_sync.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Debug)]
+struct DeferSyncBackend {
+    inner: Arc<dyn StorageBackend>,
+    ctrl: Arc<DeferSyncHandle>,
+}
+
+impl StorageBackend for DeferSyncBackend {
     fn len(&self) -> Result<u64, BackendError> {
-        self.0.len()
+        self.inner.len()
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
-        self.0.read(offset, out)
+        self.inner.read(offset, out)
     }
 
     fn set_len(&self, len: u64) -> Result<(), BackendError> {
-        self.0.set_len(len)
+        self.inner.set_len(len)
     }
 
     fn sync_data(&self) -> Result<(), BackendError> {
-        self.0.sync_data()
+        if self.ctrl.defer_sync.load(Ordering::Acquire) {
+            self.ctrl.growth_sync_pending.store(true, Ordering::Release);
+            return Ok(());
+        }
+        self.ctrl
+            .growth_sync_pending
+            .store(false, Ordering::Release);
+        self.inner.sync_data()
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
-        self.0.write(offset, data)
+        self.inner.write(offset, data)
+    }
+
+    fn close(&self) -> Result<(), BackendError> {
+        self.inner.close()
+    }
+
+    fn try_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
+        self.inner.try_lock_range(start, end)
+    }
+
+    fn try_lock_shared_range(
+        &self,
+        start: Bound<u64>,
+        end: Bound<u64>,
+    ) -> Result<bool, BackendError> {
+        self.inner.try_lock_shared_range(start, end)
+    }
+
+    fn lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<(), BackendError> {
+        self.inner.lock_range(start, end)
+    }
+
+    fn lock_shared_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<(), BackendError> {
+        self.inner.lock_shared_range(start, end)
+    }
+
+    fn unlock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<(), BackendError> {
+        self.inner.unlock_range(start, end)
+    }
+
+    fn query_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
+        self.inner.query_lock_range(start, end)
+    }
+}
+
+#[derive(Clone)]
+struct ShardHandle {
+    db: Arc<Database>,
+    backend: Arc<dyn StorageBackend>,
+    sync_ctrl: Arc<DeferSyncHandle>,
+}
+
+impl ShardHandle {
+    fn open_with_shared_backend(backend: Arc<dyn StorageBackend>) -> Result<Self, StoreError> {
+        let sync_ctrl = Arc::new(DeferSyncHandle::default());
+        let wrapped = DeferSyncBackend {
+            inner: Arc::clone(&backend),
+            ctrl: Arc::clone(&sync_ctrl),
+        };
+        let db = Builder::new()
+            .create_with_backend(wrapped)
+            .map_err(|e| StoreError::Redb(e.to_string()))?;
+        init_all_tables(&db)?;
+        Ok(Self {
+            db: Arc::new(db),
+            backend,
+            sync_ctrl,
+        })
+    }
+
+    fn open_file(path: &Path) -> Result<Self, StoreError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let backend: Arc<dyn StorageBackend> = Arc::new(FileBackend::new(file));
+        Self::open_with_shared_backend(backend)
+    }
+
+    fn enter_non_durable(&self) -> DeferSyncGuard<'_> {
+        self.sync_ctrl.defer_sync.store(true, Ordering::Release);
+        DeferSyncGuard {
+            ctrl: &self.sync_ctrl,
+        }
+    }
+
+    fn flush_deferred_growth(&self) -> Result<(), String> {
+        if self
+            .sync_ctrl
+            .growth_sync_pending
+            .swap(false, Ordering::AcqRel)
+            && let Err(err) = self.backend.sync_data()
+        {
+            self.sync_ctrl
+                .growth_sync_pending
+                .store(true, Ordering::Release);
+            return Err(err.to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Durability strategy for [`RedbShardStore`] write transactions.
+///
+/// Defaults to [`Self::WalBackedCheckpoint`]: hot committed slot batches materialize with
+/// `redb::Durability::None` (durability is 100% guaranteed by the `F_FULLFSYNC`/`fdatasync`
+/// Paxos WAL), while `redb` flushes a `Durability::Immediate` checkpoint periodically AND
+/// strictly before any Paxos WAL compaction (`paxos.base_slot <= redb.checkpointed_slot`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedbDurabilityMode {
+    /// Default: `Durability::None` on hot batches backed by `fsync`ed Paxos WAL + periodic
+    /// and mandatory pre-compaction `Durability::Immediate` checkpoints.
+    WalBackedCheckpoint {
+        /// Maximum elapsed wall-clock time before forcing an `Immediate` `redb` checkpoint.
+        checkpoint_interval: Duration,
+        /// Maximum uncheckpointed committed slots before forcing an `Immediate` `redb` checkpoint.
+        checkpoint_slots: u64,
+    },
+    /// Opt-in strict mode: every `apply_batch` / `apply_slots_batch` commits with
+    /// `redb::Durability::Immediate` (`F_FULLFSYNC`/`fdatasync` on every batch).
+    ImmediatePerBatch,
+}
+
+impl Default for RedbDurabilityMode {
+    fn default() -> Self {
+        Self::WalBackedCheckpoint {
+            checkpoint_interval: Duration::from_secs(1),
+            checkpoint_slots: 256,
+        }
     }
 }
 
@@ -194,8 +351,10 @@ impl StorageBackend for BoxedStorageBackend {
 pub struct RedbShardStore {
     data_dir: Option<PathBuf>,
     backend_factory: Option<BackendFactory>,
+    durability_mode: RedbDurabilityMode,
+    checkpoints: Mutex<BTreeMap<usize, (u64, Instant)>>,
     staging_dir: PathBuf,
-    shards: Mutex<BTreeMap<usize, Arc<Database>>>,
+    shards: RwLock<BTreeMap<usize, ShardHandle>>,
     next_snapshot_id: AtomicU64,
     exports: Mutex<BTreeMap<u64, ExportSession>>,
     installs: Mutex<BTreeMap<(usize, u64), InstallSession>>,
@@ -205,7 +364,7 @@ impl fmt::Debug for RedbShardStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let shard_ids: Vec<usize> = self
             .shards
-            .lock()
+            .read()
             .unwrap_or_else(PoisonError::into_inner)
             .keys()
             .copied()
@@ -231,17 +390,15 @@ impl RedbShardStore {
         let mut map = BTreeMap::new();
         for shard in shards {
             let db_path = dir.join(format!("shard_{shard}.redb"));
-            let db = Builder::new()
-                .create(&db_path)
-                .map_err(|e| StoreError::Redb(e.to_string()))?;
-            init_all_tables(&db)?;
-            map.insert(shard, Arc::new(db));
+            map.insert(shard, ShardHandle::open_file(&db_path)?);
         }
         Ok(Self {
             data_dir: Some(dir.to_path_buf()),
             backend_factory: None,
+            durability_mode: RedbDurabilityMode::default(),
+            checkpoints: Mutex::new(BTreeMap::new()),
             staging_dir,
-            shards: Mutex::new(map),
+            shards: RwLock::new(map),
             next_snapshot_id: AtomicU64::new(1),
             exports: Mutex::new(BTreeMap::new()),
             installs: Mutex::new(BTreeMap::new()),
@@ -261,21 +418,34 @@ impl RedbShardStore {
         let staging_dir = staging_dir.as_ref().to_path_buf();
         fs::create_dir_all(&staging_dir)?;
         cleanup_staging_dir(&staging_dir);
-        let db = Builder::new()
-            .create_with_backend(backend)
-            .map_err(|e| StoreError::Redb(e.to_string()))?;
-        init_all_tables(&db)?;
+        let backend_arc: Arc<dyn StorageBackend> = Arc::new(backend);
+        let handle = ShardHandle::open_with_shared_backend(backend_arc)?;
         let mut map = BTreeMap::new();
-        map.insert(shard, Arc::new(db));
+        map.insert(shard, handle);
         Ok(Self {
             data_dir: None,
             backend_factory: None,
+            durability_mode: RedbDurabilityMode::default(),
+            checkpoints: Mutex::new(BTreeMap::new()),
             staging_dir,
-            shards: Mutex::new(map),
+            shards: RwLock::new(map),
             next_snapshot_id: AtomicU64::new(1),
             exports: Mutex::new(BTreeMap::new()),
             installs: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Configure the [`RedbDurabilityMode`] (defaults to [`RedbDurabilityMode::WalBackedCheckpoint`]).
+    #[must_use]
+    pub const fn with_durability_mode(mut self, mode: RedbDurabilityMode) -> Self {
+        self.durability_mode = mode;
+        self
+    }
+
+    /// Active [`RedbDurabilityMode`] configured for this store.
+    #[must_use]
+    pub const fn durability_mode(&self) -> RedbDurabilityMode {
+        self.durability_mode
     }
 
     /// Attach a custom [`StorageBackend`] factory used by [`OpaqueStateEngine::mount_shard_runtime`]
@@ -294,14 +464,11 @@ impl RedbShardStore {
         let dir = dir.as_ref();
         fs::create_dir_all(dir)?;
         let db_path = dir.join(format!("shard_{shard}.redb"));
-        let db = Builder::new()
-            .create(&db_path)
-            .map_err(|e| StoreError::Redb(e.to_string()))?;
-        init_all_tables(&db)?;
+        let handle = ShardHandle::open_file(&db_path)?;
         self.shards
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(shard, Arc::new(db));
+            .insert(shard, handle);
         Ok(())
     }
 
@@ -311,21 +478,19 @@ impl RedbShardStore {
     where
         B: StorageBackend + 'static,
     {
-        let db = Builder::new()
-            .create_with_backend(backend)
-            .map_err(|e| StoreError::Redb(e.to_string()))?;
-        init_all_tables(&db)?;
+        let backend_arc: Arc<dyn StorageBackend> = Arc::new(backend);
+        let handle = ShardHandle::open_with_shared_backend(backend_arc)?;
         self.shards
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(shard, Arc::new(db));
+            .insert(shard, handle);
         Ok(())
     }
 
     /// Unmount a shard database cleanly at runtime.
     pub fn unmount_shard(&self, shard: usize) -> bool {
         self.shards
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&shard)
             .is_some()
@@ -344,20 +509,24 @@ impl RedbShardStore {
     #[must_use]
     pub fn mounted_shards(&self) -> Vec<usize> {
         self.shards
-            .lock()
+            .read()
             .unwrap_or_else(PoisonError::into_inner)
             .keys()
             .copied()
             .collect()
     }
 
-    fn shard_db(&self, shard: usize) -> Result<Arc<Database>, StoreError> {
+    fn shard_handle(&self, shard: usize) -> Result<ShardHandle, StoreError> {
         self.shards
-            .lock()
+            .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&shard)
             .cloned()
             .ok_or(StoreError::UnknownShard(shard))
+    }
+
+    fn shard_db(&self, shard: usize) -> Result<Arc<Database>, StoreError> {
+        self.shard_handle(shard).map(|h| h.db)
     }
 
     /// Direct local MVCC read of `applied_slot` for `shard` (`0` if unmounted or empty).
@@ -500,6 +669,36 @@ fn reap_stale_install_sessions(installs: &mut BTreeMap<(usize, u64), InstallSess
     }
 }
 
+impl RedbShardStore {
+    fn should_checkpoint_now(&self, shard: usize, final_slot: u64) -> bool {
+        match self.durability_mode {
+            RedbDurabilityMode::ImmediatePerBatch => true,
+            RedbDurabilityMode::WalBackedCheckpoint {
+                checkpoint_interval,
+                checkpoint_slots,
+            } => {
+                let mut guard = self
+                    .checkpoints
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let (last_slot, last_at) =
+                    *guard.entry(shard).or_insert_with(|| (0, Instant::now()));
+                final_slot.saturating_sub(last_slot) >= checkpoint_slots.max(1)
+                    || last_at.elapsed() >= checkpoint_interval
+            }
+        }
+    }
+
+    fn record_checkpoint(&self, shard: usize, slot: u64) {
+        self.checkpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(shard, (slot, Instant::now()));
+        record_redb_checkpoint();
+        debug!(shard, slot, "flushed durable redb Immediate checkpoint");
+    }
+}
+
 impl OpaqueStateEngine for RedbShardStore {
     fn apply_batch(
         &self,
@@ -507,10 +706,12 @@ impl OpaqueStateEngine for RedbShardStore {
         slot: u64,
         entries: &[(u64, &[u8])],
     ) -> Result<Vec<Vec<u8>>, OpaqueApplyError> {
-        let db = self
-            .shard_db(shard)
+        let started = Instant::now();
+        let handle = self
+            .shard_handle(shard)
             .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
-        let wtx = db
+        let mut wtx = handle
+            .db
             .begin_write()
             .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
         let already_applied = {
@@ -533,6 +734,15 @@ impl OpaqueStateEngine for RedbShardStore {
             });
         }
 
+        let do_checkpoint = self.should_checkpoint_now(shard, slot);
+        let defer_guard = if do_checkpoint {
+            None
+        } else {
+            wtx.set_durability(Durability::None)
+                .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
+            Some(handle.enter_non_durable())
+        };
+
         let mut replies = Vec::with_capacity(entries.len());
         for &(namespace, payload) in entries {
             if namespace == DURABLE_LOG_NAMESPACE {
@@ -543,7 +753,6 @@ impl OpaqueStateEngine for RedbShardStore {
                     ))),
                 };
                 if let DurableReply::Err(WireDurableError::Storage(msg)) = reply {
-                    // Abort WriteTransaction without committing on real storage/IO failure.
                     drop(wtx);
                     return Err(OpaqueApplyError::Storage(msg));
                 }
@@ -563,9 +772,169 @@ impl OpaqueStateEngine for RedbShardStore {
                 .insert(META_APPLIED_SLOT_KEY, slot)
                 .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
         }
+        if do_checkpoint {
+            handle
+                .flush_deferred_growth()
+                .map_err(OpaqueApplyError::Storage)?;
+        }
         wtx.commit()
             .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
+        drop(defer_guard);
+        record_redb_apply(started.elapsed());
+        if do_checkpoint {
+            self.record_checkpoint(shard, slot);
+        }
         Ok(replies)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "batched multi-slot ACID transaction applies consecutive Admit runs and checkpoint policy together"
+    )]
+    fn apply_slots_batch(
+        &self,
+        shard: usize,
+        slots: &[OpaqueSlotBatch],
+    ) -> Result<Vec<Vec<Vec<u8>>>, OpaqueApplyError> {
+        if slots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let started = Instant::now();
+        let handle = self
+            .shard_handle(shard)
+            .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
+        let mut wtx = handle
+            .db
+            .begin_write()
+            .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
+        let mut current_applied = {
+            let meta = wtx
+                .open_table(META_TABLE)
+                .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
+            meta.get(META_APPLIED_SLOT_KEY)
+                .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?
+                .map_or(0, |v| v.value())
+        };
+        let planned_final_slot = slots
+            .iter()
+            .map(|(s, _)| *s)
+            .max()
+            .unwrap_or(current_applied);
+        let do_checkpoint = self.should_checkpoint_now(shard, planned_final_slot);
+        let defer_guard = if do_checkpoint {
+            None
+        } else {
+            wtx.set_durability(Durability::None)
+                .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
+            Some(handle.enter_non_durable())
+        };
+        let mut final_slot = current_applied;
+        let mut all_replies = Vec::with_capacity(slots.len());
+        let mut mutated = false;
+
+        for (slot, entries) in slots {
+            let slot = *slot;
+            if slot <= current_applied {
+                all_replies.push(vec![Vec::new(); entries.len()]);
+                continue;
+            }
+            let expected_slot = current_applied.saturating_add(1);
+            if slot > expected_slot {
+                drop(wtx);
+                return Err(OpaqueApplyError::SlotGap {
+                    expected: expected_slot,
+                    got: slot,
+                });
+            }
+            let mut slot_replies = Vec::with_capacity(entries.len());
+            let mut idx = 0_usize;
+            while idx < entries.len() {
+                if entries[idx].0 == DURABLE_LOG_NAMESPACE {
+                    let mut admit_run = Vec::new();
+                    let mut probe = idx;
+                    while probe < entries.len() && entries[probe].0 == DURABLE_LOG_NAMESPACE {
+                        match serde_json::from_slice::<DurableLogOp>(&entries[probe].1) {
+                            Ok(op @ DurableLogOp::Admit { .. }) => {
+                                admit_run.push(op);
+                                probe += 1;
+                            }
+                            Ok(other) => {
+                                if admit_run.is_empty() {
+                                    let reply = apply_op(&wtx, other);
+                                    if let DurableReply::Err(WireDurableError::Storage(msg)) = reply
+                                    {
+                                        drop(wtx);
+                                        return Err(OpaqueApplyError::Storage(msg));
+                                    }
+                                    slot_replies
+                                        .push(serde_json::to_vec(&reply).unwrap_or_default());
+                                    probe += 1;
+                                }
+                                break;
+                            }
+                            Err(err) => {
+                                if admit_run.is_empty() {
+                                    let reply = DurableReply::Err(WireDurableError::Corruption(
+                                        format!("corrupt DurableLogOp: {err}"),
+                                    ));
+                                    slot_replies
+                                        .push(serde_json::to_vec(&reply).unwrap_or_default());
+                                    probe += 1;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if !admit_run.is_empty() {
+                        for reply in apply_admit_run(&wtx, admit_run) {
+                            if let DurableReply::Err(WireDurableError::Storage(msg)) = reply {
+                                drop(wtx);
+                                return Err(OpaqueApplyError::Storage(msg));
+                            }
+                            slot_replies.push(serde_json::to_vec(&reply).unwrap_or_default());
+                        }
+                    }
+                    idx = probe;
+                } else if entries[idx].0 == METADATA_LOG_NAMESPACE {
+                    let reply = apply_metadata_entry(&wtx, &entries[idx].1)?;
+                    slot_replies.push(serde_json::to_vec(&reply).unwrap_or_default());
+                    idx += 1;
+                } else {
+                    slot_replies.push(Vec::new());
+                    idx += 1;
+                }
+            }
+            current_applied = slot;
+            final_slot = slot;
+            mutated = true;
+            all_replies.push(slot_replies);
+        }
+
+        if !mutated {
+            return Ok(all_replies);
+        }
+
+        {
+            let mut meta = wtx
+                .open_table(META_TABLE)
+                .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
+            let _ = meta
+                .insert(META_APPLIED_SLOT_KEY, final_slot)
+                .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
+        }
+        if do_checkpoint {
+            handle
+                .flush_deferred_growth()
+                .map_err(OpaqueApplyError::Storage)?;
+        }
+        wtx.commit()
+            .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
+        drop(defer_guard);
+        record_redb_apply(started.elapsed());
+        if do_checkpoint {
+            self.record_checkpoint(shard, final_slot);
+        }
+        Ok(all_replies)
     }
 
     fn query(
@@ -603,17 +972,25 @@ impl OpaqueStateEngine for RedbShardStore {
     }
 
     fn checkpoint(&self, shard: usize) -> Result<u64, String> {
-        let db = self.shard_db(shard).map_err(|e| e.to_string())?;
-        let mut wtx = db.begin_write().map_err(|e| e.to_string())?;
+        let handle = self.shard_handle(shard).map_err(|e| e.to_string())?;
+        handle.flush_deferred_growth()?;
+        let mut wtx = handle.db.begin_write().map_err(|e| e.to_string())?;
         wtx.set_durability(Durability::Immediate)
             .map_err(|e| e.to_string())?;
         let applied = {
-            let meta = wtx.open_table(META_TABLE).map_err(|e| e.to_string())?;
-            meta.get(META_APPLIED_SLOT_KEY)
+            let mut meta = wtx.open_table(META_TABLE).map_err(|e| e.to_string())?;
+            let current = meta
+                .get(META_APPLIED_SLOT_KEY)
                 .map_err(|e| e.to_string())?
-                .map_or(0, |v| v.value())
+                .map_or(0, |v| v.value());
+            // Write back `current` explicitly so redb never elides the Immediate fsync commit.
+            let _ = meta
+                .insert(META_APPLIED_SLOT_KEY, current)
+                .map_err(|e| e.to_string())?;
+            current
         };
         wtx.commit().map_err(|e| e.to_string())?;
+        self.record_checkpoint(shard, applied);
         Ok(applied)
     }
 
@@ -623,9 +1000,14 @@ impl OpaqueStateEngine for RedbShardStore {
         }
         if let Some(ref factory) = self.backend_factory {
             let backend = factory(shard)?;
-            return self
-                .mount_shard_with_backend(shard, BoxedStorageBackend(backend))
-                .map_err(|e| e.to_string());
+            let backend_arc: Arc<dyn StorageBackend> = Arc::from(backend);
+            let handle =
+                ShardHandle::open_with_shared_backend(backend_arc).map_err(|e| e.to_string())?;
+            self.shards
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(shard, handle);
+            return Ok(());
         }
         let Some(ref dir) = self.data_dir else {
             return Err(String::from(
@@ -649,6 +1031,10 @@ impl OpaqueStateEngine for RedbShardStore {
     ) -> Result<(u64, Vec<Vec<u8>>), String> {
         self.export_key_range_chunks(shard, range_lo, range_hi, chunk_bytes)
             .map_err(|e| e.to_string())
+    }
+
+    fn prometheus_metrics_fragment(&self) -> String {
+        render_store_prometheus_metrics()
     }
 
     fn export_snapshot_chunk(
@@ -780,8 +1166,9 @@ impl OpaqueStateEngine for RedbShardStore {
         };
 
         if chunk.is_last {
-            let db = self.shard_db(shard).map_err(|e| e.to_string())?;
-            let res = load_mvcc_from_file(&db, &path, chunk.base_slot);
+            let handle = self.shard_handle(shard).map_err(|e| e.to_string())?;
+            handle.flush_deferred_growth()?;
+            let res = load_mvcc_from_file(&handle.db, &path, chunk.base_slot);
             if let Some(done) = self
                 .installs
                 .lock()

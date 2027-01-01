@@ -30,17 +30,24 @@ jobs:
         env:
           RELEGA_DST_SEEDS: "10000"
         run: cargo test --locked --release -p relega-cluster --test dst_chaos -- --nocapture
+      - name: Run 256-seed turmoil UnifiedCrashFs & chaos simulations
+        env:
+          RELEGA_TURMOIL_SEEDS: "256"
+        run: |
+          cargo test --locked --release -p relega-cluster-net --test turmoil_chaos -- --nocapture
+          cargo test --locked --release -p relega-cluster-store --test turmoil_crash_sim -- --nocapture
+          cargo test --locked --release -p relega-cluster-archive-s3 -- --nocapture
       - name: Run deep exhaustive TLA+ / TLC (5-voter 3->5 / 5->3 MaxCrashes=2) and NDJSON TraceSpec
         run: cargo relega tla --deep --trace
 
   jepsen-linux-kernel:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Run Linux Docker Jepsen/Vörtex (tc netem, iptables, 4 MiB tmpfs ENOSPC)
+      - name: Run Linux Docker Jepsen/Vörtex (real iptables, tc netem, 4 MiB tmpfs ENOSPC, bitrot, v3<->v4 upgrade)
         run: ./scripts/jepsen-linux.sh
 
   soak-and-benchmarks:
@@ -52,7 +59,7 @@ jobs:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Run Level 5 honest production benchmarks (Scenarios 1-4)
+      - name: Run Level 5 honest production benchmarks (Scenarios 0-4)
         run: cargo test --locked --release -p relega-cluster-store --test cluster_store_bench -- --ignored --skip bench_5_soak --test-threads=1 --nocapture
       - name: Run 4-hour continuous soak test under rotating faults
         env:

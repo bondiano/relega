@@ -11,10 +11,12 @@ use std::error::Error;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::serve;
 use relega_agent::OpenAiCompatProvider;
 use relega_agent_example::{ExampleLlmProvider, build_agent_platform, build_http_router};
+use relega_inspect::run_drain_http;
 use relega_otel::{OtelConfig, init_otel_layer};
 use tokio::net::TcpListener;
 use tokio::signal;
@@ -33,6 +35,37 @@ fn env_opt(name: &str) -> Option<String> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<String> = env::args().collect();
+    if args.iter().any(|a| a == "--drain") {
+        let mut addr = env_opt("RELEGA_INSPECT_ADDR")
+            .or_else(|| env_opt("INSPECT_BIND_ADDR"))
+            .unwrap_or_else(|| String::from("127.0.0.1:9091"));
+        let mut grace_secs = env_opt("RELEGA_DRAIN_GRACE_SECS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let mut idx = 1_usize;
+        while idx < args.len() {
+            if args[idx] == "--addr"
+                && let Some(val) = args.get(idx + 1)
+            {
+                addr.clone_from(val);
+                idx += 2;
+            } else if args[idx] == "--grace-secs"
+                && let Some(val) = args.get(idx + 1)
+            {
+                grace_secs = val.parse::<u64>()?;
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+        }
+        let token = env_opt("RELEGA_INSPECT_TOKEN");
+        let resp =
+            run_drain_http(&addr, token.as_deref(), grace_secs, Duration::from_secs(30)).await?;
+        println!("{resp}");
+        return Ok(());
+    }
+
     let otel_guard = if let Some(endpoint) = env_opt("OTEL_EXPORTER_OTLP_ENDPOINT") {
         let cfg = OtelConfig::new("relega-agent-example").with_endpoint(endpoint);
         let (layer, guard) = init_otel_layer(&cfg)?;

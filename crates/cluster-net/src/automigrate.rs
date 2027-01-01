@@ -19,7 +19,7 @@ use tokio::runtime::Handle;
 use tokio::time::Instant;
 
 use crate::node::{ClusterError, ClusterNode, HandoffReservationGrant};
-use crate::placement::{PeerRecord, PeerState, rank_candidates};
+use crate::placement::{PeerRecord, PeerState, rank_candidates, rank_candidates_zone_aware};
 
 /// Boxed `Send` future returned by [`MigrationLeaseCoordinator`].
 pub type MigrationCoordinatorFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -488,10 +488,16 @@ impl AutoMigrationController {
         };
 
         let peers = node.peers();
-        let ranked = rank_candidates(
+        let source_zone = peers
+            .iter()
+            .find(|p| p.node_id == source_node)
+            .map(|p| p.zone.as_str())
+            .filter(|z| !z.is_empty());
+        let ranked = rank_candidates_zone_aware(
             placement_key,
             &peers,
             self.config.required_capability.as_deref(),
+            source_zone,
         );
         let candidates: Vec<PeerRecord> = ranked
             .into_iter()
@@ -803,6 +809,10 @@ impl AutoMigrationController {
         if rem_drain.is_zero() {
             return Err(ClusterError::Unknown);
         }
+        // Arm cancel_guard BEFORE sending Command::Drain so future cancellation while
+        // Drain is in flight (or just committed before its reply returns) still issues an
+        // idempotent Abort cleanup rather than leaving the chat stuck in Draining.
+        cancel_guard.drained = true;
         let drain_out = node
             .propose(
                 shard,
@@ -815,9 +825,9 @@ impl AutoMigrationController {
             )
             .await?;
         if drain_out != Outcome::Draining {
+            cancel_guard.drained = false;
             return Err(ClusterError::HandoffAborted);
         }
-        cancel_guard.drained = true;
 
         let rem = remaining();
         let view = match node.wait_chat_quiescent(shard, key, rem).await {

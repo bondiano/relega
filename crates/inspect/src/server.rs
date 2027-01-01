@@ -1,7 +1,7 @@
 //! Axum HTTP + JSON + SSE admin server for [`InspectHost`].
 
 use std::convert::Infallible;
-use std::fmt;
+use std::fmt::{self, Write as _};
 #[cfg(unix)]
 use std::fs::remove_file;
 use std::io;
@@ -73,6 +73,8 @@ pub struct InspectConfig {
     pub max_tap_ttl: Duration,
     /// Upper cap on `max_events` accepted by `GET /_relega/actors/{key}/tap`.
     pub max_tap_events: usize,
+    /// Maximum unapplied `redb`/opaque slot lag permitted by `GET /readyz` (default `256`).
+    pub max_ready_redb_lag_slots: u64,
 }
 
 impl Default for InspectConfig {
@@ -88,6 +90,7 @@ impl Default for InspectConfig {
             audit_capacity: 256,
             max_tap_ttl: Duration::from_secs(300),
             max_tap_events: 1_000,
+            max_ready_redb_lag_slots: 256,
         }
     }
 }
@@ -125,6 +128,13 @@ impl InspectConfig {
     #[must_use]
     pub const fn allow_mutations(mut self, allow: bool) -> Self {
         self.allow_mutations = allow;
+        self
+    }
+
+    /// Configure maximum `redb` slot lag tolerated by `GET /readyz`.
+    #[must_use]
+    pub const fn max_ready_redb_lag_slots(mut self, max_lag: u64) -> Self {
+        self.max_ready_redb_lag_slots = max_lag;
         self
     }
 
@@ -242,9 +252,12 @@ impl InspectHost {
         self
     }
 
-    /// Build the Axum [`Router`] serving all `/_relega/*` endpoints.
+    /// Build the Axum [`Router`] serving all `/_relega/*`, `/livez`, `/readyz`, and `/metrics` endpoints.
     pub fn router(&self) -> Router {
         Router::new()
+            .route("/livez", get(handle_livez))
+            .route("/readyz", get(handle_readyz))
+            .route("/metrics", get(handle_prometheus_metrics))
             .route("/_relega/summary", get(handle_summary))
             .route("/_relega/routes", get(handle_routes))
             .route("/_relega/actors", get(handle_actors_list))
@@ -535,6 +548,103 @@ fn parse_json_body<T: for<'de> Deserialize<'de>>(bytes: &Bytes) -> Result<T, Res
             &format!("invalid JSON body: {err}"),
         )
     })
+}
+
+// ---------------------------------------------------------------------------
+// Kubernetes probes & Prometheus metrics
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct LivezResponse {
+    status: &'static str,
+    node_name: String,
+    uptime_ms: u64,
+}
+
+#[derive(Serialize)]
+struct ReadyzResponse {
+    ready: bool,
+    node_name: String,
+    reason: Option<String>,
+}
+
+/// Process liveness probe (`GET /livez`). NEVER depends on Paxos quorum or external I/O.
+async fn handle_livez(State(state): State<Arc<InspectState>>) -> Response {
+    let uptime_ms = u64::try_from(state.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let payload = LivezResponse {
+        status: "alive",
+        node_name: state.config.node_name.clone(),
+        uptime_ms,
+    };
+    json_response(StatusCode::OK, &payload)
+}
+
+/// Cluster & runtime readiness probe (`GET /readyz`). Checks actor runtime health plus
+/// attached `ClusterNode` draining state, voter quorum reachability, and `redb` apply lag.
+async fn handle_readyz(State(state): State<Arc<InspectState>>) -> Response {
+    let actor_health = state.actors.health().await;
+    if matches!(actor_health.status.as_str(), "draining" | "unavailable") {
+        let payload = ReadyzResponse {
+            ready: false,
+            node_name: state.config.node_name.clone(),
+            reason: Some(format!("actor runtime status is {}", actor_health.status)),
+        };
+        return json_response(StatusCode::SERVICE_UNAVAILABLE, &payload);
+    }
+    if let Some(ref cluster) = state.cluster
+        && let Err(reason) = cluster.readiness(state.config.max_ready_redb_lag_slots)
+    {
+        let payload = ReadyzResponse {
+            ready: false,
+            node_name: state.config.node_name.clone(),
+            reason: Some(reason),
+        };
+        return json_response(StatusCode::SERVICE_UNAVAILABLE, &payload);
+    }
+    let payload = ReadyzResponse {
+        ready: true,
+        node_name: state.config.node_name.clone(),
+        reason: None,
+    };
+    json_response(StatusCode::OK, &payload)
+}
+
+/// Prometheus text exposition endpoint (`GET /metrics`) combining actor registry gauges with
+/// attached [`ClusterNode`] + `RedbShardStore` histograms, counters, and gauges.
+async fn handle_prometheus_metrics(State(state): State<Arc<InspectState>>) -> Response {
+    let summary = state.actors.summary();
+    let mut body = String::with_capacity(2048);
+    let _ = writeln!(
+        body,
+        "# HELP relega_actors_active Active live actors in the registry."
+    );
+    let _ = writeln!(body, "# TYPE relega_actors_active gauge");
+    let _ = writeln!(body, "relega_actors_active {}", summary.active_actors);
+    let _ = writeln!(
+        body,
+        "# HELP relega_turns_in_flight Actor turns currently executing."
+    );
+    let _ = writeln!(body, "# TYPE relega_turns_in_flight gauge");
+    let _ = writeln!(body, "relega_turns_in_flight {}", summary.in_flight);
+    let _ = writeln!(
+        body,
+        "# HELP relega_actors_queued_turns Total queued turns across active actor mailboxes."
+    );
+    let _ = writeln!(body, "# TYPE relega_actors_queued_turns gauge");
+    let _ = writeln!(
+        body,
+        "relega_actors_queued_turns {}",
+        summary.total_queued_turns
+    );
+    if let Some(ref cluster) = state.cluster {
+        body.push_str(&cluster.prometheus_metrics());
+    }
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        body,
+    )
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------

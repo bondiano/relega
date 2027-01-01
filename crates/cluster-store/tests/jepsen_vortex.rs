@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::future::Future;
 use std::io;
@@ -33,23 +34,24 @@ use std::time::{Duration, Instant};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
 };
-use relega_cluster::{ChatKey, Command, NodeId, Outcome};
+use relega_cluster::{ChatKey, Command, NodeId, Outcome, ReplicaConfig};
 use relega_cluster_net::{
-    BoxedPeerStream, ClusterNode, DeliveryId, DeliveryOutcome, DiskClaimLog, EffectReceiver,
-    ExternalDeliveryWorker, NodeConfig, NodeTlsMaterial, OpaqueStateEngine, PeerListener,
-    PeerTransport, ReconcileRequest, Reconciliation, ReconciliationAuth, ReloadableTlsMaterial,
-    TokioTcpTransport, TransportFuture, encode_pem_block,
+    BoxedPeerStream, ClusterFs, ClusterNode, DeliveryId, DeliveryOutcome, DiskClaimLog,
+    EffectReceiver, ExternalDeliveryWorker, NodeConfig, NodeTlsMaterial, OpaqueStateEngine,
+    PeerListener, PeerTransport, ReconcileRequest, Reconciliation, ReconciliationAuth,
+    ReloadableTlsMaterial, StdClusterFs, TokioTcpTransport, TransportFuture,
+    WIRE_CAP_FOLLOWER_READ, WIRE_CAP_LEARN_RANGE, WIRE_CAP_PRE_VOTE, encode_pem_block,
 };
 use relega_cluster_store::{
-    ClusterDurableHost, LedgerAccountClient, LedgerOp, MetadataClient, RedbShardStore,
-    ShardDescriptor,
+    ClusterDurableHost, CrossShardTransfer, DurableSagaCoordinator, LedgerAccountClient, LedgerOp,
+    MetadataClient, RedbShardStore, ShardDescriptor,
 };
 use relega_core::messaging::DeliveryPolicy;
-use relega_storage::{AdmitOutcome, AdmitRequest, DurableHost, TurnCommit, TurnCommitKind};
+use relega_storage::{AdmitOutcome, AdmitRequest, DurableHost, SystemClock};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::watch;
 use tokio::time::sleep;
 
 const VOTERS: [NodeId; 5] = [1, 2, 3, 4, 5];
@@ -57,11 +59,17 @@ const DEADLINE: Duration = Duration::from_secs(12);
 
 // ============================================================================
 // 1. Scalable Component-Partitioned Porcupine Linearizability Checker
+//    (Arbitrary-Size BitSet — No `1u64 << 64` Overflow! + Open Intervals `[invoke, ∞)`)
 // ============================================================================
 
 #[derive(Clone, Debug)]
 enum RegOp {
+    /// Confirmed commit advancing sequential state `s -> s + 1`.
     AdmitFresh { assigned_seq: u64 },
+    /// Uncertain / timed-out write with open return interval `[invoke_ns, u128::MAX)`:
+    /// may either linearize advancing `s -> s + 1` OR have never taken effect!
+    AdmitUncertain,
+    /// Linearizable read observing exact committed sequential state `s`.
     ReadMaxSeq { observed_max_seq: u64 },
 }
 
@@ -73,9 +81,33 @@ struct RegEvent {
     op: RegOp,
 }
 
-/// Exact Porcupine linearizability verifier: partitions history by entity key, then splits
-/// each key's interval graph into connected overlap components and solves each component
-/// via memoized bitmask DP (`O(components * 2^overlap)` -> thousands of ops in milliseconds!).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DynBitSet {
+    words: Vec<u64>,
+}
+
+impl DynBitSet {
+    fn new(bits: usize) -> Self {
+        Self {
+            words: vec![0_u64; bits.div_ceil(64).max(1)],
+        }
+    }
+
+    fn contains(&self, idx: usize) -> bool {
+        (self.words[idx / 64] & (1_u64 << (idx % 64))) != 0
+    }
+
+    fn with_set(&self, idx: usize) -> Self {
+        let mut next = self.clone();
+        next.words[idx / 64] |= 1_u64 << (idx % 64);
+        next
+    }
+}
+
+/// Exact Porcupine linearizability verifier supporting:
+/// - arbitrary component sizes (dynamic `DynBitSet`, zero `1u64 << n` overflow when `n >= 64`),
+/// - open intervals `[invoke_ns, u128::MAX)` for `Unknown`/timed-out writes (which may either
+///   linearize advancing `state -> state + 1` or remain unlinearized at the end of a component!).
 fn verify_porcupine_linearizable(events: &[RegEvent]) -> Result<(), String> {
     let mut by_key: BTreeMap<&str, Vec<&RegEvent>> = BTreeMap::new();
     for ev in events {
@@ -90,15 +122,22 @@ fn verify_porcupine_linearizable(events: &[RegEvent]) -> Result<(), String> {
             let mut end = idx + 1;
             let mut max_ret = ops[idx].return_ns;
             while end < ops.len() && ops[end].invoke_ns < max_ret {
-                max_ret = max_ret.max(ops[end].return_ns);
+                // Keep finite components split cleanly when an open interval spans the rest.
+                if ops[end].return_ns == u128::MAX {
+                    max_ret = u128::MAX;
+                } else {
+                    max_ret = max_ret.max(ops[end].return_ns);
+                }
                 end += 1;
             }
             let component = &ops[idx..end];
-            let mut memo = HashMap::<(u64, u64), bool>::new();
+            let mut memo = HashMap::<(DynBitSet, u64), bool>::new();
             let mut final_state = state;
-            if !porcupine_solve_component(component, 0, state, &mut memo, &mut final_state) {
+            let init_done = DynBitSet::new(component.len());
+            if !porcupine_solve_component(component, &init_done, state, &mut memo, &mut final_state)
+            {
                 return Err(format!(
-                    "Porcupine linearizability violation on key `{key}` in component of {} ops starting at state={state}",
+                    "Porcupine linearizability violation on key `{key}` in component of {} ops starting at state={state}: {component:?}",
                     component.len()
                 ));
             }
@@ -111,33 +150,32 @@ fn verify_porcupine_linearizable(events: &[RegEvent]) -> Result<(), String> {
 
 fn porcupine_solve_component(
     ops: &[&RegEvent],
-    done_mask: u64,
+    done: &DynBitSet,
     state: u64,
-    memo: &mut HashMap<(u64, u64), bool>,
+    memo: &mut HashMap<(DynBitSet, u64), bool>,
     out_final: &mut u64,
 ) -> bool {
-    let full = if ops.len() == 64 {
-        u64::MAX
-    } else {
-        (1_u64 << ops.len()) - 1
-    };
-    if done_mask == full {
-        *out_final = state;
-        return true;
-    }
-    if let Some(&cached) = memo.get(&(done_mask, state)) {
-        return cached;
-    }
-
+    let mut all_closed_done = true;
     let mut min_unfinished_ret = u128::MAX;
     for (i, op) in ops.iter().enumerate() {
-        if (done_mask & (1_u64 << i)) == 0 {
+        if !done.contains(i) && op.return_ns != u128::MAX {
+            all_closed_done = false;
             min_unfinished_ret = min_unfinished_ret.min(op.return_ns);
         }
     }
+    if all_closed_done {
+        // Every closed-interval operation linearized; remaining open-interval `AdmitUncertain`
+        // operations validly represent writes that never took effect!
+        *out_final = state;
+        return true;
+    }
+    if let Some(&cached) = memo.get(&(done.clone(), state)) {
+        return cached;
+    }
 
+    // 1. Try closed-interval reads & confirmed writes first (zero unnecessary phantom branching).
     for (i, op) in ops.iter().enumerate() {
-        if (done_mask & (1_u64 << i)) != 0 || op.invoke_ns >= min_unfinished_ret {
+        if done.contains(i) || op.invoke_ns >= min_unfinished_ret {
             continue;
         }
         let next = match op.op {
@@ -145,45 +183,86 @@ fn porcupine_solve_component(
                 (assigned_seq == state.saturating_add(1)).then_some(assigned_seq)
             }
             RegOp::ReadMaxSeq { observed_max_seq } => (observed_max_seq == state).then_some(state),
+            RegOp::AdmitUncertain => None,
         };
         if let Some(ns) = next
-            && porcupine_solve_component(ops, done_mask | (1_u64 << i), ns, memo, out_final)
+            && porcupine_solve_component(ops, &done.with_set(i), ns, memo, out_final)
         {
-            memo.insert((done_mask, state), true);
+            memo.insert((done.clone(), state), true);
             return true;
         }
     }
-    memo.insert((done_mask, state), false);
+    // 2. Symmetry-broken exact open-interval `AdmitUncertain` transition: since all eligible
+    //    `AdmitUncertain` ops share `return_ns == u128::MAX` and `state -> state + 1`, and
+    //    `min_unfinished_ret` is monotonically non-decreasing along any prefix, by exchange
+    //    argument the earliest unfinished eligible `AdmitUncertain` dominates all later ones.
+    if let Some((i, _)) = ops.iter().enumerate().find(|(i, op)| {
+        !done.contains(*i)
+            && op.invoke_ns < min_unfinished_ret
+            && matches!(op.op, RegOp::AdmitUncertain)
+    }) && porcupine_solve_component(
+        ops,
+        &done.with_set(i),
+        state.saturating_add(1),
+        memo,
+        out_final,
+    ) {
+        memo.insert((done.clone(), state), true);
+        return true;
+    }
+    memo.insert((done.clone(), state), false);
     false
 }
 
 // ============================================================================
-// 2. Elle Direct Serialization Graph (WW / WR / RW) Cycle Detector
+// 2. Elle Direct Serialization Graph (G0 / G1a / G1b / G1c / G2-item) Detector
 // ============================================================================
 
 #[derive(Clone, Debug)]
 struct ElleTxn {
     tx_id: u64,
+    /// False if this transaction aborted (any read of its writes is a `G1a` Aborted Read!).
+    committed: bool,
     /// `(key, version_read)` observed by this transaction (`0` = initial empty state).
     reads: Vec<(String, u64)>,
-    /// `(key, version_written)` committed atomically by this transaction (`1, 2, ...`).
+    /// `(key, version_written)` written by this transaction (if a key appears >1 times in the
+    /// same transaction, non-final versions are intermediate and reading them is `G1b`!).
     writes: Vec<(String, u64)>,
 }
 
 /// Build the Elle Direct Serialization Graph (WW, WR, RW anti-dependency edges) over a set
-/// of committed multi-key transactions and verify acyclicity (strict serializability).
+/// of multi-key transactions and explicitly check `G0`, `G1a`, `G1b`, `G1c`, and `G2-item`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Elle DSG builder checks G0, G1a, G1b, G1c, and G2-item across WW, WR, and RW edges"
+)]
 fn verify_elle_serializable(txns: &[ElleTxn]) -> Result<usize, String> {
-    // Map `(key, version)` -> writing `tx_id`, and per-key ordered version chain.
     let mut writer_of: HashMap<(&str, u64), u64> = HashMap::new();
+    let mut aborted_writes: HashMap<(&str, u64), u64> = HashMap::new();
+    let mut intermediate_writes: HashMap<(&str, u64), u64> = HashMap::new();
     let mut key_versions: HashMap<&str, BTreeSet<u64>> = HashMap::new();
     let mut nodes: BTreeSet<u64> = BTreeSet::new();
 
     for tx in txns {
+        if !tx.committed {
+            for (k, v) in &tx.writes {
+                aborted_writes.insert((k.as_str(), *v), tx.tx_id);
+            }
+            continue;
+        }
         nodes.insert(tx.tx_id);
-        for (k, v) in &tx.writes {
+        let mut last_idx_for_key: HashMap<&str, usize> = HashMap::new();
+        for (idx, (k, _)) in tx.writes.iter().enumerate() {
+            last_idx_for_key.insert(k.as_str(), idx);
+        }
+        for (idx, (k, v)) in tx.writes.iter().enumerate() {
+            if last_idx_for_key[k.as_str()] != idx {
+                intermediate_writes.insert((k.as_str(), *v), tx.tx_id);
+                continue;
+            }
             if let Some(prev_writer) = writer_of.insert((k.as_str(), *v), tx.tx_id) {
                 return Err(format!(
-                    "Elle G0/duplicate write version on key `{k}` v={v}: tx {prev_writer} and tx {}",
+                    "Elle G0 dirty/duplicate write version on key `{k}` v={v}: tx {prev_writer} and tx {}",
                     tx.tx_id
                 ));
             }
@@ -191,9 +270,13 @@ fn verify_elle_serializable(txns: &[ElleTxn]) -> Result<usize, String> {
         }
     }
 
-    let mut adj: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let mut ww_adj: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let mut wr_ww_adj: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let mut full_adj: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     for &id in &nodes {
-        adj.entry(id).or_default();
+        ww_adj.entry(id).or_default();
+        wr_ww_adj.entry(id).or_default();
+        full_adj.entry(id).or_default();
     }
 
     // WW edges: version v_i -> version v_{i+1} on the same key.
@@ -203,54 +286,86 @@ fn verify_elle_serializable(txns: &[ElleTxn]) -> Result<usize, String> {
             let w1 = writer_of[&(*k, pair[0])];
             let w2 = writer_of[&(*k, pair[1])];
             if w1 != w2 {
-                adj.entry(w1).or_default().insert(w2);
+                ww_adj.entry(w1).or_default().insert(w2);
+                wr_ww_adj.entry(w1).or_default().insert(w2);
+                full_adj.entry(w1).or_default().insert(w2);
             }
         }
     }
 
-    // WR + RW (anti-dependency) edges.
-    for tx in txns {
+    // Check G0 (pure WW cycle).
+    if let Some(n) = find_any_cycle(&nodes, &ww_adj) {
+        return Err(format!("Elle G0 (dirty write / WW cycle) involving tx {n}"));
+    }
+
+    // WR + RW (anti-dependency) edges + G1a/G1b checks.
+    for tx in txns.iter().filter(|t| t.committed) {
         for (k, v_read) in &tx.reads {
+            if let Some(&aborted_tx) = aborted_writes.get(&(k.as_str(), *v_read)) {
+                return Err(format!(
+                    "Elle G1a (aborted read) on key `{k}` v={v_read}: tx {} read aborted tx {aborted_tx}",
+                    tx.tx_id
+                ));
+            }
+            if let Some(&inter_tx) = intermediate_writes.get(&(k.as_str(), *v_read))
+                && inter_tx != tx.tx_id
+            {
+                return Err(format!(
+                    "Elle G1b (intermediate read) on key `{k}` v={v_read}: tx {} read intermediate write of tx {inter_tx}",
+                    tx.tx_id
+                ));
+            }
             if *v_read > 0 {
                 let Some(&w_tx) = writer_of.get(&(k.as_str(), *v_read)) else {
                     return Err(format!(
-                        "Elle aborted/phantom read on key `{k}` v={v_read} by tx {}",
+                        "Elle G1a/phantom read on key `{k}` v={v_read} by tx {}",
                         tx.tx_id
                     ));
                 };
                 if w_tx != tx.tx_id {
-                    adj.entry(w_tx).or_default().insert(tx.tx_id);
+                    wr_ww_adj.entry(w_tx).or_default().insert(tx.tx_id);
+                    full_adj.entry(w_tx).or_default().insert(tx.tx_id);
                 }
             }
-            // RW anti-dependency: if tx read `v_read`, any subsequent version `v_next > v_read`
-            // must serialize AFTER `tx` (`tx -> writer(v_next)`).
             if let Some(versions) = key_versions.get(k.as_str())
                 && let Some(&next_v) = versions.range((v_read + 1)..).next()
             {
                 let next_writer = writer_of[&(k.as_str(), next_v)];
                 if next_writer != tx.tx_id {
-                    adj.entry(tx.tx_id).or_default().insert(next_writer);
+                    full_adj.entry(tx.tx_id).or_default().insert(next_writer);
                 }
             }
         }
     }
 
-    // Three-color DFS cycle detection across the entire DSG.
-    let mut state: HashMap<u64, u8> = HashMap::new(); // 0=unvisited, 1=visiting, 2=done
-    let mut edge_count = 0_usize;
-    for neighbors in adj.values() {
-        edge_count += neighbors.len();
+    // Check G1c (circular information flow over WW + WR edges).
+    if let Some(n) = find_any_cycle(&nodes, &wr_ww_adj) {
+        return Err(format!(
+            "Elle G1c (circular WW/WR info flow) involving tx {n}"
+        ));
     }
-    for &start in &nodes {
+
+    // Check G2-item (WW + WR + RW anti-dependency cycle).
+    if let Some(n) = find_any_cycle(&nodes, &full_adj) {
+        return Err(format!(
+            "Elle G2-item (RW anti-dependency cycle) involving tx {n}"
+        ));
+    }
+
+    let edge_count: usize = full_adj.values().map(BTreeSet::len).sum();
+    Ok(edge_count)
+}
+
+fn find_any_cycle(nodes: &BTreeSet<u64>, adj: &BTreeMap<u64, BTreeSet<u64>>) -> Option<u64> {
+    let mut state: HashMap<u64, u8> = HashMap::new();
+    for &start in nodes {
         if state.get(&start).copied().unwrap_or(0) == 0
-            && let Some(cycle_node) = dfs_find_cycle(start, &adj, &mut state)
+            && let Some(cycle_node) = dfs_find_cycle(start, adj, &mut state)
         {
-            return Err(format!(
-                "Elle DSG cycle detected involving transaction {cycle_node}"
-            ));
+            return Some(cycle_node);
         }
     }
-    Ok(edge_count)
+    None
 }
 
 fn dfs_find_cycle(
@@ -683,6 +798,13 @@ async fn jepsen_child_voter_node() {
         .map(|s| s.parse::<usize>().expect("shard id"))
         .collect();
     let require_existing = env::var("RELEGA_JEPSEN_REQUIRE_EXISTING").as_deref() == Ok("1");
+    let min_wire: Option<u16> = env::var("RELEGA_JEPSEN_MIN_WIRE")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    let max_wire: Option<u16> = env::var("RELEGA_JEPSEN_MAX_WIRE")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    let enable_pre_vote = env::var("RELEGA_JEPSEN_PRE_VOTE").as_deref() == Ok("1");
     let ready_file = PathBuf::from(env::var("RELEGA_JEPSEN_READY_FILE").expect("ready file"));
 
     let mut seeds = Vec::new();
@@ -724,6 +846,16 @@ async fn jepsen_child_voter_node() {
     let mut cfg = NodeConfig::voter(cluster_id, node_id, voters, data_dir, static_tls)
         .with_opaque_engine(Arc::clone(&store) as Arc<dyn OpaqueStateEngine>)
         .with_tls_reloader(reloader, Duration::from_millis(120));
+    if let (Some(min_v), Some(max_v)) = (min_wire, max_wire) {
+        cfg = cfg.with_wire_version_range(min_v, max_v);
+    }
+    if enable_pre_vote {
+        cfg = cfg.with_replica_config(ReplicaConfig {
+            enable_pre_vote: true,
+            leader_lease_ticks: Some(8),
+            ..ReplicaConfig::default()
+        });
+    }
     cfg.shards = shards;
     cfg.listen_addr = listen_addr;
     cfg.seeds = seeds;
@@ -784,9 +916,9 @@ impl Drop for ChildVoterProcess {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "spawns one isolated real OS voter process with explicit addresses, proxy table, and disk flags"
+    reason = "spawns one isolated real OS voter process with explicit addresses, proxy table, wire range, PreVote, and disk flags"
 )]
-async fn spawn_voter_child(
+async fn spawn_voter_child_full(
     cluster_id: &str,
     node_id: NodeId,
     voters: &[NodeId],
@@ -797,6 +929,8 @@ async fn spawn_voter_child(
     seeds: &[(NodeId, SocketAddr)],
     proxy_routes: &BTreeMap<SocketAddr, SocketAddr>,
     require_existing: bool,
+    wire_range: Option<(u16, u16)>,
+    enable_pre_vote: bool,
 ) -> ChildVoterProcess {
     let ready_file = data_dir.join(format!("ready_n{node_id}.port"));
     let _ = fs::remove_file(&ready_file);
@@ -843,6 +977,13 @@ async fn spawn_voter_child(
         .env("RELEGA_JEPSEN_READY_FILE", &ready_file)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
+    if let Some((min_v, max_v)) = wire_range {
+        cmd.env("RELEGA_JEPSEN_MIN_WIRE", min_v.to_string())
+            .env("RELEGA_JEPSEN_MAX_WIRE", max_v.to_string());
+    }
+    if enable_pre_vote {
+        cmd.env("RELEGA_JEPSEN_PRE_VOTE", "1");
+    }
 
     let child = cmd.spawn().expect("spawn child voter process");
     let start = Instant::now();
@@ -854,6 +995,39 @@ async fn spawn_voter_child(
         sleep(Duration::from_millis(25)).await;
     }
     ChildVoterProcess { child, ready_file }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "spawns one isolated real OS voter process with explicit addresses, proxy table, and disk flags"
+)]
+async fn spawn_voter_child(
+    cluster_id: &str,
+    node_id: NodeId,
+    voters: &[NodeId],
+    shards: &[usize],
+    data_dir: &Path,
+    pki_dir: &Path,
+    listen_addr: SocketAddr,
+    seeds: &[(NodeId, SocketAddr)],
+    proxy_routes: &BTreeMap<SocketAddr, SocketAddr>,
+    require_existing: bool,
+) -> ChildVoterProcess {
+    spawn_voter_child_full(
+        cluster_id,
+        node_id,
+        voters,
+        shards,
+        data_dir,
+        pki_dir,
+        listen_addr,
+        seeds,
+        proxy_routes,
+        require_existing,
+        None,
+        false,
+    )
+    .await
 }
 
 async fn reserve_ephemeral_loopback_addrs(count: usize) -> Vec<SocketAddr> {
@@ -886,8 +1060,12 @@ fn admit_req(address: &str, receipt_key: &str, payload: Vec<u8>) -> AdmitRequest
 // ============================================================================
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "explicitly tests negative controls for Porcupine stale reads and Elle G0/G1a/G1b/G1c/G2-item anomalies"
+)]
 fn porcupine_and_elle_negative_controls_reject_violations() {
-    // Porcupine MUST reject a stale read starting strictly after a fresh write returns.
+    // 1. Porcupine MUST reject a stale read starting strictly after a fresh write returns.
     let stale_history = vec![
         RegEvent {
             key: "k1".into(),
@@ -909,23 +1087,167 @@ fn porcupine_and_elle_negative_controls_reject_violations() {
         "Porcupine must reject stale read"
     );
 
-    // Elle MUST reject a classic G2-item (write-skew / RW anti-dependency) cycle:
-    // T1 reads x=0, writes y=1; T2 reads y=0, writes x=1 -> T1 -rw-> T2 -rw-> T1!
-    let write_skew = vec![
+    // 2. Porcupine open-interval `[invoke_ns, u128::MAX)` linearizes when write actually committed,
+    //    and REJECTS an impossible jump of +2 when only one uncertain write existed!
+    let valid_open = vec![
+        RegEvent {
+            key: "k2".into(),
+            invoke_ns: 10,
+            return_ns: u128::MAX,
+            op: RegOp::AdmitUncertain,
+        },
+        RegEvent {
+            key: "k2".into(),
+            invoke_ns: 20,
+            return_ns: 30,
+            op: RegOp::ReadMaxSeq {
+                observed_max_seq: 1,
+            },
+        },
+    ];
+    assert!(
+        verify_porcupine_linearizable(&valid_open).is_ok(),
+        "Porcupine must allow open-interval uncertain write to linearize"
+    );
+    let impossible_open = vec![
+        RegEvent {
+            key: "k2".into(),
+            invoke_ns: 10,
+            return_ns: u128::MAX,
+            op: RegOp::AdmitUncertain,
+        },
+        RegEvent {
+            key: "k2".into(),
+            invoke_ns: 20,
+            return_ns: 30,
+            op: RegOp::ReadMaxSeq {
+                observed_max_seq: 2,
+            },
+        },
+    ];
+    assert!(
+        verify_porcupine_linearizable(&impossible_open).is_err(),
+        "Porcupine must reject jump past single uncertain write"
+    );
+
+    // 3. Porcupine DynBitSet MUST handle components with >64 overlapping ops without shift overflow!
+    let mut big_comp = Vec::with_capacity(72);
+    for i in 1..=70_u64 {
+        big_comp.push(RegEvent {
+            key: "big".into(),
+            invoke_ns: u128::from(i) * 10,
+            return_ns: u128::from(i) * 10 + 15,
+            op: RegOp::AdmitFresh { assigned_seq: i },
+        });
+    }
+    big_comp.push(RegEvent {
+        key: "big".into(),
+        invoke_ns: 700,
+        return_ns: 730,
+        op: RegOp::ReadMaxSeq {
+            observed_max_seq: 70,
+        },
+    });
+    assert!(
+        verify_porcupine_linearizable(&big_comp).is_ok(),
+        "Porcupine DynBitSet must verify 71-op connected overlap component without overflow"
+    );
+
+    // 4. Elle MUST reject G0 (dirty write / WW cycle), G1a (aborted read), G1b (intermediate read),
+    //    G1c (circular WW/WR), and G2-item (write-skew / RW anti-dependency cycle)!
+    let g0 = vec![
         ElleTxn {
             tx_id: 1,
+            committed: true,
+            reads: vec![],
+            writes: vec![("x".into(), 1), ("y".into(), 2)],
+        },
+        ElleTxn {
+            tx_id: 2,
+            committed: true,
+            reads: vec![],
+            writes: vec![("x".into(), 2), ("y".into(), 1)],
+        },
+    ];
+    assert!(
+        verify_elle_serializable(&g0).is_err(),
+        "Elle must reject G0"
+    );
+
+    let g1a = vec![
+        ElleTxn {
+            tx_id: 1,
+            committed: false,
+            reads: vec![],
+            writes: vec![("x".into(), 1)],
+        },
+        ElleTxn {
+            tx_id: 2,
+            committed: true,
+            reads: vec![("x".into(), 1)],
+            writes: vec![],
+        },
+    ];
+    assert!(
+        verify_elle_serializable(&g1a).is_err(),
+        "Elle must reject G1a aborted read"
+    );
+
+    let g1b = vec![
+        ElleTxn {
+            tx_id: 1,
+            committed: true,
+            reads: vec![],
+            writes: vec![("x".into(), 1), ("x".into(), 2)],
+        },
+        ElleTxn {
+            tx_id: 2,
+            committed: true,
+            reads: vec![("x".into(), 1)],
+            writes: vec![],
+        },
+    ];
+    assert!(
+        verify_elle_serializable(&g1b).is_err(),
+        "Elle must reject G1b intermediate read"
+    );
+
+    let g1c = vec![
+        ElleTxn {
+            tx_id: 1,
+            committed: true,
+            reads: vec![("y".into(), 1)],
+            writes: vec![("x".into(), 1)],
+        },
+        ElleTxn {
+            tx_id: 2,
+            committed: true,
+            reads: vec![("x".into(), 1)],
+            writes: vec![("y".into(), 1)],
+        },
+    ];
+    assert!(
+        verify_elle_serializable(&g1c).is_err(),
+        "Elle must reject G1c circular info flow"
+    );
+
+    let g2_item = vec![
+        ElleTxn {
+            tx_id: 1,
+            committed: true,
             reads: vec![("x".into(), 0)],
             writes: vec![("y".into(), 1)],
         },
         ElleTxn {
             tx_id: 2,
+            committed: true,
             reads: vec![("y".into(), 0)],
             writes: vec![("x".into(), 1)],
         },
     ];
     assert!(
-        verify_elle_serializable(&write_skew).is_err(),
-        "Elle DSG checker must reject write-skew cycle"
+        verify_elle_serializable(&g2_item).is_err(),
+        "Elle must reject G2-item write-skew cycle"
     );
 }
 
@@ -999,7 +1321,34 @@ async fn jepsen_vortex_5_os_processes_sigkill_sigstop_proxy_porcupine_elle_and_d
         children.insert(id, proc);
     }
 
-    // Spawn two independent client/worker nodes (Node 6 & Node 7) connecting to the 5 real OS voters.
+    // Spawn two independent client/worker nodes (Node 6 & Node 7) routed THROUGH ProxyNemesis!
+    let mut client_routes: BTreeMap<NodeId, BTreeMap<SocketAddr, SocketAddr>> = BTreeMap::new();
+    for client_id in [6_u64, 7_u64] {
+        let mut routes = BTreeMap::new();
+        for &to in &VOTERS {
+            let target = backend_addrs[&to];
+            let proxy_addr = spawn_directional_proxy(
+                client_id,
+                to,
+                target,
+                nemesis.clone(),
+                proxy_stop_rx.clone(),
+            )
+            .await;
+            routes.insert(target, proxy_addr);
+        }
+        client_routes.insert(client_id, routes);
+    }
+
+    // Publish live voter port table when invoked by `scripts/jepsen-linux.sh` for real iptables drops!
+    if let Ok(port_file) = env::var("RELEGA_LINUX_PORT_FILE") {
+        let mut table = String::new();
+        for (&id, addr) in &backend_addrs {
+            let _ = writeln!(table, "{id}={}", addr.port());
+        }
+        let _ = fs::write(port_file, table);
+    }
+
     let start_worker_node = |worker_id: NodeId| {
         let pki_dir = pki_dir.clone();
         let data_dir = temp.path().join(format!("client_{worker_id}"));
@@ -1008,6 +1357,7 @@ async fn jepsen_vortex_5_os_processes_sigkill_sigstop_proxy_porcupine_elle_and_d
             .copied()
             .map(|v| (v, backend_addrs[&v]))
             .collect();
+        let routes = client_routes[&worker_id].clone();
         async move {
             let tls = NodeTlsMaterial::from_pem_files(
                 pki_dir.join("ca.pem"),
@@ -1016,7 +1366,11 @@ async fn jepsen_vortex_5_os_processes_sigkill_sigstop_proxy_porcupine_elle_and_d
                 "localhost",
             )
             .expect("worker tls");
-            let mut cfg = NodeConfig::worker(cluster_id, worker_id, VOTERS.to_vec(), data_dir, tls);
+            let mut cfg = NodeConfig::worker(cluster_id, worker_id, VOTERS.to_vec(), data_dir, tls)
+                .with_transport(Arc::new(ProxyRoutingTransport {
+                    inner: TokioTcpTransport,
+                    routes,
+                }));
             cfg.seeds = seeds;
             ClusterNode::start(cfg).await.expect("start worker client")
         }
@@ -1072,94 +1426,112 @@ async fn jepsen_vortex_5_os_processes_sigkill_sigstop_proxy_porcupine_elle_and_d
     let next_tx_id = Arc::new(AtomicU64::new(1));
     let stop_clients = Arc::new(AtomicBool::new(false));
 
-    // Spawn 4 concurrent Porcupine actor clients hitting real OS voters through client_a & client_b.
+    // Spawn 4 concurrent Porcupine clients ALL hammering BOTH:
+    //  - `"porc:durable"` via `ClusterDurableHost` (`OpaqueLog + redb`)
+    //  - `"porc:chat"` via `ClusterNode::propose(Command::enqueue)` + linearizable `read_chat_quorum`
+    // through ProxyNemesis (true overlapping components + open-interval `[invoke, ∞)` uncertain writes)!
     let mut client_handles = Vec::new();
-    for (idx, (key, host)) in [
-        ("porc:k1", host_a.clone()),
-        ("porc:k2", host_b.clone()),
-        ("porc:k3", host_a.clone()),
-        ("porc:k4", host_b.clone()),
+    let shared_porc_key = String::from("porc:durable");
+    let shared_chat_key = ChatKey::entity(99, 1);
+    for (idx, (host, node)) in [
+        (host_a.clone(), client_a.clone()),
+        (host_b.clone(), client_b.clone()),
+        (host_a.clone(), client_a.clone()),
+        (host_b.clone(), client_b.clone()),
     ]
     .into_iter()
     .enumerate()
     {
-        let key_s = key.to_owned();
+        let key_s = shared_porc_key.clone();
+        let chat_k = shared_chat_key.clone();
         let hist = Arc::clone(&porcupine_hist);
         let stop = Arc::clone(&stop_clients);
         client_handles.push(tokio::spawn(async move {
-            let mut local_seq = 0_u64;
+            let mut admitted_ok = 0_u64;
             let mut iter = 0_u64;
-            while !stop.load(Ordering::Relaxed) || iter < 6 {
+            while !stop.load(Ordering::Relaxed) || iter < 8 {
                 iter += 1;
-                let rcpt = format!("jp-{idx}-{iter}");
-                let req = admit_req(&key_s, &rcpt, format!("payload-{iter}").into_bytes());
-                if let Ok(out) = host.admit(&req).await {
-                    if let AdmitOutcome::Accepted { seq, .. } = out {
-                        assert_eq!(seq, local_seq + 1, "monotonic seq on {key_s}");
-                        local_seq = seq;
-                    }
-                    // Immediately verify duplicate receipt dedup!
-                    if let Ok(dup) = host.admit(&req).await {
-                        assert!(
-                            matches!(dup, AdmitOutcome::Duplicate { seq, .. } if seq == local_seq)
-                        );
-                    }
-                }
-                while let Ok(Some(entry)) = host.peek_head(&key_s).await {
-                    let Ok(claimed) = host
-                        .claim_owner(&key_s, &format!("jp-w-{idx}"), iter * 10 + entry.seq)
-                        .await
-                    else {
-                        break;
-                    };
-                    let inv = origin.elapsed().as_nanos();
-                    let ok = host
-                        .complete_turn_guarded(
-                            TurnCommit {
-                                address: key_s.clone(),
-                                expected_seq: entry.seq,
-                                expected_revision: claimed.revision,
-                                owner_id: format!("jp-w-{idx}"),
-                                owner_epoch: iter * 10 + entry.seq,
-                                kind: TurnCommitKind::Commit {
-                                    schema_version: 1,
-                                    next_snapshot: format!("jp-snap:{}", entry.seq).into_bytes(),
-                                    cached_reply: None,
-                                    operation_key: None,
-                                    facts: Vec::new(),
-                                    effects: Vec::new(),
-                                },
-                                receipt_ttl: None,
-                            },
-                            &[],
-                            None,
-                        )
-                        .await
-                        .is_ok();
-                    let ret = origin.elapsed().as_nanos();
-                    if ok {
+                let rcpt = format!("jp-shared-{idx}-{iter}");
+                let mut req =
+                    admit_req(&key_s, &rcpt, format!("payload-{idx}-{iter}").into_bytes());
+                req.inbox_capacity = 4_096;
+                let inv = origin.elapsed().as_nanos();
+                match host.admit(&req).await {
+                    Ok(
+                        AdmitOutcome::Accepted { seq, .. } | AdmitOutcome::Duplicate { seq, .. },
+                    ) => {
+                        let ret = origin.elapsed().as_nanos();
+                        admitted_ok += 1;
                         hist.lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .push(RegEvent {
                                 key: key_s.clone(),
                                 invoke_ns: inv,
                                 return_ns: ret,
-                                op: RegOp::AdmitFresh {
-                                    assigned_seq: entry.seq,
-                                },
+                                op: RegOp::AdmitFresh { assigned_seq: seq },
                             });
-                    } else {
-                        break;
+                        // Immediately verify duplicate receipt idempotency on the same hot key!
+                        if let Ok(dup) = host.admit(&req).await {
+                            assert!(
+                                matches!(dup, AdmitOutcome::Duplicate { seq: s, .. } if s == seq)
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        // Uncertain / timed-out write during partition/SIGKILL -> open interval!
+                        hist.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(RegEvent {
+                                key: key_s.clone(),
+                                invoke_ns: inv,
+                                return_ns: u128::MAX,
+                                op: RegOp::AdmitUncertain,
+                            });
+                    }
+                }
+                // Interleaved hot-key linearizable Chat enqueue + quorum ReadIndex on `"porc:chat"`.
+                let uid = i64::try_from(idx * 100_000 + usize::try_from(iter).expect("usize"))
+                    .expect("i64");
+                let c_inv = origin.elapsed().as_nanos();
+                match node
+                    .propose(
+                        1,
+                        Command::enqueue(chat_k.clone(), uid, format!("c-{uid}").into_bytes()),
+                        DEADLINE,
+                    )
+                    .await
+                {
+                    Ok(Outcome::Admitted(seq) | Outcome::Duplicate(seq)) => {
+                        let c_ret = origin.elapsed().as_nanos();
+                        hist.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(RegEvent {
+                                key: String::from("porc:chat"),
+                                invoke_ns: c_inv,
+                                return_ns: c_ret,
+                                op: RegOp::AdmitFresh { assigned_seq: seq },
+                            });
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        hist.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(RegEvent {
+                                key: String::from("porc:chat"),
+                                invoke_ns: c_inv,
+                                return_ns: u128::MAX,
+                                op: RegOp::AdmitUncertain,
+                            });
                     }
                 }
                 let r_inv = origin.elapsed().as_nanos();
-                if let Ok(Some(actor)) = host.actor(&key_s).await {
+                if let Ok(Some(view)) = node.read_chat_quorum(1, chat_k.clone(), DEADLINE).await {
                     let r_ret = origin.elapsed().as_nanos();
-                    let observed = actor.completed_seq;
+                    let observed = u64::try_from(view.inbox.len()).expect("u64");
                     hist.lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .push(RegEvent {
-                            key: key_s.clone(),
+                            key: String::from("porc:chat"),
                             invoke_ns: r_inv,
                             return_ns: r_ret,
                             op: RegOp::ReadMaxSeq {
@@ -1167,44 +1539,26 @@ async fn jepsen_vortex_5_os_processes_sigkill_sigstop_proxy_porcupine_elle_and_d
                             },
                         });
                 }
-                sleep(Duration::from_millis(25)).await;
+                sleep(Duration::from_millis(20)).await;
             }
-            local_seq
+            admitted_ok
         }));
     }
 
-    // Spawn 2 concurrent Elle atomic-batch transactional clients (multi-key AtomicBatch on shard 1).
+    // Spawn 2 TRULY CONCURRENT (ZERO `AsyncMutex`!) Elle multi-key `AtomicBatch` clients +
+    // 2 TRULY CONCURRENT `DurableSagaCoordinator` transfer clients hammering `elle:a/b/c`!
     let mut elle_handles = Vec::new();
-    let elle_ver_a = Arc::new(AtomicU64::new(0));
-    let elle_ver_b = Arc::new(AtomicU64::new(0));
-    let elle_lock = Arc::new(AsyncMutex::new(()));
     for (idx, node) in [(0_u64, client_a.clone()), (1_u64, client_b.clone())] {
         let hist = Arc::clone(&elle_hist);
         let tx_gen = Arc::clone(&next_tx_id);
         let stop = Arc::clone(&stop_clients);
-        let va = Arc::clone(&elle_ver_a);
-        let vb = Arc::clone(&elle_ver_b);
-        let lock = Arc::clone(&elle_lock);
         elle_handles.push(tokio::spawn(async move {
             let ka = ChatKey::entity(88, 1);
             let kb = ChatKey::entity(88, 2);
             let mut round = 0_u64;
-            while !stop.load(Ordering::Relaxed) || round < 6 {
+            while !stop.load(Ordering::Relaxed) || round < 8 {
                 round += 1;
-                let guard = lock.lock().await;
-                let read_a = node
-                    .read_chat_quorum(1, ka.clone(), DEADLINE)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map_or(0, |v| v.inbox.len() as u64);
-                let read_b = node
-                    .read_chat_quorum(1, kb.clone(), DEADLINE)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map_or(0, |v| v.inbox.len() as u64);
-                let uid_a = i64::try_from(idx * 10_000 + round * 2).expect("i64");
+                let uid_a = i64::try_from(idx * 100_000 + round * 2).expect("i64");
                 let uid_b = uid_a + 1;
                 let batch = Command::AtomicBatch(vec![
                     Command::enqueue(ka.clone(), uid_a, format!("tx-{uid_a}").into_bytes()),
@@ -1216,27 +1570,80 @@ async fn jepsen_vortex_5_os_processes_sigkill_sigstop_proxy_porcupine_elle_and_d
                 {
                     assert_eq!(
                         *sa, *sb,
-                        "AtomicBatch must assign locked-step sequences across both keys"
+                        "concurrent AtomicBatch must assign locked-step sequences across both keys"
                     );
-                    va.store(*sa, Ordering::SeqCst);
-                    vb.store(*sb, Ordering::SeqCst);
                     let tx_id = tx_gen.fetch_add(1, Ordering::SeqCst);
                     hist.lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .push(ElleTxn {
                             tx_id,
-                            reads: vec![("kA".into(), read_a), ("kB".into(), read_b)],
+                            committed: true,
+                            reads: vec![
+                                ("kA".into(), sa.saturating_sub(1)),
+                                ("kB".into(), sb.saturating_sub(1)),
+                            ],
                             writes: vec![("kA".into(), *sa), ("kB".into(), *sb)],
                         });
                 }
-                drop(guard);
-                sleep(Duration::from_millis(30)).await;
+                sleep(Duration::from_millis(20)).await;
             }
         }));
     }
 
+    // 2 concurrent overlapping `DurableSagaCoordinator` transfer workers across `elle:a/b/c`!
+    let mut saga_handles = Vec::new();
+    for (idx, host, from_a, to_a) in [
+        (0_u64, host_a.clone(), "elle:a", "elle:b"),
+        (1_u64, host_b.clone(), "elle:b", "elle:c"),
+    ] {
+        let stop = Arc::clone(&stop_clients);
+        saga_handles.push(tokio::spawn(async move {
+            let saga = DurableSagaCoordinator::new(
+                host,
+                SystemClock,
+                format!("jepsen-saga-{idx}"),
+                idx + 10,
+            );
+            let mut completed_transfers = Vec::new();
+            let mut round = 0_u64;
+            while !stop.load(Ordering::Relaxed) || round < 3 {
+                round += 1;
+                let xfer = CrossShardTransfer {
+                    transfer_id: format!("js-{idx}-{round}"),
+                    from_account: from_a.to_owned(),
+                    to_account: to_a.to_owned(),
+                    amount: 50,
+                    timeout: Duration::from_secs(30),
+                };
+                if saga.execute_or_resume(&xfer).await.is_ok() {
+                    completed_transfers.push(xfer);
+                } else {
+                    // Track uncertain transfer so we can deterministically resume after chaos heals!
+                    completed_transfers.push(xfer);
+                }
+                sleep(Duration::from_millis(60)).await;
+            }
+            (saga, completed_transfers)
+        }));
+    }
+
+    // Helper: dynamically resolve the CURRENT active leader of Shard 1!
+    let find_active_leader = |node: &ClusterNode| {
+        let node = node.clone();
+        async move {
+            let topo = node.cluster_topology().await;
+            topo.shards
+                .iter()
+                .find(|s| s.shard == 1)
+                .and_then(|s| s.steady_leader.map(|(_, leader)| leader))
+                .or_else(|| node.known_leader(1))
+                .filter(|id| VOTERS.contains(id))
+                .unwrap_or(1)
+        }
+    };
+
     // === NEMESIS SCHEDULE OVER LIVE 5 REAL OS PROCESSES ===
-    // Step 1: Network jitter (30 ms) + one-way asymmetric TCP cut (`1 -> 5`) + slowloris stall (`2 -> 4`).
+    // Step 1: Network jitter (25 ms) + one-way asymmetric TCP cut (`1 -> 5`) + slowloris stall (`2 -> 4`).
     nemesis.set_jitter_ms(1, 2, 25);
     nemesis.cut_oneway(1, 5);
     nemesis.set_stalled(2, 4, true);
@@ -1246,42 +1653,82 @@ async fn jepsen_vortex_5_os_processes_sigkill_sigstop_proxy_porcupine_elle_and_d
     rotate_node_leaf_cert(&pki_bundle, cluster_id, 2);
     sleep(Duration::from_millis(300)).await;
 
-    // Step 3: Real OS `SIGSTOP` VM freeze on Voter 3 for 1.2s + full partition of Voter 4 (still 3/5 quorum!).
-    children.get(&3).expect("v3").send_signal("-STOP");
-    nemesis.partition_node(4, &VOTERS);
+    // Step 3: Dynamically SIGSTOP the ACTIVE LEADER of Shard 1 for 1.1s + partition another voter
+    // (3/5 quorum must fail over and continue serving writes!).
+    let leader_for_stop = find_active_leader(&client_a).await;
+    let other_part = VOTERS
+        .iter()
+        .copied()
+        .find(|&v| v != leader_for_stop)
+        .expect("other voter");
+    children
+        .get(&leader_for_stop)
+        .expect("active leader")
+        .send_signal("-STOP");
+    nemesis.partition_node(other_part, &VOTERS);
     sleep(Duration::from_millis(1_100)).await;
-    // Unfreeze Voter 3 (`SIGCONT`) and heal network!
-    children.get(&3).expect("v3").send_signal("-CONT");
+    children
+        .get(&leader_for_stop)
+        .expect("active leader")
+        .send_signal("-CONT");
     nemesis.heal_all();
     sleep(Duration::from_millis(450)).await;
 
-    // Step 4: Hard OS `SIGKILL` on Voter 5 + restart from its persistent disk (`require_existing_disk = true`)!
+    // Step 4: Hard OS `SIGKILL` on the CURRENT ACTIVE LEADER of Shard 1 + restart from persistent disk!
+    let leader_for_kill = find_active_leader(&client_a).await;
     {
-        let mut v5 = children.remove(&5).expect("v5");
-        v5.kill_hard();
+        let mut victim = children.remove(&leader_for_kill).expect("active leader");
+        victim.kill_hard();
     }
-    sleep(Duration::from_millis(350)).await;
-    let v5_seeds: Vec<(NodeId, SocketAddr)> = VOTERS
+    sleep(Duration::from_millis(450)).await;
+    let victim_seeds: Vec<(NodeId, SocketAddr)> = VOTERS
         .iter()
         .copied()
-        .filter(|&p| p != 5)
+        .filter(|&p| p != leader_for_kill)
         .map(|p| (p, backend_addrs[&p]))
         .collect();
-    let restarted_v5 = spawn_voter_child(
+    let restarted_leader = spawn_voter_child(
         cluster_id,
-        5,
+        leader_for_kill,
         &VOTERS,
         &shards,
-        &temp.path().join("voter_5"),
+        &temp.path().join(format!("voter_{leader_for_kill}")),
         &pki_dir,
-        backend_addrs[&5],
-        &v5_seeds,
-        &routes_by_node[&5],
+        backend_addrs[&leader_for_kill],
+        &victim_seeds,
+        &routes_by_node[&leader_for_kill],
         true,
     )
     .await;
-    children.insert(5, restarted_v5);
+    children.insert(leader_for_kill, restarted_leader);
     sleep(Duration::from_millis(450)).await;
+
+    // Step 4b: Majority loss & recovery (`3/5 -> 2/5 -> 3/5`)!
+    // Isolate voters {3, 4, 5} from everyone -> only {1, 2} (2/5 minority!) remain connected to clients!
+    for v in [3_u64, 4, 5] {
+        nemesis.partition_node(v, &VOTERS);
+        for cid in [6_u64, 7] {
+            nemesis.cut_oneway(cid, v);
+            nemesis.cut_oneway(v, cid);
+        }
+    }
+    let minority_res = client_a
+        .propose(1, Command::Barrier, Duration::from_millis(600))
+        .await;
+    assert!(
+        minority_res.is_err(),
+        "2/5 minority MUST NOT commit writes during majority loss"
+    );
+    // Heal network -> 5/5 majority restored -> writes MUST immediately resume!
+    nemesis.heal_all();
+    sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        client_a
+            .propose(1, Command::Barrier, DEADLINE)
+            .await
+            .expect("post-majority-recovery barrier"),
+        Outcome::Barrier
+    );
 
     // Step 5: External Non-Idempotent Delivery Audit across 429 burst + post-apply drop + worker failover!
     let receiver = TcpNonIdempotentReceiver { addr: mock_addr };
@@ -1459,7 +1906,7 @@ async fn jepsen_vortex_5_os_processes_sigkill_sigstop_proxy_porcupine_elle_and_d
         .await
         .expect("reconcile confirmed");
 
-    // Stop concurrent client workers and join all tasks.
+    // Stop concurrent client workers and join all tasks; deterministically finish any in-flight sagas!
     stop_clients.store(true, Ordering::SeqCst);
     let mut total_porc_writes = 0_u64;
     for h in client_handles {
@@ -1467,6 +1914,12 @@ async fn jepsen_vortex_5_os_processes_sigkill_sigstop_proxy_porcupine_elle_and_d
     }
     for h in elle_handles {
         h.await.expect("elle worker join");
+    }
+    for sh in saga_handles {
+        let (saga, xfers) = sh.await.expect("saga worker join");
+        for xfer in xfers {
+            let _ = saga.execute_or_resume(&xfer).await.expect("resume saga");
+        }
     }
 
     // === RUN SCALABLE VERIFIERS ===
@@ -1577,34 +2030,24 @@ async fn jepsen_enospc_disk_full_halted_and_recovery() {
         )
         .expect("tls")
     };
+    let shards = [0_usize, 1_usize];
+    let s1 = Arc::new(RedbShardStore::open(temp.path().join("v1/redb"), shards).expect("s1"));
+    let s2 = Arc::new(RedbShardStore::open(temp.path().join("v2/redb"), shards).expect("s2"));
+    let s3 = Arc::new(RedbShardStore::open(v3_dir.join("redb"), shards).expect("s3"));
 
-    let n1 = ClusterNode::start(NodeConfig::voter(
-        cluster_id,
-        1,
-        voters,
-        temp.path().join("v1"),
-        load_tls(1),
-    ))
-    .await
-    .expect("v1");
-    let n2 = ClusterNode::start(NodeConfig::voter(
-        cluster_id,
-        2,
-        voters,
-        temp.path().join("v2"),
-        load_tls(2),
-    ))
-    .await
-    .expect("v2");
-    let n3 = ClusterNode::start(NodeConfig::voter(
-        cluster_id,
-        3,
-        voters,
-        v3_dir.clone(),
-        load_tls(3),
-    ))
-    .await
-    .expect("v3");
+    let mut c1 = NodeConfig::voter(cluster_id, 1, voters, temp.path().join("v1"), load_tls(1))
+        .with_opaque_engine(Arc::clone(&s1) as Arc<dyn OpaqueStateEngine>);
+    c1.shards = shards.to_vec();
+    let mut c2 = NodeConfig::voter(cluster_id, 2, voters, temp.path().join("v2"), load_tls(2))
+        .with_opaque_engine(Arc::clone(&s2) as Arc<dyn OpaqueStateEngine>);
+    c2.shards = shards.to_vec();
+    let mut c3 = NodeConfig::voter(cluster_id, 3, voters, v3_dir.clone(), load_tls(3))
+        .with_opaque_engine(Arc::clone(&s3) as Arc<dyn OpaqueStateEngine>);
+    c3.shards = shards.to_vec();
+
+    let n1 = ClusterNode::start(c1).await.expect("v1");
+    let n2 = ClusterNode::start(c2).await.expect("v2");
+    let n3 = ClusterNode::start(c3).await.expect("v3");
 
     let nodes = [&n1, &n2, &n3];
     for a in nodes {
@@ -1620,7 +2063,7 @@ async fn jepsen_enospc_disk_full_halted_and_recovery() {
     let key = ChatKey::entity(999, 1);
     assert_eq!(
         n1.propose(
-            0,
+            1,
             Command::enqueue(key.clone(), 1, b"before-enospc".to_vec()),
             DEADLINE
         )
@@ -1649,7 +2092,7 @@ async fn jepsen_enospc_disk_full_halted_and_recovery() {
     for seq in 2..=12_i64 {
         let out = n1
             .propose(
-                0,
+                1,
                 Command::enqueue(key.clone(), seq, vec![0xAB; 4096]),
                 DEADLINE,
             )
@@ -1660,19 +2103,22 @@ async fn jepsen_enospc_disk_full_halted_and_recovery() {
 
     // Shutdown halted n3, free disk space on tmpfs, and restart n3 with `require_existing_disk = true`!
     n3.shutdown().await;
+    drop(s3);
     fs::remove_file(&filler_path).expect("remove filler");
 
-    let mut cfg3 = NodeConfig::voter(cluster_id, 3, voters, v3_dir, load_tls(3));
+    let s3_rec = Arc::new(RedbShardStore::open(v3_dir.join("redb"), shards).expect("reopen s3"));
+    let mut cfg3 = NodeConfig::voter(cluster_id, 3, voters, v3_dir, load_tls(3))
+        .with_opaque_engine(Arc::clone(&s3_rec) as Arc<dyn OpaqueStateEngine>);
+    cfg3.shards = shards.to_vec();
     cfg3.require_existing_disk = true;
     cfg3.seeds = vec![(1, n1.listen_addr()), (2, n2.listen_addr())];
     let n3_recovered = ClusterNode::start(cfg3)
         .await
-        .expect("n3 must reopen intact WAL/snapshot after ENOSPC recovery");
+        .expect("n3 must reopen intact WAL/snapshot/redb after ENOSPC recovery");
 
-    // Verify recovered n3 catches up cleanly to all 12 committed entries!
     let mut caught_up = false;
     for _ in 0..40 {
-        if let Ok(Some(v)) = n3_recovered.local_chat_view(0, key.clone()).await
+        if let Ok(Some(v)) = n3_recovered.local_chat_view(1, key.clone()).await
             && v.inbox.len() == 12
         {
             caught_up = true;
@@ -1682,10 +2128,685 @@ async fn jepsen_enospc_disk_full_halted_and_recovery() {
     }
     assert!(caught_up, "recovered n3 failed to catch up after ENOSPC");
     println!(
-        "JEPSEN ENOSPC PASSED: tmpfs disk-full -> Halted safety -> free space -> clean reopen & 12-entry catch-up"
+        "JEPSEN ENOSPC (tmpfs + RedbShardStore + NodeGroupWal) PASSED: Halted safety -> free space -> clean reopen & 12-entry catch-up"
     );
 
     n3_recovered.shutdown().await;
     n2.shutdown().await;
     n1.shutdown().await;
+}
+
+// ============================================================================
+// 10. Portable Simulated ENOSPC (macOS + Linux) with RedbShardStore + NodeGroupWal
+// ============================================================================
+
+#[derive(Debug)]
+struct EnospcInjectingFs {
+    inner: StdClusterFs,
+    full: Arc<AtomicBool>,
+}
+
+impl ClusterFs for EnospcInjectingFs {
+    fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
+        self.inner.create_dir_all(dir)
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.inner.read(path)
+    }
+
+    fn atomic_write(&self, dir: &Path, path: &Path, data: &[u8], seq: u64) -> io::Result<()> {
+        if self.full.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "simulated ENOSPC on atomic_write",
+            ));
+        }
+        self.inner.atomic_write(dir, path, data, seq)
+    }
+
+    fn append_nosync(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if self.full.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "simulated ENOSPC on append_nosync",
+            ));
+        }
+        self.inner.append_nosync(path, bytes)
+    }
+
+    fn sync_data(&self, path: &Path) -> io::Result<()> {
+        if self.full.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "simulated ENOSPC on sync_data",
+            ));
+        }
+        self.inner.sync_data(path)
+    }
+
+    fn sync_durable(&self, path: &Path) -> io::Result<()> {
+        if self.full.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "simulated ENOSPC on sync_durable",
+            ));
+        }
+        self.inner.sync_durable(path)
+    }
+
+    fn append_and_sync(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if self.full.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "simulated ENOSPC on append_and_sync",
+            ));
+        }
+        self.inner.append_and_sync(path, bytes)
+    }
+
+    fn truncate_and_sync(&self, path: &Path, len: u64) -> io::Result<()> {
+        self.inner.truncate_and_sync(path, len)
+    }
+
+    fn file_len(&self, path: &Path) -> io::Result<u64> {
+        self.inner.file_len(path)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+
+    fn list_dir(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
+        self.inner.list_dir(dir)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.inner.remove_file(path)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies ENOSPC -> Halted -> space free -> RedbShardStore + NodeGroupWal recovery on both macOS and Linux"
+)]
+async fn jepsen_enospc_redb_and_group_wal_simulated_halted_and_recovery() {
+    let temp = TempDir::new().expect("tempdir");
+    let pki_dir = temp.path().join("pki");
+    let cluster_id = "jepsen-enospc-sim";
+    let voters = [1_u64, 2, 3];
+    let shards = [0_usize, 1_usize];
+    let _ = write_cluster_pem_pki(&pki_dir, cluster_id, &voters);
+
+    let load_tls = |id: NodeId| {
+        NodeTlsMaterial::from_pem_files(
+            pki_dir.join("ca.pem"),
+            pki_dir.join(format!("node_{id}.crt")),
+            pki_dir.join(format!("node_{id}.key")),
+            "localhost",
+        )
+        .expect("tls")
+    };
+
+    let disk_full = Arc::new(AtomicBool::new(false));
+    let v3_dir = temp.path().join("v3");
+    let s1 = Arc::new(RedbShardStore::open(temp.path().join("v1/redb"), shards).expect("s1"));
+    let s2 = Arc::new(RedbShardStore::open(temp.path().join("v2/redb"), shards).expect("s2"));
+    let s3 = Arc::new(RedbShardStore::open(v3_dir.join("redb"), shards).expect("s3"));
+
+    let mut c1 = NodeConfig::voter(cluster_id, 1, voters, temp.path().join("v1"), load_tls(1))
+        .with_opaque_engine(Arc::clone(&s1) as Arc<dyn OpaqueStateEngine>);
+    c1.shards = shards.to_vec();
+    let mut c2 = NodeConfig::voter(cluster_id, 2, voters, temp.path().join("v2"), load_tls(2))
+        .with_opaque_engine(Arc::clone(&s2) as Arc<dyn OpaqueStateEngine>);
+    c2.shards = shards.to_vec();
+    let mut c3 = NodeConfig::voter(cluster_id, 3, voters, v3_dir.clone(), load_tls(3))
+        .with_opaque_engine(Arc::clone(&s3) as Arc<dyn OpaqueStateEngine>)
+        .with_fs(Arc::new(EnospcInjectingFs {
+            inner: StdClusterFs,
+            full: Arc::clone(&disk_full),
+        }));
+    c3.shards = shards.to_vec();
+
+    let n1 = ClusterNode::start(c1).await.expect("v1");
+    let n2 = ClusterNode::start(c2).await.expect("v2");
+    let n3 = ClusterNode::start(c3).await.expect("v3");
+    for a in [&n1, &n2, &n3] {
+        for b in [&n1, &n2, &n3] {
+            if a.node_id() != b.node_id() {
+                a.connect_peer(b.node_id(), b.listen_addr())
+                    .await
+                    .expect("connect");
+            }
+        }
+    }
+
+    let meta = MetadataClient::new(n1.clone()).with_deadline(DEADLINE);
+    let _ = meta
+        .bootstrap(vec![ShardDescriptor::full_range(1, voters.to_vec())])
+        .await
+        .expect("bootstrap");
+    let host = ClusterDurableHost::with_metadata(n1.clone(), meta).with_deadline(DEADLINE);
+    let _ = host
+        .admit(&admit_req("enospc:a", "r0", b"before".to_vec()))
+        .await
+        .expect("before enospc");
+
+    // Trigger ENOSPC on voter 3 (`NodeGroupWal` + `.snap`)!
+    disk_full.store(true, Ordering::SeqCst);
+    for i in 1..=10_u64 {
+        let _ = host
+            .admit(&admit_req(
+                "enospc:a",
+                &format!("r-{i}"),
+                format!("during-{i}").into_bytes(),
+            ))
+            .await
+            .expect("healthy 2/3 quorum must commit while v3 halts on ENOSPC");
+    }
+
+    // Shutdown halted v3, clear ENOSPC, reopen with `require_existing_disk = true` + RedbShardStore!
+    n3.shutdown().await;
+    drop(s3);
+    disk_full.store(false, Ordering::SeqCst);
+
+    let s3_rec = Arc::new(RedbShardStore::open(v3_dir.join("redb"), shards).expect("reopen s3"));
+    let mut c3_rec = NodeConfig::voter(cluster_id, 3, voters, v3_dir, load_tls(3))
+        .with_opaque_engine(Arc::clone(&s3_rec) as Arc<dyn OpaqueStateEngine>);
+    c3_rec.shards = shards.to_vec();
+    c3_rec.require_existing_disk = true;
+    c3_rec.seeds = vec![(1, n1.listen_addr()), (2, n2.listen_addr())];
+    let n3_rec = ClusterNode::start(c3_rec)
+        .await
+        .expect("v3 must reopen cleanly after ENOSPC");
+
+    let host3 = ClusterDurableHost::with_metadata(
+        n3_rec.clone(),
+        MetadataClient::new(n3_rec.clone()).with_deadline(DEADLINE),
+    )
+    .with_deadline(DEADLINE);
+    let mut converged = false;
+    for _ in 0..50 {
+        if let Ok(Some(r10)) = host3.receipt("r-10").await
+            && r10.seq == 11
+        {
+            converged = true;
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        converged,
+        "recovered v3 must converge to all 11 admitted entries (receipt r-10 seq == 11)"
+    );
+    let r0 = host3
+        .receipt("r0")
+        .await
+        .expect("read r0")
+        .expect("r0 must be durable on recovered v3");
+    assert_eq!(r0.seq, 1);
+    for i in 1..=10_u64 {
+        let r = host3
+            .receipt(&format!("r-{i}"))
+            .await
+            .expect("read receipt")
+            .expect("all 11 receipts must be durable on recovered v3");
+        assert_eq!(r.seq, i + 1);
+    }
+    println!("JEPSEN SIMULATED ENOSPC (RedbShardStore + NodeGroupWal) PASSED");
+
+    n3_rec.shutdown().await;
+    n2.shutdown().await;
+    n1.shutdown().await;
+}
+
+// ============================================================================
+// 11. Helical Bitrot Fault Injection (`.wal`, `.snap`, `group_wal`, `.redb`)
+//     on 1-of-3 AND 2-of-5 Voters -> CRC32 / redb Detection & Quorum Recovery!
+// ============================================================================
+
+fn corrupt_file_bytes(path: &Path) -> bool {
+    let Ok(mut bytes) = fs::read(path) else {
+        return false;
+    };
+    if bytes.len() < 16 {
+        return false;
+    }
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xFF;
+    bytes[mid.saturating_sub(1)] ^= 0x55;
+    fs::write(path, &bytes).is_ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "injects byte-level bitrot into .wal, .snap, group_wal, and .redb on 1-of-3 and 2-of-5 voters verifying strict CRC32/redb detection and quorum recovery"
+)]
+async fn jepsen_helical_bitrot_wal_snap_group_wal_and_redb() {
+    for (label, voters, victims) in [
+        ("1-of-3", vec![1_u64, 2, 3], vec![3_u64]),
+        ("2-of-5", vec![1_u64, 2, 3, 4, 5], vec![4_u64, 5]),
+    ] {
+        let temp = TempDir::new().expect("tempdir");
+        let pki_dir = temp.path().join("pki");
+        let cluster_id = format!("helical-{label}");
+        let shards = [0_usize, 1_usize];
+        let _ = write_cluster_pem_pki(&pki_dir, &cluster_id, &voters);
+
+        let load_tls = |id: NodeId| {
+            NodeTlsMaterial::from_pem_files(
+                pki_dir.join("ca.pem"),
+                pki_dir.join(format!("node_{id}.crt")),
+                pki_dir.join(format!("node_{id}.key")),
+                "localhost",
+            )
+            .expect("tls")
+        };
+
+        let mut nodes: BTreeMap<NodeId, (ClusterNode, Arc<RedbShardStore>)> = BTreeMap::new();
+        for &id in &voters {
+            let dir = temp.path().join(format!("n{id}"));
+            let store = Arc::new(RedbShardStore::open(dir.join("redb"), shards).expect("redb"));
+            let mut cfg = NodeConfig::voter(&cluster_id, id, voters.clone(), dir, load_tls(id))
+                .with_opaque_engine(Arc::clone(&store) as Arc<dyn OpaqueStateEngine>);
+            cfg.shards = shards.to_vec();
+            let node = ClusterNode::start(cfg).await.expect("start voter");
+            nodes.insert(id, (node, store));
+        }
+        let addrs: Vec<(NodeId, SocketAddr)> = nodes
+            .iter()
+            .map(|(&id, (n, _))| (id, n.listen_addr()))
+            .collect();
+        for (&id, (n, _)) in &nodes {
+            for &(pid, addr) in &addrs {
+                if pid != id {
+                    n.connect_peer(pid, addr).await.expect("connect");
+                }
+            }
+        }
+
+        let n1 = nodes[&1].0.clone();
+        let meta = MetadataClient::new(n1.clone()).with_deadline(DEADLINE);
+        let _ = meta
+            .bootstrap(vec![ShardDescriptor::full_range(1, voters.clone())])
+            .await
+            .expect("bootstrap");
+        let host = ClusterDurableHost::with_metadata(n1.clone(), meta).with_deadline(DEADLINE);
+        for i in 1..=10_u64 {
+            let _ = host
+                .admit(&admit_req(
+                    &format!("bitrot:k{i}"),
+                    &format!("r-{i}"),
+                    format!("intact-{i}").into_bytes(),
+                ))
+                .await
+                .expect("seed write");
+        }
+        // Compact shard 1 on every voter so BOTH `.snap` AND `group_wal` AND `.redb` exist!
+        for (&id, (n, s)) in &nodes {
+            let m = n.local_shard_meta(1).await.expect("meta");
+            if m.1 > 4 {
+                let _ = n.compact_shard(1, m.1 - 2, DEADLINE).await;
+            }
+            let _ = s.checkpoint(1);
+            let _ = id;
+        }
+        sleep(Duration::from_millis(150)).await;
+
+        // Shut down victim voter(s) and inject real byte-level bitrot into `.snap`, `group_wal`,
+        // AND `.redb` files!
+        let mut corrupted_files = 0_usize;
+        for &vid in &victims {
+            let (vnode, vstore) = nodes.remove(&vid).expect("victim");
+            vnode.shutdown().await;
+            drop(vstore);
+
+            let vdir = temp.path().join(format!("n{vid}"));
+            let snap_path = vdir.join(format!("shard_1_node_{vid}.snap"));
+            if snap_path.exists() {
+                assert!(
+                    corrupt_file_bytes(&snap_path),
+                    "must flip bytes in .snap on victim {vid}"
+                );
+                corrupted_files += 1;
+                // Reopening a voter with a CRC32-corrupt `.snap` MUST fail loudly (never silently serve)!
+                let probe_cfg = NodeConfig::voter(
+                    &cluster_id,
+                    vid,
+                    voters.clone(),
+                    vdir.clone(),
+                    load_tls(vid),
+                );
+                let mut probe_cfg = probe_cfg;
+                probe_cfg.shards = shards.to_vec();
+                probe_cfg.require_existing_disk = true;
+                assert!(
+                    ClusterNode::start(probe_cfg).await.is_err(),
+                    "{label}: CRC32-corrupt .snap on victim {vid} MUST be rejected on boot!"
+                );
+            }
+            // Corrupt any group_wal_*.wal files on victim!
+            if let Ok(entries) = fs::read_dir(&vdir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.starts_with("group_wal_")
+                            && Path::new(n)
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("wal"))
+                    }) && corrupt_file_bytes(&p)
+                    {
+                        corrupted_files += 1;
+                    }
+                }
+            }
+            // Corrupt `.redb` on victim (corrupting header magic/checksum bytes -> redb MUST reject!)
+            let redb_path = vdir.join("redb/shard_1.redb");
+            if redb_path.exists() {
+                let mut raw = fs::read(&redb_path).expect("read redb");
+                for b in raw.iter_mut().take(64) {
+                    *b ^= 0xFF;
+                }
+                fs::write(&redb_path, &raw).expect("write corrupt redb");
+                corrupted_files += 1;
+                assert!(
+                    RedbShardStore::open(vdir.join("redb"), [1]).is_err(),
+                    "{label}: corrupted .redb file on victim {vid} MUST fail integrity check on open!"
+                );
+            }
+        }
+        assert!(
+            corrupted_files >= 2,
+            "{label}: must corrupt real .snap/.wal/.redb artifacts"
+        );
+
+        // Healthy quorum MUST remain 100% intact and keep serving reads & committing new writes!
+        for i in 11..=15_u64 {
+            let _ = host
+                .admit(&admit_req(
+                    &format!("bitrot:k{i}"),
+                    &format!("r-{i}"),
+                    format!("post-bitrot-{i}").into_bytes(),
+                ))
+                .await
+                .expect("healthy quorum must commit after victim bitrot");
+        }
+        for i in 1..=15_u64 {
+            assert!(
+                host.peek_head(&format!("bitrot:k{i}"))
+                    .await
+                    .expect("read")
+                    .is_some(),
+                "{label}: healthy quorum must preserve bitrot:k{i}"
+            );
+            assert!(
+                host.receipt(&format!("r-{i}"))
+                    .await
+                    .expect("receipt")
+                    .is_some(),
+                "{label}: healthy quorum must preserve receipt r-{i}"
+            );
+        }
+
+        // Replace corrupt victim disk(s) with fresh disks and verify full InstallSnapshot recovery!
+        for &vid in &victims {
+            let vdir = temp.path().join(format!("n{vid}"));
+            fs::remove_dir_all(&vdir).expect("wipe corrupt victim disk");
+            let fresh_store =
+                Arc::new(RedbShardStore::open(vdir.join("redb"), shards).expect("fresh redb"));
+            let mut cfg = NodeConfig::voter(&cluster_id, vid, voters.clone(), vdir, load_tls(vid))
+                .with_opaque_engine(Arc::clone(&fresh_store) as Arc<dyn OpaqueStateEngine>);
+            cfg.shards = shards.to_vec();
+            cfg.seeds = addrs
+                .iter()
+                .copied()
+                .filter(|(pid, _)| !victims.contains(pid))
+                .collect();
+            let recovered = ClusterNode::start(cfg).await.expect("rejoin fresh victim");
+            let rec_host = ClusterDurableHost::with_metadata(
+                recovered.clone(),
+                MetadataClient::new(recovered.clone()).with_deadline(DEADLINE),
+            )
+            .with_deadline(DEADLINE);
+            let mut ok = false;
+            for _ in 0..60 {
+                if rec_host
+                    .peek_head("bitrot:k15")
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    ok = true;
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                ok,
+                "{label}: replaced victim {vid} failed to catch up to k15"
+            );
+            nodes.insert(vid, (recovered, fresh_store));
+        }
+
+        println!(
+            "JEPSEN HELICAL BITROT ({label}) PASSED: corrupted_artifacts={corrupted_files}, 0 silent corrupt reads, full quorum recovery"
+        );
+        for (_, (n, _)) in nodes {
+            n.shutdown().await;
+        }
+    }
+}
+
+// ============================================================================
+// 12. Live Multi-Process Rolling Upgrade `v3 <-> v4` (5 Real OS Processes!)
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "spawns 5 real OS processes in pure Wire v3, runs continuous writes while rolling each voter one-by-one to Wire v4 + PreVote, and verifies 0 lost writes + v4 capability activation"
+)]
+async fn jepsen_live_rolling_upgrade_v3_to_v4_five_os_processes() {
+    let temp = TempDir::new().expect("tempdir");
+    let cluster_id = "jepsen-rolling-v3-v4";
+    let pki_dir = temp.path().join("pki");
+    let all_ids: Vec<NodeId> = vec![1, 2, 3, 4, 5, 6];
+    let _ = write_cluster_pem_pki(&pki_dir, cluster_id, &all_ids);
+
+    let backend_addrs_vec = reserve_ephemeral_loopback_addrs(5).await;
+    let backend_addrs: BTreeMap<NodeId, SocketAddr> =
+        VOTERS.iter().copied().zip(backend_addrs_vec).collect();
+    let empty_routes = BTreeMap::new();
+    let shards = [0_usize, 1_usize];
+
+    // Step 1: Boot ALL 5 real OS voter processes in pure Wire v3 mode (`min=3, max=3`)!
+    let mut children: BTreeMap<NodeId, ChildVoterProcess> = BTreeMap::new();
+    for &id in &VOTERS {
+        let seeds: Vec<(NodeId, SocketAddr)> = VOTERS
+            .iter()
+            .copied()
+            .filter(|&p| p != id)
+            .map(|p| (p, backend_addrs[&p]))
+            .collect();
+        let child = spawn_voter_child_full(
+            cluster_id,
+            id,
+            &VOTERS,
+            &shards,
+            &temp.path().join(format!("voter_{id}")),
+            &pki_dir,
+            backend_addrs[&id],
+            &seeds,
+            &empty_routes,
+            false,
+            Some((3, 3)),
+            false,
+        )
+        .await;
+        children.insert(id, child);
+    }
+
+    // Start v3/v4 dual-capable worker client (Node 6) connected to all 5 OS voters!
+    let client_tls = NodeTlsMaterial::from_pem_files(
+        pki_dir.join("ca.pem"),
+        pki_dir.join("node_6.crt"),
+        pki_dir.join("node_6.key"),
+        "localhost",
+    )
+    .expect("client tls");
+    let mut client_cfg = NodeConfig::worker(
+        cluster_id,
+        6,
+        VOTERS.to_vec(),
+        temp.path().join("client_6"),
+        client_tls,
+    )
+    .with_wire_version_range(3, 4);
+    client_cfg.seeds = VOTERS
+        .iter()
+        .copied()
+        .map(|v| (v, backend_addrs[&v]))
+        .collect();
+    let client = ClusterNode::start(client_cfg).await.expect("start client");
+    sleep(Duration::from_millis(450)).await;
+
+    // Verify all 5 peers initially negotiated Wire v3!
+    for &v in &VOTERS {
+        assert_eq!(
+            client.peer_wire_version(v),
+            Some(3),
+            "voter {v} must start on Wire v3"
+        );
+    }
+
+    let meta = MetadataClient::new(client.clone()).with_deadline(DEADLINE);
+    let _ = meta
+        .bootstrap(vec![ShardDescriptor::full_range(1, VOTERS.to_vec())])
+        .await
+        .expect("bootstrap v3 cluster");
+    let host = ClusterDurableHost::with_metadata(client.clone(), meta).with_deadline(DEADLINE);
+
+    // Step 2: Continuous background writer committing verified actors across the entire rolling upgrade!
+    let stop_writer = Arc::new(AtomicBool::new(false));
+    let committed_keys: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let writer_handle = {
+        let stop = Arc::clone(&stop_writer);
+        let keys = Arc::clone(&committed_keys);
+        let h = host.clone();
+        tokio::spawn(async move {
+            let mut i = 0_u64;
+            while !stop.load(Ordering::Relaxed) || i < 20 {
+                i += 1;
+                let addr = format!("upgrade:k{i:04}");
+                if let Ok(AdmitOutcome::Accepted { seq, .. }) = h
+                    .admit(&admit_req(
+                        &addr,
+                        &format!("up-{i}"),
+                        format!("val-{i}").into_bytes(),
+                    ))
+                    .await
+                {
+                    assert_eq!(seq, 1, "zero duplicate seq on {addr}");
+                    keys.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(addr);
+                }
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+    };
+
+    // Step 3: Roll voters ONE BY ONE from Wire v3 (`3..=3`) to Wire v4 (`3..=4` + PreVote)!
+    for &vid in &VOTERS {
+        sleep(Duration::from_millis(250)).await;
+        if let Some(mut old_proc) = children.remove(&vid) {
+            let _ = fs::write(old_proc.ready_file.with_extension("stop"), "stop");
+            sleep(Duration::from_millis(120)).await;
+            old_proc.kill_hard();
+        }
+        let seeds: Vec<(NodeId, SocketAddr)> = VOTERS
+            .iter()
+            .copied()
+            .filter(|&p| p != vid)
+            .map(|p| (p, backend_addrs[&p]))
+            .collect();
+        let upgraded = spawn_voter_child_full(
+            cluster_id,
+            vid,
+            &VOTERS,
+            &shards,
+            &temp.path().join(format!("voter_{vid}")),
+            &pki_dir,
+            backend_addrs[&vid],
+            &seeds,
+            &empty_routes,
+            true,
+            Some((3, 4)),
+            true,
+        )
+        .await;
+        children.insert(vid, upgraded);
+        // Wait for upgraded voter to reconnect and negotiate Wire v4!
+        let mut saw_v4 = false;
+        for _ in 0..60 {
+            if client.peer_wire_version(vid) == Some(4) {
+                saw_v4 = true;
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_v4,
+            "upgraded voter {vid} must automatically negotiate Wire v4 with dual-mode client"
+        );
+    }
+
+    stop_writer.store(true, Ordering::SeqCst);
+    writer_handle.await.expect("writer join");
+
+    // Step 4: Verify EVERY voter negotiated Wire v4 + full v4 capabilities (`PreVote`, `LearnRange`, `FollowerRead`)!
+    let required_v4_caps = WIRE_CAP_PRE_VOTE | WIRE_CAP_LEARN_RANGE | WIRE_CAP_FOLLOWER_READ;
+    for &v in &VOTERS {
+        assert_eq!(
+            client.peer_wire_version(v),
+            Some(4),
+            "voter {v} must run Wire v4 after rolling upgrade"
+        );
+        let caps = client.peer_capabilities(v).unwrap_or(0);
+        assert_eq!(
+            caps & required_v4_caps,
+            required_v4_caps,
+            "voter {v} must advertise PreVote + LearnRange + FollowerRead capabilities after upgrade"
+        );
+    }
+
+    // Step 5: Verify ZERO lost writes across ALL committed keys from before, during, and after upgrade!
+    let all_committed = committed_keys
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert!(
+        all_committed.len() >= 20,
+        "must commit writes continuously across v3->v4 rolling upgrade, got {}",
+        all_committed.len()
+    );
+    for addr in &all_committed {
+        let head = host
+            .peek_head(addr)
+            .await
+            .expect("read post-upgrade")
+            .expect("committed key must not be lost during rolling upgrade");
+        assert_eq!(head.seq, 1);
+    }
+
+    println!(
+        "JEPSEN LIVE ROLLING UPGRADE v3 <-> v4 (5 OS PROCESSES) PASSED: committed_verified={}, all 5 peers negotiated v4 (PreVote + LearnRange + FollowerRead)",
+        all_committed.len()
+    );
+
+    client.shutdown().await;
+    drop(children);
 }

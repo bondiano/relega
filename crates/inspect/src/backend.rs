@@ -147,6 +147,8 @@ pub(crate) trait DurableBackend: Send + Sync {
 /// Object-safe backend wrapping [`ClusterNode`].
 pub(crate) trait ClusterBackend: Send + Sync {
     fn topology(&self) -> BoxFuture<'_, ClusterTopology>;
+    fn readiness(&self, max_redb_lag_slots: u64) -> Result<(), String>;
+    fn prometheus_metrics(&self) -> String;
     fn compact_shard(
         &self,
         shard: usize,
@@ -790,6 +792,14 @@ impl ClusterNodeBackend {
 impl ClusterBackend for ClusterNodeBackend {
     fn topology(&self) -> BoxFuture<'_, ClusterTopology> {
         Box::pin(async move { self.node.cluster_topology().await })
+    }
+
+    fn readiness(&self, max_redb_lag_slots: u64) -> Result<(), String> {
+        self.node.readiness_check(max_redb_lag_slots)
+    }
+
+    fn prometheus_metrics(&self) -> String {
+        self.node.render_prometheus_metrics()
     }
 
     fn compact_shard(

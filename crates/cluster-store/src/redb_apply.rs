@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, Table, WriteTransaction};
 use relega_storage::{
     CheckpointState, DurableActor, DurableDiagnostics, DurableEffectId, DurableError, EffectStatus,
     ExhaustedInboxInfo, InboxEntry, OutboxRecord, ReconcileAction, RetentionPolicy,
@@ -262,6 +262,159 @@ pub(crate) fn apply_op(wtx: &WriteTransaction, op: DurableLogOp) -> DurableReply
         Ok(reply) => reply,
         Err(err) => DurableReply::Err(err),
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-admit helper operates directly on pre-opened redb tables across a batch run"
+)]
+fn apply_single_admit_in_tables(
+    actors: &Table<'_, &str, &[u8]>,
+    rcpts: &mut Table<'_, &str, &[u8]>,
+    inbox: &mut Table<'_, (&str, u64), &[u8]>,
+    dirty: &mut Table<'_, &str, u8>,
+    address: &str,
+    receipt_key: &str,
+    codec: String,
+    payload: Vec<u8>,
+    policy: WireDeliveryPolicy,
+    source_id: Option<i64>,
+    source_stream: Option<String>,
+    inbox_capacity: usize,
+) -> Result<DurableReply, WireDurableError> {
+    if matches!(policy, WireDeliveryPolicy::BestEffort) {
+        return Err(WireDurableError::UnsupportedPolicy(policy));
+    }
+    if let Some(raw) = rcpts.get(receipt_key).map_err(db_err)? {
+        let existing: StoredReceipt = serde_json::from_slice(raw.value()).map_err(db_err)?;
+        if existing.record.address != address || existing.payload != payload {
+            return Err(WireDurableError::Conflict);
+        }
+        return Ok(DurableReply::Admit(WireAdmitOutcome::Duplicate {
+            seq: existing.record.seq,
+            status: existing.record.status,
+            cached_outcome: existing.record.cached_outcome,
+        }));
+    }
+    let completed = match actors.get(address).map_err(db_err)? {
+        Some(raw) => {
+            let a: DurableActor = serde_json::from_slice(raw.value()).map_err(db_err)?;
+            a.completed_seq
+        }
+        None => 0,
+    };
+    let mut queued_count = 0_usize;
+    let mut max_queued = 0_u64;
+    for row in inbox
+        .range((address, 0_u64)..=(address, u64::MAX))
+        .map_err(db_err)?
+    {
+        let (k, _) = row.map_err(db_err)?;
+        queued_count += 1;
+        max_queued = max_queued.max(k.value().1);
+    }
+    if queued_count >= inbox_capacity.max(1) {
+        return Err(WireDurableError::InboxFull);
+    }
+    let seq = completed.max(max_queued).saturating_add(1);
+    let entry = InboxEntry {
+        address: address.to_owned(),
+        seq,
+        receipt_key: receipt_key.to_owned(),
+        codec,
+        payload: payload.clone(),
+        attempts: 0,
+        next_retry_ms: 0,
+        last_error: None,
+        exhausted: false,
+    };
+    let entry_bytes = serde_json::to_vec(&entry).map_err(db_err)?;
+    let _ = inbox
+        .insert((address, seq), entry_bytes.as_slice())
+        .map_err(db_err)?;
+    let stored_rcpt = StoredReceipt {
+        record: WireDurableReceipt {
+            receipt_key: receipt_key.to_owned(),
+            address: address.to_owned(),
+            seq,
+            status: WireAckStatus::Accepted {
+                level: WireAdmissionLevel::Quorum,
+                seq,
+            },
+            cached_outcome: None,
+            source_id,
+        },
+        payload,
+        source_stream,
+        expires_at_ms: None,
+    };
+    let rcpt_bytes = serde_json::to_vec(&stored_rcpt).map_err(db_err)?;
+    let _ = rcpts
+        .insert(receipt_key, rcpt_bytes.as_slice())
+        .map_err(db_err)?;
+    let cur = dirty.get(address).map_err(db_err)?.map_or(0, |v| v.value());
+    if cur & DIRTY_FLAG_INBOX == 0 {
+        let _ = dirty
+            .insert(address, cur | DIRTY_FLAG_INBOX)
+            .map_err(db_err)?;
+    }
+    Ok(DurableReply::Admit(WireAdmitOutcome::Accepted {
+        level: WireAdmissionLevel::Quorum,
+        seq,
+    }))
+}
+
+/// Fast-path batch executor for consecutive [`DurableLogOp::Admit`] operations inside a single
+/// `WriteTransaction`, opening `ACTORS_TABLE`, `RECEIPTS_TABLE`, `INBOX_TABLE`, and
+/// `DIRTY_KEYS_TABLE` exactly once across the entire burst instead of 6× per operation.
+pub(crate) fn apply_admit_run(wtx: &WriteTransaction, ops: Vec<DurableLogOp>) -> Vec<DurableReply> {
+    let mut replies = Vec::with_capacity(ops.len());
+    let Ok(actors) = wtx.open_table(ACTORS_TABLE) else {
+        return vec![DurableReply::Err(db_err("open ACTORS_TABLE")); ops.len()];
+    };
+    let Ok(mut rcpts) = wtx.open_table(RECEIPTS_TABLE) else {
+        return vec![DurableReply::Err(db_err("open RECEIPTS_TABLE")); ops.len()];
+    };
+    let Ok(mut inbox) = wtx.open_table(INBOX_TABLE) else {
+        return vec![DurableReply::Err(db_err("open INBOX_TABLE")); ops.len()];
+    };
+    let Ok(mut dirty) = wtx.open_table(DIRTY_KEYS_TABLE) else {
+        return vec![DurableReply::Err(db_err("open DIRTY_KEYS_TABLE")); ops.len()];
+    };
+
+    for op in ops {
+        let DurableLogOp::Admit {
+            address,
+            receipt_key,
+            codec,
+            payload,
+            policy,
+            source_id,
+            source_stream,
+            inbox_capacity,
+        } = op
+        else {
+            unreachable!("apply_admit_run only receives DurableLogOp::Admit");
+        };
+        match apply_single_admit_in_tables(
+            &actors,
+            &mut rcpts,
+            &mut inbox,
+            &mut dirty,
+            &address,
+            &receipt_key,
+            codec,
+            payload,
+            policy,
+            source_id,
+            source_stream,
+            inbox_capacity,
+        ) {
+            Ok(reply) => replies.push(reply),
+            Err(err) => replies.push(DurableReply::Err(err)),
+        }
+    }
+    replies
 }
 
 #[expect(
@@ -1214,7 +1367,7 @@ fn apply_complete_turn_guarded(
         }
     }
 
-    let (status, cached_outcome) = match commit.kind {
+    let (status, cached_outcome, emitted_effects) = match commit.kind {
         WireTurnCommitKind::Commit {
             schema_version,
             next_snapshot,
@@ -1223,6 +1376,7 @@ fn apply_complete_turn_guarded(
             facts,
             effects,
         } => {
+            let emitted_effects = !effects.is_empty();
             if let Some((op_key, op_val)) = operation_key {
                 {
                     let mut ops = wtx.open_table(DOMAIN_OPS_TABLE).map_err(db_err)?;
@@ -1250,53 +1404,69 @@ fn apply_complete_turn_guarded(
             actor.completed_seq = commit.expected_seq;
             save_actor_wtx(wtx, &actor)?;
 
-            for fact in facts {
-                let mut meta = load_stream_meta_wtx(wtx, &fact.stream_id)?.unwrap_or_default();
-                let pos = meta.latest_pos.saturating_add(1);
-                if meta.earliest_pos == 0 {
-                    meta.earliest_pos = pos;
-                }
-                meta.latest_pos = pos;
-                let ev = StreamEvent {
-                    stream_id: fact.stream_id.clone(),
-                    position: pos,
-                    address: commit.address.clone(),
-                    turn_seq: commit.expected_seq,
-                    schema_version: fact.schema_version,
-                    payload: fact.payload,
-                };
-                let ev_bytes = serde_json::to_vec(&ev).map_err(db_err)?;
-                {
-                    let mut sev = wtx.open_table(STREAMS_EVENTS_TABLE).map_err(db_err)?;
+            if !facts.is_empty() {
+                let mut sev = wtx.open_table(STREAMS_EVENTS_TABLE).map_err(db_err)?;
+                let mut smeta = wtx.open_table(STREAMS_META_TABLE).map_err(db_err)?;
+                for fact in facts {
+                    let mut meta = smeta
+                        .get(fact.stream_id.as_str())
+                        .map_err(db_err)?
+                        .map(|v| serde_json::from_slice::<StoredStreamMeta>(v.value()))
+                        .transpose()
+                        .map_err(db_err)?
+                        .unwrap_or_default();
+                    let pos = meta.latest_pos.saturating_add(1);
+                    if meta.earliest_pos == 0 {
+                        meta.earliest_pos = pos;
+                    }
+                    meta.latest_pos = pos;
+                    let ev = StreamEvent {
+                        stream_id: fact.stream_id.clone(),
+                        position: pos,
+                        address: commit.address.clone(),
+                        turn_seq: commit.expected_seq,
+                        schema_version: fact.schema_version,
+                        payload: fact.payload,
+                    };
+                    let ev_bytes = serde_json::to_vec(&ev).map_err(db_err)?;
                     let _ = sev.insert((fact.stream_id.as_str(), pos), ev_bytes.as_slice());
+                    let meta_bytes = serde_json::to_vec(&meta).map_err(db_err)?;
+                    let _ = smeta.insert(fact.stream_id.as_str(), meta_bytes.as_slice());
                 }
-                save_stream_meta_wtx(wtx, &fact.stream_id, &meta)?;
             }
 
-            for (index, spec) in effects.into_iter().enumerate() {
-                let rec = OutboxRecord {
-                    id: DurableEffectId {
-                        address: commit.address.clone(),
-                        seq: commit.expected_seq,
-                        index,
-                    },
-                    target: spec.target,
-                    payload: spec.payload,
-                    idempotent: spec.idempotent,
-                    status: EffectStatus::Pending,
-                    claim_owner: None,
-                    claim_epoch: 0,
-                    attempts: 0,
-                    next_retry_ms: 0,
-                    last_error: None,
-                };
-                save_outbox_entry_wtx(wtx, &rec)?;
+            if !effects.is_empty() {
+                let mut outbox = wtx.open_table(OUTBOX_TABLE).map_err(db_err)?;
+                for (index, spec) in effects.into_iter().enumerate() {
+                    let rec = OutboxRecord {
+                        id: DurableEffectId {
+                            address: commit.address.clone(),
+                            seq: commit.expected_seq,
+                            index,
+                        },
+                        target: spec.target,
+                        payload: spec.payload,
+                        idempotent: spec.idempotent,
+                        status: EffectStatus::Pending,
+                        claim_owner: None,
+                        claim_epoch: 0,
+                        attempts: 0,
+                        next_retry_ms: 0,
+                        last_error: None,
+                    };
+                    let bytes = serde_json::to_vec(&rec).map_err(db_err)?;
+                    let _ = outbox.insert(
+                        (commit.address.as_str(), commit.expected_seq, index as u64),
+                        bytes.as_slice(),
+                    );
+                }
             }
             (
                 WireAckStatus::Committed {
                     seq: commit.expected_seq,
                 },
                 cached_reply,
+                emitted_effects,
             )
         }
         WireTurnCommitKind::Reject { cached_rejection } => {
@@ -1307,6 +1477,7 @@ fn apply_complete_turn_guarded(
                     seq: commit.expected_seq,
                 },
                 Some(cached_rejection),
+                false,
             )
         }
     };
@@ -1315,37 +1486,65 @@ fn apply_complete_turn_guarded(
         apply_schedule_op_wtx(wtx, op)?;
     }
 
-    {
+    let has_inbox = {
         let mut inbox = wtx.open_table(INBOX_TABLE).map_err(db_err)?;
         let _ = inbox.remove((commit.address.as_str(), commit.expected_seq));
-    }
+        let mut found = false;
+        for row in inbox
+            .range((commit.address.as_str(), 0_u64)..=(commit.address.as_str(), u64::MAX))
+            .map_err(db_err)?
+        {
+            let (_, v) = row.map_err(db_err)?;
+            let entry: InboxEntry = serde_json::from_slice(v.value()).map_err(db_err)?;
+            if !entry.exhausted {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
 
-    let existing_rcpt = {
-        let rcpts = wtx.open_table(RECEIPTS_TABLE).map_err(db_err)?;
-        rcpts
+    {
+        let mut rcpts = wtx.open_table(RECEIPTS_TABLE).map_err(db_err)?;
+        let existing_rcpt = rcpts
             .get(head.receipt_key.as_str())
             .map_err(db_err)?
             .map(|v| serde_json::from_slice::<StoredReceipt>(v.value()))
             .transpose()
-            .map_err(db_err)?
-    };
-    if let Some(mut rcpt) = existing_rcpt {
-        rcpt.record.status = status;
-        rcpt.record.cached_outcome = cached_outcome;
-        let exp = commit.receipt_ttl_ms.map(|ttl| now_ms.saturating_add(ttl));
-        rcpt.expires_at_ms = exp;
-        let bytes = serde_json::to_vec(&rcpt).map_err(db_err)?;
-        {
-            let mut rcpts = wtx.open_table(RECEIPTS_TABLE).map_err(db_err)?;
+            .map_err(db_err)?;
+        if let Some(mut rcpt) = existing_rcpt {
+            rcpt.record.status = status;
+            rcpt.record.cached_outcome = cached_outcome;
+            let exp = commit.receipt_ttl_ms.map(|ttl| now_ms.saturating_add(ttl));
+            rcpt.expires_at_ms = exp;
+            let bytes = serde_json::to_vec(&rcpt).map_err(db_err)?;
             let _ = rcpts.insert(head.receipt_key.as_str(), bytes.as_slice());
-        }
-        if let Some(exp_ms) = exp {
-            let mut idx = wtx.open_table(RECEIPT_EXPIRY_TABLE).map_err(db_err)?;
-            let _ = idx.insert((exp_ms, head.receipt_key.as_str()), 1);
+            if let Some(exp_ms) = exp {
+                let mut idx = wtx.open_table(RECEIPT_EXPIRY_TABLE).map_err(db_err)?;
+                let _ = idx.insert((exp_ms, head.receipt_key.as_str()), 1);
+            }
         }
     }
 
-    refresh_dirty_flags(wtx, &commit.address)?;
+    // Incremental DIRTY_KEYS_TABLE update without re-scanning/re-opening INBOX_TABLE or
+    // deserializing OUTBOX_TABLE when we already know outbox status!
+    let mut dirty = wtx.open_table(DIRTY_KEYS_TABLE).map_err(db_err)?;
+    let existing = dirty
+        .get(commit.address.as_str())
+        .map_err(db_err)?
+        .map_or(0, |v| v.value());
+    let mut flags = existing & (DIRTY_FLAG_TIMER | DIRTY_FLAG_OUTBOX);
+    if has_inbox {
+        flags |= DIRTY_FLAG_INBOX;
+    }
+    if emitted_effects {
+        flags |= DIRTY_FLAG_OUTBOX;
+    }
+    if flags == 0 {
+        let _ = dirty.remove(commit.address.as_str());
+    } else if flags != existing {
+        let _ = dirty.insert(commit.address.as_str(), flags);
+    }
     Ok(DurableReply::AckStatus(status))
 }
 
@@ -1444,31 +1643,28 @@ fn prune_expired_receipts_wtx(
         map
     };
 
+    let mut rcpts = wtx.open_table(RECEIPTS_TABLE).map_err(db_err)?;
+    let mut idx = wtx.open_table(RECEIPT_EXPIRY_TABLE).map_err(db_err)?;
     let mut pruned = 0_usize;
     for (exp, rkey) in candidates {
-        let should_delete = {
-            let rcpts = wtx.open_table(RECEIPTS_TABLE).map_err(db_err)?;
-            match rcpts.get(rkey.as_str()).map_err(db_err)? {
-                None => true,
-                Some(raw) => {
-                    let rec: StoredReceipt = serde_json::from_slice(raw.value()).map_err(db_err)?;
-                    if matches!(rec.record.status, WireAckStatus::Accepted { .. }) {
-                        false
-                    } else if let (Some(stream), Some(src_id)) =
-                        (&rec.source_stream, rec.record.source_id)
-                    {
-                        let confirmed = offsets.get(stream).copied().unwrap_or(i64::MIN);
-                        src_id < confirmed
-                    } else {
-                        true
-                    }
+        let should_delete = match rcpts.get(rkey.as_str()).map_err(db_err)? {
+            None => true,
+            Some(raw) => {
+                let rec: StoredReceipt = serde_json::from_slice(raw.value()).map_err(db_err)?;
+                if matches!(rec.record.status, WireAckStatus::Accepted { .. }) {
+                    false
+                } else if let (Some(stream), Some(src_id)) =
+                    (&rec.source_stream, rec.record.source_id)
+                {
+                    let confirmed = offsets.get(stream).copied().unwrap_or(i64::MIN);
+                    src_id < confirmed
+                } else {
+                    true
                 }
             }
         };
         if should_delete {
-            let mut rcpts = wtx.open_table(RECEIPTS_TABLE).map_err(db_err)?;
             let existed = rcpts.remove(rkey.as_str()).map_err(db_err)?.is_some();
-            let mut idx = wtx.open_table(RECEIPT_EXPIRY_TABLE).map_err(db_err)?;
             let _ = idx.remove((exp, rkey.as_str()));
             if existed {
                 pruned += 1;

@@ -9,6 +9,7 @@
 mod audit;
 mod backend;
 pub mod codec;
+pub mod drain;
 pub mod reproducer;
 mod server;
 pub mod wire;
@@ -18,5 +19,6 @@ pub use codec::{
     InspectCodec, InspectKey, JsonInspectCodec, ReadOnlyJsonCodec, apply_json_merge_patch,
     redact_sensitive_keys,
 };
+pub use drain::{DrainCliError, run_drain_http};
 pub use reproducer::{export_actor_reproducer, export_cluster_reproducer};
 pub use server::{InspectConfig, InspectHandle, InspectHost};

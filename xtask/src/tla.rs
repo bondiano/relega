@@ -51,6 +51,11 @@ const SPECS_PR: &[SpecRun] = &[
         check_deadlock: false,
     },
     SpecRun {
+        spec: "specs/tla/RelegaConsensus.tla",
+        cfg: "specs/tla/RelegaConsensusLease.cfg",
+        check_deadlock: false,
+    },
+    SpecRun {
         spec: "specs/tla/RelegaReconfigCompaction.tla",
         cfg: "specs/tla/RelegaReconfigCompaction.cfg",
         check_deadlock: false,
@@ -68,6 +73,21 @@ const SPECS_PR: &[SpecRun] = &[
 ];
 
 const SPECS_DEEP_EXTRA: &[SpecRun] = &[
+    SpecRun {
+        spec: "specs/tla/RelegaConsensus.tla",
+        cfg: "specs/tla/RelegaConsensusMultiSlotDeep.cfg",
+        check_deadlock: false,
+    },
+    SpecRun {
+        spec: "specs/tla/RelegaConsensus.tla",
+        cfg: "specs/tla/RelegaConsensusLeaseDeep.cfg",
+        check_deadlock: false,
+    },
+    SpecRun {
+        spec: "specs/tla/RelegaReconfigCompaction.tla",
+        cfg: "specs/tla/RelegaReconfigCompactionDeep.cfg",
+        check_deadlock: false,
+    },
     SpecRun {
         spec: "specs/tla/RelegaReconfigCompaction.tla",
         cfg: "specs/tla/RelegaReconfigCompaction3to5.cfg",
@@ -217,45 +237,116 @@ fn run_trace_refinement(backend: &TlcBackend, root: &Path, meta_root: &Path) -> 
     Ok(())
 }
 
+fn format_tla_str_seq(arr: &Value) -> String {
+    let items: Vec<String> = arr
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|x| format!("\"{}\"", x.as_str().unwrap_or("")))
+                .collect()
+        })
+        .unwrap_or_default();
+    format!("<<{}>>", items.join(", "))
+}
+
+fn format_tla_u64_seq(arr: &Value) -> String {
+    let items: Vec<String> = arr
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|x| x.as_u64().unwrap_or(0).to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    format!("<<{}>>", items.join(", "))
+}
+
+fn format_tla_u64_triple(arr: &[Value]) -> String {
+    format!(
+        "<<{}, {}, {}>>",
+        arr[0].as_u64().unwrap_or(0),
+        arr[1].as_u64().unwrap_or(0),
+        arr[2].as_u64().unwrap_or(0)
+    )
+}
+
+fn format_consensus_trace_record(v: &Value) -> Result<String> {
+    let action = v["action"]
+        .as_str()
+        .ok_or_else(|| miette!("missing action"))?;
+    let node = v["node"].as_u64().ok_or_else(|| miette!("missing node"))?;
+    let target = v["target"].as_u64().unwrap_or(0);
+    let slot = v["slot"].as_u64().ok_or_else(|| miette!("missing slot"))?;
+    let bc = v["ballot_c"]
+        .as_u64()
+        .ok_or_else(|| miette!("missing ballot_c"))?;
+    let bn = v["ballot_n"]
+        .as_u64()
+        .ok_or_else(|| miette!("missing ballot_n"))?;
+    let val = v["val"].as_str().ok_or_else(|| miette!("missing val"))?;
+    let logs = v["logs"]
+        .as_array()
+        .ok_or_else(|| miette!("missing logs"))?;
+    let proms_c = v["promised_c"]
+        .as_array()
+        .ok_or_else(|| miette!("missing promised_c"))?;
+    let proms_n = v["promised_n"]
+        .as_array()
+        .ok_or_else(|| miette!("missing promised_n"))?;
+    let acc_c = v["accepted_c"]
+        .as_array()
+        .ok_or_else(|| miette!("missing accepted_c"))?;
+    let steady_c = v["steady_c"]
+        .as_array()
+        .ok_or_else(|| miette!("missing steady_c"))?;
+    let steady_n = v["steady_n"]
+        .as_array()
+        .ok_or_else(|| miette!("missing steady_n"))?;
+    let last_steady = v["last_steady"]
+        .as_array()
+        .ok_or_else(|| miette!("missing last_steady"))?;
+    if logs.len() != 3
+        || proms_c.len() != 3
+        || proms_n.len() != 3
+        || acc_c.len() != 3
+        || steady_c.len() != 3
+        || steady_n.len() != 3
+        || last_steady.len() != 3
+    {
+        bail!("consensus trace state arrays must have 3 voter entries");
+    }
+    let logs_tla = format!(
+        "<<{}, {}, {}>>",
+        format_tla_str_seq(&logs[0]),
+        format_tla_str_seq(&logs[1]),
+        format_tla_str_seq(&logs[2])
+    );
+    let acc_tla = format!(
+        "<<{}, {}, {}>>",
+        format_tla_u64_seq(&acc_c[0]),
+        format_tla_u64_seq(&acc_c[1]),
+        format_tla_u64_seq(&acc_c[2])
+    );
+    let mut rec = String::new();
+    let _ = write!(
+        rec,
+        "  [action |-> \"{action}\", node |-> {node}, target |-> {target}, slot |-> {slot}, ballot_c |-> {bc}, ballot_n |-> {bn}, val |-> \"{val}\", logs |-> {logs_tla}, promised_c |-> {}, promised_n |-> {}, accepted_c |-> {acc_tla}, steady_c |-> {}, steady_n |-> {}, last_steady |-> {}]",
+        format_tla_u64_triple(proms_c),
+        format_tla_u64_triple(proms_n),
+        format_tla_u64_triple(steady_c),
+        format_tla_u64_triple(steady_n),
+        format_tla_u64_triple(last_steady),
+    );
+    Ok(rec)
+}
+
 fn render_consensus_trace_module(ndjson: &str) -> Result<String> {
     let mut records = Vec::new();
     for line in ndjson.lines().filter(|l| !l.trim().is_empty()) {
         let v: Value = serde_json::from_str(line)
             .into_diagnostic()
             .wrap_err("invalid consensus trace JSON line")?;
-        let action = v["action"]
-            .as_str()
-            .ok_or_else(|| miette!("missing action"))?;
-        let node = v["node"].as_u64().ok_or_else(|| miette!("missing node"))?;
-        let slot = v["slot"].as_u64().ok_or_else(|| miette!("missing slot"))?;
-        let bc = v["ballot_c"]
-            .as_u64()
-            .ok_or_else(|| miette!("missing ballot_c"))?;
-        let bn = v["ballot_n"]
-            .as_u64()
-            .ok_or_else(|| miette!("missing ballot_n"))?;
-        let val = v["val"].as_str().ok_or_else(|| miette!("missing val"))?;
-        let lens = v["log_lens"]
-            .as_array()
-            .ok_or_else(|| miette!("missing log_lens"))?;
-        let proms = v["promised_c"]
-            .as_array()
-            .ok_or_else(|| miette!("missing promised_c"))?;
-        if lens.len() != 3 || proms.len() != 3 {
-            bail!("consensus trace log_lens/promised_c must have 3 entries");
-        }
-        let mut rec = String::new();
-        let _ = write!(
-            rec,
-            "  [action |-> \"{action}\", node |-> {node}, slot |-> {slot}, ballot_c |-> {bc}, ballot_n |-> {bn}, val |-> \"{val}\", log_lens |-> <<{}, {}, {}>>, promised_c |-> <<{}, {}, {}>>]",
-            lens[0].as_u64().unwrap_or(0),
-            lens[1].as_u64().unwrap_or(0),
-            lens[2].as_u64().unwrap_or(0),
-            proms[0].as_u64().unwrap_or(0),
-            proms[1].as_u64().unwrap_or(0),
-            proms[2].as_u64().unwrap_or(0),
-        );
-        records.push(rec);
+        records.push(format_consensus_trace_record(&v)?);
     }
     if records.is_empty() {
         bail!("consensus_trace.ndjson is empty");

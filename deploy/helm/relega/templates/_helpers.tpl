@@ -19,6 +19,28 @@
 {{- printf "%s-headless" (include "relega.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "relega.inspectServiceName" -}}
+{{- printf "%s-inspect" (include "relega.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "relega.serviceAccountName" -}}
+{{- if .Values.serviceAccount.create -}}
+{{- default (include "relega.fullname" .) .Values.serviceAccount.name -}}
+{{- else -}}
+{{- default "default" .Values.serviceAccount.name -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "relega.tlsServerDnsTemplate" -}}
+{{- if .Values.cluster.mtls.serverDnsTemplate -}}
+{{- .Values.cluster.mtls.serverDnsTemplate -}}
+{{- else if eq .Values.cluster.mtls.mode "csi" -}}
+{{- printf "%s-{pod_ordinal}.%s.relega" (include "relega.fullname" .) .Values.cluster.clusterId -}}
+{{- else -}}
+{{- printf "relega-node-{node_id}.%s.relega" .Values.cluster.clusterId -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "relega.labels" -}}
 app.kubernetes.io/name: {{ include "relega.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}

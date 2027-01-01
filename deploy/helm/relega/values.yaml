@@ -9,6 +9,12 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
+serviceAccount:
+  create: true
+  name: ""
+  automountServiceAccountToken: false
+  annotations: {}
+
 service:
   type: ClusterIP
   httpPort: 8080
@@ -21,6 +27,25 @@ cluster:
   shards: "0..4"
   dnsRefreshSecs: 15
   startupRetries: 20
+  # Reject startup if a voter's persistent WAL/snapshot image is missing on disk.
+  requireExistingDisk: true
+  # WAL stripes (0 = platform default: min(cpus, 4) on Linux NVMe, 1 on macOS APFS).
+  walStripes: 0
+  # Materialized redb durability mode ("wal_backed_checkpoint" default or "immediate_per_batch").
+  redbDurabilityMode: "wal_backed_checkpoint"
+  # Per-shard pending proposal byte budget (32 MiB default).
+  maxPendingBytes: 33554432
+  # Enable read-only PreVote before elections to prevent returning partitioned nodes from disrupting leaders.
+  enablePreVote: true
+  # Optional availability zone / rack label for AZ-aware placement (falls back to node zone label if set).
+  zone: ""
+  # Optional tiered S3-compatible snapshot + WAL archive for PITR and Learner bootstrap.
+  archive:
+    enabled: false
+    endpoint: ""
+    bucket: ""
+    region: "us-east-1"
+    prefix: "relega-archive"
   # Per-pod mutual TLS 1.3 identity configuration (no shared leaf `node.pem`!).
   mtls:
     # Supported modes:
@@ -28,7 +53,10 @@ cluster:
     # - "csi": cert-manager CSI / SPIFFE driver issuing a unique leaf cert + key per pod
     mode: "perPodSecret"
     secretName: "relega-cluster-mtls"
-    serverDnsTemplate: "node-{node_id}.relega-prod.relega"
+    # Empty selects mode-matched default:
+    # - perPodSecret: "relega-node-{node_id}.<clusterId>.relega"
+    # - csi:          "<fullname>-{pod_ordinal}.<clusterId>.relega" (matches CSI ${POD_NAME}.<clusterId>.relega)
+    serverDnsTemplate: ""
     reloadSecs: 5
     csi:
       driver: "csi.cert-manager.io"
@@ -41,15 +69,25 @@ cluster:
   drainGraceSecs: 20
 
 probes:
-  livenessPath: "/healthz"
+  port: "inspect"
+  livenessPath: "/livez"
   readinessPath: "/readyz"
   initialDelaySeconds: 10
   periodSeconds: 10
   timeoutSeconds: 3
   failureThreshold: 3
+  startup:
+    enabled: true
+    path: "/livez"
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 60
 
 persistence:
   enabled: true
+  # Production voters MUST use persistent PVCs; set true ONLY for disposable dev clusters.
+  allowEphemeralUnsafe: false
   storageClassName: ""
   accessModes:
     - ReadWriteOnce
@@ -57,8 +95,13 @@ persistence:
 
 podDisruptionBudget:
   enabled: true
-  # Preserves Paxos majority quorum for 3-voter clusters.
-  minAvailable: 2
+  # Leave null to auto-compute strict Paxos majority quorum: floor(replicaCount / 2) + 1.
+  minAvailable: null
+
+networkPolicy:
+  enabled: true
+  allowHttpFrom: []
+  allowInspectFrom: []
 
 serviceMonitor:
   enabled: false
@@ -93,6 +136,11 @@ securityContext:
   capabilities:
     drop:
       - ALL
+
+# Default anti-affinity ("soft", "hard", or "none") when `affinity` is empty.
+podAntiAffinity: "soft"
+# Default multi-AZ spread constraints when empty.
+topologySpreadConstraints: []
 
 nodeSelector: {}
 tolerations: []

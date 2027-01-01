@@ -5,7 +5,7 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::mem;
 
-use crate::codec::{is_worker_ping, is_worker_pong};
+use crate::codec::{MAX_LEARN_RANGE_ENTRIES, is_worker_ping, is_worker_pong};
 use crate::{
     Action, Ballot, Command, Durable, Event, Machine, Message, NodeId, Outcome, PartitionSnapshot,
     ProposalId, ReadId, Rejection, ReplicaConfig, TimerId, VoterConfig, WalDelta, Worker, WriteId,
@@ -16,6 +16,10 @@ mod probes;
 const MAX_ACCEPT_AHEAD: u64 = 256;
 
 enum RoundPhase {
+    PreVoting {
+        last_slot: u64,
+        granted: BTreeSet<NodeId>,
+    },
     Preparing {
         highest_by_slot: BTreeMap<u64, (Ballot, ProposalId, Command)>,
     },
@@ -45,6 +49,11 @@ impl SlotRound {
     fn request(&self) -> Message {
         let ballot = self.ballot;
         match &self.phase {
+            RoundPhase::PreVoting { last_slot, .. } => Message::PrePrepare {
+                slot: self.slot,
+                ballot,
+                last_slot: *last_slot,
+            },
             RoundPhase::Preparing { .. } => Message::Prepare {
                 slot: self.slot,
                 ballot,
@@ -149,6 +158,9 @@ pub struct Replica {
     displaced_local: VecDeque<(ProposalId, Command)>,
     /// Pending quorum `ReadIndex` heartbeats awaiting acks.
     pending_reads: BTreeMap<ReadId, PendingRead>,
+    /// In-flight zero-WAL steady-leader lease keepalive heartbeat (`ReadId.seq == 0`),
+    /// kept strictly separate from client `pending_reads` / `cold_reads`.
+    lease_keepalive: Option<PendingRead>,
     /// Reads queued before a `steady_ballot` exists (released only by a fresh leadership round
     /// initiated strictly after the read arrived).
     cold_reads: Vec<ColdRead>,
@@ -160,6 +172,8 @@ pub struct Replica {
     halted: bool,
     /// Monotonic local clock tick fed by [`Event::Tick`] (zero until first tick).
     now_tick: u64,
+    /// Last local clock tick when the steady leader broadcast an active lease heartbeat.
+    last_lease_heartbeat_tick: u64,
     /// Leader lease expiration tick anchored strictly to request `sent_tick`.
     lease_until_tick: u64,
     /// Highest slot anchored under the active leader lease.
@@ -206,6 +220,7 @@ impl Replica {
             pending_at_slot: BTreeMap::new(),
             displaced_local: VecDeque::new(),
             pending_reads: BTreeMap::new(),
+            lease_keepalive: None,
             cold_reads: Vec::new(),
             ready_reads: Vec::new(),
             probes: probes::Checks::default(),
@@ -213,6 +228,7 @@ impl Replica {
             proposal_seq: 0,
             halted: false,
             now_tick: 0,
+            last_lease_heartbeat_tick: 0,
             lease_until_tick: 0,
             lease_commit_slot: 0,
             follower_lease_until: 0,
@@ -228,6 +244,47 @@ impl Replica {
     pub fn is_steady_leader(&self) -> bool {
         self.steady_ballot
             .is_some_and(|b| b.node == self.worker.node && self.disk.promised == Some(b))
+    }
+
+    /// Current volatile steady-state leader ballot, if any.
+    #[must_use]
+    pub const fn steady_ballot(&self) -> Option<Ballot> {
+        self.steady_ballot
+    }
+
+    /// Highest slot at which this incarnation transmitted `Accept` under `steady_ballot`.
+    #[must_use]
+    pub const fn last_steady_slot(&self) -> u64 {
+        self.last_steady_slot
+    }
+
+    /// Number of barrier `cold_reads` queued awaiting a fresh leadership round.
+    #[must_use]
+    pub fn cold_reads_len(&self) -> usize {
+        self.cold_reads.len()
+    }
+
+    /// Sorted slot numbers currently buffered out-of-order in `decided_buffer`.
+    #[must_use]
+    pub fn decided_buffer_slots(&self) -> Vec<u64> {
+        self.decided_buffer.keys().copied().collect()
+    }
+
+    /// Compact summary `(slot, ballot, phase_tag)` of all active in-flight consensus rounds
+    /// (`0 = PreVoting`, `1 = Preparing`, `2 = Voting`).
+    #[must_use]
+    pub fn active_rounds_summary(&self) -> Vec<(u64, Ballot, u8)> {
+        self.rounds
+            .iter()
+            .map(|(&slot, r)| {
+                let tag = match r.phase {
+                    RoundPhase::PreVoting { .. } => 0,
+                    RoundPhase::Preparing { .. } => 1,
+                    RoundPhase::Voting { .. } => 2,
+                };
+                (slot, r.ballot, tag)
+            })
+            .collect()
     }
 
     /// Allocate the next unique local [`ProposalId`] for use with [`Event::ProposeWithId`].
@@ -394,9 +451,24 @@ impl Replica {
     }
 
     fn has_preparing_round(&self) -> bool {
-        self.rounds
-            .values()
-            .any(|r| matches!(r.phase, RoundPhase::Preparing { .. }))
+        self.rounds.values().any(|r| {
+            matches!(
+                r.phase,
+                RoundPhase::PreVoting { .. } | RoundPhase::Preparing { .. }
+            )
+        })
+    }
+
+    /// Active non-voting learner node IDs registered on this shard.
+    #[must_use]
+    pub fn learners(&self) -> &BTreeSet<NodeId> {
+        self.machine.learners()
+    }
+
+    /// True if `node` is currently registered as a non-voting learner on this shard.
+    #[must_use]
+    pub fn is_learner(&self, node: NodeId) -> bool {
+        self.machine.learners().contains(&node)
     }
 
     fn can_accept_proposal(&self, is_reconfig: bool) -> bool {
@@ -479,6 +551,7 @@ impl Replica {
                     self.pending_at_slot.clear();
                     self.displaced_local.clear();
                     self.pending_reads.clear();
+                    self.lease_keepalive = None;
                     self.cold_reads.clear();
                     self.ready_reads.clear();
                     self.probes.clear();
@@ -503,21 +576,7 @@ impl Replica {
                 self.try_flush_commits(&mut out);
             }
             Event::Tick(now) => {
-                if now > self.now_tick {
-                    let delta = now - self.now_tick;
-                    let had_prior_tick = self.now_tick > 0;
-                    self.now_tick = now;
-                    // Guard against VM/GC pauses or sudden clock jumps invalidating lease bounds.
-                    if had_prior_tick
-                        && let Some(lease) = self.config.leader_lease_ticks
-                        && lease > 0
-                        && delta >= lease
-                    {
-                        self.lease_until_tick = 0;
-                        self.follower_lease_until = 0;
-                        self.follower_lease_leader = None;
-                    }
-                }
+                self.on_tick(now, &mut out);
                 return out;
             }
             Event::Propose(command) => {
@@ -796,6 +855,71 @@ impl Replica {
         }
     }
 
+    fn on_tick(&mut self, now: u64, out: &mut Vec<Action>) {
+        if now < self.now_tick {
+            // Non-monotonic clock jump: immediately revoke leader lease safety claim.
+            self.lease_until_tick = 0;
+            return;
+        }
+        if now == self.now_tick {
+            return;
+        }
+        let delta = now - self.now_tick;
+        let had_prior_tick = self.now_tick > 0;
+        self.now_tick = now;
+        // Guard against VM/GC pauses or sudden clock jumps invalidating leader lease bounds.
+        // Conservative on the leader (immediately revoke own lease), NEVER shorten a
+        // follower's `follower_lease_until` holdoff prematurely.
+        if had_prior_tick
+            && let Some(lease) = self.config.leader_lease_ticks
+            && lease > 0
+            && delta >= lease
+        {
+            self.lease_until_tick = 0;
+        }
+        if self.follower_lease_until > 0 && self.now_tick >= self.follower_lease_until {
+            self.follower_lease_until = 0;
+            self.follower_lease_leader = None;
+        }
+        // Steady-leader zero-WAL lease keepalive: refresh follower holdoff and leader lease
+        // every `lease / 2` ticks while idle so returning partitioned followers cannot win
+        // PreVote against a live leader.
+        if !self.halted
+            && self.can_vote()
+            && let Some(lease) = self.config.leader_lease_ticks
+            && lease > 0
+            && let Some(ballot) = self.steady_ballot
+            && ballot.node == self.worker.node
+            && self.disk.promised == Some(ballot)
+            && self.now_tick.saturating_sub(self.last_lease_heartbeat_tick) >= (lease / 2).max(1)
+        {
+            self.last_lease_heartbeat_tick = self.now_tick;
+            let keepalive_id = ReadId::new(self.worker, 0);
+            let commit_slot = self.last_slot();
+            let mut acks = BTreeSet::new();
+            acks.insert(self.worker.node);
+            if self.machine.config().is_quorum(&acks) {
+                self.refresh_lease(self.now_tick, commit_slot);
+            } else {
+                self.lease_keepalive = Some(PendingRead {
+                    ballot,
+                    at_slot: commit_slot,
+                    acks,
+                    sent_tick: self.now_tick,
+                });
+                self.broadcast(
+                    &Message::ReadHeartbeat {
+                        ballot,
+                        read_id: keepalive_id,
+                        commit_slot,
+                    },
+                    false,
+                    out,
+                );
+            }
+        }
+    }
+
     fn refresh_lease(&mut self, sent_tick: u64, commit_slot: u64) {
         if self.now_tick == 0 || sent_tick == 0 {
             return;
@@ -803,6 +927,7 @@ impl Replica {
         if let Some(lease) = self.config.leader_lease_ticks
             && lease > 0
         {
+            self.last_lease_heartbeat_tick = self.last_lease_heartbeat_tick.max(sent_tick);
             // Anchor strictly to request `sent_tick` (NOT ACK receipt time) so delayed ACKs
             // can never extend leadership past follower election-holdoff windows.
             let candidate_until = sent_tick.saturating_add(lease);
@@ -811,6 +936,18 @@ impl Replica {
                 self.lease_commit_slot = self.lease_commit_slot.max(commit_slot);
             }
         }
+    }
+
+    fn follower_holdoff_blocks(&self, candidate: NodeId) -> bool {
+        self.config.effective_follower_holdoff_ticks().is_some()
+            && self.now_tick > 0
+            && ((self.now_tick < self.follower_lease_until
+                && self
+                    .follower_lease_leader
+                    .is_some_and(|leader| leader != candidate))
+                || (candidate != self.worker.node
+                    && self.is_steady_leader()
+                    && self.now_tick < self.lease_until_tick))
     }
 
     fn note_follower_leader_activity(&mut self, from: NodeId, ballot: Ballot) {
@@ -829,6 +966,7 @@ impl Replica {
     fn clear_steady_leadership(&mut self) {
         self.steady_ballot = None;
         self.lease_until_tick = 0;
+        self.lease_keepalive = None;
         if !self.pending_reads.is_empty() {
             let min_round_seq = self.sequence;
             let displaced = mem::take(&mut self.pending_reads);
@@ -902,6 +1040,10 @@ impl Replica {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unified steady-state fast path, PreVote Phase 0, and Phase 1 Prepare starter"
+    )]
     pub(super) fn submit_verified_proposal(
         &mut self,
         proposal_id: ProposalId,
@@ -956,7 +1098,9 @@ impl Replica {
         }
 
         // Standard Phase 1 Prepare: only starts when no other slots are active in `rounds`.
-        if !self.rounds.is_empty() {
+        // When LeaderLease holdoff is active for another live leader, a follower MUST NOT
+        // self-elect (nor cast a self-promise) until `follower_lease_until` expires.
+        if !self.rounds.is_empty() || self.follower_holdoff_blocks(self.worker.node) {
             if local_client {
                 out.push(Action::Retry(original));
             }
@@ -977,6 +1121,31 @@ impl Replica {
         };
         self.sequence = self.sequence.saturating_add(1);
         let started_seq = self.sequence;
+        if self.config.enable_pre_vote {
+            // Read-only Phase 0 PreVote (zero WAL writes): do NOT bump `disk.counter` or
+            // `disk.promised` until a majority grants `PrePromise { granted: true }`.
+            self.rounds.insert(
+                slot,
+                SlotRound {
+                    slot,
+                    original_id: proposal_id,
+                    original,
+                    local_client,
+                    ballot,
+                    phase: RoundPhase::PreVoting {
+                        last_slot: self.last_slot(),
+                        granted: BTreeSet::new(),
+                    },
+                    replies: BTreeSet::new(),
+                    timer: TimerId(self.worker, 0),
+                    rejected_by: None,
+                    started_seq,
+                    sent_tick: self.now_tick,
+                },
+            );
+            self.transmit_slot(slot, out);
+            return;
+        }
         self.rounds.insert(
             slot,
             SlotRound {
@@ -1043,7 +1212,14 @@ impl Replica {
         else {
             return;
         };
-        if !self.can_vote() {
+        let is_election_round = self.rounds.get(&slot).is_some_and(|r| {
+            matches!(
+                r.phase,
+                RoundPhase::PreVoting { .. } | RoundPhase::Preparing { .. }
+            )
+        });
+        if !self.can_vote() || (is_election_round && self.follower_holdoff_blocks(self.worker.node))
+        {
             if let Some(displaced) = self.rounds.remove(&slot)
                 && displaced.local_client
             {
@@ -1089,6 +1265,25 @@ impl Replica {
                 );
             }
         } else {
+            // Refresh read-only PreVote candidate metadata on retry without bumping disk WAL.
+            if let Some(round) = self.rounds.get_mut(&slot)
+                && let RoundPhase::PreVoting {
+                    ref mut last_slot,
+                    ref mut granted,
+                } = round.phase
+            {
+                *last_slot = self.disk.last_slot();
+                granted.clear();
+                if let Some(promised) = self.disk.promised
+                    && round.ballot <= promised
+                    && let Some(next_counter) = promised.counter.checked_add(1)
+                {
+                    round.ballot = Ballot {
+                        counter: next_counter,
+                        node: self.worker.node,
+                    };
+                }
+            }
             self.transmit_slot(slot, out);
         }
     }
@@ -1128,9 +1323,29 @@ impl Replica {
                                 promised,
                             },
                         });
-                    } else {
+                    } else if !self.follower_holdoff_blocks(from) {
+                        if self.steady_ballot.is_some_and(|sb| *ballot > sb) {
+                            self.clear_steady_leadership();
+                        }
                         self.known_leader_hint = Some(from);
                         self.note_follower_leader_activity(from, *ballot);
+                        // Step down any hopeless local PreVoting attempt now that a live leader
+                        // renewed follower holdoff, preventing wasted PrePrepare retry storms.
+                        if self.follower_holdoff_blocks(self.worker.node) {
+                            let pre_slots: Vec<u64> = self
+                                .rounds
+                                .iter()
+                                .filter(|(_, r)| matches!(r.phase, RoundPhase::PreVoting { .. }))
+                                .map(|(&s, _)| s)
+                                .collect();
+                            for s in pre_slots {
+                                if let Some(displaced) = self.rounds.remove(&s)
+                                    && displaced.local_client
+                                {
+                                    out.push(Action::Retry(displaced.original));
+                                }
+                            }
+                        }
                         out.push(Action::Send {
                             to: from,
                             message: Message::ReadHeartbeatAck {
@@ -1149,6 +1364,21 @@ impl Replica {
                 return;
             }
             Message::ReadHeartbeatAck { ballot, read_id } => {
+                if read_id.seq() == 0 {
+                    let mut keepalive_done = None;
+                    if let Some(ref mut pending) = self.lease_keepalive
+                        && pending.ballot == *ballot
+                        && self.steady_ballot == Some(*ballot)
+                        && pending.acks.insert(from)
+                        && self.machine.config().is_quorum(&pending.acks)
+                    {
+                        keepalive_done = self.lease_keepalive.take();
+                    }
+                    if let Some(done) = keepalive_done {
+                        self.refresh_lease(done.sent_tick, done.at_slot);
+                    }
+                    return;
+                }
                 let mut completed = None;
                 if let Some(pending) = self.pending_reads.get_mut(read_id)
                     && pending.ballot == *ballot
@@ -1175,9 +1405,37 @@ impl Replica {
                     && self.can_vote()
                     && self.rounds.is_empty()
                 {
+                    // Sender already revoked its own lease before transmitting TransferLeadership.
+                    if self.follower_lease_leader == Some(from) {
+                        self.follower_lease_until = 0;
+                        self.follower_lease_leader = None;
+                    }
                     let prop_id = self.next_proposal_id();
                     self.submit_verified_proposal(prop_id, Command::Barrier, false, 0, out);
                 }
+                return;
+            }
+            Message::PrePrepare {
+                slot,
+                ballot,
+                last_slot,
+            } => {
+                self.vote_pre_prepare(from, *slot, *ballot, *last_slot, out);
+                return;
+            }
+            Message::PrePromise {
+                slot,
+                ballot,
+                granted,
+            } => {
+                self.handle_pre_promise(from, *slot, *ballot, *granted, out);
+                return;
+            }
+            Message::LearnRange {
+                start_slot,
+                entries,
+            } => {
+                self.handle_learn_range(from, *start_slot, entries.clone(), out);
                 return;
             }
             _ => {}
@@ -1333,7 +1591,10 @@ impl Replica {
             | Message::InstallSnapshotChunk(_)
             | Message::ReadHeartbeat { .. }
             | Message::ReadHeartbeatAck { .. }
-            | Message::TransferLeadership { .. } => {}
+            | Message::TransferLeadership { .. }
+            | Message::PrePrepare { .. }
+            | Message::PrePromise { .. }
+            | Message::LearnRange { .. } => {}
         }
     }
 
@@ -1467,6 +1728,191 @@ impl Replica {
         }
     }
 
+    fn vote_pre_prepare(
+        &self,
+        from: NodeId,
+        slot: u64,
+        ballot: Ballot,
+        candidate_last_slot: u64,
+        out: &mut Vec<Action>,
+    ) {
+        if !self.can_vote()
+            || !self.machine.config().is_member(from)
+            || ballot.node != from
+            || ballot.counter == u64::MAX
+        {
+            return;
+        }
+        let holdoff_active = self.follower_holdoff_blocks(from);
+        let ballot_ok = self.disk.promised.is_none_or(|p| ballot >= p);
+        let log_ok = candidate_last_slot >= self.last_slot();
+        let granted = !holdoff_active && ballot_ok && log_ok;
+        // Zero WAL writes on PreVote!
+        out.push(Action::Send {
+            to: from,
+            message: Message::PrePromise {
+                slot,
+                ballot,
+                granted,
+            },
+        });
+        if !holdoff_active
+            && !ballot_ok
+            && from != self.worker.node
+            && let Some(promised) = self.disk.promised
+        {
+            // Inform the candidate of the cluster's existing higher promised ballot (still
+            // zero WAL writes on both sides) so a returning candidate never livelocks retrying
+            // a stale PrePrepare ballot against an idle higher-ballot quorum.
+            out.push(Action::Send {
+                to: from,
+                message: Message::Reject {
+                    slot,
+                    ballot,
+                    promised,
+                },
+            });
+        }
+        if !log_ok && from != self.worker.node {
+            self.send_catchup_range(from, candidate_last_slot.saturating_add(1), out);
+        }
+    }
+
+    fn handle_pre_promise(
+        &mut self,
+        from: NodeId,
+        slot: u64,
+        ballot: Ballot,
+        granted: bool,
+        out: &mut Vec<Action>,
+    ) {
+        if !granted
+            || !self.machine.config().is_member(from)
+            || self.pending.is_some()
+            || self.follower_holdoff_blocks(self.worker.node)
+        {
+            return;
+        }
+        let promote = if let Some(round) = self.rounds.get_mut(&slot)
+            && round.ballot == ballot
+            && let RoundPhase::PreVoting {
+                granted: ref mut voters,
+                ..
+            } = round.phase
+        {
+            voters.insert(from) && self.machine.config().is_quorum(voters)
+        } else {
+            false
+        };
+        if promote {
+            if let Some(round) = self.rounds.get_mut(&slot) {
+                round.phase = RoundPhase::Preparing {
+                    highest_by_slot: BTreeMap::new(),
+                };
+                round.replies.clear();
+            }
+            self.persist(
+                WalDelta::ReserveBallot {
+                    slot,
+                    counter: ballot.counter,
+                    promised: ballot,
+                },
+                AfterWrite::Start { slot },
+                out,
+            );
+        }
+    }
+
+    fn handle_learn_range(
+        &mut self,
+        from: NodeId,
+        start_slot: u64,
+        entries: Vec<(ProposalId, Command)>,
+        out: &mut Vec<Action>,
+    ) {
+        if start_slot == 0 || entries.is_empty() || entries.len() > MAX_LEARN_RANGE_ENTRIES {
+            return;
+        }
+        if from != self.worker.node {
+            self.clear_steady_leadership();
+            self.known_leader_hint = Some(from);
+        }
+        let max_slot = self.last_slot().saturating_add(MAX_ACCEPT_AHEAD);
+        for (offset, (proposal_id, command)) in entries.into_iter().enumerate() {
+            let slot = start_slot.saturating_add(offset as u64);
+            if slot > self.last_slot() && slot <= max_slot {
+                self.decided_buffer
+                    .entry(slot)
+                    .or_insert((proposal_id, command, Some(from)));
+            }
+        }
+        self.try_flush_commits(out);
+        if start_slot > self.slot() && self.needs_learn_for_next_slot() {
+            out.push(Action::Send {
+                to: from,
+                message: Message::Sync { slot: self.slot() },
+            });
+        }
+    }
+
+    fn send_catchup_range(&self, to: NodeId, from_slot: u64, out: &mut Vec<Action>) {
+        if from_slot == 0 || from_slot > self.last_slot() {
+            return;
+        }
+        if from_slot <= self.disk.base_slot {
+            out.push(Action::Send {
+                to,
+                message: Message::InstallSnapshot(PartitionSnapshot {
+                    base_slot: self.disk.base_slot,
+                    config_version: self.disk.base_config_version,
+                    config: self.disk.base_config.clone(),
+                    machine: self.disk.base_machine(),
+                }),
+            });
+            return;
+        }
+        let start_offset = usize::try_from(from_slot - self.disk.base_slot - 1).unwrap_or(0);
+        let available = self.log().len().saturating_sub(start_offset);
+        if available == 0 {
+            return;
+        }
+        let count = available.min(MAX_LEARN_RANGE_ENTRIES);
+        if count == 1 {
+            let proposal_id = self
+                .disk
+                .log_proposals
+                .get(start_offset)
+                .copied()
+                .unwrap_or(ProposalId::ZERO);
+            out.push(Action::Send {
+                to,
+                message: Message::Learn {
+                    slot: from_slot,
+                    proposal_id,
+                    command: self.log()[start_offset].clone(),
+                },
+            });
+        } else {
+            let mut entries = Vec::with_capacity(count);
+            for idx in start_offset..(start_offset + count) {
+                let proposal_id = self
+                    .disk
+                    .log_proposals
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(ProposalId::ZERO);
+                entries.push((proposal_id, self.log()[idx].clone()));
+            }
+            out.push(Action::Send {
+                to,
+                message: Message::LearnRange {
+                    start_slot: from_slot,
+                    entries,
+                },
+            });
+        }
+    }
+
     fn reconcile_past(&self, from: NodeId, slot: u64, message: &Message, out: &mut Vec<Action>) {
         if !matches!(
             message,
@@ -1476,6 +1922,10 @@ impl Replica {
         }
         // Avoid pointless self-reconciliation when our own loopback Accept arrives late.
         if from == self.worker.node {
+            return;
+        }
+        if matches!(message, Message::Sync { .. }) {
+            self.send_catchup_range(from, slot, out);
             return;
         }
         let reply = if slot <= self.disk.base_slot {
@@ -1514,16 +1964,10 @@ impl Replica {
         {
             return;
         }
-        // Opt-in LeaderLease follower election holdoff: refuse competing Prepare attempts
-        // while an active steady leader's drift-bounded lease window may still be valid.
-        if from != self.worker.node
-            && self.config.effective_follower_holdoff_ticks().is_some()
-            && self.now_tick > 0
-            && self.now_tick < self.follower_lease_until
-            && self
-                .follower_lease_leader
-                .is_some_and(|leader| leader != from)
-        {
+        // Opt-in LeaderLease follower election holdoff (and steady leader's own active lease):
+        // refuse competing Prepare attempts (including self-election) while a drift-bounded lease
+        // window may still be valid.
+        if self.follower_holdoff_blocks(from) {
             return;
         }
         if let Some(promised) = self.disk.promised
@@ -1860,17 +2304,22 @@ impl Replica {
         completed_round: Option<&SlotRound>,
         out: &mut Vec<Action>,
     ) {
-        // Release ONLY cold reads whose arrival watermark predates the leadership round that
-        // just committed locally (preventing pre-existing delayed commits from serving stale reads).
+        // Release ONLY cold reads whose arrival watermark predates a fresh steady leadership
+        // round that just committed locally, pinned to `max(slot, last_steady_slot)` so any
+        // higher slots adopted in Phase 1b MUST also commit before `ReadReady` fires!
         if !self.cold_reads.is_empty()
             && learned_from.is_none()
+            && self
+                .steady_ballot
+                .is_some_and(|b| b.node == self.worker.node)
             && let Some(round) = completed_round
         {
             let round_seq = round.started_seq;
+            let at_slot = slot.max(self.last_steady_slot);
             let mut still_cold = Vec::new();
             for cold in self.cold_reads.drain(..) {
                 if round_seq > cold.min_round_seq {
-                    self.ready_reads.push((cold.read_id, slot));
+                    self.ready_reads.push((cold.read_id, at_slot));
                 } else {
                     still_cold.push(cold);
                 }
@@ -1900,6 +2349,11 @@ impl Replica {
             for node in self.machine.config().all_voters() {
                 if !targets.contains(&node) {
                     targets.push(node);
+                }
+            }
+            for &learner in self.machine.learners() {
+                if !targets.contains(&learner) {
+                    targets.push(learner);
                 }
             }
             for to in targets {

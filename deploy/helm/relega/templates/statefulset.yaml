@@ -1,3 +1,6 @@
+{{- if and .Values.cluster.enabled (not .Values.persistence.enabled) (not .Values.persistence.allowEphemeralUnsafe) -}}
+{{- fail "cluster.enabled=true requires persistence.enabled=true (emptyDir is forbidden for production Paxos voters; set persistence.allowEphemeralUnsafe=true only for disposable dev clusters)" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -18,6 +21,8 @@ spec:
       labels:
         {{- include "relega.selectorLabels" . | nindent 8 }}
     spec:
+      serviceAccountName: {{ include "relega.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -69,8 +74,34 @@ spec:
               value: {{ .Values.cluster.dnsRefreshSecs | quote }}
             - name: RELEGA_CLUSTER_STARTUP_RETRIES
               value: {{ .Values.cluster.startupRetries | quote }}
+            - name: RELEGA_REQUIRE_EXISTING_DISK
+              value: {{ .Values.cluster.requireExistingDisk | quote }}
+            - name: RELEGA_WAL_STRIPES
+              value: {{ .Values.cluster.walStripes | default 0 | quote }}
+            - name: RELEGA_REDB_DURABILITY_MODE
+              value: {{ .Values.cluster.redbDurabilityMode | default "wal_backed_checkpoint" | quote }}
+            - name: RELEGA_MAX_PENDING_BYTES
+              value: {{ .Values.cluster.maxPendingBytes | default 33554432 | quote }}
+            - name: RELEGA_ENABLE_PRE_VOTE
+              value: {{ .Values.cluster.enablePreVote | quote }}
+            - name: RELEGA_DRAIN_GRACE_SECS
+              value: {{ .Values.cluster.drainGraceSecs | default 20 | quote }}
+            {{- if .Values.cluster.zone }}
+            - name: RELEGA_CLUSTER_ZONE
+              value: {{ .Values.cluster.zone | quote }}
+            {{- end }}
+            {{- if .Values.cluster.archive.enabled }}
+            - name: RELEGA_ARCHIVE_ENDPOINT
+              value: {{ .Values.cluster.archive.endpoint | quote }}
+            - name: RELEGA_ARCHIVE_BUCKET
+              value: {{ .Values.cluster.archive.bucket | quote }}
+            - name: RELEGA_ARCHIVE_REGION
+              value: {{ .Values.cluster.archive.region | quote }}
+            - name: RELEGA_ARCHIVE_PREFIX
+              value: {{ .Values.cluster.archive.prefix | quote }}
+            {{- end }}
             - name: RELEGA_TLS_SERVER_DNS_NAME
-              value: {{ .Values.cluster.mtls.serverDnsTemplate | quote }}
+              value: {{ include "relega.tlsServerDnsTemplate" . | quote }}
             - name: RELEGA_TLS_RELOAD_SECS
               value: {{ .Values.cluster.mtls.reloadSecs | default 5 | quote }}
             {{- if eq .Values.cluster.mtls.mode "csi" }}
@@ -107,10 +138,20 @@ spec:
                 name: {{ . | quote }}
             {{- end }}
           {{- end }}
+          {{- if .Values.probes.startup.enabled }}
+          startupProbe:
+            httpGet:
+              path: {{ .Values.probes.startup.path }}
+              port: {{ .Values.probes.port | default "inspect" }}
+            initialDelaySeconds: {{ .Values.probes.startup.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          {{- end }}
           livenessProbe:
             httpGet:
               path: {{ .Values.probes.livenessPath }}
-              port: http
+              port: {{ .Values.probes.port | default "inspect" }}
             initialDelaySeconds: {{ .Values.probes.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.timeoutSeconds }}
@@ -118,7 +159,7 @@ spec:
           readinessProbe:
             httpGet:
               path: {{ .Values.probes.readinessPath }}
-              port: http
+              port: {{ .Values.probes.port | default "inspect" }}
             initialDelaySeconds: {{ .Values.probes.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.timeoutSeconds }}
@@ -128,19 +169,12 @@ spec:
             preStop:
               exec:
                 command:
-                  - /bin/sh
-                  - -c
-                  - |
-                    AUTH_HEADER=""
-                    if [ -n "${RELEGA_INSPECT_TOKEN:-}" ]; then
-                      AUTH_HEADER="Authorization: Bearer ${RELEGA_INSPECT_TOKEN}"
-                    fi
-                    if [ -n "${AUTH_HEADER}" ]; then
-                      curl -fsS -X POST -H "${AUTH_HEADER}" "http://127.0.0.1:{{ .Values.service.inspectPort }}/_relega/cluster/drain" || true
-                    else
-                      curl -fsS -X POST "http://127.0.0.1:{{ .Values.service.inspectPort }}/_relega/cluster/drain" || true
-                    fi
-                    sleep {{ .Values.cluster.drainGraceSecs }}
+                  - /usr/local/bin/relega-app
+                  - --drain
+                  - --addr
+                  - "127.0.0.1:{{ .Values.service.inspectPort }}"
+                  - --grace-secs
+                  - "{{ .Values.cluster.drainGraceSecs }}"
           {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
@@ -169,12 +203,12 @@ spec:
               csi.cert-manager.io/duration: {{ .Values.cluster.mtls.csi.duration | quote }}
               csi.cert-manager.io/renew-before: {{ .Values.cluster.mtls.csi.renewBefore | quote }}
               csi.cert-manager.io/common-name: "${POD_NAME}.{{ .Values.cluster.clusterId }}.relega"
-              csi.cert-manager.io/dns-names: "${POD_NAME}.{{ include "relega.headlessServiceName" . }}.${POD_NAMESPACE}.svc.cluster.local"
+              csi.cert-manager.io/dns-names: "${POD_NAME}.{{ .Values.cluster.clusterId }}.relega,${POD_NAME}.{{ include "relega.headlessServiceName" . }}.${POD_NAMESPACE}.svc.cluster.local"
         {{- else if .Values.cluster.mtls.secretName }}
         - name: cluster-mtls
           secret:
             secretName: {{ .Values.cluster.mtls.secretName | quote }}
-            defaultMode: 0400
+            defaultMode: 0440
         {{- end }}
         {{- end }}
         {{- if not .Values.persistence.enabled }}
@@ -185,9 +219,39 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- if .Values.affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if eq .Values.podAntiAffinity "hard" }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  {{- include "relega.selectorLabels" . | nindent 18 }}
+              topologyKey: kubernetes.io/hostname
+      {{- else if eq .Values.podAntiAffinity "soft" }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "relega.selectorLabels" . | nindent 20 }}
+                topologyKey: kubernetes.io/hostname
+      {{- end }}
+      {{- if .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml .Values.topologySpreadConstraints | nindent 8 }}
+      {{- else }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "relega.selectorLabels" . | nindent 14 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

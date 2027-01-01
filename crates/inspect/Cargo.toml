@@ -26,13 +26,14 @@ relega-tokio = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
-tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
 http = "1"
 http-body-util = "0.1"
 pretty_assertions.workspace = true
+relega-cluster-net = { workspace = true, features = ["test-pki"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tower = "0.5"

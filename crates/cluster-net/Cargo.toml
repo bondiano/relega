@@ -19,10 +19,12 @@ workspace = true
 
 [features]
 default = []
+metrics = ["dep:metrics"]
 test-pki = ["dep:rcgen"]
 worker = ["dep:relega-core", "dep:relega-storage"]
 
 [dependencies]
+metrics = { workspace = true, optional = true }
 rcgen = { version = "0.14", optional = true }
 relega-cluster.workspace = true
 relega-core = { workspace = true, default-features = false, features = ["std"], optional = true }

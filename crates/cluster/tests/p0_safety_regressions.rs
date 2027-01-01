@@ -878,9 +878,11 @@ fn isolated_leader_must_not_serve_stale_read_after_new_leader_commits() {
                 && matches!(a, Action::ReadReady { read_id, at_slot: 1 } if read_id == warm)
         }));
         net.isolate(1);
-        net.propose(0, 2, Command::enqueue(key, 2, vec![2]));
-        net.advance(64);
-        assert!(net.take_observations().into_iter().any(|(_, w, a)| {
+        let cmd2 = Command::enqueue(key.clone(), 2, vec![2]);
+        net.propose(0, 2, cmd2.clone());
+        net.advance(20);
+        let first_obs = net.take_observations();
+        let mut committed_slot2 = first_obs.iter().any(|(_, w, a)| {
             w.node == 2
                 && matches!(
                     a,
@@ -891,7 +893,34 @@ fn isolated_leader_must_not_serve_stale_read_after_new_leader_commits() {
                         ..
                     }
                 )
-        }));
+        });
+        if leader_lease_ticks.is_some() {
+            // While follower holdoff for leader 1 is still active, node 2 MUST refuse self-election
+            // and emit `Action::Retry` rather than violating `LeaseSafety`!
+            assert!(
+                !committed_slot2
+                    && first_obs
+                        .iter()
+                        .any(|(_, w, a)| w.node == 2 && matches!(a, Action::Retry(_))),
+                "follower must honor its own follower_lease_until holdoff before self-electing"
+            );
+            // Once holdoff expires, retrying the proposal on node 2 elects cleanly and commits slot 2.
+            net.propose(0, 2, cmd2);
+            net.advance(64);
+            committed_slot2 = net.take_observations().into_iter().any(|(_, w, a)| {
+                w.node == 2
+                    && matches!(
+                        a,
+                        Action::Applied {
+                            local: true,
+                            slot: 2,
+                            outcome: Outcome::Admitted(2),
+                            ..
+                        }
+                    )
+            });
+        }
+        assert!(committed_slot2);
 
         // The second read starts strictly after the new write completed: by follower holdoff
         // invariant, old leader 1's lease is guaranteed expired -> MUST NOT return stale slot 1!

@@ -4031,6 +4031,26 @@ name = "relega-cluster"
 version = "0.4.0"
 
 [[package]]
+name = "relega-cluster-archive-s3"
+version = "0.4.0"
+dependencies = [
+ "hmac",
+ "pretty_assertions",
+ "relega-cluster-net",
+ "relega-cluster-store",
+ "relega-core",
+ "relega-storage",
+ "reqwest",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "relega-cluster-discord"
 version = "0.4.0"
 dependencies = [
@@ -4051,6 +4071,7 @@ dependencies = [
 name = "relega-cluster-net"
 version = "0.4.0"
 dependencies = [
+ "metrics",
  "pretty_assertions",
  "rcgen",
  "relega-cluster",
@@ -4076,6 +4097,7 @@ dependencies = [
 name = "relega-cluster-store"
 version = "0.4.0"
 dependencies = [
+ "metrics",
  "pretty_assertions",
  "rcgen",
  "redb",

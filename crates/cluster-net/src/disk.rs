@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::telemetry::record_wal_fsync;
+
 use relega_cluster::codec::{
     CodecError, DEFAULT_MAX_BYTES, WAL_MAGIC, WAL_VERSION, crc32, decode_durable, decode_wal_frame,
     encode_durable, encode_wal_frame,
@@ -852,6 +854,7 @@ pub struct NodeGroupWal {
     segment_max_bytes: u64,
     fs_override: Option<Arc<dyn ClusterFs>>,
     tmp_seq: AtomicU64,
+    sync_count: AtomicU64,
     state: Mutex<GroupWalState>,
 }
 
@@ -1169,6 +1172,7 @@ impl NodeGroupWal {
                 segment_max_bytes: segment_max_bytes.max(64 * 1024),
                 fs_override,
                 tmp_seq,
+                sync_count: AtomicU64::new(0),
                 state: Mutex::new(GroupWalState {
                     active_seg_id,
                     active_path,
@@ -1191,6 +1195,12 @@ impl NodeGroupWal {
             .unwrap_or_else(PoisonError::into_inner)
             .active_path
             .clone()
+    }
+
+    /// Total durable `fsync`/`F_FULLFSYNC` barriers issued by this group WAL since open.
+    #[must_use]
+    pub fn sync_count(&self) -> u64 {
+        self.sync_count.load(Ordering::Relaxed)
     }
 
     /// Total bytes across all live (active + closed) segments on disk.
@@ -1347,6 +1357,7 @@ impl NodeGroupWal {
         if let Some(ref cfs) = self.fs_override {
             if needs_sync {
                 cfs.append_and_sync(&guard.active_path, &combined)?;
+                self.sync_count.fetch_add(1, Ordering::Relaxed);
             } else {
                 cfs.append_nosync(&guard.active_path, &combined)?;
             }
@@ -1354,7 +1365,11 @@ impl NodeGroupWal {
             let prev_pos = file.stream_position()?;
             let write_res = file.write_all(&combined).and_then(|()| {
                 if needs_sync {
-                    sync_file_durable(file)
+                    let r = sync_file_durable(file);
+                    if r.is_ok() {
+                        self.sync_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    r
                 } else {
                     Ok(())
                 }
@@ -1463,6 +1478,158 @@ impl DynamicShardCatalog {
     }
 }
 
+/// Striped group-commit WAL fanning shards across `wal_stripes` independent [`NodeGroupWal`]
+/// files and OS threads (`shard % wal_stripes`) so multi-shard NVMe/disk sync bandwidth scales
+/// horizontally while still coalescing sibling shards within each stripe.
+#[derive(Debug)]
+pub struct StripedGroupWal {
+    stripes: Vec<Arc<NodeGroupWal>>,
+    legacy: Option<Arc<NodeGroupWal>>,
+}
+
+impl StripedGroupWal {
+    /// Default stripe count: `min(available_parallelism, 4)` on Linux/Unix `NVMe` multi-queue
+    /// filesystems; `1` on macOS where APFS `F_FULLFSYNC` enforces a global drive cache barrier
+    /// so coalescing all shards into one group-commit stripe avoids N-way SSD barrier contention.
+    #[must_use]
+    pub fn default_stripes() -> usize {
+        #[cfg(target_os = "macos")]
+        {
+            1
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            thread::available_parallelism()
+                .map_or(2, usize::from)
+                .clamp(1, 4)
+        }
+    }
+
+    /// True if any striped or legacy unstriped group WAL files exist for `node` in `dir`.
+    #[must_use]
+    pub fn exists_in_dir(dir: &Path, node: NodeId, fs_override: Option<&dyn ClusterFs>) -> bool {
+        let prefix = format!("node_{node}_group");
+        let entries = match fs_override {
+            Some(cfs) => cfs.list_dir(dir).unwrap_or_default(),
+            None => fs::read_dir(dir)
+                .map(|rd| rd.flatten().map(|e| e.path()).collect())
+                .unwrap_or_default(),
+        };
+        entries.into_iter().any(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with(&prefix))
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("wal"))
+        })
+    }
+
+    /// Open or create `stripe_count` independent segmented WAL stripes for `node` in `dir`,
+    /// replaying all stripe segments (plus any legacy unstriped `node_{node}_group*.wal`
+    /// segments for seamless rolling upgrade!).
+    pub fn open_with_fs(
+        dir: impl AsRef<Path>,
+        node: NodeId,
+        stripe_count: usize,
+        fs_override: Option<Arc<dyn ClusterFs>>,
+    ) -> Result<(Self, BTreeMap<usize, Vec<WalDelta>>), DiskError> {
+        let dir = dir.as_ref();
+        let count = stripe_count.clamp(1, 8);
+        let mut combined: BTreeMap<usize, Vec<WalDelta>> = BTreeMap::new();
+
+        if count == 1 {
+            let (single, deltas) = NodeGroupWal::open_with_fs(dir, node, fs_override)?;
+            return Ok((
+                Self {
+                    stripes: vec![Arc::new(single)],
+                    legacy: None,
+                },
+                deltas,
+            ));
+        }
+
+        let legacy = if NodeGroupWal::exists_in_dir(dir, node, fs_override.as_deref()) {
+            let (leg, leg_deltas) = NodeGroupWal::open_with_fs(dir, node, fs_override.clone())?;
+            for (shard, mut list) in leg_deltas {
+                combined.entry(shard).or_default().append(&mut list);
+            }
+            Some(Arc::new(leg))
+        } else {
+            None
+        };
+
+        let mut stripes = Vec::with_capacity(count);
+        for k in 0..count {
+            let (wal, deltas) = NodeGroupWal::open_stripe_with_fs(
+                dir,
+                node,
+                Some(k),
+                GROUP_WAL_SEGMENT_MAX_BYTES,
+                fs_override.clone(),
+            )?;
+            for (shard, mut list) in deltas {
+                combined.entry(shard).or_default().append(&mut list);
+            }
+            stripes.push(Arc::new(wal));
+        }
+        Ok((Self { stripes, legacy }, combined))
+    }
+
+    /// Number of active WAL stripes (`>= 1`).
+    #[must_use]
+    pub fn stripe_count(&self) -> usize {
+        self.stripes.len()
+    }
+
+    /// Borrow all underlying stripe WAL handles.
+    #[must_use]
+    pub fn stripes(&self) -> &[Arc<NodeGroupWal>] {
+        &self.stripes
+    }
+
+    /// Return the stripe WAL owning `shard`.
+    #[must_use]
+    pub fn stripe_for(&self, shard: usize) -> &Arc<NodeGroupWal> {
+        &self.stripes[shard % self.stripes.len()]
+    }
+
+    /// Replay all uncompacted deltas for `shard` across legacy and stripe segments.
+    pub fn replay_shard(&self, shard: usize) -> Result<Vec<WalDelta>, DiskError> {
+        let mut out = Vec::new();
+        if let Some(ref leg) = self.legacy {
+            out.extend(leg.replay_shard(shard)?);
+        }
+        out.extend(self.stripe_for(shard).replay_shard(shard)?);
+        Ok(out)
+    }
+
+    /// Notify that `shard` compacted its `.snap` image so eligible WAL segments are reaped.
+    pub fn on_shard_compacted(&self, shard: usize) -> Result<usize, DiskError> {
+        let mut removed = self.stripe_for(shard).on_shard_compacted(shard)?;
+        if let Some(ref leg) = self.legacy {
+            removed += leg.on_shard_compacted(shard)?;
+        }
+        Ok(removed)
+    }
+
+    /// Total durable `fsync`/`F_FULLFSYNC` barriers across all stripes of this group WAL.
+    #[must_use]
+    pub fn sync_count(&self) -> u64 {
+        self.stripes.iter().map(|s| s.sync_count()).sum()
+    }
+
+    /// Total bytes across all live segments of all stripes.
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        let mut total: u64 = self.stripes.iter().map(|s| s.total_bytes()).sum();
+        if let Some(ref leg) = self.legacy {
+            total = total.saturating_add(leg.total_bytes());
+        }
+        total
+    }
+}
+
 /// Job submitted by a shard runner to the shared [`DiskWriterPool`].
 pub(crate) struct DiskPoolJob {
     pub(crate) shard: usize,
@@ -1473,17 +1640,14 @@ pub(crate) struct DiskPoolJob {
     pub(crate) done_tx: tokio_mpsc::UnboundedSender<Event>,
 }
 
-/// Shared bounded OS writer pool for multi-shard WAL group commits.
-///
-/// Maps each shard deterministically to worker `shard % threads` so strict per-shard FIFO
-/// persistence order is preserved without spawning an OS blocking thread per shard, and
-/// coalesces back-to-back incremental WAL jobs for the same shard into one `write_all` + one
-/// durable sync (`persist_wal_group`).
+/// Shared bounded OS writer pool for multi-shard WAL group commits and isolated background
+/// compaction (`ReplaceImage`).
 pub struct DiskWriterPool {
     senders: RwLock<Vec<std_mpsc::Sender<DiskPoolJob>>>,
+    compact_sender: RwLock<Option<std_mpsc::Sender<DiskPoolJob>>>,
     handles: Mutex<Vec<JoinHandle<()>>>,
     inline_mode: bool,
-    inline_group_wal: Option<Arc<NodeGroupWal>>,
+    inline_group_wal: Option<Arc<StripedGroupWal>>,
 }
 
 impl fmt::Debug for DiskWriterPool {
@@ -1511,8 +1675,21 @@ impl DiskWriterPool {
     /// simulations (such as `turmoil` + custom [`ClusterFs`]).
     #[must_use]
     pub fn inline(group_wal: Option<&Arc<NodeGroupWal>>) -> Self {
+        let striped = group_wal.map(|g| {
+            Arc::new(StripedGroupWal {
+                stripes: vec![Arc::clone(g)],
+                legacy: None,
+            })
+        });
+        Self::inline_striped(striped.as_ref())
+    }
+
+    /// Create an inline, zero-thread disk writer pool backed by an optional [`StripedGroupWal`].
+    #[must_use]
+    pub fn inline_striped(group_wal: Option<&Arc<StripedGroupWal>>) -> Self {
         Self {
             senders: RwLock::new(Vec::new()),
+            compact_sender: RwLock::new(None),
             handles: Mutex::new(Vec::new()),
             inline_mode: true,
             inline_group_wal: group_wal.cloned(),
@@ -1523,45 +1700,69 @@ impl DiskWriterPool {
     /// so all hosted shards coalesce into one `write_all` + one hardware `fsync` barrier.
     #[must_use]
     pub fn new_with_group_wal(threads: usize, group_wal: Option<&Arc<NodeGroupWal>>) -> Self {
-        let count = if group_wal.is_some() {
-            1
-        } else {
-            threads.max(1)
-        };
+        let striped = group_wal.map(|g| {
+            Arc::new(StripedGroupWal {
+                stripes: vec![Arc::clone(g)],
+                legacy: None,
+            })
+        });
+        Self::new_with_striped_group_wal(threads, striped.as_ref())
+    }
+
+    /// Start a shared disk writer pool backed by a [`StripedGroupWal`] (one hot OS thread per
+    /// stripe + one dedicated background OS thread for `ReplaceImage` compactions so heavy
+    /// snapshot rewrites NEVER stall hot `Vote`/`ReserveBallot` writes).
+    #[must_use]
+    pub fn new_with_striped_group_wal(
+        threads: usize,
+        striped_wal: Option<&Arc<StripedGroupWal>>,
+    ) -> Self {
+        Self::new_with_striped_group_wal_shards(threads, striped_wal, 64)
+    }
+
+    /// Start a shared disk writer pool backed by a [`StripedGroupWal`], sizing each stripe's
+    /// group-commit coalesce target to `hosted_shards / stripes` so multi-shard waves flush
+    /// immediately once every hosted shard on the stripe joins the batch.
+    #[must_use]
+    pub fn new_with_striped_group_wal_shards(
+        threads: usize,
+        striped_wal: Option<&Arc<StripedGroupWal>>,
+        hosted_shards: usize,
+    ) -> Self {
+        let count = striped_wal.map_or_else(|| threads.max(1), |s| s.stripe_count());
+        let shards_per_stripe = hosted_shards.div_ceil(count).clamp(2, 64);
         let mut senders = Vec::with_capacity(count);
-        let mut handles = Vec::with_capacity(count);
+        let mut handles = Vec::with_capacity(count + 1);
         for idx in 0..count {
             let (tx, rx) = std_mpsc::channel::<DiskPoolJob>();
-            let gwal = group_wal.cloned();
+            let gwal = striped_wal.map(|s| Arc::clone(&s.stripes[idx]));
             let handle = thread::Builder::new()
                 .name(format!("relega-disk-{idx}"))
-                .spawn(move || run_disk_pool_worker(&rx, gwal.as_deref()))
+                .spawn(move || run_disk_pool_worker(&rx, gwal.as_deref(), shards_per_stripe))
                 .expect("spawn disk writer thread");
             senders.push(tx);
             handles.push(handle);
         }
+        let (compact_tx, compact_rx) = std_mpsc::channel::<DiskPoolJob>();
+        let compact_wal = striped_wal.cloned();
+        let compact_handle = thread::Builder::new()
+            .name(String::from("relega-compact"))
+            .spawn(move || run_compaction_worker(&compact_rx, compact_wal.as_deref()))
+            .expect("spawn disk compaction thread");
+        handles.push(compact_handle);
         Self {
             senders: RwLock::new(senders),
+            compact_sender: RwLock::new(Some(compact_tx)),
             handles: Mutex::new(handles),
             inline_mode: false,
             inline_group_wal: None,
         }
     }
 
-    /// Default pool size (`1` on macOS so multi-shard `F_FULLFSYNC` drive barriers coalesce
-    /// into a single hardware cache flush; `min(available_parallelism, 4)` on Linux/others).
+    /// Default pool size (`min(available_parallelism, 4)`).
     #[must_use]
     pub fn default_threads() -> usize {
-        #[cfg(target_os = "macos")]
-        {
-            1
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            thread::available_parallelism()
-                .map_or(2, usize::from)
-                .clamp(1, 4)
-        }
+        StripedGroupWal::default_stripes()
     }
 
     pub(crate) fn submit(&self, job: DiskPoolJob) -> bool {
@@ -1570,8 +1771,9 @@ impl DiskWriterPool {
                 job.crash_point.is_none() && !matches!(job.delta, WalDelta::ReplaceImage(_));
             if is_groupable {
                 if let Some(ref gwal) = self.inline_group_wal {
+                    let stripe = gwal.stripe_for(job.shard);
                     let mut one = vec![job];
-                    flush_group_wal_batch(gwal, &mut one);
+                    flush_group_wal_batch(stripe, &mut one);
                     return true;
                 }
                 let mut groups = BTreeMap::new();
@@ -1592,6 +1794,16 @@ impl DiskWriterPool {
             let _ = job.done_tx.send(ev);
             return true;
         }
+        if matches!(job.delta, WalDelta::ReplaceImage(_)) {
+            let guard = self
+                .compact_sender
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(ref tx) = *guard {
+                return tx.send(job).is_ok();
+            }
+            return false;
+        }
         let guard = self.senders.read().unwrap_or_else(PoisonError::into_inner);
         if guard.is_empty() {
             return false;
@@ -1603,11 +1815,36 @@ impl DiskWriterPool {
     /// Close worker channels and join all OS threads cleanly on node shutdown.
     pub fn shutdown(&self) {
         let senders = mem::take(&mut *self.senders.write().unwrap_or_else(PoisonError::into_inner));
+        let compact = self
+            .compact_sender
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         drop(senders);
+        drop(compact);
         let handles = mem::take(&mut *self.handles.lock().unwrap_or_else(PoisonError::into_inner));
         for handle in handles {
             let _ = handle.join();
         }
+    }
+}
+
+fn run_compaction_worker(
+    rx: &std_mpsc::Receiver<DiskPoolJob>,
+    group_wal: Option<&StripedGroupWal>,
+) {
+    while let Ok(job) = rx.recv() {
+        let is_replace = matches!(job.delta, WalDelta::ReplaceImage(_));
+        let ev = match job.store.persist(&job.delta, job.crash_point) {
+            Ok(_) => {
+                if is_replace && let Some(gwal) = group_wal {
+                    let _ = gwal.on_shard_compacted(job.shard);
+                }
+                Event::Persisted(job.id)
+            }
+            Err(_) => Event::StorageFailed(job.id),
+        };
+        let _ = job.done_tx.send(ev);
     }
 }
 
@@ -1737,10 +1974,14 @@ fn flush_group_wal_batch(gwal: &NodeGroupWal, jobs: &mut Vec<DiskPoolJob>) {
     }
 }
 
-fn run_disk_pool_worker(rx: &std_mpsc::Receiver<DiskPoolJob>, group_wal: Option<&NodeGroupWal>) {
-    const MAX_DRAIN: usize = 256;
-    const GROUP_WAL_COALESCE_TARGET: usize = 8;
-    const GROUP_WAL_COALESCE_WINDOW: Duration = Duration::from_micros(1_200);
+fn run_disk_pool_worker(
+    rx: &std_mpsc::Receiver<DiskPoolJob>,
+    group_wal: Option<&NodeGroupWal>,
+    coalesce_target: usize,
+) {
+    const MAX_DRAIN: usize = 512;
+    const GROUP_WAL_COALESCE_MAX: Duration = Duration::from_micros(2_000);
+    const GROUP_WAL_COALESCE_IDLE_GAP: Duration = Duration::from_micros(600);
     let mut batch: Vec<DiskPoolJob> = Vec::with_capacity(MAX_DRAIN);
     let mut groups: BTreeMap<usize, Vec<DiskPoolJob>> = BTreeMap::new();
     let mut gwal_jobs: Vec<DiskPoolJob> = Vec::with_capacity(MAX_DRAIN);
@@ -1748,28 +1989,47 @@ fn run_disk_pool_worker(rx: &std_mpsc::Receiver<DiskPoolJob>, group_wal: Option<
     while let Ok(first) = rx.recv() {
         let first_groupable =
             first.crash_point.is_none() && !matches!(first.delta, WalDelta::ReplaceImage(_));
+        let mut sync_jobs = usize::from(delta_needs_durable_sync(&first.delta));
         batch.push(first);
         while batch.len() < MAX_DRAIN {
             match rx.try_recv() {
-                Ok(more) => batch.push(more),
+                Ok(more) => {
+                    if delta_needs_durable_sync(&more.delta) {
+                        sync_jobs += 1;
+                    }
+                    batch.push(more);
+                }
                 Err(_) => break,
             }
         }
-        // When multiplexing multiple shards onto one shared NodeGroupWal, wait up to ~1.2 ms
-        // for sibling shards in the same burst so all hosted shards share ONE F_FULLFSYNC.
-        if group_wal.is_some() && first_groupable && batch.len() < GROUP_WAL_COALESCE_TARGET {
-            let deadline = Instant::now() + GROUP_WAL_COALESCE_WINDOW;
-            while batch.len() < GROUP_WAL_COALESCE_TARGET {
+        // Only apply the adaptive inter-arrival coalesce window when multiplexing multiple shards
+        // onto a shared `NodeGroupWal` AND at least one job requires a hardware fsync
+        // (`sync_jobs > 0`). Breaks immediately on reaching `coalesce_target`, after an idle
+        // gap (`450 us`) with no new shard arrivals (critical on followers once a leader's TCP
+        // burst lands), or at the hard ceiling (`3 ms`). Single-shard nodes and non-sync
+        // `WalDelta::Commit` batches flush IMMEDIATELY with 0 ms delay.
+        if group_wal.is_some() && first_groupable && sync_jobs > 0 && sync_jobs < coalesce_target {
+            let deadline = Instant::now() + GROUP_WAL_COALESCE_MAX;
+            while sync_jobs < coalesce_target && batch.len() < MAX_DRAIN {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
                     break;
                 }
-                match rx.recv_timeout(rem) {
+                let wait = rem.min(GROUP_WAL_COALESCE_IDLE_GAP);
+                match rx.recv_timeout(wait) {
                     Ok(more) => {
+                        if delta_needs_durable_sync(&more.delta) {
+                            sync_jobs += 1;
+                        }
                         batch.push(more);
                         while batch.len() < MAX_DRAIN {
                             match rx.try_recv() {
-                                Ok(extra) => batch.push(extra),
+                                Ok(extra) => {
+                                    if delta_needs_durable_sync(&extra.delta) {
+                                        sync_jobs += 1;
+                                    }
+                                    batch.push(extra);
+                                }
                                 Err(_) => break,
                             }
                         }
@@ -1851,14 +2111,15 @@ fn open_wal_rw(path: &Path) -> Result<File, DiskError> {
 }
 
 fn sync_file_durable(file: &File) -> io::Result<()> {
+    let started = Instant::now();
     #[cfg(target_os = "macos")]
-    {
-        file.sync_all()
-    }
+    let res = file.sync_all();
     #[cfg(not(target_os = "macos"))]
-    {
-        file.sync_data()
+    let res = file.sync_data();
+    if res.is_ok() {
+        record_wal_fsync(started.elapsed());
     }
+    res
 }
 
 fn append_frame_or_rewind(file: &mut File, frame: &[u8]) -> Result<(), DiskError> {

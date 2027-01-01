@@ -386,6 +386,17 @@ pub enum Command {
         /// Exclusive dead-letter ID threshold below which entries are removed.
         up_to_id_exclusive: u64,
     },
+    /// Register a non-voting Learner replica that receives active `Learn`/`LearnRange` replication
+    /// without counting toward consensus quorums until promoted via `ReconfigureJoint`.
+    AddLearner {
+        /// Non-zero node ID to add as a non-voting learner.
+        node: NodeId,
+    },
+    /// Remove a previously registered non-voting Learner replica.
+    RemoveLearner {
+        /// Node ID to remove from the learner set.
+        node: NodeId,
+    },
 }
 
 impl Command {
@@ -542,6 +553,10 @@ pub enum Outcome {
     OpaqueApplied,
     /// Number of dead-letter entries removed by [`Command::PurgeDeadLetters`].
     DeadLettersPurged(u64),
+    /// Non-voting learner `NodeId` was added to active log replication.
+    LearnerAdded(NodeId),
+    /// Non-voting learner `NodeId` was removed from active log replication.
+    LearnerRemoved(NodeId),
     /// No state change.
     Rejected(Rejection),
 }
@@ -946,6 +961,7 @@ pub struct Machine {
     scope: ReceiptScope,
     config_version: u64,
     config: VoterConfig,
+    learners: BTreeSet<NodeId>,
     chats: BTreeMap<ChatKey, Chat>,
     receipts: BTreeMap<ReceiptId, Receipt>,
 }
@@ -1022,6 +1038,7 @@ impl Machine {
             scope,
             config_version,
             config,
+            learners: BTreeSet::new(),
             chats: BTreeMap::new(),
             receipts: BTreeMap::new(),
         }
@@ -1038,6 +1055,7 @@ impl Machine {
         scope: ReceiptScope,
         config_version: u64,
         config: VoterConfig,
+        learners: BTreeSet<NodeId>,
         chats: BTreeMap<ChatKey, Chat>,
         receipts: BTreeMap<ReceiptId, Receipt>,
     ) -> Self {
@@ -1048,6 +1066,7 @@ impl Machine {
             scope,
             config_version,
             config,
+            learners,
             chats,
             receipts,
         }
@@ -1094,6 +1113,12 @@ impl Machine {
         &self.config
     }
 
+    /// Active non-voting learner node IDs receiving active log replication.
+    #[must_use]
+    pub const fn learners(&self) -> &BTreeSet<NodeId> {
+        &self.learners
+    }
+
     /// Number of admission receipts currently retained in this partition.
     #[must_use]
     pub fn receipt_count(&self) -> usize {
@@ -1120,6 +1145,10 @@ impl Machine {
     }
 
     /// Apply one chosen command in log order. No user code runs during replay.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single exhaustive deterministic transition table over all Command variants"
+    )]
     pub fn apply(&mut self, command: &Command) -> Outcome {
         let (key, owner) = match command {
             Command::Barrier => return Outcome::Barrier,
@@ -1145,6 +1174,19 @@ impl Machine {
                 return self.reconfigure_joint(new_voters);
             }
             Command::ReconfigureFinalize => return self.reconfigure_finalize(),
+            Command::AddLearner { node } => {
+                if *node == 0 || self.config.is_member(*node) {
+                    return Outcome::Rejected(Rejection::Stale);
+                }
+                self.learners.insert(*node);
+                return Outcome::LearnerAdded(*node);
+            }
+            Command::RemoveLearner { node } => {
+                if self.learners.remove(node) {
+                    return Outcome::LearnerRemoved(*node);
+                }
+                return Outcome::Rejected(Rejection::Stale);
+            }
             Command::PruneReceipts {
                 bot,
                 entity,
@@ -1337,6 +1379,8 @@ impl Machine {
             Command::Barrier
             | Command::ReconfigureJoint { .. }
             | Command::ReconfigureFinalize
+            | Command::AddLearner { .. }
+            | Command::RemoveLearner { .. }
             | Command::PruneReceipts { .. }
             | Command::Batch(_)
             | Command::AtomicBatch(_)
@@ -1351,6 +1395,9 @@ impl Machine {
         let VoterConfig::Single(old) = &self.config else {
             return Outcome::Rejected(Rejection::Stale);
         };
+        for &voter in new_voters {
+            self.learners.remove(&voter);
+        }
         self.config = VoterConfig::joint(old.clone(), new_voters.to_vec());
         self.config_version = self.config_version.saturating_add(1);
         Outcome::Reconfigured {
@@ -1362,6 +1409,9 @@ impl Machine {
         let VoterConfig::Joint { new, .. } = &self.config else {
             return Outcome::Rejected(Rejection::Stale);
         };
+        for &voter in new {
+            self.learners.remove(&voter);
+        }
         self.config = VoterConfig::single(new.clone());
         self.config_version = self.config_version.saturating_add(1);
         Outcome::Reconfigured {

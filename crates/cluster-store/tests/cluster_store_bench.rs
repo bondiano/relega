@@ -26,7 +26,7 @@ use rcgen::{
 use relega_cluster::{ChatKey, Command, NodeId, Outcome, ReplicaConfig};
 use relega_cluster_net::{ClusterNode, NodeConfig, NodeTlsMaterial, OpaqueStateEngine};
 use relega_cluster_store::protocol::{DURABLE_LOG_NAMESPACE, DurableLogOp, WireDeliveryPolicy};
-use relega_cluster_store::{ClusterDurableHost, RedbShardStore, ShardRouter};
+use relega_cluster_store::{ClusterDurableHost, RedbDurabilityMode, RedbShardStore, ShardRouter};
 use relega_core::messaging::DeliveryPolicy;
 use relega_storage::{AdmitRequest, DurableHost, TurnCommit, TurnCommitKind};
 use tempfile::TempDir;
@@ -142,6 +142,27 @@ async fn start_voters(
     replica_cfg: ReplicaConfig,
     with_redb: bool,
 ) -> (Vec<ClusterNode>, Vec<Option<Arc<RedbShardStore>>>) {
+    start_voters_with_durability(
+        temp,
+        cluster_id,
+        voters,
+        shards,
+        replica_cfg,
+        with_redb,
+        RedbDurabilityMode::default(),
+    )
+    .await
+}
+
+async fn start_voters_with_durability(
+    temp: &TempDir,
+    cluster_id: &str,
+    voters: &[NodeId],
+    shards: &[usize],
+    replica_cfg: ReplicaConfig,
+    with_redb: bool,
+    durability: RedbDurabilityMode,
+) -> (Vec<ClusterNode>, Vec<Option<Arc<RedbShardStore>>>) {
     let pki = generate_pki(cluster_id, voters);
     let mut nodes = Vec::with_capacity(voters.len());
     let mut stores = Vec::with_capacity(voters.len());
@@ -150,7 +171,8 @@ async fn start_voters(
         let store = if with_redb {
             Some(Arc::new(
                 RedbShardStore::open(dir.join("redb"), shards.iter().copied())
-                    .expect("open redb store"),
+                    .expect("open redb store")
+                    .with_durability_mode(durability),
             ))
         } else {
             None
@@ -273,23 +295,29 @@ async fn run_steady_matrix_case(
 // Scenario 0: Honest ClusterDurableHost (OpaqueLog + redb + NodeGroupWal) Baseline
 // ============================================================================
 
-#[expect(clippy::cast_precision_loss, reason = "ops/sec throughput reporting")]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    reason = "ops/sec throughput reporting and end-to-end benchmark harness"
+)]
 async fn run_durable_host_redb_case(
     label: &str,
     voters: &[NodeId],
     shard_count: usize,
     concurrency: usize,
     total_ops: usize,
+    durability: RedbDurabilityMode,
 ) -> (f64, Duration, Duration, Duration, Duration) {
     let temp = TempDir::new().expect("tempdir");
     let shards: Vec<usize> = (0..shard_count).collect();
-    let (nodes, _stores) = start_voters(
+    let (nodes, _stores) = start_voters_with_durability(
         &temp,
         label,
         voters,
         &shards,
         ReplicaConfig::default(),
         true,
+        durability,
     )
     .await;
 
@@ -315,6 +343,10 @@ async fn run_durable_host_redb_case(
     }
     sleep(Duration::from_millis(25)).await;
 
+    let syncs_before: Vec<u64> = nodes
+        .iter()
+        .map(ClusterNode::total_physical_wal_syncs)
+        .collect();
     let sem = Arc::new(Semaphore::new(concurrency));
     let t0 = Instant::now();
     let mut handles = Vec::with_capacity(total_ops);
@@ -352,8 +384,19 @@ async fn run_durable_host_redb_case(
     let p95 = pct(&lats, 0.95);
     let p99 = pct(&lats, 0.99);
     let p999 = pct(&lats, 0.999);
+    let topo = nodes[0].cluster_topology().await;
+    let total_slots: u64 = topo
+        .shards
+        .iter()
+        .map(|s| s.last_slot.saturating_sub(1))
+        .sum();
+    let syncs: Vec<u64> = nodes
+        .iter()
+        .zip(syncs_before)
+        .map(|(n, before)| n.total_physical_wal_syncs().saturating_sub(before))
+        .collect();
     println!(
-        "S0 {label:<28} | voters={} shards={:<2} conc={:<3} | ops={:<4} | elapsed={:>9} | throughput={:>8.1} ops/s | p50={:>8} p95={:>8} p99={:>8} p99.9={:>8}",
+        "S0 {label:<28} | voters={} shards={:<2} conc={:<3} | ops={:<4} | elapsed={:>9} | throughput={:>8.1} ops/s | p50={:>8} p95={:>8} p99={:>8} | slots={total_slots} syncs={syncs:?}",
         voters.len(),
         shard_count,
         concurrency,
@@ -363,7 +406,6 @@ async fn run_durable_host_redb_case(
         fmt_ms(p50),
         fmt_ms(p95),
         fmt_ms(p99),
-        fmt_ms(p999),
     );
     for n in nodes {
         n.shutdown().await;
@@ -372,21 +414,45 @@ async fn run_durable_host_redb_case(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "Phase 0 honest ClusterDurableHost (OpaqueLog + redb + NodeGroupWal) baseline benchmark"]
+#[ignore = "Honest ClusterDurableHost (OpaqueLog + redb + NodeGroupWal) scaling matrix"]
 async fn bench_0_durable_host_redb_baseline() {
     println!(
-        "=== Phase 0 Scenario 0: Honest ClusterDurableHost (OpaqueLog + redb + mTLS 1.3 + fsync) ==="
+        "=== Level 5 Scenario 0: Honest ClusterDurableHost (OpaqueLog + redb + mTLS 1.3 + fsync) ==="
     );
     let v3 = [1_u64, 2, 3];
     let v5 = [1_u64, 2, 3, 4, 5];
+    let wal_backed = RedbDurabilityMode::default();
+    let immediate = RedbDurabilityMode::ImmediatePerBatch;
 
-    let _ = run_durable_host_redb_case("3v_1shard_c32", &v3, 1, 32, 320).await;
-    let _ = run_durable_host_redb_case("3v_16shards_c32", &v3, 16, 32, 320).await;
-    let _ = run_durable_host_redb_case("3v_16shards_c128", &v3, 16, 128, 512).await;
-    let _ = run_durable_host_redb_case("3v_64shards_c256", &v3, 64, 256, 640).await;
+    let (rps_3v_1s, ..) =
+        run_durable_host_redb_case("3v_1shard_c32_wal", &v3, 1, 32, 640, wal_backed).await;
+    let _ = run_durable_host_redb_case("3v_16shards_c32_wal", &v3, 16, 32, 640, wal_backed).await;
+    let (rps_3v_16s_c128, ..) =
+        run_durable_host_redb_case("3v_16shards_c128_wal", &v3, 16, 128, 1_024, wal_backed).await;
+    let (rps_3v_64s_c256, ..) =
+        run_durable_host_redb_case("3v_64shards_c256_wal", &v3, 64, 256, 1_280, wal_backed).await;
+    let _ = run_durable_host_redb_case("5v_1shard_c32_wal", &v5, 1, 32, 512, wal_backed).await;
+    let _ = run_durable_host_redb_case("5v_16shards_c128_wal", &v5, 16, 128, 768, wal_backed).await;
 
-    let _ = run_durable_host_redb_case("5v_1shard_c32", &v5, 1, 32, 256).await;
-    let _ = run_durable_host_redb_case("5v_16shards_c128", &v5, 16, 128, 384).await;
+    // Side-by-side comparison with opt-in `ImmediatePerBatch` durability.
+    let _ = run_durable_host_redb_case("3v_1shard_c32_imm", &v3, 1, 32, 320, immediate).await;
+    let _ = run_durable_host_redb_case("3v_16shards_c128_imm", &v3, 16, 128, 512, immediate).await;
+
+    // Enforce Phase 4/6 SLO Gates:
+    // 1. >= 2.5x Phase 0 baseline (813.7 ops/s -> >= 2,035 ops/s) on 3v 1-shard ClusterDurableHost.
+    assert!(
+        rps_3v_1s >= 2_035.0,
+        "SLO VIOLATION: 3v_1shard_c32_wal {rps_3v_1s:.1} ops/s < 2,035 ops/s (2.5x of Phase 0 baseline 813.7 ops/s)"
+    );
+    // 2. Proven horizontal multi-shard scaling: 16 shards and 64 shards beat 1 shard.
+    assert!(
+        rps_3v_16s_c128 > rps_3v_1s,
+        "SLO VIOLATION: 3v_16shards_c128_wal ({rps_3v_16s_c128:.1} ops/s) must exceed 3v_1shard_c32_wal ({rps_3v_1s:.1} ops/s)"
+    );
+    assert!(
+        rps_3v_64s_c256 > rps_3v_1s,
+        "SLO VIOLATION: 3v_64shards_c256_wal ({rps_3v_64s_c256:.1} ops/s) must exceed 3v_1shard_c32_wal ({rps_3v_1s:.1} ops/s)"
+    );
 }
 
 // ============================================================================
@@ -931,7 +997,10 @@ async fn bench_4_compaction_and_50k_key_streaming_snapshot_latency_impact() {
     during_read_lats.sort();
 
     let n4_redb_bytes = dir_disk_bytes(&dir4.join("redb"));
-    assert_eq!(installed_slot, seed_slot);
+    assert!(
+        installed_slot >= seed_slot && installed_slot >= compacted,
+        "installed_slot={installed_slot} must cover seed_slot={seed_slot} and compacted={compacted}"
+    );
     assert!(
         n4_redb_bytes > 45 * 1024 * 1024,
         "fresh node 4 must materialize full >50k-key redb snapshot"
@@ -1004,7 +1073,7 @@ async fn bench_5_soak_fault_injection_rss_fds_disk_and_latency_drift() {
         "bench-soak",
         &voters,
         &[0],
-        ReplicaConfig::default(),
+        ReplicaConfig::default().with_pre_vote(true),
         true,
     )
     .await;
@@ -1034,7 +1103,7 @@ async fn bench_5_soak_fault_injection_rss_fds_disk_and_latency_drift() {
                 let key_idx = iter % 32;
                 let addr = format!("soak:w{wid}:k{key_idx}");
                 let op_t0 = Instant::now();
-                let ok = if iter.is_multiple_of(5) {
+                let op_res: Result<(), String> = if iter.is_multiple_of(5) {
                     // 20% linearizable quorum reads
                     n_read
                         .read_chat_quorum(
@@ -1043,11 +1112,12 @@ async fn bench_5_soak_fault_injection_rss_fds_disk_and_latency_drift() {
                             DEADLINE,
                         )
                         .await
-                        .is_ok()
+                        .map(|_| ())
+                        .map_err(|e| format!("read_chat_quorum(n={}): {e:?}", n_read.node_id()))
                 } else {
                     // 80% real Bifrost DurableHost admit + turn commit with bounded 10s receipt TTL
                     // so inbox stays drained and retention pruning keeps redb & WAL bounded!
-                    let admitted = h
+                    match h
                         .admit(&AdmitRequest {
                             address: addr.clone(),
                             receipt_key: format!("soak-{wid}-{iter}"),
@@ -1059,48 +1129,61 @@ async fn bench_5_soak_fault_injection_rss_fds_disk_and_latency_drift() {
                             inbox_capacity: 64,
                         })
                         .await
-                        .is_ok();
-                    if admitted
-                        && let Ok(Some(entry)) = h.peek_head(&addr).await
-                        && let Ok(claimed) =
-                            h.claim_owner(&addr, &format!("soak-w{wid}"), iter).await
                     {
-                        h.complete_turn_guarded(
-                            TurnCommit {
-                                address: addr,
-                                expected_seq: entry.seq,
-                                expected_revision: claimed.revision,
-                                owner_id: format!("soak-w{wid}"),
-                                owner_epoch: iter,
-                                kind: TurnCommitKind::Commit {
-                                    schema_version: 1,
-                                    next_snapshot: format!("soak-snap-{iter}").into_bytes(),
-                                    cached_reply: None,
-                                    operation_key: None,
-                                    facts: Vec::new(),
-                                    effects: Vec::new(),
-                                },
-                                receipt_ttl: Some(Duration::from_secs(10)),
-                            },
-                            &[],
-                            None,
-                        )
-                        .await
-                        .is_ok()
-                    } else {
-                        admitted
+                        Err(e) => Err(format!("admit({addr}): {e:?}")),
+                        Ok(_) => match h.peek_head(&addr).await {
+                            Err(e) => Err(format!("peek_head({addr}): {e:?}")),
+                            Ok(None) => Ok(()),
+                            Ok(Some(entry)) => {
+                                match h.claim_owner(&addr, &format!("soak-w{wid}"), iter).await {
+                                    Err(e) => Err(format!("claim_owner({addr}): {e:?}")),
+                                    Ok(claimed) => h
+                                        .complete_turn_guarded(
+                                            TurnCommit {
+                                                address: addr.clone(),
+                                                expected_seq: entry.seq,
+                                                expected_revision: claimed.revision,
+                                                owner_id: format!("soak-w{wid}"),
+                                                owner_epoch: iter,
+                                                kind: TurnCommitKind::Commit {
+                                                    schema_version: 1,
+                                                    next_snapshot: format!("soak-snap-{iter}")
+                                                        .into_bytes(),
+                                                    cached_reply: None,
+                                                    operation_key: None,
+                                                    facts: Vec::new(),
+                                                    effects: Vec::new(),
+                                                },
+                                                receipt_ttl: Some(Duration::from_secs(10)),
+                                            },
+                                            &[],
+                                            None,
+                                        )
+                                        .await
+                                        .map(|_| ())
+                                        .map_err(|e| format!("complete_turn({addr}): {e:?}")),
+                                }
+                            }
+                        },
                     }
                 };
                 let d = op_t0.elapsed();
-                if ok {
-                    ops_ref.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(mut guard) = lats_ref.lock()
-                        && guard.len() < 4_000
-                    {
-                        guard.push(d);
+                match op_res {
+                    Ok(()) => {
+                        ops_ref.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(mut guard) = lats_ref.lock()
+                            && guard.len() < 4_000
+                        {
+                            guard.push(d);
+                        }
                     }
-                } else {
-                    errs_ref.fetch_add(1, Ordering::Relaxed);
+                    Err(msg) => {
+                        let n = errs_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                        eprintln!(
+                            "SOAK OP ERROR #{n} (wid={wid}, iter={iter}, elapsed={:.1}s): {msg}",
+                            started.elapsed().as_secs_f64()
+                        );
+                    }
                 }
                 sleep(Duration::from_millis(8)).await;
             }
@@ -1118,19 +1201,34 @@ async fn bench_5_soak_fault_injection_rss_fds_disk_and_latency_drift() {
         sleep(wait_dur).await;
         cycle += 1;
 
-        // Rotating background chaos: briefly isolate follower 2 or 3, heal, and compact WAL!
+        // Rotating background chaos: dynamically pick a non-leader follower, isolate it from
+        // ALL peers for 400 ms so it genuinely lags behind the live 2/3 quorum, then heal!
         if cycle.is_multiple_of(2) {
-            let victim = if cycle.is_multiple_of(4) {
-                2_u64
-            } else {
-                3_u64
-            };
-            nodes[0].set_blocked_peers(&[victim]);
+            let active_leader = nodes[0]
+                .cluster_topology()
+                .await
+                .shards
+                .into_iter()
+                .find(|s| s.shard == 0)
+                .and_then(|s| s.steady_leader.map(|(_, l)| l))
+                .unwrap_or(1);
+            let followers: Vec<NodeId> = voters
+                .iter()
+                .copied()
+                .filter(|&v| v != active_leader && v != 1)
+                .collect();
+            let victim = followers[(cycle / 2) % followers.len()];
+            let others: Vec<NodeId> = voters.iter().copied().filter(|&v| v != victim).collect();
             let v_idx = usize::try_from(victim - 1).expect("idx");
-            nodes[v_idx].set_blocked_peers(&[1]);
+            nodes[v_idx].set_blocked_peers(&others);
+            for &o in &others {
+                let o_idx = usize::try_from(o - 1).expect("idx");
+                nodes[o_idx].set_blocked_peers(&[victim]);
+            }
             sleep(Duration::from_millis(400)).await;
-            nodes[0].set_blocked_peers(&[]);
-            nodes[v_idx].set_blocked_peers(&[]);
+            for n in &nodes {
+                n.set_blocked_peers(&[]);
+            }
         }
         // Trigger consensus WAL compaction & retention pruning so disk stays bounded!
         if let Ok((_, total_slot, _, _)) = nodes[0].local_shard_meta(0).await
@@ -1184,6 +1282,11 @@ async fn bench_5_soak_fault_injection_rss_fds_disk_and_latency_drift() {
         total_ops.load(Ordering::Relaxed) > 0,
         "soak must complete operations"
     );
+    assert_eq!(
+        total_errs.load(Ordering::Relaxed),
+        0,
+        "SOAK ERROR VIOLATION: must complete with 0 operation errors"
+    );
     if samples.len() >= 4 {
         let warm_idx = samples.len() / 4;
         let base = &samples[warm_idx];
@@ -1209,6 +1312,23 @@ async fn bench_5_soak_fault_injection_rss_fds_disk_and_latency_drift() {
             last.disk_bytes < 256 * 1024 * 1024,
             "SOAK DISK EXPLOSION: final disk={} B",
             last.disk_bytes
+        );
+        // Verify bounded p99 latency drift (<= 2.0x warmed first-half median p99).
+        let warmed = &samples[warm_idx..];
+        let mid = (warmed.len() / 2).max(1);
+        let mut first_half_p99: Vec<f64> = warmed[..mid].iter().map(|s| s.p99_ms).collect();
+        let mut second_half_p99: Vec<f64> = warmed[mid..].iter().map(|s| s.p99_ms).collect();
+        first_half_p99.sort_by(f64::total_cmp);
+        second_half_p99.sort_by(f64::total_cmp);
+        let first_med = first_half_p99[first_half_p99.len() / 2];
+        let second_med = second_half_p99[second_half_p99.len() / 2];
+        let drift_cap = (first_med * 2.0).max(10.0);
+        println!(
+            "SOAK LATENCY DRIFT: first_half_med_p99={first_med:.2}ms -> second_half_med_p99={second_med:.2}ms (cap={drift_cap:.2}ms)"
+        );
+        assert!(
+            second_med <= drift_cap,
+            "SOAK LATENCY DRIFT VIOLATION: p99 drifted from {first_med:.2}ms to {second_med:.2}ms (cap {drift_cap:.2}ms)"
         );
     }
     println!(

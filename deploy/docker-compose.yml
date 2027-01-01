@@ -109,6 +109,7 @@ services:
     volumes:
       - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
       - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards/relega-cluster.json:/var/lib/grafana/dashboards/relega-cluster.json:ro
       - ../examples/grafana/relega.json:/var/lib/grafana/dashboards/relega.json:ro
       - grafana_data:/var/lib/grafana
 

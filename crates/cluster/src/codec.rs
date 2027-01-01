@@ -6,7 +6,7 @@
 //! buffers so malformed or oversized frames never cause unbounded allocation.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -50,6 +50,12 @@ pub const MAX_INTENTS_PER_TURN: usize = 4096;
 
 /// Maximum number of voters in one group (safety cap).
 const MAX_VOTERS: usize = 256;
+
+/// Maximum number of contiguous entries carried in one [`Message::LearnRange`] packet.
+pub const MAX_LEARN_RANGE_ENTRIES: usize = 64;
+
+/// Extended durable image format version carrying non-voting `learners` metadata.
+const IMAGE_VERSION_V4: u16 = 4;
 
 /// Maximum number of pipelined accepted votes carried in one `Durable` or `Promise`.
 const MAX_ACCEPTED_WINDOW: usize = 1024;
@@ -137,8 +143,17 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 pub fn encode_durable(state: &Durable) -> Vec<u8> {
     let estimated = 256_usize.saturating_add(state.log.len().saturating_mul(112));
     let mut out = Vec::with_capacity(estimated);
+    let has_learners = state
+        .base_snapshot
+        .as_ref()
+        .is_some_and(|m| !m.learners().is_empty());
+    let img_ver = if has_learners {
+        IMAGE_VERSION_V4
+    } else {
+        IMAGE_VERSION
+    };
     out.extend_from_slice(&IMAGE_MAGIC);
-    put_u16(&mut out, IMAGE_VERSION);
+    put_u16(&mut out, img_ver);
     put_u64(&mut out, state.node);
     put_u64(&mut out, state.base_slot);
     put_u64(&mut out, state.base_config_version);
@@ -151,7 +166,7 @@ pub fn encode_durable(state: &Durable) -> Vec<u8> {
         None => out.push(0),
         Some(machine) => {
             out.push(1);
-            encode_machine(&mut out, machine);
+            encode_machine(&mut out, machine, has_learners);
         }
     }
     put_u64(&mut out, state.counter);
@@ -196,9 +211,10 @@ pub fn decode_durable(bytes: &[u8], max_bytes: usize) -> Result<Durable, CodecEr
         return Err(CodecError::InvalidMagic);
     }
     let version = rd.get_u16()?;
-    if version != IMAGE_VERSION {
+    if version != IMAGE_VERSION && version != IMAGE_VERSION_V4 {
         return Err(CodecError::UnsupportedVersion(version));
     }
+    let with_learners = version >= IMAGE_VERSION_V4;
     let node = rd.get_u64()?;
     let base_slot = rd.get_u64()?;
     if base_slot == u64::MAX {
@@ -216,7 +232,7 @@ pub fn decode_durable(bytes: &[u8], max_bytes: usize) -> Result<Durable, CodecEr
     let base_snapshot = match rd.get_u8()? {
         0 => None,
         1 => {
-            let machine = decode_machine(&mut rd)?;
+            let machine = decode_machine(&mut rd, with_learners)?;
             if machine.capacity() != capacity
                 || machine.max_attempts() != max_attempts
                 || machine.exhausted_policy() != exhausted_policy
@@ -358,11 +374,12 @@ pub fn encode_message(message: &Message) -> Vec<u8> {
             put_u64(&mut out, *slot);
         }
         Message::InstallSnapshot(snapshot) => {
-            out.push(9);
+            let has_learners = !snapshot.machine.learners().is_empty();
+            out.push(if has_learners { 17 } else { 9 });
             put_u64(&mut out, snapshot.base_slot);
             put_u64(&mut out, snapshot.config_version);
             encode_voter_config(&mut out, &snapshot.config);
-            encode_machine(&mut out, &snapshot.machine);
+            encode_machine(&mut out, &snapshot.machine, has_learners);
         }
         Message::InstallSnapshotChunk(chunk) => {
             out.push(10);
@@ -395,6 +412,38 @@ pub fn encode_message(message: &Message) -> Vec<u8> {
             put_u64(&mut out, *from);
             put_u64(&mut out, *target);
         }
+        Message::PrePrepare {
+            slot,
+            ballot,
+            last_slot,
+        } => {
+            out.push(14);
+            put_u64(&mut out, *slot);
+            encode_ballot(&mut out, *ballot);
+            put_u64(&mut out, *last_slot);
+        }
+        Message::PrePromise {
+            slot,
+            ballot,
+            granted,
+        } => {
+            out.push(15);
+            put_u64(&mut out, *slot);
+            encode_ballot(&mut out, *ballot);
+            out.push(u8::from(*granted));
+        }
+        Message::LearnRange {
+            start_slot,
+            entries,
+        } => {
+            out.push(16);
+            put_u64(&mut out, *start_slot);
+            put_len(&mut out, entries.len());
+            for (pid, cmd) in entries {
+                encode_proposal_id(&mut out, *pid);
+                encode_command_into(&mut out, cmd);
+            }
+        }
     }
     let checksum = crc32(&out);
     put_u32(&mut out, checksum);
@@ -426,7 +475,8 @@ pub fn decode_message(bytes: &[u8], max_bytes: usize) -> Result<Message, CodecEr
     if version != PACKET_VERSION {
         return Err(CodecError::UnsupportedVersion(version));
     }
-    let msg = match rd.get_u8()? {
+    let tag = rd.get_u8()?;
+    let msg = match tag {
         1 => Message::Probe(decode_probe(&mut rd)?),
         2 => Message::Prepare {
             slot: rd.get_u64()?,
@@ -476,14 +526,15 @@ pub fn decode_message(bytes: &[u8], max_bytes: usize) -> Result<Message, CodecEr
         8 => Message::Sync {
             slot: rd.get_u64()?,
         },
-        9 => {
+        9 | 17 => {
+            let with_learners = tag == 17;
             let base_slot = rd.get_u64()?;
             let config_version = rd.get_u64()?;
             if base_slot == 0 || base_slot == u64::MAX || config_version == 0 {
                 return Err(CodecError::InvalidMembership);
             }
             let config = decode_voter_config(&mut rd)?;
-            let machine = decode_machine(&mut rd)?;
+            let machine = decode_machine(&mut rd, with_learners)?;
             if machine.config() != &config || machine.config_version() != config_version {
                 return Err(CodecError::InvalidMembership);
             }
@@ -534,6 +585,42 @@ pub fn decode_message(bytes: &[u8], max_bytes: usize) -> Result<Message, CodecEr
             from: rd.get_u64()?,
             target: rd.get_u64()?,
         },
+        14 => Message::PrePrepare {
+            slot: rd.get_u64()?,
+            ballot: decode_ballot(&mut rd)?,
+            last_slot: rd.get_u64()?,
+        },
+        15 => {
+            let slot = rd.get_u64()?;
+            let ballot = decode_ballot(&mut rd)?;
+            let granted = match rd.get_u8()? {
+                0 => false,
+                1 => true,
+                other => return Err(CodecError::InvalidTag(other)),
+            };
+            Message::PrePromise {
+                slot,
+                ballot,
+                granted,
+            }
+        }
+        16 => {
+            let start_slot = rd.get_u64()?;
+            let count = usize::try_from(rd.get_u32()?).map_err(|_| CodecError::Oversized)?;
+            if count == 0 || count > MAX_LEARN_RANGE_ENTRIES {
+                return Err(CodecError::Oversized);
+            }
+            let mut entries = Vec::with_capacity(count);
+            for _ in 0..count {
+                let pid = decode_proposal_id(&mut rd)?;
+                let cmd = decode_command_from(&mut rd)?;
+                entries.push((pid, cmd));
+            }
+            Message::LearnRange {
+                start_slot,
+                entries,
+            }
+        }
         other => return Err(CodecError::InvalidTag(other)),
     };
     if !rd.is_empty() {
@@ -802,6 +889,14 @@ fn encode_outcome_into(out: &mut Vec<u8>, outcome: &Outcome) {
             out.push(22);
             put_u64(out, *count);
         }
+        Outcome::LearnerAdded(node) => {
+            out.push(23);
+            put_u64(out, *node);
+        }
+        Outcome::LearnerRemoved(node) => {
+            out.push(24);
+            put_u64(out, *node);
+        }
     }
 }
 
@@ -859,6 +954,8 @@ fn decode_outcome_from(rd: &mut Reader<'_>, allow_batch: bool) -> Result<Outcome
         }),
         21 => Ok(Outcome::OpaqueApplied),
         22 => Ok(Outcome::DeadLettersPurged(rd.get_u64()?)),
+        23 => Ok(Outcome::LearnerAdded(rd.get_u64()?)),
+        24 => Ok(Outcome::LearnerRemoved(rd.get_u64()?)),
         other => Err(CodecError::InvalidTag(other)),
     }
 }
@@ -941,7 +1038,7 @@ fn decode_voter_config(rd: &mut Reader<'_>) -> Result<VoterConfig, CodecError> {
     }
 }
 
-fn encode_machine(out: &mut Vec<u8>, machine: &Machine) {
+fn encode_machine(out: &mut Vec<u8>, machine: &Machine, include_learners: bool) {
     out.push(encode_scope(machine.scope()));
     put_u64(out, machine.capacity() as u64);
     put_u32(out, machine.max_attempts());
@@ -973,9 +1070,17 @@ fn encode_machine(out: &mut Vec<u8>, machine: &Machine) {
         put_u64(out, receipt.seq);
         put_bytes(out, &receipt.payload);
     }
+
+    if include_learners {
+        let learners = machine.learners();
+        put_len(out, learners.len());
+        for &node in learners {
+            put_u64(out, node);
+        }
+    }
 }
 
-fn decode_machine(rd: &mut Reader<'_>) -> Result<Machine, CodecError> {
+fn decode_machine(rd: &mut Reader<'_>, with_learners: bool) -> Result<Machine, CodecError> {
     let scope = decode_scope(rd.get_u8()?)?;
     let capacity = usize::try_from(rd.get_u64()?).map_err(|_| CodecError::Oversized)?;
     let max_attempts = rd.get_u32()?;
@@ -1019,6 +1124,21 @@ fn decode_machine(rd: &mut Reader<'_>) -> Result<Machine, CodecError> {
         receipts.insert((bot, entity, update_id), Receipt { key, seq, payload });
     }
 
+    let mut learners = BTreeSet::new();
+    if with_learners {
+        let learner_count = usize::try_from(rd.get_u32()?).map_err(|_| CodecError::Oversized)?;
+        if learner_count > MAX_VOTERS {
+            return Err(CodecError::Oversized);
+        }
+        for _ in 0..learner_count {
+            let id = rd.get_u64()?;
+            if id == 0 || config.is_member(id) {
+                return Err(CodecError::InvalidMembership);
+            }
+            learners.insert(id);
+        }
+    }
+
     Ok(Machine::from_snapshot_parts(
         capacity,
         max_attempts,
@@ -1026,6 +1146,7 @@ fn decode_machine(rd: &mut Reader<'_>) -> Result<Machine, CodecError> {
         scope,
         config_version,
         config,
+        learners,
         chats,
         receipts,
     ))
@@ -1446,6 +1567,14 @@ fn encode_command_into(out: &mut Vec<u8>, cmd: &Command) {
             encode_owner(out, *owner);
             put_u64(out, *up_to_id_exclusive);
         }
+        Command::AddLearner { node } => {
+            out.push(27);
+            put_u64(out, *node);
+        }
+        Command::RemoveLearner { node } => {
+            out.push(28);
+            put_u64(out, *node);
+        }
     }
 }
 
@@ -1669,6 +1798,12 @@ fn decode_command_inner(rd: &mut Reader<'_>, allow_batch: bool) -> Result<Comman
             key: decode_chat_key(rd)?,
             owner: decode_owner(rd)?,
             up_to_id_exclusive: rd.get_u64()?,
+        },
+        27 => Command::AddLearner {
+            node: rd.get_u64()?,
+        },
+        28 => Command::RemoveLearner {
+            node: rd.get_u64()?,
         },
         other => return Err(CodecError::InvalidTag(other)),
     };

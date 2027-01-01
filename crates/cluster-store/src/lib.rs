@@ -4,6 +4,7 @@
 //! cluster-coordinated auto-migration ([`ClusterMigrationCoordinator`]), and cross-shard
 //! Two-Phase-Hold [`DurableSagaCoordinator`] for Relega clusters.
 
+pub mod archive;
 pub mod host;
 pub mod metadata;
 pub mod protocol;
@@ -11,7 +12,13 @@ mod redb_apply;
 pub mod redb_engine;
 pub mod saga;
 pub mod split;
+pub mod telemetry;
 
+pub use archive::{
+    ARCHIVE_SNAPSHOT_FORMAT_VERSION, ArchiveError, ArchiveFuture, ArchiveManager, ArchivedWalEntry,
+    InMemoryArchiveStore, LocalFsArchiveStore, SnapshotArchiveStore, SnapshotManifest,
+    WalSegmentManifest, verify_snapshot_bytes, verify_wal_segment_bytes,
+};
 pub use host::{ClusterDurableHost, ClusterWorkerPool};
 pub use metadata::{
     ClusterMigrationCoordinator, METADATA_LOG_NAMESPACE, METADATA_SHARD_ID, MetadataClient,
@@ -23,10 +30,13 @@ pub use protocol::{
     DIRTY_FLAG_INBOX, DIRTY_FLAG_OUTBOX, DIRTY_FLAG_TIMER, DURABLE_LOG_NAMESPACE,
     RetentionPruneReport, ShardFence, ShardRedirectHint, ShardRouter,
 };
-pub use redb_engine::{RedbShardStore, StoreError};
+pub use redb_engine::{RedbDurabilityMode, RedbShardStore, StoreError};
 pub use saga::{
     CrossShardTransfer, DurableSagaCoordinator, LEDGER_TURN_CODEC, LedgerAccountClient,
     LedgerAccountState, LedgerOp, PendingHold, SAGA_TIMEOUT_HANDLER, SAGA_TURN_CODEC, SagaError,
     SagaOutcome, SagaPhase, TransferSagaState,
 };
 pub use split::{ManagedVoterHandle, OnlineShardManager};
+pub use telemetry::{
+    StoreMetricsSnapshot, render_store_prometheus_metrics, store_metrics_snapshot,
+};

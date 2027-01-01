@@ -1,10 +1,10 @@
 ----------------------- MODULE RelegaReconfigCompaction -----------------------
 (*
- * Formal TLA+ specification of Relega v0.4.0 Joint Consensus voter reconfiguration
- * (`ReconfigureJoint` -> `ReconfigureFinalize`), monotonic `diskPromised`,
- * steady-state leader `steadyBallot` pipeline barrier across Joint Consensus,
- * live client `Ops` committing DURING `CfgJoint`, and snapshot-based compaction
- * (`Compact` + `InstallSnapshot` preserving `max(diskPromised)`).
+ * Formal TLA+ specification of Relega v0.4.0+ Joint Consensus voter reconfiguration
+ * (`ReconfigureJoint` -> `ReconfigureFinalize`), multi-slot `diskAccepted` window,
+ * non-voting `Learners`, strict pipeline barrier on reconfiguration boundaries,
+ * multi-voter compaction (`Compact`), and `InstallSnapshot` preserving both
+ * `max(diskPromised)` AND accepted votes for slots `> diskBaseSlot[src]`.
  *)
 
 EXTENDS Integers, Sequences, FiniteSets, TLC
@@ -16,15 +16,22 @@ CONSTANTS
     Proposers,       \* Proposers covering old, continuing, and joining nodes
     Ops,             \* Symmetry set of conflicting client commands, e.g. {op1, op2}
     NoVal,           \* Model value sentinel for empty accepted / lastOp
-    MaxSlot,         \* Bounded slot horizon (4: ReconfJoint -> OpInJoint -> ReconfFinal -> OpInFinal)
-    MaxBallot,       \* Bounded ballot counter horizon (2)
+    MaxSlot,         \* Bounded slot horizon (3 or 4)
+    MaxBallot,       \* Bounded ballot counter horizon (1 or 2)
     MaxProposals,    \* Total proposal budget across the run
-    MaxPerSlotProps, \* Per-slot proposal cap (2: allows competing ballots in any slot)
+    MaxPerSlotProps, \* Per-slot proposal cap (1 or 2)
     MaxVotes,        \* Active undecided-slot vote set bound
-    MaxCompactions,  \* Compaction event budget
+    MaxCompactions,  \* Compaction event budget (multiple voters!)
     MaxCrashes       \* Crash event budget (2 for 5-voter configs!)
 
-Compactors == {CHOOSE x \in (InitVoters \cap TargetVoters) : TRUE}
+\* Two distinct compactors (one continuing voter + one joining/secondary voter) to verify
+\* multi-voter repeated compactions without redundant symmetric compactor permutations.
+PrimaryCompactor == CHOOSE x \in (InitVoters \cap TargetVoters) : TRUE
+SecondaryCompactor ==
+    IF TargetVoters \ InitVoters /= {}
+    THEN CHOOSE y \in (TargetVoters \ InitVoters) : TRUE
+    ELSE CHOOSE y \in InitVoters : y /= PrimaryCompactor
+Compactors == {PrimaryCompactor, SecondaryCompactor}
 
 ASSUME InitVoters \subseteq AllNodes
 ASSUME TargetVoters \subseteq AllNodes
@@ -45,6 +52,7 @@ Commands == Ops \cup {"ReconfJoint", "ReconfFinal"}
 
 NoAccept == [b |-> NoBallot, v |-> NoVal]
 OptAccepts == [b : Ballots, v : Commands] \cup {NoAccept}
+EmptyWindow == [s \in 1..MaxSlot |-> NoAccept]
 
 BallotLt(a, b) ==
     \/ a.c < b.c
@@ -54,13 +62,11 @@ BallotLe(a, b) == a = b \/ BallotLt(a, b)
 
 MaxBallotOf(a, b) == IF BallotLe(a, b) THEN b ELSE a
 
-\* Dynamic voter configuration states.
 CfgInit  == [kind |-> "Single", old |-> InitVoters, new |-> InitVoters]
 CfgJoint == [kind |-> "Joint",  old |-> InitVoters, new |-> TargetVoters]
 CfgFinal == [kind |-> "Single", old |-> TargetVoters, new |-> TargetVoters]
 Configs  == {CfgInit, CfgJoint, CfgFinal}
 
-\* Allow live client Ops DURING CfgJoint as well as under CfgFinal!
 AllowedProposal(cfg, slot) ==
     IF cfg = CfgInit THEN {"ReconfJoint"}
     ELSE IF cfg = CfgJoint THEN
@@ -90,7 +96,6 @@ MinQuorumsFor(cfg) ==
     ELSE IF cfg = CfgJoint THEN MinQuorumsJoint
     ELSE MinQuorumsFinal
 
-\* Deterministic partition state capturing epochs, tickets, receipts, lastOp, and voter config.
 InitMachine == [
     epoch    |-> 0,
     ticket   |-> 0,
@@ -121,9 +126,10 @@ VARIABLES
     diskBaseState,  \* [AllNodes -> MachineState]
     diskTail,       \* [AllNodes -> Seq(Commands)]
     diskPromised,   \* [AllNodes -> OptBallots]: STRICTLY MONOTONIC across slots & snapshots!
-    diskAccepted,   \* [AllNodes -> OptAccepts]
+    diskAccepted,   \* [AllNodes -> [1..MaxSlot -> OptAccepts]]: MULTI-SLOT accepted window!
+    learners,       \* SUBSET (AllNodes \ InitVoters): non-voting catch-up learners
     steadyBallot,   \* [AllNodes -> OptBallots]: volatile steady leader ballot (fenced on reconfig/crash)
-    lastSteadySlot, \* [AllNodes -> 0..MaxSlot]: highest slot sent under steadyBallot (prevents slot reuse!)
+    lastSteadySlot, \* [AllNodes -> 0..MaxSlot]: highest slot sent under steadyBallot
     proposals,      \* Active Phase-2a Accept proposals [slot, b, val]
     votes,          \* Active durable Phase-2b Accepted confirmations [from, slot, b, val]
     propCount,      \* Total proposals emitted so far
@@ -135,7 +141,7 @@ VARIABLES
 
 vars == <<
     diskBaseSlot, diskBaseState, diskTail,
-    diskPromised, diskAccepted, steadyBallot, lastSteadySlot, proposals, votes,
+    diskPromised, diskAccepted, learners, steadyBallot, lastSteadySlot, proposals, votes,
     propCount, compactCount, crashCount, crashed, chosen, maxPromisedEver
 >>
 
@@ -144,8 +150,10 @@ NextSlot(v) == LastSlot(v) + 1
 CurrentState(v) == ApplySeq(diskBaseState[v], diskTail[v])
 CurrentCfg(v) == CurrentState(v).cfg
 
+\* Pure non-voting learners NEVER cast quorum votes until promoted into ConfigMembers.
 CanVote(v) ==
     /\ v \in ConfigMembers(CurrentCfg(v))
+    /\ v \notin learners
     /\ (v \in InitVoters \/ LastSlot(v) > 0)
 
 ActiveProps(base, tail, props) ==
@@ -167,10 +175,11 @@ TypeOK ==
         /\ LastSlot(v) <= MaxSlot
         /\ diskBaseState[v].cfg \in Configs
         /\ diskPromised[v] \in OptBallots
-        /\ diskAccepted[v] \in OptAccepts
+        /\ \A s \in 1..MaxSlot : diskAccepted[v][s] \in OptAccepts
         /\ steadyBallot[v] \in OptBallots
         /\ lastSteadySlot[v] \in 0..MaxSlot
         /\ maxPromisedEver[v] \in OptBallots
+    /\ learners \subseteq (AllNodes \ InitVoters)
     /\ propCount \in 0..MaxProposals
     /\ compactCount \in 0..MaxCompactions
     /\ crashCount \in 0..MaxCrashes
@@ -182,7 +191,8 @@ Init ==
     /\ diskBaseState   = [v \in AllNodes |-> InitMachine]
     /\ diskTail        = [v \in AllNodes |-> <<>>]
     /\ diskPromised    = [v \in AllNodes |-> NoBallot]
-    /\ diskAccepted    = [v \in AllNodes |-> NoAccept]
+    /\ diskAccepted    = [v \in AllNodes |-> EmptyWindow]
+    /\ learners        = {}
     /\ steadyBallot    = [v \in AllNodes |-> NoBallot]
     /\ lastSteadySlot  = [v \in AllNodes |-> 0]
     /\ proposals       = {}
@@ -194,12 +204,31 @@ Init ==
     /\ chosen          = [s \in 1..MaxSlot |-> {}]
     /\ maxPromisedEver = [v \in AllNodes |-> NoBallot]
 
-(*
- * Phase 1 + 2a: Proposer `v` obtains a minimal quorum `Q` of durable promises under
- * `CurrentCfg(v)` (Single majority or Joint dual-majority), persists monotonic
- * `diskPromised` across `Q`, establishes `steadyBallot[v] = b` (fenced if `val` is a
- * reconfiguration boundary command!), and emits proposal `[slot, b, val]`.
- *)
+\* Attach a non-voter as a read-only Learner catching up via Learn/InstallSnapshot (0 votes).
+AddLearner(n) ==
+    /\ AllNodes \ InitVoters /= {}
+    /\ propCount = 0
+    /\ learners = {}
+    /\ n = CHOOSE x \in (AllNodes \ InitVoters) : TRUE
+    /\ CurrentCfg(n) = CfgInit
+    /\ learners' = {n}
+    /\ UNCHANGED <<
+        diskBaseSlot, diskBaseState, diskTail, diskPromised, diskAccepted,
+        steadyBallot, lastSteadySlot, proposals, votes, propCount, compactCount,
+        crashCount, crashed, chosen, maxPromisedEver
+       >>
+
+\* Promote Learner once caught up (clears learner marker so Joint Consensus can vote it in).
+RemoveLearner(n) ==
+    /\ n \in learners
+    /\ LastSlot(n) >= 1
+    /\ learners' = learners \ {n}
+    /\ UNCHANGED <<
+        diskBaseSlot, diskBaseState, diskTail, diskPromised, diskAccepted,
+        steadyBallot, lastSteadySlot, proposals, votes, propCount, compactCount,
+        crashCount, crashed, chosen, maxPromisedEver
+       >>
+
 QuorumPropose(v, c, val) ==
     /\ propCount < MaxProposals
     /\ v \in Proposers
@@ -222,18 +251,18 @@ QuorumPropose(v, c, val) ==
                THEN {CHOOSE p \in (Proposers \cap ConfigMembers(cfg)) : TRUE}
                ELSE Proposers
            quorumPool ==
-               IF slotProps = {} /\ (\A q \in eligible : diskAccepted[q] = NoAccept)
+               IF slotProps = {} /\ (\A q \in eligible : diskAccepted[q][s] = NoAccept)
                THEN IF availQuorums = {} THEN {} ELSE {CHOOSE Q \in availQuorums : TRUE}
                ELSE availQuorums
        IN
         /\ v \in firstProposers
-        /\ \A n \in AllNodes : n \in crashed \/ LastSlot(n) >= s - 1
+        /\ \A n \in AllNodes : n \in crashed \/ n \in learners \/ LastSlot(n) >= s - 1
         /\ Cardinality(slotProps) < MaxPerSlotProps
         /\ (chosen[s] = {} \/ \E alt \in AllowedProposal(cfg, s) : alt \notin chosen[s])
         /\ (c = 1 \/ \E p \in slotProps : p.b.c = c - 1)
         /\ ~(\E p \in slotProps : p.b = b)
         /\ \E Q \in quorumPool :
-            /\ LET accs == { diskAccepted[q] : q \in { x \in Q : diskAccepted[x] /= NoAccept } } IN
+            /\ LET accs == { diskAccepted[q][s] : q \in { x \in Q : diskAccepted[x][s] /= NoAccept } } IN
                 \/ (accs = {} /\ val \in AllowedProposal(cfg, s))
                 \/ (\E best \in accs :
                         /\ val = best.v
@@ -249,12 +278,9 @@ QuorumPropose(v, c, val) ==
             /\ lastSteadySlot' = [lastSteadySlot EXCEPT ![v] = s]
             /\ proposals' = proposals \cup {[slot |-> s, b |-> b, val |-> val]}
             /\ propCount' = propCount + 1
-            /\ UNCHANGED <<diskBaseSlot, diskBaseState, diskTail, diskAccepted, votes, compactCount, crashCount, crashed, chosen>>
+            /\ UNCHANGED <<diskBaseSlot, diskBaseState, diskTail, diskAccepted, learners, votes, compactCount, crashCount, crashed, chosen>>
 
-(*
- * Steady-state 1-RTT fast path: live leader `v` with `steadyBallot[v] = b` and non-reconfig
- * command `val \in Ops` skips Phase 1 on the next slot under the SAME configuration!
- *)
+\* Steady-state 1-RTT fast path (STRICTLY blocked when any reconfiguration proposal is in flight!).
 SteadyPropose(v, val) ==
     /\ propCount < MaxProposals
     /\ v \in Proposers
@@ -264,52 +290,49 @@ SteadyPropose(v, val) ==
     /\ steadyBallot[v] /= NoBallot
     /\ steadyBallot[v].n = v
     /\ diskPromised[v] = steadyBallot[v]
-    /\ diskAccepted[v] = NoAccept
+    /\ ~(\E p \in proposals : p.val \notin Ops /\ p.slot >= NextSlot(v))
     /\ LET s   == NextSlot(v)
            b   == steadyBallot[v]
            cfg == CurrentCfg(v)
            slotProps == { p \in proposals : p.slot = s }
        IN
+        /\ diskAccepted[v][s] = NoAccept
         /\ s > lastSteadySlot[v]
         /\ val \in (AllowedProposal(cfg, s) \cap Ops)
-        /\ \A n \in AllNodes : n \in crashed \/ LastSlot(n) >= s - 1
+        /\ \A n \in AllNodes : n \in crashed \/ n \in learners \/ LastSlot(n) >= s - 1
         /\ Cardinality(slotProps) < MaxPerSlotProps
         /\ ~(\E p \in slotProps : p.b = b)
         /\ lastSteadySlot' = [lastSteadySlot EXCEPT ![v] = s]
         /\ proposals' = proposals \cup {[slot |-> s, b |-> b, val |-> val]}
         /\ propCount' = propCount + 1
         /\ UNCHANGED <<
-            diskBaseSlot, diskBaseState, diskTail, diskPromised, diskAccepted,
+            diskBaseSlot, diskBaseState, diskTail, diskPromised, diskAccepted, learners,
             steadyBallot, votes, compactCount, crashCount, crashed, chosen, maxPromisedEver
            >>
 
-(*
- * Phase 2b: Individual active voter persists monotonic `diskPromised` and `diskAccepted` before voting.
- *)
 HandleAccept(v, p) ==
     /\ Cardinality(votes) < MaxVotes
     /\ v \notin crashed
     /\ CanVote(v)
     /\ p \in proposals
-    /\ p.slot = NextSlot(v)
+    /\ p.slot >= NextSlot(v)
+    /\ p.slot <= MaxSlot
     /\ p.val \notin chosen[p.slot]
     /\ p.b.n \in ConfigMembers(CurrentCfg(v))
     /\ BallotLe(diskPromised[v], p.b)
     /\ ~(\E x \in votes : x.from = v /\ x.slot = p.slot /\ x.b = p.b)
-    /\ (diskAccepted[v] = NoAccept \/ diskAccepted[v].b /= p.b \/ diskAccepted[v].v = p.val)
+    /\ (diskAccepted[v][p.slot] = NoAccept
+        \/ diskAccepted[v][p.slot].b /= p.b
+        \/ diskAccepted[v][p.slot].v = p.val)
     /\ diskPromised' = [diskPromised EXCEPT ![v] = MaxBallotOf(@, p.b)]
     /\ maxPromisedEver' = [maxPromisedEver EXCEPT ![v] = MaxBallotOf(@, p.b)]
-    /\ diskAccepted' = [diskAccepted EXCEPT ![v] = [b |-> p.b, v |-> p.val]]
+    /\ diskAccepted' = [diskAccepted EXCEPT ![v][p.slot] = [b |-> p.b, v |-> p.val]]
     /\ steadyBallot' = IF steadyBallot[v] /= NoBallot /\ BallotLt(steadyBallot[v], p.b)
                        THEN [steadyBallot EXCEPT ![v] = NoBallot]
                        ELSE steadyBallot
     /\ votes' = votes \cup {[from |-> v, slot |-> p.slot, b |-> p.b, val |-> p.val]}
-    /\ UNCHANGED <<diskBaseSlot, diskBaseState, diskTail, lastSteadySlot, proposals, propCount, compactCount, crashCount, crashed, chosen>>
+    /\ UNCHANGED <<diskBaseSlot, diskBaseState, diskTail, learners, lastSteadySlot, proposals, propCount, compactCount, crashCount, crashed, chosen>>
 
-(*
- * Decision: Voter appends `p.val`, PRESERVES strictly monotonic `diskPromised` (NEVER resets!),
- * clears single-slot `diskAccepted`, and clears `steadyBallot` on any config change!
- *)
 Decide(v, p) ==
     /\ v \notin crashed
     /\ CanVote(v)
@@ -326,74 +349,70 @@ Decide(v, p) ==
         /\ \A x \in deciders : v <= x
         /\ IsQuorum(cfg, acceptedBy)
         /\ diskTail' = nextTail
-        /\ diskAccepted' = [diskAccepted EXCEPT ![v] = NoAccept]
+        /\ diskAccepted' = [diskAccepted EXCEPT ![v][p.slot] = NoAccept]
         /\ steadyBallot' = IF p.val \notin Ops
                            THEN [steadyBallot EXCEPT ![v] = NoBallot]
                            ELSE steadyBallot
         /\ chosen' = [chosen EXCEPT ![p.slot] = @ \cup {p.val}]
         /\ proposals' = ActiveProps(diskBaseSlot, nextTail, { q \in proposals : q.slot /= p.slot \/ q.val /= p.val })
         /\ votes' = ActiveVotes(diskBaseSlot, nextTail, { x \in votes : x.slot /= p.slot \/ x.val /= p.val })
-        /\ UNCHANGED <<diskBaseSlot, diskBaseState, diskPromised, lastSteadySlot, propCount, compactCount, crashCount, crashed, maxPromisedEver>>
+        /\ UNCHANGED <<diskBaseSlot, diskBaseState, diskPromised, learners, lastSteadySlot, propCount, compactCount, crashCount, crashed, maxPromisedEver>>
 
-(*
- * Catch-up via Learn: PRESERVES strictly monotonic `diskPromised`, clears `steadyBallot` and `diskAccepted`.
- *)
+\* Catch-up via Learn (works for both Voters and non-voting Learners!).
 HandleLearn(v, val) ==
     /\ v \notin crashed
     /\ NextSlot(v) <= MaxSlot
     /\ val \in chosen[NextSlot(v)]
-    /\ LET nextTail == [diskTail EXCEPT ![v] = Append(@, val)] IN
+    /\ LET s == NextSlot(v)
+           nextTail == [diskTail EXCEPT ![v] = Append(@, val)]
+       IN
         /\ diskTail' = nextTail
-        /\ diskAccepted' = [diskAccepted EXCEPT ![v] = NoAccept]
+        /\ diskAccepted' = [diskAccepted EXCEPT ![v][s] = NoAccept]
         /\ steadyBallot' = [steadyBallot EXCEPT ![v] = NoBallot]
         /\ proposals' = ActiveProps(diskBaseSlot, nextTail, proposals)
         /\ votes' = ActiveVotes(diskBaseSlot, nextTail, votes)
-        /\ UNCHANGED <<diskBaseSlot, diskBaseState, diskPromised, lastSteadySlot, propCount, compactCount, crashCount, crashed, chosen, maxPromisedEver>>
+        /\ UNCHANGED <<diskBaseSlot, diskBaseState, diskPromised, learners, lastSteadySlot, propCount, compactCount, crashCount, crashed, chosen, maxPromisedEver>>
 
-(*
- * Local atomic consensus-log compaction preserving monotonic `diskPromised` & active `diskAccepted`.
- *)
+\* Repeated compactions across multiple voters preserving monotonic `diskPromised` & multi-slot `diskAccepted`!
 Compact(v) ==
     /\ compactCount < MaxCompactions
     /\ v \in Compactors
     /\ v \notin crashed
+    /\ diskBaseSlot[v] = 0
     /\ Len(diskTail[v]) > 0
     /\ diskBaseSlot'  = [diskBaseSlot  EXCEPT ![v] = LastSlot(v)]
     /\ diskBaseState' = [diskBaseState EXCEPT ![v] = CurrentState(v)]
     /\ diskTail'      = [diskTail      EXCEPT ![v] = <<>>]
     /\ compactCount'  = compactCount + 1
-    /\ UNCHANGED <<diskPromised, diskAccepted, steadyBallot, lastSteadySlot, proposals, votes, propCount, crashCount, crashed, chosen, maxPromisedEver>>
+    /\ UNCHANGED <<diskPromised, diskAccepted, learners, steadyBallot, lastSteadySlot, proposals, votes, propCount, crashCount, crashed, chosen, maxPromisedEver>>
 
-(*
- * Authenticated snapshot catch-up (`InstallSnapshot`):
- * PRESERVES monotonic `diskPromised[dst] = max(diskPromised[dst], diskPromised[src])`
- * (matching Phase 1 `ReplaceImage` monotonicity invariant!) and clears volatile `steadyBallot`.
- *)
+\* Authenticated snapshot catch-up (`InstallSnapshot`):
+\* PRESERVES BOTH monotonic `diskPromised[dst]` AND future `diskAccepted[dst][s]` for `s > diskBaseSlot[src]`!
 InstallSnapshot(src, dst) ==
     /\ src /= dst
     /\ src \notin crashed
     /\ dst \notin crashed
     /\ src \in ConfigMembers(CurrentCfg(dst))
     /\ src \in ConfigMembers(diskBaseState[src].cfg)
-    /\ diskBaseSlot[dst] = 0
     /\ diskBaseSlot[src] > LastSlot(dst)
     /\ LET nextBase == [diskBaseSlot EXCEPT ![dst] = diskBaseSlot[src]]
            nextTail == [diskTail     EXCEPT ![dst] = <<>>]
            mergedProm == MaxBallotOf(diskPromised[dst], diskPromised[src])
+           retainedAcc == [s \in 1..MaxSlot |->
+               IF s > diskBaseSlot[src] THEN diskAccepted[dst][s] ELSE NoAccept]
        IN
         /\ diskBaseSlot'    = nextBase
         /\ diskBaseState'   = [diskBaseState   EXCEPT ![dst] = diskBaseState[src]]
         /\ diskTail'        = nextTail
         /\ diskPromised'    = [diskPromised    EXCEPT ![dst] = mergedProm]
         /\ maxPromisedEver' = [maxPromisedEver EXCEPT ![dst] = MaxBallotOf(@, mergedProm)]
-        /\ diskAccepted'    = [diskAccepted    EXCEPT ![dst] = NoAccept]
+        /\ diskAccepted'    = [diskAccepted    EXCEPT ![dst] = retainedAcc]
         /\ steadyBallot'    = [steadyBallot    EXCEPT ![dst] = NoBallot]
         /\ lastSteadySlot'  = [lastSteadySlot  EXCEPT ![dst] = 0]
         /\ proposals'       = ActiveProps(nextBase, nextTail, proposals)
         /\ votes'           = ActiveVotes(nextBase, nextTail, votes)
-        /\ UNCHANGED <<propCount, compactCount, crashCount, crashed, chosen>>
+        /\ UNCHANGED <<learners, propCount, compactCount, crashCount, crashed, chosen>>
 
-\* Allow up to 2 simultaneous crashes when active voter membership has >= 5 nodes, else 1.
 MaxConcurrentCrashes(v) ==
     IF Cardinality(ConfigMembers(CurrentCfg(v))) >= 5 /\ CurrentCfg(v).kind = "Single"
     THEN 2
@@ -411,7 +430,7 @@ Crash(v) ==
     /\ steadyBallot' = [steadyBallot EXCEPT ![v] = NoBallot]
     /\ lastSteadySlot' = [lastSteadySlot EXCEPT ![v] = 0]
     /\ UNCHANGED <<
-        diskBaseSlot, diskBaseState, diskTail, diskPromised, diskAccepted,
+        diskBaseSlot, diskBaseState, diskTail, diskPromised, diskAccepted, learners,
         proposals, votes, propCount, compactCount, chosen, maxPromisedEver
        >>
 
@@ -419,11 +438,12 @@ Restart(v) ==
     /\ v \in crashed
     /\ crashed' = crashed \ {v}
     /\ UNCHANGED <<
-        diskBaseSlot, diskBaseState, diskTail, diskPromised, diskAccepted,
+        diskBaseSlot, diskBaseState, diskTail, diskPromised, diskAccepted, learners,
         steadyBallot, lastSteadySlot, proposals, votes, propCount, compactCount, crashCount, chosen, maxPromisedEver
        >>
 
 Next ==
+    \/ \E n \in AllNodes : AddLearner(n) \/ RemoveLearner(n)
     \/ \E v \in Proposers, c \in 1..MaxBallot, val \in Commands : QuorumPropose(v, c, val)
     \/ \E v \in Proposers, val \in Ops : SteadyPropose(v, val)
     \/ \E v \in AllNodes, p \in proposals : HandleAccept(v, p)
@@ -437,7 +457,6 @@ Spec == Init /\ [][Next]_vars
 
 (* =========================== SAFETY INVARIANTS =========================== *)
 
-\* 1. At most one value can ever be chosen per slot, including Ops during CfgJoint!
 UniqueChosenPerSlot ==
     \A s \in 1..MaxSlot : Cardinality(chosen[s]) <= 1
 
@@ -448,38 +467,40 @@ ChosenPrefixState(k) ==
     IF k = 0 THEN InitMachine
     ELSE ApplyOne(ChosenPrefixState(k - 1), ChosenAt(k))
 
-\* 2. Every voter's tail entries match the quorum-chosen command for those slots.
 TailMatchesChosen ==
     \A v \in AllNodes :
         \A i \in 1..Len(diskTail[v]) :
             diskTail[v][i] \in chosen[diskBaseSlot[v] + i]
 
-\* 3. State equivalence across compaction & InstallSnapshot.
 StateEquivalence ==
     \A v \in AllNodes :
         (\A s \in 1..LastSlot(v) : chosen[s] /= {}) =>
             CurrentState(v) = ChosenPrefixState(LastSlot(v))
 
-\* 4. Every compacted base snapshot matches the exact chosen prefix state.
 BaseSnapshotMatchesChosen ==
     \A v \in AllNodes :
         diskBaseSlot[v] > 0 =>
             /\ (\A s \in 1..diskBaseSlot[v] : chosen[s] /= {})
             /\ diskBaseState[v] = ChosenPrefixState(diskBaseSlot[v])
 
-\* 5. Single value per ballot across all dynamic configurations.
 SingleValuePerBallot ==
     \A p1, p2 \in proposals :
         (p1.slot = p2.slot /\ p1.b = p2.b) => p1.val = p2.val
 
-\* 6. Persist-before-reply survives crashes, compaction, and InstallSnapshot!
+\* Multi-slot persist-before-reply survives crashes, compactions, and InstallSnapshot!
 PersistBeforeReply ==
     \A x \in votes :
-        x.slot = NextSlot(x.from) =>
-            (diskPromised[x.from] /= NoBallot /\ BallotLe(x.b, diskPromised[x.from]))
+        x.slot >= NextSlot(x.from) =>
+            /\ diskPromised[x.from] /= NoBallot
+            /\ BallotLe(x.b, diskPromised[x.from])
+            /\ diskAccepted[x.from][x.slot] /= NoAccept
+            /\ BallotLe(x.b, diskAccepted[x.from][x.slot].b)
 
-\* 7. Strict monotonicity of diskPromised across slots, compactions, and snapshots!
 PromisedMonotonic ==
     \A v \in AllNodes : diskPromised[v] = maxPromisedEver[v]
+
+\* Pure non-voting Learners NEVER cast a vote!
+LearnersNeverVote ==
+    \A x \in votes : x.from \notin learners
 
 =============================================================================

@@ -8,6 +8,10 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::mem;
 
+use crate::codec::{
+    CodecError, DEFAULT_MAX_BYTES, decode_durable, decode_message, decode_wal_frame,
+    encode_durable, encode_message, encode_wal_frame,
+};
 use crate::{
     Action, Command, Durable, Event, Message, NodeId, ReadId, Replica, ReplicaConfig, WalDelta,
     Worker, WriteId,
@@ -23,6 +27,8 @@ struct Host {
     clock_drift_ppm: i64,
     write_delay: u64,
     disks: BTreeMap<ShardId, Durable>,
+    snap_bytes: BTreeMap<ShardId, Vec<u8>>,
+    wal_bytes: BTreeMap<ShardId, Vec<u8>>,
     replicas: BTreeMap<ShardId, Replica>,
 }
 
@@ -114,6 +120,27 @@ impl Network {
         )
     }
 
+    /// Create a multi-shard entity-scoped network with explicit [`ReplicaConfig`].
+    pub fn partitioned_for_entities_with_config<G>(
+        groups: impl IntoIterator<Item = G>,
+        capacity: usize,
+        max_attempts: u32,
+        replica_config: ReplicaConfig,
+    ) -> Self
+    where
+        G: Into<Vec<NodeId>>,
+    {
+        let groups: Vec<Vec<NodeId>> = groups.into_iter().map(Into::into).collect();
+        Self::bootstrap(
+            groups,
+            capacity,
+            max_attempts,
+            true,
+            replica_config,
+            |node, members| Durable::for_entities(node, members, capacity, max_attempts),
+        )
+    }
+
     fn bootstrap(
         groups: impl IntoIterator<Item = Vec<NodeId>>,
         capacity: usize,
@@ -132,6 +159,8 @@ impl Network {
                     clock_drift_ppm: 0,
                     write_delay: 1,
                     disks: BTreeMap::new(),
+                    snap_bytes: BTreeMap::new(),
+                    wal_bytes: BTreeMap::new(),
                     replicas: BTreeMap::new(),
                 });
                 let disk = create_disk(node, voters.clone());
@@ -143,6 +172,8 @@ impl Network {
                     disk.clone(),
                     replica_config,
                 );
+                host.snap_bytes.insert(shard, encode_durable(&disk));
+                host.wal_bytes.insert(shard, Vec::new());
                 host.disks.insert(shard, disk);
                 host.replicas.insert(shard, replica);
             }
@@ -184,6 +215,8 @@ impl Network {
             clock_drift_ppm: 0,
             write_delay: 1,
             disks: BTreeMap::new(),
+            snap_bytes: BTreeMap::new(),
+            wal_bytes: BTreeMap::new(),
             replicas: BTreeMap::new(),
         });
         let worker = Worker {
@@ -191,6 +224,8 @@ impl Network {
             boot: host.boot,
         };
         let replica = Replica::open_with_config(worker, disk.clone(), self.replica_config);
+        host.snap_bytes.insert(shard, encode_durable(&disk));
+        host.wal_bytes.insert(shard, Vec::new());
         host.disks.insert(shard, disk);
         host.replicas.insert(shard, replica);
         worker
@@ -302,8 +337,8 @@ impl Network {
     }
 
     /// Simulate a crash strictly between atomic `.snap` replacement and `.wal` truncation
-    /// on `(shard, node)`: applies any pending `ReplaceImage` snapshot write to the virtual
-    /// disk while dropping volatile process state immediately before `Event::Persisted`.
+    /// on `(shard, node)`: persists the encoded `ReplaceImage` snapshot without truncating
+    /// the binary `.wal` buffer, then crashes before `Event::Persisted`.
     pub fn crash_between_snap_and_wal(&mut self, shard: ShardId, node: NodeId) -> bool {
         let pending_snap = self
             .queue
@@ -317,12 +352,11 @@ impl Network {
                 _ => None,
             });
         if let Some((_, delta)) = pending_snap {
-            if let Some(disk) = self
-                .hosts
-                .get_mut(&node)
-                .and_then(|h| h.disks.get_mut(&shard))
+            if let Some(host) = self.hosts.get_mut(&node)
+                && let Some(disk) = host.disks.get_mut(&shard)
             {
                 disk.apply_delta(delta);
+                host.snap_bytes.insert(shard, encode_durable(disk));
             }
             self.crash(node);
             true
@@ -331,13 +365,57 @@ impl Network {
         }
     }
 
-    /// Simulate a zero-filled torn WAL tail by dropping the earliest uncommitted `Job::Write`
-    /// on `(shard, node)` and crashing the node before the write becomes durable.
+    /// Simulate a byte-torn WAL tail by writing only a truncated/zero-filled half-frame of the
+    /// earliest uncommitted `Job::Write` into the binary WAL buffer and crashing the host.
     pub fn crash_with_torn_wal_tail(&mut self, shard: ShardId, node: NodeId) -> bool {
-        let has_write = self.queue.values().any(|(target, job)| {
-            matches!(job, Job::Write(WriteId(worker, _), _) if *target == shard && worker.node == node)
+        let pending_delta = self.queue.values().find_map(|(target, job)| match job {
+            Job::Write(WriteId(worker, _), delta) if *target == shard && worker.node == node => {
+                Some(delta.clone())
+            }
+            _ => None,
         });
-        if has_write {
+        if let Some(delta) = pending_delta {
+            let mut frame = encode_wal_frame(&delta);
+            let half = (frame.len() / 2).max(1);
+            frame.truncate(half);
+            if let Some(wal) = self
+                .hosts
+                .get_mut(&node)
+                .and_then(|h| h.wal_bytes.get_mut(&shard))
+            {
+                wal.extend_from_slice(&frame);
+            }
+            self.crash(node);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Simulate a 1-bit storage flip on the tail WAL frame of `(shard, node)`, verify CRC32
+    /// rejection (`decode_wal_frame` returns `Err`), append the corrupt frame, and crash.
+    pub fn crash_with_wal_tail_bitflip(&mut self, shard: ShardId, node: NodeId) -> bool {
+        let pending_delta = self.queue.values().find_map(|(target, job)| match job {
+            Job::Write(WriteId(worker, _), delta) if *target == shard && worker.node == node => {
+                Some(delta.clone())
+            }
+            _ => None,
+        });
+        if let Some(delta) = pending_delta {
+            let mut frame = encode_wal_frame(&delta);
+            let flip_idx = frame.len() / 2;
+            frame[flip_idx] ^= 0x40;
+            assert!(
+                decode_wal_frame(&frame, DEFAULT_MAX_BYTES).is_err(),
+                "bitflip in WAL frame must fail CRC32/framing validation"
+            );
+            if let Some(wal) = self
+                .hosts
+                .get_mut(&node)
+                .and_then(|h| h.wal_bytes.get_mut(&shard))
+            {
+                wal.extend_from_slice(&frame);
+            }
             self.crash(node);
             true
         } else {
@@ -352,6 +430,8 @@ impl Network {
             !host.replicas.contains_key(&shard),
             "crash voter before replacing disk"
         );
+        host.snap_bytes.insert(shard, encode_durable(&disk));
+        host.wal_bytes.insert(shard, Vec::new());
         host.disks.insert(shard, disk);
     }
 
@@ -384,7 +464,8 @@ impl Network {
         });
     }
 
-    /// Reopen a crashed voter with a new boot ID and its own durable state.
+    /// Reopen a crashed voter with a new boot ID by decoding its binary `.snap` + `.wal`
+    /// buffers (discarding torn/corrupt WAL tails while verifying exact CRC32 recovery).
     pub fn restart(&mut self, node: NodeId) -> Worker {
         let host = self.hosts.get_mut(&node).expect("configured voter");
         assert!(host.replicas.is_empty(), "crash before restart");
@@ -394,10 +475,48 @@ impl Network {
             node,
             boot: host.boot,
         };
-        for (&shard, disk) in &host.disks {
+        let shard_ids: Vec<ShardId> = host.disks.keys().copied().collect();
+        for shard in shard_ids {
+            let snap = host
+                .snap_bytes
+                .get(&shard)
+                .expect("encoded durable snapshot");
+            let mut recovered =
+                decode_durable(snap, DEFAULT_MAX_BYTES).expect("valid encoded snapshot");
+            if let Some(wal) = host.wal_bytes.get_mut(&shard) {
+                let mut offset = 0_usize;
+                while offset < wal.len() {
+                    match decode_wal_frame(&wal[offset..], DEFAULT_MAX_BYTES) {
+                        Ok((delta, consumed)) => {
+                            recovered.apply_delta(delta);
+                            offset += consumed;
+                        }
+                        Err(
+                            CodecError::Truncated
+                            | CodecError::ChecksumMismatch
+                            | CodecError::InvalidMagic
+                            | CodecError::InvalidTag(_)
+                            | CodecError::UnsupportedVersion(_)
+                            | CodecError::Oversized
+                            | CodecError::InvalidMembership
+                            | CodecError::InvalidUtf8
+                            | CodecError::TrailingBytes,
+                        ) => {
+                            // Truncate torn/corrupt uncommitted WAL tail back to last valid frame.
+                            wal.truncate(offset);
+                            break;
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                &recovered, &host.disks[&shard],
+                "binary .snap+.wal codec replay diverged from in-memory Durable on shard {shard} node {node}"
+            );
+            host.disks.insert(shard, recovered.clone());
             host.replicas.insert(
                 shard,
-                Replica::open_with_config(worker, disk.clone(), self.replica_config),
+                Replica::open_with_config(worker, recovered, self.replica_config),
             );
         }
         worker
@@ -561,13 +680,22 @@ impl Network {
                     self.enqueue(wake, (shard, Job::Write(id, delta)));
                     return true;
                 }
-                self.hosts
-                    .get_mut(&worker.node)
-                    .expect("configured voter")
-                    .disks
-                    .get_mut(&shard)
-                    .expect("configured shard")
-                    .apply_delta(delta);
+                let host = self.hosts.get_mut(&worker.node).expect("configured voter");
+                let is_replace = matches!(delta, WalDelta::ReplaceImage(_));
+                if !is_replace {
+                    host.wal_bytes
+                        .entry(shard)
+                        .or_default()
+                        .extend_from_slice(&encode_wal_frame(&delta));
+                }
+                let disk = host.disks.get_mut(&shard).expect("configured shard");
+                disk.apply_delta(delta);
+                if is_replace {
+                    host.snap_bytes.insert(shard, encode_durable(disk));
+                    if let Some(wal) = host.wal_bytes.get_mut(&shard) {
+                        wal.clear();
+                    }
+                }
                 self.enqueue(at, (shard, Job::Local(worker, Event::Persisted(id))));
             }
             Job::Local(worker, event) => {
@@ -595,18 +723,24 @@ impl Network {
             .and_then(|host| host.replicas.get_mut(&shard))
             .expect("running voter");
         let worker = replica.worker();
+        let mut actions = Vec::new();
         if self.replica_config.leader_lease_ticks.is_some() {
-            let _ = replica.step(Event::Tick(local_tick));
+            actions.extend(replica.step(Event::Tick(local_tick)));
         }
-        for action in replica.step(event) {
+        actions.extend(replica.step(event));
+        for action in actions {
             let (after, job) = match action {
                 Action::Send { to, message } => {
+                    // Round-trip every packet through the real binary CRC32 wire codec!
+                    let encoded = encode_message(&message);
+                    let decoded = decode_message(&encoded, DEFAULT_MAX_BYTES)
+                        .expect("sim packet binary codec round-trip");
                     let delay = if to == node {
                         1
                     } else {
                         self.link_delays.get(&(node, to)).copied().unwrap_or(1)
                     };
-                    (delay, Job::Packet(node, to, message))
+                    (delay, Job::Packet(node, to, decoded))
                 }
                 Action::Persist { id, delta } => (write_delay, Job::Write(id, delta)),
                 Action::Schedule { id, after } => (after, Job::Local(worker, Event::Timeout(id))),

@@ -66,6 +66,9 @@ pub struct OpaqueSnapshotChunk {
     pub is_last: bool,
 }
 
+/// One committed consensus slot and its ordered `(namespace, payload)` opaque entries.
+pub type OpaqueSlotBatch = (u64, Vec<(u64, Vec<u8>)>);
+
 /// Deterministic application state engine materialized from committed
 /// [`relega_cluster::Command::OpaqueLog`] entries.
 pub trait OpaqueStateEngine: Send + Sync + fmt::Debug {
@@ -84,6 +87,27 @@ pub trait OpaqueStateEngine: Send + Sync + fmt::Debug {
         slot: u64,
         entries: &[(u64, &[u8])],
     ) -> Result<Vec<Vec<u8>>, OpaqueApplyError>;
+
+    /// Apply multiple consecutive committed consensus slots atomically in order.
+    ///
+    /// Default implementation delegates to [`Self::apply_batch`] per slot. Storage engines
+    /// such as `RedbShardStore` override this to materialize an entire burst `[s..=s+k]`
+    /// inside a single ACID `WriteTransaction`.
+    fn apply_slots_batch(
+        &self,
+        shard: usize,
+        slots: &[OpaqueSlotBatch],
+    ) -> Result<Vec<Vec<Vec<u8>>>, OpaqueApplyError> {
+        let mut out = Vec::with_capacity(slots.len());
+        for (slot, entries) in slots {
+            let refs: Vec<(u64, &[u8])> = entries
+                .iter()
+                .map(|(ns, payload)| (*ns, payload.as_slice()))
+                .collect();
+            out.push(self.apply_batch(shard, *slot, &refs)?);
+        }
+        Ok(out)
+    }
 
     /// Execute a read-only query against `shard` after quorum `ReadIndex` has confirmed
     /// that local state must be at least `at_slot`.
@@ -154,5 +178,11 @@ pub trait OpaqueStateEngine: Send + Sync + fmt::Debug {
         Err(String::from(
             "streaming opaque snapshot install not supported",
         ))
+    }
+
+    /// Optional Prometheus text exposition fragment (`# HELP` / `# TYPE` / samples) describing
+    /// storage-engine metrics such as `redb` apply latency, checkpoints, splits, and archive uploads.
+    fn prometheus_metrics_fragment(&self) -> String {
+        String::new()
     }
 }

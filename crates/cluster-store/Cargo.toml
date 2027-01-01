@@ -17,7 +17,12 @@ all-features = true
 [lints]
 workspace = true
 
+[features]
+default = []
+metrics = ["dep:metrics", "relega-cluster-net/metrics"]
+
 [dependencies]
+metrics = { workspace = true, optional = true }
 redb.workspace = true
 relega-cluster.workspace = true
 relega-cluster-net.workspace = true

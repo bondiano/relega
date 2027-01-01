@@ -18,6 +18,7 @@ pub mod entity;
 pub mod node;
 pub mod opaque;
 pub mod placement;
+pub mod telemetry;
 pub mod tls;
 pub mod transport;
 pub mod wire;
@@ -41,7 +42,7 @@ pub use discovery::{
 };
 pub use disk::{
     ClaimMutation, ClaimState, ClusterFs, DiskClaimLog, DiskCrashPoint, DiskError,
-    DiskReplicaStore, DiskWriterPool, NodeGroupWal, StdClusterFs,
+    DiskReplicaStore, DiskWriterPool, NodeGroupWal, StdClusterFs, StripedGroupWal,
 };
 #[cfg(feature = "worker")]
 pub use entity::ClusterAggregate;
@@ -49,10 +50,15 @@ pub use node::{
     ClusterError, ClusterNode, ClusterTopology, DrainReport, HandoffReservationGrant, NodeConfig,
     PeerTopologyView, ShardTopology,
 };
-pub use opaque::{OpaqueApplyError, OpaqueQueryError, OpaqueSnapshotChunk, OpaqueStateEngine};
+pub use opaque::{
+    OpaqueApplyError, OpaqueQueryError, OpaqueSlotBatch, OpaqueSnapshotChunk, OpaqueStateEngine,
+};
 pub use placement::{
     Membership, NodeRole, PeerRecord, PeerState, owner_score, rank_candidates,
     rank_candidates_zone_aware, shard_for_key,
+};
+pub use telemetry::{
+    AtomicLatencyHistogram, ClusterMetricsSnapshot, ClusterTelemetry, LATENCY_BUCKETS_SECS,
 };
 pub use tls::{
     NodeTlsMaterial, PeerCertIdentity, ReloadableTlsMaterial, TlsError, build_client_config,

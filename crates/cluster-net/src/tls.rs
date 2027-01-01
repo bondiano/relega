@@ -827,16 +827,19 @@ pub fn peer_server_name(dns: &str) -> Result<ServerName<'static>, TlsError> {
     ServerName::try_from(dns.to_owned()).map_err(|e| TlsError::Rustls(e.to_string()))
 }
 
-/// Construct the TLS SNI [`ServerName`] for `peer_id`, substituting `"{node_id}"` if present.
+/// Construct the TLS SNI [`ServerName`] for `peer_id`, substituting `"{node_id}"` (`peer_id`)
+/// and/or `"{pod_ordinal}"` (`peer_id - 1` for Kubernetes `StatefulSet` CSI certificates).
 pub fn peer_server_name_for_node(
     template: &str,
     peer_id: NodeId,
 ) -> Result<ServerName<'static>, TlsError> {
-    let resolved = if template.contains("{node_id}") {
-        template.replace("{node_id}", &peer_id.to_string())
-    } else {
-        template.to_owned()
-    };
+    let mut resolved = template.to_owned();
+    if resolved.contains("{node_id}") {
+        resolved = resolved.replace("{node_id}", &peer_id.to_string());
+    }
+    if resolved.contains("{pod_ordinal}") {
+        resolved = resolved.replace("{pod_ordinal}", &peer_id.saturating_sub(1).to_string());
+    }
     ServerName::try_from(resolved).map_err(|e| TlsError::Rustls(e.to_string()))
 }
 
@@ -944,6 +947,19 @@ fn parse_node_id_label(text: &str) -> Option<NodeId> {
             return digits.parse::<NodeId>().ok();
         }
     }
+    // Kubernetes cert-manager CSI `StatefulSet` certificates emit
+    // `<release>-<ordinal>.<cluster_id>.relega` or `<release>-<ordinal>.<headless>.<ns>.svc...`
+    // where `<ordinal>` is 0-based -> `node_id = ordinal + 1`.
+    if let Some((first_label, rest)) = text.split_once('.')
+        && !rest.is_empty()
+        && let Some((prefix, ordinal_str)) = first_label.rsplit_once('-')
+        && !prefix.is_empty()
+        && !ordinal_str.is_empty()
+        && ordinal_str.bytes().all(|b| b.is_ascii_digit())
+        && (rest.ends_with(".relega") || rest.contains(".svc."))
+    {
+        return ordinal_str.parse::<u64>().ok()?.checked_add(1);
+    }
     None
 }
 
@@ -964,6 +980,19 @@ fn parse_cluster_id_and_role_from_label(text: &str) -> (Option<String>, Option<N
                 }
             }
         }
+    }
+
+    if cluster_id.is_none()
+        && let Some((first_label, tail)) = text.split_once('.')
+        && let Some((prefix, ordinal_str)) = first_label.rsplit_once('-')
+        && !prefix.is_empty()
+        && !ordinal_str.is_empty()
+        && ordinal_str.bytes().all(|b| b.is_ascii_digit())
+        && let Some(cid) = tail.strip_suffix(".relega")
+        && !cid.is_empty()
+        && !cid.contains('.')
+    {
+        cluster_id = Some(cid.to_owned());
     }
 
     if text == "role-voter.relega" || text.starts_with("role-voter.") {
@@ -1254,5 +1283,26 @@ mod tests {
 
         let sni = peer_server_name_for_node("node-{node_id}.prod.relega", 7).expect("sni");
         assert_eq!(sni.to_str(), "node-7.prod.relega");
+
+        // Cert-manager CSI StatefulSet certificate (`relega-0.relega-prod.relega` -> node_id = 1, cluster = relega-prod).
+        let csi_key = KeyPair::generate().expect("csi key");
+        let mut csi_params = CertificateParams::new(vec![
+            "relega-2.relega-prod.relega".to_owned(),
+            "relega-2.relega-headless.default.svc.cluster.local".to_owned(),
+        ])
+        .expect("csi params");
+        let mut csi_dn = DistinguishedName::new();
+        csi_dn.push(DnType::CommonName, "relega-2.relega-prod.relega");
+        csi_params.distinguished_name = csi_dn;
+        let csi_leaf = csi_params.signed_by(&csi_key, &issuer).expect("sign csi");
+        let csi_certs = [CertificateDer::from(csi_leaf.der().to_vec())];
+        let csi_ident =
+            super::extract_verified_peer_identity(Some(&csi_certs)).expect("csi identity");
+        assert_eq!(csi_ident.node_id, 3);
+        assert_eq!(csi_ident.cluster_id.as_deref(), Some("relega-prod"));
+
+        let csi_sni = peer_server_name_for_node("relega-{pod_ordinal}.relega-prod.relega", 3)
+            .expect("csi sni");
+        assert_eq!(csi_sni.to_str(), "relega-2.relega-prod.relega");
     }
 }

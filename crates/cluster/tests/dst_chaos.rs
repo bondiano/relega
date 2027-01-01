@@ -26,8 +26,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use relega_cluster::codec::{DEFAULT_MAX_BYTES, decode_message, encode_durable, encode_message};
 use relega_cluster::sim::Network;
 use relega_cluster::{
-    Action, Ballot, Chat, ChatKey, Command, Durable, Event, IntentState, Machine, Message, NodeId,
-    ProposalId, ReadId, Replica, ReplicaConfig, TimerId, Worker, WriteId,
+    Action, Ballot, Chat, ChatKey, Command, Durable, Event, ExhaustedPolicy, IntentState,
+    LogReplica, Machine, Message, NodeId, ProposalId, ReadId, Replica, ReplicaConfig, TimerId,
+    Worker, WriteId,
 };
 
 const VOTERS: [NodeId; 3] = [1, 2, 3];
@@ -100,7 +101,10 @@ struct VoprOracle {
     /// Highest epoch & done per key on the longest log.
     max_epoch: BTreeMap<ChatKey, u64>,
     max_done: BTreeMap<ChatKey, u64>,
-    /// Active `ReadIndex` requests: `read_id -> highest_quorum_committed_slot_at_issue`.
+    /// Strict global linearizability watermark: highest slot ever observed by ANY client
+    /// via `Action::Applied` or `Action::ReadReady` across the entire cluster!
+    client_observed_committed_slot: u64,
+    /// Active `ReadIndex` requests: `read_id -> strict_linearizability_floor_at_issue`.
     pending_reads: BTreeMap<ReadId, u64>,
     /// Local proposal completions observed: `ProposalId -> (slot, Command)`.
     completed_local: BTreeMap<ProposalId, (u64, Command)>,
@@ -120,11 +124,21 @@ impl VoprOracle {
             max_promised: BTreeMap::new(),
             max_epoch: BTreeMap::new(),
             max_done: BTreeMap::new(),
+            client_observed_committed_slot: 0,
             pending_reads: BTreeMap::new(),
             completed_local: BTreeMap::new(),
             verified_reads: 0,
             verified_locals: 0,
         }
+    }
+
+    fn set_voters(&mut self, voters: Vec<NodeId>) {
+        self.voters = voters;
+    }
+
+    fn reset_replaced_disk(&mut self, node: NodeId) {
+        self.max_slot_per_node.remove(&node);
+        self.max_promised.remove(&node);
     }
 
     /// Compute the highest slot currently persisted on a quorum of `voters`.
@@ -141,12 +155,13 @@ impl VoprOracle {
         if slots.is_empty() {
             return 0;
         }
-        // Median is guaranteed <= any strict majority quorum's highest committed slot.
         slots[slots.len() / 2]
     }
 
     fn record_read_issue(&mut self, read_id: ReadId, net: &Network) {
-        let floor = self.quorum_committed_slot(net);
+        let floor = self
+            .client_observed_committed_slot
+            .max(self.quorum_committed_slot(net));
         self.pending_reads.insert(read_id, floor);
     }
 
@@ -174,6 +189,8 @@ impl VoprOracle {
                     } else {
                         self.decided_by_slot.insert(slot, command.clone());
                     }
+                    self.client_observed_committed_slot =
+                        self.client_observed_committed_slot.max(slot);
                     if local {
                         assert_ne!(
                             proposal_id,
@@ -195,10 +212,12 @@ impl VoprOracle {
                     }
                 }
                 Action::ReadReady { read_id, at_slot } => {
+                    self.client_observed_committed_slot =
+                        self.client_observed_committed_slot.max(at_slot);
                     if let Some(min_floor) = self.pending_reads.remove(&read_id) {
                         assert!(
                             at_slot >= min_floor,
-                            "VOPR seed={seed} step={step}: LINEARIZABILITY VIOLATION on ReadIndex {read_id:?}: returned at_slot={at_slot} < quorum_floor={min_floor}"
+                            "VOPR seed={seed} step={step}: LINEARIZABILITY VIOLATION on ReadIndex {read_id:?}: returned at_slot={at_slot} < strict_client_observed_floor={min_floor}"
                         );
                         self.verified_reads += 1;
                     }
@@ -591,25 +610,41 @@ fn choose_vopr_command(
                 Command::Barrier
             }
         }
+        14 => {
+            let seq = *next_cmd_id;
+            *next_cmd_id += 1;
+            Command::OpaqueLog {
+                namespace: 1,
+                payload: format!("opaque-{seq}").into_bytes(),
+            }
+        }
         _ => Command::Barrier,
     }
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "single-seed VOPR simulation with directional link matrix, slow/torn disks, clock drift/freezes, ReadIndex, and post-heal convergence"
+    reason = "single-seed VOPR simulation with directional link matrix, slow/torn/bitflipped disks, clock drift/freezes, PreVote, LeaderLease, TransferLeadership, ReadIndex, and post-heal convergence"
 )]
-fn run_vopr_seed(seed: u64, steps: usize, mask: FaultMask, use_lease: bool) -> (usize, usize, u64) {
+fn run_vopr_seed(
+    seed: u64,
+    steps: usize,
+    mask: FaultMask,
+    use_lease: bool,
+    use_pre_vote: bool,
+) -> (usize, usize, u64) {
     let mut rng = Rng::new(seed);
     let cfg = ReplicaConfig {
         pipeline_window: 4,
         leader_lease_ticks: if use_lease { Some(8) } else { None },
+        max_clock_drift_ppm: 150_000,
+        enable_pre_vote: use_pre_vote,
         ..ReplicaConfig::default()
     };
     let mut net = Network::for_entities_with_config(VOTERS, 8, 2, cfg);
     let mut oracle = VoprOracle::new(VOTERS.to_vec(), 8, 2);
 
-    // Independent per-node clock drift (±15%) for both configurations.
+    // Independent per-node clock drift (±15%) for BOTH lease and non-lease runs!
     if mask.clock_and_freeze {
         for &n in &VOTERS {
             let max_ppm = 150_000_i64;
@@ -633,7 +668,7 @@ fn run_vopr_seed(seed: u64, steps: usize, mask: FaultMask, use_lease: bool) -> (
     let mut submitted_ids: BTreeMap<ChatKey, Vec<i64>> = BTreeMap::new();
 
     for step in 0..steps {
-        // 1. Submit client proposals and linearizable ReadIndex probes!
+        // 1. Submit client proposals, linearizable ReadIndex probes, and advisory TransferLeadership!
         if rng.chance(2, 5) {
             let voter_idx = rng.range(3);
             if !crashed[voter_idx] && !disk_faulted[voter_idx] {
@@ -643,6 +678,9 @@ fn run_vopr_seed(seed: u64, steps: usize, mask: FaultMask, use_lease: bool) -> (
                     next_read_seq += 1;
                     oracle.record_read_issue(read_id, &net);
                     net.read_index(0, voter, read_id);
+                } else if rng.chance(1, 20) {
+                    let target = VOTERS[(voter_idx + 1 + rng.range(2)) % 3];
+                    net.transfer_leadership(0, voter, target);
                 } else {
                     let key = &keys[rng.range(keys.len())];
                     let maybe_chat = net
@@ -699,11 +737,11 @@ fn run_vopr_seed(seed: u64, steps: usize, mask: FaultMask, use_lease: bool) -> (
             }
         }
 
-        // 4. Storage latency asymmetry (1..40 ticks), torn tails, crash between .snap & .wal.
+        // 4. Storage latency asymmetry (1..40 ticks), torn tails, WAL bitflips, crash between .snap & .wal.
         if mask.storage_faults && rng.chance(1, 14) {
             let idx = rng.range(3);
             let node = VOTERS[idx];
-            match rng.range(4) {
+            match rng.range(5) {
                 0 => {
                     let delay = u64::try_from(1 + rng.range(40)).expect("small");
                     net.set_write_delay(node, delay);
@@ -720,6 +758,14 @@ fn run_vopr_seed(seed: u64, steps: usize, mask: FaultMask, use_lease: bool) -> (
                     if !crashed[idx]
                         && crashed.iter().filter(|&&c| c).count() == 0
                         && net.crash_with_torn_wal_tail(0, node)
+                    {
+                        crashed[idx] = true;
+                    }
+                }
+                3 => {
+                    if !crashed[idx]
+                        && crashed.iter().filter(|&&c| c).count() == 0
+                        && net.crash_with_wal_tail_bitflip(0, node)
                     {
                         crashed[idx] = true;
                     }
@@ -797,10 +843,28 @@ fn run_vopr_seed(seed: u64, steps: usize, mask: FaultMask, use_lease: bool) -> (
     }
     let final_read_id = ReadId::new(live_workers[0], next_read_seq + 100);
     net.propose(0, 1, Command::Barrier);
-    assert!(
-        net.run(4096),
-        "VOPR seed={seed}: cluster failed to settle after heal (possible livelock!)"
-    );
+    if !net.run(4096) {
+        let diag: Vec<_> = VOTERS
+            .iter()
+            .map(|&n| {
+                net.replica(0, n).map(|r| {
+                    (
+                        n,
+                        r.last_slot(),
+                        r.is_steady_leader(),
+                        r.active_rounds_summary(),
+                        r.cold_reads_len(),
+                        r.decided_buffer_slots(),
+                        r.waiting_len(),
+                        r.is_busy(),
+                    )
+                })
+            })
+            .collect();
+        panic!(
+            "VOPR seed={seed}: cluster failed to settle after heal (possible livelock!) diag={diag:?}"
+        );
+    }
     oracle.record_read_issue(final_read_id, &net);
     net.read_index(0, 1, final_read_id);
     for &node in &VOTERS {
@@ -831,9 +895,14 @@ fn run_vopr_seed(seed: u64, steps: usize, mask: FaultMask, use_lease: bool) -> (
 
 /// Deterministic shrinker: on any failing seed, binary-searches minimum steps and
 /// minimizes active fault classes to emit an actionable minimal reproducer.
-fn run_with_shrinker(seed: u64, steps: usize, use_lease: bool) -> (usize, usize, u64) {
+fn run_with_shrinker(
+    seed: u64,
+    steps: usize,
+    use_lease: bool,
+    use_pre_vote: bool,
+) -> (usize, usize, u64) {
     let res = catch_unwind(AssertUnwindSafe(|| {
-        run_vopr_seed(seed, steps, FaultMask::ALL, use_lease)
+        run_vopr_seed(seed, steps, FaultMask::ALL, use_lease, use_pre_vote)
     }));
     match res {
         Ok(stats) => stats,
@@ -843,7 +912,7 @@ fn run_with_shrinker(seed: u64, steps: usize, use_lease: bool) -> (usize, usize,
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
                 let fails = catch_unwind(AssertUnwindSafe(|| {
-                    let _ = run_vopr_seed(seed, mid, FaultMask::ALL, use_lease);
+                    let _ = run_vopr_seed(seed, mid, FaultMask::ALL, use_lease, use_pre_vote);
                 }))
                 .is_err();
                 if fails {
@@ -862,7 +931,7 @@ fn run_with_shrinker(seed: u64, steps: usize, use_lease: bool) -> (usize, usize,
                     _ => candidate.crashes = false,
                 }
                 if catch_unwind(AssertUnwindSafe(|| {
-                    let _ = run_vopr_seed(seed, lo, candidate, use_lease);
+                    let _ = run_vopr_seed(seed, lo, candidate, use_lease, use_pre_vote);
                 }))
                 .is_err()
                 {
@@ -870,7 +939,7 @@ fn run_with_shrinker(seed: u64, steps: usize, use_lease: bool) -> (usize, usize,
                 }
             }
             panic!(
-                "VOPR DST FAILURE SHRUNK -> RELEGA_DST_SEED={seed} min_steps={lo} use_lease={use_lease} minimal_faults={minimal:?} original_panic={err:?}"
+                "VOPR DST FAILURE SHRUNK -> RELEGA_DST_SEED={seed} min_steps={lo} use_lease={use_lease} use_pre_vote={use_pre_vote} minimal_faults={minimal:?} original_panic={err:?}"
             );
         }
     }
@@ -880,7 +949,9 @@ fn run_with_shrinker(seed: u64, steps: usize, use_lease: bool) -> (usize, usize,
 fn dst_vopr_256_seeds_full_fault_matrix_and_porcupine_linearizability() {
     if let Ok(single) = env::var("RELEGA_DST_SEED") {
         let seed: u64 = single.parse().expect("valid RELEGA_DST_SEED");
-        let _ = run_with_shrinker(seed, 240, false);
+        let use_lease = env::var("RELEGA_DST_LEASE").as_deref() == Ok("1");
+        let use_pre_vote = env::var("RELEGA_DST_PREVOTE").as_deref() == Ok("1");
+        let _ = run_with_shrinker(seed, 240, use_lease, use_pre_vote);
         return;
     }
     let seeds: u64 = env::var("RELEGA_DST_SEEDS")
@@ -892,9 +963,9 @@ fn dst_vopr_256_seeds_full_fault_matrix_and_porcupine_linearizability() {
     let mut total_slots = 0_u64;
     for i in 1..=seeds {
         let seed = i.wrapping_mul(0x517C_C1B7_2722_0A95) ^ 0xA5A5_5A5A;
-        // Exercise the legacy lease setting every eighth seed with the same faults.
-        let use_lease = i % 8 == 0;
-        let (reads, locals, slots) = run_with_shrinker(seed, 200, use_lease);
+        let use_lease = i % 4 == 0;
+        let use_pre_vote = i % 2 == 0;
+        let (reads, locals, slots) = run_with_shrinker(seed, 200, use_lease, use_pre_vote);
         total_reads += reads;
         total_locals += locals;
         total_slots += slots;
@@ -913,13 +984,70 @@ fn dst_vopr_256_seeds_full_fault_matrix_and_porcupine_linearizability() {
     );
 }
 
-/// Chained live Joint Consensus reconfiguration VOPR campaign:
-/// `3 -> 5 -> 3 -> 3` with 2-of-5 simultaneous voter crashes, log compaction,
-/// `InstallSnapshot` catch-up, fresh disk replacement, and concurrent client ops!
+/// Helper stepping `net` with randomized packet drops, directional link blocks, duplications,
+/// and competing proposals DURING live Joint Consensus reconfigurations, checking `VoprOracle`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "injects controlled network and proposer chaos during live Joint Consensus transitions"
+)]
+fn run_reconfig_chaos_burst(
+    seed: u64,
+    net: &mut Network,
+    oracle: &mut VoprOracle,
+    rng: &mut Rng,
+    active_nodes: &[NodeId],
+    key: &ChatKey,
+    next_seq: &mut i64,
+    ticks: usize,
+) {
+    for step in 0..ticks {
+        if rng.chance(1, 5) && active_nodes.len() >= 2 {
+            let from = active_nodes[rng.range(active_nodes.len())];
+            let to = active_nodes[rng.range(active_nodes.len())];
+            if from != to {
+                match rng.range(4) {
+                    0 => {
+                        let _ = net.drop_next(|_, f, t, _| f == from && t == to);
+                    }
+                    1 => {
+                        let _ = net.duplicate_next(|_, f, _, _| f == from);
+                    }
+                    2 => net.block_link(from, to),
+                    _ => net.unblock_link(from, to),
+                }
+            }
+        }
+        if rng.chance(1, 6) && !active_nodes.is_empty() {
+            let proposer = active_nodes[rng.range(active_nodes.len())];
+            if net.replica(0, proposer).is_some() {
+                let seq = *next_seq;
+                *next_seq += 1;
+                net.propose(
+                    0,
+                    proposer,
+                    Command::enqueue(key.clone(), seq, format!("chaos-reconf-{seq}").into_bytes()),
+                );
+            }
+        }
+        let _ = net.step();
+        oracle.check(seed, step, net);
+    }
+    net.heal();
+    assert!(
+        net.run(4096),
+        "seed={seed}: cluster failed to settle after reconfig chaos burst"
+    );
+    oracle.check(seed, ticks, net);
+}
+
+/// Chained live Joint Consensus reconfiguration + Learners VOPR campaign under FULL CHAOS:
+/// `3 -> 3+Learner -> 5 -> 3 -> 3` with packet drops, directional link blocks, pipelining,
+/// competing proposers, 2-of-5 simultaneous voter crashes, log compaction, `InstallSnapshot`,
+/// fresh disk replacement, and strict `VoprOracle` verification!
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "verifies chained 3->5->3->3 live reconfigurations with 2-of-5 crashes and disk replacement"
+    reason = "verifies chained 3->5->3->3 live reconfigurations and non-voting Learners under full packet/link/crash chaos"
 )]
 fn dst_vopr_chained_reconfig_3_to_5_to_3_to_3_with_two_of_five_crashes() {
     let reconfig_seeds: u64 = env::var("RELEGA_DST_SEEDS")
@@ -930,32 +1058,64 @@ fn dst_vopr_chained_reconfig_3_to_5_to_3_to_3_with_two_of_five_crashes() {
     for idx in 1..=reconfig_seeds {
         let seed = idx.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x55AA_33CC;
         let mut rng = Rng::new(seed);
-        let mut net = Network::for_entities([1, 2, 3], 8, 2);
+        let cfg = ReplicaConfig {
+            pipeline_window: 4,
+            enable_pre_vote: idx % 2 == 0,
+            ..ReplicaConfig::default()
+        };
+        let mut net = Network::for_entities_with_config([1, 2, 3], 8, 2, cfg);
+        let mut oracle = VoprOracle::new(vec![1, 2, 3], 8, 2);
         let key = ChatKey::entity(7, 70);
+        let mut next_seq = 1_i64;
 
-        // Stage 1: Traffic + compaction on initial 3 voters [1, 2, 3].
-        // Establish steady leadership on slot 1, then pipeline slots 2..=5 in 1 RTT.
-        net.propose(0, 1, Command::enqueue(key.clone(), 1, b"s1-1".to_vec()));
-        assert!(net.run(1024), "seed={seed}: stage 1 leader establish");
-        for seq in 2..=5_i64 {
-            net.propose(
-                0,
-                1,
-                Command::enqueue(key.clone(), seq, format!("s1-{seq}").into_bytes()),
-            );
+        net.propose(
+            0,
+            1,
+            Command::enqueue(key.clone(), next_seq, b"s1-1".to_vec()),
+        );
+        next_seq += 1;
+        run_reconfig_chaos_burst(
+            seed,
+            &mut net,
+            &mut oracle,
+            &mut rng,
+            &[1, 2, 3],
+            &key,
+            &mut next_seq,
+            40,
+        );
+        let c1_slot = net.disk(0, 1).base_slot() + net.disk(0, 1).log().len() as u64;
+        if c1_slot > 3 {
+            net.compact(0, 1, c1_slot - 2);
+            assert!(net.run(512));
         }
-        assert!(net.run(1024), "seed={seed}: stage 1 pipelined settle");
-        net.compact(0, 1, 4);
-        assert!(net.run(256));
 
-        // Stage 2: Grow 3 -> 5 ([1, 2, 3, 4, 5]) via Joint Consensus while admitting ops!
         net.add_joining_node(0, 4, [1, 2, 3]);
         net.add_joining_node(0, 5, [1, 2, 3]);
+        net.propose(0, 1, Command::AddLearner { node: 4 });
+        run_reconfig_chaos_burst(
+            seed,
+            &mut net,
+            &mut oracle,
+            &mut rng,
+            &[1, 2, 3, 4],
+            &key,
+            &mut next_seq,
+            40,
+        );
         net.sync(0, 4);
         net.sync(0, 5);
         assert!(
-            net.run(1024),
-            "seed={seed}: joining nodes catch up via InstallSnapshot"
+            net.run(2048),
+            "seed={seed}: learner 4 & joining node 5 catch up via InstallSnapshot/LearnRange"
+        );
+        assert!(
+            net.replica(0, 1)
+                .expect("v1")
+                .machine()
+                .learners()
+                .contains(&4),
+            "seed={seed}: node 4 must be registered as non-voting learner"
         );
 
         net.propose(
@@ -965,23 +1125,34 @@ fn dst_vopr_chained_reconfig_3_to_5_to_3_to_3_with_two_of_five_crashes() {
                 new_voters: vec![1, 2, 3, 4, 5],
             },
         );
-        assert!(net.run(1536), "seed={seed}: Joint 3->5 commit");
-        // Submit live client op during Joint phase!
-        net.propose(
-            0,
-            2,
-            Command::enqueue(key.clone(), 6, b"in-joint-1".to_vec()),
+        run_reconfig_chaos_burst(
+            seed,
+            &mut net,
+            &mut oracle,
+            &mut rng,
+            &[1, 2, 3, 4, 5],
+            &key,
+            &mut next_seq,
+            60,
         );
-        assert!(net.run(1536), "seed={seed}: live op during Joint phase");
-
         net.propose(0, 1, Command::ReconfigureFinalize);
-        assert!(net.run(1536), "seed={seed}: Finalize 5 voters");
+        run_reconfig_chaos_burst(
+            seed,
+            &mut net,
+            &mut oracle,
+            &mut rng,
+            &[1, 2, 3, 4, 5],
+            &key,
+            &mut next_seq,
+            50,
+        );
         for n in 1..=5_u64 {
             net.sync(0, n);
         }
-        assert!(net.run(1024));
+        assert!(net.run(2048));
+        oracle.set_voters(vec![1, 2, 3, 4, 5]);
+        oracle.check(seed, 200, &mut net);
 
-        // Stage 3: Crash TWO voters simultaneously (2-of-5 tolerance!) + directional link faults!
         let c1 = u64::try_from(1 + rng.range(5)).expect("node");
         let mut c2 = u64::try_from(1 + rng.range(5)).expect("node");
         if c2 == c1 {
@@ -989,28 +1160,8 @@ fn dst_vopr_chained_reconfig_3_to_5_to_3_to_3_with_two_of_five_crashes() {
         }
         net.crash(c1);
         net.crash(c2);
-        let survivor = (1..=5_u64).find(|&n| n != c1 && n != c2).expect("survivor");
-        // Establish survivor as steady leader under 2 simultaneous crashes, then pipeline 8..=10.
-        net.propose(
-            0,
-            survivor,
-            Command::enqueue(key.clone(), 7, b"under-2-crash-7".to_vec()),
-        );
-        assert!(
-            net.run(2048),
-            "seed={seed}: 5-voter survivor establishes leadership with 2 crashes ({c1}, {c2})"
-        );
-        for seq in 8..=10_i64 {
-            net.propose(
-                0,
-                survivor,
-                Command::enqueue(
-                    key.clone(),
-                    seq,
-                    format!("under-2-crash-{seq}").into_bytes(),
-                ),
-            );
-        }
+        let survivors: Vec<NodeId> = (1..=5_u64).filter(|&n| n != c1 && n != c2).collect();
+        let survivor = survivors[0];
         let read_id = ReadId::new(
             Worker {
                 node: survivor,
@@ -1018,13 +1169,19 @@ fn dst_vopr_chained_reconfig_3_to_5_to_3_to_3_with_two_of_five_crashes() {
             },
             1,
         );
+        oracle.record_read_issue(read_id, &net);
         net.read_index(0, survivor, read_id);
-        assert!(
-            net.run(2048),
-            "seed={seed}: 5-voter cluster must pipeline + ReadIndex with 2 crashes ({c1}, {c2})"
+        run_reconfig_chaos_burst(
+            seed,
+            &mut net,
+            &mut oracle,
+            &mut rng,
+            &survivors,
+            &key,
+            &mut next_seq,
+            50,
         );
 
-        // Restart one crashed node with its durable disk and the other with a FRESH replaced disk!
         net.restart(c1);
         net.sync(0, c1);
         net.replace_disk(
@@ -1032,12 +1189,17 @@ fn dst_vopr_chained_reconfig_3_to_5_to_3_to_3_with_two_of_five_crashes() {
             c2,
             Durable::joining_for_entities(c2, vec![1, 2, 3, 4, 5], 8, 2),
         );
+        oracle.reset_replaced_disk(c2);
         net.restart(c2);
         net.sync(0, c2);
-        net.compact(0, survivor, 9);
-        assert!(net.run(2048), "seed={seed}: replaced-disk voter catch up");
+        let surv_slot =
+            net.disk(0, survivor).base_slot() + net.disk(0, survivor).log().len() as u64;
+        if surv_slot > 4 {
+            net.compact(0, survivor, surv_slot - 2);
+        }
+        assert!(net.run(4096), "seed={seed}: replaced-disk voter catch up");
+        oracle.check(seed, 300, &mut net);
 
-        // Stage 4: Shrink 5 -> 3 ([3, 4, 5]) via Joint Consensus!
         net.propose(
             0,
             3,
@@ -1045,11 +1207,29 @@ fn dst_vopr_chained_reconfig_3_to_5_to_3_to_3_with_two_of_five_crashes() {
                 new_voters: vec![3, 4, 5],
             },
         );
-        assert!(net.run(2048), "seed={seed}: Joint 5->3");
+        run_reconfig_chaos_burst(
+            seed,
+            &mut net,
+            &mut oracle,
+            &mut rng,
+            &[1, 2, 3, 4, 5],
+            &key,
+            &mut next_seq,
+            50,
+        );
         net.propose(0, 3, Command::ReconfigureFinalize);
-        assert!(net.run(2048), "seed={seed}: Finalize 5->3");
+        run_reconfig_chaos_burst(
+            seed,
+            &mut net,
+            &mut oracle,
+            &mut rng,
+            &[3, 4, 5],
+            &key,
+            &mut next_seq,
+            40,
+        );
+        oracle.set_voters(vec![3, 4, 5]);
 
-        // Stage 5: Rolling replacement 3 -> 3 ([3, 4, 5] -> [1, 4, 5])!
         net.propose(
             0,
             4,
@@ -1057,30 +1237,319 @@ fn dst_vopr_chained_reconfig_3_to_5_to_3_to_3_with_two_of_five_crashes() {
                 new_voters: vec![1, 4, 5],
             },
         );
-        assert!(net.run(2048), "seed={seed}: Joint 3->3");
+        run_reconfig_chaos_burst(
+            seed,
+            &mut net,
+            &mut oracle,
+            &mut rng,
+            &[1, 3, 4, 5],
+            &key,
+            &mut next_seq,
+            50,
+        );
         net.propose(0, 4, Command::ReconfigureFinalize);
-        assert!(net.run(2048), "seed={seed}: Finalize 3->3");
-        net.propose(0, 4, Command::enqueue(key.clone(), 11, b"final-3".to_vec()));
-        assert!(net.run(2048), "seed={seed}: final op after 3->3");
+        run_reconfig_chaos_burst(
+            seed,
+            &mut net,
+            &mut oracle,
+            &mut rng,
+            &[1, 4, 5],
+            &key,
+            &mut next_seq,
+            40,
+        );
+        oracle.set_voters(vec![1, 4, 5]);
+        net.propose(0, 4, Command::RemoveLearner { node: 4 });
+        assert!(net.run(2048));
 
         for &n in &[1_u64, 4, 5] {
             net.sync(0, n);
         }
         assert!(net.run(2048));
+        oracle.check(seed, 500, &mut net);
         let ref_m = net.replica(0, 4).expect("v4").machine().clone();
         assert_eq!(ref_m.config().all_voters(), vec![1, 4, 5]);
-        assert_eq!(
-            ref_m.chat(&key).expect("chat").inbox.len(),
-            8,
-            "seed={seed}: inbox bounded by capacity 8"
-        );
+        assert!(ref_m.chat(&key).expect("chat").inbox.len() <= 8);
         for &n in &[1_u64, 5] {
             assert_eq!(
                 net.replica(0, n).expect("live").machine(),
                 &ref_m,
-                "seed={seed}: voter {n} diverged after chained 3->5->3->3 reconfig"
+                "seed={seed}: voter {n} diverged after chaotic 3->5->3->3 reconfig"
             );
         }
+    }
+}
+
+/// Multi-shard overlapping-host VOPR DST + `LogReplica` (`OpaqueLog` + `PreVote` + `ReadIndex`)
+/// + `ExhaustedPolicy::AutoDeadLetter` under crashes and directional link partitions.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies multi-shard overlapping host failure boundary, LogReplica OpaqueLog consensus, and AutoDeadLetter convergence"
+)]
+fn dst_vopr_multi_shard_log_replica_and_auto_dead_letter() {
+    let cfg = ReplicaConfig {
+        pipeline_window: 3,
+        enable_pre_vote: true,
+        leader_lease_ticks: Some(8),
+        max_clock_drift_ppm: 50_000,
+        ..ReplicaConfig::default()
+    };
+    let mut net = Network::partitioned_for_entities_with_config(
+        [vec![1, 2, 3], vec![2, 3, 4], vec![1, 3, 4]],
+        8,
+        2,
+        cfg,
+    );
+    let mut rng = Rng::new(0xBEEF_2027);
+    let groups: [[NodeId; 3]; 3] = [[1, 2, 3], [2, 3, 4], [1, 3, 4]];
+    let mut next_uid = 1_i64;
+    let mut crashed_host: Option<NodeId> = None;
+
+    for _step in 0..160 {
+        let shard = rng.range(3);
+        let node = groups[shard][rng.range(3)];
+        if crashed_host != Some(node) && rng.chance(2, 5) {
+            let key = ChatKey::entity(u64::try_from(shard + 1).expect("u64"), 1);
+            let uid = next_uid;
+            next_uid += 1;
+            net.propose(
+                shard,
+                node,
+                Command::enqueue(key, uid, format!("s{shard}-{uid}").into_bytes()),
+            );
+        }
+        if rng.chance(1, 10) {
+            let h = u64::try_from(1 + rng.range(4)).expect("host");
+            if crashed_host == Some(h) {
+                net.restart(h);
+                crashed_host = None;
+                for (s, grp) in groups.iter().enumerate() {
+                    if grp.contains(&h) {
+                        net.sync(s, h);
+                    }
+                }
+            } else if crashed_host.is_none() {
+                net.crash(h);
+                crashed_host = Some(h);
+            }
+        }
+        if rng.chance(1, 8) {
+            let from = u64::try_from(1 + rng.range(4)).expect("from");
+            let to = u64::try_from(1 + rng.range(4)).expect("to");
+            if from != to {
+                if rng.chance(1, 2) {
+                    net.block_link(from, to);
+                } else {
+                    net.unblock_link(from, to);
+                }
+            }
+        }
+        let _ = net.step();
+    }
+    net.heal();
+    if let Some(h) = crashed_host {
+        net.restart(h);
+    }
+    for (s, grp) in groups.iter().enumerate() {
+        for &n in grp {
+            net.sync(s, n);
+        }
+        net.propose(s, grp[0], Command::Barrier);
+    }
+    assert!(net.run(8192), "multi-shard cluster must converge");
+    for (s, grp) in groups.iter().enumerate() {
+        let ref_m = net.replica(s, grp[0]).expect("live").machine().clone();
+        assert!(
+            !net.disk(s, grp[0]).log().is_empty(),
+            "shard {s} must commit slots"
+        );
+        for &n in &grp[1..] {
+            assert_eq!(
+                net.replica(s, n).expect("live").machine(),
+                &ref_m,
+                "shard {s} voter {n} diverged under overlapping host faults"
+            );
+        }
+    }
+
+    // 2. Direct LogReplica (`OpaqueLog` + `PreVote` + `ReadIndex` + `Compact`)!
+    let log_cfg = ReplicaConfig::default().with_pre_vote(true);
+    let mut log_disks = [
+        Durable::for_entities(1, VOTERS, 8, 2),
+        Durable::for_entities(2, VOTERS, 8, 2),
+        Durable::for_entities(3, VOTERS, 8, 2),
+    ];
+    let mut log_reps = [
+        LogReplica::open_with_config(Worker { node: 1, boot: 1 }, log_disks[0].clone(), log_cfg),
+        LogReplica::open_with_config(Worker { node: 2, boot: 1 }, log_disks[1].clone(), log_cfg),
+        LogReplica::open_with_config(Worker { node: 3, boot: 1 }, log_disks[2].clone(), log_cfg),
+    ];
+    let mut q: VecDeque<(NodeId, NodeId, Message)> = VecDeque::new();
+    let mut drive_log = |idx: usize, ev: Event, q: &mut VecDeque<(NodeId, NodeId, Message)>| {
+        let mut local_q = VecDeque::from([ev]);
+        while let Some(e) = local_q.pop_front() {
+            for act in log_reps[idx].step(e) {
+                match act {
+                    Action::Persist { id, delta } => {
+                        log_disks[idx].apply_delta(delta);
+                        local_q.push_back(Event::Persisted(id));
+                    }
+                    Action::Send { to, message } => q.push_back((VOTERS[idx], to, message)),
+                    Action::Applied { .. }
+                    | Action::ReadReady { .. }
+                    | Action::SnapshotInstalled { .. }
+                    | Action::LeadershipTransferred { .. }
+                    | Action::Schedule { .. }
+                    | Action::Retry(_)
+                    | Action::Halted => {}
+                }
+            }
+        }
+    };
+    for i in 1..=6_u64 {
+        drive_log(
+            0,
+            Event::Propose(Command::OpaqueLog {
+                namespace: 42,
+                payload: format!("log-entry-{i}").into_bytes(),
+            }),
+            &mut q,
+        );
+        while let Some((from, to, msg)) = q.pop_front() {
+            let to_idx = usize::try_from(to - 1).expect("idx");
+            drive_log(to_idx, Event::Received { from, message: msg }, &mut q);
+        }
+    }
+    assert_eq!(log_disks[0].log().len(), 6);
+    assert_eq!(log_disks[1].log(), log_disks[0].log());
+    assert_eq!(log_disks[2].log(), log_disks[0].log());
+
+    // 3. `ExhaustedPolicy::AutoDeadLetter` convergence!
+    let mut adl_disks = [
+        Durable::for_entities(1, VOTERS, 8, 2)
+            .with_exhausted_policy(ExhaustedPolicy::AutoDeadLetter),
+        Durable::for_entities(2, VOTERS, 8, 2)
+            .with_exhausted_policy(ExhaustedPolicy::AutoDeadLetter),
+        Durable::for_entities(3, VOTERS, 8, 2)
+            .with_exhausted_policy(ExhaustedPolicy::AutoDeadLetter),
+    ];
+    let mut adl_reps = [
+        Replica::open(Worker { node: 1, boot: 1 }, adl_disks[0].clone()),
+        Replica::open(Worker { node: 2, boot: 1 }, adl_disks[1].clone()),
+        Replica::open(Worker { node: 3, boot: 1 }, adl_disks[2].clone()),
+    ];
+    let mut aq: VecDeque<(NodeId, NodeId, Message)> = VecDeque::new();
+    let adl_key = ChatKey::entity(99, 1);
+    let run_adl = |reps: &mut [Replica; 3],
+                   disks: &mut [Durable; 3],
+                   aq: &mut VecDeque<(NodeId, NodeId, Message)>,
+                   cmd: Command| {
+        let mut local_q = VecDeque::from([Event::Propose(cmd)]);
+        while let Some(e) = local_q.pop_front() {
+            for act in reps[0].step(e) {
+                match act {
+                    Action::Persist { id, delta } => {
+                        disks[0].apply_delta(delta);
+                        local_q.push_back(Event::Persisted(id));
+                    }
+                    Action::Send { to, message } => aq.push_back((1, to, message)),
+                    Action::Applied { .. }
+                    | Action::ReadReady { .. }
+                    | Action::SnapshotInstalled { .. }
+                    | Action::LeadershipTransferred { .. }
+                    | Action::Schedule { .. }
+                    | Action::Retry(_)
+                    | Action::Halted => {}
+                }
+            }
+        }
+        while let Some((from, to, msg)) = aq.pop_front() {
+            let idx = usize::try_from(to - 1).expect("idx");
+            let mut lq = VecDeque::from([Event::Received { from, message: msg }]);
+            while let Some(e) = lq.pop_front() {
+                for act in reps[idx].step(e) {
+                    match act {
+                        Action::Persist { id, delta } => {
+                            disks[idx].apply_delta(delta);
+                            lq.push_back(Event::Persisted(id));
+                        }
+                        Action::Send { to, message } => aq.push_back((VOTERS[idx], to, message)),
+                        Action::Applied { .. }
+                        | Action::ReadReady { .. }
+                        | Action::SnapshotInstalled { .. }
+                        | Action::LeadershipTransferred { .. }
+                        | Action::Schedule { .. }
+                        | Action::Retry(_)
+                        | Action::Halted => {}
+                    }
+                }
+            }
+        }
+    };
+    run_adl(
+        &mut adl_reps,
+        &mut adl_disks,
+        &mut aq,
+        Command::enqueue(adl_key.clone(), 1, b"poison".to_vec()),
+    );
+    run_adl(
+        &mut adl_reps,
+        &mut adl_disks,
+        &mut aq,
+        Command::enqueue(adl_key.clone(), 2, b"healthy".to_vec()),
+    );
+    run_adl(
+        &mut adl_reps,
+        &mut adl_disks,
+        &mut aq,
+        Command::Claim {
+            key: adl_key.clone(),
+            worker: Worker { node: 1, boot: 1 },
+        },
+    );
+    for _ in 0..2 {
+        let owner = adl_reps[0]
+            .machine()
+            .chat(&adl_key)
+            .expect("chat")
+            .owner
+            .expect("owner");
+        run_adl(
+            &mut adl_reps,
+            &mut adl_disks,
+            &mut aq,
+            Command::Begin {
+                key: adl_key.clone(),
+                owner,
+                seq: 1,
+            },
+        );
+        let ticket = adl_reps[0]
+            .machine()
+            .chat(&adl_key)
+            .expect("chat")
+            .running
+            .clone()
+            .expect("running");
+        run_adl(
+            &mut adl_reps,
+            &mut adl_disks,
+            &mut aq,
+            Command::Fail {
+                ticket,
+                reason: b"poison-boom".to_vec(),
+            },
+        );
+    }
+    for r in &adl_reps {
+        let c = r.machine().chat(&adl_key).expect("chat");
+        assert_eq!(c.dead_letters.len(), 1, "poison head must auto-dead-letter");
+        assert_eq!(
+            c.done, 1,
+            "AutoDeadLetter must advance done past poison item"
+        );
+        assert_eq!(c.inbox.len(), 1, "healthy seq 2 must remain unblocked");
     }
 }
 
@@ -1100,6 +1569,8 @@ enum BfsOp {
     CompleteWrite(usize),
     Deliver(NodeId, NodeId, Vec<u8>),
     FireTimer(usize, TimerId),
+    ProposeSecond(usize),
+    IssueRead(usize),
     Crash(usize),
     Restart(usize),
 }
@@ -1108,11 +1579,18 @@ enum BfsOp {
 struct BfsKey {
     disks: [Vec<u8>; 3],
     pending: [Option<Vec<u8>>; 3],
+    steady_ballot: [Option<Ballot>; 3],
+    last_steady_slot: [u64; 3],
+    decided_buffer: [Vec<u64>; 3],
+    cold_reads_len: [usize; 3],
+    active_rounds: [Vec<(u64, Ballot, u8)>; 3],
     msgs: BTreeSet<(NodeId, NodeId, Vec<u8>)>,
     delivered: BTreeSet<(NodeId, NodeId, Vec<u8>)>,
     crashed: [bool; 3],
     restarted: [bool; 3],
     fired_timer: [bool; 3],
+    proposed_second: [bool; 3],
+    issued_read: [bool; 3],
 }
 
 struct RealClusterWorld {
@@ -1125,11 +1603,17 @@ struct RealClusterWorld {
     crashed: [bool; 3],
     restarted: [bool; 3],
     fired_timer: [bool; 3],
+    proposed_second: [bool; 3],
+    issued_read: [bool; 3],
     boots: [u64; 3],
 }
 
 impl RealClusterWorld {
-    fn from_ops(claim1: &Command, claim2: &Command, ops: &[BfsOp]) -> Self {
+    fn from_ops(claim1: &Command, claim2: &Command, admit_slot2: &Command, ops: &[BfsOp]) -> Self {
+        let cfg = ReplicaConfig {
+            pipeline_window: 2,
+            ..ReplicaConfig::default()
+        };
         let disks = [
             Durable::for_entities(1, VOTERS, 4, 2),
             Durable::for_entities(2, VOTERS, 4, 2),
@@ -1137,9 +1621,21 @@ impl RealClusterWorld {
         ];
         let mut world = Self {
             replicas: [
-                Some(Replica::open(Worker { node: 1, boot: 1 }, disks[0].clone())),
-                Some(Replica::open(Worker { node: 2, boot: 1 }, disks[1].clone())),
-                Some(Replica::open(Worker { node: 3, boot: 1 }, disks[2].clone())),
+                Some(Replica::open_with_config(
+                    Worker { node: 1, boot: 1 },
+                    disks[0].clone(),
+                    cfg,
+                )),
+                Some(Replica::open_with_config(
+                    Worker { node: 2, boot: 1 },
+                    disks[1].clone(),
+                    cfg,
+                )),
+                Some(Replica::open_with_config(
+                    Worker { node: 3, boot: 1 },
+                    disks[2].clone(),
+                    cfg,
+                )),
             ],
             disks,
             pending: [None, None, None],
@@ -1149,55 +1645,77 @@ impl RealClusterWorld {
             crashed: [false; 3],
             restarted: [false; 3],
             fired_timer: [false; 3],
+            proposed_second: [false; 3],
+            issued_read: [false; 3],
             boots: [1, 1, 1],
         };
         world.step_replica(0, Event::Propose(claim1.clone()));
         world.step_replica(1, Event::Propose(claim2.clone()));
         for op in ops {
-            match op {
-                BfsOp::CompleteWrite(idx) => {
-                    if let Some((wid, new_disk)) = world.pending[*idx].take() {
-                        world.disks[*idx] = new_disk;
-                        world.step_replica(*idx, Event::Persisted(wid));
-                    }
-                }
-                BfsOp::Deliver(from, to, raw) => {
-                    let to_idx = usize::try_from(*to - 1).expect("idx");
-                    world.delivered.insert((*from, *to, raw.clone()));
-                    let message = decode_message(raw, DEFAULT_MAX_BYTES).expect("valid msg");
-                    world.step_replica(
-                        to_idx,
-                        Event::Received {
-                            from: *from,
-                            message,
-                        },
-                    );
-                }
-                BfsOp::FireTimer(idx, tid) => {
-                    if world.timers[*idx].remove(tid) {
-                        world.fired_timer[*idx] = true;
-                        world.step_replica(*idx, Event::Timeout(*tid));
-                    }
-                }
-                BfsOp::Crash(idx) => {
-                    world.crashed[*idx] = true;
-                    world.replicas[*idx] = None;
-                    world.pending[*idx] = None;
-                    world.timers[*idx].clear();
-                }
-                BfsOp::Restart(idx) => {
-                    world.crashed[*idx] = false;
-                    world.restarted[*idx] = true;
-                    world.boots[*idx] += 1;
-                    let worker = Worker {
-                        node: VOTERS[*idx],
-                        boot: world.boots[*idx],
-                    };
-                    world.replicas[*idx] = Some(Replica::open(worker, world.disks[*idx].clone()));
-                }
-            }
+            world.apply_op(op, cfg, admit_slot2);
         }
         world
+    }
+
+    fn apply_op(&mut self, op: &BfsOp, cfg: ReplicaConfig, admit_slot2: &Command) {
+        match op {
+            BfsOp::CompleteWrite(idx) => {
+                if let Some((wid, new_disk)) = self.pending[*idx].take() {
+                    self.disks[*idx] = new_disk;
+                    self.step_replica(*idx, Event::Persisted(wid));
+                }
+            }
+            BfsOp::Deliver(from, to, raw) => {
+                let to_idx = usize::try_from(*to - 1).expect("idx");
+                self.delivered.insert((*from, *to, raw.clone()));
+                let message = decode_message(raw, DEFAULT_MAX_BYTES).expect("valid msg");
+                self.step_replica(
+                    to_idx,
+                    Event::Received {
+                        from: *from,
+                        message,
+                    },
+                );
+            }
+            BfsOp::FireTimer(idx, tid) => {
+                if self.timers[*idx].remove(tid) {
+                    self.fired_timer[*idx] = true;
+                    self.step_replica(*idx, Event::Timeout(*tid));
+                }
+            }
+            BfsOp::ProposeSecond(idx) => {
+                self.proposed_second[*idx] = true;
+                self.step_replica(*idx, Event::Propose(admit_slot2.clone()));
+            }
+            BfsOp::IssueRead(idx) => {
+                self.issued_read[*idx] = true;
+                let w = Worker {
+                    node: VOTERS[*idx],
+                    boot: self.boots[*idx],
+                };
+                self.step_replica(*idx, Event::ReadIndex(ReadId::new(w, 1)));
+            }
+            BfsOp::Crash(idx) => {
+                self.crashed[*idx] = true;
+                self.replicas[*idx] = None;
+                self.pending[*idx] = None;
+                self.timers[*idx].clear();
+            }
+            BfsOp::Restart(idx) => {
+                self.crashed[*idx] = false;
+                self.restarted[*idx] = true;
+                self.boots[*idx] += 1;
+                let worker = Worker {
+                    node: VOTERS[*idx],
+                    boot: self.boots[*idx],
+                };
+                self.replicas[*idx] = Some(Replica::open_with_config(
+                    worker,
+                    self.disks[*idx].clone(),
+                    cfg,
+                ));
+            }
+        }
     }
 
     fn step_replica(&mut self, idx: usize, event: Event) {
@@ -1240,23 +1758,68 @@ impl RealClusterWorld {
                 self.pending[1].as_ref().map(|(_, d)| encode_durable(d)),
                 self.pending[2].as_ref().map(|(_, d)| encode_durable(d)),
             ],
+            steady_ballot: [
+                self.replicas[0].as_ref().and_then(Replica::steady_ballot),
+                self.replicas[1].as_ref().and_then(Replica::steady_ballot),
+                self.replicas[2].as_ref().and_then(Replica::steady_ballot),
+            ],
+            last_steady_slot: [
+                self.replicas[0]
+                    .as_ref()
+                    .map_or(0, Replica::last_steady_slot),
+                self.replicas[1]
+                    .as_ref()
+                    .map_or(0, Replica::last_steady_slot),
+                self.replicas[2]
+                    .as_ref()
+                    .map_or(0, Replica::last_steady_slot),
+            ],
+            decided_buffer: [
+                self.replicas[0]
+                    .as_ref()
+                    .map_or_else(Vec::new, Replica::decided_buffer_slots),
+                self.replicas[1]
+                    .as_ref()
+                    .map_or_else(Vec::new, Replica::decided_buffer_slots),
+                self.replicas[2]
+                    .as_ref()
+                    .map_or_else(Vec::new, Replica::decided_buffer_slots),
+            ],
+            cold_reads_len: [
+                self.replicas[0].as_ref().map_or(0, Replica::cold_reads_len),
+                self.replicas[1].as_ref().map_or(0, Replica::cold_reads_len),
+                self.replicas[2].as_ref().map_or(0, Replica::cold_reads_len),
+            ],
+            active_rounds: [
+                self.replicas[0]
+                    .as_ref()
+                    .map_or_else(Vec::new, Replica::active_rounds_summary),
+                self.replicas[1]
+                    .as_ref()
+                    .map_or_else(Vec::new, Replica::active_rounds_summary),
+                self.replicas[2]
+                    .as_ref()
+                    .map_or_else(Vec::new, Replica::active_rounds_summary),
+            ],
             msgs: self.msgs.clone(),
             delivered: self.delivered.clone(),
             crashed: self.crashed,
             restarted: self.restarted,
             fired_timer: self.fired_timer,
+            proposed_second: self.proposed_second,
+            issued_read: self.issued_read,
         }
     }
 }
 
-/// Upgraded small-model BFS directly over real `Replica::step`:
-/// delivers packets EVEN while disk writes are pending on other nodes, fires scheduled
-/// consensus `Event::Timeout` timers, crashes AND restarts voter 3, and verifies
-/// Agreement + Single-Owner Safety across 6,000+ unique states without 800-state cutoff!
+/// Upgraded multi-slot small-model BFS directly over real `Replica::step`:
+/// includes FULL volatile state (`steady_ballot`, `last_steady_slot`, `decided_buffer`,
+/// `cold_reads_len`, `active_rounds`) in `BfsKey`, pipelines slot 2, issues `ReadIndex`,
+/// delivers packets while disk writes are pending, fires timers, and crashes/restarts voter 3!
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "BFS state-space explorer covering pending writes, concurrent deliveries, timers, and crash/restart"
+    reason = "multi-slot BFS state-space explorer covering volatile Replica state, pipelining, reads, pending writes, timers, and crash/restart"
 )]
 fn exhaustive_bfs_model_check_over_real_replica_proves_agreement_and_single_owner() {
     const STATE_BUDGET: usize = 6_000;
@@ -1270,8 +1833,9 @@ fn exhaustive_bfs_model_check_over_real_replica_proves_agreement_and_single_owne
         key: key.clone(),
         worker: Worker { node: 2, boot: 1 },
     };
+    let admit_slot2 = Command::enqueue(key.clone(), 1, b"slot2".to_vec());
 
-    let init_world = RealClusterWorld::from_ops(&claim1, &claim2, &[]);
+    let init_world = RealClusterWorld::from_ops(&claim1, &claim2, &admit_slot2, &[]);
     let mut visited: BTreeSet<BfsKey> = BTreeSet::new();
     let mut high_prio: VecDeque<Vec<BfsOp>> = VecDeque::new();
     let mut normal_q: VecDeque<Vec<BfsOp>> = VecDeque::new();
@@ -1279,6 +1843,7 @@ fn exhaustive_bfs_model_check_over_real_replica_proves_agreement_and_single_owne
     normal_q.push_back(Vec::new());
 
     let mut checked_decisions = 0_usize;
+    let mut checked_multi_slot_decisions = 0_usize;
     let mut checked_deliveries_during_pending = 0_usize;
     let mut checked_restarts = 0_usize;
     let mut checked_timers = 0_usize;
@@ -1292,9 +1857,8 @@ fn exhaustive_bfs_model_check_over_real_replica_proves_agreement_and_single_owne
         high_prio.pop_back()
     } {
         steps += 1;
-        let world = RealClusterWorld::from_ops(&claim1, &claim2, &ops);
+        let world = RealClusterWorld::from_ops(&claim1, &claim2, &admit_slot2, &ops);
 
-        // Invariant 1: Agreement across all 3 voter disks in EVERY visited state.
         for [a, b] in PAIRS {
             let la = world.disks[usize::try_from(a - 1).expect("idx")].log();
             let lb = world.disks[usize::try_from(b - 1).expect("idx")].log();
@@ -1305,10 +1869,12 @@ fn exhaustive_bfs_model_check_over_real_replica_proves_agreement_and_single_owne
                 "BFS model checker found Agreement violation along {ops:?}"
             );
         }
-        // Invariant 2: Single owner per chat in slot 1 whenever any decision is committed.
         for disk in &world.disks {
             if !disk.log().is_empty() {
                 checked_decisions += 1;
+                if disk.log().len() >= 2 {
+                    checked_multi_slot_decisions += 1;
+                }
                 let mut m = Machine::for_entities(4, 2);
                 for cmd in disk.log() {
                     m.apply(cmd);
@@ -1324,12 +1890,12 @@ fn exhaustive_bfs_model_check_over_real_replica_proves_agreement_and_single_owne
 
         let any_pending = world.pending.iter().any(Option::is_some);
 
-        // Branch 1: Complete any pending disk write.
         for v_idx in 0..3 {
             if !world.crashed[v_idx] && world.pending[v_idx].is_some() {
                 let mut next_ops = ops.clone();
                 next_ops.push(BfsOp::CompleteWrite(v_idx));
-                let next_world = RealClusterWorld::from_ops(&claim1, &claim2, &next_ops);
+                let next_world =
+                    RealClusterWorld::from_ops(&claim1, &claim2, &admit_slot2, &next_ops);
                 let next_key = next_world.key();
                 if visited.insert(next_key) {
                     if next_world.disks.iter().any(|d| !d.log().is_empty())
@@ -1343,7 +1909,6 @@ fn exhaustive_bfs_model_check_over_real_replica_proves_agreement_and_single_owne
             }
         }
 
-        // Branch 2: Deliver packets EVEN WHILE other voters have pending disk writes!
         for &(from, to, ref raw) in &world.msgs {
             if world.delivered.contains(&(from, to, raw.clone())) {
                 continue;
@@ -1355,7 +1920,7 @@ fn exhaustive_bfs_model_check_over_real_replica_proves_agreement_and_single_owne
             let msg = decode_message(raw, DEFAULT_MAX_BYTES).expect("valid msg");
             let mut next_ops = ops.clone();
             next_ops.push(BfsOp::Deliver(from, to, raw.clone()));
-            let next_world = RealClusterWorld::from_ops(&claim1, &claim2, &next_ops);
+            let next_world = RealClusterWorld::from_ops(&claim1, &claim2, &admit_slot2, &next_ops);
             let next_key = next_world.key();
             if visited.insert(next_key) {
                 if any_pending {
@@ -1378,7 +1943,33 @@ fn exhaustive_bfs_model_check_over_real_replica_proves_agreement_and_single_owne
             }
         }
 
-        // Branch 3: Fire scheduled consensus timers (at most once per voter to bound ballot growth).
+        for v_idx in 0..2 {
+            if !world.crashed[v_idx]
+                && !world.proposed_second[v_idx]
+                && world.replicas[v_idx]
+                    .as_ref()
+                    .is_some_and(|r| r.steady_ballot().is_some() || !r.log().is_empty())
+            {
+                let mut next_ops = ops.clone();
+                next_ops.push(BfsOp::ProposeSecond(v_idx));
+                let next_key =
+                    RealClusterWorld::from_ops(&claim1, &claim2, &admit_slot2, &next_ops).key();
+                if visited.insert(next_key) {
+                    high_prio.push_back(next_ops);
+                }
+            }
+        }
+
+        if !world.crashed[0] && !world.issued_read[0] {
+            let mut next_ops = ops.clone();
+            next_ops.push(BfsOp::IssueRead(0));
+            let next_key =
+                RealClusterWorld::from_ops(&claim1, &claim2, &admit_slot2, &next_ops).key();
+            if visited.insert(next_key) {
+                normal_q.push_back(next_ops);
+            }
+        }
+
         for v_idx in 0..3 {
             if !world.crashed[v_idx]
                 && !world.fired_timer[v_idx]
@@ -1386,7 +1977,8 @@ fn exhaustive_bfs_model_check_over_real_replica_proves_agreement_and_single_owne
             {
                 let mut next_ops = ops.clone();
                 next_ops.push(BfsOp::FireTimer(v_idx, tid));
-                let next_key = RealClusterWorld::from_ops(&claim1, &claim2, &next_ops).key();
+                let next_key =
+                    RealClusterWorld::from_ops(&claim1, &claim2, &admit_slot2, &next_ops).key();
                 if visited.insert(next_key) {
                     checked_timers += 1;
                     normal_q.push_back(next_ops);
@@ -1394,18 +1986,19 @@ fn exhaustive_bfs_model_check_over_real_replica_proves_agreement_and_single_owne
             }
         }
 
-        // Branch 4: Crash AND Restart voter 3 (preserving disk only, fresh boot ID).
         if !world.crashed[2] && !world.restarted[2] {
             let mut next_ops = ops.clone();
             next_ops.push(BfsOp::Crash(2));
-            let next_key = RealClusterWorld::from_ops(&claim1, &claim2, &next_ops).key();
+            let next_key =
+                RealClusterWorld::from_ops(&claim1, &claim2, &admit_slot2, &next_ops).key();
             if visited.insert(next_key) {
                 normal_q.push_back(next_ops);
             }
         } else if world.crashed[2] && !world.restarted[2] {
             let mut next_ops = ops.clone();
             next_ops.push(BfsOp::Restart(2));
-            let next_key = RealClusterWorld::from_ops(&claim1, &claim2, &next_ops).key();
+            let next_key =
+                RealClusterWorld::from_ops(&claim1, &claim2, &admit_slot2, &next_ops).key();
             if visited.insert(next_key) {
                 checked_restarts += 1;
                 normal_q.push_back(next_ops);
@@ -1414,9 +2007,10 @@ fn exhaustive_bfs_model_check_over_real_replica_proves_agreement_and_single_owne
     }
 
     println!(
-        "BFS Model Checker PASSED: visited={}, decisions={}, deliveries_during_pending={}, timers={}, restarts={}",
+        "BFS Model Checker PASSED: visited={}, decisions={}, multi_slot_decisions={}, deliveries_during_pending={}, timers={}, restarts={}",
         visited.len(),
         checked_decisions,
+        checked_multi_slot_decisions,
         checked_deliveries_during_pending,
         checked_timers,
         checked_restarts
@@ -1430,6 +2024,10 @@ fn exhaustive_bfs_model_check_over_real_replica_proves_agreement_and_single_owne
     assert!(
         checked_decisions > 0,
         "must verify real consensus decisions"
+    );
+    assert!(
+        checked_multi_slot_decisions > 0,
+        "must verify multi-slot (2+ slots) pipelined decisions"
     );
     assert!(
         checked_deliveries_during_pending > 0,

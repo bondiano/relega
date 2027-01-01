@@ -24,6 +24,8 @@ StepAction(ev) ==
     \/ (ev.action = "Finish" /\ \E t \in inFlightWorkers : t.seq = ev.seq /\ Finish(t, ev.idemp))
     \/ (ev.action = "Fail" /\ \E t \in inFlightWorkers : t.seq = ev.seq /\ Fail(t))
     \/ (ev.action = "DeadLetterHead" /\ DeadLetterHead)
+    \/ (ev.action = "ReplayDeadLetter" /\ ReplayDeadLetter)
+    \/ (ev.action = "PruneReceipts" /\ PruneReceipts)
     \/ (ev.action = "ResetAttempts" /\ ResetAttempts)
     \/ (ev.action = "Drain" /\ Drain(ev.worker))
     \/ (ev.action = "Activate" /\ Activate)

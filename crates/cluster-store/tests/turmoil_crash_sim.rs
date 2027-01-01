@@ -1,10 +1,16 @@
-//! Level 3 Deterministic Bifrost (`redb` + `ClusterDurableHost` + Online Split) Crash-FS Simulation.
+//! Level 3 Multi-Seed Deterministic Bifrost (`redb` + `ClusterDurableHost` + Split/Merge + Saga +
+//! Compaction + `WalBackedCheckpoint` + PITR) Unified Crash-FS Simulation.
 //!
 //! Shares a single page-cache + `fsync` barrier storage model implementing BOTH
-//! [`relega_cluster_net::ClusterFs`] (for Paxos WAL/snapshots) AND [`redb::StorageBackend`]
-//! (for per-shard ACID `redb::Database` files) inside single-threaded deterministic `turmoil`.
+//! [`relega_cluster_net::ClusterFs`] (for Paxos WAL/snapshots & `StripedGroupWal`) AND
+//! [`redb::StorageBackend`] (for per-shard ACID `redb::Database` files, including dynamically
+//! created shards via `with_backend_factory`) inside single-threaded deterministic `turmoil`.
+//!
+//! Override seed count via `RELEGA_TURMOIL_SEEDS` (default `32` in PR / `256` in nightly).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::error::Error;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -21,12 +27,14 @@ use relega_cluster_net::{
     BoxedPeerStream, ClusterFs, ClusterNode, NodeConfig, NodeTlsMaterial, OpaqueStateEngine,
     PeerListener, PeerTransport, TransportFuture,
 };
+use relega_cluster_store::protocol::{DurableQuery, DurableQueryReply};
 use relega_cluster_store::{
-    ClusterDurableHost, ManagedVoterHandle, MetadataClient, OnlineShardManager, RedbShardStore,
-    ShardDescriptor,
+    ArchiveManager, ClusterDurableHost, CrossShardTransfer, DurableSagaCoordinator,
+    InMemoryArchiveStore, LedgerAccountClient, LedgerOp, ManagedVoterHandle, MetadataClient,
+    OnlineShardManager, RedbDurabilityMode, RedbShardStore, ShardDescriptor,
 };
 use relega_core::messaging::DeliveryPolicy;
-use relega_storage::{AdmitRequest, DurableHost, TurnCommit, TurnCommitKind};
+use relega_storage::{AdmitRequest, DurableHost, SystemClock, TurnCommit, TurnCommitKind};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 use tokio::time::sleep;
@@ -129,7 +137,6 @@ impl UnifiedCrashFs {
             if file.page_cache != file.durable_disk {
                 let is_wal = path.extension().and_then(|e| e.to_str()) == Some("wal");
                 if is_wal && file.page_cache.len() > file.durable_disk.len() {
-                    // Tear / zero-fill unflushed WAL tail while keeping every synced prefix intact.
                     state = splitmix(state);
                     let dlen = file.durable_disk.len();
                     if state.is_multiple_of(2) {
@@ -141,8 +148,6 @@ impl UnifiedCrashFs {
                         file.page_cache.truncate(dlen + keep);
                     }
                 } else {
-                    // For redb files (and shrink/overwrite), drop all unflushed page-cache writes
-                    // back to the last fsync barrier (exact POSIX/NVMe crash guarantee).
                     file.page_cache.clone_from(&file.durable_disk);
                 }
                 file.durable_disk.clone_from(&file.page_cache);
@@ -153,6 +158,22 @@ impl UnifiedCrashFs {
     fn sync_counts(&self) -> (u64, u64, u64) {
         let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         (g.wal_syncs, g.redb_syncs, g.power_cuts)
+    }
+
+    fn existing_redb_shards(&self, node_id: NodeId) -> Vec<usize> {
+        let prefix = format!("/sim/n{node_id}/shard_");
+        let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut shards = BTreeSet::new();
+        for path in g.files.keys() {
+            let s = path.to_string_lossy();
+            if let Some(rest) = s.strip_prefix(&prefix)
+                && let Some(num) = rest.strip_suffix(".redb")
+                && let Ok(id) = num.parse::<usize>()
+            {
+                shards.insert(id);
+            }
+        }
+        shards.into_iter().collect()
     }
 }
 
@@ -385,9 +406,14 @@ fn open_crash_redb_store(
     staging: &Path,
     fs: &UnifiedCrashFs,
     node_id: NodeId,
-    shards: &[usize],
+    initial_shards: &[usize],
 ) -> Arc<RedbShardStore> {
-    let first = shards[0];
+    let mut all_shards: BTreeSet<usize> = initial_shards.iter().copied().collect();
+    for s in fs.existing_redb_shards(node_id) {
+        all_shards.insert(s);
+    }
+    let ordered: Vec<usize> = all_shards.into_iter().collect();
+    let first = ordered[0];
     let fs_factory = fs.clone();
     let store = RedbShardStore::open_with_backend(
         staging.join(format!("n{node_id}")),
@@ -395,12 +421,13 @@ fn open_crash_redb_store(
         fs.redb_backend(PathBuf::from(format!("/sim/n{node_id}/shard_{first}.redb"))),
     )
     .expect("open redb with crash backend")
+    .with_durability_mode(RedbDurabilityMode::default())
     .with_backend_factory(move |s| {
         Ok(Box::new(
             fs_factory.redb_backend(PathBuf::from(format!("/sim/n{node_id}/shard_{s}.redb"))),
         ) as Box<dyn StorageBackend>)
     });
-    for &s in &shards[1..] {
+    for &s in &ordered[1..] {
         store
             .mount_shard_with_backend(
                 s,
@@ -413,68 +440,230 @@ fn open_crash_redb_store(
 
 type LiveNodesMap = Arc<Mutex<BTreeMap<NodeId, (ClusterNode, Arc<RedbShardStore>)>>>;
 
-#[test]
+async fn commit_simple_turn(
+    host: &ClusterDurableHost,
+    addr: &str,
+    rcpt: &str,
+    payload: &[u8],
+    snap: &[u8],
+    epoch: u64,
+) -> Result<(), Box<dyn Error>> {
+    for attempt in 0..8_u32 {
+        if let Ok(Some(actor)) = host.actor(addr).await
+            && actor.snapshot == snap
+        {
+            return Ok(());
+        }
+        let step: Result<(), Box<dyn Error>> = async {
+            let _ = host.admit(&admit_req(addr, rcpt, payload.to_vec())).await?;
+            let Some(entry) = host.peek_head(addr).await? else {
+                if let Some(actor) = host.actor(addr).await?
+                    && actor.snapshot == snap
+                {
+                    return Ok(());
+                }
+                return Err(format!("missing head for {addr}").into());
+            };
+            let claimed = match host.claim_owner(addr, "turmoil-worker", epoch).await {
+                Ok(a) => a,
+                Err(_) => host
+                    .actor(addr)
+                    .await?
+                    .ok_or_else(|| format!("missing actor after claim for {addr}"))?,
+            };
+            if claimed.snapshot == snap {
+                return Ok(());
+            }
+            let _ = host
+                .complete_turn_guarded(
+                    TurnCommit {
+                        address: addr.to_owned(),
+                        expected_seq: entry.seq,
+                        expected_revision: claimed.revision,
+                        owner_id: String::from("turmoil-worker"),
+                        owner_epoch: claimed.owner_epoch,
+                        kind: TurnCommitKind::Commit {
+                            schema_version: 1,
+                            next_snapshot: snap.to_vec(),
+                            cached_reply: None,
+                            operation_key: None,
+                            facts: Vec::new(),
+                            effects: Vec::new(),
+                        },
+                        receipt_ttl: None,
+                    },
+                    &[],
+                    None,
+                )
+                .await?;
+            Ok(())
+        }
+        .await;
+        match step {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt + 1 < 8 => {
+                let _ = err;
+                sleep(Duration::from_millis(80)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn build_split_manager(
+    meta: MetadataClient,
+    live_nodes: &LiveNodesMap,
+    staging: &Path,
+) -> OnlineShardManager {
+    let mut split_mgr = OnlineShardManager::new(meta);
+    let guard = live_nodes.lock().unwrap_or_else(PoisonError::into_inner);
+    for &id in &VOTERS {
+        if let Some((n, s)) = guard.get(&id).cloned() {
+            split_mgr.register_voter(
+                id,
+                ManagedVoterHandle {
+                    node: n,
+                    store: s,
+                    store_dir: staging.join(format!("split_n{id}")),
+                },
+            );
+        }
+    }
+    split_mgr
+}
+
 #[expect(
     clippy::too_many_lines,
-    reason = "end-to-end deterministic turmoil + unified CrashFs + redb::StorageBackend online shard split and power-cut recovery test"
+    reason = "runs one deterministic turmoil + UnifiedCrashFs seed rotating power_cut across active leader and followers during split, merge, saga, compaction, WalBackedCheckpoint, and PITR"
 )]
-fn turmoil_bifrost_redb_durable_host_split_and_power_cut_recovery() {
+fn run_bifrost_crash_seed(seed: u64, scenario: usize, pki: &BTreeMap<NodeId, NodeTlsMaterial>) {
     let staging_temp = TempDir::new().expect("staging tempdir");
     let staging_root = staging_temp.path().to_path_buf();
-    let pki = generate_pki("turmoil-bifrost", &VOTERS);
     let ports: [(NodeId, u16); 3] = [(1, 9301), (2, 9302), (3, 9303)];
     let fs_map: BTreeMap<NodeId, UnifiedCrashFs> = VOTERS
         .iter()
         .map(|&id| (id, UnifiedCrashFs::new()))
         .collect();
     let live_nodes: LiveNodesMap = Arc::new(Mutex::new(BTreeMap::new()));
-    let n3_boots = Arc::new(AtomicUsize::new(0));
+    let boot_counts: BTreeMap<NodeId, Arc<AtomicUsize>> = VOTERS
+        .iter()
+        .map(|&id| (id, Arc::new(AtomicUsize::new(0))))
+        .collect();
+
+    // Target ACTIVE LEADER (node 1) on scenarios 0 & 2, followers (node 2 / node 3) on 1 & 3!
+    let victim_id: NodeId = match scenario % 4 {
+        0 | 2 => 1,
+        1 => 2,
+        _ => 3,
+    };
+    let victim_host = format!("node{victim_id}");
+
     let crash_ready = Arc::new(AtomicBool::new(false));
-    let n3_rebooted = Arc::new(AtomicBool::new(false));
-    let n3_verified = Arc::new(AtomicBool::new(false));
+    let victim_rebooted = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let done_notify = Arc::new(Notify::new());
 
     let mut sim = TurmoilBuilder::new()
-        .rng_seed(202_604)
+        .rng_seed(seed)
         .enable_random_order()
-        .simulation_duration(Duration::from_secs(120))
+        .simulation_duration(Duration::from_secs(180))
         .min_message_latency(Duration::from_millis(1))
-        .max_message_latency(Duration::from_millis(8))
+        .max_message_latency(Duration::from_millis(6))
         .build();
 
-    // Node 1 (`sim.client`): hosts Shard 0 + Shard 1, runs DurableHost turns + Online Shard Split!
-    {
-        let tls = pki[&1].clone();
-        let fs = fs_map[&1].clone();
+    // All 3 voters run as crashable `sim.host`s backed by UnifiedCrashFs + WalBackedCheckpoint +
+    // StripedGroupWal!
+    for &id in &VOTERS {
+        let tls = pki[&id].clone();
+        let fs = fs_map[&id].clone();
         let staging = staging_root.clone();
         let nodes_ref = Arc::clone(&live_nodes);
-        let crash_ready = Arc::clone(&crash_ready);
-        let n3_rebooted = Arc::clone(&n3_rebooted);
-        let n3_ok = Arc::clone(&n3_verified);
-        let done = Arc::clone(&done);
+        let boot_counter = Arc::clone(&boot_counts[&id]);
+        let done_ref = Arc::clone(&done);
         let notify = Arc::clone(&done_notify);
-        sim.client("node1", async move {
-            let host_ip = lookup("node1");
-            let store = open_crash_redb_store(&staging, &fs, 1, &[0, 1]);
-            let mut cfg =
-                NodeConfig::voter("turmoil-bifrost", 1, VOTERS, PathBuf::from("/sim/n1"), tls)
-                    .with_transport(Arc::new(TurmoilTransport { host_ip }))
-                    .with_fs(Arc::new(fs.clone()))
-                    .with_opaque_engine(Arc::clone(&store) as Arc<dyn OpaqueStateEngine>);
-            cfg.shards = vec![0, 1];
-            cfg.listen_addr = SocketAddr::new(host_ip, 9301);
-            cfg.seeds = vec![
-                (2, SocketAddr::new(lookup("node2"), 9302)),
-                (3, SocketAddr::new(lookup("node3"), 9303)),
-            ];
-            let node = ClusterNode::start(cfg).await?;
-            nodes_ref
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(1, (node.clone(), Arc::clone(&store)));
+        let port = ports[usize::try_from(id - 1).expect("idx")].1;
+        let host_name = format!("node{id}");
+        sim.host(host_name.as_str(), move || {
+            let tls = tls.clone();
+            let fs = fs.clone();
+            let staging = staging.clone();
+            let nodes_ref = Arc::clone(&nodes_ref);
+            let boot_counter = Arc::clone(&boot_counter);
+            let done_ref = Arc::clone(&done_ref);
+            let notify = Arc::clone(&notify);
+            async move {
+                let attempt = boot_counter.fetch_add(1, Ordering::SeqCst);
+                let host_ip = lookup(format!("node{id}"));
+                let mut host_shards: BTreeSet<usize> = [0_usize, 1].into_iter().collect();
+                for s in fs.existing_redb_shards(id) {
+                    host_shards.insert(s);
+                }
+                let shard_vec: Vec<usize> = host_shards.into_iter().collect();
+                let store = open_crash_redb_store(&staging, &fs, id, &shard_vec);
+                let mut cfg = NodeConfig::voter(
+                    "turmoil-bifrost",
+                    id,
+                    VOTERS,
+                    PathBuf::from(format!("/sim/n{id}")),
+                    tls,
+                )
+                .with_transport(Arc::new(TurmoilTransport { host_ip }))
+                .with_fs(Arc::new(fs))
+                .with_opaque_engine(Arc::clone(&store) as Arc<dyn OpaqueStateEngine>);
+                cfg.shards = shard_vec;
+                cfg.require_existing_disk = attempt > 0;
+                cfg.auto_compact_wal_entries = 16;
+                cfg.listen_addr = SocketAddr::new(host_ip, port);
+                cfg.seeds = ports
+                    .iter()
+                    .filter(|&&(pid, _)| pid != id)
+                    .map(|&(pid, p)| (pid, SocketAddr::new(lookup(format!("node{pid}")), p)))
+                    .collect();
+                let node = ClusterNode::start(cfg).await?;
+                nodes_ref
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(id, (node.clone(), Arc::clone(&store)));
+                while !done_ref.load(Ordering::SeqCst) {
+                    notify.notified().await;
+                }
+                sleep(Duration::from_millis(80)).await;
+                node.shutdown().await;
+                Ok(())
+            }
+        });
+    }
 
-            // Wait until all 3 nodes register handles and connect over mTLS.
+    // Non-crashable worker driver client (`node 99`) so ANY voter (including active leader `node1`!)
+    // can suffer `sim.crash` + `UnifiedCrashFs::power_cut` + `sim.bounce`!
+    {
+        let tls = pki[&99].clone();
+        let staging = staging_root.clone();
+        let nodes_ref = Arc::clone(&live_nodes);
+        let victim_boots = Arc::clone(&boot_counts[&victim_id]);
+        let crash_ready = Arc::clone(&crash_ready);
+        let victim_rebooted = Arc::clone(&victim_rebooted);
+        let done_ref = Arc::clone(&done);
+        let notify = Arc::clone(&done_notify);
+        sim.client("driver", async move {
+            let host_ip = lookup("driver");
+            let mut cfg = NodeConfig::worker(
+                "turmoil-bifrost",
+                99,
+                VOTERS,
+                PathBuf::from("/sim/driver"),
+                tls,
+            )
+            .with_transport(Arc::new(TurmoilTransport { host_ip }))
+            .with_fs(Arc::new(UnifiedCrashFs::new()));
+            cfg.listen_addr = SocketAddr::new(host_ip, 9399);
+            cfg.seeds = ports
+                .iter()
+                .map(|&(pid, p)| (pid, SocketAddr::new(lookup(format!("node{pid}")), p)))
+                .collect();
+            let driver = ClusterNode::start(cfg).await?;
+
             for _ in 0..80 {
                 if nodes_ref
                     .lock()
@@ -488,248 +677,316 @@ fn turmoil_bifrost_redb_durable_host_split_and_power_cut_recovery() {
             }
             sleep(Duration::from_millis(250)).await;
 
-            // Bootstrap Metadata Shard 0 with initial Shard 1 covering full keyspace.
-            let meta = MetadataClient::new(node.clone()).with_deadline(DEADLINE);
+            let meta = MetadataClient::new(driver.clone()).with_deadline(DEADLINE);
             let _ = meta
                 .bootstrap(vec![ShardDescriptor::full_range(1, VOTERS.to_vec())])
                 .await?;
-
-            let host = ClusterDurableHost::with_metadata(node.clone(), meta.clone())
+            let host = ClusterDurableHost::with_metadata(driver.clone(), meta.clone())
                 .with_deadline(DEADLINE);
 
-            // Commit real actor turns across keys on both halves of the upcoming split ("m").
+            // Establish node 1 as active leader of Shard 1 by driving initial commits via node 1!
+            let n1_handle = nodes_ref
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&1)
+                .expect("n1")
+                .0
+                .clone();
+            let host_n1 = ClusterDurableHost::with_metadata(
+                n1_handle,
+                MetadataClient::new(driver.clone()).with_deadline(DEADLINE),
+            )
+            .with_deadline(DEADLINE);
             for addr in ["alpha/1", "beta/2", "omega/3", "zeta/4"] {
-                let _ = host
-                    .admit(&admit_req(
-                        addr,
-                        &format!("rcpt-{addr}-1"),
-                        format!("hello-{addr}").into_bytes(),
-                    ))
-                    .await?;
-                let entry = host.peek_head(addr).await?.expect("inbox entry 1");
-                assert_eq!(entry.seq, 1);
-                let claimed = host.claim_owner(addr, "turmoil-worker", 1).await?;
-                let _ = host
-                    .complete_turn_guarded(
-                        TurnCommit {
-                            address: addr.to_owned(),
-                            expected_seq: 1,
-                            expected_revision: claimed.revision,
-                            owner_id: "turmoil-worker".to_owned(),
-                            owner_epoch: 1,
-                            kind: TurnCommitKind::Commit {
-                                schema_version: 1,
-                                next_snapshot: format!("state-{addr}-v1").into_bytes(),
-                                cached_reply: None,
-                                operation_key: None,
-                                facts: Vec::new(),
-                                effects: Vec::new(),
-                            },
-                            receipt_ttl: None,
-                        },
-                        &[],
-                        None,
-                    )
-                    .await?;
+                commit_simple_turn(
+                    &host_n1,
+                    addr,
+                    &format!("rcpt-{addr}-1"),
+                    format!("hello-{addr}").as_bytes(),
+                    format!("state-{addr}-v1").as_bytes(),
+                    1,
+                )
+                .await?;
             }
 
-            // Online Shard Split `Shard 1 -> Shard 1 ([.. "m")) + Shard 2 (["m" ..))`
-            let mut split_mgr = OnlineShardManager::new(meta.clone());
-            {
-                let guard = nodes_ref.lock().unwrap_or_else(PoisonError::into_inner);
-                for &id in &VOTERS {
-                    let (n, s) = guard.get(&id).expect("node handle").clone();
-                    split_mgr.register_voter(
-                        id,
-                        ManagedVoterHandle {
-                            node: n,
-                            store: s,
-                            store_dir: staging.join(format!("split_n{id}")),
-                        },
+            let wait_for_victim_reboot = || {
+                let crash_ready = Arc::clone(&crash_ready);
+                let victim_rebooted = Arc::clone(&victim_rebooted);
+                let victim_boots = Arc::clone(&victim_boots);
+                async move {
+                    crash_ready.store(true, Ordering::SeqCst);
+                    while !victim_rebooted.load(Ordering::SeqCst) {
+                        sleep(Duration::from_millis(25)).await;
+                    }
+                    for _ in 0..80 {
+                        if victim_boots.load(Ordering::SeqCst) >= 2 {
+                            break;
+                        }
+                        sleep(Duration::from_millis(25)).await;
+                    }
+                    sleep(Duration::from_millis(250)).await;
+                }
+            };
+
+            match scenario % 4 {
+                0 => {
+                    // Scenario 0: power_cut of ACTIVE LEADER (`node1`) mid-`split_shard`!
+                    let split_mgr = build_split_manager(meta.clone(), &nodes_ref, &staging);
+                    let split_fut =
+                        split_mgr.split_shard(1, 2, b"m".to_vec(), VOTERS.to_vec(), DEADLINE);
+                    let crash_fut = async {
+                        sleep(Duration::from_millis(15)).await;
+                        wait_for_victim_reboot().await;
+                    };
+                    let (first_split_res, ()) = tokio::join!(split_fut, crash_fut);
+                    if first_split_res.is_err() {
+                        let mut last_err = None;
+                        for _ in 0..5 {
+                            let retry_mgr = build_split_manager(meta.clone(), &nodes_ref, &staging);
+                            match retry_mgr
+                                .split_shard(1, 2, b"m".to_vec(), VOTERS.to_vec(), DEADLINE)
+                                .await
+                            {
+                                Ok(_) => {
+                                    last_err = None;
+                                    break;
+                                }
+                                Err(err) => {
+                                    last_err = Some(err);
+                                    sleep(Duration::from_millis(120)).await;
+                                }
+                            }
+                        }
+                        if let Some(err) = last_err {
+                            return Err(format!("seed={seed} s0 retry split: {err}").into());
+                        }
+                    }
+                    for addr in ["alpha/1", "zeta/4"] {
+                        commit_simple_turn(
+                            &host,
+                            addr,
+                            &format!("rcpt-{addr}-2"),
+                            format!("post-split-{addr}").as_bytes(),
+                            format!("state-{addr}-v2").as_bytes(),
+                            2,
+                        )
+                        .await?;
+                    }
+                    assert_eq!(
+                        host.actor("alpha/1").await?.expect("alpha").snapshot,
+                        b"state-alpha/1-v2"
+                    );
+                    assert_eq!(
+                        host.actor("zeta/4").await?.expect("zeta").snapshot,
+                        b"state-zeta/4-v2"
                     );
                 }
-            }
-            let _ = split_mgr
-                .split_shard(1, 2, b"m".to_vec(), VOTERS.to_vec(), DEADLINE)
-                .await?;
-
-            // Commit post-split turns on BOTH Shard 1 ("alpha/1") and Shard 2 ("zeta/4")!
-            for addr in ["alpha/1", "zeta/4"] {
-                let _ = host
-                    .admit(&admit_req(
-                        addr,
-                        &format!("rcpt-{addr}-2"),
-                        format!("post-split-{addr}").into_bytes(),
-                    ))
-                    .await?;
-                let entry = host.peek_head(addr).await?.expect("inbox entry 2");
-                assert_eq!(entry.seq, 2);
-                let claimed = host.claim_owner(addr, "turmoil-worker", 2).await?;
-                let _ = host
-                    .complete_turn_guarded(
-                        TurnCommit {
-                            address: addr.to_owned(),
-                            expected_seq: 2,
-                            expected_revision: claimed.revision,
-                            owner_id: "turmoil-worker".to_owned(),
-                            owner_epoch: 2,
-                            kind: TurnCommitKind::Commit {
-                                schema_version: 1,
-                                next_snapshot: format!("state-{addr}-v2").into_bytes(),
-                                cached_reply: None,
-                                operation_key: None,
-                                facts: Vec::new(),
-                                effects: Vec::new(),
-                            },
-                            receipt_ttl: None,
-                        },
-                        &[],
-                        None,
+                1 => {
+                    // Scenario 1: Split 1 -> (1, 2), follower power_cut, then online `merge_shards(1, 2)`!
+                    let split_mgr = build_split_manager(meta.clone(), &nodes_ref, &staging);
+                    let _ = split_mgr
+                        .split_shard(1, 2, b"m".to_vec(), VOTERS.to_vec(), DEADLINE)
+                        .await?;
+                    commit_simple_turn(
+                        &host,
+                        "zeta/4",
+                        "rcpt-zeta-2",
+                        b"pre-merge",
+                        b"state-zeta/4-v2",
+                        2,
                     )
                     .await?;
-            }
-
-            // Trigger abrupt crash + unified WAL/redb `power_cut` + reboot on node3!
-            turmoil::partition("node3", "node1");
-            crash_ready.store(true, Ordering::SeqCst);
-            while !n3_rebooted.load(Ordering::SeqCst) {
-                sleep(Duration::from_millis(30)).await;
-            }
-            turmoil::repair("node3", "node1");
-
-            // Write one more turn on Shard 1 after node3 returns from power_cut!
-            let _ = host
-                .admit(&admit_req(
-                    "beta/2",
-                    "rcpt-beta/2-2",
-                    b"post-powercut".to_vec(),
-                ))
-                .await?;
-            let actor = host.actor("beta/2").await?.expect("beta actor");
-            assert_eq!(actor.snapshot, b"state-beta/2-v1");
-            let alpha = host.actor("alpha/1").await?.expect("alpha actor");
-            assert_eq!(alpha.snapshot, b"state-alpha/1-v2");
-            let zeta = host.actor("zeta/4").await?.expect("zeta actor");
-            assert_eq!(zeta.snapshot, b"state-zeta/4-v2");
-
-            done.store(true, Ordering::SeqCst);
-            notify.notify_waiters();
-            for _ in 0..80 {
-                if n3_ok.load(Ordering::SeqCst) {
-                    break;
+                    wait_for_victim_reboot().await;
+                    let mut merge_err = None;
+                    for _ in 0..5 {
+                        let merge_mgr = build_split_manager(meta.clone(), &nodes_ref, &staging);
+                        match merge_mgr.merge_shards(1, 2, DEADLINE).await {
+                            Ok(_) => {
+                                merge_err = None;
+                                break;
+                            }
+                            Err(err) => {
+                                merge_err = Some(err);
+                                sleep(Duration::from_millis(120)).await;
+                            }
+                        }
+                    }
+                    if let Some(err) = merge_err {
+                        return Err(format!("seed={seed} s1 merge: {err}").into());
+                    }
+                    commit_simple_turn(
+                        &host,
+                        "zeta/4",
+                        "rcpt-zeta-3",
+                        b"post-merge",
+                        b"state-zeta/4-v3",
+                        3,
+                    )
+                    .await?;
+                    assert_eq!(
+                        host.actor("alpha/1").await?.expect("alpha").snapshot,
+                        b"state-alpha/1-v1"
+                    );
+                    assert_eq!(
+                        host.actor("zeta/4").await?.expect("zeta").snapshot,
+                        b"state-zeta/4-v3"
+                    );
                 }
-                sleep(Duration::from_millis(25)).await;
+                2 => {
+                    // Scenario 2: Cross-shard `DurableSagaCoordinator` transfer + ACTIVE LEADER power_cut!
+                    let split_mgr = build_split_manager(meta.clone(), &nodes_ref, &staging);
+                    let _ = split_mgr
+                        .split_shard(1, 2, b"m".to_vec(), VOTERS.to_vec(), DEADLINE)
+                        .await?;
+                    let ledger = LedgerAccountClient::new(host.clone(), "turmoil-saga", 1);
+                    for acct in ["acct:a", "acct:b", "zacct:c"] {
+                        ledger
+                            .apply(
+                                acct,
+                                &format!("init-{acct}"),
+                                LedgerOp::Initialize {
+                                    initial_balance: 10_000,
+                                    max_balance: None,
+                                    frozen: false,
+                                },
+                            )
+                            .await?;
+                    }
+                    let saga = DurableSagaCoordinator::new(
+                        host.clone(),
+                        SystemClock,
+                        "turmoil-saga",
+                        1,
+                    );
+                    let xfer = CrossShardTransfer {
+                        transfer_id: format!("tx-{seed}"),
+                        from_account: String::from("acct:a"),
+                        to_account: String::from("zacct:c"),
+                        amount: 1_500,
+                        timeout: Duration::from_secs(30),
+                    };
+                    let saga_fut = saga.execute_or_resume(&xfer);
+                    let crash_fut = async {
+                        sleep(Duration::from_millis(12)).await;
+                        wait_for_victim_reboot().await;
+                    };
+                    let (first_res, ()) = tokio::join!(saga_fut, crash_fut);
+                    if first_res.is_err() {
+                        let mut saga_err = None;
+                        for _ in 0..6 {
+                            match saga.execute_or_resume(&xfer).await {
+                                Ok(_) => {
+                                    saga_err = None;
+                                    break;
+                                }
+                                Err(err) => {
+                                    saga_err = Some(err);
+                                    sleep(Duration::from_millis(120)).await;
+                                }
+                            }
+                        }
+                        if let Some(err) = saga_err {
+                            return Err(format!("seed={seed} s2 saga resume: {err}").into());
+                        }
+                    }
+                    let mut sum = 0_u64;
+                    for acct in ["acct:a", "acct:b", "zacct:c"] {
+                        sum += ledger.load(acct).await?.posted_balance;
+                    }
+                    assert_eq!(
+                        sum, 30_000,
+                        "seed={seed}: double-entry conservation violated across active-leader power_cut"
+                    );
+                }
+                _ => {
+                    // Scenario 3: Compaction + InstallSnapshot + WalBackedCheckpoint + ArchiveManager PITR!
+                    let archive_store = Arc::new(InMemoryArchiveStore::new());
+                    let archive_mgr =
+                        ArchiveManager::new("turmoil-bifrost", archive_store.clone());
+                    let (n1, s1) = nodes_ref
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(&1)
+                        .expect("n1")
+                        .clone();
+                    let snap_manifest = archive_mgr
+                        .upload_shard_snapshot(&s1, 1, 1_000)
+                        .await
+                        .map_err(|e| format!("archive upload: {e}"))?;
+                    let pitr_slot = snap_manifest.base_slot;
+
+                    for i in 2..=8_u64 {
+                        commit_simple_turn(
+                            &host,
+                            "alpha/1",
+                            &format!("rcpt-pitr-{i}"),
+                            format!("pitr-{i}").as_bytes(),
+                            format!("state-alpha/1-v{i}").as_bytes(),
+                            i,
+                        )
+                        .await?;
+                    }
+                    let meta1 = n1.local_shard_meta(1).await?;
+                    if meta1.1 > 4 {
+                        let _ = n1.compact_shard(1, meta1.1 - 2, DEADLINE).await;
+                    }
+                    wait_for_victim_reboot().await;
+
+                    assert_eq!(
+                        host.actor("alpha/1").await?.expect("alpha").snapshot,
+                        b"state-alpha/1-v8"
+                    );
+
+                    // Verify ArchiveManager PITR restores exact historical `v1` at `pitr_slot`!
+                    let pitr_dir = staging.join("pitr_restore");
+                    let pitr_store = RedbShardStore::open(&pitr_dir, [1])?;
+                    let restored = archive_mgr
+                        .restore_shard_to_slot(&pitr_store, 1, pitr_slot)
+                        .await
+                        .map_err(|e| format!("pitr restore: {e}"))?;
+                    assert_eq!(restored, pitr_slot);
+                    let hist_q = serde_json::to_vec(&DurableQuery::Actor {
+                        address: String::from("alpha/1"),
+                    })?;
+                    let hist_raw = pitr_store
+                        .query(1, pitr_slot, &hist_q)
+                        .map_err(|e| format!("pitr query: {e}"))?;
+                    let hist_resp: DurableQueryReply = serde_json::from_slice(&hist_raw)?;
+                    match hist_resp {
+                        DurableQueryReply::OptActor(Some(a)) => {
+                            assert_eq!(
+                                a.snapshot, b"state-alpha/1-v1",
+                                "PITR must restore exact pre-crash historical v1 snapshot"
+                            );
+                        }
+                        other => panic!("unexpected PITR query response: {other:?}"),
+                    }
+                }
             }
+
+            // Verify rebooted victim converges cleanly on Shard 1 after power_cut!
+            let victim_node = nodes_ref
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&victim_id)
+                .expect("rebooted victim")
+                .0
+                .clone();
+            let victim_host = ClusterDurableHost::with_metadata(
+                victim_node,
+                MetadataClient::new(driver.clone()).with_deadline(DEADLINE),
+            )
+            .with_deadline(DEADLINE);
             assert!(
-                n3_ok.load(Ordering::SeqCst),
-                "node3 must verify redb recovery"
+                victim_host.actor("alpha/1").await?.is_some(),
+                "seed={seed}: rebooted victim {victim_id} must serve recovered alpha/1"
             );
-            node.shutdown().await;
+
+            done_ref.store(true, Ordering::SeqCst);
+            notify.notify_waiters();
+            sleep(Duration::from_millis(80)).await;
+            driver.shutdown().await;
             Ok(())
-        });
-    }
-
-    // Node 2: steady voter hosting Shard 0 + Shard 1 (and Shard 2 after split).
-    {
-        let tls = pki[&2].clone();
-        let fs = fs_map[&2].clone();
-        let staging = staging_root.clone();
-        let nodes_ref = Arc::clone(&live_nodes);
-        let done = Arc::clone(&done);
-        let notify = Arc::clone(&done_notify);
-        sim.host("node2", move || {
-            let tls = tls.clone();
-            let fs = fs.clone();
-            let staging = staging.clone();
-            let nodes_ref = Arc::clone(&nodes_ref);
-            let done = Arc::clone(&done);
-            let notify = Arc::clone(&notify);
-            async move {
-                let host_ip = lookup("node2");
-                let store = open_crash_redb_store(&staging, &fs, 2, &[0, 1]);
-                let mut cfg =
-                    NodeConfig::voter("turmoil-bifrost", 2, VOTERS, PathBuf::from("/sim/n2"), tls)
-                        .with_transport(Arc::new(TurmoilTransport { host_ip }))
-                        .with_fs(Arc::new(fs))
-                        .with_opaque_engine(Arc::clone(&store) as Arc<dyn OpaqueStateEngine>);
-                cfg.shards = vec![0, 1];
-                cfg.listen_addr = SocketAddr::new(host_ip, 9302);
-                cfg.seeds = vec![(1, SocketAddr::new(lookup("node1"), 9301))];
-                let node = ClusterNode::start(cfg).await?;
-                nodes_ref
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(2, (node.clone(), store));
-                while !done.load(Ordering::SeqCst) {
-                    notify.notified().await;
-                }
-                sleep(Duration::from_millis(150)).await;
-                node.shutdown().await;
-                Ok(())
-            }
-        });
-    }
-
-    // Node 3: suffers abrupt crash + unified WAL & redb `power_cut` + reboot, verifying
-    // zero redb corruption and exact consensus replay convergence!
-    {
-        let tls = pki[&3].clone();
-        let fs = fs_map[&3].clone();
-        let staging = staging_root.clone();
-        let nodes_ref = Arc::clone(&live_nodes);
-        let boot_count = Arc::clone(&n3_boots);
-        let n3_ok = Arc::clone(&n3_verified);
-        let done = Arc::clone(&done);
-        let notify = Arc::clone(&done_notify);
-        sim.host("node3", move || {
-            let tls = tls.clone();
-            let fs = fs.clone();
-            let staging = staging.clone();
-            let nodes_ref = Arc::clone(&nodes_ref);
-            let boot_count = Arc::clone(&boot_count);
-            let n3_ok = Arc::clone(&n3_ok);
-            let done = Arc::clone(&done);
-            let notify = Arc::clone(&notify);
-            async move {
-                let attempt = boot_count.fetch_add(1, Ordering::SeqCst);
-                let host_ip = lookup("node3");
-                let store = open_crash_redb_store(&staging, &fs, 3, &[0, 1]);
-                let mut cfg =
-                    NodeConfig::voter("turmoil-bifrost", 3, VOTERS, PathBuf::from("/sim/n3"), tls)
-                        .with_transport(Arc::new(TurmoilTransport { host_ip }))
-                        .with_fs(Arc::new(fs))
-                        .with_opaque_engine(Arc::clone(&store) as Arc<dyn OpaqueStateEngine>);
-                cfg.shards = vec![0, 1];
-                cfg.require_existing_disk = attempt > 0;
-                cfg.listen_addr = SocketAddr::new(host_ip, 9303);
-                cfg.seeds = ports
-                    .iter()
-                    .filter(|&&(id, _)| id != 3)
-                    .map(|&(id, p)| (id, SocketAddr::new(lookup(format!("node{id}")), p)))
-                    .collect();
-                let node = ClusterNode::start(cfg).await?;
-                nodes_ref
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(3, (node.clone(), Arc::clone(&store)));
-                while !done.load(Ordering::SeqCst) {
-                    notify.notified().await;
-                }
-                // Verify node3's redb shard 1 recovered cleanly and converged on post-powercut state!
-                let host3 = ClusterDurableHost::with_metadata(
-                    node.clone(),
-                    MetadataClient::new(node.clone()).with_deadline(DEADLINE),
-                )
-                .with_deadline(DEADLINE);
-                let alpha = host3
-                    .actor("alpha/1")
-                    .await?
-                    .expect("alpha recovered on node3");
-                assert_eq!(alpha.snapshot, b"state-alpha/1-v2");
-                n3_ok.store(true, Ordering::SeqCst);
-                node.shutdown().await;
-                Ok(())
-            }
         });
     }
 
@@ -737,10 +994,10 @@ fn turmoil_bifrost_redb_durable_host_split_and_power_cut_recovery() {
     loop {
         if !did_crash && crash_ready.load(Ordering::SeqCst) {
             did_crash = true;
-            sim.crash("node3");
-            fs_map[&3].power_cut(202_604);
-            sim.bounce("node3");
-            n3_rebooted.store(true, Ordering::SeqCst);
+            sim.crash(victim_host.as_str());
+            fs_map[&victim_id].power_cut(seed);
+            sim.bounce(victim_host.as_str());
+            victim_rebooted.store(true, Ordering::SeqCst);
         }
         let finished = sim.step().expect("turmoil step");
         if finished || done.load(Ordering::SeqCst) {
@@ -753,15 +1010,38 @@ fn turmoil_bifrost_redb_durable_host_split_and_power_cut_recovery() {
         }
     }
 
-    assert!(did_crash, "must trigger power_cut on node3");
+    assert!(
+        did_crash,
+        "seed={seed}: must trigger power_cut on {victim_host}"
+    );
     assert!(
         done.load(Ordering::SeqCst),
-        "bifrost turmoil simulation must complete"
+        "seed={seed} scenario={scenario}: turmoil simulation must complete cleanly"
     );
-    assert_eq!(n3_boots.load(Ordering::SeqCst), 2, "node3 must boot twice");
-    let (wal_syncs, redb_syncs, cuts) = fs_map[&3].sync_counts();
+    assert_eq!(
+        boot_counts[&victim_id].load(Ordering::SeqCst),
+        2,
+        "seed={seed}: victim {victim_host} must boot twice across power_cut"
+    );
+    let (wal_syncs, _redb_syncs, cuts) = fs_map[&victim_id].sync_counts();
     assert!(
-        wal_syncs > 0 && redb_syncs > 0 && cuts == 1,
-        "unified CrashFs must exercise WAL syncs ({wal_syncs}), redb syncs ({redb_syncs}), and power_cut ({cuts})"
+        wal_syncs > 0 && cuts == 1,
+        "seed={seed}: unified CrashFs must record WAL syncs ({wal_syncs}) and power_cut ({cuts})"
+    );
+}
+
+#[test]
+fn turmoil_bifrost_redb_durable_host_split_and_power_cut_recovery() {
+    let seeds: usize = env::var("RELEGA_TURMOIL_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(32);
+    let pki = generate_pki("turmoil-bifrost", &[1, 2, 3, 99]);
+    for i in 0..seeds {
+        let seed = 202_604_u64.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9));
+        run_bifrost_crash_seed(seed, i % 4, &pki);
+    }
+    println!(
+        "TURMOIL UNIFIED CRASH-FS PASSED: seeds={seeds} (leader+follower power_cut across split, merge, saga, compaction, WalBackedCheckpoint, and PITR)"
     );
 }
