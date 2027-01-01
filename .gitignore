@@ -6,6 +6,9 @@ Thumbs.db
 
 /.gemini/
 /.impeccable/
+/DESIGN.md
+/PRODUCT.md
+/docs/plans/
 /target/
 /tmp/
 /website/node_modules/

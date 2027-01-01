@@ -80,7 +80,7 @@ Relega запускает одну и ту же типизированную д�
 
 ## 8. Пятиуровневая верификация и бенчмарки
 
-Подробности приведены в [принятом ADR v0.4.0](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/v040-bifrost-distributed-production.md) и [отчёте по верификации и SLO](https://github.com/bondiano/relega/blob/main/docs/plans/v040-verification-report.md):
+Подробности приведены в [принятом ADR v0.4.0](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/v040-bifrost-distributed-production.md):
 
 1. **Уровень 1 (TLA+ / TLC и NDJSON `TraceSpec`):** свыше `1.77B` состояний в 9 исчерпывающих прогонах (`0` нарушений), строгая проверка живости `WF_vars` без `-deadlock`, 5-узловой Joint Consensus с `MaxCrashes = 2` и автоматическая сверка трасс Rust в TLC (`cargo relega tla && cargo relega tla --trace`).
 2. **Уровень 2 (VOPR DST и BFS):** `10 000` сидов VOPR (`54 986` слотов, `79 149` чтений, `1 250` цепочек `3->5->3->3` с двойными падениями) и BFS на `6 001` состояние поверх `Replica` (`crates/cluster/tests/dst_chaos.rs`).

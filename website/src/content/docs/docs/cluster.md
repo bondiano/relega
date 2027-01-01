@@ -78,7 +78,7 @@ Defined in [the reconfiguration and compaction ADR](https://github.com/bondiano/
 
 ## 8. Five-level verification and benchmarks
 
-See [the v0.4.0 accepted ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/v040-bifrost-distributed-production.md) and [verification & SLO report](https://github.com/bondiano/relega/blob/main/docs/plans/v040-verification-report.md):
+See [the v0.4.0 accepted ADR](https://github.com/bondiano/relega/blob/main/docs/decisions/accepted/architecture/v040-bifrost-distributed-production.md):
 
 1. **Level 1 — TLA+ / TLC & NDJSON `TraceSpec`:** `>1.77B` TLC states across 9 exhaustive runs (`0` violations), strict `WF_vars` liveness without `-deadlock`, 5-voter `MaxCrashes = 2` Joint Consensus, and automated Rust-to-TLC trace refinement (`cargo relega tla && cargo relega tla --trace`).
 2. **Level 2 — VOPR DST & BFS:** `10,000` VOPR seeds (`54,986` slots, `79,149` verified reads, `1,250` chained `3->5->3->3` 2-of-5 crash seeds) + `6,001`-state real-`Replica` BFS (`crates/cluster/tests/dst_chaos.rs`).

@@ -1,6 +1,6 @@
 # v0.4.0 Bifrost Replicated Log, `relega-cluster-store`, Pipelined Multi-Paxos, Production Operations, and Five-Level Distributed Verification
 
-**Status — accepted / implemented.** [All decisions](../../README.md) · [Cluster protocol core](cluster-core.md) · [Joint Consensus reconfiguration and compaction](cluster-reconfig-compaction.md) · [Durable omni-channel & agent platform](durable-omni-agents-platform.md) · [Verification report](../../../plans/v040-verification-report.md)
+**Status — accepted / implemented.** [All decisions](../../README.md) · [Cluster protocol core](cluster-core.md) · [Joint Consensus reconfiguration and compaction](cluster-reconfig-compaction.md) · [Durable omni-channel & agent platform](durable-omni-agents-platform.md)
 
 ## Problem
 
@@ -46,7 +46,7 @@ Relega **v0.4.0** implements a **Bifrost-style replicated-log architecture** pai
 - **Level 2 (VOPR DST & Upgraded BFS):** 10,000-seed VOPR DST (`crates/cluster/tests/dst_chaos.rs`) with directional link matrix, disk delays, crash-between-snap-and-wal, torn tails, ±15% clock drift, 200-tick pauses, `3->5->3->3` chained reconfigs, incremental linearizability oracle, seed shrinker, and 6,001-state real-`Replica` BFS.
 - **Level 3 (`turmoil` + Crash-FS):** Single-threaded deterministic `turmoil` simulations (`crates/cluster-net/tests/turmoil_chaos.rs`, `crates/cluster-store/tests/turmoil_crash_sim.rs`) backed by explicit page-cache + `fsync` barrier models implementing both `ClusterFs` and `redb::StorageBackend`.
 - **Level 4 (Multi-Process Jepsen / Vörtex + Linux Kernel Nemesis):** 5 real OS voter processes + directional TCP Fault Proxy + `SIGKILL` / `SIGSTOP` / `SIGCONT` + live mTLS rotation + component-partitioned Porcupine + Elle DSG cycle checker + Mock HTTP Receiver 0-duplicate audit (`crates/cluster-store/tests/jepsen_vortex.rs`), extended with Linux Docker `tc netem`, `iptables`, and 4 MiB `tmpfs ENOSPC` (`scripts/jepsen-linux.sh`).
-- **Level 5 (Honest Benchmarks & Soak):** Live mTLS + `F_FULLFSYNC` + `redb` benchmarks across 3/5 voters × 1/16/64/256 shards, multi-voter contention, 90/10 read-heavy (`ReadIndex` vs `LeaderLease` vs `Barrier`), 50k-key / 544 MiB streaming snapshot latency impact, and continuous soak testing (`RELEGA_SOAK_SECS=600` local / `14400` nightly) recorded in [`docs/plans/v040-verification-report.md`](../../../plans/v040-verification-report.md).
+- **Level 5 (Honest Benchmarks & Soak):** Live mTLS + `F_FULLFSYNC` + `redb` benchmarks across 3/5 voters × 1/16/64/256 shards, multi-voter contention, 90/10 read-heavy (`ReadIndex` vs `LeaderLease` vs `Barrier`), 50k-key / 544 MiB streaming snapshot latency impact, and continuous soak testing (`RELEGA_SOAK_SECS=600` local / `14400` nightly).
 
 ## Alternatives Considered
 
