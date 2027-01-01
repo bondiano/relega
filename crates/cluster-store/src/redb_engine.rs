@@ -796,7 +796,8 @@ impl OpaqueStateEngine for RedbShardStore {
     }
 }
 
-const CRC32_TABLES: [[u32; 256]; 4] = {
+// Share the 4 KiB table. Debug builds can copy a const array on every lookup.
+static CRC32_TABLES: [[u32; 256]; 4] = {
     let mut tables = [[0_u32; 256]; 4];
     let mut i = 0_u32;
     while i < 256 {
