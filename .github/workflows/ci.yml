@@ -165,6 +165,23 @@ jobs:
           RELEGA_VALKEY_URL: redis://127.0.0.1:6380/
         run: cargo relega test backends
 
+  # Exhaustive state exploration runs independently of the Rust and trace suites.
+  tla:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Run all TLA+ / TLC PR models
+        run: cargo relega tla
+
   distributed:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -181,10 +198,8 @@ jobs:
       - uses: azure/setup-helm@v4
       - name: Lint Kubernetes StatefulSet Helm chart
         run: helm lint deploy/helm/relega
-      - name: Run TLA+ / TLC PR specs and NDJSON TraceSpec refinement
-        run: |
-          cargo relega tla
-          cargo relega tla --trace
+      - name: Check NDJSON TraceSpec refinement
+        run: cargo relega tla --trace
       - name: Run 256-seed VOPR DST and upgraded BFS model checker
         env:
           RELEGA_DST_SEEDS: "256"
