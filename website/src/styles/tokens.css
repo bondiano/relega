@@ -493,7 +493,8 @@ code.inline-code {
   color: var(--relega-text);
   font-size: 0.87em;
   font-weight: 500;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .ledger-console code.inline-code,
@@ -519,10 +520,6 @@ code.inline-code {
   color: var(--shiki-dark) !important;
   font-style: var(--shiki-dark-font-style);
   font-weight: var(--shiki-dark-font-weight);
-}
-
-@view-transition {
-  navigation: auto;
 }
 
 ::view-transition-group(*),

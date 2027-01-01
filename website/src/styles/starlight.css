@@ -676,16 +676,25 @@ body {
   border-radius: 9px;
   border: 1px solid var(--relega-line-strong);
   background-color: #eae7dc;
-  cursor: zoom-in;
   box-shadow: var(--relega-shadow-sm);
   transition: border-color 150ms var(--relega-ease), box-shadow 150ms var(--relega-ease);
 }
 
-.sl-markdown-content img[src*='assets/plates/'] {
-  cursor: default;
+.sl-markdown-content .relega-diagram-zoom {
+  display: block;
+  width: 100%;
+  margin: 1.5rem auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: zoom-in;
 }
 
-.sl-markdown-content img[src*='diagrams/']:hover {
+.sl-markdown-content .relega-diagram-zoom img {
+  margin-block: 0;
+}
+
+.sl-markdown-content .relega-diagram-zoom:is(:hover, :focus-visible) img {
   border-color: var(--relega-accent);
   box-shadow: var(--relega-shadow-md);
 }
@@ -693,6 +702,7 @@ body {
 dialog.relega-lightbox {
   max-width: 95vw;
   max-height: 92vh;
+  max-height: 92dvh;
   margin: auto;
   padding: 0;
   border: 1px solid var(--relega-line-strong);
@@ -703,6 +713,11 @@ dialog.relega-lightbox {
   overflow: hidden;
 }
 
+dialog.relega-lightbox[open] {
+  display: flex;
+  flex-direction: column;
+}
+
 dialog.relega-lightbox::backdrop {
   background: rgba(10, 12, 16, 0.78);
   backdrop-filter: blur(4px);
@@ -710,6 +725,7 @@ dialog.relega-lightbox::backdrop {
 
 .relega-lightbox-bar {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
@@ -719,6 +735,7 @@ dialog.relega-lightbox::backdrop {
 }
 
 .relega-lightbox-caption {
+  overflow-wrap: anywhere;
   font-family: var(--relega-font-mono);
   font-size: 0.82rem;
   font-weight: 700;
@@ -726,18 +743,21 @@ dialog.relega-lightbox::backdrop {
 }
 
 .relega-lightbox-body {
-  padding: 1.25rem;
+  padding: clamp(0.5rem, 2vw, 1.25rem);
   overflow: auto;
-  max-height: calc(92vh - 54px);
+  overscroll-behavior: contain;
   background-color: #e8e6d8;
   background-image: var(--relega-tex-limestone);
   background-size: 384px 384px;
 }
 
 .relega-lightbox-body img {
+  /* The D2 SVGs have a viewBox but no intrinsic size. Give tall diagrams
+     reading room even in landscape, and pan inside the dialog. */
   display: block;
+  width: auto;
+  height: 88rem;
   max-width: none;
-  max-height: 78vh;
   margin: 0 auto;
 }
 

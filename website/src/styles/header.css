@@ -479,12 +479,38 @@ dialog.relega-search-dialog::backdrop {
   }
 }
 
+/* Starlight switches from its mobile menu to the sidebar at 50rem. */
+@media (min-width: 50rem) and (max-width: 860px) {
+  .page > header.header .relega-nav-links {
+    display: flex;
+  }
+  .page > header.header .relega-nav-tab-num {
+    display: none;
+  }
+}
+
 @media (max-width: 560px) {
   .relega-gh-link {
     display: none;
   }
   .relega-header-tools {
     gap: 0.4rem;
+  }
+}
+
+@media (max-width: 365px) {
+  .relega-header {
+    gap: 0.5rem;
+    padding-inline: 0.6rem;
+  }
+  .relega-brand-plate {
+    height: 30px;
+  }
+  .relega-header-tools .relega-locale-switch {
+    gap: 0;
+  }
+  .relega-header-tools .relega-locale-switch > * {
+    padding-inline: 0.15rem;
   }
 }
 

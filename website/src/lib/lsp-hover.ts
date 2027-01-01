@@ -634,11 +634,10 @@ export function mountLspHover(locale: Locale): void {
 
   const t = COPY[locale];
 
-  if ('requestIdleCallback' in window) {
-    (window as Window & { requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number })
-      .requestIdleCallback(() => prefetchPageSymbols(), { timeout: 1500 });
+  if (typeof window.requestIdleCallback === 'function') {
+    window.requestIdleCallback(prefetchPageSymbols, { timeout: 1500 });
   } else {
-    window.setTimeout(() => prefetchPageSymbols(), 600);
+    window.setTimeout(prefetchPageSymbols, 600);
   }
 
   const card = document.createElement('div');

@@ -6,7 +6,7 @@ import {
 import { formatCourseText, stripCodeTicks } from './course-rich-text';
 import { OBSERVER_CASES, pickCaseCopy, type ObserverCaseSpec } from './observer-cases';
 import { escapeHtml } from './rich-text';
-import { withBase, type Locale } from './site';
+import { syncLocaleHashLinks, withBase, type Locale } from './site';
 
 interface WasmGoalState {
   id: string;
@@ -27,7 +27,7 @@ interface WasmWorkstationState {
 }
 
 interface ObserverWasmModule {
-  default: (input?: string | URL) => Promise<unknown>;
+  default: () => Promise<unknown>;
   mount_observer: (containerId: string, caseId: string, width: number, height: number) => void;
   observer_load_case: (caseId: string) => void;
   observer_reset_case: () => void;
@@ -127,6 +127,7 @@ export async function mountObserverWorkstation(locale: Locale): Promise<void> {
   }
 
   function renderCaseStrip() {
+    syncLocaleHashLinks();
     const completed = new Set(readCourseProgress().observer.completed);
     caseBar!.innerHTML = OBSERVER_CASES.map((spec) => {
       const c = pickCaseCopy(spec, locale);
@@ -417,9 +418,8 @@ export async function mountObserverWorkstation(locale: Locale): Promise<void> {
 
   try {
     const jsUrl = withBase('/wasm/observer/relega_observer_wasm.js');
-    const wasmUrl = withBase('/wasm/observer/relega_observer_wasm_bg.wasm');
     const mod = (await import(/* @vite-ignore */ jsUrl)) as ObserverWasmModule;
-    await mod.default(wasmUrl);
+    await mod.default();
     wasm = mod;
 
     const rect = terminalHost.getBoundingClientRect();

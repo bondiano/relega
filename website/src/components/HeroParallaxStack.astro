@@ -6,149 +6,87 @@ interface Props {
 }
 
 const { locale } = Astro.props;
-const archBase = locale === 'ru' ? withBase('/ru/atlas/') : withBase('/atlas/');
+const isRu = locale === 'ru';
+const archBase = isRu ? withBase('/ru/atlas/') : withBase('/atlas/');
 
-const strata =
-  locale === 'ru'
-    ? [
-        {
-          index: '1',
-          id: 'channels',
-          title: 'КАНАЛЫ',
-          sub: 'Telegram · Discord · LLM',
-          img: withBase('/assets/plates/hero-layers/layer-1-channels.png'),
-          href: `${archBase}#layer/channels`,
-          depth: 1.35,
-          anchorX: 0.78,
-          anchorY: 0.48,
-          baseY: 0,
-        },
-        {
-          index: '2',
-          id: 'runtime',
-          title: 'РАНТАЙМ FIFO',
-          sub: 'relega-tokio · очереди по ключу',
-          img: withBase('/assets/plates/hero-layers/layer-2-runtime.png'),
-          href: `${archBase}#layer/runtime`,
-          depth: 0.85,
-          anchorX: 0.82,
-          anchorY: 0.46,
-          baseY: 1,
-        },
-        {
-          index: '3',
-          id: 'core',
-          title: 'ЯДРО #![no_std]',
-          sub: 'relega-core · decide → evolve',
-          img: withBase('/assets/plates/hero-layers/layer-3-core.png'),
-          href: `${archBase}#layer/core`,
-          depth: 0.45,
-          anchorX: 0.82,
-          anchorY: 0.47,
-          baseY: 2,
-        },
-        {
-          index: '4',
-          id: 'cluster',
-          title: 'КЛАСТЕР PAXOS',
-          titleLine2: '+ SQLite WAL',
-          sub: 'fsync · fencing',
-          img: withBase('/assets/plates/hero-layers/layer-4-cluster.png'),
-          href: `${archBase}#layer/cluster`,
-          depth: 0.12,
-          anchorX: 0.80,
-          anchorY: 0.50,
-          baseY: 3,
-        },
-      ]
-    : [
-        {
-          index: '1',
-          id: 'channels',
-          title: 'CHANNELS',
-          sub: 'Telegram · Discord · LLM',
-          img: withBase('/assets/plates/hero-layers/layer-1-channels.png'),
-          href: `${archBase}#layer/channels`,
-          depth: 1.35,
-          anchorX: 0.78,
-          anchorY: 0.48,
-          baseY: 0,
-        },
-        {
-          index: '2',
-          id: 'runtime',
-          title: 'FIFO RUNTIME',
-          sub: 'relega-tokio · per-key queues',
-          img: withBase('/assets/plates/hero-layers/layer-2-runtime.png'),
-          href: `${archBase}#layer/runtime`,
-          depth: 0.85,
-          anchorX: 0.82,
-          anchorY: 0.46,
-          baseY: 1,
-        },
-        {
-          index: '3',
-          id: 'core',
-          title: 'CORE #![no_std]',
-          sub: 'relega-core · decide → evolve',
-          img: withBase('/assets/plates/hero-layers/layer-3-core.png'),
-          href: `${archBase}#layer/core`,
-          depth: 0.45,
-          anchorX: 0.82,
-          anchorY: 0.47,
-          baseY: 2,
-        },
-        {
-          index: '4',
-          id: 'cluster',
-          title: 'PAXOS CLUSTER',
-          titleLine2: '+ SQLite WAL',
-          sub: 'fsync · fencing',
-          img: withBase('/assets/plates/hero-layers/layer-4-cluster.png'),
-          href: `${archBase}#layer/cluster`,
-          depth: 0.12,
-          anchorX: 0.80,
-          anchorY: 0.50,
-          baseY: 3,
-        },
-      ];
+// Anchor each leader to a feature of its plate in both translations.
+const strata = [
+  {
+    id: 'channels',
+    title: isRu ? 'КАНАЛЫ' : 'CHANNELS',
+    sub: 'Telegram · Discord · LLM',
+    width: 1040,
+    height: 637,
+    depth: 1.35,
+    anchorX: 0.786,
+    anchorY: 0.53,
+  },
+  {
+    id: 'runtime',
+    title: isRu ? 'РАНТАЙМ FIFO' : 'FIFO RUNTIME',
+    sub: isRu ? 'relega-tokio · очереди по ключу' : 'relega-tokio · per-key queues',
+    width: 991,
+    height: 609,
+    depth: 0.85,
+    anchorX: 0.82,
+    anchorY: 0.46,
+  },
+  {
+    id: 'core',
+    title: isRu ? 'ЯДРО #![no_std]' : 'CORE #![no_std]',
+    sub: 'relega-core · decide → evolve',
+    width: 786,
+    height: 498,
+    depth: 0.45,
+    anchorX: 0.805,
+    anchorY: 0.43,
+  },
+  {
+    id: 'cluster',
+    title: isRu ? 'КЛАСТЕР PAXOS' : 'PAXOS CLUSTER',
+    titleLine2: '+ SQLite WAL',
+    sub: 'fsync · fencing',
+    width: 1006,
+    height: 650,
+    depth: 0.12,
+    anchorX: 0.825,
+    anchorY: 0.37,
+  },
+].map((layer, i) => ({
+  ...layer,
+  index: i + 1,
+  label: [layer.title, layer.titleLine2].filter(Boolean).join(' '),
+  img: withBase(`/assets/plates/hero-layers/layer-${i + 1}-${layer.id}.png`),
+  href: `${archBase}#layer/${layer.id}`,
+}));
 ---
 
 <div class="hero-blueprint-folio" data-parallax-stage>
   <div class="hero-fig-stamp" aria-hidden="true">FIG. 01–04</div>
 
   <div class="parallax-assembly" data-parallax-assembly>
-    <!-- Live-Tracked SVG Orthogonal CAD Leader Arrows connecting each 3D slab to its label -->
+    <!-- Each arrow points back along the first segment toward the ring. -->
     <svg class="parallax-wires" data-parallax-wires aria-hidden="true">
       <defs>
-        <marker
-          id="cad-arrow-idle"
-          viewBox="0 0 10 10"
-          refX="2"
-          refY="5"
-          markerWidth="6"
-          markerHeight="6"
-          orient="auto-start-reverse"
-        >
-          <path d="M 10 1.5 L 1.5 5 L 10 8.5 z" fill="#325a8c" />
-        </marker>
-        <marker
-          id="cad-arrow-active"
-          viewBox="0 0 10 10"
-          refX="2"
-          refY="5"
-          markerWidth="6.5"
-          markerHeight="6.5"
-          orient="auto-start-reverse"
-        >
-          <path d="M 10 1.5 L 1.5 5 L 10 8.5 z" fill="#cf4520" />
-        </marker>
+        {['idle', 'active'].map((state) => (
+          <marker
+            id={`cad-arrow-${state}`}
+            markerUnits="userSpaceOnUse"
+            markerWidth="8"
+            markerHeight="8"
+            refX="7"
+            refY="4"
+            orient="auto"
+          >
+            <path d="M0 4 8 0.5V7.5Z" fill={state === 'active' ? '#cf4520' : '#325a8c'} />
+          </marker>
+        ))}
       </defs>
       {
-        strata.map((s) => (
-          <g class="cad-wire-group" data-wire-idx={s.baseY}>
+        strata.map((_, i) => (
+          <g class="cad-wire-group" data-wire-idx={i}>
             <path class="cad-wire-path" d="" marker-start="url(#cad-arrow-idle)" />
-            <circle class="cad-wire-ring" cx="0" cy="0" r="5" />
+            <circle class="cad-wire-ring" cx="0" cy="0" r="4.5" />
             <circle class="cad-wire-pulse" cx="0" cy="0" r="3.2" />
           </g>
         ))
@@ -157,37 +95,30 @@ const strata =
 
     <!-- 2.5D Multi-Plane RGBA Isometric Rig with 3D Gimbal + Spring Physics -->
     <div class="parallax-stack" data-parallax-stack>
-      <noscript>
-        <img
-          class="parallax-noscript-plate"
-          src={withBase('/assets/plates/exploded-stack-plate.png')}
-          width="832"
-          height="1248"
-          alt={locale === 'ru'
-            ? 'Четырёхслойная изометрическая схема архитектуры Relega: Каналы, Рантайм FIFO, Ядро no_std, Кластер Paxos и SQLite WAL'
-            : 'Four-layer isometric schematic of Relega architecture: Channels, FIFO Runtime, no_std Core, Paxos Cluster and SQLite WAL'}
-        />
-      </noscript>
-
       <div class="parallax-axis" aria-hidden="true"></div>
 
       {
-        strata.map((s) => (
+        strata.map((s, i) => (
           <a
             href={s.href}
             class={`parallax-plane parallax-plane--${s.id}`}
             data-plane={s.id}
-            data-plane-idx={s.baseY}
+            data-plane-idx={i}
             data-depth={s.depth}
-            data-ax={s.anchorX}
-            data-ay={s.anchorY}
-            aria-label={`${s.title} — ${s.sub}`}
+            aria-label={`${s.label} — ${s.sub}`}
           >
             <img
               src={s.img}
-              alt={`${s.title}: ${s.sub}`}
+              width={s.width}
+              height={s.height}
+              alt=""
               loading="eager"
               draggable="false"
+            />
+            <span
+              aria-hidden="true"
+              data-wire-anchor
+              style={{ position: 'absolute', left: `${s.anchorX * 100}%`, top: `${s.anchorY * 100}%` }}
             />
           </a>
         ))
@@ -195,23 +126,22 @@ const strata =
     </div>
 
     <!-- Interactive Callout Labels with Anchor Terminals -->
-    <div class="parallax-callouts" role="list">
+    <div class="parallax-callouts">
       {
-        strata.map((s) => (
+        strata.map((s, i) => (
           <a
             href={s.href}
             class={`parallax-callout parallax-callout--${s.id}`}
             data-callout={s.id}
-            data-callout-idx={s.baseY}
-            role="listitem"
+            data-callout-idx={i}
           >
             <span class="parallax-leader" aria-hidden="true">
-              <span class="parallax-leader-dot" data-callout-dot={s.baseY} />
+              <span class="parallax-leader-dot" data-callout-dot={i} />
             </span>
             <span class="parallax-callout-text">
               <strong>
                 {s.title}
-                {'titleLine2' in s && s.titleLine2 && (
+                {s.titleLine2 && (
                   <>
                     <br />
                     {s.titleLine2}
@@ -227,16 +157,17 @@ const strata =
   </div>
 
   <!-- Physical Right-Edge Paper Chapter Tabs (1 2 3 4) -->
-  <div class="hero-margin-tabs" aria-label={locale === 'ru' ? 'Слои схемы' : 'Schematic layers'}>
+  <div class="hero-margin-tabs" role="group" aria-label={locale === 'ru' ? 'Слои схемы' : 'Schematic layers'}>
     {
-      strata.map((s) => (
+      strata.map((s, i) => (
         <button
           type="button"
           class="hero-margin-tab"
           data-tab-layer={s.id}
-          data-tab-idx={s.baseY}
+          data-tab-idx={i}
           aria-pressed="false"
-          title={`${s.title} — ${s.sub}`}
+          aria-label={`${s.index} · ${s.label}`}
+          title={`${s.label} — ${s.sub}`}
         >
           {s.index}
         </button>
@@ -255,12 +186,22 @@ const strata =
 
     const planes = Array.from(stage.querySelectorAll('[data-plane]'));
     const callouts = Array.from(stage.querySelectorAll('[data-callout]'));
+    const anchors = Array.from(stage.querySelectorAll('[data-wire-anchor]'));
     const dots = Array.from(stage.querySelectorAll('[data-callout-dot]'));
     const tabs = Array.from(stage.querySelectorAll('[data-tab-layer]'));
     const wireGroups = Array.from(svg.querySelectorAll('[data-wire-idx]'));
-    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const wires = wireGroups.map((group, i) => ({
+      anchor: anchors[i],
+      dot: dots[i],
+      path: group.querySelector('.cad-wire-path'),
+      ring: group.querySelector('.cad-wire-ring'),
+      pulse: group.querySelector('.cad-wire-pulse'),
+    }));
+    const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const stacked = window.matchMedia('(max-width: 820px)');
 
     let hoverIdx = -1;
+    let focusIdx = -1;
     let lockedIdx = -1;
     let pointerActive = false;
     let targetTiltX = 0;
@@ -274,7 +215,8 @@ const strata =
     const springs = planes.map(() => ({ y: 0, vy: 0, s: 1, vs: 0 }));
 
     function activeIdx() {
-      return hoverIdx !== -1 ? hoverIdx : lockedIdx;
+      if (hoverIdx !== -1) return hoverIdx;
+      return focusIdx !== -1 ? focusIdx : lockedIdx;
     }
 
     function syncClasses() {
@@ -294,123 +236,94 @@ const strata =
         const isOn = idx === i;
         g.classList.toggle('is-active', isOn);
         g.classList.toggle('is-dimmed', idx !== -1 && !isOn);
-        const p = g.querySelector('.cad-wire-path');
-        if (p) {
-          p.setAttribute('marker-start', isOn ? 'url(#cad-arrow-active)' : 'url(#cad-arrow-idle)');
-        }
       });
     }
 
     function updateWires(nowMs) {
+      if (stacked.matches) return;
       const aRect = assembly.getBoundingClientRect();
       if (aRect.width < 10 || aRect.height < 10) return;
-
-      // Hide SVG wires on narrow mobile stacked layout
-      const stacked = window.innerWidth <= 820;
-      svg.style.display = stacked ? 'none' : 'block';
-      if (stacked) return;
 
       svg.setAttribute('viewBox', `0 0 ${aRect.width.toFixed(1)} ${aRect.height.toFixed(1)}`);
 
       const idx = activeIdx();
-      const pulseT = ((nowMs % 1500) / 1500);
+      const pulseT = (nowMs % 1500) / 1500;
 
-      planes.forEach((plane, i) => {
-        const g = wireGroups[i];
-        const dot = dots[i];
-        if (!g || !dot) return;
-
-        const pRect = plane.getBoundingClientRect();
+      wires.forEach(({ anchor, dot, path, ring, pulse }, i) => {
+        // The anchor inherits the plate's tilt and perspective.
+        const origin = anchor.getBoundingClientRect();
         const dRect = dot.getBoundingClientRect();
-        const ax = Number(plane.getAttribute('data-ax') || '0.8');
-        const ay = Number(plane.getAttribute('data-ay') || '0.48');
-
-        // Exact edge point on the live transformed isometric hardware plate
-        const sx = pRect.left - aRect.left + pRect.width * ax;
-        const sy = pRect.top - aRect.top + pRect.height * ay;
-        // Exact center of the callout terminal dot
+        const sx = origin.left - aRect.left;
+        const sy = origin.top - aRect.top;
         const ex = dRect.left - aRect.left + dRect.width / 2;
         const ey = dRect.top - aRect.top + dRect.height / 2;
 
-        // Clean architectural 45-degree elbow routing into horizontal callout rail
+        // The marker extends 7px back from the shaft. Keep its tip 8px from
+        // the ring centre even as the angle and stroke width change.
         const dy = ey - sy;
         const dx = ex - sx;
-        const elbowStep = Math.min(Math.max(18, Math.abs(dy) * 0.9), Math.max(18, dx - 22));
+        const elbowStep = Math.max(24, Math.min(Math.abs(dy), dx - 22));
         const mx = sx + elbowStep;
+        const diagonal = Math.hypot(elbowStep, dy);
+        const startX = sx + 15 * elbowStep / diagonal;
+        const startY = sy + 15 * dy / diagonal;
+        const pathD = `M ${startX.toFixed(1)} ${startY.toFixed(1)} L ${mx.toFixed(1)} ${ey.toFixed(1)} L ${ex.toFixed(1)} ${ey.toFixed(1)}`;
+        path.setAttribute('d', pathD);
+        ring.setAttribute('cx', sx.toFixed(1));
+        ring.setAttribute('cy', sy.toFixed(1));
 
-        const pathD = `M ${sx.toFixed(1)} ${sy.toFixed(1)} L ${mx.toFixed(1)} ${ey.toFixed(1)} L ${ex.toFixed(1)} ${ey.toFixed(1)}`;
-        const pathEl = g.querySelector('.cad-wire-path');
-        const ringEl = g.querySelector('.cad-wire-ring');
-        const pulseEl = g.querySelector('.cad-wire-pulse');
-
-        if (pathEl) pathEl.setAttribute('d', pathD);
-        if (ringEl) {
-          ringEl.setAttribute('cx', sx.toFixed(1));
-          ringEl.setAttribute('cy', sy.toFixed(1));
-        }
-        if (pulseEl) {
-          if (idx === i && !reduceMotion) {
-            // Interpolate pulse bead along the 2 segments from hardware edge -> label dot
-            const seg1 = Math.hypot(mx - sx, ey - sy);
-            const seg2 = Math.abs(ex - mx);
-            const total = seg1 + seg2 || 1;
-            const dist = pulseT * total;
-            let px, py;
-            if (dist <= seg1) {
-              const f = seg1 > 0 ? dist / seg1 : 0;
-              px = sx + (mx - sx) * f;
-              py = sy + (ey - sy) * f;
-            } else {
-              const f = seg2 > 0 ? (dist - seg1) / seg2 : 1;
-              px = mx + (ex - mx) * f;
-              py = ey;
-            }
-            pulseEl.setAttribute('cx', px.toFixed(1));
-            pulseEl.setAttribute('cy', py.toFixed(1));
-            pulseEl.style.opacity = '1';
-          } else {
-            pulseEl.style.opacity = '0';
-          }
+        if (idx === i && !motion.matches) {
+          // Leave both the arrowhead and the label terminal clear.
+          const dist = 20 + pulseT * (diagonal + ex - mx - 30);
+          const f = Math.min(1, dist / diagonal);
+          const px = sx + elbowStep * f + Math.max(0, dist - diagonal);
+          const py = sy + dy * f;
+          pulse.setAttribute('cx', px.toFixed(1));
+          pulse.setAttribute('cy', py.toFixed(1));
+          pulse.style.opacity = '1';
+        } else {
+          pulse.style.opacity = '0';
         }
       });
     }
 
+    let frame;
+    let visible = true;
+
     function tick(now) {
       const idx = activeIdx();
       const tSec = now * 0.001;
-      const scrollSpread = reduceMotion ? 0 : Math.max(0, Math.min(1, window.scrollY / 460));
+      const scrollSpread = Math.max(0, Math.min(1, window.scrollY / 460));
 
       // Calibrated damped spring on 3D gimbal tilt
       const kTilt = 0.085;
       const dTilt = 0.78;
-      const goalX = reduceMotion ? 0 : pointerActive ? targetTiltX : Math.sin(tSec * 0.55) * 1.6;
-      const goalY = reduceMotion ? 0 : pointerActive ? targetTiltY : Math.cos(tSec * 0.42) * 2.2;
+      const goalX = pointerActive ? targetTiltX : Math.sin(tSec * 0.55) * 1.6;
+      const goalY = pointerActive ? targetTiltY : Math.cos(tSec * 0.42) * 2.2;
 
       tiltVelX = (tiltVelX + (goalX - tiltX) * kTilt) * dTilt;
       tiltVelY = (tiltVelY + (goalY - tiltY) * kTilt) * dTilt;
       tiltX += tiltVelX;
       tiltY += tiltVelY;
 
-      stack.style.transform = reduceMotion
-        ? 'none'
-        : `rotateX(${tiltX.toFixed(2)}deg) rotateY(${tiltY.toFixed(2)}deg)`;
+      stack.style.transform = `rotateX(${tiltX.toFixed(2)}deg) rotateY(${tiltY.toFixed(2)}deg)`;
 
       // Per-layer damped spring (exploded separation + harmonic idle breathing + depth parallax)
       planes.forEach((el, i) => {
         const sp = springs[i];
         const depth = Number(el.getAttribute('data-depth') || '0.5');
 
-        let targetY = (i - 1.5) * scrollSpread * 24;
+        let targetY = (i - 1.5) * scrollSpread * 12;
         let targetScale = 1;
 
         if (idx !== -1) {
-          if (i < idx) targetY -= 26;
-          else if (i > idx) targetY += 26;
+          if (i < idx) targetY -= 18;
+          else if (i > idx) targetY += 18;
           else {
             targetY -= 5;
             targetScale = 1.055;
           }
-        } else if (!reduceMotion) {
+        } else {
           // Subtle living CAD harmonic float with staggered phase per stratum
           targetY += Math.sin(tSec * 1.25 + i * 0.92) * 3.4;
         }
@@ -422,19 +335,17 @@ const strata =
         sp.s += sp.vs;
 
         const zLift = idx === i ? 28 : depth * 10;
-        const microX = reduceMotion ? 0 : tiltY * depth * 1.15;
+        const microX = tiltY * depth * 1.15;
 
         el.style.transform = `translate3d(${microX.toFixed(2)}px, ${sp.y.toFixed(2)}px, ${zLift.toFixed(1)}px) scale(${sp.s.toFixed(4)})`;
       });
 
       updateWires(now);
-      if (!reduceMotion) {
-        requestAnimationFrame(tick);
-      }
+      frame = requestAnimationFrame(tick);
     }
 
     stage.addEventListener('pointermove', (ev) => {
-      if (reduceMotion) return;
+      if (motion.matches || stacked.matches) return;
       const rect = stage.getBoundingClientRect();
       const nx = ((ev.clientX - rect.left) / rect.width - 0.5) * 2;
       const ny = ((ev.clientY - rect.top) / rect.height - 0.5) * 2;
@@ -451,12 +362,23 @@ const strata =
 
     function bindHover(list) {
       list.forEach((el, i) => {
-        el.addEventListener('pointerenter', () => {
+        el.addEventListener('pointerenter', (ev) => {
+          if (ev.pointerType === 'touch') return;
           hoverIdx = i;
           syncClasses();
         });
+        el.addEventListener('pointerleave', () => {
+          hoverIdx = -1;
+          syncClasses();
+        });
         el.addEventListener('focus', () => {
-          hoverIdx = i;
+          if (!el.matches(':focus-visible')) return;
+          focusIdx = i;
+          hoverIdx = -1;
+          syncClasses();
+        });
+        el.addEventListener('blur', () => {
+          focusIdx = -1;
           syncClasses();
         });
       });
@@ -464,15 +386,12 @@ const strata =
 
     bindHover(planes);
     bindHover(callouts);
+    bindHover(tabs);
 
     tabs.forEach((btn, i) => {
       btn.addEventListener('click', () => {
         lockedIdx = lockedIdx === i ? -1 : i;
         hoverIdx = -1;
-        syncClasses();
-      });
-      btn.addEventListener('pointerenter', () => {
-        hoverIdx = i;
         syncClasses();
       });
     });
@@ -484,19 +403,31 @@ const strata =
       }
     });
 
-    window.addEventListener('resize', () => updateWires(performance.now()));
+    function syncMotion() {
+      cancelAnimationFrame(frame);
+      if (!visible) return;
+      if (motion.matches || stacked.matches) {
+        stack.style.transform = '';
+        planes.forEach((plane) => { plane.style.transform = ''; });
+        updateWires(performance.now());
+      } else {
+        frame = requestAnimationFrame(tick);
+      }
+    }
+
+    // Static layouts also need fresh endpoints after fonts and images load.
+    const sizes = new ResizeObserver(() => {
+      if (motion.matches && visible) updateWires(performance.now());
+    });
+    [assembly, ...planes, ...callouts].forEach((el) => sizes.observe(el));
+    new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      syncMotion();
+    }).observe(stage);
+    motion.addEventListener('change', syncMotion);
+    stacked.addEventListener('change', syncMotion);
 
     stage.classList.add('is-parallax-ready');
     syncClasses();
-
-    if (reduceMotion) {
-      // Render static connected CAD arrows immediately once images settle
-      requestAnimationFrame((now) => {
-        updateWires(now);
-        setTimeout(() => updateWires(performance.now()), 120);
-      });
-    } else {
-      requestAnimationFrame(tick);
-    }
   })();
 </script>

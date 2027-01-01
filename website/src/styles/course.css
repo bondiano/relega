@@ -219,6 +219,7 @@ body.relega-course {
 /* Lesson Main Content */
 .course-main {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1.5rem;
   min-width: 0;
 }
@@ -424,7 +425,7 @@ body.relega-course {
   transition: fill 150ms var(--relega-ease);
 }
 
-.sim-node:hover .sim-node-core {
+.sim-node:is(:hover, :focus-visible) .sim-node-core {
   fill: #cf4520;
 }
 
@@ -646,6 +647,7 @@ body.relega-course {
 
 .lesson-pager {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
@@ -663,7 +665,7 @@ body.relega-course {
   .course-shell,
   .sim-stage-grid,
   .lesson-code-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .course-sidebar {
     position: static;

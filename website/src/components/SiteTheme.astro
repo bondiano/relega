@@ -1,0 +1,16 @@
+<!-- The browser needs the navigation opt-in before external stylesheets load. -->
+<style is:inline>
+  @view-transition {
+    navigation: auto;
+  }
+</style>
+
+<script is:inline>
+  (() => {
+    let theme = 'light';
+    try {
+      if (localStorage.getItem('starlight-theme') === 'dark') theme = 'dark';
+    } catch {}
+    document.documentElement.dataset.theme = theme;
+  })();
+</script>

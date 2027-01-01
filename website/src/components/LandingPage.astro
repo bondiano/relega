@@ -3,6 +3,7 @@ import '../styles/tokens.css';
 import '../styles/header.css';
 import '../styles/landing.css';
 import SiteHeader from './SiteHeader.astro';
+import SiteTheme from './SiteTheme.astro';
 import SiteFooter from './SiteFooter.astro';
 import HeroParallaxStack from './HeroParallaxStack.astro';
 import CodePanel from './CodePanel.astro';
@@ -54,18 +55,7 @@ const heroHighlightedTabs = await Promise.all(
     <meta property="og:image:height" content="640" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:image" content="https://bondiano.github.io/relega/social-preview.png" />
-    <script is:inline>
-      (() => {
-        try {
-          const stored = localStorage.getItem('starlight-theme');
-          const theme =
-            stored === 'dark' || stored === 'light'
-              ? stored
-              : 'light';
-          document.documentElement.dataset.theme = theme;
-        } catch {}
-      })();
-    </script>
+    <SiteTheme />
   </head>
   <body class="relega-landing">
     <header class="relega-masthead-outer">
@@ -381,7 +371,7 @@ const heroHighlightedTabs = await Promise.all(
               <div class="course-syllabus-list">
                 {
                   copy.stops.course.lessons.map((lesson) => (
-                    <a class="course-syllabus-row" href={`${courseBase}#${lesson.id}`}>
+                    <a class="course-syllabus-row" href={`${courseBase}distributed-systems/#${lesson.id}`}>
                       <span class="course-syllabus-num">{lesson.num}</span>
                       <span class="course-syllabus-body">
                         <span class="course-syllabus-title-line">

@@ -2,7 +2,7 @@ import { COURSE_DATA, type CourseLesson, type LessonId } from './course-data';
 import { readCourseProgress, toggleDistributedLessonComplete } from './course-progress';
 import { formatCourseText } from './course-rich-text';
 import { escapeHtml } from './rich-text';
-import { withBase, type Locale } from './site';
+import { syncLocaleHashLinks, withBase, type Locale } from './site';
 
 interface SimNode {
   id: string;
@@ -542,7 +542,7 @@ export function mountCourse(locale: Locale) {
         const cx = na.x + (nb.x - na.x) * t;
         const cy = na.y + (nb.y - na.y) * t;
         const op = p.dropped && p.progress > 0.52 ? Math.max(0, 1 - (p.progress - 0.52) * 3.5) : 1;
-        return `<g transform="translate(${cx.toFixed(1)} ${cy.toFixed(1)})" opacity="${op.toFixed(2)}">
+        return `<g transform="translate(${cx.toFixed(1)} ${cy.toFixed(1)})" opacity="${op.toFixed(2)}" pointer-events="none">
           <circle r="6" fill="${p.color}" stroke="#efece0" stroke-width="1.5"/>
           <rect x="-36" y="-24" width="72" height="16" rx="3" fill="#181a20" stroke="${p.color}" stroke-width="1"/>
           <text x="0" y="-12.5" text-anchor="middle" fill="#efece0" font-family="var(--relega-font-mono)" font-size="9" font-weight="700">${escapeHtml(p.dropped && p.progress > 0.48 ? '✕ DROP' : p.label)}</text>
@@ -573,6 +573,16 @@ export function mountCourse(locale: Locale) {
     </svg>`;
   }
 
+  function redrawNetwork() {
+    const slot = document.getElementById('sim-canvas-slot');
+    if (!slot) return;
+    const focused = slot.querySelector<SVGElement>('[data-toggle-node]:focus')?.dataset.toggleNode;
+    slot.innerHTML = renderSvgLayer();
+    if (focused !== undefined) {
+      slot.querySelector<SVGElement>(`[data-toggle-node="${focused}"]`)?.focus({ preventScroll: true });
+    }
+  }
+
   function ensureLoop() {
     if (rafId) return;
     const tick = () => {
@@ -590,10 +600,7 @@ export function mountCourse(locale: Locale) {
         }
       }
       packets = keep;
-      const svgSlot = document.getElementById('sim-canvas-slot');
-      if (svgSlot && dirty) {
-        svgSlot.innerHTML = renderSvgLayer();
-      }
+      if (dirty) redrawNetwork();
       if (packets.length > 0) {
         rafId = requestAnimationFrame(tick);
       } else {
@@ -604,8 +611,7 @@ export function mountCourse(locale: Locale) {
   }
 
   function updateLivePanels() {
-    const svgSlot = document.getElementById('sim-canvas-slot');
-    if (svgSlot) svgSlot.innerHTML = renderSvgLayer();
+    redrawNetwork();
 
     const aliveCount = nodes.filter((n) => n.alive).length;
     const inv = computeInvariantStatus();
@@ -649,6 +655,7 @@ export function mountCourse(locale: Locale) {
   }
 
   function renderFull() {
+    syncLocaleHashLinks();
     const lesson = activeLesson();
     const idx = lessons.findIndex((l) => l.id === lesson.id);
     const prev = idx > 0 ? lessons[idx - 1] : null;
@@ -802,6 +809,27 @@ export function mountCourse(locale: Locale) {
     renderFull();
   }
 
+  function toggleNode(el: SVGElement) {
+    const n = nodes[Number(el.dataset.toggleNode)];
+    if (!n) return;
+    n.alive = !n.alive;
+    log(
+      n.alive ? 'ok' : 'drop',
+      n.alive ? 'REBOOT' : 'CRASH',
+      isRu
+        ? `Узел ${n.id} ${n.alive ? 'перезапущен и вернулся в сеть' : 'упал (SIGKILL)'}`
+        : `Node ${n.id} ${n.alive ? 'rebooted and rejoined mesh' : 'crashed (SIGKILL)'}`
+    );
+    updateLivePanels();
+  }
+
+  root.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (!(e.target instanceof SVGElement) || !e.target.matches('[data-toggle-node]')) return;
+    e.preventDefault();
+    if (!e.repeat) toggleNode(e.target);
+  });
+
   root.addEventListener('click', (e) => {
     if (!(e.target instanceof Element)) return;
 
@@ -821,19 +849,7 @@ export function mountCourse(locale: Locale) {
 
     const nodeEl = e.target.closest<SVGElement>('[data-toggle-node]');
     if (nodeEl) {
-      const idx = Number(nodeEl.dataset.toggleNode);
-      const n = nodes[idx];
-      if (n) {
-        n.alive = !n.alive;
-        log(
-          n.alive ? 'ok' : 'drop',
-          n.alive ? 'REBOOT' : 'CRASH',
-          isRu
-            ? `Узел ${n.id} ${n.alive ? 'перезапущен и вернулся в сеть' : 'упал (SIGKILL)'}`
-            : `Node ${n.id} ${n.alive ? 'rebooted and rejoined mesh' : 'crashed (SIGKILL)'}`
-        );
-        updateLivePanels();
-      }
+      toggleNode(nodeEl);
       return;
     }
 

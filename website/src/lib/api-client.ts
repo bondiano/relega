@@ -1,4 +1,4 @@
-import { GITHUB_REPO, SITE_BASE, type Locale } from './site';
+import { GITHUB_REPO, SITE_BASE, syncLocaleHashLinks, type Locale } from './site';
 import { escapeHtml, formatRichText } from './rich-text';
 
 interface LayerGroup {
@@ -454,12 +454,19 @@ function buildHash(crateName: string, modFilter?: string | null, itemTarget?: st
   return base;
 }
 
-export async function mountApiExplorer(locale: Locale): Promise<void> {
-  const t = COPY[locale];
+function getApiLayout() {
   const subbarEl = document.getElementById('api-subbar');
   const sidebarEl = document.getElementById('api-sidebar');
   const mainEl = document.getElementById('api-main');
   if (!subbarEl || !sidebarEl || !mainEl) return;
+  return { subbarEl, sidebarEl, mainEl };
+}
+
+export async function mountApiExplorer(locale: Locale): Promise<void> {
+  const t = COPY[locale];
+  const layout = getApiLayout();
+  if (!layout) return;
+  const { subbarEl, sidebarEl, mainEl } = layout;
 
   const dataBase = `${SITE_BASE}/api-data`;
   let index: MasterIndex;
@@ -500,6 +507,7 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
   }
 
   function applyHashFromLocation() {
+    syncLocaleHashLinks();
     const parsed = parseHash(window.location.hash);
     const targetCrate = crateSet.has(parsed.crateName) ? parsed.crateName : index.crates[0]?.name || 'relega';
     const crateChanged = targetCrate !== state.crateName;
@@ -622,14 +630,12 @@ export async function mountApiExplorer(locale: Locale): Promise<void> {
       btn?.setAttribute('aria-expanded', state.mobileRailOpen ? 'true' : 'false');
     });
 
-    wireGlobalSearch();
+    const input = subbarEl.querySelector<HTMLInputElement>('#api-global-input');
+    const panel = subbarEl.querySelector<HTMLElement>('#api-global-results');
+    if (input && panel) wireGlobalSearch(input, panel);
   }
 
-  function wireGlobalSearch() {
-    const input = document.getElementById('api-global-input') as HTMLInputElement | null;
-    const panel = document.getElementById('api-global-results') as HTMLElement | null;
-    if (!input || !panel) return;
-
+  function wireGlobalSearch(input: HTMLInputElement, panel: HTMLElement) {
     interface Hit {
       type: 'crate' | 'item';
       crateName: string;

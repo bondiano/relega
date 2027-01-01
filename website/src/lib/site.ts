@@ -43,6 +43,13 @@ export function alternateLocaleUrl(pathname: string, target: Locale): string {
   return withBase(enRel || '/');
 }
 
+/** Only interactive pages share fragment identifiers across locales. */
+export function syncLocaleHashLinks() {
+  document.querySelectorAll<HTMLAnchorElement>('.relega-locale-switch a').forEach((link) => {
+    link.hash = location.hash;
+  });
+}
+
 export interface SectionMeta {
   id: string;
   layer: LayerTrack;
@@ -53,7 +60,7 @@ export interface SectionMeta {
 }
 
 /**
- * 7 documentation sections mapped onto the 5 industrial drafting layer pigments.
+ * Documentation sections mapped onto the 5 industrial drafting layer pigments.
  * Keys match the group labels configured in astro.config.mjs.
  */
 export const SECTION_TRACKS: SectionMeta[] = [
@@ -87,30 +94,37 @@ export const SECTION_TRACKS: SectionMeta[] = [
     ru: 'Discord и омниканальность',
   },
   {
+    id: 'agents',
+    layer: 'channels',
+    code: 'SEC-05',
+    en: 'AI Agents, MCP & Observability',
+    ru: 'AI-агенты, MCP и наблюдаемость',
+  },
+  {
     id: 'testing-ops',
     layer: 'runtime',
-    code: 'SEC-05',
+    code: 'SEC-06',
     en: 'Testing & Production',
     ru: 'Тестирование и продакшен',
   },
   {
     id: 'beyond-telegram',
     layer: 'cluster',
-    code: 'SEC-06',
+    code: 'SEC-07',
     en: 'Beyond Telegram',
     ru: 'За пределами Telegram',
   },
   {
     id: 'migrations',
     layer: 'storage',
-    code: 'SEC-07',
+    code: 'SEC-08',
     en: 'Migrations & Landscape',
     ru: 'Миграции и обзор экосистемы',
   },
   {
     id: 'reference',
     layer: 'runtime',
-    code: 'SEC-08',
+    code: 'SEC-09',
     en: 'Reference & Internals',
     ru: 'Справочник и устройство проекта',
   },

@@ -4,6 +4,7 @@ import '../styles/header.css';
 import '../styles/course-hub.css';
 import '../styles/lsp-hover.css';
 import SiteHeader from './SiteHeader.astro';
+import SiteTheme from './SiteTheme.astro';
 import SiteFooter from './SiteFooter.astro';
 import { formatCourseText } from '../lib/course-rich-text';
 import { alternateLocaleUrl, withBase, type Locale } from '../lib/site';
@@ -188,26 +189,12 @@ const copy = isRu
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Relega" />
     <meta property="og:image" content="https://bondiano.github.io/relega/social-preview.png" />
+    <SiteTheme />
     <script is:inline>
-      (() => {
-        try {
-          const legacyHashes = new Set([
-            '#echo',
-            '#unique-ids',
-            '#broadcast',
-            '#g-counter',
-            '#replicated-log',
-            '#transactions',
-          ]);
-          if (legacyHashes.has(window.location.hash)) {
-            window.location.replace('./distributed-systems/' + window.location.hash);
-            return;
-          }
-          const stored = localStorage.getItem('starlight-theme');
-          const theme = stored === 'dark' || stored === 'light' ? stored : 'light';
-          document.documentElement.dataset.theme = theme;
-        } catch {}
-      })();
+      // Preserve direct links from the original course landing page.
+      if (['#echo', '#unique-ids', '#broadcast', '#g-counter', '#replicated-log', '#transactions'].includes(location.hash)) {
+        location.replace('./distributed-systems/' + location.hash);
+      }
     </script>
   </head>
   <body class="relega-course-hub" data-locale={locale}>

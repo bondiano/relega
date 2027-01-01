@@ -4,6 +4,7 @@ import '../styles/header.css';
 import '../styles/observer-course.css';
 import '../styles/lsp-hover.css';
 import SiteHeader from './SiteHeader.astro';
+import SiteTheme from './SiteTheme.astro';
 import SiteFooter from './SiteFooter.astro';
 import { formatCourseText } from '../lib/course-rich-text';
 import { alternateLocaleUrl, withBase, type Locale } from '../lib/site';
@@ -82,14 +83,7 @@ const ui = isRu
     <link rel="icon" href={withBase('/favicon.svg')} type="image/svg+xml" />
     <link rel="alternate" hreflang="en" href={enAlt} />
     <link rel="alternate" hreflang="ru" href={ruAlt} />
-    <script is:inline>
-      (() => {
-        try {
-          const stored = localStorage.getItem('starlight-theme');
-          document.documentElement.dataset.theme = stored === 'dark' || stored === 'light' ? stored : 'light';
-        } catch {}
-      })();
-    </script>
+    <SiteTheme />
   </head>
   <body class="relega-observer-course" data-locale={locale}>
     <header class="relega-masthead-outer">

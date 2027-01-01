@@ -6,7 +6,7 @@ import {
 } from './atlas-data';
 import { atlasIcon } from './atlas-icons';
 import { escapeHtml, formatRichText } from './rich-text';
-import { GITHUB_REPO, withBase, type Locale } from './site';
+import { GITHUB_REPO, syncLocaleHashLinks, withBase, type Locale } from './site';
 
 interface LedgerAccount {
   id: string;
@@ -68,7 +68,6 @@ export function mountArchitecture(locale: Locale) {
   let mapView: 'stack' | 'routes' = 'stack';
   let autoplay = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let toastTimer: ReturnType<typeof setTimeout> | undefined;
   let searchItems: Array<{ title: string; type: string; url: string; rank: number }> = [];
   let searchIndex = 0;
 
@@ -399,9 +398,10 @@ export function mountArchitecture(locale: Locale) {
     const [n0, s0, n1, s1, n2, s2, n3, s3, n4, s4] = ui.routeNodes;
     const activeId = activeLayer?.id ?? '';
     const node = (layerId: string, x: number, y: number, title: string, desc: string) => {
-      const marked = activeId === layerId;
+      const target = layerId === 'storage' ? 'cluster' : layerId;
+      const marked = activeId === target;
       const muted = Boolean(activeId) && !marked;
-      return `<g transform="translate(${x} ${y})" class="route-node ${marked ? 'is-marked' : ''} ${muted ? 'is-muted' : ''}" data-layer="${layerId}" data-layer-jump="${layerId === 'storage' ? 'cluster' : layerId}" role="button" tabindex="0">
+      return `<g transform="translate(${x} ${y})" class="route-node ${marked ? 'is-marked' : ''} ${muted ? 'is-muted' : ''}" data-layer="${layerId}" data-layer-jump="${target}" role="button" tabindex="0">
         <rect x="-112" y="-48" width="224" height="96" rx="8"/>
         <text class="route-title" y="-4" text-anchor="middle">${title}</text>
         <text class="route-sub" y="22" text-anchor="middle">${desc}</text>
@@ -442,21 +442,18 @@ export function mountArchitecture(locale: Locale) {
         .map(([a, b, label], i) => {
           const y = 114 + i * 76;
           const isSelf = a === b;
-          const sign = Math.sign(b - a) || 1;
+          const sign = isSelf ? -1 : Math.sign(b - a);
           const x1 = x(a);
-          const x2 = isSelf ? x1 + 92 : x(b) - sign * 8;
-          const mid = isSelf ? x1 + 46 : (x1 + x(b)) / 2;
+          const tipX = x(b);
+          const tipY = isSelf ? y + 16 : y;
+          const mid = isSelf ? x1 + 36 : (x1 + tipX) / 2;
           const layerId = flow.steps[i][0];
           return `<g class="seq-lane" data-step="${i}" data-layer="${layerId}" aria-current="${i === step ? 'step' : 'false'}" role="button" tabindex="0">
             <rect class="lane-bg" x="14" y="${y - 38}" width="792" height="62" rx="7"/>
             <circle cx="42" cy="${y - 7}" r="14" fill="${i === step ? '#cf4520' : 'var(--relega-surface)'}" stroke="var(--relega-line-strong)"/>
             <text x="42" y="${y - 2}" text-anchor="middle" font-family="var(--relega-font-mono)" font-size="12" font-weight="700" fill="${i === step ? '#fffaf4' : 'var(--relega-text)'}">${i + 1}</text>
-            ${
-              isSelf
-                ? `<path d="M${x1} ${y - 12}h72v24h-64" fill="none" stroke="var(--track, #cf4520)" stroke-width="2.4"/>`
-                : `<line x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" stroke="var(--track, #cf4520)" stroke-width="2.4"/>
-                   <polygon points="${x(b)},${y} ${x(b) - sign * 12},${y - 6} ${x(b) - sign * 12},${y + 6}" fill="var(--track, #cf4520)"/>`
-            }
+            <path d="M${x1} ${y}${isSelf ? 'h72v16' : ''}H${tipX - sign * 8}" fill="none" stroke="var(--track, #cf4520)" stroke-width="2.4"/>
+            <polygon points="${tipX},${tipY} ${tipX - sign * 12},${tipY - 6} ${tipX - sign * 12},${tipY + 6}" fill="var(--track, #cf4520)"/>
             <text x="${mid}" y="${y - 12}" text-anchor="middle" font-family="var(--relega-font-mono)" font-size="12.5" font-weight="700" fill="var(--relega-text)">${escapeHtml(label)}</text>
           </g>`;
         })
@@ -739,19 +736,28 @@ export function mountArchitecture(locale: Locale) {
     autoplay = on;
     clearTimeout(timer);
     if (on && activeFlow) {
-      timer = setTimeout(() => {
-        if (activeFlow && step < activeFlow.steps.length - 1) {
-          step += 1;
-          renderWorkspace();
-          setAutoplay(step < activeFlow.steps.length - 1);
-        } else {
-          setAutoplay(false);
-        }
-      }, 4500);
+      timer = setTimeout(() => selectStep(step + 1, true), 4500);
     }
   }
 
+  function selectStep(next: number, play = false) {
+    if (!activeFlow) return;
+    const last = activeFlow.steps.length - 1;
+    step = Math.max(0, Math.min(last, next));
+    setAutoplay(play && step < last);
+    history.replaceState(history.state, '', `#flows/${activeFlow.id}/${step + 1}`);
+    syncLocaleHashLinks();
+    renderWorkspace();
+  }
+
   function renderWorkspace() {
+    // Restore the same control and horizontal position after a diagram redraw.
+    const focused = document.activeElement;
+    const controls = activeFlow
+      ? '.story-controls button, .story-segments button, .seq-lane'
+      : '.stage-toolbar button, [data-layer-jump]';
+    const focusIndex = Array.from(page!.querySelectorAll(controls)).findIndex((el) => el === focused);
+    const scrollLeft = $('.arch-svg-wrap')?.scrollLeft;
     const readingHtml = activeLayer
       ? renderLayerNotes(activeLayer)
       : activeFlow
@@ -783,14 +789,22 @@ export function mountArchitecture(locale: Locale) {
         <div class="stage-hint">${showSequence ? ui.hintFlow : mapView === 'routes' ? ui.hintRoutes : ui.hintStack}</div>
       </section>
     `;
-  }
-
-  function syncLocaleHashLinks() {
-    const hash = location.hash || '';
-    document.querySelectorAll<HTMLAnchorElement>('.relega-locale-switch a').forEach((link) => {
-      const baseHref = link.getAttribute('href')?.split('#')[0] ?? '';
-      if (baseHref) link.setAttribute('href', baseHref + hash);
-    });
+    const diagram = $('.arch-svg-wrap');
+    if (diagram && diagram.scrollWidth > diagram.clientWidth) {
+      const label = diagram.querySelector('.seq-lane[aria-current="step"] text:last-child');
+      if (label) {
+        const box = label.getBoundingClientRect();
+        const center = box.left + box.width / 2 - diagram.getBoundingClientRect().left;
+        diagram.scrollLeft = center - diagram.clientWidth / 2;
+      } else {
+        diagram.scrollLeft = scrollLeft ?? (diagram.scrollWidth - diagram.clientWidth) / 2;
+      }
+    }
+    if (focusIndex >= 0) {
+      const control = page!.querySelectorAll<HTMLElement | SVGElement>(controls)[focusIndex];
+      const target = control?.matches(':disabled') ? $('.story-controls .btn-primary') : control;
+      target?.focus({ preventScroll: true });
+    }
   }
 
   function render() {
@@ -868,6 +882,11 @@ export function mountArchitecture(locale: Locale) {
     else location.hash = hash;
   }
 
+  function activateDiagram(el: HTMLElement | SVGElement) {
+    if (el.dataset.layerJump) follow('#layer/' + el.dataset.layerJump);
+    else if (el.dataset.step !== undefined) selectStep(Number(el.dataset.step));
+  }
+
   document.addEventListener('click', (e) => {
     if (!(e.target instanceof Element)) return;
     const el = e.target.closest<HTMLElement | SVGElement>(
@@ -880,28 +899,12 @@ export function mountArchitecture(locale: Locale) {
       searchDialog.close();
       return;
     }
-    if (act === 'prev' && activeFlow) {
-      step = Math.max(0, step - 1);
-      setAutoplay(false);
-      renderWorkspace();
-      return;
-    }
-    if (act === 'next' && activeFlow) {
-      step = Math.min(activeFlow.steps.length - 1, step + 1);
-      setAutoplay(false);
-      renderWorkspace();
-      return;
-    }
-    if (act === 'restart' && activeFlow) {
-      step = 0;
-      setAutoplay(false);
-      renderWorkspace();
+    if (act === 'prev' || act === 'next' || act === 'restart') {
+      selectStep(act === 'restart' ? 0 : step + (act === 'next' ? 1 : -1));
       return;
     }
     if (act === 'autoplay' && activeFlow) {
-      if (step === activeFlow.steps.length - 1) step = 0;
-      setAutoplay(!autoplay);
-      renderWorkspace();
+      selectStep(step === activeFlow.steps.length - 1 ? 0 : step, !autoplay);
       return;
     }
 
@@ -911,15 +914,8 @@ export function mountArchitecture(locale: Locale) {
       return;
     }
 
-    if (el.dataset.layerJump) {
-      follow('#layer/' + el.dataset.layerJump);
-      return;
-    }
-
-    if (el.dataset.step !== undefined && activeFlow) {
-      step = Number(el.dataset.step);
-      setAutoplay(false);
-      renderWorkspace();
+    if (el.dataset.layerJump || el.dataset.step !== undefined) {
+      activateDiagram(el);
       return;
     }
 
@@ -943,6 +939,15 @@ export function mountArchitecture(locale: Locale) {
   });
 
   document.addEventListener('keydown', (e) => {
+    if (
+      (e.key === 'Enter' || e.key === ' ') &&
+      e.target instanceof SVGElement &&
+      e.target.matches('.route-node, .seq-lane')
+    ) {
+      e.preventDefault();
+      if (!e.repeat) activateDiagram(e.target);
+      return;
+    }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       if (searchDialog.open) searchDialog.close();
