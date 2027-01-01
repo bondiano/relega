@@ -85,6 +85,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --no-default-features -p
 - **Обязательные:** `rustup` (сам подтягивает канал `1.100.1`, `rustfmt` и `clippy` из [`rust-toolchain.toml`](https://github.com/bondiano/relega/blob/main/rust-toolchain.toml)), `cargo-machete`, `cargo-deny`.
 - **Опциональные (используются в CI и `justfile`):** `just`, `cargo-nextest`.
 - **Сайт документации.** Нужны Bun, таргет `wasm32-unknown-unknown` и `wasm-bindgen-cli` той же версии, что и `wasm-bindgen` в `Cargo.lock`. См. [сборку GitHub Pages](https://github.com/bondiano/relega/blob/main/.github/workflows/docs.yml).
+- **TLA+**. Для `cargo relega tla` нужен TLC. [Порядок поиска](https://github.com/bondiano/relega/blob/main/xtask/src/tla.rs) — `TLA2TOOLS_JAR`, проверенный JAR из кэша, `tlc` в `PATH` и автоматическое скачивание через `curl`. Для JAR нужна Java. Если SHA-256 скачанного файла не совпадает с закреплённым в репозитории, команда останавливается до проверки моделей. Не запускайте файл с несовпадающей контрольной суммой.
 
 ## Гейты качества и ограничения
 

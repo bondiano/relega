@@ -85,6 +85,7 @@ Cross-compilation for ESP32 runs separately from `cargo relega check`. Build the
 - **Required:** `rustup` (automatically picks up channel `1.100.1`, `rustfmt`, and `clippy` from [`rust-toolchain.toml`](https://github.com/bondiano/relega/blob/main/rust-toolchain.toml)), `cargo-machete`, `cargo-deny`.
 - **Optional (used in CI and `justfile`):** `just`, `cargo-nextest`.
 - **Documentation site:** Bun, the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` matching the `wasm-bindgen` version in `Cargo.lock`. See the [Pages workflow](https://github.com/bondiano/relega/blob/main/.github/workflows/docs.yml).
+- **TLA+**. `cargo relega tla` requires TLC. The [lookup order](https://github.com/bondiano/relega/blob/main/xtask/src/tla.rs) is `TLA2TOOLS_JAR`, a verified cached JAR, `tlc` on `PATH`, then an automatic download via `curl`. Running a JAR requires Java. If the download fails the repository’s SHA-256 check, the command stops before checking the models. Do not run a JAR with a mismatched checksum.
 
 ## Quality gates and guardrails
 

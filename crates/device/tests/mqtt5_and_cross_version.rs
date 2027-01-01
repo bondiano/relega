@@ -5,7 +5,10 @@ use std::collections::BTreeSet;
 use std::io::Cursor;
 
 use pretty_assertions::assert_eq;
-use relega_cluster_net::wire::{FRAME_MAGIC as RLNW_MAGIC, WIRE_VERSION, WireError, read_frame};
+use relega_cluster_net::wire::{
+    FRAME_MAGIC as RLNW_MAGIC, MAX_SUPPORTED_WIRE_VERSION, MIN_SUPPORTED_WIRE_VERSION,
+    WIRE_VERSION, WireError, read_frame,
+};
 use relega_core::cbor::{
     CborWireError, FrameLimits, WireAck, WireEnvelope, WireFrame, WireOperation, WireSignal,
     decode_frame, encode_frame, fixtures, inspect_frame_header,
@@ -780,8 +783,12 @@ async fn cross_version_compatibility_and_backpressure_matrix() {
     );
     assert_eq!(room_visitors(receiver.host()), 2);
 
-    // 3. Peer TCP + mTLS (RLNW v3): unsupported versions (v=1, v=2, v=4) and oversized body rejected before allocation.
-    for bad_ver in [1u16, 2u16, 4u16] {
+    // 3. Reject peer frames outside the supported RLNW range before allocating a body.
+    for bad_ver in [
+        1,
+        MIN_SUPPORTED_WIRE_VERSION - 1,
+        MAX_SUPPORTED_WIRE_VERSION + 1,
+    ] {
         let mut rlnw_bad = Vec::new();
         rlnw_bad.extend_from_slice(&RLNW_MAGIC);
         rlnw_bad.extend_from_slice(&bad_ver.to_be_bytes());

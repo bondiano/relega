@@ -44,7 +44,7 @@ Edge and Remote roles can coexist on the same board for different addresses (for
 
 ## 4. Host verification and cross-compilation
 
-All targets below are built in release mode in [CI](https://github.com/bondiano/relega/blob/main/.github/workflows/ci.yml) using aliases defined in [`.cargo/config.toml`](https://github.com/bondiano/relega/blob/main/.cargo/config.toml).
+[CI](https://github.com/bondiano/relega/blob/main/.github/workflows/ci.yml) checks the RISC-V and Xtensa builds separately. The Cargo aliases are defined in [`.cargo/config.toml`](https://github.com/bondiano/relega/blob/main/.cargo/config.toml).
 
 ### Host tests (no hardware required)
 
@@ -80,9 +80,14 @@ espup install --targets esp32 --toolchain-version 1.100.0.0 --skip-version-parse
 
 cargo +esp esp32
 cargo +esp room-esp32
-cargo +esp build --locked --release -p relega-cluster --target xtensa-esp32-none-elf -Zbuild-std=core,alloc
 cargo +esp build --locked --release -p relega-core --no-default-features --features cbor --target xtensa-esp32-none-elf -Zbuild-std=core,alloc
 cargo +esp build --locked --release -p relega-device --target xtensa-esp32-none-elf -Zbuild-std=core,alloc
+```
+
+Check `relega-cluster` separately. On Xtensa with toolchain `1.100.0.0`, LLVM can stop with `Cannot select` while optimizing this crate. In the [CI run](https://github.com/bondiano/relega/actions/runs/53174992970/job/164665462986), both examples above (`esp32` and `room-esp32`) built before this failure.
+
+```sh
+cargo +esp build --locked --release -p relega-cluster --target xtensa-esp32-none-elf -Zbuild-std=core,alloc
 ```
 
 ### Firmware dependency configuration
