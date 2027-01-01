@@ -830,7 +830,7 @@ export function mountArchitecture(locale: Locale) {
   const index = [
     ...layers.map((l) => [l.title, ui.searchTypes.layer, '#layer/' + l.id, l.sub + ' ' + l.summary]),
     ...approaches.map((a) => [a.title, ui.searchTypes.approach, '#approaches', a.problem + ' ' + a.solution + ' ' + a.crate]),
-    ...ledgerScenarios.map((s) => [s.title, ui.searchTypes.ledger, '#ledger', s.desc + ' TigerBeetle']),
+    ...ledgerScenarios.map((s) => [s.title, ui.searchTypes.ledger, '#ledger', s.desc]),
     ...flows.map((f) => [f.title, ui.searchTypes.flow, '#flows/' + f.id, f.summary + ' ' + f.steps.flat().join(' ')]),
   ];
 

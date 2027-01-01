@@ -11,7 +11,7 @@ Enable the agent stack on the umbrella crate:
 [dependencies]
 relega = { version = "0.3", features = ["agent-providers"] }
 # Individual native HTTP+SSE providers & optional sandboxes:
-# features = ["agent-openai"]    # OpenAI, Ollama, vLLM, llama.cpp
+# features = ["agent-openai"]    # OpenAI, Ollama, and OpenAI-compatible endpoints
 # features = ["agent-anthropic"] # Native Anthropic Messages API + thinking + prompt caching
 # features = ["agent-gemini"]    # Native Google Gemini REST + SSE + thinking + prompt caching
 # features = ["agent-rig"]       # rig-core adapter (20+ LLM providers)
@@ -135,7 +135,7 @@ Build typed, crash-safe multi-agent pipelines over `DurableHost`, `StepJournal`,
 
 | Adapter | Feature flag | Covers |
 | --- | --- | --- |
-| `OpenAiCompatProvider` | `openai-compat` (`agent-openai`) | OpenAI, Ollama (`OpenAiCompatProvider::ollama_local()`), vLLM, llama.cpp, LiteLLM, OpenRouter (multimodal, reasoning, prompt caching, JSON + SSE) |
+| `OpenAiCompatProvider` | `openai-compat` (`agent-openai`) | OpenAI, Ollama (`OpenAiCompatProvider::ollama_local()`), and any OpenAI-compatible endpoint (multimodal, reasoning, prompt caching, JSON + SSE) |
 | `AnthropicProvider` | `anthropic` (`agent-anthropic`) | Native Anthropic Messages API (`/v1/messages`), multimodal blocks, thinking + opaque signatures, `tool_use`, SSE, `PromptCachePolicy` |
 | `GeminiProvider` | `gemini` (`agent-gemini`) | Native Google Gemini (`:generateContent` / `:streamGenerateContent?alt=sse`), multimodal parts, thought signatures, `functionCall`, `PromptCachePolicy`, `x-goog-api-key` |
 | `RigCompletionProvider` | `rig` (`agent-rig`) | Any `rig-core` completion model (20+ providers) |

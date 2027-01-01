@@ -11,7 +11,7 @@ description: "Журналируемый цикл ReAct и мультиаген�
 [dependencies]
 relega = { version = "0.3", features = ["agent-providers"] }
 # Отдельные нативные провайдеры и опциональные песочницы:
-# features = ["agent-openai"]    # OpenAI, Ollama, vLLM, llama.cpp
+# features = ["agent-openai"]    # OpenAI, Ollama и OpenAI-совместимые эндпоинты
 # features = ["agent-anthropic"] # Нативный Anthropic Messages API, thinking и prompt caching
 # features = ["agent-gemini"]    # Нативный Google Gemini REST/SSE, thinking и prompt caching
 # features = ["agent-rig"]       # Адаптер rig-core (20+ LLM-провайдеров)
@@ -134,7 +134,7 @@ let tools = ToolRegistry::new()
 
 | Адаптер | Фича | Поддержка |
 | --- | --- | --- |
-| `OpenAiCompatProvider` | `openai-compat` (`agent-openai`) | OpenAI, Ollama (`OpenAiCompatProvider::ollama_local()`), vLLM, llama.cpp, LiteLLM, OpenRouter (мультимодальность, reasoning, prompt caching, JSON + SSE) |
+| `OpenAiCompatProvider` | `openai-compat` (`agent-openai`) | OpenAI, Ollama (`OpenAiCompatProvider::ollama_local()`) и любой OpenAI-совместимый эндпоинт (мультимодальность, reasoning, prompt caching, JSON + SSE) |
 | `AnthropicProvider` | `anthropic` (`agent-anthropic`) | Нативный Anthropic Messages API (`/v1/messages`), мультимодальные блоки, thinking с подписью, `tool_use`, SSE, `PromptCachePolicy` |
 | `GeminiProvider` | `gemini` (`agent-gemini`) | Нативный Google Gemini (`:generateContent` / `:streamGenerateContent?alt=sse`), мультимодальные части, подпись рассуждений, `functionCall`, `PromptCachePolicy`, заголовок `x-goog-api-key` |
 | `RigCompletionProvider` | `rig` (`agent-rig`) | Любая модель из `rig-core` (20+ провайдеров) |

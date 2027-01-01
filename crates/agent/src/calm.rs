@@ -1,4 +1,4 @@
-//! Rasa CALM (Conversational AI with Language Models) deterministic-first orchestration bridge.
+//! CALM (Conversational AI with Language Models) deterministic-first orchestration bridge.
 //!
 //! Architecture invariant:
 //! - Slash commands (`OmniEvent::Command`), button actions (`OmniEvent::Action`), form submits
@@ -105,7 +105,7 @@ pub enum CalmRouteOutcome {
     },
 }
 
-/// Rasa CALM planner + deterministic-first router over any [`LlmProvider`].
+/// CALM planner + deterministic-first router over any [`LlmProvider`].
 pub struct CalmBridge<P> {
     provider: Arc<P>,
     model: String,

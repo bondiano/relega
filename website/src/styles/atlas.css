@@ -1,5 +1,5 @@
 /* Relega Interactive Architecture Explorer — Braun / Ulm Drafting Apparatus
- * 4 deep tabs: System Map | Design Approaches | Transactional Actors (TigerBeetle) | Applied Flows
+ * 4 deep tabs: System Map | Design Approaches | Transactional Actors | Applied Flows
  * Zero "Verification / Checks" clutter — pure architectural understanding & live interactive workbench
  */
 
@@ -791,7 +791,7 @@ body.relega-arch input {
   overflow-x: auto;
 }
 
-/* ── TigerBeetle-Style Transactional Actors Workbench ────────────────────── */
+/* ── Transactional Actors Workbench ─────────────────────────────────────── */
 
 .ledger-scenarios-bar {
   display: flex;

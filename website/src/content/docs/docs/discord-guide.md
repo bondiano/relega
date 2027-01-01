@@ -1,9 +1,9 @@
 ---
 title: "Discord API v10 Stack"
-description: "Relega ships a complete, 100% native Discord API v10 stack (#![forbid(unsafecode)], zero twilight or third-party Discord client dependencies) built on the same #![nostd]…"
+description: "Relega ships a complete, 100% native Discord API v10 stack (#![forbid(unsafecode)], zero third-party Discord client dependencies) built on the same #![nostd]…"
 ---
 
-Relega ships a complete, 100% native **Discord API v10** stack (`#![forbid(unsafe_code)]`, zero `twilight` or third-party Discord client dependencies) built on the same `#![no_std]` codegen, Sans-I/O state machine, and strict crate-isolation architecture as the Telegram Bot API 10.5 stack.
+Relega ships a complete, 100% native **Discord API v10** stack (`#![forbid(unsafe_code)]`, zero third-party Discord client dependencies) built on the same `#![no_std]` codegen, Sans-I/O state machine, and strict crate-isolation architecture as the Telegram Bot API 10.5 stack.
 
 Enable Discord through the root facade (`relega` with `features = ["discord", "discord-gateway", "discord-reqwest"]`, zero Telegram dependencies pulled when `default-features = false`) or depend on any layer crate directly.
 

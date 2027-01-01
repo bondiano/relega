@@ -221,7 +221,7 @@ impl DemoSandbox {
                 ],
                 effects: vec![
                     OutboxSpec {
-                        target: String::from("stripe_api"),
+                        target: String::from("payment_api"),
                         payload: b"charge:4900".to_vec(),
                         idempotent: false,
                     },
@@ -239,7 +239,7 @@ impl DemoSandbox {
                 &eff.id,
                 "worker-1",
                 1,
-                "TCP reset waiting for Stripe response",
+                "TCP reset waiting for payment gateway response",
             );
         }
 

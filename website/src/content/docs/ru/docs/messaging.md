@@ -71,7 +71,7 @@ description: "На что можно опереться? Прямые актор
 
 JSON (`webrooms` v2) и канонический [CBOR](https://www.rfc-editor.org/rfc/rfc8949.html#section-4.2.1) (`RLCB` поверх `cbor4ii`, `no_std`) проверяют диапазоны целых чисел, лимиты байтов до выделения памяти, версии схем и отклоняют неизвестные версии по принципу fail-closed. [Симуляция комнаты](https://github.com/bondiano/relega/blob/main/examples/room/tests/replication.rs) и [webchat](https://github.com/bondiano/relega/blob/main/examples/webchat/README.md) также сохраняют небольшие форматы для примеров.
 
-Брокер вроде NATS JetStream, каналы QUIC или мост UART/SPI можно подключить через собственные адаптеры, когда они понадобятся приложению. Ядру ни один из них не нужен.
+Внешний брокер сообщений, каналы QUIC или мост UART/SPI можно подключить через собственные адаптеры, когда они понадобятся приложению. Ядру ни один из них не нужен.
 
 <a id="delivery"></a>
 

@@ -188,7 +188,7 @@ export const ARCH_DATA: Record<Locale, ArchLocaleBundle> = {
   ru: {
     metaTitle: 'Архитектура — Relega',
     metaDescription:
-      'Интерактивный разбор архитектуры Relega: 4 слоя системы, инженерные подходы (FIFO, Sans-I/O, Outbox, Fencing), транзакционные акторы в духе TigerBeetle и прикладные сценарии.',
+      'Интерактивный разбор архитектуры Relega: 4 слоя системы, инженерные подходы (FIFO, Sans-I/O, Outbox, Fencing), транзакционные акторы двойной записи и прикладные сценарии.',
     nav: [
       ['map', '01', 'Карта слоёв', 'Карта'],
       ['approaches', '02', 'Подходы и инварианты', 'Подходы'],
@@ -200,7 +200,7 @@ export const ARCH_DATA: Record<Locale, ArchLocaleBundle> = {
       homeTitle: 'Архитектура Relega',
       homeLead:
         'Как одно `#![no_std]`-ядро разделяет чистые доменные решения (`decide → evolve`), владение состоянием (FIFO / SQLite / Paxos) и канальный I/O — для транзакционных систем, Telegram/LLM и Discord.',
-      ctaLedger: 'Стенд транзакций (TigerBeetle)',
+      ctaLedger: 'Стенд транзакций',
       ctaApproaches: 'Подходы и инварианты',
       ctaFlows: 'Прикладные сценарии',
       layersHeading: 'Четыре слоя системы',
@@ -217,7 +217,7 @@ export const ARCH_DATA: Record<Locale, ArchLocaleBundle> = {
       approachesTitle: 'Почему Relega устроена именно так',
       approachesLead:
         'Вместо общих лозунгов — пять конкретных архитектурных границ: что ломается в наивной async-реализации и какой механизм Relega закрывает проблему на уровне типов или протокола.',
-      ledgerStamp: 'ИНТЕРАКТИВНЫЙ СТЕНД · В ДУХЕ TIGERBEETLE',
+      ledgerStamp: 'ИНТЕРАКТИВНЫЙ СТЕНД · ДВОЙНАЯ ЗАПИСЬ',
       ledgerTitle: 'Транзакционные акторы и двойная запись',
       ledgerLead:
         'Живой актор финансового леджера поверх Relega `Aggregate`: строгая сериализация по ключу, двойная запись (`Σ Дебеты = Σ Кредиты`), 128-битная идемпотентность, двухфазные холды и атомарные связки.',
@@ -241,7 +241,7 @@ export const ARCH_DATA: Record<Locale, ArchLocaleBundle> = {
       restart: 'Сначала',
       next: 'Далее',
       searchPlaceholder: 'Слой, подход, транзакция или сценарий…',
-      searchEmpty: 'Ничего не найдено. Попробуйте «FIFO», «Paxos», «outbox» или «TigerBeetle».',
+      searchEmpty: 'Ничего не найдено. Попробуйте «FIFO», «Paxos», «outbox» или «двойная запись».',
       searchTypes: {
         layer: 'Слой',
         approach: 'Подход',
@@ -486,7 +486,7 @@ let actions: Vec<Action> = replica.step(Event::Receive { from: peer, msg });
       {
         id: 'twophase',
         label: '02 · Двухфазный холд (Reserve → Post / Void)',
-        title: 'Резервирование средств как в TigerBeetle PENDING',
+        title: 'Двухфазное резервирование средств (Pending Escrow)',
         desc: 'Шаг 1 блокирует `400` в `debits_pending` (доступный баланс падает мгновенно — повторная трата получит `ExceedsCredits`). Шаг 2 атомарно подтверждает списание (`Post`) или снимает холд (`Void`).',
         codeTitle: 'two_phase_hold.rs',
         code: CODE_TWOPHASE,
@@ -644,7 +644,7 @@ let actions: Vec<Action> = replica.step(Event::Receive { from: peer, msg });
   en: {
     metaTitle: 'Architecture — Relega',
     metaDescription:
-      'Interactive architecture breakdown of Relega: 4 system strata, engineering approaches (FIFO, Sans-I/O, Outbox, Fencing), TigerBeetle-style transactional actors, and applied scenarios.',
+      'Interactive architecture breakdown of Relega: 4 system strata, engineering approaches (FIFO, Sans-I/O, Outbox, Fencing), double-entry transactional actors, and applied scenarios.',
     nav: [
       ['map', '01', 'System Map', 'Map'],
       ['approaches', '02', 'Approaches & Invariants', 'Approaches'],
@@ -656,7 +656,7 @@ let actions: Vec<Action> = replica.step(Event::Receive { from: peer, msg });
       homeTitle: 'Relega Architecture',
       homeLead:
         'How one `#![no_std]` core separates pure domain decisions (`decide → evolve`), state ownership (FIFO / SQLite / Paxos), and channel I/O — powering transactional ledgers, Telegram/LLM, and Discord.',
-      ctaLedger: 'Transactional Workbench (TigerBeetle)',
+      ctaLedger: 'Transactional Workbench',
       ctaApproaches: 'Approaches & Invariants',
       ctaFlows: 'Applied Scenarios',
       layersHeading: 'Four system strata',
@@ -673,7 +673,7 @@ let actions: Vec<Action> = replica.step(Event::Receive { from: peer, msg });
       approachesTitle: 'Why Relega is designed this way',
       approachesLead:
         'No slogans — five concrete architectural boundaries comparing what breaks in naive async code against the exact type-level or protocol mechanism Relega enforces.',
-      ledgerStamp: 'INTERACTIVE WORKBENCH · TIGERBEETLE SPIRIT',
+      ledgerStamp: 'INTERACTIVE WORKBENCH · DOUBLE-ENTRY LEDGER',
       ledgerTitle: 'Transactional Actors & Double-Entry Accounting',
       ledgerLead:
         'A live financial ledger actor built on Relega `Aggregate`: per-key strict serialization, double-entry balance (`Σ Debits = Σ Credits`), 128-bit idempotency, two-phase holds, and linked batches.',
@@ -697,7 +697,7 @@ let actions: Vec<Action> = replica.step(Event::Receive { from: peer, msg });
       restart: 'Restart',
       next: 'Next',
       searchPlaceholder: 'Layer, approach, ledger, or flow…',
-      searchEmpty: 'Nothing found. Try “FIFO”, “Paxos”, “outbox”, or “TigerBeetle”.',
+      searchEmpty: 'Nothing found. Try “FIFO”, “Paxos”, “outbox”, or “ledger”.',
       searchTypes: {
         layer: 'Layer',
         approach: 'Approach',
@@ -939,7 +939,7 @@ let actions: Vec<Action> = replica.step(Event::Receive { from: peer, msg });
       {
         id: 'twophase',
         label: '02 · Two-Phase Hold (Reserve → Post / Void)',
-        title: 'Pending Escrow Reservations (TigerBeetle PENDING Style)',
+        title: 'Pending Escrow Reservations (Two-Phase Hold)',
         desc: 'Step 1 locks `400` into `debits_pending` (immediately lowering available balance so concurrent spends fail with `ExceedsCredits`). Step 2 atomically posts (`Post`) or voids (`Void`) the hold.',
         codeTitle: 'two_phase_hold.rs',
         code: CODE_TWOPHASE,

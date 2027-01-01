@@ -37,7 +37,7 @@ Minimal builds pay zero OpenTelemetry cost: `relega-core::scope::TurnScope` stor
 - **Ingress HTTP / Webhooks / Axum:** extract `traceparent`/`tracestate` headers with `TraceCarrier::from_headers(&headers)` and attach them to `TurnScope` via `carrier.attach_to_turn_scope(&scope)`.
 - **DurableHost inbox & outbox:** wrap serialized payloads in `TracedEnvelope::from_turn_scope(&scope, payload)` and restore context on worker/outbox replay with `env.restore_into_scope(&scope)`.
 - **Cluster RPCs & MCP calls:** inject outgoing headers with `carrier.inject_headers(&mut headers)` so distributed actor turns, Paxos handoffs, LLM calls, and remote MCP server invocations appear in one unified trace.
-- **`relega-observer` correlation:** Flight Recorder and Live Tap display `trace_id` and support OSC 52 clipboard copy so operators can jump straight from a stalled actor turn to Jaeger, Tempo, Honeycomb, or Datadog.
+- **`relega-observer` correlation:** Flight Recorder and Live Tap display `trace_id` and support OSC 52 clipboard copy so operators can jump straight from a stalled actor turn to any OTLP trace viewer.
 
 ## `gen_ai.*` semantic conventions
 

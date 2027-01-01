@@ -47,7 +47,7 @@ let tools = pool.register_into(ToolRegistry::new());
 
 ## MCP-сервер (`RelegaMcpServer`)
 
-Позволяет внешним AI-клиентам (Claude Desktop, Cursor, IDE-агентам или внешним оркестраторам) безопасно взаимодействовать с акторами и людьми через **Axum Streamable HTTP** или **stdio**:
+Позволяет внешним AI-клиентам (десктопным клиентам, IDE-агентам или внешним оркестраторам) безопасно взаимодействовать с акторами и людьми через **Axum Streamable HTTP** или **stdio**:
 
 ```rust
 use std::sync::Arc;

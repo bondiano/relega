@@ -1,9 +1,9 @@
 ---
 title: "Стек Discord API v10"
-description: "В Relega встроен собственный стек Discord API v10 (#![forbid(unsafecode)], без twilight и сторонних клиентов Discord). Он построен по той же схеме, что и стек Telegram Bot API…"
+description: "В Relega встроен собственный стек Discord API v10 (#![forbid(unsafecode)], без сторонних клиентов Discord). Он построен по той же схеме, что и стек Telegram Bot API…"
 ---
 
-В Relega встроен собственный стек **Discord API v10** (`#![forbid(unsafe_code)]`, без `twilight` и сторонних клиентов Discord). Он построен по той же схеме, что и стек Telegram Bot API 10.5: кодогенерация `#![no_std]`, автоматы Sans-I/O и строгая изоляция зависимостей в workspace.
+В Relega встроен собственный стек **Discord API v10** (`#![forbid(unsafe_code)]`, без сторонних клиентов Discord). Он построен по той же схеме, что и стек Telegram Bot API 10.5: кодогенерация `#![no_std]`, автоматы Sans-I/O и строгая изоляция зависимостей в workspace.
 
 Подключить стек можно через корневой фасад `relega` (`default-features = false, features = ["discord", "discord-gateway", "discord-reqwest"]` без единого крейта Telegram) или напрямую через отдельные крейты слоёв.
 

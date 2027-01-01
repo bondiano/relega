@@ -1,12 +1,12 @@
 direction: down
 shape: sequence_diagram
 
-ex_gw: "Discord Gateway\n[twilight-gateway]"
+ex_gw: "Discord Gateway\n[relega-discord-gateway]"
 cpp_map: "events.rs / key.rs\n[Mapper, Keys]"
 cpp_adapter: "DiscordAdapter\n[Tokio / Durable]"
 cpp_scene: "Profile::step\n[shared/profile.rs]"
 db_sqlite: "SqliteDurableHost\n[WAL, sync=FULL]"
-ex_rest: "Discord REST\n[twilight-http]"
+ex_rest: "Discord REST\n[relega-discord-reqwest]"
 
 ex_gw -> cpp_map: "MESSAGE_CREATE / INTERACTION"
 cpp_map -> cpp_adapter: "DiscordEvent(input, ReplyTarget)"

@@ -1,5 +1,5 @@
 //! Durable AI Agent Loop, Human-in-the-Loop (HITL) Tool Approval with `!Sync Grant<ToolApproved>`,
-//! Rasa CALM deterministic-first bridge (`CalmBridge`), HTTP resilience (`ResilientProvider`,
+//! CALM deterministic-first bridge (`CalmBridge`), HTTP resilience (`ResilientProvider`,
 //! `FallbackProvider`, `ModelRouter`), multimodal content + lazy `MediaResolver`, 2-phase
 //! `SKILL.md` playbooks, declarative durable multi-agent DAG workflows (`graph`), budgets, and
 //! provenance-aware [`AgentMemory`].

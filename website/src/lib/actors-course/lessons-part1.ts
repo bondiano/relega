@@ -569,7 +569,7 @@ match actors.try_tell_with_priority(event, Priority::High) {
         {
           heading: 'Separating Decisions from Side Effects',
           paragraphs: [
-            'When an actor handler mutates in-memory fields, calls Stripe, and writes to SQLite in one async function, every retry or crash replay risks repeating external I/O or leaving half-mutated memory behind. Extracting pure transition logic solves both determinism and portability.',
+            'When an actor handler mutates in-memory fields, calls a payment gateway, and writes to SQLite in one async function, every retry or crash replay risks repeating external I/O or leaving half-mutated memory behind. Extracting pure transition logic solves both determinism and portability.',
             'Relega’s `Aggregate` trait in `relega-core` splits every transition into two pure functions with zero I/O: `decide(&self, &Command) -> Result<Event, Rejection>` validates business rules and emits a domain fact; `evolve(&self, &Event) -> Self` folds that fact into the next immutable state.',
           ],
           bullets: [

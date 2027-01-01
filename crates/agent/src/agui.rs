@@ -1,5 +1,5 @@
 //! **AG-UI (Agent-User Interaction)** HTTP + Server-Sent Events (SSE) adapter for
-//! [`DurableAgentRunner`], enabling any React, Next.js, or `CopilotKit` frontend to connect
+//! [`DurableAgentRunner`], enabling any React, Next.js, or AG-UI frontend to connect
 //! directly to a durable Relega agent with live streamed deltas, tool-call traces, state
 //! snapshots, and `@rev`-fenced HITL approval cards.
 //!
@@ -110,7 +110,7 @@ impl AgUiMessage {
     }
 }
 
-/// Request payload sent by AG-UI / `CopilotKit` clients to `POST /agui`.
+/// Request payload sent by AG-UI clients to `POST /agui`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgUiRunInput {

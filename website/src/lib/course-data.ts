@@ -5,7 +5,7 @@ export type LessonId =
   | 'unique-ids'
   | 'broadcast'
   | 'g-counter'
-  | 'kafka-log'
+  | 'replicated-log'
   | 'transactions';
 
 export interface CourseLesson {
@@ -15,7 +15,7 @@ export interface CourseLesson {
   shortTitle: string;
   tagline: string;
   capBadge: string;
-  maelstromRef: string;
+  lessonRef: string;
   theory: string[];
   experiment: string;
   protocolJson: string;
@@ -105,7 +105,7 @@ export const COURSE_DATA: Record<Locale, CourseLocaleBundle> = {
         tagline:
           'Инициализация узла, корреляция `msg_id` → `in_reply_to` и детерминированный шаг актора без сокетов.',
         capBadge: 'БАЗОВЫЙ RPC · SANS-I/O',
-        maelstromRef: 'Урок 01 · Протокол узла',
+        lessonRef: 'Урок 01 · Протокол узла',
         theory: [
           'Любая распределённая система начинается с явного протокола обмена сообщениями. Узел принимает типизированные JSON-конверты с полями отправителя (`src`), получателя (`dest`) и идентификатора запроса (`msg_id`).',
           'Ключевой принцип архитектуры Relega (Sans-I/O) — отделить логику обработки пакета от сетевого транспорта. Актор синхронно принимает одно событие, обновляет локальное состояние и возвращает список исходящих конвертов с полем `in_reply_to`.',
@@ -157,10 +157,10 @@ fn step(
         tagline:
           'Почему центральный счётчик встаёт при разрыве сети и как работают локальные кортежи `(node, boot, seq)`.',
         capBadge: 'TOTAL AVAILABILITY (AP)',
-        maelstromRef: 'Урок 02 · Автономные ID',
+        lessonRef: 'Урок 02 · Автономные ID',
         theory: [
           'Если все узлы ходят за следующим номером в одну общую базу данных, то малейший разрыв сети (`partition`) парализует половину кластера.',
-          'Решение без координации: разбить пространство ключей по узлам. Композиция `(node_id, boot_epoch, local_seq)` — как в Snowflake или `Worker { node, boot }` в Relega — даёт 100% глобальную уникальность даже в полностью изолированных сегментах сети.',
+          'Решение без координации: разбить пространство ключей по узлам. Композиция `(node_id, boot_epoch, local_seq)` — как `Worker { node, boot }` в Relega — даёт 100% глобальную уникальность даже в полностью изолированных сегментах сети.',
         ],
         experiment:
           'Нажмите «Разорвать сеть», а затем 4–5 раз нажмите «Сгенерировать ID». Убедитесь, что обе изолированные половины выдают уникальные идентификаторы без конфликтов и без межузлового трафика.',
@@ -194,7 +194,7 @@ pub struct UniqueId {
         tagline:
           'Распространение сообщений по топологии, буферы ретраев и антиэнтропийное заживление после `partition`.',
         capBadge: 'EVENTUAL CONSISTENCY',
-        maelstromRef: 'Урок 03 · Gossip & Healing',
+        lessonRef: 'Урок 03 · Gossip & Healing',
         theory: [
           'Клиент отправляет значение через `broadcast` на любой узел, а последующий `read` на любом другом узле должен в итоге вернуть полное множество всех сообщений кластера.',
           'Пока сеть цела, достаточно пересылать новые значения соседям (`gossip`) и запоминать виденные ID в `self.seen`, чтобы не зациклить шторм. Но при разрыве сети пакеты теряются: узлы держат очередь неподтверждённых соседей и периодически сверяют разницу множеств до получения `gossip_ok`.',
@@ -242,7 +242,7 @@ fn on_gossip(
         tagline:
           'Почему наивный `read → +1 → write` теряет инкременты при разрыве, а векторный CRDT сходится всегда.',
         capBadge: 'CRDT · STRONG EVENTUAL',
-        maelstromRef: 'Урок 04 · CRDT-вектор',
+        lessonRef: 'Урок 04 · CRDT-вектор',
         theory: [
           'Если хранить счётчик одним числом и делать `read → +delta → write`, два параллельных узла во время разрыва сети перезапишут вклады друг друга — часть инкрементов исчезнет навсегда.',
           'Бесконфликтный `CRDT G-Counter` хранит вектор локальных сумм по каждому узлу: `{ n0: 5, n1: 0, n2: 0, n3: 3, n4: 0 }`. Каждый узел увеличивает только свою ячейку, а слияние `merge(a, b)` берёт покомпонентный `max(a[i], b[i])` — операция коммутативна, ассоциативна и идемпотентна при любом порядке и дублях пакетов.',
@@ -276,14 +276,14 @@ impl GCounter {
         secondaryAction: 'add(+3) на правый узел (n3)',
       },
       {
-        id: 'kafka-log',
+        id: 'replicated-log',
         num: '05',
         title: 'Реплицируемый журнал и Paxos-кворум',
         shortTitle: 'Replicated Log',
         tagline:
           'Строго монотонные смещения (`offsets`), консенсус большинства и защита от раздвоения истории.',
         capBadge: 'LINEARIZABLE (CP / PAXOS)',
-        maelstromRef: 'Урок 05 · Лог и кворум',
+        lessonRef: 'Урок 05 · Лог и кворум',
         theory: [
           'В журнале событий (`send`, `poll`, `commit_offsets`) каждая запись должна получить строго уникальный возрастающий `offset` в единой истории. Здесь CRDT уже не поможет: две половины сети не имеют права обе выдать `offset #4` разным сообщениям.',
           'Для единой истории запись должна собрать кворум большинства (`> N/2` узлов, здесь `3 из 5`) — именно так работают Multi-Slot Paxos в `relega-cluster` и `DiskReplicaStore` с `fsync`. Меньшинство из 2 узлов обязано отказать в записи, не допуская split-brain.',
@@ -315,10 +315,10 @@ net.propose(0, leader, Command::enqueue(key, id, payload));
         tagline:
           'Выбор между `Total Availability` (AP, слабая изоляция) и `Strict Serializability` (CP / Relega Paxos).',
         capBadge: 'CAP TRADEOFF · AP vs CP',
-        maelstromRef: 'Урок 06 · CAP и изоляция',
+        lessonRef: 'Урок 06 · CAP и изоляция',
         theory: [
           'Финальный стенд сталкивает вас напрямую с теоремой CAP: во время сетевого разрыва невозможно одновременно принимать транзакции на обеих сторонах (`Total Availability`) и сохранять строгую сериализуемость (`Strict Serializability`).',
-          'В режиме `AP` оба сегмента принимают транзакции `r(x)/w(x)`, но при конфликтующих записях `x=10` и `x=20` возникают `Lost Update` и `Write Skew`. В финансовых леджерах вроде TigerBeetle и кластере Relega выбирают `CP`: меньшинство получает `abort(NoQuorum)`, зато инвариант `Σ Debits = Σ Credits` не нарушается никогда.',
+          'В режиме `AP` оба сегмента принимают транзакции `r(x)/w(x)`, но при конфликтующих записях `x=10` и `x=20` возникают `Lost Update` и `Write Skew`. В финансовых леджерах и кластере Relega выбирают `CP`: меньшинство получает `abort(NoQuorum)`, зато инвариант `Σ Debits = Σ Credits` не нарушается никогда.',
         ],
         experiment:
           'Переключите тумблер между `AP` и `CP`, нажмите «Разорвать сеть» и запустите конфликтующие транзакции на левом (`x=10`) и правом (`x=20`) сегментах — сравните итог после восстановления сети.',
@@ -331,7 +331,7 @@ net.propose(0, leader, Command::enqueue(key, id, payload));
         relegaCodeTitle: 'cap_isolation.rs',
         relegaCode: `// Relega делает границу согласованности явной:
 // - Локальные сессии: быстрые FIFO-акторы в RAM
-// - Финансовый леджер (TigerBeetle): Strict Serializability:
+// - Финансовый леджер (Relega Paxos): Strict Serializability:
 //   1) Команды ключа упорядочены единым Paxos-логом
 //   2) Старый владелец отсечён эпохой (epoch fencing)
 //   3) Баланс Σ Debits == Σ Credits держится при сбоях`,
@@ -384,7 +384,7 @@ net.propose(0, leader, Command::enqueue(key, id, payload));
         tagline:
           'Node initialization, `msg_id` → `in_reply_to` correlation, and deterministic I/O-free actor turns.',
         capBadge: 'CORE RPC · SANS-I/O',
-        maelstromRef: 'Lesson 01 · Wire Protocol',
+        lessonRef: 'Lesson 01 · Wire Protocol',
         theory: [
           'Every distributed protocol starts with explicit message envelopes. Nodes receive typed JSON frames carrying sender (`src`), destination (`dest`), and request correlation IDs (`msg_id`).',
           'Relega’s core Sans-I/O principle separates protocol decisions from network I/O: an actor consumes one event synchronously, updates local state, and emits outbound replies tagged with `in_reply_to`.',
@@ -436,10 +436,10 @@ fn step(
         tagline:
           'Why centralized sequences stall under partitions and how `(node, boot, seq)` stays totally available.',
         capBadge: 'TOTAL AVAILABILITY (AP)',
-        maelstromRef: 'Lesson 02 · Autonomous IDs',
+        lessonRef: 'Lesson 02 · Autonomous IDs',
         theory: [
           'A centralized ID generator becomes a single point of failure the moment a network `partition` cuts nodes off from the coordinator.',
-          'Partitioning the ID space per node — combining `(node_id, boot_epoch, local_seq)` like Snowflake or Relega’s `Worker { node, boot }` — guarantees global uniqueness with zero cross-node traffic.',
+          'Partitioning the ID space per node — combining `(node_id, boot_epoch, local_seq)` as in Relega’s `Worker { node, boot }` — guarantees global uniqueness with zero cross-node traffic.',
         ],
         experiment:
           'Click Split Network, then fire Generate ID multiple times. Watch both isolated islands mint globally unique IDs with zero collisions and zero inter-node coordination.',
@@ -473,7 +473,7 @@ pub struct UniqueId {
         tagline:
           'Topology `gossip`, retry buffers, and anti-entropy healing once a `partition` clears.',
         capBadge: 'EVENTUAL CONSISTENCY',
-        maelstromRef: 'Lesson 03 · Gossip & Healing',
+        lessonRef: 'Lesson 03 · Gossip & Healing',
         theory: [
           'Clients submit values via `broadcast` to any node; subsequent `read` calls on any node must eventually return the complete union of cluster messages.',
           'Under healthy links, forwarding unseen IDs tracked in `self.seen` avoids infinite storms. Under partitions, dropped frames require retry buffers and anti-entropy set reconciliation until neighbors acknowledge with `gossip_ok`.',
@@ -521,7 +521,7 @@ fn on_gossip(
         tagline:
           'Why naive `read → +1 → write` loses increments during splits, while per-node CRDT vectors always converge.',
         capBadge: 'CRDT · STRONG EVENTUAL',
-        maelstromRef: 'Lesson 04 · CRDT Vector',
+        lessonRef: 'Lesson 04 · CRDT Vector',
         theory: [
           'A single shared counter updated via `read → +delta → write` loses updates whenever two partitioned nodes overwrite each other.',
           'A `CRDT G-Counter` stores one monotonic slot per node: `{ n0: 5, n1: 0, n2: 0, n3: 3, n4: 0 }`. Each node increments only its own slot, and `merge(a, b)` takes element-wise `max(a[i], b[i])` — commutative, associative, and idempotent across reordering or retries.',
@@ -555,14 +555,14 @@ impl GCounter {
         secondaryAction: 'add(+3) on right node (n3)',
       },
       {
-        id: 'kafka-log',
+        id: 'replicated-log',
         num: '05',
         title: 'Replicated Log & Paxos Majority Quorum',
         shortTitle: 'Replicated Log',
         tagline:
           'Strictly monotonic `offsets`, majority quorums, and preventing split-brain log divergence.',
         capBadge: 'LINEARIZABLE (CP / PAXOS)',
-        maelstromRef: 'Lesson 05 · Quorum Log',
+        lessonRef: 'Lesson 05 · Quorum Log',
         theory: [
           'An append-only event log (`send`, `poll`, `commit_offsets`) demands one agreed sequence of offsets. CRDT merges cannot reconcile two partitioned sides assigning `offset #4` to different payloads.',
           'Strong ordering requires majority quorum agreement (`> N/2` voters, `3 of 5` here) — exactly how `relega-cluster` Multi-Slot Paxos and `DiskReplicaStore` with `fsync` work. The 2-node minority must refuse writes so history never forks.',
@@ -594,10 +594,10 @@ net.propose(0, leader, Command::enqueue(key, id, payload));
         tagline:
           '`Total Availability` (AP, weak isolation) vs `Strict Serializability` (CP / Relega Paxos).',
         capBadge: 'CAP TRADEOFF · AP vs CP',
-        maelstromRef: 'Lesson 06 · CAP & Isolation',
+        lessonRef: 'Lesson 06 · CAP & Isolation',
         theory: [
           'The final lab confronts the CAP theorem head-on: during a network partition you cannot both accept writes on every node (`Total Availability`) and preserve `Strict Serializability`.',
-          'Under `AP` mode, both halves commit conflicting writes `w(x=10)` and `w(x=20)`, producing `Lost Update` or `Write Skew` on heal. Financial ledgers like TigerBeetle and Relega’s Paxos cluster choose `CP`: the minority aborts cleanly (`NoQuorum`) so `Σ Debits = Σ Credits` never breaks.',
+          'Under `AP` mode, both halves commit conflicting writes `w(x=10)` and `w(x=20)`, producing `Lost Update` or `Write Skew` on heal. Financial ledgers and Relega’s Paxos cluster choose `CP`: the minority aborts cleanly (`NoQuorum`) so `Σ Debits = Σ Credits` never breaks.',
         ],
         experiment:
           'Toggle between `AP` and `CP`, split the network, and run conflicting writes on left (`x=10`) and right (`x=20`) — compare what happens after healing the partition.',
@@ -610,7 +610,7 @@ net.propose(0, leader, Command::enqueue(key, id, payload));
         relegaCodeTitle: 'cap_isolation.rs',
         relegaCode: `// Relega makes the consistency boundary explicit:
 // - Local sessions: fast per-key FIFO actors in RAM
-// - Financial ledger (TigerBeetle): Strict Serializability:
+// - Financial ledger (Relega Paxos): Strict Serializability:
 //   1) Commands ordered in one replicated Paxos log
 //   2) Stale owners fenced by monotonic epochs
 //   3) Σ Debits == Σ Credits holds across every crash`,

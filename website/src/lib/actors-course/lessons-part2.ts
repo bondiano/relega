@@ -233,7 +233,7 @@ let admit = durable.admit(&AdmitRequest {
 // Tx 2: atomic snapshot + outbox intents fenced by (owner_id, owner_epoch)
 durable.complete_turn_guarded(commit, &[], None)?;
 
-// After verifying with Stripe that the ambiguous charge succeeded:
+// After verifying with the payment gateway that the ambiguous charge succeeded:
 durable.reconcile_unknown(
     &effect_id,
     ReconcileAction::ConfirmDelivered,
@@ -325,7 +325,7 @@ let admit = durable.admit(&AdmitRequest {
 // Tx 2: атомарный снимок состояния + outbox под защитой (owner_id, owner_epoch)
 durable.complete_turn_guarded(commit, &[], None)?;
 
-// После проверки в Stripe, что спорное списание прошло:
+// После проверки в платёжном шлюзе, что спорное списание прошло:
 durable.reconcile_unknown(
     &effect_id,
     ReconcileAction::ConfirmDelivered,

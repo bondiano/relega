@@ -1,11 +1,11 @@
 ---
 title: "Agent Protocols: AG-UI & A2A"
-description: "Connect React/Next.js/CopilotKit frontends via AG-UI SSE streaming and interoperate across agent networks via the Agent2Agent (A2A) protocol."
+description: "Connect React, Next.js, or any AG-UI frontend via SSE streaming and interoperate across agent networks via the Agent2Agent (A2A) protocol."
 ---
 
 Alongside [Bidirectional MCP](/relega/docs/mcp/), Relega supports two open 2026 agent interoperability standards:
 
-- **AG-UI (`relega-agent` feature `agui` / `relega` feature `agui`):** streams live assistant text deltas, tool-call lifecycles, state snapshots, and HITL approval cards over Server-Sent Events (`text/event-stream`) to any React, Next.js, or CopilotKit frontend.
+- **AG-UI (`relega-agent` feature `agui` / `relega` feature `agui`):** streams live assistant text deltas, tool-call lifecycles, state snapshots, and HITL approval cards over Server-Sent Events (`text/event-stream`) to any React, Next.js, or AG-UI-compatible frontend.
 - **A2A (`relega-a2a` / `relega` feature `a2a`):** publishes any `DurableAgentRunner` to the Agent2Agent network (`GET /.well-known/agent.json`, `POST /a2a` JSON-RPC 2.0 + SSE) and delegates to remote A2A agents as typed `AgentTool`s.
 
 ## AG-UI SSE adapter (`relega::agui`)

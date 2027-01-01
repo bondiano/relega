@@ -37,7 +37,7 @@ otel_guard.shutdown();
 - **HTTP / вебхуки / Axum:** извлекайте `traceparent`/`tracestate` через `TraceCarrier::from_headers(&headers)` и прикрепляйте к `TurnScope` через `carrier.attach_to_turn_scope(&scope)`.
 - **Очереди и outbox `DurableHost`:** оборачивайте полезную нагрузку в `TracedEnvelope::from_turn_scope(&scope, payload)` и восстанавливайте контекст на стороне воркера через `env.restore_into_scope(&scope)`.
 - **Кластерные RPC и MCP-вызовы:** передавайте заголовки наружу через `carrier.inject_headers(&mut headers)`, чтобы ход актора, передача владения Paxos, запрос к LLM и вызов внешнего MCP-сервера собирались в одну трассу.
-- **Связка с `relega-observer`:** экраны Flight Recorder и Live Tap показывают `trace_id` и копируют его в буфер обмена по OSC 52 для мгновенного перехода в Jaeger, Tempo, Honeycomb или Datadog.
+- **Связка с `relega-observer`:** экраны Flight Recorder и Live Tap показывают `trace_id` и копируют его в буфер обмена по OSC 52 для мгновенного перехода в любой OTLP-просмотрщик трасс.
 
 ## Семантические соглашения `gen_ai.*`
 

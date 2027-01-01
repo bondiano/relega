@@ -73,7 +73,7 @@ For a device, persist the next counter and any unsent command together before tr
 
 JSON (`webrooms` v2) and canonical [CBOR](https://www.rfc-editor.org/rfc/rfc8949.html#section-4.2.1) (`RLCB` via `cbor4ii`, `no_std`) enforce integer ranges, pre-allocation byte limits, schema versioning, and fail-closed rejection of unknown versions. The [room simulation](https://github.com/bondiano/relega/blob/main/examples/room/tests/replication.rs) and [webchat](https://github.com/bondiano/relega/blob/main/examples/webchat/README.md) also retain small example formats.
 
-A broker such as NATS JetStream, QUIC links, or a UART/SPI bridge can be evaluated behind custom adapters when an application needs them. None is a prerequisite for the core.
+An external message broker, QUIC links, or a UART/SPI bridge can be evaluated behind custom adapters when an application needs them. None is a prerequisite for the core.
 
 <a id="delivery"></a>
 

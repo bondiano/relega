@@ -548,7 +548,7 @@ where
 }
 
 /// Built-in pure-Rust OpenAI-compatible Chat Completions HTTP+SSE client working with `OpenAI`,
-/// Ollama (`/v1`), vLLM, llama.cpp server, `OpenRouter`, and Groq (`feature = "openai-compat"`).
+/// Ollama (`/v1`), and any OpenAI-compatible endpoint (`feature = "openai-compat"`).
 #[cfg(feature = "openai-compat")]
 #[derive(Clone)]
 pub struct OpenAiCompatProvider {

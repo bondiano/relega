@@ -47,7 +47,7 @@ let tools = pool.register_into(ToolRegistry::new());
 
 ## MCP Server (`RelegaMcpServer`)
 
-Expose Relega's operational and human-escalation capabilities to external AI clients (Claude Desktop, Cursor, IDE agents, or remote orchestrators) over **Axum Streamable HTTP** or **stdio**:
+Expose Relega's operational and human-escalation capabilities to external AI clients (desktop assistants, IDE agents, or remote orchestrators) over **Axum Streamable HTTP** or **stdio**:
 
 ```rust
 use std::sync::Arc;

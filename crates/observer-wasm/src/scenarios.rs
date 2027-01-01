@@ -204,8 +204,8 @@ fn seed_case_04(world: &mut SimWorld) {
         &world.durable,
         "order:1042",
         "rcpt:1042:1",
-        "stripe:charges",
-        "TCP reset after Claimed during Stripe POST /v1/charges",
+        "payment:charges",
+        "TCP reset after Claimed during payment POST /v1/charges",
     );
     let actor = make_actor(
         "order:1042",
@@ -540,7 +540,7 @@ fn seed_case_10(world: &mut SimWorld) {
         &world.durable,
         "order:9001",
         "rcpt:9001:1",
-        "stripe:capture",
+        "payment:capture",
         "Connection reset after Claimed during 03:00 incident",
     );
 

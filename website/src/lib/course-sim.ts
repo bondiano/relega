@@ -15,7 +15,7 @@ interface SimNode {
   ids: string[];
   broadcastSet: number[];
   gCounter: number[];
-  kafkaLog: Array<{ offset: number; val: string }>;
+  replicatedLog: Array<{ offset: number; val: string }>;
   kvX: number | null;
   kvVersion: number;
 }
@@ -92,7 +92,7 @@ export function mountCourse(locale: Locale) {
       ids: [],
       broadcastSet: [],
       gCounter: [0, 0, 0, 0, 0],
-      kafkaLog: [],
+      replicatedLog: [],
       kvX: 0,
       kvVersion: 0,
     }));
@@ -197,8 +197,8 @@ export function mountCourse(locale: Locale) {
       triggerBroadcast(0);
     } else if (id === 'g-counter') {
       triggerGCounterAdd(0, 5);
-    } else if (id === 'kafka-log') {
-      triggerKafkaAppend(3);
+    } else if (id === 'replicated-log') {
+      triggerLogAppend(3);
     } else if (id === 'transactions') {
       triggerTxn(0, 10);
     }
@@ -211,8 +211,8 @@ export function mountCourse(locale: Locale) {
       triggerBroadcast(3);
     } else if (id === 'g-counter') {
       triggerGCounterAdd(3, 3);
-    } else if (id === 'kafka-log') {
-      triggerKafkaAppend(0);
+    } else if (id === 'replicated-log') {
+      triggerLogAppend(0);
     } else if (id === 'transactions') {
       triggerTxn(3, 20);
     }
@@ -262,7 +262,7 @@ export function mountCourse(locale: Locale) {
     }
   }
 
-  function triggerKafkaAppend(originIdx: number) {
+  function triggerLogAppend(originIdx: number) {
     const origin = nodes[originIdx];
     if (!origin.alive) {
       log('drop', 'OFFLINE', `${origin.id} ${isRu ? 'выключен' : 'is offline'}`);
@@ -292,13 +292,13 @@ export function mountCourse(locale: Locale) {
         ? `${origin.id} собрал кворум ${reachable.length}/5 fsync → зафиксирован offset #${offset} (${entry.val})`
         : `${origin.id} reached ${reachable.length}/5 fsync quorum → committed offset #${offset} (${entry.val})`
     );
-    origin.kafkaLog.push(entry);
+    origin.replicatedLog.push(entry);
     for (const peer of nodes) {
       if (peer.idx === originIdx) continue;
       emitPacket(originIdx, peer.idx, `Accept #${offset}`, '#b47b19', () => {
-        if (!nodes[peer.idx].kafkaLog.some((e) => e.offset === offset)) {
-          nodes[peer.idx].kafkaLog.push(entry);
-          nodes[peer.idx].kafkaLog.sort((a, b) => a.offset - b.offset);
+        if (!nodes[peer.idx].replicatedLog.some((e) => e.offset === offset)) {
+          nodes[peer.idx].replicatedLog.push(entry);
+          nodes[peer.idx].replicatedLog.sort((a, b) => a.offset - b.offset);
         }
         updateLivePanels();
       });
@@ -313,7 +313,7 @@ export function mountCourse(locale: Locale) {
     }
     const reachable = nodes.filter((n) => canCommunicate(originIdx, n.idx));
     if (strictMode) {
-      // CP / Strict Serializable (TigerBeetle + Relega Paxos)
+      // CP / Strict Serializable (Relega Paxos)
       if (reachable.length < 3) {
         for (const peer of nodes) {
           if (peer.idx !== originIdx) emitPacket(originIdx, peer.idx, `txn w(x=${writeVal})?`, '#cf4520');
@@ -384,8 +384,8 @@ export function mountCourse(locale: Locale) {
     const allVals = Array.from(new Set(nodes.flatMap((n) => n.broadcastSet))).sort((a, b) => a - b);
     // Sync CRDT G-Counter vector max
     const maxVec = [0, 1, 2, 3, 4].map((k) => Math.max(...nodes.map((n) => n.gCounter[k])));
-    // Sync Kafka committed log union
-    const maxLog = nodes.reduce((best, n) => (n.kafkaLog.length > best.length ? n.kafkaLog : best), nodes[0].kafkaLog);
+    // Sync replicated committed log union
+    const maxLog = nodes.reduce((best, n) => (n.replicatedLog.length > best.length ? n.replicatedLog : best), nodes[0].replicatedLog);
 
     if (currentLessonId === 'broadcast' && allVals.length) {
       emitPacket(0, 3, `sync[${allVals.length}]`, '#1d4e89', () => {
@@ -402,9 +402,9 @@ export function mountCourse(locale: Locale) {
         updateLivePanels();
       });
       emitPacket(3, 0, `CRDT merge`, '#146a5d');
-    } else if (currentLessonId === 'kafka-log' && maxLog.length) {
+    } else if (currentLessonId === 'replicated-log' && maxLog.length) {
       emitPacket(3, 0, `InstallLog(${maxLog.length})`, '#b47b19', () => {
-        nodes.forEach((n) => { if (n.alive) n.kafkaLog = maxLog.map((x) => ({ ...x })); });
+        nodes.forEach((n) => { if (n.alive) n.replicatedLog = maxLog.map((x) => ({ ...x })); });
         log('ok', 'CAUGHT UP', isRu ? `Отстающие узлы догнали единый кворумный лог (${maxLog.length} записей).` : `Lagging nodes caught up to the single quorum log (${maxLog.length} entries).`);
         updateLivePanels();
       });
@@ -473,7 +473,7 @@ export function mountCourse(locale: Locale) {
           : isRu ? 'РАЗНЫЕ ЛОКАЛЬНЫЕ СУММЫ' : 'PARTITIONED SUMS',
       };
     }
-    if (currentLessonId === 'kafka-log') {
+    if (currentLessonId === 'replicated-log') {
       const hasQuorum = alive.length >= 3;
       return {
         ok: hasQuorum,
@@ -508,9 +508,9 @@ export function mountCourse(locale: Locale) {
         return `[${n.broadcastSet.join(', ')}]`;
       case 'g-counter':
         return `sum=${n.gCounter.reduce((a, b) => a + b, 0)} · [${n.gCounter.join(',')}]`;
-      case 'kafka-log':
-        return n.kafkaLog.length
-          ? `len=${n.kafkaLog.length} · tail #${n.kafkaLog[n.kafkaLog.length - 1].offset}`
+      case 'replicated-log':
+        return n.replicatedLog.length
+          ? `len=${n.replicatedLog.length} · tail #${n.replicatedLog[n.replicatedLog.length - 1].offset}`
           : 'log: empty';
       case 'transactions':
         return `x = ${n.kvX} (v${n.kvVersion})`;

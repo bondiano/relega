@@ -557,7 +557,7 @@ impl SimWorld {
                         operation_key: None,
                         facts: Vec::new(),
                         effects: vec![OutboxSpec {
-                            target: String::from("stripe:charge"),
+                            target: String::from("payment:charge"),
                             payload: b"{\"amount\":1999}".to_vec(),
                             idempotent: false,
                         }],

@@ -13,8 +13,8 @@ export function mountOutboxLab(container: HTMLElement, locale: Locale): void {
   let effect2Blocked = false;
   let effect2Delivered = false;
   let outboxLog = isRu
-    ? 'Эффект #1 (stripe_api) и зависимый эффект #2 (email_receipt) записаны атомарно в Tx 2.'
-    : 'Effect #1 (stripe_api) and dependent Effect #2 (email_receipt) committed atomically in Tx 2.';
+    ? 'Эффект #1 (payment_api) и зависимый эффект #2 (email_receipt) записаны атомарно в Tx 2.'
+    : 'Effect #1 (payment_api) and dependent Effect #2 (email_receipt) committed atomically in Tx 2.';
 
   function evalDualWrite(): {
     steps: Array<{ label: string; done: boolean }>;
@@ -126,8 +126,8 @@ export function mountOutboxLab(container: HTMLElement, locale: Locale): void {
     effect2Blocked = false;
     effect2Delivered = false;
     outboxLog = isRu
-      ? 'Эффект #1 (stripe_api, non-idempotent) и эффект #2 (email_receipt) ждут отправки.'
-      : 'Effect #1 (stripe_api, non-idempotent) and Effect #2 (email_receipt) are Pending.';
+      ? 'Эффект #1 (payment_api, non-idempotent) и эффект #2 (email_receipt) ждут отправки.'
+      : 'Effect #1 (payment_api, non-idempotent) and Effect #2 (email_receipt) are Pending.';
   }
 
   function render() {
@@ -190,14 +190,14 @@ export function mountOutboxLab(container: HTMLElement, locale: Locale): void {
         <div class="lab-grid-2">
           <div class="lab-panel">
             <div class="lab-panel-head">
-              <strong>Effect #1 · stripe_api</strong>
+              <strong>Effect #1 · payment_api</strong>
               <span class="lab-status-badge ${effect1 === 'unknown' ? 'is-err' : effect1 === 'delivered' ? 'is-ok' : 'is-warn'}">${effect1.toUpperCase()}</span>
             </div>
             <p class="lab-note">
               ${formatCourseText(
                 isRu
                   ? 'Перед сетевым вызовом Relega записывает `EffectStatus::Claimed` с `(owner_id, owner_epoch)`. При обрыве связи результат неизвестен, поэтому эффект переходит в `EffectStatus::Unknown` и не повторяется вслепую.'
-                  : 'Before calling Stripe, Relega writes `EffectStatus::Claimed` fenced by `(owner_id, owner_epoch)`. On TCP reset the outcome is ambiguous, so it transitions to `EffectStatus::Unknown` rather than blindly double-charging.',
+                  : 'Before calling the payment API, Relega writes `EffectStatus::Claimed` fenced by `(owner_id, owner_epoch)`. On TCP reset the outcome is ambiguous, so it transitions to `EffectStatus::Unknown` rather than blindly double-charging.',
                 locale,
               )}
             </p>
@@ -241,8 +241,8 @@ export function mountOutboxLab(container: HTMLElement, locale: Locale): void {
     if (ob === 'claim' && effect1 === 'pending') {
       effect1 = 'claimed';
       outboxLog = isRu
-        ? 'Effect #1 переведён в `EffectStatus::Claimed` с проверкой эпохи. Теперь вызовите TCP Reset, чтобы имитировать потерю ответа от Stripe.'
-        : 'Effect #1 fenced as `EffectStatus::Claimed`. Trigger TCP Reset to simulate losing the Stripe HTTP response.';
+        ? 'Effect #1 переведён в `EffectStatus::Claimed` с проверкой эпохи. Теперь вызовите TCP Reset, чтобы имитировать потерю ответа от платёжного шлюза.'
+        : 'Effect #1 fenced as `EffectStatus::Claimed`. Trigger TCP Reset to simulate losing the payment API HTTP response.';
     } else if (ob === 'crash_unknown' && effect1 === 'claimed') {
       effect1 = 'unknown';
       outboxLog = isRu
@@ -269,14 +269,14 @@ export function mountOutboxLab(container: HTMLElement, locale: Locale): void {
       effect1 = 'delivered';
       effect2Blocked = false;
       outboxLog = isRu
-        ? '`reconcile_unknown(ConfirmDelivered)`: платёж подтверждён в Stripe, блокировка снята. Теперь можно отправить #2.'
-        : '`reconcile_unknown(ConfirmDelivered)`: charge verified at Stripe, blocker cleared. Effect #2 can now proceed.';
+        ? '`reconcile_unknown(ConfirmDelivered)`: платёж подтверждён в платёжном шлюзе, блокировка снята. Теперь можно отправить #2.'
+        : '`reconcile_unknown(ConfirmDelivered)`: charge verified at the payment gateway, blocker cleared. Effect #2 can now proceed.';
     } else if (ob === 'reconcile_requeue' && effect1 === 'unknown') {
       effect1 = 'pending';
       effect2Blocked = false;
       outboxLog = isRu
-        ? '`reconcile_unknown(RequeuePending)`: убедились, что Stripe не принял запрос, эффект возвращён в Pending.'
-        : '`reconcile_unknown(RequeuePending)`: confirmed absent at Stripe, effect returned to Pending.';
+        ? '`reconcile_unknown(RequeuePending)`: убедились, что платёжный шлюз не принял запрос, эффект возвращён в Pending.'
+        : '`reconcile_unknown(RequeuePending)`: confirmed absent at the payment gateway, effect returned to Pending.';
     } else if (ob === 'reset_ob') {
       resetOutboxFlow();
     }

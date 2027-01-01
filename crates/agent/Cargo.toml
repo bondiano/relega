@@ -1,6 +1,6 @@
 [package]
 name = "relega-agent"
-description = "Durable AI Agent ReAct loop, Human-in-the-Loop (HITL) tool approval with !Sync Grant<ToolApproved>, Rasa CALM deterministic-first bridge, provider-agnostic LLM trait, budgets, and durable memory"
+description = "Durable AI Agent ReAct loop, Human-in-the-Loop (HITL) tool approval with !Sync Grant<ToolApproved>, CALM deterministic-first bridge, provider-agnostic LLM trait, budgets, and durable memory"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

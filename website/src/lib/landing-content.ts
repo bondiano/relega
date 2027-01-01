@@ -253,7 +253,7 @@ let tools = mcp.register_into(ToolRegistry::new()).register_hitl(
     },
 );`;
 
-const TIGERBEETLE_LEDGER_SNIPPET = `use relega_core::domain::Aggregate;
+const LEDGER_ACTOR_SNIPPET = `use relega_core::domain::Aggregate;
 
 #[derive(Clone, Default)]
 pub struct LedgerAccount {
@@ -383,7 +383,7 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
       {
         num: '02 /',
         title: 'АРХИТЕКТУРА И ТРАНЗАКЦИИ',
-        desc: 'Разбор слоёв, границ консенсуса и транзакционных акторов в духе TigerBeetle: двойная запись, холды и идемпотентность.',
+        desc: 'Разбор слоёв, границ консенсуса и транзакционных акторов двойной записи: балансы, холды и идемпотентность.',
         href: '/ru/atlas/',
         icon: 'ledger',
       },
@@ -455,13 +455,13 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
       },
       ledger: {
         plateCode: 'PLATE 02 · ТРАНЗАКЦИОННЫЕ АКТОРЫ',
-        title: 'Двойная запись, двухфазные холды и строгая сериализация — в духе TigerBeetle',
+        title: 'Двойная запись, двухфазные холды и строгая сериализация',
         lead: 'Чистый агрегат `Aggregate::decide → evolve` не знает о сети и БД. Каждый счёт или пользовательский ключ обрабатывается строго последовательно, а ошибки прав, зависимостей и лимитов отсекаются на `cargo build`.',
         plateCaption:
           'FIG. 06 — Механизм двойной записи: дебетовый и кредитовый цилиндры связаны атомарным поршнем decide → evolve со стопором коммита над последовательным WAL-журналом.',
         codeTitle: 'ledger_actor.rs',
         codeBadge: '#![no_std] · Aggregate',
-        code: TIGERBEETLE_LEDGER_SNIPPET,
+        code: LEDGER_ACTOR_SNIPPET,
         focusLines: [16, 18, 22, 29],
         plateTitle: 'Инварианты уровня компиляции и хранилища',
         plateLead: 'Никаких скрытых паник в рантайме и двойных списаний при повторе сетевого пакета:',
@@ -508,7 +508,7 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
           { num: '02', id: 'unique-ids', title: 'Уникальные ID при разрыве связи', badge: 'AP', concept: 'Почему общий счётчик ломается и как генерировать ID без координации' },
           { num: '03', id: 'broadcast', title: 'Рассылка, Gossip и заживление', badge: 'GOSSIP', concept: 'Как узлы доносят потерянные сообщения после восстановления разорванной сети' },
           { num: '04', id: 'g-counter', title: 'Бесконфликтный счётчик (CRDT)', badge: 'CRDT', concept: 'Почему «прочитай + 1 → запиши» теряет инкременты, а вектор max() сходится всегда' },
-          { num: '05', id: 'kafka-log', title: 'Реплицируемый журнал и Paxos', badge: 'PAXOS CP', concept: 'Почему меньшинство обязано отказать в записи ради единой истории смещений' },
+          { num: '05', id: 'replicated-log', title: 'Реплицируемый журнал и Paxos', badge: 'PAXOS CP', concept: 'Почему меньшинство обязано отказать в записи ради единой истории смещений' },
           { num: '06', id: 'transactions', title: 'Транзакции, CAP и уровни изоляции', badge: 'CAP', concept: 'Переключайте AP против CP и наблюдайте конфликты записей vs строгую сериализацию' },
         ],
       },
@@ -611,7 +611,7 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
         ],
         dossierTitle: 'Интерактивный разбор архитектуры',
         dossierLead:
-          'Изучите 4 слоя системы, инженерные подходы (FIFO vs замки, Sans-I/O, Outbox Unknown, Epoch Fencing) и живой стенд транзакционных акторов в духе TigerBeetle.',
+          'Изучите 4 слоя системы, инженерные подходы (FIFO vs замки, Sans-I/O, Outbox Unknown, Epoch Fencing) и живой стенд транзакционных акторов двойной записи.',
         dossierCta: 'Открыть раздел «Архитектура»',
         tlaNote:
           'Протоколы консенсуса, передачи владения и реконфигурации проверены TLA+/TLC (0 нарушений безопасности на >105M состояний) и 64-seed DST.',
@@ -647,7 +647,7 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
       {
         num: '02 /',
         title: 'ARCHITECTURE & LEDGERS',
-        desc: 'Deep layer & invariant breakdown plus TigerBeetle-style transactional actors: double-entry, two-phase holds, idempotency.',
+        desc: 'Deep layer & invariant breakdown plus transactional ledger actors: double-entry, two-phase holds, idempotency.',
         href: '/atlas/',
         icon: 'ledger',
       },
@@ -719,13 +719,13 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
       },
       ledger: {
         plateCode: 'PLATE 02 · TRANSACTIONAL ACTORS',
-        title: 'Double-entry transfers, two-phase holds, and strict serialization — TigerBeetle style',
+        title: 'Double-entry transfers, two-phase holds, and strict serialization',
         lead: 'Pure `Aggregate::decide → evolve` touches neither network nor disk. Every account or session key executes strictly in sequence, while missing deps, permissions, and limits fail at `cargo build`.',
         plateCaption:
           'FIG. 06 — Double-entry transfer cutaway: debit and credit brass vaults coupled through an atomic decide → evolve commit lock above an append-only WAL rail.',
         codeTitle: 'ledger_actor.rs',
         codeBadge: '#![no_std] · Aggregate',
-        code: TIGERBEETLE_LEDGER_SNIPPET,
+        code: LEDGER_ACTOR_SNIPPET,
         focusLines: [16, 18, 22, 29],
         plateTitle: 'Compile-time & durable storage invariants',
         plateLead: 'Eliminate runtime DI panics and duplicate debits across network retries:',
@@ -772,7 +772,7 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
           { num: '02', id: 'unique-ids', title: 'Unique IDs Across Partitions', badge: 'AP', concept: 'Why central counters stall on splits and how nodes mint IDs with zero coordination' },
           { num: '03', id: 'broadcast', title: 'Broadcast, Gossip & Healing', badge: 'GOSSIP', concept: 'How nodes buffer retries and reconcile diverged islands after links recover' },
           { num: '04', id: 'g-counter', title: 'Conflict-Free Counter (CRDT)', badge: 'CRDT', concept: 'Why naive read-add-write loses increments while per-node max() vectors always converge' },
-          { num: '05', id: 'kafka-log', title: 'Replicated Log & Paxos Quorum', badge: 'PAXOS CP', concept: 'Why a 2-node minority must refuse writes to keep log offsets strictly linearizable' },
+          { num: '05', id: 'replicated-log', title: 'Replicated Log & Paxos Quorum', badge: 'PAXOS CP', concept: 'Why a 2-node minority must refuse writes to keep log offsets strictly linearizable' },
           { num: '06', id: 'transactions', title: 'Transactions, CAP & Isolation', badge: 'CAP', concept: 'Toggle AP vs CP live to contrast split-brain write conflicts against strict serialization' },
         ],
       },
@@ -875,7 +875,7 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
         ],
         dossierTitle: 'Interactive Architecture Explorer',
         dossierLead:
-          'Inspect all four strata, engineering approaches (FIFO vs locks, Sans-I/O, Outbox Unknown, Epoch Fencing), and the TigerBeetle-inspired transactional actor workbench.',
+          'Inspect all four strata, engineering approaches (FIFO vs locks, Sans-I/O, Outbox Unknown, Epoch Fencing), and the interactive transactional actor workbench.',
         dossierCta: 'Open Architecture Explorer',
         tlaNote:
           'Consensus, ownership handoff, and reconfiguration protocols are model-checked with TLA+/TLC (0 safety violations across >105M states) and 64-seed DST.',

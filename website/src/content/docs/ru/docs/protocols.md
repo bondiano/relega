@@ -1,11 +1,11 @@
 ---
 title: "Протоколы агентов: AG-UI и A2A"
-description: "Подключение фронтендов React, Next.js и CopilotKit через SSE-поток AG-UI и межагентное взаимодействие по протоколу Agent2Agent (A2A)."
+description: "Подключение фронтендов React, Next.js и любых AG-UI клиентов через SSE-поток AG-UI и межагентное взаимодействие по протоколу Agent2Agent (A2A)."
 ---
 
 Наряду с [двунаправленным MCP](/relega/ru/docs/mcp/) Relega поддерживает два открытых протокола взаимодействия агентов:
 
-- **AG-UI (`relega-agent` с фичей `agui` / `relega` с фичей `agui`):** передаёт живые текстовые дельты, вызовы инструментов, снэпшоты состояния и карточки HITL по Server-Sent Events (`text/event-stream`) в любой интерфейс на React, Next.js или CopilotKit.
+- **AG-UI (`relega-agent` с фичей `agui` / `relega` с фичей `agui`):** передаёт живые текстовые дельты, вызовы инструментов, снэпшоты состояния и карточки HITL по Server-Sent Events (`text/event-stream`) в любой интерфейс на React, Next.js или с поддержкой AG-UI.
 - **A2A (`relega-a2a` / `relega` с фичей `a2a`):** публикует любой `DurableAgentRunner` в сети Agent2Agent (`GET /.well-known/agent.json`, `POST /a2a` JSON-RPC 2.0 и SSE) и подключает внешние A2A-агенты как типизированные инструменты `AgentTool`.
 
 ## Адаптер AG-UI SSE (`relega::agui`)

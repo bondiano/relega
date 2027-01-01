@@ -210,7 +210,7 @@ export const OBSERVER_CASES: ObserverCaseSpec[] = [
       shortTitle: 'Unknown Outbox',
       family: 'Durable',
       brief:
-        'A TCP reset interrupted a non-idempotent Stripe charge on `order:1042` after `EffectStatus::Claimed` was persisted. `MemoryDurableHost` marked the effect `EffectStatus::Unknown` and blocked dependent effects fail-closed. Stripe dashboard confirms the charge succeeded: reconcile it on `4:Durable`.',
+        'A TCP reset interrupted a non-idempotent payment gateway charge on `order:1042` after `EffectStatus::Claimed` was persisted. `MemoryDurableHost` marked the effect `EffectStatus::Unknown` and blocked dependent effects fail-closed. The payment gateway ledger confirms the charge succeeded: reconcile it on `4:Durable`.',
       goals: [
         { id: 'visit_durable', label: 'Open `4:Durable` and inspect `Unknown` Outbox Effects' },
         { id: 'reconcile_unknown', label: 'Reconcile `order:1042` with `ReconcileAction::ConfirmDelivered` (`r -> Enter`)' },
@@ -225,7 +225,7 @@ export const OBSERVER_CASES: ObserverCaseSpec[] = [
         { key: 'Enter', desc: 'Apply decision / jump actor' },
       ],
       rootCause: {
-        prompt: 'Why did Relega require manual `ConfirmDelivered` instead of automatically retrying the Stripe charge?',
+        prompt: 'Why did Relega require manual `ConfirmDelivered` instead of automatically retrying the payment charge?',
         options: [
           '`MemoryDurableHost` does not support retries',
           'The effect is non-idempotent and crashed after `Claimed`, so a blind retry risks double-charging the customer',
@@ -241,7 +241,7 @@ export const OBSERVER_CASES: ObserverCaseSpec[] = [
       shortTitle: 'Unknown Outbox',
       family: 'Durable',
       brief:
-        'Обрыв TCP прервал неидемпотентное списание Stripe по заказу `order:1042` уже после записи `EffectStatus::Claimed`. `MemoryDurableHost` перевёл эффект в `EffectStatus::Unknown` и заблокировал очередь fail-closed. По выписке Stripe платёж прошёл: закройте инцидент на экране `4:Durable`.',
+        'Обрыв TCP прервал неидемпотентное списание через платёжный шлюз по заказу `order:1042` уже после записи `EffectStatus::Claimed`. `MemoryDurableHost` перевёл эффект в `EffectStatus::Unknown` и заблокировал очередь fail-closed. По выписке платёжного шлюза платёж прошёл: закройте инцидент на экране `4:Durable`.',
       goals: [
         { id: 'visit_durable', label: 'Открыть `4:Durable` и изучить таблицу `Unknown` Outbox Effects' },
         { id: 'reconcile_unknown', label: 'Выполнить Reconcile -> `ReconcileAction::ConfirmDelivered` (`r -> Enter`)' },
@@ -256,7 +256,7 @@ export const OBSERVER_CASES: ObserverCaseSpec[] = [
         { key: 'Enter', desc: 'Применить / перейти к актору' },
       ],
       rootCause: {
-        prompt: 'Почему Relega потребовала ручного `ConfirmDelivered` вместо автоматического повтора запроса в Stripe?',
+        prompt: 'Почему Relega потребовала ручного `ConfirmDelivered` вместо автоматического повтора запроса в платёжный шлюз?',
         options: [
           '`MemoryDurableHost` не умеет повторять эффекты',
           'Эффект неидемпотентен и оборвался после `Claimed`; слепой повтор грозил двойным списанием',
