@@ -80,14 +80,9 @@ espup install --targets esp32 --toolchain-version 1.100.0.0 --skip-version-parse
 
 cargo +esp esp32
 cargo +esp room-esp32
+cargo +esp build --locked --release -p relega-cluster --target xtensa-esp32-none-elf -Zbuild-std=core,alloc
 cargo +esp build --locked --release -p relega-core --no-default-features --features cbor --target xtensa-esp32-none-elf -Zbuild-std=core,alloc
 cargo +esp build --locked --release -p relega-device --target xtensa-esp32-none-elf -Zbuild-std=core,alloc
-```
-
-Check `relega-cluster` separately. On Xtensa with toolchain `1.100.0.0`, LLVM can stop with `Cannot select` while optimizing this crate. In the [CI run](https://github.com/bondiano/relega/actions/runs/53174992970/job/164665462986), both examples above (`esp32` and `room-esp32`) built before this failure.
-
-```sh
-cargo +esp build --locked --release -p relega-cluster --target xtensa-esp32-none-elf -Zbuild-std=core,alloc
 ```
 
 ### Firmware dependency configuration
