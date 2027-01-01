@@ -7,8 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use pretty_assertions::assert_eq;
@@ -20,6 +18,7 @@ use relega_cluster_net::{
     ClusterEnvConfig, ClusterNode, NodeConfig, NodeTlsMaterial, PeerState, encode_pem_block,
 };
 use tempfile::TempDir;
+use tokio::sync::mpsc;
 use tokio::time::sleep;
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -137,40 +136,29 @@ async fn env_bootstrap_loads_per_pod_pem_certs_and_hot_rotates_ca_with_zero_drop
         }
     }
 
-    // Spawn continuous consensus workload across the entire CA1 -> CA1+CA2 -> CA2 rollover!
-    let stop = Arc::new(AtomicBool::new(false));
-    let committed = Arc::new(AtomicUsize::new(0));
-    let dropped = Arc::new(AtomicUsize::new(0));
+    // No consumer drains this chat. Keep the workload below the 16-entry inbox limit
+    // and pace rotation by real commits, not the host's fsync speed. The one-slot
+    // channel lets the next proposal run while we rotate, without racing to the end.
+    let (progress, mut commits) = mpsc::channel(1);
     let worker_node = n1.clone();
-    let stop_bg = Arc::clone(&stop);
-    let committed_bg = Arc::clone(&committed);
-    let dropped_bg = Arc::clone(&dropped);
     let workload = tokio::spawn(async move {
         let key = ChatKey::canonical(1, 1, "rot");
-        let mut req_id = 1_i64;
-        while !stop_bg.load(Ordering::Relaxed) {
-            match worker_node
-                .propose(
-                    0,
-                    Command::enqueue(key.clone(), req_id, format!("msg-{req_id}").into_bytes()),
-                    DEADLINE,
-                )
+        for seq in 1_u32..=8 {
+            let cmd = Command::enqueue(
+                key.clone(),
+                i64::from(seq),
+                format!("msg-{seq}").into_bytes(),
+            );
+            let outcome = worker_node
+                .propose(0, cmd, DEADLINE)
                 .await
-            {
-                Ok(Outcome::Admitted(_)) => {
-                    committed_bg.fetch_add(1, Ordering::Relaxed);
-                }
-                _ => {
-                    dropped_bg.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            req_id += 1;
-            sleep(Duration::from_millis(15)).await;
+                .expect("commit during mTLS rotation");
+            assert_eq!(outcome, Outcome::Admitted(u64::from(seq)));
+            progress.send(seq).await.expect("report committed proposal");
         }
     });
 
-    sleep(Duration::from_millis(120)).await;
-    assert!(committed.load(Ordering::Relaxed) > 0, "baseline proposals");
+    assert_eq!(commits.recv().await, Some(1), "baseline proposal");
 
     // Stage 1: Dual-CA bundle (CA1 + CA2) hot-reloaded on all 3 nodes without restart!
     let mut ca2_materials = BTreeMap::new();
@@ -185,6 +173,8 @@ async fn env_bootstrap_loads_per_pod_pem_certs_and_hot_rotates_ca_with_zero_drop
         ca2_materials.insert(id, mat_v2);
     }
 
+    assert_eq!(commits.recv().await, Some(2), "dual CA proposal");
+
     // Stage 2: Rotate leaf certs to CA2 (keeping dual CA1+CA2 trust) and roll connections!
     for node in [&n1, &n2, &n3] {
         let id = node.node_id();
@@ -196,7 +186,8 @@ async fn env_bootstrap_loads_per_pod_pem_certs_and_hot_rotates_ca_with_zero_drop
     n1.rotate_peer_connections();
     n2.rotate_peer_connections();
     n3.rotate_peer_connections();
-    sleep(Duration::from_millis(150)).await;
+    assert_eq!(commits.recv().await, Some(3), "CA2 leaf proposal");
+    assert_eq!(commits.recv().await, Some(4), "new connection proposal");
 
     // Fresh non-voting worker signed ONLY by CA2 connects seamlessly to live n1!
     let worker_v2_cfg = NodeConfig::worker(
@@ -213,10 +204,12 @@ async fn env_bootstrap_loads_per_pod_pem_certs_and_hot_rotates_ca_with_zero_drop
         .connect_peer(1, n1.listen_addr())
         .await
         .expect("CA2 worker must authenticate against live hot-rotated n1");
-    let _ = n4_v2
+    let view = n4_v2
         .read_chat_quorum(0, ChatKey::canonical(1, 1, "rot"), DEADLINE)
         .await
-        .expect("CA2 worker ReadIndex succeeds");
+        .expect("CA2 worker ReadIndex succeeds")
+        .expect("committed chat");
+    assert!(view.inbox.len() >= 4);
 
     // Stage 3: Retire CA1 completely (CA2-only trust store on disk via PEM hot-reload!).
     let ca2_pem = encode_pem_block("CERTIFICATE", &ca2.ca_der);
@@ -267,19 +260,10 @@ async fn env_bootstrap_loads_per_pod_pem_certs_and_hot_rotates_ca_with_zero_drop
         "retired CA1 peer must be rejected after CA1 retirement"
     );
 
-    sleep(Duration::from_millis(120)).await;
-    stop.store(true, Ordering::Relaxed);
+    for seq in 5..=8 {
+        assert_eq!(commits.recv().await, Some(seq), "CA2-only proposal");
+    }
     workload.await.expect("workload join");
-    assert!(
-        committed.load(Ordering::Relaxed) >= 5,
-        "expected continuous commits across rotation, got {}",
-        committed.load(Ordering::Relaxed)
-    );
-    assert_eq!(
-        dropped.load(Ordering::Relaxed),
-        0,
-        "zero consensus proposals may drop during hot mTLS cert & CA rotation"
-    );
 
     for n in [rogue, n4_v2, n1, n2, n3] {
         n.shutdown().await;
