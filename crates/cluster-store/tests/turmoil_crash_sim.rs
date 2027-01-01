@@ -245,6 +245,21 @@ impl ClusterFs for UnifiedCrashFs {
             .files
             .contains_key(path)
     }
+
+    fn list_dir(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
+        let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(g.files
+            .keys()
+            .filter(|p| p.parent() == Some(dir))
+            .cloned()
+            .collect())
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        g.files.remove(path);
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -373,12 +388,18 @@ fn open_crash_redb_store(
     shards: &[usize],
 ) -> Arc<RedbShardStore> {
     let first = shards[0];
+    let fs_factory = fs.clone();
     let store = RedbShardStore::open_with_backend(
         staging.join(format!("n{node_id}")),
         first,
         fs.redb_backend(PathBuf::from(format!("/sim/n{node_id}/shard_{first}.redb"))),
     )
-    .expect("open redb with crash backend");
+    .expect("open redb with crash backend")
+    .with_backend_factory(move |s| {
+        Ok(Box::new(
+            fs_factory.redb_backend(PathBuf::from(format!("/sim/n{node_id}/shard_{s}.redb"))),
+        ) as Box<dyn StorageBackend>)
+    });
     for &s in &shards[1..] {
         store
             .mount_shard_with_backend(

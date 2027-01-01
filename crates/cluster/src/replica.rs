@@ -35,6 +35,10 @@ struct SlotRound {
     replies: BTreeSet<NodeId>,
     timer: TimerId,
     rejected_by: Option<Ballot>,
+    /// Monotonic local sequence counter when this round was initiated (used to fence `cold_reads`).
+    started_seq: u64,
+    /// Monotonic local clock tick when `Accept` was transmitted (anchors opt-in `LeaderLease`).
+    sent_tick: u64,
 }
 
 impl SlotRound {
@@ -92,6 +96,14 @@ struct PendingRead {
     ballot: Ballot,
     at_slot: u64,
     acks: BTreeSet<NodeId>,
+    sent_tick: u64,
+}
+
+struct ColdRead {
+    read_id: ReadId,
+    /// Local sequence watermark at read arrival; only a leadership round initiated strictly
+    /// after `min_round_seq` may complete this cold read on commit.
+    min_round_seq: u64,
 }
 
 /// No dependent action escapes until the write has completed.
@@ -128,18 +140,35 @@ pub struct Replica {
     rounds: BTreeMap<u64, SlotRound>,
     /// Chosen slots awaiting contiguous `Commit` persistence (`slot == last_slot + 1`).
     decided_buffer: BTreeMap<u64, (ProposalId, Command, Option<NodeId>)>,
-    /// Proposals displaced by adopted values during Phase 1 recovery, re-submitted automatically.
+    /// Proposals whose `Accept` was already transmitted for a specific `slot`, parked when
+    /// an earlier pipelined slot triggers Phase-1 recovery. Only promoted to `displaced_local`
+    /// once `slot` itself commits with a *different* `ProposalId` (making double-commit across
+    /// two slots mathematically impossible).
+    pending_at_slot: BTreeMap<u64, (ProposalId, Command)>,
+    /// Proposals proven displaced at their original slot, re-submitted automatically.
     displaced_local: VecDeque<(ProposalId, Command)>,
     /// Pending quorum `ReadIndex` heartbeats awaiting acks.
     pending_reads: BTreeMap<ReadId, PendingRead>,
-    /// Reads queued before a `steady_ballot` exists (released after initial leadership barrier).
-    cold_reads: Vec<ReadId>,
+    /// Reads queued before a `steady_ballot` exists (released only by a fresh leadership round
+    /// initiated strictly after the read arrived).
+    cold_reads: Vec<ColdRead>,
     /// Confirmed reads waiting for local state machine to apply `at_slot`.
     ready_reads: Vec<(ReadId, u64)>,
     probes: probes::Checks,
     sequence: u64,
     proposal_seq: u64,
     halted: bool,
+    /// Monotonic local clock tick fed by [`Event::Tick`] (zero until first tick).
+    now_tick: u64,
+    /// Leader lease expiration tick anchored strictly to request `sent_tick`.
+    lease_until_tick: u64,
+    /// Highest slot anchored under the active leader lease.
+    lease_commit_slot: u64,
+    /// Follower-side election holdoff expiration tick preventing competing `Prepare` promises
+    /// while a steady leader's opt-in lease may still be active.
+    follower_lease_until: u64,
+    /// Leader node ID protected by `follower_lease_until`.
+    follower_lease_leader: Option<NodeId>,
     /// Volatile Multi-Paxos steady-state ballot established by a Phase 1 `Promise` quorum
     /// in the current voter configuration (reset on restart, conflict, Learn, or reconfig).
     steady_ballot: Option<Ballot>,
@@ -174,6 +203,7 @@ impl Replica {
             waiting: VecDeque::new(),
             rounds: BTreeMap::new(),
             decided_buffer: BTreeMap::new(),
+            pending_at_slot: BTreeMap::new(),
             displaced_local: VecDeque::new(),
             pending_reads: BTreeMap::new(),
             cold_reads: Vec::new(),
@@ -182,6 +212,11 @@ impl Replica {
             sequence: 0,
             proposal_seq: 0,
             halted: false,
+            now_tick: 0,
+            lease_until_tick: 0,
+            lease_commit_slot: 0,
+            follower_lease_until: 0,
+            follower_lease_leader: None,
             steady_ballot: None,
             last_steady_slot: 0,
             known_leader_hint: None,
@@ -207,6 +242,10 @@ impl Replica {
         self.rounds
             .values()
             .any(|r| r.local_client && r.original_id == proposal_id)
+            || self
+                .pending_at_slot
+                .values()
+                .any(|(pid, _)| *pid == proposal_id)
             || self
                 .displaced_local
                 .iter()
@@ -437,12 +476,16 @@ impl Replica {
                     self.pending = None;
                     self.rounds.clear();
                     self.decided_buffer.clear();
+                    self.pending_at_slot.clear();
                     self.displaced_local.clear();
                     self.pending_reads.clear();
                     self.cold_reads.clear();
                     self.ready_reads.clear();
                     self.probes.clear();
                     self.steady_ballot = None;
+                    self.lease_until_tick = 0;
+                    self.follower_lease_until = 0;
+                    self.follower_lease_leader = None;
                     out.push(Action::Halted);
                     return out;
                 }
@@ -459,7 +502,24 @@ impl Replica {
                 }
                 self.try_flush_commits(&mut out);
             }
-            Event::Tick(_) => return out,
+            Event::Tick(now) => {
+                if now > self.now_tick {
+                    let delta = now - self.now_tick;
+                    let had_prior_tick = self.now_tick > 0;
+                    self.now_tick = now;
+                    // Guard against VM/GC pauses or sudden clock jumps invalidating lease bounds.
+                    if had_prior_tick
+                        && let Some(lease) = self.config.leader_lease_ticks
+                        && lease > 0
+                        && delta >= lease
+                    {
+                        self.lease_until_tick = 0;
+                        self.follower_lease_until = 0;
+                        self.follower_lease_leader = None;
+                    }
+                }
+                return out;
+            }
             Event::Propose(command) => {
                 if !self.enqueue_proposal(None, command, &mut out) {
                     return out;
@@ -473,7 +533,11 @@ impl Replica {
                     return out;
                 }
             }
-            other => self.waiting.push_back(other),
+            other => {
+                if self.waiting.len() < self.config.max_waiting_events.max(1) {
+                    self.waiting.push_back(other);
+                }
+            }
         }
         while self.pending.is_none()
             && let Some(next) = self.waiting.pop_front()
@@ -499,6 +563,18 @@ impl Replica {
         command: Command,
         out: &mut Vec<Action>,
     ) -> bool {
+        if let Some(pid) = proposal_id
+            && (pid == ProposalId::ZERO || pid.worker != self.worker)
+        {
+            out.push(Action::Applied {
+                slot: self.last_slot(),
+                proposal_id: pid,
+                command,
+                outcome: Outcome::Rejected(Rejection::InvalidCommand),
+                local: true,
+            });
+            return false;
+        }
         if !command.is_valid_proposal() {
             out.push(Action::Applied {
                 slot: self.last_slot(),
@@ -510,11 +586,15 @@ impl Replica {
             return false;
         }
         if !self.can_vote()
+            || self.waiting.len() >= self.config.max_waiting_events.max(1)
             || (!matches!(command, Command::Recover { .. })
                 && !self.can_accept_proposal(command.is_reconfiguration()))
         {
             out.push(Action::Retry(command));
             return false;
+        }
+        if let Some(pid) = proposal_id {
+            self.proposal_seq = self.proposal_seq.max(pid.seq);
         }
         let queued = match proposal_id {
             Some(proposal_id) => Event::ProposeWithId {
@@ -585,7 +665,7 @@ impl Replica {
                     && target != self.worker.node
                     && self.machine.config().is_member(target)
                 {
-                    self.steady_ballot = None;
+                    self.clear_steady_leadership();
                     self.known_leader_hint = Some(target);
                     out.push(Action::Send {
                         to: target,
@@ -594,6 +674,7 @@ impl Replica {
                             target,
                         },
                     });
+                    out.push(Action::LeadershipTransferred { target });
                 }
             }
             Event::Tick(_) | Event::Persisted(_) | Event::StorageFailed(_) => {}
@@ -606,6 +687,17 @@ impl Replica {
         command: Command,
         out: &mut Vec<Action>,
     ) {
+        if prop_id == ProposalId::ZERO || prop_id.worker != self.worker {
+            out.push(Action::Applied {
+                slot: self.last_slot(),
+                proposal_id: prop_id,
+                command,
+                outcome: Outcome::Rejected(Rejection::InvalidCommand),
+                local: true,
+            });
+            return;
+        }
+        self.proposal_seq = self.proposal_seq.max(prop_id.seq);
         if !command.is_valid_proposal() {
             out.push(Action::Applied {
                 slot: self.last_slot(),
@@ -635,6 +727,14 @@ impl Replica {
         if !self.can_vote() {
             return;
         }
+        if self
+            .pending_reads
+            .len()
+            .saturating_add(self.cold_reads.len())
+            >= self.config.max_pending_reads.max(1)
+        {
+            return;
+        }
         if let Some(ballot) = self.steady_ballot
             && ballot.node == self.worker.node
             && self.disk.promised == Some(ballot)
@@ -645,11 +745,20 @@ impl Replica {
             // `at_slot = max(last_slot, last_steady_slot)` guarantees `ReadReady` never
             // returns a stale slot behind a pipelined in-flight commit.
             let at_slot = self.last_slot().max(self.last_steady_slot);
-            // A previous quorum cannot rule out a higher ballot on other voters.
-            // Every read needs fresh evidence, even if a legacy lease is configured.
+            if self.config.effective_follower_holdoff_ticks().is_some()
+                && self.now_tick > 0
+                && self.now_tick < self.lease_until_tick
+                && self.last_slot() >= at_slot
+                && at_slot >= self.lease_commit_slot
+            {
+                self.ready_reads.push((read_id, at_slot));
+                self.flush_ready_reads(out);
+                return;
+            }
             let mut acks = BTreeSet::new();
             acks.insert(self.worker.node);
             if self.machine.config().is_quorum(&acks) {
+                self.refresh_lease(self.now_tick, at_slot);
                 self.ready_reads.push((read_id, at_slot));
                 self.flush_ready_reads(out);
                 return;
@@ -660,6 +769,7 @@ impl Replica {
                     ballot,
                     at_slot,
                     acks,
+                    sent_tick: self.now_tick,
                 },
             );
             self.broadcast(
@@ -673,21 +783,62 @@ impl Replica {
             );
             return;
         }
-        // Cold voter without steady_ballot yet: trigger an internal leadership barrier and release
-        // all queued cold reads once committed (never emitting a spurious `local: true` completion).
-        self.cold_reads.push(read_id);
-        if self.rounds.is_empty() {
+        // Cold voter without steady_ballot yet: record the current local sequence watermark
+        // so ONLY a fresh leadership round initiated strictly after this read can release it.
+        let min_round_seq = self.sequence;
+        self.cold_reads.push(ColdRead {
+            read_id,
+            min_round_seq,
+        });
+        if self.rounds.is_empty() && self.decided_buffer.is_empty() {
             let prop_id = self.next_proposal_id();
             self.submit_verified_proposal(prop_id, Command::Barrier, false, 0, out);
         }
     }
 
+    fn refresh_lease(&mut self, sent_tick: u64, commit_slot: u64) {
+        if self.now_tick == 0 || sent_tick == 0 {
+            return;
+        }
+        if let Some(lease) = self.config.leader_lease_ticks
+            && lease > 0
+        {
+            // Anchor strictly to request `sent_tick` (NOT ACK receipt time) so delayed ACKs
+            // can never extend leadership past follower election-holdoff windows.
+            let candidate_until = sent_tick.saturating_add(lease);
+            if candidate_until > self.now_tick {
+                self.lease_until_tick = self.lease_until_tick.max(candidate_until);
+                self.lease_commit_slot = self.lease_commit_slot.max(commit_slot);
+            }
+        }
+    }
+
+    fn note_follower_leader_activity(&mut self, from: NodeId, ballot: Ballot) {
+        if from != self.worker.node
+            && self.can_vote()
+            && self.now_tick > 0
+            && self.machine.config().is_member(from)
+            && ballot.node == from
+            && let Some(holdoff) = self.config.effective_follower_holdoff_ticks()
+        {
+            self.follower_lease_until = self.now_tick.saturating_add(holdoff);
+            self.follower_lease_leader = Some(from);
+        }
+    }
+
     fn clear_steady_leadership(&mut self) {
         self.steady_ballot = None;
+        self.lease_until_tick = 0;
         if !self.pending_reads.is_empty() {
+            let min_round_seq = self.sequence;
             let displaced = mem::take(&mut self.pending_reads);
             for read_id in displaced.into_keys() {
-                self.cold_reads.push(read_id);
+                if self.cold_reads.len() < self.config.max_pending_reads.max(1) {
+                    self.cold_reads.push(ColdRead {
+                        read_id,
+                        min_round_seq,
+                    });
+                }
             }
         }
     }
@@ -701,12 +852,12 @@ impl Replica {
             && self.disk.promised == Some(ballot)
         {
             let pending = mem::take(&mut self.cold_reads);
-            for read_id in pending {
-                self.handle_read_index(read_id, out);
+            for cold in pending {
+                self.handle_read_index(cold.read_id, out);
             }
             return;
         }
-        if self.rounds.is_empty() {
+        if self.rounds.is_empty() && self.decided_buffer.is_empty() {
             let prop_id = self.next_proposal_id();
             self.submit_verified_proposal(prop_id, Command::Barrier, false, 0, out);
         }
@@ -777,6 +928,8 @@ impl Replica {
         {
             let slot = self.next_pipeline_slot();
             if !self.disk.accepted_window.contains_key(&slot) && slot > self.last_steady_slot {
+                self.sequence = self.sequence.saturating_add(1);
+                let started_seq = self.sequence;
                 self.last_steady_slot = slot;
                 self.rounds.insert(
                     slot,
@@ -793,6 +946,8 @@ impl Replica {
                         replies: BTreeSet::new(),
                         timer: TimerId(self.worker, 0),
                         rejected_by: None,
+                        started_seq,
+                        sent_tick: self.now_tick,
                     },
                 );
                 self.transmit_slot(slot, out);
@@ -810,17 +965,18 @@ impl Replica {
         let slot = self.slot();
         self.clear_steady_leadership();
         let seen = self.disk.promised.map_or(0, |b| b.counter);
-        let counter = self
-            .disk
-            .counter
-            .max(floor)
-            .max(seen)
-            .checked_add(1)
-            .expect("ballot exhausted");
+        let Some(counter) = self.disk.counter.max(floor).max(seen).checked_add(1) else {
+            if local_client {
+                out.push(Action::Retry(original));
+            }
+            return;
+        };
         let ballot = Ballot {
             counter,
             node: self.worker.node,
         };
+        self.sequence = self.sequence.saturating_add(1);
+        let started_seq = self.sequence;
         self.rounds.insert(
             slot,
             SlotRound {
@@ -835,6 +991,8 @@ impl Replica {
                 replies: BTreeSet::new(),
                 timer: TimerId(self.worker, 0),
                 rejected_by: None,
+                started_seq,
+                sent_tick: self.now_tick,
             },
         );
         self.persist(
@@ -855,6 +1013,7 @@ impl Replica {
         self.sequence = self.sequence.saturating_add(1);
         let id = TimerId(self.worker, self.sequence);
         round.timer = id;
+        round.sent_tick = self.now_tick;
         let request = round.request();
         self.broadcast(&request, true, out);
         let rank = self.machine.config().rank(self.worker.node).unwrap_or(0) as u64;
@@ -894,23 +1053,41 @@ impl Replica {
         }
         let rejected = self.rounds.get(&slot).and_then(|r| r.rejected_by);
         if let Some(higher) = rejected {
-            // Drop the invalidated steady pipeline and re-run Phase 1 Prepare for the lowest slot.
-            let Some(round) = self.rounds.remove(&slot) else {
-                return;
-            };
-            let rest: Vec<SlotRound> = mem::take(&mut self.rounds).into_values().collect();
-            for extra in rest {
-                if extra.local_client {
-                    out.push(Action::Retry(extra.original));
+            // Drop the invalidated steady pipeline and re-run Phase 1 Prepare strictly for
+            // `self.slot()`. NEVER pull a higher pipelined slot `k > self.slot()` down into
+            // `self.slot()` — its `Accept(k)` may already be persisted in a peer's
+            // `accepted_window[k]`, which would cause the same `ProposalId` to commit at both
+            // `self.slot()` and `k`!
+            let all_rounds: BTreeMap<u64, SlotRound> = mem::take(&mut self.rounds);
+            let target_slot = self.slot();
+            let mut driver_round = None;
+            for (r_slot, r) in all_rounds {
+                if r_slot == target_slot {
+                    driver_round = Some(r);
+                } else if r.local_client {
+                    self.pending_at_slot
+                        .entry(r_slot)
+                        .or_insert((r.original_id, r.original));
                 }
             }
-            self.submit_verified_proposal(
-                round.original_id,
-                round.original,
-                round.local_client,
-                higher.counter,
-                out,
-            );
+            if let Some(round) = driver_round {
+                self.submit_verified_proposal(
+                    round.original_id,
+                    round.original,
+                    round.local_client,
+                    higher.counter,
+                    out,
+                );
+            } else {
+                let prop_id = self.next_proposal_id();
+                self.submit_verified_proposal(
+                    prop_id,
+                    Command::Barrier,
+                    false,
+                    higher.counter,
+                    out,
+                );
+            }
         } else {
             self.transmit_slot(slot, out);
         }
@@ -939,24 +1116,34 @@ impl Replica {
                 read_id,
                 commit_slot,
             } => {
-                if self.can_vote()
-                    && self.machine.config().is_member(from)
-                    && ballot.node == from
-                    && self.disk.promised.is_none_or(|p| p <= *ballot)
-                {
-                    self.known_leader_hint = Some(from);
-                    out.push(Action::Send {
-                        to: from,
-                        message: Message::ReadHeartbeatAck {
-                            ballot: *ballot,
-                            read_id: *read_id,
-                        },
-                    });
-                    if *commit_slot > self.last_slot() {
+                if self.can_vote() && self.machine.config().is_member(from) && ballot.node == from {
+                    if let Some(promised) = self.disk.promised
+                        && promised > *ballot
+                    {
                         out.push(Action::Send {
                             to: from,
-                            message: Message::Sync { slot: self.slot() },
+                            message: Message::Reject {
+                                slot: *commit_slot,
+                                ballot: *ballot,
+                                promised,
+                            },
                         });
+                    } else {
+                        self.known_leader_hint = Some(from);
+                        self.note_follower_leader_activity(from, *ballot);
+                        out.push(Action::Send {
+                            to: from,
+                            message: Message::ReadHeartbeatAck {
+                                ballot: *ballot,
+                                read_id: *read_id,
+                            },
+                        });
+                        if *commit_slot > self.last_slot() {
+                            out.push(Action::Send {
+                                to: from,
+                                message: Message::Sync { slot: self.slot() },
+                            });
+                        }
                     }
                 }
                 return;
@@ -972,13 +1159,22 @@ impl Replica {
                     completed = self.pending_reads.remove(read_id);
                 }
                 if let Some(done) = completed {
+                    self.refresh_lease(done.sent_tick, done.at_slot);
                     self.ready_reads.push((*read_id, done.at_slot));
                     self.flush_ready_reads(out);
                 }
                 return;
             }
-            Message::TransferLeadership { target, .. } => {
-                if *target == self.worker.node && self.can_vote() && self.rounds.is_empty() {
+            Message::TransferLeadership {
+                from: sender,
+                target,
+            } => {
+                if *target == self.worker.node
+                    && *sender == from
+                    && self.machine.config().is_member(from)
+                    && self.can_vote()
+                    && self.rounds.is_empty()
+                {
                     let prop_id = self.next_proposal_id();
                     self.submit_verified_proposal(prop_id, Command::Barrier, false, 0, out);
                 }
@@ -1094,10 +1290,13 @@ impl Replica {
                         && !was_quorum
                         && self.machine.config().is_quorum(&round.replies)
                     {
-                        chosen = Some((*proposal_id, command.clone()));
+                        chosen = Some((*proposal_id, command.clone(), round.sent_tick));
                     }
                 }
-                if let Some((prop_id, cmd)) = chosen {
+                if let Some((prop_id, cmd, sent_tick)) = chosen {
+                    if self.steady_ballot == Some(ballot) {
+                        self.refresh_lease(sent_tick, slot);
+                    }
                     self.decided_buffer
                         .entry(slot)
                         .or_insert((prop_id, cmd, None));
@@ -1109,6 +1308,9 @@ impl Replica {
                 ballot,
                 promised,
             } => {
+                if promised.counter == u64::MAX {
+                    return;
+                }
                 let mut invalidated = false;
                 if let Some(round) = self.rounds.get_mut(&slot)
                     && round.ballot == ballot
@@ -1117,9 +1319,13 @@ impl Replica {
                     round.rejected_by = round.rejected_by.max(Some(promised));
                     invalidated = true;
                 }
+                if self.steady_ballot == Some(ballot) && promised > ballot {
+                    invalidated = true;
+                }
                 if invalidated {
                     self.clear_steady_leadership();
                     self.known_leader_hint = Some(promised.node);
+                    self.pump_cold_reads(out);
                 }
             }
             Message::Probe(_)
@@ -1144,36 +1350,61 @@ impl Replica {
         if adopted.is_empty() {
             let prop_id = first_round.original_id;
             let cmd = first_round.original.clone();
+            let is_reconfig = cmd.is_reconfiguration();
             first_round.phase = RoundPhase::Voting {
                 proposal_id: prop_id,
                 command: cmd,
             };
             first_round.replies.clear();
             self.rounds.insert(first_slot, first_round);
-            self.steady_ballot = Some(ballot);
+            if is_reconfig {
+                self.steady_ballot = None;
+            } else {
+                self.steady_ballot = Some(ballot);
+            }
             self.last_steady_slot = first_slot;
             self.transmit_slot(first_slot, out);
             return;
         }
 
-        // Adopt every previously accepted slot `>= first_slot`, filling any intermediate
-        // holes with `Command::Barrier` so the steady-state prefix has zero gaps.
+        // Adopt previously accepted slots `>= first_slot`, filling intermediate holes with
+        // `Command::Barrier`. Enforce a strict Joint Consensus pipeline barrier: stop
+        // immediately after the first reconfiguration slot `r` so slots `> r` are never
+        // voted or decided under the pre-reconfiguration `VoterConfig`.
         let max_slot = adopted.keys().next_back().copied().unwrap_or(first_slot);
         let original_id = first_round.original_id;
         let original_cmd = first_round.original;
         let original_is_local = first_round.local_client;
+        let started_seq = first_round.started_seq;
         let mut original_matched = false;
+        let mut saw_reconfig = false;
+        let mut last_adopted_slot = first_slot;
         let mut slots_to_send = Vec::new();
         for s in first_slot..=max_slot {
             let (prop_id, cmd, slot_is_local) = if let Some((_, p_id, c)) = adopted.get(&s) {
-                let matched = original_is_local && *p_id == original_id;
-                if matched {
+                let matched_original = original_is_local && *p_id == original_id;
+                if matched_original {
                     original_matched = true;
                 }
-                (*p_id, c.clone(), matched)
+                let matched_parked = !matched_original
+                    && self
+                        .pending_at_slot
+                        .get(&s)
+                        .is_some_and(|(parked_id, _)| parked_id == p_id)
+                    && self.pending_at_slot.remove(&s).is_some();
+                let matched_displaced = !matched_original
+                    && !matched_parked
+                    && p_id.worker == self.worker
+                    && self.take_displaced_by_id(*p_id);
+                (
+                    *p_id,
+                    c.clone(),
+                    matched_original || matched_parked || matched_displaced,
+                )
             } else {
                 (self.next_proposal_id(), Command::Barrier, false)
             };
+            let is_reconfig = cmd.is_reconfiguration();
             self.rounds.insert(
                 s,
                 SlotRound {
@@ -1189,15 +1420,30 @@ impl Replica {
                     replies: BTreeSet::new(),
                     timer: TimerId(self.worker, 0),
                     rejected_by: None,
+                    started_seq,
+                    sent_tick: self.now_tick,
                 },
             );
             slots_to_send.push(s);
+            last_adopted_slot = s;
+            if is_reconfig {
+                saw_reconfig = true;
+                break;
+            }
         }
         if original_is_local && !original_matched {
-            self.displaced_local.push_back((original_id, original_cmd));
+            if self.displaced_local.len() < self.config.max_displaced_local.max(1) {
+                self.displaced_local.push_back((original_id, original_cmd));
+            } else {
+                out.push(Action::Retry(original_cmd));
+            }
         }
-        self.steady_ballot = Some(ballot);
-        self.last_steady_slot = max_slot;
+        if saw_reconfig {
+            self.steady_ballot = None;
+        } else {
+            self.steady_ballot = Some(ballot);
+        }
+        self.last_steady_slot = last_adopted_slot;
         for s in slots_to_send {
             self.transmit_slot(s, out);
         }
@@ -1261,7 +1507,23 @@ impl Replica {
     }
 
     fn vote_prepare(&mut self, from: NodeId, slot: u64, ballot: Ballot, out: &mut Vec<Action>) {
-        if !self.can_vote() || !self.machine.config().is_member(from) || ballot.node != from {
+        if !self.can_vote()
+            || !self.machine.config().is_member(from)
+            || ballot.node != from
+            || ballot.counter == u64::MAX
+        {
+            return;
+        }
+        // Opt-in LeaderLease follower election holdoff: refuse competing Prepare attempts
+        // while an active steady leader's drift-bounded lease window may still be valid.
+        if from != self.worker.node
+            && self.config.effective_follower_holdoff_ticks().is_some()
+            && self.now_tick > 0
+            && self.now_tick < self.follower_lease_until
+            && self
+                .follower_lease_leader
+                .is_some_and(|leader| leader != from)
+        {
             return;
         }
         if let Some(promised) = self.disk.promised
@@ -1321,7 +1583,11 @@ impl Replica {
         command: Command,
         out: &mut Vec<Action>,
     ) {
-        if !self.can_vote() || !self.machine.config().is_member(from) || ballot.node != from {
+        if !self.can_vote()
+            || !self.machine.config().is_member(from)
+            || ballot.node != from
+            || ballot.counter == u64::MAX
+        {
             return;
         }
         if let Some(promised) = self.disk.promised
@@ -1337,6 +1603,7 @@ impl Replica {
             });
             return;
         }
+        self.note_follower_leader_activity(from, ballot);
         if self.steady_ballot.is_some_and(|sb| ballot > sb) {
             self.clear_steady_leadership();
         }
@@ -1436,6 +1703,15 @@ impl Replica {
             return;
         }
         self.clear_steady_leadership();
+        // Preserve durable votes for future slots strictly above `snapshot.base_slot` so
+        // persisting `ReplaceImage` + truncating `.wal` on disk can never erase a Paxos vote!
+        let retained_window: BTreeMap<u64, (Ballot, ProposalId, Command)> = self
+            .disk
+            .accepted_window
+            .iter()
+            .filter(|(slot, _)| **slot > snapshot.base_slot)
+            .map(|(slot, entry)| (*slot, entry.clone()))
+            .collect();
         let state = Durable {
             node: self.disk.node,
             base_slot: snapshot.base_slot,
@@ -1450,7 +1726,7 @@ impl Replica {
             log_proposals: Vec::new(),
             counter: self.disk.counter,
             promised: self.disk.promised,
-            accepted_window: BTreeMap::new(),
+            accepted_window: retained_window,
         };
         self.persist(
             WalDelta::ReplaceImage(state),
@@ -1464,15 +1740,45 @@ impl Replica {
         let cutoff = self.last_slot();
         self.decided_buffer.retain(|&s, _| s > cutoff);
         let displaced: Vec<SlotRound> = mem::take(&mut self.rounds).into_values().collect();
+        out.push(Action::SnapshotInstalled {
+            base_slot: cutoff,
+            from,
+            config_version: self.machine.config_version(),
+        });
         out.push(Action::Send {
             to: from,
             message: Message::Sync { slot: self.slot() },
         });
+        let skipped_slots: Vec<u64> = self
+            .pending_at_slot
+            .range(..=cutoff)
+            .map(|(s, _)| *s)
+            .collect();
+        for s in skipped_slots {
+            if let Some((pid, cmd)) = self.pending_at_slot.remove(&s)
+                && cmd.is_idempotent_across_snapshot()
+            {
+                if self.can_vote()
+                    && self.displaced_local.len() < self.config.max_displaced_local.max(1)
+                {
+                    self.displaced_local.push_back((pid, cmd));
+                } else {
+                    out.push(Action::Retry(cmd));
+                }
+            }
+        }
         for round in displaced {
             if !round.local_client {
                 continue;
             }
-            if self.can_vote() {
+            // Non-idempotent commands (`OpaqueLog`) whose slot fell inside `<= cutoff` may
+            // already be folded into the snapshot; do not blindly re-commit them!
+            if round.slot <= cutoff && !round.original.is_idempotent_across_snapshot() {
+                continue;
+            }
+            if self.can_vote()
+                && self.displaced_local.len() < self.config.max_displaced_local.max(1)
+            {
                 self.displaced_local
                     .push_back((round.original_id, round.original));
             } else {
@@ -1502,10 +1808,17 @@ impl Replica {
         }
 
         let completed_round = self.rounds.remove(&slot);
-        let local = completed_round.as_ref().is_some_and(|r| {
+        let parked_at_slot = self.pending_at_slot.remove(&slot);
+        let matched_round = completed_round.as_ref().is_some_and(|r| {
             r.local_client && r.original_id == entry_prop_id && entry_prop_id != ProposalId::ZERO
-        }) || (entry_prop_id.worker == self.worker
-            && self.take_displaced_by_id(entry_prop_id));
+        });
+        let matched_parked = parked_at_slot
+            .as_ref()
+            .is_some_and(|(pid, _)| *pid == entry_prop_id && entry_prop_id != ProposalId::ZERO);
+        let removed_displaced = entry_prop_id != ProposalId::ZERO
+            && entry_prop_id.worker == self.worker
+            && self.take_displaced_by_id(entry_prop_id);
+        let local = matched_round || matched_parked || removed_displaced;
 
         out.push(Action::Applied {
             slot,
@@ -1515,14 +1828,67 @@ impl Replica {
             local,
         });
 
-        // Release cold reads once a leadership slot commits on this voter.
-        if !self.cold_reads.is_empty() && learned_from.is_none() {
-            for read_id in self.cold_reads.drain(..) {
-                self.ready_reads.push((read_id, slot));
+        self.release_cold_reads_on_commit(slot, learned_from, completed_round.as_ref(), out);
+        self.propagate_applied_slot(
+            slot,
+            entry_prop_id,
+            &command,
+            learned_from,
+            prev_voters,
+            out,
+        );
+        self.requeue_displaced_after_apply(
+            parked_at_slot,
+            matched_parked,
+            completed_round,
+            local,
+            out,
+        );
+
+        if cfg_changed {
+            self.handle_post_apply_reconfig(out);
+        }
+
+        self.pump_displaced(out);
+        self.pump_cold_reads(out);
+    }
+
+    fn release_cold_reads_on_commit(
+        &mut self,
+        slot: u64,
+        learned_from: Option<NodeId>,
+        completed_round: Option<&SlotRound>,
+        out: &mut Vec<Action>,
+    ) {
+        // Release ONLY cold reads whose arrival watermark predates the leadership round that
+        // just committed locally (preventing pre-existing delayed commits from serving stale reads).
+        if !self.cold_reads.is_empty()
+            && learned_from.is_none()
+            && let Some(round) = completed_round
+        {
+            let round_seq = round.started_seq;
+            let mut still_cold = Vec::new();
+            for cold in self.cold_reads.drain(..) {
+                if round_seq > cold.min_round_seq {
+                    self.ready_reads.push((cold.read_id, slot));
+                } else {
+                    still_cold.push(cold);
+                }
             }
+            self.cold_reads = still_cold;
         }
         self.flush_ready_reads(out);
+    }
 
+    fn propagate_applied_slot(
+        &self,
+        slot: u64,
+        entry_prop_id: ProposalId,
+        command: &Command,
+        learned_from: Option<NodeId>,
+        mut targets: Vec<NodeId>,
+        out: &mut Vec<Action>,
+    ) {
         if let Some(to) = learned_from {
             if !self.decided_buffer.contains_key(&self.slot()) {
                 out.push(Action::Send {
@@ -1531,7 +1897,6 @@ impl Replica {
                 });
             }
         } else {
-            let mut targets = prev_voters;
             for node in self.machine.config().all_voters() {
                 if !targets.contains(&node) {
                     targets.push(node);
@@ -1550,36 +1915,69 @@ impl Replica {
                 }
             }
         }
+    }
+
+    fn requeue_displaced_after_apply(
+        &mut self,
+        parked_at_slot: Option<(ProposalId, Command)>,
+        matched_parked: bool,
+        completed_round: Option<SlotRound>,
+        local: bool,
+        out: &mut Vec<Action>,
+    ) {
+        if let Some((pid, cmd)) = parked_at_slot
+            && !matched_parked
+        {
+            if self.can_vote()
+                && self.displaced_local.len() < self.config.max_displaced_local.max(1)
+            {
+                self.displaced_local.push_back((pid, cmd));
+            } else {
+                out.push(Action::Retry(cmd));
+            }
+        }
 
         if let Some(round) = completed_round
             && !local
             && round.local_client
         {
-            if self.can_vote() {
+            if self.can_vote()
+                && self.displaced_local.len() < self.config.max_displaced_local.max(1)
+            {
                 self.displaced_local
                     .push_back((round.original_id, round.original));
             } else {
                 out.push(Action::Retry(round.original));
             }
         }
+    }
 
-        if cfg_changed {
-            self.reevaluate_probes_after_reconfig(out);
-            if !self.can_vote() {
-                let evicted: Vec<SlotRound> = mem::take(&mut self.rounds).into_values().collect();
-                for r in evicted {
-                    if r.local_client {
-                        out.push(Action::Retry(r.original));
-                    }
-                }
-                while let Some((_, cmd)) = self.displaced_local.pop_front() {
-                    out.push(Action::Retry(cmd));
+    fn handle_post_apply_reconfig(&mut self, out: &mut Vec<Action>) {
+        self.reevaluate_probes_after_reconfig(out);
+        // Any remaining round started under the old VoterConfig MUST be cleared so it
+        // cannot collect votes across a configuration boundary.
+        let stale_rounds: Vec<SlotRound> = mem::take(&mut self.rounds).into_values().collect();
+        for r in stale_rounds {
+            if r.local_client {
+                if self.can_vote() {
+                    self.pending_at_slot
+                        .entry(r.slot)
+                        .or_insert((r.original_id, r.original));
+                } else {
+                    out.push(Action::Retry(r.original));
                 }
             }
         }
-
-        self.pump_displaced(out);
-        self.pump_cold_reads(out);
+        if !self.can_vote() {
+            for (_, (_, cmd)) in mem::take(&mut self.pending_at_slot) {
+                out.push(Action::Retry(cmd));
+            }
+            while let Some((_, cmd)) = self.displaced_local.pop_front() {
+                out.push(Action::Retry(cmd));
+            }
+            self.pending_reads.clear();
+            self.cold_reads.clear();
+        }
     }
 
     fn take_displaced_by_id(&mut self, id: ProposalId) -> bool {
@@ -1592,19 +1990,48 @@ impl Replica {
     }
 
     fn pump_displaced(&mut self, out: &mut Vec<Action>) {
+        let mut deferred = VecDeque::new();
         while self.pending.is_none()
-            && let Some((prop_id, cmd)) = self.displaced_local.front().cloned()
+            && let Some((prop_id, cmd)) = self.displaced_local.pop_front()
         {
             if !self.can_vote() {
-                let _ = self.displaced_local.pop_front();
                 out.push(Action::Retry(cmd));
                 continue;
             }
+            // If this ProposalId is already decided or actively voting in another slot,
+            // keep it parked until that slot commits so we never commit the same ProposalId twice!
+            let already_tracked = self.decided_buffer.values().any(|(p, _, _)| *p == prop_id)
+                || self.rounds.values().any(|r| {
+                    r.original_id == prop_id
+                        || matches!(&r.phase, RoundPhase::Voting { proposal_id, .. } if *proposal_id == prop_id)
+                });
+            if already_tracked {
+                deferred.push_back((prop_id, cmd));
+                continue;
+            }
             if !self.can_accept_proposal(cmd.is_reconfiguration()) {
+                deferred.push_back((prop_id, cmd));
                 break;
             }
-            let _ = self.displaced_local.pop_front();
             self.submit_verified_proposal(prop_id, cmd, true, 0, out);
+        }
+        while let Some(item) = deferred.pop_back() {
+            self.displaced_local.push_front(item);
+        }
+        // Liveness for `pending_at_slot`: once `next_slot == self.slot()` becomes the
+        // front undecided slot with no active rounds, drive it at its exact original slot!
+        if self.pending.is_none()
+            && self.rounds.is_empty()
+            && self.decided_buffer.is_empty()
+            && self.can_vote()
+            && let Some(&parked_slot) = self.pending_at_slot.keys().next()
+            && parked_slot == self.slot()
+            && let Some((pid, cmd)) = self.pending_at_slot.remove(&parked_slot)
+        {
+            if self.last_steady_slot >= parked_slot {
+                self.clear_steady_leadership();
+            }
+            self.submit_verified_proposal(pid, cmd, true, 0, out);
         }
     }
 }

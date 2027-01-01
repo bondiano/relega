@@ -50,6 +50,13 @@ pub struct PeerRecord {
     pub free_capacity: u32,
     /// Advertised program / codec capabilities (no tokens or message bodies).
     pub capabilities: Vec<String>,
+    /// Availability zone / rack label for failure-domain-aware placement (Wire v4).
+    #[serde(default)]
+    pub zone: String,
+    /// Monotonic local/gossiped address epoch distinguishing DNS IP updates without bumping
+    /// a remote peer's SWIM `incarnation` (Wire v4).
+    #[serde(default)]
+    pub addr_epoch: u64,
 }
 
 /// Compute the 0..255 logical shard index per `docs/decisions/proposed/architecture/distributed-chats.md`.
@@ -88,6 +95,21 @@ pub fn rank_candidates(
     peers: &[PeerRecord],
     required_capability: Option<&str>,
 ) -> Vec<PeerRecord> {
+    rank_candidates_zone_aware(key, peers, required_capability, None)
+}
+
+/// Rank eligible live candidates for `key` with optional failure-domain (availability zone/rack)
+/// spread: when `avoid_zone` is `Some(z)` and `!z.is_empty()`, healthy `Alive` peers in a
+/// different non-empty zone are ranked ahead of peers sharing `avoid_zone`, while preserving
+/// deterministic HRW order within each tier.
+#[must_use]
+pub fn rank_candidates_zone_aware(
+    key: &str,
+    peers: &[PeerRecord],
+    required_capability: Option<&str>,
+    avoid_zone: Option<&str>,
+) -> Vec<PeerRecord> {
+    let avoid = avoid_zone.filter(|z| !z.is_empty());
     let mut eligible: Vec<(PeerRecord, [u8; 32])> = peers
         .iter()
         .filter(|peer| {
@@ -101,8 +123,11 @@ pub fn rank_candidates(
         })
         .collect();
     eligible.sort_by(|(pa, sa), (pb, sb)| {
+        let za = u8::from(avoid.is_some_and(|z| !pa.zone.is_empty() && pa.zone == z));
+        let zb = u8::from(avoid.is_some_and(|z| !pb.zone.is_empty() && pb.zone == z));
         state_rank(pa.state)
             .cmp(&state_rank(pb.state))
+            .then_with(|| za.cmp(&zb))
             .then_with(|| sb.cmp(sa))
             .then_with(|| pa.node_id.cmp(&pb.node_id))
     });
@@ -245,24 +270,32 @@ impl Membership {
         map.insert(0, (next_ver, voters));
     }
 
-    /// Merge one peer announcement respecting `boot_id`, SWIM `incarnation`, and
+    /// Merge one peer announcement respecting `boot_id`, SWIM `incarnation`, `addr_epoch`, and
     /// state precedence (`Dead` > `Draining` > `Suspect` > `Alive` at equal incarnation).
     ///
-    /// If another node reports `self` as `Suspect` or `Dead` while we are `Alive`,
-    /// increments `self`'s incarnation to refute false suspicion/death.
-    pub fn merge_peer(&self, incoming: PeerRecord) -> bool {
+    /// If another node reports any conflicting state or metadata for `self` (such as false
+    /// `Suspect`/`Dead` or stale capacity/zone/addr at `>= self.incarnation`), increments
+    /// `self`'s incarnation to refute it authoritatively.
+    pub fn merge_peer(&self, mut incoming: PeerRecord) -> bool {
         let mut map = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
         if incoming.node_id == self.self_node {
-            if matches!(incoming.state, PeerState::Suspect | PeerState::Dead)
-                && let Some(me) = map.get_mut(&self.self_node)
-                && me.state == PeerState::Alive
-            {
-                me.incarnation = me.incarnation.max(incoming.incarnation).saturating_add(1);
-                return true;
+            if let Some(me) = map.get_mut(&self.self_node) {
+                let conflicting_state = incoming.state != me.state
+                    && (matches!(incoming.state, PeerState::Suspect | PeerState::Dead)
+                        || incoming.incarnation >= me.incarnation);
+                let conflicting_meta = incoming.incarnation >= me.incarnation
+                    && (incoming.free_capacity != me.free_capacity
+                        || incoming.addr != me.addr
+                        || (!incoming.zone.is_empty() && incoming.zone != me.zone)
+                        || incoming.role != me.role);
+                if conflicting_state || conflicting_meta {
+                    me.incarnation = me.incarnation.max(incoming.incarnation).saturating_add(1);
+                    return true;
+                }
             }
             return false;
         }
-        match map.get(&incoming.node_id) {
+        match map.get_mut(&incoming.node_id) {
             None => {
                 map.insert(incoming.node_id, incoming);
                 true
@@ -273,8 +306,28 @@ impl Membership {
                     && (incoming.incarnation > existing.incarnation
                         || (incoming.incarnation == existing.incarnation
                             && state_rank(incoming.state) > state_rank(existing.state)));
-                if newer_boot || same_boot_newer_inc {
-                    map.insert(incoming.node_id, incoming);
+                if newer_boot {
+                    if incoming.addr_epoch < existing.addr_epoch && incoming.addr == existing.addr {
+                        incoming.addr_epoch = existing.addr_epoch;
+                    }
+                    *existing = incoming;
+                    true
+                } else if same_boot_newer_inc {
+                    // Preserve fresher DNS-resolved socket address when `addr_epoch` is newer.
+                    if existing.addr_epoch > incoming.addr_epoch {
+                        incoming.addr = existing.addr;
+                        incoming.addr_epoch = existing.addr_epoch;
+                    }
+                    if incoming.zone.is_empty() && !existing.zone.is_empty() {
+                        incoming.zone.clone_from(&existing.zone);
+                    }
+                    *existing = incoming;
+                    true
+                } else if incoming.boot_id == existing.boot_id
+                    && incoming.addr_epoch > existing.addr_epoch
+                {
+                    existing.addr = incoming.addr;
+                    existing.addr_epoch = incoming.addr_epoch;
                     true
                 } else {
                     false
@@ -343,21 +396,26 @@ impl Membership {
         None
     }
 
-    /// Mark a `Suspect` (or `Alive`) peer `Dead` once the SWIM suspicion timeout expires.
+    /// Mark a `Suspect`, `Alive`, or `Draining` peer `Dead` once the SWIM suspicion timeout expires.
     pub fn mark_dead(&self, node_id: NodeId) -> Option<PeerRecord> {
         if node_id == self.self_node {
             return None;
         }
         let mut map = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
         let peer = map.get_mut(&node_id)?;
-        if matches!(peer.state, PeerState::Alive | PeerState::Suspect) {
+        if matches!(
+            peer.state,
+            PeerState::Alive | PeerState::Suspect | PeerState::Draining
+        ) {
             peer.state = PeerState::Dead;
             return Some(peer.clone());
         }
         None
     }
 
-    /// Mark a responsive peer `Alive` again (bumping incarnation if it was `Suspect`/`Dead`).
+    /// Mark a responsive peer `Alive` again WITHOUT mutating the remote peer's `incarnation`
+    /// (only a node itself may increment its own SWIM incarnation, otherwise local bumps would
+    /// cause future `Draining` or refutation gossip from that peer to be dropped as stale!).
     pub fn mark_alive(&self, node_id: NodeId) -> Option<PeerRecord> {
         if node_id == self.self_node {
             return None;
@@ -366,7 +424,6 @@ impl Membership {
         let peer = map.get_mut(&node_id)?;
         if matches!(peer.state, PeerState::Suspect | PeerState::Dead) {
             peer.state = PeerState::Alive;
-            peer.incarnation = peer.incarnation.saturating_add(1);
             return Some(peer.clone());
         }
         None
@@ -437,8 +494,9 @@ impl Membership {
     }
 
     /// Update a remote peer's reachable socket address (for example after DNS re-resolution
-    /// observes a restarted pod IP), bumping `incarnation` so stale SWIM gossip carrying the
-    /// old IP cannot overwrite the fresh address.
+    /// observes a restarted pod IP), bumping `addr_epoch` (NOT `incarnation`!) so stale SWIM
+    /// gossip carrying the old IP cannot overwrite the fresh address without poisoning the
+    /// remote peer's SWIM incarnation number.
     pub(crate) fn update_peer_addr(&self, node_id: NodeId, addr: SocketAddr) -> PeerAddrChange {
         if node_id == self.self_node {
             return PeerAddrChange::Unchanged;
@@ -450,7 +508,7 @@ impl Membership {
             Some(existing) => {
                 let previous = existing.addr;
                 existing.addr = addr;
-                existing.incarnation = existing.incarnation.saturating_add(1);
+                existing.addr_epoch = existing.addr_epoch.saturating_add(1);
                 PeerAddrChange::Changed(previous)
             }
             None => {
@@ -469,6 +527,8 @@ impl Membership {
                         incarnation: 0,
                         free_capacity: 100,
                         capabilities: Vec::new(),
+                        zone: String::new(),
+                        addr_epoch: 1,
                     },
                 );
                 PeerAddrChange::Added
@@ -515,6 +575,8 @@ mod tests {
             incarnation: 1,
             free_capacity: 10,
             capabilities: vec!["profile/v1".into()],
+            zone: String::new(),
+            addr_epoch: 0,
         };
         let membership = Membership::new(self_rec.clone(), [1, 2, 3]);
         let suspect = PeerRecord {
@@ -539,6 +601,8 @@ mod tests {
             incarnation: 1,
             free_capacity: 10,
             capabilities: Vec::new(),
+            zone: String::new(),
+            addr_epoch: 0,
         };
         let membership = Membership::new(self_rec, [1, 2, 3]);
         assert_eq!(membership.voters_for_shard(0), vec![1, 2, 3]);
@@ -571,6 +635,8 @@ mod tests {
             incarnation: 1,
             free_capacity: 64,
             capabilities: Vec::new(),
+            zone: String::new(),
+            addr_epoch: 0,
         };
         let observer_rec = PeerRecord {
             node_id: 2,
@@ -581,6 +647,8 @@ mod tests {
             incarnation: 1,
             free_capacity: 64,
             capabilities: Vec::new(),
+            zone: String::new(),
+            addr_epoch: 0,
         };
         let node1 = Membership::new(self_rec, [1, 2, 3]);
         let node2 = Membership::new(observer_rec, [1, 2, 3]);
@@ -622,6 +690,8 @@ mod tests {
             incarnation: 1,
             free_capacity: 64,
             capabilities: Vec::new(),
+            zone: String::new(),
+            addr_epoch: 0,
         };
         let membership = Membership::new(self_rec, [1, 2, 3]);
 
@@ -646,7 +716,8 @@ mod tests {
             PeerAddrChange::Unchanged
         );
 
-        // Existing peer with higher boot_id/incarnation still gets its address updated by DNS.
+        // Existing peer with higher boot_id/incarnation still gets its address updated by DNS
+        // via `addr_epoch` WITHOUT mutating peer 2's authoritative SWIM `incarnation`!
         assert!(membership.merge_peer(PeerRecord {
             node_id: 2,
             boot_id: 5,
@@ -656,6 +727,8 @@ mod tests {
             incarnation: 3,
             free_capacity: 42,
             capabilities: vec!["profile/v1".into()],
+            zone: String::from("az-a"),
+            addr_epoch: 0,
         }));
         let v2_new: SocketAddr = "127.0.0.1:7102".parse().expect("v2 new");
         assert_eq!(
@@ -669,10 +742,12 @@ mod tests {
             .find(|p| p.node_id == 2)
             .expect("peer 2");
         assert_eq!(rec.boot_id, 5);
-        assert_eq!(rec.incarnation, 4);
+        assert_eq!(rec.incarnation, 3);
+        assert!(rec.addr_epoch >= 2);
         assert_eq!(rec.free_capacity, 42);
 
-        // Stale gossip with the old incarnation and old IP must NOT revert the DNS-updated IP.
+        // Stale gossip with the old incarnation and old IP must NOT revert the DNS-updated IP,
+        // yet peer 2 announcing Draining at incarnation 4 IS accepted while preserving `v2_new`!
         assert!(!membership.merge_peer(PeerRecord {
             node_id: 2,
             boot_id: 5,
@@ -682,8 +757,30 @@ mod tests {
             incarnation: 3,
             free_capacity: 42,
             capabilities: vec!["profile/v1".into()],
+            zone: String::from("az-a"),
+            addr_epoch: 0,
         }));
         assert_eq!(membership.addr_of(2), Some(v2_new));
+        assert!(membership.merge_peer(PeerRecord {
+            node_id: 2,
+            boot_id: 5,
+            addr: v2_old,
+            role: NodeRole::Voter,
+            state: PeerState::Draining,
+            incarnation: 4,
+            free_capacity: 0,
+            capabilities: vec!["profile/v1".into()],
+            zone: String::from("az-a"),
+            addr_epoch: 0,
+        }));
+        let after_drain = membership
+            .snapshot()
+            .into_iter()
+            .find(|p| p.node_id == 2)
+            .expect("peer 2");
+        assert_eq!(after_drain.state, PeerState::Draining);
+        assert_eq!(after_drain.addr, v2_new);
+        assert!(membership.mark_dead(2).is_some());
 
         // Unknown non-voter is inserted as NodeRole::Worker.
         let worker_addr: SocketAddr = "127.0.0.1:7009".parse().expect("worker addr");

@@ -139,7 +139,35 @@ impl RoutingTable {
     /// Locate the shard owning raw routing `key`.
     #[must_use]
     pub fn route_key(&self, key: &[u8]) -> Option<&ShardDescriptor> {
-        self.shards.values().find(|desc| desc.contains_key(key))
+        if self.shards.len() <= 8 {
+            return self.shards.values().find(|desc| desc.contains_key(key));
+        }
+        let sorted = self.sorted_by_range();
+        Self::route_key_in_sorted(&sorted, key)
+    }
+
+    /// Return all descriptors ordered by ascending inclusive `range_lo` for O(log N) routing.
+    #[must_use]
+    pub fn sorted_by_range(&self) -> Vec<&ShardDescriptor> {
+        let mut sorted: Vec<&ShardDescriptor> = self.shards.values().collect();
+        sorted.sort_by(|a, b| a.range_lo.cmp(&b.range_lo));
+        sorted
+    }
+
+    /// Binary-search `sorted` (ordered by `range_lo`) for the shard owning `key`.
+    #[must_use]
+    pub fn route_key_in_sorted<'a>(
+        sorted: &[&'a ShardDescriptor],
+        key: &[u8],
+    ) -> Option<&'a ShardDescriptor> {
+        if sorted.is_empty() {
+            return None;
+        }
+        let idx = sorted.partition_point(|desc| desc.range_lo.as_slice() <= key);
+        if idx > 0 && sorted[idx - 1].contains_key(key) {
+            return Some(sorted[idx - 1]);
+        }
+        sorted.iter().copied().find(|desc| desc.contains_key(key))
     }
 
     /// Locate the shard owning actor `address`.
@@ -148,10 +176,9 @@ impl RoutingTable {
         self.route_key(address.as_bytes())
     }
 
-    // A data fence may redirect a key before metadata commits its range move.
-    // Wait for the new route or an abort instead of sending another request
-    // to the retiring shard while it is being unmounted.
-    pub(crate) fn route_after_redirect(
+    /// Route `key` while avoiding an already-redirected non-Active shard during split/merge.
+    #[must_use]
+    pub fn route_after_redirect(
         &self,
         key: &str,
         redirected_from: Option<ShardId>,
@@ -178,6 +205,9 @@ impl RoutingTable {
 /// Replicated per-chat migration lease and cooldown record preventing multi-node ping-pong.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigrationLeaseRecord {
+    /// Monotonic lease identifier allocated by Metadata Shard 0.
+    #[serde(default)]
+    pub lease_id: u64,
     /// Canonical chat key string (`bot:chat:scope`).
     pub chat_key: String,
     /// Node currently orchestrating the migration.
@@ -192,6 +222,21 @@ pub struct MigrationLeaseRecord {
     pub cooldown_until_ms: u64,
     /// True while a migration transaction is actively holding the lease.
     pub active: bool,
+}
+
+/// Crash-recovery metadata persisted on Shard 0 for an in-flight online split.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSplitMeta {
+    /// Newly allocated child shard ID.
+    pub child_id: ShardId,
+    /// Inclusive lower bound of child shard.
+    pub split_key: Vec<u8>,
+    /// Target voters hosting `child_id`.
+    pub child_voters: Vec<NodeId>,
+    /// Monotonic epoch assigned to `child_id` upon activation.
+    pub child_epoch: ShardEpoch,
+    /// Globally unique range-copy transfer identifier allocated by Shard 0.
+    pub transfer_id: u64,
 }
 
 /// Wire mirror of [`MigrationLeaseOutcome`] serialized in [`MetadataReply`].
@@ -227,6 +272,21 @@ pub struct MetadataState {
     pub routing: RoutingTable,
     /// Cluster-wide active migration leases and cooldowns keyed by `chat_key`.
     pub migration_leases: BTreeMap<String, MigrationLeaseRecord>,
+    /// In-flight split descriptors keyed by `parent_id` for crash-resumable reconciliation.
+    #[serde(default)]
+    pub pending_splits: BTreeMap<ShardId, PendingSplitMeta>,
+    /// Monotonic next shard ID allocator.
+    #[serde(default)]
+    pub next_shard_id: ShardId,
+    /// Monotonic cluster-wide epoch watermark so child shards never reset to epoch `1`.
+    #[serde(default)]
+    pub next_epoch: u64,
+    /// Monotonic globally unique transfer ID for MVCC range copies.
+    #[serde(default)]
+    pub next_transfer_id: u64,
+    /// Monotonic migration lease ID allocator.
+    #[serde(default)]
+    pub next_lease_id: u64,
 }
 
 /// Replicated mutation replicated through Metadata Shard 0 under [`METADATA_LOG_NAMESPACE`].
@@ -341,6 +401,8 @@ pub enum MetadataQuery {
         /// Canonical chat key string.
         chat_key: String,
     },
+    /// Fetch the full replicated [`MetadataState`] (including pending splits and allocators).
+    GetMetadataState,
 }
 
 /// Reply returned by Metadata Shard 0 mutations and queries.
@@ -348,6 +410,8 @@ pub enum MetadataQuery {
 pub enum MetadataReply {
     /// Authoritative routing table snapshot.
     RoutingTable(RoutingTable),
+    /// Full replicated metadata state.
+    FullState(MetadataState),
     /// Updated shard descriptor.
     Shard(ShardDescriptor),
     /// Outcome of [`MetadataOp::AcquireMigrationLease`].
@@ -375,6 +439,8 @@ pub(crate) fn apply_metadata_op(state: &mut MetadataState, op: MetadataOp) -> Me
                 return MetadataReply::Err(String::from("bootstrap requires at least one shard"));
             }
             for desc in initial_shards {
+                state.next_shard_id = state.next_shard_id.max(desc.shard_id.saturating_add(1));
+                state.next_epoch = state.next_epoch.max(desc.epoch.as_u64());
                 state.routing.shards.insert(desc.shard_id, desc);
             }
             state.routing.version = 1;
@@ -387,6 +453,10 @@ pub(crate) fn apply_metadata_op(state: &mut MetadataState, op: MetadataOp) -> Me
                     descriptor.shard_id
                 ));
             }
+            state.next_shard_id = state
+                .next_shard_id
+                .max(descriptor.shard_id.saturating_add(1));
+            state.next_epoch = state.next_epoch.max(descriptor.epoch.as_u64());
             state.routing.shards.insert(descriptor.shard_id, descriptor);
             state.routing.version = state.routing.version.saturating_add(1);
             MetadataReply::RoutingTable(state.routing.clone())
@@ -417,12 +487,31 @@ pub(crate) fn apply_metadata_op(state: &mut MetadataState, op: MetadataOp) -> Me
                     "split_key must lie strictly inside parent shard range",
                 ));
             }
-            parent.epoch = parent.epoch.next();
+            // Keep `parent.epoch` unchanged during BeginSplit so parent's surviving `[lo, split_key)`
+            // keys remain fully readable/writable without epoch mismatch during range copy!
+            state.next_shard_id = state.next_shard_id.max(child_id.saturating_add(1));
+            state.next_epoch = state
+                .next_epoch
+                .max(parent.epoch.as_u64())
+                .saturating_add(1);
+            let child_epoch = ShardEpoch(state.next_epoch);
+            state.next_transfer_id = state.next_transfer_id.saturating_add(1);
+            let transfer_id = state.next_transfer_id;
             parent.state = ShardState::Splitting {
                 child_id,
-                split_key,
+                split_key: split_key.clone(),
             };
             let updated = parent.clone();
+            state.pending_splits.insert(
+                parent_id,
+                PendingSplitMeta {
+                    child_id,
+                    split_key,
+                    child_voters,
+                    child_epoch,
+                    transfer_id,
+                },
+            );
             state.routing.version = state.routing.version.saturating_add(1);
             MetadataReply::Shard(updated)
         }
@@ -447,9 +536,18 @@ pub(crate) fn apply_metadata_op(state: &mut MetadataState, op: MetadataOp) -> Me
                     ));
                 }
             }
+            let pending_meta = state.pending_splits.remove(&parent_id);
+            let next_parent_epoch = ShardEpoch(
+                state
+                    .next_epoch
+                    .max(parent.epoch.as_u64())
+                    .saturating_add(1),
+            );
+            state.next_epoch = next_parent_epoch.as_u64();
+            let child_epoch = pending_meta.map_or(next_parent_epoch, |m| m.child_epoch);
             let child_desc = ShardDescriptor {
                 shard_id: child_id,
-                epoch: ShardEpoch(1),
+                epoch: child_epoch,
                 range_lo: split_key.clone(),
                 range_hi: parent.range_hi.clone(),
                 voters: child_voters,
@@ -457,7 +555,7 @@ pub(crate) fn apply_metadata_op(state: &mut MetadataState, op: MetadataOp) -> Me
             };
             let mut next_parent = parent;
             next_parent.range_hi = split_key;
-            next_parent.epoch = next_parent.epoch.next();
+            next_parent.epoch = next_parent_epoch;
             next_parent.state = ShardState::Active;
             state.routing.shards.insert(parent_id, next_parent);
             state.routing.shards.insert(child_id, child_desc);
@@ -468,9 +566,14 @@ pub(crate) fn apply_metadata_op(state: &mut MetadataState, op: MetadataOp) -> Me
             let Some(parent) = state.routing.shards.get_mut(&parent_id) else {
                 return MetadataReply::Err(format!("parent shard {parent_id} not found"));
             };
+            let _ = state.pending_splits.remove(&parent_id);
             if matches!(parent.state, ShardState::Splitting { .. }) {
                 parent.state = ShardState::Active;
-                parent.epoch = parent.epoch.next();
+                state.next_epoch = state
+                    .next_epoch
+                    .max(parent.epoch.as_u64())
+                    .saturating_add(1);
+                parent.epoch = ShardEpoch(state.next_epoch);
                 state.routing.version = state.routing.version.saturating_add(1);
             }
             MetadataReply::RoutingTable(state.routing.clone())
@@ -576,19 +679,37 @@ pub(crate) fn apply_metadata_op(state: &mut MetadataState, op: MetadataOp) -> Me
             home_node,
             now_ms,
             lease_ttl_ms,
-            cooldown_ms: _,
+            cooldown_ms,
         } => {
+            if state.migration_leases.len() > 1024 {
+                state.migration_leases.retain(|_, rec| {
+                    (rec.active && now_ms < rec.lease_expires_ms) || now_ms < rec.cooldown_until_ms
+                });
+            }
             if let Some(existing) = state.migration_leases.get(&chat_key) {
                 if existing.active && now_ms < existing.lease_expires_ms {
                     return MetadataReply::MigrationLease(WireMigrationLeaseOutcome::InFlight);
                 }
-                if now_ms < existing.cooldown_until_ms {
+                let effective_cooldown_until = existing
+                    .cooldown_until_ms
+                    .max(existing.lease_expires_ms.saturating_add(cooldown_ms));
+                if !existing.active && now_ms < existing.cooldown_until_ms {
                     return MetadataReply::MigrationLease(WireMigrationLeaseOutcome::Cooldown {
                         remaining_ms: existing.cooldown_until_ms.saturating_sub(now_ms),
                     });
                 }
+                if existing.active
+                    && now_ms >= existing.lease_expires_ms
+                    && now_ms < effective_cooldown_until
+                {
+                    return MetadataReply::MigrationLease(WireMigrationLeaseOutcome::Cooldown {
+                        remaining_ms: effective_cooldown_until.saturating_sub(now_ms),
+                    });
+                }
             }
+            state.next_lease_id = state.next_lease_id.saturating_add(1);
             let rec = MigrationLeaseRecord {
+                lease_id: state.next_lease_id,
                 chat_key: chat_key.clone(),
                 source_node,
                 target_node,
@@ -625,6 +746,7 @@ pub(crate) fn run_metadata_query(state: &MetadataState, query: MetadataQuery) ->
         MetadataQuery::GetMigrationLease { chat_key } => {
             MetadataReply::OptMigrationLease(state.migration_leases.get(&chat_key).cloned())
         }
+        MetadataQuery::GetMetadataState => MetadataReply::FullState(state.clone()),
     }
 }
 
@@ -734,6 +856,14 @@ impl<C: Clock> MetadataClient<C> {
         match self.query(MetadataQuery::GetRoutingTable).await? {
             MetadataReply::RoutingTable(table) => Ok(table),
             _ => Err(meta_err("unexpected reply for GetRoutingTable")),
+        }
+    }
+
+    /// Linearizable `ReadIndex` fetch of the full replicated [`MetadataState`].
+    pub async fn full_state(&self) -> Result<MetadataState, ClusterError> {
+        match self.query(MetadataQuery::GetMetadataState).await? {
+            MetadataReply::FullState(state) => Ok(state),
+            _ => Err(meta_err("unexpected reply for GetMetadataState")),
         }
     }
 

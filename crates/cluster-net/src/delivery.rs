@@ -21,6 +21,7 @@ use relega_cluster::{ChatKey, Command, Outcome, Owner};
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::spawn_blocking;
+use tokio::time::{Instant, timeout};
 
 use crate::disk::{ClaimState, DiskClaimLog, DiskError};
 use crate::node::{ClusterError, ClusterNode};
@@ -176,10 +177,16 @@ impl ExternalDeliveryWorker {
         receiver: &R,
         deadline: Duration,
     ) -> Result<Option<DeliveryId>, DeliveryError> {
+        let started = Instant::now();
+        let remaining = || deadline.saturating_sub(started.elapsed());
         let lock = self.key_lock(&key);
         let _key_guard = lock.lock().await;
 
-        let Some(view) = node.read_chat_quorum(shard, key.clone(), deadline).await? else {
+        let rem = remaining();
+        if rem.is_zero() {
+            return Err(DeliveryError::Cluster(ClusterError::Unknown));
+        }
+        let Some(view) = node.read_chat_quorum(shard, key.clone(), rem).await? else {
             return Ok(None);
         };
         let Some((seq, index, payload)) = view.outbox.first() else {
@@ -196,14 +203,22 @@ impl ExternalDeliveryWorker {
         // Fast-path recovery if this node already confirmed delivery locally before crashing
         // prior to committing `Command::Ack`.
         if matches!(self.claims.get(&claim_key), Some(ClaimState::Delivered)) {
+            let rem_ack = remaining();
+            if rem_ack.is_zero() {
+                return Err(DeliveryError::Cluster(ClusterError::Unknown));
+            }
             return self
-                .ack_and_prune_local(node, shard, id, owner, claim_key, deadline)
+                .ack_and_prune_local(node, shard, id, owner, claim_key, rem_ack)
                 .await;
         }
 
         // Step 1: For non-idempotent sinks, record the pre-send claim durably in consensus
         // so cross-node failover never double-sends an uncertain external side effect.
         if !supports_dedup {
+            let rem_claim = remaining();
+            if rem_claim.is_zero() {
+                return Err(DeliveryError::Cluster(ClusterError::Unknown));
+            }
             match node
                 .propose(
                     shard,
@@ -213,7 +228,7 @@ impl ExternalDeliveryWorker {
                         seq: *seq,
                         index: *index,
                     },
-                    deadline,
+                    rem_claim,
                 )
                 .await?
             {
@@ -249,15 +264,23 @@ impl ExternalDeliveryWorker {
             }
         }
 
-        // Step 2: Execute external delivery outside disk/consensus locks (still holding per-key mutex).
-        match receiver.deliver(id.clone(), payload).await {
+        // Step 2: Execute external delivery outside disk/consensus locks with explicit timeout.
+        let deliver_budget = remaining().max(Duration::from_millis(1));
+        let delivery_outcome = match timeout(deliver_budget, receiver.deliver(id.clone(), payload))
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => DeliveryOutcome::ResponseLost(String::from("external delivery timed out")),
+        };
+        let post_budget = remaining().max(Duration::from_millis(500).min(deadline));
+        match delivery_outcome {
             DeliveryOutcome::Confirmed => {
                 let claims_ref = Arc::clone(&self.claims);
                 let k = claim_key.clone();
                 spawn_blocking(move || claims_ref.upsert(k, ClaimState::Delivered))
                     .await
                     .map_err(|_| DiskError::Io(io::Error::other("claim worker task panicked")))??;
-                self.ack_and_prune_local(node, shard, id, owner, claim_key, deadline)
+                self.ack_and_prune_local(node, shard, id, owner, claim_key, post_budget)
                     .await
             }
             DeliveryOutcome::ResponseLost(reason) => {
@@ -274,7 +297,7 @@ impl ExternalDeliveryWorker {
                             index: *index,
                             cause: reason.clone(),
                         },
-                        deadline,
+                        post_budget,
                     )
                     .await?;
                 let claims_ref = Arc::clone(&self.claims);
@@ -287,7 +310,7 @@ impl ExternalDeliveryWorker {
             }
             DeliveryOutcome::Rejected(reason) => {
                 if !supports_dedup {
-                    let _ = node
+                    let release_out = node
                         .propose(
                             shard,
                             Command::ReleaseIntentClaim {
@@ -297,15 +320,19 @@ impl ExternalDeliveryWorker {
                                 index: *index,
                                 reason,
                             },
-                            deadline,
+                            post_budget,
                         )
                         .await?;
-                    let claims_ref = Arc::clone(&self.claims);
-                    spawn_blocking(move || claims_ref.remove(claim_key))
-                        .await
-                        .map_err(|_| {
-                            DiskError::Io(io::Error::other("claim worker task panicked"))
-                        })??;
+                    if matches!(release_out, Outcome::IntentReleased) {
+                        let claims_ref = Arc::clone(&self.claims);
+                        spawn_blocking(move || claims_ref.remove(claim_key))
+                            .await
+                            .map_err(|_| {
+                                DiskError::Io(io::Error::other("claim worker task panicked"))
+                            })??;
+                    } else if matches!(release_out, Outcome::Rejected(_)) {
+                        return Err(DeliveryError::StaleOwner);
+                    }
                 }
                 Ok(None)
             }
@@ -326,9 +353,22 @@ impl ExternalDeliveryWorker {
         req: ReconcileRequest,
         deadline: Duration,
     ) -> Result<(), DeliveryError> {
+        self.reconcile_unknown_as(node, req, "authorized_operator", deadline)
+            .await
+    }
+
+    /// Reconcile an `Unknown` effect recording the exact `operator_id` in the consensus audit trail.
+    pub async fn reconcile_unknown_as(
+        &self,
+        node: &ClusterNode,
+        req: ReconcileRequest,
+        operator_id: impl Into<String>,
+        deadline: Duration,
+    ) -> Result<(), DeliveryError> {
         if req.auth != ReconciliationAuth::Authorized {
             return Err(DeliveryError::Unauthorized);
         }
+        let operator = operator_id.into();
         let lock = self.key_lock(&req.id.key);
         let _key_guard = lock.lock().await;
 
@@ -343,7 +383,11 @@ impl ExternalDeliveryWorker {
                     seq: req.id.seq,
                     index: req.id.index,
                     confirmed_delivered,
-                    operator: String::from("authorized_operator"),
+                    operator: if operator.is_empty() {
+                        String::from("authorized_operator")
+                    } else {
+                        operator
+                    },
                 },
                 deadline,
             )
@@ -356,23 +400,8 @@ impl ExternalDeliveryWorker {
                     .map_err(|_| DiskError::Io(io::Error::other("claim worker task panicked")))??;
                 Ok(())
             }
-            Outcome::Rejected(_) => {
-                // Fallback if only local ledger held `Unknown` while cluster head is `Pending`.
-                let claims_ref = Arc::clone(&self.claims);
-                let k = claim_key.clone();
-                spawn_blocking(move || claims_ref.remove(k))
-                    .await
-                    .map_err(|_| DiskError::Io(io::Error::other("claim worker task panicked")))??;
-                if confirmed_delivered {
-                    let _ = self
-                        .ack_and_prune_local(
-                            node, req.shard, req.id, req.owner, claim_key, deadline,
-                        )
-                        .await?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
+            Outcome::Rejected(_) => Err(DeliveryError::StaleOwner),
+            _ => Err(DeliveryError::Cluster(ClusterError::Unknown)),
         }
     }
 
@@ -403,7 +432,13 @@ impl ExternalDeliveryWorker {
                 let _ = spawn_blocking(move || claims_ref.remove(claim_key)).await;
                 Ok(Some(id))
             }
-            Outcome::Rejected(_) => Err(DeliveryError::StaleOwner),
+            Outcome::Rejected(_) => {
+                // Ownership moved on; drop stale local `Delivered` cache entry so this node does
+                // not keep re-attempting Ack with an obsolete epoch.
+                let claims_ref = Arc::clone(&self.claims);
+                let _ = spawn_blocking(move || claims_ref.remove(claim_key)).await;
+                Err(DeliveryError::StaleOwner)
+            }
             _ => Ok(None),
         }
     }

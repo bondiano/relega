@@ -49,22 +49,26 @@ pub use node::{
     ClusterError, ClusterNode, ClusterTopology, DrainReport, HandoffReservationGrant, NodeConfig,
     PeerTopologyView, ShardTopology,
 };
-pub use opaque::{OpaqueSnapshotChunk, OpaqueStateEngine};
+pub use opaque::{OpaqueApplyError, OpaqueQueryError, OpaqueSnapshotChunk, OpaqueStateEngine};
 pub use placement::{
-    Membership, NodeRole, PeerRecord, PeerState, owner_score, rank_candidates, shard_for_key,
+    Membership, NodeRole, PeerRecord, PeerState, owner_score, rank_candidates,
+    rank_candidates_zone_aware, shard_for_key,
 };
 pub use tls::{
-    NodeTlsMaterial, ReloadableTlsMaterial, TlsError, build_client_config, build_server_config,
-    decode_pem_blocks, encode_pem_block,
+    NodeTlsMaterial, PeerCertIdentity, ReloadableTlsMaterial, TlsError, build_client_config,
+    build_server_config, decode_pem_blocks, encode_pem_block, extract_verified_peer_identity,
 };
 pub use transport::{
     BoxedPeerStream, PeerListener, PeerStream, PeerTransport, TokioTcpTransport, TransportFuture,
 };
 pub use wire::{
     DEFAULT_MAX_FRAME_BYTES, DEFAULT_WIRE_CAPABILITIES, FRAME_MAGIC, MAX_SUPPORTED_WIRE_VERSION,
-    MIN_SUPPORTED_WIRE_VERSION, RpcBody, RpcResult, WIRE_CAP_BINARY_V3, WIRE_CAP_PIPELINING,
-    WIRE_CAP_READ_INDEX, WIRE_CAP_STREAM_SNAPSHOT, WIRE_VERSION, WireChatView, WireError,
-    WireFrame, negotiate_wire_version,
+    MIN_SUPPORTED_WIRE_VERSION, RpcBody, RpcResult, V3_WIRE_CAPABILITIES, WIRE_CAP_BINARY_V3,
+    WIRE_CAP_FOLLOWER_READ, WIRE_CAP_HELLO_INCARNATION, WIRE_CAP_LEARN_RANGE, WIRE_CAP_PIPELINING,
+    WIRE_CAP_PRE_VOTE, WIRE_CAP_READ_INDEX, WIRE_CAP_SHARD_RPC, WIRE_CAP_STREAM_SNAPSHOT,
+    WIRE_CAP_WIRE_V4, WIRE_VERSION, WireChatView, WireError, WireFrame,
+    encode_frame_into_versioned, encode_frame_versioned, negotiate_wire_version,
+    read_frame_versioned, write_frame_versioned,
 };
 #[cfg(feature = "worker")]
 pub use worker::{ClusterOutboxCollector, ClusterStep, ClusterWorkerError, ClusterWorkerHost};

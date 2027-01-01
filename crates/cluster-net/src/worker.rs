@@ -15,8 +15,60 @@ use relega_core::router::{FromContext, Routable};
 use relega_core::scope::TurnScope;
 use serde::{Serialize, de::DeserializeOwned};
 use thiserror::Error;
+use tokio::runtime::Handle;
 
 use crate::node::{ClusterError, ClusterNode};
+
+/// Drop-based cancellation guard: if an in-flight turn future is dropped after `Command::Begin`
+/// before `Command::Finish`/`Command::Fail` commits, spawns bounded `Command::Fail` revocation
+/// so the chat does not stay wedged with `running == true`.
+struct BeginTurnGuard {
+    node: ClusterNode,
+    shard: usize,
+    ticket: Option<Ticket>,
+    deadline: Duration,
+}
+
+impl BeginTurnGuard {
+    const fn new(node: ClusterNode, shard: usize, ticket: Ticket, deadline: Duration) -> Self {
+        Self {
+            node,
+            shard,
+            ticket: Some(ticket),
+            deadline,
+        }
+    }
+
+    fn take_ticket(&mut self) -> Option<Ticket> {
+        self.ticket.take()
+    }
+}
+
+impl Drop for BeginTurnGuard {
+    fn drop(&mut self) {
+        let Some(ticket) = self.ticket.take() else {
+            return;
+        };
+        let Ok(handle) = Handle::try_current() else {
+            return;
+        };
+        let node = self.node.clone();
+        let shard = self.shard;
+        let deadline = self.deadline.min(Duration::from_secs(2));
+        handle.spawn(async move {
+            let _ = node
+                .propose(
+                    shard,
+                    Command::Fail {
+                        ticket,
+                        reason: b"turn_cancelled".to_vec(),
+                    },
+                    deadline,
+                )
+                .await;
+        });
+    }
+}
 
 /// Thread-safe handle seeded into [`TurnScope`] by [`ClusterWorkerHost::step_program`]
 /// so async handlers record outbound intent payloads committed atomically in [`Command::Finish`].
@@ -205,8 +257,35 @@ impl ClusterWorkerHost {
         else {
             return Ok(None);
         };
+        if ticket.seq() != next_seq {
+            let _ = self
+                .node
+                .propose(
+                    shard,
+                    Command::Fail {
+                        ticket,
+                        reason: b"sequence_mismatch".to_vec(),
+                    },
+                    self.deadline,
+                )
+                .await;
+            return Ok(None);
+        }
 
-        let (_, payload) = view.inbox[0].clone();
+        let Some((_, payload)) = view.inbox.first().cloned() else {
+            let _ = self
+                .node
+                .propose(
+                    shard,
+                    Command::Fail {
+                        ticket,
+                        reason: b"empty_inbox".to_vec(),
+                    },
+                    self.deadline,
+                )
+                .await;
+            return Ok(None);
+        };
         Ok(Some((ticket, view.snapshot, payload)))
     }
 
@@ -291,24 +370,32 @@ impl ClusterWorkerHost {
         else {
             return Ok(ClusterStep::Idle);
         };
+        let mut guard = BeginTurnGuard::new(self.node.clone(), shard, ticket, self.deadline);
 
         let state: A = if snapshot_bytes.is_empty() {
             init_state()
         } else if let Ok(decoded) = serde_json::from_slice(&snapshot_bytes) {
             decoded
+        } else if let Some(t) = guard.take_ticket() {
+            return self.fail_turn(shard, t, "state_decode_error").await;
         } else {
-            return self.fail_turn(shard, ticket, "state_decode_error").await;
+            return Ok(ClusterStep::Idle);
         };
 
         let Ok(command) = serde_json::from_slice::<A::Command>(&input_bytes) else {
-            return self.fail_turn(shard, ticket, "command_decode_error").await;
+            if let Some(t) = guard.take_ticket() {
+                return self.fail_turn(shard, t, "command_decode_error").await;
+            }
+            return Ok(ClusterStep::Idle);
         };
 
         let (next_snapshot, intents) = match state.decide(&command) {
             Ok(event) => {
                 let next = state.evolve(&event);
                 let Ok(snap) = serde_json::to_vec(&next) else {
-                    let _ = self.fail_turn(shard, ticket, "state_encode_error").await;
+                    if let Some(t) = guard.take_ticket() {
+                        let _ = self.fail_turn(shard, t, "state_encode_error").await;
+                    }
                     return Err(ClusterWorkerError::Codec(String::from(
                         "failed to encode next aggregate state",
                     )));
@@ -317,15 +404,18 @@ impl ClusterWorkerHost {
             }
             Err(rejection) => {
                 let Ok(rej_bytes) = serde_json::to_vec(&rejection) else {
-                    let _ = self
-                        .fail_turn(shard, ticket, "rejection_encode_error")
-                        .await;
+                    if let Some(t) = guard.take_ticket() {
+                        let _ = self.fail_turn(shard, t, "rejection_encode_error").await;
+                    }
                     return Err(ClusterWorkerError::Codec(String::from(
                         "failed to encode aggregate rejection",
                     )));
                 };
                 (snapshot_bytes, vec![rej_bytes])
             }
+        };
+        let Some(ticket) = guard.take_ticket() else {
+            return Ok(ClusterStep::Idle);
         };
         self.finish_turn(shard, ticket, next_snapshot, intents)
             .await
@@ -356,17 +446,23 @@ impl ClusterWorkerHost {
         else {
             return Ok(ClusterStep::Idle);
         };
+        let mut guard = BeginTurnGuard::new(self.node.clone(), shard, ticket, self.deadline);
 
         let state: S = if snapshot_bytes.is_empty() {
             init_state()
         } else if let Ok(decoded) = serde_json::from_slice(&snapshot_bytes) {
             decoded
+        } else if let Some(t) = guard.take_ticket() {
+            return self.fail_turn(shard, t, "state_decode_error").await;
         } else {
-            return self.fail_turn(shard, ticket, "state_decode_error").await;
+            return Ok(ClusterStep::Idle);
         };
 
         let Ok(event) = serde_json::from_slice::<M>(&input_bytes) else {
-            return self.fail_turn(shard, ticket, "event_decode_error").await;
+            if let Some(t) = guard.take_ticket() {
+                return self.fail_turn(shard, t, "event_decode_error").await;
+            }
+            return Ok(ClusterStep::Idle);
         };
 
         let collector = ClusterOutboxCollector::new();
@@ -388,14 +484,18 @@ impl ClusterWorkerHost {
                     Some(next) => match serde_json::to_vec(&next) {
                         Ok(bytes) => bytes,
                         Err(err) => {
-                            let _ = self.fail_turn(shard, ticket, "state_encode_error").await;
+                            if let Some(t) = guard.take_ticket() {
+                                let _ = self.fail_turn(shard, t, "state_encode_error").await;
+                            }
                             return Err(ClusterWorkerError::Codec(err.to_string()));
                         }
                     },
                     None => match serde_json::to_vec(&state) {
                         Ok(bytes) => bytes,
                         Err(err) => {
-                            let _ = self.fail_turn(shard, ticket, "state_encode_error").await;
+                            if let Some(t) = guard.take_ticket() {
+                                let _ = self.fail_turn(shard, t, "state_encode_error").await;
+                            }
                             return Err(ClusterWorkerError::Codec(err.to_string()));
                         }
                     },
@@ -405,16 +505,31 @@ impl ClusterWorkerHost {
                     match serde_json::to_vec(&reply) {
                         Ok(bytes) => intents.push(bytes),
                         Err(err) => {
-                            let _ = self.fail_turn(shard, ticket, "reply_encode_error").await;
+                            if let Some(t) = guard.take_ticket() {
+                                let _ = self.fail_turn(shard, t, "reply_encode_error").await;
+                            }
                             return Err(ClusterWorkerError::Codec(err.to_string()));
                         }
                     }
                 }
+                let Some(ticket) = guard.take_ticket() else {
+                    return Ok(ClusterStep::Idle);
+                };
                 self.finish_turn(shard, ticket, next_snapshot, intents)
                     .await
             }
-            Ok(Err(_)) => self.fail_turn(shard, ticket, "handler_error").await,
-            Err(_) => self.fail_turn(shard, ticket, "handler_panic").await,
+            Ok(Err(_)) => {
+                let Some(ticket) = guard.take_ticket() else {
+                    return Ok(ClusterStep::Idle);
+                };
+                self.fail_turn(shard, ticket, "handler_error").await
+            }
+            Err(_) => {
+                let Some(ticket) = guard.take_ticket() else {
+                    return Ok(ClusterStep::Idle);
+                };
+                self.fail_turn(shard, ticket, "handler_panic").await
+            }
         }
     }
 }

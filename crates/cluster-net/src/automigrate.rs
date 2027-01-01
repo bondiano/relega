@@ -605,17 +605,22 @@ impl AutoMigrationController {
         is_move_back: bool,
         guard: &mut InFlightGuard,
     ) -> Result<MigrationDecision, ClusterError> {
+        let started = Instant::now();
         let deadline = self.config.handoff_deadline;
         let mut selected: Option<(PeerRecord, HandoffReservationGrant)> = None;
         let mut last_refusal = String::from("no eligible Alive candidate with free capacity");
         for cand in candidates {
+            let rem = deadline.saturating_sub(started.elapsed());
+            if rem.is_zero() {
+                return Err(ClusterError::Unknown);
+            }
             match node
                 .reserve_handoff_on_peer(
                     cand.node_id,
                     &key,
                     self.config.required_capability.clone(),
                     self.config.reservation_ttl,
-                    deadline,
+                    rem,
                 )
                 .await
             {
@@ -633,58 +638,10 @@ impl AutoMigrationController {
             });
         };
 
-        // Once a reservation is held, every exit path (success, rollback, error, OR future
-        // cancellation/drop) records cooldown, aborts any committed `Drain`, releases the
-        // remote `HandoffReservation`, and settles any cluster-wide migration lease!
+        // Construct `MigrationCancelGuard` IMMEDIATELY after holding a remote reservation
+        // (BEFORE `coord.acquire_lease`) so ANY error or future cancellation releases the
+        // remote `HandoffReservation` without leaking capacity on the candidate peer!
         let chat_key_str = format!("{}:{}:{}", key.bot, key.chat, key.scope);
-        let home_node = {
-            let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            st.chats
-                .get(&key)
-                .and_then(|c| c.home_node)
-                .unwrap_or(current_owner.worker.node)
-        };
-        if let Some(ref coord) = self.coordinator {
-            match coord
-                .acquire_lease(
-                    &chat_key_str,
-                    current_owner.worker.node,
-                    target_peer.node_id,
-                    home_node,
-                    self.config.handoff_deadline.saturating_mul(2),
-                    self.config.cooldown,
-                )
-                .await?
-            {
-                MigrationLeaseOutcome::Granted => {}
-                MigrationLeaseOutcome::InFlight => {
-                    let _ = node
-                        .release_handoff_on_peer(
-                            target_peer.node_id,
-                            &key,
-                            grant.reservation_id,
-                            Duration::from_secs(1).min(deadline),
-                        )
-                        .await;
-                    return Ok(MigrationDecision::NotTriggered(TriggerStatus::InFlight));
-                }
-                MigrationLeaseOutcome::Cooldown { remaining } => {
-                    let _ = node
-                        .release_handoff_on_peer(
-                            target_peer.node_id,
-                            &key,
-                            grant.reservation_id,
-                            Duration::from_secs(1).min(deadline),
-                        )
-                        .await;
-                    return Ok(MigrationDecision::NotTriggered(TriggerStatus::Cooldown {
-                        remaining,
-                    }));
-                }
-            }
-        }
-
-        guard.record_cooldown = true;
         let mut cancel_guard = MigrationCancelGuard {
             node: node.clone(),
             shard,
@@ -696,12 +653,82 @@ impl AutoMigrationController {
             drained: false,
             completed: false,
             reservation_released: false,
-            coordinator: self.coordinator.clone(),
+            coordinator: None,
             cooldown: self.config.cooldown,
         };
 
-        let result = self
-            .run_reserved_transaction(
+        let home_node = {
+            let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.chats
+                .get(&key)
+                .and_then(|c| c.home_node)
+                .unwrap_or(current_owner.worker.node)
+        };
+        if let Some(ref coord) = self.coordinator {
+            let lease_res = coord
+                .acquire_lease(
+                    &chat_key_str,
+                    current_owner.worker.node,
+                    target_peer.node_id,
+                    home_node,
+                    self.config.handoff_deadline.saturating_mul(2),
+                    self.config.cooldown,
+                )
+                .await;
+            match lease_res {
+                Ok(MigrationLeaseOutcome::Granted) => {
+                    cancel_guard.coordinator = Some(Arc::clone(coord));
+                }
+                Ok(MigrationLeaseOutcome::InFlight) => {
+                    cancel_guard.completed = true;
+                    let _ = node
+                        .release_handoff_on_peer(
+                            target_peer.node_id,
+                            &key,
+                            grant.reservation_id,
+                            Duration::from_secs(1).min(deadline),
+                        )
+                        .await;
+                    cancel_guard.reservation_released = true;
+                    return Ok(MigrationDecision::NotTriggered(TriggerStatus::InFlight));
+                }
+                Ok(MigrationLeaseOutcome::Cooldown { remaining }) => {
+                    cancel_guard.completed = true;
+                    let _ = node
+                        .release_handoff_on_peer(
+                            target_peer.node_id,
+                            &key,
+                            grant.reservation_id,
+                            Duration::from_secs(1).min(deadline),
+                        )
+                        .await;
+                    cancel_guard.reservation_released = true;
+                    return Ok(MigrationDecision::NotTriggered(TriggerStatus::Cooldown {
+                        remaining,
+                    }));
+                }
+                Err(err) => {
+                    cancel_guard.completed = true;
+                    let _ = node
+                        .release_handoff_on_peer(
+                            target_peer.node_id,
+                            &key,
+                            grant.reservation_id,
+                            Duration::from_secs(1).min(deadline),
+                        )
+                        .await;
+                    cancel_guard.reservation_released = true;
+                    return Err(err);
+                }
+            }
+        }
+
+        guard.record_cooldown = true;
+        let rem_tx = deadline.saturating_sub(started.elapsed());
+        let result = if rem_tx.is_zero() {
+            Err(ClusterError::Unknown)
+        } else {
+            self.run_reserved_transaction(
                 node,
                 shard,
                 &key,
@@ -710,10 +737,12 @@ impl AutoMigrationController {
                 grant,
                 schema_compatible,
                 is_move_back,
+                rem_tx,
                 guard,
                 &mut cancel_guard,
             )
-            .await;
+            .await
+        };
 
         cancel_guard.completed = true;
         let release_deadline = Duration::from_secs(1).min(deadline);
@@ -754,20 +783,26 @@ impl AutoMigrationController {
         grant: HandoffReservationGrant,
         schema_compatible: impl Fn(&[u8]) -> bool,
         is_move_back: bool,
+        deadline: Duration,
         guard: &mut InFlightGuard,
         cancel_guard: &mut MigrationCancelGuard,
     ) -> Result<MigrationDecision, ClusterError> {
-        let deadline = self.config.handoff_deadline;
+        let tx_started = Instant::now();
+        let remaining = || deadline.saturating_sub(tx_started.elapsed());
         let target_worker = Worker {
             node: target_peer.node_id,
             boot: grant.boot_id,
         };
         let before_total = node
-            .read_chat_quorum(shard, key.clone(), deadline)
+            .read_chat_quorum(shard, key.clone(), remaining())
             .await?
             .map_or(0, |v| v.done.saturating_add(v.inbox.len() as u64));
 
         let drain_started = Instant::now();
+        let rem_drain = remaining();
+        if rem_drain.is_zero() {
+            return Err(ClusterError::Unknown);
+        }
         let drain_out = node
             .propose(
                 shard,
@@ -776,7 +811,7 @@ impl AutoMigrationController {
                     owner: current_owner,
                     to: target_worker,
                 },
-                deadline,
+                rem_drain,
             )
             .await?;
         if drain_out != Outcome::Draining {
@@ -784,7 +819,7 @@ impl AutoMigrationController {
         }
         cancel_guard.drained = true;
 
-        let rem = deadline.saturating_sub(drain_started.elapsed());
+        let rem = remaining();
         let view = match node.wait_chat_quiescent(shard, key, rem).await {
             Ok(v) => v,
             Err(err) => {
@@ -803,7 +838,7 @@ impl AutoMigrationController {
                 key,
                 grant.reservation_id,
                 grant.boot_id,
-                Duration::from_millis(500).min(deadline),
+                Duration::from_millis(500).min(remaining().max(Duration::from_millis(50))),
             )
             .await
             .unwrap_or(false)
@@ -826,11 +861,12 @@ impl AutoMigrationController {
                 target_worker,
                 view.done,
                 reason,
-                deadline,
+                remaining().max(Duration::from_millis(500)),
             )
             .await;
         }
 
+        let rem_activate = remaining().max(Duration::from_millis(50));
         let activate_res = node
             .propose(
                 shard,
@@ -840,7 +876,7 @@ impl AutoMigrationController {
                     to: target_worker,
                     done: view.done,
                 },
-                deadline,
+                rem_activate,
             )
             .await;
         let drain_to_activate = drain_started.elapsed();
@@ -849,6 +885,31 @@ impl AutoMigrationController {
             Ok(Outcome::Owned(new_owner)) => {
                 cancel_guard.drained = false;
                 new_owner
+            }
+            Err(ClusterError::Unknown) => {
+                // Re-read authoritative ownership via ReadIndex before deciding whether Activate
+                // committed or still needs Abort!
+                let check_budget = Duration::from_millis(500).min(deadline);
+                if let Ok(Some(after_view)) = node
+                    .read_chat_quorum(shard, key.clone(), check_budget)
+                    .await
+                    && let Some((n, b, e)) = after_view.owner
+                    && n == target_worker.node
+                    && b == target_worker.boot
+                    && after_view.draining_to.is_none()
+                {
+                    cancel_guard.drained = false;
+                    Owner {
+                        worker: target_worker,
+                        epoch: e,
+                    }
+                } else {
+                    let _ = node
+                        .try_abort_draining(shard, key, current_owner, Duration::from_secs(1))
+                        .await;
+                    cancel_guard.drained = false;
+                    return Err(ClusterError::Unknown);
+                }
             }
             Ok(_) => {
                 let _ = node
@@ -865,6 +926,15 @@ impl AutoMigrationController {
                 return Err(err);
             }
         };
+        if let Some(chat) = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .chats
+            .get_mut(key)
+        {
+            chat.owner_node = Some(activate_out.worker.node);
+        }
         let after_total = view.done.saturating_add(view.inbox.len() as u64);
         let events_admitted_during_handoff =
             usize::try_from(after_total.saturating_sub(before_total)).unwrap_or(usize::MAX);

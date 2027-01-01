@@ -721,6 +721,9 @@ pub enum DurableLogOp {
         owner_epoch: u64,
         /// Deterministic timestamp in milliseconds.
         now_ms: u64,
+        /// Optional visibility lease in milliseconds for idempotent effect re-claims.
+        #[serde(default)]
+        claim_lease_ms: u64,
     },
     /// Mark a claimed outbox effect delivered.
     MarkEffectDelivered {
@@ -797,6 +800,12 @@ pub enum DurableLogOp {
         stream_id: String,
         /// Max events to return.
         limit: usize,
+        /// Deterministic timestamp in milliseconds for reclaiming expired in-flight leases.
+        #[serde(default)]
+        now_ms: u64,
+        /// Visibility lease timeout in milliseconds before unacked positions are reclaimed.
+        #[serde(default)]
+        visibility_timeout_ms: u64,
     },
     /// Acknowledge processed stream position along contiguous prefix.
     AckSubscription {
@@ -1053,8 +1062,12 @@ pub enum DurableQuery {
     ListPendingSchedules,
     /// Collect unified operator diagnostics snapshot.
     DurableDiagnostics,
-    /// List up to `limit` dirty `(address, flags)` keys for HRW worker discovery.
+    /// List up to `limit` dirty `(address, flags)` keys for HRW worker discovery,
+    /// optionally resuming strictly after `after_key`.
     ListDirtyKeys {
+        /// Exclusive lexicographical cursor to resume pagination from.
+        #[serde(default)]
+        after_key: Option<String>,
         /// Max entries returned.
         limit: usize,
     },

@@ -22,7 +22,10 @@ use rustls::{
     ClientConfig, DigitallySignedStruct, DistinguishedName, Error as RustlsError, RootCertStore,
     ServerConfig, SignatureScheme,
 };
+use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+use crate::placement::NodeRole;
 
 const ASN1_SEQUENCE: u8 = 0x30;
 const ASN1_SET: u8 = 0x31;
@@ -370,6 +373,10 @@ fn build_tls_snapshot(
     let signing_key =
         aws_lc_rs::sign::any_supported_type(&key).map_err(|e| TlsError::Rustls(e.to_string()))?;
     let certified_key = Arc::new(CertifiedKey::new(cert_chain, signing_key));
+    // Verify leaf public key matches private key eagerly before activating/reloading TLS config!
+    certified_key
+        .keys_match()
+        .map_err(|e| TlsError::Rustls(format!("certificate and private key mismatch: {e}")))?;
     Ok(TlsSnapshot {
         certified_key,
         client_verifier,
@@ -381,9 +388,9 @@ fn build_tls_snapshot(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileFingerprint {
-    ca: (Option<SystemTime>, u64),
-    cert: (Option<SystemTime>, u64),
-    key: (Option<SystemTime>, u64),
+    ca: (Option<SystemTime>, u64, [u8; 32]),
+    cert: (Option<SystemTime>, u64, [u8; 32]),
+    key: (Option<SystemTime>, u64, [u8; 32]),
 }
 
 struct TlsFileSource {
@@ -394,18 +401,23 @@ struct TlsFileSource {
     last_fingerprint: Mutex<Option<FileFingerprint>>,
 }
 
-fn stat_pair(path: &Path) -> Result<(Option<SystemTime>, u64), TlsError> {
+fn file_digest_fingerprint(path: &Path) -> Result<(Option<SystemTime>, u64, [u8; 32]), TlsError> {
     let meta =
         fs::metadata(path).map_err(|e| TlsError::Io(format!("stat {}: {e}", path.display())))?;
-    Ok((meta.modified().ok(), meta.len()))
+    let bytes =
+        fs::read(path).map_err(|e| TlsError::Io(format!("read {}: {e}", path.display())))?;
+    let digest = Sha256::digest(&bytes);
+    let mut hash = [0_u8; 32];
+    hash.copy_from_slice(&digest);
+    Ok((meta.modified().ok(), meta.len(), hash))
 }
 
 impl TlsFileSource {
     fn fingerprint(&self) -> Result<FileFingerprint, TlsError> {
         Ok(FileFingerprint {
-            ca: stat_pair(&self.ca_path)?,
-            cert: stat_pair(&self.cert_path)?,
-            key: stat_pair(&self.key_path)?,
+            ca: file_digest_fingerprint(&self.ca_path)?,
+            cert: file_digest_fingerprint(&self.cert_path)?,
+            key: file_digest_fingerprint(&self.key_path)?,
         })
     }
 }
@@ -417,6 +429,7 @@ impl TlsFileSource {
 /// [`ServerCertVerifier`]. Failed reloads leave the previously active valid TLS material intact.
 pub struct ReloadableTlsMaterial {
     snapshot: Arc<RwLock<Arc<TlsSnapshot>>>,
+    reload_lock: Mutex<()>,
     next_gen: AtomicU64,
     file_source: Option<TlsFileSource>,
 }
@@ -436,6 +449,7 @@ impl ReloadableTlsMaterial {
         let snap = build_tls_snapshot(material, 1)?;
         Ok(Self {
             snapshot: Arc::new(RwLock::new(Arc::new(snap))),
+            reload_lock: Mutex::new(()),
             next_gen: AtomicU64::new(2),
             file_source: None,
         })
@@ -466,6 +480,7 @@ impl ReloadableTlsMaterial {
         let snap = build_tls_snapshot(&material, 1)?;
         Ok(Self {
             snapshot: Arc::new(RwLock::new(Arc::new(snap))),
+            reload_lock: Mutex::new(()),
             next_gen: AtomicU64::new(2),
             file_source: Some(src),
         })
@@ -499,16 +514,26 @@ impl ReloadableTlsMaterial {
     /// Atomically validate and activate new DER [`NodeTlsMaterial`] (leaf cert, private key,
     /// and/or trusted CA bundle), returning the new monotonic TLS generation.
     pub fn reload(&self, material: &NodeTlsMaterial) -> Result<u64, TlsError> {
-        let generation = self.next_gen.fetch_add(1, Ordering::SeqCst);
+        let _reload_guard = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.reload_locked(material)
+    }
+
+    fn reload_locked(&self, material: &NodeTlsMaterial) -> Result<u64, TlsError> {
+        let generation = self.next_gen.load(Ordering::SeqCst);
         let snap = Arc::new(build_tls_snapshot(material, generation)?);
-        *self
+        let mut guard = self
             .snapshot
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = snap;
+            .unwrap_or_else(PoisonError::into_inner);
+        self.next_gen.store(generation + 1, Ordering::SeqCst);
+        *guard = snap;
         Ok(generation)
     }
 
-    /// Re-check the backing PEM files on disk and atomically reload if any mtime/size changed.
+    /// Re-check the backing PEM files on disk and atomically reload if any content hash/stat changed.
     ///
     /// Returns `Ok(Some(new_generation))` when reloaded, `Ok(None)` when unchanged or not
     /// file-backed, and `Err(_)` (preserving the previous valid snapshot!) if reading or
@@ -517,6 +542,10 @@ impl ReloadableTlsMaterial {
         let Some(ref src) = self.file_source else {
             return Ok(None);
         };
+        let _reload_guard = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let fp = src.fingerprint()?;
         {
             let guard = src
@@ -533,18 +562,22 @@ impl ReloadableTlsMaterial {
             &src.key_path,
             src.server_dns_name.clone(),
         )?;
-        let generation = self.reload(&material)?;
+        let generation = self.reload_locked(&material)?;
         *src.last_fingerprint
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(fp);
         Ok(Some(generation))
     }
 
-    /// Force an unconditional reload from the backing PEM files (ignoring cached mtime).
+    /// Force an unconditional reload from the backing PEM files (ignoring cached fingerprint).
     pub fn force_reload_from_files(&self) -> Result<Option<u64>, TlsError> {
         let Some(ref src) = self.file_source else {
             return Ok(None);
         };
+        let _reload_guard = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let fp = src.fingerprint()?;
         let material = NodeTlsMaterial::from_pem_files(
             &src.ca_path,
@@ -552,7 +585,7 @@ impl ReloadableTlsMaterial {
             &src.key_path,
             src.server_dns_name.clone(),
         )?;
-        let generation = self.reload(&material)?;
+        let generation = self.reload_locked(&material)?;
         *src.last_fingerprint
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(fp);
@@ -807,6 +840,33 @@ pub fn peer_server_name_for_node(
     ServerName::try_from(resolved).map_err(|e| TlsError::Rustls(e.to_string()))
 }
 
+/// Cryptographically verified peer identity claims extracted from the peer's X.509 leaf cert.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerCertIdentity {
+    /// Verified persistent node ID.
+    pub node_id: NodeId,
+    /// Optional verified cluster ID embedded in `node-<id>.<cluster_id>.relega` SAN/CN.
+    pub cluster_id: Option<String>,
+    /// Optional verified cluster role embedded in SAN (`role-voter.relega`, `role-worker.relega`,
+    /// or `spiffe://<domain>/role/<voter|worker>/...`).
+    pub role: Option<NodeRole>,
+}
+
+/// Extract verified [`PeerCertIdentity`] (`node_id` plus optional `cluster_id` and `role`)
+/// from a peer X.509 leaf certificate's `Subject` `CommonName` and `SubjectAltName` extension
+/// via strict ASN.1 DER parsing (never scanning the Issuer DN).
+pub fn extract_verified_peer_identity(
+    peer_certs: Option<&[CertificateDer<'_>]>,
+) -> Result<PeerCertIdentity, TlsError> {
+    let Some(certs) = peer_certs else {
+        return Err(TlsError::UnauthenticatedPeer);
+    };
+    let Some(leaf) = certs.first() else {
+        return Err(TlsError::UnauthenticatedPeer);
+    };
+    parse_peer_identity_from_der(leaf.as_ref()).ok_or(TlsError::UnauthenticatedPeer)
+}
+
 /// Extract the verified `NodeId` from a peer X.509 certificate's `Subject` `CommonName` or
 /// `SubjectAltName` extension via strict ASN.1 DER parsing (never scanning the Issuer DN).
 ///
@@ -815,13 +875,7 @@ pub fn peer_server_name_for_node(
 pub fn extract_verified_node_id(
     peer_certs: Option<&[CertificateDer<'_>]>,
 ) -> Result<NodeId, TlsError> {
-    let Some(certs) = peer_certs else {
-        return Err(TlsError::UnauthenticatedPeer);
-    };
-    let Some(leaf) = certs.first() else {
-        return Err(TlsError::UnauthenticatedPeer);
-    };
-    parse_node_id_from_der(leaf.as_ref()).ok_or(TlsError::UnauthenticatedPeer)
+    Ok(extract_verified_peer_identity(peer_certs)?.node_id)
 }
 
 /// Read one strict ASN.1 DER Tag-Length-Value element, returning `(tag, value, remainder)`.
@@ -893,7 +947,48 @@ fn parse_node_id_label(text: &str) -> Option<NodeId> {
     None
 }
 
-fn parse_subject_cn(mut subject_bytes: &[u8]) -> Option<NodeId> {
+fn parse_cluster_id_and_role_from_label(text: &str) -> (Option<String>, Option<NodeRole>) {
+    let mut cluster_id = None;
+    let mut role = None;
+
+    for prefix in ["relega-node-", "node-"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits_len > 0 && rest.as_bytes().get(digits_len) == Some(&b'.') {
+                let tail = &rest[digits_len + 1..];
+                if let Some(cid) = tail.strip_suffix(".relega")
+                    && !cid.is_empty()
+                    && !cid.contains('.')
+                {
+                    cluster_id = Some(cid.to_owned());
+                }
+            }
+        }
+    }
+
+    if text == "role-voter.relega" || text.starts_with("role-voter.") {
+        role = Some(NodeRole::Voter);
+    } else if text == "role-worker.relega" || text.starts_with("role-worker.") {
+        role = Some(NodeRole::Worker);
+    } else if let Some(after_spiffe) = text.strip_prefix("spiffe://") {
+        let segments: Vec<&str> = after_spiffe.split('/').collect();
+        for win in segments.windows(2) {
+            if win[0] == "role" {
+                if win[1] == "voter" {
+                    role = Some(NodeRole::Voter);
+                } else if win[1] == "worker" {
+                    role = Some(NodeRole::Worker);
+                }
+            } else if win[0] == "cluster" && !win[1].is_empty() {
+                cluster_id = Some(win[1].to_owned());
+            }
+        }
+    }
+
+    (cluster_id, role)
+}
+
+fn collect_subject_cn_texts<'a>(mut subject_bytes: &'a [u8], out: &mut Vec<&'a str>) -> Option<()> {
     while !subject_bytes.is_empty() {
         let (rdn_set, next_subject) = read_der_expected(subject_bytes, ASN1_SET)?;
         subject_bytes = next_subject;
@@ -912,16 +1007,15 @@ fn parse_subject_cn(mut subject_bytes: &[u8]) -> Option<NodeId> {
                     ASN1_UTF8_STRING | ASN1_PRINTABLE_STRING | ASN1_IA5_STRING
                 )
                 && let Ok(text) = str::from_utf8(val_bytes)
-                && let Some(id) = parse_node_id_label(text)
             {
-                return Some(id);
+                out.push(text);
             }
         }
     }
-    None
+    Some(())
 }
 
-fn parse_san_extension(mut exts_bytes: &[u8]) -> Option<NodeId> {
+fn collect_san_texts<'a>(mut exts_bytes: &'a [u8], out: &mut Vec<&'a str>) -> Option<()> {
     while !exts_bytes.is_empty() {
         let (ext, next_exts) = read_der_expected(exts_bytes, ASN1_SEQUENCE)?;
         exts_bytes = next_exts;
@@ -952,18 +1046,18 @@ fn parse_san_extension(mut exts_bytes: &[u8]) -> Option<NodeId> {
             names = next_names;
             if matches!(name_tag, ASN1_SAN_DNS_NAME | ASN1_SAN_URI)
                 && let Ok(text) = str::from_utf8(name_bytes)
-                && let Some(id) = parse_node_id_label(text)
             {
-                return Some(id);
+                out.push(text);
             }
         }
     }
-    None
+    Some(())
 }
 
 /// Strictly walk `Certificate -> TBSCertificate -> {subject, extensions[SAN]}` in ASN.1 DER,
-/// skipping `issuer` completely so an adversarial CA Issuer DN can never spoof a `NodeId`.
-fn parse_node_id_from_der(der: &[u8]) -> Option<NodeId> {
+/// skipping `issuer` completely so an adversarial CA Issuer DN can never spoof a `NodeId`,
+/// `cluster_id`, or `NodeRole`.
+fn parse_peer_identity_from_der(der: &[u8]) -> Option<PeerCertIdentity> {
     let (cert_seq, cert_trailing) = read_der_expected(der, ASN1_SEQUENCE)?;
     if !cert_trailing.is_empty() {
         return None;
@@ -985,9 +1079,8 @@ fn parse_node_id_from_der(der: &[u8]) -> Option<NodeId> {
     let (_, tbs) = read_der_expected(tbs, ASN1_SEQUENCE)?;
     // 5. subject Name (SEQUENCE)
     let (subject, tbs) = read_der_expected(tbs, ASN1_SEQUENCE)?;
-    if let Some(id) = parse_subject_cn(subject) {
-        return Some(id);
-    }
+    let mut texts = Vec::new();
+    collect_subject_cn_texts(subject, &mut texts)?;
     // 6. subjectPublicKeyInfo (SEQUENCE)
     let (_, mut rest) = read_der_expected(tbs, ASN1_SEQUENCE)?;
     // Optional [1] issuerUniqueID, [2] subjectUniqueID, [3] EXPLICIT extensions
@@ -999,12 +1092,30 @@ fn parse_node_id_from_der(der: &[u8]) -> Option<NodeId> {
             if !ext_trailing.is_empty() {
                 return None;
             }
-            if let Some(id) = parse_san_extension(exts_seq) {
-                return Some(id);
-            }
+            collect_san_texts(exts_seq, &mut texts)?;
         }
     }
-    None
+
+    let mut node_id = None;
+    let mut cluster_id = None;
+    let mut role = None;
+    for text in texts {
+        if node_id.is_none() {
+            node_id = parse_node_id_label(text);
+        }
+        let (cid, r) = parse_cluster_id_and_role_from_label(text);
+        if cluster_id.is_none() {
+            cluster_id = cid;
+        }
+        if role.is_none() {
+            role = r;
+        }
+    }
+    Some(PeerCertIdentity {
+        node_id: node_id?,
+        cluster_id,
+        role,
+    })
 }
 
 /// Generate a self-contained ephemeral CA + per-node mTLS certificate bundle for tests.

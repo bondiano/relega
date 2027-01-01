@@ -7,6 +7,7 @@
 //! execute directly against non-blocking `redb::ReadTransaction` MVCC snapshots, and multi-GB
 //! catch-up snapshots stream in bounded chunks with `O(chunk_size)` memory.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
@@ -14,9 +15,15 @@ use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use redb::{Builder, Database, ReadableDatabase, ReadableTable, StorageBackend, TableDefinition};
-use relega_cluster_net::{OpaqueSnapshotChunk, OpaqueStateEngine};
+use redb::{
+    BackendError, Builder, Database, Durability, ReadableDatabase, ReadableTable, StorageBackend,
+    TableDefinition,
+};
+use relega_cluster_net::{
+    OpaqueApplyError, OpaqueQueryError, OpaqueSnapshotChunk, OpaqueStateEngine,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::metadata::{
@@ -49,6 +56,10 @@ pub(crate) const OUTBOX_TABLE: TableDefinition<'_, (&str, u64, u64), &[u8]> =
 /// Unique domain operation keys preventing double-execution across retries.
 pub(crate) const DOMAIN_OPS_TABLE: TableDefinition<'_, &str, &[u8]> =
     TableDefinition::new("domain_ops");
+/// Secondary insertion-order index `(seq, op_key) -> owner_address` enabling oldest-first
+/// domain-op pruning and address-scoped range splits without `2^N` cloning.
+pub(crate) const DOMAIN_OPS_AGE_TABLE: TableDefinition<'_, (u64, &str), &str> =
+    TableDefinition::new("domain_ops_age");
 /// Per-stream metadata (`earliest_pos`, `latest_pos`, `checkpoint`, `next_checkpoint_gen`).
 pub(crate) const STREAMS_META_TABLE: TableDefinition<'_, &str, &[u8]> =
     TableDefinition::new("streams_meta");
@@ -81,10 +92,14 @@ pub(crate) const SPLIT_STAGING_TABLE: TableDefinition<'_, (u64, u32), &[u8]> =
     TableDefinition::new("split_staging");
 
 pub(crate) const META_APPLIED_SLOT_KEY: &str = "applied_slot";
+pub(crate) const META_NEXT_DOMAIN_OP_SEQ_KEY: &str = "next_domain_op_seq";
 pub(crate) const META_STATE_KEY: &str = "metadata_state";
 pub(crate) const SHARD_FENCE_KEY: &str = "shard_fence";
 const SNAP_MAGIC: [u8; 4] = *b"RLRS";
-const SNAP_VERSION: u16 = 1;
+const SNAP_VERSION_V1: u16 = 1;
+const SNAP_VERSION: u16 = 2;
+const MAX_SNAP_FIELD_BYTES: usize = 16 * 1024 * 1024;
+const SNAP_SESSION_TTL: Duration = Duration::from_secs(300);
 
 /// Persisted receipt row inside [`RECEIPTS_TABLE`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -110,6 +125,8 @@ pub(crate) struct StoredSubscription {
     pub(crate) acked_pos: u64,
     pub(crate) max_in_flight: usize,
     pub(crate) delivered: BTreeSet<u64>,
+    #[serde(default)]
+    pub(crate) delivered_leases: BTreeMap<u64, u64>,
     pub(crate) buffered_acks: BTreeSet<u64>,
 }
 
@@ -118,6 +135,8 @@ struct ExportSession {
     base_slot: u64,
     total_bytes: u64,
     path: PathBuf,
+    file: File,
+    created_at: Instant,
 }
 
 struct InstallSession {
@@ -125,6 +144,8 @@ struct InstallSession {
     base_slot: u64,
     expected_offset: u64,
     path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    created_at: Instant,
 }
 
 /// Errors opening or operating a [`RedbShardStore`].
@@ -142,8 +163,37 @@ pub enum StoreError {
     UnknownShard(usize),
 }
 
+type BackendFactory = Arc<dyn Fn(usize) -> Result<Box<dyn StorageBackend>, String> + Send + Sync>;
+
+#[derive(Debug)]
+struct BoxedStorageBackend(Box<dyn StorageBackend>);
+
+impl StorageBackend for BoxedStorageBackend {
+    fn len(&self) -> Result<u64, BackendError> {
+        self.0.len()
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+        self.0.read(offset, out)
+    }
+
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
+        self.0.set_len(len)
+    }
+
+    fn sync_data(&self) -> Result<(), BackendError> {
+        self.0.sync_data()
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+        self.0.write(offset, data)
+    }
+}
+
 /// Multi-shard Bifrost state engine backed by one ACID `redb::Database` per hosted shard.
 pub struct RedbShardStore {
+    data_dir: Option<PathBuf>,
+    backend_factory: Option<BackendFactory>,
     staging_dir: PathBuf,
     shards: Mutex<BTreeMap<usize, Arc<Database>>>,
     next_snapshot_id: AtomicU64,
@@ -177,6 +227,7 @@ impl RedbShardStore {
         fs::create_dir_all(dir)?;
         let staging_dir = dir.join(".snap_staging");
         fs::create_dir_all(&staging_dir)?;
+        cleanup_staging_dir(&staging_dir);
         let mut map = BTreeMap::new();
         for shard in shards {
             let db_path = dir.join(format!("shard_{shard}.redb"));
@@ -187,6 +238,8 @@ impl RedbShardStore {
             map.insert(shard, Arc::new(db));
         }
         Ok(Self {
+            data_dir: Some(dir.to_path_buf()),
+            backend_factory: None,
             staging_dir,
             shards: Mutex::new(map),
             next_snapshot_id: AtomicU64::new(1),
@@ -207,6 +260,7 @@ impl RedbShardStore {
     {
         let staging_dir = staging_dir.as_ref().to_path_buf();
         fs::create_dir_all(&staging_dir)?;
+        cleanup_staging_dir(&staging_dir);
         let db = Builder::new()
             .create_with_backend(backend)
             .map_err(|e| StoreError::Redb(e.to_string()))?;
@@ -214,12 +268,25 @@ impl RedbShardStore {
         let mut map = BTreeMap::new();
         map.insert(shard, Arc::new(db));
         Ok(Self {
+            data_dir: None,
+            backend_factory: None,
             staging_dir,
             shards: Mutex::new(map),
             next_snapshot_id: AtomicU64::new(1),
             exports: Mutex::new(BTreeMap::new()),
             installs: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Attach a custom [`StorageBackend`] factory used by [`OpaqueStateEngine::mount_shard_runtime`]
+    /// when dynamically mounting split/rebalanced shards (for example in deterministic crash-FS sims).
+    #[must_use]
+    pub fn with_backend_factory<F>(mut self, factory: F) -> Self
+    where
+        F: Fn(usize) -> Result<Box<dyn StorageBackend>, String> + Send + Sync + 'static,
+    {
+        self.backend_factory = Some(Arc::new(factory));
+        self
     }
 
     /// Dynamically mount a new file-backed shard database at runtime (used by online split/rebalance).
@@ -262,6 +329,15 @@ impl RedbShardStore {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&shard)
             .is_some()
+    }
+
+    /// Unmount `shard` and delete its `shard_{shard}.redb` file if backed by a data directory.
+    pub fn unmount_and_remove_shard(&self, shard: usize) -> bool {
+        let removed = self.unmount_shard(shard);
+        if let Some(ref dir) = self.data_dir {
+            let _ = fs::remove_file(dir.join(format!("shard_{shard}.redb")));
+        }
+        removed
     }
 
     /// List all shard IDs currently mounted in this store.
@@ -350,6 +426,9 @@ fn init_all_tables(db: &Database) -> Result<(), StoreError> {
             .open_table(DOMAIN_OPS_TABLE)
             .map_err(|e| StoreError::Redb(e.to_string()))?;
         let _ = wtx
+            .open_table(DOMAIN_OPS_AGE_TABLE)
+            .map_err(|e| StoreError::Redb(e.to_string()))?;
+        let _ = wtx
             .open_table(STREAMS_META_TABLE)
             .map_err(|e| StoreError::Redb(e.to_string()))?;
         let _ = wtx
@@ -384,27 +463,74 @@ fn init_all_tables(db: &Database) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn cleanup_staging_dir(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let _ = fs::remove_file(entry.path());
+    }
+}
+
+fn reap_stale_export_sessions(exports: &mut BTreeMap<u64, ExportSession>) {
+    let now = Instant::now();
+    let stale: Vec<u64> = exports
+        .iter()
+        .filter(|(_, s)| now.saturating_duration_since(s.created_at) >= SNAP_SESSION_TTL)
+        .map(|(&id, _)| id)
+        .collect();
+    for id in stale {
+        if let Some(done) = exports.remove(&id) {
+            let _ = fs::remove_file(done.path);
+        }
+    }
+}
+
+fn reap_stale_install_sessions(installs: &mut BTreeMap<(usize, u64), InstallSession>) {
+    let now = Instant::now();
+    let stale: Vec<(usize, u64)> = installs
+        .iter()
+        .filter(|(_, s)| now.saturating_duration_since(s.created_at) >= SNAP_SESSION_TTL)
+        .map(|(&k, _)| k)
+        .collect();
+    for k in stale {
+        if let Some(done) = installs.remove(&k) {
+            let _ = fs::remove_file(done.path);
+        }
+    }
+}
+
 impl OpaqueStateEngine for RedbShardStore {
-    fn apply_batch(&self, shard: usize, slot: u64, entries: &[(u64, &[u8])]) -> Vec<Vec<u8>> {
-        let Ok(db) = self.shard_db(shard) else {
-            return vec![Vec::new(); entries.len()];
+    fn apply_batch(
+        &self,
+        shard: usize,
+        slot: u64,
+        entries: &[(u64, &[u8])],
+    ) -> Result<Vec<Vec<u8>>, OpaqueApplyError> {
+        let db = self
+            .shard_db(shard)
+            .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
+        let wtx = db
+            .begin_write()
+            .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
+        let already_applied = {
+            let meta = wtx
+                .open_table(META_TABLE)
+                .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
+            meta.get(META_APPLIED_SLOT_KEY)
+                .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?
+                .map_or(0, |v| v.value())
         };
-        let Ok(wtx) = db.begin_write() else {
-            return vec![Vec::new(); entries.len()];
-        };
-        let already_applied = wtx
-            .open_table(META_TABLE)
-            .ok()
-            .and_then(|t| {
-                t.get(META_APPLIED_SLOT_KEY)
-                    .ok()
-                    .flatten()
-                    .map(|v| v.value())
-            })
-            .unwrap_or(0);
         if slot <= already_applied {
             // Idempotent crash-recovery skip: this slot was already durably committed to redb.
-            return vec![Vec::new(); entries.len()];
+            return Ok(vec![Vec::new(); entries.len()]);
+        }
+        let expected_slot = already_applied.saturating_add(1);
+        if slot > expected_slot {
+            return Err(OpaqueApplyError::SlotGap {
+                expected: expected_slot,
+                got: slot,
+            });
         }
 
         let mut replies = Vec::with_capacity(entries.len());
@@ -412,38 +538,117 @@ impl OpaqueStateEngine for RedbShardStore {
             if namespace == DURABLE_LOG_NAMESPACE {
                 let reply = match serde_json::from_slice::<DurableLogOp>(payload) {
                     Ok(op) => apply_op(&wtx, op),
-                    Err(err) => DurableReply::Err(WireDurableError::Storage(format!(
+                    Err(err) => DurableReply::Err(WireDurableError::Corruption(format!(
                         "corrupt DurableLogOp: {err}"
                     ))),
                 };
+                if let DurableReply::Err(WireDurableError::Storage(msg)) = reply {
+                    // Abort WriteTransaction without committing on real storage/IO failure.
+                    drop(wtx);
+                    return Err(OpaqueApplyError::Storage(msg));
+                }
                 replies.push(serde_json::to_vec(&reply).unwrap_or_default());
             } else if namespace == METADATA_LOG_NAMESPACE {
-                let reply = apply_metadata_entry(&wtx, payload);
+                let reply = apply_metadata_entry(&wtx, payload)?;
                 replies.push(serde_json::to_vec(&reply).unwrap_or_default());
             } else {
                 replies.push(Vec::new());
             }
         }
-        if let Ok(mut meta) = wtx.open_table(META_TABLE) {
-            let _ = meta.insert(META_APPLIED_SLOT_KEY, slot);
+        {
+            let mut meta = wtx
+                .open_table(META_TABLE)
+                .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
+            let _ = meta
+                .insert(META_APPLIED_SLOT_KEY, slot)
+                .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
         }
-        if wtx.commit().is_err() {
-            return vec![Vec::new(); entries.len()];
-        }
-        replies
+        wtx.commit()
+            .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
+        Ok(replies)
     }
 
-    fn query(&self, shard: usize, _at_slot: u64, request: &[u8]) -> Result<Vec<u8>, String> {
-        let db = self.shard_db(shard).map_err(|e| e.to_string())?;
-        let req: DurableQuery =
-            serde_json::from_slice(request).map_err(|e| format!("decode query: {e}"))?;
-        let rtx = db.begin_read().map_err(|e| e.to_string())?;
+    fn query(
+        &self,
+        shard: usize,
+        at_slot: u64,
+        request: &[u8],
+    ) -> Result<Vec<u8>, OpaqueQueryError> {
+        let db = self
+            .shard_db(shard)
+            .map_err(|e| OpaqueQueryError::Storage(e.to_string()))?;
+        let req: DurableQuery = serde_json::from_slice(request)
+            .map_err(|e| OpaqueQueryError::Storage(format!("decode query: {e}")))?;
+        let rtx = db
+            .begin_read()
+            .map_err(|e| OpaqueQueryError::Storage(e.to_string()))?;
+        let applied = rtx
+            .open_table(META_TABLE)
+            .map_err(|e| OpaqueQueryError::Storage(e.to_string()))?
+            .get(META_APPLIED_SLOT_KEY)
+            .map_err(|e| OpaqueQueryError::Storage(e.to_string()))?
+            .map_or(0, |v| v.value());
+        if applied < at_slot {
+            return Err(OpaqueQueryError::Behind {
+                applied,
+                required: at_slot,
+            });
+        }
         let reply = run_query(&rtx, req);
-        serde_json::to_vec(&reply).map_err(|e| e.to_string())
+        serde_json::to_vec(&reply).map_err(|e| OpaqueQueryError::Storage(e.to_string()))
     }
 
     fn applied_slot(&self, shard: usize) -> u64 {
         self.applied_slot_for(shard)
+    }
+
+    fn checkpoint(&self, shard: usize) -> Result<u64, String> {
+        let db = self.shard_db(shard).map_err(|e| e.to_string())?;
+        let mut wtx = db.begin_write().map_err(|e| e.to_string())?;
+        wtx.set_durability(Durability::Immediate)
+            .map_err(|e| e.to_string())?;
+        let applied = {
+            let meta = wtx.open_table(META_TABLE).map_err(|e| e.to_string())?;
+            meta.get(META_APPLIED_SLOT_KEY)
+                .map_err(|e| e.to_string())?
+                .map_or(0, |v| v.value())
+        };
+        wtx.commit().map_err(|e| e.to_string())?;
+        Ok(applied)
+    }
+
+    fn mount_shard_runtime(&self, shard: usize) -> Result<(), String> {
+        if self.shard_db(shard).is_ok() {
+            return Ok(());
+        }
+        if let Some(ref factory) = self.backend_factory {
+            let backend = factory(shard)?;
+            return self
+                .mount_shard_with_backend(shard, BoxedStorageBackend(backend))
+                .map_err(|e| e.to_string());
+        }
+        let Some(ref dir) = self.data_dir else {
+            return Err(String::from(
+                "RedbShardStore opened without data_dir or backend_factory cannot mount shards at runtime",
+            ));
+        };
+        self.mount_shard(dir, shard).map_err(|e| e.to_string())
+    }
+
+    fn unmount_shard_runtime(&self, shard: usize) -> Result<(), String> {
+        let _ = self.unmount_shard(shard);
+        Ok(())
+    }
+
+    fn export_key_range(
+        &self,
+        shard: usize,
+        range_lo: &[u8],
+        range_hi: &[u8],
+        chunk_bytes: usize,
+    ) -> Result<(u64, Vec<Vec<u8>>), String> {
+        self.export_key_range_chunks(shard, range_lo, range_hi, chunk_bytes)
+            .map_err(|e| e.to_string())
     }
 
     fn export_snapshot_chunk(
@@ -454,6 +659,10 @@ impl OpaqueStateEngine for RedbShardStore {
         max_bytes: usize,
     ) -> Result<OpaqueSnapshotChunk, String> {
         let max_bytes = max_bytes.clamp(1024, 1024 * 1024);
+        {
+            let mut guard = self.exports.lock().unwrap_or_else(PoisonError::into_inner);
+            reap_stale_export_sessions(&mut guard);
+        }
         let snap_id = if snapshot_id == 0 {
             let id = self.next_snapshot_id.fetch_add(1, Ordering::Relaxed);
             let db = self.shard_db(shard).map_err(|e| e.to_string())?;
@@ -461,6 +670,7 @@ impl OpaqueStateEngine for RedbShardStore {
                 .staging_dir
                 .join(format!("export_s{shard}_id{id}.snap"));
             let (base_slot, total_bytes) = stream_mvcc_to_file(&db, &path)?;
+            let file = File::open(&path).map_err(|e| e.to_string())?;
             self.exports
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -471,6 +681,8 @@ impl OpaqueStateEngine for RedbShardStore {
                         base_slot,
                         total_bytes,
                         path,
+                        file,
+                        created_at: Instant::now(),
                     },
                 );
             id
@@ -478,16 +690,15 @@ impl OpaqueStateEngine for RedbShardStore {
             snapshot_id
         };
 
-        let (base_slot, total_bytes, path) = {
-            let guard = self.exports.lock().unwrap_or_else(PoisonError::into_inner);
-            let sess = guard
-                .get(&snap_id)
-                .ok_or_else(|| format!("unknown snapshot export session {snap_id}"))?;
-            if sess.shard != shard {
-                return Err(String::from("snapshot session shard mismatch"));
-            }
-            (sess.base_slot, sess.total_bytes, sess.path.clone())
-        };
+        let mut guard = self.exports.lock().unwrap_or_else(PoisonError::into_inner);
+        let sess = guard
+            .get_mut(&snap_id)
+            .ok_or_else(|| format!("unknown snapshot export session {snap_id}"))?;
+        if sess.shard != shard {
+            return Err(String::from("snapshot session shard mismatch"));
+        }
+        let base_slot = sess.base_slot;
+        let total_bytes = sess.total_bytes;
 
         if offset > total_bytes {
             return Err(format!("snapshot offset {offset} > total {total_bytes}"));
@@ -497,19 +708,14 @@ impl OpaqueStateEngine for RedbShardStore {
             .unwrap_or(max_bytes)
             .min(max_bytes);
         let mut buf = vec![0_u8; to_read];
-        let mut file = File::open(&path).map_err(|e| e.to_string())?;
-        file.seek(SeekFrom::Start(offset))
+        sess.file
+            .seek(SeekFrom::Start(offset))
             .map_err(|e| e.to_string())?;
-        file.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        sess.file.read_exact(&mut buf).map_err(|e| e.to_string())?;
 
         let is_last = offset.saturating_add(to_read as u64) >= total_bytes;
-        if is_last
-            && let Some(done) = self
-                .exports
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&snap_id)
-        {
+        if is_last && let Some(done) = guard.remove(&snap_id) {
+            drop(done.file);
             let _ = fs::remove_file(done.path);
         }
 
@@ -531,14 +737,24 @@ impl OpaqueStateEngine for RedbShardStore {
         let key = (shard, chunk.snapshot_id);
         let path = {
             let mut installs = self.installs.lock().unwrap_or_else(PoisonError::into_inner);
-            let sess = installs.entry(key).or_insert_with(|| InstallSession {
-                shard,
-                base_slot: chunk.base_slot,
-                expected_offset: 0,
-                path: self
-                    .staging_dir
-                    .join(format!("install_s{shard}_id{}.snap", chunk.snapshot_id)),
-            });
+            reap_stale_install_sessions(&mut installs);
+            let staging_path = self
+                .staging_dir
+                .join(format!("install_s{shard}_id{}.snap", chunk.snapshot_id));
+            let sess = match installs.entry(key) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    let file = File::create(&staging_path).map_err(|err| err.to_string())?;
+                    e.insert(InstallSession {
+                        shard,
+                        base_slot: chunk.base_slot,
+                        expected_offset: 0,
+                        path: staging_path,
+                        writer: Some(BufWriter::with_capacity(256 * 1024, file)),
+                        created_at: Instant::now(),
+                    })
+                }
+            };
             if sess.shard != shard || sess.base_slot != chunk.base_slot {
                 return Err(String::from("snapshot install metadata mismatch"));
             }
@@ -548,15 +764,17 @@ impl OpaqueStateEngine for RedbShardStore {
                     sess.expected_offset, chunk.offset
                 ));
             }
-            let mut f = if chunk.offset == 0 {
-                File::create(&sess.path).map_err(|e| e.to_string())?
+            if let Some(ref mut w) = sess.writer {
+                w.write_all(&chunk.data).map_err(|e| e.to_string())?;
+                if chunk.is_last {
+                    w.flush().map_err(|e| e.to_string())?;
+                }
             } else {
-                fs::OpenOptions::new()
-                    .append(true)
-                    .open(&sess.path)
-                    .map_err(|e| e.to_string())?
-            };
-            f.write_all(&chunk.data).map_err(|e| e.to_string())?;
+                return Err(String::from("snapshot install writer already closed"));
+            }
+            if chunk.is_last {
+                sess.writer = None;
+            }
             sess.expected_offset = sess.expected_offset.saturating_add(chunk.data.len() as u64);
             sess.path.clone()
         };
@@ -578,21 +796,132 @@ impl OpaqueStateEngine for RedbShardStore {
     }
 }
 
-fn write_u32(w: &mut BufWriter<File>, v: u32) -> Result<(), String> {
-    w.write_all(&v.to_be_bytes()).map_err(|e| e.to_string())
+const CRC32_TABLES: [[u32; 256]; 4] = {
+    let mut tables = [[0_u32; 256]; 4];
+    let mut i = 0_u32;
+    while i < 256 {
+        let mut crc = i;
+        let mut j = 0;
+        while j < 8 {
+            let mask = 0_u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            j += 1;
+        }
+        tables[0][i as usize] = crc;
+        i += 1;
+    }
+    let mut t = 1_usize;
+    while t < 4 {
+        let mut k = 0_usize;
+        while k < 256 {
+            let prev = tables[t - 1][k];
+            tables[t][k] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            k += 1;
+        }
+        t += 1;
+    }
+    tables
+};
+
+struct Crc32Hasher(u32);
+
+impl Crc32Hasher {
+    const fn new() -> Self {
+        Self(0xFFFF_FFFF)
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        let mut crc = self.0;
+        let (chunks, rem) = bytes.as_chunks::<4>();
+        for &[b0, b1, b2, b3] in chunks {
+            crc ^= u32::from_le_bytes([b0, b1, b2, b3]);
+            crc = CRC32_TABLES[3][(crc & 0xFF) as usize]
+                ^ CRC32_TABLES[2][((crc >> 8) & 0xFF) as usize]
+                ^ CRC32_TABLES[1][((crc >> 16) & 0xFF) as usize]
+                ^ CRC32_TABLES[0][((crc >> 24) & 0xFF) as usize];
+        }
+        for &b in rem {
+            let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+            crc = (crc >> 8) ^ CRC32_TABLES[0][idx];
+        }
+        self.0 = crc;
+    }
+
+    const fn finalize(self) -> u32 {
+        !self.0
+    }
 }
 
-fn write_u64(w: &mut BufWriter<File>, v: u64) -> Result<(), String> {
-    w.write_all(&v.to_be_bytes()).map_err(|e| e.to_string())
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Crc32Hasher,
 }
 
-fn write_bytes(w: &mut BufWriter<File>, b: &[u8]) -> Result<(), String> {
+impl<W: Write> HashingWriter<W> {
+    const fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Crc32Hasher::new(),
+        }
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct BufferedHashingWriter<W: Write> {
+    buf: BufWriter<HashingWriter<W>>,
+}
+
+impl<W: Write> BufferedHashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            buf: BufWriter::with_capacity(256 * 1024, HashingWriter::new(inner)),
+        }
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
+        self.buf.write_all(data).map_err(|e| e.to_string())
+    }
+
+    fn finish_with_crc(mut self) -> Result<(), String> {
+        self.buf.flush().map_err(|e| e.to_string())?;
+        let mut hw = self
+            .buf
+            .into_inner()
+            .map_err(|e| e.into_error().to_string())?;
+        let sum = hw.hasher.finalize();
+        hw.inner
+            .write_all(&sum.to_be_bytes())
+            .map_err(|e| e.to_string())?;
+        hw.inner.flush().map_err(|e| e.to_string())
+    }
+}
+
+fn write_u32<W: Write>(w: &mut BufferedHashingWriter<W>, v: u32) -> Result<(), String> {
+    w.write_all(&v.to_be_bytes())
+}
+
+fn write_u64<W: Write>(w: &mut BufferedHashingWriter<W>, v: u64) -> Result<(), String> {
+    w.write_all(&v.to_be_bytes())
+}
+
+fn write_bytes<W: Write>(w: &mut BufferedHashingWriter<W>, b: &[u8]) -> Result<(), String> {
     let len = u32::try_from(b.len()).map_err(|_| String::from("snapshot field too large"))?;
     write_u32(w, len)?;
-    w.write_all(b).map_err(|e| e.to_string())
+    w.write_all(b)
 }
 
-fn read_u8(r: &mut BufReader<File>) -> Result<Option<u8>, String> {
+fn read_u8<R: Read>(r: &mut R) -> Result<Option<u8>, String> {
     let mut b = [0_u8; 1];
     match r.read(&mut b) {
         Ok(0) => Ok(None),
@@ -601,39 +930,45 @@ fn read_u8(r: &mut BufReader<File>) -> Result<Option<u8>, String> {
     }
 }
 
-fn read_u32(r: &mut BufReader<File>) -> Result<u32, String> {
+fn read_u32<R: Read>(r: &mut R) -> Result<u32, String> {
     let mut b = [0_u8; 4];
     r.read_exact(&mut b).map_err(|e| e.to_string())?;
     Ok(u32::from_be_bytes(b))
 }
 
-fn read_u64(r: &mut BufReader<File>) -> Result<u64, String> {
+fn read_u64<R: Read>(r: &mut R) -> Result<u64, String> {
     let mut b = [0_u8; 8];
     r.read_exact(&mut b).map_err(|e| e.to_string())?;
     Ok(u64::from_be_bytes(b))
 }
 
-fn read_i64(r: &mut BufReader<File>) -> Result<i64, String> {
+fn read_i64<R: Read>(r: &mut R) -> Result<i64, String> {
     let mut b = [0_u8; 8];
     r.read_exact(&mut b).map_err(|e| e.to_string())?;
     Ok(i64::from_be_bytes(b))
 }
 
-fn read_bytes(r: &mut BufReader<File>) -> Result<Vec<u8>, String> {
-    let len = read_u32(r)? as usize;
+fn read_bytes<R: Read>(r: &mut R) -> Result<Vec<u8>, String> {
+    let len =
+        usize::try_from(read_u32(r)?).map_err(|_| String::from("snapshot length overflow"))?;
+    if len > MAX_SNAP_FIELD_BYTES {
+        return Err(format!(
+            "snapshot field length {len} exceeds maximum {MAX_SNAP_FIELD_BYTES}"
+        ));
+    }
     let mut buf = vec![0_u8; len];
     r.read_exact(&mut buf).map_err(|e| e.to_string())?;
     Ok(buf)
 }
 
-fn read_string(r: &mut BufReader<File>) -> Result<String, String> {
+fn read_string<R: Read>(r: &mut R) -> Result<String, String> {
     let raw = read_bytes(r)?;
     String::from_utf8(raw).map_err(|e| e.to_string())
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "streams all 15 redb MVCC tables directly to a buffered file without RAM cloning"
+    reason = "streams all 17 redb MVCC tables directly to a buffered CRC32-verified file without RAM cloning"
 )]
 fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String> {
     let rtx = db.begin_read().map_err(|e| e.to_string())?;
@@ -649,10 +984,9 @@ fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String>
         .unwrap_or(0);
 
     let file = File::create(path).map_err(|e| e.to_string())?;
-    let mut w = BufWriter::with_capacity(64 * 1024, file);
-    w.write_all(&SNAP_MAGIC).map_err(|e| e.to_string())?;
-    w.write_all(&SNAP_VERSION.to_be_bytes())
-        .map_err(|e| e.to_string())?;
+    let mut w = BufferedHashingWriter::new(file);
+    w.write_all(&SNAP_MAGIC)?;
+    w.write_all(&SNAP_VERSION.to_be_bytes())?;
     write_u64(&mut w, base_slot)?;
 
     // Tag 1: ACTORS_TABLE (&str -> &[u8])
@@ -663,7 +997,7 @@ fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String>
         .map_err(|e| e.to_string())?
     {
         let (k, v) = row.map_err(|e| e.to_string())?;
-        w.write_all(&[1]).map_err(|e| e.to_string())?;
+        w.write_all(&[1])?;
         write_bytes(&mut w, k.value().as_bytes())?;
         write_bytes(&mut w, v.value())?;
     }
@@ -676,7 +1010,7 @@ fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String>
     {
         let (k, v) = row.map_err(|e| e.to_string())?;
         let (addr, seq) = k.value();
-        w.write_all(&[2]).map_err(|e| e.to_string())?;
+        w.write_all(&[2])?;
         write_bytes(&mut w, addr.as_bytes())?;
         write_u64(&mut w, seq)?;
         write_bytes(&mut w, v.value())?;
@@ -689,7 +1023,7 @@ fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String>
         .map_err(|e| e.to_string())?
     {
         let (k, v) = row.map_err(|e| e.to_string())?;
-        w.write_all(&[3]).map_err(|e| e.to_string())?;
+        w.write_all(&[3])?;
         write_bytes(&mut w, k.value().as_bytes())?;
         write_bytes(&mut w, v.value())?;
     }
@@ -702,10 +1036,10 @@ fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String>
     {
         let (k, v) = row.map_err(|e| e.to_string())?;
         let (exp, rkey) = k.value();
-        w.write_all(&[4]).map_err(|e| e.to_string())?;
+        w.write_all(&[4])?;
         write_u64(&mut w, exp)?;
         write_bytes(&mut w, rkey.as_bytes())?;
-        w.write_all(&[v.value()]).map_err(|e| e.to_string())?;
+        w.write_all(&[v.value()])?;
     }
     // Tag 5: OUTBOX_TABLE ((&str, u64, u64) -> &[u8])
     for row in rtx
@@ -716,7 +1050,7 @@ fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String>
     {
         let (k, v) = row.map_err(|e| e.to_string())?;
         let (addr, seq, idx) = k.value();
-        w.write_all(&[5]).map_err(|e| e.to_string())?;
+        w.write_all(&[5])?;
         write_bytes(&mut w, addr.as_bytes())?;
         write_u64(&mut w, seq)?;
         write_u64(&mut w, idx)?;
@@ -730,7 +1064,7 @@ fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String>
         .map_err(|e| e.to_string())?
     {
         let (k, v) = row.map_err(|e| e.to_string())?;
-        w.write_all(&[6]).map_err(|e| e.to_string())?;
+        w.write_all(&[6])?;
         write_bytes(&mut w, k.value().as_bytes())?;
         write_bytes(&mut w, v.value())?;
     }
@@ -742,7 +1076,7 @@ fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String>
         .map_err(|e| e.to_string())?
     {
         let (k, v) = row.map_err(|e| e.to_string())?;
-        w.write_all(&[7]).map_err(|e| e.to_string())?;
+        w.write_all(&[7])?;
         write_bytes(&mut w, k.value().as_bytes())?;
         write_bytes(&mut w, v.value())?;
     }
@@ -755,7 +1089,7 @@ fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String>
     {
         let (k, v) = row.map_err(|e| e.to_string())?;
         let (sid, pos) = k.value();
-        w.write_all(&[8]).map_err(|e| e.to_string())?;
+        w.write_all(&[8])?;
         write_bytes(&mut w, sid.as_bytes())?;
         write_u64(&mut w, pos)?;
         write_bytes(&mut w, v.value())?;
@@ -769,7 +1103,7 @@ fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String>
     {
         let (k, v) = row.map_err(|e| e.to_string())?;
         let (sid, gen_id) = k.value();
-        w.write_all(&[9]).map_err(|e| e.to_string())?;
+        w.write_all(&[9])?;
         write_bytes(&mut w, sid.as_bytes())?;
         write_u64(&mut w, gen_id)?;
         write_bytes(&mut w, v.value())?;
@@ -783,7 +1117,7 @@ fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String>
     {
         let (k, v) = row.map_err(|e| e.to_string())?;
         let (sub_id, sid) = k.value();
-        w.write_all(&[10]).map_err(|e| e.to_string())?;
+        w.write_all(&[10])?;
         write_bytes(&mut w, sub_id.as_bytes())?;
         write_bytes(&mut w, sid.as_bytes())?;
         write_bytes(&mut w, v.value())?;
@@ -796,10 +1130,9 @@ fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String>
         .map_err(|e| e.to_string())?
     {
         let (k, v) = row.map_err(|e| e.to_string())?;
-        w.write_all(&[11]).map_err(|e| e.to_string())?;
+        w.write_all(&[11])?;
         write_bytes(&mut w, k.value().as_bytes())?;
-        w.write_all(&v.value().to_be_bytes())
-            .map_err(|e| e.to_string())?;
+        w.write_all(&v.value().to_be_bytes())?;
     }
     // Tag 12: SCHEDULES_TABLE (&str -> &[u8])
     for row in rtx
@@ -809,7 +1142,7 @@ fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String>
         .map_err(|e| e.to_string())?
     {
         let (k, v) = row.map_err(|e| e.to_string())?;
-        w.write_all(&[12]).map_err(|e| e.to_string())?;
+        w.write_all(&[12])?;
         write_bytes(&mut w, k.value().as_bytes())?;
         write_bytes(&mut w, v.value())?;
     }
@@ -822,10 +1155,10 @@ fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String>
     {
         let (k, v) = row.map_err(|e| e.to_string())?;
         let (run_ms, sid) = k.value();
-        w.write_all(&[13]).map_err(|e| e.to_string())?;
+        w.write_all(&[13])?;
         write_u64(&mut w, run_ms)?;
         write_bytes(&mut w, sid.as_bytes())?;
-        w.write_all(&[v.value()]).map_err(|e| e.to_string())?;
+        w.write_all(&[v.value()])?;
     }
     // Tag 14: DIRTY_KEYS_TABLE (&str -> u8)
     for row in rtx
@@ -835,9 +1168,9 @@ fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String>
         .map_err(|e| e.to_string())?
     {
         let (k, v) = row.map_err(|e| e.to_string())?;
-        w.write_all(&[14]).map_err(|e| e.to_string())?;
+        w.write_all(&[14])?;
         write_bytes(&mut w, k.value().as_bytes())?;
-        w.write_all(&[v.value()]).map_err(|e| e.to_string())?;
+        w.write_all(&[v.value()])?;
     }
     // Tag 15: METADATA_TABLE (&str -> &[u8])
     for row in rtx
@@ -847,45 +1180,233 @@ fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String>
         .map_err(|e| e.to_string())?
     {
         let (k, v) = row.map_err(|e| e.to_string())?;
-        w.write_all(&[15]).map_err(|e| e.to_string())?;
+        w.write_all(&[15])?;
         write_bytes(&mut w, k.value().as_bytes())?;
         write_bytes(&mut w, v.value())?;
     }
+    // Tag 16: SPLIT_STAGING_TABLE ((u64, u32) -> &[u8])
+    for row in rtx
+        .open_table(SPLIT_STAGING_TABLE)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .map_err(|e| e.to_string())?
+    {
+        let (k, v) = row.map_err(|e| e.to_string())?;
+        let (tid, idx) = k.value();
+        w.write_all(&[16])?;
+        write_u64(&mut w, tid)?;
+        write_u32(&mut w, idx)?;
+        write_bytes(&mut w, v.value())?;
+    }
+    // Tag 17: DOMAIN_OPS_AGE_TABLE ((u64, &str) -> &str)
+    for row in rtx
+        .open_table(DOMAIN_OPS_AGE_TABLE)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .map_err(|e| e.to_string())?
+    {
+        let (k, v) = row.map_err(|e| e.to_string())?;
+        let (seq, op_key) = k.value();
+        w.write_all(&[17])?;
+        write_u64(&mut w, seq)?;
+        write_bytes(&mut w, op_key.as_bytes())?;
+        write_bytes(&mut w, v.value().as_bytes())?;
+    }
 
-    w.flush().map_err(|e| e.to_string())?;
+    w.finish_with_crc()?;
     let total_bytes = fs::metadata(path).map_err(|e| e.to_string())?.len();
     Ok((base_slot, total_bytes))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "atomically replaces all 15 redb tables from a buffered MVCC snapshot stream"
-)]
-fn load_mvcc_from_file(db: &Database, path: &Path, expected_base_slot: u64) -> Result<(), String> {
+struct HashingReader<R> {
+    inner: R,
+    hasher: Crc32Hasher,
+}
+
+impl<R: Read> HashingReader<R> {
+    const fn new(inner: R, initial: Crc32Hasher) -> Self {
+        Self {
+            inner,
+            hasher: initial,
+        }
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+fn skip_bytes<R: Read>(r: &mut R) -> Result<(), String> {
+    let len =
+        usize::try_from(read_u32(r)?).map_err(|_| String::from("snapshot length overflow"))?;
+    if len > MAX_SNAP_FIELD_BYTES {
+        return Err(format!(
+            "snapshot field length {len} exceeds maximum {MAX_SNAP_FIELD_BYTES}"
+        ));
+    }
+    let mut rem = len;
+    let mut scratch = [0_u8; 4096];
+    while rem > 0 {
+        let chunk = rem.min(scratch.len());
+        r.read_exact(&mut scratch[..chunk])
+            .map_err(|e| e.to_string())?;
+        rem -= chunk;
+    }
+    Ok(())
+}
+
+fn validate_mvcc_records<R: Read>(r: &mut R, allow_meta_tags: bool) -> Result<(), String> {
+    while let Some(tag) = read_u8(r)? {
+        match tag {
+            1 | 3 | 6 | 7 | 12 => {
+                skip_bytes(r)?;
+                skip_bytes(r)?;
+            }
+            2 | 8 | 9 => {
+                skip_bytes(r)?;
+                let _ = read_u64(r)?;
+                skip_bytes(r)?;
+            }
+            4 | 13 => {
+                let _ = read_u64(r)?;
+                skip_bytes(r)?;
+                let _ = read_u8(r)?.ok_or_else(|| String::from("truncated flag byte"))?;
+            }
+            5 => {
+                skip_bytes(r)?;
+                let _ = read_u64(r)?;
+                let _ = read_u64(r)?;
+                skip_bytes(r)?;
+            }
+            10 => {
+                skip_bytes(r)?;
+                skip_bytes(r)?;
+                skip_bytes(r)?;
+            }
+            11 => {
+                skip_bytes(r)?;
+                let _ = read_i64(r)?;
+            }
+            14 => {
+                skip_bytes(r)?;
+                let _ = read_u8(r)?.ok_or_else(|| String::from("truncated dirty byte"))?;
+            }
+            15 if allow_meta_tags => {
+                skip_bytes(r)?;
+                skip_bytes(r)?;
+            }
+            16 if allow_meta_tags => {
+                let _ = read_u64(r)?;
+                let _ = read_u32(r)?;
+                skip_bytes(r)?;
+            }
+            17 => {
+                let _ = read_u64(r)?;
+                skip_bytes(r)?;
+                skip_bytes(r)?;
+            }
+            other => return Err(format!("unknown snapshot table tag {other}")),
+        }
+    }
+    Ok(())
+}
+
+fn verify_snapshot_file_and_header(path: &Path) -> Result<(u64, u64), String> {
+    let total_len = fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if total_len < 14 {
+        return Err(String::from("truncated redb snapshot header"));
+    }
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut r = BufReader::with_capacity(64 * 1024, file);
-    let mut magic = [0_u8; 4];
-    r.read_exact(&mut magic).map_err(|e| e.to_string())?;
-    if magic != SNAP_MAGIC {
+    let mut header = [0_u8; 14];
+    r.read_exact(&mut header).map_err(|e| e.to_string())?;
+    if header[..4] != SNAP_MAGIC {
         return Err(String::from("invalid redb snapshot magic"));
     }
-    let mut ver_b = [0_u8; 2];
-    r.read_exact(&mut ver_b).map_err(|e| e.to_string())?;
-    let ver = u16::from_be_bytes(ver_b);
-    if ver != SNAP_VERSION {
-        return Err(format!("unsupported redb snapshot version {ver}"));
-    }
-    let snap_slot = read_u64(&mut r)?;
+    let ver = u16::from_be_bytes([header[4], header[5]]);
+    let snap_slot = u64::from_be_bytes([
+        header[6], header[7], header[8], header[9], header[10], header[11], header[12], header[13],
+    ]);
+    let body_len = match ver {
+        SNAP_VERSION_V1 => {
+            let blen = total_len - 14;
+            let mut limited = r.take(blen);
+            validate_mvcc_records(&mut limited, true)?;
+            blen
+        }
+        SNAP_VERSION => {
+            if total_len < 18 {
+                return Err(String::from("truncated redb v2 snapshot CRC trailer"));
+            }
+            let blen = total_len - 18;
+            let mut hasher = Crc32Hasher::new();
+            hasher.update(&header);
+            // Single sequential pass validates BOTH exact record framing AND IEEE CRC32
+            // using 256 KiB buffered reads so Crc32Hasher runs on large contiguous blocks.
+            let mut inner_file = r.into_inner();
+            inner_file
+                .seek(SeekFrom::Start(14))
+                .map_err(|e| e.to_string())?;
+            let mut buf_hashing = BufReader::with_capacity(
+                256 * 1024,
+                HashingReader::new((&mut inner_file).take(blen), hasher),
+            );
+            validate_mvcc_records(&mut buf_hashing, true)?;
+            let actual_crc = buf_hashing.into_inner().hasher.finalize();
+            let mut crc_b = [0_u8; 4];
+            inner_file
+                .read_exact(&mut crc_b)
+                .map_err(|e| e.to_string())?;
+            let expected = u32::from_be_bytes(crc_b);
+            if actual_crc != expected {
+                return Err(String::from("redb snapshot CRC32 mismatch"));
+            }
+            blen
+        }
+        other => return Err(format!("unsupported redb snapshot version {other}")),
+    };
+    Ok((snap_slot, body_len))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "atomically replaces all 17 redb tables from a CRC32-verified MVCC snapshot stream"
+)]
+fn load_mvcc_from_file(db: &Database, path: &Path, expected_base_slot: u64) -> Result<(), String> {
+    let (snap_slot, body_len) = verify_snapshot_file_and_header(path)?;
     let final_slot = snap_slot.max(expected_base_slot);
 
     let wtx = db.begin_write().map_err(|e| e.to_string())?;
-    // Clear existing tables cleanly before inserting streamed snapshot rows.
+    let existing_applied = {
+        let meta = wtx.open_table(META_TABLE).map_err(|e| e.to_string())?;
+        meta.get(META_APPLIED_SLOT_KEY)
+            .map_err(|e| e.to_string())?
+            .map_or(0, |v| v.value())
+    };
+    if final_slot < existing_applied {
+        return Err(format!(
+            "refusing to regress redb applied_slot from {existing_applied} to {final_slot}"
+        ));
+    }
+
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(14)).map_err(|e| e.to_string())?;
+    let mut r = BufReader::with_capacity(64 * 1024, file.take(body_len));
+
+    // Clear existing tables cleanly ONLY AFTER full CRC32 + structural validation succeeded.
     let _ = wtx.delete_table(ACTORS_TABLE);
     let _ = wtx.delete_table(INBOX_TABLE);
     let _ = wtx.delete_table(RECEIPTS_TABLE);
     let _ = wtx.delete_table(RECEIPT_EXPIRY_TABLE);
     let _ = wtx.delete_table(OUTBOX_TABLE);
     let _ = wtx.delete_table(DOMAIN_OPS_TABLE);
+    let _ = wtx.delete_table(DOMAIN_OPS_AGE_TABLE);
     let _ = wtx.delete_table(STREAMS_META_TABLE);
     let _ = wtx.delete_table(STREAMS_EVENTS_TABLE);
     let _ = wtx.delete_table(CHECKPOINTS_TABLE);
@@ -895,7 +1416,9 @@ fn load_mvcc_from_file(db: &Database, path: &Path, expected_base_slot: u64) -> R
     let _ = wtx.delete_table(TIMERS_INDEX_TABLE);
     let _ = wtx.delete_table(DIRTY_KEYS_TABLE);
     let _ = wtx.delete_table(METADATA_TABLE);
+    let _ = wtx.delete_table(SPLIT_STAGING_TABLE);
 
+    let mut max_domain_op_seq = 0_u64;
     {
         let mut t_actors = wtx.open_table(ACTORS_TABLE).map_err(|e| e.to_string())?;
         let mut t_inbox = wtx.open_table(INBOX_TABLE).map_err(|e| e.to_string())?;
@@ -906,6 +1429,9 @@ fn load_mvcc_from_file(db: &Database, path: &Path, expected_base_slot: u64) -> R
         let mut t_outbox = wtx.open_table(OUTBOX_TABLE).map_err(|e| e.to_string())?;
         let mut t_ops = wtx
             .open_table(DOMAIN_OPS_TABLE)
+            .map_err(|e| e.to_string())?;
+        let mut t_ops_age = wtx
+            .open_table(DOMAIN_OPS_AGE_TABLE)
             .map_err(|e| e.to_string())?;
         let mut t_smeta = wtx
             .open_table(STREAMS_META_TABLE)
@@ -930,6 +1456,9 @@ fn load_mvcc_from_file(db: &Database, path: &Path, expected_base_slot: u64) -> R
             .open_table(DIRTY_KEYS_TABLE)
             .map_err(|e| e.to_string())?;
         let mut t_cluster_meta = wtx.open_table(METADATA_TABLE).map_err(|e| e.to_string())?;
+        let mut t_staging = wtx
+            .open_table(SPLIT_STAGING_TABLE)
+            .map_err(|e| e.to_string())?;
 
         while let Some(tag) = read_u8(&mut r)? {
             match tag {
@@ -1043,6 +1572,23 @@ fn load_mvcc_from_file(db: &Database, path: &Path, expected_base_slot: u64) -> R
                         .insert(k.as_str(), v.as_slice())
                         .map_err(|e| e.to_string())?;
                 }
+                16 => {
+                    let tid = read_u64(&mut r)?;
+                    let idx = read_u32(&mut r)?;
+                    let v = read_bytes(&mut r)?;
+                    t_staging
+                        .insert((tid, idx), v.as_slice())
+                        .map_err(|e| e.to_string())?;
+                }
+                17 => {
+                    let seq = read_u64(&mut r)?;
+                    let op_key = read_string(&mut r)?;
+                    let addr = read_string(&mut r)?;
+                    max_domain_op_seq = max_domain_op_seq.max(seq);
+                    t_ops_age
+                        .insert((seq, op_key.as_str()), addr.as_str())
+                        .map_err(|e| e.to_string())?;
+                }
                 other => return Err(format!("unknown snapshot table tag {other}")),
             }
         }
@@ -1051,37 +1597,58 @@ fn load_mvcc_from_file(db: &Database, path: &Path, expected_base_slot: u64) -> R
         let mut meta = wtx.open_table(META_TABLE).map_err(|e| e.to_string())?;
         meta.insert(META_APPLIED_SLOT_KEY, final_slot)
             .map_err(|e| e.to_string())?;
+        if max_domain_op_seq > 0 {
+            let cur_seq = meta
+                .get(META_NEXT_DOMAIN_OP_SEQ_KEY)
+                .map_err(|e| e.to_string())?
+                .map_or(0, |v| v.value());
+            if max_domain_op_seq > cur_seq {
+                meta.insert(META_NEXT_DOMAIN_OP_SEQ_KEY, max_domain_op_seq)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
     }
     wtx.commit().map_err(|e| e.to_string())?;
     Ok(())
 }
 
-fn apply_metadata_entry(wtx: &redb::WriteTransaction, payload: &[u8]) -> MetadataReply {
+fn apply_metadata_entry(
+    wtx: &redb::WriteTransaction,
+    payload: &[u8],
+) -> Result<MetadataReply, OpaqueApplyError> {
     let op = match serde_json::from_slice::<MetadataOp>(payload) {
         Ok(op) => op,
-        Err(err) => return MetadataReply::Err(format!("corrupt MetadataOp: {err}")),
+        Err(err) => return Ok(MetadataReply::Err(format!("corrupt MetadataOp: {err}"))),
     };
-    let mut state = match wtx.open_table(METADATA_TABLE) {
-        Ok(tbl) => match tbl.get(META_STATE_KEY) {
-            Ok(Some(raw)) => match serde_json::from_slice::<MetadataState>(raw.value()) {
+    let mut state = {
+        let tbl = wtx
+            .open_table(METADATA_TABLE)
+            .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
+        match tbl
+            .get(META_STATE_KEY)
+            .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?
+        {
+            Some(raw) => match serde_json::from_slice::<MetadataState>(raw.value()) {
                 Ok(st) => st,
-                Err(err) => return MetadataReply::Err(format!("corrupt MetadataState: {err}")),
+                Err(err) => {
+                    return Ok(MetadataReply::Err(format!("corrupt MetadataState: {err}")));
+                }
             },
-            Ok(None) => MetadataState::default(),
-            Err(err) => return MetadataReply::Err(err.to_string()),
-        },
-        Err(err) => return MetadataReply::Err(err.to_string()),
+            None => MetadataState::default(),
+        }
     };
     let reply = apply_metadata_op(&mut state, op);
     if !matches!(reply, MetadataReply::Err(_)) {
-        let Ok(bytes) = serde_json::to_vec(&state) else {
-            return MetadataReply::Err(String::from("failed to encode MetadataState"));
-        };
-        if let Ok(mut tbl) = wtx.open_table(METADATA_TABLE) {
-            let _ = tbl.insert(META_STATE_KEY, bytes.as_slice());
-        }
+        let bytes = serde_json::to_vec(&state)
+            .map_err(|e| OpaqueApplyError::Storage(format!("encode MetadataState: {e}")))?;
+        let mut tbl = wtx
+            .open_table(METADATA_TABLE)
+            .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
+        let _ = tbl
+            .insert(META_STATE_KEY, bytes.as_slice())
+            .map_err(|e| OpaqueApplyError::Storage(e.to_string()))?;
     }
-    reply
+    Ok(reply)
 }
 
 fn write_u32_vec(out: &mut Vec<u8>, v: u32) {
@@ -1200,7 +1767,19 @@ fn export_mvcc_range_bytes(
             write_bytes_vec(&mut out, v.value())?;
         }
     }
-    // Preserve domain-op uniqueness and monotonic source offsets across split boundaries.
+    // Scope domain-op uniqueness to owning actor addresses inside [range_lo, range_hi),
+    // eliminating 2^N cloning across repeated splits while preserving legacy unattributed keys.
+    let mut domain_op_owners: BTreeMap<String, (u64, String)> = BTreeMap::new();
+    for row in rtx
+        .open_table(DOMAIN_OPS_AGE_TABLE)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .map_err(|e| e.to_string())?
+    {
+        let (k, v) = row.map_err(|e| e.to_string())?;
+        let (seq, op_key) = k.value();
+        domain_op_owners.insert(op_key.to_owned(), (seq, v.value().to_owned()));
+    }
     for row in rtx
         .open_table(DOMAIN_OPS_TABLE)
         .map_err(|e| e.to_string())?
@@ -1208,9 +1787,22 @@ fn export_mvcc_range_bytes(
         .map_err(|e| e.to_string())?
     {
         let (k, v) = row.map_err(|e| e.to_string())?;
-        out.push(6);
-        write_bytes_vec(&mut out, k.value().as_bytes())?;
-        write_bytes_vec(&mut out, v.value())?;
+        let op_key = k.value();
+        let owner_info = domain_op_owners.get(op_key);
+        let in_range = owner_info.is_none_or(|(_, addr)| {
+            addr.is_empty() || range_contains(range_lo, range_hi, addr.as_bytes())
+        });
+        if in_range {
+            out.push(6);
+            write_bytes_vec(&mut out, op_key.as_bytes())?;
+            write_bytes_vec(&mut out, v.value())?;
+            if let Some((seq, addr)) = owner_info {
+                out.push(17);
+                write_u64_vec(&mut out, *seq);
+                write_bytes_vec(&mut out, op_key.as_bytes())?;
+                write_bytes_vec(&mut out, addr.as_bytes())?;
+            }
+        }
     }
     for row in rtx
         .open_table(STREAMS_META_TABLE)
@@ -1326,72 +1918,60 @@ fn export_mvcc_range_bytes(
         }
     }
 
+    let mut hasher = Crc32Hasher::new();
+    hasher.update(&out);
+    out.extend_from_slice(&hasher.finalize().to_be_bytes());
     Ok((base_slot, out))
 }
 
-fn read_u8_cur(r: &mut Cursor<&[u8]>) -> Result<Option<u8>, String> {
-    let mut b = [0_u8; 1];
-    match r.read(&mut b) {
-        Ok(0) => Ok(None),
-        Ok(_) => Ok(Some(b[0])),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-fn read_u32_cur(r: &mut Cursor<&[u8]>) -> Result<u32, String> {
-    let mut b = [0_u8; 4];
-    r.read_exact(&mut b).map_err(|e| e.to_string())?;
-    Ok(u32::from_be_bytes(b))
-}
-
-fn read_u64_cur(r: &mut Cursor<&[u8]>) -> Result<u64, String> {
-    let mut b = [0_u8; 8];
-    r.read_exact(&mut b).map_err(|e| e.to_string())?;
-    Ok(u64::from_be_bytes(b))
-}
-
-fn read_i64_cur(r: &mut Cursor<&[u8]>) -> Result<i64, String> {
-    let mut b = [0_u8; 8];
-    r.read_exact(&mut b).map_err(|e| e.to_string())?;
-    Ok(i64::from_be_bytes(b))
-}
-
-fn read_bytes_cur(r: &mut Cursor<&[u8]>) -> Result<Vec<u8>, String> {
-    let len = read_u32_cur(r)? as usize;
-    let mut buf = vec![0_u8; len];
-    r.read_exact(&mut buf).map_err(|e| e.to_string())?;
-    Ok(buf)
-}
-
-fn read_string_cur(r: &mut Cursor<&[u8]>) -> Result<String, String> {
-    let raw = read_bytes_cur(r)?;
-    String::from_utf8(raw).map_err(|e| e.to_string())
-}
-
 /// Apply a framed MVCC key-range stream atomically inside an existing `WriteTransaction`.
+///
+/// Pre-validates header, CRC32 (v2), and every record BEFORE deleting or mutating any table,
+/// so a corrupt or truncated stream can never wipe existing shard state.
 #[expect(
     clippy::too_many_lines,
-    reason = "materializes all 14 data tables atomically inside a replicated WriteTransaction"
+    reason = "materializes all 15 key-range data tables atomically inside a replicated WriteTransaction"
 )]
 pub(crate) fn apply_mvcc_stream_to_wtx(
     wtx: &redb::WriteTransaction,
     bytes: &[u8],
     replace_existing: bool,
 ) -> Result<(), String> {
-    let mut r = Cursor::new(bytes);
-    let mut magic = [0_u8; 4];
-    r.read_exact(&mut magic).map_err(|e| e.to_string())?;
-    if magic != SNAP_MAGIC {
+    if bytes.len() < 14 {
+        return Err(String::from("truncated range snapshot header"));
+    }
+    if bytes[..4] != SNAP_MAGIC {
         return Err(String::from("invalid range snapshot magic"));
     }
-    let mut ver_b = [0_u8; 2];
-    r.read_exact(&mut ver_b).map_err(|e| e.to_string())?;
-    let ver = u16::from_be_bytes(ver_b);
-    if ver != SNAP_VERSION {
-        return Err(format!("unsupported range snapshot version {ver}"));
-    }
-    let _snap_slot = read_u64_cur(&mut r)?;
+    let ver = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let body = match ver {
+        SNAP_VERSION_V1 => &bytes[14..],
+        SNAP_VERSION => {
+            if bytes.len() < 18 {
+                return Err(String::from("truncated range v2 snapshot CRC trailer"));
+            }
+            let payload_end = bytes.len() - 4;
+            let expected = u32::from_be_bytes([
+                bytes[payload_end],
+                bytes[payload_end + 1],
+                bytes[payload_end + 2],
+                bytes[payload_end + 3],
+            ]);
+            let mut hasher = Crc32Hasher::new();
+            hasher.update(&bytes[..payload_end]);
+            if hasher.finalize() != expected {
+                return Err(String::from("range snapshot CRC32 mismatch"));
+            }
+            &bytes[14..payload_end]
+        }
+        other => return Err(format!("unsupported range snapshot version {other}")),
+    };
 
+    // Pass 1: validate EVERY record before deleting or mutating any redb table!
+    let mut check_cur = Cursor::new(body);
+    validate_mvcc_records(&mut check_cur, false)?;
+
+    // Pass 2: validated cleanly — safe to replace/insert.
     if replace_existing {
         let _ = wtx.delete_table(ACTORS_TABLE);
         let _ = wtx.delete_table(INBOX_TABLE);
@@ -1399,6 +1979,7 @@ pub(crate) fn apply_mvcc_stream_to_wtx(
         let _ = wtx.delete_table(RECEIPT_EXPIRY_TABLE);
         let _ = wtx.delete_table(OUTBOX_TABLE);
         let _ = wtx.delete_table(DOMAIN_OPS_TABLE);
+        let _ = wtx.delete_table(DOMAIN_OPS_AGE_TABLE);
         let _ = wtx.delete_table(STREAMS_META_TABLE);
         let _ = wtx.delete_table(STREAMS_EVENTS_TABLE);
         let _ = wtx.delete_table(CHECKPOINTS_TABLE);
@@ -1409,151 +1990,178 @@ pub(crate) fn apply_mvcc_stream_to_wtx(
         let _ = wtx.delete_table(DIRTY_KEYS_TABLE);
     }
 
-    let mut t_actors = wtx.open_table(ACTORS_TABLE).map_err(|e| e.to_string())?;
-    let mut t_inbox = wtx.open_table(INBOX_TABLE).map_err(|e| e.to_string())?;
-    let mut t_rcpt = wtx.open_table(RECEIPTS_TABLE).map_err(|e| e.to_string())?;
-    let mut t_rcpt_exp = wtx
-        .open_table(RECEIPT_EXPIRY_TABLE)
-        .map_err(|e| e.to_string())?;
-    let mut t_outbox = wtx.open_table(OUTBOX_TABLE).map_err(|e| e.to_string())?;
-    let mut t_ops = wtx
-        .open_table(DOMAIN_OPS_TABLE)
-        .map_err(|e| e.to_string())?;
-    let mut t_smeta = wtx
-        .open_table(STREAMS_META_TABLE)
-        .map_err(|e| e.to_string())?;
-    let mut t_sev = wtx
-        .open_table(STREAMS_EVENTS_TABLE)
-        .map_err(|e| e.to_string())?;
-    let mut t_cp = wtx
-        .open_table(CHECKPOINTS_TABLE)
-        .map_err(|e| e.to_string())?;
-    let mut t_sub = wtx
-        .open_table(SUBSCRIPTIONS_TABLE)
-        .map_err(|e| e.to_string())?;
-    let mut t_src = wtx
-        .open_table(SOURCE_OFFSETS_TABLE)
-        .map_err(|e| e.to_string())?;
-    let mut t_sched = wtx.open_table(SCHEDULES_TABLE).map_err(|e| e.to_string())?;
-    let mut t_timers = wtx
-        .open_table(TIMERS_INDEX_TABLE)
-        .map_err(|e| e.to_string())?;
-    let mut t_dirty = wtx
-        .open_table(DIRTY_KEYS_TABLE)
-        .map_err(|e| e.to_string())?;
+    let mut r = Cursor::new(body);
+    let mut max_domain_op_seq = 0_u64;
+    {
+        let mut t_actors = wtx.open_table(ACTORS_TABLE).map_err(|e| e.to_string())?;
+        let mut t_inbox = wtx.open_table(INBOX_TABLE).map_err(|e| e.to_string())?;
+        let mut t_rcpt = wtx.open_table(RECEIPTS_TABLE).map_err(|e| e.to_string())?;
+        let mut t_rcpt_exp = wtx
+            .open_table(RECEIPT_EXPIRY_TABLE)
+            .map_err(|e| e.to_string())?;
+        let mut t_outbox = wtx.open_table(OUTBOX_TABLE).map_err(|e| e.to_string())?;
+        let mut t_ops = wtx
+            .open_table(DOMAIN_OPS_TABLE)
+            .map_err(|e| e.to_string())?;
+        let mut t_ops_age = wtx
+            .open_table(DOMAIN_OPS_AGE_TABLE)
+            .map_err(|e| e.to_string())?;
+        let mut t_smeta = wtx
+            .open_table(STREAMS_META_TABLE)
+            .map_err(|e| e.to_string())?;
+        let mut t_sev = wtx
+            .open_table(STREAMS_EVENTS_TABLE)
+            .map_err(|e| e.to_string())?;
+        let mut t_cp = wtx
+            .open_table(CHECKPOINTS_TABLE)
+            .map_err(|e| e.to_string())?;
+        let mut t_sub = wtx
+            .open_table(SUBSCRIPTIONS_TABLE)
+            .map_err(|e| e.to_string())?;
+        let mut t_src = wtx
+            .open_table(SOURCE_OFFSETS_TABLE)
+            .map_err(|e| e.to_string())?;
+        let mut t_sched = wtx.open_table(SCHEDULES_TABLE).map_err(|e| e.to_string())?;
+        let mut t_timers = wtx
+            .open_table(TIMERS_INDEX_TABLE)
+            .map_err(|e| e.to_string())?;
+        let mut t_dirty = wtx
+            .open_table(DIRTY_KEYS_TABLE)
+            .map_err(|e| e.to_string())?;
 
-    while let Some(tag) = read_u8_cur(&mut r)? {
-        match tag {
-            1 => {
-                let k = read_string_cur(&mut r)?;
-                let v = read_bytes_cur(&mut r)?;
-                t_actors
-                    .insert(k.as_str(), v.as_slice())
-                    .map_err(|e| e.to_string())?;
+        while let Some(tag) = read_u8(&mut r)? {
+            match tag {
+                1 => {
+                    let k = read_string(&mut r)?;
+                    let v = read_bytes(&mut r)?;
+                    t_actors
+                        .insert(k.as_str(), v.as_slice())
+                        .map_err(|e| e.to_string())?;
+                }
+                2 => {
+                    let addr = read_string(&mut r)?;
+                    let seq = read_u64(&mut r)?;
+                    let v = read_bytes(&mut r)?;
+                    t_inbox
+                        .insert((addr.as_str(), seq), v.as_slice())
+                        .map_err(|e| e.to_string())?;
+                }
+                3 => {
+                    let k = read_string(&mut r)?;
+                    let v = read_bytes(&mut r)?;
+                    t_rcpt
+                        .insert(k.as_str(), v.as_slice())
+                        .map_err(|e| e.to_string())?;
+                }
+                4 => {
+                    let exp = read_u64(&mut r)?;
+                    let rkey = read_string(&mut r)?;
+                    let flag = read_u8(&mut r)?.ok_or_else(|| String::from("truncated expiry"))?;
+                    t_rcpt_exp
+                        .insert((exp, rkey.as_str()), flag)
+                        .map_err(|e| e.to_string())?;
+                }
+                5 => {
+                    let addr = read_string(&mut r)?;
+                    let seq = read_u64(&mut r)?;
+                    let idx = read_u64(&mut r)?;
+                    let v = read_bytes(&mut r)?;
+                    t_outbox
+                        .insert((addr.as_str(), seq, idx), v.as_slice())
+                        .map_err(|e| e.to_string())?;
+                }
+                6 => {
+                    let k = read_string(&mut r)?;
+                    let v = read_bytes(&mut r)?;
+                    t_ops
+                        .insert(k.as_str(), v.as_slice())
+                        .map_err(|e| e.to_string())?;
+                }
+                7 => {
+                    let k = read_string(&mut r)?;
+                    let v = read_bytes(&mut r)?;
+                    t_smeta
+                        .insert(k.as_str(), v.as_slice())
+                        .map_err(|e| e.to_string())?;
+                }
+                8 => {
+                    let sid = read_string(&mut r)?;
+                    let pos = read_u64(&mut r)?;
+                    let v = read_bytes(&mut r)?;
+                    t_sev
+                        .insert((sid.as_str(), pos), v.as_slice())
+                        .map_err(|e| e.to_string())?;
+                }
+                9 => {
+                    let sid = read_string(&mut r)?;
+                    let gen_id = read_u64(&mut r)?;
+                    let v = read_bytes(&mut r)?;
+                    t_cp.insert((sid.as_str(), gen_id), v.as_slice())
+                        .map_err(|e| e.to_string())?;
+                }
+                10 => {
+                    let sub_id = read_string(&mut r)?;
+                    let sid = read_string(&mut r)?;
+                    let v = read_bytes(&mut r)?;
+                    t_sub
+                        .insert((sub_id.as_str(), sid.as_str()), v.as_slice())
+                        .map_err(|e| e.to_string())?;
+                }
+                11 => {
+                    let k = read_string(&mut r)?;
+                    let incoming = read_i64(&mut r)?;
+                    let cur = t_src
+                        .get(k.as_str())
+                        .map_err(|e| e.to_string())?
+                        .map_or(i64::MIN, |v| v.value());
+                    t_src
+                        .insert(k.as_str(), cur.max(incoming))
+                        .map_err(|e| e.to_string())?;
+                }
+                12 => {
+                    let k = read_string(&mut r)?;
+                    let v = read_bytes(&mut r)?;
+                    t_sched
+                        .insert(k.as_str(), v.as_slice())
+                        .map_err(|e| e.to_string())?;
+                }
+                13 => {
+                    let run_ms = read_u64(&mut r)?;
+                    let sid = read_string(&mut r)?;
+                    let flag = read_u8(&mut r)?.ok_or_else(|| String::from("truncated timer"))?;
+                    t_timers
+                        .insert((run_ms, sid.as_str()), flag)
+                        .map_err(|e| e.to_string())?;
+                }
+                14 => {
+                    let k = read_string(&mut r)?;
+                    let flag = read_u8(&mut r)?.ok_or_else(|| String::from("truncated dirty"))?;
+                    t_dirty
+                        .insert(k.as_str(), flag)
+                        .map_err(|e| e.to_string())?;
+                }
+                17 => {
+                    let seq = read_u64(&mut r)?;
+                    let op_key = read_string(&mut r)?;
+                    let addr = read_string(&mut r)?;
+                    max_domain_op_seq = max_domain_op_seq.max(seq);
+                    t_ops_age
+                        .insert((seq, op_key.as_str()), addr.as_str())
+                        .map_err(|e| e.to_string())?;
+                }
+                other => return Err(format!("unknown range snapshot table tag {other}")),
             }
-            2 => {
-                let addr = read_string_cur(&mut r)?;
-                let seq = read_u64_cur(&mut r)?;
-                let v = read_bytes_cur(&mut r)?;
-                t_inbox
-                    .insert((addr.as_str(), seq), v.as_slice())
-                    .map_err(|e| e.to_string())?;
-            }
-            3 => {
-                let k = read_string_cur(&mut r)?;
-                let v = read_bytes_cur(&mut r)?;
-                t_rcpt
-                    .insert(k.as_str(), v.as_slice())
-                    .map_err(|e| e.to_string())?;
-            }
-            4 => {
-                let exp = read_u64_cur(&mut r)?;
-                let rkey = read_string_cur(&mut r)?;
-                let flag = read_u8_cur(&mut r)?.ok_or_else(|| String::from("truncated expiry"))?;
-                t_rcpt_exp
-                    .insert((exp, rkey.as_str()), flag)
-                    .map_err(|e| e.to_string())?;
-            }
-            5 => {
-                let addr = read_string_cur(&mut r)?;
-                let seq = read_u64_cur(&mut r)?;
-                let idx = read_u64_cur(&mut r)?;
-                let v = read_bytes_cur(&mut r)?;
-                t_outbox
-                    .insert((addr.as_str(), seq, idx), v.as_slice())
-                    .map_err(|e| e.to_string())?;
-            }
-            6 => {
-                let k = read_string_cur(&mut r)?;
-                let v = read_bytes_cur(&mut r)?;
-                t_ops
-                    .insert(k.as_str(), v.as_slice())
-                    .map_err(|e| e.to_string())?;
-            }
-            7 => {
-                let k = read_string_cur(&mut r)?;
-                let v = read_bytes_cur(&mut r)?;
-                t_smeta
-                    .insert(k.as_str(), v.as_slice())
-                    .map_err(|e| e.to_string())?;
-            }
-            8 => {
-                let sid = read_string_cur(&mut r)?;
-                let pos = read_u64_cur(&mut r)?;
-                let v = read_bytes_cur(&mut r)?;
-                t_sev
-                    .insert((sid.as_str(), pos), v.as_slice())
-                    .map_err(|e| e.to_string())?;
-            }
-            9 => {
-                let sid = read_string_cur(&mut r)?;
-                let gen_id = read_u64_cur(&mut r)?;
-                let v = read_bytes_cur(&mut r)?;
-                t_cp.insert((sid.as_str(), gen_id), v.as_slice())
-                    .map_err(|e| e.to_string())?;
-            }
-            10 => {
-                let sub_id = read_string_cur(&mut r)?;
-                let sid = read_string_cur(&mut r)?;
-                let v = read_bytes_cur(&mut r)?;
-                t_sub
-                    .insert((sub_id.as_str(), sid.as_str()), v.as_slice())
-                    .map_err(|e| e.to_string())?;
-            }
-            11 => {
-                let k = read_string_cur(&mut r)?;
-                let incoming = read_i64_cur(&mut r)?;
-                let cur = t_src
-                    .get(k.as_str())
-                    .map_err(|e| e.to_string())?
-                    .map_or(i64::MIN, |v| v.value());
-                t_src
-                    .insert(k.as_str(), cur.max(incoming))
-                    .map_err(|e| e.to_string())?;
-            }
-            12 => {
-                let k = read_string_cur(&mut r)?;
-                let v = read_bytes_cur(&mut r)?;
-                t_sched
-                    .insert(k.as_str(), v.as_slice())
-                    .map_err(|e| e.to_string())?;
-            }
-            13 => {
-                let run_ms = read_u64_cur(&mut r)?;
-                let sid = read_string_cur(&mut r)?;
-                let flag = read_u8_cur(&mut r)?.ok_or_else(|| String::from("truncated timer"))?;
-                t_timers
-                    .insert((run_ms, sid.as_str()), flag)
-                    .map_err(|e| e.to_string())?;
-            }
-            14 => {
-                let k = read_string_cur(&mut r)?;
-                let flag = read_u8_cur(&mut r)?.ok_or_else(|| String::from("truncated dirty"))?;
-                t_dirty
-                    .insert(k.as_str(), flag)
-                    .map_err(|e| e.to_string())?;
-            }
-            other => return Err(format!("unknown range snapshot table tag {other}")),
+        }
+    }
+    if max_domain_op_seq > 0 {
+        let mut meta = wtx.open_table(META_TABLE).map_err(|e| e.to_string())?;
+        let cur_seq = meta
+            .get(META_NEXT_DOMAIN_OP_SEQ_KEY)
+            .map_err(|e| e.to_string())?
+            .map_or(0, |v| v.value());
+        if max_domain_op_seq > cur_seq {
+            meta.insert(META_NEXT_DOMAIN_OP_SEQ_KEY, max_domain_op_seq)
+                .map_err(|e| e.to_string())?;
         }
     }
     Ok(())
@@ -1840,6 +2448,41 @@ pub(crate) fn prune_key_range_wtx(
             .map_err(|e| e.to_string())?;
         for k in &dirty_keys {
             if tbl.remove(k.as_str()).map_err(|e| e.to_string())?.is_some() {
+                removed += 1;
+            }
+        }
+    }
+
+    // Prune migrated address-scoped domain_ops so repeated splits never accumulate duplicates.
+    let domain_op_keys: Vec<(u64, String)> = {
+        let tbl = wtx
+            .open_table(DOMAIN_OPS_AGE_TABLE)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in tbl.iter().map_err(|e| e.to_string())? {
+            let (k, v) = row.map_err(|e| e.to_string())?;
+            let addr = v.value();
+            if !addr.is_empty() && range_contains(range_lo, range_hi, addr.as_bytes()) {
+                let (seq, op_key) = k.value();
+                out.push((seq, op_key.to_owned()));
+            }
+        }
+        out
+    };
+    {
+        let mut age_tbl = wtx
+            .open_table(DOMAIN_OPS_AGE_TABLE)
+            .map_err(|e| e.to_string())?;
+        let mut ops_tbl = wtx
+            .open_table(DOMAIN_OPS_TABLE)
+            .map_err(|e| e.to_string())?;
+        for (seq, op_key) in &domain_op_keys {
+            let _ = age_tbl.remove((*seq, op_key.as_str()));
+            if ops_tbl
+                .remove(op_key.as_str())
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
                 removed += 1;
             }
         }

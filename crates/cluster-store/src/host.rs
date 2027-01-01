@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::mem;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -20,18 +21,74 @@ use relega_storage::{
     validate_stream_guard_facts,
 };
 
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::sleep;
+use tracing::warn;
 
-use crate::metadata::{MetadataClient, RoutingTable};
+use crate::metadata::{MetadataClient, RoutingTable, ShardDescriptor, ShardState};
 use crate::protocol::{
     DURABLE_LOG_NAMESPACE, DurableLogOp, DurableQuery, DurableQueryReply, DurableReply,
     RetentionPruneReport, ShardRouter, WireDurableError, duration_ms, stream_routing_key,
 };
 
 const DEFAULT_OP_DEADLINE: Duration = Duration::from_secs(5);
+const DEFAULT_SUBSCRIPTION_VISIBILITY_MS: u64 = 30_000;
+const DEFAULT_EFFECT_CLAIM_LEASE_MS: u64 = 30_000;
 
 fn map_cluster_err(err: &ClusterError) -> DurableError {
     DurableError::Storage(StorageError::backend(BackendErrorKind::Io, err.to_string()))
+}
+
+fn shard_moved_backoff(routing_key: &str, attempt: u32) -> Duration {
+    let base_ms = 10_u64.saturating_mul(1_u64 << attempt.min(4)).min(150);
+    let mut hash = 0x517C_C1B7_2722_0A95_u64 ^ u64::from(attempt);
+    for &b in routing_key.as_bytes() {
+        hash = hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(b);
+    }
+    let jitter_ms = hash % (base_ms / 2 + 1);
+    Duration::from_millis(base_ms.saturating_add(jitter_ms))
+}
+
+/// Distributed, multi-node replicated [`DurableHost`] backed by [`ClusterNode`] consensus
+/// and [`crate::RedbShardStore`] MVCC materialization.
+///
+/// - Writes (`admit`, `complete_turn_guarded`, `claim_next_effect`, schedules, subscriptions,
+///   compaction) replicate through pipelined Multi-Paxos (`Command::OpaqueLog`) and materialize
+///   atomically into `redb` on every voter.
+/// - Reads (`actor`, `peek_head`, `receipt`, `outbox_for`, `load_replay_snapshot`,
+///   `durable_diagnostics`, `dirty_keys`) execute clock-free quorum `ReadIndex` against `redb`
+///   MVCC snapshots with **0 WAL writes and 0 `fsync`**.
+#[derive(Clone, Debug)]
+struct CachedRouting {
+    table: RoutingTable,
+    sorted: Vec<ShardDescriptor>,
+}
+
+impl CachedRouting {
+    fn from_table(table: RoutingTable) -> Self {
+        let mut sorted: Vec<ShardDescriptor> = table.shards.values().cloned().collect();
+        sorted.sort_by(|a, b| a.range_lo.cmp(&b.range_lo));
+        Self { table, sorted }
+    }
+
+    fn route_after_redirect(
+        &self,
+        key: &str,
+        redirected_from: Option<u32>,
+    ) -> Option<&ShardDescriptor> {
+        let kb = key.as_bytes();
+        let idx = self
+            .sorted
+            .partition_point(|desc| desc.range_lo.as_slice() <= kb);
+        let found = if idx > 0 && self.sorted[idx - 1].contains_key(kb) {
+            Some(&self.sorted[idx - 1])
+        } else {
+            self.sorted.iter().find(|desc| desc.contains_key(kb))
+        };
+        found.filter(|desc| {
+            redirected_from != Some(desc.shard_id) || matches!(desc.state, ShardState::Active)
+        })
+    }
 }
 
 /// Distributed, multi-node replicated [`DurableHost`] backed by [`ClusterNode`] consensus
@@ -48,9 +105,13 @@ pub struct ClusterDurableHost<C = SystemClock> {
     node: ClusterNode,
     router: ShardRouter,
     metadata: Option<MetadataClient<C>>,
-    routing_cache: Arc<RwLock<Option<RoutingTable>>>,
+    routing_cache: Arc<RwLock<Option<CachedRouting>>>,
+    refresh_lock: Arc<AsyncMutex<()>>,
+    last_hint_version: Arc<AtomicU64>,
     clock: C,
     deadline: Duration,
+    subscription_visibility_timeout_ms: u64,
+    effect_claim_lease_ms: u64,
 }
 
 impl ClusterDurableHost<SystemClock> {
@@ -79,8 +140,12 @@ impl<C: Clock> ClusterDurableHost<C> {
             router,
             metadata: None,
             routing_cache: Arc::new(RwLock::new(None)),
+            refresh_lock: Arc::new(AsyncMutex::new(())),
+            last_hint_version: Arc::new(AtomicU64::new(0)),
             clock,
             deadline: DEFAULT_OP_DEADLINE,
+            subscription_visibility_timeout_ms: DEFAULT_SUBSCRIPTION_VISIBILITY_MS,
+            effect_claim_lease_ms: DEFAULT_EFFECT_CLAIM_LEASE_MS,
         }
     }
 
@@ -95,6 +160,20 @@ impl<C: Clock> ClusterDurableHost<C> {
     #[must_use]
     pub const fn with_deadline(mut self, deadline: Duration) -> Self {
         self.deadline = deadline;
+        self
+    }
+
+    /// Override subscription in-flight visibility lease timeout before crashed-consumer reclaim.
+    #[must_use]
+    pub fn with_subscription_visibility_timeout(mut self, timeout: Duration) -> Self {
+        self.subscription_visibility_timeout_ms = duration_ms(timeout).max(1);
+        self
+    }
+
+    /// Override idempotent outbox effect claim visibility lease timeout.
+    #[must_use]
+    pub fn with_effect_claim_lease(mut self, lease: Duration) -> Self {
+        self.effect_claim_lease_ms = duration_ms(lease).max(1);
         self
     }
 
@@ -116,30 +195,67 @@ impl<C: Clock> ClusterDurableHost<C> {
         self.metadata.as_ref()
     }
 
-    /// Force-refresh the cached [`RoutingTable`] from Metadata Shard 0.
+    /// Force-refresh the cached [`RoutingTable`] from Metadata Shard 0 (singleflight coalesced).
     pub async fn refresh_routing_table(&self) -> Result<Option<RoutingTable>, DurableError> {
         let Some(ref meta) = self.metadata else {
             return Ok(None);
         };
-        let table = meta
-            .routing_table()
-            .await
-            .map_err(|e| map_cluster_err(&e))?;
-        for desc in table.shards.values() {
-            self.node.register_shard_voters_hint(
-                desc.shard_id,
-                desc.epoch.as_u64(),
-                desc.voters.clone(),
-            );
+        let prev_ver = self
+            .routing_cache
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |c| c.table.version);
+        let _guard = self.refresh_lock.lock().await;
+        // If another task refreshed while we waited on singleflight lock and version advanced, reuse it.
+        {
+            let cur = self
+                .routing_cache
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(ref c) = *cur
+                && c.table.version > prev_ver
+            {
+                return Ok(Some(c.table.clone()));
+            }
         }
+        let started = Instant::now();
+        let mut attempt = 0_u32;
+        let table = loop {
+            match meta.routing_table().await {
+                Ok(t) => break t,
+                Err(err) => {
+                    attempt = attempt.saturating_add(1);
+                    let rem = self.deadline.saturating_sub(started.elapsed());
+                    if rem.is_zero() || attempt >= 5 {
+                        return Err(map_cluster_err(&err));
+                    }
+                    let backoff =
+                        Duration::from_millis(15_u64.saturating_mul(1_u64 << attempt.min(4)))
+                            .min(Duration::from_millis(150))
+                            .min(rem);
+                    sleep(backoff).await;
+                }
+            }
+        };
+        if self.last_hint_version.swap(table.version, Ordering::AcqRel) != table.version {
+            for desc in table.shards.values() {
+                self.node.register_shard_voters_hint(
+                    desc.shard_id,
+                    desc.epoch.as_u64(),
+                    desc.voters.clone(),
+                );
+            }
+        }
+        let cached = CachedRouting::from_table(table.clone());
         *self
             .routing_cache
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = Some(table.clone());
+            .unwrap_or_else(PoisonError::into_inner) = Some(cached);
         Ok(Some(table))
     }
 
-    async fn current_routing_table(&self) -> Result<Option<RoutingTable>, DurableError> {
+    async fn current_routing_cached(&self) -> Result<Option<CachedRouting>, DurableError> {
         if self.metadata.is_none() {
             return Ok(None);
         }
@@ -151,11 +267,18 @@ impl<C: Clock> ClusterDurableHost<C> {
         if cached.is_some() {
             return Ok(cached);
         }
-        self.refresh_routing_table().await
+        let _ = self.refresh_routing_table().await?;
+        Ok(self
+            .routing_cache
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone())
     }
 
     async fn active_shards(&self) -> Result<Vec<usize>, DurableError> {
-        if let Some(table) = self.current_routing_table().await? {
+        // Multi-shard scans cannot rely on a stale routing cache because newly split child
+        // shards do not return `ShardMoved` on sibling shards. Refresh linearly via ReadIndex.
+        if let Some(table) = self.refresh_routing_table().await? {
             let mut ids = Vec::with_capacity(table.shards.len());
             for &sid in table.shards.keys() {
                 if let Ok(u) = usize::try_from(sid) {
@@ -202,6 +325,10 @@ impl<C: Clock> ClusterDurableHost<C> {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "epoch-fenced proposal retry loop with singleflight routing refresh and jittered ShardMoved backoff"
+    )]
     async fn propose_for_key(
         &self,
         routing_key: &str,
@@ -214,6 +341,7 @@ impl<C: Clock> ClusterDurableHost<C> {
         let started = Instant::now();
         let mut need_refresh = false;
         let mut redirected_from = None;
+        let mut attempt = 0_u32;
         loop {
             let remaining = self.deadline.saturating_sub(started.elapsed());
             if remaining.is_zero() {
@@ -224,25 +352,25 @@ impl<C: Clock> ClusterDurableHost<C> {
                     ),
                 )));
             }
-            let table = if mem::take(&mut need_refresh) {
-                self.refresh_routing_table().await?
+            let cached = if mem::take(&mut need_refresh) {
+                let _ = self.refresh_routing_table().await?;
+                self.routing_cache
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
             } else {
-                self.current_routing_table().await?
+                self.current_routing_cached().await?
             };
-            let Some(table) = table else {
+            let Some(cached) = cached else {
                 let shard = self.router.shard_for_address(routing_key);
                 return self.propose_op(shard, op).await;
             };
-            let Some(desc) = table.route_after_redirect(routing_key, redirected_from) else {
+            let Some(desc) = cached.route_after_redirect(routing_key, redirected_from) else {
                 need_refresh = true;
-                sleep(Duration::from_millis(15).min(remaining)).await;
+                attempt = attempt.saturating_add(1);
+                sleep(shard_moved_backoff(routing_key, attempt).min(remaining)).await;
                 continue;
             };
-            self.node.register_shard_voters_hint(
-                desc.shard_id,
-                desc.epoch.as_u64(),
-                desc.voters.clone(),
-            );
             let shard = usize::try_from(desc.shard_id).map_err(|_| {
                 DurableError::Storage(StorageError::backend(
                     BackendErrorKind::Io,
@@ -298,8 +426,9 @@ impl<C: Clock> ClusterDurableHost<C> {
                 Err(err) => return Err(map_cluster_err(&err)),
             }
             need_refresh = true;
-            let pause =
-                Duration::from_millis(15).min(self.deadline.saturating_sub(started.elapsed()));
+            attempt = attempt.saturating_add(1);
+            let pause = shard_moved_backoff(routing_key, attempt)
+                .min(self.deadline.saturating_sub(started.elapsed()));
             if !pause.is_zero() {
                 sleep(pause).await;
             }
@@ -352,6 +481,7 @@ impl<C: Clock> ClusterDurableHost<C> {
         let started = Instant::now();
         let mut need_refresh = false;
         let mut redirected_from = None;
+        let mut attempt = 0_u32;
         loop {
             let remaining = self.deadline.saturating_sub(started.elapsed());
             if remaining.is_zero() {
@@ -362,25 +492,25 @@ impl<C: Clock> ClusterDurableHost<C> {
                     ),
                 )));
             }
-            let table = if mem::take(&mut need_refresh) {
-                self.refresh_routing_table().await?
+            let cached = if mem::take(&mut need_refresh) {
+                let _ = self.refresh_routing_table().await?;
+                self.routing_cache
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
             } else {
-                self.current_routing_table().await?
+                self.current_routing_cached().await?
             };
-            let Some(table) = table else {
+            let Some(cached) = cached else {
                 let shard = self.router.shard_for_address(routing_key);
                 return self.query_op(shard, query).await;
             };
-            let Some(desc) = table.route_after_redirect(routing_key, redirected_from) else {
+            let Some(desc) = cached.route_after_redirect(routing_key, redirected_from) else {
                 need_refresh = true;
-                sleep(Duration::from_millis(15).min(remaining)).await;
+                attempt = attempt.saturating_add(1);
+                sleep(shard_moved_backoff(routing_key, attempt).min(remaining)).await;
                 continue;
             };
-            self.node.register_shard_voters_hint(
-                desc.shard_id,
-                desc.epoch.as_u64(),
-                desc.voters.clone(),
-            );
             let shard = usize::try_from(desc.shard_id).map_err(|_| {
                 DurableError::Storage(StorageError::backend(
                     BackendErrorKind::Io,
@@ -432,8 +562,9 @@ impl<C: Clock> ClusterDurableHost<C> {
                 Err(err) => return Err(map_cluster_err(&err)),
             }
             need_refresh = true;
-            let pause =
-                Duration::from_millis(15).min(self.deadline.saturating_sub(started.elapsed()));
+            attempt = attempt.saturating_add(1);
+            let pause = shard_moved_backoff(routing_key, attempt)
+                .min(self.deadline.saturating_sub(started.elapsed()));
             if !pause.is_zero() {
                 sleep(pause).await;
             }
@@ -456,8 +587,18 @@ impl<C: Clock> ClusterDurableHost<C> {
         shard: usize,
         limit: usize,
     ) -> Result<Vec<(String, u8)>, DurableError> {
+        self.dirty_keys_after(shard, None, limit).await
+    }
+
+    /// Cursor-paginated dirty-key query resuming strictly after `after_key`.
+    pub async fn dirty_keys_after(
+        &self,
+        shard: usize,
+        after_key: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<(String, u8)>, DurableError> {
         match self
-            .query_op(shard, DurableQuery::ListDirtyKeys { limit })
+            .query_op(shard, DurableQuery::ListDirtyKeys { after_key, limit })
             .await?
         {
             DurableQueryReply::DirtyKeys(list) => Ok(list),
@@ -468,8 +609,9 @@ impl<C: Clock> ClusterDurableHost<C> {
         }
     }
 
-    /// Discover all dirty `(shard, address, flags)` keys across configured shards whose primary
-    /// HRW owner is this cluster node (`rank_candidates` picks `self.node.node_id()` first).
+    /// Discover up to `limit_per_shard` dirty `(shard, address, flags)` keys per shard whose
+    /// primary HRW owner is this cluster node, paginating past keys owned by other nodes so no
+    /// local actor starves behind foreign dirty keys.
     pub async fn poll_hrw_dirty_keys(
         &self,
         limit_per_shard: usize,
@@ -478,11 +620,32 @@ impl<C: Clock> ClusterDurableHost<C> {
         let my_id = self.node.node_id();
         let mut owned = Vec::new();
         let shards = self.active_shards().await?;
+        let target = limit_per_shard.max(1);
+        let page_size = target.clamp(16, 256);
         for shard in shards {
-            for (addr, flags) in self.dirty_keys(shard, limit_per_shard).await? {
-                let ranked = rank_candidates(&addr, &peers, None);
-                if ranked.first().is_some_and(|p| p.node_id == my_id) {
-                    owned.push((shard, addr, flags));
+            let mut shard_found = 0_usize;
+            let mut cursor: Option<String> = None;
+            for _page in 0..32 {
+                let batch = self
+                    .dirty_keys_after(shard, cursor.clone(), page_size)
+                    .await?;
+                if batch.is_empty() {
+                    break;
+                }
+                let batch_len = batch.len();
+                for (addr, flags) in batch {
+                    cursor = Some(addr.clone());
+                    let ranked = rank_candidates(&addr, &peers, None);
+                    if ranked.first().is_some_and(|p| p.node_id == my_id) {
+                        owned.push((shard, addr, flags));
+                        shard_found += 1;
+                        if shard_found >= target {
+                            break;
+                        }
+                    }
+                }
+                if shard_found >= target || batch_len < page_size {
+                    break;
                 }
             }
         }
@@ -716,6 +879,22 @@ impl<C: Clock> DurableHost for ClusterDurableHost<C> {
                 check_stream(&fact.stream_id)?;
             }
         }
+        for op in schedule_ops {
+            if let ScheduleOp::Upsert(spec) = op {
+                let colocated = if self.metadata.is_some() {
+                    spec.target_address == commit.address
+                } else {
+                    self.router.shard_for_address(&spec.target_address)
+                        == self.router.shard_for_address(&commit.address)
+                };
+                if !colocated {
+                    return Err(DurableError::InvalidArgument(format!(
+                        "schedule target {:?} does not route with actor {:?}",
+                        spec.target_address, commit.address
+                    )));
+                }
+            }
+        }
         let addr = commit.address.clone();
         match self
             .propose_for_key(
@@ -802,6 +981,7 @@ impl<C: Clock> DurableHost for ClusterDurableHost<C> {
                     owner_id: owner_id.to_owned(),
                     owner_epoch,
                     now_ms: self.clock.now_ms(),
+                    claim_lease_ms: self.effect_claim_lease_ms,
                 },
             )
             .await?
@@ -1083,6 +1263,8 @@ impl<C: Clock> DurableHost for ClusterDurableHost<C> {
                     sub_id: sub_id.to_owned(),
                     stream_id: stream_id.to_owned(),
                     limit,
+                    now_ms: self.clock.now_ms(),
+                    visibility_timeout_ms: self.subscription_visibility_timeout_ms,
                 },
             )
             .await?
@@ -1513,7 +1695,8 @@ impl<C: Clock> ClusterWorkerPool<C> {
     }
 
     /// Poll HRW-owned dirty keys across all shards and invoke `handler(address, flags, owner_epoch)`
-    /// for each ready actor, returning the number of dirty actors processed.
+    /// for each ready actor, isolating individual actor failures so one failing actor never
+    /// starves healthy siblings.
     pub async fn poll_once<F, Fut>(
         &self,
         limit_per_shard: usize,
@@ -1526,8 +1709,17 @@ impl<C: Clock> ClusterWorkerPool<C> {
         let dirty = self.host.poll_hrw_dirty_keys(limit_per_shard).await?;
         let mut processed = 0_usize;
         for (_, addr, flags) in dirty {
-            let epoch = self.ensure_owner(&addr).await?;
-            handler(addr, flags, self.owner_id.clone(), epoch).await?;
+            let epoch = match self.ensure_owner(&addr).await {
+                Ok(e) => e,
+                Err(err) => {
+                    warn!(address = %addr, error = %err, "worker pool failed to claim owner; skipping actor");
+                    continue;
+                }
+            };
+            if let Err(err) = handler(addr.clone(), flags, self.owner_id.clone(), epoch).await {
+                warn!(address = %addr, error = %err, "worker pool actor turn failed; isolating error");
+                continue;
+            }
             processed += 1;
         }
         Ok(processed)

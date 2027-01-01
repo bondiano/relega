@@ -609,6 +609,8 @@ impl Network {
                 Action::Schedule { id, after } => (after, Job::Local(worker, Event::Timeout(id))),
                 Action::Applied { .. }
                 | Action::ReadReady { .. }
+                | Action::SnapshotInstalled { .. }
+                | Action::LeadershipTransferred { .. }
                 | Action::Retry(_)
                 | Action::Halted => {
                     self.observations.push((shard, worker, action));

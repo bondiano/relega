@@ -28,7 +28,7 @@ use relega_cluster_net::wire::{
 };
 use relega_cluster_net::{
     ClusterError, ClusterNode, DiskCrashPoint, DiskReplicaStore, NodeConfig, NodeRole,
-    NodeTlsMaterial,
+    NodeTlsMaterial, PeerState,
 };
 use tempfile::TempDir;
 use tokio::net::TcpStream;
@@ -108,6 +108,9 @@ async fn send_raw_mtls_frames(
         role,
         free_capacity: 10,
         capabilities: Vec::new(),
+        incarnation: 1,
+        state: PeerState::Alive,
+        zone: String::new(),
     };
     write_frame(&mut stream, &hello, DEFAULT_MAX_FRAME_BYTES)
         .await

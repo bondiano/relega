@@ -798,6 +798,10 @@ fn encode_outcome_into(out: &mut Vec<u8>, outcome: &Outcome) {
             out.push(encode_rejection(*rejection));
         }
         Outcome::OpaqueApplied => out.push(21),
+        Outcome::DeadLettersPurged(count) => {
+            out.push(22);
+            put_u64(out, *count);
+        }
     }
 }
 
@@ -854,6 +858,7 @@ fn decode_outcome_from(rd: &mut Reader<'_>, allow_batch: bool) -> Result<Outcome
             rejection: decode_rejection(rd.get_u8()?)?,
         }),
         21 => Ok(Outcome::OpaqueApplied),
+        22 => Ok(Outcome::DeadLettersPurged(rd.get_u64()?)),
         other => Err(CodecError::InvalidTag(other)),
     }
 }
@@ -1431,6 +1436,16 @@ fn encode_command_into(out: &mut Vec<u8>, cmd: &Command) {
             put_u64(out, *namespace);
             put_bytes(out, payload);
         }
+        Command::PurgeDeadLetters {
+            key,
+            owner,
+            up_to_id_exclusive,
+        } => {
+            out.push(26);
+            encode_chat_key(out, key);
+            encode_owner(out, *owner);
+            put_u64(out, *up_to_id_exclusive);
+        }
     }
 }
 
@@ -1649,6 +1664,11 @@ fn decode_command_inner(rd: &mut Reader<'_>, allow_batch: bool) -> Result<Comman
         25 => Command::OpaqueLog {
             namespace: rd.get_u64()?,
             payload: rd.get_bytes()?,
+        },
+        26 => Command::PurgeDeadLetters {
+            key: decode_chat_key(rd)?,
+            owner: decode_owner(rd)?,
+            up_to_id_exclusive: rd.get_u64()?,
         },
         other => return Err(CodecError::InvalidTag(other)),
     };

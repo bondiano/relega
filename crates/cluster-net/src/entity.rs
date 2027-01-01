@@ -8,15 +8,65 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
-use relega_cluster::{ChatKey, Command, Outcome, Owner, Rejection};
+use relega_cluster::{ChatKey, Command, Outcome, Owner, Rejection, Ticket};
 use relega_core::domain::Aggregate;
 use relega_storage::{
     BackendErrorKind, CommittedEntry, DurableError, EntityExecutor, StorageError, SubmitOutcome,
 };
 use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use tokio::runtime::Handle;
 
 use crate::node::{ClusterError, ClusterNode};
 use crate::placement::shard_for_key;
+
+struct EntityBeginGuard {
+    node: ClusterNode,
+    shard: usize,
+    ticket: Option<Ticket>,
+    deadline: Duration,
+}
+
+impl EntityBeginGuard {
+    const fn new(node: ClusterNode, shard: usize, ticket: Ticket, deadline: Duration) -> Self {
+        Self {
+            node,
+            shard,
+            ticket: Some(ticket),
+            deadline,
+        }
+    }
+
+    fn take_ticket(&mut self) -> Option<Ticket> {
+        self.ticket.take()
+    }
+}
+
+impl Drop for EntityBeginGuard {
+    fn drop(&mut self) {
+        let Some(ticket) = self.ticket.take() else {
+            return;
+        };
+        let Ok(handle) = Handle::try_current() else {
+            return;
+        };
+        let node = self.node.clone();
+        let shard = self.shard;
+        let deadline = self.deadline.min(Duration::from_secs(2));
+        handle.spawn(async move {
+            let _ = node
+                .propose(
+                    shard,
+                    Command::Fail {
+                        ticket,
+                        reason: b"entity_turn_cancelled".to_vec(),
+                    },
+                    deadline,
+                )
+                .await;
+        });
+    }
+}
 
 const DEFAULT_DEADLINE: Duration = Duration::from_secs(3);
 
@@ -155,13 +205,28 @@ where
     }
 
     /// Compute the target shard for `entity_key`.
+    ///
+    /// Uses [`shard_for_key`] modulo `shard_count` for `<= 256` shards and full 64-bit SHA-256
+    /// hashing when `shard_count > 256` so clusters can scale beyond 256 shards uniformly.
     #[must_use]
     pub fn shard_for(&self, entity_key: &str) -> usize {
         if self.shard_count <= 1 {
             self.shard
         } else {
             let routing = format!("{}/{entity_key}", self.namespace);
-            usize::from(shard_for_key(&routing)) % self.shard_count
+            if self.shard_count <= 256 {
+                usize::from(shard_for_key(&routing)) % self.shard_count
+            } else {
+                let mut hasher = Sha256::new();
+                hasher.update(b"shard\0");
+                hasher.update(routing.as_bytes());
+                let digest = hasher.finalize();
+                let h = u64::from_be_bytes([
+                    digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6],
+                    digest[7],
+                ]);
+                usize::try_from(h % (self.shard_count as u64)).unwrap_or(0)
+            }
         }
     }
 
@@ -281,6 +346,24 @@ where
             else {
                 break;
             };
+            let mut turn_guard =
+                EntityBeginGuard::new(self.node.clone(), shard, ticket, self.deadline);
+            if turn_guard.ticket.as_ref().is_some_and(|t| t.seq() != seq) {
+                if let Some(t) = turn_guard.take_ticket() {
+                    let _ = self
+                        .node
+                        .propose(
+                            shard,
+                            Command::Fail {
+                                ticket: t,
+                                reason: b"sequence_mismatch".to_vec(),
+                            },
+                            self.deadline,
+                        )
+                        .await;
+                }
+                break;
+            }
 
             let current_state: A = if view.snapshot.is_empty() {
                 (self.init_state)(entity_key)
@@ -288,17 +371,19 @@ where
                 match serde_json::from_slice(&view.snapshot) {
                     Ok(s) => s,
                     Err(err) => {
-                        let _ = self
-                            .node
-                            .propose(
-                                shard,
-                                Command::Fail {
-                                    ticket,
-                                    reason: b"state_decode_error".to_vec(),
-                                },
-                                self.deadline,
-                            )
-                            .await;
+                        if let Some(t) = turn_guard.take_ticket() {
+                            let _ = self
+                                .node
+                                .propose(
+                                    shard,
+                                    Command::Fail {
+                                        ticket: t,
+                                        reason: b"state_decode_error".to_vec(),
+                                    },
+                                    self.deadline,
+                                )
+                                .await;
+                        }
                         return Err(codec_err(err));
                     }
                 }
@@ -306,17 +391,19 @@ where
             let command: A::Command = match serde_json::from_slice(&view.inbox[0].1) {
                 Ok(cmd) => cmd,
                 Err(err) => {
-                    let _ = self
-                        .node
-                        .propose(
-                            shard,
-                            Command::Fail {
-                                ticket,
-                                reason: b"command_decode_error".to_vec(),
-                            },
-                            self.deadline,
-                        )
-                        .await;
+                    if let Some(t) = turn_guard.take_ticket() {
+                        let _ = self
+                            .node
+                            .propose(
+                                shard,
+                                Command::Fail {
+                                    ticket: t,
+                                    reason: b"command_decode_error".to_vec(),
+                                },
+                                self.deadline,
+                            )
+                            .await;
+                    }
                     return Err(codec_err(err));
                 }
             };
@@ -327,21 +414,26 @@ where
                     let next_snap = match serde_json::to_vec(&next_state) {
                         Ok(b) => b,
                         Err(err) => {
-                            let _ = self
-                                .node
-                                .propose(
-                                    shard,
-                                    Command::Fail {
-                                        ticket,
-                                        reason: b"state_encode_error".to_vec(),
-                                    },
-                                    self.deadline,
-                                )
-                                .await;
+                            if let Some(t) = turn_guard.take_ticket() {
+                                let _ = self
+                                    .node
+                                    .propose(
+                                        shard,
+                                        Command::Fail {
+                                            ticket: t,
+                                            reason: b"state_encode_error".to_vec(),
+                                        },
+                                        self.deadline,
+                                    )
+                                    .await;
+                            }
                             return Err(codec_err(err));
                         }
                     };
                     let intents = (self.event_intents)(&fact);
+                    let Some(ticket) = turn_guard.take_ticket() else {
+                        break;
+                    };
                     let fin = self
                         .node
                         .propose(
@@ -368,19 +460,24 @@ where
                     let rej_bytes = match serde_json::to_vec(&rejection) {
                         Ok(b) => b,
                         Err(err) => {
-                            let _ = self
-                                .node
-                                .propose(
-                                    shard,
-                                    Command::Fail {
-                                        ticket,
-                                        reason: b"rejection_encode_error".to_vec(),
-                                    },
-                                    self.deadline,
-                                )
-                                .await;
+                            if let Some(t) = turn_guard.take_ticket() {
+                                let _ = self
+                                    .node
+                                    .propose(
+                                        shard,
+                                        Command::Fail {
+                                            ticket: t,
+                                            reason: b"rejection_encode_error".to_vec(),
+                                        },
+                                        self.deadline,
+                                    )
+                                    .await;
+                            }
                             return Err(codec_err(err));
                         }
+                    };
+                    let Some(ticket) = turn_guard.take_ticket() else {
+                        break;
                     };
                     let fin = self
                         .node

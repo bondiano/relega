@@ -291,6 +291,8 @@ async fn hrw_concurrent_claim_partition_and_paused_worker_fencing() {
             incarnation: 1,
             free_capacity: 10,
             capabilities: vec!["profile/v1".into()],
+            zone: String::new(),
+            addr_epoch: 0,
         },
         PeerRecord {
             node_id: 2,
@@ -301,6 +303,8 @@ async fn hrw_concurrent_claim_partition_and_paused_worker_fencing() {
             incarnation: 2,
             free_capacity: 10,
             capabilities: vec!["profile/v1".into()],
+            zone: String::new(),
+            addr_epoch: 0,
         },
         PeerRecord {
             node_id: 3,
@@ -311,6 +315,8 @@ async fn hrw_concurrent_claim_partition_and_paused_worker_fencing() {
             incarnation: 1,
             free_capacity: 0,
             capabilities: vec!["profile/v1".into()],
+            zone: String::new(),
+            addr_epoch: 0,
         },
     ];
     let ranked = rank_candidates("7/pair/42/42", &peers, Some("profile/v1"));

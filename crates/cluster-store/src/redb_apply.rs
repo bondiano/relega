@@ -20,15 +20,19 @@ use crate::protocol::{
     DurableQueryReply, DurableReply, RetentionPruneReport, ShardFence, WireAckStatus,
     WireAdmissionLevel, WireAdmitDueReport, WireAdmitOutcome, WireCompactionReport,
     WireDeliveryPolicy, WireDurableError, WireDurableReceipt, WireReplaySnapshot, WireStreamGuard,
-    WireSubscriptionPoll, WireTurnCommit, WireTurnCommitKind,
+    WireSubscriptionPoll, WireTurnCommit, WireTurnCommitKind, stream_routing_key,
 };
 use crate::redb_engine::{
-    ACTORS_TABLE, CHECKPOINTS_TABLE, DIRTY_KEYS_TABLE, DOMAIN_OPS_TABLE, INBOX_TABLE,
-    META_STATE_KEY, METADATA_TABLE, OUTBOX_TABLE, RECEIPT_EXPIRY_TABLE, RECEIPTS_TABLE,
-    SCHEDULES_TABLE, SHARD_FENCE_KEY, SOURCE_OFFSETS_TABLE, SPLIT_STAGING_TABLE,
-    STREAMS_EVENTS_TABLE, STREAMS_META_TABLE, SUBSCRIPTIONS_TABLE, StoredReceipt, StoredStreamMeta,
-    StoredSubscription, TIMERS_INDEX_TABLE, apply_mvcc_stream_to_wtx, prune_key_range_wtx,
+    ACTORS_TABLE, CHECKPOINTS_TABLE, DIRTY_KEYS_TABLE, DOMAIN_OPS_AGE_TABLE, DOMAIN_OPS_TABLE,
+    INBOX_TABLE, META_NEXT_DOMAIN_OP_SEQ_KEY, META_STATE_KEY, META_TABLE, METADATA_TABLE,
+    OUTBOX_TABLE, RECEIPT_EXPIRY_TABLE, RECEIPTS_TABLE, SCHEDULES_TABLE, SHARD_FENCE_KEY,
+    SOURCE_OFFSETS_TABLE, SPLIT_STAGING_TABLE, STREAMS_EVENTS_TABLE, STREAMS_META_TABLE,
+    SUBSCRIPTIONS_TABLE, StoredReceipt, StoredStreamMeta, StoredSubscription, TIMERS_INDEX_TABLE,
+    apply_mvcc_stream_to_wtx, prune_key_range_wtx,
 };
+
+const DEFAULT_SUBSCRIPTION_VISIBILITY_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_EFFECT_CLAIM_LEASE_MS: u64 = 30_000;
 
 fn db_err<E: Display>(e: E) -> WireDurableError {
     WireDurableError::Storage(e.to_string())
@@ -111,24 +115,50 @@ fn refresh_dirty_flags(wtx: &WriteTransaction, address: &str) -> Result<(), Wire
     Ok(())
 }
 
-fn mark_dirty_timer(
+fn refresh_dirty_timer_flag(wtx: &WriteTransaction, address: &str) -> Result<(), WireDurableError> {
+    let has_active_timer = {
+        let idx = wtx.open_table(TIMERS_INDEX_TABLE).map_err(db_err)?;
+        let scheds = wtx.open_table(SCHEDULES_TABLE).map_err(db_err)?;
+        let mut found = false;
+        for row in idx.iter().map_err(db_err)? {
+            let (k, _) = row.map_err(db_err)?;
+            let sid = k.value().1;
+            if let Some(raw) = scheds.get(sid).map_err(db_err)? {
+                let rec: ScheduleRecord = serde_json::from_slice(raw.value()).map_err(db_err)?;
+                if rec.active && rec.target_address == address {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        found
+    };
+    mark_dirty_timer(wtx, address, has_active_timer)
+}
+
+fn mark_dirty_flag(
     wtx: &WriteTransaction,
     address: &str,
+    flag: u8,
     active: bool,
 ) -> Result<(), WireDurableError> {
     let mut dirty = wtx.open_table(DIRTY_KEYS_TABLE).map_err(db_err)?;
     let cur = dirty.get(address).map_err(db_err)?.map_or(0, |v| v.value());
-    let next = if active {
-        cur | DIRTY_FLAG_TIMER
-    } else {
-        cur & !DIRTY_FLAG_TIMER
-    };
+    let next = if active { cur | flag } else { cur & !flag };
     if next == 0 {
         let _ = dirty.remove(address);
     } else {
         let _ = dirty.insert(address, next);
     }
     Ok(())
+}
+
+fn mark_dirty_timer(
+    wtx: &WriteTransaction,
+    address: &str,
+    active: bool,
+) -> Result<(), WireDurableError> {
+    mark_dirty_flag(wtx, address, DIRTY_FLAG_TIMER, active)
 }
 
 fn load_actor_wtx(
@@ -213,9 +243,13 @@ fn apply_schedule_op_wtx(wtx: &WriteTransaction, op: &ScheduleOp) -> Result<(), 
                     let _ = idx.remove((rec.next_run_ms, rec.schedule_id.as_str()));
                 }
                 rec.active = false;
+                let target_addr = rec.target_address.clone();
                 let bytes = serde_json::to_vec(&rec).map_err(db_err)?;
-                let mut tbl = wtx.open_table(SCHEDULES_TABLE).map_err(db_err)?;
-                let _ = tbl.insert(rec.schedule_id.as_str(), bytes.as_slice());
+                {
+                    let mut tbl = wtx.open_table(SCHEDULES_TABLE).map_err(db_err)?;
+                    let _ = tbl.insert(rec.schedule_id.as_str(), bytes.as_slice());
+                }
+                refresh_dirty_timer_flag(wtx, &target_addr)?;
             }
         }
     }
@@ -349,7 +383,7 @@ fn apply_op_inner(
                 let mut rcpts = wtx.open_table(RECEIPTS_TABLE).map_err(db_err)?;
                 let _ = rcpts.insert(receipt_key.as_str(), rcpt_bytes.as_slice());
             }
-            refresh_dirty_flags(wtx, &address)?;
+            mark_dirty_flag(wtx, &address, DIRTY_FLAG_INBOX, true)?;
             Ok(DurableReply::Admit(WireAdmitOutcome::Accepted {
                 level: WireAdmissionLevel::Quorum,
                 seq,
@@ -418,7 +452,15 @@ fn apply_op_inner(
             owner_id,
             owner_epoch,
             now_ms,
-        } => apply_claim_next_effect(wtx, &address, &owner_id, owner_epoch, now_ms),
+            claim_lease_ms,
+        } => apply_claim_next_effect(
+            wtx,
+            &address,
+            &owner_id,
+            owner_epoch,
+            now_ms,
+            claim_lease_ms,
+        ),
         DurableLogOp::MarkEffectDelivered {
             id,
             owner_id,
@@ -429,7 +471,10 @@ fn apply_op_inner(
                 return Err(WireDurableError::StaleOwner);
             }
             let mut rec = load_outbox_entry_wtx(wtx, &id)?.ok_or(WireDurableError::StaleOwner)?;
-            if rec.status != EffectStatus::Claimed || rec.claim_epoch != owner_epoch {
+            let valid_claimed =
+                rec.status == EffectStatus::Claimed && rec.claim_epoch == owner_epoch;
+            let valid_fast_idempotent = rec.idempotent && rec.status == EffectStatus::Pending;
+            if !valid_claimed && !valid_fast_idempotent {
                 return Err(WireDurableError::StaleOwner);
             }
             rec.status = EffectStatus::Delivered;
@@ -449,7 +494,7 @@ fn apply_op_inner(
                 return Err(WireDurableError::StaleOwner);
             }
             let mut rec = load_outbox_entry_wtx(wtx, &id)?.ok_or(WireDurableError::StaleOwner)?;
-            if rec.claim_epoch != owner_epoch {
+            if rec.status != EffectStatus::Claimed || rec.claim_epoch != owner_epoch {
                 return Err(WireDurableError::StaleOwner);
             }
             rec.status = EffectStatus::Unknown;
@@ -472,7 +517,7 @@ fn apply_op_inner(
                 return Err(WireDurableError::StaleOwner);
             }
             let mut rec = load_outbox_entry_wtx(wtx, &id)?.ok_or(WireDurableError::StaleOwner)?;
-            if rec.claim_epoch != owner_epoch {
+            if rec.status != EffectStatus::Claimed || rec.claim_epoch != owner_epoch {
                 return Err(WireDurableError::StaleOwner);
             }
             rec.last_error = Some(safe_cause.chars().take(256).collect());
@@ -548,6 +593,7 @@ fn apply_op_inner(
                 acked_pos: 0,
                 max_in_flight: max_in_flight.max(1),
                 delivered: BTreeSet::new(),
+                delivered_leases: BTreeMap::new(),
                 buffered_acks: BTreeSet::new(),
             };
             let bytes = serde_json::to_vec(&sub).map_err(db_err)?;
@@ -558,7 +604,16 @@ fn apply_op_inner(
             sub_id,
             stream_id,
             limit,
-        } => apply_poll_subscription(wtx, &sub_id, &stream_id, limit),
+            now_ms,
+            visibility_timeout_ms,
+        } => apply_poll_subscription(
+            wtx,
+            &sub_id,
+            &stream_id,
+            limit,
+            now_ms,
+            visibility_timeout_ms,
+        ),
         DurableLogOp::AckSubscription {
             sub_id,
             stream_id,
@@ -566,8 +621,15 @@ fn apply_op_inner(
         } => {
             let mut sub = load_subscription_wtx(wtx, &sub_id, &stream_id)?
                 .ok_or(WireDurableError::NotFound)?;
+            let latest_pos = load_stream_meta_wtx(wtx, &stream_id)?.map_or(0, |m| m.latest_pos);
+            if position > latest_pos {
+                return Err(WireDurableError::OutOfOrderAck);
+            }
             if position > sub.acked_pos {
-                sub.delivered.remove(&position);
+                if !sub.delivered.remove(&position) && !sub.buffered_acks.contains(&position) {
+                    return Err(WireDurableError::OutOfOrderAck);
+                }
+                sub.delivered_leases.remove(&position);
                 sub.buffered_acks.insert(position);
                 while sub.buffered_acks.remove(&(sub.acked_pos + 1)) {
                     sub.acked_pos += 1;
@@ -586,6 +648,7 @@ fn apply_op_inner(
                 .ok_or(WireDurableError::NotFound)?;
             sub.acked_pos = checkpoint_pos;
             sub.delivered.clear();
+            sub.delivered_leases.clear();
             sub.buffered_acks.clear();
             save_subscription_wtx(wtx, &sub_id, &stream_id, &sub)?;
             Ok(DurableReply::Unit)
@@ -651,6 +714,7 @@ fn apply_op_inner(
             Ok(DurableReply::Schedule(rec))
         }
         DurableLogOp::CancelSchedule { schedule_id } => {
+            let fence = load_shard_fence_wtx(wtx)?;
             let was_active = {
                 let tbl = wtx.open_table(SCHEDULES_TABLE).map_err(db_err)?;
                 tbl.get(schedule_id.as_str())
@@ -658,7 +722,17 @@ fn apply_op_inner(
                     .map(|v| serde_json::from_slice::<ScheduleRecord>(v.value()))
                     .transpose()
                     .map_err(db_err)?
-                    .is_some_and(|r| r.active)
+                    .is_some_and(|r| {
+                        r.active
+                            && fence.as_ref().is_none_or(|f| {
+                                f.active
+                                    && range_contains(
+                                        &f.range_lo,
+                                        &f.range_hi,
+                                        r.target_address.as_bytes(),
+                                    )
+                            })
+                    })
             };
             if was_active {
                 apply_schedule_op_wtx(wtx, &ScheduleOp::Cancel { schedule_id })?;
@@ -720,27 +794,11 @@ fn apply_op_inner(
             Ok(DurableReply::Count(removed))
         }
         DurableLogOp::PruneDomainOperations { limit } => {
-            let mut keys = Vec::new();
-            if limit > 0 {
-                let tbl = wtx.open_table(DOMAIN_OPS_TABLE).map_err(db_err)?;
-                for row in tbl.iter().map_err(db_err)? {
-                    if keys.len() >= limit {
-                        break;
-                    }
-                    keys.push(row.map_err(db_err)?.0.value().to_owned());
-                }
-            }
-            let mut tbl = wtx.open_table(DOMAIN_OPS_TABLE).map_err(db_err)?;
-            let mut removed = 0_usize;
-            for k in keys {
-                if tbl.remove(k.as_str()).map_err(db_err)?.is_some() {
-                    removed += 1;
-                }
-            }
+            let removed = prune_oldest_domain_ops_wtx(wtx, limit)?;
             Ok(DurableReply::Count(removed))
         }
         DurableLogOp::PruneInactiveSchedules { limit } => {
-            let mut keys = Vec::new();
+            let mut keys: Vec<(String, String)> = Vec::new();
             if limit > 0 {
                 let tbl = wtx.open_table(SCHEDULES_TABLE).map_err(db_err)?;
                 for row in tbl.iter().map_err(db_err)? {
@@ -750,15 +808,23 @@ fn apply_op_inner(
                     let (k, v) = row.map_err(db_err)?;
                     let rec: ScheduleRecord = serde_json::from_slice(v.value()).map_err(db_err)?;
                     if !rec.active {
-                        keys.push(k.value().to_owned());
+                        keys.push((k.value().to_owned(), rec.target_address));
                     }
                 }
             }
-            let mut tbl = wtx.open_table(SCHEDULES_TABLE).map_err(db_err)?;
             let mut removed = 0_usize;
-            for k in keys {
-                if tbl.remove(k.as_str()).map_err(db_err)?.is_some() {
-                    removed += 1;
+            {
+                let mut tbl = wtx.open_table(SCHEDULES_TABLE).map_err(db_err)?;
+                for (k, _) in &keys {
+                    if tbl.remove(k.as_str()).map_err(db_err)?.is_some() {
+                        removed += 1;
+                    }
+                }
+            }
+            let mut touched_addrs = BTreeSet::new();
+            for (_, addr) in keys {
+                if touched_addrs.insert(addr.clone()) {
+                    refresh_dirty_timer_flag(wtx, &addr)?;
                 }
             }
             Ok(DurableReply::Count(removed))
@@ -902,14 +968,84 @@ fn apply_import_range_chunk(
             }
             (buf, idxs)
         };
+        // Validate strict chunk contiguity `0..=chunk_index` before applying.
+        let expected_len = usize::try_from(chunk_index)
+            .ok()
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| WireDurableError::Corruption(String::from("chunk_index overflow")))?;
+        if idxs.len() != expected_len
+            || idxs
+                .iter()
+                .enumerate()
+                .any(|(pos, &idx)| usize::try_from(idx).ok() != Some(pos))
+        {
+            return Err(WireDurableError::Corruption(format!(
+                "non-contiguous ImportRangeChunk sequence for transfer {transfer_id}"
+            )));
+        }
         apply_mvcc_stream_to_wtx(wtx, &combined, replace_existing)
-            .map_err(WireDurableError::Storage)?;
+            .map_err(WireDurableError::Corruption)?;
         let mut tbl = wtx.open_table(SPLIT_STAGING_TABLE).map_err(db_err)?;
         for idx in idxs {
             let _ = tbl.remove((transfer_id, idx));
         }
     }
     Ok(DurableReply::Unit)
+}
+
+fn prune_oldest_domain_ops_wtx(
+    wtx: &WriteTransaction,
+    limit: usize,
+) -> Result<usize, WireDurableError> {
+    if limit == 0 {
+        return Ok(0);
+    }
+    let aged_keys: Vec<(u64, String)> = {
+        let age_tbl = wtx.open_table(DOMAIN_OPS_AGE_TABLE).map_err(db_err)?;
+        let mut list = Vec::new();
+        for row in age_tbl.iter().map_err(db_err)? {
+            if list.len() >= limit {
+                break;
+            }
+            let (k, _) = row.map_err(db_err)?;
+            let (seq, op_key) = k.value();
+            list.push((seq, op_key.to_owned()));
+        }
+        list
+    };
+    let mut removed = 0_usize;
+    {
+        let mut age_tbl = wtx.open_table(DOMAIN_OPS_AGE_TABLE).map_err(db_err)?;
+        let mut ops_tbl = wtx.open_table(DOMAIN_OPS_TABLE).map_err(db_err)?;
+        for (seq, op_key) in &aged_keys {
+            let _ = age_tbl.remove((*seq, op_key.as_str()));
+            if ops_tbl.remove(op_key.as_str()).map_err(db_err)?.is_some() {
+                removed += 1;
+            }
+        }
+    }
+    // Fallback for any legacy domain_ops rows created before DOMAIN_OPS_AGE_TABLE existed.
+    if removed < limit {
+        let rem = limit - removed;
+        let legacy_keys: Vec<String> = {
+            let ops_tbl = wtx.open_table(DOMAIN_OPS_TABLE).map_err(db_err)?;
+            let mut list = Vec::new();
+            for row in ops_tbl.iter().map_err(db_err)? {
+                if list.len() >= rem {
+                    break;
+                }
+                list.push(row.map_err(db_err)?.0.value().to_owned());
+            }
+            list
+        };
+        let mut ops_tbl = wtx.open_table(DOMAIN_OPS_TABLE).map_err(db_err)?;
+        for k in legacy_keys {
+            if ops_tbl.remove(k.as_str()).map_err(db_err)?.is_some() {
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
 }
 
 fn first_inbox_entry_wtx(
@@ -1050,6 +1186,34 @@ fn apply_complete_turn_guarded(
         }
     }
 
+    if let Some(fence) = load_shard_fence_wtx(wtx)? {
+        for op in schedule_ops {
+            if let ScheduleOp::Upsert(spec) = op
+                && !range_contains(
+                    &fence.range_lo,
+                    &fence.range_hi,
+                    spec.target_address.as_bytes(),
+                )
+            {
+                return Err(WireDurableError::InvalidArgument(format!(
+                    "schedule target_address {:?} does not belong to actor shard",
+                    spec.target_address
+                )));
+            }
+        }
+        if let WireTurnCommitKind::Commit { facts, .. } = &commit.kind {
+            for fact in facts {
+                let rk = stream_routing_key(&fact.stream_id);
+                if !range_contains(&fence.range_lo, &fence.range_hi, rk.as_bytes()) {
+                    return Err(WireDurableError::InvalidArgument(format!(
+                        "fact stream_id {:?} does not belong to actor shard",
+                        fact.stream_id
+                    )));
+                }
+            }
+        }
+    }
+
     let (status, cached_outcome) = match commit.kind {
         WireTurnCommitKind::Commit {
             schema_version,
@@ -1060,11 +1224,25 @@ fn apply_complete_turn_guarded(
             effects,
         } => {
             if let Some((op_key, op_val)) = operation_key {
-                let mut ops = wtx.open_table(DOMAIN_OPS_TABLE).map_err(db_err)?;
-                if ops.get(op_key.as_str()).map_err(db_err)?.is_some() {
-                    return Err(WireDurableError::DuplicateOperationKey);
+                {
+                    let mut ops = wtx.open_table(DOMAIN_OPS_TABLE).map_err(db_err)?;
+                    if ops.get(op_key.as_str()).map_err(db_err)?.is_some() {
+                        return Err(WireDurableError::DuplicateOperationKey);
+                    }
+                    let _ = ops.insert(op_key.as_str(), op_val.as_slice());
                 }
-                let _ = ops.insert(op_key.as_str(), op_val.as_slice());
+                let seq = {
+                    let mut meta = wtx.open_table(META_TABLE).map_err(db_err)?;
+                    let next = meta
+                        .get(META_NEXT_DOMAIN_OP_SEQ_KEY)
+                        .map_err(db_err)?
+                        .map_or(0, |v| v.value())
+                        .saturating_add(1);
+                    let _ = meta.insert(META_NEXT_DOMAIN_OP_SEQ_KEY, next);
+                    next
+                };
+                let mut age_tbl = wtx.open_table(DOMAIN_OPS_AGE_TABLE).map_err(db_err)?;
+                let _ = age_tbl.insert((seq, op_key.as_str()), commit.address.as_str());
             }
             actor.schema_version = schema_version;
             actor.revision = actor.revision.saturating_add(1);
@@ -1177,6 +1355,7 @@ fn apply_claim_next_effect(
     owner_id: &str,
     owner_epoch: u64,
     now_ms: u64,
+    claim_lease_ms: u64,
 ) -> Result<DurableReply, WireDurableError> {
     let actor = load_actor_wtx(wtx, address)?.ok_or(WireDurableError::StaleOwner)?;
     if actor.owner_id != owner_id || actor.owner_epoch != owner_epoch {
@@ -1221,6 +1400,16 @@ fn apply_claim_next_effect(
     rec.claim_owner = Some(owner_id.to_owned());
     rec.claim_epoch = owner_epoch;
     rec.attempts = rec.attempts.saturating_add(1);
+    if rec.idempotent {
+        let lease = if claim_lease_ms > 0 {
+            claim_lease_ms
+        } else {
+            DEFAULT_EFFECT_CLAIM_LEASE_MS
+        };
+        if now_ms > 0 {
+            rec.next_retry_ms = now_ms.saturating_add(lease);
+        }
+    }
     save_outbox_entry_wtx(wtx, &rec)?;
     refresh_dirty_flags(wtx, address)?;
     Ok(DurableReply::OptOutbox(Some(rec)))
@@ -1268,7 +1457,7 @@ fn prune_expired_receipts_wtx(
                     } else if let (Some(stream), Some(src_id)) =
                         (&rec.source_stream, rec.record.source_id)
                     {
-                        let confirmed = offsets.get(stream).copied().unwrap_or(0);
+                        let confirmed = offsets.get(stream).copied().unwrap_or(i64::MIN);
                         src_id < confirmed
                     } else {
                         true
@@ -1327,9 +1516,23 @@ fn apply_poll_subscription(
     sub_id: &str,
     stream_id: &str,
     limit: usize,
+    now_ms: u64,
+    visibility_timeout_ms: u64,
 ) -> Result<DurableReply, WireDurableError> {
     let mut sub =
         load_subscription_wtx(wtx, sub_id, stream_id)?.ok_or(WireDurableError::NotFound)?;
+    // Reclaim any in-flight positions whose visibility lease expired (crashed consumer recovery).
+    if now_ms > 0 && !sub.delivered_leases.is_empty() {
+        let expired: Vec<u64> = sub
+            .delivered_leases
+            .iter()
+            .filter_map(|(&pos, &until)| (until > 0 && now_ms >= until).then_some(pos))
+            .collect();
+        for pos in expired {
+            sub.delivered_leases.remove(&pos);
+            sub.delivered.remove(&pos);
+        }
+    }
     let expected_next = sub.acked_pos.saturating_add(1);
     let avail = sub.max_in_flight.max(1).saturating_sub(sub.delivered.len());
     if avail == 0 {
@@ -1369,8 +1572,21 @@ fn apply_poll_subscription(
         }
         out
     };
+    let lease_dur = if visibility_timeout_ms > 0 {
+        visibility_timeout_ms
+    } else {
+        DEFAULT_SUBSCRIPTION_VISIBILITY_TIMEOUT_MS
+    };
+    let lease_until = if now_ms > 0 {
+        now_ms.saturating_add(lease_dur)
+    } else {
+        0
+    };
     for ev in &events {
         sub.delivered.insert(ev.position);
+        if lease_until > 0 {
+            sub.delivered_leases.insert(ev.position, lease_until);
+        }
     }
     save_subscription_wtx(wtx, sub_id, stream_id, &sub)?;
     Ok(DurableReply::SubPoll(WireSubscriptionPoll::Events(events)))
@@ -1528,6 +1744,9 @@ fn apply_prune_stream(
             .range((stream_id, 0_u64)..(stream_id, effective))
             .map_err(db_err)?
         {
+            if policy.prune_batch_size > 0 && keys.len() >= policy.prune_batch_size {
+                break;
+            }
             let (k, _) = row.map_err(db_err)?;
             keys.push(k.value().1);
         }
@@ -1567,6 +1786,12 @@ fn apply_claim_due_s4(
     expected_next_run_ms: u64,
     now_ms: u64,
 ) -> Result<DurableReply, WireDurableError> {
+    let fence = load_shard_fence_wtx(wtx)?;
+    if let Some(ref f) = fence
+        && !f.active
+    {
+        return Ok(DurableReply::DueOccurrences(Vec::new()));
+    }
     let existing = {
         let tbl = wtx.open_table(SCHEDULES_TABLE).map_err(db_err)?;
         tbl.get(schedule_id)
@@ -1578,6 +1803,11 @@ fn apply_claim_due_s4(
     let Some(mut rec) = existing else {
         return Ok(DurableReply::DueOccurrences(Vec::new()));
     };
+    if let Some(ref f) = fence
+        && !range_contains(&f.range_lo, &f.range_hi, rec.target_address.as_bytes())
+    {
+        return Ok(DurableReply::DueOccurrences(Vec::new()));
+    }
     if !rec.active
         || rec.generation != expected_generation
         || rec.next_run_ms != expected_next_run_ms
@@ -1595,6 +1825,7 @@ fn apply_claim_due_s4(
             let _ = idx.insert((plan.next_run_ms, rec.schedule_id.as_str()), 1);
         }
     }
+    let target_addr = rec.target_address.clone();
     rec.occurrence_seq = plan.next_occurrence_seq;
     rec.next_run_ms = plan.next_run_ms;
     rec.active = plan.next_active;
@@ -1604,18 +1835,27 @@ fn apply_claim_due_s4(
         let mut tbl = wtx.open_table(SCHEDULES_TABLE).map_err(db_err)?;
         let _ = tbl.insert(rec.schedule_id.as_str(), bytes.as_slice());
     }
+    if !plan.next_active {
+        refresh_dirty_timer_flag(wtx, &target_addr)?;
+    }
     Ok(DurableReply::DueOccurrences(plan.occurrences))
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "atomic due-schedule admission sweep checks capacity, inserts inbox+receipts, and advances timer index"
+    reason = "atomic due-schedule admission sweep checks fence, capacity, inserts inbox+receipts, and advances timer index"
 )]
 fn apply_admit_due_msg5(
     wtx: &WriteTransaction,
     known_handlers: Option<&BTreeSet<String>>,
     now_ms: u64,
 ) -> Result<DurableReply, WireDurableError> {
+    let fence = load_shard_fence_wtx(wtx)?;
+    if let Some(ref f) = fence
+        && !f.active
+    {
+        return Ok(DurableReply::AdmitDue(WireAdmitDueReport::default()));
+    }
     let due_ids: Vec<(u64, String)> = {
         let idx = wtx.open_table(TIMERS_INDEX_TABLE).map_err(db_err)?;
         let mut list = Vec::new();
@@ -1644,6 +1884,12 @@ fn apply_admit_due_msg5(
         }) else {
             continue;
         };
+        if let Some(ref f) = fence
+            && !range_contains(&f.range_lo, &f.range_hi, rec.target_address.as_bytes())
+        {
+            // Key has migrated to another shard; never double-fire a schedule across a split boundary.
+            continue;
+        }
         if !rec.active || rec.next_run_ms > now_ms {
             continue;
         }
@@ -1775,6 +2021,9 @@ fn apply_admit_due_msg5(
             let mut tbl = wtx.open_table(SCHEDULES_TABLE).map_err(db_err)?;
             let _ = tbl.insert(rec.schedule_id.as_str(), bytes.as_slice());
         }
+        if !plan.next_active {
+            refresh_dirty_timer_flag(wtx, &rec.target_address)?;
+        }
         refresh_dirty_flags(wtx, &rec.target_address)?;
     }
     Ok(DurableReply::AdmitDue(report))
@@ -1817,7 +2066,7 @@ fn apply_prune_retention(
     }
     let mut pruned_inactive_schedules = 0_usize;
     if drop_inactive_schedules {
-        let keys: Vec<String> = {
+        let keys: Vec<(String, String)> = {
             let tbl = wtx.open_table(SCHEDULES_TABLE).map_err(db_err)?;
             let mut list = Vec::new();
             for row in tbl.iter().map_err(db_err)? {
@@ -1825,36 +2074,34 @@ fn apply_prune_retention(
                 let rec: ScheduleRecord =
                     serde_json::from_slice(val_guard.value()).map_err(db_err)?;
                 if !rec.active {
-                    list.push(key_guard.value().to_owned());
+                    list.push((key_guard.value().to_owned(), rec.target_address));
                 }
             }
             list
         };
-        let mut tbl = wtx.open_table(SCHEDULES_TABLE).map_err(db_err)?;
-        for sid in keys {
-            if tbl.remove(sid.as_str()).map_err(db_err)?.is_some() {
-                pruned_inactive_schedules += 1;
+        {
+            let mut tbl = wtx.open_table(SCHEDULES_TABLE).map_err(db_err)?;
+            for (sid, _) in &keys {
+                if tbl.remove(sid.as_str()).map_err(db_err)?.is_some() {
+                    pruned_inactive_schedules += 1;
+                }
+            }
+        }
+        let mut touched_addrs = BTreeSet::new();
+        for (_, addr) in keys {
+            if touched_addrs.insert(addr.clone()) {
+                refresh_dirty_timer_flag(wtx, &addr)?;
             }
         }
     }
     let mut pruned_domain_ops = 0_usize;
     if max_domain_ops > 0 {
-        let keys: Vec<String> = {
+        let total = {
             let tbl = wtx.open_table(DOMAIN_OPS_TABLE).map_err(db_err)?;
-            let mut all = Vec::new();
-            for row in tbl.iter().map_err(db_err)? {
-                all.push(row.map_err(db_err)?.0.value().to_owned());
-            }
-            all
+            tbl.iter().map_err(db_err)?.count()
         };
-        if keys.len() > max_domain_ops {
-            let drop_count = keys.len() - max_domain_ops;
-            let mut tbl = wtx.open_table(DOMAIN_OPS_TABLE).map_err(db_err)?;
-            for k in &keys[..drop_count] {
-                if tbl.remove(k.as_str()).map_err(db_err)?.is_some() {
-                    pruned_domain_ops += 1;
-                }
-            }
+        if total > max_domain_ops {
+            pruned_domain_ops = prune_oldest_domain_ops_wtx(wtx, total - max_domain_ops)?;
         }
     }
     Ok(DurableReply::Retention(RetentionPruneReport {
@@ -1904,6 +2151,12 @@ fn run_query_inner(
             Ok(DurableQueryReply::OptActor(actor))
         }
         DurableQuery::ListActorAddresses { prefix } => {
+            let fence = load_shard_fence_rtx(rtx)?;
+            if let Some(ref f) = fence
+                && !f.active
+            {
+                return Ok(DurableQueryReply::Addresses(Vec::new()));
+            }
             let tbl = rtx.open_table(ACTORS_TABLE).map_err(db_err)?;
             let mut out = Vec::new();
             for row in tbl.range(prefix.as_str()..).map_err(db_err)? {
@@ -1912,17 +2165,38 @@ fn run_query_inner(
                 if !addr.starts_with(&prefix) {
                     break;
                 }
+                if let Some(ref f) = fence
+                    && !range_contains(&f.range_lo, &f.range_hi, addr.as_bytes())
+                {
+                    continue;
+                }
                 out.push(addr.to_owned());
             }
             Ok(DurableQueryReply::Addresses(out))
         }
         DurableQuery::Receipt { receipt_key } => {
+            let fence = load_shard_fence_rtx(rtx)?;
+            if let Some(ref f) = fence
+                && !f.active
+            {
+                return Ok(DurableQueryReply::OptReceipt(None));
+            }
             let tbl = rtx.open_table(RECEIPTS_TABLE).map_err(db_err)?;
             let rec = match tbl.get(receipt_key.as_str()).map_err(db_err)? {
                 Some(v) => {
                     let stored: StoredReceipt =
                         serde_json::from_slice(v.value()).map_err(db_err)?;
-                    Some(stored.record)
+                    if let Some(ref f) = fence
+                        && !range_contains(
+                            &f.range_lo,
+                            &f.range_hi,
+                            stored.record.address.as_bytes(),
+                        )
+                    {
+                        None
+                    } else {
+                        Some(stored.record)
+                    }
                 }
                 None => None,
             };
@@ -2027,6 +2301,12 @@ fn run_query_inner(
             Ok(DurableQueryReply::OptSchedule(rec))
         }
         DurableQuery::ListPendingSchedules => {
+            let fence = load_shard_fence_rtx(rtx)?;
+            if let Some(ref f) = fence
+                && !f.active
+            {
+                return Ok(DurableQueryReply::Schedules(Vec::new()));
+            }
             let idx = rtx.open_table(TIMERS_INDEX_TABLE).map_err(db_err)?;
             let tbl = rtx.open_table(SCHEDULES_TABLE).map_err(db_err)?;
             let mut list = Vec::new();
@@ -2036,7 +2316,11 @@ fn run_query_inner(
                 if let Some(raw) = tbl.get(sid).map_err(db_err)? {
                     let rec: ScheduleRecord =
                         serde_json::from_slice(raw.value()).map_err(db_err)?;
-                    if rec.active {
+                    if rec.active
+                        && fence.as_ref().is_none_or(|f| {
+                            range_contains(&f.range_lo, &f.range_hi, rec.target_address.as_bytes())
+                        })
+                    {
                         list.push(rec);
                     }
                 }
@@ -2046,16 +2330,35 @@ fn run_query_inner(
         DurableQuery::DurableDiagnostics => Ok(DurableQueryReply::Diagnostics(
             collect_diagnostics_rtx(rtx)?,
         )),
-        DurableQuery::ListDirtyKeys { limit } => {
+        DurableQuery::ListDirtyKeys { after_key, limit } => {
+            let fence = load_shard_fence_rtx(rtx)?;
+            if let Some(ref f) = fence
+                && !f.active
+            {
+                return Ok(DurableQueryReply::DirtyKeys(Vec::new()));
+            }
             let tbl = rtx.open_table(DIRTY_KEYS_TABLE).map_err(db_err)?;
             let cap = limit.max(1);
             let mut out = Vec::with_capacity(cap.min(256));
-            for row in tbl.iter().map_err(db_err)? {
+            let iter = match after_key.as_deref() {
+                Some(cursor) => tbl.range(cursor..).map_err(db_err)?,
+                None => tbl.range(""..).map_err(db_err)?,
+            };
+            for row in iter {
                 if out.len() >= cap {
                     break;
                 }
                 let (k, v) = row.map_err(db_err)?;
-                out.push((k.value().to_owned(), v.value()));
+                let key = k.value();
+                if after_key.as_deref() == Some(key) {
+                    continue;
+                }
+                if let Some(ref f) = fence
+                    && !range_contains(&f.range_lo, &f.range_hi, key.as_bytes())
+                {
+                    continue;
+                }
+                out.push((key.to_owned(), v.value()));
             }
             Ok(DurableQueryReply::DirtyKeys(out))
         }

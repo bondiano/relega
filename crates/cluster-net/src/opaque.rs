@@ -11,6 +11,44 @@
 
 use std::fmt;
 
+use thiserror::Error;
+
+/// Errors returned by [`OpaqueStateEngine::apply_batch`].
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum OpaqueApplyError {
+    /// Committed consensus slot skipped past the materialized engine's `applied_slot`,
+    /// requiring an MVCC opaque snapshot install before further log replay.
+    #[error("opaque state slot gap: expected {expected}, got {got}")]
+    SlotGap {
+        /// Next contiguous slot expected (`applied_slot + 1`).
+        expected: u64,
+        /// Incoming consensus slot.
+        got: u64,
+    },
+    /// Underlying storage engine failure (`ENOSPC`, I/O error, commit failure); callers
+    /// MUST halt the shard replica instead of skipping the committed slot.
+    #[error("opaque storage apply error: {0}")]
+    Storage(String),
+}
+
+/// Errors returned by [`OpaqueStateEngine::query`].
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum OpaqueQueryError {
+    /// Local materialized engine has not yet caught up to the `ReadIndex` barrier `required`.
+    #[error("opaque state behind read barrier: applied={applied}, required={required}")]
+    Behind {
+        /// Highest slot currently materialized locally.
+        applied: u64,
+        /// Linearizable `ReadIndex` barrier slot required for this query.
+        required: u64,
+    },
+    /// Query decoding or storage error.
+    #[error("opaque storage query error: {0}")]
+    Storage(String),
+}
+
 /// One streamed chunk of an external materialized shard snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpaqueSnapshotChunk {
@@ -34,15 +72,62 @@ pub trait OpaqueStateEngine: Send + Sync + fmt::Debug {
     /// Apply one or more committed opaque entries from consensus `slot` atomically in
     /// order, returning one serialized reply payload per input entry.
     ///
-    /// Implementations MUST be idempotent when replayed on crash recovery (`slot <= applied_slot`).
-    fn apply_batch(&self, shard: usize, slot: u64, entries: &[(u64, &[u8])]) -> Vec<Vec<u8>>;
+    /// Implementations MUST:
+    /// - be idempotent when replayed on crash recovery (`slot <= applied_slot`),
+    /// - return [`OpaqueApplyError::SlotGap`] when `slot > applied_slot + 1`,
+    /// - advance `applied_slot` even when `entries` is empty (for example `Barrier` or
+    ///   reconfiguration slots) so slot contiguity holds without false gaps, and
+    /// - return [`OpaqueApplyError::Storage`] on any unrecoverable storage/commit failure.
+    fn apply_batch(
+        &self,
+        shard: usize,
+        slot: u64,
+        entries: &[(u64, &[u8])],
+    ) -> Result<Vec<Vec<u8>>, OpaqueApplyError>;
 
     /// Execute a read-only query against `shard` after quorum `ReadIndex` has confirmed
-    /// that local state is at least `at_slot`.
-    fn query(&self, shard: usize, at_slot: u64, request: &[u8]) -> Result<Vec<u8>, String>;
+    /// that local state must be at least `at_slot`.
+    ///
+    /// Returns [`OpaqueQueryError::Behind`] if local `applied_slot(shard) < at_slot`.
+    fn query(
+        &self,
+        shard: usize,
+        at_slot: u64,
+        request: &[u8],
+    ) -> Result<Vec<u8>, OpaqueQueryError>;
 
     /// Highest consensus log slot durably materialized for `shard`.
     fn applied_slot(&self, shard: usize) -> u64;
+
+    /// Flush a durable storage checkpoint for `shard` before Paxos WAL compaction discards
+    /// committed slots up to the returned `checkpointed_slot`.
+    fn checkpoint(&self, shard: usize) -> Result<u64, String> {
+        Ok(self.applied_slot(shard))
+    }
+
+    /// Dynamically mount `shard` at runtime (used by multi-host online shard split RPCs).
+    fn mount_shard_runtime(&self, shard: usize) -> Result<(), String> {
+        let _ = shard;
+        Err(String::from("runtime shard mount not supported"))
+    }
+
+    /// Dynamically unmount `shard` at runtime (used by multi-host online shard merge/abort RPCs).
+    fn unmount_shard_runtime(&self, shard: usize) -> Result<(), String> {
+        let _ = shard;
+        Err(String::from("runtime shard unmount not supported"))
+    }
+
+    /// Export a consistent MVCC slice of `[range_lo, range_hi)` on `shard` into bounded chunks.
+    fn export_key_range(
+        &self,
+        shard: usize,
+        range_lo: &[u8],
+        range_hi: &[u8],
+        chunk_bytes: usize,
+    ) -> Result<(u64, Vec<Vec<u8>>), String> {
+        let _ = (shard, range_lo, range_hi, chunk_bytes);
+        Err(String::from("key-range MVCC export not supported"))
+    }
 
     /// Export one bounded streaming chunk of an MVCC snapshot for `shard` starting at `offset`.
     fn export_snapshot_chunk(

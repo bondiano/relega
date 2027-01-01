@@ -15,6 +15,7 @@ use crate::discovery::{DnsDiscoveryConfig, SeedEndpoint};
 use crate::node::NodeConfig;
 use crate::placement::NodeRole;
 use crate::tls::{NodeTlsMaterial, ReloadableTlsMaterial, TlsError};
+use crate::wire::{MAX_SUPPORTED_WIRE_VERSION, MIN_SUPPORTED_WIRE_VERSION};
 
 /// Errors parsing production cluster environment configuration or loading PEM files.
 #[derive(Debug, Error)]
@@ -57,6 +58,14 @@ pub struct ClusterEnvConfig {
     pub dns_discovery: DnsDiscoveryConfig,
     /// Data directory storing WAL, snapshots, and `boot_id` (`RELEGA_DATA_DIR`).
     pub data_dir: PathBuf,
+    /// Reject startup if an expected voter image is missing (`RELEGA_REQUIRE_EXISTING_DISK`).
+    pub require_existing_disk: bool,
+    /// Failure-domain / availability zone label (`RELEGA_CLUSTER_ZONE`).
+    pub zone: String,
+    /// Minimum accepted wire protocol version (`RELEGA_WIRE_MIN_VERSION`).
+    pub min_wire_version: u16,
+    /// Maximum accepted wire protocol version (`RELEGA_WIRE_MAX_VERSION`).
+    pub max_wire_version: u16,
     /// Path to PEM cluster CA certificate bundle (`RELEGA_TLS_CA_CERT`).
     pub tls_ca_cert: PathBuf,
     /// Path to PEM node leaf certificate (`RELEGA_TLS_NODE_CERT`).
@@ -142,31 +151,10 @@ pub fn parse_seed_endpoints(raw: &str) -> Result<Vec<(NodeId, SeedEndpoint)>, Cl
             (id, trimmed)
         };
 
-        let endpoint = if let Ok(sock) = target.parse::<SocketAddr>() {
-            SeedEndpoint::Addr(sock)
-        } else {
-            let Some((host, port_str)) = target.rsplit_once(':') else {
-                return Err(ClusterEnvError::InvalidEnv {
-                    name: "RELEGA_CLUSTER_SEEDS",
-                    reason: format!("seed target {target:?} missing ':port'"),
-                });
-            };
-            let host = host.trim().trim_start_matches('[').trim_end_matches(']');
-            if host.is_empty() {
-                return Err(ClusterEnvError::InvalidEnv {
-                    name: "RELEGA_CLUSTER_SEEDS",
-                    reason: format!("seed target {target:?} has empty host"),
-                });
-            }
-            let port = port_str
-                .trim()
-                .parse::<u16>()
-                .map_err(|e| ClusterEnvError::InvalidEnv {
-                    name: "RELEGA_CLUSTER_SEEDS",
-                    reason: format!("invalid port in seed {target:?}: {e}"),
-                })?;
-            SeedEndpoint::host_port(host, port)
-        };
+        let endpoint = SeedEndpoint::parse(target).map_err(|e| ClusterEnvError::InvalidEnv {
+            name: "RELEGA_CLUSTER_SEEDS",
+            reason: e.to_string(),
+        })?;
         out.push((node_id, endpoint));
     }
     Ok(out)
@@ -264,6 +252,12 @@ impl ClusterEnvConfig {
                         name: "RELEGA_CLUSTER_VOTERS",
                         reason: format!("invalid voter ID {p:?}: {e}"),
                     })?;
+                if id == 0 {
+                    return Err(ClusterEnvError::InvalidEnv {
+                        name: "RELEGA_CLUSTER_VOTERS",
+                        reason: String::from("voter ID must be >= 1"),
+                    });
+                }
                 set.insert(id);
             }
             if set.is_empty() {
@@ -314,6 +308,49 @@ impl ClusterEnvConfig {
         let data_dir = PathBuf::from(
             get("RELEGA_DATA_DIR").unwrap_or_else(|| String::from("/var/lib/relega")),
         );
+        let require_existing_disk = match get("RELEGA_REQUIRE_EXISTING_DISK")
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("1" | "true" | "yes") => true,
+            Some("0" | "false" | "no") | None => false,
+            Some(other) => {
+                return Err(ClusterEnvError::InvalidEnv {
+                    name: "RELEGA_REQUIRE_EXISTING_DISK",
+                    reason: format!("expected boolean, got {other:?}"),
+                });
+            }
+        };
+        let zone = get("RELEGA_CLUSTER_ZONE").unwrap_or_default();
+        let min_wire_version = u16::try_from(parse_u64_env(
+            get("RELEGA_WIRE_MIN_VERSION"),
+            "RELEGA_WIRE_MIN_VERSION",
+            u64::from(MIN_SUPPORTED_WIRE_VERSION),
+        )?)
+        .map_err(|_| ClusterEnvError::InvalidEnv {
+            name: "RELEGA_WIRE_MIN_VERSION",
+            reason: String::from("wire version out of u16 range"),
+        })?;
+        let max_wire_version = u16::try_from(parse_u64_env(
+            get("RELEGA_WIRE_MAX_VERSION"),
+            "RELEGA_WIRE_MAX_VERSION",
+            u64::from(MAX_SUPPORTED_WIRE_VERSION),
+        )?)
+        .map_err(|_| ClusterEnvError::InvalidEnv {
+            name: "RELEGA_WIRE_MAX_VERSION",
+            reason: String::from("wire version out of u16 range"),
+        })?;
+        if min_wire_version < MIN_SUPPORTED_WIRE_VERSION
+            || max_wire_version > MAX_SUPPORTED_WIRE_VERSION
+            || min_wire_version > max_wire_version
+        {
+            return Err(ClusterEnvError::InvalidEnv {
+                name: "RELEGA_WIRE_MAX_VERSION",
+                reason: format!(
+                    "wire version range {min_wire_version}..={max_wire_version} must lie within {MIN_SUPPORTED_WIRE_VERSION}..={MAX_SUPPORTED_WIRE_VERSION}"
+                ),
+            });
+        }
 
         let expand_path = |raw: String| -> PathBuf {
             let mut s = raw.replace("{node_id}", &node_id.to_string());
@@ -348,6 +385,10 @@ impl ClusterEnvConfig {
             shards,
             dns_discovery,
             data_dir,
+            require_existing_disk,
+            zone,
+            min_wire_version,
+            max_wire_version,
             tls_ca_cert,
             tls_node_cert,
             tls_node_key,
@@ -391,6 +432,10 @@ impl ClusterEnvConfig {
         cfg.shards = self.shards;
         cfg.seed_endpoints = self.seed_endpoints;
         cfg.dns_discovery = self.dns_discovery;
+        cfg.require_existing_disk = self.require_existing_disk;
+        cfg.zone = self.zone;
+        cfg.min_wire_version = self.min_wire_version;
+        cfg.max_wire_version = self.max_wire_version;
         cfg.tls_reloader = Some(reloader);
         cfg.tls_reload_interval = self.tls_reload_interval;
         Ok(cfg)

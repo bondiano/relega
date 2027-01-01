@@ -69,6 +69,10 @@ impl Replica {
         target: Worker,
         out: &mut Vec<Action>,
     ) {
+        if self.probes.candidates.len() >= self.config.max_probe_candidates {
+            out.push(Action::Retry(command));
+            return;
+        }
         let attempt_ticks = self.config.probe_attempt_ticks.max(1);
         let id = self.schedule_probe_timer(attempt_ticks, out);
         self.probes.candidates.insert(
@@ -85,7 +89,9 @@ impl Replica {
     pub(super) fn on_probe(&mut self, from: NodeId, probe: Probe, out: &mut Vec<Action>) {
         match probe {
             Probe::Check(attempt, target) if attempt.0.node == from => {
-                if !self.probes.dedup_targets.insert((attempt, target)) {
+                if self.probes.pings.len() >= self.config.max_probe_candidates
+                    || !self.probes.dedup_targets.insert((attempt, target))
+                {
                     return;
                 }
                 let ping_ticks = self.config.probe_ping_ticks.max(1);

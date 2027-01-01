@@ -214,6 +214,21 @@ impl ClusterFs for CrashModelingClusterFs {
         let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         g.files.contains_key(path)
     }
+
+    fn list_dir(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
+        let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(g.files
+            .keys()
+            .filter(|p| p.parent() == Some(dir))
+            .cloned()
+            .collect())
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        g.files.remove(path);
+        Ok(())
+    }
 }
 
 // ============================================================================

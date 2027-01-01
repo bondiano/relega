@@ -443,7 +443,7 @@ fn exhausted_head_can_be_unblocked_via_dead_letter_reset_and_auto_policy() {
             ticket: t,
             reason: b"fatal".to_vec(),
         }),
-        Outcome::Owned(_)
+        Outcome::DeadLettered { .. }
     ));
     assert_eq!(auto_machine.chat(&key).expect("chat").done, 1);
     assert_eq!(auto_machine.chat(&key).expect("chat").dead_letters.len(), 1);
@@ -762,13 +762,10 @@ fn pipelined_multi_paxos_commits_32_slots_concurrently_without_retry() {
 }
 
 #[test]
-fn read_index_requires_fresh_quorum_without_appending_log_slots() {
-    for leader_lease_ticks in [None, Some(20)] {
-        let cfg = ReplicaConfig {
-            leader_lease_ticks,
-            ..ReplicaConfig::default()
-        };
-        let mut net = Network::for_entities_with_config(VOTERS, 8, 2, cfg);
+fn read_index_requires_fresh_quorum_by_default_and_safe_lease_when_opted_in() {
+    // Default (`leader_lease_ticks: None`): every read requires fresh quorum heartbeat (0 WAL writes).
+    {
+        let mut net = Network::for_entities_with_config(VOTERS, 8, 2, ReplicaConfig::default());
         let key = ChatKey::entity(40, 1);
         assert_eq!(
             decide_on(&mut net, 1, Command::enqueue(key, 1, vec![1])),
@@ -779,22 +776,68 @@ fn read_index_requires_fresh_quorum_without_appending_log_slots() {
         for seq in 1..=2 {
             let read = ReadId::new(leader, seq);
             net.read_index(0, 1, read);
-            assert!(net.take_observations().is_empty(), "must wait for quorum");
+            assert!(
+                net.take_observations().is_empty(),
+                "default ReadIndex must wait for quorum"
+            );
             assert!(net.run(128));
             assert!(net.take_observations().into_iter().any(|(_, w, a)| {
                 w == leader && matches!(a, Action::ReadReady { read_id, at_slot } if read_id == read && at_slot == base_slot)
             }));
             assert_eq!(net.replica(0, 1).expect("leader").last_slot(), base_slot);
         }
-
-        // Even after the configured legacy interval, an isolated voter cannot read.
-        net.advance(25);
         net.isolate(1);
         let read = ReadId::new(leader, 3);
         net.read_index(0, 1, read);
         net.advance(20);
         assert!(!net.take_observations().into_iter().any(|(_, w, a)| {
             w == leader && matches!(a, Action::ReadReady { read_id, .. } if read_id == read)
+        }));
+    }
+
+    // Opt-in (`leader_lease_ticks: Some(20)`): serves 0-RTT read within lease window,
+    // expires cleanly after 20 ticks, and isolated leader cannot serve reads after expiry.
+    {
+        let cfg = ReplicaConfig {
+            leader_lease_ticks: Some(20),
+            ..ReplicaConfig::default()
+        };
+        let mut net = Network::for_entities_with_config(VOTERS, 8, 2, cfg);
+        net.advance(10);
+        let key = ChatKey::entity(40, 1);
+        assert_eq!(
+            decide_on(&mut net, 1, Command::enqueue(key, 1, vec![1])),
+            Outcome::Admitted(1)
+        );
+        let leader = Worker { node: 1, boot: 1 };
+        let base_slot = net.replica(0, 1).expect("leader").last_slot();
+        // Refresh lease via one quorum ReadIndex (since `decide_on`'s `net.run` drained retry timers).
+        let warm = ReadId::new(leader, 1);
+        net.read_index(0, 1, warm);
+        net.advance(4);
+        assert!(net.take_observations().into_iter().any(|(_, w, a)| {
+            w == leader
+                && matches!(a, Action::ReadReady { read_id, at_slot } if read_id == warm && at_slot == base_slot)
+        }));
+        // Within the active 20-tick lease window, the next read completes immediately in 0 RTT!
+        let leased_read = ReadId::new(leader, 2);
+        net.read_index(0, 1, leased_read);
+        assert!(
+            net.take_observations().into_iter().any(|(_, w, a)| {
+                w == leader
+                    && matches!(a, Action::ReadReady { read_id, at_slot } if read_id == leased_read && at_slot == base_slot)
+            }),
+            "opt-in LeaderLease must serve 0-RTT read while lease is active"
+        );
+
+        // After lease expires (> 20 ticks), an isolated leader MUST NOT serve stale reads.
+        net.advance(30);
+        net.isolate(1);
+        let after_expiry = ReadId::new(leader, 3);
+        net.read_index(0, 1, after_expiry);
+        net.advance(20);
+        assert!(!net.take_observations().into_iter().any(|(_, w, a)| {
+            w == leader && matches!(a, Action::ReadReady { read_id, .. } if read_id == after_expiry)
         }));
     }
 }
@@ -825,18 +868,18 @@ fn isolated_leader_must_not_serve_stale_read_after_new_leader_commits() {
         net.advance(50);
         let _ = net.take_observations();
 
-        // Overlap the last heartbeat with the next ballot, then isolate the old leader.
+        // Warm read on leader 1, then isolate leader 1 and let node 2 commit slot 2 once
+        // any follower lease holdoff expires.
         let warm = ReadId::new(old_leader, 1);
         net.read_index(0, 1, warm);
-        net.advance(1);
-        net.propose(0, 2, Command::enqueue(key, 2, vec![2]));
-        net.advance(1);
+        net.advance(4);
         assert!(net.take_observations().into_iter().any(|(_, w, a)| {
             w == old_leader
                 && matches!(a, Action::ReadReady { read_id, at_slot: 1 } if read_id == warm)
         }));
         net.isolate(1);
-        net.advance(7);
+        net.propose(0, 2, Command::enqueue(key, 2, vec![2]));
+        net.advance(64);
         assert!(net.take_observations().into_iter().any(|(_, w, a)| {
             w.node == 2
                 && matches!(
@@ -850,7 +893,8 @@ fn isolated_leader_must_not_serve_stale_read_after_new_leader_commits() {
                 )
         }));
 
-        // The second read starts strictly after the new write completed.
+        // The second read starts strictly after the new write completed: by follower holdoff
+        // invariant, old leader 1's lease is guaranteed expired -> MUST NOT return stale slot 1!
         let read = ReadId::new(old_leader, 2);
         net.read_index(0, 1, read);
         net.advance(5);

@@ -7,6 +7,9 @@ use alloc::vec::Vec;
 use crate::codec::{MAX_BATCH_COMMANDS, MAX_INTENTS_PER_TURN};
 use crate::{NodeId, VoterConfig, Worker};
 
+/// Maximum number of dead-letter entries retained per chat before oldest entries are evicted.
+pub const MAX_DEAD_LETTERS_PER_CHAT: usize = 256;
+
 /// Policy applied when an inbox head exhausts its retry budget (`attempts >= max_attempts`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExhaustedPolicy {
@@ -374,6 +377,15 @@ pub enum Command {
         /// Opaque deterministic command bytes.
         payload: Vec<u8>,
     },
+    /// Deterministically purge dead-letter entries strictly below `up_to_id_exclusive`.
+    PurgeDeadLetters {
+        /// Destination chat/entity key.
+        key: ChatKey,
+        /// Current owner authority.
+        owner: Owner,
+        /// Exclusive dead-letter ID threshold below which entries are removed.
+        up_to_id_exclusive: u64,
+    },
 }
 
 impl Command {
@@ -412,6 +424,7 @@ impl Command {
                 | Self::DeadLetterHead { .. }
                 | Self::ResetAttempts { .. }
                 | Self::ReplayDeadLetter { .. }
+                | Self::PurgeDeadLetters { .. }
                 | Self::OpaqueLog { .. }
         )
     }
@@ -427,6 +440,20 @@ impl Command {
                     && items.iter().all(Self::is_valid_proposal)
             }
             Self::Finish { intents, .. } => intents.len() <= MAX_INTENTS_PER_TURN,
+            Self::ReconfigureJoint { new_voters } => VoterConfig::is_valid_group(new_voters),
+            _ => true,
+        }
+    }
+
+    /// True if this command is safe to re-propose if displaced across an `InstallSnapshot`
+    /// boundary (idempotent or epoch-fenced operations; excludes `OpaqueLog`).
+    #[must_use]
+    pub fn is_idempotent_across_snapshot(&self) -> bool {
+        match self {
+            Self::OpaqueLog { .. } => false,
+            Self::Batch(items) | Self::AtomicBatch(items) => {
+                items.iter().all(Self::is_idempotent_across_snapshot)
+            }
             _ => true,
         }
     }
@@ -513,6 +540,8 @@ pub enum Outcome {
     },
     /// [`Command::OpaqueLog`] committed at this consensus slot.
     OpaqueApplied,
+    /// Number of dead-letter entries removed by [`Command::PurgeDeadLetters`].
+    DeadLettersPurged(u64),
     /// No state change.
     Rejected(Rejection),
 }
@@ -598,7 +627,22 @@ impl Chat {
                     && !self.inbox.is_empty()
                     && *seq == self.done.saturating_add(1) =>
             {
-                if self.attempts >= max_attempts {
+                if max_attempts == 0 || self.attempts >= max_attempts {
+                    if exhausted_policy == ExhaustedPolicy::AutoDeadLetter
+                        && let Some((update_id, payload)) = self.inbox.pop_front()
+                    {
+                        let dl_id = self.push_dead_letter(
+                            update_id,
+                            *seq,
+                            payload,
+                            b"max_attempts_exhausted".to_vec(),
+                            String::from("auto_dead_letter"),
+                        );
+                        self.done = *seq;
+                        self.attempts = 0;
+                        self.last_failure = None;
+                        return Outcome::DeadLettered { id: dl_id };
+                    }
                     return Outcome::Rejected(Rejection::Exhausted);
                 }
                 let ticket = Ticket {
@@ -637,7 +681,11 @@ impl Chat {
                 if self.outbox.front().is_some_and(|intent| {
                     intent.seq == *seq
                         && intent.index == *index
-                        && !matches!(intent.state, IntentState::Unknown { .. })
+                        && match intent.state {
+                            IntentState::Pending => true,
+                            IntentState::Claimed { owner_epoch, .. } => owner_epoch == owner.epoch,
+                            IntentState::Unknown { .. } => false,
+                        }
                 }) =>
             {
                 let _ = self.outbox.pop_front();
@@ -650,12 +698,20 @@ impl Chat {
                 if head.seq != *seq || head.index != *index {
                     return Outcome::Rejected(Rejection::Stale);
                 }
-                match &head.state {
+                match &mut head.state {
                     IntentState::Pending => {
                         head.state = IntentState::Claimed {
                             owner_epoch: owner.epoch,
                             attempts: 1,
                         };
+                        Outcome::IntentClaimed
+                    }
+                    IntentState::Claimed {
+                        owner_epoch,
+                        attempts,
+                    } if *owner_epoch == owner.epoch => {
+                        // Idempotent same-owner retry (e.g., lost consensus reply before send).
+                        *attempts = attempts.saturating_add(1);
                         Outcome::IntentClaimed
                     }
                     IntentState::Claimed { .. } => {
@@ -737,19 +793,17 @@ impl Chat {
                     && self.attempts >= max_attempts
                     && let Some((update_id, payload)) = self.inbox.pop_front()
                 {
-                    let dl_id = self.next_dead_letter_id.saturating_add(1);
-                    self.next_dead_letter_id = dl_id;
-                    self.dead_letters.push_back(DeadLetterEntry {
-                        id: dl_id,
+                    let dl_id = self.push_dead_letter(
                         update_id,
-                        seq: ticket.seq,
+                        ticket.seq,
                         payload,
-                        reason: reason.clone(),
-                        operator: String::from("auto_dead_letter"),
-                    });
+                        reason.clone(),
+                        String::from("auto_dead_letter"),
+                    );
                     self.done = ticket.seq;
                     self.attempts = 0;
                     self.last_failure = None;
+                    return Outcome::DeadLettered { id: dl_id };
                 }
                 outcome
             }
@@ -762,20 +816,26 @@ impl Chat {
                 let Some((update_id, payload)) = self.inbox.pop_front() else {
                     return Outcome::Rejected(Rejection::Stale);
                 };
-                let dl_id = self.next_dead_letter_id.saturating_add(1);
-                self.next_dead_letter_id = dl_id;
-                self.dead_letters.push_back(DeadLetterEntry {
-                    id: dl_id,
+                let dl_id = self.push_dead_letter(
                     update_id,
-                    seq: *seq,
+                    *seq,
                     payload,
-                    reason: reason.clone(),
-                    operator: operator.clone(),
-                });
+                    reason.clone(),
+                    operator.clone(),
+                );
                 self.done = *seq;
                 self.attempts = 0;
                 self.last_failure = None;
                 Outcome::DeadLettered { id: dl_id }
+            }
+            Command::PurgeDeadLetters {
+                up_to_id_exclusive, ..
+            } => {
+                let before = self.dead_letters.len();
+                self.dead_letters
+                    .retain(|entry| entry.id >= *up_to_id_exclusive);
+                let removed = before.saturating_sub(self.dead_letters.len()) as u64;
+                Outcome::DeadLettersPurged(removed)
             }
             Command::ResetAttempts { seq, .. }
                 if ready && !self.inbox.is_empty() && *seq == self.done.saturating_add(1) =>
@@ -822,6 +882,30 @@ impl Chat {
             }
             _ => Outcome::Rejected(Rejection::Stale),
         }
+    }
+
+    fn push_dead_letter(
+        &mut self,
+        update_id: i64,
+        seq: u64,
+        payload: Vec<u8>,
+        reason: Vec<u8>,
+        operator: String,
+    ) -> u64 {
+        let dl_id = self.next_dead_letter_id.saturating_add(1);
+        self.next_dead_letter_id = dl_id;
+        while self.dead_letters.len() >= MAX_DEAD_LETTERS_PER_CHAT {
+            let _ = self.dead_letters.pop_front();
+        }
+        self.dead_letters.push_back(DeadLetterEntry {
+            id: dl_id,
+            update_id,
+            seq,
+            payload,
+            reason,
+            operator,
+        });
+        dl_id
     }
 
     fn transfer(&mut self, owner: Owner, worker: Worker) -> Outcome {
@@ -1080,20 +1164,7 @@ impl Machine {
                 if !command.is_valid_proposal() {
                     return Outcome::Rejected(Rejection::InvalidCommand);
                 }
-                let mut shadow = self.clone();
-                let mut outcomes = Vec::with_capacity(commands.len());
-                for (failed_index, inner) in commands.iter().enumerate() {
-                    let out = shadow.apply(inner);
-                    if let Outcome::Rejected(rejection) = out {
-                        return Outcome::AtomicAborted {
-                            failed_index,
-                            rejection,
-                        };
-                    }
-                    outcomes.push(out);
-                }
-                *self = shadow;
-                return Outcome::Batch(outcomes);
+                return self.apply_atomic_batch(commands);
             }
             Command::PruneCommitted {
                 key,
@@ -1108,6 +1179,7 @@ impl Machine {
             | Command::DeadLetterHead { key, owner, .. }
             | Command::ResetAttempts { key, owner, .. }
             | Command::ReplayDeadLetter { key, owner, .. }
+            | Command::PurgeDeadLetters { key, owner, .. }
             | Command::Drain { key, owner, .. }
             | Command::Activate { key, owner, .. }
             | Command::Abort { key, owner, .. }
@@ -1121,7 +1193,7 @@ impl Machine {
         {
             return Outcome::Rejected(Rejection::InvalidCommand);
         }
-        match self.chats.get_mut(key) {
+        let outcome = match self.chats.get_mut(key) {
             Some(chat) if chat.owner == Some(owner) => chat.apply_owned(
                 command,
                 owner,
@@ -1130,6 +1202,145 @@ impl Machine {
                 self.exhausted_policy,
             ),
             _ => Outcome::Rejected(Rejection::Stale),
+        };
+        // Keep receipt `seq` synchronized when a dead-lettered update is replayed into the inbox.
+        if let (Command::ReplayDeadLetter { .. }, Outcome::DeadLetterReplayed(new_seq)) =
+            (command, &outcome)
+            && let Some(chat) = self.chats.get(key)
+            && let Some((update_id, _)) = chat.inbox.back()
+        {
+            let entity = match self.scope {
+                ReceiptScope::Bot => None,
+                ReceiptScope::Entity => Some((key.chat, key.scope.clone())),
+            };
+            if let Some(receipt) = self.receipts.get_mut(&(key.bot, entity, *update_id)) {
+                receipt.seq = *new_seq;
+            }
+        }
+        outcome
+    }
+
+    /// Execute an all-or-nothing intra-shard batch using O(touched-keys) copy-on-write
+    /// rollback instead of deep-cloning the entire partition `Machine`.
+    fn apply_atomic_batch(&mut self, commands: &[Command]) -> Outcome {
+        // If any command performs a multi-key receipt prune, fall back to full snapshot backup.
+        let touches_global_receipts = commands
+            .iter()
+            .any(|c| matches!(c, Command::PruneReceipts { .. }));
+        if touches_global_receipts {
+            let mut shadow = self.clone();
+            let mut outcomes = Vec::with_capacity(commands.len());
+            for (failed_index, inner) in commands.iter().enumerate() {
+                let out = shadow.apply(inner);
+                if let Outcome::Rejected(rejection) = out {
+                    return Outcome::AtomicAborted {
+                        failed_index,
+                        rejection,
+                    };
+                }
+                outcomes.push(out);
+            }
+            *self = shadow;
+            return Outcome::Batch(outcomes);
+        }
+
+        let mut saved_chats: BTreeMap<ChatKey, Option<Chat>> = BTreeMap::new();
+        let mut saved_receipts: BTreeMap<ReceiptId, Option<Receipt>> = BTreeMap::new();
+        let mut outcomes = Vec::with_capacity(commands.len());
+
+        for (failed_index, inner) in commands.iter().enumerate() {
+            if let Some(key) = Self::command_chat_key(inner)
+                && !saved_chats.contains_key(key)
+            {
+                saved_chats.insert(key.clone(), self.chats.get(key).cloned());
+            }
+            if let Command::Admit { key, update_id, .. } = inner {
+                let entity = match self.scope {
+                    ReceiptScope::Bot => None,
+                    ReceiptScope::Entity => Some((key.chat, key.scope.clone())),
+                };
+                let rid = (key.bot, entity, *update_id);
+                if !saved_receipts.contains_key(&rid) {
+                    saved_receipts.insert(rid.clone(), self.receipts.get(&rid).cloned());
+                }
+            }
+            if let Command::ReplayDeadLetter {
+                key,
+                dead_letter_id,
+                ..
+            } = inner
+                && let Some(chat) = self.chats.get(key)
+                && let Some(entry) = chat.dead_letters.iter().find(|e| e.id == *dead_letter_id)
+            {
+                let entity = match self.scope {
+                    ReceiptScope::Bot => None,
+                    ReceiptScope::Entity => Some((key.chat, key.scope.clone())),
+                };
+                let rid = (key.bot, entity, entry.update_id);
+                if !saved_receipts.contains_key(&rid) {
+                    saved_receipts.insert(rid.clone(), self.receipts.get(&rid).cloned());
+                }
+            }
+
+            let out = self.apply(inner);
+            if let Outcome::Rejected(rejection) = out {
+                for (key, orig) in saved_chats {
+                    match orig {
+                        Some(chat) => {
+                            self.chats.insert(key, chat);
+                        }
+                        None => {
+                            self.chats.remove(&key);
+                        }
+                    }
+                }
+                for (rid, orig) in saved_receipts {
+                    match orig {
+                        Some(receipt) => {
+                            self.receipts.insert(rid, receipt);
+                        }
+                        None => {
+                            self.receipts.remove(&rid);
+                        }
+                    }
+                }
+                return Outcome::AtomicAborted {
+                    failed_index,
+                    rejection,
+                };
+            }
+            outcomes.push(out);
+        }
+        Outcome::Batch(outcomes)
+    }
+
+    const fn command_chat_key(command: &Command) -> Option<&ChatKey> {
+        match command {
+            Command::Admit { key, .. }
+            | Command::Claim { key, .. }
+            | Command::Begin { key, .. }
+            | Command::Ack { key, .. }
+            | Command::Drain { key, .. }
+            | Command::Activate { key, .. }
+            | Command::Abort { key, .. }
+            | Command::Recover { key, .. }
+            | Command::PruneCommitted { key, .. }
+            | Command::ClaimIntent { key, .. }
+            | Command::ReleaseIntentClaim { key, .. }
+            | Command::MarkIntentUnknown { key, .. }
+            | Command::ReconcileIntent { key, .. }
+            | Command::DeadLetterHead { key, .. }
+            | Command::ResetAttempts { key, .. }
+            | Command::ReplayDeadLetter { key, .. }
+            | Command::PurgeDeadLetters { key, .. } => Some(key),
+            Command::Finish { ticket, .. } | Command::Fail { ticket, .. } => Some(&ticket.key),
+            Command::Barrier
+            | Command::ReconfigureJoint { .. }
+            | Command::ReconfigureFinalize
+            | Command::PruneReceipts { .. }
+            | Command::Batch(_)
+            | Command::AtomicBatch(_)
+            | Command::OpaqueLog { .. } => None,
         }
     }
 
@@ -1164,7 +1375,8 @@ impl Machine {
         entity: Option<&(i64, String)>,
         up_to_update_id_exclusive: i64,
     ) -> Outcome {
-        // Protect every receipt still present in any targeted chat's unfinished inbox.
+        // Protect every receipt still present in any targeted chat's unfinished inbox
+        // OR dead_letters (so ReplayDeadLetter can never reopen duplicate admission!).
         let mut active_ids: BTreeSet<ReceiptId> = BTreeSet::new();
         match (self.scope, entity) {
             (ReceiptScope::Entity, Some((chat_id, scope_str))) => {
@@ -1173,6 +1385,9 @@ impl Machine {
                     let scope_entity = Some((*chat_id, scope_str.clone()));
                     for &(update_id, _) in &chat.inbox {
                         active_ids.insert((bot, scope_entity.clone(), update_id));
+                    }
+                    for entry in &chat.dead_letters {
+                        active_ids.insert((bot, scope_entity.clone(), entry.update_id));
                     }
                 }
             }
@@ -1186,6 +1401,9 @@ impl Machine {
                     for &(update_id, _) in &chat.inbox {
                         active_ids.insert((bot, scope_entity.clone(), update_id));
                     }
+                    for entry in &chat.dead_letters {
+                        active_ids.insert((bot, scope_entity.clone(), entry.update_id));
+                    }
                 }
             }
             (ReceiptScope::Bot, _) => {
@@ -1195,6 +1413,9 @@ impl Machine {
                     }
                     for &(update_id, _) in &chat.inbox {
                         active_ids.insert((bot, None, update_id));
+                    }
+                    for entry in &chat.dead_letters {
+                        active_ids.insert((bot, None, entry.update_id));
                     }
                 }
             }

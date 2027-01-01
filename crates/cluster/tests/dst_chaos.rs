@@ -204,6 +204,8 @@ impl VoprOracle {
                     }
                 }
                 Action::Retry(_)
+                | Action::SnapshotInstalled { .. }
+                | Action::LeadershipTransferred { .. }
                 | Action::Halted
                 | Action::Send { .. }
                 | Action::Persist { .. }
@@ -1218,6 +1220,8 @@ impl RealClusterWorld {
                 }
                 Action::Applied { .. }
                 | Action::ReadReady { .. }
+                | Action::SnapshotInstalled { .. }
+                | Action::LeadershipTransferred { .. }
                 | Action::Retry(_)
                 | Action::Halted => {}
             }

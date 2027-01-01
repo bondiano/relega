@@ -270,6 +270,126 @@ async fn run_steady_matrix_case(
 }
 
 // ============================================================================
+// Scenario 0: Honest ClusterDurableHost (OpaqueLog + redb + NodeGroupWal) Baseline
+// ============================================================================
+
+#[expect(clippy::cast_precision_loss, reason = "ops/sec throughput reporting")]
+async fn run_durable_host_redb_case(
+    label: &str,
+    voters: &[NodeId],
+    shard_count: usize,
+    concurrency: usize,
+    total_ops: usize,
+) -> (f64, Duration, Duration, Duration, Duration) {
+    let temp = TempDir::new().expect("tempdir");
+    let shards: Vec<usize> = (0..shard_count).collect();
+    let (nodes, _stores) = start_voters(
+        &temp,
+        label,
+        voters,
+        &shards,
+        ReplicaConfig::default(),
+        true,
+    )
+    .await;
+
+    // Warm up leader election on every hosted shard.
+    let host = ClusterDurableHost::new(nodes[0].clone(), ShardRouter::new(shards.clone()))
+        .with_deadline(DEADLINE);
+    let warm_sem = Arc::new(Semaphore::new(32));
+    let mut warm_handles = Vec::with_capacity(shard_count);
+    for s in 0..shard_count {
+        let permit = Arc::clone(&warm_sem).acquire_owned().await.expect("permit");
+        let n1 = nodes[0].clone();
+        warm_handles.push(tokio::spawn(async move {
+            let _p = permit;
+            let key = ChatKey::entity(9, i64::try_from(s).expect("i64"));
+            let _ = n1
+                .propose(s, Command::enqueue(key, 1, b"w".to_vec()), DEADLINE)
+                .await
+                .expect("warmup");
+        }));
+    }
+    for h in warm_handles {
+        h.await.expect("warmup join");
+    }
+    sleep(Duration::from_millis(25)).await;
+
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let t0 = Instant::now();
+    let mut handles = Vec::with_capacity(total_ops);
+    for i in 0..total_ops {
+        let permit = Arc::clone(&sem).acquire_owned().await.expect("permit");
+        let h = host.clone();
+        handles.push(tokio::spawn(async move {
+            let _p = permit;
+            let addr = format!("bench:actor:{i}");
+            let op_t0 = Instant::now();
+            let _ = h
+                .admit(&AdmitRequest {
+                    address: addr.clone(),
+                    receipt_key: format!("b0-{i}"),
+                    codec: String::from("bench/v1"),
+                    payload: vec![0x42; 64],
+                    policy: DeliveryPolicy::EffectivelyOnce,
+                    source_id: None,
+                    source_stream: None,
+                    inbox_capacity: 16,
+                })
+                .await
+                .expect("durable admit");
+            op_t0.elapsed()
+        }));
+    }
+    let mut lats = Vec::with_capacity(total_ops);
+    for h in handles {
+        lats.push(h.await.expect("join"));
+    }
+    let elapsed = t0.elapsed();
+    lats.sort();
+    let rps = total_ops as f64 / elapsed.as_secs_f64();
+    let p50 = pct(&lats, 0.50);
+    let p95 = pct(&lats, 0.95);
+    let p99 = pct(&lats, 0.99);
+    let p999 = pct(&lats, 0.999);
+    println!(
+        "S0 {label:<28} | voters={} shards={:<2} conc={:<3} | ops={:<4} | elapsed={:>9} | throughput={:>8.1} ops/s | p50={:>8} p95={:>8} p99={:>8} p99.9={:>8}",
+        voters.len(),
+        shard_count,
+        concurrency,
+        total_ops,
+        fmt_ms(elapsed),
+        rps,
+        fmt_ms(p50),
+        fmt_ms(p95),
+        fmt_ms(p99),
+        fmt_ms(p999),
+    );
+    for n in nodes {
+        n.shutdown().await;
+    }
+    (rps, p50, p95, p99, p999)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "Phase 0 honest ClusterDurableHost (OpaqueLog + redb + NodeGroupWal) baseline benchmark"]
+async fn bench_0_durable_host_redb_baseline() {
+    println!(
+        "=== Phase 0 Scenario 0: Honest ClusterDurableHost (OpaqueLog + redb + mTLS 1.3 + fsync) ==="
+    );
+    let v3 = [1_u64, 2, 3];
+    let v5 = [1_u64, 2, 3, 4, 5];
+
+    let _ = run_durable_host_redb_case("3v_1shard_c32", &v3, 1, 32, 320).await;
+    let _ = run_durable_host_redb_case("3v_16shards_c32", &v3, 16, 32, 320).await;
+    let _ = run_durable_host_redb_case("3v_16shards_c128", &v3, 16, 128, 512).await;
+    let _ = run_durable_host_redb_case("3v_64shards_c256", &v3, 64, 256, 640).await;
+
+    let _ = run_durable_host_redb_case("5v_1shard_c32", &v5, 1, 32, 256).await;
+    let _ = run_durable_host_redb_case("5v_16shards_c128", &v5, 16, 128, 384).await;
+}
+
+// ============================================================================
 // Scenario 1: Steady-State Throughput & Tail Latency (3 & 5 Voters x 1/16/64/256 Shards)
 // ============================================================================
 

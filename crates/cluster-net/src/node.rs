@@ -32,10 +32,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, split};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch};
-use tokio::task::{JoinSet, yield_now};
+use tokio::task::{JoinSet, spawn_blocking, yield_now};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::discovery::{
     DnsDiscoveryConfig, HostResolver, ResolvedSeeds, SeedEndpoint, TokioHostResolver,
@@ -43,21 +43,22 @@ use crate::discovery::{
 };
 use crate::disk::{
     ClusterFs, DiskCrashPoint, DiskError, DiskPoolJob, DiskReplicaStore, DiskWriterPool,
-    NodeGroupWal,
+    DynamicShardCatalog, NodeGroupWal,
 };
-use crate::opaque::{OpaqueSnapshotChunk, OpaqueStateEngine};
+use crate::opaque::{OpaqueApplyError, OpaqueQueryError, OpaqueSnapshotChunk, OpaqueStateEngine};
 use crate::placement::{
-    Membership, NodeRole, PeerAddrChange, PeerRecord, PeerState, rank_candidates,
+    Membership, NodeRole, PeerAddrChange, PeerRecord, PeerState, rank_candidates_zone_aware,
 };
 use crate::tls::{
-    NodeTlsMaterial, ReloadableTlsMaterial, TlsError, extract_verified_node_id,
-    peer_server_name_for_node,
+    NodeTlsMaterial, PeerCertIdentity, ReloadableTlsMaterial, TlsError,
+    extract_verified_peer_identity, peer_server_name_for_node,
 };
 use crate::transport::{BoxedPeerStream, PeerListener, PeerTransport, TokioTcpTransport};
 use crate::wire::{
     DEFAULT_MAX_FRAME_BYTES, DEFAULT_WIRE_CAPABILITIES, MAX_SUPPORTED_WIRE_VERSION,
-    MIN_SUPPORTED_WIRE_VERSION, RpcBody, RpcResult, WIRE_VERSION, WireChatView, WireError,
-    WireFrame, encode_frame_into, negotiate_wire_version, read_frame, write_frame,
+    MIN_SUPPORTED_WIRE_VERSION, RpcBody, RpcResult, V3_WIRE_CAPABILITIES, WIRE_CAP_WIRE_V4,
+    WIRE_VERSION, WireChatView, WireError, WireFrame, encode_frame_into_versioned,
+    negotiate_wire_version, read_frame_versioned, write_frame_versioned,
 };
 
 const TICK_MS: u64 = 25;
@@ -73,6 +74,7 @@ const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_INBOUND_HANDSHAKES: usize = 64;
 const MAX_CONCURRENT_INBOUND_RPCS: usize = 256;
+const MAX_CONCURRENT_INBOUND_PING_REQS: usize = 32;
 const DEFAULT_SWIM_PROBE_INTERVAL: Duration = Duration::from_millis(200);
 const DEFAULT_SWIM_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 const DEFAULT_SWIM_SUSPICION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -218,6 +220,14 @@ pub struct NodeConfig {
     pub tls_reloader: Option<Arc<ReloadableTlsMaterial>>,
     /// Interval for polling file-backed [`ReloadableTlsMaterial`] for rotated PEM certificates.
     pub tls_reload_interval: Duration,
+    /// Evict live peer TCP connections automatically after a hot mTLS certificate/CA reload.
+    pub rotate_connections_on_tls_reload: bool,
+    /// Availability zone / rack label advertised in Wire v4 `Hello`/`JoinAck`/`PeerRecord`.
+    pub zone: String,
+    /// Lowest wire protocol version advertised/accepted by this node (default `3`).
+    pub min_wire_version: u16,
+    /// Highest wire protocol version advertised/accepted by this node (default `4`).
+    pub max_wire_version: u16,
     /// Mutual TLS certificates and private key for this node.
     pub tls: NodeTlsMaterial,
 }
@@ -262,6 +272,13 @@ impl fmt::Debug for NodeConfig {
             .field("opaque_engine", &self.opaque_engine)
             .field("tls_reloader", &self.tls_reloader)
             .field("tls_reload_interval", &self.tls_reload_interval)
+            .field(
+                "rotate_connections_on_tls_reload",
+                &self.rotate_connections_on_tls_reload,
+            )
+            .field("zone", &self.zone)
+            .field("min_wire_version", &self.min_wire_version)
+            .field("max_wire_version", &self.max_wire_version)
             .field("tls", &self.tls)
             .finish()
     }
@@ -311,6 +328,10 @@ impl NodeConfig {
             opaque_engine: None,
             tls_reloader: None,
             tls_reload_interval: Duration::from_secs(5),
+            rotate_connections_on_tls_reload: false,
+            zone: String::new(),
+            min_wire_version: MIN_SUPPORTED_WIRE_VERSION,
+            max_wire_version: MAX_SUPPORTED_WIRE_VERSION,
             tls,
         }
     }
@@ -399,6 +420,29 @@ impl NodeConfig {
     ) -> Self {
         self.tls_reloader = Some(reloader);
         self.tls_reload_interval = poll_interval;
+        self
+    }
+
+    /// Set the node's failure-domain availability zone / rack label (Wire v4 placement).
+    #[must_use]
+    pub fn with_zone(mut self, zone: impl Into<String>) -> Self {
+        self.zone = zone.into();
+        self
+    }
+
+    /// Restrict the advertised/accepted wire protocol version range (for `v3 <-> v4` rolling upgrades).
+    #[must_use]
+    pub fn with_wire_version_range(mut self, min_ver: u16, max_ver: u16) -> Self {
+        self.min_wire_version =
+            min_ver.clamp(MIN_SUPPORTED_WIRE_VERSION, MAX_SUPPORTED_WIRE_VERSION);
+        self.max_wire_version = max_ver.clamp(self.min_wire_version, MAX_SUPPORTED_WIRE_VERSION);
+        self
+    }
+
+    /// Automatically evict existing peer TCP connections after hot mTLS cert/CA rotation.
+    #[must_use]
+    pub const fn with_rotate_connections_on_tls_reload(mut self, rotate: bool) -> Self {
+        self.rotate_connections_on_tls_reload = rotate;
         self
     }
 }
@@ -589,6 +633,9 @@ enum ShardInput {
         request: Vec<u8>,
         reply: oneshot::Sender<Result<Vec<u8>, ClusterError>>,
     },
+    ReadIndexOnly {
+        reply: oneshot::Sender<Result<u64, ClusterError>>,
+    },
     TransferLeadership {
         target: NodeId,
     },
@@ -609,6 +656,10 @@ enum ShardInput {
     LogLen(oneshot::Sender<usize>),
     LocalMeta(oneshot::Sender<(u64, u64, u64, VoterConfig)>),
     Topology(oneshot::Sender<ShardTopology>),
+    OpaqueSnapshotSynced {
+        installed_slot: u64,
+    },
+    OpaqueSnapshotSyncFailed,
     Shutdown,
 }
 
@@ -667,15 +718,29 @@ enum PendingReadWaiter {
         request: Vec<u8>,
         reply: oneshot::Sender<Result<Vec<u8>, ClusterError>>,
     },
+    SlotOnly {
+        reply: oneshot::Sender<Result<u64, ClusterError>>,
+    },
 }
 
 impl PendingReadWaiter {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Chat { reply, .. } => reply.is_closed(),
+            Self::Opaque { reply, .. } => reply.is_closed(),
+            Self::SlotOnly { reply } => reply.is_closed(),
+        }
+    }
+
     fn send_err(self, err: ClusterError) {
         match self {
             Self::Chat { reply, .. } => {
                 let _ = reply.send(Err(err));
             }
             Self::Opaque { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            Self::SlotOnly { reply } => {
                 let _ = reply.send(Err(err));
             }
         }
@@ -685,6 +750,8 @@ impl PendingReadWaiter {
 struct PeerTx {
     conn_id: u64,
     addr: SocketAddr,
+    negotiated_version: u16,
+    negotiated_caps: u64,
     control_tx: mpsc::Sender<WireFrame>,
     bulk_tx: mpsc::Sender<WireFrame>,
     evict_tx: watch::Sender<bool>,
@@ -709,6 +776,10 @@ struct NodeInner {
     worker: Worker,
     role: NodeRole,
     config_version: u64,
+    min_wire_version: u16,
+    max_wire_version: u16,
+    rotate_connections_on_tls_reload: bool,
+    started_at: Instant,
     max_frame_bytes: usize,
     max_pending_admits: usize,
     auto_compact_wal_entries: usize,
@@ -721,6 +792,8 @@ struct NodeInner {
     tls_connector: TlsConnector,
     tls_reloader: Arc<ReloadableTlsMaterial>,
     disk_pool: Arc<DiskWriterPool>,
+    group_wal: Option<Arc<NodeGroupWal>>,
+    shard_catalog: Mutex<DynamicShardCatalog>,
     opaque_engine: RwLock<Option<Arc<dyn OpaqueStateEngine>>>,
     data_dir: PathBuf,
     entity_scope: bool,
@@ -732,6 +805,7 @@ struct NodeInner {
     known_leaders: Mutex<BTreeMap<usize, NodeId>>,
     peers: Mutex<BTreeMap<NodeId, PeerTx>>,
     dial_locks: Mutex<BTreeMap<NodeId, Arc<AsyncMutex<()>>>>,
+    peer_dial_inflight: Mutex<BTreeSet<NodeId>>,
     next_conn_id: AtomicU64,
     next_transfer_id: AtomicU64,
     chunk_reassembly: Mutex<ChunkReassemblyTable>,
@@ -743,6 +817,7 @@ struct NodeInner {
     peer_backoff: Mutex<BTreeMap<NodeId, (Instant, u32)>>,
     inbound_handshake_sem: Arc<Semaphore>,
     inbound_rpc_sem: Arc<Semaphore>,
+    inbound_ping_req_sem: Arc<Semaphore>,
     handshake_timeout: Duration,
     swim_probe_interval: Duration,
     swim_probe_timeout: Duration,
@@ -758,6 +833,17 @@ struct NodeInner {
 }
 
 impl NodeInner {
+    const fn local_capabilities(&self) -> u64 {
+        if self.max_wire_version <= 3 {
+            V3_WIRE_CAPABILITIES
+        } else {
+            DEFAULT_WIRE_CAPABILITIES
+        }
+    }
+
+    fn current_tick(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX) / TICK_MS
+    }
     fn has_shard(&self, shard: usize) -> bool {
         self.shards
             .read()
@@ -850,8 +936,14 @@ impl ClusterNode {
 
         let (resolver, initial_seeds, dynamic_seeds) = resolve_initial_seeds(&config).await;
 
-        let (shard_handles, shard_runners, initial_shard_voters, shard_disks, group_wal) =
-            bootstrap_shards(&config, worker)?;
+        let (
+            shard_handles,
+            shard_runners,
+            initial_shard_voters,
+            shard_disks,
+            group_wal,
+            shard_catalog,
+        ) = bootstrap_shards(&config, worker)?;
         let membership = build_initial_membership(
             &config,
             &initial_seeds,
@@ -875,11 +967,21 @@ impl ClusterNode {
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let min_wire_version = config
+            .min_wire_version
+            .clamp(MIN_SUPPORTED_WIRE_VERSION, MAX_SUPPORTED_WIRE_VERSION);
+        let max_wire_version = config
+            .max_wire_version
+            .clamp(min_wire_version, MAX_SUPPORTED_WIRE_VERSION);
         let inner = Arc::new(NodeInner {
             cluster_id: config.cluster_id,
             worker,
             role: config.role,
             config_version: config.config_version,
+            min_wire_version,
+            max_wire_version,
+            rotate_connections_on_tls_reload: config.rotate_connections_on_tls_reload,
+            started_at: Instant::now(),
             max_frame_bytes: config.max_frame_bytes,
             max_pending_admits: config.max_pending_admits.max(1),
             auto_compact_wal_entries: config.auto_compact_wal_entries,
@@ -892,6 +994,8 @@ impl ClusterNode {
             tls_connector: TlsConnector::from(client_cfg),
             tls_reloader: Arc::clone(&tls_reloader),
             disk_pool,
+            group_wal,
+            shard_catalog: Mutex::new(shard_catalog),
             opaque_engine: RwLock::new(config.opaque_engine),
             data_dir: config.data_dir,
             entity_scope: config.entity_scope,
@@ -903,6 +1007,7 @@ impl ClusterNode {
             known_leaders: Mutex::new(BTreeMap::new()),
             peers: Mutex::new(BTreeMap::new()),
             dial_locks: Mutex::new(BTreeMap::new()),
+            peer_dial_inflight: Mutex::new(BTreeSet::new()),
             next_conn_id: AtomicU64::new(1),
             next_transfer_id: AtomicU64::new(1),
             chunk_reassembly: Mutex::new(ChunkReassemblyTable::default()),
@@ -914,6 +1019,7 @@ impl ClusterNode {
             peer_backoff: Mutex::new(BTreeMap::new()),
             inbound_handshake_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_HANDSHAKES)),
             inbound_rpc_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_RPCS)),
+            inbound_ping_req_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_PING_REQS)),
             handshake_timeout: config.handshake_timeout,
             swim_probe_interval: config.swim_probe_interval.max(Duration::from_millis(20)),
             swim_probe_timeout: config.swim_probe_timeout.max(Duration::from_millis(20)),
@@ -956,10 +1062,11 @@ impl ClusterNode {
             ));
         }
         if tls_reloader.has_file_backing() && !config.tls_reload_interval.is_zero() {
+            let node = Arc::clone(&inner);
             let reloader = Arc::clone(&tls_reloader);
             let interval = config.tls_reload_interval;
             let sd = shutdown_rx;
-            tasks.spawn(run_tls_reload_loop(reloader, interval, sd));
+            tasks.spawn(run_tls_reload_loop(node, reloader, interval, sd));
         }
 
         let handle = Self {
@@ -1035,6 +1142,28 @@ impl ClusterNode {
         self.inner.shard_ids()
     }
 
+    /// Negotiated wire protocol version (`3` or `4`) for an active peer connection, if connected.
+    #[must_use]
+    pub fn peer_wire_version(&self, peer_id: NodeId) -> Option<u16> {
+        self.inner
+            .peers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&peer_id)
+            .map(|p| p.negotiated_version)
+    }
+
+    /// Negotiated wire capability bitmask for an active peer connection, if connected.
+    #[must_use]
+    pub fn peer_capabilities(&self, peer_id: NodeId) -> Option<u64> {
+        self.inner
+            .peers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&peer_id)
+            .map(|p| p.negotiated_caps)
+    }
+
     /// Update this node's routing directory with authoritative `(config_version, voters)`
     /// for `shard_id` obtained from the Metadata Control Plane (Shard 0), enabling immediate
     /// client routing to newly split or rebalanced shards without waiting for SWIM gossip.
@@ -1066,7 +1195,11 @@ impl ClusterNode {
         if self.inner.has_shard(shard) {
             return Ok(());
         }
-        let (disk, durable) = DiskReplicaStore::open_with_fs(
+        let extra_group_deltas = match self.inner.group_wal {
+            Some(ref gwal) => gwal.replay_shard(shard)?,
+            None => Vec::new(),
+        };
+        let (disk, durable) = DiskReplicaStore::open_with_group_deltas(
             &self.inner.data_dir,
             shard,
             self.inner.worker.node,
@@ -1076,18 +1209,41 @@ impl ClusterNode {
             self.inner.max_attempts,
             false,
             self.inner.fs.clone(),
+            &extra_group_deltas,
+            self.inner.group_wal.is_some(),
         )?;
         let replica =
             Replica::open_with_config(self.inner.worker, durable, self.inner.replica_config);
         if let Some(engine) = self.opaque_engine() {
             let already_applied = engine.applied_slot(shard);
             let base_slot = replica.base_slot();
-            for (idx, cmd) in replica.log().iter().enumerate() {
-                let slot = base_slot.saturating_add(idx as u64).saturating_add(1);
-                if slot > already_applied {
-                    let _ = apply_opaque_command(engine.as_ref(), shard, slot, cmd);
+            if base_slot <= already_applied {
+                for (idx, cmd) in replica.log().iter().enumerate() {
+                    let slot = base_slot.saturating_add(idx as u64).saturating_add(1);
+                    if slot > already_applied {
+                        match apply_opaque_command(engine.as_ref(), shard, slot, cmd) {
+                            Ok(_) => {}
+                            Err(OpaqueApplyError::SlotGap { .. }) => break,
+                            Err(OpaqueApplyError::Storage(msg)) => {
+                                return Err(ClusterError::Io(io::Error::other(msg)));
+                            }
+                        }
+                    }
                 }
             }
+        }
+        {
+            let mut cat = self
+                .inner
+                .shard_catalog
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cat.shards.insert(shard_id, voters);
+            cat.save(
+                &self.inner.data_dir,
+                self.inner.worker.node,
+                self.inner.fs.as_deref(),
+            )?;
         }
         let cfg_ver = replica.config_version();
         let all_voters = replica.config().all_voters();
@@ -1141,6 +1297,20 @@ impl ClusterNode {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&shard);
+        {
+            let mut cat = self
+                .inner
+                .shard_catalog
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if cat.shards.remove(&shard_id).is_some() {
+                let _ = cat.save(
+                    &self.inner.data_dir,
+                    self.inner.worker.node,
+                    self.inner.fs.as_deref(),
+                );
+            }
+        }
         if let Some(tx) = removed_tx {
             let _ = tx.try_send(ShardInput::Shutdown);
             true
@@ -1199,16 +1369,29 @@ impl ClusterNode {
 
     /// Execute a full production graceful drain for Kubernetes `preStop` hooks:
     /// 1. Mark `self` as [`PeerState::Draining`] and flush SWIM gossip to connected peers.
-    /// 2. Await in-flight turns and execute live [`Self::handoff`] for every chat owned by
-    ///    this node onto the best healthy `Alive` HRW peer.
-    /// 3. Transfer steady-state leadership off this node for every hosted shard.
+    /// 2. Discover owned chats across all known cluster shards (locally for voters AND via
+    ///    authenticated `RpcBody::ListOwnedChats` for `NodeRole::Worker`), reserve capacity on
+    ///    the best healthy `Alive` candidate, and execute live [`Self::handoff`].
+    /// 3. For voters, transfer steady-state leadership off this node and confirm step-down.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "graceful drain handles both Voter and Worker roles with reservation, handoff, and confirmed leader step-down"
+    )]
     pub async fn graceful_drain(&self, deadline: Duration) -> DrainReport {
         let started = Instant::now();
         self.begin_drain();
         broadcast_gossip_now(&self.inner).await;
 
         let my_id = self.node_id();
-        let shards = self.hosted_shards();
+        let my_zone = self.self_record().zone;
+        let hosted = self.hosted_shards();
+        let mut all_shards: BTreeSet<usize> = hosted.iter().copied().collect();
+        for shard in self.inner.membership.shard_voters_snapshot().keys() {
+            all_shards.insert(*shard);
+        }
+        all_shards.insert(0);
+        let shards: Vec<usize> = all_shards.into_iter().collect();
+
         let mut chats_handed_off = 0_usize;
         let mut leaders_transferred = 0_usize;
         let mut timed_out = false;
@@ -1219,9 +1402,12 @@ impl ClusterNode {
                 timed_out = true;
                 break;
             }
-            let Ok(owned) = self.owned_chats_on_shard(shard, my_id).await else {
+            let Ok(owned) = self.list_owned_chats_on_shard(shard, my_id, rem).await else {
                 continue;
             };
+            if owned.is_empty() {
+                continue;
+            }
             let peers = self.peers();
             for (key, owner) in owned {
                 let rem_chat = deadline.saturating_sub(started.elapsed());
@@ -1230,51 +1416,97 @@ impl ClusterNode {
                     break;
                 }
                 let routing_key = format!("{}:{}:{}", key.bot, key.chat, key.scope);
-                let target = rank_candidates(&routing_key, &peers, None)
-                    .into_iter()
-                    .find(|p| {
-                        p.node_id != my_id
-                            && p.state == PeerState::Alive
-                            && p.boot_id > 0
-                            && !is_blocked(&self.inner, p.node_id)
-                    })
-                    .or_else(|| {
-                        peers
-                            .iter()
-                            .find(|p| {
-                                p.node_id != my_id
-                                    && p.state == PeerState::Alive
-                                    && p.boot_id > 0
-                                    && !is_blocked(&self.inner, p.node_id)
-                            })
-                            .cloned()
-                    });
-                let Some(target) = target else {
-                    continue;
-                };
-                let target_worker = Worker {
-                    node: target.node_id,
-                    boot: target.boot_id,
-                };
-                if self
-                    .handoff(shard, key, owner, target_worker, |_| true, rem_chat)
-                    .await
-                    .is_ok()
-                {
-                    chats_handed_off += 1;
+                let candidates: Vec<PeerRecord> = rank_candidates_zone_aware(
+                    &routing_key,
+                    &peers,
+                    None,
+                    if my_zone.is_empty() {
+                        None
+                    } else {
+                        Some(my_zone.as_str())
+                    },
+                )
+                .into_iter()
+                .filter(|p| {
+                    p.node_id != my_id
+                        && p.state == PeerState::Alive
+                        && p.boot_id > 0
+                        && p.free_capacity > 0
+                        && !is_blocked(&self.inner, p.node_id)
+                })
+                .collect();
+
+                for target in candidates {
+                    let rem_try = deadline.saturating_sub(started.elapsed());
+                    if rem_try.is_zero() {
+                        timed_out = true;
+                        break;
+                    }
+                    let Ok(Ok(grant)) = self
+                        .reserve_handoff_on_peer(
+                            target.node_id,
+                            &key,
+                            None,
+                            rem_try.min(Duration::from_secs(5)),
+                            rem_try.min(Duration::from_secs(2)),
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
+                    let target_worker = Worker {
+                        node: target.node_id,
+                        boot: grant.boot_id,
+                    };
+                    let rem_handoff = deadline.saturating_sub(started.elapsed());
+                    let handoff_ok = if rem_handoff.is_zero() {
+                        timed_out = true;
+                        false
+                    } else {
+                        self.handoff(
+                            shard,
+                            key.clone(),
+                            owner,
+                            target_worker,
+                            |_| true,
+                            rem_handoff,
+                        )
+                        .await
+                        .is_ok()
+                    };
+                    let _ = self
+                        .release_handoff_on_peer(
+                            target.node_id,
+                            &key,
+                            grant.reservation_id,
+                            Duration::from_millis(500),
+                        )
+                        .await;
+                    if handoff_ok {
+                        chats_handed_off += 1;
+                        break;
+                    }
                 }
             }
         }
 
         let mut remaining_owned_chats = 0_usize;
         for &shard in &shards {
-            if let Ok(owned) = self.owned_chats_on_shard(shard, my_id).await {
+            let rem = deadline
+                .saturating_sub(started.elapsed())
+                .max(Duration::from_millis(250));
+            if let Ok(owned) = self.list_owned_chats_on_shard(shard, my_id, rem).await {
                 remaining_owned_chats += owned.len();
             }
         }
 
         let peers = self.peers();
-        for &shard in &shards {
+        for &shard in &hosted {
+            let rem = deadline.saturating_sub(started.elapsed());
+            if rem.is_zero() {
+                timed_out = true;
+                break;
+            }
             let voters = self.voters_for_shard(shard);
             let target_voter = voters.into_iter().find(|&v| {
                 v != my_id
@@ -1286,7 +1518,17 @@ impl ClusterNode {
             if let Some(target) = target_voter
                 && self.transfer_leadership(shard, target).await.is_ok()
             {
-                leaders_transferred += 1;
+                // Confirm steady-state leadership actually moved off `my_id`.
+                let confirm_deadline = Instant::now() + rem.min(Duration::from_millis(300));
+                while Instant::now() < confirm_deadline {
+                    if self.known_leader(shard) != Some(my_id) {
+                        break;
+                    }
+                    sleep(Duration::from_millis(15)).await;
+                }
+                if self.known_leader(shard) != Some(my_id) {
+                    leaders_transferred += 1;
+                }
             }
         }
 
@@ -1299,6 +1541,157 @@ impl ClusterNode {
             remaining_owned_chats,
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             timed_out,
+        }
+    }
+
+    /// List all `(ChatKey, Owner)` pairs currently owned by `node_id` on `shard`, querying
+    /// locally when hosted or via Wire v4 [`RpcBody::ListOwnedChats`] when running as a Worker.
+    pub async fn list_owned_chats_on_shard(
+        &self,
+        shard: usize,
+        node_id: NodeId,
+        deadline: Duration,
+    ) -> Result<Vec<(ChatKey, Owner)>, ClusterError> {
+        if self.inner.has_shard(shard) {
+            return self.owned_chats_on_shard(shard, node_id).await;
+        }
+        let res = self
+            .call_voter_rpc(
+                shard,
+                RpcBody::ListOwnedChats {
+                    owner_node: node_id,
+                },
+                deadline,
+            )
+            .await?;
+        match res {
+            RpcResult::OwnedChats(entries) => Ok(entries
+                .into_iter()
+                .map(|(bot, chat, scope, node, boot, epoch)| {
+                    (
+                        ChatKey { bot, chat, scope },
+                        Owner {
+                            worker: Worker { node, boot },
+                            epoch,
+                        },
+                    )
+                })
+                .collect()),
+            RpcResult::Error { code, message } => Err(ClusterError::Rejected { code, message }),
+            _ => Err(ClusterError::Unknown),
+        }
+    }
+
+    /// Wire v4 RPC: dynamically mount `shard_id` with `voters` on remote peer `peer_id`
+    /// (or locally when `peer_id == self.node_id()`).
+    pub async fn mount_shard_on_peer(
+        &self,
+        peer_id: NodeId,
+        shard_id: u32,
+        voters: Vec<NodeId>,
+        deadline: Duration,
+    ) -> Result<(), ClusterError> {
+        if peer_id == self.node_id() {
+            if let Some(engine) = self.opaque_engine()
+                && let Ok(shard) = usize::try_from(shard_id)
+            {
+                engine
+                    .mount_shard_runtime(shard)
+                    .map_err(|msg| ClusterError::Io(io::Error::other(msg)))?;
+            }
+            return self.add_shard_runtime(shard_id, voters).await;
+        }
+        let shard =
+            usize::try_from(shard_id).map_err(|_| ClusterError::UnknownShard(usize::MAX))?;
+        match self
+            .send_peer_rpc(peer_id, shard, RpcBody::MountShard { voters }, deadline)
+            .await?
+        {
+            RpcResult::Unit => Ok(()),
+            RpcResult::Error { code, message } => Err(ClusterError::Rejected { code, message }),
+            _ => Err(ClusterError::Unknown),
+        }
+    }
+
+    /// Wire v4 RPC: dynamically unmount `shard_id` from remote peer `peer_id`
+    /// (or locally when `peer_id == self.node_id()`).
+    pub async fn unmount_shard_on_peer(
+        &self,
+        peer_id: NodeId,
+        shard_id: u32,
+        remove_files: bool,
+        deadline: Duration,
+    ) -> Result<(), ClusterError> {
+        let shard =
+            usize::try_from(shard_id).map_err(|_| ClusterError::UnknownShard(usize::MAX))?;
+        if peer_id == self.node_id() {
+            let _ = self.remove_shard_runtime(shard_id);
+            if let Some(engine) = self.opaque_engine() {
+                let _ = engine.unmount_shard_runtime(shard);
+            }
+            if remove_files {
+                DiskReplicaStore::remove_shard_files(
+                    &self.inner.data_dir,
+                    shard,
+                    self.inner.worker.node,
+                    self.inner.fs.as_ref(),
+                );
+            }
+            return Ok(());
+        }
+        match self
+            .send_peer_rpc(
+                peer_id,
+                shard,
+                RpcBody::UnmountShard { remove_files },
+                deadline,
+            )
+            .await?
+        {
+            RpcResult::Unit => Ok(()),
+            RpcResult::Error { code, message } => Err(ClusterError::Rejected { code, message }),
+            _ => Err(ClusterError::Unknown),
+        }
+    }
+
+    /// Wire v4 RPC: export a frozen MVCC key range `[range_lo, range_hi)` from `peer_id` on `shard`.
+    pub async fn export_key_range_from_peer(
+        &self,
+        peer_id: NodeId,
+        shard: usize,
+        range_lo: Vec<u8>,
+        range_hi: Vec<u8>,
+        chunk_bytes: u32,
+        deadline: Duration,
+    ) -> Result<(u64, Vec<Vec<u8>>), ClusterError> {
+        if peer_id == self.node_id() {
+            let engine = self.opaque_engine().ok_or_else(|| ClusterError::Rejected {
+                code: "no_opaque_engine".into(),
+                message: "node has no OpaqueStateEngine attached".into(),
+            })?;
+            return engine
+                .export_key_range(shard, &range_lo, &range_hi, chunk_bytes as usize)
+                .map_err(|message| ClusterError::Rejected {
+                    code: "export_range_failed".into(),
+                    message,
+                });
+        }
+        match self
+            .send_peer_rpc(
+                peer_id,
+                shard,
+                RpcBody::ExportKeyRange {
+                    range_lo,
+                    range_hi,
+                    chunk_bytes,
+                },
+                deadline,
+            )
+            .await?
+        {
+            RpcResult::KeyRangeChunks { base_slot, chunks } => Ok((base_slot, chunks)),
+            RpcResult::Error { code, message } => Err(ClusterError::Rejected { code, message }),
+            _ => Err(ClusterError::Unknown),
         }
     }
 
@@ -1342,24 +1735,7 @@ impl ClusterNode {
     /// Gracefully evict current peer TCP connections so subsequent traffic re-handshakes
     /// immediately under the latest hot-reloaded mTLS certificates and CA trust store.
     pub fn rotate_peer_connections(&self) {
-        let evicted: Vec<PeerTx> = {
-            let mut guard = self
-                .inner
-                .peers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let mut out = Vec::with_capacity(guard.len());
-            let keys: Vec<NodeId> = guard.keys().copied().collect();
-            for peer_id in keys {
-                if let Some(tx) = guard.remove(&peer_id) {
-                    out.push(tx);
-                }
-            }
-            out
-        };
-        for tx in evicted {
-            let _ = tx.evict_tx.send(true);
-        }
+        rotate_peer_connections_inner(&self.inner);
     }
 
     /// Resume this node from `Draining` back to `Alive` in SWIM, restoring nominal
@@ -1578,7 +1954,11 @@ impl ClusterNode {
             | RpcResult::Reservation { .. }
             | RpcResult::NotLeader { .. }
             | RpcResult::Opaque { .. }
-            | RpcResult::SnapshotChunk { .. } => Err(ClusterError::Unknown),
+            | RpcResult::SnapshotChunk { .. }
+            | RpcResult::OwnedChats(_)
+            | RpcResult::Unit
+            | RpcResult::KeyRangeChunks { .. }
+            | RpcResult::ReadIndex { .. } => Err(ClusterError::Unknown),
         }
     }
 
@@ -1646,10 +2026,25 @@ impl ClusterNode {
                     Ok(RpcResult::Error { code, .. }) if code == "backpressure" => {
                         return Err(ClusterError::AdmissionBackpressure);
                     }
-                    Ok(RpcResult::Error { code, message })
-                        if code != "unknown" && code != "not_voter" =>
-                    {
+                    Ok(RpcResult::Error { code, .. }) if code == "not_voter" => {
+                        clear_known_leader_if(&self.inner, shard, leader);
+                        break;
+                    }
+                    Ok(RpcResult::Error { code, .. }) if code == "unknown" => {
+                        // Do NOT locally re-propose a potentially non-idempotent OpaqueLog after
+                        // a forwarding timeout; surface `Unknown` so caller reconciles by receipt.
+                        clear_known_leader_if(&self.inner, shard, leader);
+                        return Err(ClusterError::Unknown);
+                    }
+                    Ok(RpcResult::Error { code, message }) => {
                         return Err(ClusterError::Rejected { code, message });
+                    }
+                    Err(ClusterError::Unknown) => {
+                        clear_known_leader_if(&self.inner, shard, leader);
+                        if is_peer_connected(&self.inner, leader) {
+                            return Err(ClusterError::Unknown);
+                        }
+                        break;
                     }
                     _ => {
                         clear_known_leader_if(&self.inner, shard, leader);
@@ -1719,12 +2114,20 @@ impl ClusterNode {
             | RpcResult::Chat(_)
             | RpcResult::Reservation { .. }
             | RpcResult::NotLeader { .. }
-            | RpcResult::SnapshotChunk { .. } => Err(ClusterError::Unknown),
+            | RpcResult::SnapshotChunk { .. }
+            | RpcResult::OwnedChats(_)
+            | RpcResult::Unit
+            | RpcResult::KeyRangeChunks { .. }
+            | RpcResult::ReadIndex { .. } => Err(ClusterError::Unknown),
         }
     }
 
     /// Execute a linearizable quorum `ReadIndex` query against the external
     /// [`OpaqueStateEngine`] for `shard` (zero WAL writes, zero `fsync` on steady leader).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "leader forwarding, local ReadIndex quorum wait, and opaque engine dispatch"
+    )]
     pub async fn query_opaque(
         &self,
         shard: usize,
@@ -1826,7 +2229,11 @@ impl ClusterNode {
             | RpcResult::Chat(_)
             | RpcResult::Reservation { .. }
             | RpcResult::NotLeader { .. }
-            | RpcResult::SnapshotChunk { .. } => Err(ClusterError::Unknown),
+            | RpcResult::SnapshotChunk { .. }
+            | RpcResult::OwnedChats(_)
+            | RpcResult::Unit
+            | RpcResult::KeyRangeChunks { .. }
+            | RpcResult::ReadIndex { .. } => Err(ClusterError::Unknown),
         }
     }
 
@@ -1883,38 +2290,8 @@ impl ClusterNode {
         chunk_bytes: u32,
         deadline: Duration,
     ) -> Result<u64, ClusterError> {
-        let Some(engine) = self.opaque_engine() else {
-            return Err(ClusterError::Rejected {
-                code: "no_opaque_engine".into(),
-                message: "node has no OpaqueStateEngine attached".into(),
-            });
-        };
-        let started = Instant::now();
-        let max_bytes = chunk_bytes.clamp(4 * 1024, 512 * 1024);
-        let mut snapshot_id = 0_u64;
-        let mut offset = 0_u64;
-        loop {
-            let rem = deadline.saturating_sub(started.elapsed());
-            if rem.is_zero() {
-                return Err(ClusterError::Unknown);
-            }
-            let chunk = self
-                .fetch_opaque_snapshot_chunk(peer, shard, snapshot_id, offset, max_bytes, rem)
-                .await?;
-            snapshot_id = chunk.snapshot_id;
-            offset = chunk.offset.saturating_add(chunk.data.len() as u64);
-            let is_last = chunk.is_last;
-            let base_slot = chunk.base_slot;
-            engine
-                .install_snapshot_chunk(shard, &chunk)
-                .map_err(|message| ClusterError::Rejected {
-                    code: "snapshot_install_failed".into(),
-                    message,
-                })?;
-            if is_last {
-                return Ok(base_slot);
-            }
-        }
+        install_opaque_snapshot_from_peer_inner(&self.inner, peer, shard, chunk_bytes, deadline)
+            .await
     }
 
     /// Execute a linearizable quorum `ReadIndex` on `shard` (zero WAL writes, zero `fsync` on
@@ -1928,6 +2305,10 @@ impl ClusterNode {
         self.read_quorum_inner(shard, Some(key), deadline).await
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "leader forwarding, local ReadIndex barrier, and chat view extraction"
+    )]
     async fn read_quorum_inner(
         &self,
         shard: usize,
@@ -2032,7 +2413,11 @@ impl ClusterNode {
             | RpcResult::Reservation { .. }
             | RpcResult::NotLeader { .. }
             | RpcResult::Opaque { .. }
-            | RpcResult::SnapshotChunk { .. } => Err(ClusterError::Unknown),
+            | RpcResult::SnapshotChunk { .. }
+            | RpcResult::OwnedChats(_)
+            | RpcResult::Unit
+            | RpcResult::KeyRangeChunks { .. }
+            | RpcResult::ReadIndex { .. } => Err(ClusterError::Unknown),
         }
     }
 
@@ -2240,7 +2625,11 @@ impl ClusterNode {
             | RpcResult::Chat(_)
             | RpcResult::NotLeader { .. }
             | RpcResult::Opaque { .. }
-            | RpcResult::SnapshotChunk { .. } => Err(ClusterError::Unknown),
+            | RpcResult::SnapshotChunk { .. }
+            | RpcResult::OwnedChats(_)
+            | RpcResult::Unit
+            | RpcResult::KeyRangeChunks { .. }
+            | RpcResult::ReadIndex { .. } => Err(ClusterError::Unknown),
         }
     }
 
@@ -2411,62 +2800,7 @@ impl ClusterNode {
         body: RpcBody,
         deadline: Duration,
     ) -> Result<RpcResult, ClusterError> {
-        if is_blocked(&self.inner, peer) {
-            return Err(ClusterError::Unknown);
-        }
-        let addr = self
-            .inner
-            .membership
-            .addr_of(peer)
-            .ok_or(ClusterError::Unknown)?;
-        ensure_peer_connection(&self.inner, peer, addr).await?;
-        let (conn_id, peer_tx) = {
-            let guard = self
-                .inner
-                .peers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let Some(p) = guard.get(&peer) else {
-                return Err(ClusterError::Unknown);
-            };
-            (p.conn_id, p.control_tx.clone())
-        };
-        let req_id = self.inner.next_rpc_id.fetch_add(1, Ordering::Relaxed);
-        let waiter_key = (peer, conn_id, req_id);
-        let (tx, rx) = oneshot::channel();
-        self.inner
-            .rpc_waiters
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(waiter_key, tx);
-        let frame = WireFrame::RpcRequest {
-            req_id,
-            shard,
-            body,
-        };
-        if !timeout(deadline, peer_tx.send(frame))
-            .await
-            .is_ok_and(|res| res.is_ok())
-        {
-            self.inner
-                .rpc_waiters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&waiter_key);
-            return Err(ClusterError::Unknown);
-        }
-        match timeout(deadline, rx).await {
-            Ok(Ok(res)) => Ok(res),
-            Ok(Err(_)) => Err(ClusterError::Unknown),
-            Err(_) => {
-                self.inner
-                    .rpc_waiters
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&waiter_key);
-                Err(ClusterError::Unknown)
-            }
-        }
+        send_peer_rpc_inner(&self.inner, peer, shard, body, deadline).await
     }
 
     async fn call_voter_rpc(
@@ -2603,7 +2937,8 @@ impl ClusterNode {
         };
         taken.abort_all();
         while taken.join_next().await.is_some() {}
-        self.inner.disk_pool.shutdown();
+        let pool = Arc::clone(&self.inner.disk_pool);
+        let _ = spawn_blocking(move || pool.shutdown()).await;
         self.inner
             .shard_disks
             .write()
@@ -2748,6 +3083,8 @@ fn build_initial_membership(
         incarnation: 1,
         free_capacity: config.initial_free_capacity,
         capabilities: config.capabilities.clone(),
+        zone: config.zone.clone(),
+        addr_epoch: 0,
     };
     let initial_voters = shard_voters
         .first()
@@ -2783,6 +3120,7 @@ type BootstrapShardsResult = (
     InitialShardVoters,
     ShardDisks,
     Option<Arc<NodeGroupWal>>,
+    DynamicShardCatalog,
 );
 
 fn bootstrap_shards(
@@ -2794,15 +3132,26 @@ fn bootstrap_shards(
     let mut initial_shard_voters = Vec::new();
     let mut shard_disks = BTreeMap::new();
     let mut group_wal: Option<Arc<NodeGroupWal>> = None;
+    let shard_catalog = if config.role == NodeRole::Voter {
+        DynamicShardCatalog::load(&config.data_dir, config.node_id, config.fs.as_deref())?
+    } else {
+        DynamicShardCatalog::default()
+    };
     if config.role == NodeRole::Voter {
-        let gwal_path = config
-            .data_dir
-            .join(format!("node_{}_group.wal", config.node_id));
-        let gwal_exists = config
-            .fs
-            .as_ref()
-            .map_or_else(|| gwal_path.exists(), |cfs| cfs.exists(&gwal_path));
-        let mut replayed_group = if config.shards.len() > 1 || gwal_exists {
+        let mut boot_shards: BTreeMap<usize, Vec<NodeId>> = BTreeMap::new();
+        for &shard in &config.shards {
+            boot_shards.insert(shard, config.voters.clone());
+        }
+        for (&dyn_id, dyn_voters) in &shard_catalog.shards {
+            if let Ok(shard) = usize::try_from(dyn_id) {
+                boot_shards
+                    .entry(shard)
+                    .or_insert_with(|| dyn_voters.clone());
+            }
+        }
+        let gwal_exists =
+            NodeGroupWal::exists_in_dir(&config.data_dir, config.node_id, config.fs.as_deref());
+        let mut replayed_group = if boot_shards.len() > 1 || gwal_exists {
             let (gwal, deltas) =
                 NodeGroupWal::open_with_fs(&config.data_dir, config.node_id, config.fs.clone())?;
             group_wal = Some(Arc::new(gwal));
@@ -2810,31 +3159,41 @@ fn bootstrap_shards(
         } else {
             BTreeMap::new()
         };
-        for &shard in &config.shards {
-            let (disk, mut durable) = DiskReplicaStore::open_with_fs(
+        for (shard, voters) in boot_shards {
+            let extra_deltas = replayed_group.remove(&shard).unwrap_or_default();
+            let require_existing = config.require_existing_disk && config.shards.contains(&shard);
+            let (disk, durable) = DiskReplicaStore::open_with_group_deltas(
                 &config.data_dir,
                 shard,
                 config.node_id,
-                config.voters.clone(),
+                voters,
                 config.entity_scope,
                 config.capacity,
                 config.max_attempts,
-                config.require_existing_disk,
+                require_existing,
                 config.fs.clone(),
+                &extra_deltas,
+                group_wal.is_some(),
             )?;
-            if let Some(deltas) = replayed_group.remove(&shard) {
-                for delta in deltas {
-                    durable.apply_delta(delta);
-                }
-            }
             let replica = Replica::open_with_config(worker, durable, config.replica_config);
             if let Some(ref engine) = config.opaque_engine {
+                engine
+                    .mount_shard_runtime(shard)
+                    .map_err(|msg| ClusterError::Io(io::Error::other(msg)))?;
                 let already_applied = engine.applied_slot(shard);
                 let base_slot = replica.base_slot();
-                for (idx, cmd) in replica.log().iter().enumerate() {
-                    let slot = base_slot.saturating_add(idx as u64).saturating_add(1);
-                    if slot > already_applied {
-                        let _ = apply_opaque_command(engine.as_ref(), shard, slot, cmd);
+                if base_slot <= already_applied {
+                    for (idx, cmd) in replica.log().iter().enumerate() {
+                        let slot = base_slot.saturating_add(idx as u64).saturating_add(1);
+                        if slot > already_applied {
+                            match apply_opaque_command(engine.as_ref(), shard, slot, cmd) {
+                                Ok(_) => {}
+                                Err(OpaqueApplyError::SlotGap { .. }) => break,
+                                Err(OpaqueApplyError::Storage(msg)) => {
+                                    return Err(ClusterError::Io(io::Error::other(msg)));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2856,6 +3215,7 @@ fn bootstrap_shards(
         initial_shard_voters,
         shard_disks,
         group_wal,
+        shard_catalog,
     ))
 }
 
@@ -2880,16 +3240,183 @@ fn build_chat_view(replica: &Replica, key: &ChatKey) -> Option<WireChatView> {
     })
 }
 
+struct RpcWaiterGuard<'a> {
+    inner: &'a NodeInner,
+    key: (NodeId, u64, u64),
+    armed: bool,
+}
+
+impl Drop for RpcWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.inner
+                .rpc_waiters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.key);
+        }
+    }
+}
+
+async fn send_peer_rpc_inner(
+    inner: &Arc<NodeInner>,
+    peer: NodeId,
+    shard: usize,
+    body: RpcBody,
+    deadline: Duration,
+) -> Result<RpcResult, ClusterError> {
+    if is_blocked(inner, peer) {
+        return Err(ClusterError::Unknown);
+    }
+    let addr = inner
+        .membership
+        .addr_of(peer)
+        .ok_or(ClusterError::Unknown)?;
+    ensure_peer_connection(inner, peer, addr).await?;
+    let req_id = inner.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+    let frame = WireFrame::RpcRequest {
+        req_id,
+        shard,
+        body,
+    };
+    let (conn_id, peer_tx) = {
+        let guard = inner.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(p) = guard.get(&peer) else {
+            return Err(ClusterError::Unknown);
+        };
+        (p.conn_id, p.lane_for(&frame).clone())
+    };
+    let waiter_key = (peer, conn_id, req_id);
+    let (tx, rx) = oneshot::channel();
+    inner
+        .rpc_waiters
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(waiter_key, tx);
+    let mut guard = RpcWaiterGuard {
+        inner,
+        key: waiter_key,
+        armed: true,
+    };
+    if !timeout(deadline, peer_tx.send(frame))
+        .await
+        .is_ok_and(|res| res.is_ok())
+    {
+        return Err(ClusterError::Unknown);
+    }
+    match timeout(deadline, rx).await {
+        Ok(Ok(res)) => {
+            guard.armed = false;
+            Ok(res)
+        }
+        Ok(Err(_)) | Err(_) => Err(ClusterError::Unknown),
+    }
+}
+
+fn rotate_peer_connections_inner(inner: &NodeInner) {
+    let evicted: Vec<PeerTx> = {
+        let mut guard = inner.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out = Vec::with_capacity(guard.len());
+        let keys: Vec<NodeId> = guard.keys().copied().collect();
+        for peer_id in keys {
+            if let Some(tx) = guard.remove(&peer_id) {
+                out.push(tx);
+            }
+        }
+        out
+    };
+    for tx in evicted {
+        let _ = tx.evict_tx.send(true);
+    }
+}
+
+async fn install_opaque_snapshot_from_peer_inner(
+    inner: &Arc<NodeInner>,
+    peer: NodeId,
+    shard: usize,
+    chunk_bytes: u32,
+    deadline: Duration,
+) -> Result<u64, ClusterError> {
+    let Some(engine) = inner
+        .opaque_engine
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    else {
+        return Err(ClusterError::Rejected {
+            code: "no_opaque_engine".into(),
+            message: "node has no OpaqueStateEngine attached".into(),
+        });
+    };
+    let started = Instant::now();
+    let max_bytes = chunk_bytes.clamp(4 * 1024, 512 * 1024);
+    let mut snapshot_id = 0_u64;
+    let mut offset = 0_u64;
+    loop {
+        let rem = deadline.saturating_sub(started.elapsed());
+        if rem.is_zero() {
+            return Err(ClusterError::Unknown);
+        }
+        let res = send_peer_rpc_inner(
+            inner,
+            peer,
+            shard,
+            RpcBody::FetchSnapshotChunk {
+                snapshot_id,
+                offset,
+                max_bytes,
+            },
+            rem,
+        )
+        .await?;
+        let chunk = match res {
+            RpcResult::SnapshotChunk {
+                snapshot_id,
+                base_slot,
+                offset,
+                total_bytes,
+                data,
+                is_last,
+            } => OpaqueSnapshotChunk {
+                snapshot_id,
+                base_slot,
+                offset,
+                total_bytes,
+                data,
+                is_last,
+            },
+            RpcResult::Error { code, message } => {
+                return Err(ClusterError::Rejected { code, message });
+            }
+            _ => return Err(ClusterError::Unknown),
+        };
+        snapshot_id = chunk.snapshot_id;
+        offset = chunk.offset.saturating_add(chunk.data.len() as u64);
+        let is_last = chunk.is_last;
+        let base_slot = chunk.base_slot;
+        engine
+            .install_snapshot_chunk(shard, &chunk)
+            .map_err(|message| ClusterError::Rejected {
+                code: "snapshot_install_failed".into(),
+                message,
+            })?;
+        if is_last {
+            return Ok(base_slot);
+        }
+    }
+}
+
 fn apply_opaque_command(
     engine: &dyn OpaqueStateEngine,
     shard: usize,
     slot: u64,
     command: &Command,
-) -> Vec<Option<Vec<u8>>> {
+) -> Result<Vec<Option<Vec<u8>>>, OpaqueApplyError> {
     match command {
         Command::OpaqueLog { namespace, payload } => {
-            let mut replies = engine.apply_batch(shard, slot, &[(*namespace, payload.as_slice())]);
-            vec![replies.pop()]
+            let mut replies =
+                engine.apply_batch(shard, slot, &[(*namespace, payload.as_slice())])?;
+            Ok(vec![replies.pop()])
         }
         Command::Batch(cmds) => {
             let mut opaque_indices = Vec::new();
@@ -2901,19 +3428,135 @@ fn apply_opaque_command(
                 }
             }
             if batch_entries.is_empty() {
-                return Vec::new();
+                let _ = engine.apply_batch(shard, slot, &[])?;
+                return Ok(Vec::new());
             }
-            let replies = engine.apply_batch(shard, slot, &batch_entries);
+            let replies = engine.apply_batch(shard, slot, &batch_entries)?;
             let mut out = vec![None; cmds.len()];
             for (idx, reply) in opaque_indices.into_iter().zip(replies) {
                 if idx < out.len() {
                     out[idx] = Some(reply);
                 }
             }
-            out
+            Ok(out)
         }
-        _ => Vec::new(),
+        _ => {
+            // Advance `applied_slot` even on non-opaque consensus commands (Barrier,
+            // ReconfigureJoint, Chat) so slot contiguity and ReadIndex fences stay exact.
+            let _ = engine.apply_batch(shard, slot, &[])?;
+            Ok(Vec::new())
+        }
     }
+}
+
+fn flush_deferred_opaque_reads(
+    engine: &dyn OpaqueStateEngine,
+    shard: usize,
+    driver: &mut ShardDriverState,
+) {
+    if driver.deferred_opaque_reads.is_empty() {
+        return;
+    }
+    let applied = engine.applied_slot(shard);
+    let pending = mem::take(&mut driver.deferred_opaque_reads);
+    for item in pending {
+        if item.reply.is_closed() {
+            continue;
+        }
+        if applied < item.at_slot {
+            driver.deferred_opaque_reads.push(item);
+            continue;
+        }
+        match engine.query(shard, item.at_slot, &item.request) {
+            Ok(bytes) => {
+                let _ = item.reply.send(Ok(bytes));
+            }
+            Err(OpaqueQueryError::Behind { .. }) => {
+                driver.deferred_opaque_reads.push(item);
+            }
+            Err(OpaqueQueryError::Storage(message)) => {
+                let _ = item.reply.send(Err(ClusterError::Rejected {
+                    code: "opaque_query_error".into(),
+                    message,
+                }));
+            }
+        }
+    }
+}
+
+fn trigger_opaque_snapshot_sync(
+    node: &Arc<NodeInner>,
+    shard: usize,
+    preferred_peer: Option<NodeId>,
+    target_slot: u64,
+    driver: &mut ShardDriverState,
+) {
+    driver.opaque_sync_target = driver.opaque_sync_target.max(target_slot);
+    if driver.opaque_sync_in_flight {
+        return;
+    }
+    driver.opaque_sync_in_flight = true;
+    let node_ref = Arc::clone(node);
+    tokio::spawn(async move {
+        let mut candidates = Vec::new();
+        if let Some(p) = preferred_peer
+            && p != node_ref.worker.node
+        {
+            candidates.push(p);
+        }
+        for v in node_ref.membership.voters_for_shard(shard) {
+            if v != node_ref.worker.node && !candidates.contains(&v) {
+                candidates.push(v);
+            }
+        }
+        let mut installed = None;
+        for peer in candidates {
+            if *node_ref.shutdown_tx.borrow() {
+                return;
+            }
+            if is_blocked(&node_ref, peer) {
+                continue;
+            }
+            match install_opaque_snapshot_from_peer_inner(
+                &node_ref,
+                peer,
+                shard,
+                256 * 1024,
+                Duration::from_secs(10),
+            )
+            .await
+            {
+                Ok(base_slot) if base_slot >= target_slot => {
+                    installed = Some(base_slot);
+                    break;
+                }
+                Ok(base_slot) => {
+                    installed = Some(base_slot);
+                }
+                Err(err) => {
+                    debug!(
+                        shard,
+                        peer,
+                        error = %err,
+                        "opaque snapshot sync attempt from peer failed"
+                    );
+                }
+            }
+        }
+        let Some(tx) = node_ref.shard_tx(shard) else {
+            return;
+        };
+        if let Some(installed_slot) = installed {
+            let _ = tx
+                .send(ShardInput::OpaqueSnapshotSynced { installed_slot })
+                .await;
+        } else {
+            sleep(Duration::from_millis(120)).await;
+            if !*node_ref.shutdown_tx.borrow() {
+                let _ = tx.send(ShardInput::OpaqueSnapshotSyncFailed).await;
+            }
+        }
+    });
 }
 
 enum ActiveProposal {
@@ -3053,6 +3696,7 @@ enum ShardTimerKind {
     Replica(TimerId),
     RetryActive,
     FlushBatch,
+    LeaseTick,
 }
 
 #[derive(Default)]
@@ -3061,6 +3705,7 @@ struct ShardTimerQueue {
     next_seq: u64,
     retry_scheduled: bool,
     batch_flush_scheduled: bool,
+    lease_tick_scheduled: bool,
 }
 
 impl ShardTimerQueue {
@@ -3093,6 +3738,17 @@ impl ShardTimerQueue {
             .push(Reverse((due, self.next_seq, ShardTimerKind::FlushBatch)));
     }
 
+    fn schedule_lease_tick(&mut self, delay: Duration) {
+        if self.lease_tick_scheduled {
+            return;
+        }
+        self.lease_tick_scheduled = true;
+        let due = Instant::now() + delay;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.heap
+            .push(Reverse((due, self.next_seq, ShardTimerKind::LeaseTick)));
+    }
+
     fn next_deadline(&self) -> Option<Instant> {
         self.heap.peek().map(|Reverse((at, _, _))| *at)
     }
@@ -3104,6 +3760,7 @@ impl ShardTimerQueue {
             match kind {
                 ShardTimerKind::RetryActive => self.retry_scheduled = false,
                 ShardTimerKind::FlushBatch => self.batch_flush_scheduled = false,
+                ShardTimerKind::LeaseTick => self.lease_tick_scheduled = false,
                 ShardTimerKind::Replica(_) => {}
             }
             Some(kind)
@@ -3113,11 +3770,21 @@ impl ShardTimerQueue {
     }
 }
 
+struct DeferredOpaqueRead {
+    at_slot: u64,
+    request: Vec<u8>,
+    reply: oneshot::Sender<Result<Vec<u8>, ClusterError>>,
+}
+
 struct ShardDriverState {
     control_queue: VecDeque<PendingProposal>,
     admit_queue: VecDeque<PendingProposal>,
     in_flight: BTreeMap<ProposalId, ActiveProposal>,
     read_waiters: BTreeMap<ReadId, PendingReadWaiter>,
+    deferred_opaque_reads: Vec<DeferredOpaqueRead>,
+    opaque_sync_in_flight: bool,
+    opaque_sync_target: u64,
+    opaque_halted: bool,
     next_read_seq: u64,
     compact_waiters: Vec<PendingCompact>,
     timers: ShardTimerQueue,
@@ -3131,6 +3798,10 @@ impl ShardDriverState {
             admit_queue: VecDeque::new(),
             in_flight: BTreeMap::new(),
             read_waiters: BTreeMap::new(),
+            deferred_opaque_reads: Vec::new(),
+            opaque_sync_in_flight: false,
+            opaque_sync_target: 0,
+            opaque_halted: false,
             next_read_seq: 0,
             compact_waiters: Vec::new(),
             timers: ShardTimerQueue::default(),
@@ -3201,6 +3872,9 @@ impl ShardDriverState {
         }
         for (_, waiter) in mem::take(&mut self.read_waiters) {
             waiter.send_err(ClusterError::Halted);
+        }
+        for deferred in self.deferred_opaque_reads.drain(..) {
+            let _ = deferred.reply.send(Err(ClusterError::Halted));
         }
         for pending in self
             .control_queue
@@ -3332,14 +4006,19 @@ fn launch_pipelined_proposals(
     }
 }
 
-fn timer_kind_to_input(kind: ShardTimerKind) -> ShardInput {
+fn timer_kind_to_input(node: &NodeInner, kind: ShardTimerKind) -> ShardInput {
     match kind {
         ShardTimerKind::Replica(id) => ShardInput::Event(Event::Timeout(id)),
         ShardTimerKind::RetryActive => ShardInput::RetryActive,
         ShardTimerKind::FlushBatch => ShardInput::FlushBatch,
+        ShardTimerKind::LeaseTick => ShardInput::Event(Event::Tick(node.current_tick())),
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single shard event loop multiplexes disk persist completions, timers, proposals, and opaque sync"
+)]
 async fn run_voter_shard(
     node: Arc<NodeInner>,
     shard: usize,
@@ -3352,6 +4031,24 @@ async fn run_voter_shard(
     let mut deferred_inputs: VecDeque<ShardInput> = VecDeque::new();
     let (persist_done_tx, mut persist_done_rx) = mpsc::unbounded_channel::<Event>();
 
+    // If an external opaque engine lags behind the compacted consensus `base_slot` on boot,
+    // immediately trigger automatic MVCC opaque snapshot catch-up from a healthy peer.
+    if let Some(engine) = node
+        .opaque_engine
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        && replica.base_slot() > engine.applied_slot(shard)
+    {
+        trigger_opaque_snapshot_sync(&node, shard, None, replica.base_slot(), &mut driver);
+    }
+
+    if node.replica_config.leader_lease_ticks.is_some() {
+        driver
+            .timers
+            .schedule_lease_tick(Duration::from_millis(TICK_MS));
+    }
+
     loop {
         if *shutdown.borrow() {
             break;
@@ -3361,7 +4058,12 @@ async fn run_voter_shard(
         } else if let Some(queued) = deferred_inputs.pop_front() {
             queued
         } else if let Some(timer_kind) = driver.timers.pop_due(Instant::now()) {
-            timer_kind_to_input(timer_kind)
+            if timer_kind == ShardTimerKind::LeaseTick {
+                driver
+                    .timers
+                    .schedule_lease_tick(Duration::from_millis(TICK_MS));
+            }
+            timer_kind_to_input(&node, timer_kind)
         } else if let Some(next_due) = driver.timers.next_deadline() {
             tokio::select! {
                 biased;
@@ -3379,7 +4081,12 @@ async fn run_voter_shard(
                     let Some(kind) = driver.timers.pop_due(Instant::now()) else {
                         continue;
                     };
-                    timer_kind_to_input(kind)
+                    if kind == ShardTimerKind::LeaseTick {
+                        driver
+                            .timers
+                            .schedule_lease_tick(Duration::from_millis(TICK_MS));
+                    }
+                    timer_kind_to_input(&node, kind)
                 }
                 item = rx.recv() => match item {
                     Some(item) => item,
@@ -3429,23 +4136,34 @@ async fn run_voter_shard(
             &mut replica,
             &mut driver,
         ) else {
+            if driver.opaque_halted {
+                break;
+            }
             continue;
         };
 
-        if process_replica_actions(
-            &node,
-            shard,
-            &disk,
-            &persist_done_tx,
-            &mut rx,
-            &mut deferred_inputs,
-            actions,
-            &mut driver,
-            &mut replica,
-        ) {
+        if driver.opaque_halted
+            || process_replica_actions(
+                &node,
+                shard,
+                &disk,
+                &persist_done_tx,
+                &mut rx,
+                &mut deferred_inputs,
+                actions,
+                &mut driver,
+                &mut replica,
+            )
+        {
             break;
         }
         set_known_leader(&node, shard, replica.leader_hint());
+    }
+    driver.halt_all();
+    drop(rx);
+    let mut shards = node.shards.write().unwrap_or_else(PoisonError::into_inner);
+    if shards.get(&shard).is_some_and(mpsc::Sender::is_closed) {
+        shards.remove(&shard);
     }
 }
 
@@ -3576,9 +4294,92 @@ fn handle_shard_input(
             let _ = reply.send(build_shard_topology(shard, disk, replica, driver));
             None
         }
+        ShardInput::OpaqueSnapshotSynced { installed_slot } => {
+            driver.opaque_sync_in_flight = false;
+            if let Some(engine) = node
+                .opaque_engine
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+            {
+                let base_slot = replica.base_slot();
+                let mut cur_applied = engine.applied_slot(shard).max(installed_slot);
+                if cur_applied < base_slot {
+                    trigger_opaque_snapshot_sync(node, shard, None, base_slot, driver);
+                    return None;
+                }
+                for (idx, cmd) in replica.log().iter().enumerate() {
+                    let slot = base_slot.saturating_add(idx as u64).saturating_add(1);
+                    if slot > cur_applied {
+                        match apply_opaque_command(engine.as_ref(), shard, slot, cmd) {
+                            Ok(_) => {
+                                cur_applied = slot;
+                            }
+                            Err(OpaqueApplyError::SlotGap { .. }) => {
+                                trigger_opaque_snapshot_sync(
+                                    node,
+                                    shard,
+                                    None,
+                                    replica.last_slot(),
+                                    driver,
+                                );
+                                return None;
+                            }
+                            Err(OpaqueApplyError::Storage(msg)) => {
+                                warn!(
+                                    shard,
+                                    slot,
+                                    error = %msg,
+                                    "opaque tail replay failed after snapshot sync; halting shard"
+                                );
+                                driver.opaque_halted = true;
+                                driver.halt_all();
+                                return None;
+                            }
+                        }
+                    }
+                }
+                if cur_applied >= driver.opaque_sync_target {
+                    driver.opaque_sync_target = 0;
+                }
+                flush_deferred_opaque_reads(engine.as_ref(), shard, driver);
+            }
+            None
+        }
+        ShardInput::OpaqueSnapshotSyncFailed => {
+            driver.opaque_sync_in_flight = false;
+            if let Some(engine) = node
+                .opaque_engine
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+            {
+                let need = driver.opaque_sync_target.max(replica.base_slot());
+                if need > engine.applied_slot(shard) {
+                    trigger_opaque_snapshot_sync(node, shard, None, need, driver);
+                }
+            }
+            None
+        }
         ShardInput::Shutdown => None,
         ShardInput::Compact { up_to_slot, reply } => {
-            let target = up_to_slot.min(replica.last_slot());
+            let mut target = up_to_slot.min(replica.last_slot());
+            if let Some(engine) = node
+                .opaque_engine
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+            {
+                match engine.checkpoint(shard) {
+                    Ok(cp_slot) => {
+                        target = target.min(cp_slot);
+                    }
+                    Err(msg) => {
+                        let _ = reply.send(Err(ClusterError::Io(io::Error::other(msg))));
+                        return None;
+                    }
+                }
+            }
             if target <= replica.base_slot() {
                 let _ = reply.send(Ok(replica.base_slot()));
                 return None;
@@ -3609,11 +4410,25 @@ fn handle_shard_input(
                 let _ = reply.send(Err(ClusterError::NotVoter(shard)));
                 return None;
             }
+            driver.read_waiters.retain(|_, w| !w.is_closed());
             driver.next_read_seq = driver.next_read_seq.saturating_add(1);
             let read_id = ReadId::new(replica.worker(), driver.next_read_seq);
             driver
                 .read_waiters
                 .insert(read_id, PendingReadWaiter::Opaque { request, reply });
+            Some(replica.step(Event::ReadIndex(read_id)))
+        }
+        ShardInput::ReadIndexOnly { reply } => {
+            if !replica.can_vote() {
+                let _ = reply.send(Err(ClusterError::NotVoter(shard)));
+                return None;
+            }
+            driver.read_waiters.retain(|_, w| !w.is_closed());
+            driver.next_read_seq = driver.next_read_seq.saturating_add(1);
+            let read_id = ReadId::new(replica.worker(), driver.next_read_seq);
+            driver
+                .read_waiters
+                .insert(read_id, PendingReadWaiter::SlotOnly { reply });
             Some(replica.step(Event::ReadIndex(read_id)))
         }
         ShardInput::TransferLeadership { target } => {
@@ -3665,9 +4480,20 @@ fn handle_shard_input(
                     && replica.last_slot() > replica.base_slot()
                     && (entry_trigger || byte_trigger)
                 {
-                    let target = replica.last_slot();
-                    driver.auto_compact_target = target;
-                    actions.extend(replica.step(Event::Compact(target)));
+                    let mut target = replica.last_slot();
+                    if let Some(engine) = node
+                        .opaque_engine
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone()
+                        && let Ok(cp_slot) = engine.checkpoint(shard)
+                    {
+                        target = target.min(cp_slot);
+                    }
+                    if target > replica.base_slot() {
+                        driver.auto_compact_target = target;
+                        actions.extend(replica.step(Event::Compact(target)));
+                    }
                 }
                 if !replica.has_pending_write() && driver.has_queued_proposals() {
                     launch_pipelined_proposals(
@@ -3715,6 +4541,7 @@ async fn broadcast_gossip_now(node: &Arc<NodeInner>) {
 }
 
 async fn run_tls_reload_loop(
+    node: Arc<NodeInner>,
     reloader: Arc<ReloadableTlsMaterial>,
     interval: Duration,
     mut shutdown: watch::Receiver<bool>,
@@ -3723,13 +4550,20 @@ async fn run_tls_reload_loop(
         tokio::select! {
             _ = shutdown.changed() => break,
             () = sleep(interval) => {
-                match reloader.reload_from_files() {
-                    Ok(Some(tls_gen)) => {
+                let r = Arc::clone(&reloader);
+                match spawn_blocking(move || r.reload_from_files()).await {
+                    Ok(Ok(Some(tls_gen))) => {
                         debug!(tls_generation = tls_gen, "hot-reloaded mTLS certificates from disk");
+                        if node.rotate_connections_on_tls_reload {
+                            rotate_peer_connections_inner(&node);
+                        }
                     }
-                    Ok(None) => {}
+                    Ok(Ok(None)) => {}
+                    Ok(Err(err)) => {
+                        warn!(error = %err, "mTLS hot-reload failed; retaining active valid certificates");
+                    }
                     Err(err) => {
-                        debug!(error = %err, "mTLS hot-reload failed; retaining active valid certificates");
+                        warn!(error = %err, "mTLS hot-reload blocking task failed");
                     }
                 }
             }
@@ -3790,22 +4624,45 @@ fn dispatch_send_action(
         if let Some(lane) = existing_lane {
             match lane.try_send(frames[0].clone()) {
                 Ok(()) => return,
-                Err(mpsc::error::TrySendError::Full(frame)) => {
-                    tokio::spawn(async move {
-                        let _ = lane.send(frame).await;
-                    });
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // Drop consensus packet on saturated peer lane rather than spawning unbounded tasks;
+                    // Multi-Paxos anti-entropy / retry timers re-sync cleanly without OOM.
                     return;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {}
             }
         }
     }
+    // Avoid unbounded dial task pileup when disconnected peer is backed off or already dialing.
+    let connected = is_peer_connected(node, to);
+    if !connected {
+        if is_peer_backed_off(node, to, Instant::now()) {
+            return;
+        }
+        let inserted = node
+            .peer_dial_inflight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(to);
+        if !inserted {
+            return;
+        }
+    }
     let node_ref = Arc::clone(node);
+    let release_dial_flag = !connected;
     tokio::spawn(async move {
         for frame in frames {
             if send_frame_to_peer(&node_ref, to, frame).await.is_err() {
+                record_peer_failure_backoff(&node_ref, to);
                 break;
             }
+        }
+        if release_dial_flag {
+            node_ref
+                .peer_dial_inflight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&to);
         }
     });
 }
@@ -3882,14 +4739,46 @@ fn process_replica_actions(
                 outcome,
                 local,
             } => {
-                let opaque_replies = node
+                let engine_opt = node
                     .opaque_engine
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .as_ref()
-                    .map_or_else(Vec::new, |engine| {
-                        apply_opaque_command(engine.as_ref(), shard, slot, &command)
-                    });
+                    .clone();
+                let opaque_replies = if let Some(ref engine) = engine_opt {
+                    if driver.opaque_sync_in_flight {
+                        Vec::new()
+                    } else {
+                        match apply_opaque_command(engine.as_ref(), shard, slot, &command) {
+                            Ok(replies) => {
+                                flush_deferred_opaque_reads(engine.as_ref(), shard, driver);
+                                replies
+                            }
+                            Err(OpaqueApplyError::SlotGap { expected, got }) => {
+                                debug!(
+                                    shard,
+                                    expected,
+                                    got,
+                                    "opaque engine detected slot gap; scheduling MVCC snapshot catch-up"
+                                );
+                                trigger_opaque_snapshot_sync(node, shard, None, got, driver);
+                                Vec::new()
+                            }
+                            Err(OpaqueApplyError::Storage(msg)) => {
+                                warn!(
+                                    shard,
+                                    slot,
+                                    error = %msg,
+                                    "opaque state engine storage error; halting shard replica"
+                                );
+                                driver.opaque_halted = true;
+                                driver.halt_all();
+                                return true;
+                            }
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
                 if command.is_reconfiguration() {
                     node.membership.set_shard_voters(
                         shard,
@@ -3969,30 +4858,67 @@ fn process_replica_actions(
                             let _ = reply.send(Ok(view));
                         }
                         PendingReadWaiter::Opaque { request, reply } => {
-                            let res = match node
+                            let engine_opt = node
                                 .opaque_engine
                                 .read()
                                 .unwrap_or_else(PoisonError::into_inner)
-                                .as_ref()
-                            {
-                                Some(engine) => {
-                                    engine.query(shard, at_slot, &request).map_err(|message| {
-                                        ClusterError::Rejected {
+                                .clone();
+                            match engine_opt {
+                                Some(engine) => match engine.query(shard, at_slot, &request) {
+                                    Ok(bytes) => {
+                                        let _ = reply.send(Ok(bytes));
+                                    }
+                                    Err(OpaqueQueryError::Behind { applied, required }) => {
+                                        driver.deferred_opaque_reads.push(DeferredOpaqueRead {
+                                            at_slot: required,
+                                            request,
+                                            reply,
+                                        });
+                                        if replica.base_slot() > applied {
+                                            trigger_opaque_snapshot_sync(
+                                                node,
+                                                shard,
+                                                None,
+                                                required.max(replica.base_slot()),
+                                                driver,
+                                            );
+                                        }
+                                    }
+                                    Err(OpaqueQueryError::Storage(message)) => {
+                                        let _ = reply.send(Err(ClusterError::Rejected {
                                             code: "opaque_query_error".into(),
                                             message,
-                                        }
-                                    })
+                                        }));
+                                    }
+                                },
+                                None => {
+                                    let _ = reply.send(Err(ClusterError::Rejected {
+                                        code: "no_opaque_engine".into(),
+                                        message: "node has no OpaqueStateEngine attached".into(),
+                                    }));
                                 }
-                                None => Err(ClusterError::Rejected {
-                                    code: "no_opaque_engine".into(),
-                                    message: "node has no OpaqueStateEngine attached".into(),
-                                }),
-                            };
-                            let _ = reply.send(res);
+                            }
+                        }
+                        PendingReadWaiter::SlotOnly { reply } => {
+                            let _ = reply.send(Ok(at_slot));
                         }
                     }
                 }
             }
+            Action::SnapshotInstalled {
+                base_slot, from, ..
+            } => {
+                if let Some(engine) = node
+                    .opaque_engine
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+                    && engine.applied_slot(shard) < base_slot
+                {
+                    trigger_opaque_snapshot_sync(node, shard, Some(from), base_slot, driver);
+                }
+            }
+            Action::LeadershipTransferred { .. } => {}
             Action::Halted => {
                 driver.halt_all();
                 return true;
@@ -4031,7 +4957,7 @@ async fn run_accept_loop(
 
 fn validate_inbound_hello(
     node: &NodeInner,
-    verified_node_id: NodeId,
+    verified_identity: &PeerCertIdentity,
     hello: WireFrame,
 ) -> Result<(PeerRecord, u16, u64), (&'static str, &'static str)> {
     let WireFrame::Hello {
@@ -4046,12 +4972,15 @@ fn validate_inbound_hello(
         role,
         free_capacity,
         capabilities,
+        incarnation,
+        state,
+        zone,
         ..
     } = hello
     else {
         return Err(("expected_hello", "first frame must be Hello"));
     };
-    if node_id != verified_node_id {
+    if node_id != verified_identity.node_id {
         return Err((
             "identity_mismatch",
             "Hello node_id does not match peer certificate",
@@ -4060,9 +4989,22 @@ fn validate_inbound_hello(
     if cluster_id != node.cluster_id {
         return Err(("foreign_cluster", "cluster_id mismatch"));
     }
+    if let Some(ref cert_cid) = verified_identity.cluster_id
+        && cert_cid != &node.cluster_id
+    {
+        return Err(("foreign_cluster", "certificate cluster_id mismatch"));
+    }
+    if let Some(cert_role) = verified_identity.role
+        && cert_role != role
+    {
+        return Err((
+            "role_mismatch",
+            "Hello role does not match verified certificate role",
+        ));
+    }
     let Some(negotiated_version) = negotiate_wire_version(
-        MIN_SUPPORTED_WIRE_VERSION,
-        MAX_SUPPORTED_WIRE_VERSION,
+        node.min_wire_version,
+        node.max_wire_version,
         min_supported_version,
         max_supported_version,
     ) else {
@@ -4081,23 +5023,34 @@ fn validate_inbound_hello(
             "cluster config version incompatible with live cluster state",
         ));
     }
-    let negotiated_caps = capabilities_bits & DEFAULT_WIRE_CAPABILITIES;
+    let version_cap_mask = if negotiated_version <= 3 {
+        V3_WIRE_CAPABILITIES
+    } else {
+        node.local_capabilities()
+    };
+    let negotiated_caps = capabilities_bits & version_cap_mask;
     Ok((
         PeerRecord {
             node_id,
             boot_id,
             addr: listen_addr,
             role,
-            state: PeerState::Alive,
-            incarnation: 1,
+            state,
+            incarnation: incarnation.max(1),
             free_capacity,
             capabilities,
+            zone,
+            addr_epoch: 0,
         },
         negotiated_version,
         negotiated_caps,
     ))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "TLS handshake, peer identity verification, capability negotiation, and frame loop"
+)]
 async fn handle_inbound_connection(
     node: Arc<NodeInner>,
     stream: BoxedPeerStream,
@@ -4114,26 +5067,27 @@ async fn handle_inbound_connection(
         .await
         .map_err(|_| ClusterError::Unknown)??;
     let (_, server_conn) = tls_stream.get_ref();
-    let verified_node_id = extract_verified_node_id(server_conn.peer_certificates())?;
+    let verified_identity = extract_verified_peer_identity(server_conn.peer_certificates())?;
 
-    let hello = timeout(
+    let (hello_header_ver, hello) = timeout(
         hs_timeout,
-        read_frame(&mut tls_stream, node.max_frame_bytes),
+        read_frame_versioned(&mut tls_stream, node.max_frame_bytes),
     )
     .await
     .map_err(|_| ClusterError::Unknown)??;
     let (peer, negotiated_version, negotiated_caps) =
-        match validate_inbound_hello(&node, verified_node_id, hello) {
+        match validate_inbound_hello(&node, &verified_identity, hello) {
             Ok(ok) => ok,
             Err((code, message)) => {
                 let _ = timeout(
                     hs_timeout,
-                    write_frame(
+                    write_frame_versioned(
                         &mut tls_stream,
                         &WireFrame::Reject {
                             code: code.into(),
                             message: message.into(),
                         },
+                        hello_header_ver,
                         node.max_frame_bytes,
                     ),
                 )
@@ -4158,9 +5112,10 @@ async fn handle_inbound_connection(
         .membership
         .config_version_for_shard(0)
         .max(node.config_version);
+    let me = node.membership.self_record();
     timeout(
         hs_timeout,
-        write_frame(
+        write_frame_versioned(
             &mut tls_stream,
             &WireFrame::JoinAck {
                 cluster_id: node.cluster_id.clone(),
@@ -4172,7 +5127,11 @@ async fn handle_inbound_connection(
                 shard_voters: node.membership.shard_voters_snapshot(),
                 leader_hints: known_leaders_snapshot(&node),
                 peers: node.membership.snapshot(),
+                incarnation: me.incarnation,
+                state: me.state,
+                zone: me.zone,
             },
+            negotiated_version,
             node.max_frame_bytes,
         ),
     )
@@ -4180,10 +5139,43 @@ async fn handle_inbound_connection(
     .map_err(|_| ClusterError::Unknown)??;
     drop(handshake_permit);
 
+    // Coordinate registration under per-peer dial lock with deterministic simultaneous-dial
+    // tie-break: when an active connection already exists for the same peer and `self < peer_id`,
+    // our outbound dial wins; otherwise the inbound connection replaces cleanly.
+    let (conn_id, control_rx, bulk_rx, evict_rx) = {
+        let lock = peer_dial_lock(&node, peer_id);
+        let _dial_guard = lock.lock().await;
+        let keep_existing_outbound = node.worker.node < peer_id && {
+            let peers = node.peers.lock().unwrap_or_else(PoisonError::into_inner);
+            peers.get(&peer_id).is_some_and(|p| {
+                !p.is_closed() && p.addr == peer_addr && p.negotiated_version == negotiated_version
+            })
+        };
+        if keep_existing_outbound {
+            let _ = timeout(Duration::from_millis(100), tls_stream.shutdown()).await;
+            return Ok(());
+        }
+        register_peer_channel(
+            &node,
+            peer_id,
+            peer_addr,
+            negotiated_version,
+            negotiated_caps,
+        )
+    };
     let (reader, writer) = split(tls_stream);
-    let (conn_id, control_rx, bulk_rx, evict_rx) = register_peer_channel(&node, peer_id, peer_addr);
     drive_peer_io(
-        node, peer_id, peer_role, conn_id, control_rx, bulk_rx, evict_rx, reader, writer, shutdown,
+        node,
+        peer_id,
+        peer_role,
+        conn_id,
+        negotiated_version,
+        control_rx,
+        bulk_rx,
+        evict_rx,
+        reader,
+        writer,
+        shutdown,
     )
     .await;
     Ok(())
@@ -4201,6 +5193,10 @@ fn peer_dial_lock(node: &NodeInner, peer_id: NodeId) -> Arc<AsyncMutex<()>> {
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-flight outbound dial, mTLS handshake, version negotiation, and lane setup"
+)]
 async fn ensure_peer_connection(
     node: &Arc<NodeInner>,
     peer_id: NodeId,
@@ -4240,54 +5236,98 @@ async fn ensure_peer_connection(
         .await
         .map_err(|_| ClusterError::Unknown)??;
     let (_, client_conn) = tls_stream.get_ref();
-    let verified = extract_verified_node_id(client_conn.peer_certificates())?;
-    if verified != peer_id {
+    let verified = extract_verified_peer_identity(client_conn.peer_certificates())?;
+    if verified.node_id != peer_id {
         return Err(ClusterError::Rejected {
             code: "identity_mismatch".into(),
             message: "peer certificate node_id did not match expected peer".into(),
         });
     }
+    if let Some(ref cert_cid) = verified.cluster_id
+        && cert_cid != &node.cluster_id
+    {
+        return Err(ClusterError::Rejected {
+            code: "foreign_cluster".into(),
+            message: "peer certificate cluster_id mismatch".into(),
+        });
+    }
     let me = node.membership.self_record();
+    // Send initial `Hello` at `min_wire_version` (v3 during v3<->v4 rolling upgrades) so both
+    // v3-only and v4 listeners parse `Hello` cleanly in 1 RTT and negotiate up to `max_wire_version`!
+    let hello_wire_ver = node.min_wire_version;
+    let hello_frame = WireFrame::Hello {
+        cluster_id: node.cluster_id.clone(),
+        node_id: node.worker.node,
+        boot_id: node.worker.boot,
+        listen_addr: node.listen_addr,
+        protocol_version: node.max_wire_version.min(WIRE_VERSION),
+        min_supported_version: node.min_wire_version,
+        max_supported_version: node.max_wire_version,
+        capabilities_bits: node.local_capabilities(),
+        config_version: node.config_version,
+        role: node.role,
+        free_capacity: me.free_capacity,
+        capabilities: me.capabilities.clone(),
+        incarnation: me.incarnation,
+        state: me.state,
+        zone: me.zone.clone(),
+    };
     timeout(
         hs_timeout,
-        write_frame(
+        write_frame_versioned(
             &mut tls_stream,
-            &WireFrame::Hello {
-                cluster_id: node.cluster_id.clone(),
-                node_id: node.worker.node,
-                boot_id: node.worker.boot,
-                listen_addr: node.listen_addr,
-                protocol_version: WIRE_VERSION,
-                min_supported_version: MIN_SUPPORTED_WIRE_VERSION,
-                max_supported_version: MAX_SUPPORTED_WIRE_VERSION,
-                capabilities_bits: DEFAULT_WIRE_CAPABILITIES,
-                config_version: node.config_version,
-                role: node.role,
-                free_capacity: me.free_capacity,
-                capabilities: me.capabilities,
-            },
+            &hello_frame,
+            hello_wire_ver,
             node.max_frame_bytes,
         ),
     )
     .await
     .map_err(|_| ClusterError::Unknown)??;
-    let join_ack = timeout(
+    let (_, join_ack) = timeout(
         hs_timeout,
-        read_frame(&mut tls_stream, node.max_frame_bytes),
+        read_frame_versioned(&mut tls_stream, node.max_frame_bytes),
     )
     .await
     .map_err(|_| ClusterError::Unknown)??;
-    let peer_role = process_join_ack(node, join_ack)?;
+    let (peer_role, negotiated_version, negotiated_caps) =
+        process_join_ack(node, &verified, join_ack)?;
     let _ = node.membership.mark_alive(peer_id);
     clear_peer_suspicion_and_backoff(node, peer_id);
 
     let (reader, writer) = split(tls_stream);
-    let (conn_id, control_rx, bulk_rx, evict_rx) = register_peer_channel(node, peer_id, addr);
+    let (conn_id, control_rx, bulk_rx, evict_rx) =
+        register_peer_channel(node, peer_id, addr, negotiated_version, negotiated_caps);
+    // If Hello was framed in v3-compat mode while peer negotiated v4, immediately push our
+    // v4 self_record (`incarnation`, `state`, `zone`) on the newly established v4 channel.
+    if hello_wire_ver < 4 && negotiated_version >= 4 {
+        let tx = node
+            .peers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&peer_id)
+            .map(|p| p.control_tx.clone());
+        if let Some(control_tx) = tx {
+            let _ = control_tx.try_send(WireFrame::SwimGossip {
+                peers: vec![me],
+                shard_voters: BTreeMap::new(),
+                leader_hints: BTreeMap::new(),
+            });
+        }
+    }
     let node_ref = Arc::clone(node);
     let sd = node.shutdown_tx.subscribe();
     tokio::spawn(async move {
         drive_peer_io(
-            node_ref, peer_id, peer_role, conn_id, control_rx, bulk_rx, evict_rx, reader, writer,
+            node_ref,
+            peer_id,
+            peer_role,
+            conn_id,
+            negotiated_version,
+            control_rx,
+            bulk_rx,
+            evict_rx,
+            reader,
+            writer,
             sd,
         )
         .await;
@@ -4302,7 +5342,13 @@ type PeerChannelParts = (
     watch::Receiver<bool>,
 );
 
-fn register_peer_channel(node: &NodeInner, peer_id: NodeId, addr: SocketAddr) -> PeerChannelParts {
+fn register_peer_channel(
+    node: &NodeInner,
+    peer_id: NodeId,
+    addr: SocketAddr,
+    negotiated_version: u16,
+    negotiated_caps: u64,
+) -> PeerChannelParts {
     let conn_id = node.next_conn_id.fetch_add(1, Ordering::Relaxed);
     let (control_tx, control_rx) = mpsc::channel::<WireFrame>(CONTROL_LANE_CAPACITY);
     let (bulk_tx, bulk_rx) = mpsc::channel::<WireFrame>(BULK_LANE_CAPACITY);
@@ -4316,6 +5362,8 @@ fn register_peer_channel(node: &NodeInner, peer_id: NodeId, addr: SocketAddr) ->
             PeerTx {
                 conn_id,
                 addr,
+                negotiated_version,
+                negotiated_caps,
                 control_tx,
                 bulk_tx,
                 evict_tx,
@@ -4355,11 +5403,16 @@ async fn wait_evicted(rx: &mut watch::Receiver<bool>) {
     pending::<()>().await;
 }
 
-fn process_join_ack(node: &NodeInner, reply: WireFrame) -> Result<NodeRole, ClusterError> {
+fn process_join_ack(
+    node: &NodeInner,
+    verified: &PeerCertIdentity,
+    reply: WireFrame,
+) -> Result<(NodeRole, u16, u64), ClusterError> {
     match reply {
         WireFrame::JoinAck {
             cluster_id,
             negotiated_version,
+            capabilities_bits,
             config_version,
             role,
             voters,
@@ -4368,9 +5421,17 @@ fn process_join_ack(node: &NodeInner, reply: WireFrame) -> Result<NodeRole, Clus
             peers,
             ..
         } => {
+            if let Some(cert_role) = verified.role
+                && cert_role != role
+            {
+                return Err(ClusterError::Rejected {
+                    code: "role_mismatch".into(),
+                    message: "JoinAck role did not match verified certificate role".into(),
+                });
+            }
             if cluster_id != node.cluster_id
-                || negotiated_version < MIN_SUPPORTED_WIRE_VERSION
-                || negotiated_version > MAX_SUPPORTED_WIRE_VERSION
+                || negotiated_version < node.min_wire_version
+                || negotiated_version > node.max_wire_version
                 || config_version == 0
                 || config_version < node.config_version
                 || !VoterConfig::is_valid_group(&voters)
@@ -4418,7 +5479,17 @@ fn process_join_ack(node: &NodeInner, reply: WireFrame) -> Result<NodeRole, Clus
             for peer in peers {
                 node.membership.merge_peer(peer);
             }
-            Ok(role)
+            let version_cap_mask = if negotiated_version <= 3 {
+                V3_WIRE_CAPABILITIES
+            } else {
+                node.local_capabilities()
+            };
+            let caps = if negotiated_version >= 4 {
+                (capabilities_bits & version_cap_mask) | WIRE_CAP_WIRE_V4
+            } else {
+                capabilities_bits & version_cap_mask
+            };
+            Ok((role, negotiated_version, caps))
         }
         WireFrame::Reject { code, message } => Err(ClusterError::Rejected { code, message }),
         _ => Err(ClusterError::Rejected {
@@ -4461,15 +5532,38 @@ fn fail_rpc_waiters_for_conn(node: &NodeInner, peer_id: NodeId, conn_id: u64) {
     waiters.retain(|&(p, c, _), _| !(p == peer_id && c == conn_id));
 }
 
+fn fail_one_rpc_waiter(
+    node: &NodeInner,
+    peer_id: NodeId,
+    conn_id: u64,
+    req_id: u64,
+    code: &str,
+    message: String,
+) {
+    let waiter = node
+        .rpc_waiters
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&(peer_id, conn_id, req_id));
+    if let Some(tx) = waiter {
+        let _ = tx.send(RpcResult::Error {
+            code: code.to_owned(),
+            message,
+        });
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "peer connection driver owns authenticated peer identity, priority lanes, split stream halves, eviction, and shutdown signals"
+    clippy::too_many_lines,
+    reason = "peer connection driver owns negotiated wire version, priority lanes, split halves, graceful TLS shutdown, and eviction"
 )]
 async fn drive_peer_io<R, W>(
     node: Arc<NodeInner>,
     peer_id: NodeId,
     peer_role: NodeRole,
     conn_id: u64,
+    negotiated_version: u16,
     mut control_rx: mpsc::Receiver<WireFrame>,
     mut bulk_rx: mpsc::Receiver<WireFrame>,
     evict_rx: watch::Receiver<bool>,
@@ -4482,11 +5576,21 @@ async fn drive_peer_io<R, W>(
 {
     let max_bytes = node.max_frame_bytes;
     let writer_node = Arc::clone(&node);
+    let mut writer_evict = evict_rx.clone();
+    let mut writer_shutdown = shutdown.clone();
     let mut writer_task = tokio::spawn(async move {
         let mut write_buf = Vec::with_capacity(8192);
         loop {
+            if *writer_shutdown.borrow()
+                || *writer_evict.borrow()
+                || is_blocked(&writer_node, peer_id)
+            {
+                break;
+            }
             let first = tokio::select! {
                 biased;
+                _ = writer_shutdown.changed() => break,
+                () = wait_evicted(&mut writer_evict) => break,
                 msg = control_rx.recv() => match msg {
                     Some(f) => f,
                     None => break,
@@ -4500,7 +5604,20 @@ async fn drive_peer_io<R, W>(
                 break;
             }
             write_buf.clear();
-            if encode_frame_into(&first, max_bytes, &mut write_buf).is_err() {
+            if let Err(err) =
+                encode_frame_into_versioned(&first, negotiated_version, max_bytes, &mut write_buf)
+            {
+                warn!(peer_id, negotiated_version, error = %err, "dropped unencodable outbound wire frame");
+                if let WireFrame::RpcRequest { req_id, .. } = first {
+                    fail_one_rpc_waiter(
+                        &writer_node,
+                        peer_id,
+                        conn_id,
+                        req_id,
+                        "wire_encode_error",
+                        err.to_string(),
+                    );
+                }
                 continue;
             }
             // Coalesce additional ready frames (strictly prioritizing control_rx over bulk_rx)
@@ -4515,8 +5632,26 @@ async fn drive_peer_io<R, W>(
                         Err(_) => break,
                     },
                 };
-                if encode_frame_into(&next, max_bytes, &mut write_buf).is_ok() {
-                    frames += 1;
+                match encode_frame_into_versioned(
+                    &next,
+                    negotiated_version,
+                    max_bytes,
+                    &mut write_buf,
+                ) {
+                    Ok(()) => frames += 1,
+                    Err(err) => {
+                        warn!(peer_id, negotiated_version, error = %err, "dropped unencodable coalesced outbound wire frame");
+                        if let WireFrame::RpcRequest { req_id, .. } = next {
+                            fail_one_rpc_waiter(
+                                &writer_node,
+                                peer_id,
+                                conn_id,
+                                req_id,
+                                "wire_encode_error",
+                                err.to_string(),
+                            );
+                        }
+                    }
                 }
             }
             if !timeout(WRITE_FRAME_TIMEOUT, async {
@@ -4529,6 +5664,7 @@ async fn drive_peer_io<R, W>(
                 break;
             }
         }
+        let _ = timeout(Duration::from_millis(100), writer.shutdown()).await;
     });
     run_peer_reader(
         Arc::clone(&node),
@@ -4542,7 +5678,7 @@ async fn drive_peer_io<R, W>(
     .await;
     remove_peer_if_same(&node, peer_id, conn_id);
     fail_rpc_waiters_for_conn(&node, peer_id, conn_id);
-    if timeout(Duration::from_millis(100), &mut writer_task)
+    if timeout(Duration::from_millis(200), &mut writer_task)
         .await
         .is_err()
     {
@@ -4569,9 +5705,9 @@ async fn run_peer_reader<R>(
             biased;
             _ = shutdown.changed() => return,
             () = wait_evicted(&mut evict_rx) => return,
-            frame = read_frame(&mut reader, node.max_frame_bytes) => frame,
+            frame = read_frame_versioned(&mut reader, node.max_frame_bytes) => frame,
         };
-        let Ok(frame) = res else {
+        let Ok((_, frame)) = res else {
             return;
         };
         if is_blocked(&node, peer_id) {
@@ -4862,6 +5998,9 @@ async fn handle_peer_frame(
     conn_id: u64,
     frame: WireFrame,
 ) {
+    // Any authenticated inbound frame proves `from` is alive on the wire: clear local suspicion/backoff.
+    let _ = node.membership.mark_alive(from);
+    clear_peer_suspicion_and_backoff(node, from);
     match frame {
         WireFrame::SwimPing { seq, .. } => {
             let _ = send_frame_to_peer(
@@ -4896,8 +6035,12 @@ async fn handle_peer_frame(
             if target == node.worker.node || is_blocked(node, target) {
                 return;
             }
+            let Ok(permit) = Arc::clone(&node.inbound_ping_req_sem).try_acquire_owned() else {
+                return;
+            };
             let node_ref = Arc::clone(node);
             tokio::spawn(async move {
+                let _permit = permit;
                 // Genuinely ping `target` and wait for its `SwimAck` before forwarding `SwimAck` back!
                 if probe_peer_direct(&node_ref, target, node_ref.swim_probe_timeout).await {
                     let _ = send_frame_to_peer(
@@ -5302,6 +6445,315 @@ async fn handle_rpc_request(
             offset,
             max_bytes,
         } => handle_fetch_snapshot_chunk_rpc(node, shard, snapshot_id, offset, max_bytes),
+        RpcBody::ListOwnedChats { owner_node } => {
+            handle_list_owned_chats_rpc(node, shard, owner_node).await
+        }
+        RpcBody::MountShard { voters } => handle_mount_shard_rpc(node, shard, voters).await,
+        RpcBody::UnmountShard { remove_files } => {
+            handle_unmount_shard_rpc(node, shard, remove_files)
+        }
+        RpcBody::ExportKeyRange {
+            range_lo,
+            range_hi,
+            chunk_bytes,
+        } => handle_export_key_range_rpc(node, shard, &range_lo, &range_hi, chunk_bytes),
+        RpcBody::FollowerReadIndex { deadline_ms } => {
+            handle_follower_read_index_rpc(node, from, shard, deadline_ms).await
+        }
+    }
+}
+
+async fn handle_list_owned_chats_rpc(
+    node: &NodeInner,
+    shard: usize,
+    owner_node: NodeId,
+) -> RpcResult {
+    let Some(tx) = node.shard_tx(shard) else {
+        return not_voter_rpc_error(node, shard);
+    };
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if tx
+        .send(ShardInput::ListOwnedChats {
+            node_id: owner_node,
+            reply: reply_tx,
+        })
+        .await
+        .is_err()
+    {
+        return RpcResult::Error {
+            code: "unknown".into(),
+            message: "shard stopped".into(),
+        };
+    }
+    match timeout(Duration::from_secs(3), reply_rx).await {
+        Ok(Ok(entries)) => RpcResult::OwnedChats(
+            entries
+                .into_iter()
+                .map(|(k, o)| {
+                    (
+                        k.bot,
+                        k.chat,
+                        k.scope,
+                        o.worker.node,
+                        o.worker.boot,
+                        o.epoch,
+                    )
+                })
+                .collect(),
+        ),
+        _ => RpcResult::Error {
+            code: "unknown".into(),
+            message: "list owned chats timed out".into(),
+        },
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "shard mount validation, disk/WAL open, opaque engine attach, and voter bootstrap"
+)]
+async fn handle_mount_shard_rpc(
+    node: &Arc<NodeInner>,
+    shard: usize,
+    voters: Vec<NodeId>,
+) -> RpcResult {
+    if node.role != NodeRole::Voter {
+        return not_voter_rpc_error(node, shard);
+    }
+    let Ok(shard_id) = u32::try_from(shard) else {
+        return RpcResult::Error {
+            code: "bad_shard".into(),
+            message: "shard id overflows u32".into(),
+        };
+    };
+    if let Some(engine) = node
+        .opaque_engine
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        && let Err(message) = engine.mount_shard_runtime(shard)
+    {
+        return RpcResult::Error {
+            code: "mount_failed".into(),
+            message,
+        };
+    }
+    if node.has_shard(shard) {
+        return RpcResult::Unit;
+    }
+    let extra_group_deltas = match node.group_wal {
+        Some(ref gwal) => match gwal.replay_shard(shard) {
+            Ok(d) => d,
+            Err(err) => {
+                return RpcResult::Error {
+                    code: "mount_failed".into(),
+                    message: err.to_string(),
+                };
+            }
+        },
+        None => Vec::new(),
+    };
+    let (disk, durable) = match DiskReplicaStore::open_with_group_deltas(
+        &node.data_dir,
+        shard,
+        node.worker.node,
+        voters.clone(),
+        node.entity_scope,
+        node.capacity,
+        node.max_attempts,
+        false,
+        node.fs.clone(),
+        &extra_group_deltas,
+        node.group_wal.is_some(),
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return RpcResult::Error {
+                code: "mount_failed".into(),
+                message: err.to_string(),
+            };
+        }
+    };
+    let replica = Replica::open_with_config(node.worker, durable, node.replica_config);
+    if let Some(engine) = node
+        .opaque_engine
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        let already_applied = engine.applied_slot(shard);
+        let base_slot = replica.base_slot();
+        if base_slot <= already_applied {
+            for (idx, cmd) in replica.log().iter().enumerate() {
+                let slot = base_slot.saturating_add(idx as u64).saturating_add(1);
+                if slot > already_applied {
+                    match apply_opaque_command(engine.as_ref(), shard, slot, cmd) {
+                        Ok(_) => {}
+                        Err(OpaqueApplyError::SlotGap { .. }) => break,
+                        Err(OpaqueApplyError::Storage(message)) => {
+                            return RpcResult::Error {
+                                code: "mount_failed".into(),
+                                message,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+    {
+        let mut cat = node
+            .shard_catalog
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cat.shards.insert(shard_id, voters);
+        if let Err(err) = cat.save(&node.data_dir, node.worker.node, node.fs.as_deref()) {
+            return RpcResult::Error {
+                code: "mount_failed".into(),
+                message: err.to_string(),
+            };
+        }
+    }
+    let cfg_ver = replica.config_version();
+    let all_voters = replica.config().all_voters();
+    let disk = Arc::new(disk);
+    let (tx, rx) = mpsc::channel(1024);
+    node.shard_disks
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(shard, Arc::clone(&disk));
+    node.shards
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(shard, tx);
+    node.membership.set_shard_voters(shard, cfg_ver, all_voters);
+    let node_ref = Arc::clone(node);
+    let sd = node.shutdown_tx.subscribe();
+    tokio::spawn(run_voter_shard(node_ref, shard, replica, disk, rx, sd));
+    broadcast_gossip_now(node).await;
+    RpcResult::Unit
+}
+
+fn handle_unmount_shard_rpc(node: &NodeInner, shard: usize, remove_files: bool) -> RpcResult {
+    let removed_tx = node
+        .shards
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&shard);
+    let _ = node
+        .shard_disks
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&shard);
+    node.known_leaders
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&shard);
+    if let Ok(shard_id) = u32::try_from(shard) {
+        let mut cat = node
+            .shard_catalog
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cat.shards.remove(&shard_id).is_some() {
+            let _ = cat.save(&node.data_dir, node.worker.node, node.fs.as_deref());
+        }
+    }
+    if let Some(tx) = removed_tx {
+        let _ = tx.try_send(ShardInput::Shutdown);
+    }
+    if let Some(engine) = node
+        .opaque_engine
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        let _ = engine.unmount_shard_runtime(shard);
+    }
+    if remove_files {
+        DiskReplicaStore::remove_shard_files(
+            &node.data_dir,
+            shard,
+            node.worker.node,
+            node.fs.as_ref(),
+        );
+    }
+    RpcResult::Unit
+}
+
+fn handle_export_key_range_rpc(
+    node: &NodeInner,
+    shard: usize,
+    range_lo: &[u8],
+    range_hi: &[u8],
+    chunk_bytes: u32,
+) -> RpcResult {
+    let guard = node
+        .opaque_engine
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(engine) = guard.as_ref() else {
+        return RpcResult::Error {
+            code: "no_opaque_engine".into(),
+            message: "node has no OpaqueStateEngine attached".into(),
+        };
+    };
+    match engine.export_key_range(shard, range_lo, range_hi, chunk_bytes as usize) {
+        Ok((base_slot, chunks)) => RpcResult::KeyRangeChunks { base_slot, chunks },
+        Err(message) => RpcResult::Error {
+            code: "export_range_failed".into(),
+            message,
+        },
+    }
+}
+
+async fn handle_follower_read_index_rpc(
+    node: &NodeInner,
+    from: NodeId,
+    shard: usize,
+    deadline_ms: u64,
+) -> RpcResult {
+    let Some(tx) = node.shard_tx(shard) else {
+        return not_voter_rpc_error(node, shard);
+    };
+    let active_voters = node.membership.voters_for_shard(shard);
+    if active_voters.contains(&node.worker.node)
+        && let Some(leader) = node
+            .known_leaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&shard)
+            .copied()
+        && leader != node.worker.node
+        && leader != from
+        && !is_blocked(node, leader)
+        && is_peer_connected(node, leader)
+        && active_voters.contains(&leader)
+    {
+        return RpcResult::NotLeader {
+            leader_hint: Some(leader),
+        };
+    }
+    let deadline = rpc_deadline(deadline_ms);
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if !timeout(
+        deadline,
+        tx.send(ShardInput::ReadIndexOnly { reply: reply_tx }),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
+    {
+        return RpcResult::Error {
+            code: "unknown".into(),
+            message: "shard stopped or saturated".into(),
+        };
+    }
+    match timeout(deadline, reply_rx).await {
+        Ok(Ok(Ok(at_slot))) => RpcResult::ReadIndex { at_slot },
+        Ok(Ok(Err(ClusterError::NotVoter(_)))) => not_voter_rpc_error(node, shard),
+        _ => RpcResult::Error {
+            code: "unknown".into(),
+            message: "follower ReadIndex timed out".into(),
+        },
     }
 }
 
@@ -5491,21 +6943,32 @@ async fn run_dns_refresh_loop(
         if *shutdown.borrow() {
             return;
         }
-        for (peer_id, host, port) in &dynamic_seeds {
-            if *shutdown.borrow() {
-                return;
-            }
-            let peer_id = *peer_id;
-            let port = *port;
-            let lookup_result = tokio::select! {
+        let mut lookups = JoinSet::new();
+        for &(peer_id, ref host, port) in &dynamic_seeds {
+            let host = host.clone();
+            let resolver_ref = Arc::clone(&resolver);
+            lookups.spawn(async move {
+                let res = resolve_host_port(&host, port, resolver_ref.as_ref()).await;
+                (peer_id, host, port, res)
+            });
+        }
+        loop {
+            let joined = tokio::select! {
                 biased;
                 res = shutdown.changed() => {
                     if res.is_err() || *shutdown.borrow() {
+                        lookups.abort_all();
                         return;
                     }
                     continue;
                 }
-                res = resolve_host_port(host, port, resolver.as_ref()) => res,
+                item = lookups.join_next() => match item {
+                    Some(j) => j,
+                    None => break,
+                },
+            };
+            let Ok((peer_id, host, port, lookup_result)) = joined else {
+                continue;
             };
             let new_addr = match lookup_result {
                 Ok(addr) => addr,
@@ -5528,15 +6991,10 @@ async fn run_dns_refresh_loop(
                         addr = %new_addr,
                         "previously unresolved DNS seed resolved"
                     );
-                    tokio::select! {
-                        biased;
-                        res = shutdown.changed() => {
-                            if res.is_err() || *shutdown.borrow() {
-                                return;
-                            }
-                        }
-                        _ = ensure_peer_connection(&node, peer_id, new_addr) => {}
-                    }
+                    let node_ref = Arc::clone(&node);
+                    tokio::spawn(async move {
+                        let _ = ensure_peer_connection(&node_ref, peer_id, new_addr).await;
+                    });
                 }
                 PeerAddrChange::Changed(old_addr) => {
                     debug!(
@@ -5545,16 +7003,11 @@ async fn run_dns_refresh_loop(
                         new_addr = %new_addr,
                         "DNS seed address changed; dropping stale connection and reconnecting"
                     );
-                    drop_stale_peer_connection(&node, peer_id, new_addr).await;
-                    tokio::select! {
-                        biased;
-                        res = shutdown.changed() => {
-                            if res.is_err() || *shutdown.borrow() {
-                                return;
-                            }
-                        }
-                        _ = ensure_peer_connection(&node, peer_id, new_addr) => {}
-                    }
+                    let node_ref = Arc::clone(&node);
+                    tokio::spawn(async move {
+                        drop_stale_peer_connection(&node_ref, peer_id, new_addr).await;
+                        let _ = ensure_peer_connection(&node_ref, peer_id, new_addr).await;
+                    });
                 }
             }
         }
@@ -5617,10 +7070,11 @@ async fn run_swim_probe_target(node: &Arc<NodeInner>, target: NodeId, peers: &[P
                 .await;
             });
         }
-        if timeout(node.swim_probe_timeout, rx)
-            .await
-            .is_ok_and(|r| r.is_ok())
-        {
+        let indirect_timeout = node
+            .swim_probe_timeout
+            .saturating_mul(2)
+            .saturating_add(Duration::from_millis(100));
+        if timeout(indirect_timeout, rx).await.is_ok_and(|r| r.is_ok()) {
             let _ = node.membership.mark_alive(target);
             clear_peer_suspicion_and_backoff(node, target);
             return;
@@ -5698,7 +7152,7 @@ async fn run_gossip_and_sync_loop(node: Arc<NodeInner>, mut shutdown: watch::Rec
             probe_cursor = probe_cursor.wrapping_add(1);
             let target = &remote_peers[idx];
             if !is_blocked(&node, target.node_id)
-                && (target.state != PeerState::Dead
+                && (!matches!(target.state, PeerState::Dead | PeerState::Draining)
                     || !is_peer_backed_off(&node, target.node_id, now))
             {
                 let node_ref = Arc::clone(&node);
@@ -5716,7 +7170,8 @@ async fn run_gossip_and_sync_loop(node: Arc<NodeInner>, mut shutdown: watch::Rec
             .iter()
             .filter(|p| {
                 !is_blocked(&node, p.node_id)
-                    && (p.state != PeerState::Dead || !is_peer_backed_off(&node, p.node_id, now))
+                    && (!matches!(p.state, PeerState::Dead | PeerState::Draining)
+                        || !is_peer_backed_off(&node, p.node_id, now))
             })
             .map(|p| p.node_id)
             .collect();
@@ -5733,15 +7188,16 @@ async fn run_gossip_and_sync_loop(node: Arc<NodeInner>, mut shutdown: watch::Rec
                 leader_hints: leader_hints.clone(),
             };
             tokio::spawn(async move {
-                if timeout(
+                // Local channel enqueue of `SwimGossip` is NOT an end-to-end liveness proof:
+                // NEVER call `clear_peer_suspicion_and_backoff` here! Only real inbound frames,
+                // `SwimAck`, or a fresh mTLS handshake may clear suspicion.
+                if !timeout(
                     node_ref.swim_probe_timeout,
                     send_frame_to_peer(&node_ref, peer_id, frame),
                 )
                 .await
                 .is_ok_and(|res| res.is_ok())
                 {
-                    clear_peer_suspicion_and_backoff(&node_ref, peer_id);
-                } else {
                     record_peer_failure_backoff(&node_ref, peer_id);
                     let _ = node_ref.membership.mark_suspect(peer_id);
                     node_ref

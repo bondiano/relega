@@ -20,14 +20,15 @@ use crate::placement::{NodeRole, PeerRecord, PeerState};
 /// 4-byte framing magic prefix.
 pub const FRAME_MAGIC: [u8; 4] = *b"RLNW";
 
-/// Current peer TCP framing version (v3: compact binary framing + version negotiation + `ReadIndex` + pipelining).
-pub const WIRE_VERSION: u16 = 3;
+/// Current peer TCP framing version (v4: v3 rolling-upgrade compatible + `Hello`/`JoinAck`
+/// incarnation/state/zone, multi-host shard management RPCs, follower reads, `PreVote`/`LearnRange`).
+pub const WIRE_VERSION: u16 = 4;
 
-/// Lowest wire protocol version supported by this binary during rolling upgrades.
+/// Lowest wire protocol version supported by this binary during rolling upgrades (`v3 <-> v4`).
 pub const MIN_SUPPORTED_WIRE_VERSION: u16 = 3;
 
-/// Highest wire protocol version supported by this binary during rolling upgrades.
-pub const MAX_SUPPORTED_WIRE_VERSION: u16 = 3;
+/// Highest wire protocol version supported by this binary during rolling upgrades (`v3 <-> v4`).
+pub const MAX_SUPPORTED_WIRE_VERSION: u16 = 4;
 
 /// Capability bit: compact binary v3 wire framing.
 pub const WIRE_CAP_BINARY_V3: u64 = 1 << 0;
@@ -37,9 +38,29 @@ pub const WIRE_CAP_READ_INDEX: u64 = 1 << 1;
 pub const WIRE_CAP_PIPELINING: u64 = 1 << 2;
 /// Capability bit: streaming MVCC chunked snapshots.
 pub const WIRE_CAP_STREAM_SNAPSHOT: u64 = 1 << 3;
-/// Default wire capabilities advertised in `Hello` / `JoinAck`.
-pub const DEFAULT_WIRE_CAPABILITIES: u64 =
+/// Capability bit: Wire v4 framing (`Hello`/`JoinAck` incarnation/state/zone + `PeerRecord` zone/`addr_epoch`).
+pub const WIRE_CAP_WIRE_V4: u64 = 1 << 4;
+/// Capability bit: read-only `PreVote` consensus phase.
+pub const WIRE_CAP_PRE_VOTE: u64 = 1 << 5;
+/// Capability bit: batched `LearnRange` replication.
+pub const WIRE_CAP_LEARN_RANGE: u64 = 1 << 6;
+/// Capability bit: true follower linearizable `ReadIndex` forwarding.
+pub const WIRE_CAP_FOLLOWER_READ: u64 = 1 << 7;
+/// Capability bit: authenticated multi-host shard lifecycle & range export RPCs.
+pub const WIRE_CAP_SHARD_RPC: u64 = 1 << 8;
+/// Capability bit: `Hello` / `JoinAck` carry authoritative SWIM `incarnation`, `state`, and `zone`.
+pub const WIRE_CAP_HELLO_INCARNATION: u64 = 1 << 9;
+/// Capability bitmask advertised by strict Wire v3 nodes.
+pub const V3_WIRE_CAPABILITIES: u64 =
     WIRE_CAP_BINARY_V3 | WIRE_CAP_READ_INDEX | WIRE_CAP_PIPELINING | WIRE_CAP_STREAM_SNAPSHOT;
+/// Default wire capabilities advertised in `Hello` / `JoinAck` by Wire v4 nodes.
+pub const DEFAULT_WIRE_CAPABILITIES: u64 = V3_WIRE_CAPABILITIES
+    | WIRE_CAP_WIRE_V4
+    | WIRE_CAP_PRE_VOTE
+    | WIRE_CAP_LEARN_RANGE
+    | WIRE_CAP_FOLLOWER_READ
+    | WIRE_CAP_SHARD_RPC
+    | WIRE_CAP_HELLO_INCARNATION;
 
 /// Fixed 11-byte header length (`magic[4] + version[2] + kind[1] + len[4]`).
 pub const HEADER_LEN: usize = 11;
@@ -189,6 +210,37 @@ pub enum RpcBody {
         /// Maximum chunk payload bytes requested.
         max_bytes: u32,
     },
+    /// Wire v4: list `(ChatKey, Owner)` entries owned by `owner_node` on `shard` (used by Worker `graceful_drain`).
+    ListOwnedChats {
+        /// Owner node ID to filter for.
+        owner_node: NodeId,
+    },
+    /// Wire v4: dynamically mount consensus shard `shard` and its opaque engine on this voter.
+    MountShard {
+        /// Active voter list for the newly mounted shard.
+        voters: Vec<NodeId>,
+    },
+    /// Wire v4: dynamically detach consensus shard `shard` from this voter (and optionally delete files).
+    UnmountShard {
+        /// True to delete on-disk consensus & opaque database files after unmounting.
+        remove_files: bool,
+    },
+    /// Wire v4: export a frozen MVCC key range `[range_lo, range_hi)` in bounded chunks.
+    ExportKeyRange {
+        /// Inclusive lower bound key bytes.
+        range_lo: Vec<u8>,
+        /// Exclusive upper bound key bytes (empty means unbounded).
+        range_hi: Vec<u8>,
+        /// Target chunk size in bytes.
+        chunk_bytes: u32,
+    },
+    /// Wire v4: request quorum-confirmed linearizable `ReadIndex` slot from the shard leader
+    /// so a follower can serve a local zero-WAL read once `applied_slot >= at_slot`.
+    FollowerReadIndex {
+        /// Propagated caller deadline in milliseconds (`0` uses server default).
+        #[serde(default)]
+        deadline_ms: u64,
+    },
 }
 
 /// Serializable snapshot of one replicated `Chat` returned by [`RpcBody::ReadChat`].
@@ -261,6 +313,22 @@ pub enum RpcResult {
         /// True if this chunk completes the snapshot stream.
         is_last: bool,
     },
+    /// Wire v4: response to [`RpcBody::ListOwnedChats`] listing `(bot, chat, scope, node, boot, epoch)`.
+    OwnedChats(Vec<(u64, i64, String, u64, u64, u64)>),
+    /// Wire v4: empty success acknowledgment (used by `MountShard` / `UnmountShard`).
+    Unit,
+    /// Wire v4: response to [`RpcBody::ExportKeyRange`].
+    KeyRangeChunks {
+        /// Committed consensus slot captured by the MVCC export.
+        base_slot: u64,
+        /// Ordered key-range snapshot chunks ready for `ImportRangeChunk`.
+        chunks: Vec<Vec<u8>>,
+    },
+    /// Wire v4: response to [`RpcBody::FollowerReadIndex`].
+    ReadIndex {
+        /// Quorum-confirmed linearizable commit slot on the shard leader.
+        at_slot: u64,
+    },
     /// Explicit error (for example `Unknown` on quorum loss or `NotVoter`).
     Error {
         /// Machine-readable error code (`"unknown"`, `"not_voter"`, `"bad_shard"`, `"bad_request"`).
@@ -268,6 +336,14 @@ pub enum RpcResult {
         /// Safe diagnostic detail.
         message: String,
     },
+}
+
+const fn default_hello_incarnation() -> u64 {
+    1
+}
+
+const fn default_peer_state_alive() -> PeerState {
+    PeerState::Alive
 }
 
 /// Versioned messages exchanged on mutual-TLS peer TCP links.
@@ -299,6 +375,15 @@ pub enum WireFrame {
         free_capacity: u32,
         /// Program / codec capabilities.
         capabilities: Vec<String>,
+        /// Wire v4: sender's authoritative SWIM incarnation (defaults to `1` on v3 links).
+        #[serde(default = "default_hello_incarnation")]
+        incarnation: u64,
+        /// Wire v4: sender's current SWIM state (defaults to `Alive` on v3 links).
+        #[serde(default = "default_peer_state_alive")]
+        state: PeerState,
+        /// Wire v4: sender's availability zone / rack label (empty on v3 links).
+        #[serde(default)]
+        zone: String,
     },
     /// Handshake acknowledgment carrying verified cluster config, negotiated version, and known peers.
     JoinAck {
@@ -322,6 +407,15 @@ pub enum WireFrame {
         leader_hints: BTreeMap<usize, NodeId>,
         /// Current known peers for transitive discovery.
         peers: Vec<PeerRecord>,
+        /// Wire v4: responder's authoritative SWIM incarnation (defaults to `1` on v3 links).
+        #[serde(default = "default_hello_incarnation")]
+        incarnation: u64,
+        /// Wire v4: responder's current SWIM state (defaults to `Alive` on v3 links).
+        #[serde(default = "default_peer_state_alive")]
+        state: PeerState,
+        /// Wire v4: responder's availability zone / rack label (empty on v3 links).
+        #[serde(default)]
+        zone: String,
     },
     /// Handshake rejection explaining why the connection was denied.
     Reject {
@@ -409,21 +503,33 @@ pub enum WireFrame {
 
 impl WireFrame {
     /// True if this frame belongs on the high-priority control lane (consensus, `ReadIndex`, SWIM).
+    ///
+    /// Bulk transfers (`ReplicaPacketChunk`, `FetchSnapshotChunk`/`SnapshotChunk`, and
+    /// `ExportKeyRange`/`KeyRangeChunks`) route strictly onto `bulk_tx` so large snapshot
+    /// streams never starve Paxos heartbeats or SWIM probes.
     #[must_use]
     pub const fn is_control_priority(&self) -> bool {
-        matches!(
-            self,
+        match self {
+            Self::ReplicaPacketChunk { .. }
+            | Self::RpcRequest {
+                body: RpcBody::FetchSnapshotChunk { .. } | RpcBody::ExportKeyRange { .. },
+                ..
+            }
+            | Self::RpcResponse {
+                result: RpcResult::SnapshotChunk { .. } | RpcResult::KeyRangeChunks { .. },
+                ..
+            } => false,
             Self::ReplicaPacket { .. }
-                | Self::RpcRequest { .. }
-                | Self::RpcResponse { .. }
-                | Self::SwimPing { .. }
-                | Self::SwimAck { .. }
-                | Self::SwimPingReq { .. }
-                | Self::SwimGossip { .. }
-                | Self::Hello { .. }
-                | Self::JoinAck { .. }
-                | Self::Reject { .. }
-        )
+            | Self::RpcRequest { .. }
+            | Self::RpcResponse { .. }
+            | Self::SwimPing { .. }
+            | Self::SwimAck { .. }
+            | Self::SwimPingReq { .. }
+            | Self::SwimGossip { .. }
+            | Self::Hello { .. }
+            | Self::JoinAck { .. }
+            | Self::Reject { .. } => true,
+        }
     }
 
     const fn kind_tag(&self) -> u8 {
@@ -510,7 +616,11 @@ const fn state_tag(state: PeerState) -> u8 {
     }
 }
 
-fn put_peer_record(out: &mut Vec<u8>, peer: &PeerRecord) -> Result<(), WireError> {
+fn put_peer_record(
+    out: &mut Vec<u8>,
+    peer: &PeerRecord,
+    wire_version: u16,
+) -> Result<(), WireError> {
     put_u64(out, peer.node_id);
     put_u64(out, peer.boot_id);
     put_socket_addr(out, peer.addr);
@@ -521,6 +631,10 @@ fn put_peer_record(out: &mut Vec<u8>, peer: &PeerRecord) -> Result<(), WireError
     put_len(out, peer.capabilities.len())?;
     for cap in &peer.capabilities {
         put_str(out, cap)?;
+    }
+    if wire_version >= 4 {
+        put_str(out, &peer.zone)?;
+        put_u64(out, peer.addr_epoch);
     }
     Ok(())
 }
@@ -550,7 +664,11 @@ fn put_leader_hints(out: &mut Vec<u8>, map: &BTreeMap<usize, NodeId>) -> Result<
     Ok(())
 }
 
-fn put_rpc_body(out: &mut Vec<u8>, body: &RpcBody) -> Result<(), WireError> {
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive binary encoder across all RpcBody wire variants"
+)]
+fn put_rpc_body(out: &mut Vec<u8>, body: &RpcBody, wire_version: u16) -> Result<(), WireError> {
     match body {
         RpcBody::Propose {
             command,
@@ -646,6 +764,50 @@ fn put_rpc_body(out: &mut Vec<u8>, body: &RpcBody) -> Result<(), WireError> {
             put_u64(out, *offset);
             put_u32(out, *max_bytes);
         }
+        RpcBody::ListOwnedChats { owner_node } => {
+            if wire_version < 4 {
+                return Err(WireError::UnsupportedVersion(wire_version));
+            }
+            out.push(9);
+            put_u64(out, *owner_node);
+        }
+        RpcBody::MountShard { voters } => {
+            if wire_version < 4 {
+                return Err(WireError::UnsupportedVersion(wire_version));
+            }
+            out.push(10);
+            put_len(out, voters.len())?;
+            for &v in voters {
+                put_u64(out, v);
+            }
+        }
+        RpcBody::UnmountShard { remove_files } => {
+            if wire_version < 4 {
+                return Err(WireError::UnsupportedVersion(wire_version));
+            }
+            out.push(11);
+            out.push(u8::from(*remove_files));
+        }
+        RpcBody::ExportKeyRange {
+            range_lo,
+            range_hi,
+            chunk_bytes,
+        } => {
+            if wire_version < 4 {
+                return Err(WireError::UnsupportedVersion(wire_version));
+            }
+            out.push(12);
+            put_bytes(out, range_lo)?;
+            put_bytes(out, range_hi)?;
+            put_u32(out, *chunk_bytes);
+        }
+        RpcBody::FollowerReadIndex { deadline_ms } => {
+            if wire_version < 4 {
+                return Err(WireError::UnsupportedVersion(wire_version));
+            }
+            out.push(13);
+            put_u64(out, *deadline_ms);
+        }
     }
     Ok(())
 }
@@ -693,7 +855,15 @@ fn put_chat_view(out: &mut Vec<u8>, view: &WireChatView) -> Result<(), WireError
     Ok(())
 }
 
-fn put_rpc_result(out: &mut Vec<u8>, result: &RpcResult) -> Result<(), WireError> {
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive binary encoder across all RpcResult wire variants"
+)]
+fn put_rpc_result(
+    out: &mut Vec<u8>,
+    result: &RpcResult,
+    wire_version: u16,
+) -> Result<(), WireError> {
     match result {
         RpcResult::Outcome(bytes) => {
             out.push(1);
@@ -763,15 +933,54 @@ fn put_rpc_result(out: &mut Vec<u8>, result: &RpcResult) -> Result<(), WireError
             out.push(u8::from(*is_last));
             put_bytes(out, data)?;
         }
+        RpcResult::OwnedChats(entries) => {
+            if wire_version < 4 {
+                return Err(WireError::UnsupportedVersion(wire_version));
+            }
+            out.push(8);
+            put_len(out, entries.len())?;
+            for (bot, chat, scope, node, boot, epoch) in entries {
+                put_u64(out, *bot);
+                put_i64(out, *chat);
+                put_str(out, scope)?;
+                put_u64(out, *node);
+                put_u64(out, *boot);
+                put_u64(out, *epoch);
+            }
+        }
+        RpcResult::Unit => {
+            if wire_version < 4 {
+                return Err(WireError::UnsupportedVersion(wire_version));
+            }
+            out.push(9);
+        }
+        RpcResult::KeyRangeChunks { base_slot, chunks } => {
+            if wire_version < 4 {
+                return Err(WireError::UnsupportedVersion(wire_version));
+            }
+            out.push(10);
+            put_u64(out, *base_slot);
+            put_len(out, chunks.len())?;
+            for chunk in chunks {
+                put_bytes(out, chunk)?;
+            }
+        }
+        RpcResult::ReadIndex { at_slot } => {
+            if wire_version < 4 {
+                return Err(WireError::UnsupportedVersion(wire_version));
+            }
+            out.push(11);
+            put_u64(out, *at_slot);
+        }
     }
     Ok(())
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "flat binary wire v3 frame encoder keeping all 11 frame layouts auditable together"
+    reason = "flat versioned binary wire v3/v4 frame encoder keeping all 11 frame layouts auditable together"
 )]
-fn encode_body(frame: &WireFrame, out: &mut Vec<u8>) -> Result<(), WireError> {
+fn encode_body(frame: &WireFrame, wire_version: u16, out: &mut Vec<u8>) -> Result<(), WireError> {
     match frame {
         WireFrame::Hello {
             cluster_id,
@@ -786,6 +995,9 @@ fn encode_body(frame: &WireFrame, out: &mut Vec<u8>) -> Result<(), WireError> {
             role,
             free_capacity,
             capabilities,
+            incarnation,
+            state,
+            zone,
         } => {
             put_str(out, cluster_id)?;
             put_u64(out, *node_id);
@@ -802,6 +1014,11 @@ fn encode_body(frame: &WireFrame, out: &mut Vec<u8>) -> Result<(), WireError> {
             for cap in capabilities {
                 put_str(out, cap)?;
             }
+            if wire_version >= 4 {
+                put_u64(out, *incarnation);
+                out.push(state_tag(*state));
+                put_str(out, zone)?;
+            }
         }
         WireFrame::JoinAck {
             cluster_id,
@@ -813,6 +1030,9 @@ fn encode_body(frame: &WireFrame, out: &mut Vec<u8>) -> Result<(), WireError> {
             shard_voters,
             leader_hints,
             peers,
+            incarnation,
+            state,
+            zone,
         } => {
             put_str(out, cluster_id)?;
             put_u16(out, *negotiated_version);
@@ -827,7 +1047,12 @@ fn encode_body(frame: &WireFrame, out: &mut Vec<u8>) -> Result<(), WireError> {
             put_leader_hints(out, leader_hints)?;
             put_len(out, peers.len())?;
             for peer in peers {
-                put_peer_record(out, peer)?;
+                put_peer_record(out, peer, wire_version)?;
+            }
+            if wire_version >= 4 {
+                put_u64(out, *incarnation);
+                out.push(state_tag(*state));
+                put_str(out, zone)?;
             }
         }
         WireFrame::Reject { code, message } => {
@@ -850,7 +1075,7 @@ fn encode_body(frame: &WireFrame, out: &mut Vec<u8>) -> Result<(), WireError> {
         } => {
             put_len(out, peers.len())?;
             for peer in peers {
-                put_peer_record(out, peer)?;
+                put_peer_record(out, peer, wire_version)?;
             }
             put_shard_voters(out, shard_voters)?;
             put_leader_hints(out, leader_hints)?;
@@ -871,11 +1096,11 @@ fn encode_body(frame: &WireFrame, out: &mut Vec<u8>) -> Result<(), WireError> {
         } => {
             put_u64(out, *req_id);
             put_u64(out, *shard as u64);
-            put_rpc_body(out, body)?;
+            put_rpc_body(out, body, wire_version)?;
         }
         WireFrame::RpcResponse { req_id, result } => {
             put_u64(out, *req_id);
-            put_rpc_result(out, result)?;
+            put_rpc_result(out, result, wire_version)?;
         }
         WireFrame::ReplicaPacketChunk {
             transfer_id,
@@ -1021,7 +1246,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn peer_record(&mut self) -> Result<PeerRecord, WireError> {
+    fn peer_record(&mut self, wire_version: u16) -> Result<PeerRecord, WireError> {
         let node_id = self.u64()?;
         let boot_id = self.u64()?;
         let addr = self.socket_addr()?;
@@ -1034,6 +1259,11 @@ impl<'a> Cursor<'a> {
         for _ in 0..cap_len {
             capabilities.push(self.string()?);
         }
+        let (zone, addr_epoch) = if wire_version >= 4 {
+            (self.string()?, self.u64()?)
+        } else {
+            (String::new(), 0)
+        };
         Ok(PeerRecord {
             node_id,
             boot_id,
@@ -1043,6 +1273,8 @@ impl<'a> Cursor<'a> {
             incarnation,
             free_capacity,
             capabilities,
+            zone,
+            addr_epoch,
         })
     }
 
@@ -1073,7 +1305,11 @@ impl<'a> Cursor<'a> {
         Ok(map)
     }
 
-    fn rpc_body(&mut self) -> Result<RpcBody, WireError> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive binary decoder across all RpcBody wire variants"
+    )]
+    fn rpc_body(&mut self, wire_version: u16) -> Result<RpcBody, WireError> {
         match self.u8()? {
             1 => {
                 let deadline_ms = self.u64()?;
@@ -1167,6 +1403,28 @@ impl<'a> Cursor<'a> {
                     max_bytes,
                 })
             }
+            9 if wire_version >= 4 => Ok(RpcBody::ListOwnedChats {
+                owner_node: self.u64()?,
+            }),
+            10 if wire_version >= 4 => {
+                let vlen = self.usize_count()?;
+                let mut voters = Vec::with_capacity(vlen);
+                for _ in 0..vlen {
+                    voters.push(self.u64()?);
+                }
+                Ok(RpcBody::MountShard { voters })
+            }
+            11 if wire_version >= 4 => Ok(RpcBody::UnmountShard {
+                remove_files: self.bool()?,
+            }),
+            12 if wire_version >= 4 => Ok(RpcBody::ExportKeyRange {
+                range_lo: self.bytes()?,
+                range_hi: self.bytes()?,
+                chunk_bytes: self.u32()?,
+            }),
+            13 if wire_version >= 4 => Ok(RpcBody::FollowerReadIndex {
+                deadline_ms: self.u64()?,
+            }),
             other => Err(WireError::Decode(format!("unknown RpcBody tag {other}"))),
         }
     }
@@ -1222,7 +1480,7 @@ impl<'a> Cursor<'a> {
         })
     }
 
-    fn rpc_result(&mut self) -> Result<RpcResult, WireError> {
+    fn rpc_result(&mut self, wire_version: u16) -> Result<RpcResult, WireError> {
         match self.u8()? {
             1 => Ok(RpcResult::Outcome(self.bytes()?)),
             2 => {
@@ -1283,6 +1541,34 @@ impl<'a> Cursor<'a> {
                     is_last,
                 })
             }
+            8 if wire_version >= 4 => {
+                let count = self.usize_count()?;
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    entries.push((
+                        self.u64()?,
+                        self.i64()?,
+                        self.string()?,
+                        self.u64()?,
+                        self.u64()?,
+                        self.u64()?,
+                    ));
+                }
+                Ok(RpcResult::OwnedChats(entries))
+            }
+            9 if wire_version >= 4 => Ok(RpcResult::Unit),
+            10 if wire_version >= 4 => {
+                let base_slot = self.u64()?;
+                let count = self.usize_count()?;
+                let mut chunks = Vec::with_capacity(count);
+                for _ in 0..count {
+                    chunks.push(self.bytes()?);
+                }
+                Ok(RpcResult::KeyRangeChunks { base_slot, chunks })
+            }
+            11 if wire_version >= 4 => Ok(RpcResult::ReadIndex {
+                at_slot: self.u64()?,
+            }),
             other => Err(WireError::Decode(format!("unknown RpcResult tag {other}"))),
         }
     }
@@ -1290,9 +1576,9 @@ impl<'a> Cursor<'a> {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "flat binary wire v3 frame decoder mirroring encode_body tag for tag"
+    reason = "flat versioned binary wire v3/v4 frame decoder mirroring encode_body tag for tag"
 )]
-fn decode_body(tag: u8, body: &[u8]) -> Result<WireFrame, WireError> {
+fn decode_body(tag: u8, wire_version: u16, body: &[u8]) -> Result<WireFrame, WireError> {
     let mut c = Cursor::new(body);
     let frame = match tag {
         1 => {
@@ -1312,6 +1598,11 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<WireFrame, WireError> {
             for _ in 0..cap_len {
                 capabilities.push(c.string()?);
             }
+            let (incarnation, state, zone) = if wire_version >= 4 {
+                (c.u64()?, c.peer_state()?, c.string()?)
+            } else {
+                (1, PeerState::Alive, String::new())
+            };
             WireFrame::Hello {
                 cluster_id,
                 node_id,
@@ -1325,6 +1616,9 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<WireFrame, WireError> {
                 role,
                 free_capacity,
                 capabilities,
+                incarnation,
+                state,
+                zone,
             }
         }
         2 => {
@@ -1343,8 +1637,13 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<WireFrame, WireError> {
             let plen = c.usize_count()?;
             let mut peers = Vec::with_capacity(plen);
             for _ in 0..plen {
-                peers.push(c.peer_record()?);
+                peers.push(c.peer_record(wire_version)?);
             }
+            let (incarnation, state, zone) = if wire_version >= 4 {
+                (c.u64()?, c.peer_state()?, c.string()?)
+            } else {
+                (1, PeerState::Alive, String::new())
+            };
             WireFrame::JoinAck {
                 cluster_id,
                 negotiated_version,
@@ -1355,6 +1654,9 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<WireFrame, WireError> {
                 shard_voters,
                 leader_hints,
                 peers,
+                incarnation,
+                state,
+                zone,
             }
         }
         3 => WireFrame::Reject {
@@ -1378,7 +1680,7 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<WireFrame, WireError> {
             let plen = c.usize_count()?;
             let mut peers = Vec::with_capacity(plen);
             for _ in 0..plen {
-                peers.push(c.peer_record()?);
+                peers.push(c.peer_record(wire_version)?);
             }
             let shard_voters = c.shard_voters()?;
             let leader_hints = c.leader_hints()?;
@@ -1396,11 +1698,11 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<WireFrame, WireError> {
         9 => WireFrame::RpcRequest {
             req_id: c.u64()?,
             shard: c.usize_u64()?,
-            body: c.rpc_body()?,
+            body: c.rpc_body(wire_version)?,
         },
         10 => WireFrame::RpcResponse {
             req_id: c.u64()?,
-            result: c.rpc_result()?,
+            result: c.rpc_result(wire_version)?,
         },
         11 => WireFrame::ReplicaPacketChunk {
             transfer_id: c.u64()?,
@@ -1418,19 +1720,24 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<WireFrame, WireError> {
     Ok(frame)
 }
 
-/// Append one length-prefixed binary v3 wire frame directly into `out` (for write coalescing).
-pub fn encode_frame_into(
+/// Append one length-prefixed binary wire frame at explicit `wire_version` (`3` or `4`) directly
+/// into `out` (for write coalescing and mixed `v3 <-> v4` rolling upgrades).
+pub fn encode_frame_into_versioned(
     frame: &WireFrame,
+    wire_version: u16,
     max_frame_bytes: usize,
     out: &mut Vec<u8>,
 ) -> Result<(), WireError> {
+    if !(MIN_SUPPORTED_WIRE_VERSION..=MAX_SUPPORTED_WIRE_VERSION).contains(&wire_version) {
+        return Err(WireError::UnsupportedVersion(wire_version));
+    }
     let start = out.len();
     out.extend_from_slice(&FRAME_MAGIC);
-    out.extend_from_slice(&WIRE_VERSION.to_be_bytes());
+    out.extend_from_slice(&wire_version.to_be_bytes());
     out.push(frame.kind_tag());
     out.extend_from_slice(&0_u32.to_be_bytes());
     let body_start = out.len();
-    if let Err(err) = encode_body(frame, out) {
+    if let Err(err) = encode_body(frame, wire_version, out) {
         out.truncate(start);
         return Err(err);
     }
@@ -1453,31 +1760,59 @@ pub fn encode_frame_into(
     Ok(())
 }
 
-/// Encode `frame` into a length-prefixed binary v3 wire byte buffer.
-pub fn encode_frame(frame: &WireFrame, max_frame_bytes: usize) -> Result<Vec<u8>, WireError> {
+/// Append one length-prefixed binary [`WIRE_VERSION`] frame directly into `out`.
+pub fn encode_frame_into(
+    frame: &WireFrame,
+    max_frame_bytes: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), WireError> {
+    encode_frame_into_versioned(frame, WIRE_VERSION, max_frame_bytes, out)
+}
+
+/// Encode `frame` at explicit `wire_version` into a length-prefixed binary wire buffer.
+pub fn encode_frame_versioned(
+    frame: &WireFrame,
+    wire_version: u16,
+    max_frame_bytes: usize,
+) -> Result<Vec<u8>, WireError> {
     let mut buf = Vec::with_capacity(HEADER_LEN + 64);
-    encode_frame_into(frame, max_frame_bytes, &mut buf)?;
+    encode_frame_into_versioned(frame, wire_version, max_frame_bytes, &mut buf)?;
     Ok(buf)
 }
 
-/// Write one framed message and flush the stream.
-pub async fn write_frame<W: AsyncWrite + Unpin>(
+/// Encode `frame` into a length-prefixed binary [`WIRE_VERSION`] wire byte buffer.
+pub fn encode_frame(frame: &WireFrame, max_frame_bytes: usize) -> Result<Vec<u8>, WireError> {
+    encode_frame_versioned(frame, WIRE_VERSION, max_frame_bytes)
+}
+
+/// Write one framed message at explicit `wire_version` and flush the stream.
+pub async fn write_frame_versioned<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &WireFrame,
+    wire_version: u16,
     max_frame_bytes: usize,
 ) -> Result<(), WireError> {
-    let bytes = encode_frame(frame, max_frame_bytes)?;
+    let bytes = encode_frame_versioned(frame, wire_version, max_frame_bytes)?;
     writer.write_all(&bytes).await?;
     writer.flush().await?;
     Ok(())
 }
 
-/// Read one framed message, checking magic, version, and `len <= max_frame_bytes`
-/// BEFORE allocating the payload buffer.
-pub async fn read_frame<R: AsyncRead + Unpin>(
+/// Write one framed message at [`WIRE_VERSION`] and flush the stream.
+pub async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &WireFrame,
+    max_frame_bytes: usize,
+) -> Result<(), WireError> {
+    write_frame_versioned(writer, frame, WIRE_VERSION, max_frame_bytes).await
+}
+
+/// Read one framed message and its header wire version (`3` or `4`), checking magic, version,
+/// and `len <= max_frame_bytes` BEFORE allocating the payload buffer.
+pub async fn read_frame_versioned<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_frame_bytes: usize,
-) -> Result<WireFrame, WireError> {
+) -> Result<(u16, WireFrame), WireError> {
     let mut header = [0_u8; HEADER_LEN];
     let first = reader.read(&mut header[..1]).await?;
     if first == 0 {
@@ -1493,7 +1828,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         return Err(WireError::InvalidMagic);
     }
     let version = u16::from_be_bytes([header[4], header[5]]);
-    if version < MIN_SUPPORTED_WIRE_VERSION || version > MAX_SUPPORTED_WIRE_VERSION {
+    if !(MIN_SUPPORTED_WIRE_VERSION..=MAX_SUPPORTED_WIRE_VERSION).contains(&version) {
         return Err(WireError::UnsupportedVersion(version));
     }
     let tag = header[6];
@@ -1517,7 +1852,18 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         }
         return Err(WireError::Io(err));
     }
-    decode_body(tag, &body)
+    let frame = decode_body(tag, version, &body)?;
+    Ok((version, frame))
+}
+
+/// Read one framed message (v3 or v4), checking magic, version, and `len <= max_frame_bytes`
+/// BEFORE allocating the payload buffer.
+pub async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_frame_bytes: usize,
+) -> Result<WireFrame, WireError> {
+    let (_, frame) = read_frame_versioned(reader, max_frame_bytes).await?;
+    Ok(frame)
 }
 
 #[cfg(test)]
@@ -1527,6 +1873,10 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end wire frame codec regression matrix"
+    )]
     async fn handles_fragmented_coalesced_oversized_truncated_and_binary_v3_frames() {
         let f1 = WireFrame::SwimPing { from: 1, seq: 10 };
         let f2 = WireFrame::ReplicaPacket {
@@ -1592,8 +1942,10 @@ mod tests {
             Err(WireError::Truncated)
         ));
 
-        // Wire version 2 header rejected cleanly by v3 peer.
-        assert_eq!(WIRE_VERSION, 3);
+        // Wire version 2 header rejected cleanly by v3/v4 peer.
+        assert_eq!(WIRE_VERSION, 4);
+        assert_eq!(MIN_SUPPORTED_WIRE_VERSION, 3);
+        assert_eq!(MAX_SUPPORTED_WIRE_VERSION, 4);
         let (mut tx4, mut rx4) = duplex(64);
         let mut v2_hdr = Vec::new();
         v2_hdr.extend_from_slice(&FRAME_MAGIC);
@@ -1607,6 +1959,80 @@ mod tests {
             read_frame(&mut rx4, DEFAULT_MAX_FRAME_BYTES).await,
             Err(WireError::UnsupportedVersion(2))
         ));
+
+        // Wire v3 <-> v4 versioned codec branching: v4-only RPCs rejected on v3 links,
+        // while Hello/PeerRecord round-trip strictly at each negotiated version.
+        let v4_rpc = WireFrame::RpcRequest {
+            req_id: 9,
+            shard: 1,
+            body: RpcBody::ListOwnedChats { owner_node: 4 },
+        };
+        assert!(matches!(
+            encode_frame_versioned(&v4_rpc, 3, DEFAULT_MAX_FRAME_BYTES),
+            Err(WireError::UnsupportedVersion(3))
+        ));
+        let v4_bytes = encode_frame_versioned(&v4_rpc, 4, DEFAULT_MAX_FRAME_BYTES).expect("v4 rpc");
+        let (mut tx5, mut rx5) = duplex(512);
+        tx5.write_all(&v4_bytes).await.expect("write v4");
+        drop(tx5);
+        let (ver, decoded) = read_frame_versioned(&mut rx5, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .expect("read v4");
+        assert_eq!(ver, 4);
+        assert_eq!(decoded, v4_rpc);
+
+        let hello_v4 = WireFrame::Hello {
+            cluster_id: "c1".into(),
+            node_id: 2,
+            boot_id: 7,
+            listen_addr: "127.0.0.1:7002".parse().expect("addr"),
+            protocol_version: 4,
+            min_supported_version: 3,
+            max_supported_version: 4,
+            capabilities_bits: DEFAULT_WIRE_CAPABILITIES,
+            config_version: 1,
+            role: NodeRole::Voter,
+            free_capacity: 50,
+            capabilities: vec!["profile/v1".into()],
+            incarnation: 9,
+            state: PeerState::Draining,
+            zone: "us-east-1a".into(),
+        };
+        let v3_hello_bytes =
+            encode_frame_versioned(&hello_v4, 3, DEFAULT_MAX_FRAME_BYTES).expect("v3 hello");
+        let v4_hello_bytes =
+            encode_frame_versioned(&hello_v4, 4, DEFAULT_MAX_FRAME_BYTES).expect("v4 hello");
+        assert!(v4_hello_bytes.len() > v3_hello_bytes.len());
+        let (mut tx6, mut rx6) = duplex(1024);
+        tx6.write_all(&v3_hello_bytes)
+            .await
+            .expect("write v3 hello");
+        tx6.write_all(&v4_hello_bytes)
+            .await
+            .expect("write v4 hello");
+        drop(tx6);
+        let (ver3, dec3) = read_frame_versioned(&mut rx6, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .expect("read v3 hello");
+        assert_eq!(ver3, 3);
+        if let WireFrame::Hello {
+            incarnation,
+            state,
+            zone,
+            ..
+        } = dec3
+        {
+            assert_eq!(incarnation, 1);
+            assert_eq!(state, PeerState::Alive);
+            assert!(zone.is_empty());
+        } else {
+            panic!("expected Hello");
+        }
+        let (ver4, dec4) = read_frame_versioned(&mut rx6, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .expect("read v4 hello");
+        assert_eq!(ver4, 4);
+        assert_eq!(dec4, hello_v4);
 
         // Rolling upgrade version negotiation helper.
         assert_eq!(negotiate_wire_version(3, 4, 3, 3), Some(3));

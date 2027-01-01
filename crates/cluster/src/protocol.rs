@@ -67,7 +67,7 @@ impl ReadId {
     }
 }
 
-/// Tuning parameters for [`crate::Replica`] consensus pipelining, retries, and probes.
+/// Tuning parameters for [`crate::Replica`] consensus pipelining, retries, leases, and probes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReplicaConfig {
     /// Maximum concurrent undecided consensus slots pipelined by a steady-state leader (`>= 1`).
@@ -80,9 +80,25 @@ pub struct ReplicaConfig {
     pub probe_ping_ticks: u64,
     /// Overall owner-recovery probe timeout in driver ticks.
     pub probe_attempt_ticks: u64,
-    /// Legacy configuration retained for compatibility. All values use clock-free quorum
-    /// `ReadIndex` because voters can promise a higher ballot during a local lease.
+    /// Opt-in leader lease duration in monotonic driver ticks (`None` uses clock-free quorum
+    /// `ReadIndex` for every read). When `Some(lease)`, followers enforce a strictly longer
+    /// election holdoff (`effective_follower_holdoff_ticks`) and leaders anchor lease expiry
+    /// to request send time (`sent_tick`), guaranteeing linearizable 0-RTT reads under bounded
+    /// clock drift (`max_clock_drift_ppm`).
     pub leader_lease_ticks: Option<u64>,
+    /// Explicit follower election-holdoff window in ticks (`0` auto-derives the drift-safe
+    /// minimum from `leader_lease_ticks` and `max_clock_drift_ppm`).
+    pub follower_holdoff_ticks: u64,
+    /// Maximum tolerated relative clock drift between voters in parts per million (default 50,000 = 5%).
+    pub max_clock_drift_ppm: u32,
+    /// Maximum queued events buffered while a WAL write is in flight.
+    pub max_waiting_events: usize,
+    /// Maximum concurrent in-flight `ReadIndex` requests queued on this replica.
+    pub max_pending_reads: usize,
+    /// Maximum concurrent owner-recovery probe attempts tracked by this replica.
+    pub max_probe_candidates: usize,
+    /// Maximum displaced local proposals retained for automatic re-submission.
+    pub max_displaced_local: usize,
 }
 
 impl Default for ReplicaConfig {
@@ -94,7 +110,31 @@ impl Default for ReplicaConfig {
             probe_ping_ticks: 6,
             probe_attempt_ticks: 16,
             leader_lease_ticks: None,
+            follower_holdoff_ticks: 0,
+            max_clock_drift_ppm: 50_000,
+            max_waiting_events: 4096,
+            max_pending_reads: 4096,
+            max_probe_candidates: 256,
+            max_displaced_local: 1024,
         }
+    }
+}
+
+impl ReplicaConfig {
+    /// Effective follower election-holdoff window in monotonic ticks when [`Self::leader_lease_ticks`]
+    /// is enabled, strictly exceeding the leader's lease duration under `max_clock_drift_ppm`.
+    #[must_use]
+    pub fn effective_follower_holdoff_ticks(&self) -> Option<u64> {
+        let lease = self.leader_lease_ticks?;
+        if lease == 0 {
+            return None;
+        }
+        let drift_num = 1_000_000_u128.saturating_add(u128::from(self.max_clock_drift_ppm) * 2);
+        let scaled = u128::from(lease)
+            .saturating_mul(drift_num)
+            .div_ceil(1_000_000);
+        let min_safe = u64::try_from(scaled).unwrap_or(u64::MAX).saturating_add(2);
+        Some(self.follower_holdoff_ticks.max(min_safe))
     }
 }
 
@@ -797,7 +837,7 @@ pub enum Event {
     },
     /// Request a linearizable read barrier at the current committed slot (zero WAL/fsync).
     ReadIndex(ReadId),
-    /// Legacy driver clock notification. Ignored by the clock-free protocol.
+    /// Monotonic driver clock tick (used for opt-in `LeaderLease` and follower holdoff).
     Tick(u64),
     /// Authenticated delivery, including local loopback.
     Received {
@@ -865,6 +905,22 @@ pub enum Action {
         read_id: ReadId,
         /// Committed slot confirmed by a quorum.
         at_slot: u64,
+    },
+    /// Snapshot installed on this replica, jumping `base_slot` to `base_slot`.
+    /// External materialized engines (such as `RedbShardStore`) MUST synchronize their
+    /// state up to `base_slot` from `from` before applying subsequent slots.
+    SnapshotInstalled {
+        /// New compacted base slot durable on this replica.
+        base_slot: u64,
+        /// Peer that supplied the consensus snapshot.
+        from: NodeId,
+        /// Active monotonic shard configuration version at `base_slot`.
+        config_version: u64,
+    },
+    /// Steady-state leadership was transferred or stepped down toward `target`.
+    LeadershipTransferred {
+        /// Target voter invited to take leadership.
+        target: NodeId,
     },
     /// Busy proposer, non-voting observer, or insufficient recovery evidence.
     Retry(Command),

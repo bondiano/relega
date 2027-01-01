@@ -147,6 +147,8 @@ fn emit_consensus_trace() -> String {
                     }
                     Action::Schedule { .. }
                     | Action::Applied { .. }
+                    | Action::SnapshotInstalled { .. }
+                    | Action::LeadershipTransferred { .. }
                     | Action::Retry(_)
                     | Action::Halted => {}
                 }
