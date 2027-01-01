@@ -30,7 +30,7 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 hmac = { workspace = true, optional = true }
 relega-omni = { workspace = true, default-features = false, optional = true }
-reqwest = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["json"], optional = true }
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
