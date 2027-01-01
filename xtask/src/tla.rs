@@ -2,7 +2,7 @@
 //!
 //! Automatically resolves TLC in order:
 //! 1. `TLA2TOOLS_JAR` env var (with `java` on `PATH`),
-//! 2. Cached pinned `tla2tools-v1.8.0.jar` (verified by SHA-256) under `$XDG_CACHE_HOME/relega/`
+//! 2. Cached JAR keyed and verified by SHA-256 under `$XDG_CACHE_HOME/relega/`
 //!    or `$HOME/.cache/relega/`,
 //! 3. `tlc` binary on `PATH`,
 //! 4. Automatic pinned download + SHA-256 verification of `tla2tools-v1.8.0.jar`.
@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 const TLA_JAR_VERSION: &str = "v1.8.0";
 const TLA_JAR_URL: &str =
     "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar";
-const TLA_JAR_SHA256: &str = "660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8";
+const TLA_JAR_SHA256: &str = "31fe0a81bb10c68f42b1a3fbfb9b3134122e866bfe6191869291b4d41a55191c";
 
 struct SpecRun {
     spec: &'static str,
@@ -423,8 +423,9 @@ fn cached_tla_jar_path() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(env::temp_dir);
+    // The v1.8.0 asset was replaced upstream without a version change.
     base.join("relega")
-        .join(format!("tla2tools-{TLA_JAR_VERSION}.jar"))
+        .join(format!("tla2tools-{TLA_JAR_VERSION}-{TLA_JAR_SHA256}.jar"))
 }
 
 fn verify_sha256(path: &Path, expected_hex: &str) -> Result<()> {
