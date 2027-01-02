@@ -17,9 +17,9 @@ use relega_cluster::{ChatKey, Command, NodeId, Outcome, Owner};
 use relega_cluster_net::{
     AutoMigrationConfig, AutoMigrationController, ClusterError, ClusterNode, DeliveryId,
     DeliveryOutcome, DiskClaimLog, DiskReplicaStore, EffectReceiver, ExternalDeliveryWorker,
-    MigrationCoordinatorFuture, MigrationLeaseCoordinator, MigrationLeaseOutcome, NodeConfig,
-    PeerState, ReconcileRequest, Reconciliation, ReconciliationAuth, RpcBody, RpcResult,
-    TurnSample, WireFrame,
+    Membership, MigrationCoordinatorFuture, MigrationLeaseCoordinator, MigrationLeaseOutcome,
+    NodeConfig, NodeRole, PeerRecord, PeerState, ReconcileRequest, Reconciliation,
+    ReconciliationAuth, RpcBody, RpcResult, TurnSample, WireFrame,
 };
 use tempfile::TempDir;
 use tokio::time::{Instant as TokioInstant, sleep};
@@ -195,9 +195,10 @@ async fn swim_gossip_enqueue_must_not_wipe_suspicion_and_prevent_dead_promotion(
             temp.path().join(format!("n{id}")),
             pki[&id].clone(),
         );
-        cfg.swim_probe_interval = Duration::from_millis(80);
-        cfg.swim_probe_timeout = Duration::from_millis(80);
-        cfg.swim_suspicion_timeout = Duration::from_millis(350);
+        cfg.swim_probe_interval = Duration::from_millis(40);
+        cfg.swim_probe_timeout = Duration::from_millis(60);
+        cfg.swim_suspicion_timeout = Duration::from_millis(320);
+        cfg.swim_gossip_fanout = 3;
         nodes.push(ClusterNode::start(cfg).await.expect("start"));
     }
     let addrs: Vec<_> = nodes
@@ -211,6 +212,39 @@ async fn swim_gossip_enqueue_must_not_wipe_suspicion_and_prevent_dead_promotion(
             }
         }
     }
+
+    // Also verify the Membership state machine permits Draining -> Dead promotion.
+    let m = Membership::new(
+        PeerRecord {
+            node_id: 1,
+            boot_id: 1,
+            addr: "127.0.0.1:7001".parse().expect("addr"),
+            role: NodeRole::Voter,
+            state: PeerState::Alive,
+            incarnation: 1,
+            free_capacity: 100,
+            capabilities: vec![],
+            zone: String::new(),
+            addr_epoch: 0,
+        },
+        vec![1, 2, 3],
+    );
+    m.merge_peer(PeerRecord {
+        node_id: 3,
+        boot_id: 1,
+        addr: "127.0.0.1:7003".parse().expect("addr"),
+        role: NodeRole::Voter,
+        state: PeerState::Draining,
+        incarnation: 1,
+        free_capacity: 0,
+        capabilities: vec![],
+        zone: String::new(),
+        addr_epoch: 0,
+    });
+    let dead_rec = m
+        .mark_dead(3)
+        .expect("draining peer must transition to Dead");
+    assert_eq!(dead_rec.state, PeerState::Dead);
 
     nodes[2].set_blocked_peers(&[1, 2]);
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -238,6 +272,58 @@ async fn swim_gossip_enqueue_must_not_wipe_suspicion_and_prevent_dead_promotion(
 
 #[tokio::test]
 async fn swim_remote_reconnect_must_not_bump_peer_incarnation_and_reject_draining() {
+    // Deterministic unit check for the v0.4.0 bug where `Membership::mark_alive(remote)`
+    // incremented a remote peer's `incarnation`, causing subsequent `PeerState::Draining`
+    // announcements at the remote peer's real incarnation to be dropped as stale.
+    let m = Membership::new(
+        PeerRecord {
+            node_id: 1,
+            boot_id: 1,
+            addr: "127.0.0.1:7101".parse().expect("addr"),
+            role: NodeRole::Voter,
+            state: PeerState::Alive,
+            incarnation: 1,
+            free_capacity: 100,
+            capabilities: vec![],
+            zone: String::new(),
+            addr_epoch: 0,
+        },
+        vec![1, 2, 3],
+    );
+    let remote = PeerRecord {
+        node_id: 3,
+        boot_id: 1,
+        addr: "127.0.0.1:7103".parse().expect("addr"),
+        role: NodeRole::Voter,
+        state: PeerState::Alive,
+        incarnation: 1,
+        free_capacity: 100,
+        capabilities: vec![],
+        zone: String::new(),
+        addr_epoch: 0,
+    };
+    m.merge_peer(remote.clone());
+    for _ in 0..4 {
+        let _ = m.mark_suspect(3);
+        let alive = m.mark_alive(3).expect("mark alive");
+        assert_eq!(
+            alive.incarnation, 1,
+            "mark_alive must never bump a remote peer's SWIM incarnation"
+        );
+    }
+    let mut draining = remote;
+    draining.state = PeerState::Draining;
+    draining.free_capacity = 0;
+    assert!(
+        m.merge_peer(draining),
+        "remote peer's Draining announcement at incarnation 1 must be accepted"
+    );
+    assert!(
+        m.snapshot()
+            .into_iter()
+            .any(|p| p.node_id == 3 && p.state == PeerState::Draining)
+    );
+
     let temp = TempDir::new().expect("tempdir");
     let [n1, n2, n3] = start_voters(&temp, "p0-inc", vec![0]).await;
 
@@ -247,6 +333,15 @@ async fn swim_remote_reconnect_must_not_bump_peer_incarnation_and_reject_drainin
             .expect("reconnect");
         sleep(Duration::from_millis(40)).await;
     }
+    let inc_before_drain = n1
+        .peers()
+        .into_iter()
+        .find(|p| p.node_id == 3)
+        .map_or(0, |p| p.incarnation);
+    assert_eq!(
+        inc_before_drain, 1,
+        "remote reconnects must not inflate peer 3 incarnation on peer 1"
+    );
     let _ = n3.graceful_drain(Duration::from_millis(500)).await;
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut saw_draining = false;
@@ -647,6 +742,113 @@ async fn wire_v3_and_v4_mixed_cluster_negotiates_cleanly_and_activates_v4_on_upg
     assert_eq!(view.inbox.len(), 1);
 
     for n in [n1_up, n2, n3] {
+        n.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn leader_reboot_and_follower_sync_must_not_create_redirect_cycle() {
+    let temp = TempDir::new().expect("tempdir");
+    let pki = generate_cluster_pki("p0-redirect-cycle", &[1, 2, 3, 99]);
+    let mut voters = Vec::new();
+    for &id in &VOTERS {
+        let cfg = NodeConfig::voter(
+            "p0-redirect-cycle",
+            id,
+            VOTERS,
+            temp.path().join(format!("n{id}")),
+            pki[&id].clone(),
+        );
+        voters.push(ClusterNode::start(cfg).await.expect("start voter"));
+    }
+    let worker = ClusterNode::start(NodeConfig::worker(
+        "p0-redirect-cycle",
+        99,
+        VOTERS,
+        temp.path().join("n99"),
+        pki[&99].clone(),
+    ))
+    .await
+    .expect("start worker");
+
+    let [n1, n2, n3]: [ClusterNode; 3] = voters.try_into().expect("3 voters");
+    let peers = [n1.clone(), n2.clone(), n3.clone(), worker.clone()];
+    for a in &peers {
+        for b in &peers {
+            if a.node_id() != b.node_id() {
+                a.connect_peer(b.node_id(), b.listen_addr())
+                    .await
+                    .expect("connect");
+            }
+        }
+    }
+
+    // Establish node 1 as steady leader of shard 0 so nodes 2 & 3 learn leader_hint = Some(1).
+    let key = ChatKey::entity(99, 1);
+    let _ = n1
+        .propose(
+            0,
+            Command::enqueue(key.clone(), 1, b"seed".to_vec()),
+            DEADLINE,
+        )
+        .await
+        .expect("seed on leader 1");
+    let _ = n1
+        .read_chat_quorum(0, key.clone(), DEADLINE)
+        .await
+        .expect("warm read");
+
+    // Shut down leader 1, advance log on {2, 3}, then reboot node 1 on the same disk so node 1
+    // catches up via `Sync` -> `Learn`/`LearnRange` from a follower.
+    n1.shutdown().await;
+    let _ = n2
+        .propose(
+            0,
+            Command::enqueue(key.clone(), 2, b"after".to_vec()),
+            DEADLINE,
+        )
+        .await
+        .expect("commit on {2, 3}");
+
+    let n1_reborn = ClusterNode::start(NodeConfig::voter(
+        "p0-redirect-cycle",
+        1,
+        VOTERS,
+        temp.path().join("n1"),
+        pki[&1].clone(),
+    ))
+    .await
+    .expect("reboot n1");
+    for peer in [&n2, &n3, &worker] {
+        n1_reborn
+            .connect_peer(peer.node_id(), peer.listen_addr())
+            .await
+            .expect("reborn->peer");
+        peer.connect_peer(1, n1_reborn.listen_addr())
+            .await
+            .expect("peer->reborn");
+    }
+    sleep(Duration::from_millis(150)).await;
+
+    // Worker RPCs must NEVER wedge in a NotLeader redirect cycle after leader reboot + Sync/Learn!
+    let view = worker
+        .read_chat_quorum(0, key.clone(), DEADLINE)
+        .await
+        .expect("worker quorum read after leader reboot")
+        .expect("chat present");
+    assert_eq!(view.inbox.len(), 2);
+
+    let out = worker
+        .propose(
+            0,
+            Command::enqueue(key, 3, b"post-reboot".to_vec()),
+            DEADLINE,
+        )
+        .await
+        .expect("worker propose after leader reboot");
+    assert!(matches!(out, Outcome::Admitted(_)));
+
+    for n in [n1_reborn, n2, n3, worker] {
         n.shutdown().await;
     }
 }

@@ -1477,9 +1477,6 @@ impl Replica {
                     });
                     return;
                 }
-                if from != self.worker.node {
-                    self.known_leader_hint = Some(from);
-                }
                 self.vote_accept(from, slot, ballot, proposal_id, command, out);
                 if slot > self.slot() && from != self.worker.node && self.is_missing_next_slot() {
                     out.push(Action::Send {
@@ -1493,9 +1490,11 @@ impl Replica {
                 proposal_id,
                 command,
             } => {
-                if from != self.worker.node {
+                // Followers reply to `Sync` with `Learn`, so `Learn` must NOT overwrite
+                // `known_leader_hint` (which can otherwise create stale redirect cycles) and
+                // must only clear `steady_ballot` when a strictly newer slot is learned.
+                if from != self.worker.node && slot > self.last_slot() {
                     self.clear_steady_leadership();
-                    self.known_leader_hint = Some(from);
                 }
                 if slot <= self.last_slot().saturating_add(MAX_ACCEPT_AHEAD) {
                     self.decided_buffer
@@ -1833,9 +1832,11 @@ impl Replica {
         if start_slot == 0 || entries.is_empty() || entries.len() > MAX_LEARN_RANGE_ENTRIES {
             return;
         }
-        if from != self.worker.node {
+        let end_slot = start_slot
+            .saturating_add(entries.len() as u64)
+            .saturating_sub(1);
+        if from != self.worker.node && end_slot > self.last_slot() {
             self.clear_steady_leadership();
-            self.known_leader_hint = Some(from);
         }
         let max_slot = self.last_slot().saturating_add(MAX_ACCEPT_AHEAD);
         for (offset, (proposal_id, command)) in entries.into_iter().enumerate() {
@@ -2048,6 +2049,9 @@ impl Replica {
             return;
         }
         self.note_follower_leader_activity(from, ballot);
+        if from != self.worker.node {
+            self.known_leader_hint = Some(from);
+        }
         if self.steady_ballot.is_some_and(|sb| ballot > sb) {
             self.clear_steady_leadership();
         }

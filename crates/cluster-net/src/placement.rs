@@ -471,6 +471,16 @@ impl Membership {
             .map(|p| p.role)
     }
 
+    /// Look up one peer's latest known persistent `boot_id`.
+    #[must_use]
+    pub(crate) fn boot_id_of(&self, node_id: NodeId) -> Option<u64> {
+        self.peers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&node_id)
+            .map(|p| p.boot_id)
+    }
+
     /// Set of known remote peer IDs.
     #[must_use]
     pub fn known_ids(&self) -> BTreeSet<NodeId> {

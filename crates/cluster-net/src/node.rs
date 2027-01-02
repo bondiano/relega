@@ -68,9 +68,9 @@ use crate::wire::{
 const TICK_MS: u64 = 25;
 const MAX_GROUP_COMMIT_BATCH: usize = 128;
 const BATCH_IMMEDIATE_THRESHOLD: usize = 32;
-const BATCH_COALESCE_DELAY: Duration = Duration::from_micros(1_200);
-const MULTI_SHARD_BATCH_WINDOW: Duration = Duration::from_micros(6_000);
-const MULTI_SHARD_BATCH_MIN_LINGER: Duration = Duration::from_micros(1_000);
+const SINGLE_SHARD_COALESCE_MAX_US: u64 = 300;
+const MULTI_SHARD_BATCH_WINDOW_MAX_US: u64 = 6_000;
+const MULTI_SHARD_BATCH_MIN_LINGER_MAX_US: u64 = 1_000;
 const MAX_CHUNK_TRANSFERS: usize = 64;
 const MAX_CHUNK_TRANSFERS_PER_PEER: usize = 8;
 const MAX_TOTAL_CHUNK_BYTES: usize = 64 * 1024 * 1024;
@@ -1061,7 +1061,8 @@ impl NodeInner {
     }
 
     fn current_tick(&self) -> u64 {
-        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX) / TICK_MS
+        (u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX) / TICK_MS)
+            .saturating_add(1)
     }
     fn has_shard(&self, shard: usize) -> bool {
         self.shards
@@ -3678,6 +3679,8 @@ impl ClusterNode {
         let started = Instant::now();
         let mut tried = BTreeSet::new();
         let mut last_result: Option<RpcResult> = None;
+        let mut saw_not_leader_only = true;
+        let mut tried_any_this_round = false;
         loop {
             let rem = deadline.saturating_sub(started.elapsed());
             if rem.is_zero() {
@@ -3700,9 +3703,17 @@ impl ClusterNode {
                 candidates.swap(0, pos);
             }
             let Some(&voter) = candidates.first() else {
+                if tried_any_this_round && saw_not_leader_only && rem > Duration::from_millis(30) {
+                    tried.clear();
+                    tried_any_this_round = false;
+                    saw_not_leader_only = true;
+                    sleep(Duration::from_millis(25).min(rem)).await;
+                    continue;
+                }
                 break;
             };
             tried.insert(voter);
+            tried_any_this_round = true;
             let remaining_count = u32::try_from(candidates.len()).unwrap_or(1).max(1);
             let per_try = (rem / remaining_count)
                 .max(Duration::from_millis(800))
@@ -3717,11 +3728,13 @@ impl ClusterNode {
                 Ok(RpcResult::Error { code, message })
                     if code == "not_voter" || code == "unknown" =>
                 {
+                    saw_not_leader_only = false;
                     clear_known_leader_if(&self.inner, shard, voter);
                     last_result = Some(RpcResult::Error { code, message });
                 }
                 Ok(res) => return Ok(res),
                 Err(_) => {
+                    saw_not_leader_only = false;
                     clear_known_leader_if(&self.inner, shard, voter);
                 }
             }
@@ -3812,7 +3825,11 @@ impl ClusterNode {
             let _ = handle.await;
         }
         let pool = Arc::clone(&self.inner.disk_pool);
-        let _ = spawn_blocking(move || pool.shutdown()).await;
+        if self.inner.fs.is_some() {
+            pool.shutdown();
+        } else {
+            let _ = spawn_blocking(move || pool.shutdown()).await;
+        }
         self.inner
             .shard_disks
             .write()
@@ -3895,6 +3912,26 @@ fn known_leaders_snapshot(inner: &NodeInner) -> BTreeMap<usize, NodeId> {
         .clone()
 }
 
+fn clear_known_leaders_for_peer(inner: &NodeInner, peer_id: NodeId) {
+    inner
+        .known_leaders
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|_, leader| *leader != peer_id);
+}
+
+fn merge_peer_and_invalidate_rebooted_leader(inner: &NodeInner, peer: PeerRecord) {
+    let peer_id = peer.node_id;
+    let boot_advanced = inner
+        .membership
+        .boot_id_of(peer_id)
+        .is_some_and(|prev_boot| peer.boot_id > prev_boot);
+    inner.membership.merge_peer(peer);
+    if boot_advanced {
+        clear_known_leaders_for_peer(inner, peer_id);
+    }
+}
+
 fn merge_leader_hints(inner: &NodeInner, hints: BTreeMap<usize, NodeId>) {
     if hints.is_empty() {
         return;
@@ -3904,11 +3941,12 @@ fn merge_leader_hints(inner: &NodeInner, hints: BTreeMap<usize, NodeId>) {
         .write()
         .unwrap_or_else(PoisonError::into_inner);
     for (shard, leader) in hints {
-        let local_self_leader =
-            inner.has_shard(shard) && guard.get(&shard) == Some(&inner.worker.node);
-        if !local_self_leader {
-            guard.insert(shard, leader);
+        // Voters hosting `shard` learn leadership authoritatively from Paxos traffic
+        // (`replica.leader_hint()`), never from stale asynchronous SWIM gossip.
+        if inner.has_shard(shard) {
+            continue;
         }
+        guard.insert(shard, leader);
     }
 }
 
@@ -5139,6 +5177,7 @@ struct ShardDriverState {
     applier_overflow: VecDeque<ApplierItem>,
     applier_in_flight: Arc<AtomicUsize>,
     applied_slot_rx: Option<watch::Receiver<u64>>,
+    last_replica_hint: Option<NodeId>,
 }
 
 impl ShardDriverState {
@@ -5170,6 +5209,15 @@ impl ShardDriverState {
             applier_overflow: VecDeque::new(),
             applier_in_flight,
             applied_slot_rx,
+            last_replica_hint: None,
+        }
+    }
+
+    fn sync_leader_hint(&mut self, node: &NodeInner, shard: usize, replica: &Replica) {
+        let hint = replica.leader_hint();
+        if replica.is_steady_leader() || hint != self.last_replica_hint {
+            self.last_replica_hint = hint;
+            set_known_leader(node, shard, hint);
         }
     }
 
@@ -5426,12 +5474,28 @@ fn should_coalesce_small_batch(
     shard: usize,
     driver: &mut ShardDriverState,
 ) -> bool {
+    let fsync_us = node.disk_pool.ewma_fsync_us();
     if node.group_wal.is_none() {
+        let delay = if fsync_us == 0 {
+            Duration::from_micros(80)
+        } else {
+            Duration::from_micros((fsync_us / 10).clamp(50, SINGLE_SHARD_COALESCE_MAX_US))
+        };
         driver
             .timers
-            .schedule_batch_flush_at(Instant::now() + BATCH_COALESCE_DELAY);
+            .schedule_batch_flush_at(Instant::now() + delay);
         return true;
     }
+    let window = if fsync_us == 0 {
+        Duration::from_micros(300)
+    } else {
+        Duration::from_micros((fsync_us / 2).clamp(250, MULTI_SHARD_BATCH_WINDOW_MAX_US))
+    };
+    let min_linger = if fsync_us == 0 {
+        Duration::from_micros(80)
+    } else {
+        Duration::from_micros((fsync_us / 8).clamp(60, MULTI_SHARD_BATCH_MIN_LINGER_MAX_US))
+    };
     let is_settled =
         driver.in_flight.is_empty() && driver.applier_in_flight.load(Ordering::Relaxed) == 0;
     let target = node
@@ -5454,7 +5518,7 @@ fn should_coalesce_small_batch(
                 ticket.epoch,
                 shard,
                 Instant::now(),
-                MULTI_SHARD_BATCH_MIN_LINGER,
+                min_linger,
                 target,
             ) {
                 Some((_, true)) => {
@@ -5473,8 +5537,8 @@ fn should_coalesce_small_batch(
         shard,
         is_settled,
         Instant::now(),
-        MULTI_SHARD_BATCH_WINDOW,
-        MULTI_SHARD_BATCH_MIN_LINGER,
+        window,
+        min_linger,
         target,
     );
     if !ready_now {
@@ -5674,6 +5738,18 @@ async fn run_voter_shard(
     }
 
     if node.replica_config.leader_lease_ticks.is_some() {
+        let init_actions = replica.step(Event::Tick(node.current_tick()));
+        let _ = process_replica_actions(
+            &node,
+            shard,
+            &disk,
+            &persist_done_tx,
+            &mut rx,
+            &mut deferred_inputs,
+            init_actions,
+            &mut driver,
+            &mut replica,
+        );
         driver
             .timers
             .schedule_lease_tick(Duration::from_millis(TICK_MS));
@@ -5706,7 +5782,7 @@ async fn run_voter_shard(
             if driver.opaque_halted {
                 break;
             }
-            set_known_leader(&node, shard, replica.leader_hint());
+            driver.sync_leader_hint(&node, shard, &replica);
             continue;
         }
 
@@ -5876,7 +5952,7 @@ async fn run_voter_shard(
         {
             break;
         }
-        set_known_leader(&node, shard, replica.leader_hint());
+        driver.sync_leader_hint(&node, shard, &replica);
     }
     driver.halt_all();
     drop(driver.applier_tx.take());
@@ -7202,7 +7278,11 @@ async fn handle_inbound_connection(
     let peer_id = peer.node_id;
     let peer_role = peer.role;
     let peer_addr = peer.addr;
-    node.membership.merge_peer(peer);
+    let peer_boot_advanced = node
+        .membership
+        .boot_id_of(peer_id)
+        .is_some_and(|prev_boot| peer.boot_id > prev_boot);
+    merge_peer_and_invalidate_rebooted_leader(&node, peer);
     let _ = node.membership.mark_alive(peer_id);
     clear_peer_suspicion_and_backoff(&node, peer_id);
     let live_cfg_ver = node
@@ -7242,7 +7322,7 @@ async fn handle_inbound_connection(
     let (conn_id, control_rx, bulk_rx, evict_rx) = {
         let lock = peer_dial_lock(&node, peer_id);
         let _dial_guard = lock.lock().await;
-        let keep_existing_outbound = node.worker.node < peer_id && {
+        let keep_existing_outbound = !peer_boot_advanced && node.worker.node < peer_id && {
             let peers = node.peers.read().unwrap_or_else(PoisonError::into_inner);
             peers.get(&peer_id).is_some_and(|p| {
                 !p.is_closed() && p.addr == peer_addr && p.negotiated_version == negotiated_version
@@ -7574,7 +7654,7 @@ fn process_join_ack(
                 merge_leader_hints(node, leader_hints);
             }
             for peer in peers {
-                node.membership.merge_peer(peer);
+                merge_peer_and_invalidate_rebooted_leader(node, peer);
             }
             let version_cap_mask = if negotiated_version <= 3 {
                 V3_WIRE_CAPABILITIES
@@ -8354,7 +8434,7 @@ async fn handle_peer_frame(
             leader_hints,
         } => {
             for peer in peers {
-                node.membership.merge_peer(peer);
+                merge_peer_and_invalidate_rebooted_leader(node, peer);
             }
             if !is_worker_sender(node, from, peer_role) {
                 for (shard, (ver, voters)) in shard_voters {

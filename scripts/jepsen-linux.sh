@@ -27,6 +27,7 @@ docker run --rm \
   -v "$DOCKER_TARGET_VOL":/target \
   -e CARGO_TARGET_DIR=/target \
   -e RELEGA_ENOSPC_DIR=/tmp/relega-enospc \
+  -e RELEGA_RUN_NETEM_BENCH="${RELEGA_RUN_NETEM_BENCH:-0}" \
   "$IMAGE" \
   bash -euxo pipefail -c '
     apt-get update -qq
@@ -39,15 +40,19 @@ docker run --rm \
     # 2. Apply real Linux tc netem (jitter + packet loss + reorder) on loopback + dynamic iptables
     #    asymmetric leader port isolation reading live voter ports from RELEGA_LINUX_PORT_FILE!
     PORT_FILE="/tmp/relega-voter-ports.txt"
-    rm -f "$PORT_FILE"
-    IPTABLES_PORT=""
+    IPTABLES_PORT_FILE="/tmp/relega-iptables-port.txt"
+    rm -f "$PORT_FILE" "$IPTABLES_PORT_FILE"
 
     cleanup() {
       tc qdisc del dev lo root 2>/dev/null || true
-      if [ -n "${IPTABLES_PORT:-}" ]; then
-        iptables -D OUTPUT -o lo -p tcp --dport "$IPTABLES_PORT" -j DROP 2>/dev/null || true
+      if [ -s "$IPTABLES_PORT_FILE" ]; then
+        local dropped_port
+        dropped_port="$(cat "$IPTABLES_PORT_FILE" 2>/dev/null || true)"
+        if [ -n "$dropped_port" ]; then
+          iptables -D OUTPUT -o lo -p tcp --dport "$dropped_port" -j DROP 2>/dev/null || true
+        fi
       fi
-      rm -f "$PORT_FILE"
+      rm -f "$PORT_FILE" "$IPTABLES_PORT_FILE"
     }
     trap cleanup EXIT
 
@@ -56,29 +61,44 @@ docker run --rm \
     # Background kernel-iptables nemesis: waits for live voter port table, isolates voter 1 port
     # asymmetrically for 1.5s using real netfilter DROP, then heals!
     (
-      for _ in $(seq 1 100); do
+      set -euo pipefail
+      PORT=""
+      for _ in $(seq 1 200); do
         if [ -s "$PORT_FILE" ]; then
-          PORT=$(awk -F= "$1 == 1 { print \$2; exit }" "$PORT_FILE" || true)
+          PORT="$(grep -m1 "^1=" "$PORT_FILE" | cut -d= -f2 || true)"
           if [ -n "$PORT" ]; then
-            echo "+ Linux iptables nemesis: asymmetrically dropping lo tcp dport=$PORT for 1.5s"
-            iptables -A OUTPUT -o lo -p tcp --dport "$PORT" -j DROP
-            sleep 1.5
-            iptables -D OUTPUT -o lo -p tcp --dport "$PORT" -j DROP || true
-            echo "+ Linux iptables nemesis: healed lo tcp dport=$PORT"
+            break
           fi
-          break
         fi
         sleep 0.1
       done
+      if [ -z "$PORT" ]; then
+        echo "ERROR: Linux iptables nemesis timed out waiting for voter 1 port in $PORT_FILE" >&2
+        exit 1
+      fi
+      echo "$PORT" > "$IPTABLES_PORT_FILE"
+      echo "+ Linux iptables nemesis: asymmetrically dropping lo tcp dport=$PORT for 1.5s"
+      iptables -A OUTPUT -o lo -p tcp --dport "$PORT" -j DROP
+      sleep 1.5
+      iptables -D OUTPUT -o lo -p tcp --dport "$PORT" -j DROP
+      rm -f "$IPTABLES_PORT_FILE"
+      echo "+ Linux iptables nemesis: healed lo tcp dport=$PORT"
     ) &
     NEMESIS_PID=$!
 
     RELEGA_LINUX_PORT_FILE="$PORT_FILE" \
       cargo test --locked --release -p relega-cluster-store --test jepsen_vortex jepsen_vortex_5_os_processes_sigkill_sigstop_proxy_porcupine_elle_and_delivery -- --exact --nocapture
-    wait "$NEMESIS_PID" || true
+    wait "$NEMESIS_PID"
 
     # 3. Run Helical bitrot, live v3<->v4 rolling upgrade, and Porcupine/Elle negative controls!
     cargo test --locked --release -p relega-cluster-store --test jepsen_vortex jepsen_helical_bitrot_wal_snap_group_wal_and_redb -- --exact --nocapture
     cargo test --locked --release -p relega-cluster-store --test jepsen_vortex jepsen_live_rolling_upgrade_v3_to_v4_five_os_processes -- --exact --nocapture
     cargo test --locked --release -p relega-cluster-store --test jepsen_vortex porcupine_and_elle_negative_controls_reject_violations -- --exact --nocapture
+
+    # 4. Optional realistic multi-AZ RTT benchmark (`tc netem delay 2ms 0.5ms`) for Phase 6 evidence!
+    if [ "${RELEGA_RUN_NETEM_BENCH:-0}" = "1" ]; then
+      echo "+ Running Phase 6 realistic multi-AZ RTT benchmark (tc netem delay 2ms 0.5ms)"
+      tc qdisc replace dev lo root netem delay 2ms 0.5ms
+      cargo test --locked --release -p relega-cluster-store --test cluster_store_bench bench_0_durable_host_redb_baseline -- --ignored --exact --nocapture
+    fi
   '

@@ -1648,6 +1648,7 @@ pub struct DiskWriterPool {
     handles: Mutex<Vec<JoinHandle<()>>>,
     inline_mode: bool,
     inline_group_wal: Option<Arc<StripedGroupWal>>,
+    ewma_fsync_us: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for DiskWriterPool {
@@ -1693,6 +1694,7 @@ impl DiskWriterPool {
             handles: Mutex::new(Vec::new()),
             inline_mode: true,
             inline_group_wal: group_wal.cloned(),
+            ewma_fsync_us: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -1731,14 +1733,18 @@ impl DiskWriterPool {
     ) -> Self {
         let count = striped_wal.map_or_else(|| threads.max(1), |s| s.stripe_count());
         let shards_per_stripe = hosted_shards.div_ceil(count).clamp(2, 64);
+        let ewma_fsync_us = Arc::new(AtomicU64::new(0));
         let mut senders = Vec::with_capacity(count);
         let mut handles = Vec::with_capacity(count + 1);
         for idx in 0..count {
             let (tx, rx) = std_mpsc::channel::<DiskPoolJob>();
             let gwal = striped_wal.map(|s| Arc::clone(&s.stripes[idx]));
+            let fsync_ewma = Arc::clone(&ewma_fsync_us);
             let handle = thread::Builder::new()
                 .name(format!("relega-disk-{idx}"))
-                .spawn(move || run_disk_pool_worker(&rx, gwal.as_deref(), shards_per_stripe))
+                .spawn(move || {
+                    run_disk_pool_worker(&rx, gwal.as_deref(), shards_per_stripe, &fsync_ewma);
+                })
                 .expect("spawn disk writer thread");
             senders.push(tx);
             handles.push(handle);
@@ -1756,7 +1762,14 @@ impl DiskWriterPool {
             handles: Mutex::new(handles),
             inline_mode: false,
             inline_group_wal: None,
+            ewma_fsync_us,
         }
+    }
+
+    /// Measured EWMA of physical WAL `fsync`/`F_FULLFSYNC` duration in microseconds (`0` until first sync).
+    #[must_use]
+    pub(crate) fn ewma_fsync_us(&self) -> u64 {
+        self.ewma_fsync_us.load(Ordering::Relaxed)
     }
 
     /// Default pool size (`min(available_parallelism, 4)`).
@@ -1773,12 +1786,12 @@ impl DiskWriterPool {
                 if let Some(ref gwal) = self.inline_group_wal {
                     let stripe = gwal.stripe_for(job.shard);
                     let mut one = vec![job];
-                    flush_group_wal_batch(stripe, &mut one);
+                    flush_group_wal_batch(stripe, &mut one, &self.ewma_fsync_us);
                     return true;
                 }
                 let mut groups = BTreeMap::new();
                 groups.insert(job.shard, vec![job]);
-                flush_shard_groups(&mut groups);
+                flush_shard_groups(&mut groups, &self.ewma_fsync_us);
                 return true;
             }
             let is_replace = matches!(job.delta, WalDelta::ReplaceImage(_));
@@ -1863,7 +1876,20 @@ fn delta_needs_durable_sync(delta: &WalDelta) -> bool {
     }
 }
 
-fn flush_shard_groups(groups: &mut BTreeMap<usize, Vec<DiskPoolJob>>) {
+fn record_fsync_ewma(ewma_fsync_us: &AtomicU64, elapsed: Duration) {
+    let sample = u64::try_from(elapsed.as_micros())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let prev = ewma_fsync_us.load(Ordering::Relaxed);
+    let next = if prev == 0 {
+        sample
+    } else {
+        (prev.saturating_mul(3).saturating_add(sample)) / 4
+    };
+    ewma_fsync_us.store(next, Ordering::Relaxed);
+}
+
+fn flush_shard_groups(groups: &mut BTreeMap<usize, Vec<DiskPoolJob>>, ewma_fsync_us: &AtomicU64) {
     if groups.is_empty() {
         return;
     }
@@ -1889,6 +1915,7 @@ fn flush_shard_groups(groups: &mut BTreeMap<usize, Vec<DiskPoolJob>>) {
         .collect();
 
     if !dirty_indices.is_empty() {
+        let sync_started = Instant::now();
         #[cfg(target_os = "macos")]
         {
             // Push every dirty shard's pages to the drive controller via `fsync` (`sync_data`),
@@ -1924,6 +1951,7 @@ fn flush_shard_groups(groups: &mut BTreeMap<usize, Vec<DiskPoolJob>>) {
                 }
             }
         }
+        record_fsync_ewma(ewma_fsync_us, sync_started.elapsed());
     }
 
     for (_, jobs, ok, _) in results {
@@ -1938,13 +1966,21 @@ fn flush_shard_groups(groups: &mut BTreeMap<usize, Vec<DiskPoolJob>>) {
     }
 }
 
-fn flush_group_wal_batch(gwal: &NodeGroupWal, jobs: &mut Vec<DiskPoolJob>) {
+fn flush_group_wal_batch(
+    gwal: &NodeGroupWal,
+    jobs: &mut Vec<DiskPoolJob>,
+    ewma_fsync_us: &AtomicU64,
+) {
     if jobs.is_empty() {
         return;
     }
     let needs_sync = jobs.iter().any(|j| delta_needs_durable_sync(&j.delta));
     let entries: Vec<(usize, &WalDelta)> = jobs.iter().map(|j| (j.shard, &j.delta)).collect();
+    let sync_started = needs_sync.then(Instant::now);
     let res = gwal.append_batch(&entries, needs_sync);
+    if let Some(started) = sync_started {
+        record_fsync_ewma(ewma_fsync_us, started.elapsed());
+    }
     let ok = match res {
         Ok(per_shard_bytes) => {
             let mut per_shard_counts: BTreeMap<usize, (Arc<DiskReplicaStore>, u64)> =
@@ -1978,10 +2014,9 @@ fn run_disk_pool_worker(
     rx: &std_mpsc::Receiver<DiskPoolJob>,
     group_wal: Option<&NodeGroupWal>,
     coalesce_target: usize,
+    ewma_fsync_us: &AtomicU64,
 ) {
     const MAX_DRAIN: usize = 512;
-    const GROUP_WAL_COALESCE_MAX: Duration = Duration::from_micros(2_000);
-    const GROUP_WAL_COALESCE_IDLE_GAP: Duration = Duration::from_micros(600);
     let mut batch: Vec<DiskPoolJob> = Vec::with_capacity(MAX_DRAIN);
     let mut groups: BTreeMap<usize, Vec<DiskPoolJob>> = BTreeMap::new();
     let mut gwal_jobs: Vec<DiskPoolJob> = Vec::with_capacity(MAX_DRAIN);
@@ -2002,20 +2037,26 @@ fn run_disk_pool_worker(
                 Err(_) => break,
             }
         }
-        // Only apply the adaptive inter-arrival coalesce window when multiplexing multiple shards
-        // onto a shared `NodeGroupWal` AND at least one job requires a hardware fsync
-        // (`sync_jobs > 0`). Breaks immediately on reaching `coalesce_target`, after an idle
-        // gap (`450 us`) with no new shard arrivals (critical on followers once a leader's TCP
-        // burst lands), or at the hard ceiling (`3 ms`). Single-shard nodes and non-sync
-        // `WalDelta::Commit` batches flush IMMEDIATELY with 0 ms delay.
+        // Adaptive fsync-aware group-commit window: scale coalescing proportionally to the
+        // measured hardware `fsync`/`F_FULLFSYNC` latency so slow barriers (e.g. macOS ~10 ms
+        // `F_FULLFSYNC`) coalesce heavily while fast NVMe/Linux `fdatasync` (~100-500 us) never
+        // burns multi-millisecond artificial sleep per wave.
         if group_wal.is_some() && first_groupable && sync_jobs > 0 && sync_jobs < coalesce_target {
-            let deadline = Instant::now() + GROUP_WAL_COALESCE_MAX;
+            let fsync_us = ewma_fsync_us.load(Ordering::Relaxed);
+            let max_us = if fsync_us == 0 {
+                250
+            } else {
+                (fsync_us / 4).clamp(60, 2_000)
+            };
+            let idle_us = (max_us / 3).clamp(30, 600);
+            let deadline = Instant::now() + Duration::from_micros(max_us);
+            let idle_gap = Duration::from_micros(idle_us);
             while sync_jobs < coalesce_target && batch.len() < MAX_DRAIN {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
                     break;
                 }
-                let wait = rem.min(GROUP_WAL_COALESCE_IDLE_GAP);
+                let wait = rem.min(idle_gap);
                 match rx.recv_timeout(wait) {
                     Ok(more) => {
                         if delta_needs_durable_sync(&more.delta) {
@@ -2049,9 +2090,9 @@ fn run_disk_pool_worker(
                 }
             } else {
                 if let Some(gwal) = group_wal {
-                    flush_group_wal_batch(gwal, &mut gwal_jobs);
+                    flush_group_wal_batch(gwal, &mut gwal_jobs, ewma_fsync_us);
                 } else {
-                    flush_shard_groups(&mut groups);
+                    flush_shard_groups(&mut groups, ewma_fsync_us);
                 }
                 let is_replace = matches!(job.delta, WalDelta::ReplaceImage(_));
                 let ev = match job.store.persist(&job.delta, job.crash_point) {
@@ -2067,9 +2108,9 @@ fn run_disk_pool_worker(
             }
         }
         if let Some(gwal) = group_wal {
-            flush_group_wal_batch(gwal, &mut gwal_jobs);
+            flush_group_wal_batch(gwal, &mut gwal_jobs, ewma_fsync_us);
         } else {
-            flush_shard_groups(&mut groups);
+            flush_shard_groups(&mut groups, ewma_fsync_us);
         }
     }
 }

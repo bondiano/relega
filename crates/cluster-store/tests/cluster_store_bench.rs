@@ -512,7 +512,7 @@ async fn bench_2_multi_voter_write_contention() {
         .expect("warmup");
     sleep(Duration::from_millis(25)).await;
 
-    let total_ops = 480_usize;
+    let total_ops = 1_920_usize;
 
     // Single-voter control run.
     let sem1 = Arc::new(Semaphore::new(32));
@@ -522,7 +522,7 @@ async fn bench_2_multi_voter_write_contention() {
         let p = Arc::clone(&sem1).acquire_owned().await.expect("p");
         let n = nodes[0].clone();
         let id = i64::try_from(i + 100).expect("i64");
-        let key = ChatKey::entity(2, id % 64);
+        let key = ChatKey::entity(2, id % 256);
         h1.push(tokio::spawn(async move {
             let _p = p;
             let s = Instant::now();
@@ -550,7 +550,7 @@ async fn bench_2_multi_voter_write_contention() {
         let p = Arc::clone(&sem3).acquire_owned().await.expect("p");
         let n = nodes[i % 3].clone();
         let id = i64::try_from(i + 10_000).expect("i64");
-        let key = ChatKey::entity(2, id % 64);
+        let key = ChatKey::entity(2, id % 256);
         h3.push(tokio::spawn(async move {
             let _p = p;
             let s = Instant::now();
@@ -607,7 +607,7 @@ async fn bench_2_multi_voter_write_contention() {
 )]
 async fn bench_3_read_heavy_90_10_read_index_vs_leader_lease_vs_barrier() {
     println!(
-        "=== Level 5 Scenario 3: Read-Heavy 90/10 (ReadIndex vs legacy lease setting vs v0.3 Barrier) ==="
+        "=== Level 5 Scenario 3: Read-Heavy 90/10 (ReadIndex vs opt-in LeaderLease vs v0.3 Barrier) ==="
     );
     let v3 = [1_u64, 2, 3];
     let key = ChatKey::entity(3, 1);
@@ -702,7 +702,7 @@ async fn bench_3_read_heavy_90_10_read_index_vs_leader_lease_vs_barrier() {
         }
     }
 
-    // 3B: Quorum reads with the legacy lease setting (200 pure reads).
+    // 3B: Opt-in 0-RTT LeaderLease reads with follower election holdoff (200 pure reads).
     {
         let temp = TempDir::new().expect("tempdir");
         let lease_cfg = ReplicaConfig {
@@ -718,7 +718,7 @@ async fn bench_3_read_heavy_90_10_read_index_vs_leader_lease_vs_barrier() {
             )
             .await
             .expect("seed");
-        // Warm up the steady leader with one quorum ReadIndex.
+        // Warm up the steady leader with one quorum ReadIndex so its lease is anchored.
         let _ = nodes[0]
             .read_chat_quorum(0, key.clone(), DEADLINE)
             .await
@@ -732,7 +732,7 @@ async fn bench_3_read_heavy_90_10_read_index_vs_leader_lease_vs_barrier() {
             let v = nodes[0]
                 .read_chat_quorum(0, key.clone(), DEADLINE)
                 .await
-                .expect("quorum read");
+                .expect("lease read");
             assert!(v.is_some());
             lats.push(s.elapsed());
         }
@@ -740,7 +740,7 @@ async fn bench_3_read_heavy_90_10_read_index_vs_leader_lease_vs_barrier() {
         let (_, app_after, sync_after) = nodes[0].shard_disk_stats(0).expect("stats");
         lats.sort();
         println!(
-            "S3b ReadIndex (legacy lease setting) pure_200 | throughput={:>8.1} ops/s | p50={} p95={} p99={} p99.9={} | wal_writes={} fsyncs={}",
+            "S3b LeaderLease pure_200 | throughput={:>8.1} ops/s | p50={} p95={} p99={} p99.9={} | wal_writes={} fsyncs={}",
             200.0 / elapsed.as_secs_f64(),
             fmt_ms(pct(&lats, 0.50)),
             fmt_ms(pct(&lats, 0.95)),

@@ -1032,11 +1032,27 @@ fn run_bifrost_crash_seed(seed: u64, scenario: usize, pki: &BTreeMap<NodeId, Nod
 
 #[test]
 fn turmoil_bifrost_redb_durable_host_split_and_power_cut_recovery() {
+    let pki = generate_pki("turmoil-bifrost", &[1, 2, 3, 99]);
+    if let Ok(raw) = env::var("RELEGA_TURMOIL_ONLY_SEED")
+        && let Ok(seed) = raw.parse::<u64>()
+    {
+        let scenario = env::var("RELEGA_TURMOIL_SCENARIO")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(2);
+        let repeat = env::var("RELEGA_TURMOIL_REPEAT")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1);
+        for _ in 0..repeat {
+            run_bifrost_crash_seed(seed, scenario, &pki);
+        }
+        return;
+    }
     let seeds: usize = env::var("RELEGA_TURMOIL_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(32);
-    let pki = generate_pki("turmoil-bifrost", &[1, 2, 3, 99]);
     for i in 0..seeds {
         let seed = 202_604_u64.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9));
         run_bifrost_crash_seed(seed, i % 4, &pki);

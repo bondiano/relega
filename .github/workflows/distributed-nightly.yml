@@ -22,7 +22,7 @@ jobs:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -47,7 +47,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Run Linux Docker Jepsen/Vörtex (real iptables, tc netem, 4 MiB tmpfs ENOSPC, bitrot, v3<->v4 upgrade)
+      - name: Run Linux Docker Jepsen/Vörtex (real iptables, tc netem, 4 MiB tmpfs ENOSPC, bitrot, v3<->v4 upgrade, multi-AZ 2ms RTT bench)
+        env:
+          RELEGA_RUN_NETEM_BENCH: "1"
         run: ./scripts/jepsen-linux.sh
 
   soak-and-benchmarks:
