@@ -1665,6 +1665,19 @@ fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String>
         write_bytes(&mut w, k.value().as_bytes())?;
         write_bytes(&mut w, v.value())?;
     }
+    // Tag 19: META_KV_LOGICAL_MS_KEY (u64) — preserves replicated monotonic KV logical clock
+    // across leader catch-up snapshots and archive PITR restores (K04).
+    if let Some(logical_ms) = rtx
+        .open_table(META_TABLE)
+        .map_err(|e| e.to_string())?
+        .get(META_KV_LOGICAL_MS_KEY)
+        .map_err(|e| e.to_string())?
+        .map(|v| v.value())
+        && logical_ms > 0
+    {
+        w.write_all(&[19])?;
+        write_u64(&mut w, logical_ms)?;
+    }
 
     w.finish_with_crc()?;
     let total_bytes = fs::metadata(path).map_err(|e| e.to_string())?.len();
@@ -1763,6 +1776,9 @@ fn validate_mvcc_records<R: Read>(r: &mut R, allow_meta_tags: bool) -> Result<()
                 let _ = read_u64(r)?;
                 skip_bytes(r)?;
                 skip_bytes(r)?;
+            }
+            19 => {
+                let _ = read_u64(r)?;
             }
             other => return Err(format!("unknown snapshot table tag {other}")),
         }
@@ -1873,6 +1889,7 @@ fn load_mvcc_from_file(db: &Database, path: &Path, expected_base_slot: u64) -> R
     let _ = wtx.delete_table(KV_DATA_TABLE);
 
     let mut max_domain_op_seq = 0_u64;
+    let mut snap_kv_logical_ms = 0_u64;
     {
         let mut t_actors = wtx.open_table(ACTORS_TABLE).map_err(|e| e.to_string())?;
         let mut t_inbox = wtx.open_table(INBOX_TABLE).map_err(|e| e.to_string())?;
@@ -2050,6 +2067,9 @@ fn load_mvcc_from_file(db: &Database, path: &Path, expected_base_slot: u64) -> R
                     t_kv.insert(k.as_str(), v.as_slice())
                         .map_err(|e| e.to_string())?;
                 }
+                19 => {
+                    snap_kv_logical_ms = snap_kv_logical_ms.max(read_u64(&mut r)?);
+                }
                 other => return Err(format!("unknown snapshot table tag {other}")),
             }
         }
@@ -2065,6 +2085,16 @@ fn load_mvcc_from_file(db: &Database, path: &Path, expected_base_slot: u64) -> R
                 .map_or(0, |v| v.value());
             if max_domain_op_seq > cur_seq {
                 meta.insert(META_NEXT_DOMAIN_OP_SEQ_KEY, max_domain_op_seq)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        if snap_kv_logical_ms > 0 {
+            let cur_kv_ms = meta
+                .get(META_KV_LOGICAL_MS_KEY)
+                .map_err(|e| e.to_string())?
+                .map_or(0, |v| v.value());
+            if snap_kv_logical_ms > cur_kv_ms {
+                meta.insert(META_KV_LOGICAL_MS_KEY, snap_kv_logical_ms)
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -2391,6 +2421,17 @@ fn export_mvcc_range_bytes(
             write_bytes_vec(&mut out, v.value())?;
         }
     }
+    if let Some(logical_ms) = rtx
+        .open_table(META_TABLE)
+        .map_err(|e| e.to_string())?
+        .get(META_KV_LOGICAL_MS_KEY)
+        .map_err(|e| e.to_string())?
+        .map(|v| v.value())
+        && logical_ms > 0
+    {
+        out.push(19);
+        write_u64_vec(&mut out, logical_ms);
+    }
 
     let mut hasher = Crc32Hasher::new();
     hasher.update(&out);
@@ -2467,6 +2508,7 @@ pub(crate) fn apply_mvcc_stream_to_wtx(
 
     let mut r = Cursor::new(body);
     let mut max_domain_op_seq = 0_u64;
+    let mut range_kv_logical_ms = 0_u64;
     {
         let mut t_actors = wtx.open_table(ACTORS_TABLE).map_err(|e| e.to_string())?;
         let mut t_inbox = wtx.open_table(INBOX_TABLE).map_err(|e| e.to_string())?;
@@ -2631,19 +2673,34 @@ pub(crate) fn apply_mvcc_stream_to_wtx(
                     t_kv.insert(k.as_str(), v.as_slice())
                         .map_err(|e| e.to_string())?;
                 }
+                19 => {
+                    range_kv_logical_ms = range_kv_logical_ms.max(read_u64(&mut r)?);
+                }
                 other => return Err(format!("unknown range snapshot table tag {other}")),
             }
         }
     }
-    if max_domain_op_seq > 0 {
+    if max_domain_op_seq > 0 || range_kv_logical_ms > 0 {
         let mut meta = wtx.open_table(META_TABLE).map_err(|e| e.to_string())?;
-        let cur_seq = meta
-            .get(META_NEXT_DOMAIN_OP_SEQ_KEY)
-            .map_err(|e| e.to_string())?
-            .map_or(0, |v| v.value());
-        if max_domain_op_seq > cur_seq {
-            meta.insert(META_NEXT_DOMAIN_OP_SEQ_KEY, max_domain_op_seq)
-                .map_err(|e| e.to_string())?;
+        if max_domain_op_seq > 0 {
+            let cur_seq = meta
+                .get(META_NEXT_DOMAIN_OP_SEQ_KEY)
+                .map_err(|e| e.to_string())?
+                .map_or(0, |v| v.value());
+            if max_domain_op_seq > cur_seq {
+                meta.insert(META_NEXT_DOMAIN_OP_SEQ_KEY, max_domain_op_seq)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        if range_kv_logical_ms > 0 {
+            let cur_kv_ms = meta
+                .get(META_KV_LOGICAL_MS_KEY)
+                .map_err(|e| e.to_string())?
+                .map_or(0, |v| v.value());
+            if range_kv_logical_ms > cur_kv_ms {
+                meta.insert(META_KV_LOGICAL_MS_KEY, range_kv_logical_ms)
+                    .map_err(|e| e.to_string())?;
+            }
         }
     }
     Ok(())

@@ -49,3 +49,7 @@ turmoil.workspace = true
 [[test]]
 name = "kv_linearizability"
 required-features = ["distributed-kv"]
+
+[[test]]
+name = "kv_conformance_and_consumer"
+required-features = ["distributed-kv"]

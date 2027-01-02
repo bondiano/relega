@@ -34,7 +34,7 @@ This specification defines the formal contract mapping `relega_storage::KeyValue
 
 ## 5. Operation Contract Matrix
 
-Verified programmatically against `relega_storage::DISTRIBUTED_KV_CONTRACT` in `crates/storage/tests/storage_provider_matrix.rs`:
+Verified programmatically against `relega_storage::DISTRIBUTED_KV_CONTRACT` in `crates/storage/tests/storage_provider_matrix.rs`, Porcupine single-key linearizability in `crates/cluster-store/tests/kv_linearizability.rs` (`K02`–`K03`), and full portable `KeyValueStore` conformance on a live 3-node TCP+mTLS cluster in `crates/cluster-store/tests/kv_conformance_and_consumer.rs` (`K04`–`K07`):
 
 1. `get / get_versioned` (`SingleKeyAtomic`)
 2. `set` with optional TTL (`SingleKeyAtomic`)
@@ -42,3 +42,11 @@ Verified programmatically against `relega_storage::DISTRIBUTED_KV_CONTRACT` in `
 4. `compare_and_set` (`SingleKeyAtomic`)
 5. `scan` (`MultiKeyNonTransactionalScan`)
 6. `multi_key_transaction` (`MultiKeyTransactionUnsupported`)
+
+## 6. Verified Read Model & Scan Constraints (`K06`)
+
+- **Linearizable single-key reads (`ReadIndex`)**: Every `get`, `get_versioned`, and per-shard `KvScanPrefix` RPC executes under a quorum `ReadIndex` barrier against a non-blocking `redb::ReadTransaction` MVCC snapshot (0 WAL writes, 0 fsyncs). Stale leader reads are blocked by quorum leases / heartbeat rounds.
+- **Scan consistency boundary**: Each shard page is evaluated atomically at its local `ReadIndex` slot, and keys are merged strictly in ascending lexicographic order (`ScanOrder::Ordered`) across range-partitioned shards. Multi-page scans are **not** globally snapshot-isolated across concurrent writes to different shards (`KvAtomicityScope::MultiKeyNonTransactionalScan`), and concurrent writes strictly after `last_key` become visible on subsequent pages without ever causing duplicates or silent truncation.
+- **TTL & clock-skew boundary**: `META_KV_LOGICAL_MS_KEY` is replicated on every KV mutation and persisted inside MVCC full snapshots, PITR archives, and range split/merge streams (MVCC Tag `19`). Setting `ClusterKvConfig::with_max_backward_clock_skew(bound)` turns clock-assumption violations into explicit `StorageError::Backend { kind: Unavailable }` errors instead of silently clamping arbitrarily stale node clocks.
+- **Cursor topology policy**: `CursorTopologyPolicy::ResumeAcrossSplitMerge` (default) resumes strictly after `last_key` over refreshed contiguous key-range shards across `split_shard` and `merge_shards`; `CursorTopologyPolicy::InvalidateOnTopologyChange` explicitly rejects cursors whose `routing_version` changed with `StorageError::Backend { kind: Busy }` so strict callers restart from `cursor = None`.
+- **Feature gate**: Enabled via `relega-cluster-store` feature `distributed-kv`. Version conformance uses `VersionResetPolicy::MonotonicAcrossDelete` (high-water tombstones never reset back to `Version(1)`).

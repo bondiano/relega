@@ -6,6 +6,8 @@
 
 pub mod archive;
 pub mod host;
+#[cfg(feature = "distributed-kv")]
+pub mod kv;
 pub mod metadata;
 pub mod protocol;
 mod redb_apply;
@@ -20,6 +22,8 @@ pub use archive::{
     WalSegmentManifest, verify_snapshot_bytes, verify_wal_segment_bytes,
 };
 pub use host::{ClusterDurableHost, ClusterWorkerPool};
+#[cfg(feature = "distributed-kv")]
+pub use kv::{ClusterKvConfig, ClusterKvStore, CursorTopologyPolicy};
 pub use metadata::{
     ClusterMigrationCoordinator, METADATA_LOG_NAMESPACE, METADATA_SHARD_ID, MetadataClient,
     MetadataOp, MetadataQuery, MetadataReply, MetadataState, MigrationLeaseRecord, RoutingTable,

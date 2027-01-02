@@ -23,6 +23,18 @@ pub enum ScanOrder {
     Unordered,
 }
 
+/// Policy describing how key [`Version`] behaves when a deleted key is recreated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionResetPolicy {
+    /// Local single-node stores (`MemoryStore`, SQLite, PostgreSQL, Redis) remove deleted rows
+    /// and restart versions at `Version(1)` upon re-creation.
+    ResetToOneOnDelete,
+    /// Distributed replicated KV stores (`K01`–`K06`) retain a persisted high-water version
+    /// tombstone across deletes/expirations so re-creation strictly increments the version
+    /// (`recreated > prior`) and stale CAS/CAD calls can never succeed after delete + recreate.
+    MonotonicAcrossDelete,
+}
+
 /// Execute the full key-value conformance suite (CRUD, TTL expiry, atomic CAS/CAD,
 /// prefix scanning, namespacing, and fault propagation) against any [`KeyValueStore`]
 /// driven by a deterministic [`ManualClock`] with strict scan ordering.
@@ -46,6 +58,28 @@ pub async fn verify_kv_backend_with<B>(store: &B, clock: &ManualClock, scan_orde
 where
     B: KeyValueStore + Clone,
 {
+    verify_kv_backend_with_policy(
+        store,
+        clock,
+        scan_order,
+        VersionResetPolicy::ResetToOneOnDelete,
+    )
+    .await;
+}
+
+/// Execute the key-value conformance suite with explicit [`ScanOrder`] and [`VersionResetPolicy`].
+///
+/// # Panics
+/// Panics with a diagnostic assertion message if the backend violates any
+/// [`KeyValueStore`] contract invariant.
+pub async fn verify_kv_backend_with_policy<B>(
+    store: &B,
+    clock: &ManualClock,
+    scan_order: ScanOrder,
+    version_policy: VersionResetPolicy,
+) where
+    B: KeyValueStore + Clone,
+{
     let driver = TtlDriver {
         ttl: Duration::from_millis(500),
         pre_expiry_wait: Duration::from_millis(499),
@@ -54,7 +88,7 @@ where
             clock.advance(d);
         },
     };
-    verify_kv_backend_driven(store, scan_order, &driver).await;
+    verify_kv_backend_driven(store, scan_order, version_policy, &driver).await;
 }
 
 /// Execute the key-value conformance suite against a real-clock backend using native
@@ -80,7 +114,13 @@ pub async fn verify_kv_backend_realtime<B, F, Fut>(
         cross_expiry_wait: wait_after_expiry,
         advance: sleep,
     };
-    verify_kv_backend_driven(store, scan_order, &driver).await;
+    verify_kv_backend_driven(
+        store,
+        scan_order,
+        VersionResetPolicy::ResetToOneOnDelete,
+        &driver,
+    )
+    .await;
 }
 
 struct TtlDriver<F> {
@@ -118,6 +158,7 @@ where
 async fn verify_kv_backend_driven<B, F, Fut>(
     store: &B,
     scan_order: ScanOrder,
+    version_policy: VersionResetPolicy,
     driver: &TtlDriver<F>,
 ) where
     B: KeyValueStore + Clone,
@@ -126,7 +167,7 @@ async fn verify_kv_backend_driven<B, F, Fut>(
 {
     verify_basic_and_ttl(store, driver).await;
     verify_cas_and_conflicts(store, driver).await;
-    verify_compare_and_delete(store, driver).await;
+    verify_compare_and_delete(store, version_policy, driver).await;
     verify_scan_pagination_and_special_chars(store, scan_order, driver).await;
     verify_namespace_isolation(store).await;
 }
@@ -353,14 +394,17 @@ where
     .await
 }
 
-async fn verify_compare_and_delete<B, F, Fut>(store: &B, driver: &TtlDriver<F>)
-where
+async fn verify_compare_and_delete<B, F, Fut>(
+    store: &B,
+    version_policy: VersionResetPolicy,
+    driver: &TtlDriver<F>,
+) where
     B: KeyValueStore + Clone,
     F: Fn(Duration) -> Fut,
     Fut: Future<Output = ()>,
 {
     verify_compare_and_delete_ttl(store, driver).await;
-    verify_compare_and_delete_match(store).await;
+    verify_compare_and_delete_match(store, version_policy).await;
     verify_compare_and_delete_races(store).await;
 }
 
@@ -437,7 +481,10 @@ where
     );
 }
 
-async fn verify_compare_and_delete_match<B: KeyValueStore>(store: &B) {
+async fn verify_compare_and_delete_match<B: KeyValueStore>(
+    store: &B,
+    version_policy: VersionResetPolicy,
+) {
     // Matching version deletes cleanly so subsequent get is None and set/CAS start fresh.
     let v1 = store
         .set("s1:cad:match", b"v1", None)
@@ -482,7 +529,31 @@ async fn verify_compare_and_delete_match<B: KeyValueStore>(store: &B) {
         .set("s1:cad:match", b"reseeded", None)
         .await
         .expect("set after cad");
-    assert_eq!(reseeded_ver, Version(1));
+    match version_policy {
+        VersionResetPolicy::ResetToOneOnDelete => {
+            assert_eq!(reseeded_ver, Version(1));
+        }
+        VersionResetPolicy::MonotonicAcrossDelete => {
+            assert!(
+                reseeded_ver > fresh_ver,
+                "monotonic KV version must strictly increase after delete + recreate ({reseeded_ver:?} vs {fresh_ver:?})"
+            );
+            let stale_cas = store
+                .compare_and_set(
+                    "s1:cad:match",
+                    CasExpected::Version(fresh_ver),
+                    b"stale",
+                    None,
+                )
+                .await
+                .expect("stale cas after delete+recreate must conflict");
+            assert!(matches!(stale_cas, CasOutcome::Conflict(Some(_))));
+            assert_eq!(
+                store.compare_and_delete("s1:cad:match", fresh_ver).await,
+                Ok(false)
+            );
+        }
+    }
     assert_eq!(
         store.get("s1:cad:match").await.expect("reseeded"),
         Some(b"reseeded".to_vec())

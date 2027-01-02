@@ -921,15 +921,24 @@ fn map_durable_to_storage_err(err: DurableError) -> StorageError {
     }
 }
 
-/// Experimental single-key sharded distributed KV operations (`K02`–`K03`).
+/// Replicated sharded distributed KV operations (`K02`–`K06`).
 ///
-/// Enabled exclusively behind `feature = "distributed-kv"`. Full [`relega_storage::KeyValueStore`]
-/// conformance (replicated logical-clock TTL semantics and prefix-scan cursors) is staged separately
-/// under `K04`–`K06`.
+/// Enabled behind `feature = "distributed-kv"`. Wrapped by [`crate::ClusterKvStore`] for full
+/// [`relega_storage::KeyValueStore`] conformance (monotonic versions, replicated logical-clock
+/// TTL, clock-skew guard, and ordered prefix-scan cursors).
 #[cfg(feature = "distributed-kv")]
 impl<C: Clock> ClusterDurableHost<C> {
     /// Linearizable quorum `ReadIndex` versioned lookup for `key` (zero WAL writes).
     pub async fn kv_get_versioned(&self, key: &str) -> Result<Option<StoredValue>, StorageError> {
+        self.kv_get_versioned_with_skew(key, None).await
+    }
+
+    /// Linearizable `ReadIndex` lookup with an optional maximum backward clock-skew bound (`K04`).
+    pub async fn kv_get_versioned_with_skew(
+        &self,
+        key: &str,
+        max_backward_skew: Option<Duration>,
+    ) -> Result<Option<StoredValue>, StorageError> {
         validate_kv_key(key)?;
         let now_ms = self.clock.now_ms();
         match self
@@ -938,6 +947,7 @@ impl<C: Clock> ClusterDurableHost<C> {
                 DurableQuery::KvGet {
                     key: key.to_owned(),
                     now_ms,
+                    max_backward_skew_ms: max_backward_skew.map(duration_ms),
                 },
             )
             .await
@@ -957,6 +967,17 @@ impl<C: Clock> ClusterDurableHost<C> {
         key: &str,
         value: impl Into<Vec<u8>>,
     ) -> Result<Version, StorageError> {
+        self.kv_put_with_ttl(key, value, None, None).await
+    }
+
+    /// Replicated single-key write with explicit optional TTL and backward clock-skew bound (`K04`).
+    pub async fn kv_put_with_ttl(
+        &self,
+        key: &str,
+        value: impl Into<Vec<u8>>,
+        ttl: Option<Duration>,
+        max_backward_skew: Option<Duration>,
+    ) -> Result<Version, StorageError> {
         validate_kv_key(key)?;
         let now_ms = self.clock.now_ms();
         match self
@@ -965,8 +986,9 @@ impl<C: Clock> ClusterDurableHost<C> {
                 DurableLogOp::KvPut {
                     key: key.to_owned(),
                     value: value.into(),
-                    ttl_ms: None,
+                    ttl_ms: ttl.map(duration_ms),
                     now_ms,
+                    max_backward_skew_ms: max_backward_skew.map(duration_ms),
                 },
             )
             .await
@@ -983,6 +1005,15 @@ impl<C: Clock> ClusterDurableHost<C> {
     /// Replicated single-key delete preserving a high-water version tombstone so post-delete
     /// re-creation receives a strictly higher version and rejects stale CAS/CAD calls.
     pub async fn kv_delete(&self, key: &str) -> Result<bool, StorageError> {
+        self.kv_delete_with_skew(key, None).await
+    }
+
+    /// Replicated single-key delete with optional backward clock-skew bound (`K04`).
+    pub async fn kv_delete_with_skew(
+        &self,
+        key: &str,
+        max_backward_skew: Option<Duration>,
+    ) -> Result<bool, StorageError> {
         validate_kv_key(key)?;
         let now_ms = self.clock.now_ms();
         match self
@@ -991,6 +1022,7 @@ impl<C: Clock> ClusterDurableHost<C> {
                 DurableLogOp::KvDelete {
                     key: key.to_owned(),
                     now_ms,
+                    max_backward_skew_ms: max_backward_skew.map(duration_ms),
                 },
             )
             .await
@@ -1011,6 +1043,19 @@ impl<C: Clock> ClusterDurableHost<C> {
         expected: CasExpected,
         value: impl Into<Vec<u8>>,
     ) -> Result<CasOutcome, StorageError> {
+        self.kv_compare_and_set_with_ttl(key, expected, value, None, None)
+            .await
+    }
+
+    /// Replicated atomic compare-and-set on `key` with optional TTL and backward clock-skew bound (`K04`).
+    pub async fn kv_compare_and_set_with_ttl(
+        &self,
+        key: &str,
+        expected: CasExpected,
+        value: impl Into<Vec<u8>>,
+        ttl: Option<Duration>,
+        max_backward_skew: Option<Duration>,
+    ) -> Result<CasOutcome, StorageError> {
         validate_kv_key(key)?;
         let now_ms = self.clock.now_ms();
         match self
@@ -1020,8 +1065,9 @@ impl<C: Clock> ClusterDurableHost<C> {
                     key: key.to_owned(),
                     expected: expected.into(),
                     value: value.into(),
-                    ttl_ms: None,
+                    ttl_ms: ttl.map(duration_ms),
                     now_ms,
+                    max_backward_skew_ms: max_backward_skew.map(duration_ms),
                 },
             )
             .await
@@ -1041,6 +1087,17 @@ impl<C: Clock> ClusterDurableHost<C> {
         key: &str,
         expected: Version,
     ) -> Result<bool, StorageError> {
+        self.kv_compare_and_delete_with_skew(key, expected, None)
+            .await
+    }
+
+    /// Replicated atomic compare-and-delete on `key` with optional backward clock-skew bound (`K04`).
+    pub async fn kv_compare_and_delete_with_skew(
+        &self,
+        key: &str,
+        expected: Version,
+        max_backward_skew: Option<Duration>,
+    ) -> Result<bool, StorageError> {
         validate_kv_key(key)?;
         let now_ms = self.clock.now_ms();
         match self
@@ -1050,6 +1107,7 @@ impl<C: Clock> ClusterDurableHost<C> {
                     key: key.to_owned(),
                     expected_version: expected.0,
                     now_ms,
+                    max_backward_skew_ms: max_backward_skew.map(duration_ms),
                 },
             )
             .await
@@ -1059,6 +1117,73 @@ impl<C: Clock> ClusterDurableHost<C> {
             other => Err(StorageError::backend(
                 BackendErrorKind::Corruption,
                 format!("unexpected KvCompareAndDelete reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Return `(routing_version, shards)` ordered strictly by ascending `range_lo` for
+    /// ordered multi-shard prefix scans (`K05`–`K06`).
+    pub(crate) async fn ordered_shards_for_scan(
+        &self,
+    ) -> Result<(u64, Vec<(usize, Vec<u8>, Vec<u8>)>), StorageError> {
+        if let Some(table) = self
+            .refresh_routing_table()
+            .await
+            .map_err(map_durable_to_storage_err)?
+        {
+            let mut descriptors: Vec<_> = table.shards.values().cloned().collect();
+            descriptors.sort_by(|a, b| a.range_lo.cmp(&b.range_lo));
+            let mut out = Vec::with_capacity(descriptors.len());
+            for desc in descriptors {
+                if let Ok(sid) = usize::try_from(desc.shard_id) {
+                    out.push((sid, desc.range_lo, desc.range_hi));
+                }
+            }
+            if !out.is_empty() {
+                return Ok((table.version, out));
+            }
+        }
+        let shards = self
+            .router
+            .shards()
+            .iter()
+            .map(|&sid| (sid, Vec::new(), Vec::new()))
+            .collect();
+        Ok((0, shards))
+    }
+
+    /// Execute one linearizable `ReadIndex` prefix scan page against a specific shard (`K05`).
+    pub(crate) async fn kv_scan_shard_page(
+        &self,
+        shard: usize,
+        prefix: &str,
+        after_key: Option<&str>,
+        limit: usize,
+        max_backward_skew: Option<Duration>,
+    ) -> Result<(Vec<(String, Vec<u8>)>, bool, Option<String>), StorageError> {
+        let now_ms = self.clock.now_ms();
+        match self
+            .query_op(
+                shard,
+                DurableQuery::KvScanPrefix {
+                    prefix: prefix.to_owned(),
+                    after_key: after_key.map(str::to_owned),
+                    limit,
+                    now_ms,
+                    max_backward_skew_ms: max_backward_skew.map(duration_ms),
+                },
+            )
+            .await
+            .map_err(map_durable_to_storage_err)?
+        {
+            DurableQueryReply::KvScanPage {
+                entries,
+                has_more,
+                last_scanned_key,
+            } => Ok((entries, has_more, last_scanned_key)),
+            other => Err(StorageError::backend(
+                BackendErrorKind::Corruption,
+                format!("unexpected KvScanPrefix reply: {other:?}"),
             )),
         }
     }

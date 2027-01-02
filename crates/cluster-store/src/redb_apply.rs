@@ -1052,32 +1052,66 @@ fn apply_op_inner(
             value,
             ttl_ms,
             now_ms,
-        } => apply_kv_put_wtx(wtx, &key, value, ttl_ms, now_ms),
-        DurableLogOp::KvDelete { key, now_ms } => apply_kv_delete_wtx(wtx, &key, now_ms),
+            max_backward_skew_ms,
+        } => apply_kv_put_wtx(wtx, &key, value, ttl_ms, now_ms, max_backward_skew_ms),
+        DurableLogOp::KvDelete {
+            key,
+            now_ms,
+            max_backward_skew_ms,
+        } => apply_kv_delete_wtx(wtx, &key, now_ms, max_backward_skew_ms),
         DurableLogOp::KvCompareAndSet {
             key,
             expected,
             value,
             ttl_ms,
             now_ms,
-        } => apply_kv_cas_wtx(wtx, &key, &expected, value, ttl_ms, now_ms),
+            max_backward_skew_ms,
+        } => apply_kv_cas_wtx(
+            wtx,
+            &key,
+            &expected,
+            value,
+            ttl_ms,
+            now_ms,
+            max_backward_skew_ms,
+        ),
         DurableLogOp::KvCompareAndDelete {
             key,
             expected_version,
             now_ms,
-        } => apply_kv_cad_wtx(wtx, &key, expected_version, now_ms),
+            max_backward_skew_ms,
+        } => apply_kv_cad_wtx(wtx, &key, expected_version, now_ms, max_backward_skew_ms),
     }
+}
+
+fn check_clock_skew(
+    observed_ms: u64,
+    logical_floor_ms: u64,
+    max_backward_skew_ms: Option<u64>,
+) -> Result<(), WireDurableError> {
+    if let Some(max_skew_ms) = max_backward_skew_ms
+        && logical_floor_ms.saturating_sub(observed_ms) > max_skew_ms
+    {
+        return Err(WireDurableError::ClockSkew {
+            observed_ms,
+            logical_floor_ms,
+            max_skew_ms,
+        });
+    }
+    Ok(())
 }
 
 fn advance_kv_logical_ms_wtx(
     wtx: &WriteTransaction,
     proposed_now_ms: u64,
+    max_backward_skew_ms: Option<u64>,
 ) -> Result<u64, WireDurableError> {
     let mut meta = wtx.open_table(META_TABLE).map_err(db_err)?;
     let prev = meta
         .get(META_KV_LOGICAL_MS_KEY)
         .map_err(db_err)?
         .map_or(0, |v| v.value());
+    check_clock_skew(proposed_now_ms, prev, max_backward_skew_ms)?;
     let effective = prev.max(proposed_now_ms);
     if effective > prev {
         let _ = meta.insert(META_KV_LOGICAL_MS_KEY, effective);
@@ -1088,12 +1122,14 @@ fn advance_kv_logical_ms_wtx(
 fn read_kv_logical_ms_rtx(
     rtx: &ReadTransaction,
     caller_now_ms: u64,
+    max_backward_skew_ms: Option<u64>,
 ) -> Result<u64, WireDurableError> {
     let meta = rtx.open_table(META_TABLE).map_err(db_err)?;
     let stored = meta
         .get(META_KV_LOGICAL_MS_KEY)
         .map_err(db_err)?
         .map_or(0, |v| v.value());
+    check_clock_skew(caller_now_ms, stored, max_backward_skew_ms)?;
     Ok(stored.max(caller_now_ms))
 }
 
@@ -1111,8 +1147,9 @@ fn apply_kv_put_wtx(
     value: Vec<u8>,
     ttl_ms: Option<u64>,
     now_ms: u64,
+    max_backward_skew_ms: Option<u64>,
 ) -> Result<DurableReply, WireDurableError> {
-    let effective_now = advance_kv_logical_ms_wtx(wtx, now_ms)?;
+    let effective_now = advance_kv_logical_ms_wtx(wtx, now_ms, max_backward_skew_ms)?;
     let expires_at_ms = compute_kv_expiry(effective_now, ttl_ms);
     let mut tbl = wtx.open_table(KV_DATA_TABLE).map_err(db_err)?;
     let prev_ver = match tbl.get(key).map_err(db_err)? {
@@ -1138,8 +1175,9 @@ fn apply_kv_delete_wtx(
     wtx: &WriteTransaction,
     key: &str,
     now_ms: u64,
+    max_backward_skew_ms: Option<u64>,
 ) -> Result<DurableReply, WireDurableError> {
-    let effective_now = advance_kv_logical_ms_wtx(wtx, now_ms)?;
+    let effective_now = advance_kv_logical_ms_wtx(wtx, now_ms, max_backward_skew_ms)?;
     let mut tbl = wtx.open_table(KV_DATA_TABLE).map_err(db_err)?;
     let prev = match tbl.get(key).map_err(db_err)? {
         Some(raw) => serde_json::from_slice::<StoredKvEntry>(raw.value()).map_err(db_err)?,
@@ -1165,8 +1203,9 @@ fn apply_kv_cas_wtx(
     value: Vec<u8>,
     ttl_ms: Option<u64>,
     now_ms: u64,
+    max_backward_skew_ms: Option<u64>,
 ) -> Result<DurableReply, WireDurableError> {
-    let effective_now = advance_kv_logical_ms_wtx(wtx, now_ms)?;
+    let effective_now = advance_kv_logical_ms_wtx(wtx, now_ms, max_backward_skew_ms)?;
     let mut tbl = wtx.open_table(KV_DATA_TABLE).map_err(db_err)?;
     let prev = tbl
         .get(key)
@@ -1208,8 +1247,9 @@ fn apply_kv_cad_wtx(
     key: &str,
     expected_version: u64,
     now_ms: u64,
+    max_backward_skew_ms: Option<u64>,
 ) -> Result<DurableReply, WireDurableError> {
-    let effective_now = advance_kv_logical_ms_wtx(wtx, now_ms)?;
+    let effective_now = advance_kv_logical_ms_wtx(wtx, now_ms, max_backward_skew_ms)?;
     let mut tbl = wtx.open_table(KV_DATA_TABLE).map_err(db_err)?;
     let prev = match tbl.get(key).map_err(db_err)? {
         Some(raw) => serde_json::from_slice::<StoredKvEntry>(raw.value()).map_err(db_err)?,
@@ -2905,8 +2945,12 @@ fn run_query_inner(
         DurableQuery::ExportDurableSnapshot => Ok(DurableQueryReply::DurableSnapshot(Box::new(
             export_durable_snapshot_rtx(rtx)?,
         ))),
-        DurableQuery::KvGet { key, now_ms } => {
-            let effective_now = read_kv_logical_ms_rtx(rtx, now_ms)?;
+        DurableQuery::KvGet {
+            key,
+            now_ms,
+            max_backward_skew_ms,
+        } => {
+            let effective_now = read_kv_logical_ms_rtx(rtx, now_ms, max_backward_skew_ms)?;
             let tbl = rtx.open_table(KV_DATA_TABLE).map_err(db_err)?;
             let found = match tbl.get(key.as_str()).map_err(db_err)? {
                 Some(raw) => {
@@ -2925,6 +2969,20 @@ fn run_query_inner(
             };
             Ok(DurableQueryReply::OptKvValue(found))
         }
+        DurableQuery::KvScanPrefix {
+            prefix,
+            after_key,
+            limit,
+            now_ms,
+            max_backward_skew_ms,
+        } => run_kv_scan_prefix_rtx(
+            rtx,
+            &prefix,
+            after_key.as_deref(),
+            limit,
+            now_ms,
+            max_backward_skew_ms,
+        ),
         DurableQuery::ListDirtyKeys { after_key, limit } => {
             let fence = load_shard_fence_rtx(rtx)?;
             if let Some(ref f) = fence
@@ -3456,4 +3514,76 @@ fn collect_subscription_diagnostics(
         });
     }
     Ok(())
+}
+
+const MAX_KV_RAW_ROWS_PER_SCAN_RPC: usize = 4_096;
+
+fn run_kv_scan_prefix_rtx(
+    rtx: &ReadTransaction,
+    prefix: &str,
+    after_key: Option<&str>,
+    limit: usize,
+    now_ms: u64,
+    max_backward_skew_ms: Option<u64>,
+) -> Result<DurableQueryReply, WireDurableError> {
+    let fence = load_shard_fence_rtx(rtx)?;
+    if let Some(ref f) = fence
+        && !f.active
+    {
+        return Ok(DurableQueryReply::KvScanPage {
+            entries: Vec::new(),
+            has_more: false,
+            last_scanned_key: None,
+        });
+    }
+    let effective_now = read_kv_logical_ms_rtx(rtx, now_ms, max_backward_skew_ms)?;
+    let tbl = rtx.open_table(KV_DATA_TABLE).map_err(db_err)?;
+    let cap = limit.max(1);
+    let start_key = match after_key {
+        Some(cursor) if cursor > prefix => cursor,
+        _ => prefix,
+    };
+
+    let mut entries = Vec::with_capacity(cap.min(256));
+    let mut has_more = false;
+    let mut last_scanned_key: Option<String> = None;
+    let mut raw_visited = 0_usize;
+
+    for row in tbl.range(start_key..).map_err(db_err)? {
+        let (k, v) = row.map_err(db_err)?;
+        let key = k.value();
+        if !key.starts_with(prefix) {
+            break;
+        }
+        if after_key == Some(key) {
+            continue;
+        }
+        if let Some(ref f) = fence
+            && !range_contains(&f.range_lo, &f.range_hi, key.as_bytes())
+        {
+            continue;
+        }
+        raw_visited = raw_visited.saturating_add(1);
+        let entry: StoredKvEntry = serde_json::from_slice(v.value()).map_err(db_err)?;
+        if is_kv_entry_live(&entry, effective_now) {
+            if entries.len() >= cap {
+                has_more = true;
+                break;
+            }
+            entries.push((key.to_owned(), entry.value.unwrap_or_default()));
+            last_scanned_key = Some(key.to_owned());
+        } else {
+            last_scanned_key = Some(key.to_owned());
+        }
+        if raw_visited >= MAX_KV_RAW_ROWS_PER_SCAN_RPC && entries.len() < cap {
+            has_more = true;
+            break;
+        }
+    }
+
+    Ok(DurableQueryReply::KvScanPage {
+        entries,
+        has_more,
+        last_scanned_key,
+    })
 }

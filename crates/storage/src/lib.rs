@@ -33,7 +33,7 @@ pub use blob::{
     DEFAULT_MAX_BLOB_BYTES, DEFAULT_MEMORY_BLOB_CAPACITY, KvBlobStore, MemoryBlobStore,
 };
 pub use clock::{Clock, DynClock, ManualClock, SystemClock};
-pub use conformance::ScanOrder;
+pub use conformance::{ScanOrder, VersionResetPolicy};
 pub use dedup::{
     DedupError, DedupScope, DryRunEntry, DryRunReport, DryRunStatus, FailureLog, FailureMode,
     FailureRecord, LeaseToken, ManualReplayer, OperationLedger, ReplayOutcome, ReplayReport,

@@ -568,6 +568,16 @@ pub enum WireDurableError {
         /// Voter hint for the target shard.
         hint_voters: Vec<NodeId>,
     },
+    /// Caller/node clock lagged behind the shard's replicated KV logical clock floor by more
+    /// than the configured maximum backward clock skew bound (`K04`).
+    ClockSkew {
+        /// Caller-supplied wall-clock timestamp in epoch milliseconds.
+        observed_ms: u64,
+        /// Replicated monotonic KV logical clock floor on the shard.
+        logical_floor_ms: u64,
+        /// Configured maximum tolerated backward clock skew in milliseconds.
+        max_skew_ms: u64,
+    },
 }
 
 /// Optional redirect target attached to a [`ShardFence`] after an online split or merge.
@@ -639,6 +649,17 @@ impl From<WireDurableError> for DurableError {
                     format!("shard moved to {shard} (epoch {epoch})"),
                 ))
             }
+            WireDurableError::ClockSkew {
+                observed_ms,
+                logical_floor_ms,
+                max_skew_ms,
+            } => Self::Storage(relega_storage::StorageError::backend(
+                relega_storage::BackendErrorKind::Unavailable,
+                format!(
+                    "clock skew violation: observed_ms={observed_ms} lags shard logical_floor_ms={logical_floor_ms} by {}ms (max allowed {max_skew_ms}ms)",
+                    logical_floor_ms.saturating_sub(observed_ms)
+                ),
+            )),
         }
     }
 }
@@ -1030,6 +1051,9 @@ pub enum DurableLogOp {
         ttl_ms: Option<u64>,
         /// Proposer logical timestamp in epoch milliseconds.
         now_ms: u64,
+        /// Optional maximum tolerated backward clock skew against the shard logical floor (`K04`).
+        #[serde(default)]
+        max_backward_skew_ms: Option<u64>,
     },
     /// Delete a KV entry, preserving a monotonic high-water version tombstone (`K02`–`K06`).
     KvDelete {
@@ -1037,6 +1061,9 @@ pub enum DurableLogOp {
         key: String,
         /// Proposer logical timestamp in epoch milliseconds.
         now_ms: u64,
+        /// Optional maximum tolerated backward clock skew against the shard logical floor (`K04`).
+        #[serde(default)]
+        max_backward_skew_ms: Option<u64>,
     },
     /// Atomically compare `expected` and write `value` if matched (`K02`–`K06`).
     KvCompareAndSet {
@@ -1050,6 +1077,9 @@ pub enum DurableLogOp {
         ttl_ms: Option<u64>,
         /// Proposer logical timestamp in epoch milliseconds.
         now_ms: u64,
+        /// Optional maximum tolerated backward clock skew against the shard logical floor (`K04`).
+        #[serde(default)]
+        max_backward_skew_ms: Option<u64>,
     },
     /// Atomically delete `key` only if live and at `expected_version` (`K02`–`K06`).
     KvCompareAndDelete {
@@ -1059,6 +1089,9 @@ pub enum DurableLogOp {
         expected_version: u64,
         /// Proposer logical timestamp in epoch milliseconds.
         now_ms: u64,
+        /// Optional maximum tolerated backward clock skew against the shard logical floor (`K04`).
+        #[serde(default)]
+        max_backward_skew_ms: Option<u64>,
     },
 }
 
@@ -1213,6 +1246,23 @@ pub enum DurableQuery {
         key: String,
         /// Caller logical timestamp in epoch milliseconds (clamped against shard logical floor).
         now_ms: u64,
+        /// Optional maximum tolerated backward clock skew against the shard logical floor (`K04`).
+        #[serde(default)]
+        max_backward_skew_ms: Option<u64>,
+    },
+    /// Linearizable `ReadIndex` prefix scan over live KV entries on this shard (`K05`–`K06`).
+    KvScanPrefix {
+        /// Literal lexicographic key prefix.
+        prefix: String,
+        /// Exclusive lexicographic resume cursor key (`None` starts at `prefix`).
+        after_key: Option<String>,
+        /// Maximum number of live entries to return (`>= 1`).
+        limit: usize,
+        /// Caller logical timestamp in epoch milliseconds (clamped against shard logical floor).
+        now_ms: u64,
+        /// Optional maximum tolerated backward clock skew against the shard logical floor (`K04`).
+        #[serde(default)]
+        max_backward_skew_ms: Option<u64>,
     },
 }
 
@@ -1261,6 +1311,15 @@ pub enum DurableQueryReply {
     DurableSnapshot(Box<DurableHostSnapshot>),
     /// Optional versioned KV entry returned by [`DurableQuery::KvGet`] (`K02`–`K06`).
     OptKvValue(Option<WireStoredValue>),
+    /// Page of live prefix-matched KV entries returned by [`DurableQuery::KvScanPrefix`] (`K05`).
+    KvScanPage {
+        /// Live `(key, value)` entries in strictly ascending lexicographic order.
+        entries: Vec<(String, Vec<u8>)>,
+        /// True when more live entries (or unscanned rows beyond the per-RPC scan cap) exist on this shard.
+        has_more: bool,
+        /// Last raw key inspected on this shard (used to continue over runs of expired/tombstoned keys without silent truncation).
+        last_scanned_key: Option<String>,
+    },
 }
 
 /// Helper converting `Duration` to saturated `u64` milliseconds.
