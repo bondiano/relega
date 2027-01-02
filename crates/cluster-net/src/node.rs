@@ -31,7 +31,9 @@ pub use relega_inspect_wire::{ClusterTopology, PeerTopologyView, ShardTopology};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, split};
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{
+    Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch,
+};
 use tokio::task::{JoinHandle, JoinSet, spawn_blocking, yield_now};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -68,7 +70,7 @@ use crate::wire::{
 const TICK_MS: u64 = 25;
 const MAX_GROUP_COMMIT_BATCH: usize = 128;
 const BATCH_IMMEDIATE_THRESHOLD: usize = 32;
-const SINGLE_SHARD_COALESCE_MAX_US: u64 = 300;
+const SINGLE_SHARD_COALESCE_MAX_US: u64 = 450;
 const MULTI_SHARD_BATCH_WINDOW_MAX_US: u64 = 6_000;
 const MULTI_SHARD_BATCH_MIN_LINGER_MAX_US: u64 = 1_000;
 const MAX_CHUNK_TRANSFERS: usize = 64;
@@ -738,9 +740,85 @@ enum ApplierEvent {
     },
 }
 
+struct RemoteRpcReply {
+    node: Arc<NodeInner>,
+    from: NodeId,
+    shard: usize,
+    req_id: u64,
+    deadline: Instant,
+    control_tx: mpsc::Sender<WireFrame>,
+    global_permit: OwnedSemaphorePermit,
+    peer_permit: OwnedSemaphorePermit,
+}
+
+impl RemoteRpcReply {
+    fn is_closed(&self) -> bool {
+        self.control_tx.is_closed() || Instant::now() >= self.deadline
+    }
+
+    fn deliver(self, result: RpcResult) {
+        let Self {
+            node,
+            from,
+            req_id,
+            control_tx,
+            global_permit,
+            peer_permit,
+            ..
+        } = self;
+        if is_blocked(&node, from) {
+            return;
+        }
+        let frame = WireFrame::RpcResponse { req_id, result };
+        if let Err(mpsc::error::TrySendError::Full(frame)) = control_tx.try_send(frame) {
+            tokio::spawn(async move {
+                let _permits = (global_permit, peer_permit);
+                let _ = control_tx.send(frame).await;
+            });
+        }
+    }
+
+    fn send_err(self, err: &ClusterError) {
+        let (result, send_gossip) = match err {
+            ClusterError::NotVoter(_) => (not_voter_rpc_error(&self.node, self.shard), true),
+            ClusterError::AdmissionBackpressure => (
+                RpcResult::Error {
+                    code: "backpressure".into(),
+                    message: "admission queue saturated".into(),
+                },
+                false,
+            ),
+            ClusterError::Overloaded => (
+                RpcResult::Error {
+                    code: "overloaded".into(),
+                    message: "shard pending queue or byte budget saturated".into(),
+                },
+                false,
+            ),
+            _ => (
+                RpcResult::Error {
+                    code: "unknown".into(),
+                    message: "quorum timeout".into(),
+                },
+                false,
+            ),
+        };
+        if send_gossip && !is_blocked(&self.node, self.from) {
+            let _ = self.control_tx.try_send(WireFrame::SwimGossip {
+                peers: self.node.membership.snapshot(),
+                shard_voters: self.node.membership.shard_voters_snapshot(),
+                leader_hints: known_leaders_snapshot(&self.node),
+            });
+        }
+        self.deliver(result);
+    }
+}
+
 enum ProposalReply {
     Outcome(oneshot::Sender<Result<Outcome, ClusterError>>),
     Opaque(oneshot::Sender<Result<(u64, Vec<u8>), ClusterError>>),
+    RemoteOutcome(Box<RemoteRpcReply>),
+    RemoteOpaque(Box<RemoteRpcReply>),
 }
 
 impl ProposalReply {
@@ -748,7 +826,12 @@ impl ProposalReply {
         match self {
             Self::Outcome(tx) => tx.is_closed(),
             Self::Opaque(tx) => tx.is_closed(),
+            Self::RemoteOutcome(remote) | Self::RemoteOpaque(remote) => remote.is_closed(),
         }
+    }
+
+    const fn is_opaque(&self) -> bool {
+        matches!(self, Self::Opaque(_) | Self::RemoteOpaque(_))
     }
 
     fn send_err(self, err: ClusterError) {
@@ -759,6 +842,7 @@ impl ProposalReply {
             Self::Opaque(tx) => {
                 let _ = tx.send(Err(err));
             }
+            Self::RemoteOutcome(remote) | Self::RemoteOpaque(remote) => remote.send_err(&err),
         }
     }
 
@@ -769,6 +853,15 @@ impl ProposalReply {
             }
             Self::Opaque(tx) => {
                 let _ = tx.send(Ok((slot, opaque.unwrap_or_default())));
+            }
+            Self::RemoteOutcome(remote) => {
+                remote.deliver(RpcResult::Outcome(encode_outcome(&outcome)));
+            }
+            Self::RemoteOpaque(remote) => {
+                remote.deliver(RpcResult::Opaque {
+                    slot,
+                    payload: opaque.unwrap_or_default(),
+                });
             }
         }
     }
@@ -4925,7 +5018,7 @@ impl ActiveProposal {
     fn resolve_non_opaque_now(self, slot: u64, outcome: &Outcome) -> Option<Self> {
         match self {
             Self::Single(p) => {
-                if matches!(p.reply, Some(ProposalReply::Opaque(_))) {
+                if p.reply.as_ref().is_some_and(ProposalReply::is_opaque) {
                     Some(Self::Single(p))
                 } else {
                     if let Some(reply) = p.reply {
@@ -4939,7 +5032,7 @@ impl ActiveProposal {
                 match outcome {
                     Outcome::Batch(outcomes) => {
                         for (pending, out) in items.iter_mut().zip(outcomes.iter()) {
-                            if matches!(pending.reply, Some(ProposalReply::Opaque(_))) {
+                            if pending.reply.as_ref().is_some_and(ProposalReply::is_opaque) {
                                 any_opaque = true;
                             } else if let Some(reply) = pending.reply.take() {
                                 reply.resolve(slot, out.clone(), None);
@@ -4948,7 +5041,7 @@ impl ActiveProposal {
                     }
                     other => {
                         for pending in &mut items {
-                            if matches!(pending.reply, Some(ProposalReply::Opaque(_))) {
+                            if pending.reply.as_ref().is_some_and(ProposalReply::is_opaque) {
                                 any_opaque = true;
                             } else if let Some(reply) = pending.reply.take() {
                                 reply.resolve(slot, other.clone(), None);
@@ -5477,9 +5570,9 @@ fn should_coalesce_small_batch(
     let fsync_us = node.disk_pool.ewma_fsync_us();
     if node.group_wal.is_none() {
         let delay = if fsync_us == 0 {
-            Duration::from_micros(80)
+            Duration::from_micros(200)
         } else {
-            Duration::from_micros((fsync_us / 10).clamp(50, SINGLE_SHARD_COALESCE_MAX_US))
+            Duration::from_micros((fsync_us / 2).clamp(180, SINGLE_SHARD_COALESCE_MAX_US))
         };
         driver
             .timers
@@ -5487,14 +5580,18 @@ fn should_coalesce_small_batch(
         return true;
     }
     let window = if fsync_us == 0 {
-        Duration::from_micros(300)
+        Duration::from_micros(600)
     } else {
-        Duration::from_micros((fsync_us / 2).clamp(250, MULTI_SHARD_BATCH_WINDOW_MAX_US))
+        Duration::from_micros(
+            fsync_us
+                .saturating_mul(2)
+                .clamp(600, MULTI_SHARD_BATCH_WINDOW_MAX_US),
+        )
     };
     let min_linger = if fsync_us == 0 {
-        Duration::from_micros(80)
+        Duration::from_micros(150)
     } else {
-        Duration::from_micros((fsync_us / 8).clamp(60, MULTI_SHARD_BATCH_MIN_LINGER_MAX_US))
+        Duration::from_micros((fsync_us / 2).clamp(150, MULTI_SHARD_BATCH_MIN_LINGER_MAX_US))
     };
     let is_settled =
         driver.in_flight.is_empty() && driver.applier_in_flight.load(Ordering::Relaxed) == 0;
@@ -7403,7 +7500,9 @@ async fn ensure_peer_connection(
         let _ = stale.evict_tx.send(true);
     }
     let hs_timeout = node.handshake_timeout;
-    let connect_timeout = Duration::from_millis(500).min(hs_timeout);
+    // Allow at least 2.5s (bounded by `hs_timeout`) so a single dropped TCP SYN under
+    // lossy links survives Linux's 1s `TCP_TIMEOUT_INIT` retransmit timer.
+    let connect_timeout = Duration::from_millis(2_500).min(hs_timeout);
     let tcp = timeout(connect_timeout, node.transport.connect(addr))
         .await
         .map_err(|_| ClusterError::Unknown)??;
@@ -8059,74 +8158,74 @@ fn spawn_rpc_handler(
         });
         return;
     };
-    // Synchronous fast path for forwarded `RpcBody::Propose` and `RpcBody::ProposeOpaque`:
-    // push directly onto the shard queue before returning to the peer reader loop so all
-    // coalesced RPC frames in one TLS read enter the same `Command::Batch` without spawn jitter.
+    // Synchronous zero-spawn fast path for forwarded `RpcBody::Propose` and
+    // `RpcBody::ProposeOpaque`: push directly onto the shard queue with a direct peer
+    // `control_tx` reply handle so committed batch responses coalesce into a single TLS write
+    // without per-RPC `tokio::spawn` overhead or wake jitter.
+    let peer_control_tx = node
+        .peers
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&from)
+        .map(|p| p.control_tx.clone());
     match body {
         RpcBody::Propose {
             command,
             deadline_ms,
         } => {
-            if let Some(tx) = node.shard_tx(shard)
+            if let Some(control_tx) = peer_control_tx
+                && let Some(tx) = node.shard_tx(shard)
                 && let Ok(cmd) = decode_command(&command, DEFAULT_MAX_BYTES)
             {
                 let active_voters = node.membership.voters_for_shard(shard);
                 let redirect = !cmd.is_reconfiguration()
                     && should_redirect_to_known_leader(node, shard, from, &active_voters).is_some();
                 if !redirect {
-                    let (reply_tx, reply_rx) = oneshot::channel();
-                    if tx
-                        .try_send(ShardInput::Propose {
-                            command: cmd,
-                            reply: ProposalReply::Outcome(reply_tx),
-                        })
-                        .is_ok()
-                    {
-                        let node_ref = Arc::clone(node);
-                        let deadline = rpc_deadline(deadline_ms);
-                        tokio::spawn(async move {
-                            let _permits = (global_permit, peer_permit);
-                            let result = match timeout(deadline, reply_rx).await {
-                                Ok(Ok(Ok(outcome))) => RpcResult::Outcome(encode_outcome(&outcome)),
-                                Ok(Ok(Err(ClusterError::NotVoter(_)))) => {
-                                    not_voter_rpc_error(&node_ref, shard)
-                                }
-                                Ok(Ok(Err(ClusterError::AdmissionBackpressure))) => {
-                                    RpcResult::Error {
-                                        code: "backpressure".into(),
-                                        message: "admission queue saturated".into(),
-                                    }
-                                }
-                                Ok(Ok(Err(ClusterError::Overloaded))) => RpcResult::Error {
-                                    code: "overloaded".into(),
-                                    message: "shard pending queue or byte budget saturated".into(),
-                                },
-                                _ => RpcResult::Error {
-                                    code: "unknown".into(),
-                                    message: "quorum timeout".into(),
-                                },
+                    let remote = Box::new(RemoteRpcReply {
+                        node: Arc::clone(node),
+                        from,
+                        shard,
+                        req_id,
+                        deadline: Instant::now() + rpc_deadline(deadline_ms),
+                        control_tx,
+                        global_permit,
+                        peer_permit,
+                    });
+                    match tx.try_send(ShardInput::Propose {
+                        command: cmd,
+                        reply: ProposalReply::RemoteOutcome(remote),
+                    }) {
+                        Err(mpsc::error::TrySendError::Full(ShardInput::Propose {
+                            reply: ProposalReply::RemoteOutcome(remote),
+                            ..
+                        })) => {
+                            let RemoteRpcReply {
+                                global_permit: gp,
+                                peer_permit: pp,
+                                ..
+                            } = *remote;
+                            let body = RpcBody::Propose {
+                                command,
+                                deadline_ms,
                             };
-                            if matches!(&result, RpcResult::Error { code, .. } if code == "not_voter")
-                            {
-                                let _ = send_frame_to_peer(
-                                    &node_ref,
-                                    from,
-                                    WireFrame::SwimGossip {
-                                        peers: node_ref.membership.snapshot(),
-                                        shard_voters: node_ref.membership.shard_voters_snapshot(),
-                                        leader_hints: known_leaders_snapshot(&node_ref),
-                                    },
-                                )
-                                .await;
-                            }
-                            let _ = send_frame_to_peer(
-                                &node_ref,
-                                from,
-                                WireFrame::RpcResponse { req_id, result },
-                            )
-                            .await;
-                        });
-                        return;
+                            let node_ref = Arc::clone(node);
+                            tokio::spawn(async move {
+                                let _permits = (gp, pp);
+                                dispatch_rpc_task(&node_ref, from, req_id, shard, body).await;
+                            });
+                            return;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(ShardInput::Propose {
+                            reply: ProposalReply::RemoteOutcome(remote),
+                            ..
+                        })) => {
+                            remote.deliver(RpcResult::Error {
+                                code: "unknown".into(),
+                                message: "shard stopped".into(),
+                            });
+                            return;
+                        }
+                        Ok(()) | Err(_) => return,
                     }
                 }
             }
@@ -8145,70 +8244,34 @@ fn spawn_rpc_handler(
             payload,
             deadline_ms,
         } => {
-            if let Some(tx) = node.shard_tx(shard) {
+            if let Some(control_tx) = peer_control_tx
+                && let Some(tx) = node.shard_tx(shard)
+            {
                 let active_voters = node.membership.voters_for_shard(shard);
                 if should_redirect_to_known_leader(node, shard, from, &active_voters).is_none() {
-                    let (reply_tx, reply_rx) = oneshot::channel();
+                    let remote = Box::new(RemoteRpcReply {
+                        node: Arc::clone(node),
+                        from,
+                        shard,
+                        req_id,
+                        deadline: Instant::now() + rpc_deadline(deadline_ms),
+                        control_tx,
+                        global_permit,
+                        peer_permit,
+                    });
                     match tx.try_send(ShardInput::Propose {
                         command: Command::OpaqueLog { namespace, payload },
-                        reply: ProposalReply::Opaque(reply_tx),
+                        reply: ProposalReply::RemoteOpaque(remote),
                     }) {
-                        Ok(()) => {
-                            let node_ref = Arc::clone(node);
-                            let deadline = rpc_deadline(deadline_ms);
-                            tokio::spawn(async move {
-                                let _permits = (global_permit, peer_permit);
-                                let result = match timeout(deadline, reply_rx).await {
-                                    Ok(Ok(Ok((slot, payload)))) => {
-                                        RpcResult::Opaque { slot, payload }
-                                    }
-                                    Ok(Ok(Err(ClusterError::NotVoter(_)))) => {
-                                        not_voter_rpc_error(&node_ref, shard)
-                                    }
-                                    Ok(Ok(Err(ClusterError::AdmissionBackpressure))) => {
-                                        RpcResult::Error {
-                                            code: "backpressure".into(),
-                                            message: "admission queue saturated".into(),
-                                        }
-                                    }
-                                    Ok(Ok(Err(ClusterError::Overloaded))) => RpcResult::Error {
-                                        code: "overloaded".into(),
-                                        message: "shard pending queue or byte budget saturated"
-                                            .into(),
-                                    },
-                                    _ => RpcResult::Error {
-                                        code: "unknown".into(),
-                                        message: "quorum timeout".into(),
-                                    },
-                                };
-                                if matches!(&result, RpcResult::Error { code, .. } if code == "not_voter")
-                                {
-                                    let _ = send_frame_to_peer(
-                                        &node_ref,
-                                        from,
-                                        WireFrame::SwimGossip {
-                                            peers: node_ref.membership.snapshot(),
-                                            shard_voters: node_ref
-                                                .membership
-                                                .shard_voters_snapshot(),
-                                            leader_hints: known_leaders_snapshot(&node_ref),
-                                        },
-                                    )
-                                    .await;
-                                }
-                                let _ = send_frame_to_peer(
-                                    &node_ref,
-                                    from,
-                                    WireFrame::RpcResponse { req_id, result },
-                                )
-                                .await;
-                            });
-                            return;
-                        }
                         Err(mpsc::error::TrySendError::Full(ShardInput::Propose {
                             command: Command::OpaqueLog { namespace, payload },
-                            ..
+                            reply: ProposalReply::RemoteOpaque(remote),
                         })) => {
+                            let RemoteRpcReply {
+                                global_permit: gp,
+                                peer_permit: pp,
+                                ..
+                            } = *remote;
                             let body = RpcBody::ProposeOpaque {
                                 namespace,
                                 payload,
@@ -8216,30 +8279,22 @@ fn spawn_rpc_handler(
                             };
                             let node_ref = Arc::clone(node);
                             tokio::spawn(async move {
-                                let _permits = (global_permit, peer_permit);
+                                let _permits = (gp, pp);
                                 dispatch_rpc_task(&node_ref, from, req_id, shard, body).await;
                             });
                             return;
                         }
-                        Err(_) => {
-                            let node_ref = Arc::clone(node);
-                            tokio::spawn(async move {
-                                let _permits = (global_permit, peer_permit);
-                                let _ = send_frame_to_peer(
-                                    &node_ref,
-                                    from,
-                                    WireFrame::RpcResponse {
-                                        req_id,
-                                        result: RpcResult::Error {
-                                            code: "unknown".into(),
-                                            message: "shard stopped".into(),
-                                        },
-                                    },
-                                )
-                                .await;
+                        Err(mpsc::error::TrySendError::Closed(ShardInput::Propose {
+                            reply: ProposalReply::RemoteOpaque(remote),
+                            ..
+                        })) => {
+                            remote.deliver(RpcResult::Error {
+                                code: "unknown".into(),
+                                message: "shard stopped".into(),
                             });
                             return;
                         }
+                        Ok(()) | Err(_) => return,
                     }
                 }
             }

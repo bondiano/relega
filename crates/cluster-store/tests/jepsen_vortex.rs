@@ -2422,7 +2422,22 @@ async fn jepsen_helical_bitrot_wal_snap_group_wal_and_redb() {
         for (&id, (n, _)) in &nodes {
             for &(pid, addr) in &addrs {
                 if pid != id {
-                    n.connect_peer(pid, addr).await.expect("connect");
+                    let mut last_err = None;
+                    for _ in 0..3 {
+                        match n.connect_peer(pid, addr).await {
+                            Ok(()) => {
+                                last_err = None;
+                                break;
+                            }
+                            Err(err) => {
+                                last_err = Some(err);
+                                sleep(Duration::from_millis(50)).await;
+                            }
+                        }
+                    }
+                    if let Some(err) = last_err {
+                        panic!("connect {id}->{pid}: {err:?}");
+                    }
                 }
             }
         }

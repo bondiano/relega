@@ -1488,21 +1488,13 @@ pub struct StripedGroupWal {
 }
 
 impl StripedGroupWal {
-    /// Default stripe count: `min(available_parallelism, 4)` on Linux/Unix `NVMe` multi-queue
-    /// filesystems; `1` on macOS where APFS `F_FULLFSYNC` enforces a global drive cache barrier
-    /// so coalescing all shards into one group-commit stripe avoids N-way SSD barrier contention.
+    /// Default stripe count: `1` so all hosted shards coalesce into one `write_all` + one
+    /// hardware `fdatasync`/`F_FULLFSYNC` barrier instead of contending N-way on a single
+    /// filesystem journal (e.g. Linux ext4 JBD2 or macOS APFS drive cache). Deployments on
+    /// multi-device RAID/NVMe arrays can opt into `2..=8` stripes via `with_wal_stripes`.
     #[must_use]
-    pub fn default_stripes() -> usize {
-        #[cfg(target_os = "macos")]
-        {
-            1
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            thread::available_parallelism()
-                .map_or(2, usize::from)
-                .clamp(1, 4)
-        }
+    pub const fn default_stripes() -> usize {
+        1
     }
 
     /// True if any striped or legacy unstriped group WAL files exist for `node` in `dir`.
@@ -2044,11 +2036,11 @@ fn run_disk_pool_worker(
         if group_wal.is_some() && first_groupable && sync_jobs > 0 && sync_jobs < coalesce_target {
             let fsync_us = ewma_fsync_us.load(Ordering::Relaxed);
             let max_us = if fsync_us == 0 {
-                250
+                500
             } else {
-                (fsync_us / 4).clamp(60, 2_000)
+                fsync_us.saturating_mul(2).clamp(400, 2_000)
             };
-            let idle_us = (max_us / 3).clamp(30, 600);
+            let idle_us = (max_us / 3).clamp(120, 600);
             let deadline = Instant::now() + Duration::from_micros(max_us);
             let idle_gap = Duration::from_micros(idle_us);
             while sync_jobs < coalesce_target && batch.len() < MAX_DRAIN {
