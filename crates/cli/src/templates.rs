@@ -430,7 +430,10 @@ fn render_cargo_toml(opts: &ProjectOptions) -> String {
         "tokio = {{ version = \"1\", features = [\"macros\", \"rt-multi-thread\", \"signal\"] }}"
     );
     let _ = writeln!(out, "tracing = \"0.1\"");
-    let _ = writeln!(out, "tracing-subscriber = \"0.3\"");
+    let _ = writeln!(
+        out,
+        "tracing-subscriber = {{ version = \"0.3\", default-features = false, features = [\"fmt\", \"registry\"] }}"
+    );
     out
 }
 
@@ -1355,7 +1358,7 @@ use std::sync::Arc;
 use std::sync::atomic::{{AtomicUsize, Ordering}};
 
 use relega::agent::{{
-    AgentConfig, AgentTurnOutcome, DurableAgentRunner, GuardrailPipeline, LlmFuture, LlmProvider,
+    AgentConfig, DurableAgentRunner, GuardrailPipeline, LlmFuture, LlmProvider,
     LlmRequest, LlmResponse, OpenAiCompatProvider, PiiRedactionGuardrail,
     PromptInjectionGuardrail, ProviderError, TokenUsage, ToolRegistry,
 }};
@@ -1454,6 +1457,8 @@ async fn main() -> Result<(), Box<dyn Error>> {{
 
 #[cfg(test)]
 mod tests {{
+    use relega::agent::AgentTurnOutcome;
+
     use super::*;
 {sqlite_helpers}
     #[tokio::test]
