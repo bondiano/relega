@@ -76,10 +76,10 @@ const SINGLE_SHARD_COALESCE_MAX_US: u64 = 450;
 const SINGLE_SHARD_REMOTE_COALESCE_MIN_US: u64 = 250;
 const SINGLE_SHARD_REMOTE_COALESCE_MAX_US: u64 = 900;
 const REMOTE_FORWARD_BURST_WINDOW: Duration = Duration::from_millis(50);
-const MAX_FORWARD_BATCH: usize = 64;
+const MAX_FORWARD_BATCH: usize = 128;
 const MAX_FORWARD_BATCH_BYTES: usize = 128 * 1024;
 const MAX_FORWARD_IN_FLIGHT: usize = 4;
-const FORWARD_FAST_DISK_MAX_YIELDS: usize = 6;
+const FORWARD_FAST_DISK_MAX_YIELDS: usize = 8;
 const FORWARD_BATCH_COALESCE_US: u64 = 80;
 const FORWARD_BATCHER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const MULTI_SHARD_BATCH_WINDOW_MAX_US: u64 = 6_000;
@@ -4713,7 +4713,9 @@ async fn run_forward_batcher(
                             drain_ready_forward_items(&mut rx, &mut batch, &mut batch_bytes);
                         if added == 0 {
                             empty_yields += 1;
-                            if empty_yields >= 2 || (total_in_flight == 0 && batch.len() >= 16) {
+                            if empty_yields >= 3
+                                || (empty_yields >= 2 && total_in_flight == 0 && batch.len() >= 32)
+                            {
                                 break;
                             }
                         } else {
@@ -6263,18 +6265,18 @@ fn should_coalesce_small_batch(
     let fsync_us = node.disk_pool.ewma_fsync_us();
     let fast_disk = fsync_us > 0 && fsync_us < FAST_FSYNC_THRESHOLD_US;
     if node.group_wal.is_none() {
-        // On fast fdatasync/NVMe hosts (<2 ms), never sleep on Tokio's 1 ms timer wheel to
-        // re-coalesce an already-batched remote burst: launch immediately and let subsequent
-        // arrivals coalesce naturally while `has_pending_write()` is active.
-        if fast_disk && remote_burst_active {
-            return false;
-        }
         let slow_disk_remote = remote_burst_active && fsync_us >= FAST_FSYNC_THRESHOLD_US;
         let delay = if slow_disk_remote {
             Duration::from_micros((fsync_us / 2).clamp(
                 SINGLE_SHARD_REMOTE_COALESCE_MIN_US,
                 SINGLE_SHARD_REMOTE_COALESCE_MAX_US,
             ))
+        } else if fast_disk && remote_burst_active {
+            // Coalesce local + forwarded batches into full >=64-op Paxos slots instead of
+            // firing fragmented 15-40 op fsyncs; steady-state bursts wake immediately via
+            // `rx.recv()` when `admit_queue_ops >= immediate_threshold`, while tail batches
+            // flush cleanly on this short fallback deadline.
+            Duration::from_micros((fsync_us / 2).clamp(80, 250))
         } else if fsync_us == 0 {
             Duration::from_micros(80)
         } else {
@@ -6392,10 +6394,16 @@ fn launch_pipelined_proposals(
         let remote_burst_active = driver
             .last_remote_propose_at
             .is_some_and(|t| t.elapsed() < REMOTE_FORWARD_BURST_WINDOW);
-        let slow_disk_remote =
-            remote_burst_active && node.disk_pool.ewma_fsync_us() >= FAST_FSYNC_THRESHOLD_US;
+        let fsync_us = node.disk_pool.ewma_fsync_us();
+        let slow_disk_remote = remote_burst_active && fsync_us >= FAST_FSYNC_THRESHOLD_US;
+        let fast_disk_remote =
+            remote_burst_active && fsync_us > 0 && fsync_us < FAST_FSYNC_THRESHOLD_US;
         let immediate_threshold = if slow_disk_remote {
             MAX_GROUP_COMMIT_BATCH
+        } else if fast_disk_remote && node.group_wal.is_none() {
+            // Require >1/3 of a 128-op wave so local writers on the leader wait ~150 us for at
+            // least one follower batch to join before claiming a Paxos fsync slot.
+            64
         } else {
             BATCH_IMMEDIATE_THRESHOLD
         };
