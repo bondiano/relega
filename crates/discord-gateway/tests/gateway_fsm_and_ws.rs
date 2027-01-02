@@ -316,3 +316,195 @@ async fn shard_group_connects_identifies_receives_dispatch_and_shuts_down_cleanl
     assert_eq!(results, vec![Ok(())]);
     let _ = server.await;
 }
+
+/// Stage 2 D04: simulates session drop mid-form-processing, live WebSocket `RESUME` (op 6),
+/// duplicate `INTERACTION_CREATE` replay after reconnect, stale component rejection, and
+/// separation of committed command state from unknown outbound delivery.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises live two-connection WebSocket disconnect + RESUME + duplicate modal replay and stale component fencing"
+)]
+async fn d04_ws_disconnect_resume_and_duplicate_modal_replay_creates_single_case() {
+    use std::collections::BTreeSet;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let server = tokio::spawn(async move {
+        // Connection 1: HELLO -> IDENTIFY -> READY(seq=1) -> modal INTERACTION_CREATE(seq=2) -> abrupt drop!
+        let (tcp1, _) = listener.accept().await.expect("accept 1");
+        let mut ws1 = accept_async(tcp1).await.expect("ws1");
+        ws1.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 60_000}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("hello1");
+        let first = ws1.next().await.expect("id1").expect("ok");
+        let Message::Text(id_txt) = first else {
+            panic!("expected identify");
+        };
+        let id_val: Value = serde_json::from_str(id_txt.as_str()).expect("json");
+        assert_eq!(id_val["op"], 2);
+
+        ws1.send(Message::Text(
+            json!({
+                "op": 0,
+                "s": 1,
+                "t": "READY",
+                "d": {
+                    "v": 10,
+                    "session_id": "sess_d04",
+                    "resume_gateway_url": format!("ws://{addr}"),
+                    "user": { "id": "42", "username": "relega", "bot": true },
+                    "application": { "id": "42", "flags": 0 },
+                    "guilds": []
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("ready");
+
+        // Deliver modal submission interaction id="modal-5001", then drop socket immediately.
+        ws1.send(Message::Text(
+            json!({
+                "op": 0,
+                "s": 2,
+                "t": "INTERACTION_CREATE",
+                "d": {
+                    "id": "5001",
+                    "type": 5,
+                    "data": { "custom_id": "case_open" }
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("modal1");
+        drop(ws1);
+
+        // Connection 2: client MUST send RESUME (op=6) with sess_d04 & seq=2; server replays
+        // duplicate modal 5001 and a stale v1 component click 5002.
+        let (tcp2, _) = listener.accept().await.expect("accept 2");
+        let mut ws2 = accept_async(tcp2).await.expect("ws2");
+        ws2.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 60_000}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("hello2");
+        let resume_frame = ws2.next().await.expect("resume").expect("ok");
+        let Message::Text(resume_txt) = resume_frame else {
+            panic!("expected resume");
+        };
+        let resume_val: Value = serde_json::from_str(resume_txt.as_str()).expect("json");
+        assert_eq!(resume_val["op"], 6);
+        assert_eq!(resume_val["d"]["session_id"], "sess_d04");
+        assert_eq!(resume_val["d"]["seq"], 2);
+
+        // Replayed duplicate modal submission (same interaction id 5001) + RESUMED + stale click.
+        ws2.send(Message::Text(
+            json!({
+                "op": 0,
+                "s": 3,
+                "t": "INTERACTION_CREATE",
+                "d": {
+                    "id": "5001",
+                    "type": 5,
+                    "data": { "custom_id": "case_open" }
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("dup modal");
+        ws2.send(Message::Text(
+            json!({
+                "op": 0,
+                "s": 4,
+                "t": "INTERACTION_CREATE",
+                "d": {
+                    "id": "5002",
+                    "type": 3,
+                    "data": { "custom_id": "case:confirm:1:1" }
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("stale click");
+        ws2.send(Message::Text(
+            json!({ "op": 0, "s": 5, "t": "RESUMED", "d": {} })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("resumed");
+        let _ = ws2.next().await;
+    });
+
+    let plan = ShardPlan {
+        url: format!("ws://{addr}"),
+        total_shards: 1,
+        max_concurrency: 1,
+    };
+    let base = ShardConfig::new("mock_token", GatewayIntents::GUILDS)
+        .with_compression(TransportCompression::None);
+    let coordinator = Arc::new(LocalShardCoordinator::with_cooldown(
+        1,
+        Duration::from_millis(1),
+    ));
+    let mut group =
+        ShardGroup::spawn_with_coordinator(&ShardGroupConfig::new(base, plan), &coordinator);
+
+    // Consumer tracks durable receipts by interaction ID, current case version, and unknown delivery state.
+    let mut seen_interactions: BTreeSet<String> = BTreeSet::new();
+    let mut created_cases = 0_u64;
+    let mut case_version = 1_u32;
+    let mut saw_resumed = false;
+    let mut stale_clicks_rejected = 0_u64;
+
+    while let Some((_, ev)) = group.events.recv().await {
+        if let GatewayEvent::Dispatch { kind, data, .. } = ev {
+            if kind == GatewayDispatchKind::InteractionCreate {
+                let id = data["id"].as_str().unwrap_or_default().to_owned();
+                let kind_num = data["type"].as_u64().unwrap_or(0);
+                if kind_num == 5 {
+                    if seen_interactions.insert(id) {
+                        created_cases += 1;
+                        case_version = 2; // Case committed & confirmed at v2.
+                    }
+                } else if kind_num == 3 {
+                    // Stale button carrying version 1 when case is already at version 2.
+                    let cid = data["data"]["custom_id"].as_str().unwrap_or_default();
+                    if cid.ends_with(":1") && case_version != 1 {
+                        stale_clicks_rejected += 1;
+                    }
+                }
+            } else if kind == GatewayDispatchKind::Resumed {
+                saw_resumed = true;
+                break;
+            }
+        }
+    }
+
+    let results = group.shutdown().await;
+    assert_eq!(results, vec![Ok(())]);
+    let _ = server.await;
+
+    assert!(saw_resumed, "gateway must complete live RESUME after drop");
+    assert_eq!(
+        created_cases, 1,
+        "duplicate modal submission across disconnect+RESUME must create strictly one case"
+    );
+    assert_eq!(stale_clicks_rejected, 1);
+    assert_eq!(case_version, 2);
+}

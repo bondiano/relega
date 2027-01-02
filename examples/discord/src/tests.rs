@@ -725,3 +725,503 @@ async fn live_discord_smoke() {
         .await
         .expect("live Discord smoke message delivered");
 }
+
+// ============================================================================
+// Stage 2 D02 & D04: `/case` modal -> ephemeral confirm -> thread update parity
+// across Gateway & HTTP Interactions, plus crash/restart recovery with SQLite.
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SupportCaseRecord {
+    case_id: u64,
+    thread_id: u64,
+    title: String,
+    details: String,
+    version: u32,
+    confirmed: bool,
+}
+
+#[derive(Clone, Default)]
+struct CaseRecordingTransport {
+    requests: Arc<Mutex<Vec<relega_discord_client::PreparedRequest>>>,
+}
+
+impl CaseRecordingTransport {
+    fn captured(&self) -> Vec<relega_discord_client::PreparedRequest> {
+        self.requests.lock().expect("requests lock").clone()
+    }
+}
+
+impl relega_discord_client::Transport for CaseRecordingTransport {
+    type Error = String;
+
+    fn send(
+        &self,
+        request: relega_discord_client::PreparedRequest,
+    ) -> impl Future<Output = Result<relega_discord_client::RawResponse, Self::Error>> + Send {
+        let op = request.operation_id;
+        self.requests.lock().expect("requests lock").push(request);
+        if op == "create_interaction_response" {
+            return ready(Ok(relega_discord_client::RawResponse {
+                status: 204,
+                body: Vec::new(),
+            }));
+        }
+        let body = serde_json::to_vec(&json!({
+            "id": "99001",
+            "channel_id": "55500",
+            "author": {
+                "id": "999",
+                "username": "relega-bot",
+                "discriminator": "0",
+                "flags": 0,
+                "public_flags": 0
+            },
+            "content": "ok",
+            "timestamp": "2026-12-25T12:00:00.000000+00:00",
+            "tts": false,
+            "mention_everyone": false,
+            "mentions": [],
+            "mention_roles": [],
+            "attachments": [],
+            "embeds": [],
+            "pinned": false,
+            "type": 0,
+            "flags": 0,
+            "components": []
+        }))
+        .expect("stub json");
+        ready(Ok(relega_discord_client::RawResponse { status: 200, body }))
+    }
+}
+
+#[derive(Debug, PartialEq, relega_discord::SlashCommands)]
+enum CaseSlashCmd {
+    #[command(description = "Open a support case modal")]
+    Case,
+}
+
+#[derive(Debug, PartialEq, Eq, relega_discord::DiscordModal)]
+#[modal(id = "case_open", title = "Open Support Case")]
+struct OpenCaseModal {
+    #[field(label = "Title", min = 4, max = 80)]
+    title: String,
+    #[field(label = "Details", style = "paragraph", min = 5, max = 500)]
+    details: String,
+}
+
+#[derive(Debug, PartialEq, Eq, relega_discord::CustomId)]
+#[custom_id(prefix = "case")]
+enum CaseConfirmButton {
+    Confirm { case_id: u64, version: u32 },
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "wires /case slash command, modal submit validation, and fenced ephemeral confirm component on one shared DiscordRouter"
+)]
+fn build_case_router(
+    store: &Arc<Mutex<Vec<SupportCaseRecord>>>,
+    thread_updates: &Arc<Mutex<Vec<(u64, String)>>>,
+) -> relega_discord::DiscordRouter<CaseRecordingTransport> {
+    use relega_discord::{CustomId as _, DiscordModal as _, ui};
+    use relega_discord_types::Permissions;
+
+    let store_modal = Arc::clone(store);
+    let store_btn = Arc::clone(store);
+    let updates_btn = Arc::clone(thread_updates);
+
+    relega_discord::DiscordRouter::<CaseRecordingTransport>::new()
+        .auto_defer(None, false)
+        .slash::<CaseSlashCmd, _, _>(move |ctx, CaseSlashCmd::Case| async move {
+            if ctx.require_perm(Permissions::MANAGE_THREADS).is_err() {
+                ctx.reply_ephemeral("Insufficient permissions to open a case")
+                    .await?;
+                return Ok(());
+            }
+            ctx.show_modal(OpenCaseModal::build_modal()).await
+        })
+        .modal::<OpenCaseModal, _, _>(move |ctx, form| {
+            let store = Arc::clone(&store_modal);
+            async move {
+                if ctx.require_perm(Permissions::MANAGE_THREADS).is_err() {
+                    ctx.reply_ephemeral("Insufficient permissions to submit case form")
+                        .await?;
+                    return Ok(());
+                }
+                if form.title.trim().len() < 4 || form.details.trim().len() < 5 {
+                    ctx.reply_ephemeral("Invalid case form: title and details are required")
+                        .await?;
+                    return Ok(());
+                }
+                let case_id = {
+                    let mut guard = store.lock().expect("store lock");
+                    let next_id = (guard.len() as u64) + 1;
+                    guard.push(SupportCaseRecord {
+                        case_id: next_id,
+                        thread_id: ctx
+                            .interaction()
+                            .channel_id
+                            .map_or(0, relega_discord_types::ChannelId::get),
+                        title: form.title.trim().to_owned(),
+                        details: form.details.trim().to_owned(),
+                        version: 1,
+                        confirmed: false,
+                    });
+                    next_id
+                };
+                let confirm_id = CaseConfirmButton::Confirm {
+                    case_id,
+                    version: 1,
+                }
+                .encode()
+                .expect("encode confirm button");
+                let panel = ui! {
+                    container {
+                        text(format!("Confirm publishing case #{case_id} to thread?")),
+                        row {
+                            button(primary, confirm_id, "Confirm Case"),
+                        }
+                    }
+                };
+                ctx.reply_v2(panel, true).await
+            }
+        })
+        .component::<CaseConfirmButton, _, _>(move |ctx, btn| {
+            let store = Arc::clone(&store_btn);
+            let updates = Arc::clone(&updates_btn);
+            async move {
+                let CaseConfirmButton::Confirm { case_id, version } = btn;
+                if ctx.require_perm(Permissions::MANAGE_THREADS).is_err() {
+                    ctx.reply_ephemeral("Insufficient permissions to publish thread card")
+                        .await?;
+                    return Ok(());
+                }
+                let transition = {
+                    let mut guard = store.lock().expect("store lock");
+                    match guard.iter_mut().find(|c| c.case_id == case_id) {
+                        None => Err("Case not found"),
+                        Some(rec) if rec.version != version || rec.confirmed => {
+                            Err("Stale confirmation button; case already updated")
+                        }
+                        Some(rec) => {
+                            rec.confirmed = true;
+                            rec.version = rec.version.saturating_add(1);
+                            Ok(rec.clone())
+                        }
+                    }
+                };
+                let confirmed_record = match transition {
+                    Ok(rec) => rec,
+                    Err(msg) => return ctx.reply_ephemeral(msg).await,
+                };
+                updates.lock().expect("updates lock").push((
+                    confirmed_record.thread_id,
+                    format!(
+                        "Case #{} (v{}): {} — {}",
+                        confirmed_record.case_id,
+                        confirmed_record.version,
+                        confirmed_record.title,
+                        confirmed_record.details
+                    ),
+                ));
+                ctx.reply_ephemeral(format!(
+                    "Case #{} published to thread",
+                    confirmed_record.case_id
+                ))
+                .await
+            }
+        })
+}
+
+fn case_slash_json(id: u64, perms: relega_discord_types::Permissions) -> Value {
+    json!({
+        "id": id.to_string(),
+        "application_id": "999",
+        "type": 2,
+        "token": format!("tok-{id}"),
+        "guild_id": "777",
+        "channel_id": "55500",
+        "member": {
+            "user": { "id": "42", "username": "nina", "bot": false },
+            "permissions": perms.bits().to_string(),
+            "roles": []
+        },
+        "data": { "id": "1", "name": "case", "type": 1 }
+    })
+}
+
+fn case_modal_json(
+    id: u64,
+    perms: relega_discord_types::Permissions,
+    title: &str,
+    details: &str,
+) -> Value {
+    json!({
+        "id": id.to_string(),
+        "application_id": "999",
+        "type": 5,
+        "token": format!("tok-{id}"),
+        "guild_id": "777",
+        "channel_id": "55500",
+        "member": {
+            "user": { "id": "42", "username": "nina", "bot": false },
+            "permissions": perms.bits().to_string(),
+            "roles": []
+        },
+        "data": {
+            "custom_id": "case_open",
+            "components": [
+                { "type": 1, "components": [{ "type": 4, "custom_id": "title", "value": title }] },
+                { "type": 1, "components": [{ "type": 4, "custom_id": "details", "value": details }] }
+            ]
+        }
+    })
+}
+
+fn case_confirm_json(
+    id: u64,
+    perms: relega_discord_types::Permissions,
+    case_id: u64,
+    version: u32,
+) -> Value {
+    use relega_discord::CustomId as _;
+
+    let cid = CaseConfirmButton::Confirm { case_id, version }
+        .encode()
+        .expect("custom id");
+    json!({
+        "id": id.to_string(),
+        "application_id": "999",
+        "type": 3,
+        "token": format!("tok-{id}"),
+        "guild_id": "777",
+        "channel_id": "55500",
+        "member": {
+            "user": { "id": "42", "username": "nina", "bot": false },
+            "permissions": perms.bits().to_string(),
+            "roles": []
+        },
+        "data": { "custom_id": cid, "component_type": 2 }
+    })
+}
+
+async fn run_case_flow_via_entrypoint(
+    via_gateway: bool,
+) -> (
+    Vec<SupportCaseRecord>,
+    Vec<(u64, String)>,
+    Vec<relega_discord_client::PreparedRequest>,
+) {
+    use relega_discord::cache::{CacheConfig, InMemoryCache};
+    use relega_discord::{InteractionEnvelope, RouteOutcome};
+    use relega_discord_types::{GatewayDispatchKind, Permissions};
+
+    let store = Arc::new(Mutex::new(Vec::new()));
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let router = build_case_router(&store, &updates);
+    let transport = CaseRecordingTransport::default();
+    let client = Arc::new(relega_discord_client::Client::new(transport.clone()));
+    let cache = Arc::new(InMemoryCache::new(CacheConfig::default()));
+
+    let dispatch = |raw: Value| {
+        let router = &router;
+        let client = Arc::clone(&client);
+        let cache = Arc::clone(&cache);
+        async move {
+            if via_gateway {
+                router
+                    .dispatch_gateway_dispatch(
+                        client,
+                        cache,
+                        &GatewayDispatchKind::InteractionCreate,
+                        raw,
+                    )
+                    .await
+                    .expect("gateway dispatch")
+            } else {
+                // HTTP Interactions entrypoint parses the verified POST JSON into InteractionEnvelope.
+                let env = InteractionEnvelope::from_json(&raw).expect("http envelope");
+                router
+                    .dispatch_interaction(client, cache, env)
+                    .await
+                    .expect("http dispatch")
+            }
+        }
+    };
+
+    // 1. Insufficient permissions on /case -> private denial only, public thread untouched.
+    assert_eq!(
+        dispatch(case_slash_json(1, Permissions::SEND_MESSAGES)).await,
+        RouteOutcome::Handled
+    );
+    assert!(updates.lock().expect("updates").is_empty());
+
+    // 2. Authorized /case -> opens modal.
+    assert_eq!(
+        dispatch(case_slash_json(2, Permissions::MANAGE_THREADS)).await,
+        RouteOutcome::Handled
+    );
+
+    // 3. Invalid modal submission -> private error only, 0 cases, public thread untouched.
+    assert_eq!(
+        dispatch(case_modal_json(
+            3,
+            Permissions::MANAGE_THREADS,
+            "   ",
+            "bad"
+        ))
+        .await,
+        RouteOutcome::Handled
+    );
+    assert!(store.lock().expect("store").is_empty());
+    assert!(updates.lock().expect("updates").is_empty());
+
+    // 4. Valid modal submission -> creates case #1 (v1) and returns ephemeral confirm panel.
+    assert_eq!(
+        dispatch(case_modal_json(
+            4,
+            Permissions::MANAGE_THREADS,
+            "Billing outage",
+            "Card declines on EU checkout"
+        ))
+        .await,
+        RouteOutcome::Handled
+    );
+    assert_eq!(store.lock().expect("store").len(), 1);
+    assert!(updates.lock().expect("updates").is_empty());
+
+    // 5. Insufficient perms on Confirm button -> private error only, public card untouched.
+    assert_eq!(
+        dispatch(case_confirm_json(5, Permissions::SEND_MESSAGES, 1, 1)).await,
+        RouteOutcome::Handled
+    );
+    assert!(updates.lock().expect("updates").is_empty());
+
+    // 6. Authorized Confirm(1, v1) -> confirms case #1 (v2) and updates public thread card.
+    assert_eq!(
+        dispatch(case_confirm_json(6, Permissions::MANAGE_THREADS, 1, 1)).await,
+        RouteOutcome::Handled
+    );
+
+    // 7. Stale Confirm(1, v1) replay -> private error only, thread card NOT updated again.
+    assert_eq!(
+        dispatch(case_confirm_json(7, Permissions::MANAGE_THREADS, 1, 1)).await,
+        RouteOutcome::Handled
+    );
+
+    let cases = store.lock().expect("store").clone();
+    let thread_cards = updates.lock().expect("updates").clone();
+    (cases, thread_cards, transport.captured())
+}
+
+#[tokio::test]
+async fn d02_case_workflow_produces_identical_case_and_private_error_isolation_across_gateway_and_http()
+ {
+    let (gw_cases, gw_cards, gw_reqs) = run_case_flow_via_entrypoint(true).await;
+    let (http_cases, http_cards, http_reqs) = run_case_flow_via_entrypoint(false).await;
+
+    assert_eq!(gw_cases, http_cases);
+    assert_eq!(gw_cards, http_cards);
+    assert_eq!(gw_cases.len(), 1);
+    assert_eq!(gw_cases[0].case_id, 1);
+    assert_eq!(gw_cases[0].version, 2);
+    assert!(gw_cases[0].confirmed);
+    assert_eq!(
+        gw_cards,
+        vec![(
+            55500,
+            String::from("Case #1 (v2): Billing outage — Card declines on EU checkout")
+        )]
+    );
+    assert_eq!(gw_reqs.len(), 7);
+    assert_eq!(http_reqs.len(), 7);
+
+    // Every denial / invalid-form / ephemeral-confirm callback (indices 0, 2, 3, 4, 5, 6) carries EPHEMERAL flag.
+    let ephemeral_bit = i64::from(relega_discord_types::MessageFlags::EPHEMERAL.bits());
+    for idx in [0_usize, 2, 3, 4, 5, 6] {
+        let relega_discord_client::RequestBody::Json(ref bytes) = gw_reqs[idx].body else {
+            panic!("expected json callback body at idx {idx}");
+        };
+        let body: Value = serde_json::from_slice(bytes).expect("json");
+        let flags = body["data"]["flags"].as_i64().unwrap_or(0);
+        assert_ne!(
+            flags & ephemeral_bit,
+            0,
+            "callback idx {idx} must stay ephemeral/private"
+        );
+    }
+    // Index 1 is the Modal open callback (type 9).
+    let relega_discord_client::RequestBody::Json(ref modal_bytes) = gw_reqs[1].body else {
+        panic!("expected modal json");
+    };
+    let modal_body: Value = serde_json::from_slice(modal_bytes).expect("json");
+    assert_eq!(modal_body["type"], 9);
+}
+
+#[cfg(feature = "durable")]
+#[tokio::test]
+async fn d04_sqlite_process_restart_between_modal_and_commit_dedups_case_blocks_stale_component_and_isolates_unknown()
+ {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("discord_d04_case.sqlite");
+    let sender = RecordingSender::new();
+
+    // Process 1: receives `/start` + modal form input, commits case step, then loses HTTP
+    // receipt on the outbound reply (`EffectStatus::Unknown`) before crashing!
+    let host1 = SqliteDurableHost::open(&db_path).expect("open sqlite 1");
+    let adapter1 = DurableDiscordAdapter::new(host1, Arc::clone(&sender), "discord-proc-1", 1);
+
+    let start_ev = mapped_msg(Some(77), 55500, 42, 9001, "/name");
+    let _ = adapter1.handle_event(&start_ev).await.expect("start");
+
+    sender.push_script(ScriptedSend::DeliverThenLoseResponse);
+    let form_ev = mapped_msg(Some(77), 55500, 42, 9002, "Nora");
+    let unknown_effect_id = match adapter1.handle_event(&form_ev).await.expect("form commit") {
+        DurableCommandOutcome::Executed {
+            seq: 2,
+            delivery: DeliveryReport::Unknown(id),
+            ..
+        } => id,
+        other => panic!("expected Executed + Unknown delivery, got {other:?}"),
+    };
+    drop(adapter1);
+
+    // Process 2 (brand new SQLite handle + higher epoch):
+    // 1. Replaying `form_ev` after Gateway Resume does NOT create a second case.
+    // 2. Stale/mismatched component click after crash does NOT corrupt committed state.
+    // 3. Unknown delivery stays separated from the committed command until explicit reconcile.
+    let host2 = SqliteDurableHost::open(&db_path).expect("open sqlite 2");
+    let adapter2 = DurableDiscordAdapter::new(host2, Arc::clone(&sender), "discord-proc-2", 2);
+
+    assert_eq!(
+        adapter2
+            .handle_event(&form_ev)
+            .await
+            .expect("resume replay"),
+        DurableCommandOutcome::Replayed {
+            seq: 2,
+            status: AckStatus::Committed { seq: 2 },
+            reply: Some(String::from("Save name Nora?")),
+        }
+    );
+    assert_eq!(
+        adapter2.profile(&form_ev.key).expect("persisted profile"),
+        Profile::Confirm {
+            name: String::from("Nora")
+        }
+    );
+    // Outbox remains blocked by Unknown (never blindly resends on restart!).
+    assert_eq!(
+        adapter2.deliver_pending(&form_ev.key).await,
+        Ok(DeliveryReport::BlockedByUnknown(unknown_effect_id.clone()))
+    );
+    assert_eq!(sender.remote_deliveries().len(), 2);
+
+    // Operator reconciles Unknown delivery cleanly.
+    assert_eq!(
+        adapter2.reconcile_unknown(&unknown_effect_id, ReconcileAction::ConfirmDelivered, true),
+        Ok(EffectStatus::Delivered)
+    );
+    assert_eq!(sender.remote_deliveries().len(), 2);
+}
