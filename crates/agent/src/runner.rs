@@ -435,6 +435,14 @@ pub enum AgentError {
     /// No pending HITL approval matched the supplied `approval_id`.
     #[error("pending HITL approval `{0}` not found")]
     ApprovalNotFound(String),
+    /// Pending HITL approval deadline elapsed before a decision was recorded.
+    #[error("HITL approval `{approval_id}` expired at {expires_at_ms} ms")]
+    ApprovalExpired {
+        /// Approval ID.
+        approval_id: String,
+        /// Expiration deadline (epoch ms).
+        expires_at_ms: u64,
+    },
     /// Approver was not authorized by `ApprovalTarget`.
     #[error("user `{actor}` is not authorized to decide HITL approval `{approval_id}`")]
     UnauthorizedApprover {
@@ -1323,6 +1331,16 @@ where
 
         let decider = actor_peer.user.canonical_id();
         let now = now_epoch_ms();
+        if pending.expires_at_ms > 0 && now >= pending.expires_at_ms {
+            let expires_at_ms = pending.expires_at_ms;
+            let expired_id = pending.approval_id.clone();
+            self.persist_expired_approval(&address, &mut env, &mut state, pending, now)
+                .await?;
+            return Err(AgentError::ApprovalExpired {
+                approval_id: expired_id,
+                expires_at_ms,
+            });
+        }
         let awk_id = AwakeableId::new(pending.awakeable_id.clone());
         pending.revision = pending.revision.saturating_add(1);
         pending.decided_by = Some(decider.clone());
@@ -1432,6 +1450,16 @@ where
             return Err(AgentError::ApprovalNotFound(approval_id.to_owned()));
         }
         let now = now_epoch_ms();
+        if pending.expires_at_ms > 0 && now >= pending.expires_at_ms {
+            let expires_at_ms = pending.expires_at_ms;
+            let expired_id = pending.approval_id.clone();
+            self.persist_expired_approval(&address, &mut env, &mut state, pending, now)
+                .await?;
+            return Err(AgentError::ApprovalExpired {
+                approval_id: expired_id,
+                expires_at_ms,
+            });
+        }
         let awk_id = AwakeableId::new(pending.awakeable_id.clone());
         pending.revision = pending.revision.saturating_add(1);
         pending.decided_by = Some(operator_id.to_owned());
@@ -1564,6 +1592,99 @@ where
             return Ok(None);
         };
         Ok(Some(serde_json::from_value(env.state_json)?))
+    }
+
+    /// Scan durable storage for persisted `agent:*` runs, expire any overdue pending HITL
+    /// approvals without executing their gated tools, and hydrate [`AgentTelemetryRegistry`] so
+    /// `relega-inspect` / `relega-observer` operators can discover suspended runs after restart
+    /// without knowing `run_id`.
+    pub async fn recover_persisted_runs(&self) -> Result<Vec<AgentRunSnapshot>, AgentError> {
+        let addresses = self.host.list_actor_addresses("agent:").await?;
+        let now = now_epoch_ms();
+        let mut recovered = Vec::with_capacity(addresses.len());
+        for address in addresses {
+            let Some(mut env) = self.load_envelope(&address).await? else {
+                continue;
+            };
+            let Ok(mut state) = serde_json::from_value::<AgentRunState>(env.state_json.clone())
+            else {
+                continue;
+            };
+            let mut expired_now = false;
+            if let Some(pending) = state.pending_approval.take() {
+                if pending.status == ApprovalStatus::Pending
+                    && pending.expires_at_ms > 0
+                    && now >= pending.expires_at_ms
+                {
+                    self.persist_expired_approval(&address, &mut env, &mut state, pending, now)
+                        .await?;
+                    expired_now = true;
+                } else {
+                    state.pending_approval = Some(pending);
+                }
+            }
+            let existing = self.telemetry.get_run(&state.run_id);
+            let should_record = match existing {
+                None => true,
+                Some(prev) => {
+                    expired_now
+                        || prev.status != AgentRunStatus::Running
+                        || state.usage.steps > prev.steps
+                }
+            };
+            if should_record {
+                self.telemetry.record_run(&state, &self.config.budget);
+            }
+            if let Some(snap) = self.telemetry.get_run(&state.run_id) {
+                recovered.push(snap);
+            }
+        }
+        Ok(recovered)
+    }
+
+    async fn persist_expired_approval(
+        &self,
+        address: &str,
+        env: &mut DurableExecutionEnvelope,
+        state: &mut AgentRunState,
+        mut pending: PendingApproval,
+        now: u64,
+    ) -> Result<PendingApproval, AgentError> {
+        let awk_id = AwakeableId::new(pending.awakeable_id.clone());
+        pending.revision = pending.revision.saturating_add(1);
+        pending.status = ApprovalStatus::TimedOut;
+        pending.decided_by = Some(String::from("system:timeout"));
+        pending.decision_note = Some(String::from("Approval expired before operator decision"));
+        let _ = env
+            .awakeables
+            .reject(&awk_id, String::from("HITL approval timed out"), true, now);
+        state.trace.push(AgentStepTrace {
+            step_id: pending.step_id.clone(),
+            kind: String::from("hitl"),
+            summary: format!("HITL {} -> TimedOut (expired)", pending.tool_name),
+            status: String::from("timed_out"),
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_microdollars: 0,
+            latency_ms: 0,
+        });
+        let updated = pending.clone();
+        let reason = format!(
+            "HITL approval `{}` expired before decision",
+            updated.approval_id
+        );
+        state.pending_approval = Some(pending);
+        state.status = AgentRunStatus::Failed;
+        state.last_error = Some(reason.clone());
+        env.status = ExecutionStatus::Failed(reason);
+        env.active_schedule_id = None;
+        env.save_state(state)?;
+        let cancel_timer = vec![ScheduleOp::Cancel {
+            schedule_id: format!("hitl_timeout:{}", updated.approval_id),
+        }];
+        self.persist_envelope(address, state, env, cancel_timer)
+            .await?;
+        Ok(updated)
     }
 
     /// Time-Travel Fork & Replay: create a brand-new immutable branch run preserving

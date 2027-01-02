@@ -106,6 +106,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         mcp_token,
         mcp_allow_mutations,
     )?);
+    let recovered = platform.agent.recover_persisted_runs().await?;
+    let pending_hitl = recovered
+        .iter()
+        .filter(|run| run.pending_approval.is_some())
+        .count();
+    info!(
+        recovered_runs = recovered.len(),
+        pending_hitl, "Restored durable agent runs into Inspect telemetry"
+    );
 
     let inspect_handle = platform.inspect_host.spawn_tcp(inspect_addr).await?;
     let app = build_http_router(Arc::clone(&platform));
