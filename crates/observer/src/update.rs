@@ -5,6 +5,9 @@
 use std::path::PathBuf;
 
 use relega_inspect_wire::wire::PatchMode;
+use relega_inspect_wire::{
+    IncidentExport, ReproducerGenerationError, generate_observer_rust_reproducer,
+};
 use relega_storage::{ReconcileAction, UnknownEffectInfo};
 use serde_json::Value;
 
@@ -1455,6 +1458,29 @@ fn open_reproducer(model: &mut Model) {
         code: detail.reproducer_rust.clone(),
         scroll: Cursor::default(),
     });
+}
+
+/// Open an Observer modal with a generated zero-network Rust test for a versioned
+/// [`IncidentExport`] (`X11`), or surface explicit missing fields/dependencies when
+/// the incident record is incomplete instead of producing a misleading empty test.
+pub fn open_incident_reproducer(
+    model: &mut Model,
+    export: &IncidentExport,
+) -> Result<(), ReproducerGenerationError> {
+    match generate_observer_rust_reproducer(export) {
+        Ok(code) => {
+            model.modal = Some(Modal::Reproducer {
+                title: format!("Incident Reproducer — {}", export.incident_id),
+                code,
+                scroll: Cursor::default(),
+            });
+            Ok(())
+        }
+        Err(err) => {
+            model.set_toast(format!("Incident reproducer refused: {err}"), Tone::Error);
+            Err(err)
+        }
+    }
 }
 
 fn prompt_reset_state(model: &mut Model) {

@@ -5,6 +5,8 @@
 //! per-node clock offsets, quorum `ReadIndex` driving, and crashes.
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::mem;
 
@@ -764,6 +766,358 @@ impl Network {
     fn enqueue(&mut self, at: u64, job: (ShardId, Job)) {
         self.order = self.order.checked_add(1).expect("event ID exhausted");
         self.queue.insert((at, self.order), job);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// X09: Seeded application-level failure simulator (`#![no_std]` + `alloc`)
+// ---------------------------------------------------------------------------
+
+/// Deterministic 64-bit simulation seed driving reproducible fault injection (`X09`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AppSimSeed(pub u64);
+
+impl AppSimSeed {
+    /// Format a canonical hex seed token (`0x0123456789abcdef`).
+    #[must_use]
+    pub fn to_hex(self) -> String {
+        format!("0x{:016x}", self.0)
+    }
+
+    /// Format a copy-pasteable `cargo test` rerun command pinning this exact seed.
+    #[must_use]
+    pub fn rerun_command(self, test_filter: &str) -> String {
+        format!(
+            "RELEGA_SIM_SEED={} cargo test {test_filter} -- --nocapture",
+            self.to_hex()
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    const fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    const fn next_bps(&mut self) -> u16 {
+        (self.next_u64() % 10_000) as u16
+    }
+
+    const fn next_inclusive(&mut self, min: u64, max: u64) -> u64 {
+        if max <= min {
+            return min;
+        }
+        let span = max - min;
+        if span == u64::MAX {
+            return self.next_u64();
+        }
+        min + (self.next_u64() % (span + 1))
+    }
+}
+
+/// Fault injection probabilities and delay bounds for [`SeededAppSimulator`] (`X09`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppFaultSchedule {
+    /// Basis points (`0..=10_000`) probability that a submitted request is delivered twice
+    /// with independent seeded jitter.
+    pub duplicate_bps: u16,
+    /// Basis points (`0..=10_000`) probability that the handler's reply is lost in transit
+    /// after execution (creating an ambiguous outcome for the caller).
+    pub drop_reply_bps: u16,
+    /// Minimum delivery delay in logical milliseconds.
+    pub min_delay_ms: u64,
+    /// Maximum delivery delay in logical milliseconds.
+    pub max_delay_ms: u64,
+}
+
+impl Default for AppFaultSchedule {
+    fn default() -> Self {
+        Self {
+            duplicate_bps: 0,
+            drop_reply_bps: 0,
+            min_delay_ms: 1,
+            max_delay_ms: 1,
+        }
+    }
+}
+
+/// One scheduled delivery delivered to an application handler inside [`SeededAppSimulator`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppDelivery<Req> {
+    /// Monotonic delivery sequence number assigned by the simulator.
+    pub delivery_seq: u64,
+    /// Caller-supplied logical command ID (identical across injected duplicates).
+    pub command_id: u64,
+    /// Originating node ID.
+    pub from_node: NodeId,
+    /// Target owner node ID.
+    pub to_node: NodeId,
+    /// Logical clock timestamp (ms) at delivery time.
+    pub clock_ms: u64,
+    /// `true` when this delivery is an injected duplicate of an earlier submission.
+    pub is_duplicate: bool,
+    /// Application command payload.
+    pub payload: Req,
+}
+
+/// Observed outcome of one simulated delivery (`X09`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppReplyOutcome<Rep> {
+    /// Handler ran and its reply reached the caller.
+    Delivered(Rep),
+    /// Handler ran on the owner node, but the reply packet was dropped before reaching the caller.
+    DroppedReply {
+        /// Actual authoritative reply produced on the owner node before the wire drop.
+        actual: Rep,
+    },
+    /// Delivery was blocked by an active node partition or directional link cut (handler did not run).
+    Partitioned,
+}
+
+/// Trace entry recorded for every processed delivery in [`AppSimReport`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppSimDecisionRecord<Req, Rep> {
+    /// Exact delivery metadata and payload.
+    pub delivery: AppDelivery<Req>,
+    /// Observed outcome (delivered, dropped reply, or partitioned).
+    pub outcome: AppReplyOutcome<Rep>,
+}
+
+/// Deterministic execution report emitted by [`SeededAppSimulator::drain_with`] (`X09`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppSimReport<Req, Rep> {
+    /// Seed that produced this exact execution trace.
+    pub seed: AppSimSeed,
+    /// Final logical clock timestamp (ms).
+    pub final_clock_ms: u64,
+    /// Ordered trace of every processed delivery and decision outcome.
+    pub records: Vec<AppSimDecisionRecord<Req, Rep>>,
+    /// Count of injected duplicate deliveries executed.
+    pub duplicates_injected: usize,
+    /// Count of replies dropped in transit after handler execution.
+    pub replies_dropped: usize,
+    /// Count of deliveries blocked by network partitions.
+    pub partitioned_drops: usize,
+}
+
+impl<Req, Rep> AppSimReport<Req, Rep> {
+    /// Format a reproducible rerun command with the exact seed for diagnostics and CI failure output.
+    #[must_use]
+    pub fn rerun_command(&self, test_filter: &str) -> String {
+        self.seed.rerun_command(test_filter)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct QueuedDelivery<Req> {
+    command_id: u64,
+    from_node: NodeId,
+    to_node: NodeId,
+    is_duplicate: bool,
+    payload: Req,
+}
+
+/// Seeded discrete-event simulator for application-level failure scenarios (`X09`):
+/// controls logical clocks, node partitions, directional link cuts, duplicate deliveries,
+/// jittered message delays, and dropped replies with 100% deterministic replay for a given seed.
+pub struct SeededAppSimulator<Req> {
+    seed: AppSimSeed,
+    rng: SplitMix64,
+    schedule: AppFaultSchedule,
+    now_ms: u64,
+    next_order: u64,
+    next_delivery_seq: u64,
+    partitioned_nodes: BTreeSet<NodeId>,
+    blocked_links: BTreeSet<(NodeId, NodeId)>,
+    queue: BTreeMap<(u64, u64), QueuedDelivery<Req>>,
+}
+
+impl<Req: Clone> SeededAppSimulator<Req> {
+    /// Construct a new simulator starting at `start_clock_ms` with `seed` and `schedule`.
+    #[must_use]
+    pub const fn new(seed: AppSimSeed, start_clock_ms: u64, schedule: AppFaultSchedule) -> Self {
+        Self {
+            seed,
+            rng: SplitMix64::new(seed.0),
+            schedule,
+            now_ms: start_clock_ms,
+            next_order: 0,
+            next_delivery_seq: 0,
+            partitioned_nodes: BTreeSet::new(),
+            blocked_links: BTreeSet::new(),
+            queue: BTreeMap::new(),
+        }
+    }
+
+    /// Return the simulation seed.
+    #[must_use]
+    pub const fn seed(&self) -> AppSimSeed {
+        self.seed
+    }
+
+    /// Current deterministic logical clock in milliseconds.
+    #[must_use]
+    pub const fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    /// Advance the logical clock by `delta_ms`.
+    pub const fn advance_clock_ms(&mut self, delta_ms: u64) -> u64 {
+        self.now_ms = self.now_ms.saturating_add(delta_ms);
+        self.now_ms
+    }
+
+    /// Isolate `node` from all peers until [`Self::heal_node`] is called.
+    pub fn partition_node(&mut self, node: NodeId) {
+        self.partitioned_nodes.insert(node);
+    }
+
+    /// Heal isolation of `node`.
+    pub fn heal_node(&mut self, node: NodeId) {
+        self.partitioned_nodes.remove(&node);
+    }
+
+    /// Cut directional traffic `from -> to` until [`Self::unblock_link`] is called.
+    pub fn block_link(&mut self, from: NodeId, to: NodeId) {
+        self.blocked_links.insert((from, to));
+    }
+
+    /// Restore directional traffic `from -> to`.
+    pub fn unblock_link(&mut self, from: NodeId, to: NodeId) {
+        self.blocked_links.remove(&(from, to));
+    }
+
+    /// Enqueue a request from `from_node` to `to_node` with seeded delay and optional duplicate.
+    pub fn submit(&mut self, from_node: NodeId, to_node: NodeId, command_id: u64, payload: Req) {
+        let delay = self
+            .rng
+            .next_inclusive(self.schedule.min_delay_ms, self.schedule.max_delay_ms);
+        let at = self.now_ms.saturating_add(delay);
+        self.enqueue_item(
+            at,
+            QueuedDelivery {
+                command_id,
+                from_node,
+                to_node,
+                is_duplicate: false,
+                payload: payload.clone(),
+            },
+        );
+        if self.rng.next_bps() < self.schedule.duplicate_bps {
+            let dup_delay = self
+                .rng
+                .next_inclusive(self.schedule.min_delay_ms, self.schedule.max_delay_ms);
+            let dup_at = self.now_ms.saturating_add(dup_delay);
+            self.enqueue_item(
+                dup_at,
+                QueuedDelivery {
+                    command_id,
+                    from_node,
+                    to_node,
+                    is_duplicate: true,
+                    payload,
+                },
+            );
+        }
+    }
+
+    /// Enqueue a request scheduled for an exact future timestamp `deliver_at_ms` (e.g. a timer).
+    pub fn schedule_at(
+        &mut self,
+        deliver_at_ms: u64,
+        from_node: NodeId,
+        to_node: NodeId,
+        command_id: u64,
+        payload: Req,
+    ) {
+        let at = deliver_at_ms.max(self.now_ms);
+        self.enqueue_item(
+            at,
+            QueuedDelivery {
+                command_id,
+                from_node,
+                to_node,
+                is_duplicate: false,
+                payload,
+            },
+        );
+    }
+
+    /// Drain all currently queued events in deterministic `(timestamp, order)` sequence,
+    /// invoking `handler` for every non-partitioned delivery and recording every decision.
+    pub fn drain_with<Rep, F>(&mut self, mut handler: F) -> AppSimReport<Req, Rep>
+    where
+        F: FnMut(&AppDelivery<Req>) -> Rep,
+    {
+        let mut records = Vec::new();
+        let mut duplicates_injected = 0_usize;
+        let mut replies_dropped = 0_usize;
+        let mut partitioned_drops = 0_usize;
+
+        while let Some(((deliver_at, _), queued)) = self.queue.pop_first() {
+            if deliver_at > self.now_ms {
+                self.now_ms = deliver_at;
+            }
+            self.next_delivery_seq = self.next_delivery_seq.saturating_add(1);
+            let delivery = AppDelivery {
+                delivery_seq: self.next_delivery_seq,
+                command_id: queued.command_id,
+                from_node: queued.from_node,
+                to_node: queued.to_node,
+                clock_ms: self.now_ms,
+                is_duplicate: queued.is_duplicate,
+                payload: queued.payload,
+            };
+            if delivery.is_duplicate {
+                duplicates_injected = duplicates_injected.saturating_add(1);
+            }
+
+            let blocked = delivery.from_node != delivery.to_node
+                && (self.partitioned_nodes.contains(&delivery.from_node)
+                    || self.partitioned_nodes.contains(&delivery.to_node)
+                    || self
+                        .blocked_links
+                        .contains(&(delivery.from_node, delivery.to_node)));
+
+            let outcome = if blocked {
+                partitioned_drops = partitioned_drops.saturating_add(1);
+                AppReplyOutcome::Partitioned
+            } else {
+                let rep = handler(&delivery);
+                if self.rng.next_bps() < self.schedule.drop_reply_bps {
+                    replies_dropped = replies_dropped.saturating_add(1);
+                    AppReplyOutcome::DroppedReply { actual: rep }
+                } else {
+                    AppReplyOutcome::Delivered(rep)
+                }
+            };
+            records.push(AppSimDecisionRecord { delivery, outcome });
+        }
+
+        AppSimReport {
+            seed: self.seed,
+            final_clock_ms: self.now_ms,
+            records,
+            duplicates_injected,
+            replies_dropped,
+            partitioned_drops,
+        }
+    }
+
+    fn enqueue_item(&mut self, at: u64, item: QueuedDelivery<Req>) {
+        self.next_order = self.next_order.saturating_add(1);
+        self.queue.insert((at, self.next_order), item);
     }
 }
 
