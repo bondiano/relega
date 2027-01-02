@@ -46,7 +46,7 @@ pub use command::{
     SlashCommands, SlashOptionChoice, SlashOptionSpec, SlashOptionType, SlashSubCommands,
     sync_commands,
 };
-pub use ctx::{Ctx, CtxError, ReplyOptions};
+pub use ctx::{Ctx, CtxError, DEFAULT_AUTO_DEFER_AFTER, HARD_INTERACTION_DEADLINE, ReplyOptions};
 pub use custom_id::{CustomId, CustomIdError, FencedCustomId};
 pub use entitlements::{
     Entitled, EntitlementCache, EntitlementInfo, MissingEntitlement, Sku, SkuId, check_entitlement,
@@ -55,7 +55,10 @@ pub use hybrid::{
     HybridConfig, HybridCtx, HybridOrigin, PrefixContext, PrefixInvocation, PrefixToken,
     format_command_usage, parse_prefix_command, tokenize_prefix_args,
 };
-pub use interaction::{AckState, Grant, InteractionEnvelope, InteractionKind, MissingPermission};
+pub use interaction::{
+    AckState, Grant, InteractionAckMetrics, InteractionAckMetricsSnapshot, InteractionEnvelope,
+    InteractionKind, MissingPermission,
+};
 pub use markdown::{TimestampStyle, escape_markdown, split_message};
 pub use modal::{DiscordModal, ModalDecodeError, ModalFieldParse};
 pub use polls::{PollAnswerDraft, PollBuildError, PollBuilder, PollEmojiDraft};

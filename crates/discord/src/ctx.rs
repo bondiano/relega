@@ -2,6 +2,7 @@
 //! Components V2 & Modals V2 reply helpers, and [`Grant`] permission checks.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use relega_discord_cache::InMemoryCache;
@@ -22,19 +23,68 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep_until};
 
 use crate::command::SlashOptionChoice;
 use crate::entitlements::{
     Entitled, EntitlementCache, EntitlementInfo, MissingEntitlement, Sku, check_entitlement,
 };
 use crate::interaction::{
-    AckState, Grant, InteractionEnvelope, InteractionKind, MissingPermission,
+    AckState, Grant, InteractionAckMetrics, InteractionEnvelope, InteractionKind, MissingPermission,
 };
 
 /// Default watchdog threshold (2.2s) ensuring every interaction is acknowledged well inside
 /// Discord's hard 3,000ms deadline.
 pub const DEFAULT_AUTO_DEFER_AFTER: Duration = Duration::from_millis(2_200);
+
+/// Discord's hard initial interaction acknowledgement deadline (3,000ms).
+pub const HARD_INTERACTION_DEADLINE: Duration = Duration::from_millis(3_000);
+
+const DISCORD_ERR_UNKNOWN_INTERACTION: i64 = 10_062;
+const DISCORD_ERR_ALREADY_ACKNOWLEDGED: i64 = 40_060;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitialAckFailure {
+    /// Failed before the HTTP request ever left this process (e.g. JSON encode).
+    PreSend,
+    /// HTTP receipt lost (transport drop/timeout, decode failure, or 5xx ambiguity).
+    Unknown,
+    /// Discord explicitly reported the interaction was already acknowledged (code `40060`).
+    AlreadyAcknowledged,
+    /// Discord explicitly reported the interaction token expired (`10062`).
+    ExpiredToken,
+    /// Discord explicitly rejected the payload with a non-5xx client error.
+    DefiniteRejection,
+}
+
+const fn classify_initial_ack_error<E>(err: &ClientError<E>) -> InitialAckFailure {
+    match err {
+        ClientError::Encode(_) => InitialAckFailure::PreSend,
+        ClientError::Api(api) => match api.code {
+            Some(DISCORD_ERR_ALREADY_ACKNOWLEDGED) => InitialAckFailure::AlreadyAcknowledged,
+            Some(DISCORD_ERR_UNKNOWN_INTERACTION) => InitialAckFailure::ExpiredToken,
+            _ if api.status >= 500 => InitialAckFailure::Unknown,
+            _ => InitialAckFailure::DefiniteRejection,
+        },
+        _ => InitialAckFailure::Unknown,
+    }
+}
+
+fn record_missed_deadline_if_overdue(
+    created_at: Instant,
+    recorded: &AtomicBool,
+    metrics: &InteractionAckMetrics,
+) {
+    if created_at.elapsed() >= HARD_INTERACTION_DEADLINE && !recorded.swap(true, Ordering::AcqRel) {
+        metrics.record_missed_deadline();
+    }
+}
+
+fn record_missed_deadline_now(recorded: &AtomicBool, metrics: &InteractionAckMetrics) {
+    if !recorded.swap(true, Ordering::AcqRel) {
+        metrics.record_missed_deadline();
+    }
+}
 
 /// Reply configuration flags (ephemeral visibility, embeds, files).
 #[derive(Clone, Debug, Default)]
@@ -66,6 +116,10 @@ pub enum CtxError<E> {
     /// Modal cannot be shown after the interaction was already deferred or acknowledged.
     #[error("cannot show a modal after the interaction has already been acknowledged")]
     AlreadyAcknowledged,
+    /// Initial callback left the process without an authoritative HTTP receipt; refusing
+    /// duplicate initial responses so callers can handle the ambiguous outcome explicitly.
+    #[error("initial interaction ACK outcome is unknown; refusing duplicate callback")]
+    AckUnknown,
 }
 
 /// Ergonomic handler context for one Discord interaction turn.
@@ -80,6 +134,9 @@ pub struct Ctx<T: Transport> {
     interaction: InteractionEnvelope,
     ack: Arc<Mutex<AckState>>,
     watchdog: Mutex<Option<JoinHandle<()>>>,
+    created_at: Instant,
+    missed_deadline_recorded: Arc<AtomicBool>,
+    metrics: Arc<InteractionAckMetrics>,
 }
 
 impl<T: Transport + 'static> Ctx<T> {
@@ -90,10 +147,11 @@ impl<T: Transport + 'static> Ctx<T> {
         cache: Arc<InMemoryCache>,
         interaction: InteractionEnvelope,
     ) -> Self {
-        Self::with_entitlements(
+        Self::with_entitlements_and_metrics(
             client,
             cache,
             Arc::new(EntitlementCache::new()),
+            Arc::new(InteractionAckMetrics::new()),
             interaction,
         )
     }
@@ -106,6 +164,25 @@ impl<T: Transport + 'static> Ctx<T> {
         entitlements: Arc<EntitlementCache>,
         interaction: InteractionEnvelope,
     ) -> Self {
+        Self::with_entitlements_and_metrics(
+            client,
+            cache,
+            entitlements,
+            Arc::new(InteractionAckMetrics::new()),
+            interaction,
+        )
+    }
+
+    /// Construct a new interaction context backed by a shared [`EntitlementCache`] and
+    /// [`InteractionAckMetrics`].
+    #[must_use]
+    pub fn with_entitlements_and_metrics(
+        client: Arc<Client<T>>,
+        cache: Arc<InMemoryCache>,
+        entitlements: Arc<EntitlementCache>,
+        metrics: Arc<InteractionAckMetrics>,
+        interaction: InteractionEnvelope,
+    ) -> Self {
         Self {
             client,
             cache,
@@ -113,7 +190,16 @@ impl<T: Transport + 'static> Ctx<T> {
             interaction,
             ack: Arc::new(Mutex::new(AckState::Pending)),
             watchdog: Mutex::new(None),
+            created_at: Instant::now(),
+            missed_deadline_recorded: Arc::new(AtomicBool::new(false)),
+            metrics,
         }
+    }
+
+    /// Borrow the [`InteractionAckMetrics`] attached to this interaction context.
+    #[must_use]
+    pub fn metrics(&self) -> &InteractionAckMetrics {
+        &self.metrics
     }
 
     /// Arm the 3-second auto-defer watchdog: if the handler has not acknowledged the
@@ -131,13 +217,18 @@ impl<T: Transport + 'static> Ctx<T> {
         let interaction_id = self.interaction.id;
         let token = self.interaction.token.clone();
         let is_component = self.interaction.kind == InteractionKind::MessageComponent;
+        let created_at = self.created_at;
+        let missed_recorded = Arc::clone(&self.missed_deadline_recorded);
+        let metrics = Arc::clone(&self.metrics);
 
+        let deadline = created_at + delay;
         let handle = tokio::spawn(async move {
-            sleep(delay).await;
+            sleep_until(deadline).await;
             let mut guard = ack.lock().await;
             if *guard != AckState::Pending {
                 return;
             }
+            record_missed_deadline_if_overdue(created_at, &missed_recorded, &metrics);
             let payload = if is_component {
                 json!({ "type": 6 })
             } else if ephemeral {
@@ -150,8 +241,27 @@ impl<T: Transport + 'static> Ctx<T> {
                 token,
                 CreateInteractionResponseBodyUnion::Unknown(payload),
             );
-            if client.execute(req).await.is_ok() {
-                *guard = AckState::Deferred { ephemeral };
+            metrics.record_initial_response_attempt();
+            match client.execute(req).await {
+                Ok(_) => {
+                    *guard = AckState::Deferred { ephemeral };
+                    metrics.record_auto_defer_sent();
+                }
+                Err(err) => match classify_initial_ack_error(&err) {
+                    InitialAckFailure::PreSend | InitialAckFailure::DefiniteRejection => {}
+                    InitialAckFailure::AlreadyAcknowledged => {
+                        *guard = AckState::Responded;
+                    }
+                    InitialAckFailure::ExpiredToken => {
+                        record_missed_deadline_now(&missed_recorded, &metrics);
+                        *guard = AckState::Unknown { ephemeral };
+                        metrics.record_unknown_ack();
+                    }
+                    InitialAckFailure::Unknown => {
+                        *guard = AckState::Unknown { ephemeral };
+                        metrics.record_unknown_ack();
+                    }
+                },
             }
         });
         if let Ok(mut slot) = self.watchdog.try_lock()
@@ -161,10 +271,60 @@ impl<T: Transport + 'static> Ctx<T> {
         }
     }
 
-    /// Cancel the auto-defer watchdog cleanly when the handler finishes.
+    /// Cancel the auto-defer watchdog cleanly when the handler finishes, recording a missed
+    /// deadline if the interaction remained unacknowledged past [`HARD_INTERACTION_DEADLINE`].
     pub async fn disarm_auto_defer(&self) {
         if let Some(handle) = self.watchdog.lock().await.take() {
             handle.abort();
+        }
+        let guard = self.ack.lock().await;
+        if *guard == AckState::Pending {
+            record_missed_deadline_if_overdue(
+                self.created_at,
+                &self.missed_deadline_recorded,
+                &self.metrics,
+            );
+        }
+    }
+
+    async fn execute_initial_callback(
+        &self,
+        guard: &mut AckState,
+        req: CreateInteractionResponse,
+        next_state: AckState,
+        ephemeral: bool,
+    ) -> Result<(), CtxError<T::Error>> {
+        record_missed_deadline_if_overdue(
+            self.created_at,
+            &self.missed_deadline_recorded,
+            &self.metrics,
+        );
+        self.metrics.record_initial_response_attempt();
+        match self.client.execute(req).await {
+            Ok(_) => {
+                *guard = next_state;
+                Ok(())
+            }
+            Err(err) => match classify_initial_ack_error(&err) {
+                InitialAckFailure::PreSend | InitialAckFailure::DefiniteRejection => {
+                    Err(CtxError::Client(err))
+                }
+                InitialAckFailure::AlreadyAcknowledged => {
+                    *guard = AckState::Responded;
+                    Err(CtxError::AlreadyAcknowledged)
+                }
+                InitialAckFailure::ExpiredToken => {
+                    record_missed_deadline_now(&self.missed_deadline_recorded, &self.metrics);
+                    *guard = AckState::Unknown { ephemeral };
+                    self.metrics.record_unknown_ack();
+                    Err(CtxError::Client(err))
+                }
+                InitialAckFailure::Unknown => {
+                    *guard = AckState::Unknown { ephemeral };
+                    self.metrics.record_unknown_ack();
+                    Err(CtxError::AckUnknown)
+                }
+            },
         }
     }
 
@@ -256,8 +416,10 @@ impl<T: Transport + 'static> Ctx<T> {
     /// Explicitly defer the interaction (`"Bot is thinking..."`).
     pub async fn defer(&self, ephemeral: bool) -> Result<(), CtxError<T::Error>> {
         let mut guard = self.ack.lock().await;
-        if *guard != AckState::Pending {
-            return Ok(());
+        match *guard {
+            AckState::Pending => {}
+            AckState::Unknown { .. } => return Err(CtxError::AckUnknown),
+            AckState::Deferred { .. } | AckState::Responded => return Ok(()),
         }
         let body = if ephemeral {
             json!({ "type": 5, "data": { "flags": MessageFlags::EPHEMERAL.bits() } })
@@ -269,9 +431,8 @@ impl<T: Transport + 'static> Ctx<T> {
             self.interaction.token.clone(),
             CreateInteractionResponseBodyUnion::Unknown(body),
         );
-        self.client.execute(req).await?;
-        *guard = AckState::Deferred { ephemeral };
-        Ok(())
+        self.execute_initial_callback(&mut guard, req, AckState::Deferred { ephemeral }, ephemeral)
+            .await
     }
 
     /// Send a public text reply (handles initial ACK, deferred edit, or follow-up automatically).
@@ -330,7 +491,35 @@ impl<T: Transport + 'static> Ctx<T> {
                     ),
                 );
                 req.files = options.files;
+                self.execute_initial_callback(
+                    &mut guard,
+                    req,
+                    AckState::Responded,
+                    options.ephemeral,
+                )
+                .await?;
+            }
+            AckState::Deferred {
+                ephemeral: deferred_ephemeral,
+            } if options.ephemeral && !deferred_ephemeral => {
+                // Privacy invariant: editing a public deferred `@original` placeholder on Discord
+                // exposes the text publicly even if `EPHEMERAL` is set. Route private replies via
+                // an ephemeral follow-up webhook instead so privacy is never broken.
+                let mut req = ExecuteWebhook::new(
+                    self.interaction.application_id,
+                    self.interaction.token.clone(),
+                    ExecuteWebhookBodyUnion::IncomingWebhookRequestPartial(
+                        IncomingWebhookRequestPartial {
+                            content: Some(text),
+                            embeds,
+                            flags,
+                            ..Default::default()
+                        },
+                    ),
+                );
+                req.files = options.files;
                 self.client.execute(req).await?;
+                self.metrics.record_privacy_preserved_followup();
                 *guard = AckState::Responded;
             }
             AckState::Deferred { .. } => {
@@ -366,6 +555,7 @@ impl<T: Transport + 'static> Ctx<T> {
                 req.files = options.files;
                 self.client.execute(req).await?;
             }
+            AckState::Unknown { .. } => return Err(CtxError::AckUnknown),
         }
         Ok(())
     }
@@ -399,7 +589,25 @@ impl<T: Transport + 'static> Ctx<T> {
                         },
                     ),
                 );
+                self.execute_initial_callback(&mut guard, req, AckState::Responded, ephemeral)
+                    .await?;
+            }
+            AckState::Deferred {
+                ephemeral: deferred_ephemeral,
+            } if ephemeral && !deferred_ephemeral => {
+                let req = ExecuteWebhook::new(
+                    self.interaction.application_id,
+                    self.interaction.token.clone(),
+                    ExecuteWebhookBodyUnion::IncomingWebhookRequestPartial(
+                        IncomingWebhookRequestPartial {
+                            components: Some(components),
+                            flags: Some(i64::from(flags.bits())),
+                            ..Default::default()
+                        },
+                    ),
+                );
                 self.client.execute(req).await?;
+                self.metrics.record_privacy_preserved_followup();
                 *guard = AckState::Responded;
             }
             AckState::Deferred { .. } => {
@@ -429,6 +637,7 @@ impl<T: Transport + 'static> Ctx<T> {
                 );
                 self.client.execute(req).await?;
             }
+            AckState::Unknown { .. } => return Err(CtxError::AckUnknown),
         }
         Ok(())
     }
@@ -464,8 +673,8 @@ impl<T: Transport + 'static> Ctx<T> {
                         },
                     ),
                 );
-                self.client.execute(req).await?;
-                *guard = AckState::Responded;
+                self.execute_initial_callback(&mut guard, req, AckState::Responded, ephemeral)
+                    .await?;
             }
             AckState::Deferred { .. } | AckState::Responded => {
                 let req = UpdateOriginalWebhookMessage::new(
@@ -480,6 +689,7 @@ impl<T: Transport + 'static> Ctx<T> {
                 self.client.execute(req).await?;
                 *guard = AckState::Responded;
             }
+            AckState::Unknown { .. } => return Err(CtxError::AckUnknown),
         }
         Ok(())
     }
@@ -490,17 +700,20 @@ impl<T: Transport + 'static> Ctx<T> {
         modal: ModalInteractionCallbackRequest,
     ) -> Result<(), CtxError<T::Error>> {
         let mut guard = self.ack.lock().await;
-        if *guard != AckState::Pending {
-            return Err(CtxError::AlreadyAcknowledged);
+        match *guard {
+            AckState::Pending => {}
+            AckState::Unknown { .. } => return Err(CtxError::AckUnknown),
+            AckState::Deferred { .. } | AckState::Responded => {
+                return Err(CtxError::AlreadyAcknowledged);
+            }
         }
         let req = CreateInteractionResponse::new(
             self.interaction.id,
             self.interaction.token.clone(),
             CreateInteractionResponseBodyUnion::ModalInteractionCallback(modal),
         );
-        self.client.execute(req).await?;
-        *guard = AckState::Responded;
-        Ok(())
+        self.execute_initial_callback(&mut guard, req, AckState::Responded, false)
+            .await
     }
 
     /// Send a Discord API v10 native Poll reply (handles initial ACK, deferred edit, or follow-up).
@@ -526,8 +739,8 @@ impl<T: Transport + 'static> Ctx<T> {
                         },
                     ),
                 );
-                self.client.execute(req).await?;
-                *guard = AckState::Responded;
+                self.execute_initial_callback(&mut guard, req, AckState::Responded, false)
+                    .await?;
             }
             AckState::Deferred { .. } | AckState::Responded => {
                 let req = ExecuteWebhook::new(
@@ -544,6 +757,7 @@ impl<T: Transport + 'static> Ctx<T> {
                 self.client.execute(req).await?;
                 *guard = AckState::Responded;
             }
+            AckState::Unknown { .. } => return Err(CtxError::AckUnknown),
         }
         Ok(())
     }
@@ -554,8 +768,10 @@ impl<T: Transport + 'static> Ctx<T> {
         choices: &[SlashOptionChoice],
     ) -> Result<(), CtxError<T::Error>> {
         let mut guard = self.ack.lock().await;
-        if *guard != AckState::Pending {
-            return Ok(());
+        match *guard {
+            AckState::Pending => {}
+            AckState::Unknown { .. } => return Err(CtxError::AckUnknown),
+            AckState::Deferred { .. } | AckState::Responded => return Ok(()),
         }
         let arr: Vec<Value> = choices
             .iter()
@@ -570,9 +786,8 @@ impl<T: Transport + 'static> Ctx<T> {
                 "data": { "choices": arr }
             })),
         );
-        self.client.execute(req).await?;
-        *guard = AckState::Responded;
-        Ok(())
+        self.execute_initial_callback(&mut guard, req, AckState::Responded, false)
+            .await
     }
 }
 

@@ -24,7 +24,7 @@ use crate::hybrid::{
     HybridConfig, HybridCtx, PrefixInvocation, format_command_usage, parse_prefix_command,
     tokenize_prefix_args,
 };
-use crate::interaction::{Grant, InteractionEnvelope, InteractionKind};
+use crate::interaction::{Grant, InteractionAckMetrics, InteractionEnvelope, InteractionKind};
 use crate::modal::DiscordModal;
 
 type BoxHandlerFuture<E> = Pin<Box<dyn Future<Output = Result<(), CtxError<E>>> + Send>>;
@@ -140,6 +140,7 @@ pub struct DiscordRouter<T: Transport + 'static> {
     autocomplete_handlers: Vec<AutocompleteEntry<T>>,
     dispatch_handlers: Vec<(GatewayDispatchKind, DispatchHandler<T>)>,
     entitlements: Arc<EntitlementCache>,
+    ack_metrics: Arc<InteractionAckMetrics>,
     waits: Arc<WaitRegistry>,
 }
 
@@ -166,8 +167,16 @@ impl<T: Transport + 'static> DiscordRouter<T> {
             autocomplete_handlers: Vec::new(),
             dispatch_handlers: Vec::new(),
             entitlements: Arc::new(EntitlementCache::new()),
+            ack_metrics: Arc::new(InteractionAckMetrics::new()),
             waits: Arc::new(WaitRegistry::new()),
         }
+    }
+
+    /// Borrow the shared [`InteractionAckMetrics`] recording initial callback attempts,
+    /// auto-defers, missed 3-second deadlines, unknown HTTP receipts, and privacy fallbacks.
+    #[must_use]
+    pub fn ack_metrics(&self) -> Arc<InteractionAckMetrics> {
+        Arc::clone(&self.ack_metrics)
     }
 
     /// Borrow the shared [`EntitlementCache`] kept synchronized with Gateway
@@ -674,10 +683,11 @@ impl<T: Transport + 'static> DiscordRouter<T> {
             return Ok(RouteOutcome::Unhandled);
         };
 
-        let ctx = Arc::new(Ctx::with_entitlements(
+        let ctx = Arc::new(Ctx::with_entitlements_and_metrics(
             client,
             cache,
             Arc::clone(&self.entitlements),
+            Arc::clone(&self.ack_metrics),
             env,
         ));
         if let Some(delay) = self.auto_defer_after {

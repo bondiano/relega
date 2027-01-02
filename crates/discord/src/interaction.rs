@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use relega_discord_types::{
     ApplicationId, ChannelId, GuildId, InteractionId, MessageId, Permissions, RoleId, Snowflake,
@@ -56,6 +57,99 @@ pub enum AckState {
     },
     /// Initial response already sent; further replies use webhook follow-ups.
     Responded,
+    /// An initial callback left the process but transport or 5xx failure prevented receiving an
+    /// authoritative HTTP receipt. No second initial callback may be issued.
+    Unknown {
+        /// Visibility requested on the ambiguous initial callback.
+        ephemeral: bool,
+    },
+}
+
+impl AckState {
+    /// Returns `true` when no initial interaction response has been attempted yet.
+    #[must_use]
+    pub const fn is_pending(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    /// Returns `true` when the initial callback outcome is ambiguous due to a lost HTTP receipt.
+    #[must_use]
+    pub const fn is_unknown(self) -> bool {
+        matches!(self, Self::Unknown { .. })
+    }
+}
+
+/// Immutable point-in-time snapshot of [`InteractionAckMetrics`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InteractionAckMetricsSnapshot {
+    /// Number of wire-level `CreateInteractionResponse` requests attempted (`<= 1` per interaction).
+    pub initial_responses_attempted: u64,
+    /// Number of auto-defer callbacks confirmed by Discord.
+    pub auto_defers_sent: u64,
+    /// Number of interactions whose initial acknowledgement missed Discord's 3,000ms deadline.
+    pub missed_deadlines: u64,
+    /// Number of initial callbacks that ended in [`AckState::Unknown`] due to lost HTTP receipts.
+    pub unknown_acks: u64,
+    /// Number of private replies routed to an ephemeral follow-up to prevent leaking onto a public defer.
+    pub privacy_preserved_followups: u64,
+}
+
+/// Thread-safe counters tracking Discord interaction ACK races, deadlines, and privacy fallbacks.
+#[derive(Debug, Default)]
+pub struct InteractionAckMetrics {
+    initial_responses_attempted: AtomicU64,
+    auto_defers_sent: AtomicU64,
+    missed_deadlines: AtomicU64,
+    unknown_acks: AtomicU64,
+    privacy_preserved_followups: AtomicU64,
+}
+
+impl InteractionAckMetrics {
+    /// Construct a fresh zeroed metrics collector.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            initial_responses_attempted: AtomicU64::new(0),
+            auto_defers_sent: AtomicU64::new(0),
+            missed_deadlines: AtomicU64::new(0),
+            unknown_acks: AtomicU64::new(0),
+            privacy_preserved_followups: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn record_initial_response_attempt(&self) {
+        self.initial_responses_attempted
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_auto_defer_sent(&self) {
+        self.auto_defers_sent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_missed_deadline(&self) {
+        self.missed_deadlines.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_unknown_ack(&self) {
+        self.unknown_acks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_privacy_preserved_followup(&self) {
+        self.privacy_preserved_followups
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Capture an immutable [`InteractionAckMetricsSnapshot`].
+    #[must_use]
+    pub fn snapshot(&self) -> InteractionAckMetricsSnapshot {
+        InteractionAckMetricsSnapshot {
+            initial_responses_attempted: self.initial_responses_attempted.load(Ordering::Relaxed),
+            auto_defers_sent: self.auto_defers_sent.load(Ordering::Relaxed),
+            missed_deadlines: self.missed_deadlines.load(Ordering::Relaxed),
+            unknown_acks: self.unknown_acks.load(Ordering::Relaxed),
+            privacy_preserved_followups: self.privacy_preserved_followups.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// Error returned when a user lacks required Discord [`Permissions`].

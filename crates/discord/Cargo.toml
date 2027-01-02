@@ -51,4 +51,4 @@ tokio = { workspace = true, features = ["sync", "time", "rt"] }
 [dev-dependencies]
 pretty_assertions.workspace = true
 serde.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }
