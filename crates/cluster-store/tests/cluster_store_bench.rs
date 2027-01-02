@@ -565,7 +565,7 @@ async fn bench_2_multi_voter_write_contention() {
             let p = Arc::clone(&sem1).acquire_owned().await.expect("p");
             let n = nodes[0].clone();
             let id = i64::try_from(base_1v + i).expect("i64");
-            let key = ChatKey::entity(2, id % 512);
+            let key = ChatKey::entity(2, i64::try_from(base_1v + (i % 512)).expect("i64"));
             h1.push(tokio::spawn(async move {
                 let _p = p;
                 let s = Instant::now();
@@ -593,7 +593,7 @@ async fn bench_2_multi_voter_write_contention() {
             let p = Arc::clone(&sem3).acquire_owned().await.expect("p");
             let n = nodes[i % 3].clone();
             let id = i64::try_from(base_3v + i).expect("i64");
-            let key = ChatKey::entity(2, id % 512);
+            let key = ChatKey::entity(2, i64::try_from(base_3v + (i % 512)).expect("i64"));
             h3.push(tokio::spawn(async move {
                 let _p = p;
                 let s = Instant::now();

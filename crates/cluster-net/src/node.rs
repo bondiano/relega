@@ -6222,10 +6222,15 @@ fn multi_shard_coalesce_timings(
     fast_disk: bool,
 ) -> (Duration, Duration) {
     let target_u64 = u64::try_from(target).unwrap_or(64);
-    let min_window = if fast_disk {
-        target_u64.saturating_mul(20).clamp(500, 1_200)
+    let min_window = if target >= 32 {
+        // 64-shard waves spread `redb` applies across ~3-4 ms on 4-vCPU hosts; keep the
+        // barrier ceiling wide enough for all shards to settle (early release still fires
+        // immediately once `settled_shards.len() >= target` and `min_linger` elapses).
+        4_000
+    } else if fast_disk {
+        target_u64.saturating_mul(100).clamp(800, 1_800)
     } else {
-        target_u64.saturating_mul(35).clamp(600, 2_500)
+        target_u64.saturating_mul(50).clamp(800, 2_500)
     };
     let window = if fsync_us == 0 {
         Duration::from_micros(min_window)
@@ -6236,7 +6241,7 @@ fn multi_shard_coalesce_timings(
                 .clamp(min_window, MULTI_SHARD_BATCH_WINDOW_MAX_US),
         )
     };
-    let min_linger_floor = target_u64.saturating_mul(12).clamp(250, 800);
+    let min_linger_floor = target_u64.saturating_mul(20).clamp(350, 1_000);
     let min_linger = if fsync_us == 0 {
         Duration::from_micros(min_linger_floor)
     } else {
