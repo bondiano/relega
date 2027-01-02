@@ -797,6 +797,9 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                         | "rcgen"
                         | "relega-agent"
                         | "relega-omni"
+                        | "relega-room"
+                        | "relega-sqlite"
+                        | "relega-tokio"
                         | "tempfile"
                         | "turmoil"
                 )

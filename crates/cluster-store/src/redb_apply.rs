@@ -5,13 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
 use redb::{ReadTransaction, ReadableTable, Table, WriteTransaction};
+use relega_core::messaging::AckStatus;
 use relega_storage::{
-    CheckpointState, DurableActor, DurableDiagnostics, DurableEffectId, DurableError, EffectStatus,
-    ExhaustedInboxInfo, InboxEntry, OutboxRecord, ReconcileAction, RetentionPolicy,
-    SCHEDULE_INBOX_CODEC, ScheduleOp, ScheduleRecord, ScheduledCommandEnvelope, StreamCheckpoint,
-    StreamEvent, SubscriberRetentionMode, SubscriptionLagInfo, UnknownEffectInfo,
-    VerifiedCheckpoint, compute_advance_plan, compute_prune_boundary,
-    validate_checkpoint_promotion,
+    CheckpointState, DURABLE_SNAPSHOT_FORMAT_VERSION, DurableActor, DurableDiagnostics,
+    DurableEffectId, DurableError, DurableHostSnapshot, DurableReceiptSnapshot,
+    DurableStreamSnapshot, DurableSubscriptionSnapshot, EffectStatus, ExhaustedInboxInfo,
+    InboxEntry, OutboxRecord, ReconcileAction, RetentionPolicy, SCHEDULE_INBOX_CODEC, ScheduleOp,
+    ScheduleRecord, ScheduledCommandEnvelope, StreamCheckpoint, StreamEvent,
+    SubscriberRetentionMode, SubscriptionLagInfo, UnknownEffectInfo, VerifiedCheckpoint,
+    compute_advance_plan, compute_prune_boundary, validate_checkpoint_promotion,
 };
 
 use crate::metadata::{MetadataState, range_contains, run_metadata_query};
@@ -1039,7 +1041,177 @@ fn apply_op_inner(
                 .map_err(WireDurableError::Storage)?;
             Ok(DurableReply::Count(removed))
         }
+        DurableLogOp::ImportDurableSnapshotSlice { slice } => {
+            apply_import_durable_snapshot_slice_wtx(wtx, &slice)?;
+            Ok(DurableReply::Unit)
+        }
     }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "idempotently materializes all durable snapshot collections and secondary indexes inside one redb write transaction"
+)]
+fn apply_import_durable_snapshot_slice_wtx(
+    wtx: &WriteTransaction,
+    slice: &DurableHostSnapshot,
+) -> Result<(), WireDurableError> {
+    let mut touched_addresses: BTreeSet<String> = BTreeSet::new();
+    let mut touched_timer_addresses: BTreeSet<String> = BTreeSet::new();
+
+    for actor in &slice.actors {
+        save_actor_wtx(wtx, actor)?;
+        touched_addresses.insert(actor.address.clone());
+    }
+    {
+        let mut tbl = wtx.open_table(INBOX_TABLE).map_err(db_err)?;
+        for entry in &slice.inbox {
+            let bytes = serde_json::to_vec(entry).map_err(db_err)?;
+            let _ = tbl.insert((entry.address.as_str(), entry.seq), bytes.as_slice());
+            touched_addresses.insert(entry.address.clone());
+        }
+    }
+    {
+        let mut rcpts = wtx.open_table(RECEIPTS_TABLE).map_err(db_err)?;
+        let mut exp = wtx.open_table(RECEIPT_EXPIRY_TABLE).map_err(db_err)?;
+        for rcpt in &slice.receipts {
+            let ack: AckStatus = rcpt.status.into();
+            let stored = StoredReceipt {
+                record: WireDurableReceipt {
+                    receipt_key: rcpt.receipt_key.clone(),
+                    address: rcpt.address.clone(),
+                    seq: rcpt.seq,
+                    status: ack.into(),
+                    cached_outcome: rcpt.cached_outcome.clone(),
+                    source_id: rcpt.source_id,
+                },
+                payload: rcpt.payload.clone(),
+                source_stream: rcpt.source_stream.clone(),
+                expires_at_ms: rcpt.expires_at_ms,
+            };
+            let bytes = serde_json::to_vec(&stored).map_err(db_err)?;
+            let _ = rcpts.insert(rcpt.receipt_key.as_str(), bytes.as_slice());
+            if let Some(exp_ms) = rcpt.expires_at_ms {
+                let _ = exp.insert((exp_ms, rcpt.receipt_key.as_str()), 1);
+            }
+        }
+    }
+    {
+        let mut tbl = wtx.open_table(OUTBOX_TABLE).map_err(db_err)?;
+        for rec in &slice.outbox {
+            let idx = u64::try_from(rec.id.index).unwrap_or(u64::MAX);
+            let bytes = serde_json::to_vec(rec).map_err(db_err)?;
+            let _ = tbl.insert((rec.id.address.as_str(), rec.id.seq, idx), bytes.as_slice());
+            touched_addresses.insert(rec.id.address.clone());
+        }
+    }
+    if !slice.domain_ops.is_empty() {
+        let mut next_seq = {
+            let meta = wtx.open_table(META_TABLE).map_err(db_err)?;
+            meta.get(META_NEXT_DOMAIN_OP_SEQ_KEY)
+                .map_err(db_err)?
+                .map_or(1, |v| v.value())
+        };
+        let mut ops = wtx.open_table(DOMAIN_OPS_TABLE).map_err(db_err)?;
+        let mut age = wtx.open_table(DOMAIN_OPS_AGE_TABLE).map_err(db_err)?;
+        for (op_key, result_bytes) in &slice.domain_ops {
+            let existed = ops.get(op_key.as_str()).map_err(db_err)?.is_some();
+            let _ = ops.insert(op_key.as_str(), result_bytes.as_slice());
+            if !existed {
+                let _ = age.insert((next_seq, op_key.as_str()), "");
+                next_seq = next_seq.saturating_add(1);
+            }
+        }
+        drop(ops);
+        drop(age);
+        let mut meta = wtx.open_table(META_TABLE).map_err(db_err)?;
+        let _ = meta.insert(META_NEXT_DOMAIN_OP_SEQ_KEY, next_seq);
+    }
+    for stream in &slice.streams {
+        let max_gen = stream
+            .checkpoints
+            .iter()
+            .map(|c| c.generation)
+            .max()
+            .unwrap_or(0);
+        let meta = StoredStreamMeta {
+            earliest_pos: stream.earliest_pos,
+            latest_pos: stream.latest_pos,
+            checkpoint: stream.checkpoint.clone(),
+            next_checkpoint_gen: max_gen,
+        };
+        {
+            let mut tbl = wtx.open_table(STREAMS_META_TABLE).map_err(db_err)?;
+            let bytes = serde_json::to_vec(&meta).map_err(db_err)?;
+            let _ = tbl.insert(stream.stream_id.as_str(), bytes.as_slice());
+        }
+        {
+            let mut tbl = wtx.open_table(STREAMS_EVENTS_TABLE).map_err(db_err)?;
+            for ev in &stream.events {
+                let bytes = serde_json::to_vec(ev).map_err(db_err)?;
+                let _ = tbl.insert((stream.stream_id.as_str(), ev.position), bytes.as_slice());
+            }
+        }
+        {
+            let mut tbl = wtx.open_table(CHECKPOINTS_TABLE).map_err(db_err)?;
+            for cp in &stream.checkpoints {
+                let bytes = serde_json::to_vec(cp).map_err(db_err)?;
+                let _ = tbl.insert((stream.stream_id.as_str(), cp.generation), bytes.as_slice());
+            }
+        }
+    }
+    {
+        let mut tbl = wtx.open_table(SUBSCRIPTIONS_TABLE).map_err(db_err)?;
+        for sub in &slice.subscriptions {
+            let stored = StoredSubscription {
+                acked_pos: sub.acked_pos,
+                max_in_flight: sub.max_in_flight.max(1),
+                delivered: BTreeSet::new(),
+                delivered_leases: BTreeMap::new(),
+                buffered_acks: BTreeSet::new(),
+            };
+            let bytes = serde_json::to_vec(&stored).map_err(db_err)?;
+            let _ = tbl.insert(
+                (sub.subscription_id.as_str(), sub.stream_id.as_str()),
+                bytes.as_slice(),
+            );
+        }
+    }
+    {
+        let mut tbl = wtx.open_table(SOURCE_OFFSETS_TABLE).map_err(db_err)?;
+        for (src, offset) in &slice.source_offsets {
+            let prev = tbl.get(src.as_str()).map_err(db_err)?.map(|v| v.value());
+            if prev.is_none_or(|p| *offset > p) {
+                let _ = tbl.insert(src.as_str(), *offset);
+            }
+        }
+    }
+    {
+        let mut scheds = wtx.open_table(SCHEDULES_TABLE).map_err(db_err)?;
+        let mut idx = wtx.open_table(TIMERS_INDEX_TABLE).map_err(db_err)?;
+        for sched in &slice.schedules {
+            if let Some(prev_raw) = scheds.get(sched.schedule_id.as_str()).map_err(db_err)? {
+                let prev: ScheduleRecord =
+                    serde_json::from_slice(prev_raw.value()).map_err(db_err)?;
+                if prev.active {
+                    let _ = idx.remove((prev.next_run_ms, prev.schedule_id.as_str()));
+                }
+            }
+            let bytes = serde_json::to_vec(sched).map_err(db_err)?;
+            let _ = scheds.insert(sched.schedule_id.as_str(), bytes.as_slice());
+            if sched.active {
+                let _ = idx.insert((sched.next_run_ms, sched.schedule_id.as_str()), 1);
+            }
+            touched_timer_addresses.insert(sched.target_address.clone());
+        }
+    }
+    for addr in touched_addresses {
+        refresh_dirty_flags(wtx, &addr)?;
+    }
+    for addr in touched_timer_addresses {
+        refresh_dirty_timer_flag(wtx, &addr)?;
+    }
+    Ok(())
 }
 
 fn load_shard_fence_wtx(wtx: &WriteTransaction) -> Result<Option<ShardFence>, WireDurableError> {
@@ -2550,6 +2722,9 @@ fn run_query_inner(
         DurableQuery::DurableDiagnostics => Ok(DurableQueryReply::Diagnostics(
             collect_diagnostics_rtx(rtx)?,
         )),
+        DurableQuery::ExportDurableSnapshot => Ok(DurableQueryReply::DurableSnapshot(Box::new(
+            export_durable_snapshot_rtx(rtx)?,
+        ))),
         DurableQuery::ListDirtyKeys { after_key, limit } => {
             let fence = load_shard_fence_rtx(rtx)?;
             if let Some(ref f) = fence
@@ -2722,6 +2897,254 @@ fn collect_diagnostics_rtx(rtx: &ReadTransaction) -> Result<DurableDiagnostics, 
     collect_subscription_diagnostics(rtx, &mut diag)?;
 
     Ok(diag)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "reads all 10 durable redb tables inside one MVCC ReadTransaction snapshot"
+)]
+fn export_durable_snapshot_rtx(
+    rtx: &ReadTransaction,
+) -> Result<DurableHostSnapshot, WireDurableError> {
+    let fence = load_shard_fence_rtx(rtx)?;
+    if let Some(ref f) = fence
+        && !f.active
+    {
+        return Ok(DurableHostSnapshot {
+            format_version: DURABLE_SNAPSHOT_FORMAT_VERSION,
+            source_backend: String::from("cluster"),
+            actors: Vec::new(),
+            inbox: Vec::new(),
+            receipts: Vec::new(),
+            outbox: Vec::new(),
+            domain_ops: BTreeMap::new(),
+            streams: Vec::new(),
+            subscriptions: Vec::new(),
+            source_offsets: BTreeMap::new(),
+            schedules: Vec::new(),
+            crc32: 0,
+        }
+        .seal());
+    }
+    let owns_key = |key: &str| {
+        fence
+            .as_ref()
+            .is_none_or(|f| range_contains(&f.range_lo, &f.range_hi, key.as_bytes()))
+    };
+
+    let mut actors = Vec::new();
+    for row in rtx
+        .open_table(ACTORS_TABLE)
+        .map_err(db_err)?
+        .iter()
+        .map_err(db_err)?
+    {
+        let (_, v) = row.map_err(db_err)?;
+        let actor: DurableActor = serde_json::from_slice(v.value()).map_err(db_err)?;
+        if owns_key(&actor.address) {
+            actors.push(actor);
+        }
+    }
+
+    let mut inbox = Vec::new();
+    for row in rtx
+        .open_table(INBOX_TABLE)
+        .map_err(db_err)?
+        .iter()
+        .map_err(db_err)?
+    {
+        let (_, v) = row.map_err(db_err)?;
+        let entry: InboxEntry = serde_json::from_slice(v.value()).map_err(db_err)?;
+        if owns_key(&entry.address) {
+            inbox.push(entry);
+        }
+    }
+
+    let mut receipts = Vec::new();
+    for row in rtx
+        .open_table(RECEIPTS_TABLE)
+        .map_err(db_err)?
+        .iter()
+        .map_err(db_err)?
+    {
+        let (_, v) = row.map_err(db_err)?;
+        let stored: StoredReceipt = serde_json::from_slice(v.value()).map_err(db_err)?;
+        if owns_key(&stored.record.address) {
+            let status: AckStatus = stored.record.status.into();
+            receipts.push(DurableReceiptSnapshot {
+                receipt_key: stored.record.receipt_key,
+                address: stored.record.address,
+                payload: stored.payload,
+                seq: stored.record.seq,
+                status: status.into(),
+                cached_outcome: stored.record.cached_outcome,
+                source_stream: stored.source_stream,
+                source_id: stored.record.source_id,
+                expires_at_ms: stored.expires_at_ms,
+            });
+        }
+    }
+
+    let mut outbox = Vec::new();
+    for row in rtx
+        .open_table(OUTBOX_TABLE)
+        .map_err(db_err)?
+        .iter()
+        .map_err(db_err)?
+    {
+        let (_, v) = row.map_err(db_err)?;
+        let rec: OutboxRecord = serde_json::from_slice(v.value()).map_err(db_err)?;
+        if owns_key(&rec.id.address) {
+            outbox.push(rec);
+        }
+    }
+
+    let mut domain_ops = BTreeMap::new();
+    for row in rtx
+        .open_table(DOMAIN_OPS_TABLE)
+        .map_err(db_err)?
+        .iter()
+        .map_err(db_err)?
+    {
+        let (k, v) = row.map_err(db_err)?;
+        domain_ops.insert(k.value().to_owned(), v.value().to_vec());
+    }
+
+    let mut streams_map: BTreeMap<String, DurableStreamSnapshot> = BTreeMap::new();
+    for row in rtx
+        .open_table(STREAMS_META_TABLE)
+        .map_err(db_err)?
+        .iter()
+        .map_err(db_err)?
+    {
+        let (k, v) = row.map_err(db_err)?;
+        let stream_id = k.value().to_owned();
+        if !owns_key(&stream_routing_key(&stream_id)) {
+            continue;
+        }
+        let meta: StoredStreamMeta = serde_json::from_slice(v.value()).map_err(db_err)?;
+        streams_map.insert(
+            stream_id.clone(),
+            DurableStreamSnapshot {
+                stream_id,
+                earliest_pos: meta.earliest_pos,
+                latest_pos: meta.latest_pos,
+                events: Vec::new(),
+                checkpoint: meta.checkpoint,
+                checkpoints: Vec::new(),
+            },
+        );
+    }
+    for row in rtx
+        .open_table(STREAMS_EVENTS_TABLE)
+        .map_err(db_err)?
+        .iter()
+        .map_err(db_err)?
+    {
+        let (_, v) = row.map_err(db_err)?;
+        let ev: StreamEvent = serde_json::from_slice(v.value()).map_err(db_err)?;
+        if !owns_key(&stream_routing_key(&ev.stream_id)) {
+            continue;
+        }
+        streams_map
+            .entry(ev.stream_id.clone())
+            .or_insert_with(|| DurableStreamSnapshot {
+                stream_id: ev.stream_id.clone(),
+                earliest_pos: ev.position,
+                latest_pos: ev.position,
+                events: Vec::new(),
+                checkpoint: None,
+                checkpoints: Vec::new(),
+            })
+            .events
+            .push(ev);
+    }
+    for row in rtx
+        .open_table(CHECKPOINTS_TABLE)
+        .map_err(db_err)?
+        .iter()
+        .map_err(db_err)?
+    {
+        let (_, v) = row.map_err(db_err)?;
+        let cp: VerifiedCheckpoint = serde_json::from_slice(v.value()).map_err(db_err)?;
+        if !owns_key(&stream_routing_key(&cp.stream_id)) {
+            continue;
+        }
+        streams_map
+            .entry(cp.stream_id.clone())
+            .or_insert_with(|| DurableStreamSnapshot {
+                stream_id: cp.stream_id.clone(),
+                earliest_pos: 0,
+                latest_pos: cp.position,
+                events: Vec::new(),
+                checkpoint: None,
+                checkpoints: Vec::new(),
+            })
+            .checkpoints
+            .push(cp);
+    }
+
+    let mut subscriptions = Vec::new();
+    for row in rtx
+        .open_table(SUBSCRIPTIONS_TABLE)
+        .map_err(db_err)?
+        .iter()
+        .map_err(db_err)?
+    {
+        let (k, v) = row.map_err(db_err)?;
+        let (sub_id, stream_id) = k.value();
+        if !owns_key(&stream_routing_key(stream_id)) {
+            continue;
+        }
+        let stored: StoredSubscription = serde_json::from_slice(v.value()).map_err(db_err)?;
+        subscriptions.push(DurableSubscriptionSnapshot {
+            subscription_id: sub_id.to_owned(),
+            stream_id: stream_id.to_owned(),
+            acked_pos: stored.acked_pos,
+            max_in_flight: stored.max_in_flight,
+        });
+    }
+
+    let mut source_offsets = BTreeMap::new();
+    for row in rtx
+        .open_table(SOURCE_OFFSETS_TABLE)
+        .map_err(db_err)?
+        .iter()
+        .map_err(db_err)?
+    {
+        let (k, v) = row.map_err(db_err)?;
+        source_offsets.insert(k.value().to_owned(), v.value());
+    }
+
+    let mut schedules = Vec::new();
+    for row in rtx
+        .open_table(SCHEDULES_TABLE)
+        .map_err(db_err)?
+        .iter()
+        .map_err(db_err)?
+    {
+        let (_, v) = row.map_err(db_err)?;
+        let sched: ScheduleRecord = serde_json::from_slice(v.value()).map_err(db_err)?;
+        if owns_key(&sched.target_address) {
+            schedules.push(sched);
+        }
+    }
+
+    Ok(DurableHostSnapshot {
+        format_version: DURABLE_SNAPSHOT_FORMAT_VERSION,
+        source_backend: String::from("cluster"),
+        actors,
+        inbox,
+        receipts,
+        outbox,
+        domain_ops,
+        streams: streams_map.into_values().collect(),
+        subscriptions,
+        source_offsets,
+        schedules,
+        crc32: 0,
+    }
+    .seal())
 }
 
 fn collect_inbox_diagnostics(

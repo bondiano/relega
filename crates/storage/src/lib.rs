@@ -40,11 +40,14 @@ pub use dedup::{
     ReservationStore, ReserveOutcome, scoped_key,
 };
 pub use durable::{
-    AdmitOutcome, AdmitRequest, DurableActor, DurableDiagnostics, DurableEffectId, DurableError,
-    DurableHost, DurableReceipt, DynDurableHost, EffectStatus, ExhaustedInboxInfo, FactSpec,
-    InboxEntry, MemoryDurableHost, OutboxRecord, OutboxSpec, ReconcileAction, StreamCheckpoint,
-    StreamEvent, SubInFlightTracker, SubscriptionLagInfo, SubscriptionPoll, TurnCommit,
-    TurnCommitKind, TurnFailure, UnknownEffectInfo, validate_stream_guard_facts,
+    AdmitOutcome, AdmitRequest, DURABLE_SNAPSHOT_FORMAT_VERSION, DurableActor, DurableDiagnostics,
+    DurableEffectId, DurableError, DurableHost, DurableHostSnapshot, DurableImportReport,
+    DurableReceipt, DurableReceiptSnapshot, DurableSnapshotParityReport, DurableStreamSnapshot,
+    DurableSubscriptionSnapshot, DynDurableHost, EffectStatus, ExhaustedInboxInfo, FactSpec,
+    InboxEntry, MemoryDurableHost, OutboxRecord, OutboxSpec, ReconcileAction,
+    SnapshotAdmissionLevel, SnapshotReceiptStatus, StreamCheckpoint, StreamEvent,
+    SubInFlightTracker, SubscriptionLagInfo, SubscriptionPoll, TurnCommit, TurnCommitKind,
+    TurnFailure, UnknownEffectInfo, validate_stream_guard_facts,
 };
 pub use event_sourcing::{
     CheckpointState, CompactionReport, EventSourcedReplayEngine, EventSourcingError, FactCodec,

@@ -7,6 +7,7 @@
 //! → `Aggregate::decide`/`evolve` → `complete_turn`), resumable stream replay, and
 //! [`EntityExecutor`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
@@ -28,12 +29,344 @@ use relega_storage::{
     SubscriberRetentionMode, SubscriptionPoll, TurnCommit, TurnCommitKind,
 };
 use serde::{Serialize, de::DeserializeOwned};
+use thiserror::Error;
 use tokio::sync::oneshot;
 
 use crate::lifecycle::{ActorTimers, AskError, SelfHandle};
 use crate::registry::{ConfigError, Initialize, Registry, TurnError};
 use crate::system::{BoxFuture, ComponentInspectorSnapshot, DynActors, SystemComponent};
 use crate::telemetry::HealthReport;
+
+/// Where an entity's command loop executes, kept orthogonal to where its durable state lives (`A05`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExecutionPlacement {
+    /// Commands execute on a local in-process Tokio [`DurableActors`] pool.
+    InProcessTokio,
+    /// Commands execute across replicated cluster nodes with quorum consensus ownership.
+    ReplicatedCluster,
+}
+
+/// Declarative per-entity storage tier selected by business contract (`A05`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EntityStorageKind {
+    /// Volatile in-RAM host (`MemoryDurableHost`); never survives process restart.
+    EphemeralMemory,
+    /// Single-node file-backed SQLite (`WAL` + `PRAGMA synchronous = FULL`).
+    LocalSqlite,
+    /// Single-primary server database (`PostgresDurableHost`).
+    ServerPostgres,
+    /// External key-value store (`RedisStore`); KV-only without two-transaction `DurableHost`.
+    ServerRedis,
+    /// Multi-node quorum-replicated cluster storage (`ClusterDurableHost` / `ClusterAggregate`).
+    ClusterQuorum,
+}
+
+/// Honest, non-negotiable capability matrix reported by each [`EntityStorageKind`] (`A05`).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "declarative five-dimension capability matrix for storage tier validation"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageCapabilities {
+    /// Persisted state and receipts survive process restart.
+    pub survives_restart: bool,
+    /// Supports atomic outbox insertion and fenced pre-send delivery claims.
+    pub durable_outbox: bool,
+    /// Supports durable persisted schedules surviving owner restarts.
+    pub durable_timers: bool,
+    /// Replicates writes across a multi-node quorum and rejects writes without quorum.
+    pub replicated_quorum: bool,
+    /// Supports two-transaction `DurableHost` turns (`admit` + `complete_turn`).
+    pub transactional_turns: bool,
+}
+
+impl EntityStorageKind {
+    /// Stable lowercase label used in diagnostics, logs, and topology comparisons.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EphemeralMemory => "ephemeral_memory",
+            Self::LocalSqlite => "local_sqlite",
+            Self::ServerPostgres => "server_postgres",
+            Self::ServerRedis => "server_redis",
+            Self::ClusterQuorum => "cluster_quorum",
+        }
+    }
+
+    /// Return the exact durability and execution guarantees provided by this storage tier.
+    #[must_use]
+    pub const fn capabilities(self) -> StorageCapabilities {
+        match self {
+            Self::EphemeralMemory => StorageCapabilities {
+                survives_restart: false,
+                durable_outbox: false,
+                durable_timers: false,
+                replicated_quorum: false,
+                transactional_turns: true,
+            },
+            Self::LocalSqlite | Self::ServerPostgres => StorageCapabilities {
+                survives_restart: true,
+                durable_outbox: true,
+                durable_timers: true,
+                replicated_quorum: false,
+                transactional_turns: true,
+            },
+            Self::ServerRedis => StorageCapabilities {
+                survives_restart: true,
+                durable_outbox: false,
+                durable_timers: false,
+                replicated_quorum: false,
+                transactional_turns: false,
+            },
+            Self::ClusterQuorum => StorageCapabilities {
+                survives_restart: true,
+                durable_outbox: true,
+                durable_timers: true,
+                replicated_quorum: true,
+                transactional_turns: true,
+            },
+        }
+    }
+}
+
+/// Minimum guarantees an entity type requires from its chosen [`EntityStorageKind`] (`A05`).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "declarative five-dimension requirement matrix checked against StorageCapabilities"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequiredStorageGuarantees {
+    /// Entity state and receipts must survive process restart.
+    pub survives_restart: bool,
+    /// Entity requires atomic outbox persistence with fenced delivery claims.
+    pub durable_outbox: bool,
+    /// Entity requires persisted schedules that survive owner crashes.
+    pub durable_timers: bool,
+    /// Entity requires multi-node quorum replication.
+    pub replicated_quorum: bool,
+    /// Entity requires transactional two-phase turns (`DurableHost`).
+    pub transactional_turns: bool,
+}
+
+impl RequiredStorageGuarantees {
+    /// Ephemeral entity contract (only transactional turn execution in RAM; restart loss allowed).
+    #[must_use]
+    pub const fn ephemeral() -> Self {
+        Self {
+            survives_restart: false,
+            durable_outbox: false,
+            durable_timers: false,
+            replicated_quorum: false,
+            transactional_turns: true,
+        }
+    }
+
+    /// Single-node or primary-database durable contract (survives restart, outbox, and timers).
+    #[must_use]
+    pub const fn local_durable() -> Self {
+        Self {
+            survives_restart: true,
+            durable_outbox: true,
+            durable_timers: true,
+            replicated_quorum: false,
+            transactional_turns: true,
+        }
+    }
+
+    /// Multi-node cluster durable contract requiring quorum replication.
+    #[must_use]
+    pub const fn replicated_durable() -> Self {
+        Self {
+            survives_restart: true,
+            durable_outbox: true,
+            durable_timers: true,
+            replicated_quorum: true,
+            transactional_turns: true,
+        }
+    }
+}
+
+/// Declarative per-entity binding between entity type, execution placement, storage tier,
+/// and required guarantees (`A05`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntityStorageSpec {
+    /// Logical entity type name (e.g. `"booking.room"`, `"support.case"`).
+    pub entity_type: String,
+    /// Where entity turns execute.
+    pub placement: ExecutionPlacement,
+    /// Backing storage tier chosen for this entity type.
+    pub storage: EntityStorageKind,
+    /// Minimum durability and consistency guarantees checked before the first event.
+    pub required: RequiredStorageGuarantees,
+}
+
+/// Error returned when an [`EntityStorageSpec`] requests unsupported guarantees, an
+/// incompatible placement, or a backend that has not been explicitly configured (`A05`).
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum StorageSelectionError {
+    /// Chosen storage tier cannot satisfy one or more required entity guarantees.
+    #[error(
+        "entity `{entity_type}` requires guarantees {missing_guarantees:?} unsupported by storage `{}`",
+        storage.as_str()
+    )]
+    UnsupportedGuarantee {
+        /// Entity type name.
+        entity_type: String,
+        /// Requested storage tier.
+        storage: EntityStorageKind,
+        /// Specific guarantees missing on `storage`.
+        missing_guarantees: Vec<&'static str>,
+    },
+    /// Chosen execution placement cannot pair with the chosen storage tier.
+    #[error(
+        "entity `{entity_type}` cannot pair placement `{placement:?}` with storage `{}`",
+        storage.as_str()
+    )]
+    IncompatiblePlacement {
+        /// Entity type name.
+        entity_type: String,
+        /// Requested execution placement.
+        placement: ExecutionPlacement,
+        /// Requested storage tier.
+        storage: EntityStorageKind,
+    },
+    /// Requested storage tier was not explicitly registered (never falls back silently to memory).
+    #[error(
+        "storage `{}` is not configured in EntityHostCatalog for entity `{entity_type}` (silent fallback to memory is forbidden)",
+        storage.as_str()
+    )]
+    BackendNotConfigured {
+        /// Entity type name.
+        entity_type: String,
+        /// Unconfigured storage tier.
+        storage: EntityStorageKind,
+    },
+}
+
+impl EntityStorageSpec {
+    /// Create a new per-entity storage specification.
+    #[must_use]
+    pub fn new(
+        entity_type: impl Into<String>,
+        placement: ExecutionPlacement,
+        storage: EntityStorageKind,
+        required: RequiredStorageGuarantees,
+    ) -> Self {
+        Self {
+            entity_type: entity_type.into(),
+            placement,
+            storage,
+            required,
+        }
+    }
+
+    /// Validate placement compatibility and required guarantees BEFORE processing any event.
+    pub fn validate(&self) -> Result<(), StorageSelectionError> {
+        if self.placement == ExecutionPlacement::ReplicatedCluster
+            && self.storage != EntityStorageKind::ClusterQuorum
+        {
+            return Err(StorageSelectionError::IncompatiblePlacement {
+                entity_type: self.entity_type.clone(),
+                placement: self.placement,
+                storage: self.storage,
+            });
+        }
+        let caps = self.storage.capabilities();
+        let mut missing = Vec::new();
+        if self.required.survives_restart && !caps.survives_restart {
+            missing.push("survives_restart");
+        }
+        if self.required.durable_outbox && !caps.durable_outbox {
+            missing.push("durable_outbox");
+        }
+        if self.required.durable_timers && !caps.durable_timers {
+            missing.push("durable_timers");
+        }
+        if self.required.replicated_quorum && !caps.replicated_quorum {
+            missing.push("replicated_quorum");
+        }
+        if self.required.transactional_turns && !caps.transactional_turns {
+            missing.push("transactional_turns");
+        }
+        if !missing.is_empty() {
+            return Err(StorageSelectionError::UnsupportedGuarantee {
+                entity_type: self.entity_type.clone(),
+                storage: self.storage,
+                missing_guarantees: missing,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Explicit catalog of configured [`DynDurableHost`] backends keyed by [`EntityStorageKind`] (`A05`).
+///
+/// Never installs an implicit in-memory fallback: requesting an unconfigured tier fails fast
+/// with [`StorageSelectionError::BackendNotConfigured`].
+#[derive(Clone, Default)]
+pub struct EntityHostCatalog {
+    hosts: BTreeMap<EntityStorageKind, DynDurableHost>,
+}
+
+impl fmt::Debug for EntityHostCatalog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EntityHostCatalog")
+            .field("configured_tiers", &self.hosts.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl EntityHostCatalog {
+    /// Create an empty catalog with zero configured backends.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Explicitly register a [`DynDurableHost`] for `kind`.
+    #[must_use]
+    pub fn with_host(mut self, kind: EntityStorageKind, host: impl Into<DynDurableHost>) -> Self {
+        self.hosts.insert(kind, host.into());
+        self
+    }
+
+    /// Register or replace a [`DynDurableHost`] for `kind` in place.
+    pub fn register(&mut self, kind: EntityStorageKind, host: impl Into<DynDurableHost>) {
+        self.hosts.insert(kind, host.into());
+    }
+
+    /// Validate `spec` and resolve its explicitly configured [`DynDurableHost`].
+    pub fn resolve_host(
+        &self,
+        spec: &EntityStorageSpec,
+    ) -> Result<DynDurableHost, StorageSelectionError> {
+        spec.validate()?;
+        self.hosts.get(&spec.storage).cloned().ok_or_else(|| {
+            StorageSelectionError::BackendNotConfigured {
+                entity_type: spec.entity_type.clone(),
+                storage: spec.storage,
+            }
+        })
+    }
+
+    /// Validate `spec`, resolve its configured host (never silently falling back to memory),
+    /// and construct a [`DurableActorsBuilder`] for `A` without touching `Aggregate::decide`/`evolve`.
+    pub fn build_durable_actors<A, F>(
+        &self,
+        spec: &EntityStorageSpec,
+        init_state: F,
+    ) -> Result<DurableActorsBuilder<A>, StorageSelectionError>
+    where
+        A: Aggregate + Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+        A::Command: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+        A::Event: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+        A::Rejection: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+        F: Fn(&str) -> Result<A, DurableError> + Send + Sync + 'static,
+    {
+        let host = self.resolve_host(spec)?;
+        Ok(DurableActors::builder(host, init_state).namespace(&spec.entity_type))
+    }
+}
 
 /// Configuration for [`DurableActors`].
 #[derive(Clone, Debug)]

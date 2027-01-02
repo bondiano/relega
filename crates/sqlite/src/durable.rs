@@ -17,11 +17,13 @@ use relega_core::messaging::{AckStatus, AdmissionLevel, DeliveryPolicy, GapRepor
 pub use relega_storage::TurnFailure;
 use relega_storage::{
     AdmitDueReport, AdmitOutcome, AdmitRequest, BackendErrorKind, CheckpointState, Clock,
-    CompactionReport, DueOccurrence, DurableActor, DurableDiagnostics, DurableEffectId,
-    DurableError, DurableHost, DurableReceipt, EffectStatus, ExhaustedInboxInfo, InboxEntry,
-    LatePolicy, OutboxRecord, PruneBoundaryPlan, ReconcileAction, Recurrence, ReplaySnapshot,
-    RetentionPolicy, SCHEDULE_INBOX_CODEC, ScheduleOp, ScheduleRecord, ScheduleSpec,
-    ScheduledCommandEnvelope, StorageError, StreamCheckpoint, StreamEvent, StreamRevisionGuard,
+    CompactionReport, DURABLE_SNAPSHOT_FORMAT_VERSION, DueOccurrence, DurableActor,
+    DurableDiagnostics, DurableEffectId, DurableError, DurableHost, DurableHostSnapshot,
+    DurableImportReport, DurableReceipt, DurableReceiptSnapshot, DurableStreamSnapshot,
+    DurableSubscriptionSnapshot, EffectStatus, ExhaustedInboxInfo, InboxEntry, LatePolicy,
+    OutboxRecord, PruneBoundaryPlan, ReconcileAction, Recurrence, ReplaySnapshot, RetentionPolicy,
+    SCHEDULE_INBOX_CODEC, ScheduleOp, ScheduleRecord, ScheduleSpec, ScheduledCommandEnvelope,
+    SnapshotReceiptStatus, StorageError, StreamCheckpoint, StreamEvent, StreamRevisionGuard,
     SubInFlightTracker, SubscriberRetentionMode, SubscriptionLagInfo, SubscriptionPoll,
     SystemClock, TurnCommit, TurnCommitKind, UnknownEffectInfo, VerifiedCheckpoint,
     compute_advance_plan, compute_prune_boundary, decode_missed_policy, encode_missed_policy,
@@ -3739,6 +3741,533 @@ impl<C: Clock> SqliteDurableHost<C> {
     pub fn durable_diagnostics(&self) -> Result<DurableDiagnostics, DurableError> {
         let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         durable_diagnostics_conn(&conn)
+    }
+
+    /// Export a CRC32-verified offline migration snapshot of all durable state without mutating
+    /// the source SQLite database (`A07`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exports all 10 durable SQLite tables inside one consistent read transaction"
+    )]
+    pub fn export_durable_snapshot(&self) -> Result<DurableHostSnapshot, DurableError> {
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(map_sqlite_err)?;
+
+        let actors = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT address, schema_version, revision, owner_id, owner_epoch, snapshot, completed_seq
+                     FROM durable_actors ORDER BY address ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            stmt.query_map([], |r| {
+                Ok(DurableActor {
+                    address: r.get(0)?,
+                    schema_version: r.get(1)?,
+                    revision: i64_to_u64(r.get(2)?),
+                    owner_id: r.get(3)?,
+                    owner_epoch: i64_to_u64(r.get(4)?),
+                    snapshot: r.get(5)?,
+                    completed_seq: i64_to_u64(r.get(6)?),
+                })
+            })
+            .map_err(map_sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_err)?
+        };
+
+        let inbox = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT address, seq, receipt_key, codec, payload, attempts, next_retry_ms, last_error, exhausted
+                     FROM durable_inbox ORDER BY address ASC, seq ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            stmt.query_map([], row_to_inbox)
+                .map_err(map_sqlite_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sqlite_err)?
+        };
+
+        let receipts = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT receipt_key, address, payload_bytes, seq, status, cached_outcome,
+                            source_stream, source_id, expires_at_ms
+                     FROM durable_receipts ORDER BY receipt_key ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            stmt.query_map([], |r| {
+                let seq = i64_to_u64(r.get(3)?);
+                let status_str: String = r.get(4)?;
+                let exp: Option<i64> = r.get(8)?;
+                Ok(DurableReceiptSnapshot {
+                    receipt_key: r.get(0)?,
+                    address: r.get(1)?,
+                    payload: r.get(2)?,
+                    seq,
+                    status: decode_receipt_status(&status_str, seq).into(),
+                    cached_outcome: r.get(5)?,
+                    source_stream: r.get(6)?,
+                    source_id: r.get(7)?,
+                    expires_at_ms: exp.map(i64_to_u64),
+                })
+            })
+            .map_err(map_sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_err)?
+        };
+
+        let outbox = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT address, seq, idx, target, payload, idempotent, status, claim_owner,
+                            claim_epoch, attempts, next_retry_ms, last_error
+                     FROM durable_outbox ORDER BY address ASC, seq ASC, idx ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            stmt.query_map([], row_to_outbox)
+                .map_err(map_sqlite_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sqlite_err)?
+        };
+
+        let domain_ops = {
+            let mut stmt = tx
+                .prepare("SELECT op_key, result_bytes FROM durable_domain_ops ORDER BY op_key ASC")
+                .map_err(map_sqlite_err)?;
+            let mut map = BTreeMap::new();
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                let (k, v) = row.map_err(map_sqlite_err)?;
+                map.insert(k, v);
+            }
+            map
+        };
+
+        let mut streams_map: BTreeMap<String, DurableStreamSnapshot> = BTreeMap::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT stream_id, earliest_pos, latest_pos, checkpoint_pos, checkpoint_schema, checkpoint_snapshot
+                     FROM durable_stream_meta ORDER BY stream_id ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let stream_id: String = r.get(0)?;
+                    let meta = StreamMetaRow {
+                        earliest: r.get(1)?,
+                        latest: r.get(2)?,
+                        cp_pos: r.get(3)?,
+                        cp_schema: r.get(4)?,
+                        cp_snap: r.get(5)?,
+                    };
+                    Ok((stream_id, meta))
+                })
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                let (stream_id, meta) = row.map_err(map_sqlite_err)?;
+                streams_map.insert(
+                    stream_id.clone(),
+                    DurableStreamSnapshot {
+                        stream_id,
+                        earliest_pos: i64_to_u64(meta.earliest),
+                        latest_pos: i64_to_u64(meta.latest),
+                        events: Vec::new(),
+                        checkpoint: meta.into_checkpoint(),
+                        checkpoints: Vec::new(),
+                    },
+                );
+            }
+        }
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT stream_id, pos, address, turn_seq, schema_version, fact_bytes
+                     FROM durable_stream ORDER BY stream_id ASC, pos ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(StreamEvent {
+                        stream_id: r.get(0)?,
+                        position: i64_to_u64(r.get(1)?),
+                        address: r.get(2)?,
+                        turn_seq: i64_to_u64(r.get(3)?),
+                        schema_version: r.get(4)?,
+                        payload: r.get(5)?,
+                    })
+                })
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                let ev = row.map_err(map_sqlite_err)?;
+                let entry = streams_map.entry(ev.stream_id.clone()).or_insert_with(|| {
+                    DurableStreamSnapshot {
+                        stream_id: ev.stream_id.clone(),
+                        earliest_pos: ev.position,
+                        latest_pos: ev.position,
+                        events: Vec::new(),
+                        checkpoint: None,
+                        checkpoints: Vec::new(),
+                    }
+                });
+                entry.events.push(ev);
+            }
+        }
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT stream_id, generation, position, schema_version, snapshot, crc32, state
+                     FROM durable_stream_checkpoints ORDER BY stream_id ASC, generation ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([], row_to_checkpoint)
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                let cp = row.map_err(map_sqlite_err)?;
+                let entry = streams_map.entry(cp.stream_id.clone()).or_insert_with(|| {
+                    DurableStreamSnapshot {
+                        stream_id: cp.stream_id.clone(),
+                        earliest_pos: 0,
+                        latest_pos: cp.position,
+                        events: Vec::new(),
+                        checkpoint: None,
+                        checkpoints: Vec::new(),
+                    }
+                });
+                entry.checkpoints.push(cp);
+            }
+        }
+        let streams = streams_map.into_values().collect();
+
+        let subscriptions = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT subscription_id, stream_id, acked_pos, max_in_flight
+                     FROM durable_subscriptions ORDER BY subscription_id ASC, stream_id ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            stmt.query_map([], |r| {
+                Ok(DurableSubscriptionSnapshot {
+                    subscription_id: r.get(0)?,
+                    stream_id: r.get(1)?,
+                    acked_pos: i64_to_u64(r.get(2)?),
+                    max_in_flight: usize::try_from(r.get::<_, i64>(3)?).unwrap_or(1),
+                })
+            })
+            .map_err(map_sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_err)?
+        };
+
+        let source_offsets = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT source_stream, confirmed_offset FROM durable_ingress_cursor ORDER BY source_stream ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let mut map = BTreeMap::new();
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                let (k, v) = row.map_err(map_sqlite_err)?;
+                map.insert(k, v);
+            }
+            map
+        };
+
+        let schedules = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT schedule_id, generation, occurrence_seq, target_address, handler_name, codec,
+                            payload, next_run_ms, interval_ms, late_max_ms, missed_policy,
+                            inbox_capacity, active, unknown_preserved
+                     FROM durable_timers ORDER BY schedule_id ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            stmt.query_map([], row_to_schedule)
+                .map_err(map_sqlite_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sqlite_err)?
+        };
+
+        Ok(DurableHostSnapshot {
+            format_version: DURABLE_SNAPSHOT_FORMAT_VERSION,
+            source_backend: String::from("sqlite"),
+            actors,
+            inbox,
+            receipts,
+            outbox,
+            domain_ops,
+            streams,
+            subscriptions,
+            source_offsets,
+            schedules,
+            crc32: 0,
+        }
+        .seal())
+    }
+
+    /// Validate format/CRC32 before mutating SQLite, then idempotently import `snapshot` (`A07`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "atomic SQLite snapshot import populates all 10 durable tables inside one immediate transaction"
+    )]
+    pub fn import_durable_snapshot(
+        &self,
+        snapshot: &DurableHostSnapshot,
+    ) -> Result<DurableImportReport, DurableError> {
+        snapshot.validate()?;
+        let now = self.now_i64();
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+
+        for actor in &snapshot.actors {
+            tx.execute(
+                "INSERT OR REPLACE INTO durable_actors
+                 (address, schema_version, revision, owner_id, owner_epoch, snapshot, completed_seq, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    actor.address,
+                    actor.schema_version,
+                    u64_to_i64(actor.revision),
+                    actor.owner_id,
+                    u64_to_i64(actor.owner_epoch),
+                    actor.snapshot,
+                    u64_to_i64(actor.completed_seq),
+                    now,
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        for entry in &snapshot.inbox {
+            tx.execute(
+                "INSERT OR REPLACE INTO durable_inbox
+                 (address, seq, receipt_key, codec, payload, attempts, next_retry_ms, last_error, exhausted)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    entry.address,
+                    u64_to_i64(entry.seq),
+                    entry.receipt_key,
+                    entry.codec,
+                    entry.payload,
+                    entry.attempts,
+                    u64_to_i64(entry.next_retry_ms),
+                    entry.last_error,
+                    i64::from(entry.exhausted),
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        for rcpt in &snapshot.receipts {
+            let status_str = match rcpt.status {
+                SnapshotReceiptStatus::Committed { .. } => "committed",
+                SnapshotReceiptStatus::Rejected { .. } => "rejected",
+                SnapshotReceiptStatus::Accepted { .. }
+                | SnapshotReceiptStatus::Delivered
+                | SnapshotReceiptStatus::Unknown => "accepted",
+            };
+            let completed_at = matches!(
+                rcpt.status,
+                SnapshotReceiptStatus::Committed { .. } | SnapshotReceiptStatus::Rejected { .. }
+            )
+            .then_some(now);
+            tx.execute(
+                "INSERT OR REPLACE INTO durable_receipts
+                 (receipt_key, address, payload_bytes, seq, status, cached_outcome, source_stream, source_id, completed_at_ms, expires_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    rcpt.receipt_key,
+                    rcpt.address,
+                    rcpt.payload,
+                    u64_to_i64(rcpt.seq),
+                    status_str,
+                    rcpt.cached_outcome,
+                    rcpt.source_stream,
+                    rcpt.source_id,
+                    completed_at,
+                    rcpt.expires_at_ms.map(u64_to_i64),
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        for rec in &snapshot.outbox {
+            let status_str = match rec.status {
+                EffectStatus::Pending => "pending",
+                EffectStatus::Claimed => "claimed",
+                EffectStatus::Delivered => "delivered",
+                EffectStatus::Unknown => "unknown",
+                EffectStatus::Failed => "failed",
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO durable_outbox
+                 (address, seq, idx, target, payload, idempotent, status, claim_owner, claim_epoch, attempts, next_retry_ms, last_error)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    rec.id.address,
+                    u64_to_i64(rec.id.seq),
+                    usize_to_i64(rec.id.index),
+                    rec.target,
+                    rec.payload,
+                    i64::from(rec.idempotent),
+                    status_str,
+                    rec.claim_owner,
+                    u64_to_i64(rec.claim_epoch),
+                    rec.attempts,
+                    u64_to_i64(rec.next_retry_ms),
+                    rec.last_error,
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        for (op_key, bytes) in &snapshot.domain_ops {
+            tx.execute(
+                "INSERT OR REPLACE INTO durable_domain_ops (op_key, result_bytes) VALUES (?1, ?2)",
+                params![op_key, bytes],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        for stream in &snapshot.streams {
+            let (cp_pos, cp_schema, cp_snap) = match &stream.checkpoint {
+                Some(cp) => (
+                    Some(u64_to_i64(cp.position)),
+                    Some(cp.schema_version),
+                    Some(cp.snapshot.as_slice()),
+                ),
+                None => (None, None, None),
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO durable_stream_meta
+                 (stream_id, earliest_pos, latest_pos, checkpoint_pos, checkpoint_schema, checkpoint_snapshot)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    stream.stream_id,
+                    u64_to_i64(stream.earliest_pos),
+                    u64_to_i64(stream.latest_pos),
+                    cp_pos,
+                    cp_schema,
+                    cp_snap,
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+            for ev in &stream.events {
+                tx.execute(
+                    "INSERT OR REPLACE INTO durable_stream
+                     (stream_id, pos, address, turn_seq, schema_version, fact_bytes)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        ev.stream_id,
+                        u64_to_i64(ev.position),
+                        ev.address,
+                        u64_to_i64(ev.turn_seq),
+                        ev.schema_version,
+                        ev.payload,
+                    ],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+            for cp in &stream.checkpoints {
+                let state_str = match cp.state {
+                    CheckpointState::Staging => "staging",
+                    CheckpointState::Active => "active",
+                    CheckpointState::Superseded => "superseded",
+                };
+                tx.execute(
+                    "INSERT OR REPLACE INTO durable_stream_checkpoints
+                     (stream_id, generation, position, schema_version, snapshot, crc32, state)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        cp.stream_id,
+                        u64_to_i64(cp.generation),
+                        u64_to_i64(cp.position),
+                        cp.schema_version,
+                        cp.snapshot,
+                        i64::from(cp.crc32),
+                        state_str,
+                    ],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+        }
+        for sub in &snapshot.subscriptions {
+            tx.execute(
+                "INSERT OR REPLACE INTO durable_subscriptions
+                 (subscription_id, stream_id, acked_pos, max_in_flight)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    sub.subscription_id,
+                    sub.stream_id,
+                    u64_to_i64(sub.acked_pos),
+                    usize_to_i64(sub.max_in_flight.max(1)),
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        for (src, offset) in &snapshot.source_offsets {
+            tx.execute(
+                "INSERT OR REPLACE INTO durable_ingress_cursor (source_stream, confirmed_offset) VALUES (?1, ?2)",
+                params![src, offset],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        for sched in &snapshot.schedules {
+            let interval_ms = match sched.recurrence {
+                Recurrence::OneShot => None,
+                Recurrence::Every { interval_ms } => Some(u64_to_i64(interval_ms.max(1))),
+            };
+            let late_max_ms = match sched.late_policy {
+                LatePolicy::FireImmediately => None,
+                LatePolicy::ExpireAfter { max_lateness_ms } => Some(u64_to_i64(max_lateness_ms)),
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO durable_timers
+                 (schedule_id, generation, occurrence_seq, target_address, handler_name, codec,
+                  payload, next_run_ms, interval_ms, late_max_ms, missed_policy, inbox_capacity, active, unknown_preserved)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    sched.schedule_id,
+                    u64_to_i64(sched.generation),
+                    u64_to_i64(sched.occurrence_seq),
+                    sched.target_address,
+                    sched.handler_name,
+                    sched.codec,
+                    sched.payload,
+                    u64_to_i64(sched.next_run_ms),
+                    interval_ms,
+                    late_max_ms,
+                    encode_missed_policy(sched.missed_policy),
+                    usize_to_i64(sched.inbox_capacity.max(1)),
+                    i64::from(sched.active),
+                    i64::from(sched.unknown_handler_preserved),
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(DurableImportReport {
+            actors: snapshot.actors.len(),
+            inbox: snapshot.inbox.len(),
+            receipts: snapshot.receipts.len(),
+            outbox: snapshot.outbox.len(),
+            domain_ops: snapshot.domain_ops.len(),
+            streams: snapshot.streams.len(),
+            subscriptions: snapshot.subscriptions.len(),
+            source_offsets: snapshot.source_offsets.len(),
+            schedules: snapshot.schedules.len(),
+            chunks_applied: 1,
+            completed: true,
+        })
     }
 }
 

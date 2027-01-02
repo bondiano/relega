@@ -16,7 +16,7 @@ use thiserror::Error;
 use crate::clock::{Clock, SystemClock};
 use crate::event_sourcing::{
     CheckpointState, CompactionReport, ReplaySnapshot, RetentionPolicy, StreamRevisionGuard,
-    SubscriberRetentionMode, VerifiedCheckpoint, compute_prune_boundary,
+    SubscriberRetentionMode, VerifiedCheckpoint, compute_prune_boundary, crc32_ieee,
     validate_checkpoint_promotion,
 };
 use crate::kv::{BackendErrorKind, StorageError};
@@ -493,6 +493,454 @@ pub struct SubscriptionLagInfo {
     pub lag: u64,
     /// True when compaction overtook `acked_pos + 1` and checkpoint resync is required.
     pub gap_detected: bool,
+}
+
+/// Current binary/JSON interchange format version for [`DurableHostSnapshot`] (`A07`).
+pub const DURABLE_SNAPSHOT_FORMAT_VERSION: u32 = 1;
+
+/// Serializable mirror of [`AdmissionLevel`] inside [`DurableHostSnapshot`] (`A07`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SnapshotAdmissionLevel {
+    /// Volatile RAM admission.
+    Memory,
+    /// Single-node local durable disk admission.
+    LocalDisk,
+    /// Replicated quorum log admission.
+    Quorum,
+}
+
+impl From<AdmissionLevel> for SnapshotAdmissionLevel {
+    fn from(level: AdmissionLevel) -> Self {
+        match level {
+            AdmissionLevel::Memory => Self::Memory,
+            AdmissionLevel::LocalDisk => Self::LocalDisk,
+            AdmissionLevel::Quorum => Self::Quorum,
+        }
+    }
+}
+
+impl From<SnapshotAdmissionLevel> for AdmissionLevel {
+    fn from(level: SnapshotAdmissionLevel) -> Self {
+        match level {
+            SnapshotAdmissionLevel::Memory => Self::Memory,
+            SnapshotAdmissionLevel::LocalDisk => Self::LocalDisk,
+            SnapshotAdmissionLevel::Quorum => Self::Quorum,
+        }
+    }
+}
+
+/// Serializable mirror of [`AckStatus`] inside [`DurableHostSnapshot`] (`A07`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SnapshotReceiptStatus {
+    /// Input accepted into durable inbox.
+    Accepted {
+        /// Original admission durability boundary.
+        level: SnapshotAdmissionLevel,
+        /// Assigned per-address sequence.
+        seq: u64,
+    },
+    /// Turn committed.
+    Committed {
+        /// Completed sequence.
+        seq: u64,
+    },
+    /// Terminal business refusal.
+    Rejected {
+        /// Refused sequence.
+        seq: u64,
+    },
+    /// Outbound effect delivered.
+    Delivered,
+    /// Ambiguous external send outcome.
+    Unknown,
+}
+
+impl From<AckStatus> for SnapshotReceiptStatus {
+    fn from(status: AckStatus) -> Self {
+        match status {
+            AckStatus::Accepted { level, seq } => Self::Accepted {
+                level: level.into(),
+                seq,
+            },
+            AckStatus::Committed { seq } => Self::Committed { seq },
+            AckStatus::Rejected { seq } => Self::Rejected { seq },
+            AckStatus::Delivered => Self::Delivered,
+            AckStatus::Unknown => Self::Unknown,
+        }
+    }
+}
+
+impl From<SnapshotReceiptStatus> for AckStatus {
+    fn from(status: SnapshotReceiptStatus) -> Self {
+        match status {
+            SnapshotReceiptStatus::Accepted { level, seq } => Self::Accepted {
+                level: level.into(),
+                seq,
+            },
+            SnapshotReceiptStatus::Committed { seq } => Self::Committed { seq },
+            SnapshotReceiptStatus::Rejected { seq } => Self::Rejected { seq },
+            SnapshotReceiptStatus::Delivered => Self::Delivered,
+            SnapshotReceiptStatus::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// Portable receipt record captured in [`DurableHostSnapshot`] (`A07`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableReceiptSnapshot {
+    /// Scoped receipt key.
+    pub receipt_key: String,
+    /// Target actor address.
+    pub address: String,
+    /// Original immutable input payload bytes used for conflict detection.
+    pub payload: Vec<u8>,
+    /// Assigned per-address sequence number.
+    pub seq: u64,
+    /// Recorded admission/completion status.
+    pub status: SnapshotReceiptStatus,
+    /// Cached reply or refusal bytes if completed.
+    pub cached_outcome: Option<Vec<u8>>,
+    /// Optional ingress source stream identifier.
+    pub source_stream: Option<String>,
+    /// Optional ingress monotonic source ID.
+    pub source_id: Option<i64>,
+    /// Optional receipt expiration timestamp in epoch milliseconds.
+    pub expires_at_ms: Option<u64>,
+}
+
+/// Portable stream history & checkpoint bundle captured in [`DurableHostSnapshot`] (`A07`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableStreamSnapshot {
+    /// Durable stream identifier.
+    pub stream_id: String,
+    /// Earliest retained event position (`0` if empty).
+    pub earliest_pos: u64,
+    /// Latest committed event position (`0` if empty).
+    pub latest_pos: u64,
+    /// Ordered retained committed facts.
+    pub events: Vec<StreamEvent>,
+    /// Optional active stream checkpoint shortcut.
+    pub checkpoint: Option<StreamCheckpoint>,
+    /// Persisted verified checkpoint generations ordered by `generation`.
+    pub checkpoints: Vec<VerifiedCheckpoint>,
+}
+
+/// Portable durable stream subscription cursor captured in [`DurableHostSnapshot`] (`A07`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableSubscriptionSnapshot {
+    /// Subscriber identifier.
+    pub subscription_id: String,
+    /// Stream identifier.
+    pub stream_id: String,
+    /// Highest contiguous acknowledged stream position.
+    pub acked_pos: u64,
+    /// Configured in-flight delivery ceiling.
+    pub max_in_flight: usize,
+}
+
+/// Canonical, CRC32-verified offline migration export covering actors, inbox, receipts,
+/// outbox, domain operation keys, event streams, subscriptions, ingress offsets, and timers (`A07`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableHostSnapshot {
+    /// Interchange format version (`DURABLE_SNAPSHOT_FORMAT_VERSION`).
+    pub format_version: u32,
+    /// Informational origin backend label (`"sqlite"`, `"memory"`, `"cluster"`).
+    pub source_backend: String,
+    /// Persisted actor snapshots sorted by `address`.
+    pub actors: Vec<DurableActor>,
+    /// Unfinished inbox entries sorted by `(address, seq)`.
+    pub inbox: Vec<InboxEntry>,
+    /// Admission/completion receipts sorted by `receipt_key`.
+    pub receipts: Vec<DurableReceiptSnapshot>,
+    /// Outbox records sorted by `(address, seq, index)`.
+    pub outbox: Vec<OutboxRecord>,
+    /// Committed unique domain operation keys.
+    pub domain_ops: BTreeMap<String, Vec<u8>>,
+    /// Event streams and checkpoints sorted by `stream_id`.
+    pub streams: Vec<DurableStreamSnapshot>,
+    /// Stream subscription cursors sorted by `(subscription_id, stream_id)`.
+    pub subscriptions: Vec<DurableSubscriptionSnapshot>,
+    /// Confirmed monotonic ingress offsets.
+    pub source_offsets: BTreeMap<String, i64>,
+    /// Persisted durable schedules sorted by `schedule_id`.
+    pub schedules: Vec<ScheduleRecord>,
+    /// IEEE CRC32 checksum computed over the canonical JSON encoding of all data fields.
+    pub crc32: u32,
+}
+
+#[derive(Serialize)]
+struct SnapshotCrcPayload<'a> {
+    format_version: u32,
+    actors: &'a [DurableActor],
+    inbox: &'a [InboxEntry],
+    receipts: &'a [DurableReceiptSnapshot],
+    outbox: &'a [OutboxRecord],
+    domain_ops: &'a BTreeMap<String, Vec<u8>>,
+    streams: &'a [DurableStreamSnapshot],
+    subscriptions: &'a [DurableSubscriptionSnapshot],
+    source_offsets: &'a BTreeMap<String, i64>,
+    schedules: &'a [ScheduleRecord],
+}
+
+/// Summary returned after an idempotent [`DurableHostSnapshot`] import (`A07`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableImportReport {
+    /// Actor rows imported/upserted.
+    pub actors: usize,
+    /// Inbox rows imported/upserted.
+    pub inbox: usize,
+    /// Receipt rows imported/upserted.
+    pub receipts: usize,
+    /// Outbox rows imported/upserted.
+    pub outbox: usize,
+    /// Domain operation keys imported/upserted.
+    pub domain_ops: usize,
+    /// Streams imported/upserted.
+    pub streams: usize,
+    /// Subscriptions imported/upserted.
+    pub subscriptions: usize,
+    /// Ingress source offsets imported/upserted.
+    pub source_offsets: usize,
+    /// Schedules imported/upserted.
+    pub schedules: usize,
+    /// Number of replicated/transactional chunks applied.
+    pub chunks_applied: usize,
+    /// True when the full snapshot completed; false when intentionally stopped mid-import.
+    pub completed: bool,
+}
+
+/// Structured before-vs-after parity verification report for offline migration (`A07`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableSnapshotParityReport {
+    /// `true` when every actor, inbox, receipt, outbox, domain op, stream position/event,
+    /// subscription cursor, ingress offset, and schedule matches exactly.
+    pub matches: bool,
+    /// Human-readable mismatch descriptions (empty when `matches == true`).
+    pub differences: Vec<String>,
+}
+
+impl DurableHostSnapshot {
+    /// Canonicalize collection ordering and seal a fresh [`DurableHostSnapshot`] with CRC32.
+    #[must_use]
+    pub fn seal(mut self) -> Self {
+        self.canonicalize();
+        self.crc32 = self.compute_crc32();
+        self
+    }
+
+    /// Sort all variable-order collections canonically so exports from different backends
+    /// compare byte-for-byte identically.
+    pub fn canonicalize(&mut self) {
+        self.actors.sort_by(|a, b| a.address.cmp(&b.address));
+        self.inbox
+            .sort_by(|a, b| a.address.cmp(&b.address).then(a.seq.cmp(&b.seq)));
+        self.receipts
+            .sort_by(|a, b| a.receipt_key.cmp(&b.receipt_key));
+        self.outbox.sort_by(|a, b| a.id.cmp(&b.id));
+        self.streams.sort_by(|a, b| a.stream_id.cmp(&b.stream_id));
+        for stream in &mut self.streams {
+            stream.events.sort_by_key(|e| e.position);
+            stream.checkpoints.sort_by_key(|c| c.generation);
+        }
+        self.subscriptions.sort_by(|a, b| {
+            a.subscription_id
+                .cmp(&b.subscription_id)
+                .then(a.stream_id.cmp(&b.stream_id))
+        });
+        self.schedules
+            .sort_by(|a, b| a.schedule_id.cmp(&b.schedule_id));
+    }
+
+    /// Compute the deterministic IEEE CRC32 checksum over all payload collections.
+    #[must_use]
+    pub fn compute_crc32(&self) -> u32 {
+        let payload = SnapshotCrcPayload {
+            format_version: self.format_version,
+            actors: &self.actors,
+            inbox: &self.inbox,
+            receipts: &self.receipts,
+            outbox: &self.outbox,
+            domain_ops: &self.domain_ops,
+            streams: &self.streams,
+            subscriptions: &self.subscriptions,
+            source_offsets: &self.source_offsets,
+            schedules: &self.schedules,
+        };
+        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+        crc32_ieee(&bytes)
+    }
+
+    /// Validate format version, CRC32 integrity, key uniqueness, and stream position monotonicity
+    /// BEFORE mutating any migration target (`A07`).
+    pub fn validate(&self) -> Result<(), DurableError> {
+        if self.format_version != DURABLE_SNAPSHOT_FORMAT_VERSION {
+            return Err(DurableError::InvalidArgument(format!(
+                "unsupported durable snapshot format_version {} (expected {DURABLE_SNAPSHOT_FORMAT_VERSION})",
+                self.format_version
+            )));
+        }
+        let computed = self.compute_crc32();
+        if computed != self.crc32 {
+            return Err(DurableError::Storage(StorageError::backend(
+                BackendErrorKind::Corruption,
+                format!(
+                    "durable snapshot CRC32 mismatch: expected {:#010x}, computed {:#010x}",
+                    self.crc32, computed
+                ),
+            )));
+        }
+        let mut actor_keys = BTreeSet::new();
+        for actor in &self.actors {
+            if actor.address.is_empty() || !actor_keys.insert(actor.address.as_str()) {
+                return Err(DurableError::InvalidArgument(format!(
+                    "invalid or duplicate actor address {:?}",
+                    actor.address
+                )));
+            }
+        }
+        let mut receipt_keys = BTreeSet::new();
+        for rcpt in &self.receipts {
+            if rcpt.receipt_key.is_empty() || !receipt_keys.insert(rcpt.receipt_key.as_str()) {
+                return Err(DurableError::InvalidArgument(format!(
+                    "invalid or duplicate receipt_key {:?}",
+                    rcpt.receipt_key
+                )));
+            }
+        }
+        let mut schedule_ids = BTreeSet::new();
+        for sched in &self.schedules {
+            if sched.schedule_id.is_empty() || !schedule_ids.insert(sched.schedule_id.as_str()) {
+                return Err(DurableError::InvalidArgument(format!(
+                    "invalid or duplicate schedule_id {:?}",
+                    sched.schedule_id
+                )));
+            }
+        }
+        for stream in &self.streams {
+            if stream.stream_id.is_empty() {
+                return Err(DurableError::InvalidArgument(String::from(
+                    "empty stream_id in durable snapshot",
+                )));
+            }
+            let mut prev = 0_u64;
+            for ev in &stream.events {
+                if ev.position <= prev
+                    || ev.position < stream.earliest_pos
+                    || ev.position > stream.latest_pos
+                {
+                    return Err(DurableError::InvalidArgument(format!(
+                        "stream {:?} event position {} violates monotonic bounds [{}..={}]",
+                        stream.stream_id, ev.position, stream.earliest_pos, stream.latest_pos
+                    )));
+                }
+                prev = ev.position;
+            }
+            for cp in &stream.checkpoints {
+                if !cp.verify_integrity() {
+                    return Err(DurableError::Storage(StorageError::backend(
+                        BackendErrorKind::Corruption,
+                        format!(
+                            "checkpoint generation {} for stream {:?} failed CRC32 check",
+                            cp.generation, stream.stream_id
+                        ),
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Compare two canonical snapshots for exact data and position parity (ignoring backend label
+    /// and transport-specific admission durability level on still-accepted receipts) (`A07`).
+    #[must_use]
+    pub fn compare_parity(&self, other: &Self) -> DurableSnapshotParityReport {
+        let mut left = self.clone();
+        let mut right = other.clone();
+        left.canonicalize();
+        right.canonicalize();
+
+        let mut differences = Vec::new();
+        if left.actors != right.actors {
+            differences.push(format!(
+                "actors differ: left={} right={}",
+                left.actors.len(),
+                right.actors.len()
+            ));
+        }
+        if left.inbox != right.inbox {
+            differences.push(format!(
+                "inbox differs: left={} right={}",
+                left.inbox.len(),
+                right.inbox.len()
+            ));
+        }
+        let normalize_receipt = |r: &DurableReceiptSnapshot| {
+            let mut copy = r.clone();
+            if let SnapshotReceiptStatus::Accepted { seq, .. } = copy.status {
+                copy.status = SnapshotReceiptStatus::Accepted {
+                    level: SnapshotAdmissionLevel::Quorum,
+                    seq,
+                };
+            }
+            copy
+        };
+        let norm_left_rcpts: Vec<_> = left.receipts.iter().map(normalize_receipt).collect();
+        let norm_right_rcpts: Vec<_> = right.receipts.iter().map(normalize_receipt).collect();
+        if norm_left_rcpts != norm_right_rcpts {
+            differences.push(format!(
+                "receipts differ: left={} right={}",
+                norm_left_rcpts.len(),
+                norm_right_rcpts.len()
+            ));
+        }
+        if left.outbox != right.outbox {
+            differences.push(format!(
+                "outbox differs: left={} right={}",
+                left.outbox.len(),
+                right.outbox.len()
+            ));
+        }
+        if left.domain_ops != right.domain_ops {
+            differences.push(format!(
+                "domain_ops differ: left={} right={}",
+                left.domain_ops.len(),
+                right.domain_ops.len()
+            ));
+        }
+        if left.streams != right.streams {
+            differences.push(format!(
+                "streams differ: left={} right={}",
+                left.streams.len(),
+                right.streams.len()
+            ));
+        }
+        if left.subscriptions != right.subscriptions {
+            differences.push(format!(
+                "subscriptions differ: left={} right={}",
+                left.subscriptions.len(),
+                right.subscriptions.len()
+            ));
+        }
+        if left.source_offsets != right.source_offsets {
+            differences.push(format!(
+                "source_offsets differ: left={} right={}",
+                left.source_offsets.len(),
+                right.source_offsets.len()
+            ));
+        }
+        if left.schedules != right.schedules {
+            differences.push(format!(
+                "schedules differ: left={} right={}",
+                left.schedules.len(),
+                right.schedules.len()
+            ));
+        }
+
+        DurableSnapshotParityReport {
+            matches: differences.is_empty(),
+            differences,
+        }
+    }
 }
 
 /// Unified operator diagnostics snapshot returned by [`DurableHost::durable_diagnostics`].
@@ -2148,6 +2596,181 @@ impl<C: Clock> MemoryDurableHost<C> {
         }
 
         diag
+    }
+
+    /// Export a verifiable CRC32-sealed offline migration snapshot of all in-memory durable state (`A07`).
+    #[must_use]
+    pub fn export_durable_snapshot(&self) -> DurableHostSnapshot {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let actors = guard.actors.values().cloned().collect();
+        let inbox = guard
+            .inboxes
+            .values()
+            .flat_map(|q| q.iter().cloned())
+            .collect();
+        let receipts = guard
+            .receipts
+            .values()
+            .map(|r| DurableReceiptSnapshot {
+                receipt_key: r.record.receipt_key.clone(),
+                address: r.record.address.clone(),
+                payload: r.payload.clone(),
+                seq: r.record.seq,
+                status: r.record.status.into(),
+                cached_outcome: r.record.cached_outcome.clone(),
+                source_stream: r.source_stream.clone(),
+                source_id: r.record.source_id,
+                expires_at_ms: r.expires_at_ms,
+            })
+            .collect();
+        let outbox = guard
+            .outbox
+            .values()
+            .flat_map(|v| v.iter().cloned())
+            .collect();
+        let streams = guard
+            .streams
+            .iter()
+            .map(|(stream_id, st)| DurableStreamSnapshot {
+                stream_id: stream_id.clone(),
+                earliest_pos: st.earliest_pos,
+                latest_pos: st.latest_pos,
+                events: st.events.iter().cloned().collect(),
+                checkpoint: st.checkpoint.clone(),
+                checkpoints: st.checkpoints.values().cloned().collect(),
+            })
+            .collect();
+        let subscriptions = guard
+            .subscriptions
+            .iter()
+            .map(
+                |((subscription_id, stream_id), sub)| DurableSubscriptionSnapshot {
+                    subscription_id: subscription_id.clone(),
+                    stream_id: stream_id.clone(),
+                    acked_pos: sub.acked_pos,
+                    max_in_flight: sub.max_in_flight,
+                },
+            )
+            .collect();
+        let schedules = guard.schedules.values().cloned().collect();
+        DurableHostSnapshot {
+            format_version: DURABLE_SNAPSHOT_FORMAT_VERSION,
+            source_backend: String::from("memory"),
+            actors,
+            inbox,
+            receipts,
+            outbox,
+            domain_ops: guard.domain_ops.clone(),
+            streams,
+            subscriptions,
+            source_offsets: guard.source_offsets.clone(),
+            schedules,
+            crc32: 0,
+        }
+        .seal()
+    }
+
+    /// Validate and idempotently import a [`DurableHostSnapshot`] into this in-memory host (`A07`).
+    pub fn import_durable_snapshot(
+        &self,
+        snapshot: &DurableHostSnapshot,
+    ) -> Result<DurableImportReport, DurableError> {
+        snapshot.validate()?;
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        for actor in &snapshot.actors {
+            guard.actors.insert(actor.address.clone(), actor.clone());
+        }
+        for entry in &snapshot.inbox {
+            let queue = guard.inboxes.entry(entry.address.clone()).or_default();
+            if let Some(existing) = queue.iter_mut().find(|e| e.seq == entry.seq) {
+                *existing = entry.clone();
+            } else {
+                queue.push_back(entry.clone());
+                let mut sorted: Vec<_> = queue.drain(..).collect();
+                sorted.sort_by_key(|e| e.seq);
+                queue.extend(sorted);
+            }
+        }
+        for rcpt in &snapshot.receipts {
+            guard.receipts.insert(
+                rcpt.receipt_key.clone(),
+                MemReceipt {
+                    record: DurableReceipt {
+                        receipt_key: rcpt.receipt_key.clone(),
+                        address: rcpt.address.clone(),
+                        seq: rcpt.seq,
+                        status: rcpt.status.into(),
+                        cached_outcome: rcpt.cached_outcome.clone(),
+                        source_id: rcpt.source_id,
+                    },
+                    payload: rcpt.payload.clone(),
+                    source_stream: rcpt.source_stream.clone(),
+                    expires_at_ms: rcpt.expires_at_ms,
+                },
+            );
+        }
+        for rec in &snapshot.outbox {
+            let list = guard.outbox.entry(rec.id.address.clone()).or_default();
+            if let Some(existing) = list.iter_mut().find(|r| r.id == rec.id) {
+                *existing = rec.clone();
+            } else {
+                list.push(rec.clone());
+                list.sort_by(|a, b| a.id.cmp(&b.id));
+            }
+        }
+        for (k, v) in &snapshot.domain_ops {
+            guard.domain_ops.insert(k.clone(), v.clone());
+        }
+        for stream in &snapshot.streams {
+            let st = guard.streams.entry(stream.stream_id.clone()).or_default();
+            st.earliest_pos = stream.earliest_pos;
+            st.latest_pos = stream.latest_pos;
+            let mut by_pos: BTreeMap<u64, StreamEvent> =
+                st.events.drain(..).map(|e| (e.position, e)).collect();
+            for ev in &stream.events {
+                by_pos.insert(ev.position, ev.clone());
+            }
+            st.events = by_pos.into_values().collect();
+            st.checkpoint.clone_from(&stream.checkpoint);
+            for cp in &stream.checkpoints {
+                st.next_checkpoint_gen = st.next_checkpoint_gen.max(cp.generation);
+                st.checkpoints.insert(cp.generation, cp.clone());
+            }
+        }
+        for sub in &snapshot.subscriptions {
+            guard.subscriptions.insert(
+                (sub.subscription_id.clone(), sub.stream_id.clone()),
+                MemSubscription {
+                    acked_pos: sub.acked_pos,
+                    max_in_flight: sub.max_in_flight,
+                    in_flight: SubInFlightTracker::new(),
+                },
+            );
+        }
+        for (src, off) in &snapshot.source_offsets {
+            let cur = guard.source_offsets.entry(src.clone()).or_insert(*off);
+            if *off > *cur {
+                *cur = *off;
+            }
+        }
+        for sched in &snapshot.schedules {
+            guard
+                .schedules
+                .insert(sched.schedule_id.clone(), sched.clone());
+        }
+        Ok(DurableImportReport {
+            actors: snapshot.actors.len(),
+            inbox: snapshot.inbox.len(),
+            receipts: snapshot.receipts.len(),
+            outbox: snapshot.outbox.len(),
+            domain_ops: snapshot.domain_ops.len(),
+            streams: snapshot.streams.len(),
+            subscriptions: snapshot.subscriptions.len(),
+            source_offsets: snapshot.source_offsets.len(),
+            schedules: snapshot.schedules.len(),
+            chunks_applied: 1,
+            completed: true,
+        })
     }
 }
 

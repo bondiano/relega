@@ -10,10 +10,10 @@ use relega_cluster_net::shard_for_key;
 use relega_core::messaging::{AckStatus, AdmissionLevel, DeliveryPolicy, GapReport};
 use relega_storage::{
     AdmitDueReport, AdmitOutcome, CompactionReport, DueOccurrence, DurableActor,
-    DurableDiagnostics, DurableEffectId, DurableError, DurableReceipt, EffectStatus, InboxEntry,
-    OutboxRecord, ReconcileAction, ReplaySnapshot, ScheduleOp, ScheduleRecord, ScheduleSpec,
-    StreamCheckpoint, StreamEvent, StreamRevisionGuard, SubscriptionPoll, TurnCommit,
-    TurnCommitKind, VerifiedCheckpoint,
+    DurableDiagnostics, DurableEffectId, DurableError, DurableHostSnapshot, DurableReceipt,
+    EffectStatus, InboxEntry, OutboxRecord, ReconcileAction, ReplaySnapshot, ScheduleOp,
+    ScheduleRecord, ScheduleSpec, StreamCheckpoint, StreamEvent, StreamRevisionGuard,
+    SubscriptionPoll, TurnCommit, TurnCommitKind, VerifiedCheckpoint,
 };
 use serde::{Deserialize, Serialize};
 
@@ -958,6 +958,11 @@ pub enum DurableLogOp {
         /// Exclusive upper bound to prune.
         range_hi: Vec<u8>,
     },
+    /// Idempotently import a validated [`DurableHostSnapshot`] slice during offline migration (`A07`).
+    ImportDurableSnapshotSlice {
+        /// Self-contained snapshot slice belonging to this shard.
+        slice: Box<DurableHostSnapshot>,
+    },
 }
 
 /// Deterministic reply serialized back from `RedbShardStore::apply_batch`.
@@ -1101,6 +1106,8 @@ pub enum DurableQuery {
     Metadata(MetadataQuery),
     /// Inspect this shard's installed [`ShardFence`], if any.
     GetShardFence,
+    /// Export all durable state held on this shard into a canonical [`DurableHostSnapshot`] (`A07`).
+    ExportDurableSnapshot,
 }
 
 /// Reply returned by `RedbShardStore::query` under a `ReadIndex`-fenced MVCC read transaction.
@@ -1144,6 +1151,8 @@ pub enum DurableQueryReply {
     Metadata(MetadataReply),
     /// Installed [`ShardFence`] lookup result.
     OptShardFence(Option<ShardFence>),
+    /// Exported per-shard durable state snapshot (`A07`).
+    DurableSnapshot(Box<DurableHostSnapshot>),
 }
 
 /// Helper converting `Duration` to saturated `u64` milliseconds.

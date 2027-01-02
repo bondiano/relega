@@ -13,7 +13,8 @@ use relega_cluster_net::{ClusterError, ClusterNode, rank_candidates};
 use relega_core::messaging::AckStatus;
 use relega_storage::{
     AdmitDueReport, AdmitOutcome, AdmitRequest, BackendErrorKind, Clock, CompactionReport,
-    DueOccurrence, DurableActor, DurableDiagnostics, DurableEffectId, DurableError, DurableHost,
+    DURABLE_SNAPSHOT_FORMAT_VERSION, DueOccurrence, DurableActor, DurableDiagnostics,
+    DurableEffectId, DurableError, DurableHost, DurableHostSnapshot, DurableImportReport,
     DurableReceipt, EffectStatus, InboxEntry, OutboxRecord, ReconcileAction, ReplaySnapshot,
     RetentionPolicy, ScheduleOp, ScheduleRecord, ScheduleSpec, StorageError, StreamEvent,
     StreamRevisionGuard, SubscriberRetentionMode, SubscriptionPoll, SystemClock, TurnCommit,
@@ -706,6 +707,199 @@ impl<C: Clock> ClusterDurableHost<C> {
             }
         }
         Ok(total)
+    }
+
+    /// Export a linearizable, CRC32-sealed [`DurableHostSnapshot`] merged across all active shards (`A07`).
+    pub async fn export_durable_snapshot(&self) -> Result<DurableHostSnapshot, DurableError> {
+        let mut merged = DurableHostSnapshot {
+            format_version: DURABLE_SNAPSHOT_FORMAT_VERSION,
+            source_backend: String::from("cluster"),
+            actors: Vec::new(),
+            inbox: Vec::new(),
+            receipts: Vec::new(),
+            outbox: Vec::new(),
+            domain_ops: BTreeMap::new(),
+            streams: Vec::new(),
+            subscriptions: Vec::new(),
+            source_offsets: BTreeMap::new(),
+            schedules: Vec::new(),
+            crc32: 0,
+        };
+        for shard in self.active_shards().await? {
+            if let DurableQueryReply::DurableSnapshot(part) = self
+                .query_op(shard, DurableQuery::ExportDurableSnapshot)
+                .await?
+            {
+                merged.actors.extend(part.actors);
+                merged.inbox.extend(part.inbox);
+                merged.receipts.extend(part.receipts);
+                merged.outbox.extend(part.outbox);
+                merged.domain_ops.extend(part.domain_ops);
+                merged.streams.extend(part.streams);
+                merged.subscriptions.extend(part.subscriptions);
+                for (src, off) in part.source_offsets {
+                    let cur = merged.source_offsets.entry(src).or_insert(off);
+                    if off > *cur {
+                        *cur = off;
+                    }
+                }
+                merged.schedules.extend(part.schedules);
+            }
+        }
+        Ok(merged.seal())
+    }
+
+    /// Validate format/CRC32 before mutating any shard, then idempotently import `snapshot`
+    /// across all owning cluster shards (`A07`).
+    pub async fn import_durable_snapshot(
+        &self,
+        snapshot: &DurableHostSnapshot,
+    ) -> Result<DurableImportReport, DurableError> {
+        self.import_durable_snapshot_with_max_chunks(snapshot, None)
+            .await
+    }
+
+    /// Validate and idempotently import `snapshot` chunk-by-chunk (grouped by entity routing key),
+    /// optionally stopping after `max_chunks` slices to test crash/resume idempotency (`A07`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "partitions validated snapshot cleanly by entity routing key and replicates idempotent slices"
+    )]
+    pub async fn import_durable_snapshot_with_max_chunks(
+        &self,
+        snapshot: &DurableHostSnapshot,
+        max_chunks: Option<usize>,
+    ) -> Result<DurableImportReport, DurableError> {
+        snapshot.validate()?;
+
+        let empty_slice = || DurableHostSnapshot {
+            format_version: DURABLE_SNAPSHOT_FORMAT_VERSION,
+            source_backend: snapshot.source_backend.clone(),
+            actors: Vec::new(),
+            inbox: Vec::new(),
+            receipts: Vec::new(),
+            outbox: Vec::new(),
+            domain_ops: BTreeMap::new(),
+            streams: Vec::new(),
+            subscriptions: Vec::new(),
+            source_offsets: BTreeMap::new(),
+            schedules: Vec::new(),
+            crc32: 0,
+        };
+
+        let mut by_key: BTreeMap<String, DurableHostSnapshot> = BTreeMap::new();
+        for actor in &snapshot.actors {
+            by_key
+                .entry(actor.address.clone())
+                .or_insert_with(&empty_slice)
+                .actors
+                .push(actor.clone());
+        }
+        for entry in &snapshot.inbox {
+            by_key
+                .entry(entry.address.clone())
+                .or_insert_with(&empty_slice)
+                .inbox
+                .push(entry.clone());
+        }
+        for rcpt in &snapshot.receipts {
+            by_key
+                .entry(rcpt.address.clone())
+                .or_insert_with(&empty_slice)
+                .receipts
+                .push(rcpt.clone());
+        }
+        for rec in &snapshot.outbox {
+            by_key
+                .entry(rec.id.address.clone())
+                .or_insert_with(&empty_slice)
+                .outbox
+                .push(rec.clone());
+        }
+        for stream in &snapshot.streams {
+            let key = stream_routing_key(&stream.stream_id).into_owned();
+            by_key
+                .entry(key)
+                .or_insert_with(&empty_slice)
+                .streams
+                .push(stream.clone());
+        }
+        for sub in &snapshot.subscriptions {
+            let key = stream_routing_key(&sub.stream_id).into_owned();
+            by_key
+                .entry(key)
+                .or_insert_with(&empty_slice)
+                .subscriptions
+                .push(sub.clone());
+        }
+        for sched in &snapshot.schedules {
+            by_key
+                .entry(sched.target_address.clone())
+                .or_insert_with(&empty_slice)
+                .schedules
+                .push(sched.clone());
+        }
+
+        let mut report = DurableImportReport::default();
+        let limit = max_chunks.unwrap_or(usize::MAX);
+
+        for (routing_key, raw_slice) in by_key {
+            if report.chunks_applied >= limit {
+                report.completed = false;
+                return Ok(report);
+            }
+            let sealed = raw_slice.seal();
+            let _ = self
+                .propose_for_key(
+                    &routing_key,
+                    DurableLogOp::ImportDurableSnapshotSlice {
+                        slice: Box::new(sealed.clone()),
+                    },
+                )
+                .await?;
+            report.actors += sealed.actors.len();
+            report.inbox += sealed.inbox.len();
+            report.receipts += sealed.receipts.len();
+            report.outbox += sealed.outbox.len();
+            report.streams += sealed.streams.len();
+            report.subscriptions += sealed.subscriptions.len();
+            report.schedules += sealed.schedules.len();
+            report.chunks_applied += 1;
+        }
+
+        if !snapshot.domain_ops.is_empty() || !snapshot.source_offsets.is_empty() {
+            if report.chunks_applied >= limit {
+                report.completed = false;
+                return Ok(report);
+            }
+            let mut global_slice = empty_slice();
+            global_slice.domain_ops.clone_from(&snapshot.domain_ops);
+            global_slice
+                .source_offsets
+                .clone_from(&snapshot.source_offsets);
+            let sealed = global_slice.seal();
+            let shards = self.active_shards().await?;
+            let primary_shard = *shards.first().ok_or_else(|| {
+                DurableError::Storage(StorageError::backend(
+                    BackendErrorKind::Unavailable,
+                    "no active cluster shards available for durable snapshot import",
+                ))
+            })?;
+            let _ = self
+                .propose_op(
+                    primary_shard,
+                    DurableLogOp::ImportDurableSnapshotSlice {
+                        slice: Box::new(sealed.clone()),
+                    },
+                )
+                .await?;
+            report.domain_ops += sealed.domain_ops.len();
+            report.source_offsets += sealed.source_offsets.len();
+            report.chunks_applied += 1;
+        }
+
+        report.completed = true;
+        Ok(report)
     }
 }
 

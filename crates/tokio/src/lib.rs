@@ -111,7 +111,9 @@ pub use webhook::{
 
 #[cfg(feature = "storage")]
 pub use durable_actors::{
-    CommitContext, DurableActors, DurableActorsBuilder, DurableActorsConfig, StreamReplayPlan,
+    CommitContext, DurableActors, DurableActorsBuilder, DurableActorsConfig, EntityHostCatalog,
+    EntityStorageKind, EntityStorageSpec, ExecutionPlacement, RequiredStorageGuarantees,
+    StorageCapabilities, StorageSelectionError, StreamReplayPlan,
 };
 pub use hub::{
     CLOSE_CODE_REVOKED, CLOSE_CODE_SHUTDOWN, CLOSE_CODE_SLOW_CONSUMER, CloseReason,
