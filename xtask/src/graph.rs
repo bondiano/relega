@@ -1442,7 +1442,15 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                     | "tracing"
             ) | (
                 "dev",
-                "pretty_assertions" | "relega-inspect" | "relega-slack" | "tempfile" | "tower"
+                "pretty_assertions"
+                    | "rcgen"
+                    | "relega-cluster"
+                    | "relega-cluster-net"
+                    | "relega-cluster-store"
+                    | "relega-inspect"
+                    | "relega-slack"
+                    | "tempfile"
+                    | "tower"
             )
         )),
         "relega-webhook-example" => Some(matches!(

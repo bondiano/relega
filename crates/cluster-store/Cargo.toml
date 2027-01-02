@@ -19,6 +19,7 @@ workspace = true
 
 [features]
 default = []
+distributed-kv = []
 metrics = ["dep:metrics", "relega-cluster-net/metrics"]
 
 [dependencies]
@@ -44,3 +45,7 @@ relega-sqlite = { workspace = true, features = ["tokio"] }
 relega-tokio = { workspace = true, default-features = false, features = ["storage"] }
 tempfile.workspace = true
 turmoil.workspace = true
+
+[[test]]
+name = "kv_linearizability"
+required-features = ["distributed-kv"]

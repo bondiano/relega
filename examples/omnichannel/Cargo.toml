@@ -27,6 +27,10 @@ tracing.workspace = true
 
 [dev-dependencies]
 pretty_assertions.workspace = true
+rcgen = "0.14"
+relega-cluster.workspace = true
+relega-cluster-net.workspace = true
+relega-cluster-store.workspace = true
 relega-inspect.workspace = true
 relega-slack = { workspace = true, features = ["omni"] }
 tempfile.workspace = true

@@ -21,6 +21,8 @@ use relega_storage::{
     TurnCommitKind, TurnFailure, VerifiedCheckpoint, address_stream_id,
     validate_stream_guard_facts,
 };
+#[cfg(feature = "distributed-kv")]
+use relega_storage::{CasExpected, CasOutcome, StoredValue, Version};
 
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::sleep;
@@ -900,6 +902,165 @@ impl<C: Clock> ClusterDurableHost<C> {
 
         report.completed = true;
         Ok(report)
+    }
+}
+
+#[cfg(feature = "distributed-kv")]
+fn validate_kv_key(key: &str) -> Result<(), StorageError> {
+    if key.is_empty() || key.contains('\0') {
+        return Err(StorageError::InvalidKey);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "distributed-kv")]
+fn map_durable_to_storage_err(err: DurableError) -> StorageError {
+    match err {
+        DurableError::Storage(se) => se,
+        other => StorageError::backend(BackendErrorKind::Unavailable, other.to_string()),
+    }
+}
+
+/// Experimental single-key sharded distributed KV operations (`K02`–`K03`).
+///
+/// Enabled exclusively behind `feature = "distributed-kv"`. Full [`relega_storage::KeyValueStore`]
+/// conformance (replicated logical-clock TTL semantics and prefix-scan cursors) is staged separately
+/// under `K04`–`K06`.
+#[cfg(feature = "distributed-kv")]
+impl<C: Clock> ClusterDurableHost<C> {
+    /// Linearizable quorum `ReadIndex` versioned lookup for `key` (zero WAL writes).
+    pub async fn kv_get_versioned(&self, key: &str) -> Result<Option<StoredValue>, StorageError> {
+        validate_kv_key(key)?;
+        let now_ms = self.clock.now_ms();
+        match self
+            .query_for_key(
+                key,
+                DurableQuery::KvGet {
+                    key: key.to_owned(),
+                    now_ms,
+                },
+            )
+            .await
+            .map_err(map_durable_to_storage_err)?
+        {
+            DurableQueryReply::OptKvValue(opt) => Ok(opt.map(Into::into)),
+            other => Err(StorageError::backend(
+                BackendErrorKind::Corruption,
+                format!("unexpected KvGet reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Replicated single-key write assigning a strictly monotonic [`Version`].
+    pub async fn kv_put(
+        &self,
+        key: &str,
+        value: impl Into<Vec<u8>>,
+    ) -> Result<Version, StorageError> {
+        validate_kv_key(key)?;
+        let now_ms = self.clock.now_ms();
+        match self
+            .propose_for_key(
+                key,
+                DurableLogOp::KvPut {
+                    key: key.to_owned(),
+                    value: value.into(),
+                    ttl_ms: None,
+                    now_ms,
+                },
+            )
+            .await
+            .map_err(map_durable_to_storage_err)?
+        {
+            DurableReply::U64(ver) => Ok(Version(ver)),
+            other => Err(StorageError::backend(
+                BackendErrorKind::Corruption,
+                format!("unexpected KvPut reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Replicated single-key delete preserving a high-water version tombstone so post-delete
+    /// re-creation receives a strictly higher version and rejects stale CAS/CAD calls.
+    pub async fn kv_delete(&self, key: &str) -> Result<bool, StorageError> {
+        validate_kv_key(key)?;
+        let now_ms = self.clock.now_ms();
+        match self
+            .propose_for_key(
+                key,
+                DurableLogOp::KvDelete {
+                    key: key.to_owned(),
+                    now_ms,
+                },
+            )
+            .await
+            .map_err(map_durable_to_storage_err)?
+        {
+            DurableReply::Bool(deleted) => Ok(deleted),
+            other => Err(StorageError::backend(
+                BackendErrorKind::Corruption,
+                format!("unexpected KvDelete reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Replicated atomic compare-and-set on `key`.
+    pub async fn kv_compare_and_set(
+        &self,
+        key: &str,
+        expected: CasExpected,
+        value: impl Into<Vec<u8>>,
+    ) -> Result<CasOutcome, StorageError> {
+        validate_kv_key(key)?;
+        let now_ms = self.clock.now_ms();
+        match self
+            .propose_for_key(
+                key,
+                DurableLogOp::KvCompareAndSet {
+                    key: key.to_owned(),
+                    expected: expected.into(),
+                    value: value.into(),
+                    ttl_ms: None,
+                    now_ms,
+                },
+            )
+            .await
+            .map_err(map_durable_to_storage_err)?
+        {
+            DurableReply::KvCas(outcome) => Ok(outcome.into()),
+            other => Err(StorageError::backend(
+                BackendErrorKind::Corruption,
+                format!("unexpected KvCompareAndSet reply: {other:?}"),
+            )),
+        }
+    }
+
+    /// Replicated atomic compare-and-delete on `key` matching `expected` version.
+    pub async fn kv_compare_and_delete(
+        &self,
+        key: &str,
+        expected: Version,
+    ) -> Result<bool, StorageError> {
+        validate_kv_key(key)?;
+        let now_ms = self.clock.now_ms();
+        match self
+            .propose_for_key(
+                key,
+                DurableLogOp::KvCompareAndDelete {
+                    key: key.to_owned(),
+                    expected_version: expected.0,
+                    now_ms,
+                },
+            )
+            .await
+            .map_err(map_durable_to_storage_err)?
+        {
+            DurableReply::Bool(deleted) => Ok(deleted),
+            other => Err(StorageError::backend(
+                BackendErrorKind::Corruption,
+                format!("unexpected KvCompareAndDelete reply: {other:?}"),
+            )),
+        }
     }
 }
 

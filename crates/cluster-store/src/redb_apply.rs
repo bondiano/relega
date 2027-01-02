@@ -20,17 +20,19 @@ use crate::metadata::{MetadataState, range_contains, run_metadata_query};
 use crate::protocol::{
     DIRTY_FLAG_INBOX, DIRTY_FLAG_OUTBOX, DIRTY_FLAG_TIMER, DurableLogOp, DurableQuery,
     DurableQueryReply, DurableReply, RetentionPruneReport, ShardFence, WireAckStatus,
-    WireAdmissionLevel, WireAdmitDueReport, WireAdmitOutcome, WireCompactionReport,
-    WireDeliveryPolicy, WireDurableError, WireDurableReceipt, WireReplaySnapshot, WireStreamGuard,
-    WireSubscriptionPoll, WireTurnCommit, WireTurnCommitKind, stream_routing_key,
+    WireAdmissionLevel, WireAdmitDueReport, WireAdmitOutcome, WireCasExpected, WireCasOutcome,
+    WireCompactionReport, WireDeliveryPolicy, WireDurableError, WireDurableReceipt,
+    WireReplaySnapshot, WireStoredValue, WireStreamGuard, WireSubscriptionPoll, WireTurnCommit,
+    WireTurnCommitKind, stream_routing_key,
 };
 use crate::redb_engine::{
     ACTORS_TABLE, CHECKPOINTS_TABLE, DIRTY_KEYS_TABLE, DOMAIN_OPS_AGE_TABLE, DOMAIN_OPS_TABLE,
-    INBOX_TABLE, META_NEXT_DOMAIN_OP_SEQ_KEY, META_STATE_KEY, META_TABLE, METADATA_TABLE,
-    OUTBOX_TABLE, RECEIPT_EXPIRY_TABLE, RECEIPTS_TABLE, SCHEDULES_TABLE, SHARD_FENCE_KEY,
-    SOURCE_OFFSETS_TABLE, SPLIT_STAGING_TABLE, STREAMS_EVENTS_TABLE, STREAMS_META_TABLE,
-    SUBSCRIPTIONS_TABLE, StoredReceipt, StoredStreamMeta, StoredSubscription, TIMERS_INDEX_TABLE,
-    apply_mvcc_stream_to_wtx, prune_key_range_wtx,
+    INBOX_TABLE, KV_DATA_TABLE, META_KV_LOGICAL_MS_KEY, META_NEXT_DOMAIN_OP_SEQ_KEY,
+    META_STATE_KEY, META_TABLE, METADATA_TABLE, OUTBOX_TABLE, RECEIPT_EXPIRY_TABLE, RECEIPTS_TABLE,
+    SCHEDULES_TABLE, SHARD_FENCE_KEY, SOURCE_OFFSETS_TABLE, SPLIT_STAGING_TABLE,
+    STREAMS_EVENTS_TABLE, STREAMS_META_TABLE, SUBSCRIPTIONS_TABLE, StoredKvEntry, StoredReceipt,
+    StoredStreamMeta, StoredSubscription, TIMERS_INDEX_TABLE, apply_mvcc_stream_to_wtx,
+    prune_key_range_wtx,
 };
 
 const DEFAULT_SUBSCRIPTION_VISIBILITY_TIMEOUT_MS: u64 = 30_000;
@@ -1045,7 +1047,185 @@ fn apply_op_inner(
             apply_import_durable_snapshot_slice_wtx(wtx, &slice)?;
             Ok(DurableReply::Unit)
         }
+        DurableLogOp::KvPut {
+            key,
+            value,
+            ttl_ms,
+            now_ms,
+        } => apply_kv_put_wtx(wtx, &key, value, ttl_ms, now_ms),
+        DurableLogOp::KvDelete { key, now_ms } => apply_kv_delete_wtx(wtx, &key, now_ms),
+        DurableLogOp::KvCompareAndSet {
+            key,
+            expected,
+            value,
+            ttl_ms,
+            now_ms,
+        } => apply_kv_cas_wtx(wtx, &key, &expected, value, ttl_ms, now_ms),
+        DurableLogOp::KvCompareAndDelete {
+            key,
+            expected_version,
+            now_ms,
+        } => apply_kv_cad_wtx(wtx, &key, expected_version, now_ms),
     }
+}
+
+fn advance_kv_logical_ms_wtx(
+    wtx: &WriteTransaction,
+    proposed_now_ms: u64,
+) -> Result<u64, WireDurableError> {
+    let mut meta = wtx.open_table(META_TABLE).map_err(db_err)?;
+    let prev = meta
+        .get(META_KV_LOGICAL_MS_KEY)
+        .map_err(db_err)?
+        .map_or(0, |v| v.value());
+    let effective = prev.max(proposed_now_ms);
+    if effective > prev {
+        let _ = meta.insert(META_KV_LOGICAL_MS_KEY, effective);
+    }
+    Ok(effective)
+}
+
+fn read_kv_logical_ms_rtx(
+    rtx: &ReadTransaction,
+    caller_now_ms: u64,
+) -> Result<u64, WireDurableError> {
+    let meta = rtx.open_table(META_TABLE).map_err(db_err)?;
+    let stored = meta
+        .get(META_KV_LOGICAL_MS_KEY)
+        .map_err(db_err)?
+        .map_or(0, |v| v.value());
+    Ok(stored.max(caller_now_ms))
+}
+
+fn is_kv_entry_live(entry: &StoredKvEntry, now_ms: u64) -> bool {
+    entry.value.is_some() && entry.expires_at_ms.is_none_or(|exp| now_ms < exp)
+}
+
+fn compute_kv_expiry(now_ms: u64, ttl_ms: Option<u64>) -> Option<u64> {
+    ttl_ms.map(|ms| now_ms.saturating_add(ms))
+}
+
+fn apply_kv_put_wtx(
+    wtx: &WriteTransaction,
+    key: &str,
+    value: Vec<u8>,
+    ttl_ms: Option<u64>,
+    now_ms: u64,
+) -> Result<DurableReply, WireDurableError> {
+    let effective_now = advance_kv_logical_ms_wtx(wtx, now_ms)?;
+    let expires_at_ms = compute_kv_expiry(effective_now, ttl_ms);
+    let mut tbl = wtx.open_table(KV_DATA_TABLE).map_err(db_err)?;
+    let prev_ver = match tbl.get(key).map_err(db_err)? {
+        Some(raw) => {
+            serde_json::from_slice::<StoredKvEntry>(raw.value())
+                .map_err(db_err)?
+                .version
+        }
+        None => 0,
+    };
+    let next_ver = prev_ver.saturating_add(1);
+    let entry = StoredKvEntry {
+        value: Some(value),
+        version: next_ver,
+        expires_at_ms,
+    };
+    let encoded = serde_json::to_vec(&entry).map_err(db_err)?;
+    let _ = tbl.insert(key, encoded.as_slice());
+    Ok(DurableReply::U64(next_ver))
+}
+
+fn apply_kv_delete_wtx(
+    wtx: &WriteTransaction,
+    key: &str,
+    now_ms: u64,
+) -> Result<DurableReply, WireDurableError> {
+    let effective_now = advance_kv_logical_ms_wtx(wtx, now_ms)?;
+    let mut tbl = wtx.open_table(KV_DATA_TABLE).map_err(db_err)?;
+    let prev = match tbl.get(key).map_err(db_err)? {
+        Some(raw) => serde_json::from_slice::<StoredKvEntry>(raw.value()).map_err(db_err)?,
+        None => return Ok(DurableReply::Bool(false)),
+    };
+    if !is_kv_entry_live(&prev, effective_now) {
+        return Ok(DurableReply::Bool(false));
+    }
+    let tombstone = StoredKvEntry {
+        value: None,
+        version: prev.version.saturating_add(1),
+        expires_at_ms: None,
+    };
+    let encoded = serde_json::to_vec(&tombstone).map_err(db_err)?;
+    let _ = tbl.insert(key, encoded.as_slice());
+    Ok(DurableReply::Bool(true))
+}
+
+fn apply_kv_cas_wtx(
+    wtx: &WriteTransaction,
+    key: &str,
+    expected: &WireCasExpected,
+    value: Vec<u8>,
+    ttl_ms: Option<u64>,
+    now_ms: u64,
+) -> Result<DurableReply, WireDurableError> {
+    let effective_now = advance_kv_logical_ms_wtx(wtx, now_ms)?;
+    let mut tbl = wtx.open_table(KV_DATA_TABLE).map_err(db_err)?;
+    let prev = tbl
+        .get(key)
+        .map_err(db_err)?
+        .map(|raw| serde_json::from_slice::<StoredKvEntry>(raw.value()))
+        .transpose()
+        .map_err(db_err)?;
+    let live = prev
+        .as_ref()
+        .filter(|entry| is_kv_entry_live(entry, effective_now));
+
+    let matched = match expected {
+        WireCasExpected::Absent => live.is_none(),
+        WireCasExpected::Version(v) => live.is_some_and(|e| e.version == *v),
+        WireCasExpected::Exact(bytes) => {
+            live.is_some_and(|e| e.value.as_deref() == Some(bytes.as_slice()))
+        }
+    };
+    if !matched {
+        let current = live.map(|e| WireStoredValue {
+            value: e.value.clone().unwrap_or_default(),
+            version: e.version,
+        });
+        return Ok(DurableReply::KvCas(WireCasOutcome::Conflict(current)));
+    }
+    let next_ver = prev.map_or(1, |e| e.version.saturating_add(1));
+    let entry = StoredKvEntry {
+        value: Some(value),
+        version: next_ver,
+        expires_at_ms: compute_kv_expiry(effective_now, ttl_ms),
+    };
+    let encoded = serde_json::to_vec(&entry).map_err(db_err)?;
+    let _ = tbl.insert(key, encoded.as_slice());
+    Ok(DurableReply::KvCas(WireCasOutcome::Applied(next_ver)))
+}
+
+fn apply_kv_cad_wtx(
+    wtx: &WriteTransaction,
+    key: &str,
+    expected_version: u64,
+    now_ms: u64,
+) -> Result<DurableReply, WireDurableError> {
+    let effective_now = advance_kv_logical_ms_wtx(wtx, now_ms)?;
+    let mut tbl = wtx.open_table(KV_DATA_TABLE).map_err(db_err)?;
+    let prev = match tbl.get(key).map_err(db_err)? {
+        Some(raw) => serde_json::from_slice::<StoredKvEntry>(raw.value()).map_err(db_err)?,
+        None => return Ok(DurableReply::Bool(false)),
+    };
+    if !is_kv_entry_live(&prev, effective_now) || prev.version != expected_version {
+        return Ok(DurableReply::Bool(false));
+    }
+    let tombstone = StoredKvEntry {
+        value: None,
+        version: prev.version.saturating_add(1),
+        expires_at_ms: None,
+    };
+    let encoded = serde_json::to_vec(&tombstone).map_err(db_err)?;
+    let _ = tbl.insert(key, encoded.as_slice());
+    Ok(DurableReply::Bool(true))
 }
 
 #[expect(
@@ -2725,6 +2905,26 @@ fn run_query_inner(
         DurableQuery::ExportDurableSnapshot => Ok(DurableQueryReply::DurableSnapshot(Box::new(
             export_durable_snapshot_rtx(rtx)?,
         ))),
+        DurableQuery::KvGet { key, now_ms } => {
+            let effective_now = read_kv_logical_ms_rtx(rtx, now_ms)?;
+            let tbl = rtx.open_table(KV_DATA_TABLE).map_err(db_err)?;
+            let found = match tbl.get(key.as_str()).map_err(db_err)? {
+                Some(raw) => {
+                    let entry: StoredKvEntry =
+                        serde_json::from_slice(raw.value()).map_err(db_err)?;
+                    if is_kv_entry_live(&entry, effective_now) {
+                        Some(WireStoredValue {
+                            value: entry.value.unwrap_or_default(),
+                            version: entry.version,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            Ok(DurableQueryReply::OptKvValue(found))
+        }
         DurableQuery::ListDirtyKeys { after_key, limit } => {
             let fence = load_shard_fence_rtx(rtx)?;
             if let Some(ref f) = fence

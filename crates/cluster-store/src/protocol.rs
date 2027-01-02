@@ -9,11 +9,11 @@ use relega_cluster::NodeId;
 use relega_cluster_net::shard_for_key;
 use relega_core::messaging::{AckStatus, AdmissionLevel, DeliveryPolicy, GapReport};
 use relega_storage::{
-    AdmitDueReport, AdmitOutcome, CompactionReport, DueOccurrence, DurableActor,
-    DurableDiagnostics, DurableEffectId, DurableError, DurableHostSnapshot, DurableReceipt,
-    EffectStatus, InboxEntry, OutboxRecord, ReconcileAction, ReplaySnapshot, ScheduleOp,
-    ScheduleRecord, ScheduleSpec, StreamCheckpoint, StreamEvent, StreamRevisionGuard,
-    SubscriptionPoll, TurnCommit, TurnCommitKind, VerifiedCheckpoint,
+    AdmitDueReport, AdmitOutcome, CasExpected, CasOutcome, CompactionReport, DueOccurrence,
+    DurableActor, DurableDiagnostics, DurableEffectId, DurableError, DurableHostSnapshot,
+    DurableReceipt, EffectStatus, InboxEntry, OutboxRecord, ReconcileAction, ReplaySnapshot,
+    ScheduleOp, ScheduleRecord, ScheduleSpec, StoredValue, StreamCheckpoint, StreamEvent,
+    StreamRevisionGuard, SubscriptionPoll, TurnCommit, TurnCommitKind, VerifiedCheckpoint, Version,
 };
 use serde::{Deserialize, Serialize};
 
@@ -643,6 +643,63 @@ impl From<WireDurableError> for DurableError {
     }
 }
 
+/// Serializable wire mirror of [`CasExpected`] (`K02`–`K06`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireCasExpected {
+    /// Key must not exist or must already be expired.
+    Absent,
+    /// Key must be live with this exact monotonic version.
+    Version(u64),
+    /// Key must be live with these exact bytes.
+    Exact(Vec<u8>),
+}
+
+impl From<CasExpected> for WireCasExpected {
+    fn from(expected: CasExpected) -> Self {
+        match expected {
+            CasExpected::Absent => Self::Absent,
+            CasExpected::Version(Version(v)) => Self::Version(v),
+            CasExpected::Exact(bytes) => Self::Exact(bytes),
+        }
+    }
+}
+
+/// Serializable wire mirror of [`StoredValue`] (`K02`–`K06`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireStoredValue {
+    /// Opaque stored value bytes.
+    pub value: Vec<u8>,
+    /// Strictly monotonic key version.
+    pub version: u64,
+}
+
+impl From<WireStoredValue> for StoredValue {
+    fn from(val: WireStoredValue) -> Self {
+        Self {
+            value: val.value,
+            version: Version(val.version),
+        }
+    }
+}
+
+/// Serializable wire mirror of [`CasOutcome`] (`K02`–`K06`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireCasOutcome {
+    /// Precondition matched and new value was committed with returned version.
+    Applied(u64),
+    /// Precondition failed; returns current live value (or `None` when absent/expired).
+    Conflict(Option<WireStoredValue>),
+}
+
+impl From<WireCasOutcome> for CasOutcome {
+    fn from(outcome: WireCasOutcome) -> Self {
+        match outcome {
+            WireCasOutcome::Applied(v) => Self::Applied(Version(v)),
+            WireCasOutcome::Conflict(opt) => Self::Conflict(opt.map(Into::into)),
+        }
+    }
+}
+
 /// Deterministic replicated write operation serialized into `Command::OpaqueLog`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum DurableLogOp {
@@ -963,6 +1020,46 @@ pub enum DurableLogOp {
         /// Self-contained snapshot slice belonging to this shard.
         slice: Box<DurableHostSnapshot>,
     },
+    /// Unconditionally put a versioned KV entry (`K02`–`K06`).
+    KvPut {
+        /// Exact KV key routed to its owning shard.
+        key: String,
+        /// Raw payload bytes.
+        value: Vec<u8>,
+        /// Optional relative TTL in milliseconds (`None` clears prior TTL).
+        ttl_ms: Option<u64>,
+        /// Proposer logical timestamp in epoch milliseconds.
+        now_ms: u64,
+    },
+    /// Delete a KV entry, preserving a monotonic high-water version tombstone (`K02`–`K06`).
+    KvDelete {
+        /// Exact KV key.
+        key: String,
+        /// Proposer logical timestamp in epoch milliseconds.
+        now_ms: u64,
+    },
+    /// Atomically compare `expected` and write `value` if matched (`K02`–`K06`).
+    KvCompareAndSet {
+        /// Exact KV key.
+        key: String,
+        /// Compare precondition (`Absent`, `Version`, or `Exact`).
+        expected: WireCasExpected,
+        /// Replacement payload bytes.
+        value: Vec<u8>,
+        /// Optional relative TTL in milliseconds.
+        ttl_ms: Option<u64>,
+        /// Proposer logical timestamp in epoch milliseconds.
+        now_ms: u64,
+    },
+    /// Atomically delete `key` only if live and at `expected_version` (`K02`–`K06`).
+    KvCompareAndDelete {
+        /// Exact KV key.
+        key: String,
+        /// Required live version.
+        expected_version: u64,
+        /// Proposer logical timestamp in epoch milliseconds.
+        now_ms: u64,
+    },
 }
 
 /// Deterministic reply serialized back from `RedbShardStore::apply_batch`.
@@ -1004,6 +1101,8 @@ pub enum DurableReply {
     AdmitDue(WireAdmitDueReport),
     /// Background retention prune report.
     Retention(RetentionPruneReport),
+    /// Atomic KV compare-and-set outcome (`K02`–`K06`).
+    KvCas(WireCasOutcome),
 }
 
 /// Linearizable read-only query executed after quorum `ReadIndex` (0 WAL writes, 0 `fsync`).
@@ -1108,6 +1207,13 @@ pub enum DurableQuery {
     GetShardFence,
     /// Export all durable state held on this shard into a canonical [`DurableHostSnapshot`] (`A07`).
     ExportDurableSnapshot,
+    /// Linearizable `ReadIndex` lookup for a versioned KV entry (`K02`–`K06`).
+    KvGet {
+        /// Exact KV key.
+        key: String,
+        /// Caller logical timestamp in epoch milliseconds (clamped against shard logical floor).
+        now_ms: u64,
+    },
 }
 
 /// Reply returned by `RedbShardStore::query` under a `ReadIndex`-fenced MVCC read transaction.
@@ -1153,6 +1259,8 @@ pub enum DurableQueryReply {
     OptShardFence(Option<ShardFence>),
     /// Exported per-shard durable state snapshot (`A07`).
     DurableSnapshot(Box<DurableHostSnapshot>),
+    /// Optional versioned KV entry returned by [`DurableQuery::KvGet`] (`K02`–`K06`).
+    OptKvValue(Option<WireStoredValue>),
 }
 
 /// Helper converting `Duration` to saturated `u64` milliseconds.

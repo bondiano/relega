@@ -96,11 +96,26 @@ pub(crate) const METADATA_TABLE: TableDefinition<'_, &str, &[u8]> =
 /// Crash-safe staging table for replicated online split/merge `ImportRangeChunk` transfers.
 pub(crate) const SPLIT_STAGING_TABLE: TableDefinition<'_, (u64, u32), &[u8]> =
     TableDefinition::new("split_staging");
+/// Replicated sharded key-value entries & high-water version tombstones (`K02`–`K06`).
+pub(crate) const KV_DATA_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("kv_data");
 
 pub(crate) const META_APPLIED_SLOT_KEY: &str = "applied_slot";
 pub(crate) const META_NEXT_DOMAIN_OP_SEQ_KEY: &str = "next_domain_op_seq";
+pub(crate) const META_KV_LOGICAL_MS_KEY: &str = "kv_logical_ms";
 pub(crate) const META_STATE_KEY: &str = "metadata_state";
 pub(crate) const SHARD_FENCE_KEY: &str = "shard_fence";
+
+/// Persisted KV record inside [`KV_DATA_TABLE`], retaining `version` on delete/expiry tombstones
+/// so re-creation strictly increments versions and rejects stale CAS/CAD epochs (`K01`–`K04`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredKvEntry {
+    /// `Some(bytes)` while live, `None` when tombstoned after delete.
+    pub(crate) value: Option<Vec<u8>>,
+    /// Strictly monotonic per-key version preserved across deletes and expirations.
+    pub(crate) version: u64,
+    /// Optional replicated logical-clock expiry deadline in epoch milliseconds (exclusive).
+    pub(crate) expires_at_ms: Option<u64>,
+}
 const SNAP_MAGIC: [u8; 4] = *b"RLRS";
 const SNAP_VERSION_V1: u16 = 1;
 const SNAP_VERSION: u16 = 2;
@@ -626,6 +641,9 @@ fn init_all_tables(db: &Database) -> Result<(), StoreError> {
             .map_err(|e| StoreError::Redb(e.to_string()))?;
         let _ = wtx
             .open_table(SPLIT_STAGING_TABLE)
+            .map_err(|e| StoreError::Redb(e.to_string()))?;
+        let _ = wtx
+            .open_table(KV_DATA_TABLE)
             .map_err(|e| StoreError::Redb(e.to_string()))?;
     }
     wtx.commit().map_err(|e| StoreError::Redb(e.to_string()))?;
@@ -1635,6 +1653,18 @@ fn stream_mvcc_to_file(db: &Database, path: &Path) -> Result<(u64, u64), String>
         write_bytes(&mut w, op_key.as_bytes())?;
         write_bytes(&mut w, v.value().as_bytes())?;
     }
+    // Tag 18: KV_DATA_TABLE (&str -> &[u8])
+    for row in rtx
+        .open_table(KV_DATA_TABLE)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .map_err(|e| e.to_string())?
+    {
+        let (k, v) = row.map_err(|e| e.to_string())?;
+        w.write_all(&[18])?;
+        write_bytes(&mut w, k.value().as_bytes())?;
+        write_bytes(&mut w, v.value())?;
+    }
 
     w.finish_with_crc()?;
     let total_bytes = fs::metadata(path).map_err(|e| e.to_string())?.len();
@@ -1687,7 +1717,7 @@ fn skip_bytes<R: Read>(r: &mut R) -> Result<(), String> {
 fn validate_mvcc_records<R: Read>(r: &mut R, allow_meta_tags: bool) -> Result<(), String> {
     while let Some(tag) = read_u8(r)? {
         match tag {
-            1 | 3 | 6 | 7 | 12 => {
+            1 | 3 | 6 | 7 | 12 | 18 => {
                 skip_bytes(r)?;
                 skip_bytes(r)?;
             }
@@ -1840,6 +1870,7 @@ fn load_mvcc_from_file(db: &Database, path: &Path, expected_base_slot: u64) -> R
     let _ = wtx.delete_table(DIRTY_KEYS_TABLE);
     let _ = wtx.delete_table(METADATA_TABLE);
     let _ = wtx.delete_table(SPLIT_STAGING_TABLE);
+    let _ = wtx.delete_table(KV_DATA_TABLE);
 
     let mut max_domain_op_seq = 0_u64;
     {
@@ -1882,6 +1913,7 @@ fn load_mvcc_from_file(db: &Database, path: &Path, expected_base_slot: u64) -> R
         let mut t_staging = wtx
             .open_table(SPLIT_STAGING_TABLE)
             .map_err(|e| e.to_string())?;
+        let mut t_kv = wtx.open_table(KV_DATA_TABLE).map_err(|e| e.to_string())?;
 
         while let Some(tag) = read_u8(&mut r)? {
             match tag {
@@ -2010,6 +2042,12 @@ fn load_mvcc_from_file(db: &Database, path: &Path, expected_base_slot: u64) -> R
                     max_domain_op_seq = max_domain_op_seq.max(seq);
                     t_ops_age
                         .insert((seq, op_key.as_str()), addr.as_str())
+                        .map_err(|e| e.to_string())?;
+                }
+                18 => {
+                    let k = read_string(&mut r)?;
+                    let v = read_bytes(&mut r)?;
+                    t_kv.insert(k.as_str(), v.as_slice())
                         .map_err(|e| e.to_string())?;
                 }
                 other => return Err(format!("unknown snapshot table tag {other}")),
@@ -2340,6 +2378,19 @@ fn export_mvcc_range_bytes(
             out.push(v.value());
         }
     }
+    for row in rtx
+        .open_table(KV_DATA_TABLE)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .map_err(|e| e.to_string())?
+    {
+        let (k, v) = row.map_err(|e| e.to_string())?;
+        if range_contains(range_lo, range_hi, k.value().as_bytes()) {
+            out.push(18);
+            write_bytes_vec(&mut out, k.value().as_bytes())?;
+            write_bytes_vec(&mut out, v.value())?;
+        }
+    }
 
     let mut hasher = Crc32Hasher::new();
     hasher.update(&out);
@@ -2411,6 +2462,7 @@ pub(crate) fn apply_mvcc_stream_to_wtx(
         let _ = wtx.delete_table(SCHEDULES_TABLE);
         let _ = wtx.delete_table(TIMERS_INDEX_TABLE);
         let _ = wtx.delete_table(DIRTY_KEYS_TABLE);
+        let _ = wtx.delete_table(KV_DATA_TABLE);
     }
 
     let mut r = Cursor::new(body);
@@ -2451,6 +2503,7 @@ pub(crate) fn apply_mvcc_stream_to_wtx(
         let mut t_dirty = wtx
             .open_table(DIRTY_KEYS_TABLE)
             .map_err(|e| e.to_string())?;
+        let mut t_kv = wtx.open_table(KV_DATA_TABLE).map_err(|e| e.to_string())?;
 
         while let Some(tag) = read_u8(&mut r)? {
             match tag {
@@ -2570,6 +2623,12 @@ pub(crate) fn apply_mvcc_stream_to_wtx(
                     max_domain_op_seq = max_domain_op_seq.max(seq);
                     t_ops_age
                         .insert((seq, op_key.as_str()), addr.as_str())
+                        .map_err(|e| e.to_string())?;
+                }
+                18 => {
+                    let k = read_string(&mut r)?;
+                    let v = read_bytes(&mut r)?;
+                    t_kv.insert(k.as_str(), v.as_slice())
                         .map_err(|e| e.to_string())?;
                 }
                 other => return Err(format!("unknown range snapshot table tag {other}")),
@@ -2906,6 +2965,26 @@ pub(crate) fn prune_key_range_wtx(
                 .map_err(|e| e.to_string())?
                 .is_some()
             {
+                removed += 1;
+            }
+        }
+    }
+
+    let kv_keys: Vec<String> = {
+        let tbl = wtx.open_table(KV_DATA_TABLE).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in tbl.iter().map_err(|e| e.to_string())? {
+            let k = row.map_err(|e| e.to_string())?.0.value().to_owned();
+            if range_contains(range_lo, range_hi, k.as_bytes()) {
+                out.push(k);
+            }
+        }
+        out
+    };
+    {
+        let mut tbl = wtx.open_table(KV_DATA_TABLE).map_err(|e| e.to_string())?;
+        for k in &kv_keys {
+            if tbl.remove(k.as_str()).map_err(|e| e.to_string())?.is_some() {
                 removed += 1;
             }
         }

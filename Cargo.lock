@@ -4560,6 +4560,10 @@ version = "0.4.0"
 dependencies = [
  "axum",
  "pretty_assertions",
+ "rcgen",
+ "relega-cluster",
+ "relega-cluster-net",
+ "relega-cluster-store",
  "relega-discord",
  "relega-discord-client",
  "relega-i18n",
